@@ -284,7 +284,11 @@ struct CleanSheet: View {
         Task { await runCheck(i) }
     }
 
+    /// A check belongs to the list it started on: one a reload cancelled, or a Check tapped before the reload (an
+    /// unstructured task the reload can't cancel), changes nothing, so an old safe result never unlocks a new row.
     private func runCheck(_ i: CleanItem) async {
+        let load = loads
+        if Task.isCancelled { return }
         checks[i.path] = .some(nil)
         // Not deletable while it is checked again; a safe result leaves it for the user to tick (git-ignored files like
         // `.env` go with a clone).
@@ -293,8 +297,7 @@ struct CleanSheet: View {
         do { c = try await store.cleanCheck(agentId: i.agent, rel: i.rel) } catch {
             c = GitCheck(state: "unknown", lines: ["Can't check: \(APIError.from(error).localizedDescription)"])
         }
-        // A reload cancelled it: its result belongs to the old list.
-        if Task.isCancelled { return }
+        if Task.isCancelled || load != loads { return }
         checks[i.path] = .some(c)
     }
 
