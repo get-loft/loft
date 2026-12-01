@@ -41,8 +41,8 @@ struct CleanSheet: View {
     /// Bumped by each load, so the checks run again even when the reloaded list is the same.
     @State private var loads = 0
     /// Every item listed so far, opened folders' included, and those ticked.
-    private var known: [CleanItem] { (items ?? []) + inside.values.flatMap { $0 ?? [] } }
-    private var chosen: [CleanItem] { known.filter { ticked.contains($0.path) } }
+    /// What Delete selected removes: the ticked rows shown, never a folder under a parent closed since.
+    private var chosen: [CleanItem] { CleanItem.chosen(shown: items ?? [], inside: inside, ticked: ticked) }
 
     var body: some View {
         NavigationStack {
@@ -299,6 +299,9 @@ struct CleanSheet: View {
         }
         if Task.isCancelled || load != loads { return }
         checks[i.path] = .some(c)
+        // A tick made while it was checked (a Mac that sends no `to_check` leaves it tickable) doesn't outlive a
+        // result that isn't safe.
+        if c.state != "safe" { tick(i.path, false) }
     }
 
     private func open(_ i: CleanItem) {

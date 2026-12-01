@@ -286,6 +286,9 @@ struct CleanSheet: View {
         }
         if Task.isCancelled || load != loads { return }
         checks[i.path] = .some(c)
+        // A tick made while it was checked (a Mac that sends no `to_check` leaves it tickable) doesn't outlive a
+        // result that isn't safe.
+        if c.state != "safe" { ticked.remove(i.path) }
     }
 
     private func open(_ i: CleanItem) {
