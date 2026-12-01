@@ -186,8 +186,8 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                     {verdicts.map(([role, v]) => <span key={role} className={v === "pass" ? "text-good" : "text-fg-3"} title={`${role}: ${v}`}>{role} {v === "pass" ? "✓" : "…"}</span>)}
                   </span>
                 )}
-                <span className={cx("font-mono text-[10.5px] whitespace-nowrap @min-[521px]:col-auto @min-[521px]:justify-self-auto", verdicts.length ? "col-start-4 justify-self-end" : "col-start-3 justify-self-start", TONE_TEXT[still && l.tone === "accent" ? "muted" : l.tone])} title={x.waiting ?? undefined}>{l.text}</span>
-                <span className={cx("relative z-10 col-[3/-1] flex min-w-0 justify-self-start @min-[521px]:col-auto", !who && "hidden @min-[521px]:flex")}>
+                <span className={cx("font-mono text-[10.5px] whitespace-nowrap @min-[521px]:col-start-5 @min-[521px]:justify-self-auto", verdicts.length ? "col-start-4 justify-self-end" : "col-start-3 justify-self-start", TONE_TEXT[still && l.tone === "accent" ? "muted" : l.tone])} title={x.waiting ?? undefined}>{l.text}</span>
+                <span className={cx("relative z-10 col-[3/-1] flex min-w-0 justify-self-start @min-[521px]:col-start-6", !who && "hidden @min-[521px]:flex")}>
                   {who?.kind === "agent" && <AgentLink id={who.id} name={who.name} agentById={c.agentById} />}
                   {who?.kind === "ci" && (d?.checks_url ? <a href={d.checks_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] whitespace-nowrap text-fg-3 hover:text-fg hover:underline">GitHub checks <ExternalLink className="size-3" /></a> : <span className="text-[12px] text-fg-3">GitHub checks</span>)}
                   {who?.kind === "you" && <span className="text-[12px] text-warn">You</span>}
