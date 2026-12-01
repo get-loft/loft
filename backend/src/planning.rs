@@ -4323,7 +4323,7 @@ pub(crate) mod tests {
         crate::delivery::follow_all(&st).await;
         assert_eq!(delivery(&st, slug).state, "running", "within the grace it still waits");
 
-        crate::delivery::update(&st, slug, 40, |d| d.ticket_mut(41).unwrap().submitted_at = (chrono::Utc::now() - chrono::Duration::minutes(11)).to_rfc3339());
+        submitted_ago(&st, slug, 41, 11);
         crate::delivery::follow_all(&st).await;
         let d = delivery(&st, slug);
         assert_eq!((d.state.as_str(), d.stall_reason.as_str(), d.stalled_on.clone()), ("stalled", "ci_missing", vec![41]));
@@ -4561,7 +4561,7 @@ pub(crate) mod tests {
         crate::delivery::follow_all(&st).await;
         assert_eq!(standing(&st, slug, 41).0, "review");
         assert_eq!(said(&fake, slug), 0, "within the grace: nothing said yet");
-        crate::delivery::update(&st, slug, 40, |d| d.ticket_mut(41).unwrap().submitted_at = (chrono::Utc::now() - chrono::Duration::minutes(11)).to_rfc3339());
+        submitted_ago(&st, slug, 41, 11);
         crate::delivery::follow_all(&st).await;
         // Past the grace with none: it passes as before (a `paths` filter can skip a commit), and Loft says so.
         assert_eq!(standing(&st, slug, 41), ("closed".into(), Some(42), None));
@@ -4574,6 +4574,15 @@ pub(crate) mod tests {
         // Polled again, nothing more is posted.
         crate::delivery::follow_all(&st).await;
         assert_eq!(said(&fake, slug), 1);
+    }
+
+    /// Ticket `n` of spec #40 submitted `minutes` ago, its head pushed then too: as if that much time went by.
+    fn submitted_ago(st: &AppState, slug: &str, n: i64, minutes: i64) {
+        let at = (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+        crate::delivery::update(st, slug, 40, |d| {
+            d.ticket_mut(n).unwrap().submitted_at = at.clone();
+            d.ci_head_seen = at.clone();
+        });
     }
 
     #[tokio::test]
@@ -4599,9 +4608,40 @@ pub(crate) mod tests {
         assert_eq!(standing(&st, slug, 41).0, "review", "#41 waits for the head's newest submit");
         assert_eq!(standing(&st, slug, 42).0, "review");
 
-        crate::delivery::update(&st, slug, 40, |d| d.ticket_mut(42).unwrap().submitted_at = ago(11));
+        // A grace later: the newest submit and Loft's first sight of the head are both that old.
+        crate::delivery::update(&st, slug, 40, |d| {
+            d.ticket_mut(42).unwrap().submitted_at = ago(11);
+            d.ci_head_seen = ago(11);
+        });
         crate::delivery::follow_all(&st).await;
         assert_eq!((standing(&st, slug, 41).0, standing(&st, slug, 42).0), ("closed".into(), "closed".into()));
+    }
+
+    #[tokio::test]
+    async fn a_head_pushed_before_its_submit_does_not_pass_no_ci_ran_on_an_older_submits_grace() {
+        let (fake, st) = (fake_github(), state());
+        let slug = "octo/ci-push-first";
+        let (_dev, _) = building_both(&st, &fake, "ci-push-first", &[]).await;
+        fake.route("GET", &format!("/repos/{slug}/actions/workflows"), 200, json!({ "total_count": 1, "workflows": [{ "name": "CI", "state": "active" }] }));
+        let ago = |m: i64| (chrono::Utc::now() - chrono::Duration::minutes(m)).to_rfc3339();
+        // #41 submitted 11 minutes ago; the Dev just pushed #42's commits (the head, no check yet) and hasn't submitted it.
+        crate::delivery::update(&st, slug, 40, |d| {
+            let t = d.ticket_mut(41).unwrap();
+            t.state = "review".into();
+            t.commits = vec!["fed4321abc".into()];
+            t.submitted_at = ago(11);
+            t.verdicts = [("ci".to_string(), "pending".to_string())].into();
+            d.ticket_mut(42).unwrap().commits = vec!["0123abcd".into()];
+        });
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "review", "a head Loft saw just now waits the grace, whatever #41's submit");
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "review", "the head keeps the time Loft first saw it");
+
+        // The same head, still with no check, a grace later: no CI ran, and #41 passes.
+        crate::delivery::update(&st, slug, 40, |d| d.ci_head_seen = ago(11));
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "closed");
     }
 
     #[tokio::test]
@@ -8938,7 +8978,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_commit_with_no_check_waits_for_the_projects_ci_grace() {
-        let ago = |m: i64| (chrono::Utc::now() - chrono::Duration::minutes(m)).to_rfc3339();
         let (fake, st) = (fake_github(), state());
         let (name, slug) = ("ci-grace", "octo/ci-grace");
         let (dev, team) = building(&st, &fake, name, &["qa"]).await;
@@ -8948,10 +8987,10 @@ pub(crate) mod tests {
         let out = tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
         assert!(out.ends_with("#41 waits for its CI: Loft closes it when the CI is green."), "{out}");
         // Past today's 10 minutes, still within the project's 30.
-        crate::delivery::update(&st, slug, 40, |d| d.ticket_mut(41).unwrap().submitted_at = ago(11));
+        submitted_ago(&st, slug, 41, 11);
         crate::delivery::follow_all(&st).await;
         assert_eq!(standing(&st, slug, 41).0, "review");
-        crate::delivery::update(&st, slug, 40, |d| d.ticket_mut(41).unwrap().submitted_at = ago(31));
+        submitted_ago(&st, slug, 41, 31);
         crate::delivery::follow_all(&st).await;
         assert_eq!(standing(&st, slug, 41), ("closed".into(), Some(42), None));
 
@@ -8964,7 +9003,7 @@ pub(crate) mod tests {
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
         assert_eq!(standing(&st, slug, 41).0, "review", "just submitted: within the grace");
-        crate::delivery::update(&st, slug, 40, |d| d.ticket_mut(41).unwrap().submitted_at = ago(2));
+        submitted_ago(&st, slug, 41, 2);
         crate::delivery::follow_all(&st).await;
         assert_eq!(standing(&st, slug, 41), ("closed".into(), Some(42), None));
     }

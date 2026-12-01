@@ -85,6 +85,8 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
             billing: None,
             infra: None,
             ci_queued_since: String::new(),
+            ci_head: String::new(),
+            ci_head_seen: String::new(),
             workflows: None,
             last_notes: String::new(),
             migrated: false,
@@ -2617,6 +2619,7 @@ async fn follow_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
     }
     let err = |e: anyhow::Error| e.to_string();
     let head = branch_head(state, d).await?;
+    let seen = head_seen(state, d, &head)?;
     // The CI first: which tickets the commit includes only matters once it's done.
     // The oldest submit (#20): a newer submit never delays a ticket that waited longer; each ticket's own grace is
     // counted below when no check ran.
@@ -2666,9 +2669,9 @@ async fn follow_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
                 _ => "the repo runs no CI on its branch".to_string(),
             };
             let mut numbers: Vec<i64> = ready.iter().map(|t| t.number).collect();
-            // No check ran: the head waits the grace from the newest submit it includes, so a head pushed seconds ago
-            // never passes on an older ticket's grace.
-            if matches!(ci, Ci::NoneRan) && !past_grace(newest_submit(&ready), grace) {
+            // No check ran: the head waits the grace from the newest submit it includes, or from when Loft first saw
+            // it if later, so a head pushed seconds ago (its ticket not submitted yet) never passes on an older ticket's grace.
+            if matches!(ci, Ci::NoneRan) && !past_grace(newest_submit(&ready).max(&seen), grace) {
                 numbers.clear();
             }
             // Said before they pass: passing can close them and end the Delivery.
@@ -2690,6 +2693,16 @@ async fn follow_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
             }
         }
     }
+}
+
+/// When Loft first saw `head` as `d`'s branch head: now, the first time; kept on `d` across polls.
+fn head_seen(state: &AppState, d: &Delivery, head: &str) -> Result<String, String> {
+    if d.ci_head == head && !d.ci_head_seen.is_empty() {
+        return Ok(d.ci_head_seen.clone());
+    }
+    let now = crate::db::now();
+    update(state, &d.repo, d.spec, |d| (d.ci_head, d.ci_head_seen) = (head.to_string(), now.clone())).ok_or("The Delivery record couldn't be saved.")?;
+    Ok(now)
 }
 
 /// [`follow_ci`] for a reply: its lines, or `waiting` when nothing changed. A GitHub error is logged and counts
