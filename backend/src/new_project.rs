@@ -15,7 +15,6 @@ use crate::api::{ApiError, ApiResult};
 use crate::db::Agent;
 use crate::grill::NewProject;
 use crate::state::AppState;
-use crate::sys::Canonical;
 
 const MAX_NAME: usize = 100;
 const MAX_IDEA: usize = 500;
@@ -118,10 +117,10 @@ fn pick_lead(state: &AppState, id: Option<&str>) -> Result<Agent, ApiError> {
 /// Makes the empty folder for `name` (fixed and checked), refusing one outside the projects folder.
 fn make_dir(state: &AppState, name: &str) -> Result<PathBuf, ApiError> {
     let root = state.settings.boot().projects_dir.clone();
-    let root = root.canonical().map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("the projects folder {} can't be read ({e})", root.display())))?;
+    let root = crate::sys::canonical(&root).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("the projects folder {} can't be read ({e})", root.display())))?;
     let dir = root.join(name);
-    let workspaces = state.cfg.storage_dir.canonical().unwrap_or_else(|_| state.cfg.storage_dir.clone());
-    if dir.parent() != Some(root.as_path()) || dir.starts_with(&workspaces) {
+    let workspaces = crate::sys::canonical(&state.cfg.storage_dir).unwrap_or_else(|_| state.cfg.storage_dir.clone());
+    if dir.parent() != Some(root.as_path()) || crate::sys::within(&dir, &workspaces) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "That name points outside the projects folder.".into()));
     }
     match std::fs::create_dir(&dir) {
@@ -346,6 +345,38 @@ mod tests {
         std::os::unix::fs::symlink(&outside, root(&st).join("escape")).unwrap();
         assert_eq!(create_project(&st, &body("escape", "idea", None)).unwrap_err().0, StatusCode::CONFLICT);
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_out_of_the_projects_folder_is_taken_not_followed() {
+        let st = state();
+        lead(&st, "Lofty", "Acme", &[]);
+        let outside = st.cfg.storage_dir.parent().unwrap().join("elsewhere");
+        std::fs::create_dir_all(&outside).unwrap();
+        let made = crate::sys::command("cmd").args(["/C", "mklink", "/J"]).arg(root(&st).join("escape")).arg(&outside).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_eq!(create_project(&st, &body("escape", "idea", None)).unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    /// A projects folder Windows keeps in its `\\?\` form (a part ends in a dot) inside a storage dir it reads plain.
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_projects_folder_inside_the_workspaces_makes_no_project() {
+        let st = state();
+        std::fs::create_dir_all(&st.cfg.storage_dir).unwrap();
+        let storage = crate::sys::canonical(&st.cfg.storage_dir).unwrap();
+        let projects = PathBuf::from(format!(r"\\?\{}\proj.", storage.display()));
+        std::fs::create_dir_all(&projects).unwrap();
+        assert!(crate::sys::canonical(&projects).unwrap().to_string_lossy().starts_with(r"\\?\"), "the folder stays verbatim");
+        std::fs::write(st.cfg.root.join("settings.json"), json!({ "projects_dir": projects }).to_string()).unwrap();
+        let st = AppState { settings: std::sync::Arc::new(crate::settings::Store::load(&st.cfg.root).unwrap()), ..st };
+        lead(&st, "Lofty", "Acme", &[]);
+        assert_eq!(create_project(&st, &body("fine", "idea", None)).unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert!(!projects.join("fine").exists());
+        std::fs::create_dir_all(projects.join("made")).unwrap();
+        assert!(crate::repos::project_dir(&st, "made").is_none(), "a folder in the workspaces is never a project");
     }
 
     #[test]

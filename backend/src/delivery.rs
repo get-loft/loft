@@ -85,6 +85,8 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
             billing: None,
             infra: None,
             ci_queued_since: String::new(),
+            ci_head: String::new(),
+            ci_head_seen: String::new(),
             workflows: None,
             last_notes: String::new(),
             migrated: false,
@@ -1587,6 +1589,9 @@ fn lead_resume_verdict(d: &Delivery, now: DateTime<Utc>) -> LeadResume {
     if d.state != "stalled" {
         return LeadResume::Never(not_resumable(d));
     }
+    if d.stall_ask.is_some() {
+        return never("stalled because an agent ended its run asking the user a question: only the user resumes it, after answering.".into());
+    }
     match d.stall_reason.as_str() {
         "usage_limit" => match DateTime::parse_from_rfc3339(&d.stall_resets_at) {
             Ok(t) if t.with_timezone(&Utc) > now => LeadResume::After(t.with_timezone(&Utc)),
@@ -1594,7 +1599,6 @@ fn lead_resume_verdict(d: &Delivery, now: DateTime<Utc>) -> LeadResume {
             Err(_) => never("stalled on the usage limit, and Loft doesn't know when it frees: only the user resumes it.".into()),
         },
         "api_error" | "run_failed" | "restart" => LeadResume::Now,
-        "no_call" if d.stall_ask.is_some() => never("stalled because an agent ended its run asking the user a question: only the user resumes it, after answering.".into()),
         "no_call" => LeadResume::Now,
         other => never(format!("stalled because {}: only the user resumes it.", stall_why_fixed(other))),
     }
@@ -1760,12 +1764,13 @@ async fn start_by_lead(state: &AppState, me: &crate::db::Agent, args: &Value, no
             return Err(not_ready(off));
         }
     }
+    // A stalled Delivery counts: the Lead can resume it, and a usage limit stalls them all at once.
     let running: Vec<String> = state
         .db
         .all_deliveries()
         .map_err(|e| e.to_string())?
         .iter()
-        .filter(|d| d.project.trim() == project && matches!(d.state.as_str(), "running" | "final_review" | "final_fixes"))
+        .filter(|d| d.project.trim() == project && matches!(d.state.as_str(), "running" | "final_review" | "final_fixes" | "stalled"))
         .map(subject)
         .collect();
     if running.len() as u32 >= opts.running_deliveries {
@@ -2532,6 +2537,11 @@ fn past_grace(since: &str, grace: i64) -> bool {
     chrono::DateTime::parse_from_rfc3339(since).map_or(true, |t| chrono::Utc::now().signed_duration_since(t) > chrono::Duration::minutes(grace))
 }
 
+/// The latest `submitted_at` of `tickets` (RFC 3339 sorts as text), or nothing.
+fn newest_submit<'a>(tickets: &[&'a DeliveryTicket]) -> &'a str {
+    tickets.iter().map(|t| t.submitted_at.as_str()).max().unwrap_or_default()
+}
+
 /// Whether ticket `t` is submitted and waits for its CI.
 pub(crate) fn waits_for_ci(t: &DeliveryTicket) -> bool {
     t.state == "review" && t.verdicts.get("ci").is_some_and(|v| v == "pending")
@@ -2609,6 +2619,7 @@ async fn follow_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
     }
     let err = |e: anyhow::Error| e.to_string();
     let head = branch_head(state, d).await?;
+    let seen = head_seen(state, d, &head)?;
     // The CI first: which tickets the commit includes only matters once it's done.
     // The oldest submit (#20): a newer submit never delays a ticket that waited longer; each ticket's own grace is
     // counted below when no check ran.
@@ -2658,9 +2669,10 @@ async fn follow_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
                 _ => "the repo runs no CI on its branch".to_string(),
             };
             let mut numbers: Vec<i64> = ready.iter().map(|t| t.number).collect();
-            // No check ran: each ticket waits the grace from its own submit (#20), so a newer one never passes early.
-            if matches!(ci, Ci::NoneRan) {
-                numbers = ready.iter().filter(|t| past_grace(&t.submitted_at, grace)).map(|t| t.number).collect();
+            // No check ran: the head waits the grace from the newest submit it includes, or from when Loft first saw
+            // it if later, so a head pushed seconds ago (its ticket not submitted yet) never passes on an older ticket's grace.
+            if matches!(ci, Ci::NoneRan) && !past_grace(newest_submit(&ready).max(&seen), grace) {
+                numbers.clear();
             }
             // Said before they pass: passing can close them and end the Delivery.
             let mut out = if matches!(ci, Ci::NoneRan) && !numbers.is_empty() { no_ci_ran(state, d, &numbers, &head, grace).await? } else { String::new() };
@@ -2681,6 +2693,16 @@ async fn follow_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
             }
         }
     }
+}
+
+/// When Loft first saw `head` as `d`'s branch head: now, the first time; kept on `d` across polls.
+fn head_seen(state: &AppState, d: &Delivery, head: &str) -> Result<String, String> {
+    if d.ci_head == head && !d.ci_head_seen.is_empty() {
+        return Ok(d.ci_head_seen.clone());
+    }
+    let now = crate::db::now();
+    update(state, &d.repo, d.spec, |d| (d.ci_head, d.ci_head_seen) = (head.to_string(), now.clone())).ok_or("The Delivery record couldn't be saved.")?;
+    Ok(now)
 }
 
 /// [`follow_ci`] for a reply: its lines, or `waiting` when nothing changed. A GitHub error is logged and counts
@@ -3048,13 +3070,13 @@ async fn no_ci_ran(state: &AppState, d: &Delivery, tickets: &[i64], head: &str, 
     .ok_or("The Delivery record couldn't be saved.")?;
     let names = list_of(&d.tickets.iter().filter(|t| tickets.contains(&t.number)).map(|t| tag(&d, t)).collect::<Vec<_>>());
     let Some(pr) = d.pr else { return Ok(String::new()) };
-    let (what, since) = if tickets.is_empty() {
-        (format!("the newest commit of the ready {}", pr_name(&d)), "after Loft began following its CI")
+    let what = if tickets.is_empty() {
+        format!("the newest commit of the ready {}", pr_name(&d))
     } else {
-        (format!("which includes {} {names}", if tickets.len() == 1 { "ticket" } else { "tickets" }), "of the submit")
+        format!("which includes {} {names}", if tickets.len() == 1 { "ticket" } else { "tickets" })
     };
     let body = format!(
-        "**CI**: no CI ran on `{}`, {what}. The repo has active workflows, but no check showed up within {grace} minutes {since} (a workflow's `paths` filter can skip a commit), so it passes without one.",
+        "**CI**: no CI ran on `{}`, {what}. The repo has active workflows, but no check showed up within {grace} minutes after Loft first saw it (a workflow's `paths` filter can skip a commit), so it passes without one.",
         short(head)
     );
     let what = if tickets.is_empty() { format!("the ready {}", final_tag(&d)) } else { format!("which includes {names}") };
@@ -3158,7 +3180,10 @@ async fn follow_ready_ci(state: &AppState, d: &Delivery) -> Result<String, Strin
     }
     // Exhaustive like `follow_ci`'s: what stalls a ticket's CI stalls the ready PR's too.
     let grace = ci_grace(state, d);
-    let ci = rerun_pending(d, ci_of(state, repo, &head, &d.final_ci_since, grace).await.map_err(|e| e.to_string())?, grace);
+    // No check yet counts from the later of the CI start and Loft's first sight of this head: a push moves the clock.
+    let seen = head_seen(state, d, &head)?;
+    let since = d.final_ci_since.as_str().max(seen.as_str());
+    let ci = rerun_pending(d, ci_of(state, repo, &head, since, grace).await.map_err(|e| e.to_string())?, grace);
     if let Some(stuck) = queue_clock(state, d, &ci)? {
         return Ok(ci_queued_stall(state, d, &stuck, vec![]));
     }

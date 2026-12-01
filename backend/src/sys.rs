@@ -169,6 +169,27 @@ pub fn canonical(p: impl AsRef<Path>) -> std::io::Result<PathBuf> {
     Ok(real)
 }
 
+/// Whether `path` is `base` or inside it, both read in one form: on Windows, the `\\?\` prefix [`canonical`] keeps on
+/// some paths (a long one, a part ending in a dot) and drops on others doesn't make them differ.
+pub fn within(path: &Path, base: &Path) -> bool {
+    path.starts_with(base) || verbatim(path).starts_with(verbatim(base))
+}
+
+/// `path` in Windows' `\\?\` form (`C:\x` as `\\?\C:\x`, `\\host\share` as `\\?\UNC\host\share`); as it is elsewhere.
+fn verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if !s.starts_with(r"\\?\") {
+            return PathBuf::from(match s.strip_prefix(r"\\") {
+                Some(unc) => format!(r"\\?\UNC\{unc}"),
+                None => format!(r"\\?\{s}"),
+            });
+        }
+    }
+    path.to_path_buf()
+}
+
 /// [`canonical`] as a method, like `Path::canonicalize`.
 pub trait Canonical {
     fn canonical(&self) -> std::io::Result<PathBuf>;
