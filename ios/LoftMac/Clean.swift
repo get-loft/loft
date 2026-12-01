@@ -41,8 +41,14 @@ struct CleanSheet: View {
     @State private var left: [String: [LeftProcess]] = [:]
     @State private var stoppingId: String?
 
-    private var known: [CleanItem] { (items ?? []) + inside.values.flatMap { $0 ?? [] } }
-    private var chosen: [CleanItem] { known.filter { ticked.contains($0.path) } }
+    /// Every agent's rows the filters let through, sorted.
+    private var shown: [CleanItem] {
+        sortedClean((items ?? []).filter { (agentFilter.isEmpty || $0.agent == agentFilter) && (!deletableOnly || $0.canTick) }, by: sort, agentName: name)
+    }
+    /// The ticked rows shown, and the ticked folders opened inside them: a row a filter hides is never removed unseen.
+    private var chosen: [CleanItem] { CleanItem.chosen(shown: shown, inside: inside, ticked: ticked) }
+    /// Bumped by each load, so the checks run again even when the reloaded list is the same.
+    @State private var loads = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -69,7 +75,7 @@ struct CleanSheet: View {
             case .check: await load()
             }
         }
-        .task(id: items) { await checkOnOpen() }
+        .task(id: loads) { await checkOnOpen() }
     }
 
     private var title: String {
@@ -87,6 +93,9 @@ struct CleanSheet: View {
             items = CleanItem.unlockingToCheck(try await store.cleanPreview(agentId: nil))
             ticked = []
             inside = [:]
+            // No result from before the reload stands: each row is checked again.
+            checks = [:]
+            loads += 1
             error = nil
         } catch { self.error = APIError.from(error).title }
     }
@@ -107,7 +116,6 @@ struct CleanSheet: View {
             Toggle("Deletable only", isOn: $deletableOnly)
             Spacer()
         }
-        let shown = sortedClean(items.filter { (agentFilter.isEmpty || $0.agent == agentFilter) && (!deletableOnly || $0.canTick) }, by: sort, agentName: name)
         List {
             if items.isEmpty { Text("Nothing in any workspace.").foregroundStyle(.secondary) }
             ForEach(Array(shown.enumerated()), id: \.element.id) { n, i in
@@ -191,7 +199,6 @@ struct CleanSheet: View {
         // A main clone found safe is deletable, as the preview leaves it without `defer`.
         let i = item.afterCheck(check)
         let status = i.status(checking: checks[i.path] != nil && check == nil, check: check)
-        let unsafe = status.locked || check.map { $0.state != "safe" } == true
         return HStack(alignment: .top, spacing: 10) {
             Text(depth == 0 ? name(i.agent) : "").foregroundStyle(.secondary).frame(width: 130, alignment: .leading).lineLimit(1)
             HStack(alignment: .top, spacing: 6) {
@@ -223,7 +230,8 @@ struct CleanSheet: View {
             Text(bytesText(i.bytes)).monospacedDigit().frame(width: 80, alignment: .trailing)
             Text(i.changed.shortAgo).foregroundStyle(.secondary).frame(width: 70, alignment: .leading)
             VStack(alignment: .leading, spacing: 2) {
-                Text(status.text).foregroundStyle(unsafe ? Theme.attentionInk : i.tickable(after: check) ? Theme.working : Color.secondary).lineLimit(3)
+                // Locked is a warning; a clone not yet found safe (checking, unsafe, unknown) is neutral, as on the web.
+                Text(status.text).foregroundStyle(status.locked ? Theme.attentionInk : i.tickable(after: check) ? Theme.working : Color.secondary).lineLimit(3)
                 if !status.locked, !i.label.isEmpty { Text(i.label).font(.caption).foregroundStyle(.secondary) }
             }
             .frame(width: 180, alignment: .leading)
@@ -264,15 +272,22 @@ struct CleanSheet: View {
         Task { await runCheck(i) }
     }
 
+    /// A check belongs to the list it started on: one a reload cancelled, or a Check tapped before the reload (an
+    /// unstructured task the reload can't cancel), changes nothing, so an old safe result never unlocks a new row.
     private func runCheck(_ i: CleanItem) async {
+        let load = loads
+        if Task.isCancelled { return }
         checks[i.path] = .some(nil)
+        // Not deletable while it is checked again; a safe result leaves it for the user to tick.
+        ticked.remove(i.path)
         let c: GitCheck
         do { c = try await store.cleanCheck(agentId: i.agent, rel: i.rel) } catch {
-            if Task.isCancelled { return }
             c = GitCheck(state: "unknown", lines: ["Can't check: \(APIError.from(error).title)"])
         }
+        if Task.isCancelled || load != loads { return }
         checks[i.path] = .some(c)
-        // A safe check only unlocks the row (git-ignored files like `.env` go with a clone); any other result unticks it.
+        // A tick made while it was checked (a Mac that sends no `to_check` leaves it tickable) doesn't outlive a
+        // result that isn't safe.
         if c.state != "safe" { ticked.remove(i.path) }
     }
 
