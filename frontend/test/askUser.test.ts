@@ -28,6 +28,11 @@ test("a question answered with something else, or still open, has no chosen opti
   assert.equal(chosenAnswers([ask(1), user(2, "Publish", { from_agent: { id: "x" } })]).size, 0);
 });
 
+test("a reply taken back, or one for other agents, isn't the answer: the next one is", () => {
+  const chosen = chosenAnswers([ask(1), user(2, "Publish", { cancelled: true }), user(3, "@Dev look", { mentions_only: true }), user(4, "Change something")]);
+  assert.deepEqual([...chosen], [[1, "Change something"]]);
+});
+
 test("an ask_user question gets no answer card above the composer: its buttons are under it", () => {
   assert.equal(answerCard([ask(1)], false), null);
   assert.ok(answerCard([{ ...ask(1), meta: {} }], false), "the same text without ask_user still gets a card");

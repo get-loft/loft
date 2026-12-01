@@ -52,6 +52,16 @@ final class ChatQuestionTests: XCTestCase {
         XCTAssertTrue(ChatQuestion.state(of: try question(answered: true), in: []).answered, "the server's flag, with the reply not loaded")
     }
 
+    func testAReplyTakenBackOrForOtherAgentsIsNotTheAnswer() throws {
+        let q = try question()
+        let cancelled = msg(41, "user", "Publish", meta: ["cancelled": true])
+        let forDev = msg(42, "user", "@Dev look", meta: ["mentions_only": true])
+        XCTAssertFalse(ChatQuestion.state(of: q, in: [q, cancelled, forDev]).answered)
+        let s = ChatQuestion.state(of: q, in: [q, cancelled, forDev, msg(43, "user", "Change something")])
+        XCTAssertTrue(s.answered)
+        XCTAssertEqual(s.chosen, "Change something")
+    }
+
     func testAReplyInTheOutboxHoldsTheButtonsUntilItIsDropped() throws {
         let q = try question()
         let sending = PendingMessage(id: "c1", agentId: "a", text: "Publish", createdAt: Date())

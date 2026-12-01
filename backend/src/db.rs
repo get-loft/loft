@@ -2084,14 +2084,26 @@ impl Db {
         Ok(rows.iter().map(|d| serde_json::from_str(d)).collect::<serde_json::Result<_>>()?)
     }
 
-    /// Marks the agent's open `ask_user` questions answered: the user just sent a message. Their ids.
-    pub fn answer_questions(&self, agent_id: &str) -> Result<Vec<i64>> {
+    /// Marks the agent's open `ask_user` questions answered: the user just sent a message, `by` when it's saved
+    /// in the chat. Their ids.
+    pub fn answer_questions(&self, agent_id: &str, by: Option<i64>) -> Result<Vec<i64>> {
         let c = self.0.lock().unwrap();
         let mut q = c.prepare(
-            "UPDATE messages SET meta = json_set(meta, '$.question.answered', json('true')) \
+            "UPDATE messages SET meta = json_set(meta, '$.question.answered', json('true'), '$.question.answered_by', ?2) \
              WHERE agent_id = ?1 AND json_extract(meta, '$.question.answered') = 0 RETURNING id",
         )?;
-        let ids = q.query_map(params![agent_id], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let ids = q.query_map(params![agent_id, by], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    }
+
+    /// Opens again the agent's `ask_user` questions message `by` answered (taken back out of the queue). Their ids.
+    pub fn reopen_questions(&self, agent_id: &str, by: i64) -> Result<Vec<i64>> {
+        let c = self.0.lock().unwrap();
+        let mut q = c.prepare(
+            "UPDATE messages SET meta = json_remove(json_set(meta, '$.question.answered', json('false')), '$.question.answered_by') \
+             WHERE agent_id = ?1 AND json_extract(meta, '$.question.answered_by') = ?2 RETURNING id",
+        )?;
+        let ids = q.query_map(params![agent_id, by], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(ids)
     }
 

@@ -56,9 +56,19 @@ fn ask(state: &AppState, me: &Agent, args: &Value) -> Result<String, String> {
     Ok("Asked: the question and its buttons are in the chat. Don't repeat them in your reply; end your turn, and the user's answer comes as their next message.".into())
 }
 
-/// The user sent a message to `agent_id`: its open questions are answered, and the chat hears about it.
-pub fn answered(state: &AppState, agent_id: &str) {
-    for id in state.db.answer_questions(agent_id).unwrap_or_default() {
+/// The user sent a message to `agent_id` (`by`, when it's saved in the chat): its open questions are answered,
+/// and the chat hears about it.
+pub fn answered(state: &AppState, agent_id: &str, by: Option<i64>) {
+    emit(state, agent_id, state.db.answer_questions(agent_id, by).unwrap_or_default());
+}
+
+/// The user took their queued message `by` back: the questions it answered are open again.
+pub fn reopened(state: &AppState, agent_id: &str, by: i64) {
+    emit(state, agent_id, state.db.reopen_questions(agent_id, by).unwrap_or_default());
+}
+
+fn emit(state: &AppState, agent_id: &str, ids: Vec<i64>) {
+    for id in ids {
         if let Ok(Some(m)) = state.db.get_message(agent_id, id) {
             state.emit(crate::state::Event::Message { message: json!(m) });
         }
@@ -144,6 +154,33 @@ mod tests {
         crate::grill::tests::round(&st, &me, &["Which?"]).unwrap();
         let _ = send(json!({ "text": "I don't know" })).await.map_err(|e| e.1).unwrap();
         assert_eq!(open(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_queued_answer_taken_back_reopens_its_question() {
+        use axum::Json;
+        use axum::extract::{Path, State};
+        let st = crate::tasks::tests::state();
+        let me = crate::tasks::tests::agent(&st, "Planner");
+        crate::tasks::tests::busy(&st, &me);
+        let question = |id: i64| st.db.get_message(&me.id, id).unwrap().unwrap().meta["question"].clone();
+        let send = |text: &str| crate::api::send_message(State(st.clone()), Path(me.id.clone()), Json(serde_json::from_value(json!({ "text": text })).unwrap()));
+        let ask = |q: &str| {
+            mcp_call(&st, &me, "ask_user", &json!({ "question": q, "options": opts(&["Publish", "Change something"]) })).unwrap().unwrap();
+            st.db.list_messages(&me.id, 50, None).unwrap().last().unwrap().id
+        };
+        let first = ask("Go?");
+        let Json(r) = send("Publish").await.map_err(|e| e.1).unwrap();
+        let tap = r["message"]["id"].as_i64().unwrap();
+        assert_eq!((r["queued"].clone(), question(first)["answered_by"].clone()), (json!(true), json!(tap)));
+        let second = ask("And then?");
+        let Json(r) = send("Change something").await.map_err(|e| e.1).unwrap();
+        let later = r["message"]["id"].as_i64().unwrap();
+
+        // Cancelled before a run took it, the tap never reached the agent: only its question opens again.
+        assert!(crate::agents::cancel_queued(&st, &me.id, later).unwrap());
+        assert_eq!(question(second), json!({ "options": question(first)["options"], "answered": false }));
+        assert_eq!(question(first)["answered"], true);
     }
 
     #[test]

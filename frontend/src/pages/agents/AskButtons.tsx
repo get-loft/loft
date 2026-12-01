@@ -8,16 +8,16 @@ import type { AskQuestion } from "../../lib/askUser";
 
 /** An `ask_user` question's answers, as buttons under the agent's message in the grill round's style, the
  * recommended one marked. A tap sends its label as your reply; once answered, tapped or typed, they're disabled and
- * the chosen one is marked. */
+ * the chosen one is marked. A reply taken back out of the queue opens them again. */
 export function AskButtons({ q, chosen, onAnswer }: { q: AskQuestion; chosen?: string; onAnswer: (label: string) => Promise<unknown> }) {
   const sending = useAction();
-  // The label tapped here, until the question comes back answered.
+  // The label tapped here, while it's being sent; then the reply in the chat says which was chosen.
   const [tapped, setTapped] = useState<string | null>(null);
-  const pick = chosen ?? tapped;
-  const done = q.answered || (!!tapped && !sending.error);
+  const pick = chosen ?? (sending.busy ? tapped : null);
+  const done = q.answered || !!chosen;
   const tap = (label: string) => {
     setTapped(label);
-    void sending.run(() => onAnswer(label)).then((r) => r === undefined && setTapped(null));
+    void sending.run(() => onAnswer(label));
   };
   return (
     <div className="mt-2" role="group" aria-label="Answers">

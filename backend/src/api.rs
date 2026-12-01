@@ -605,7 +605,7 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
                 agents::wake(&state, &id, p, "grill");
             }
             // A grill answer is the user's reply too: it answers the agent's open questions.
-            crate::ask::answered(&state, &id);
+            crate::ask::answered(&state, &id, message.as_ref().map(|m| m.id));
             return Ok(Json(json!({ "ok": true, "queued": queued, "message": message })));
         }
     };
@@ -644,8 +644,8 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
     };
     crate::mentions::deliver(&state, &agent, &mentioned, &text, msg.as_ref().map(|m| m.id));
     // Any reply the agent gets, a tapped answer or typed, answers its open questions; one for others doesn't.
-    if !leading && msg.is_some() {
-        crate::ask::answered(&state, &id);
+    if !leading && let Some(m) = &msg {
+        crate::ask::answered(&state, &id, Some(m.id));
     }
     Ok(Json(json!({ "ok": true, "queued": queued && !leading, "message": msg, "mentioned": crate::mentions::meta(&mentioned) })))
 }
