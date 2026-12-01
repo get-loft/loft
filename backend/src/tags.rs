@@ -21,7 +21,8 @@ fn own_text(text: &str) -> String {
     let mut fenced = false;
     let lines = text.lines().map(|line| {
         let t = line.trim_start();
-        if t.starts_with("```") || t.starts_with("~~~") {
+        // A fence opens on a line that starts with ``` (or ~~~) and doesn't close it on the same line.
+        if (t.starts_with("```") || t.starts_with("~~~")) && (fenced || !t[3..].contains(&t[..3])) {
             fenced = !fenced;
             return String::new();
         }
@@ -219,6 +220,7 @@ mod tests {
     fn quotes_and_code_are_not_tagged() {
         assert!(nums("> do #1 and #2 in parallel\n  > #3").is_empty());
         assert!(nums("run `git show #4` then\n```\nfix #5\n```\n~~~\n#6\n~~~").is_empty());
+        assert_eq!(nums("```x``` see #5\nand #6"), ["#5", "#6"], "a one-line ``` span closes on its line");
         assert_eq!(nums("> #1 and #2\nok, start with #180 (`#7`), not #9`"), ["#180", "#9"], "an unclosed backtick isn't code");
     }
 
