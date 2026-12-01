@@ -18,14 +18,6 @@ public struct AgentSchedule: Codable, Hashable, Identifiable {
     public var time: String? = nil
     public var nextAt: Date
 
-    /// "Every weekday 8:00 AM" or "Once", the time in the user's locale; short enough for one line.
-    public var repeatLabel: String { repeatLabel() }
-
-    func repeatLabel(locale: Locale = .current) -> String {
-        guard let every else { return "Once" }
-        return ["Every", every, Self.clock(time ?? "", locale: locale)].filter { !$0.isEmpty }.joined(separator: " ")
-    }
-
     /// The schedule's row: "Every weekday · next Mon Nov 16 8:00 AM". The repeat's time is left out when it is the
     /// next run's time, which is the usual case, so the row fits on one line.
     public func rowLabel(locale: Locale = .current, timeZone: TimeZone = .current) -> String {
