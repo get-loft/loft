@@ -4,7 +4,7 @@ import { SettingsCard } from "../components/SettingsCard";
 import { ErrorLine } from "../components/Callout";
 import { errorText } from "../lib/useAction";
 import { fmtDateTime } from "../lib/time";
-import { Toggle } from "./Settings";
+import { Toggle } from "../components/Toggle";
 
 const LIMITS: { key: "resumes_per_hour" | "resumes_per_day" | "running_deliveries"; label: string }[] = [
   { key: "resumes_per_hour", label: "Resumes per hour" },
