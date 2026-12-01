@@ -335,6 +335,7 @@ mod tests {
         assert!(crate::grill::active(&st, &l.id).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_out_of_the_projects_folder_is_taken_not_followed() {
         let st = state();
