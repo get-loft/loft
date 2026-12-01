@@ -13,8 +13,8 @@ import { Sticker } from "../components/Sticker";
 import { Origin } from "../components/Origin";
 import { GithubUser } from "../components/GithubUser";
 import { createdByMe, filterIssues, SOURCES } from "../lib/issueFilter";
-import { isDeliverableSpec, isStandaloneTicket } from "../lib/standaloneTicket";
-import { ClosedOnGithubCard, CommentBox, DeliveryCard, HandOffCard, NewTaskDialog, PublishCard, SpecDeliveryCard, StuckCard, TaskActions } from "./TaskActions";
+import { isStandaloneTicket } from "../lib/standaloneTicket";
+import { ClosedOnGithubCard, CommentBox, DeliveryCard, HandOffCard, NewTaskDialog, PublishCard, StuckCard, TaskActions } from "./TaskActions";
 import { isSpec } from "../lib/issueOrder";
 import { SpecPanel } from "./SpecViews";
 import { BoardPage, boardSpecs } from "./SpecBoard";
@@ -82,8 +82,8 @@ export default function TasksPage() {
 
   useServerEvents(
     useCallback((e: ServerEvent) => {
-      // The board reloads the Deliveries once after a burst of changes, and after the stream lagged (`resync`).
-      if (e.type === "task" || e.type === "resync") {
+      // The board and a spec's Delivery panel reload the Deliveries once after a burst of changes, and after the stream lagged (`resync`).
+      if (e.type === "task" || e.type === "delivery" || e.type === "resync") {
         clearTimeout(reload.current);
         reload.current = setTimeout(loadDeliveries, 1500);
       }
@@ -124,7 +124,7 @@ export default function TasksPage() {
   const openOnBoard = useCallback((id: string | null, from?: string) => navigate({ pathname: "/issues", search: withOpen(params, id, from).toString() }), [navigate, params]);
   const to = (id: string): To => ({ pathname: "/issues", search: withOpen(params, id).toString() });
   const detail = selected ? (
-    <TaskDetail task={selected} tasks={tasks ?? []} agents={agents} agentById={agentById} repos={repos} deliveries={deliveries} to={to}
+    <TaskDetail task={selected} tasks={tasks ?? []} agents={agents} agentById={agentById} repos={repos} deliveries={deliveries} reloadDeliveries={loadDeliveries} to={to}
       openTicket={(id) => openOnBoard(id, selected.id)}
       onClose={() => openOnBoard(null)} onBack={up && tasks?.some((t) => t.id === up) ? () => openOnBoard(up) : undefined} />
   ) : openId && tasks ? (
@@ -205,7 +205,7 @@ export default function TasksPage() {
 }
 
 /** An issue's page. In the board it's the modal over it: `onClose` is its ✕, `onBack` the arrow to the spec it was opened from. `to` is where a link to another issue goes. */
-function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, to, openTicket, onClose, onBack }: { task: Task; tasks: Task[]; agents: Agent[]; agentById: Map<string, Agent>; repos: Record<string, string>; deliveries: DeliverySummary[]; to: (id: string) => To; openTicket: (id: string) => void; onClose?: () => void; onBack?: () => void }) {
+function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, reloadDeliveries, to, openTicket, onClose, onBack }: { task: Task; tasks: Task[]; agents: Agent[]; agentById: Map<string, Agent>; repos: Record<string, string>; deliveries: DeliverySummary[]; reloadDeliveries: () => void; to: (id: string) => To; openTicket: (id: string) => void; onClose?: () => void; onBack?: () => void }) {
   const [thread, setThread] = useState<TaskComment[] | null>(null);
   const [editAsked, setEditAsked] = useState(0);
   // Links keep the list's filters (they're in the URL).
@@ -302,9 +302,8 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, to, 
 
       {t.state === "open" && t.github?.state === "closed" && ["in_progress", "blocked", "waiting_approval"].includes(t.status) && <ClosedOnGithubCard task={t} />}
       {(t.status === "blocked" || t.status === "failed") && <StuckCard task={t} agents={agents} />}
-      {isSpec(t) && <SpecPanel spec={t} tasks={tasks} deliveries={deliveries} agentById={agentById} openTicket={openTicket} />}
+      {isSpec(t) && <SpecPanel key={t.id} spec={t} tasks={tasks} deliveries={deliveries} agentById={agentById} openTicket={openTicket} reload={reloadDeliveries} />}
       {isStandaloneTicket(t) && <DeliveryCard key={t.id} task={t} agentById={agentById} />}
-      {isDeliverableSpec(t) && <SpecDeliveryCard key={t.id} task={t} agentById={agentById} />}
       {t.state === "open" && !t.agent_id && !isSpec(t) && !isStandaloneTicket(t) && agents.length > 0 && <HandOffCard key={t.id} task={t} agents={agents} />}
       {t.state === "open" && !t.github && <PublishCard task={t} repo={repos[t.project]} onEdit={() => setEditAsked((n) => n + 1)} />}
       {t.github && <OwnedBy task={t} agent={agent} deps={deps} />}

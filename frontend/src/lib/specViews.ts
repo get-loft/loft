@@ -1,6 +1,7 @@
 /** The Issues page's spec views: which Delivery a spec (or a standalone ticket) has and where it stands. Pure, so the board, its URL options and a spec's own page agree. */
 import type { IssueDelivery, Task, TaskStatus } from "./api";
 import { NEEDS_YOU_LABEL } from "./taskStatus.ts";
+import { deliveryHeader, deliveryStateLine } from "./deliveryState.ts";
 
 /** `GET /api/deliveries/summary`: a spec's Delivery, with the spec it belongs to, or a standalone ticket's (`spec` is then the ticket's number, `spec_id` its Loft issue, and it has no `tickets`). */
 export type DeliverySummary = Omit<IssueDelivery, "tickets" | "spec"> & {
@@ -60,6 +61,18 @@ export function badgeText(stage: Stage, d: Pick<DeliverySummary, "state" | "stat
   if (d?.state_line?.tone === "ci") return "Waiting for CI";
   const sub = d?.state === "final_review" ? " · final review" : d?.state === "final_fixes" ? " · fixing" : waitsForYou(d) ? ` · ${NEEDS_YOU_LABEL}` : "";
   return label + sub;
+}
+
+/** The spec panel's badge: where its Delivery stands, in the Delivery card's words while it runs (Running, Waiting for
+ *  CI, Stalled, Paused, Needs you, Final review) and its tone; `live` pulses its dot. */
+export function panelBadge(stage: Stage, d: Parameters<typeof deliveryStateLine>[0]): { text: string; tone: "accent" | "bad" | "warn" | "good" | "muted"; live: boolean } {
+  if (stage === "planned") return { text: "Not started", tone: "muted", live: false };
+  if (stage === "ready") return { text: "Ready to merge", tone: "warn", live: false };
+  if (stage === "shipped") return { text: "Done", tone: "good", live: false };
+  if (stage === "dropped") return { text: DROPPED.label, tone: "muted", live: false };
+  const line = deliveryStateLine(d) ?? { tone: "running" as const, text: "" };
+  const tone = ({ running: "accent", ci: "accent", final: "accent", stalled: "bad", paused: "muted", needs_you: "warn", done: "good" } as const)[line.tone];
+  return { text: deliveryHeader(line).title, tone, live: line.tone === "running" };
 }
 
 /** The Delivery's "Needs you" (warn: the user acts) and "Waiting for the Lead" (muted: the Lead acts) lines; none when nobody waits. */
