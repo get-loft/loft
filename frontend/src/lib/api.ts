@@ -261,6 +261,10 @@ export type GrillQuestion = {
   speak: string;
   kind: string;
   options: string[];
+  /** An image per option, in `options`' order: an upload's name, or null. Missing when no option has one, and from older Loft versions. */
+  option_previews?: (string | null)[];
+  /** An image shown with the question (an upload's name): a mockup or a diagram. Missing when there's none. */
+  preview?: string | null;
   /** The agent's proposed answer; "yes" accepts it. */
   recommendation: string;
   /** discuss: the answer is a comment, not a decision; decided: left to the agent, its recommendation stands; carried: sent unanswered. */

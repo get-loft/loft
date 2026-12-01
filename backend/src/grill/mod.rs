@@ -163,6 +163,12 @@ pub struct Question {
     pub kind: String,
     #[serde(default)]
     pub options: Vec<String>,
+    /// An image per option, in `options`' order: an upload's name, or null. Empty when no option has one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub option_previews: Vec<Option<String>>,
+    /// An image shown with the question (an upload's name): a mockup or a diagram the agent made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
     /// The agent's proposed answer; "yes" accepts it.
     #[serde(default)]
     pub recommendation: String,
@@ -507,7 +513,16 @@ fn post_round(state: &AppState, s: &Session, r: &Round) {
     let questions: Vec<Value> = r
         .questions
         .iter()
-        .map(|q| json!({ "id": q.id, "text": q.text, "speak": q.speak, "kind": q.kind, "options": q.options, "recommendation": q.recommendation, "from_round": q.from_round }))
+        .map(|q| {
+            let mut v = json!({ "id": q.id, "text": q.text, "speak": q.speak, "kind": q.kind, "options": q.options, "recommendation": q.recommendation, "from_round": q.from_round });
+            if let Some(p) = &q.preview {
+                v["preview"] = json!(p);
+            }
+            if !q.option_previews.is_empty() {
+                v["option_previews"] = json!(q.option_previews);
+            }
+            v
+        })
         .collect();
     let g = json!({ "session_id": s.id, "role": "round", "round": r.index, "topic": s.topic, "questions": questions });
     add_msg(state, &s.agent_id, None, "assistant", "text", text.trim_end(), json!({ "grill": g }));
@@ -592,10 +607,26 @@ fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
             if !KINDS.contains(&kind.as_str()) {
                 return Err(format!("kind must be one of {}", KINDS.join(" | ")));
             }
-            let options: Vec<String> = q["options"]
+            // An option is its label, or `{ label, preview }`.
+            if q["options"].as_array().is_some_and(|o| o.iter().any(|x| x.is_object() && x["label"].as_str().unwrap_or("").trim().is_empty())) {
+                return Err("every option needs a `label`: it's shown and read aloud without its preview".to_string());
+            }
+            let (options, option_previews): (Vec<String>, Vec<Option<String>>) = q["options"]
                 .as_array()
-                .map(|o| o.iter().filter_map(|x| x.as_str()).map(|x| clip(x, MAX_OPTION)).filter(|x| !x.is_empty()).collect())
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|x| match x {
+                            Value::String(label) => Some((label.as_str(), None)),
+                            Value::Object(_) => Some((x["label"].as_str().unwrap_or(""), x["preview"].as_str().map(str::trim).filter(|p| !p.is_empty()).map(String::from))),
+                            _ => None,
+                        })
+                        .map(|(label, preview)| (clip(label, MAX_OPTION), preview))
+                        .filter(|(label, _)| !label.is_empty())
+                        .unzip()
+                })
                 .unwrap_or_default();
+            let option_previews = if option_previews.iter().any(Option::is_some) { option_previews } else { vec![] };
+            let preview = Some(s("preview")).filter(|p| !p.is_empty());
             if options.len() > MAX_OPTIONS {
                 return Err(format!("at most {MAX_OPTIONS} options per question"));
             }
@@ -608,6 +639,8 @@ fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
                 speak: clip(&s("speak"), MAX_SPEAK),
                 kind,
                 options,
+                option_previews,
+                preview,
                 recommendation,
                 state: "open".into(),
                 answer: None,
@@ -618,6 +651,38 @@ fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
             })
         })
         .collect()
+}
+
+/// Copies each question's and option's preview, a local image path the agent gave, into its uploads and puts the
+/// upload's name in its place. A refused one fails the round, with what was already copied removed.
+fn import_previews(state: &AppState, agent_id: &str, qs: &mut [Question]) -> Result<(), String> {
+    let mut copied: Vec<String> = vec![];
+    let mut import = |path: &mut Option<String>, what: String| -> Result<(), String> {
+        if let Some(p) = path.take() {
+            let f = crate::uploads::import_image(state, agent_id, &p).map_err(|e| format!("{what}'s preview: {e}"))?;
+            copied.push(f.clone());
+            *path = Some(f);
+        }
+        Ok(())
+    };
+    let mut result = Ok(());
+    'all: for (i, q) in qs.iter_mut().enumerate() {
+        if let Err(e) = import(&mut q.preview, format!("question {}", i + 1)) {
+            result = Err(e);
+            break;
+        }
+        for (k, p) in q.option_previews.iter_mut().enumerate() {
+            let label = q.options.get(k).map(String::as_str).unwrap_or("");
+            if let Err(e) = import(p, format!("question {}, option \"{label}\"", i + 1)) {
+                result = Err(e);
+                break 'all;
+            }
+        }
+    }
+    if result.is_err() {
+        crate::uploads::remove(state, agent_id, &copied);
+    }
+    result
 }
 
 fn new_session(agent_id: &str, topic: &str, status: &str) -> Session {
@@ -681,7 +746,16 @@ fn transcript(s: &Session) -> String {
     for r in &s.rounds {
         let mut block = format!("Round {}{}:", r.index, if r.sent_at.is_none() { " (waiting for the user)" } else { "" });
         for q in &r.questions {
-            block += &format!("\n- [{}] {}\n  Recommendation: {}\n  Answer: {}", q.id, q.text, q.recommendation, answer_line(q));
+            block += &format!("\n- [{}] {}", q.id, q.text);
+            if let Some(p) = &q.preview {
+                block += &format!("\n  Preview: uploads/{p}");
+            }
+            for (o, p) in q.options.iter().zip(&q.option_previews) {
+                if let Some(p) = p {
+                    block += &format!("\n  Option \"{o}\" preview: uploads/{p}");
+                }
+            }
+            block += &format!("\n  Recommendation: {}\n  Answer: {}", q.recommendation, answer_line(q));
         }
         if let Some(n) = &r.note {
             block += &format!("\n- Round note (the user's own ideas or questions, beyond this round's questions): {}", note_line(n));
@@ -1197,12 +1271,19 @@ pub fn mcp_tools() -> Vec<Value> {
         "recommendation": { "type": "string", "description": "Your proposed answer, grounded in what you looked up. The user accepts it with \"yes\"." },
         "speak": { "type": "string", "description": "A short plain version read aloud: no Markdown, links, ids or PR numbers; include the recommendation. Always give one." },
         "kind": { "type": "string", "enum": KINDS },
-        "options": { "type": "array", "items": { "type": "string" }, "description": "Suggested answers (at most 6). Required for single_choice / multi_choice." }
+        "options": { "type": "array", "items": { "anyOf": [
+            { "type": "string" },
+            { "type": "object", "properties": {
+                "label": { "type": "string", "description": "The answer, shown on the chip and read aloud." },
+                "preview": { "type": "string", "description": "The local path of an image of this option (e.g. variant A's mockup)." }
+            }, "required": ["label"] }
+        ] }, "description": "Suggested answers (at most 6): a label, or `{ label, preview }`. Required for single_choice / multi_choice." },
+        "preview": { "type": "string", "description": "The local path of an image shown with the question (a mockup, a diagram) that you made: PNG, JPEG, GIF or WebP, at most 3.75 MB. Loft copies it into your uploads." }
     }, "required": ["text", "recommendation", "speak"] });
     vec![
         json!({
             "name": "grill_round",
-            "description": "Post a round of the grill in this chat: every question whose prerequisites are settled, each with a recommendation. The first round starts the grill. Questions the user sent unanswered are carried into it unchanged by Loft, before yours. Loft holds the user's answers and wakes you once, with all of them, when the user sends the round.",
+            "description": "Post a round of the grill in this chat: every question whose prerequisites are settled, each with a recommendation. The first round starts the grill. Questions the user sent unanswered are carried into it unchanged by Loft, before yours. Loft holds the user's answers and wakes you once, with all of them, when the user sends the round. A question and each option can carry a preview image the user opens full screen; in voice mode nothing shows it, so the text, the `speak` and every option's label must make sense without the image.",
             "inputSchema": { "type": "object", "properties": {
                 "topic": { "type": "string", "description": "A few words, shown on the round bar. First round only." },
                 "goal": { "type": "string", "description": "What the grill should decide. First round only." },
@@ -1286,6 +1367,7 @@ pub fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) -> Optio
                     format!("a round holds at most {MAX_ROUND} questions and {} carry over unanswered: post at most {} new ones, or `drop` carried ones that no longer matter", carried.len(), MAX_ROUND.saturating_sub(carried.len()))
                 });
             }
+            import_previews(state, &me.id, &mut qs)?;
             let n_carried = carried.len();
             qs.splice(0..0, carried);
             let first = s.status == "preparing";
@@ -2088,6 +2170,124 @@ pub(crate) mod tests {
         let many: Vec<String> = (0..MAX_ROUND - 1).map(|i| format!("Q{i}?")).collect();
         let e = round(&st, &o, &many.iter().map(String::as_str).collect::<Vec<_>>()).unwrap_err();
         assert!(e.contains("2 carry over unanswered: post at most 10 new ones"), "{e}");
+    }
+
+    /// A file the agent made in its workspace (relative path) with these bytes.
+    fn made(st: &AppState, a: &Agent, name: &str, bytes: &[u8]) -> String {
+        let d = crate::agents::workspace(st, &a.id).join("scratch");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(name), bytes).unwrap();
+        format!("scratch/{name}")
+    }
+
+    fn uploads_in(st: &AppState, a: &Agent) -> Vec<String> {
+        std::fs::read_dir(crate::uploads::dir(st, &a.id)).map(|d| d.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect()).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn previews_are_copied_into_uploads_and_go_with_the_round_its_history_and_carried_questions() {
+        let st = state();
+        let o = planner(&st, "Designer");
+        let png = made(&st, &o, "home.png", b"\x89PNG\r\n\x1a\nrest");
+        let jpg = made(&st, &o, "a.jpg", b"\xFF\xD8\xFFrest");
+        let abs = crate::agents::workspace(&st, &o.id).join(made(&st, &o, "b.webp", b"RIFF\0\0\0\0WEBPrest")).display().to_string();
+        let qs = json!([
+            { "text": "Which home?", "speak": "Which home? I'd go with A.", "recommendation": "A", "kind": "single_choice", "preview": png,
+              "options": [{ "label": "A", "preview": jpg }, "B", { "label": "C", "preview": abs }] },
+            q("Copy?"),
+        ]);
+        mcp_call(&st, &o, "grill_round", &json!({ "topic": "Home", "questions": qs })).unwrap().unwrap();
+
+        let s = active(&st, &o.id).unwrap();
+        let q0 = &s.rounds[0].questions[0];
+        assert_eq!(q0.options, ["A", "B", "C"]);
+        let preview = q0.preview.clone().unwrap();
+        let (a, c) = (q0.option_previews[0].clone().unwrap(), q0.option_previews[2].clone().unwrap());
+        assert_eq!(q0.option_previews[1], None);
+        assert!(preview.ends_with(".png") && a.ends_with(".jpg") && c.ends_with(".webp"), "{q0:?}");
+        let mut stored = uploads_in(&st, &o);
+        stored.sort();
+        let mut want = vec![preview.clone(), a.clone(), c.clone()];
+        want.sort();
+        assert_eq!(stored, want, "copied into the agent's uploads, the originals left alone");
+        assert_eq!(std::fs::read(crate::uploads::dir(&st, &o.id).join(&preview)).unwrap(), b"\x89PNG\r\n\x1a\nrest");
+        // Served like any attachment.
+        let req = axum::http::Request::new(axum::body::Body::empty());
+        let res = crate::uploads::get(State(st.clone()), Path((o.id.clone(), preview.clone())), req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // The chat's round, the loaded round and the agent's transcript carry them; a question without stays as it was.
+        let posted = st.db.list_messages(&o.id, 50, None).unwrap().into_iter().rfind(|m| m.meta["grill"]["role"] == "round").unwrap();
+        let pq = &posted.meta["grill"]["questions"];
+        assert_eq!((pq[0]["preview"].clone(), pq[0]["option_previews"].clone()), (json!(preview), json!([a, null, c])));
+        assert!(pq[1].get("preview").is_none() && pq[1].get("option_previews").is_none(), "{pq}");
+        let v = view(&s);
+        assert_eq!((v["questions"][0]["preview"].clone(), v["questions"][0]["option_previews"][2].clone()), (json!(preview), json!(c)));
+        assert!(v["questions"][1].get("preview").is_none());
+        let t = mcp_call(&st, &o, "grill_state", &json!({})).unwrap().unwrap();
+        assert!(t.contains(&format!("Preview: uploads/{preview}")) && t.contains(&format!("Option \"A\" preview: uploads/{a}")), "{t}");
+
+        // Sent unanswered, the question comes back with its previews; the history keeps every round's.
+        send(&st, &o);
+        round(&st, &o, &["More?"]).unwrap();
+        let s = active(&st, &o.id).unwrap();
+        assert_eq!((s.rounds[1].questions[0].preview.clone(), s.rounds[1].questions[0].option_previews.clone()), (Some(preview.clone()), vec![Some(a.clone()), None, Some(c.clone())]));
+        assert_eq!(uploads_in(&st, &o).len(), 3, "carrying copies nothing again");
+        let Json(h) = get(State(st.clone()), Path(s.id.clone())).await.unwrap();
+        for r in 0..2 {
+            assert_eq!(h["rounds"][r]["questions"][0]["preview"], json!(preview), "round {r}");
+            assert_eq!(h["rounds"][r]["questions"][0]["option_previews"], json!([a, null, c]), "round {r}");
+        }
+    }
+
+    #[test]
+    fn a_preview_that_isnt_an_image_is_too_big_or_missing_refuses_the_round_and_copies_nothing() {
+        let st = state();
+        let o = planner(&st, "Designer");
+        let good = made(&st, &o, "ok.png", b"\x89PNG\r\n\x1a\n");
+        let text = made(&st, &o, "notes.txt", b"just text, not an image");
+        let video = made(&st, &o, "clip.mp4", b"\0\0\0\x18ftypisom\0\0\0\0");
+        let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+        big.resize(crate::uploads::MAX_BYTES + 1, 0);
+        let big = made(&st, &o, "big.png", &big);
+        let with = |preview: &str, option: bool| {
+            let mut q = q("Which?");
+            if option {
+                q["kind"] = json!("single_choice");
+                q["options"] = json!([{ "label": "A", "preview": good }, { "label": "B", "preview": preview }]);
+            } else {
+                q["preview"] = json!(preview);
+            }
+            mcp_call(&st, &o, "grill_round", &json!({ "questions": [q] })).unwrap()
+        };
+        for (path, why) in [(&text, "isn't a PNG, JPEG, GIF or WebP image"), (&video, "isn't a PNG, JPEG, GIF or WebP image"), (&big, "is over 3.75 MB"), (&"scratch/gone.png".to_string(), "no file at scratch/gone.png")] {
+            let e = with(path, false).unwrap_err();
+            assert!(e.contains("question 1's preview") && e.contains(why), "{e}");
+            let e = with(path, true).unwrap_err();
+            assert!(e.contains("question 1, option \"B\"'s preview") && e.contains(why), "{e}");
+        }
+        assert!(uploads_in(&st, &o).is_empty(), "a refused round leaves no copies behind");
+        assert!(active(&st, &o.id).is_none_or(|s| s.rounds.is_empty()), "no round went up");
+        // An option object needs its label.
+        let e = mcp_call(&st, &o, "grill_round", &json!({ "questions": [{ "text": "Which?", "speak": "Which?", "recommendation": "A", "kind": "single_choice", "options": [{ "preview": good }] }] })).unwrap().unwrap_err();
+        assert!(e.contains("every option needs a `label`"), "{e}");
+    }
+
+    #[test]
+    fn text_options_and_grills_saved_before_previews_still_work() {
+        let st = state();
+        let o = planner(&st, "Lead");
+        mcp_call(&st, &o, "grill_round", &json!({ "questions": [ci_question()] })).unwrap().unwrap();
+        let s = active(&st, &o.id).unwrap();
+        let q0 = &s.rounds[0].questions[0];
+        assert_eq!((q0.options.clone(), q0.option_previews.is_empty(), q0.preview.is_none()), (vec!["`per_ticket`".to_string(), "`at_the_end`".into()], true, true));
+        // A question stored by an older Loft has no preview fields.
+        let old: Question = serde_json::from_value(json!({ "id": "q1", "text": "A?", "kind": "single_choice", "options": ["x", "y"], "recommendation": "x", "state": "open" })).unwrap();
+        assert_eq!((old.preview, old.option_previews), (None, vec![]));
+        // The tool tells the agent the text must stand without the image.
+        let tools = mcp_tools();
+        let d = tools[0]["description"].as_str().unwrap();
+        assert!(d.contains("must make sense without the image"), "{d}");
     }
 
     #[test]
