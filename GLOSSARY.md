@@ -29,7 +29,7 @@ The agent with the Lead role: it plans with the user (grill, spec, tickets) and 
 _Avoid_: Orchestrator, manager, planner
 
 **Role**:
-What an agent does in its team: Lead, Dev, Code reviewer, QA, Security or Custom. Loft wakes an agent when its role's step in the work comes up and sends it that role's brief with the wake; a Custom agent has no step and follows only its own instructions. An agent has exactly one role, and its role is the label Loft shows for it: agents have no separate title.
+What an agent does in its team: Lead, Dev, Code reviewer, QA, Security, Designer or Custom. Loft wakes an agent when its role's step in the work comes up and sends it that role's brief with the wake; a Custom agent has no step and follows only its own instructions. An agent has exactly one role, and its role is the label Loft shows for it: agents have no separate title.
 _Avoid_: Job, type, flag, title
 
 **Agent template**:
@@ -169,6 +169,14 @@ _Avoid_: Default, suggestion
 **Round note**:
 Free text the user sends with a round, for ideas or questions the round doesn't cover. The agent turns it into questions in the next round.
 _Avoid_: Extra answer, comment (that is a question's discuss answer)
+
+**UI grill**:
+A grill the team's Designer runs with the user on the screens of a published spec: flows, states and copy, decided over mockup previews. The user starts it from the end of the Lead's planning when a ticket is marked UI; it ends with a UI section on the spec and its UI tickets.
+_Avoid_: Design grill, design review, UI round
+
+**UI ticket**:
+A ticket the Lead marks as touching the UI when it publishes it (the `ui` label). Only UI tickets get the UI grill's UI section and the Designer's review.
+_Avoid_: Frontend ticket, design ticket
 
 **Spec**:
 An issue labelled `spec` that describes a feature from the user's perspective, written from a grill: on GitHub, or a Loft issue when the project has no GitHub repo.
