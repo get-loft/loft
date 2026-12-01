@@ -4577,11 +4577,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_newer_submit_does_not_postpone_the_ci_wait_of_a_ticket_that_waited_longer() {
+    async fn a_head_pushed_seconds_ago_does_not_pass_no_ci_ran_on_an_older_submits_grace() {
         let (fake, st) = (fake_github(), state());
         let slug = "octo/ci-own-wait";
         let (_dev, _) = building_both(&st, &fake, "ci-own-wait", &[]).await;
-        // Active workflow, no check on the commit: each ticket waits the grace from its own submit.
+        // Active workflow, no check on the commit: the head waits the grace from the newest submit it includes.
         fake.route("GET", &format!("/repos/{slug}/actions/workflows"), 200, json!({ "total_count": 1, "workflows": [{ "name": "CI", "state": "active" }] }));
         let ago = |m: i64| (chrono::Utc::now() - chrono::Duration::minutes(m)).to_rfc3339();
         let waiting = |t: &mut crate::db::DeliveryTicket, commit: &str, minutes: i64| {
@@ -4590,18 +4590,18 @@ pub(crate) mod tests {
             t.submitted_at = ago(minutes);
             t.verdicts = [("ci".to_string(), "pending".to_string())].into();
         };
-        // #41 submitted 11 minutes ago, #42 4 minutes ago (7 minutes after #41 would have been 4 minutes before).
+        // #41 submitted 11 minutes ago, #42 4 minutes ago: the head includes both.
         crate::delivery::update(&st, slug, 40, |d| {
             waiting(d.ticket_mut(41).unwrap(), "fed4321abc", 11);
             waiting(d.ticket_mut(42).unwrap(), "0123abcd", 4);
         });
         crate::delivery::follow_all(&st).await;
-        assert_eq!(standing(&st, slug, 41).0, "closed", "#41 closes on its own wait");
-        assert_eq!(standing(&st, slug, 42).0, "review", "#42 still waits for its own");
+        assert_eq!(standing(&st, slug, 41).0, "review", "#41 waits for the head's newest submit");
+        assert_eq!(standing(&st, slug, 42).0, "review");
 
         crate::delivery::update(&st, slug, 40, |d| d.ticket_mut(42).unwrap().submitted_at = ago(11));
         crate::delivery::follow_all(&st).await;
-        assert_eq!(standing(&st, slug, 42).0, "closed");
+        assert_eq!((standing(&st, slug, 41).0, standing(&st, slug, 42).0), ("closed".into(), "closed".into()));
     }
 
     #[tokio::test]
@@ -6758,11 +6758,13 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_lead_is_refused_every_stall_that_is_not_transient_with_its_reason() {
-        let cases: [(&str, &str, bool, &str); 7] = [
+        let cases: [(&str, &str, bool, &str); 9] = [
             ("wait_gone", "stalled", false, "waited on an issue or agent that is gone"),
             ("blocker_gone", "stalled", false, "gone or that Loft can no longer read"),
             ("ci_missing", "stalled", false, "aren't on its branch"),
             ("no_call", "stalled", true, "asking the user a question"),
+            ("api_error", "stalled", true, "asking the user a question"),
+            ("restart", "stalled", true, "asking the user a question"),
             ("", "paused", false, "is paused"),
             ("", "needs_human", false, "waits for the user"),
             ("usage_limit", "stalled", false, "doesn't know when it frees"),
@@ -7090,6 +7092,30 @@ pub(crate) mod tests {
         crate::lead_delivery::put_route(State(st.clone()), Json(json!({ "project": "sd-max", "running_deliveries": 2 }))).await.ok().unwrap();
         tool(&st, &lead, "start_delivery", json!({ "ticket": 50 })).await.unwrap();
         assert_eq!(st.db.get_delivery(slug, 50).unwrap().unwrap().state, "running");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_delivery_counts_toward_the_running_cap() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/sd-stalled";
+        let (_dev, _) = building(&st, &fake, "sd-stalled", &["qa"]).await;
+        let lead = busy(&st, "Lofty", "sd-stalled", "lead");
+        let ticket = gh_ticket(slug, 50, "open", "x");
+        fake.route("GET", &format!("/repos/{slug}/issues/50"), 200, ticket.clone());
+        fake.route("POST", &format!("/repos/{slug}/issues/50/labels"), 200, json!([]));
+        crate::mirror::bring_in(&st, "sd-stalled", slug, &ticket).unwrap();
+        lead_may_resume(&st, "sd-stalled", true).await;
+        crate::lead_delivery::put_route(State(st.clone()), Json(json!({ "project": "sd-stalled", "running_deliveries": 1 }))).await.ok().unwrap();
+        crate::delivery::update(&st, slug, 40, |d| {
+            d.resume_to = "running".into();
+            (d.state, d.stall_reason) = ("stalled".into(), "api_error".into());
+        })
+        .unwrap();
+
+        let err = tool(&st, &lead, "start_delivery", json!({ "ticket": 50 })).await.unwrap_err();
+        assert!(err.contains("already runs 1 of 1") && err.contains("spec #40"), "{err}");
+        assert!(st.db.get_delivery(slug, 50).unwrap().is_none(), "nothing started, so the resume can't make two");
     }
 
     #[tokio::test]
