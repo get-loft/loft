@@ -4,7 +4,7 @@ import { api, type Agent, type Task } from "../lib/api";
 import { cx } from "../lib/format";
 import { Sticker } from "../components/Sticker";
 import { specProgress } from "../lib/issueOrder";
-import { badgeText, deliveryWaits, deliveryOf, elsewhereLines, panelBadge, stageOf, ticketState, ticketsOf, waitsForYou, type DeliverySummary, type Stage } from "../lib/specViews";
+import { badgeText, deliveryWaits, deliveryOf, elsewhereNote, panelBadge, stageOf, ticketState, ticketsOf, waitsForYou, type DeliverySummary, type Stage } from "../lib/specViews";
 import { barSegments, deliveryHeader, deliveryStateLine, ticketRows, type Segment } from "../lib/deliveryState";
 import { isDeliverableSpec } from "../lib/standaloneTicket";
 import { startDeliveryLabel } from "../lib/startDelivery";
@@ -125,7 +125,6 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
   // Paused or stalled, the tickets in play don't move.
   const still = ["paused", "stalled"].includes(d?.state_line?.tone ?? d?.state ?? "");
   const who = new Map(ticketRows(d).map((r) => [r.ticket.number, r.who]));
-  const elsewhere = elsewhereLines(d);
   const rows = own.map((x, i) => ({ x, who: d?.tickets[i] ? who.get(d.tickets[i].number) ?? null : null }));
   return (
     <section className="panel @container grid min-w-0 gap-3.5 p-4" aria-label="Delivery">
@@ -166,11 +165,6 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
           <span className="shrink-0 font-mono text-[10.5px] text-fg-2">{p?.done ?? 0}/{segments.length}</span>
         </div>
       )}
-      {elsewhere.length > 0 && (
-        <div className="-mt-1.5 grid gap-0.5 text-[12px] text-fg-3" data-delivery-elsewhere>
-          {elsewhere.map((l) => <div key={l}>{l}</div>)}
-        </div>
-      )}
       {rows.length > 0 && (
         <ol className="ml-2 grid border-l border-line pl-4">
           {rows.map(({ x, who }) => {
@@ -200,6 +194,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                   {who?.kind === "lead" && <span className="text-[12px] text-fg-3">The Lead</span>}
                 </span>
                 {x.waiting && <span className="col-[3/-1] text-[12px] text-fg-3">{x.waiting}</span>}
+                {x.state === "elsewhere" && x.skipped && <span className="col-[3/-1] text-[12px] text-fg-3">{elsewhereNote(x.skipped)}</span>}
               </li>
             );
           })}
