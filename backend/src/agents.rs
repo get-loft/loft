@@ -1377,8 +1377,9 @@ pub fn send_now(state: &AppState, agent_id: &str, id: i64) -> Result<bool> {
 }
 
 /// The queue the run's end would start the next run with, taken now by the run that has replied and only waits on
-/// background work, so that work keeps going (#837): the user's work, else the grill follow-ups. None, leaving the
-/// queue as it is, when a Fresh context clear or a slash command waits in it: those need a run of their own.
+/// background work, so that work keeps going (#837): the user's work, with the pending FYIs in front, else the grill
+/// follow-ups. None, leaving the queue as it is, when a Fresh context clear or a slash command waits in it: those
+/// need a run of their own.
 fn take_queue_for_waiting_run(state: &AppState, agent_id: &str) -> Option<String> {
     let (prompt, grill) = {
         let mut rt = state.rt.lock().unwrap();
@@ -1401,7 +1402,11 @@ fn take_queue_for_waiting_run(state: &AppState, agent_id: &str) -> Option<String
         }
     };
     emit_run(state, agent_id);
-    Some(if grill { crate::grill::with_brief(state, agent_id, prompt) } else { prompt })
+    if grill {
+        return Some(crate::grill::with_brief(state, agent_id, prompt));
+    }
+    // Pending FYIs go in front, as they would at the next run's start.
+    Some(with_fyis(&state.db.take_pending_fyis(agent_id).unwrap_or_default(), &prompt))
 }
 
 /// Send now for each of the user's messages in `agent_id`'s queue, in order, as when a goal or Stop hook blocks.
@@ -1972,7 +1977,10 @@ async fn run_process(
     let mut grill_spoke = false;
     std::fs::create_dir_all(workspace(state, agent_id))?;
     // Chats this agent was @-mentioned in; its reply is copied there at the end of the run.
-    let mirrors = crate::mentions::take_mirrors(state, agent_id, prompt);
+    let mut mirrors = crate::mentions::take_mirrors(state, agent_id, prompt);
+    // Set when a mention was handed into the run waiting on background work: the reply text before it, so its turn's
+    // result copies only what came after (#839).
+    let mut mirror_after: Option<String> = None;
     let run_id = uuid::Uuid::new_v4().to_string();
     let rid = Some(run_id.as_str());
 
@@ -2105,7 +2113,19 @@ async fn run_process(
                     let line = input_line(state, agent_id, &p, false).await;
                     match stdin.as_mut().unwrap().write_all(line.as_bytes()).await {
                         // Not a message sent now: nothing goes back to the queue (0 is no message).
-                        Ok(()) => written.push((0, serde_json::from_str::<Value>(&line).map(|v| user_text(&v)).unwrap_or_default())),
+                        Ok(()) => {
+                            written.push((0, serde_json::from_str::<Value>(&line).map(|v| user_text(&v)).unwrap_or_default()));
+                            // An @mention in it: its answer goes back to the chat that mentioned the agent when this
+                            // turn ends. Chats waiting on the reply already given get it now.
+                            let handed = crate::mentions::take_mirrors(state, agent_id, &p);
+                            if !handed.is_empty() {
+                                if !mirrors.is_empty() {
+                                    crate::mentions::mirror(state, &agent, &mirrors, &last_text, false);
+                                }
+                                mirrors = handed;
+                                mirror_after = Some(last_text.clone());
+                            }
+                        }
                         Err(e) => {
                             tracing::warn!("agent {agent_id}: run {run_id}: could not hand new work to the waiting run: {e}");
                             state.rt.lock().unwrap().queued.entry(agent_id.to_string()).or_default().insert(0, p);
@@ -2424,6 +2444,12 @@ async fn run_process(
                     }
                 }
                 capped = false;
+                if !aborted
+                    && let Some(before) = mirror_after.take()
+                {
+                    let reply = if last_text == before { "" } else { last_text.as_str() };
+                    crate::mentions::mirror(state, &agent, &std::mem::take(&mut mirrors), reply, ev["is_error"] == true);
+                }
                 // An error ends the run too, though it may come with no turns and nothing said (the first API call failed).
                 // A turn a message sent now cut short isn't one, though claude reports it as `error_during_execution`.
                 let failed = ev["is_error"] == true && !aborted;
@@ -4022,6 +4048,41 @@ esac
         std::fs::write(ws.join("go"), "").unwrap();
         idle(&st, &a.id).await;
         assert_eq!(prompts(&st, &a.id).matches("\n---\n").count(), 1, "no grill run after it");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mention_answered_in_a_run_waiting_on_background_work_is_copied_back_to_its_chat() {
+        let (st, b) = fake_claude_state();
+        let a = crate::tasks::tests::agent(&st, "Asker");
+        let ws = workspace(&st, &b.id);
+        enqueue(&st, &b.id, Some("bg-chat".into()), "user");
+        until("the reply", 60, || status_text(&st, &b.id).starts_with("Waiting on: Run the QA suite")).await;
+        crate::mentions::deliver(&st, &a, &[&b], "@Worker what is two plus two", None);
+        let copied = || st.db.list_messages(&a.id, 50, None).unwrap().into_iter().filter(|m| m.meta["mention_reply"] == true).map(|m| m.content).collect::<Vec<_>>();
+        until("the answer in the asker's chat", 60, || copied().iter().any(|c| c.starts_with("Got it:") && c.contains("Asker's chat"))).await;
+        assert!(is_running(&st, &b.id) && !ws.join("terminated").exists(), "the background work keeps going");
+        std::fs::write(ws.join("go"), "").unwrap();
+        idle(&st, &b.id).await;
+        assert_eq!(copied().len(), 1, "only the mention's answer is copied, not the background task's: {:?}", copied());
+        assert!(st.rt.lock().unwrap().mention_pending.get(&b.id).is_none_or(|p| p.is_empty()), "no stale mention left for a later run");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_fyis_go_in_front_of_work_handed_to_a_run_waiting_on_background_work() {
+        let (st, a) = fake_claude_state();
+        let ws = workspace(&st, &a.id);
+        enqueue(&st, &a.id, Some("bg-chat".into()), "user");
+        until("the reply", 60, || status_text(&st, &a.id).starts_with("Waiting on: Run the QA suite")).await;
+        st.db.add_pending_fyi(&a.id, "[FYI from agent Lead] The build is green.").unwrap();
+        enqueue(&st, &a.id, Some("what is two plus two".into()), "user");
+        until("the answer", 60, || said(&st, &a.id, "Got it: what is two plus two")).await;
+        let sent = std::fs::read_to_string(ws.join("sent.log")).unwrap_or_default();
+        assert!(sent.contains("The build is green."), "the FYI went in front of the message: {sent}");
+        assert!(st.db.take_pending_fyis(&a.id).unwrap().is_empty(), "and isn't pending any more");
+        std::fs::write(ws.join("go"), "").unwrap();
+        idle(&st, &a.id).await;
     }
 
     #[cfg(unix)]
