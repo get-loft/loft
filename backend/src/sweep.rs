@@ -814,6 +814,10 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
 
 /// The folders in `rel` inside one of agent `id`'s main clones, all unticked, biggest first.
 fn inside(storage: &Path, id: &str, rel: &str, projects: &[String], busy: bool) -> Result<Vec<Item>, String> {
+    // Before any path is made from them: on Windows `\\host\share` would replace the storage folder and open a share.
+    if !crate::api::is_plain_id(id) || crate::sys::remote_or_device(rel) {
+        return Err("not in a workspace".into());
+    }
     let root = storage.canonical().map_err(|e| e.to_string())?;
     let dir = root.join(id).join(rel);
     let mains = main_clones(&root.join(id), projects);
@@ -1684,6 +1688,21 @@ mod tests {
     fn clone_of(dir: &Path, remote: &str) {
         clone(dir);
         fs::write(dir.join(".git/config"), format!("[core]\n\tbare = false\n[remote \"origin\"]\n\turl = {remote}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n")).unwrap();
+    }
+
+    /// On Unix a backslash is a plain character, so this workspace is a real folder: listing it shows the id is
+    /// used before it is checked, which on Windows replaces the storage folder and opens the share.
+    #[cfg(unix)]
+    #[allow(clippy::join_absolute_paths, reason = "a plain name on Unix")]
+    #[test]
+    fn a_main_clone_is_never_listed_for_an_agent_id_that_isnt_plain() {
+        let storage = temp();
+        let share = r"\\host\share";
+        clone_of(&storage.join(share).join("loft"), "https://github.com/o/loft.git");
+        clone_of(&storage.join("a").join("loft"), "https://github.com/o/loft.git");
+        let projects = ["loft".to_string()];
+        assert!(inside(&storage, "a", "loft", &projects, false).is_ok());
+        assert_eq!(inside(&storage, share, "loft", &projects, false).err().as_deref(), Some("not in a workspace"));
     }
 
     fn later() -> SystemTime {
