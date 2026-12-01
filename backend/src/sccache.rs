@@ -1,15 +1,14 @@
 //! sccache shares compiled Rust dependencies between agents, so a second agent building the same crates reuses
 //! what the first built. Loft uses it only for a project that turned it on (Project settings, off by default: agents
 //! share one cache) and only when it's installed (`brew install sccache`); it never installs it.
-//! One cache lives in Loft's data folder, capped at [`LIMIT`], and only agent runs get `RUSTC_WRAPPER`: the
+//! One cache lives in Loft's data folder, capped at [`LIMIT_BYTES`], and only agent runs get `RUSTC_WRAPPER`: the
 //! user's shell is left alone.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-/// `SCCACHE_CACHE_SIZE` and the cap Settings shows.
-pub const LIMIT: &str = "10G";
+/// The cache's cap: `SCCACHE_CACHE_SIZE`, and what Settings shows.
 pub const LIMIT_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 /// The port of Loft's own sccache server, off sccache's default (4226), so Loft only ever stops its own.
@@ -90,7 +89,7 @@ async fn reset_with(bin: Option<PathBuf>, data_dir: &Path) -> bool {
 
 fn apply_with(cmd: &mut tokio::process::Command, bin: Option<PathBuf>, data_dir: &Path) {
     if let Some(bin) = bin {
-        cmd.env("RUSTC_WRAPPER", bin).env("SCCACHE_DIR", cache_dir(data_dir)).env("SCCACHE_CACHE_SIZE", LIMIT).env("SCCACHE_SERVER_PORT", PORT).env_remove("SCCACHE_SERVER_UDS");
+        cmd.env("RUSTC_WRAPPER", bin).env("SCCACHE_DIR", cache_dir(data_dir)).env("SCCACHE_CACHE_SIZE", format!("{}G", LIMIT_BYTES >> 30)).env("SCCACHE_SERVER_PORT", PORT).env_remove("SCCACHE_SERVER_UDS");
     }
 }
 
