@@ -725,7 +725,7 @@ export function Chat({
             />
           )}
           <SubagentBar agent={agent} />
-          {grill && (grill.state === "active" || grill.state === "paused") && <GrillBar session={grill} />}
+          {grill && grill.state !== "ended" && <GrillBar session={grill} />}
           {card && (
             <AnswerCard
               card={card}

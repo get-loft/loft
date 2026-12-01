@@ -593,9 +593,33 @@ fn delivery_changed(state: &AppState, s: &Session) {
 
 /// The UI grill running (preparing, active or paused) on spec #`number` of `repo`, or for a plan kept in Loft (no
 /// `repo`) on the spec whose Loft issue is `id`. Its spec's Start delivery waits until it ends or is stopped.
+/// One whose Designer was deleted doesn't count: nobody is left to run it, or to stop it from their chat.
 pub fn ui_grill_on(state: &AppState, repo: &str, number: i64, id: &str) -> Option<Session> {
     let about = |sp: &GrillSpec| if repo.is_empty() { sp.repo.is_empty() && !id.is_empty() && sp.id == id } else { sp.repo.eq_ignore_ascii_case(repo) && sp.number == number };
-    state.db.open_grills().ok()?.into_iter().find(|s| s.is_ui() && s.spec.as_ref().is_some_and(about))
+    let there = |s: &Session| state.db.get_agent(&s.agent_id).ok().flatten().is_some();
+    state.db.open_grills().ok()?.into_iter().find(|s| s.is_ui() && s.spec.as_ref().is_some_and(about) && there(s))
+}
+
+/// Ends the open grills of an agent being deleted, with no row: its chat goes with it. A UI grill frees its spec's
+/// Start delivery.
+pub fn agent_deleted(state: &AppState, agent_id: &str) {
+    locked(state, agent_id, || {
+        for mut s in state.db.list_grills(agent_id).unwrap_or_default().into_iter().filter(|s| s.status != "ended") {
+            s.status = "ended".into();
+            (s.end_reason, s.ended_at, s.summarized) = (Some("agent_deleted".into()), Some(now()), true);
+            let _ = save(state, &mut s);
+        }
+    })
+}
+
+/// The agent's newest grill when the user stopped it before its first round, while the agent's current run was
+/// already preparing it: that run's round has no grill to go to.
+fn stopped_while_preparing(state: &AppState, agent_id: &str) -> Option<Session> {
+    let s = state.db.list_grills(agent_id).ok()?.into_iter().next()?;
+    let at = |t: Option<&str>| t.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+    let ended = at(s.ended_at.as_deref())?;
+    let run = at(state.db.get_agent(agent_id).ok().flatten()?.last_run_at.as_deref())?;
+    (s.status == "ended" && s.end_reason.as_deref() == Some("stopped") && s.rounds.is_empty() && run <= ended).then_some(s)
 }
 
 /// en or pt, by counting common words of each.
@@ -846,6 +870,8 @@ fn finish_with(state: &AppState, s: &mut Session, reason: &str, extra: Value) ->
     }
     let text = if reason == "superseded" {
         say(s, "Grill ended: a new one was requested", "Entrevista encerrada: uma nova foi pedida")
+    } else if reason == "stopped" && s.rounds.is_empty() {
+        say(s, "Grill stopped before the first round", "Entrevista encerrada antes da primeira rodada")
     } else if reason == "timeout" && s.rounds.is_empty() {
         say(
             s,
@@ -1050,8 +1076,8 @@ fn route_user_message(state: &AppState, agent: &Agent, text: &str, grill: Option
     if tagged && grill.and_then(|g| g["session_id"].as_str()).is_some_and(|id| id != s.id) {
         return Err(conflict("grill_closed"));
     }
-    if s.status == "preparing" {
-        // No round yet: tagged answers can't belong anywhere, and plain text is context for the agent.
+    // No round yet: tagged answers can't belong anywhere, and plain text is context for the agent. Only a stop applies.
+    if s.status == "preparing" && !(!tagged && matches!(commands::parse(text), commands::Parsed::Command("end"))) {
         return if tagged { Err(conflict("question_closed")) } else { Ok(Routed::Normal(meta)) };
     }
 
@@ -1211,7 +1237,17 @@ fn apply_command(state: &AppState, s: &mut Session, cmd: &str, question_id: Opti
             if let Some(id) = tagged_message_id {
                 extra["tagged_message_id"] = json!(id);
             }
+            // Stopped before its first round: nothing to sum up, and the round being prepared is refused (`grill_round`).
+            let preparing = s.status == "preparing";
+            if preparing {
+                // No round has set the language yet: go by the user's request.
+                s.lang = guess_lang(&s.topic).into();
+                s.summarized = true;
+            }
             finish_with(state, s, "stopped", extra).map_err(internal)?;
+            if preparing {
+                return Ok(None);
+            }
             let docs = if s.is_ui() { "" } else { DOCS_PR_STEP };
             return Ok(Some(format!(
                 "[Grill {} on \"{}\": the user stopped it]\n\n{}\n\n{docs}call `mcp__loft__grill_end` with a summary of what was covered (the user's language), then reply with nothing.",
@@ -1270,7 +1306,8 @@ pub async fn command(State(state): State<AppState>, Path(id): Path<String>, Json
         if client_id.as_ref().is_some_and(|c| s.seen_commands.contains(c)) {
             return Ok((s, None, true));
         }
-        if s.status == "ended" || s.status == "preparing" {
+        // A grill still preparing its first round can only be stopped.
+        if s.status == "ended" || (s.status == "preparing" && b.command != "end") {
             return Err(ApiError(StatusCode::CONFLICT, "grill_closed".into()));
         }
         let cmd = commands::COMMANDS.iter().find(|c| **c == b.command).copied().ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, format!("unknown command {}", b.command)))?;
@@ -1494,6 +1531,9 @@ pub fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) -> Optio
                         s.status = "preparing".into();
                         (s.end_reason, s.ended_at, s.run_seen_at, s.summarized) = (None, None, None, false);
                         s
+                    }
+                    None if stopped_while_preparing(state, &me.id).is_some() => {
+                        return Err("The user stopped this grill before its first round: don't post it. End your turn with no reply text.".into());
                     }
                     None => new_session(&me.id, topic, "preparing"),
                 },
@@ -2677,6 +2717,47 @@ pub(crate) mod tests {
         round(&st, &o, &["A?"]).unwrap();
         assert_ne!(active(&st, &o.id).unwrap().id, old.id);
         assert_eq!(st.db.get_grill(&old.id).unwrap().unwrap().status, "ended");
+    }
+
+    #[tokio::test]
+    async fn a_grill_still_preparing_can_be_stopped_and_the_round_it_was_preparing_is_refused() {
+        let st = state();
+        let o = planner(&st, "Lead");
+        let start = |text: &str| on_user_message(&st, &o, text, Some(&json!({ "role": "start_request" })), json!({})).ok().unwrap();
+        // Its run is preparing round 1 when the user stops it, with the button (the API) or in words.
+        st.db.update_agent(&o.id, |a| a.last_run_at = Some(now())).unwrap();
+        start("Grill me on pricing");
+        let s = active(&st, &o.id).unwrap();
+        for other in ["pause", "send", "summarize"] {
+            let c = serde_json::from_value(json!({ "command": other })).unwrap();
+            assert_eq!(command(State(st.clone()), Path(s.id.clone()), Json(c)).await.err().unwrap().1, "grill_closed", "{other}");
+        }
+        let stop = serde_json::from_value(json!({ "command": "end" })).unwrap();
+        let v = command(State(st.clone()), Path(s.id.clone()), Json(stop)).await.unwrap().0;
+        assert_eq!((v["session"]["state"].as_str(), active(&st, &o.id).is_none()), (Some("ended"), true));
+        let ended = st.db.get_grill(&s.id).unwrap().unwrap();
+        assert_eq!((ended.end_reason.as_deref(), ended.summarized), (Some("stopped"), true), "nothing to sum up");
+        assert_eq!(rows(&st, &o).last().unwrap(), "Grill stopped before the first round");
+        // The round that run was preparing has no grill to go to, and doesn't start one.
+        let err = round(&st, &o, &["A?"]).unwrap_err();
+        assert!(err.starts_with("The user stopped this grill before its first round"), "{err}");
+        assert!(active(&st, &o.id).is_none());
+
+        // Typed, in the user's language, with nothing to tell the agent: no round of it is out.
+        start("Me entrevista sobre preços");
+        assert!(matches!(on_user_message(&st, &o, "chega", None, json!({})).ok().unwrap(), Routed::Handled { wake: None, .. }));
+        assert!(active(&st, &o.id).is_none());
+        assert_eq!(rows(&st, &o).last().unwrap(), "Entrevista encerrada antes da primeira rodada");
+        // Other text while preparing is still context for the agent.
+        start("Grill me on pricing");
+        assert!(matches!(on_user_message(&st, &o, "pause", None, json!({})).ok().unwrap(), Routed::Normal(_)));
+        assert_eq!(active(&st, &o.id).unwrap().status, "preparing");
+
+        // A later run is a new start: its round opens a grill again.
+        command(State(st.clone()), Path(active(&st, &o.id).unwrap().id), Json(serde_json::from_value(json!({ "command": "end" })).unwrap())).await.unwrap();
+        st.db.update_agent(&o.id, |a| a.last_run_at = Some((chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339())).unwrap();
+        round(&st, &o, &["A?"]).unwrap();
+        assert_eq!(active(&st, &o.id).unwrap().status, "active");
     }
 
     #[test]

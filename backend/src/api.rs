@@ -530,6 +530,7 @@ pub async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>,
     crate::processes::stop_all(&state.cfg.storage_dir, &id).await;
     crate::simulator::delete_agent_device(&state, &id).await;
     state.db.delete_agent(&id)?;
+    crate::grill::agent_deleted(&state, &id);
     crate::uploads::remove_all(&state, &id);
     agents::remove_agent_files(&state, &id);
     if q.purge_files {

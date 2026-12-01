@@ -3224,6 +3224,54 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_ui_grill_holds_start_delivery_only_while_it_can_be_stopped() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("ui-held", "octo/ui-held");
+        let mut d = crate::tasks::tests::agent(&st, "Iris");
+        (d.group, d.project, d.role) = (name.into(), name.into(), "designer".into());
+        st.db.save_agent(&d).unwrap();
+        let mut screen = ticket("Screen", &[]);
+        screen["ui"] = json!(true);
+        let (lead, card, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
+        let ui_grill = || crate::delivery::delivery_json(&st, &st.db.get_delivery(slug, 40).unwrap().unwrap()).get("ui_grill").cloned();
+        let why = "The Delivery didn't start: the UI grill of spec #40 is still running with Iris. Start it once that grill ends, or stop the grill first.";
+
+        // Still preparing its first round (the Designer's run failed, or is long), it holds Start delivery, and the
+        // user can stop it from the Designer's chat.
+        start_ui_grill(State(st.clone()), Path((lead.id.clone(), card.id)), axum::extract::Query(UiGrillQuery { entry: 0 })).await.unwrap();
+        let s = crate::grill::active(&st, &d.id).unwrap();
+        assert_eq!(s.status, "preparing");
+        assert_eq!(press(&st, &lead, &card).await.unwrap_err().1, why);
+        let stop = serde_json::from_value(json!({ "command": "end" })).unwrap();
+        crate::grill::command(State(st.clone()), Path(s.id.clone()), Json(stop)).await.unwrap();
+        assert_eq!(ui_grill(), None);
+
+        // The Designer is deleted mid-grill: its grills end with it, and Start delivery is free.
+        let text = format!("Grill me on the UI of spec #40: {}", s.topic);
+        crate::grill::start_ui(&st, &d, &text, s.spec.clone().unwrap()).unwrap();
+        crate::grill::tests::round(&st, &d, &["Empty state?"]).unwrap();
+        assert_eq!(ui_grill().unwrap()["agent_name"], "Iris");
+        let mut events = st.events.subscribe();
+        crate::api::delete_agent(State(st.clone()), Path(d.id.clone()), axum::extract::Query(serde_json::from_value(json!({})).unwrap())).await.unwrap();
+        let open = st.db.list_grills(&d.id).unwrap().into_iter().filter(|g| g.status != "ended").count();
+        assert_eq!(open, 0);
+        assert_eq!(st.db.list_grills(&d.id).unwrap()[0].end_reason.as_deref(), Some("agent_deleted"));
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, crate::state::Event::Delivery { ref repo, spec: 40 } if repo == slug)), "the cards are told");
+        assert_eq!(ui_grill(), None);
+
+        // One left open by a Designer deleted before this (no chat to stop it from) holds nothing either.
+        let mut iris = crate::tasks::tests::agent(&st, "Iris 2");
+        (iris.group, iris.project, iris.role) = (name.into(), name.into(), "designer".into());
+        st.db.save_agent(&iris).unwrap();
+        crate::grill::start_ui(&st, &iris, &text, s.spec.clone().unwrap()).unwrap();
+        assert_eq!(ui_grill().unwrap()["agent_name"], "Iris 2");
+        st.db.delete_agent(&iris.id).unwrap();
+        assert_eq!(crate::grill::active(&st, &iris.id).unwrap().status, "preparing");
+        assert_eq!(ui_grill(), None);
+        assert!(press(&st, &lead, &card).await.is_ok());
+    }
+
+    #[tokio::test]
     async fn a_ui_grill_blocks_only_its_own_spec_kept_in_loft_too() {
         let st = state();
         let _fake = own_fake(&st);
