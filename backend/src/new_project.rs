@@ -117,9 +117,9 @@ fn pick_lead(state: &AppState, id: Option<&str>) -> Result<Agent, ApiError> {
 /// Makes the empty folder for `name` (fixed and checked), refusing one outside the projects folder.
 fn make_dir(state: &AppState, name: &str) -> Result<PathBuf, ApiError> {
     let root = state.settings.boot().projects_dir.clone();
-    let root = root.canonicalize().map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("the projects folder {} can't be read ({e})", root.display())))?;
+    let root = crate::sys::canonical(&root).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("the projects folder {} can't be read ({e})", root.display())))?;
     let dir = root.join(name);
-    let workspaces = state.cfg.storage_dir.canonicalize().unwrap_or_else(|_| state.cfg.storage_dir.clone());
+    let workspaces = crate::sys::canonical(&state.cfg.storage_dir).unwrap_or_else(|_| state.cfg.storage_dir.clone());
     if dir.parent() != Some(root.as_path()) || dir.starts_with(&workspaces) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "That name points outside the projects folder.".into()));
     }
@@ -335,6 +335,7 @@ mod tests {
         assert!(crate::grill::active(&st, &l.id).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_out_of_the_projects_folder_is_taken_not_followed() {
         let st = state();
