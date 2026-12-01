@@ -2,7 +2,8 @@ import LoftKit
 import SwiftUI
 
 /// An agent's `ask_user` answers (spec #803) under its question, in the grill round chips' look. A tap sends the
-/// label as your reply; once you've replied, tapped or typed, they're disabled, with the one you tapped checked.
+/// label as your reply; once you've replied, tapped or typed (sent or still in the outbox), they're disabled, with
+/// the one you tapped checked.
 struct QuestionButtons: View {
     @Environment(LoftStore.self) private var store
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -10,18 +11,13 @@ struct QuestionButtons: View {
     let answered: Bool
     let chosen: String?
     let answer: (String) -> Void
-    /// Tapped here, until the reply shows in the chat.
-    @State private var tapped: String?
-
-    private var done: Bool { answered || tapped != nil }
 
     var body: some View {
         let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(FlowLayout(spacing: 8))
         layout {
             ForEach(question.options, id: \.label) { o in
-                let picked = (chosen ?? tapped) == o.label
+                let picked = chosen == o.label
                 Button {
-                    tapped = o.label
                     answer(o.label)
                 } label: {
                     HStack(spacing: 6) {
@@ -39,11 +35,11 @@ struct QuestionButtons: View {
                                 in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .opacity(done && !picked ? 0.45 : 1)
-                .disabled(done || !store.canWrite)
+                .opacity(answered && !picked ? 0.45 : 1)
+                .disabled(answered || !store.canWrite)
                 .accessibilityLabel(o.recommended ? "\(o.label), recommended" : o.label)
                 .accessibilityValue(picked ? "Your answer" : "")
-                .accessibilityHint(done ? "" : "Answers with this")
+                .accessibilityHint(answered ? "" : "Answers with this")
                 .accessibilityIdentifier("questionChoice-\(o.label)")
             }
         }

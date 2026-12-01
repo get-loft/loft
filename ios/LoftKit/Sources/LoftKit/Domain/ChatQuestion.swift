@@ -34,13 +34,15 @@ public struct ChatQuestion: Codable, Hashable {
     }
 
     /// How the buttons stand in `conversation`: answered once the server says so or the user has written since
-    /// (before the server's update arrives), and the option the user's reply chose, nil when they typed something else.
-    public static func state(of question: ChatMessage, in conversation: [ChatMessage]) -> (answered: Bool, chosen: String?) {
+    /// (before the server's update arrives), or while a reply waits in the outbox (`pending`, the agent's), and the
+    /// option the user's reply chose, nil when they typed something else. A reply dropped from the outbox unsent
+    /// leaves the question open again.
+    public static func state(of question: ChatMessage, in conversation: [ChatMessage], pending: [PendingMessage] = []) -> (answered: Bool, chosen: String?) {
         guard let q = question.question else { return (false, nil) }
         let reply = conversation.first { $0.id > question.id && $0.role == "user" && $0.fromAgentName == nil && $0.kind == "text" }
-        let said = reply?.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let said = (reply?.content ?? pending.first?.text)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let chosen = said.flatMap { s in q.options.first { $0.label.caseInsensitiveCompare(s) == .orderedSame }?.label }
-        return (q.answered || reply != nil, chosen)
+        return (q.answered || reply != nil || !pending.isEmpty, chosen)
     }
 }
 

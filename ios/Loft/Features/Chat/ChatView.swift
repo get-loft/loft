@@ -157,7 +157,7 @@ struct ChatView: View {
                                      reply: store.info?.supports(.reply) == true ? { replyingTo = MessageQuote(of: $0, agentName: agent.name) } : nil,
                                      copyToBox: { draft = QueueMark.copiedToBox(draft, $0) },
                                      jump: { _ = reveal($0, proxy) },
-                                     questionState: { ChatQuestion.state(of: $0, in: store.conversation(agentId)) },
+                                     questionState: { ChatQuestion.state(of: $0, in: store.conversation(agentId), pending: store.pending(for: agentId)) },
                                      answer: { label in Task { await store.send(label, to: agentId) } })
                             .id(item.id)
                     }

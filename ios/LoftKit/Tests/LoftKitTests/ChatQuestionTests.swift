@@ -51,4 +51,13 @@ final class ChatQuestionTests: XCTestCase {
         XCTAssertNil(s.chosen)
         XCTAssertTrue(ChatQuestion.state(of: try question(answered: true), in: []).answered, "the server's flag, with the reply not loaded")
     }
+
+    func testAReplyInTheOutboxHoldsTheButtonsUntilItIsDropped() throws {
+        let q = try question()
+        let sending = PendingMessage(id: "c1", agentId: "a", text: "Publish", createdAt: Date())
+        let s = ChatQuestion.state(of: q, in: [q], pending: [sending])
+        XCTAssertTrue(s.answered, "disabled while the tap is on its way")
+        XCTAssertEqual(s.chosen, "Publish")
+        XCTAssertFalse(ChatQuestion.state(of: q, in: [q], pending: []).answered, "cancelled or dropped unsent: open again")
+    }
 }
