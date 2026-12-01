@@ -342,6 +342,15 @@ mod in_loft {
             let t = &ts[i];
             let blockers: Vec<String> = t.blocked_by.iter().map(|&b| ids[b].clone().expect("blockers are saved first")).collect();
             let (made, new) = match siblings.iter().find(|s| key(&s.title) == key(&t.title)) {
+                // Saved before without `ui`, now marked a UI ticket: it gets the label, never loses it.
+                Some(s) if t.ui && !s.labels.iter().any(|l| l == UI_LABEL.0) => {
+                    let mut s = s.clone();
+                    s.labels.push(UI_LABEL.0.into());
+                    s.updated_at = crate::db::now();
+                    state.db.save_task(&s).map_err(|e| e.to_string())?;
+                    crate::tasks::emit(state, &s);
+                    (s, false)
+                }
                 Some(s) => (s.clone(), false),
                 None => {
                     let made = make(state, me, json!({
@@ -914,7 +923,10 @@ fn tickets_in(all: &Agent, me: &Agent, args: &Value) -> Result<Vec<Ticket>, Stri
             }
         }
         let repo = t["repo"].as_str().map(str::trim).unwrap_or("").trim_matches('/').to_string();
-        let ui = t["ui"].as_bool().unwrap_or(false);
+        let ui = match &t["ui"] {
+            Value::Null => false,
+            v => v.as_bool().ok_or_else(|| format!("\"{title}\": `ui` is true or false, not {v}"))?,
+        };
         out.push(Ticket { title, body, blocked_by, external, repo, ui, home });
     }
     Ok(out)
@@ -1122,6 +1134,12 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
             created.insert((repo.to_string(), n), v);
             (n, Some(id), true)
         };
+        // Published before, maybe without `ui`: adding a label GitHub has already changes nothing.
+        if t.ui && !new {
+            crate::github::request(state, reqwest::Method::POST, &format!("/repos/{repo}/issues/{n}/labels"), Some(json!({ "labels": [UI_LABEL.0] })))
+                .await
+                .map_err(|e| format!("Couldn't label {} `ui`: {e}. {retry}", shown(repo, n)))?;
+        }
         let spec_link = spec.map(|number| IssueLink { number, title: String::new(), id: String::new(), repo: String::new() });
         let other = if repo == slug { String::new() } else { repo.to_string() };
         crate::grill::record_published(state, &me.id, &slug, spec_link, vec![IssueLink { number: n, title: t.title.clone(), id: String::new(), repo: other }]);
@@ -1219,6 +1237,13 @@ async fn loft_issues_for(state: &AppState, me: &Agent, slug: &str, spec: Option<
         let Some((mut t, new)) = bring(ts[i].home.project.clone(), repo, n).await else { continue };
         ids.insert(i, t.id.clone());
         if !new {
+            // Labelled `ui` on GitHub just now: the Loft issue has it too, even before GitHub's answer shows it.
+            if ts[i].ui && !t.labels.iter().any(|l| l == UI_LABEL.0) {
+                t.labels.push(UI_LABEL.0.into());
+                if state.db.save_task(&t).is_ok() {
+                    crate::tasks::emit(state, &t);
+                }
+            }
             continue;
         }
         t.status = "ready".into();
@@ -2328,6 +2353,8 @@ pub(crate) mod tests {
         fake.route("GET", &format!("/repos/{slug}/issues/40/sub_issues"), 200, json!([]));
         fake.route("POST", &format!("/repos/{slug}/issues/40/sub_issues"), 201, json!({}));
         fake.route("POST", &format!("/repos/{slug}/issues/42/dependencies/blocked_by"), 201, json!({}));
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([{ "name": "ready-for-agent" }, { "name": "ui" }]));
+        fake.route("POST", &format!("/repos/{slug}/issues/42/labels"), 200, json!([{ "name": "ready-for-agent" }, { "name": "ui" }]));
         let mut ui = ticket("Screen", &["Store"]);
         ui["ui"] = json!(true);
         let tickets = vec![ui, ticket("Store", &[])];
@@ -2348,6 +2375,17 @@ pub(crate) mod tests {
         let again = publish_tickets(&st, &a, Some(40), tickets).await.unwrap();
         assert!(again.contains("Nothing new was created") && again.matches(", already published").count() == 2, "{again}");
         assert_eq!((posts(&fake, slug, "issues").len(), st.db.list_tasks().unwrap().len()), (2, 3));
+
+        // "Store" again, now marked `ui`: the published ticket gets the label, on GitHub and as a Loft issue.
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, created(slug, 41, "Store", "ready-for-agent"));
+        fake.route("GET", &format!("/repos/{slug}/issues/42"), 200, screen());
+        let mut store = ticket("Store", &[]);
+        store["ui"] = json!(true);
+        let out = publish_tickets(&st, &a, Some(40), vec![store]).await.unwrap();
+        assert!(out.contains("- #41 Store, labelled `ui`, already published"), "{out}");
+        assert_eq!(posts(&fake, slug, "issues/41/labels"), [json!({ "labels": ["ui"] })]);
+        assert_eq!(by(41).labels, ["ready-for-agent", "ui"]);
+        assert_eq!(posts(&fake, slug, "issues").len(), 2, "nothing created");
     }
 
     #[tokio::test]
@@ -2370,6 +2408,21 @@ pub(crate) mod tests {
         assert!(again.contains("Nothing new was created"), "{again}");
         assert_eq!(st.db.list_tasks().unwrap().len(), 3);
         assert!(fake.seen("/").is_empty(), "no GitHub request at all");
+
+        // "Store" again, now marked `ui`: the saved ticket gets the label rather than a second ticket.
+        let mut store = ticket("Store", &[]);
+        store["ui"] = json!(true);
+        let out = mcp_call(&st, &a, "publish_tickets", &json!({ "spec": spec.id, "tickets": [store] })).await.unwrap().unwrap();
+        assert!(out.contains("- Store (Loft issue ") && out.contains(", labelled `ui`, already saved"), "{out}");
+        assert_eq!((by("Store").labels, st.db.list_tasks().unwrap().len()), (vec!["ready-for-agent".to_string(), "ui".to_string()], 3));
+        // Published again without the flag, it keeps the label.
+        mcp_call(&st, &a, "publish_tickets", &json!({ "spec": spec.id, "tickets": [ticket("Store", &[])] })).await.unwrap().unwrap();
+        assert_eq!(by("Store").labels, ["ready-for-agent", "ui"]);
+
+        let mut odd = ticket("Odd", &[]);
+        odd["ui"] = json!("yes");
+        let err = mcp_call(&st, &a, "publish_tickets", &json!({ "spec": spec.id, "tickets": [odd] })).await.unwrap().unwrap_err();
+        assert!(err.contains("`ui` is true or false"), "{err}");
     }
 
     #[test]
