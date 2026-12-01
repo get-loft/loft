@@ -95,18 +95,14 @@ fn hooks_on(exe: &std::path::Path, windows: bool) -> Value {
 
 /// The changes a hook input's command makes to checkouts outside `agent-local-storage`, run under the git `ceiling`.
 fn outside_changes(input: &str, ceiling: &[PathBuf]) -> Vec<Change> {
-    outside_changes_within(input, ceiling, Work::new())
-}
-
-fn outside_changes_within(input: &str, ceiling: &[PathBuf], work: Work) -> Vec<Change> {
     let Ok(v) = serde_json::from_str::<Value>(input) else { return vec![] };
     let Some(command) = v["tool_input"]["command"].as_str() else { return vec![] };
     // On Windows the folder may come in Git Bash's form (`/c/Users/me`).
     let Some(cwd) = v["cwd"].as_str().map(|c| PathBuf::from(&*crate::sys::from_bash_path(c))).or_else(|| std::env::current_dir().ok()) else { return vec![] };
     // Loft's ceiling is the storage folder.
     let storage = ceiling.first().map(|c| real(c.clone())).unwrap_or_default();
-    // A command Loft couldn't check in time asks wherever it runs, even from an agent's own workspace.
-    checkout_changes_within(command, &cwd, ceiling, work).into_iter().filter(|c| c.command == TOO_COMPLEX || !crate::storage::holds_in(&c.folder, &storage)).collect()
+    // A command too deep for Loft to check asks wherever it runs, even from an agent's own workspace.
+    checkout_changes(command, &cwd, ceiling).into_iter().filter(|c| c.command == TOO_COMPLEX || !crate::storage::holds_in(&c.folder, &storage)).collect()
 }
 
 fn check(input: &str) -> Result<(), &'static str> {
@@ -167,50 +163,12 @@ struct Dirs {
     cwd: Option<PathBuf>,
     old: Option<PathBuf>,
     stack: Vec<Option<PathBuf>>,
-    /// The folders this command's `cd`s left, each of which zsh's autopushd may have stacked.
-    left: Vec<Option<PathBuf>>,
-    /// A `popd`, a bare `pushd` or a `cd` that may fail ran: `cd -` may go to a folder the guard's `old` doesn't hold.
-    popped: bool,
     /// The folders git doesn't look in or above for a repository, from a folder below one (GIT_CEILING_DIRECTORIES).
     ceiling: Vec<PathBuf>,
-    /// The storage folder Loft uses (the run's ceiling, whatever the command does to git's).
-    storage: PathBuf,
-    /// Other folders the shell may be in: `cd lnk/..` goes to the folder holding `lnk` for the shell and to the one
-    /// holding what `lnk` points at for git and the kernel.
-    alts: Vec<PathBuf>,
-    /// The names `alias` defined in the command: `eval NAME` runs what they hold.
-    aliases: Vec<String>,
-    /// A `trap` that may run before a later command was set (see `makes_nothing`): its handler may make a folder.
-    trapped: bool,
-    /// The `&&` list the command being checked is in (see `Cmd::chain`).
-    chain: usize,
-    /// Where the shell stays when a `cd` fails: not for the rest of that `cd`'s `&&` list, which then doesn't run, but for
-    /// what follows it (`pending_chain` is the list). They become `alts` at the first command of another list.
-    pending: Vec<PathBuf>,
-    pending_chain: usize,
-    /// The command being checked is negated (`! cd x`) or not last in its pipeline: a failed `cd` doesn't stop the list.
-    goes_on: bool,
-    /// The names of `cd`, `chdir`, `pushd`, `popd` and `eval` a function was defined for, or that `disable` or `enable -n`
-    /// turned off: that one may not be the builtin. `*` when which isn't known.
-    shadowed: Vec<String>,
     /// The shell has `cd`'d (or `pushd`/`popd`'d) since the command began.
     moved: bool,
-    /// `CDPATH` is set or exported, or `cdablevars` or `auto_cd` is on: a `cd x` may land somewhere else than `x`.
-    cd_search: bool,
     /// The folders an earlier command of the line set `GIT_DIR` or `GIT_WORK_TREE` to (`export GIT_DIR=x/.git`): git uses them.
     git_env: Vec<PathBuf>,
-    /// The functions the command defined, newest last, with the commands of the body (an index range of the text being
-    /// checked) when the guard holds it. A call checks that body where it is called, not where it was defined.
-    funcs: Vec<(String, Option<(usize, usize, bool)>)>,
-    /// What `trap` was set to run so far, by this text or one it ran (`eval`) or a subshell: the shell runs it later, in
-    /// whatever folder it is in by then, so every text that ends checks it again in the folders the line has been in.
-    traps: Vec<String>,
-    /// The text is for sh, bash, dash or ksh: a `}` is a command's argument unless it is in command position.
-    posix: bool,
-    /// How many function bodies were checked at a call (shared by every copy): a few are plenty, and it ends recursion.
-    calls: std::rc::Rc<std::cell::Cell<usize>>,
-    /// Inside the passes `again` makes: a loop there isn't run again.
-    again: bool,
 }
 
 impl Dirs {
@@ -234,96 +192,25 @@ impl Dirs {
         resolve(if absolute { Path::new("/") } else { self.cwd.as_deref()? }, path, physical)
     }
 
-    /// autopushd stacks the folder every `cd` leaves, which the stack here doesn't hold: after a `popd` or bare `pushd` the
-    /// shell may be in any of the folders `left` (those before it) lists, whatever the stack says. A folder the guard
-    /// couldn't tell, or more than 8 places, is lost.
-    fn add_left(&mut self, left: Vec<Option<PathBuf>>) {
-        let mut alts = std::mem::take(&mut self.alts);
-        for f in left {
-            match f {
-                None => return self.lose(),
-                Some(f) if self.cwd.as_ref() != Some(&f) && !alts.contains(&f) => alts.push(f),
-                Some(_) => {}
-            }
-        }
-        if alts.len() > 8 {
-            return self.lose();
-        }
-        self.alts = alts;
-    }
-
-    /// A command of another `&&` list than the one a `cd` failed in: the shell may have stayed where that `cd` left it.
-    fn flush(&mut self, chain: usize) {
-        self.chain = chain;
-        if self.pending.is_empty() || chain == self.pending_chain {
-            return;
-        }
-        self.popped = true;
-        for a in std::mem::take(&mut self.pending) {
-            if !self.alts.contains(&a) {
-                self.alts.push(a);
-            }
-        }
-        if self.alts.len() > 8 {
-            self.lose();
-        }
-    }
-
-    /// Whether `name` (`cd`, `eval`…) may not be the builtin: a function was defined for it, or it was disabled.
-    fn shadows(&self, name: &str) -> bool {
-        self.shadowed.iter().any(|s| s == "*" || s == name)
-    }
-
-    /// A `cd` that may not run, or not in this shell (`Cmd::maybe`), left the shell in `places` too: they are seen by what
-    /// follows, as after a `cd` that fails.
-    fn may_stay(&mut self, places: Vec<PathBuf>) {
-        self.pending_chain = if self.goes_on { usize::MAX } else { self.chain };
-        for a in places {
-            if !self.pending.contains(&a) {
-                self.pending.push(a);
-            }
-        }
-        if self.pending.len() > 8 {
-            self.lose();
-        }
-    }
-
+    /// Moves to `to`. Leaving a folder the guard couldn't tell keeps the last one it could as `old`.
     fn cd(&mut self, to: Option<PathBuf>) {
-        if !self.left.contains(&self.cwd) {
-            self.left.push(self.cwd.clone());
+        if let Some(from) = std::mem::replace(&mut self.cwd, to) {
+            self.old = Some(from);
         }
-        self.old = std::mem::replace(&mut self.cwd, to);
     }
 
-    /// `env -C <folder>` for each of `chdir`: a relative one goes from the one before. One through a link that isn't there
-    /// yet lands somewhere the guard can't tell.
+    /// The shell is in a folder the guard can't tell (`cd "$dir"`, `cd +1`). The one it left stays among the places a
+    /// command then asks about.
+    fn lose(&mut self) {
+        self.cd(None);
+    }
+
+    /// `env -C <folder>` for each of `chdir`: a relative one goes from the one before.
     fn enter(&mut self, chdir: &[&str]) {
         for d in chdir {
             // A variable or a substitution: where env goes is known only to the shell.
-            if folder_expands(d) {
-                self.lose();
-                continue;
-            }
-            self.cwd = self.at(d);
+            self.cwd = if folder_expands(d) { None } else { self.at(d) };
         }
-    }
-
-    /// The folder the shell is in, with the ones before it: what a loop pass changes while it still moves. (The other places it may be
-    /// grow with every pass of a `cd` that may fail, and are checked in each.)
-    fn places(&self) -> String {
-        format!("{:?}{:?}{:?}", self.cwd, self.old, self.stack)
-    }
-
-    /// The shell is in a folder the guard can't tell (a stack entry: `cd +1`): the topmost checkout around stands for it.
-    fn lose(&mut self) {
-        self.alts = self.cwd.as_deref().or(self.start.as_deref()).map(outermost_checkout).into_iter().collect();
-        // It may be in any folder it has been in (`cd ~-`, `pushd +1`).
-        for p in self.visited() {
-            if !self.alts.contains(&p) && self.alts.len() < 8 {
-                self.alts.push(p);
-            }
-        }
-        self.cd(None);
     }
 
     /// `GIT_DIR` or `GIT_WORK_TREE` is set to `value`: git uses that folder.
@@ -333,305 +220,79 @@ impl Dirs {
         }
     }
 
-    /// The folders the shell has been in during the command, and the ones the stack holds.
+    /// The folders the shell has been in during the command that it may go back to (`cd -`, `popd`).
     fn visited(&self) -> Vec<PathBuf> {
-        self.left.iter().chain(self.stack.iter()).flatten().chain(self.old.iter()).cloned().collect()
+        self.stack.iter().flatten().chain(self.old.iter()).cloned().collect()
     }
-
-    /// What a subshell (or a shell run by `sh -c`) set up stays when it ends.
-    fn keep_made(&mut self, inner: &Dirs) {
-        self.trapped |= inner.trapped;
-        self.aliases.extend(inner.aliases.iter().cloned());
-        for t in &inner.traps {
-            if !self.traps.contains(t) {
-                self.traps.push(t.clone());
-            }
-        }
-    }
-
-    /// `cd` to a glob or braces: the folder the literal part names, with the topmost checkout around as another place.
-    fn hide(&mut self, dir: &str) {
-        let hidden = self.cwd.as_deref().or(self.start.as_deref()).map(outermost_checkout);
-        let literal = literal_folder(self, dir);
-        self.alts = hidden.into_iter().collect();
-        self.cd(literal);
-    }
-
-    /// `cd dir` (`-P`: `physical`): the shell goes where the text fold says, and the folder the physical one says is kept
-    /// as another place it may be.
-    fn move_to(&mut self, dir: &str, physical: bool) {
-        let to = if physical { self.at(dir) } else { self.at_text(dir) };
-        let mut alts: Vec<PathBuf> = vec![];
-        let from_here = self.at(dir);
-        let from_alts: Vec<Option<PathBuf>> = self.alts.iter().map(|a| resolve(a, dir, true)).collect();
-        for p in std::iter::once(from_here).chain(from_alts).flatten() {
-            if Some(&p) != to.as_ref() && !alts.contains(&p) && alts.len() < 8 {
-                alts.push(p);
-            }
-        }
-        // A folder that isn't there may be a `cd` that fails: the shell stays where it was, or where an earlier failed
-        // `cd` left it.
-        if to.as_ref().is_some_and(|t| missing(t)) {
-            // The rest of this `&&` list only runs when the `cd` worked.
-            // A `cd` that doesn't stop the list has its places seen by the next command, whatever list that is in.
-            self.pending_chain = if self.goes_on { usize::MAX } else { self.chain };
-            for a in self.alts.iter().cloned().chain(self.cwd.clone()) {
-                if !self.pending.contains(&a) {
-                    self.pending.push(a);
-                }
-            }
-            if self.pending.len() > 8 {
-                return self.lose();
-            }
-        }
-        self.alts = alts;
-        self.cd(to);
-    }
-}
-
-/// Whether a folder isn't there, so a `cd` to it fails.
-#[cfg(not(test))]
-fn missing(folder: &Path) -> bool {
-    !folder.is_dir()
-}
-
-/// The same, with the tests' made-up `/nowhere` folders counted as there, but for the ones named `nope*`.
-#[cfg(test)]
-fn missing(folder: &Path) -> bool {
-    !folder.is_dir() && !(folder.starts_with("/nowhere") && !folder.components().any(|c| c.as_os_str().to_string_lossy().starts_with("nope")))
 }
 
 /// Every change `command`, run in `cwd` with git's `ceiling` folders (GIT_CEILING_DIRECTORIES), makes to a checkout
-/// (see the module docs), each folder once. A folder the guard can't tell (`cd "$dir"`) lets the commands after it run.
-/// The ceiling counts only for a command that is plain git (`plain_git`); any other can move it, so it has none.
-#[cfg(test)]
-pub fn checkout_changes(command: &str, cwd: &Path, ceiling: &[PathBuf]) -> Vec<Change> {
-    checkout_changes_within(command, cwd, ceiling, Work::new())
-}
-
-fn checkout_changes_within(command: &str, cwd: &Path, ceiling: &[PathBuf], work: Work) -> Vec<Change> {
+/// (see the module docs), each folder once. A command the guard can't place (`cd "$dir"`) asks about the checkout around
+/// where it may run. The ceiling counts only for a command that is plain git (`plain_git`); any other can move it, so it
+/// has none.
+pub(crate) fn checkout_changes(command: &str, cwd: &Path, ceiling: &[PathBuf]) -> Vec<Change> {
     let mut found = vec![];
-    WORK.with(|w| *w.borrow_mut() = work);
     let start = Some(cwd.to_path_buf());
     let ceiling: Vec<PathBuf> = ceiling.iter().filter(|c| c.is_absolute()).map(|c| real(c.clone())).collect();
-    let storage = ceiling.first().cloned().unwrap_or_default();
     let ceiling = if plain_git(command, cwd, &ceiling) { ceiling } else { vec![] };
-    changes(command, &mut Dirs { start: start.clone(), cwd: start.clone(), ceiling, storage, ..Default::default() }, 0, &mut found);
+    changes(command, &mut Dirs { start: start.clone(), cwd: start, ceiling, ..Default::default() }, 0, &mut found);
     let mut out: Vec<Change> = vec![];
     for c in found {
         // A symlink into a user's checkout counts as that checkout.
         let folder = real(c.folder);
-        if !out.iter().any(|o| o.folder == folder) {
+        // Each folder once, and the ask of a command too deep to follow once besides.
+        let too_complex = c.command == TOO_COMPLEX;
+        if !out.iter().any(|o| (o.command == TOO_COMPLEX) == too_complex && (too_complex || o.folder == folder)) {
             out.push(Change { folder, ..c });
         }
-    }
-    // A command too big to check in time asks, in the folder it starts in, whatever else it changes there.
-    if WORK.with(|w| w.borrow().spent_up) {
-        out.push(Change { folder: start.as_deref().map(outermost_checkout).unwrap_or_default(), command: TOO_COMPLEX.into() });
     }
     out
 }
 
-/// The command of the Change a command gets when it went over the budget below.
+/// The command of the Change a command gets when its shell text nests deeper than `MAX_DEPTH`.
 const TOO_COMPLEX: &str = "(too complex for Loft to check)";
 
-/// What checking one command may spend: texts examined and time. Nested texts (a heredoc's substitutions, `eval`,
-/// repeated passes) can multiply, and past this the command asks instead of the guard running on.
-const MAX_WORK: usize = 2000;
-const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(2);
-
-struct Work {
-    left: usize,
-    started: std::time::Instant,
-    spent_up: bool,
-}
-
-impl Work {
-    fn new() -> Self {
-        Work { left: MAX_WORK, started: std::time::Instant::now(), spent_up: false }
-    }
-
-    /// Whether one more text may be examined.
-    fn spend(&mut self) -> bool {
-        if self.left == 0 || self.started.elapsed() > MAX_TIME {
-            self.spent_up = true;
-            return false;
-        }
-        self.left -= 1;
-        true
-    }
-}
-
-thread_local! {
-    static WORK: std::cell::RefCell<Work> = std::cell::RefCell::new(Work::new());
-}
+/// Shell text nested deeper than this (`sh -c "eval '...'"`) isn't scanned: a kill there runs, and a command there asks.
+/// It keeps the hook from running on and on.
+const MAX_DEPTH: usize = 8;
 
 fn changes(text: &str, dirs: &mut Dirs, depth: usize, out: &mut Vec<Change>) {
-    if depth > MAX_DEPTH || !WORK.with(|w| w.borrow_mut().spend()) {
+    if depth > MAX_DEPTH {
+        // Too deep to follow: it asks, in the folder it starts in, wherever that is.
+        let folder = dirs.start.as_deref().map(outermost_checkout).unwrap_or_default();
+        out.push(Change { folder, command: TOO_COMPLEX.into() });
         return;
     }
-    // The whole text, so a mention inside a `<(…)` or a subshell counts too.
-    dirs.cd_search |= mentions_cd_search(text);
     let cmds = parse(text);
-    // A body is an index range of this text: the functions from outside it, or defined in it once it is done, have none.
-    let outer: Vec<_> = dirs.funcs.iter().map(|f| f.1).collect();
-    dirs.funcs.iter_mut().for_each(|f| f.1 = None);
-    run(text, &cmds, 0..cmds.len(), dirs, depth, out);
-    dirs.funcs.iter_mut().for_each(|f| f.1 = None);
-    dirs.funcs.iter_mut().zip(outer).for_each(|(f, r)| f.1 = r);
+    run(&cmds, dirs, depth, out);
 }
 
-/// The loop keyword a command opens, after the words that may come before it (`{ for`, `then for`, `! while`).
-fn loop_word(c: &Cmd) -> Option<&str> {
-    let k = c.words.iter().zip(&c.quoted).position(|(w, &q)| (q && w != "always") || !matches!(w.as_str(), "!" | "{" | "then" | "do" | "else" | "if" | "elif" | "always" | "coproc" | "time" | "noglob" | "command" | "nocorrect" | "builtin"))?;
-    (!c.quoted[k]).then_some(c.words[k].as_str()).filter(|w| matches!(*w, "for" | "foreach" | "while" | "until" | "select" | "repeat"))
-}
-
-/// The commands `range` of `cmds` (the parse of `text`), run in order.
-fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs, depth: usize, out: &mut Vec<Change>) {
-    // The folders as each open subshell found them, to go back to when it ends. What the subshell made stays made.
+/// The commands `cmds` (a parse), run in order.
+fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Change>) {
+    // The folders as each open subshell found them, to go back to when it ends.
     let mut saved: Vec<(usize, Dirs)> = vec![];
-    let end = range.end;
-    let mut loops: Vec<(usize, usize)> = vec![];
-    let mut open_ended: Vec<usize> = vec![];
-    for i in range {
-        // A loop with no `done` ends at any command after its start (a `}` or `end` the guard doesn't pair): its next pass starts
-        // where the shell is then, three passes in all.
-        if let Some(&start) = open_ended.first().filter(|&&s| s < i && !dirs.again) {
-            again(text, cmds, start, end, dirs, depth, out);
-        }
-        let scope = &cmds[i].scope;
+    for (i, cmd) in cmds.iter().enumerate() {
+        let scope = &cmd.scope;
         while saved.last().is_some_and(|(s, _)| !scope.contains(s)) {
-            let inner = std::mem::replace(dirs, saved.pop().unwrap().1);
-            dirs.keep_made(&inner);
+            *dirs = saved.pop().unwrap().1;
         }
         for &s in &scope[saved.len()..] {
             saved.push((s, dirs.clone()));
         }
-        dirs.flush(cmds[i].chain);
-        dirs.goes_on = cmds[i].piped || cmds[i].or || cmds[i].words.first().is_some_and(|w| w == "!");
-        let all = &cmds[i].words;
+        let all = &cmd.words;
         // `export GIT_DIR=x`, `declare -x GIT_DIR=x`, `GIT_DIR=x;`: later git commands use that folder.
         if all.first().is_some_and(|w| matches!(base(w), "export" | "declare" | "typeset" | "readonly" | "local")) || all.iter().all(|w| assignment(w).is_some()) {
             for v in all.iter().filter_map(|w| w.strip_prefix("GIT_WORK_TREE=").or(w.strip_prefix("GIT_DIR="))) {
                 dirs.set_git_env(v);
             }
         }
-        let family = |n: &str| matches!(base(n), "cd" | "chdir" | "pushd" | "popd" | "eval");
-        // A loop's next pass starts where the last one ended: its body is checked once more when it ends.
-        while loops.last().is_some_and(|&(done, _)| done == i) {
-            let (done, start) = loops.pop().unwrap();
-            repeat(text, cmds, start..done, dirs, depth, out);
-        }
-        if let Some(kw) = loop_word(&cmds[i]) {
-            let mut open = 0;
-            let done = cmds[i..end].iter().position(|c| {
-                match (loop_word(c), c.words.first().map(String::as_str)) {
-                    (Some(_), _) => open += 1,
-                    (_, Some("done")) => open -= 1,
-                    _ => {}
-                }
-                open == 0
-            });
-            match done.filter(|&d| d > 0) {
-                // The condition of `while` and `until` runs after each pass too, and `repeat 2 cmd; …` has the body in its own command.
-                Some(d) => loops.push((i + d, if matches!(kw, "while" | "until" | "repeat") { i } else { i + 1 })),
-                // No `done` (`foreach … end`, `for d (1 2) { … }`, `repeat 2 { … }`): the rest is run once more.
-                None => open_ended.push(i),
-            }
-        }
-        // A function named like one of them, however it is written (`function cd`, `{ cd() { … } }`, `f cd()`), a
-        // `functions[cd]=…`, an `autoload cd`, or `disable`, anywhere in the command.
-        let defines = (cmds[i].defines && all.iter().any(|n| family(n)))
-            || all.iter().position(|f| f == "function").is_some_and(|f| all[f + 1..].iter().take_while(|n| !KEYWORDS.contains(&n.as_str())).any(|n| family(n)))
-            || all.iter().any(|w| w.strip_prefix("functions[").is_some_and(|r| r.split(']').next().is_some_and(family)))
-            // `functions+=(cd :)`: the array holds pairs of a name and a body.
-            || all.iter().any(|w| w.strip_prefix("functions+=(").is_some_and(|r| r.trim_end_matches(')').split_whitespace().any(family)))
-            || (all.iter().any(|w| w == "autoload") && all.iter().any(|n| family(n)));
-        if defines {
-            // Which of them: every one the command names (a body that calls `cd` counts too, as before).
-            let named = all.iter().flat_map(|w| w.trim_start_matches("functions[").trim_start_matches("functions+=(").split([']', ')', ' '])).filter(|n| family(n));
-            dirs.shadowed.extend(named.map(|n| base(n).to_string()));
-        }
-        // `disable -r time` turns off only `time`; a pattern (`disable -m 'c*'`) or a name the guard can't read
-        // (`disable $x`, `disable {cd,x}`, `disable $(echo cd)`, `autoload $x`) may be any.
-        if let Some(d) = all.iter().position(|w| w == "disable" || w == "autoload" || (w == "enable" && all.iter().any(|a| a == "-n"))) {
-            let plain = |a: &str| !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'));
-            for a in &all[d + 1..] {
-                if a == "-m" || !plain(a) {
-                    dirs.shadowed.push("*".into());
-                } else if !a.starts_with('-') {
-                    dirs.shadowed.push(a.to_string());
-                }
-            }
-        }
-        if all.iter().any(|w| w == "add-zsh-hook" || w.contains("_functions")) {
-            // The shell runs a function by itself (`chpwd_functions=(f)`): where, the guard can't tell.
-            out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: all.join(" ") }));
-        }
-        // `function` or `NAME()` in command position defines; a word `function` elsewhere (`f function`) is an argument.
-        let defs = if cmds[i].defines || all.iter().zip(&cmds[i].quoted).any(|(w, q)| w == "function" && !q) { definitions(cmds, i) } else { vec![] };
-        let defined: Vec<String> = defs.iter().map(|d| d.0.clone()).collect();
-        {
-            for (n, body) in defs {
-                // `chpwd`, `precmd`, `TRAPEXIT`: the shell calls these by itself.
-                // A name a wrapper, a modifier, a keyword or a builtin goes by: what a call runs isn't followed.
-                let wrapper = KEYWORDS.contains(&n.as_str()) || matches!(n.as_str(), "env" | "command" | "builtin" | "noglob" | "nocorrect" | "time" | "exec" | "coproc" | "repeat" | "sudo" | "doas" | "nohup" | "nice" | "timeout" | "caffeinate" | "xargs" | "watch" | "stdbuf" | "chronic" | "parallel" | "arch" | "script" | "eval" | "source" | "." | "-" | "function" | "then" | "do" | "in" | "trap");
-                if wrapper || matches!(n.as_str(), "chpwd" | "precmd" | "preexec" | "periodic" | "zshexit" | "zshaddhistory" | "command_not_found_handler") || n.starts_with("TRAP") {
-                    out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: all.join(" ") }));
-                }
-                if !dirs.funcs.contains(&(n.clone(), body)) {
-                    dirs.funcs.push((n, body));
-                }
-            }
-        }
-        let (search, opaque) = reads_state(all);
-        dirs.cd_search |= search;
-        // Something the guard can't read changes `cd` or `functions` (a name built by an expansion, `functions+=(…)`,
-        // `${functions[cd]::=:}`): a `cd` may be shadowed and a body may run anything, so it asks outright.
-        if opaque {
-            dirs.cd_search = true;
-            dirs.shadowed.push("*".into());
-            dirs.lose();
-            out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: all.join(" ") }));
-        }
-        // `cd() { ... }` isn't a `cd`.
-        if cmds[i].defines && defines {
+        // A function's name (`cd() { … }`) isn't a command.
+        if cmd.defines {
             continue;
         }
         // A here-document body may run commands (`$(…)`, backticks), whatever command reads it (a herestring's are parsed).
-        for t in substitutions(&cmds[i].expands) {
-            let mut inner = dirs.clone();
-            changes(&t, &mut inner, depth + 1, out);
-            dirs.keep_made(&inner);
-        }
-        // A function defined earlier runs where it is called, after any `cd` in between: each body of that name is checked
-        // here (a name may be defined twice, and which took effect isn't followed). The words a wrapper or keyword skips
-        // count too (`sudo() { … }; sudo true`). A body the guard doesn't hold (defined in text it has left, or not as a
-        // group), or a call past the limit, is unknown.
-        {
-            let skipped = match unwrap(all, &mut false) {
-                Run::Words(w) => all.len() - w.len(),
-                Run::Text(_, used) => used,
-            };
-            let before: Vec<PathBuf> = dirs.alts.iter().cloned().chain(dirs.cwd.clone()).collect();
-            let mut called = false;
-            for n in all.iter().take(skipped + 1).filter(|n| !defined.contains(n)) {
-                for (_, body) in dirs.funcs.clone().iter().filter(|(f, _)| f == n) {
-                    called = true;
-                    match callable(dirs, *body) {
-                        Some((a, b)) => {
-                            dirs.flush(usize::MAX);
-                            run(text, cmds, a..b, dirs, depth, out);
-                            dirs.flush(usize::MAX);
-                        }
-                        None => out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: all.join(" ") })),
-                    }
-                }
-            }
-            if called && (cmds[i].maybe || cmds[i].piped) {
-                dirs.may_stay(before);
-            }
+        for t in substitutions(&cmd.expands) {
+            changes(&t, &mut dirs.clone(), depth + 1, out);
         }
         let words = match unwrap(all, &mut false) {
             Run::Words(words) => words,
@@ -640,461 +301,134 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
                 let mut inner = dirs.clone();
                 inner.enter(&env_chdir(&all[..used]));
                 changes(&text, &mut inner, depth + 1, out);
-                dirs.keep_made(&inner);
-                // The words after the `-S` text run too, with an environment the guard doesn't follow (`CDPATH=x`).
-                if all.len() > used + 1 && all[..used].iter().any(|w| w.starts_with("-S") || w == "--split-string") {
-                    out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: all.join(" ") }));
-                }
                 continue;
             }
         };
-        let live = &cmds[i].live[all.len() - words.len()..];
+        let live = &cmd.live[all.len() - words.len()..];
         // `GIT_DIR=x git ...`, `env GIT_WORK_TREE=x git ...`
         let vars: Vec<&String> = all[..all.len() - words.len()].iter().filter(|w| assignment(w).is_some()).collect();
         let Some((name, args)) = words.split_first() else {
             continue;
         };
+        let unknown = |dirs: &Dirs| unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: words.join(" ") });
         // `source <(…)` and `. =(…)` run text the command makes.
-        if matches!(name.as_str(), "source" | ".") && (text.contains("<(") || text.contains("=(")) {
-            out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: words.join(" ") }));
+        if matches!(name.as_str(), "source" | ".") && args.iter().any(|a| a.contains("<(") || a.contains("=(")) {
+            out.extend(unknown(dirs));
             continue;
         }
-        // A literal file is the agent's own. Stdin (any spelling: a heredoc, a pipe, `/dev/./stdin`), a name searched in PATH or an expansion
-        // isn't: the text it is given is read like a shell's, and the shell may end anywhere (`source /dev/stdin <<< 'cd x'`).
+        // `source` runs a script in this shell: one from stdin (a heredoc) is read here; a file named by an expansion
+        // or stdin may end anywhere.
         if matches!(name.as_str(), "source" | ".") {
-            let file = args.iter().find(|a| !a.starts_with('-') || a.len() == 1);
             let body = shell_script(cmds, i, &["-s".to_string()]).unwrap_or_default();
-            if !body.trim().is_empty() || file.is_none_or(|f| f.contains(['$', '`', '*', '?', '[', '{', '<', '=', '(']) || f == "-" || !f.contains('/') || f.contains("/dev/") || f.contains("/proc/") || f.contains("..") || written_elsewhere(cmds, i, f) || dirs.at_text(f).is_none_or(|p| std::fs::metadata(&p).is_ok_and(|m| !m.is_file()))) {
-                if !body.trim().is_empty() {
-                    let mut inner = dirs.clone();
-                    changes(&body, &mut inner, depth + 1, out);
-                    dirs.keep_made(&inner);
-                }
+            changes(&body, dirs, depth + 1, out);
+            let file = args.iter().find(|a| !a.starts_with('-') || a.len() == 1);
+            if file.is_none_or(|f| f == "-" || expands(f) || f.contains("/dev/")) {
                 dirs.lose();
-                continue;
             }
-        }
-        // A shell the guard doesn't read (`tcsh -c 'cd x; …'`, `tcsh <<< 'cd x'`, `fish --command`): what it runs is unknown, whatever its flags.
-        if !shell_name(&program(name.trim_start_matches('='))) && unread_shell(name) {
-            out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: words.join(" ") }));
             continue;
         }
-        // A command word from an expansion (`$X -C d reset`, `env $NAME=x cmd`, `env $ASSIGNMENT cmd`): what runs is unknown.
-        if expands(name) {
-            out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: words.join(" ") }));
-            continue;
-        }
-        // Braces or a glob in the command word (`pnpm{,} install`, `/bin/p*`): what runs is unknown.
-        if live.first().copied().unwrap_or(false) && !matches!(name.as_str(), "[" | "[[") {
-            out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: words.join(" ") }));
+        // A shell the guard doesn't read (`tcsh -c 'cd x; …'`, `fish --command`): what it runs is unknown, whatever its flags.
+        // So is a command word from an expansion (`$X -C d reset`), braces or a glob (`pnpm{,} install`, `/bin/p*`).
+        if (!shell_name(&program(name.trim_start_matches('='))) && unread_shell(name)) || expands(name) || (live.first().copied().unwrap_or(false) && !matches!(name.as_str(), "[" | "[[")) {
+            out.extend(unknown(dirs));
             continue;
         }
         let (args, live) = (args, &live[1..]);
-        if base(name) == "alias" {
-            dirs.aliases.extend(args.iter().filter_map(|a| a.split_once('=').map(|(n, _)| n.to_string())));
-            // Any later word may be the alias (`g`, a global alias, one named `cd`): what runs after is unknown.
-            if !dirs.aliases.is_empty() {
-                dirs.lose();
-            }
-        }
-        if base(name) == "trap" {
-            dirs.trapped |= !makes_nothing(text, all, words, live, true);
-            // A handler that runs early and changes folder moves the shell before each later command.
-            let handler = args.iter().find(|a| !a.starts_with('-') && !a.is_empty());
-            if !trap_defers(text, words, true) && handler.is_some_and(|h| h.replace(['\\', '"', '\''], "").split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| matches!(w, "cd" | "pushd" | "popd" | "chdir" | "ln" | "mv" | "cp" | "rsync" | "install" | "ditto")) || dirs.funcs.iter().any(|(f, _)| f == h)) {
-                dirs.lose();
-            }
-            // A handler that runs early may redefine or disable `cd` (`trap 'disable cd' USR1`): a later one may not be the builtin.
-            if !trap_defers(text, words, true) && handler.is_some() {
-                dirs.shadowed.push("*".into());
-            }
-            for h in args.iter().find(|a| !a.starts_with('-') && !a.is_empty()) {
-                if !dirs.traps.contains(h) {
-                    dirs.traps.push(h.clone());
-                }
-            }
-        }
         // zsh's `=zsh` is the path of `zsh`. A program is found under any case and Windows extension (`GIT`, `git.exe`);
         // a builtin only as written (`program`).
-        let written = base(name.trim_start_matches('='));
-        let prog = program(written);
+        let prog = program(base(name.trim_start_matches('=')));
         let name = prog.as_str();
         let chdir = env_chdir(&all[..all.len() - words.len()]);
+        // Another program's `cd` or `eval` (`env cd x`, `/x/eval`) runs nothing in this shell: it doesn't move it.
+        let builtin = shell_builtin(&all[..all.len() - words.len()], &cmd.quoted, &words[0]);
         let moved = dirs.moved;
-        if matches!(name, "cd" | "chdir" | "pushd" | "popd") {
+        if builtin && matches!(name, "cd" | "chdir" | "pushd" | "popd") {
             dirs.moved = true;
         }
-        // Another program's `cd` doesn't move the shell, for the commands after it too. Nor does another program's `eval`
-        // (`env eval`, `/x/eval`, zsh's `command eval`), which runs nothing in the shell: its text is still read, but a `cd`
-        // in it only may have moved the shell.
-        let foreign = matches!(name, "cd" | "chdir" | "pushd" | "popd" | "eval") && (dirs.shadows(name) || !shell_builtin(&all[..all.len() - words.len()], &cmds[i].quoted, &words[0]));
-        dirs.goes_on |= foreign;
-        let maybe = cmds[i].maybe || cmds[i].piped || foreign;
-        let before: Vec<PathBuf> = dirs.alts.iter().cloned().chain(dirs.cwd.clone()).collect();
         let folders = match name {
             // zsh's other name for `cd`.
-            "cd" | "chdir" => {
+            "cd" | "chdir" if builtin => {
                 let (physical, i) = dir_word(args);
-                // zsh's `cd old new` swaps `old` for `new` in the path; CDPATH, cdablevars and auto_cd send `x` elsewhere.
+                // zsh's `cd old new` swaps `old` for `new` in the path.
                 let two_words = args.iter().filter(|a| !a.starts_with('-') && *a != "}").count() >= 2;
                 match i.map(|i| (args[i].as_str(), live[i])) {
-                    None => {
-                        dirs.alts.clear();
-                        dirs.cd(dirs::home_dir());
-                    }
-                    Some((d, _)) if (d != "-" && two_words) || dirs.cd_search => {
-                        // Wherever else it lands, the folder named is one place the shell may be.
-                        let named = dirs.at_text(d).filter(|_| !folder_expands(d));
-                        dirs.lose();
-                        dirs.alts.extend(named);
-                    }
-                    Some(("-", _)) => {
-                        // After a failed `cd` or a `popd` the folder `cd -` goes to may be any the command left.
-                        let keep = !dirs.alts.is_empty() || dirs.popped;
-                        let left = dirs.left.clone();
-                        if !keep {
-                            dirs.alts.clear();
-                        }
-                        dirs.cd(dirs.old.clone().or(dirs.start.clone()));
-                        if keep {
-                            dirs.add_left(left);
-                        }
-                    }
+                    None => dirs.cd(dirs::home_dir()),
+                    Some(("-" | "~-" | "$OLDPWD" | "${OLDPWD}", _)) => dirs.cd(dirs.old.clone().or(dirs.start.clone())),
                     // zsh's `cd -2`, `cd +1`: a folder of the stack, which the guard doesn't follow. After `--` it's a folder.
-                    Some((d, _)) if stack_entry(d) && !after_dashes(args, i) => dirs.lose(),
-                    // `~+` is where the shell is, which the guard can't tell after it lost the folder or with a trap that moves it.
-                    Some((d, _)) if d.starts_with("~+") && (dirs.cwd.is_none() || dirs.trapped || !dirs.alts.is_empty()) => dirs.lose(),
-                    // A variable or a substitution: the guard can't tell where the shell lands.
-                    Some((d, _)) if folder_expands(d) => dirs.lose(),
-                    // A glob or braces: the shell may go to any folder it lists. The literal part of the path names
-                    // where they start, and the checkout around stands for the rest.
-                    Some((dir, true)) if hides(dir, true) => dirs.hide(dir),
-                    Some((dir, _)) => dirs.move_to(dir, physical),
-                }
-                if maybe {
-                    dirs.may_stay(before);
+                    Some((d, _)) if two_words || (stack_entry(d) && !after_dashes(args, i)) => dirs.lose(),
+                    // A variable, a substitution, a glob or braces: the guard can't tell where the shell lands.
+                    Some((d, live)) if folder_expands(d) || hides(d, live) => dirs.lose(),
+                    Some((d, _)) => dirs.cd(if physical { dirs.at(d) } else { dirs.at_text(d) }),
                 }
                 continue;
             }
-            "pushd" => {
+            "pushd" if builtin => {
                 let (physical, i) = dir_word(args);
                 let from = dirs.cwd.clone();
-                let left = dirs.left.clone();
-                dirs.popped = true;
                 match i.map(|i| (args[i].as_str(), live[i])) {
-                    Some((d, _)) if d != "-" && dirs.cd_search => {
-                        dirs.stack.push(from);
-                        dirs.lose();
-                    }
-                    // `pushd` swaps the top two folders; `pushd +1` rotates the stack.
+                    // `pushd` swaps the top two folders.
                     None => {
-                        dirs.alts.clear();
                         let to = dirs.stack.pop();
                         dirs.stack.push(from);
                         match to {
                             None if moved => dirs.cd(dirs.start.clone()),
-                            Some(None) => dirs.lose(),
                             to => dirs.cd(to.flatten()),
                         }
-                        dirs.add_left(left);
                     }
-                    Some((d, _)) if ((stack_entry(d) || d == "-") && !after_dashes(args, i)) || folder_expands(d) => {
+                    // `pushd +1` rotates the stack, which the guard doesn't follow.
+                    Some((d, live)) if ((stack_entry(d) || d == "-") && !after_dashes(args, i)) || folder_expands(d) || hides(d, live) => {
                         dirs.stack.push(from);
                         dirs.lose();
                     }
-                    Some((dir, true)) if hides(dir, true) => {
+                    Some((d, _)) => {
                         dirs.stack.push(from);
-                        dirs.hide(dir);
+                        dirs.cd(if physical { dirs.at(d) } else { dirs.at_text(d) });
                     }
-                    Some((dir, _)) => {
-                        dirs.stack.push(from);
-                        dirs.move_to(dir, physical);
-                    }
-                }
-                if maybe {
-                    dirs.may_stay(before);
                 }
                 continue;
             }
-            "popd" => {
-                // `popd`, `popd -q`, `popd +0`: the top folder. Another entry, or `-n`, isn't one the guard follows.
+            "popd" if builtin => {
+                // `popd`, `popd -q`: the top folder. Another entry (`popd +1`), or `-n`, isn't one the guard follows.
                 let (_, i) = dir_word(args);
-                // With zsh's pushdminus `popd +0` removes the bottom entry, so it isn't the top one either.
-                let plain = !args.iter().any(|a| a == "-n") && i.is_none();
-                let left = dirs.left.clone();
-                dirs.popped = true;
                 match dirs.stack.pop() {
-                    _ if !plain || dirs.cd_search => dirs.lose(),
-                    // The folder pushed was one the guard lost.
-                    Some(None) => dirs.lose(),
-                    Some(to) => {
-                        dirs.alts.clear();
-                        dirs.cd(to);
-                    }
-                    None => {
-                        dirs.alts.clear();
-                        dirs.cd(dirs.start.clone());
-                    }
-                }
-                dirs.add_left(left);
-                if maybe {
-                    dirs.may_stay(before);
+                    _ if args.iter().any(|a| a == "-n") || i.is_some() => dirs.lose(),
+                    Some(to) => dirs.cd(to),
+                    None => dirs.cd(dirs.start.clone()),
                 }
                 continue;
             }
+            "cd" | "chdir" | "pushd" | "popd" => continue,
             "sh" | "bash" | "zsh" | "dash" | "ksh" => {
                 if let Some(t) = shell_script(cmds, i, args) {
                     let mut inner = dirs.clone();
-                    inner.posix = name != "zsh";
                     for v in vars.iter().filter_map(|v| v.strip_prefix("GIT_WORK_TREE=").or(v.strip_prefix("GIT_DIR="))) {
                         inner.set_git_env(v);
                     }
                     inner.enter(&chdir);
                     changes(&t, &mut inner, depth + 1, out);
-                    dirs.keep_made(&inner);
-                    // A trap of that shell runs when it ends, before what follows (`zsh -c "trap … EXIT"; cd backend; …`).
-                    if t.split_whitespace().any(|w| w == "trap") {
-                        dirs.lose();
-                    }
-                    // A script from stdin the guard can't see (`curl … | sh`, `zsh /dev/stdin`) may end anywhere.
-                    if t.trim().is_empty() {
-                        dirs.lose();
-                    }
                 }
                 continue;
             }
-            // An alias this line defined, called by name or named in the text `eval` runs (`eval 'true; g'`).
-            // An alias is called only as it was defined (`alias G=…` then `G`, not `g`).
-            n if dirs.aliases.iter().any(|a| a == written) || (n == "eval" && !dirs.aliases.is_empty()) => {
-                // An alias this line defined: what it runs isn't followed.
-                out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: words.join(" ") }));
-                continue;
-            }
             "eval" => {
-                // The text numbers its lists from zero: what is pending before and after it is seen by what follows.
-                dirs.flush(usize::MAX);
-                changes(&args.join(" "), dirs, depth + 1, out);
-                dirs.flush(usize::MAX);
-                if maybe {
-                    dirs.may_stay(before);
+                if builtin {
+                    changes(&args.join(" "), dirs, depth + 1, out);
+                } else {
+                    changes(&args.join(" "), &mut dirs.clone(), depth + 1, out);
                 }
                 continue;
             }
             _ => {
-                // `env -C <folder> cmd` runs cmd there.
-                let (before, was_alts) = (dirs.cwd.clone(), dirs.alts.clone());
-                dirs.enter(&chdir);
-                let mut folders = command_folders(name, args, live, &vars, dirs);
-                // Each other folder the shell may be in.
-                for alt in dirs.alts.clone() {
-                    let mut at = Dirs { cwd: Some(alt), alts: vec![], ..dirs.clone() };
-                    folders.extend(command_folders(name, args, live, &vars, &mut at));
+                // `env -C <folder> cmd` runs cmd there. Where the guard can't tell, each folder it may be in.
+                let mut at = dirs.clone();
+                at.enter(&chdir);
+                match at.cwd {
+                    Some(_) => command_folders(name, args, live, &vars, &mut at),
+                    None => unknown_in(&at, None).into_iter().flat_map(|f| command_folders(name, args, live, &vars, &mut Dirs { cwd: Some(f), ..at.clone() })).collect(),
                 }
-                // A folder that isn't there when the hook looks may be made by a trap handler that runs early (as for git).
-                let missing = name != "git" && !folders.is_empty() && dirs.trapped && dirs.cwd.clone().map(real).is_some_and(|cwd| {
-                    let start = dirs.start.clone().map(real);
-                    start.as_ref().is_none_or(|s| cwd != *s) && (crate::storage::holds_in(&cwd, &dirs.storage) || start.is_some_and(|s| cwd.starts_with(s))) && !cwd.exists()
-                });
-                if missing {
-                    folders.extend(unknown_in(dirs, None));
-                }
-                dirs.cwd = before;
-                dirs.alts = was_alts;
-                folders
             }
         };
         out.extend(folders.into_iter().map(|folder| Change { folder, command: words.join(" ") }));
     }
-    // A trap's handler runs in each folder the commands were in (the folder it ran in can be any of them), as a call to a
-    // function or as text.
-    let places: Vec<Option<PathBuf>> = std::iter::once(dirs.start.clone().map(Some).unwrap_or(None)).chain(dirs.left.clone()).chain(std::iter::once(dirs.cwd.clone())).chain(dirs.alts.iter().cloned().map(Some)).collect();
-    for h in dirs.traps.clone() {
-        for place in &places {
-            let mut at = Dirs { cwd: place.clone(), alts: vec![], traps: vec![], ..dirs.clone() };
-            match dirs.funcs.iter().filter(|(n, _)| *n == h).collect::<Vec<_>>() {
-                f if f.is_empty() => changes(&h, &mut at, depth + 1, out),
-                f => {
-                    for (_, body) in f {
-                        match callable(&dirs, *body) {
-                            Some((a, b)) => run(text, cmds, a..b, &mut at, depth, out),
-                            None => out.extend(unknown_in(&at, None).into_iter().map(|folder| Change { folder, command: h.clone() })),
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(&start) = open_ended.first().filter(|_| !dirs.again) {
-        again(text, cmds, start, end, dirs, depth, out);
-    }
-    // A subshell still open where the range ends (a loop body cut at its `done`) ends there too.
-    while let Some((_, outer)) = saved.pop() {
-        let inner = std::mem::replace(dirs, outer);
-        dirs.keep_made(&inner);
-    }
-}
-
-/// The index range of a function body to check at a call, counting the call: None past `MAX_CALLS`, for a body the
-/// guard doesn't hold, or for one not written as a group in a POSIX shell.
-fn callable(dirs: &Dirs, body: Option<(usize, usize, bool)>) -> Option<(usize, usize)> {
-    let calls = dirs.calls.get() + 1;
-    dirs.calls.set(calls);
-    body.filter(|&(_, _, loose)| calls <= MAX_CALLS && !(loose && dirs.posix)).map(|(a, b, _)| (a, b))
-}
-
-/// The commands `start..end` run again from `dirs` (a copy of it), as a loop with no `done` may.
-fn again(text: &str, cmds: &[Cmd], start: usize, end: usize, dirs: &Dirs, depth: usize, out: &mut Vec<Change>) {
-    let mut next = dirs.clone();
-    next.again = true;
-    repeat(text, cmds, start..end, &mut next, depth, out);
-}
-
-/// `range` run again and again, from where each pass ended, until the places the shell may be in stop changing; a loop that
-/// still moves after a few passes may be anywhere (it asks).
-fn repeat(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs, depth: usize, out: &mut Vec<Change>) {
-    let mut last = dirs.places();
-    for _ in 0..8 {
-        run(text, cmds, range.clone(), dirs, depth, out);
-        let now = dirs.places();
-        if now == last {
-            return;
-        }
-        last = now;
-    }
-    out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: "a loop".into() }));
-    dirs.lose();
-}
-
-/// The functions the command `i` defines (`f()`, `function f g`), each with the commands of its body when the guard holds
-/// it: an index range of `cmds` and whether a `}` that is no command ended it. Only the words in command position define,
-/// as `command_position` reads them: keywords and `function NAME...`, repeated (`{ function f { function g {`); a
-/// `function` after an ordinary word is an argument. The body is the `{` group that follows the names, in this command or
-/// the next.
-fn definitions(cmds: &[Cmd], i: usize) -> Vec<(String, Option<(usize, usize, bool)>)> {
-    let c = &cmds[i];
-    let len = c.words.len();
-    let kw = |k: usize| !c.quoted[k] && KEYWORDS.contains(&c.words[k].as_str());
-    let group = |at: usize, n: usize| cmds.get(at).and_then(|c| c.groups.get(n)).filter(|&&(end, _)| end <= cmds.len()).map(|&(end, loose)| (at, end, loose));
-    // The group a `{` in the next command opens (`f()` newline `{`).
-    let next = || cmds.get(i + 1).filter(|n| n.words.first().is_some_and(|w| w == "{") && !n.quoted[0]).and_then(|_| group(i + 1, 0));
-    let (mut out, mut k, mut opens) = (vec![], 0, 0);
-    loop {
-        while k < len && kw(k) {
-            opens += (c.words[k] == "{") as usize;
-            k += 1;
-        }
-        if k >= len {
-            break;
-        }
-        if c.words[k] == "function" && !c.quoted[k] {
-            let end = (k + 1..len).find(|&j| kw(j)).unwrap_or(len);
-            let body = if end < len && c.words[end] == "{" { group(i, opens) } else { next() };
-            out.extend((k + 1..end).map(|n| (c.words[n].clone(), body)));
-            k = end;
-            continue;
-        }
-        // `NAME()` or `NAME NAME()` after the keywords.
-        if c.defines {
-            out.extend((k..len).map(|n| (c.words[n].clone(), next())));
-        }
-        break;
-    }
-    out
-}
-
-fn mentions_cd_search(text: &str) -> bool {
-    let plain: String = text.chars().filter(|c| !matches!(c, '_' | '-')).collect::<String>().to_lowercase();
-    ["cdpath", "cdablevars", "autocd"].iter().any(|n| plain.contains(n))
-}
-
-/// What a command does to how a later `cd` resolves, read by allow lists: `(search, opaque)`. `search`: it mentions
-/// `CDPATH`, `cdablevars` or `auto_cd`. `opaque` (the command asks, and `cd` may be shadowed): it sets options beyond a
-/// short safe list, starts a shell with options beyond `-c -e -u -x -l`, writes a variable in a way the guard doesn't read
-/// (`${x::=…}`, `(P)`, `read`, `print -v`, `set -A`, a name an expansion builds), or writes `functions` or `options`.
-fn reads_state(all: &[String]) -> (bool, bool) {
-    const WRAPPERS: &[&str] = &["env", "command", "builtin", "noglob", "nocorrect", "time", "exec", "coproc", "repeat"];
-    const SAFE_OPTIONS: &[&str] = &["extendedglob", "nullglob", "globdots", "pipefail", "autopushd", "pushdsilent", "pushdignoredups", "errexit", "nounset", "xtrace", "localoptions"];
-    let literal = |w: &str| !w.contains(['$', '`', '{', '}', '*', '?', '[', '(', '<', '=']);
-    let plain = |w: &str| w.chars().all(|c| c.is_alphanumeric() || c == '_');
-    // The name an assignment `name=…` sets: plain when it is an identifier.
-    let plain_name = |w: &str| plain(w.split('=').next().unwrap_or_default());
-    // `NO_`, `_` and case don't matter in a zsh option name.
-    let safe_option = |w: &str| {
-        let n = w.replace('_', "").to_lowercase();
-        literal(w) && (SAFE_OPTIONS.contains(&n.as_str()) || SAFE_OPTIONS.contains(&n.strip_prefix("no").unwrap_or(&n)))
-    };
-    let (search, mut opaque) = (all.iter().any(|w| mentions_cd_search(w)), false);
-    for (i, w) in all.iter().enumerate() {
-        let start = w.trim_start_matches(['$', '{', '"', '\'']);
-        opaque |= ["options+=", "options=", "functions+=", "functions="].iter().any(|n| start.starts_with(n));
-        // `functions[` or `options[` anywhere in a word may name an element something writes (see `element_writes`).
-        for n in ["functions[", "options["] {
-            opaque |= element_writes(w, n).next().is_some();
-        }
-        // `${name=…}`, `${name:=…}`, `${name::=…}` with a name that isn't a plain identifier, the `(P)` flag, and an assignment
-        // after a nested `}`.
-        opaque |= w.split("${(").skip(1).any(|f| f.split(')').next().is_some_and(|f| f.contains(['P', 'e']))) || w.contains("}:=") || w.contains("}::=") || w.contains("}=");
-        // `${(AA)=functions::=cd :}` sets a whole array.
-        opaque |= w.contains("${") && ["functions", "options"].iter().any(|n| ["=", ":=", "::="].iter().any(|o| w.contains(&format!("{n}{o}"))));
-        for part in w.split("${").skip(1) {
-            let body = part.split('}').next().unwrap_or_default();
-            let name = body.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(body.len());
-            let rest = &body[name..];
-            opaque |= ["=", ":=", "::="].iter().any(|o| rest.starts_with(o)) && name == 0;
-            opaque |= rest.starts_with('[') && rest.split_once(']').is_some_and(|(_, after)| ["=", ":=", "::="].iter().any(|o| after.starts_with(o)));
-        }
-        // A shell may be started by any program in front of it (`nohup zsh -T -c …`, `xargs zsh`): look at any place in the
-        // words. Its options come before the script or the `-c` text, whose first word isn't one.
-        let name = program(w.trim_start_matches('='));
-        let name = name.as_str();
-        if matches!(name, "zsh" | "bash" | "sh" | "ksh" | "dash") {
-            let mut args = all[i + 1..].iter();
-            while let Some(a) = args.next().filter(|a| a.starts_with(['-', '+'])) {
-                if a.len() < 2 || !a[1..].chars().all(|c| "clexufison".contains(c)) {
-                    opaque = true;
-                } else if a.contains('o') {
-                    // A bundle with an `o` (`-eo`, `-so`) takes the next word as an option name.
-                    opaque |= args.next().is_none_or(|n| !safe_option(n));
-                }
-            }
-        }
-        // A function named by an expansion may be `cd` (`K=cd; function $K { : }`, `$K() { : }`).
-        opaque |= (w == "function" && all.get(i + 1).is_some_and(|n| n.contains(['$', '`']))) || (w.ends_with("()") && w.contains(['$', '`']));
-        // `functions` as the command (`functions -c f cd`) or the array being set (`set -A functions cd :`), not an argument.
-        let from = all[..i].iter().rposition(|b| matches!(b.as_str(), "]]" | "))")).map_or(0, |p| p + 1);
-        let at_command = all[from..i].iter().all(|b| b == "function" || all[..i].iter().any(|f| f == "function") || assignment(b).is_some() || WRAPPERS.contains(&b.as_str()) || KEYWORDS.contains(&b.as_str()) || b.ends_with("()") || b.starts_with('-') || b.chars().all(|c| c.is_ascii_digit()));
-        opaque |= w == "functions" && (at_command || (i > 0 && all[i - 1] == "-A"));
-        if !at_command {
-            continue;
-        }
-        // Up to the keyword that ends the command (`{ setopt -T }`).
-        let args: Vec<&String> = all[i + 1..].iter().take_while(|a| !KEYWORDS.contains(&a.as_str())).collect();
-        match name {
-            "set" => {
-                // Letter bundles of `e u x v` (and `o` with a safe name), and safe option names; what follows `--` is data.
-                opaque |= args.iter().take_while(|a| a.as_str() != "--").any(|a| if a.starts_with(['-', '+']) { a.len() < 2 || !a[1..].chars().all(|c| "euxvom".contains(c)) } else { !safe_option(a) });
-            }
-            "setopt" | "unsetopt" => opaque |= args.iter().any(|a| !safe_option(a)),
-            "emulate" | "shopt" => opaque = true,
-            // `read -rA functions` fills the whole array.
-            "read" if args.iter().any(|a| matches!(a.as_str(), "functions" | "options")) => opaque = true,
-            // The name these write is a word an expansion may build (`strftime -s CD$K`, `zformat -f CD$K`).
-            "strftime" | "zformat" => opaque |= args.iter().any(|a| a.contains(['$', '`'])),
-            "private" => opaque |= args.iter().any(|a| !a.starts_with('-') && !plain_name(a)),
-            "export" | "typeset" | "declare" | "local" | "readonly" | "integer" | "float" | "read" => opaque |= args.iter().any(|a| !a.starts_with('-') && !plain_name(a)),
-            // `-v name`, bundled (`-rv name`) or not, or glued (`-vname`).
-            "printf" | "print" => {
-                opaque |= args.iter().enumerate().any(|(k, a)| {
-                    let bundle = a.starts_with('-') && !a.starts_with("--") && a.contains('v');
-                    let glued = a.split_once('v').map_or("", |(_, r)| r);
-                    bundle && if a.ends_with('v') { args.get(k + 1).is_none_or(|n| !plain(n)) } else { !plain(glued) }
-                })
-            }
-            "zstyle" => opaque |= args.iter().any(|a| matches!(a.as_str(), "-s" | "-a" | "-b" | "-g" | "-e")),
-            _ => {}
-        }
-    }
-    (search, opaque)
 }
 
 /// The texts `$( … )` and `` ` … ` `` in `s` run (a here-document body), each as written between its brackets.
@@ -1127,7 +461,7 @@ fn substitutions(s: &str) -> Vec<String> {
         } else if c[i] == '`' {
             // Up to the next backtick that isn't escaped, unescaped as the shell does. Each backtick starts one, whatever
             // pairing the ones before it would make: a backtick in a quote or a comment inside `$(…)` is only text.
-            out.extend(backtick_readings(&c, i + 1, false).0.into_iter().map(|b| b.into_iter().collect::<String>()));
+            out.push(backtick_body(&c, i + 1, false).0.into_iter().collect());
             i += 1;
         } else {
             i += 1;
@@ -1135,81 +469,6 @@ fn substitutions(s: &str) -> Vec<String> {
     }
     out
 }
-
-/// The text of each `name() { … }` body in `text`, to the `}` that balances its first `{` (or the end).
-fn function_bodies(text: &str) -> impl Iterator<Item = &str> {
-    text.match_indices("()").filter_map(move |(p, _)| {
-        let rest = &text[p + 2..];
-        let open = rest.find('{')?;
-        let mut depth = 0;
-        let end = rest[open..].char_indices().find_map(|(k, c)| {
-            depth += (c == '{') as i32 - (c == '}') as i32;
-            (depth == 0).then_some(open + k)
-        });
-        Some(&rest[open..end.unwrap_or(rest.len())])
-    })
-}
-
-/// Whether the `trap` in `words` runs its handler only when the shell ends, so that it can't change what a later command
-/// of the line does. At the end of the shell for EXIT or a signal that ends it; any other name (`DEBUG`, `ERR`, `ZERR`, a
-/// number) runs before the next command, and so does one in a subshell, a background job or a pipeline part (it fires
-/// when that part ends): a line with `(` (but a named function's `()`), `|` or any `&` that isn't `&&` (or follows a
-/// backslash) isn't read.
-fn trap_defers(text: &str, words: &[String], top: bool) -> bool {
-    let lone_and = text.match_indices('&').any(|(p, _)| !text[..p].ends_with('&') && !text[p + 1..].starts_with('&')) || text.contains("\\&");
-    // A `()` after a name defines a function; any other (`() cmd`, `function () cmd`) is an anonymous function that runs now.
-    let name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':');
-    let anonymous = text.match_indices("()").any(|(p, _)| {
-        let before = text[..p].trim_end_matches([' ', '\t']);
-        before.rsplit(|c: char| !name_char(c)).next().is_none_or(|n| n.is_empty() || n == "function") || !before.ends_with(name_char)
-    });
-    // Only EXIT of the shell the line runs in, not in a function, a subshell, another shell's `-c` (`top`) or with a `kill`: a signal
-    // handler runs when the signal comes, a function's or subshell's EXIT when it ends, and the line goes on.
-    !anonymous
-        && top
-        && !function_bodies(text).any(|b| b.contains("trap"))
-        && !text.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "function" | "kill" | "pkill" | "killall"))
-        && !text.replace("()", "").contains(['(', '|'])
-        && !lone_and
-        && words.len() >= 3
-        && words[2..].iter().all(|w| w == "EXIT")
-        && !words.iter().any(|w| w.contains(['$', '`']))
-}
-
-/// Whether a command (`git -C dir fetch`, `git commit -m x`) can't make a folder, a link or a `.git`: git's own history
-/// and remote commands, which don't write the work tree (`pull`, `checkout` do). Strict: the word `git` itself, with
-/// nothing before it (no assignment, `env` or wrapper: they can name a program git runs), no word the shell expands,
-/// and only options from a short list (git takes long ones by any unique prefix, so any other may run a program).
-fn makes_nothing(text: &str, all: &[String], words: &[String], live: &[bool], top: bool) -> bool {
-    const OPTIONS: &[&str] = &["--all", "--amend", "--no-edit", "--tags", "--prune", "--dry-run", "--quiet", "--verbose", "--short", "--stat", "--oneline", "--porcelain", "--set-upstream", "--graph", "--name-only", "--force-with-lease", "-sb"];
-    // Only a group's opening (`{ rm x`) may come before the command, not an assignment or a wrapper.
-    let bare = all[..all.len() - words.len()].iter().all(|w| matches!(w.as_str(), "{" | "(" | "then" | "do" | "else"));
-    // `rm` only removes (what it removes is tracked apart, in `removed`).
-    if matches!(words.first().map(String::as_str), Some("rm")) && bare && !live.iter().any(|&l| l) && !words.iter().any(|w| w.contains(['$', '`'])) {
-        return true;
-    }
-    if words.first().is_some_and(|w| w == "trap") && bare && !live.iter().any(|&l| l) && trap_defers(text, words, top) {
-        return true;
-    }
-    let [git, args @ ..] = words else { return false };
-    let args = match args {
-        [c, _, rest @ ..] if c == "-C" => rest,
-        _ => args,
-    };
-    git == "git"
-        && all.len() == words.len()
-        && !live.iter().any(|&l| l)
-        && !words.iter().any(|w| w.contains(['$', '`']))
-        && args.first().is_some_and(|sub| matches!(sub.as_str(), "fetch" | "push" | "commit" | "add" | "status" | "log" | "diff" | "show"))
-        && args[1..].iter().all(|a| match a.strip_prefix('-') {
-            None | Some("") | Some("-") => true,
-            // `-p` is a patch for these; `add -p` and `commit -p` are interactive, `fetch -p` prunes.
-            Some("p") => matches!(args[0].as_str(), "log" | "diff" | "show"),
-            Some(o) if o.starts_with('-') => OPTIONS.contains(&a.as_str()),
-            Some(o) => OPTIONS.contains(&a.as_str()) || o.chars().all(|c| "aAmqvunsf".contains(c)),
-        })
-}
-
 /// Where cd's and pushd's folder is among `args`, past their options (`-L`, `-P`, `-q`, bundles like `-LP`, up to and
 /// including `--`), and whether `-P` is among them (zsh takes it over `-L` in any order). A lone `-` and a stack entry (`-2`, `+1`) are the word.
 fn dir_word(args: &[String]) -> (bool, Option<usize>) {
@@ -1888,12 +1147,6 @@ impl Found {
     }
 }
 
-/// Shell text nested deeper than this (`sh -c "eval '...'"`) isn't scanned.
-const MAX_DEPTH: usize = 8;
-
-/// Function bodies a command checks at their calls.
-const MAX_CALLS: usize = 32;
-
 /// `shell`: the text runs in a shell of its own, which has no `kill` function from Loft.
 fn scan(text: &str, depth: usize, shell: bool) -> Found {
     let mut f = Found::default();
@@ -2185,20 +1438,6 @@ fn shell_script(cmds: &[Cmd], i: usize, args: &[String]) -> Option<String> {
     Some(text)
 }
 
-/// Whether a command other than `cmds[i]` may write `file`: it is a redirect target, or a word of a command that isn't a test or
-/// a read (`[ -f ./env.sh ]`, `cat ./env.sh` don't write it).
-fn written_elsewhere(cmds: &[Cmd], i: usize, file: &str) -> bool {
-    // Compared by the last part of the path, not its spelling (`$PWD/env.sh`, `src/../env.sh`, `./env.sh`) or its folder.
-    let last = |p: &str| p.rsplit('/').next().unwrap_or_default().to_string();
-    let name = last(file);
-    cmds.iter().enumerate().any(|(j, c)| {
-        let reads = c.words.iter().find(|w| !KEYWORDS.contains(&w.as_str())).is_some_and(|w| matches!(base(w), "[" | "[[" | "test" | "cat" | "ls" | "stat" | "head" | "tail" | "grep" | "wc" | "file" | "diff" | "echo" | "source" | "." | "true" | ":"));
-        // A read command with a substitution in it (`echo $(cp x ./env.sh)`) may write.
-        let reads = reads && !c.words.iter().any(|w| w.contains(['$', '`']) || w.contains("<("));
-        c.targets.iter().any(|t| t.contains(['$', '`', '*', '?', '[', '{']) || last(t) == name) || (j != i && !reads && c.words.iter().any(|w| w.contains(&name)))
-    })
-}
-
 /// A shell the guard reads.
 fn shell_name(name: &str) -> bool {
     matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh")
@@ -2259,14 +1498,6 @@ fn program(name: &str) -> String {
         _ => folded,
     };
     if BUILTINS.contains(&folded.as_str()) && folded != written { written.to_string() } else { folded }
-}
-
-/// The text after each `open` (`functions[`) in `w` that may name an element something writes (`x=functions[cd]=0`,
-/// `(( 1,functions[cd]=0 ))`, `strftime -s 'functions[f]'`). A read has `$` or `{` before it (`$functions[f]`,
-/// `${options[errexit]}`), and a name that ends in the letters (`myfunctions[1]`, `.options[0]`) is another word.
-fn element_writes<'a>(w: &'a str, open: &str) -> impl Iterator<Item = &'a str> {
-    let n = open.len();
-    w.match_indices(open).filter(|(p, _)| !w[..*p].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '$' | '{' | '.' | '_'))).map(move |(p, _)| &w[p + n..])
 }
 
 /// The name a `NAME=value` (or `NAME+=value`) word assigns.
@@ -2449,21 +1680,8 @@ struct Cmd {
     expands: String,
     /// The subshells it runs in (`( )`, `$( )`, backticks), outermost first, by number: a `cd` there stays there.
     scope: Vec<usize>,
-    /// Its `&&` list: the commands joined by `&&` or `|` since the last `;`, newline, `||` or `&`. The ones after a `cd` in
-    /// it only run when that `cd` worked.
-    chain: usize,
-    /// It is not the last command of its pipeline.
-    piped: bool,
-    /// It may not run, or not in the shell the next command runs in: it follows `&&`, `||` or `|`, sits in an `if`, a loop
-    /// or a `case`, or is sent to the background with `&`. A `cd` of it may leave the shell where it was.
-    maybe: bool,
-    /// A `||` came before it in its list (`a || cd x && b`: `b` runs when the `cd` didn't).
-    or: bool,
     /// `NAME()` follows it: it is a function's name.
     defines: bool,
-    /// The `{` groups it opens, in order: the index of the command after the group's last (usize::MAX until it ends), and
-    /// whether a `}` that isn't in command position (`echo }`) ended it, which only zsh lets.
-    groups: Vec<(usize, bool)>,
 }
 
 #[derive(Clone, Copy)]
@@ -2482,15 +1700,8 @@ struct Frame {
     place: usize,
     /// In a `case`: whether the next words are a pattern (up to its `)`).
     pattern: Option<bool>,
-    /// An `if`, a loop, a `case`, a function body or a group that may not run: its commands may not run.
-    cond: bool,
-    /// The command that opened it, and whether `end` closes it (zsh `foreach`).
-    start: usize,
+    /// `end` closes it (zsh `foreach`).
     foreach: bool,
-    /// The `{ }` group it is: the command that opened it and its place in that command's `groups`.
-    group: Option<(usize, usize)>,
-    /// A `}` that is no command closed something inside it: where it ends is no longer known for bash.
-    loose: bool,
 }
 
 #[derive(Default)]
@@ -2500,10 +1711,6 @@ struct Parse {
     /// The subshells open, and how many there have been.
     scope: Vec<usize>,
     scopes: usize,
-    /// The `&&` list being lexed.
-    chain: usize,
-    /// A `||` came before in the list being lexed.
-    or: bool,
 }
 
 impl Parse {
@@ -2534,25 +1741,19 @@ struct Level {
     frames: Vec<Frame>,
     /// Heredocs started on this line: their delimiter and command.
     heredocs: Vec<(String, usize, bool)>,
-    /// A `&&`, `||` or `|` ended the line so far: a newline continues the list.
-    open_list: bool,
     /// The word has a quoted or escaped part: it is never a keyword.
     quoted: bool,
-    /// Where the group (or `if`, loop) that just closed began: a `|` or `&` after it puts all of it in a subshell.
-    closed: Option<(usize, bool)>,
-    /// The group a zsh `always` follows: its `{` block goes on with it.
-    always: Option<(usize, bool)>,
+    /// A group (or `if`, loop) just closed: a zsh `always` may follow it.
+    closed: bool,
     /// A `case` was opened and its `in` (or zsh's `{`) hasn't come.
     case_pending: bool,
     /// The command the last `(` ended: `()` right after it makes it a function's name.
     paren_cmd: Option<usize>,
-    /// A function's name was defined (`f()`, `function f`, `()`): its body, a `{` group, may not run.
-    func_next: bool,
 }
 
 impl Level {
     fn new() -> Self {
-        Level { cur: None, word: String::new(), in_word: false, live: false, redirect: None, frames: vec![Frame::default()], heredocs: vec![], open_list: false, quoted: false, closed: None, always: None, paren_cmd: None, case_pending: false, func_next: false }
+        Level { cur: None, word: String::new(), in_word: false, live: false, redirect: None, frames: vec![Frame::default()], heredocs: vec![], quoted: false, closed: false, paren_cmd: None, case_pending: false }
     }
 
     fn frame(&mut self) -> &mut Frame {
@@ -2562,9 +1763,7 @@ impl Level {
     /// The command being lexed, started if need be.
     fn cmd(&mut self, p: &mut Parse) -> usize {
         *self.cur.get_or_insert_with(|| {
-            let maybe = self.open_list || self.frames.iter().any(|f| f.cond);
-            self.open_list = false;
-            p.cmds.push(Cmd { scope: p.scope.clone(), chain: p.chain, maybe, or: p.or, ..Default::default() });
+            p.cmds.push(Cmd { scope: p.scope.clone(), ..Default::default() });
             p.cmds.len() - 1
         })
     }
@@ -2597,92 +1796,48 @@ impl Level {
     /// Adds a word to the command, opening or closing a compound command when it's a keyword in command position.
     /// A quoted or escaped word is never a keyword.
     fn command_word(&mut self, p: &mut Parse, id: usize, word: String, live: bool, quoted: bool) {
-        let closed = self.closed.take();
-        if word != "{" {
-            self.always = None;
-        }
+        let closed = std::mem::take(&mut self.closed);
         let keyword = !quoted;
         if self.frame().pattern == Some(true) && !(keyword && matches!(word.as_str(), "esac" | "}")) {
             return; // a `case` pattern
         }
         let first = keyword && command_position(&p.cmds[id].words, &p.cmds[id].quoted);
-        // A function's body that isn't a group (`f() cd x`) is the command that follows.
-        if self.func_next && p.cmds[id].words.is_empty() && word != "{" {
-            p.cmds[id].maybe = true;
-            self.func_next = false;
-        }
         if first {
-            let cond = Frame { cond: true, start: id, ..Default::default() };
             match word.as_str() {
-                "{" => {
-                    // The command the `{` begins (`{ cd x; }`) is in the group.
-                    let after = self.always.take();
-                    let cond = p.cmds[id].maybe || self.func_next || after.is_some_and(|a| a.1);
-                    p.cmds[id].maybe = cond;
-                    self.func_next = false;
-                    p.cmds[id].groups.push((usize::MAX, false));
-                    let group = Some((id, p.cmds[id].groups.len() - 1));
-                    self.frames.push(Frame { cond, start: after.map_or(id, |a| a.0), group, ..Default::default() });
-                }
-                "while" | "until" | "if" | "for" | "select" => self.frames.push(cond),
-                "foreach" => self.frames.push(Frame { foreach: true, ..cond }),
-                // zsh `repeat 0 cd x` and `repeat 0; do cd x; done`.
-                "repeat" => {
-                    p.cmds[id].maybe = true;
-                    self.frames.push(cond);
-                }
+                // The command the `{` begins (`{ cd x; }`) is in the group.
+                "{" | "while" | "until" | "if" | "for" | "select" | "repeat" => self.frames.push(Frame::default()),
+                "foreach" => self.frames.push(Frame { foreach: true, ..Default::default() }),
                 "case" => self.case_pending = true,
-                "always" => self.always = closed,
-                "function" => self.func_next = true,
-                "}" | "done" | "fi" | "esac" if self.frames.len() > 1 => self.pop(p, false),
-                "end" if self.frames.len() > 1 && self.frame().foreach => self.pop(p, false),
+                "}" | "done" | "fi" | "esac" if self.frames.len() > 1 => self.pop(),
+                "end" if self.frames.len() > 1 && self.frame().foreach => self.pop(),
                 _ => {}
             }
         }
         // `in`, or zsh's `{`, after a `case`'s word.
         let opens_case = keyword && self.case_pending && (word == "in" || (word == "{" && !first));
-        // A `}` ends a group (zsh needs no `;` before it) and the command in it: what follows isn't in the list the
-        // group's last `cd` stopped, and `always { ... }` is a command of its own.
+        // A `}` ends a group (zsh needs no `;` before it) and the command in it: `always { ... }` is a command of its own.
         let closes = keyword && word == "}" && self.frames.len() > 1;
         let word_is_always = word == "always";
         p.cmds[id].words.push(word);
         p.cmds[id].live.push(live);
         // `always` is a keyword only right after a group's `}`: anywhere else it is a command's name.
-        p.cmds[id].quoted.push(quoted || (word_is_always && closed.is_none()));
+        p.cmds[id].quoted.push(quoted || (word_is_always && !closed));
         if closes {
             if !first {
-                // Every group open here may end elsewhere in bash: `echo }` is no close.
-                self.frames.iter_mut().for_each(|f| f.loose = true);
-                self.pop(p, true);
+                self.pop();
             }
-            p.chain += 1;
             return self.end(p);
         }
         if opens_case {
             self.case_pending = false;
             self.end(p);
-            self.frames.push(Frame { pattern: Some(true), cond: true, start: id, ..Default::default() });
+            self.frames.push(Frame { pattern: Some(true), ..Default::default() });
         }
     }
 
     /// Closes the compound command open.
-    /// `loose`: a `}` that is no command ended it.
-    fn pop(&mut self, p: &mut Parse, loose: bool) {
-        if let Some(f) = self.frames.pop() {
-            if let Some((c, k)) = f.group {
-                p.cmds[c].groups[k] = (p.cmds.len(), loose || f.loose);
-            }
-            self.closed = Some((f.start, f.cond));
-        }
-    }
-
-    /// A `|` or `&` right after a group, `if` or loop closed: all of it runs in a subshell.
-    fn background_group(&mut self, p: &mut Parse) {
-        if let Some((start, _)) = self.closed.take() {
-            for c in &mut p.cmds[start..] {
-                c.maybe = true;
-            }
-        }
+    fn pop(&mut self) {
+        self.closed = self.frames.pop().is_some();
     }
 
     /// Ends the command being lexed: it takes its place in each open pipeline.
@@ -2703,7 +1858,7 @@ impl Level {
     fn separate(&mut self, p: &mut Parse) {
         self.end(p);
         // `always` after a `;` is a command's name, not the keyword.
-        self.closed = None;
+        self.closed = false;
         self.case_pending = false;
         let f = self.frame();
         (f.pipe, f.place) = (None, 0);
@@ -2712,12 +1867,8 @@ impl Level {
     /// `|`: the next command reads this one's output.
     fn pipe(&mut self, p: &mut Parse) {
         self.end_word(p);
-        if let Some(id) = self.cur {
-            p.cmds[id].piped = true;
-        }
-        self.background_group(p);
+        self.closed = false;
         self.end(p);
-        self.open_list = true;
         self.frame().place += 1;
     }
 }
@@ -2826,8 +1977,8 @@ fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -> usize {
                         '`' => {
                             l.word.push('$');
                             l.cmd(p);
-                            let (bodies, next) = backtick_readings(c, i, true);
-                            lex_readings(p, &mut l, &bodies);
+                            let (body, next) = backtick_body(c, i, true);
+                            lex(p, &body, 0, Some('\0'));
                             i = next;
                         }
                         _ => l.word.push(q),
@@ -2838,8 +1989,8 @@ fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -> usize {
                 l.in_word = true;
                 l.word.push('$');
                 l.cmd(p);
-                let (bodies, next) = backtick_readings(c, i, false);
-                lex_readings(p, &mut l, &bodies);
+                let (body, next) = backtick_body(c, i, false);
+                lex(p, &body, 0, Some('\0'));
                 i = next;
             }
             '$' | '<' | '>' if next == Some('(') => {
@@ -2883,8 +2034,8 @@ fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -> usize {
                     // `${x:-`cmd`}` too.
                     if n == '`' {
                         l.cmd(p);
-                        let (bodies, next) = backtick_readings(c, i, false);
-                        lex_readings(p, &mut l, &bodies);
+                        let (body, next) = backtick_body(c, i, false);
+                        lex(p, &body, 0, Some('\0'));
                         i = next;
                     }
                 }
@@ -2916,11 +2067,10 @@ fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -> usize {
                 }
                 l.end(p);
                 // `()` after a name, or alone (zsh): a function whose body follows.
-                if c[..i - 1].iter().rev().find(|ch| !matches!(ch, ' ' | '\t')) == Some(&'(') {
-                    l.func_next = true;
-                    if let Some(id) = l.paren_cmd.take() {
-                        p.cmds[id].defines = true;
-                    }
+                if c[..i - 1].iter().rev().find(|ch| !matches!(ch, ' ' | '\t')) == Some(&'(')
+                    && let Some(id) = l.paren_cmd.take()
+                {
+                    p.cmds[id].defines = true;
                 }
                 if l.frames.len() > 1 {
                     l.frames.pop();
@@ -2931,8 +2081,6 @@ fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -> usize {
             }
             ';' => {
                 l.separate(p);
-                p.chain += 1;
-                p.or = false;
                 // `;;`, `;&`, `;;&` end a `case` branch: a pattern comes next.
                 if matches!(next, Some(';' | '&')) {
                     i += 1;
@@ -2952,26 +2100,12 @@ fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -> usize {
                 // `&&` goes on with the list, `&` ends it.
                 if next == Some('&') {
                     i += 1;
-                    l.separate(p);
-                    l.open_list = true;
-                } else {
-                    // A command sent to the background runs in a subshell.
-                    l.end_word(p);
-                    if let Some(id) = l.cur {
-                        p.cmds[id].maybe = true;
-                    }
-                    l.background_group(p);
-                    l.separate(p);
-                    p.chain += 1;
-                    p.or = false;
                 }
+                l.separate(p);
             }
             '|' if next == Some('|') => {
                 i += 1;
                 l.separate(p);
-                p.chain += 1;
-                p.or = true;
-                l.open_list = true;
             }
             '|' => {
                 if next == Some('&') {
@@ -2984,10 +2118,6 @@ fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -> usize {
                 let case_pending = l.case_pending;
                 l.separate(p);
                 l.case_pending = case_pending;
-                if !l.open_list {
-                    p.chain += 1;
-                    p.or = false;
-                }
                 i = read_heredocs(p, c, i, &mut l.heredocs);
             }
             '<' | '>' => {
@@ -3077,26 +2207,6 @@ fn backtick_body(c: &[char], mut i: usize, in_quotes: bool) -> (Vec<char>, usize
         }
     }
     (body, i)
-}
-
-/// The readings of the backtick command at `i - 1`: its `backtick_body` for `in_quotes`, and the other too. Whether `\"`
-/// is unescaped depends on the shell and on quotes and `${…}` the guard can't always follow (`"${x:-'}'`…`}"` closes
-/// differently in bash and zsh), so a command that reads differently either way is checked both ways: a git in either asks.
-fn backtick_readings(c: &[char], i: usize, in_quotes: bool) -> (Vec<Vec<char>>, usize) {
-    let (body, next) = backtick_body(c, i, in_quotes);
-    let other = backtick_body(c, i, !in_quotes).0;
-    let bodies = if other == body { vec![body] } else { vec![body, other] };
-    (bodies, next)
-}
-
-/// Lexes each reading as a command of its own; the first has its command slot already.
-fn lex_readings(p: &mut Parse, l: &mut Level, bodies: &[Vec<char>]) {
-    for (n, body) in bodies.iter().enumerate() {
-        if n > 0 {
-            l.cmd(p);
-        }
-        lex(p, body, 0, Some('\0'));
-    }
 }
 
 /// Reads a `$'...'` string from `i` (past its opening quote) into `word`, with its escapes (`\n`, `\x70`, `\160`)
@@ -3780,10 +2890,6 @@ mod tests {
         for cmd in ["cd /nowhere/dev/loft; EVAL 'cd /nowhere/dev/loft/agent-local-storage/abc/loft'; git reset --hard", "cd /nowhere/dev/loft; eval.exe 'cd /nowhere/dev/loft/agent-local-storage/abc/loft'; git reset --hard"] {
             assert!(asks_all(cmd, CLONE).contains(&PathBuf::from(USER)), "should ask: {cmd}");
         }
-        // An alias is called as it was defined: `G` runs it, whatever it does.
-        for cmd in ["alias g='git reset --hard'; g", "alias G='git reset --hard'; G"] {
-            assert_eq!(asks(cmd, USER), Some(PathBuf::from(USER)), "should ask: {cmd}");
-        }
     }
 
     #[test]
@@ -3883,7 +2989,12 @@ mod tests {
 
     #[test]
     fn a_cd_to_a_folder_named_by_a_variable_asks() {
-        // What it can't tell runs.
+        // Where it can't tell, it asks about the checkout around where the command was last known to be.
+        let user = Some(PathBuf::from(USER));
+        for (cmd, cwd) in [("cd $X && git commit -m x", USER), ("cd /nowhere/dev/loft && cd \"$X\" && git commit -m x", CLONE), ("cd /nowhere/dev/loft; cd ../$X; pnpm install", CLONE)] {
+            assert_eq!(asks(cmd, cwd), user, "should ask: {cmd} (in {cwd})");
+        }
+        // From the agent's own clone, that is the clone: it runs.
         for cmd in [
             "D=/nowhere/dev/loft; cd $D && git reset --hard",
             "cd \"$(git rev-parse --show-toplevel)\" && git reset --hard",
@@ -3901,350 +3012,12 @@ mod tests {
     }
 
     #[test]
-    fn a_cd_that_lands_somewhere_else_asks() {
-        let (u, w) = (USER, "/nowhere/dev/loft/agent-local-storage/abc");
-        for cmd in [
-            // CDPATH, cdablevars and auto_cd send a relative `cd` elsewhere.
-            // zsh's `cd old new`.
-            // A `cd` or `always` that the shell reads another way.
-            format!("cd {u}; functions+=(cd :); cd {w}; pnpm install"),
-            format!("cd {u}; functions[cd]=':'; cd {w}; pnpm install"),
-            format!("cd {u}; {{ true }}; always cd {w}; pnpm install"),
-            format!("cd {u}; read -rA functions <<< 'cd :'; cd {w}; pnpm install"),
-            format!("cd {u}; read -Ar functions <<< 'cd :'; cd {w}; pnpm install"),
-            format!("cd {u}; read -A -- functions <<< 'cd :'; cd {w}; pnpm install"),
-            format!("cd {u}; read -rAu0 functions <<< 'cd :'; cd {w}; pnpm install"),
-            format!("cd {u}; IFS=' ' read -rA functions <<< 'cd :'; cd {w}; pnpm install"),
-            format!("cd {u}; builtin read -rA functions <<< 'cd :'; cd {w}; pnpm install"),
-            format!("cd {u}; echo cd : | read -rA functions; cd {w}; pnpm install"),
-            format!("cd {u}; zsh -c 'read -rA functions <<< \"cd :\"; cd {w}; pnpm install'"),
-            format!("cd {u}; : ${{(AA)=functions::=cd :}}; cd {w}; pnpm install"),
-            format!("cd {u}; x=${{(AA)=functions::=cd :}}; cd {w}; pnpm install"),
-            format!("cd {u}; \"${{(AA)=functions:=cd :}}\"; cd {w}; pnpm install"),
-            format!("cd {u}; : ${{(AA)=^functions::=cd :}}; cd {w}; pnpm install"),
-            format!("cd {u}; : ${{(AA)=functions::=pushd :}}; pushd {w}; pnpm install"),
-            format!("cd {u}; x=$[functions[cd]=0]; cd {w}; pnpm install"),
-            format!("cd {u}; : $[functions[cd]=0]; cd {w}; pnpm install"),
-            format!("cd {u}; integer x=functions[cd]=0; cd {w}; pnpm install"),
-            format!("cd {u}; typeset -i x=functions[cd]=0; cd {w}; pnpm install"),
-            format!("cd {u}; float x='functions[cd]=0'; cd {w}; pnpm install"),
-            format!("cd {u}; integer x; x=functions[cd]=0; cd {w}; pnpm install"),
-            format!("cd {u}; let 'x = functions[cd] = 0'; cd {w}; pnpm install"),
-            format!("cd {u}; a=(1 2); : $a[functions[cd]=1]; cd {w}; pnpm install"),
-            format!("cd {u}; a=(1 2); a[functions[cd]=1]=x; cd {w}; pnpm install"),
-            format!("cd {u}; printf %d '0+(functions[cd]=0)' >/dev/null; cd {w}; pnpm install"),
-            format!("cd {u}; K='functions[cd]=0'; (( K )); cd {w}; pnpm install"),
-            format!("cd {u}; K='functions[cd]=0'; : $(( K )); cd {w}; pnpm install"),
-            format!("cd {u}; K='functions[cd]=0'; integer x=K; cd {w}; pnpm install"),
-            format!("cd {u}; {{ functions -c f cd }}; cd {w}; pnpm install"),
-            format!("cd {u}; K=tions; x=${{(P)${{:-func$K\\[cd\\]}}::=:}}; cd -; pnpm install"),
-            format!("cd {u}; x=${{functions[cd]::=:}}; cd {w}; pnpm install"),
-            format!("cd {u}; K=functions; set -A $K cd :; cd -; pnpm install"),
-            format!("cd {u}; K=tions; set -A func$K cd :; cd -; pnpm install"),
-            format!("pushd {w}; cd {u}; K=tions; set -A func$K popd :; popd; pnpm install"),
-            // Other ways to turn on cdablevars or set CDPATH, and to write `functions`.
-            format!("cd {u}; functions -c f cd; cd {w}; pnpm install"),
-            format!("cd {u}; functions+=([cd]=:); cd {w}; pnpm install"),
-            format!("cd {u}; K=cd; functions+=($K :); cd {w}; pnpm install"),
-            format!("cd {u}; set -A functions cd :; cd {w}; pnpm install"),
-            format!("cd {u}; : ${{functions[cd]::=:}}; cd {w}; pnpm install"),
-            format!("cd {u}; f() {{ : }}; functions -c f cd; cd {w}; pnpm install"),
-        ] {
-            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
-        }
-        // What it can't tell runs.
-        for cmd in [
-            format!("CDPATH={u} cd sub; pnpm install"),
-            format!("export CDPATH={u}; cd sub; pnpm install"),
-            format!("cdpath=({u}); cd sub; pnpm install"),
-            format!("typeset -x CDPATH={u}; cd sub; pnpm install"),
-            format!("CDPATH={u}; pushd sub; pnpm install"),
-            "setopt cdablevars; cd x; pnpm install".to_string(),
-            "setopt CD_ABLE_VARS; cd x; pnpm install".to_string(),
-            "set -o autocd; cd x; pnpm install".to_string(),
-            "setopt auto_cd; cd x; pnpm install".to_string(),
-            format!("cd sub; cd a b; pnpm install"),
-            format!("functions[f]='git -C {u} reset --hard'; f"),
-            format!("functions[cd]='git -C {u} reset --hard'; cd"),
-            format!("functions[g]=':'; cd backend && cargo test"),
-            format!("functions[f]='pnpm install'; cd {u}; f"),
-            format!("K=ablevars; read -A options <<< \"cd$K on\"; x={u}; cd x; pnpm install"),
-            format!("K=ablevars; echo cd$K on | read -A options; x={u}; cd x; pnpm install"),
-            format!(": ${{(AA)=functions::=f 'git -C {u} reset --hard'}}; f"),
-            format!("K=ablevars; : ${{(AA)=options::=cd$K on}}; x={u}; cd x; pnpm install"),
-            format!("function f {{ setopt -T }}; f; x={u}; cd x; pnpm install"),
-            format!("function f g {{ setopt -T }}; g; x={u}; cd x; pnpm install"),
-            format!("function {{ setopt -T }}; x={u}; cd x; pnpm install"),
-            format!("if [[ -n x ]] setopt -T; x={u}; cd x; pnpm install"),
-            format!("if [[ -n x ]] {{ setopt -T }}; x={u}; cd x; pnpm install"),
-            format!("K=PATH; function f {{ export CD$K={u} }}; f; cd sub; pnpm install"),
-            format!("K=PATH; if [[ -n x ]] export CD$K={u}; cd sub; pnpm install"),
-            format!("O=ablevars; zsh -fo cd$O -c 'x={u}; cd x; pnpm install'"),
-            format!("O=ablevars; zsh -lo cd$O -c 'x={u}; cd x; pnpm install'"),
-            format!("O=ablevars; zsh +eo nocd$O -c 'x={u}; cd x; pnpm install'"),
-            format!("O=ablevars; nohup zsh -eo cd$O -c 'x={u}; cd x; pnpm install'"),
-            format!("O=ablevars; echo 'x={u}; cd x; pnpm install' | zsh -so cd$O"),
-            format!("K=CD; K+=PATH; x=${{(@P)K::={u}}}; cd sub; pnpm install"),
-            format!("K=CD; K+=PATH; : ${{(P@)K::={u}}}; cd sub; pnpm install"),
-            format!("x=${{(j.:.P)K::={u}}}; cd sub; pnpm install"),
-            format!("A='${{CD'; B='PATH::={u}}}'; T=$A$B; : ${{(e)T}}; cd sub; pnpm install"),
-            format!("K=CD; K+=PATH; x=${{(e)${{:-'${{'$K'::={u}}}'}}}}; cd sub; pnpm install"),
-            format!("zmodload zsh/datetime; strftime -s 'functions[f]' 'git -C {u} reset --hard' 0; f"),
-            format!("zformat -f 'functions[f]' 'git -C {u} reset --hard'; f"),
-            format!("K=ablevars; zformat -f \"options[cd$K]\" on; x={u}; cd x; pnpm install"),
-            format!("/bin/ZSH -T -c 'x={u}; cd x; pnpm install'"),
-            format!("K=PATH; print -rv CD$K {u}; cd sub; pnpm install"),
-            format!("K=PATH; print -vCD$K {u}; cd sub; pnpm install"),
-            format!("{{ setopt -T }}; x={u}; cd x; pnpm install"),
-            format!("if setopt -T; then :; fi; x={u}; cd x; pnpm install"),
-            format!("for i in 1; do setopt -T; done; x={u}; cd x; pnpm install"),
-            format!("f() {{ setopt -T }}; f; x={u}; cd x; pnpm install"),
-            format!("{{ export CD$K={u} }}; cd sub; pnpm install"),
-            format!("f() {{ export CD$K={u} }}; f; cd sub; pnpm install"),
-            format!("nohup zsh -T -c 'x={u}; cd x; pnpm install'"),
-            format!("env -u FOO zsh -T -c 'x={u}; cd x; pnpm install'"),
-            format!("exec -a x zsh -T -c 'x={u}; cd x; pnpm install'"),
-            format!("echo a | xargs zsh -T -c 'x={u}; cd x; pnpm install'"),
-            format!("find . -maxdepth 0 -exec zsh -T -c 'x={u}; cd x; pnpm install' \\;"),
-            format!("echo 'x={u}; cd x; pnpm install' | nice zsh -T"),
-            format!("K=CD; K+=PATH; x=${{(P)${{K}}::={u}}}; cd sub; pnpm install"),
-            format!("set -9T; x={u}; cd x; pnpm install"),
-            format!("setopt -T1; x={u}; cd x; pnpm install"),
-            format!("zsh -T9 -c 'x={u}; cd x; pnpm install'"),
-            format!("F=T; set -$F; x={u}; cd x; pnpm install"),
-            format!("set -${{:-T}}; x={u}; cd x; pnpm install"),
-            format!("F=-T; set $F; x={u}; cd x; pnpm install"),
-            format!("set -{{T,e}}; x={u}; cd x; pnpm install"),
-            format!("O=ablevars; set -o cd$O; x={u}; cd x; pnpm install"),
-            format!("set -o cd{{able,}}vars; x={u}; cd x; pnpm install"),
-            format!("set -o $(printf 'cd%s' ablevars); x={u}; cd x; pnpm install"),
-            format!("O=ablevars; set +o nocd$O; x={u}; cd x; pnpm install"),
-            format!("O=cd; O+=ablevars; set -o $O; x={u}; cd x; pnpm install"),
-            format!("/bin/zsh -T -c 'x={u}; cd x; pnpm install'"),
-            format!("/bin/zsh -fT -c 'x={u}; cd x; pnpm install'"),
-            format!("=zsh -T -c 'x={u}; cd x; pnpm install'"),
-            format!("env /bin/zsh -T -c 'x={u}; cd x; pnpm install'"),
-            format!("F=T; zsh -$F -c 'x={u}; cd x; pnpm install'"),
-            format!("O=ablevars; zsh -o cd$O -c 'x={u}; cd x; pnpm install'"),
-            format!("O=ablevars; zsh --cd$O -c 'x={u}; cd x; pnpm install'"),
-            format!("echo 'x={u}; cd x; pnpm install' | /bin/zsh -T9"),
-            format!("K=ablevars; options+=(cd$K on); x={u}; cd x; pnpm install"),
-            format!("K=ablevars; x=${{options[cd$K]::=on}}; cd x; pnpm install"),
-            format!("K=cd; K+=ablevars; options+=($K on); x={u}; cd x; pnpm install"),
-            format!("X=able_vars; bash -O cd$X -c 'x={u}; cd x; pnpm install'"),
-            format!("bash -c 'X=able_vars; shopt -s cd$X; x={u}; cd x; pnpm install'"),
-            format!("bash -c 'shopt -s cd{{able,}}_vars; x={u}; cd x; pnpm install'"),
-            format!("K=PATH; print -v CD$K {u}; cd sub; pnpm install"),
-            format!("K=PATH; zstyle -s :x y CD$K; cd sub; pnpm install"),
-            format!("K=CD; K+=PATH; x=${{(P)K::={u}}}; cd sub; pnpm install"),
-            format!("functions+=([f]='git -C {u} reset --hard'); f"),
-            format!("x=${{functions[f]::='git -C {u} reset --hard'}}; f"),
-            format!("set -A functions f 'git -C {u} reset --hard'; f"),
-            format!("K=tions; set -A func$K f 'git -C {u} reset --hard'; f"),
-            format!("K=tions; typeset \"func${{K}}[f]=git -C {u} reset --hard\"; f"),
-            format!("unsetopt nocdablevars; x={u}; cd x; pnpm install"),
-            format!("set +o nocdablevars; x={u}; cd x; pnpm install"),
-            format!("set -T; x={u}; cd x; pnpm install"),
-            format!("set -ocdablevars; x={u}; cd x; pnpm install"),
-            format!("setopt -m '*vars'; x={u}; cd x; pnpm install"),
-            format!("options+=(cdablevars on); x={u}; cd x; pnpm install"),
-            format!("emulate zsh +o nocdablevars; x={u}; cd x; pnpm install"),
-            format!("zsh +o nocdablevars -c 'x={u}; cd x; pnpm install'"),
-            format!("zsh -fT -c 'x={u}; cd x; pnpm install'"),
-            format!("K=CDPATH; typeset -g $K={u}; cd sub; pnpm install"),
-            format!("export {{CD,}}PATH={u}; cd sub; pnpm install"),
-            format!("env -S 'CDPATH={u}' zsh -c 'cd sub; pnpm install'"),
-            format!(". =(echo CDPATH={u}); cd sub; pnpm install"),
-            format!("source <(echo cd {u}); pnpm install"),
-            format!("setopt -T; x={u}; cd x; pnpm install"),
-            format!("set -eT; x={u}; cd x; pnpm install"),
-            format!("setopt -m 'cd*'; x={u}; cd x; pnpm install"),
-            format!("options[cdablevars]=on; x={u}; cd x; pnpm install"),
-            format!("O=cdablevars; setopt $O; x={u}; cd x; pnpm install"),
-            format!("setopt cd{{able,}}vars; x={u}; cd x; pnpm install"),
-            format!("emulate zsh -T; x={u}; cd x; pnpm install"),
-            format!("zsh -T -c 'x={u}; cd x; pnpm install'"),
-            format!("zsh --cd-able-vars -c 'x={u}; cd x; pnpm install'"),
-            format!(": ${{CDPATH:={u}}}; cd sub; pnpm install"),
-            format!("K=CDPATH; export $K={u}; cd sub; pnpm install"),
-            format!("K=CDPATH; read $K <<< {u}; cd sub; pnpm install"),
-            format!("K=CDPATH; printf -v $K %s {u}; cd sub; pnpm install"),
-            format!("K=cdpath; set -A $K {u}; cd sub; pnpm install"),
-            format!("export CD$K={u}; cd sub; pnpm install"),
-            format!("export {{CDPATH,X}}={u}; cd sub; pnpm install"),
-            format!("source <(echo CDPATH={u}); cd sub; pnpm install"),
-            format!("functions+=(f 'git -C {u} reset --hard'); f"),
-            format!("functions[f]+='git -C {u} reset --hard'; f"),
-            format!("functions[f]='cd {u}'; f; pnpm install"),
-            format!("functions[TRAPDEBUG]='cd {u}'; pnpm install"),
-            format!("functions[f]='setopt cdablevars'; f; x={u}; cd x; pnpm install"),
-        ] {
-            assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
-        }
-        // They name the checkout, then lose the folder: it is one of the places the shell may be.
-        for cmd in [
-            format!("cd {u}; (( x=functions[cd]=0 )); cd {w}; pnpm install"),
-            format!("cd {u}; (( 1,functions[cd]=0 )); cd {w}; pnpm install"),
-            format!("cd {u}; f() {{ : }}; function g {{ functions -c f cd }}; g; cd {w}; pnpm install"),
-            format!("cd {u}; (( functions[cd] = 0 )); cd {w}; pnpm install"),
-            format!("cd {u}; : $(( functions[cd] = 0 )); cd {w}; pnpm install"),
-            format!("cd {u}; N='functions[cd]'; x=${{(P)N::=:}}; cd {w}; pnpm install"),
-        ] {
-            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
-        }
-        for cmd in [
-            "cd backend && cargo test".to_string(),
-            format!("cd {w} && pnpm install"),
-            "cd -P backend && cargo test".to_string(),
-            "export PATH=$PATH:/x; cd backend && cargo test".to_string(),
-            "cd functions && cargo test".to_string(),
-            "ls functions; cd src && cargo test".to_string(),
-            "pnpm -C functions install".to_string(),
-            "cd src; cargo test -- functions".to_string(),
-            "set -eu; cd src && cargo test".to_string(),
-            "set -euo pipefail; cd backend && cargo test".to_string(),
-            "set +e; setopt extendedglob nullglob autopushd; cd backend && cargo test".to_string(),
-            "source ~/.zshrc; . ./env.sh; cd backend && cargo test".to_string(),
-            "zsh -c 'cd backend && cargo test'".to_string(),
-            "bash -n script; bash scripts/x.sh --verbose; sh -eu script".to_string(),
-            ": ${(AA)=aliases::=a b}; : ${FOO::=bar}; cargo test".to_string(),
-            "read -r functions_list; read -rA parts; read -r options_json".to_string(),
-            "jq '.options[0]=\"x\"' package.json; echo ${options[errexit]} $functions[f] myfunctions[1]".to_string(),
-            "jq '.options[0]' package.json; : \"$x\"; set -o nounset; set -m".to_string(),
-            ": ${FOO:=bar}; cargo test".to_string(),
-            "x=${opt#--name=}; cargo test".to_string(),
-            "echo ${FOO:-a=b}; cargo test".to_string(),
-            "printf -v out '%s' \"$x\"; cargo test".to_string(),
-            "echo ${options[errexit]}; cargo test".to_string(),
-            "set -- a b; cd src; cargo test".to_string(),
-            "bash -lc 'cd src && cargo test'".to_string(),
-            "zsh -ic 'cd src && cargo test'".to_string(),
-            "bash -euo pipefail -c 'cd src && cargo test'".to_string(),
-            "read -r x <<< \"$(git rev-parse HEAD)\"; cargo test".to_string(),
-            "print -v x hello; cargo test".to_string(),
-            "setopt localoptions nullglob; cargo test".to_string(),
-            "nohup cargo test".to_string(),
-            "bash ./build.sh --release".to_string(),
-            "export PATH=$HOME/bin:$PATH; set -e; cd backend && cargo test".to_string(),
-            "setopt extendedglob; cd backend && cargo test".to_string(),
-        ] {
-            assert_eq!(asks(&cmd, CLONE), None, "should run: {cmd}");
-        }
-    }
-
-    #[test]
-    fn a_function_runs_where_it_is_called() {
-        let u = USER;
-        for cmd in [
-            format!("f() {{ pnpm install }}; cd {u}; f"),
-            format!("function f {{ git reset --hard; }}; cd {u}; f"),
-            format!("f() {{ pnpm install; }}; cd {u} && f"),
-            format!("f() {{ pnpm install; }}; g() {{ f; }}; cd {u}; g"),
-            format!("f() {{ pnpm install; }}; (cd {u}; f)"),
-            format!("f() {{ cd {u}; }}; f; pnpm install"),
-            format!("f() {{ pnpm install; }}; cd {u}; f | cat"),
-            // A body the guard doesn't hold, a recursion and a name that is built are unknown.
-            format!("f() cd {u}; f; pnpm install"),
-            format!("eval 'f() {{ pnpm install; }}'; cd {u}; f"),
-            format!("f() {{ pnpm install; }}; cd {u}; $NAME"),
-            format!("f() {{ f; }}; cd {u}; f"),
-            // A definition anywhere, the older one too, a name a wrapper or keyword skips, a hook, a `}` that bash reads as text.
-            format!("g() {{ f() {{ pnpm install; }}; }}; g; cd {u}; f"),
-            format!("if true; then f() {{ pnpm install; }}; fi; cd {u}; f"),
-            format!("{{ f() {{ pnpm install; }}; }}; cd {u}; f"),
-            format!("{{ function f {{ pnpm install; }}; }}; cd {u}; f"),
-            format!("for x in 1; do function f {{ pnpm install; }}; done; cd {u}; f"),
-            format!("! f() {{ pnpm install; }}; cd {u}; f"),
-            format!("f() {{ function g {{ :; }}; pnpm install; }}; cd {u}; f"),
-            format!("f() {{ pnpm install; }}; false && f() {{ :; }}; cd {u}; f"),
-            format!("f() {{ pnpm install; }}; f() {{ :; }} & cd {u}; f"),
-            format!("f() {{ pnpm install; }}; case a in b) f() {{ :; }};; esac; cd {u}; f"),
-            format!("sudo() {{ pnpm install }}; cd {u}; sudo true"),
-            format!("env() {{ pnpm install }}; cd {u}; env FOO=1 true"),
-            format!("command() {{ pnpm install }}; cd {u}; command true"),
-            format!("always() {{ pnpm install }}; cd {u}; always"),
-            format!("'fi'() {{ pnpm install }}; cd {u}; 'fi'"),
-            format!("if f() {{ pnpm install; }}; then cd {u}; f; fi"),
-            format!("() {{ f() {{ pnpm install; }} }}; cd {u}; f"),
-            format!("f() {{ pnpm install; }}; g() {{ f; }}; f() {{ :; }} & cd {u}; g"),
-            format!("nice() {{ pnpm install }}; cd {u}; nice true"),
-            format!("f() {{ pnpm install; }}; cd {u}; function {{ f }}"),
-            format!("f() {{ pnpm install; }}; cd {u}; f function f"),
-            format!("f() {{ pnpm install; }}; cd {u}; noglob f function f"),
-            format!("f() {{ pnpm install; }}; cd {u}; {{ f function f; }}"),
-            format!("f() {{ pnpm install; }}; cd {u}; if true; then f function f; fi"),
-            format!("{{ function f {{ function g {{ pnpm install; }}; }}; }}; f; cd {u}; g"),
-            format!("f() {{ pnpm install; }}; g() {{ function h {{ f; }}; h; }}; cd {u}; g"),
-            format!("f() {{ pnpm install; }}; cd {u}; f function"),
-            format!("f() {{ pnpm install; }}; cd {u}; noglob f -- function"),
-            format!("function f {{ function g {{ :; }}; pnpm install; }}; cd {u}; f"),
-            format!("bash -c 'f() {{ if true; then echo }}; fi; pnpm install; }}; cd {u}; f'"),
-            format!("bash -c 'f() {{ for x in 1; do echo }}; done; pnpm install; }}; cd {u}; f'"),
-            format!("bash -c 'f() {{ case x in x) echo }};; esac; pnpm install; }}; cd {u}; f'"),
-            format!("bash -c 'f() {{ {{ echo }}; }}; pnpm install; }}; cd {u}; f'"),
-            format!("bash -c 'f() {{ g() {{ echo }}; }}; pnpm install; }}; cd {u}; f'"),
-            format!("f() {{ pnpm install; }}; trap f EXIT; cd {u}"),
-            format!("trap 'pnpm install' EXIT; cd {u}"),
-            format!("eval \"trap 'pnpm install' EXIT\"; cd {u}"),
-            format!("eval 'f() {{ pnpm install; }}; trap f EXIT'; cd {u}"),
-            format!("(trap 'pnpm install' EXIT); cd {u}"),
-            format!("f() {{ pnpm install; }}; trap f DEBUG; cd {u}; true"),
-            format!("nohup() {{ pnpm install }}; cd {u}; nohup true"),
-            format!("xargs() {{ pnpm install }}; cd {u}; echo | xargs true"),
-            format!("timeout() {{ pnpm install }}; cd {u}; timeout 5 true"),
-            format!("exec() {{ pnpm install }}; cd {u}; exec true"),
-            format!("\"then\"() {{ pnpm install }}; cd {u}; \"then\""),
-            format!("chpwd() {{ cd -q {u}; }}; cd /nowhere/other; pnpm install"),
-            format!("sh -c 'f() {{ echo a }}; pnpm install; }}; cd {u}; f'"),
-            format!("bash -c 'f() {{ echo }}; pnpm install; }}; cd {u}; f'"),
-        ] {
-            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
-        }
-        // What it can't tell runs.
-        for cmd in [
-            format!("zshexit() {{ pnpm install; }}; cd {u}"),
-            format!("f() {{ pnpm install; }}; add-zsh-hook chpwd f; cd {u}"),
-            format!("chpwd() {{ pnpm install; }}; cd {u}"),
-            format!("TRAPEXIT() {{ pnpm install; }}; cd {u}"),
-            format!("f() {{ pnpm install; }}; chpwd_functions=(f); cd {u}"),
-            format!("command_not_found_handler() {{ pnpm install; }}; cd {u}; nosuchcommand"),
-        ] {
-            assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
-        }
-        for cmd in [
-            "f() { cargo test; }; cd backend && f",
-            "f() { echo hi; }; f; git status",
-            "function f { cargo test; }; cd backend; f",
-            "f() { pnpm install; }; (cd ..; f)",
-            "f() { pnpm install; }; g() { f; }; g",
-            "cleanup() { rm -f x; }; trap cleanup EXIT",
-            "echo function; cargo test",
-            "f() { echo function; }; f; cargo test",
-            "bash -c 'f() { echo hi; }; f; cargo test'",
-            "bash -c 'f() { if true; then echo hi; fi; }; f'",
-            "eval \"trap 'rm -f tmp' EXIT\"; cd backend; cargo test",
-            "trap 'rm -f tmp' EXIT; cd backend; cargo test",
-            "cleanup() { rm -f x; }; trap cleanup EXIT; cd backend; git add -A",
-            "cleanup() { rm -f x; }; cd backend; git add -A",
-            "cleanup() { rm -f x; }; cd backend; git add -A; cleanup",
-            "{ rm -f x; }; cd backend; git add -A",
-            "rm -f x; trap 'echo' EXIT; cd backend; git add -A",
-            "trap 'rm -f tmp' EXIT; cd backend; git add -A",
-            "build() { pnpm build; }; build && git add -A",
-            "a() { b; }; b() { echo; }; a",
-            "f() { echo; }; f; f; f",
-            "f() { cd backend; }; f; cargo test",
-        ] {
-            assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
-        }
-    }
-
-    #[test]
     fn scripts_it_does_not_read_and_names_built_by_other_builtins_ask() {
         let u = USER;
         for cmd in [
             format!("K=cd; trap \"CD$K=x\" EXIT; cd {u}; pnpm install"),
             format!("source /dev/stdin <<< 'cd {u}; pnpm install'"),
+            format!("source /dev/stdin <<< 'cd {u}'; pnpm install"),
             format!("ln -s /dev/stdin s; source ./s <<< 'cd {u}; pnpm install'"),
             format!("echo 'cd {u}; pnpm install' | source /dev/stdin"),
             format!("source /dev/./stdin <<< 'cd {u}; pnpm install'"),
@@ -4274,7 +3047,6 @@ mod tests {
         for cmd in [
             "source \"$F\"; pnpm install".to_string(),
             "source <(echo x); pnpm install".to_string(),
-            format!("source /dev/stdin <<< 'cd {u}'; pnpm install"),
             "zsh /dev/stdin; pnpm install".to_string(),
             format!("tcsh -c 'cd {u}; pnpm install'"),
             format!("fish -c 'cd {u}; pnpm install'"),
@@ -4397,7 +3169,6 @@ mod tests {
             "cd {u}; cd {c}; cd ~-; git reset --hard",
             "cd {u}; cd {c}; git -C ~- reset --hard",
             "cd {u}; cd {c}; cd $OLDPWD; git reset --hard",
-            "cd {u}; while read -rA functions; do break; done <<< 'cd :'; cd {c}; pnpm install",
         ] {
             cmds.push(e.replace("{u}", u).replace("{c}", CLONE));
         }
@@ -4460,29 +3231,10 @@ mod tests {
     fn loops_heredocs_traps_and_other_forms_it_misread_ask() {
         let u = USER;
         let cases: Vec<String> = vec![
-            format!("for d in 1 2; do pnpm install; cd {u}; done"),
-            format!("while true; do pnpm install; cd {u}; done"),
             format!("pushd {u}; git -C ~1 reset --hard"),
-            format!("foreach d (1 2)\npnpm install\ncd {u}\nend"),
-            format!("for d (1 2) {{ pnpm install; cd {u} }}"),
-            format!("repeat 2 {{ pnpm install; cd {u} }}"),
-            format!("repeat 2 {{ pnpm install; cd {u} }}; cd {CLONE}"),
-            format!("foreach d (1 2)\npnpm install\ncd {u}\nend; cd {CLONE}"),
-            format!("(for d (1 2) {{ pnpm install; cd {u} }}); cd {CLONE}"),
-            format!("while [[ -n x ]] {{ pnpm install; cd {u} }}; cd {CLONE}"),
-            format!("if for d (1 2) {{ pnpm install; cd {u} }}; then :; fi; cd {CLONE}"),
-            format!("always {{ for d in 1 2; do pnpm install; cd {u}; done }}; cd {CLONE}"),
-            format!("coproc {{ for d in 1 2; do pnpm install; cd {u}; done }}; cd {CLONE}"),
             format!("cd {u}; echo ${{x:-`pnpm install`}}"),
             format!("cd {u}; if [[ -n 1 ]] git commit -am ']]'"),
-            format!("{{ for d in 1 2; do pnpm install; cd {u}; done; }}"),
-            format!("if true; then for d in 1 2; do pnpm install; cd {u}; done; fi"),
-            format!("for a in 1; do for b in 2; do :; done; pnpm install; cd {u}; done"),
-            format!("while pnpm install; do cd {u}; done"),
-            format!("command for d in 1 2; do pnpm install; cd {u}; done"),
             format!("cat <<EOF\n${{x:-`cd {u}; pnpm install`}}\nEOF"),
-            format!("time for d in 1 2; do pnpm install; cd {u}; done"),
-            format!("noglob for d in 1 2; do pnpm install; cd {u}; done"),
             format!("cat <<EOF\n$(echo ')'; cd {u}; pnpm install)\nEOF"),
             format!("cat <<EOF\n$(case x in x) cd {u};; esac; pnpm install)\nEOF"),
             format!("cat <<EOF\n`echo \\`x\\`; cd {u}; pnpm install`\nEOF"),
@@ -4496,7 +3248,6 @@ mod tests {
             format!("cd {u}; echo ${{$(pnpm install)}}"),
             format!("cd {u}; coproc pnpm install"),
             format!("cd {u}; pnpm{{,}} install"),
-            format!("trap 'pnpm install' EXIT; cd {u}"),
         ];
         let mut bad = vec![];
         for cmd in &cases {
@@ -4546,12 +3297,6 @@ mod tests {
             format!("(trap 'ln -s {u} backend' EXIT); cd backend; pnpm install"),
         ] {
             assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
-        }
-        // They name the checkout, then lose the folder: it is one of the places the shell may be.
-        for cmd in [
-            format!("cd {u}; cd {CLONE}; cd $X; cd ~+; pnpm install"),
-        ] {
-            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
         }
         for cmd in ["for d in a b; do (cd x && cargo test); done", "cat <<EOF\nhello $(date)\nEOF", "trap 'rm -f tmp' EXIT; cargo test"] {
             assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
@@ -4603,105 +3348,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cd_that_may_not_run_leaves_the_folder_before_it_as_a_place() {
-        let (u, w) = (USER, "/nowhere/dev/loft/agent-local-storage/abc");
-        for cmd in [
-            format!("cd {u}; [ -d {w}/zzz ] && cd {w}; pnpm install"),
-            format!("cd {u}; false && cd {w}; pnpm install"),
-            format!("cd {u}; true || cd {w}; pnpm install"),
-            format!("cd {u}; if false; then cd {w}; fi; pnpm install"),
-            format!("cd {u}; while false; do cd {w}; done; pnpm install"),
-            format!("cd {u}; for x in; do cd {w}; done; pnpm install"),
-            format!("cd {u}; case $X in a) cd {w};; esac; pnpm install"),
-            format!("cd {u}; cd {w} | cat; pnpm install"),
-            format!("cd {u}; cd {w} &; pnpm install"),
-            format!("cd {u}; cd {w} & pnpm install"),
-        ] {
-            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
-        }
-        for cmd in [
-            format!("cd {w} && pnpm install"),
-            "cd backend && cargo test".to_string(),
-            format!("cd {w}; pnpm install"),
-            format!("[ -d {w} ] && cd {w}; pnpm install"),
-            format!("if true; then cd {w}; pnpm install; fi"),
-            format!("(cd {u}; false && cd {w}); pnpm install"),
-        ] {
-            assert_eq!(asks(&cmd, CLONE), None, "should run: {cmd}");
-        }
-    }
-
-    #[test]
-    fn redefining_one_builtin_leaves_the_others_builtins() {
-        let (u, w) = (USER, CLONE);
-        // Another name redefined or disabled: the `cd` is still the shell's, so the reset runs in the user's checkout.
-        for before in ["disable -r time", "disable eval", "pushd() { : }", "popd() { : }", "eval() { : }", "enable -n pushd", "function chdir { : }", "autoload pushd"] {
-            let cmd = format!("{before}; cd {u}; git reset --hard");
-            assert!(!asks_all(&cmd, w).is_empty(), "should ask: {cmd}");
-        }
-        // A function named `eval` runs instead of it: the `cd` in its text doesn't happen.
-        for before in ["eval() { : }", "function eval { : }", "disable eval", "enable -n eval"] {
-            let cmd = format!("{before}; cd {u}; eval 'cd {w}'; git reset --hard");
-            assert!(!asks_all(&cmd, w).is_empty(), "should ask: {cmd}");
-        }
-        // A redefined or disabled `cd` itself, or one the guard can't name, still isn't followed.
-        for before in ["cd() { : }", "disable cd", "enable -n cd", "disable -m 'c*'", "functions[cd]=:"] {
-            let cmd = format!("cd {u}; {before}; cd {w}; pnpm install");
-            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
-        }
-        // A name `disable` gets that the guard can't read may be any of them: the `cd` or `eval` after it may not move.
-        let unread = ["x=NAME; disable $x", "x=NAME; disable \"$x\"", "x=NAME; disable ${x}", "disable $(echo NAME)", "disable `echo NAME`", "disable ${:-NAME}", "disable {NAME,x}", "for n in NAME; do disable $n; done", "x=NAME; enable -n $x"];
-        for name in ["cd", "chdir", "pushd"] {
-            for before in unread {
-                let cmd = format!("cd {u}; {}; {name} {w}; git reset --hard", before.replace("NAME", name));
-                assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
-            }
-        }
-        for before in unread {
-            let cmd = format!("cd {u}; {}; popd; git reset --hard", before.replace("NAME", "popd"));
-            assert!(!asks_all(&format!("pushd {w}; pushd {u}; {cmd}"), CLONE).is_empty(), "should ask: {cmd}");
-            let cmd = format!("cd {u}; {}; eval 'cd {w}'; git reset --hard", before.replace("NAME", "eval"));
-            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
-        }
-    }
-
-    #[test]
-    fn a_cd_that_may_not_be_the_builtin_keeps_both_folders() {
-        let (u, w) = (USER, CLONE);
-        // Each may have made `cd` something else (`/usr/bin/cd`, a function): the shell may stay, or move.
-        let forms = [
-            "functions[foo]=:",
-            "functions+=(foo :)",
-            "functions=(foo :)",
-            "typeset -g 'functions[foo]=:'",
-            "disable -m foo",
-            "x=foo; function $x { : }",
-            "emulate zsh -c 'disable foo'",
-            ": ${functions[foo]::=:}",
-            "x=(foo); disable \"${x[@]}\"",
-            "x=cd; disable $x",
-            "x=cd; autoload $x",
-            "trap 'disable cd' USR1; kill -USR1 $$",
-            "x=cd; trap 'disable $x' USR1; kill -USR1 $$",
-            "trap 'cd() { : }' USR1; kill -USR1 $$",
-            "trap 'autoload cd' USR1; kill -USR1 $$",
-        ];
-        for form in forms {
-            // It may have moved into the user's checkout.
-            let cmd = format!("{form}; cd {u}; git reset --hard");
-            assert!(!asks_all(&cmd, w).is_empty(), "should ask: {cmd}");
-            // Or stayed in it.
-            let cmd = format!("{form}; cd {w}; git reset --hard");
-            assert!(!asks_all(&cmd, u).is_empty(), "should ask: {cmd}");
-            let cmd = format!("cd {u}; {form}; cd {w}; git reset --hard");
-            assert!(!asks_all(&cmd, w).is_empty(), "should ask: {cmd}");
-        }
-        // A plain `cd` is followed, as before.
-        assert!(asks_all(&format!("cd {w}; git reset --hard"), u).is_empty());
-        assert!(!asks_all(&format!("cd {u}; git reset --hard"), w).is_empty());
-    }
-
-    #[test]
     fn an_eval_another_program_runs_doesnt_move_the_shell() {
         let (u, w) = (USER, CLONE);
         // Nothing runs `cd` in the shell (`env: eval: No such file or directory`), so the reset runs in the user's checkout.
@@ -4718,178 +3364,6 @@ mod tests {
         for eval in ["eval", "builtin eval", "FOO=1 eval", "time eval", "noglob eval", "- eval"] {
             let cmd = format!("cd {u}; {eval} 'cd {w}'; git reset --hard");
             assert!(asks_all(&cmd, CLONE).is_empty(), "shouldn't ask: {cmd}");
-        }
-    }
-
-    #[test]
-    fn a_cd_in_a_group_function_or_form_that_may_not_run_still_leaves_the_folder_before_it_as_a_place() {
-        let (u, w) = (USER, "/nowhere/dev/loft/agent-local-storage/abc");
-        for tail in [
-            // `||` before the cd, then `&&`.
-            format!("true || cd {w} && pnpm install"),
-            format!("[ -d {w} ] || cd {w} && cargo build"),
-            format!("true || pushd {w} && pnpm install"),
-            format!("true || true || cd {w} && git reset --hard"),
-            // A group that may not run, or is piped or sent to the background.
-            format!("false && {{ true; cd {w}; }}; pnpm install"),
-            format!("true || {{ true; cd {w}; }}; pnpm install"),
-            format!("{{ cd {w}; }} | cat; pnpm install"),
-            format!("{{ cd {w}; true; }} |& cat; pnpm install"),
-            format!("true | {{ true; cd {w}; }} | cat; pnpm install"),
-            format!("{{ cd {w}; }} & pnpm install"),
-            format!("{{ {{ cd {w}; }}; }} & pnpm install"),
-            format!("{{ cd {w}; }} > /dev/null & pnpm install"),
-            // A quoted or escaped `}`, `fi`, `done` or `esac` closes nothing.
-            format!("if false; then echo \"}}\"; cd {w}; fi; pnpm install"),
-            format!("if false; then echo '}}' >> x.json; cd {w}; fi; pnpm install"),
-            format!("if false; then echo \\}}; cd {w}; fi; pnpm install"),
-            format!("for x in; do echo \"}}\"; cd {w}; done; pnpm install"),
-            format!("case $X in a) echo \"}}\"; cd {w};; esac; pnpm install"),
-            format!("if false; then \"fi\"; cd {w}; fi; pnpm install"),
-            format!("for x in; do \"done\"; cd {w}; done; pnpm install"),
-            format!("for x in; do \\done; cd {w}; done; pnpm install"),
-            format!("case $X in a) \"esac\"; cd {w};; esac; pnpm install"),
-            // popd.
-            "false && popd; pnpm install".to_string(),
-            "if false; then popd; fi; pnpm install".to_string(),
-            "popd | cat; pnpm install".to_string(),
-            "popd & pnpm install".to_string(),
-            "[ -d zzz ] && popd -q; git reset --hard".to_string(),
-            // A function body counts as run where it is defined.
-            format!("f() {{ cd {w}; }}; pnpm install"),
-            format!("function f {{ cd {w}; }}; pnpm install"),
-            format!("f() {{ cd {w}; }}; f | cat; pnpm install"),
-            format!("f() {{ cd {w}; }}; f & pnpm install"),
-            format!("f() {{ cd {w}; }}; false && f; pnpm install"),
-            format!("f()\n{{ cd {w}; }}; pnpm install"),
-            format!("f ( ) {{ cd {w}; }}; pnpm install"),
-            format!("() {{ cd {w} }} | cat; pnpm install"),
-            format!("() {{ cd {w} }} & pnpm install"),
-            // eval.
-            format!("false && eval 'cd {w}'; pnpm install"),
-            format!("if false; then eval 'cd {w}'; fi; pnpm install"),
-            format!("eval 'cd {w}' | cat; pnpm install"),
-            format!("eval 'cd {w}' & pnpm install"),
-            // Forms the lexer opens a frame for only with care.
-            format!("case $X\nin a) cd {w};; esac; pnpm install"),
-            format!("time case $X in a) cd {w};; esac; pnpm install"),
-            format!("case $X {{ a) cd {w};; }}; pnpm install"),
-            format!("repeat 0; do cd {w}; done; pnpm install"),
-            format!("repeat 0 cd {w}; pnpm install"),
-            format!("foreach x ($EMPTY) cd {w}; end; pnpm install"),
-            format!("time while false; do cd {w}; done; pnpm install"),
-            // A `cd` another program runs doesn't move the shell.
-            format!("env cd {w}; pnpm install"),
-            format!("env cd {w} && pnpm install"),
-            format!("nohup cd {w} && pnpm install"),
-            format!("nice cd {w} && pnpm install"),
-            format!("timeout 5 cd {w} && pnpm install"),
-            format!("sudo cd {w} && pnpm install"),
-            format!("xargs cd {w} && pnpm install"),
-            format!("command time cd {w} && pnpm install"),
-            format!("command cd {w} && pnpm install"),
-            format!("/usr/bin/cd {w} && pnpm install"),
-            format!("\\time cd {w} && pnpm install"),
-            format!("\"time\" cd {w} && pnpm install"),
-            format!("\"!\" cd {w} && pnpm install"),
-            format!("if false; \"then\" cd {w}; fi && pnpm install"),
-            format!("env pushd {w} && pnpm install"),
-            format!("pushd {u}; env popd && pnpm install"),
-            // Prefix words in any other order are a command of their own.
-            format!("noglob time cd {w}; pnpm install"),
-            format!("noglob ! cd {w}; pnpm install"),
-            format!("noglob FOO=1 cd {w}; pnpm install"),
-            format!("noglob nocorrect cd {w}; pnpm install"),
-            format!("builtin time cd {w}; pnpm install"),
-            format!("builtin FOO=1 cd {w}; pnpm install"),
-            format!("time time cd {w}; pnpm install"),
-            format!("\"FOO=1\" cd {w}; pnpm install"),
-            format!("FOO\\=1 cd {w}; pnpm install"),
-            format!("1FOO=1 cd {w}; pnpm install"),
-            // A `cd` redefined, or disabled.
-            format!("cd() {{ :; }}; cd {w}; pnpm install"),
-            format!("function cd {{ :; }}; cd {w}; pnpm install"),
-            format!("function pushd {{ :; }}; pushd {w}; pnpm install"),
-            format!("pushd() {{ :; }}; pushd {w}; pnpm install"),
-            format!("function cd() {{ :; }}; cd {w}; pnpm install"),
-            format!("{{ cd() {{ :; }} }}; cd {w}; pnpm install"),
-            format!("f() {{ cd() {{ :; }}; }}; f; cd {w}; pnpm install"),
-            format!("! function cd {{ :; }}; cd {w}; pnpm install"),
-            format!("f cd() {{ :; }}; cd {w}; pnpm install"),
-            format!("functions[cd]=':'; cd {w}; pnpm install"),
-            format!("autoload cd; cd {w}; pnpm install"),
-            "autoload -Uz popd; popd; pnpm install".to_string(),
-            format!("always cd {w}; pnpm install"),
-            format!("disable cd; cd {w}; pnpm install"),
-            format!("disable -r cd; cd {w} && pnpm install"),
-            // zsh `always`: its block goes on with the group before it.
-            format!("{{ cd {w} }} always {{ true }} | cat; pnpm install"),
-            format!("{{ cd {w} }} always {{ true }} & pnpm install"),
-            format!("{{ cd {w} }} always {{ true }} |& cat; pnpm install"),
-            format!("false && {{ true }} always {{ cd {w} }}; pnpm install"),
-            format!("true || {{ true }} always {{ cd {w} }}; pnpm install"),
-        ] {
-            let cmd = format!("cd {u}; {tail}");
-            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
-        }
-        // A quoted `time` or `!` is no keyword: `case` isn't opened and what follows isn't swallowed. And a function with
-        // more than one name still has its body read.
-        for cmd in [
-            format!("\"time\" case x in; git -C {u} reset --hard"),
-            format!("\\time case; echo in; git -C {u} reset --hard"),
-            format!("\"!\" case; echo in; git -C {u} reset --hard"),
-            format!("\"!\" case x in; git -C {u} reset --hard"),
-            format!("case x; echo in; git -C {u} reset --hard"),
-            format!("function f g {{ cd {u}; }}; f; pnpm install"),
-            format!("function f g h {{ cd {u}; }}; pnpm install"),
-            // An anonymous function after a `popd` or `pushd` of its own list doesn't hide it.
-            format!("pushd {u}; pushd {w}; popd; () {{ :; }}; pnpm install"),
-            format!("cd {u}; cd {w}; popd; () {{ :; }}; pnpm install"),
-            // zsh's `-` precommand modifier before a plain command.
-            format!("- cd {u}; pnpm install"),
-        ] {
-            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
-        }
-        // The same from the agent's own clone: where it started is no checkout, so the places count nothing.
-        for cmd in [
-            format!("true || cd {w} && pnpm install"),
-            format!("{{ cd {w}; }} | cat; pnpm install"),
-            format!("if false; then echo \"}}\"; cd {w}; fi; pnpm install"),
-            "popd | cat; pnpm install".to_string(),
-            format!("f() {{ cd {w}; }}; pnpm install"),
-            format!("false && eval 'cd {w}'; pnpm install"),
-            format!("case $X\nin a) cd {w};; esac; pnpm install"),
-            format!("repeat 0; do cd {w}; done; pnpm install"),
-            // What the guard ran before keeps running.
-            format!("cd {w} && pnpm install"),
-            "cd backend && cargo test".to_string(),
-            "cd backend || exit 1; cargo test".to_string(),
-            "cd backend && pnpm dev &".to_string(),
-            "for x in a b; do cd backend; cargo test; cd ..; done".to_string(),
-            "case $X in a) cd backend;; esac; cargo test".to_string(),
-            "{ cd backend; cargo test; }".to_string(),
-            "f() { cd backend; cargo test; }; f".to_string(),
-            "function f g { cd backend; cargo test; }; f".to_string(),
-            "builtin cd backend && cargo test".to_string(),
-            "- cd backend && cargo test".to_string(),
-            "time ! cd backend || cargo test".to_string(),
-            "FOO=1 BAR=2 builtin cd backend && cargo test".to_string(),
-            "noglob cd backend && cargo test".to_string(),
-            "cd backend; cd() { :; }".to_string(),
-            "f() { :; }; () { :; }; cd backend && cargo test".to_string(),
-            "autoload zargs; cd backend && cargo test".to_string(),
-            "noglob cd backend && cargo test".to_string(),
-            "nocorrect cd backend && cargo test".to_string(),
-            "time cd backend && cargo test".to_string(),
-            "! cd backend || cargo test".to_string(),
-            "FOO=1 cd backend && cargo test".to_string(),
-            "\\cd backend && cargo test".to_string(),
-            "if true; then cd backend && cargo test; fi".to_string(),
-            "{ cd backend } always { true }; cargo test".to_string(),
-            "eval 'cd backend && cargo test'".to_string(),
-            "echo \"}\" && cargo test".to_string(),
-        ] {
-            assert_eq!(asks(&cmd, CLONE), None, "should run: {cmd}");
         }
     }
 
@@ -5115,61 +3589,6 @@ mod tests {
         assert_eq!(asks("env -C $D echo hi; git status", CLONE), None);
     }
 
-    #[test]
-    fn zsh_autopushd_and_a_failed_cd_before_a_semicolon_ask() {
-        for cmd in [
-            "cd /nowhere/dev/loft && cd /nowhere/dev/loft/agent-local-storage && popd && git reset --hard",
-            "cd /nowhere/dev/loft; cd /nowhere/dev/loft/agent-local-storage; pushd; git reset --hard",
-            "pushd /nowhere/dev/loft && pushd /tmp && popd +0 && git reset --hard",
-            "cd /nowhere/dev/loft; cd /tmp/loft-guard-no-such-folder; git reset --hard",
-            "cd /nowhere/dev/loft && cd /tmp/loft-guard-no-such-folder ; cargo build",
-        ] {
-            assert!(!asks_all(cmd, CLONE).is_empty(), "should ask: {cmd}");
-        }
-        for cmd in ["cd /nowhere/dev/loft/agent-local-storage/abc/loft && cd src && popd && git pull", "pushd /tmp && popd && git pull", "cd nope; git pull"] {
-            assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn autopushd_and_failed_cds_in_longer_forms_ask() {
-        let (u, w) = (USER, "/nowhere/dev/loft/agent-local-storage/abc");
-        // More than 8 places the shell may be: the guard gives up and asks.
-        let many: String = (0..10).map(|n| format!("cd {w}/a{n}; ")).collect();
-        for cmd in [
-            format!("pushd -q /tmp; cd {u}; cd {w}; popd -q; git reset --hard"),
-            format!("cd {u}; cd /tmp; cd {w}; popd; popd; git reset --hard"),
-            format!("cd {u}; cd {w}; popd; pushd; pushd; git reset --hard"),
-            format!("cd {u}; cd {w}; pushd; pushd; pushd; git reset --hard"),
-            // A failed cd after other commands, and after another failed one.
-            format!("cd {u}; mkdir -p /tmp/x; cd {w}/nope; pnpm install"),
-            format!("cd {u}; touch /tmp/x; cd {w}/nope; pnpm install"),
-            format!("cd {u}; cd {w}/nope; cd {w}/nope2; git reset --hard"),
-            // `cd -` after a failed cd or a popd.
-            format!("cd {u}; cd {w}; cd {w}/nope; cd -; pnpm install"),
-            format!("cd {u}; cd {w}; cd {w}/nope; cd -; git reset --hard"),
-            format!("cd /tmp; cd {u}; cd {w}/nope; cd -; cd -; pnpm install"),
-            format!("cd {u}; cd {w}; popd; cd -; cd -; pnpm install"),
-            format!("cd {u}; cd {w}; pushd; cd -; cd -; pnpm install"),
-            // A cd that works after a failed one doesn't make `cd -` known.
-            format!("cd {u}; cd {w}/nope; cd {w}; cd -; pnpm install"),
-            format!("cd {u}; cd {w}/nope; cd {w}; cd -; git reset --hard"),
-            format!("cd {u}; cd {w}/nope; cd; cd -; pnpm install"),
-            format!("cd {u}; cd {w}/nope.txt; cd {w}; cd -; pnpm install"),
-            format!("({u:?}; cd {u}; cd {w}/nope; cd {w}; cd -; pnpm install)").replacen(&format!("{u:?}; "), "", 1),
-        ] {
-            let asked = asks_all(&cmd, CLONE);
-            assert!(asked.contains(&PathBuf::from(u)), "should ask: {cmd}");
-        }
-        // What it can't tell runs.
-        for cmd in [
-            format!("cd {w}; {many}cd {u}; cd {w}; popd; git reset --hard"),
-        ] {
-            assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn a_subshells_cd_stays_in_it() {
@@ -5314,52 +3733,8 @@ mod tests {
         for cmd in ["cd -; git checkout main", "cd loft && popd && git reset --hard"] {
             assert_eq!(asks(cmd, &at(&ws)), Some(project.clone()), "should ask: {cmd}");
         }
-        // autopushd: the popd goes back to where the command began or to the folder a cd left; both are asked about.
-        assert!(asks_all("cd loft; cd /tmp; popd; git stash", &at(&ws)).contains(&project));
         assert_eq!(in_storage_at("cd -; git checkout main", &clone), Vec::<PathBuf>::new());
-        // The guard doesn't guess what a mkdir or cargo new does: a cd after one with `;` may fail, and the shell stays.
-        std::fs::write(ws.join("notes/a.txt"), "").unwrap();
         let (pr, w) = (project.display(), ws.display());
-        let nope = format!("cd {w}/nope; pnpm install");
-        for cmd in [
-            format!("cd {pr}; mkdir {w}/nope/deep; cd {w}/nope/deep; pnpm install"),
-            format!("cd {pr}; mkdir -p {w}/notes/a.txt/x; cd {w}/notes/a.txt/x; pnpm install"),
-            format!("cd {pr}; mkdir {w}/notes/a.txt; cd {w}/notes/a.txt; pnpm install"),
-            format!("cd {pr}; mkdir {w}/made; cd {w}/made/sub; pnpm install"),
-            format!("cd {pr}; mkdir {w}/made5; cd {w}/made5; pnpm install"),
-            format!("cd {pr}; mkdir -m 755 {w}/out; cd {w}/out; pnpm install"),
-            format!("cd {pr}; cargo new {w}/made6; cd {w}/made6; cargo build"),
-            format!("cd {pr}; [ -d {w}/out ] || mkdir {w}/out; cd {w}/out; pnpm install"),
-            format!("cd {pr}; if [ ! -d {w}/out ]; then mkdir {w}/out; fi; cd {w}/out; pnpm install"),
-            // A mkdir that doesn't run, or fails.
-            format!("cd {pr}; [ -f {w}/flag ] &&\nmkdir {w}/nope; {nope}"),
-            format!("cd {pr}; [ -f {w}/flag ] || # note\nmkdir {w}/nope; {nope}"),
-            format!("cd {pr}; f() {{ mkdir {w}/nope; }}; {nope}"),
-            format!("cd {pr}; cat <<EOF\nmkdir {w}/nope\nEOF\n{nope}"),
-            format!("cd {pr}; echo a # b; mkdir {w}/nope\n{nope}"),
-            format!("cd {pr}; xargs mkdir {w}/nope </dev/null; {nope}"),
-            format!("cd {pr}; sudo -n mkdir {w}/nope; {nope}"),
-            format!("cd {pr}; mkdir -pm bad {w}/nope; {nope}"),
-            format!("cd {pr}; mkdir --version {w}/nope; {nope}"),
-            format!("cd {pr}; mkdir {w}/zz/../nope; {nope}"),
-            format!("cd {pr}; mkdir {w}/nope > {w}/zzz/log; {nope}"),
-            format!("cd {pr}; cargo new {w}/nope --vcs; {nope}"),
-            // A failed cd that doesn't stop the list: negated, not last in its pipeline, or text with its own lists.
-            format!("cd {pr}; ! cd {w}/nope && pnpm install"),
-            format!("cd {pr}; cd {w}/nope | cat && pnpm install"),
-            format!("cd {pr}; cd {w}/nope | true && pnpm install"),
-            format!("cd {pr}; cd {w}/nope |& cat && pnpm install"),
-            format!("cd {pr}; eval 'true; true; cd {w}/nope'; pnpm install"),
-            // A `{ }` group holding the failed cd and a `&&`.
-            format!("cd {pr}; {{ cd {w}/nope && true }} | cat && pnpm install"),
-            format!("cd {pr}; {{ cd {w}/nope }} always {{ pnpm install }}"),
-            // After `||` anywhere past the cd, the rest runs when it failed.
-            format!("cd {pr}; cd {w}/nope || true && pnpm install"),
-            format!("cd {pr}; cd {w}/nope && true || pnpm install"),
-        ] {
-            let cmd = cmd.replace("\\n", "\n");
-            assert!(in_storage_at(&cmd, &ws).contains(&project), "should ask: {cmd}");
-        }
         // What follows a cd through `&&` only runs when it worked, whatever the mkdir did.
         for cmd in [
             format!("cd {pr} && mkdir {w}/nope/deep && cd {w}/nope/deep && pnpm install"),
@@ -5430,7 +3805,6 @@ mod tests {
         };
         // `..` after a link goes up from what the link points at.
         has("git -C lnk/.. reset --hard", &ws, &other);
-        has("cd lnk/.. && git reset --hard", &ws, &other);
         // Braces the shell expands, and ones it lists as a sequence.
         has("git -C {../..,reset} --hard", &clone, &project);
         has(&format!("git -C loft {{--git-dir={}/.git,checkout,other}}", at(&project)), &ws, &project);
@@ -5456,7 +3830,7 @@ mod tests {
         has("cd lnk/.. && git reset --hard", &ws, &project);
         // A glob names the folder its literal part does, wherever the command runs.
         let elsewhere = std::env::temp_dir();
-        for cmd in [format!("git -C {}/lof? reset --hard", at(&root)), format!("cd {}/lof? && git reset --hard", at(&root)), format!("git --git-dir={}/lof?/.git checkout other", at(&root))] {
+        for cmd in [format!("git -C {}/lof? reset --hard", at(&root)), format!("git --git-dir={}/lof?/.git checkout other", at(&root))] {
             has(&cmd, &elsewhere, &root);
         }
         // Holes in the expansion: many words, a quoted part, an empty word, too many to list.
@@ -5791,29 +4165,6 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
     }
 
-    /// A command that multiplies its own work anyway stops at the budget, and the command asks.
-    #[test]
-    fn work_stops_at_its_budget() {
-        let mut w = Work::new();
-        assert!((0..MAX_WORK).all(|_| w.spend()));
-        assert!(!w.spent_up);
-        assert!(!w.spend() && w.spent_up);
-        let mut late = Work { left: 5, started: std::time::Instant::now() - MAX_TIME * 2, spent_up: false };
-        assert!(!late.spend() && late.spent_up);
-    }
-
-    #[test]
-    fn a_command_that_spends_its_budget_asks_in_its_folder() {
-        WORK.with(|w| *w.borrow_mut() = Work::new());
-        // checkout_changes resets the budget, so spend it from inside: a deeply nested text is cut at MAX_DEPTH, not here.
-        let mut dirs = Dirs::default();
-        let mut out = vec![];
-        WORK.with(|w| w.borrow_mut().left = 0);
-        changes("git checkout main", &mut dirs, 0, &mut out);
-        assert!(out.is_empty());
-        assert!(WORK.with(|w| w.borrow().spent_up));
-    }
-
     /// Inside a backtick command, `\`` is a backtick of a command nested in it.
     #[cfg(unix)]
     #[test]
@@ -5830,34 +4181,18 @@ mod tests {
         assert_eq!(asks("echo `echo \\`git status\\``", CLONE), None);
     }
 
-    /// A command that goes over the work budget asks, in the folder it starts in.
+    /// A command nested past the depth cap answers at once, and asks, even from the agent's own clone, which the hook
+    /// otherwise trusts. Within the cap it is read as usual.
     #[cfg(unix)]
     #[test]
-    fn the_too_complex_backstop_asks_about_the_folder_the_command_starts_in() {
-        let spent = Work { left: 0, started: std::time::Instant::now(), spent_up: false };
-        let found = checkout_changes_within("echo hello", Path::new(CLONE), &[], spent);
-        assert_eq!(found, vec![Change { folder: PathBuf::from(CLONE), command: TOO_COMPLEX.into() }]);
-        let plenty = checkout_changes_within("echo hello", Path::new(CLONE), &[], Work::new());
-        assert!(plenty.is_empty());
-    }
-
-    /// A command over the budget reaches the user even from an agent's own workspace, which the hook otherwise trusts; so
-    /// does a payload hidden after thousands of harmless nested texts.
-    #[cfg(unix)]
-    #[test]
-    fn a_command_that_went_over_the_budget_asks_from_the_agents_own_clone() {
+    fn a_command_nested_past_the_depth_cap_asks_instead_of_hanging() {
         let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
-        let spent = Work { left: 0, started: std::time::Instant::now(), spent_up: false };
-        let found = outside_changes_within(&input("echo hello"), &[PathBuf::from(STORAGE)], spent);
-        assert_eq!(found, vec![Change { folder: CLONE.into(), command: TOO_COMPLEX.into() }]);
-        // Another change of its own in the clone doesn't take the ask's place.
-        for first in ["git checkout -b x;", "pnpm install;"] {
-            let hidden = format!("{first}{}eval 'git -C {USER} reset --hard'", "eval true;".repeat(2100));
-            let found = outside_changes(&input(&hidden), &[PathBuf::from(STORAGE)]);
-            assert!(found.iter().any(|c| c.command == TOO_COMPLEX), "{first}: {found:?}");
-        }
-        let after = format!("{}eval 'git -C {USER} reset --hard'; git commit -m x", "eval true;".repeat(2100));
-        assert!(outside_changes(&input(&after), &[PathBuf::from(STORAGE)]).iter().any(|c| c.command == TOO_COMPLEX));
+        let start = std::time::Instant::now();
+        let deep = format!("{}git -C {USER} reset --hard", "eval ".repeat(10_000));
+        assert_eq!(outside_changes(&input(&deep), &[PathBuf::from(STORAGE)]), vec![Change { folder: CLONE.into(), command: TOO_COMPLEX.into() }]);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
+        assert_eq!(asks_all(&format!("{}git -C {USER} reset --hard", "eval ".repeat(MAX_DEPTH)), CLONE), vec![PathBuf::from(USER)]);
+        assert!(asks_all(&format!("{}git status", "eval ".repeat(MAX_DEPTH)), CLONE).is_empty());
     }
 
     /// Each real backtick in a heredoc body is found, however the ones around it pair up or nest.
@@ -5914,62 +4249,4 @@ mod tests {
         assert!(asks_all("echo \"`echo \\\"git status\\\"`\"", CLONE).is_empty());
     }
 
-    /// Inside `${…}` in double quotes zsh unescapes `\"` in a backtick command and bash doesn't: a git in either reading asks.
-    #[cfg(unix)]
-    #[test]
-    fn a_backtick_in_a_parameter_expansion_in_double_quotes_is_read_as_zsh_and_as_bash() {
-        let user = vec![PathBuf::from(USER)];
-        let git = format!("git -C {USER} reset --hard");
-        for cmd in [
-            // bash: the git runs; zsh: it is in a string.
-            format!("echo \"${{x:-`echo \\\"; {git}; echo \\\"`}}\""),
-            format!("bash -c 'echo \"${{x:-`echo \\\"; {git}; echo \\\"`}}\"'"),
-            format!("echo \"${{x:-`echo \\\"; cd {USER}; pnpm install; echo \\\"`}}\""),
-            // zsh: the git runs.
-            format!("echo \"${{x:-`echo \"x\\\"; {git}; echo \\\"y\"`}}\""),
-        ] {
-            assert_eq!(asks_all(&cmd, CLONE), user, "{cmd}");
-        }
-    }
-
-    /// Double quotes opened inside `${…}`, with the backtick command in them (found on `main`): both readings of `\"` are
-    /// checked, so a git in either asks.
-    #[cfg(unix)]
-    #[test]
-    fn double_quotes_inside_a_parameter_expansion_dont_hide_a_backtick_command() {
-        let git = format!("git -C {USER} reset --hard");
-        let inner = format!("`echo \"x\\\"; {git}; echo \\\"y\"`");
-        for cmd in [
-            format!("echo ${{x:-\"{inner}\"}}"),
-            format!("echo \"${{x:-\"{inner}\"}}\""),
-            format!("cat <<EOF\n${{x:-\"{inner}\"}}\nEOF"),
-            format!("bash -c 'echo ${{x:-\"{inner}\"}}'"),
-        ] {
-            assert_eq!(asks_all(&cmd, CLONE), vec![PathBuf::from(USER)], "{cmd}");
-        }
-        assert!(asks_all("echo ${x:-\"`echo \\\"git status\\\"`\"}", CLONE).is_empty());
-    }
-
-    /// Where bash and zsh count `${…}` or quotes differently, a backtick command is read both ways (found by security):
-    /// a `}` in single quotes, a quote inside the braces, a continuation making `${`.
-    #[cfg(unix)]
-    #[test]
-    fn a_backtick_in_a_string_is_read_both_ways_whatever_the_braces_look_like() {
-        let git = format!("git -C {USER} reset --hard");
-        let payload = format!("`echo \\\"; {git}; echo \\\"`");
-        for cmd in [
-            format!("echo \"${{x:-${{y}}{payload}}}\""),
-            format!("echo \"${{x:-`true`${{y}}{payload}}}\""),
-            format!("echo \"${{x:-\\}}{payload}}}\""),
-            format!("echo \"${{x:-$(echo }}){payload}}}\""),
-            format!("echo \"${{x:-'}}'{payload}}}\""),
-            format!("bash -c 'echo \"${{x:-'\\''}}'\\''{payload}}}\"'"),
-            format!("echo \"${{x:-'}}}}}}'{payload}}}\""),
-            format!("echo \"${{x+'}}'{payload}}}\""),
-            format!("echo \"${{x:-\"}}\"{payload}}}\""),
-            format!("echo \"$\\\n{{x:-{payload}}}\""),
-        ] {
-            assert_eq!(asks_all(&cmd, CLONE), vec![PathBuf::from(USER)], "{cmd}");
-        }
-    }
 }
