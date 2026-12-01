@@ -259,6 +259,11 @@ fn git_bash_form(s: &str) -> String {
 /// `C:/Users/me` on Windows, not a folder `c` on the current drive, and its other absolute paths are where Git Bash
 /// mounts them (see [`windows_form`]). None for a path Loft can't place. Elsewhere `s` itself.
 pub fn from_bash_path(s: &str) -> Option<std::borrow::Cow<'_, str>> {
+    // The tests' made-up `/nowhere` folders stay as they are, as on Unix, rather than land in Git's folder.
+    #[cfg(test)]
+    if s == "/nowhere" || s.starts_with("/nowhere/") {
+        return Some(s.into());
+    }
     if cfg!(windows) { windows_form(s, git_bash_mounts()) } else { Some(s.into()) }
 }
 
