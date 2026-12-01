@@ -96,36 +96,73 @@ fn names(given: &Value, t: &GrillTicket, target: &Target) -> bool {
     }
 }
 
-/// The UI section the agent wrote, without a `## UI` heading of its own. Refused when empty or when it has a `##`
-/// heading, which would end the section early and leave its rest behind the next time it's replaced.
+/// The lines of `text`, each with whether it's a `##` heading (up to three spaces, then `## `) and not a line of a
+/// fenced code block, where specs and tickets quote `## UI` or `## Branch`; and whether a fence is left open.
+fn headings(text: &str) -> (Vec<(&str, bool)>, bool) {
+    let mut fence: Option<(char, usize)> = None;
+    let mut out = vec![];
+    for line in text.lines() {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let t = (indent <= 3).then(|| &line[indent..]);
+        // A run of three or more ` or ~, and what follows it; a backtick fence's info string has no backtick.
+        let marker = t.and_then(|t| {
+            let c = t.chars().next().filter(|c| "`~".contains(*c))?;
+            let n = t.chars().take_while(|&x| x == c).count();
+            (n >= 3 && !(c == '`' && t[n..].contains('`'))).then(|| (c, n, &t[n..]))
+        });
+        let heading = match (fence, marker) {
+            (None, Some((c, n, _))) => {
+                fence = Some((c, n));
+                false
+            }
+            (Some((c, n)), Some((c2, n2, rest))) if c2 == c && n2 >= n && rest.trim().is_empty() => {
+                fence = None;
+                false
+            }
+            (Some(_), _) => false,
+            (None, None) => t.is_some_and(|t| t.starts_with("## ")),
+        };
+        out.push((line, heading));
+    }
+    (out, fence.is_some())
+}
+
+/// The UI section the agent wrote, without a `## UI` heading of its own. Refused when empty, when it has a `##`
+/// heading or leaves a code fence open: either would end the section early, or swallow the next one, and leave its
+/// rest behind the next time it's replaced.
 fn section_text(v: &Value, what: &str) -> Result<String, String> {
     let text = v.as_str().unwrap_or("").trim();
     let text = text.strip_prefix(HEADING).filter(|r| r.starts_with('\n') || r.is_empty()).unwrap_or(text).trim();
     if text.is_empty() {
         return Err(format!("{what}'s UI section is empty: write its screens' flow, states, copy and components."));
     }
-    if text.lines().any(|l| l.trim_start().starts_with("## ")) {
+    let (lines, open) = headings(text);
+    if lines.iter().any(|(_, h)| *h) {
         return Err(format!("{what}'s UI section has a `##` heading: use `###` inside it, since `##` would end the section. Nothing was written."));
+    }
+    if open {
+        return Err(format!("{what}'s UI section leaves a code fence open: close it. Nothing was written."));
     }
     Ok(text.to_string())
 }
 
 /// `body` with this UI section in place of the one it had, or else before its "## Branch" section, or at its end.
+/// Headings inside fenced code blocks are text, not sections.
 pub(crate) fn with_section(body: &str, text: &str) -> String {
     let section = format!("{HEADING}\n\n{text}");
     // The part before the first `##` heading, then one block per section.
-    let mut blocks: Vec<Vec<&str>> = vec![vec![]];
-    for line in body.lines() {
-        if line.starts_with("## ") {
-            blocks.push(vec![]);
+    let mut blocks: Vec<(bool, Vec<&str>)> = vec![(false, vec![])];
+    for (line, heading) in headings(body).0 {
+        if heading {
+            blocks.push((true, vec![]));
         }
-        blocks.last_mut().unwrap().push(line);
+        blocks.last_mut().unwrap().1.push(line);
     }
-    let blocks: Vec<String> = blocks.into_iter().map(|b| b.join("\n").trim().to_string()).collect();
-    let is = |b: &String, h: &str| b.lines().next().is_some_and(|l| l.trim_end() == h);
+    let blocks: Vec<(bool, String)> = blocks.into_iter().map(|(h, b)| (h, b.join("\n").trim().to_string())).collect();
+    let is = |(h, b): &(bool, String), name: &str| *h && b.lines().next().is_some_and(|l| l.trim() == name);
     let mut out: Vec<String> = vec![];
     let mut placed = false;
-    for b in blocks.iter().filter(|b| !b.is_empty()) {
+    for b in blocks.iter().filter(|(_, b)| !b.is_empty()) {
         if is(b, HEADING) {
             if !placed {
                 out.push(section.clone());
@@ -137,7 +174,7 @@ pub(crate) fn with_section(body: &str, text: &str) -> String {
             out.push(section.clone());
             placed = true;
         }
-        out.push(b.clone());
+        out.push(b.1.clone());
     }
     if !placed {
         out.push(section);
@@ -145,10 +182,14 @@ pub(crate) fn with_section(body: &str, text: &str) -> String {
     out.join("\n\n")
 }
 
-/// A mockup's name in the folder: the file's own name, with the extension its bytes call for.
+/// A mockup's name in the folder: the file's own name, with the extension its bytes call for. Letters and digits of
+/// any script stay (`Início vazio.png` is `Início-vazio.png`, as a section written in Portuguese names it), and so do
+/// other non-ASCII characters, such as the accents of a name in decomposed form; spaces, controls and ASCII
+/// punctuation other than `-_.` become `-`.
 fn mockup_name(path: &str, ext: &str) -> String {
     let file = std::path::Path::new(path.trim()).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let stem: String = file.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '-' }).collect();
+    let keep = |c: char| c.is_alphanumeric() || "-_.".contains(c) || !(c.is_ascii() || c.is_whitespace() || c.is_control());
+    let stem: String = file.chars().map(|c| if keep(c) { c } else { '-' }).collect();
     let stem = stem.trim_matches(['.', '-']);
     format!("{}.{ext}", if stem.is_empty() { "mockup" } else { stem })
 }
@@ -182,16 +223,31 @@ async fn write(state: &AppState, t: &Target, body: &str) -> Result<(), String> {
     }
 }
 
-/// Replaces the folder's mockups with these, as `(name, bytes)`.
-fn keep_mockups(dir: &std::path::Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+/// Where new mockups wait, beside the spec's folder, until every body is written.
+fn staging(dir: &std::path::Path) -> PathBuf {
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    dir.with_file_name(format!("{name}.new"))
+}
+
+/// Writes these mockups, as `(name, bytes)`, into the staging folder of `dir`, in place of any left there.
+fn stage_mockups(dir: &std::path::Path, files: &[(String, Vec<u8>)]) -> Result<PathBuf, String> {
+    let new = staging(dir);
+    if new.exists() {
+        std::fs::remove_dir_all(&new).map_err(|e| format!("couldn't clear {}: {e}", new.display()))?;
+    }
+    std::fs::create_dir_all(&new).map_err(|e| format!("couldn't make {}: {e}", new.display()))?;
+    for (name, bytes) in files {
+        std::fs::write(new.join(name), bytes).map_err(|e| format!("couldn't write {name}: {e}"))?;
+    }
+    Ok(new)
+}
+
+/// Puts the staged mockups in place of the folder's.
+fn swap_mockups(dir: &std::path::Path, new: &std::path::Path) -> Result<(), String> {
     if dir.exists() {
         std::fs::remove_dir_all(dir).map_err(|e| format!("couldn't clear {}: {e}", dir.display()))?;
     }
-    std::fs::create_dir_all(dir).map_err(|e| format!("couldn't make {}: {e}", dir.display()))?;
-    for (name, bytes) in files {
-        std::fs::write(dir.join(name), bytes).map_err(|e| format!("couldn't write {name}: {e}"))?;
-    }
-    Ok(())
+    std::fs::rename(new, dir).map_err(|e| format!("couldn't move them into {}: {e}", dir.display()))
 }
 
 async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, String> {
@@ -259,21 +315,31 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
         bodies.push((target, body, what));
     }
 
+    // New mockups wait in a staging folder until every body is written, so a write that fails leaves the folder the
+    // Delivery names, and the briefs, as they were.
     let dir = mockups_dir(state, &d.repo, d.spec);
+    let staged = match &mockups {
+        Some(files) => Some(stage_mockups(&dir, files).map_err(|e| format!("The mockups weren't kept: {e}. Nothing was written."))?),
+        None => None,
+    };
     let kept_names: Vec<String> = match &mockups {
-        Some(files) => {
-            keep_mockups(&dir, files).map_err(|e| format!("The mockups weren't kept: {e}. Nothing else was written."))?;
-            files.iter().map(|(n, _)| n.clone()).collect()
-        }
+        Some(files) => files.iter().map(|(n, _)| n.clone()).collect(),
         None => d.design.as_ref().map(|g| g.mockups.clone()).unwrap_or_default(),
     };
     let mut written: Vec<String> = vec![];
     for (target, body, what) in &bodies {
         if let Err(e) = write(state, target, body).await {
+            if let Some(new) = &staged {
+                let _ = std::fs::remove_dir_all(new);
+            }
             let done = if written.is_empty() { String::new() } else { format!(" ({} got it)", written.join(", ")) };
-            return Err(format!("Couldn't write {}'s UI section: {e}{done}. Call attach_design again: it replaces the sections, so none is doubled.", target.shown()));
+            let mockups = if staged.is_some() { " The new mockups weren't kept." } else { "" };
+            return Err(format!("Couldn't write {}'s UI section: {e}{done}.{mockups} Call attach_design again: it replaces the sections, so none is doubled.", target.shown()));
         }
         written.push(what.clone());
+    }
+    if let Some(new) = &staged {
+        swap_mockups(&dir, new).map_err(|e| format!("The UI sections were written, but the mockups weren't kept: {e}. Call attach_design again."))?;
     }
     let design = Design { dir: dir.display().to_string(), mockups: kept_names.clone(), tickets, by: me.id.clone(), attached_at: crate::db::now() };
     crate::delivery::update(state, &d.repo, d.spec, |d| d.design = Some(design)).ok_or("The Delivery record couldn't be saved.")?;
@@ -300,10 +366,29 @@ mod tests {
     }
 
     #[test]
+    fn headings_in_fenced_code_blocks_are_text() {
+        // A `## UI` quoted in a fence is neither replaced nor split on: the fence stays whole, and the section goes at the end.
+        let body = "## Problem\n\nx\n\n```md\n## UI\nnot a heading\n```\n\n## More\n\ny";
+        let once = with_section(body, "### Home");
+        assert_eq!(once, format!("{body}\n\n## UI\n\n### Home"));
+        assert_eq!(with_section(&once, "### List"), format!("{body}\n\n## UI\n\n### List"), "the real one is replaced");
+        // A quoted `## Branch` isn't the Branch section; tildes, longer fences and indented fences count too.
+        let body = "## What to build\n\n~~~\n## Branch\n~~~\n\n````\n```\n## UI\n````\n\n  ```\n## Branch\n  ```\n\n## Branch\n\nCommit.";
+        let (before, after) = body.split_at(body.rfind("## Branch").unwrap());
+        assert_eq!(with_section(body, "### Home"), format!("{before}## UI\n\n### Home\n\n{after}"));
+        // Inline code of three backticks on one line opens no fence.
+        let body = "## Notes\n\nRun ```x``` first.\n\n## Branch\n\nCommit.";
+        assert_eq!(with_section(body, "### Home"), "## Notes\n\nRun ```x``` first.\n\n## UI\n\n### Home\n\n## Branch\n\nCommit.");
+    }
+
+    #[test]
     fn sections_with_a_level_two_heading_or_nothing_are_refused() {
         assert_eq!(section_text(&json!("## UI\n\n### Home\nFull."), "The spec").unwrap(), "### Home\nFull.");
         assert!(section_text(&json!("### Home\n\n## States"), "The spec").unwrap_err().contains("`##` heading"));
         assert!(section_text(&json!("  "), "#42").unwrap_err().starts_with("#42's UI section is empty"));
+        // In a fence, a `##` line is text; a fence left open would swallow what follows the section.
+        assert_eq!(section_text(&json!("### Home\n```md\n## UI\n```"), "#42").unwrap(), "### Home\n```md\n## UI\n```");
+        assert!(section_text(&json!("### Home\n```md\nopen"), "#42").unwrap_err().contains("leaves a code fence open"));
     }
 
     #[test]
@@ -311,5 +396,8 @@ mod tests {
         assert_eq!(mockup_name("/tmp/x/home-empty.png", "png"), "home-empty.png");
         assert_eq!(mockup_name("shots/Home Full.jpeg", "jpg"), "Home-Full.jpg");
         assert_eq!(mockup_name("../..", "png"), "mockup.png");
+        assert_eq!(mockup_name("shots/Início vazio.png", "png"), "Início-vazio.png");
+        assert_eq!(mockup_name("shots/Ini\u{301}cio.png", "png"), "Ini\u{301}cio.png", "decomposed accents stay");
+        assert_eq!(mockup_name("shots/日本\u{a0}語?.png", "png"), "日本-語.png");
     }
 }

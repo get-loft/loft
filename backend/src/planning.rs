@@ -3118,6 +3118,15 @@ pub(crate) mod tests {
         // Without `mockups`, the ones attached stay.
         attach(&st, &d, json!({ "spec": "### Home", "tickets": [{ "ticket": 41, "section": "### Home" }] })).await.unwrap();
         assert_eq!((files_in(&dir), st.db.get_delivery(slug, 40).unwrap().unwrap().design.unwrap().mockups), (vec!["home-empty.png".to_string()], vec!["home-empty.png".to_string()]));
+        // A ticket GitHub won't write: the folder and the record keep the mockups the briefs name, and no staged one is left.
+        fake.route("PATCH", &format!("/repos/{slug}/issues/41"), 500, json!({ "message": "Server Error" }));
+        let mut failing = good("### Home", json!(41));
+        failing["mockups"] = json!([full]);
+        let e = attach(&st, &d, failing).await.unwrap_err();
+        assert!(e.starts_with("Couldn't write #41's UI section: ") && e.ends_with(" (spec #40 got it). The new mockups weren't kept. Call attach_design again: it replaces the sections, so none is doubled."), "{e}");
+        assert_eq!((files_in(&dir), st.db.get_delivery(slug, 40).unwrap().unwrap().design.unwrap().mockups), (vec!["home-empty.png".to_string()], vec!["home-empty.png".to_string()]));
+        assert_eq!(files_in(dir.parent().unwrap()), [dir.file_name().unwrap().to_str().unwrap()]);
+        fake.route("PATCH", &format!("/repos/{slug}/issues/41"), 200, gh_ticket(slug, 41, "open", "patched"));
 
         // The briefs of the UI ticket name the mockups; a ticket that isn't one of its UI tickets gets nothing.
         let delivery = st.db.get_delivery(slug, 40).unwrap().unwrap();
@@ -3132,7 +3141,10 @@ pub(crate) mod tests {
         let other = crate::db::DeliveryTicket::new(43, "Store", vec![], "open");
         assert!(!crate::delivery::dev_brief(&st, &delivery, &other).contains("spec mockups"));
 
-        // The end of the UI grill: its card has the spec's Start delivery, which starts it from the Designer's chat.
+        // The end of the UI grill: its card has the spec's Start delivery, which starts it from the Designer's chat, with
+        // the workflow check's warning the Lead's card shows.
+        let check = json!({ "warnings": [{ "kind": "no_cancel_in_progress", "workflow": ".github/workflows/ci.yml", "text": "Cancel runs in progress." }], "minutes_per_ticket": 12, "measured": true, "text": "About 12 minutes per ticket.", "checked_at": "2026-12-01T10:00:00Z" });
+        crate::delivery::update(&st, slug, 40, |d| d.workflows = Some(serde_json::from_value(check.clone()).unwrap())).unwrap();
         let out = crate::grill::mcp_call(&st, &d, "grill_end", &json!({ "summary": "Home: empty and full." })).unwrap().unwrap();
         assert!(out.contains("with the card that offers the spec's Start delivery"), "{out}");
         let end = summary(&st, &d);
@@ -3145,6 +3157,7 @@ pub(crate) mod tests {
             "next_message": "",
             "missing_roles": [],
             "setup": null,
+            "workflows": check,
         }));
         let dev = busy(&st, "Builder", name, "dev");
         let v = press(&st, &d, &end).await.unwrap();
