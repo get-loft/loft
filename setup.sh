@@ -383,6 +383,8 @@ install_voice_tools() {
   if [[ $t = *cmake=1*libclang=1* ]] && { [ "${WINDOWS:-0}" = 1 ] || command -v c++ >/dev/null || command -v g++ >/dev/null || command -v clang++ >/dev/null; }; then return 0; fi
   c=$(voice_install)
   tip "$c"
+  # Only a command is offered to run; on another Linux it's a sentence for the user.
+  [[ $c = sudo* || $c = winget* ]] || return 1
   if [[ $(ask "Run this now? (it may ask for your password) [Y/n]" y) =~ ^[Nn] ]]; then return 1; fi
   eval "$c"
 }
@@ -392,7 +394,7 @@ if [ "$MACOS" = 0 ]; then
   elif grep -Eq '"voice"' "$SETTINGS" 2>/dev/null; then ok "Voice is off ${D}(Settings → Voice on this machine turns it on)${N}"
   elif [ -t 0 ] && [[ $(ask "Install voice? It lets you talk to your agents, on this machine. It needs CMake and LLVM ($(voice_size)) [y/N]" n) =~ ^[Yy] ]]; then
     if install_voice_tools; then set_voice true; ok "voice tools installed ${D}(Windows: open a new terminal if the build can't find them)${N}"
-    else set_voice false; warn "voice tools not installed"; tip "Run the commands above yourself, then turn voice on in Settings → Voice on this machine"; fi
+    else set_voice false; warn "voice tools not installed"; tip "Install them yourself, then turn voice on in Settings → Voice on this machine"; fi
   else
     set_voice false; ok "voice off ${D}(add it later: Settings → Voice on this machine)${N}"
   fi

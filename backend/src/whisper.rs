@@ -650,6 +650,11 @@ async fn voice_feature(root: &Path, arg: &str) -> String {
     out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
 }
 
+/// What the tools weigh here, for the dialog's "needs CMake and LLVM (…)"; a rough guess when the script can't say.
+async fn install_size(root: &Path) -> String {
+    Some(voice_feature(root, "size").await).filter(|s| !s.is_empty()).unwrap_or_else(|| "a few hundred MB".into())
+}
+
 /// Whether CMake and libclang are here (`cmake=1`, `libclang=0`).
 async fn tools(root: &Path) -> (bool, bool) {
     let text = voice_feature(root, "tools").await;
@@ -668,7 +673,7 @@ pub async fn engine_status(State(state): State<AppState>) -> Result<Json<Value>,
     let compiler = cfg!(windows) || ["c++", "g++", "clang++"].into_iter().any(on_path);
     Ok(Json(json!({
         "on": state.settings.get().voice, "built": !ENGINE_OFF, "cmake": cmake, "libclang": libclang, "compiler": compiler,
-        "command": voice_feature(root, "install").await, "size": voice_feature(root, "size").await,
+        "command": voice_feature(root, "install").await, "size": install_size(root).await,
     })))
 }
 
@@ -1191,5 +1196,12 @@ mod tests {
             eprintln!("{file} in chunks: {text}");
             assert!(words.iter().filter(|w| text.to_lowercase().contains(**w)).count() >= 2, "{file} in chunks: {text}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_size_has_a_fallback_when_the_script_cant_say() {
+        let root = tmp("size-fallback");
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(install_size(&root).await, "a few hundred MB");
     }
 }
