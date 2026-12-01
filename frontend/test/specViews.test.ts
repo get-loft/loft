@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { arrange, badgeText, panelBadge, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
+import { arrange, badgeText, elsewhereNote, panelBadge, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { Task } from "../src/lib/api.ts";
 import { specProgress } from "../src/lib/issueOrder.ts";
 
@@ -247,4 +247,11 @@ test("the spec panel's badge is the stage, and while In Delivery the Delivery ca
   assert.deepEqual(at(del({ state: "settled" })), { text: "Ready to merge", tone: "warn", live: false });
   assert.deepEqual(at(del({ state: "merged" })), { text: "Done", tone: "good", live: false });
   assert.deepEqual(at(null, spec({ state: "closed", status: "cancelled" })), { text: "Dropped", tone: "muted", live: false });
+});
+
+test("a ticket built elsewhere says why under its row, and carries its reason from the Delivery", () => {
+  assert.equal(elsewhereNote("has its own open PR #12"), "Has its own open PR #12: it counts as done when it closes.");
+  const s = spec({ gh: ["o/r", 9] });
+  const d = del({ tickets: [{ number: 5, title: "b", state: "elsewhere", skipped: "is labelled in-progress" }] });
+  assert.equal(ticketsOf(s, d, [s])[0].skipped, "is labelled in-progress");
 });

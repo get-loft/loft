@@ -75,6 +75,9 @@ export function panelBadge(stage: Stage, d: Parameters<typeof deliveryStateLine>
   return { text: deliveryHeader(line).title, tone, live: line.tone === "running" };
 }
 
+/** A ticket built elsewhere, under its row on the spec panel: why it was skipped, sentence-cased. */
+export const elsewhereNote = (skipped: string) => `${skipped.charAt(0).toUpperCase()}${skipped.slice(1)}: it counts as done when it closes.`;
+
 /** The Delivery's "Needs you" (warn: the user acts) and "Waiting for the Lead" (muted: the Lead acts) lines; none when nobody waits. */
 export function deliveryWaits(d: { waiting_on_you?: number[]; waiting_for_lead?: number[] } | null): { text: string; tone: "warn" | "muted" }[] {
   const list = (ns: number[]) => ns.map((n) => `#${n}`).join(", ");
@@ -105,14 +108,14 @@ export function ticketState(t: { state: string; waiting?: string | null; waiting
 
 /* ---------- the board's tickets ---------- */
 
-export type BoardTicket = { key: string; number: number | null; title: string; state: string; taskId: string | null; verdicts: Record<string, string>; current: boolean; agentId: string | null; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean };
+export type BoardTicket = { key: string; number: number | null; title: string; state: string; skipped?: string; taskId: string | null; verdicts: Record<string, string>; current: boolean; agentId: string | null; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean };
 
 /** A spec's tickets: its Delivery's when it has them, else its sub-issues in Loft. Each knows its own issue, to open it. */
 export function ticketsOf(spec: Task, d: DeliverySummary | null, tasks: Task[]): BoardTicket[] {
   if (d?.tickets.length)
     return d.tickets.map((t) => {
       const own = t.id ? tasks.find((x) => x.id === t.id) : tasks.find((x) => !!spec.github && x.github?.repo === spec.github.repo && x.github.number === t.number);
-      return { key: `${t.number}`, number: own?.github?.number ?? t.number, title: t.title, state: t.state, taskId: own?.id ?? null, verdicts: t.verdicts ?? {}, current: !!t.agent_id, agentId: t.agent_id ?? null, waiting: t.waiting, waiting_on: t.waiting_on, waiting_for_ci: !!t.waiting_for_ci, waiting_for_lead: !!d.waiting_for_lead?.includes(t.number) };
+      return { key: `${t.number}`, number: own?.github?.number ?? t.number, title: t.title, state: t.state, skipped: t.skipped, taskId: own?.id ?? null, verdicts: t.verdicts ?? {}, current: !!t.agent_id, agentId: t.agent_id ?? null, waiting: t.waiting, waiting_on: t.waiting_on, waiting_for_ci: !!t.waiting_for_ci, waiting_for_lead: !!d.waiting_for_lead?.includes(t.number) };
     });
   return tasks
     .filter((x) => x.parent_id === spec.id && x.status !== "cancelled")
