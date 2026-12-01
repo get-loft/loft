@@ -32,6 +32,45 @@ final class GrillDecodingTests: XCTestCase {
         XCTAssertEqual(qs[0].state, .open, "a posted round has no answers yet")
     }
 
+    /// A question and its options can carry previews (an upload's name each): the round message, its session, and
+    /// a question whose options are text only or that an older server sent without `option_previews`.
+    func testPreviews() throws {
+        let m = try message(#"""
+        {"id": 8, "agent_id": "designer", "role": "assistant", "kind": "text", "created_at": "2026-12-01T10:00:00Z", "content": "**Round 1**",
+         "meta": {"grill": {"session_id": "g2", "role": "round", "round": 1, "questions": [
+            {"id": "q1", "text": "Which home?", "speak": "Which home? I'd go with A.", "kind": "single_choice", "preview": "home.png",
+             "options": ["A", "B", "C"], "option_previews": ["a.jpg", null, "c.webp"], "recommendation": "A"},
+            {"id": "q2", "text": "Empty state copy?", "kind": "single_choice", "options": ["Nothing yet", "Start here"], "recommendation": "Start here"},
+            {"id": "q3", "text": "Diagram ok?", "kind": "yes_no", "options": [], "preview": "flow.png", "recommendation": "Yes"}]}}}
+        """#)
+        let qs = try XCTUnwrap(m.grill?.questions)
+        XCTAssertEqual(qs[0].preview, "home.png")
+        XCTAssertEqual(qs[0].optionPreviews, ["a.jpg", nil, "c.webp"])
+        XCTAssertEqual((0..<4).map(qs[0].optionPreview), ["a.jpg", nil, "c.webp", nil])
+        XCTAssertEqual(qs[0].previews, [GrillPreview(file: "home.png", option: nil), GrillPreview(file: "a.jpg", option: "A"), GrillPreview(file: "c.webp", option: "C")],
+                       "the question's own first, then the options' in order")
+        XCTAssertEqual(qs[1].options, ["Nothing yet", "Start here"])
+        XCTAssertNil(qs[1].preview)
+        XCTAssertNil(qs[1].optionPreviews, "an older server sends none")
+        XCTAssertNil(qs[1].optionPreview(0))
+        XCTAssertEqual(qs[1].previews, [])
+        XCTAssertEqual(qs[2].previews, [GrillPreview(file: "flow.png", option: nil)])
+
+        let json = #"""
+        {"session": {"session_id": "g2", "agent_id": "designer", "state": "active", "round": 1, "total": 1, "answered": 0, "waiting": false,
+         "questions": [{"id": "q1", "text": "Which home?", "kind": "single_choice", "options": ["A", "B"], "option_previews": [null, "b.png"],
+                        "recommendation": "A", "state": "open", "answer": null, "accepted": false, "from_round": null}]}}
+        """#
+        let s = try XCTUnwrap(LiveLoftAPI.decodeGrillSession(Data(json.utf8)))
+        XCTAssertEqual(s.questions?.first?.previews, [GrillPreview(file: "b.png", option: "B")])
+
+        // A malformed preview from a newer server drops the preview, not the round.
+        let odd = try message(#"{"id": 9, "agent_id": "a", "role": "assistant", "kind": "text", "content": "x", "created_at": "2026-12-01T10:00:00Z", "meta": {"grill": {"role": "round", "questions": [{"id": "q", "text": "?", "options": ["A"], "option_previews": {"A": "a.png"}, "preview": {"file": "x.png"}, "recommendation": "A"}]}}}"#)
+        let q = try XCTUnwrap(odd.grill?.questions?.first)
+        XCTAssertEqual(q.options, ["A"])
+        XCTAssertEqual(q.previews, [])
+    }
+
     func testUnknownValuesFromANewerServer() throws {
         // An unknown kind or state is dropped, not fatal; an unknown role means "not a grill message".
         let r = try message(#"{"id": 1, "agent_id": "a", "role": "assistant", "kind": "text", "content": "x", "created_at": "2026-10-22T10:00:00Z", "meta": {"grill": {"role": "round", "questions": [{"id": "q", "text": "?", "kind": "slider", "state": "pondering", "recommendation": "No"}]}}}"#)

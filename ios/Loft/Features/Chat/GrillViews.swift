@@ -45,6 +45,12 @@ struct GrillRoundCard: View {
                         if !q.recommendation.isEmpty {
                             Text("Recommended: \(q.recommendation)").font(.footnote).foregroundStyle(.secondary).padding(.leading, 14)
                         }
+                        if !q.previews.isEmpty {
+                            FlowLayout(spacing: 6) {
+                                ForEach(q.previews, id: \.self) { GrillPreviewThumb(agentId: agent.id, preview: $0, size: .small) }
+                            }
+                            .padding(.leading, 14)
+                        }
                     }
                 }
             }
@@ -145,6 +151,7 @@ struct GrillQuestionCard: View {
                 Text("Still open from round \(r)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             }
             CollapsibleText(text: "\(number). \(q.text)").font(.body.weight(.medium))
+            if let p = q.preview { GrillPreviewThumb(agentId: agent.id, preview: GrillPreview(file: p, option: nil), size: compact ? .small : .question) }
             if !q.recommendation.isEmpty { recommendation }
             if let o = q.options, !o.isEmpty { chips(o) }
             answerField
@@ -199,25 +206,47 @@ struct GrillQuestionCard: View {
         }
     }
 
+    /// The Talk screen keeps the card short so the conversation stays in view: small thumbnails, beside the chips.
+    private var compact: Bool { choose != nil }
+
+    /// The options as chips; an option with a preview shows its thumbnail above its chip (beside it on the Talk
+    /// screen), and tapping the thumbnail opens it full screen while tapping the chip still answers with it.
     private func chips(_ options: [String]) -> some View {
         let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(FlowLayout(spacing: 8))
         return layout {
-            ForEach(options, id: \.self) { c in
-                Button { if let choose { choose(c) } else { draft = c } } label: {
-                    Text(c)
-                        .font(.subheadline)
-                        .multilineTextAlignment(.leading)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .frame(minHeight: 44)
-                        .frame(maxWidth: typeSize.isAccessibilitySize ? .infinity : nil, alignment: .leading)
-                        .background(Theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            ForEach(Array(options.enumerated()), id: \.offset) { i, c in
+                if let p = q.optionPreview(i), compact {
+                    HStack(spacing: 6) {
+                        GrillPreviewThumb(agentId: agent.id, preview: GrillPreview(file: p, option: c), size: .small)
+                        chip(c)
+                    }
+                } else if let p = q.optionPreview(i) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        GrillPreviewThumb(agentId: agent.id, preview: GrillPreview(file: p, option: c), size: .option)
+                        chip(c, width: typeSize.isAccessibilitySize ? nil : GrillPreviewThumb.Size.option.width)
+                    }
+                } else {
+                    chip(c)
                 }
-                .buttonStyle(.plain)
-                .accessibilityHint(choose == nil ? "Puts this answer in the field" : "Answers with this")
-                .accessibilityIdentifier("grillChoice-\(c)")
             }
         }
+    }
+
+    private func chip(_ c: String, width: CGFloat? = nil) -> some View {
+        Button { if let choose { choose(c) } else { draft = c } } label: {
+            Text(c)
+                .font(.subheadline)
+                .multilineTextAlignment(.leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(minHeight: 44)
+                .frame(width: width, alignment: .leading)
+                .frame(maxWidth: typeSize.isAccessibilitySize ? .infinity : nil, alignment: .leading)
+                .background(Theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(choose == nil ? "Puts this answer in the field" : "Answers with this")
+        .accessibilityIdentifier("grillChoice-\(c)")
     }
 
     /// Your own answer, saved as a decision (Return) or as a comment to discuss. At accessibility text sizes the icons
@@ -312,6 +341,48 @@ struct GrillQuestionCard: View {
         Task {
             do { try await f() } catch { self.error = APIError.from(error) }
             busy = false
+        }
+    }
+}
+
+/// A grill preview (a mockup or diagram the agent made) as a thumbnail, fitted whole; tapping it opens it full screen.
+struct GrillPreviewThumb: View {
+    enum Size {
+        /// The question's own, across the card; an option's, above its chip; a past round's, small.
+        case question, option, small
+
+        var width: CGFloat? { self == .question ? nil : self == .option ? 132 : 72 }
+        var height: CGFloat { self == .question ? 150 : self == .option ? 99 : 54 }
+    }
+
+    @Environment(LoftStore.self) private var store
+    let agentId: String
+    let preview: GrillPreview
+    let size: Size
+    @State private var full = false
+
+    var body: some View {
+        if let url = store.uploadURL(agentId: agentId, file: preview.file) {
+            Button { full = true } label: {
+                AsyncImage(url: url) { phase in
+                    switch phase {
+                    case .success(let image): image.resizable().scaledToFit()
+                    case .failure: Image(systemName: "photo").font(.title3).foregroundStyle(.secondary)
+                    default: ProgressView()
+                    }
+                }
+                .frame(width: size.width, height: size.height)
+                .frame(maxWidth: size == .question ? .infinity : nil)
+                .background(Theme.card)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.accent.opacity(0.15), lineWidth: 1) }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(preview.option.map { "Preview of \($0)" } ?? "Preview")
+            .accessibilityHint("Opens it full screen")
+            .accessibilityIdentifier(preview.option.map { "grillOptionPreview-\($0)" } ?? "grillPreview")
+            .fullScreenCover(isPresented: $full) { FullScreenPhoto(url: url, title: preview.option) }
         }
     }
 }

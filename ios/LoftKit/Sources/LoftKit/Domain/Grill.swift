@@ -27,6 +27,18 @@ public enum GrillCommand: String, Codable, Hashable, CaseIterable {
     case send, skip, back, pause, resume, end, summarize, decide
 }
 
+/// An image on a grill question, shown as a thumbnail that opens full screen: an upload's name, and the label of the
+/// option it shows (nil for the question's own).
+public struct GrillPreview: Hashable {
+    public var file: String
+    public var option: String?
+
+    public init(file: String, option: String?) {
+        self.file = file
+        self.option = option
+    }
+}
+
 /// One question of a round. A round message carries the questions as posted; the session carries them with
 /// the user's answers so far.
 public struct GrillQuestion: Codable, Hashable, Identifiable {
@@ -42,6 +54,10 @@ public struct GrillQuestion: Codable, Hashable, Identifiable {
     public var speak: String?
     public var kind: GrillQuestionKind?
     public var options: [String]?
+    /// An image per option, in `options`' order: an upload's name, or nil. Older servers send none.
+    public var optionPreviews: [String?]?
+    /// An image shown with the question (an upload's name): a mockup or a diagram the agent made.
+    public var preview: String?
     /// The agent's proposed answer; "yes" accepts it.
     public var recommendation: String
     public var state: State
@@ -52,12 +68,15 @@ public struct GrillQuestion: Codable, Hashable, Identifiable {
     public var fromRound: Int?
 
     public init(id: String, text: String, speak: String? = nil, kind: GrillQuestionKind? = nil, options: [String]? = nil,
+         optionPreviews: [String?]? = nil, preview: String? = nil,
          recommendation: String, state: State = .open, answer: String? = nil, accepted: Bool = false, fromRound: Int? = nil) {
         self.id = id
         self.text = text
         self.speak = speak
         self.kind = kind
         self.options = options
+        self.optionPreviews = optionPreviews
+        self.preview = preview
         self.recommendation = recommendation
         self.state = state
         self.answer = answer
@@ -73,11 +92,26 @@ public struct GrillQuestion: Codable, Hashable, Identifiable {
         speak = try? c.decode(String.self, forKey: .speak)
         kind = (try? c.decode(String.self, forKey: .kind)).flatMap(GrillQuestionKind.init(rawValue:))
         options = try? c.decode([String].self, forKey: .options)
+        optionPreviews = try? c.decode([String?].self, forKey: .optionPreviews)
+        preview = (try? c.decode(String.self, forKey: .preview)).flatMap { $0.isEmpty ? nil : $0 }
         recommendation = (try? c.decode(String.self, forKey: .recommendation)) ?? ""
         state = (try? c.decode(String.self, forKey: .state)).flatMap(State.init(rawValue:)) ?? .open
         answer = try? c.decode(String.self, forKey: .answer)
         accepted = (try? c.decode(Bool.self, forKey: .accepted)) ?? false
         fromRound = try? c.decode(Int.self, forKey: .fromRound)
+    }
+
+    /// The preview of option `i`, if it has one.
+    public func optionPreview(_ i: Int) -> String? {
+        guard let p = optionPreviews, p.indices.contains(i), let f = p[i], !f.isEmpty else { return nil }
+        return f
+    }
+
+    /// Every preview of the question, the question's own first, then the options' in their order. `option` is the
+    /// option's label, nil for the question's own.
+    public var previews: [GrillPreview] {
+        (preview.map { [GrillPreview(file: $0, option: nil)] } ?? [])
+            + (options ?? []).enumerated().compactMap { i, o in optionPreview(i).map { GrillPreview(file: $0, option: o) } }
     }
 
     /// What is read aloud: the question in its short form, then the recommendation that "yes" accepts. The
