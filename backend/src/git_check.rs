@@ -692,7 +692,7 @@ fn plain_config(within: &Path, repo: &Path) -> Result<GitDirs, &'static str> {
     let mut real = vec![];
     for d in [&dir, &common] {
         match d.canonical() {
-            Ok(c) if c.starts_with(within) => real.push(c),
+            Ok(c) if crate::sys::within(&c, within) => real.push(c),
             _ => return Err(OUTSIDE),
         }
     }
@@ -793,7 +793,7 @@ fn remote_at(repo: &Path, url: &str, goes: &Path) -> Remote {
         url
     };
     match repo.join(path).canonical() {
-        Ok(p) if p.starts_with(goes) => Remote::Inside,
+        Ok(p) if crate::sys::within(&p, goes) => Remote::Inside,
         Ok(_) => Remote::Elsewhere,
         Err(_) => Remote::Missing,
     }
