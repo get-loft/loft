@@ -1376,6 +1376,34 @@ pub fn send_now(state: &AppState, agent_id: &str, id: i64) -> Result<bool> {
     Ok(true)
 }
 
+/// The queue the run's end would start the next run with, taken now by the run that has replied and only waits on
+/// background work, so that work keeps going (#837): the user's work, else the grill follow-ups. None, leaving the
+/// queue as it is, when a Fresh context clear or a slash command waits in it: those need a run of their own.
+fn take_queue_for_waiting_run(state: &AppState, agent_id: &str) -> Option<String> {
+    let (prompt, grill) = {
+        let mut rt = state.rt.lock().unwrap();
+        if rt.fresh_before.contains(agent_id) || rt.queued.get(agent_id).is_some_and(|q| q.iter().any(|p| is_command(p))) {
+            return None;
+        }
+        match rt.queued.remove(agent_id).filter(|q| !q.is_empty()) {
+            Some(q) => {
+                // The run takes its agent messages and Delivery steps, as the run after it would have.
+                rt.queued_messages.remove(agent_id);
+                take_delivery_queue(&mut rt, agent_id);
+                if rt.queued_for_user.remove(agent_id)
+                    && let Some(i) = rt.runs.get_mut(agent_id)
+                {
+                    i.for_user = true;
+                }
+                (q.join("\n\n"), false)
+            }
+            None => (rt.grill_queued.remove(agent_id).filter(|g| !g.is_empty())?.join("\n\n"), true),
+        }
+    };
+    emit_run(state, agent_id);
+    Some(if grill { crate::grill::with_brief(state, agent_id, prompt) } else { prompt })
+}
+
 /// Send now for each of the user's messages in `agent_id`'s queue, in order, as when a goal or Stop hook blocks.
 /// Agents' messages keep waiting. A run that takes no input keeps them queued.
 fn send_queued_now(state: &AppState, agent_id: &str) {
@@ -2069,8 +2097,24 @@ async fn run_process(
                 None
             }
             _ = preempt.notified(), if waiting => {
-                // New work arrived while the reply was done and only background tasks were left: stop them
-                // and tell the agent, in the chat and at the top of its next prompt.
+                // New work arrived while the reply was done and only background tasks were left. A run that takes
+                // input gets it as its next turn: claude answers it and the background work keeps going.
+                if stdin.is_some()
+                    && let Some(p) = take_queue_for_waiting_run(state, agent_id)
+                {
+                    let line = input_line(state, agent_id, &p, false).await;
+                    match stdin.as_mut().unwrap().write_all(line.as_bytes()).await {
+                        // Not a message sent now: nothing goes back to the queue (0 is no message).
+                        Ok(()) => written.push((0, serde_json::from_str::<Value>(&line).map(|v| user_text(&v)).unwrap_or_default())),
+                        Err(e) => {
+                            tracing::warn!("agent {agent_id}: run {run_id}: could not hand new work to the waiting run: {e}");
+                            state.rt.lock().unwrap().queued.entry(agent_id.to_string()).or_default().insert(0, p);
+                        }
+                    }
+                    continue;
+                }
+                // Otherwise (a quiet run, or a Fresh context clear or a slash command that needs a run of its own):
+                // stop them and tell the agent, in the chat and at the top of its next prompt.
                 let names = bg.iter().map(|(_, d)| format!("\"{d}\"")).collect::<Vec<_>>().join(", ");
                 run_msg(quiet, state, agent_id, rid, "system", "notice", &format!("Stopped background work to read new messages: {names}."), json!({ "stopped_tasks": bg.iter().map(|(_, d)| d).collect::<Vec<_>>() }));
                 let note = format!(
@@ -2965,6 +3009,9 @@ pub(crate) mod tests {
     /// "goal-cap" is blocked by the goal and by a command Stop hook until claude's own limit ends the turn;
     /// "goal-hold" is blocked and waits for a message sent now: `/goal clear` clears it in a turn of its own;
     /// "goal-hold-resumed" does the same after the empty result (no turns, nothing said) a resume replays first.
+    /// "bg-chat" replies with a background task still running, as real claude does with a `run_in_background` command,
+    /// then takes one line from its stdin and answers it while the task runs ("Got it: " and the line's last line of text), as the real CLI was seen to
+    /// do for #839; at `go` the task ends and it reports on it in a turn of its own, then waits for its stdin to close.
     /// "handoff" asks for a password, then takes two lines from its stdin as real claude does on Send now: each cuts the
     /// turn short with an `error_during_execution` result (`aborted_tools`), and it answers both once the second is in.
     /// "hold-block" asks for a password, waits for a `go` file, is blocked by a Stop hook and then takes two lines
@@ -3022,6 +3069,26 @@ echo '{"type":"system","subtype":"init","session_id":"'"$sid"'","slash_commands"
 case "$prompt" in *"redraw your sticker"*) while [ ! -f go ]; do sleep 0.05; done;; esac
 case "$prompt" in /compact*)
   echo '{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":9000,"post_tokens":900}}';;
+esac
+case "$prompt" in *bg-chat*)
+  trap 'echo yes > terminated; exit 143' TERM
+  echo '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash","description":"Run the QA suite"}]}'
+  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"started"}]}}'
+  echo '{"type":"result","subtype":"success","result":"started","num_turns":1,"session_id":"s1","total_cost_usd":0}'
+  IFS= read -r next
+  printf '%s\n' "$next" >> sent.log
+  printf '%s\n' "$next" | sed 's/}$/,"isReplay":true}/'
+  said=$(printf '%s\n' "$next" | text | tail -n 1)
+  echo '{"type":"system","subtype":"init","session_id":"s1"}'
+  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Got it: '"$said"'"}]}}'
+  echo '{"type":"result","subtype":"success","result":"Got it","num_turns":1,"session_id":"s1","total_cost_usd":0}'
+  while [ ! -f go ]; do sleep 0.05; done
+  echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+  echo '{"type":"system","subtype":"init","session_id":"s1"}'
+  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"The QA suite passed"}]}}'
+  echo '{"type":"result","subtype":"success","result":"The QA suite passed","num_turns":1,"session_id":"s1","total_cost_usd":0}'
+  cat > /dev/null
+  exit 0;;
 esac
 case "$prompt" in *send-now*|*send-lost*)
   replay() { sed 's/}$/,"isReplay":true}/'; }
@@ -3887,12 +3954,13 @@ esac
         tokio::time::sleep(EXIT_GRACE * 3).await;
         assert!(is_running(&st, &a.id) && !ws.join("terminated").exists());
 
-        enqueue(&st, &a.id, Some("next instructions".into()), "user");
-        until("the queued message to run", 60, || !is_running(&st, &a.id)).await;
+        // A slash command needs a run of its own: for it, the background work is still stopped.
+        enqueue(&st, &a.id, Some("/compact".into()), "user");
+        until("the queued work to run", 60, || !is_running(&st, &a.id)).await;
         assert!(ws.join("terminated").exists(), "claude was stopped with SIGTERM, so its background shells end too");
         let log = std::fs::read_to_string(ws.join("prompts.log")).unwrap();
-        let second = log.split("---").nth(1).unwrap();
-        assert!(second.contains("(\"Run the QA suite\") was stopped") && second.contains("next instructions"), "{second}");
+        assert!(log.split("---").nth(1).unwrap().contains("/compact"), "{log}");
+        assert!(log.contains("(\"Run the QA suite\") was stopped"), "{log}");
         let msgs = st.db.list_messages(&a.id, 50, None).unwrap();
         assert!(msgs.iter().any(|m| m.kind == "notice" && m.content.contains("Run the QA suite")));
         assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().status, "idle");
@@ -3900,15 +3968,73 @@ esac
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn messages_queued_during_the_run_preempt_background_work_at_the_reply() {
+    async fn messages_queued_during_the_run_go_into_it_at_the_reply() {
         let (st, a) = fake_claude_state();
         let ws = workspace(&st, &a.id);
         // "follow up" arrives during the run; at the reply it must not sit behind the background task.
-        enqueue(&st, &a.id, Some("linger".into()), "user");
+        enqueue(&st, &a.id, Some("bg-chat".into()), "user");
         enqueue(&st, &a.id, Some("follow up".into()), "user");
-        until("the queue to drain", 60, || !is_running(&st, &a.id)).await;
-        assert!(ws.join("terminated").exists());
-        assert!(std::fs::read_to_string(ws.join("prompts.log")).unwrap().contains("follow up"));
+        until("the answer", 60, || said(&st, &a.id, "Got it: follow up")).await;
+        assert!(is_running(&st, &a.id) && !ws.join("terminated").exists(), "the background work keeps going");
+        std::fs::write(ws.join("go"), "").unwrap();
+        idle(&st, &a.id).await;
+        assert_eq!(prompts(&st, &a.id).matches("\n---\n").count(), 1, "one run took both");
+    }
+
+    /// The agent said `text` in its chat.
+    fn said(st: &AppState, id: &str, text: &str) -> bool {
+        st.db.list_messages(id, 100, None).unwrap().iter().any(|m| m.kind == "text" && m.content.trim() == text)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_while_background_work_runs_is_answered_in_the_same_run() {
+        let (st, a) = fake_claude_state();
+        let ws = workspace(&st, &a.id);
+        enqueue(&st, &a.id, Some("bg-chat".into()), "user");
+        until("the reply", 60, || status_text(&st, &a.id).starts_with("Waiting on: Run the QA suite")).await;
+        enqueue(&st, &a.id, Some("what is two plus two".into()), "user");
+        until("the answer", 60, || said(&st, &a.id, "Got it: what is two plus two")).await;
+        assert!(is_running(&st, &a.id) && !ws.join("terminated").exists(), "the background work keeps going");
+        let msgs = st.db.list_messages(&a.id, 50, None).unwrap();
+        assert!(!msgs.iter().any(|m| m.content.contains("Stopped background work")), "{msgs:?}");
+
+        // The task ends: its result reaches the agent in the same run.
+        std::fs::write(ws.join("go"), "").unwrap();
+        idle(&st, &a.id).await;
+        assert!(said(&st, &a.id, "The QA suite passed"));
+        let log = prompts(&st, &a.id);
+        assert_eq!(log.matches("\n---\n").count(), 1, "no new run: {log}");
+        assert!(!log.contains("was stopped when new messages arrived"), "{log}");
+        assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().status, "idle");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_grill_follow_up_while_background_work_runs_goes_into_the_run() {
+        let (st, a) = fake_claude_state();
+        let ws = workspace(&st, &a.id);
+        enqueue(&st, &a.id, Some("bg-chat".into()), "user");
+        until("the reply", 60, || status_text(&st, &a.id).starts_with("Waiting on: Run the QA suite")).await;
+        start(&st, &a.id, Some("round answered".into()), "grill", false);
+        until("the answer", 60, || said(&st, &a.id, "Got it: round answered")).await;
+        assert!(is_running(&st, &a.id) && !ws.join("terminated").exists(), "the background work keeps going");
+        std::fs::write(ws.join("go"), "").unwrap();
+        idle(&st, &a.id).await;
+        assert_eq!(prompts(&st, &a.id).matches("\n---\n").count(), 1, "no grill run after it");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_still_ends_a_run_waiting_on_background_work() {
+        let (st, a) = fake_claude_state();
+        let ws = workspace(&st, &a.id);
+        enqueue(&st, &a.id, Some("bg-chat".into()), "user");
+        until("the reply", 60, || status_text(&st, &a.id).starts_with("Waiting on: Run the QA suite")).await;
+        assert!(stop(&st, &a.id));
+        idle(&st, &a.id).await;
+        assert!(ws.join("terminated").exists(), "claude was stopped with SIGTERM, so its background shells end too");
+        assert!(!said(&st, &a.id, "The QA suite passed"));
     }
 
     #[cfg(unix)]
@@ -4561,13 +4687,13 @@ esac
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_new_message_stopping_the_run_clears_its_background_subagents() {
+    async fn stopping_the_run_clears_its_background_subagents() {
         let (st, a) = fake_claude_state();
         enqueue(&st, &a.id, Some("bg-agent linger".into()), "user");
         until("the reply", 60, || !fields(&st, &a.id)["waiting_on"].as_array().unwrap().is_empty()).await;
         assert_eq!(subagents(&st, &a.id).len(), 2, "still running after the reply");
-        enqueue(&st, &a.id, Some("next".into()), "user");
-        until("the new message to run", 60, || !is_running(&st, &a.id)).await;
+        assert!(stop(&st, &a.id));
+        until("the run to end", 60, || !is_running(&st, &a.id)).await;
         assert!(workspace(&st, &a.id).join("terminated").exists());
         assert!(subagents(&st, &a.id).is_empty());
     }
