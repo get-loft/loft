@@ -489,12 +489,13 @@ fn end_card(state: &AppState, me: &Agent, s: &Session) -> Option<Value> {
 /// chat. Marked `kind: ui`; it has no team check and no UI grill of its own.
 fn ui_end_card(state: &AppState, s: &Session) -> Option<Value> {
     let sp = s.spec.as_ref()?;
-    let delivery = if sp.repo.is_empty() {
-        crate::delivery::local_of_issue(state, &sp.id).map(|d| json!({ "repo": d.repo, "spec": d.spec, "local": true }))
+    let (delivery, workflows) = if sp.repo.is_empty() {
+        (crate::delivery::local_of_issue(state, &sp.id).map(|d| json!({ "repo": d.repo, "spec": d.spec, "local": true })), None)
     } else {
-        matches!(state.db.get_delivery(&sp.repo, sp.number), Ok(Some(_))).then(|| json!({ "repo": sp.repo, "spec": sp.number }))
+        let d = state.db.get_delivery(&sp.repo, sp.number).ok().flatten();
+        (d.as_ref().map(|_| json!({ "repo": sp.repo, "spec": sp.number })), d.and_then(|d| d.workflows))
     };
-    Some(json!({
+    let mut card = json!({
         "kind": UI,
         "repo": sp.repo,
         "spec": { "number": sp.number, "title": sp.title, "url": sp.url },
@@ -503,7 +504,12 @@ fn ui_end_card(state: &AppState, s: &Session) -> Option<Value> {
         "next_message": "",
         "missing_roles": [],
         "setup": null,
-    }))
+    });
+    // What the workflow check of a private repo found, when it warns, as on the Lead's card.
+    if let Some(w) = workflows {
+        card["workflows"] = json!(w);
+    }
+    Some(card)
 }
 
 fn clip(s: &str, max: usize) -> String {
