@@ -33,3 +33,33 @@ export function mentionedIn(text: string, agents: Agent[]): Agent[] {
   }
   return agents.filter((a) => found.includes(a));
 }
+
+/** The Send to picker's rows, in order: "Keep it as a note" (null), then the agents of `mentionGroups`. */
+export const pickerChoices = (groups: MentionGroup[]): (Agent | null)[] => [null, ...groups.flatMap((g) => g.agents)];
+
+/** The `title` of a link `linkMentions` made: the thread shows it as the agent's chip. */
+export const MENTION_TITLE = "loft-mention";
+
+/**
+ * `text` (Markdown) with each @mention of a known agent, by `mentionedIn`'s rule, turned into a link to its chat
+ * titled `MENTION_TITLE`. Code (fenced or inline) is left alone, and so is any other @text.
+ */
+export function linkMentions(text: string, agents: Agent[]): string {
+  const esc = (n: string) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const named = [...agents].filter((a) => a.name.trim()).sort((x, y) => y.name.length - x.name.length);
+  return text
+    .split(/(```[\s\S]*?```|`[^`\n]*`)/)
+    .map((part, i) => {
+      if (i % 2 === 1) return part;
+      const links: string[] = [];
+      for (const a of named) {
+        const re = new RegExp(`(?<=^|[\\s([{"'])@${esc(a.name)}(?![\\w-]|/|\\.\\w)`, "gi");
+        part = part.replace(re, (m) => {
+          links.push(`[${m.replace(/[[\]]/g, "\\$&")}](/agents/${encodeURIComponent(a.id)} "${MENTION_TITLE}")`);
+          return `\u0000${links.length - 1}\u0000`; // a longer name has used its @ already
+        });
+      }
+      return part.replace(/\u0000(\d+)\u0000/g, (_, n) => links[Number(n)]);
+    })
+    .join("");
+}

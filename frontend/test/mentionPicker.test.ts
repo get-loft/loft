@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { atQuery, insertMention, mentionedIn, mentionGroups } from "../src/lib/mentionPicker.ts";
+import { atQuery, insertMention, linkMentions, MENTION_TITLE, mentionedIn, mentionGroups, pickerChoices } from "../src/lib/mentionPicker.ts";
 
 const a = (name: string, project: string) => ({ id: name.toLowerCase().replace(/\s/g, "-"), name, project }) as never;
 const team = [a("Loft Dev", "loft"), a("Loft Dev 2", "loft"), a("Loft QA", "loft"), a("Web Dev", "shop"), a("Planner", "")];
@@ -49,4 +49,21 @@ test("a mention counts only where the backend resolves it", () => {
   assert.deepEqual(who("@Web Developer"), []);
   assert.deepEqual(who("see @Web Dev/notes.md"), []);
   assert.deepEqual(who("mail me@Planner"), []);
+});
+
+test("the Send to picker offers keeping it as a note first, then the issue's project's agents, then the rest", () => {
+  assert.deepEqual(pickerChoices(mentionGroups(team, "loft", "")).map((x) => x?.name ?? "note"), ["note", "Loft Dev", "Loft Dev 2", "Loft QA", "Web Dev", "Planner"]);
+  assert.deepEqual(pickerChoices(mentionGroups(team, "shop", "")).map((x) => x?.name ?? "note"), ["note", "Web Dev", "Loft Dev", "Loft Dev 2", "Loft QA", "Planner"]);
+  assert.deepEqual(pickerChoices(mentionGroups(team, "loft", "qa")).map((x) => x?.name ?? "note"), ["note", "Loft QA"]);
+});
+
+test("a known agent's @mention in the thread becomes a link to its chat; other @text stays as it is", () => {
+  const link = (name: string, id: string) => `[@${name}](/agents/${id} "${MENTION_TITLE}")`;
+  assert.equal(linkMentions("@Loft Dev 2 and @loft qa, see this", team), `${link("Loft Dev 2", "loft-dev-2")} and ${link("loft qa", "loft-qa")}, see this`);
+  assert.equal(linkMentions("ask @Loft Dev.", team), `ask ${link("Loft Dev", "loft-dev")}.`);
+  assert.equal(linkMentions("@Nobody, @Web Developer, a@Planner, @Planner/x and me@x.com", team), "@Nobody, @Web Developer, a@Planner, @Planner/x and me@x.com");
+});
+
+test("an @mention in code stays code", () => {
+  assert.equal(linkMentions("run `@Planner` and\n```\n@Planner\n```\n", team), "run `@Planner` and\n```\n@Planner\n```\n");
 });

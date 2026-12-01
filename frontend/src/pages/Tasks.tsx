@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, type To, useParams, useSearchParams } from "react-router";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -7,6 +7,7 @@ import { api, type MirrorSync, type Agent, type Task, type TaskComment } from ".
 import { parseFilters, resolveFrom, withFilters, type IssueFilters } from "../lib/issueFilters";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { useAgents, useRepos, useTasks } from "../hooks/lists";
+import { linkMentions, MENTION_TITLE } from "../lib/mentionPicker";
 import { cx } from "../lib/format";
 import { fmtDate, fmtDateTime, relTime } from "../lib/time";
 import { Sticker } from "../components/Sticker";
@@ -340,7 +341,7 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
           <div className="text-[13px] text-fg-3">Nothing yet. Comments, progress notes and status changes show up here.</div>
         ) : (
           <ol className="space-y-3">
-            {thread.map((c) => <ThreadEntry key={c.id} c={c} agent={c.author === "user" ? undefined : agentById.get(c.author)} />)}
+            {thread.map((c) => <ThreadEntry key={c.id} c={c} agent={c.author === "user" ? undefined : agentById.get(c.author)} agents={agents} />)}
           </ol>
         )}
         <div className="mt-4">
@@ -413,7 +414,7 @@ function TaskLinks({ title, tasks, to }: { title: string; tasks: Task[]; to: (id
   );
 }
 
-function ThreadEntry({ c, agent }: { c: TaskComment; agent?: Agent }) {
+function ThreadEntry({ c, agent, agents }: { c: TaskComment; agent?: Agent; agents: Agent[] }) {
   const name = c.author === "user" ? "You" : agent?.name ?? c.meta.author_name ?? "Agent";
   const gh = c.meta.github?.state;
   const when = fmtDateTime(c.created_at);
@@ -457,11 +458,23 @@ function ThreadEntry({ c, agent }: { c: TaskComment; agent?: Agent }) {
           <span>· {when}</span>
         </div>
         <div className="prose-chat text-[13.5px]">
-          <Markdown remarkPlugins={[remarkGfm]}>{c.text}</Markdown>
+          <Markdown remarkPlugins={[remarkGfm]} components={{ a: (p) => <MentionChip {...p} agents={agents} /> }}>{linkMentions(c.text, agents)}</Markdown>
         </div>
         {gh === "pending" && !c.meta.github?.auto && <Approval c={c} />}
       </div>
     </li>
+  );
+}
+
+/** A link in a thread entry: an @mention of an agent (see `linkMentions`) is its chip, which opens its chat. */
+function MentionChip({ href, title, children, agents }: { href?: string; title?: string; children?: ReactNode; agents: Agent[] }) {
+  const a = title === MENTION_TITLE ? agents.find((x) => href === `/agents/${encodeURIComponent(x.id)}`) : undefined;
+  if (!a) return <a href={href} title={title}>{children}</a>;
+  return (
+    <Link to={href!} className="inline-flex items-center gap-1 rounded-full border border-line bg-white/[0.04] py-px pl-0.5 pr-2 align-middle text-[12.5px] !text-fg !no-underline hover:border-line-strong hover:bg-white/[0.08]" title={`Open ${a.name}'s chat`}>
+      <Sticker avatar={a.avatar} lead={a.role === "lead"} shared={!!a.shared_by} size={16} />
+      {children}
+    </Link>
   );
 }
 
