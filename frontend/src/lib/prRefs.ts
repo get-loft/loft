@@ -7,12 +7,23 @@ type Ref = { slug: string | null; number: number };
 // `owner/repo#N` or `#N` starting a word, or a GitHub pull request link. Like the backend's tags (tags.rs).
 const REF = /(?<![\w/#])(?:([\w.-]+\/[\w.-]+))?#(\d{1,9})(?![\w/]|\.\w)|https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d{1,9})/g;
 
-/** The pull requests `text` names, in order and without repeats. Code isn't searched. */
+// What may stand between two refs of one list: "a/b#1, #2", "a/b#1 and #2", "a/b#1, #2 & #3".
+const LIST_GAP = /^(?:\s|,|&|\band\b|\bor\b)+$/i;
+
+/**
+ * The pull requests `text` names, in order and without repeats. Code isn't searched. A bare `#N` that continues a
+ * list started by `owner/repo#M` is in that repo.
+ */
 export function parseRefs(text: string): Ref[] {
   const prose = text.replace(/```[\s\S]*?```|`[^`\n]*`/g, " ");
   const out: Ref[] = [];
+  let prevEnd = 0;
+  let prevSlug: string | null = null;
   for (const m of prose.matchAll(REF)) {
-    const slug = (m[1] ?? m[3])?.toLowerCase() ?? null;
+    const own = (m[1] ?? m[3])?.toLowerCase() ?? null;
+    const slug: string | null = own ?? (prevSlug && LIST_GAP.test(prose.slice(prevEnd, m.index)) ? prevSlug : null);
+    prevEnd = m.index + m[0].length;
+    prevSlug = slug;
     const number = Number(m[2] ?? m[4]);
     if (!out.some((r) => r.slug === slug && r.number === number)) out.push({ slug, number });
   }
@@ -20,7 +31,7 @@ export function parseRefs(text: string): Ref[] {
 }
 
 /**
- * The tracked pull requests `text` names, in the order it names them. A bare `#N` means the agent's `project`
+ * The tracked pull requests `text` names, in the order it names them. A bare `#N` (outside an `owner/repo#M` list) means the agent's `project`
  * (or the only tracked PR with that number when it has none). A PR tracked for several agents counts once,
  * as its most recently checked copy.
  */
