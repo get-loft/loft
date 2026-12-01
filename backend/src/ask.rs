@@ -103,7 +103,7 @@ mod tests {
 
         // A typed answer counts as much as a tapped one: both are the user's next message.
         let send = |text: &str| crate::api::send_message(State(st.clone()), Path(me.id.clone()), Json(serde_json::from_value(json!({ "text": text })).unwrap()));
-        send("Drop the second one").await.map_err(|e| e.1).unwrap();
+        let _ = send("Drop the second one").await.map_err(|e| e.1).unwrap();
         assert_eq!(listed().await, [json!(true)]);
         let evs: Vec<Value> = std::iter::from_fn(|| events.try_recv().ok()).map(|e| serde_json::to_value(e).unwrap()).collect();
         assert!(evs.iter().any(|e| e["message"]["meta"]["question"]["answered"] == true), "the chat hears the question is answered: {evs:?}");
@@ -111,8 +111,39 @@ mod tests {
         // A later question is open again until the next message.
         mcp_call(&st, &me, "ask_user", &json!({ "question": "And now?", "options": opts(&["Publish", "Change something"]) })).unwrap().unwrap();
         assert_eq!(listed().await, [json!(true), json!(false)]);
-        send("Publish").await.map_err(|e| e.1).unwrap();
+        let _ = send("Publish").await.map_err(|e| e.1).unwrap();
         assert_eq!(listed().await, [json!(true), json!(true)]);
+    }
+
+    #[tokio::test]
+    async fn only_a_message_the_agent_gets_answers_its_question() {
+        use axum::Json;
+        use axum::extract::{Path, State};
+        let st = crate::tasks::tests::state();
+        let me = crate::tasks::tests::agent(&st, "Planner");
+        let other = crate::tasks::tests::agent(&st, "Dev");
+        crate::tasks::tests::busy(&st, &me);
+        let open = || st.db.list_messages(&me.id, 50, None).unwrap().iter().filter(|m| m.meta["question"]["answered"] == false).count();
+        let send = |body: Value| crate::api::send_message(State(st.clone()), Path(me.id.clone()), Json(serde_json::from_value(body).unwrap()));
+        mcp_call(&st, &me, "ask_user", &json!({ "question": "Go?", "options": opts(&["Publish", "Change something"]) })).unwrap().unwrap();
+
+        // Refused (an unknown attached task) or for someone else (opens with @-mentions): still open.
+        assert!(send(json!({ "text": "Publish", "meta": { "task_id": "nope" } })).await.is_err());
+        assert_eq!(open(), 1);
+        let _ = send(json!({ "text": format!("@{} have a look", other.name) })).await.map_err(|e| e.1).unwrap();
+        assert_eq!(open(), 1);
+
+        // A resend of a message already saved doesn't answer a question asked since.
+        let _ = send(json!({ "text": "Publish", "client_id": "c1" })).await.map_err(|e| e.1).unwrap();
+        assert_eq!(open(), 0);
+        mcp_call(&st, &me, "ask_user", &json!({ "question": "Again?", "options": opts(&["Publish", "Change something"]) })).unwrap().unwrap();
+        let Json(r) = send(json!({ "text": "Publish", "client_id": "c1" })).await.map_err(|e| e.1).unwrap();
+        assert_eq!((r["duplicate"].clone(), open()), (json!(true), 1));
+
+        // A grill answer (routed by the grill, not saved as chat) is the user's reply too.
+        crate::grill::tests::round(&st, &me, &["Which?"]).unwrap();
+        let _ = send(json!({ "text": "I don't know" })).await.map_err(|e| e.1).unwrap();
+        assert_eq!(open(), 0);
     }
 
     #[test]

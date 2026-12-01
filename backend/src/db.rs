@@ -2087,11 +2087,11 @@ impl Db {
     /// Marks the agent's open `ask_user` questions answered: the user just sent a message. Their ids.
     pub fn answer_questions(&self, agent_id: &str) -> Result<Vec<i64>> {
         let c = self.0.lock().unwrap();
-        let mut q = c.prepare("SELECT id FROM messages WHERE agent_id = ?1 AND json_extract(meta, '$.question.answered') = 0")?;
+        let mut q = c.prepare(
+            "UPDATE messages SET meta = json_set(meta, '$.question.answered', json('true')) \
+             WHERE agent_id = ?1 AND json_extract(meta, '$.question.answered') = 0 RETURNING id",
+        )?;
         let ids = q.query_map(params![agent_id], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        for id in &ids {
-            c.execute("UPDATE messages SET meta = json_set(meta, '$.question.answered', json('true')) WHERE id = ?1", params![id])?;
-        }
         Ok(ids)
     }
 

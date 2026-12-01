@@ -580,8 +580,6 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
         && let Some(prev) = state.db.find_client_message(&id, c)? {
             return Ok(Json(json!({ "ok": true, "queued": false, "duplicate": true, "message": prev })));
         }
-    // Any reply, a tapped answer or typed, answers the agent's open questions.
-    crate::ask::answered(&state, &id);
     let queued = is_running(&state, &id);
     let mut meta = client_id.map(|c| json!({ "client_id": c })).unwrap_or(json!({}));
     // Images go in before routing: a grill answer keeps them too.
@@ -606,6 +604,8 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
                 };
                 agents::wake(&state, &id, p, "grill");
             }
+            // A grill answer is the user's reply too: it answers the agent's open questions.
+            crate::ask::answered(&state, &id);
             return Ok(Json(json!({ "ok": true, "queued": queued, "message": message })));
         }
     };
@@ -643,6 +643,10 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
         agents::enqueue_chat(&state, &id, text.clone(), meta)
     };
     crate::mentions::deliver(&state, &agent, &mentioned, &text, msg.as_ref().map(|m| m.id));
+    // Any reply the agent gets, a tapped answer or typed, answers its open questions; one for others doesn't.
+    if !leading && msg.is_some() {
+        crate::ask::answered(&state, &id);
+    }
     Ok(Json(json!({ "ok": true, "queued": queued && !leading, "message": msg, "mentioned": crate::mentions::meta(&mentioned) })))
 }
 
