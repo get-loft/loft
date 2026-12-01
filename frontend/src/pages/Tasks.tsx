@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, type To, useParams, useSearchParams } from "react-router";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -7,14 +7,15 @@ import { api, type MirrorSync, type Agent, type Task, type TaskComment } from ".
 import { parseFilters, resolveFrom, withFilters, type IssueFilters } from "../lib/issueFilters";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { useAgents, useRepos, useTasks } from "../hooks/lists";
+import { linkMentions, MENTION_TITLE } from "../lib/mentionPicker";
 import { cx } from "../lib/format";
 import { fmtDate, fmtDateTime, relTime } from "../lib/time";
 import { Sticker } from "../components/Sticker";
 import { Origin } from "../components/Origin";
 import { GithubUser } from "../components/GithubUser";
 import { createdByMe, filterIssues, SOURCES } from "../lib/issueFilter";
-import { isDeliverableSpec, isStandaloneTicket } from "../lib/standaloneTicket";
-import { ClosedOnGithubCard, CommentBox, DeliveryCard, HandOffCard, NewTaskDialog, PublishCard, SpecDeliveryCard, StuckCard, TaskActions } from "./TaskActions";
+import { isStandaloneTicket } from "../lib/standaloneTicket";
+import { ClosedOnGithubCard, CommentBox, DeliveryCard, HandOffCard, NewTaskDialog, PublishCard, StuckCard, TaskActions } from "./TaskActions";
 import { isSpec } from "../lib/issueOrder";
 import { SpecPanel } from "./SpecViews";
 import { BoardPage, boardSpecs } from "./SpecBoard";
@@ -82,8 +83,8 @@ export default function TasksPage() {
 
   useServerEvents(
     useCallback((e: ServerEvent) => {
-      // The board reloads the Deliveries once after a burst of changes, and after the stream lagged (`resync`).
-      if (e.type === "task" || e.type === "resync") {
+      // The board and a spec's Delivery panel reload the Deliveries once after a burst of changes, and after the stream lagged (`resync`).
+      if (e.type === "task" || e.type === "delivery" || e.type === "resync") {
         clearTimeout(reload.current);
         reload.current = setTimeout(loadDeliveries, 1500);
       }
@@ -124,7 +125,7 @@ export default function TasksPage() {
   const openOnBoard = useCallback((id: string | null, from?: string) => navigate({ pathname: "/issues", search: withOpen(params, id, from).toString() }), [navigate, params]);
   const to = (id: string): To => ({ pathname: "/issues", search: withOpen(params, id).toString() });
   const detail = selected ? (
-    <TaskDetail task={selected} tasks={tasks ?? []} agents={agents} agentById={agentById} repos={repos} deliveries={deliveries} to={to}
+    <TaskDetail task={selected} tasks={tasks ?? []} agents={agents} agentById={agentById} repos={repos} deliveries={deliveries} reloadDeliveries={loadDeliveries} to={to}
       openTicket={(id) => openOnBoard(id, selected.id)}
       onClose={() => openOnBoard(null)} onBack={up && tasks?.some((t) => t.id === up) ? () => openOnBoard(up) : undefined} />
   ) : openId && tasks ? (
@@ -205,7 +206,7 @@ export default function TasksPage() {
 }
 
 /** An issue's page. In the board it's the modal over it: `onClose` is its ✕, `onBack` the arrow to the spec it was opened from. `to` is where a link to another issue goes. */
-function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, to, openTicket, onClose, onBack }: { task: Task; tasks: Task[]; agents: Agent[]; agentById: Map<string, Agent>; repos: Record<string, string>; deliveries: DeliverySummary[]; to: (id: string) => To; openTicket: (id: string) => void; onClose?: () => void; onBack?: () => void }) {
+function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, reloadDeliveries, to, openTicket, onClose, onBack }: { task: Task; tasks: Task[]; agents: Agent[]; agentById: Map<string, Agent>; repos: Record<string, string>; deliveries: DeliverySummary[]; reloadDeliveries: () => void; to: (id: string) => To; openTicket: (id: string) => void; onClose?: () => void; onBack?: () => void }) {
   const [thread, setThread] = useState<TaskComment[] | null>(null);
   const [editAsked, setEditAsked] = useState(0);
   // Links keep the list's filters (they're in the URL).
@@ -302,9 +303,8 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, to, 
 
       {t.state === "open" && t.github?.state === "closed" && ["in_progress", "blocked", "waiting_approval"].includes(t.status) && <ClosedOnGithubCard task={t} />}
       {(t.status === "blocked" || t.status === "failed") && <StuckCard task={t} agents={agents} />}
-      {isSpec(t) && <SpecPanel spec={t} tasks={tasks} deliveries={deliveries} agentById={agentById} openTicket={openTicket} />}
+      {isSpec(t) && <SpecPanel key={t.id} spec={t} tasks={tasks} deliveries={deliveries} agentById={agentById} openTicket={openTicket} reload={reloadDeliveries} />}
       {isStandaloneTicket(t) && <DeliveryCard key={t.id} task={t} agentById={agentById} />}
-      {isDeliverableSpec(t) && <SpecDeliveryCard key={t.id} task={t} agentById={agentById} />}
       {t.state === "open" && !t.agent_id && !isSpec(t) && !isStandaloneTicket(t) && agents.length > 0 && <HandOffCard key={t.id} task={t} agents={agents} />}
       {t.state === "open" && !t.github && <PublishCard task={t} repo={repos[t.project]} onEdit={() => setEditAsked((n) => n + 1)} />}
       {t.github && <OwnedBy task={t} agent={agent} deps={deps} />}
@@ -341,7 +341,7 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, to, 
           <div className="text-[13px] text-fg-3">Nothing yet. Comments, progress notes and status changes show up here.</div>
         ) : (
           <ol className="space-y-3">
-            {thread.map((c) => <ThreadEntry key={c.id} c={c} agent={c.author === "user" ? undefined : agentById.get(c.author)} />)}
+            {thread.map((c) => <ThreadEntry key={c.id} c={c} agent={c.author === "user" ? undefined : agentById.get(c.author)} agents={agents} />)}
           </ol>
         )}
         <div className="mt-4">
@@ -414,7 +414,7 @@ function TaskLinks({ title, tasks, to }: { title: string; tasks: Task[]; to: (id
   );
 }
 
-function ThreadEntry({ c, agent }: { c: TaskComment; agent?: Agent }) {
+function ThreadEntry({ c, agent, agents }: { c: TaskComment; agent?: Agent; agents: Agent[] }) {
   const name = c.author === "user" ? "You" : agent?.name ?? c.meta.author_name ?? "Agent";
   const gh = c.meta.github?.state;
   const when = fmtDateTime(c.created_at);
@@ -458,11 +458,23 @@ function ThreadEntry({ c, agent }: { c: TaskComment; agent?: Agent }) {
           <span>· {when}</span>
         </div>
         <div className="prose-chat text-[13.5px]">
-          <Markdown remarkPlugins={[remarkGfm]}>{c.text}</Markdown>
+          <Markdown remarkPlugins={[remarkGfm]} components={{ a: (p) => <MentionChip {...p} agents={agents} /> }}>{linkMentions(c.text, agents)}</Markdown>
         </div>
         {gh === "pending" && !c.meta.github?.auto && <Approval c={c} />}
       </div>
     </li>
+  );
+}
+
+/** A link in a thread entry: an @mention of an agent (see `linkMentions`) is its chip, which opens its chat. */
+function MentionChip({ href, title, children, agents }: { href?: string; title?: string; children?: ReactNode; agents: Agent[] }) {
+  const a = title === MENTION_TITLE ? agents.find((x) => href === `/agents/${encodeURIComponent(x.id)}`) : undefined;
+  if (!a) return <a href={href} title={title}>{children}</a>;
+  return (
+    <Link to={href!} className="inline-flex items-center gap-1 rounded-full border border-line bg-white/[0.04] py-px pl-0.5 pr-2 align-middle text-[12.5px] !text-fg !no-underline hover:border-line-strong hover:bg-white/[0.08]" title={`Open ${a.name}'s chat`}>
+      <Sticker avatar={a.avatar} lead={a.role === "lead"} shared={!!a.shared_by} size={16} />
+      {children}
+    </Link>
   );
 }
 

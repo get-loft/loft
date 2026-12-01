@@ -16,6 +16,7 @@ mod github_inbox;
 mod greenfield;
 mod grill;
 mod needs_you;
+mod new_project;
 mod planning;
 mod ports;
 mod guard;
@@ -25,6 +26,7 @@ mod job;
 mod hosted;
 mod org;
 mod kill_guard;
+mod lead_delivery;
 mod chat_commands;
 mod login;
 mod loops;
@@ -115,6 +117,9 @@ fn api_routes() -> Router<AppState> {
         .route("/repos", get(api::list_repos))
         .route("/repos/github", get(api::github))
         .route("/repos/{name}/commits", get(api::repo_commits))
+        .route("/projects/lead-delivery", get(lead_delivery::get_route).put(lead_delivery::put_route))
+        .route("/projects", post(new_project::create))
+        .route("/projects/check", get(new_project::check))
         .route("/project-settings", get(project_settings::get).put(project_settings::put))
         .route("/project-settings/branches", get(project_settings::branches))
         .route("/project-settings/merge-methods", get(project_settings::merge_methods))

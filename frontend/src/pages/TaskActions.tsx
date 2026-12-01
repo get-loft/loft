@@ -3,18 +3,17 @@ import { Link, useNavigate } from "react-router";
 import { ArrowUp, Check, Clock, CloudUpload, ExternalLink, Eye, Link2, Pause, Pencil, Play, RotateCcw, Trash2, TriangleAlert, UserRound, UserRoundPlus, X } from "lucide-react";
 import { api, roleLabel, type Agent, type IssueDelivery, type Task } from "../lib/api";
 import { cx } from "../lib/format";
-import { ticketState } from "../lib/specViews";
 import { ConfirmDialog, Dialog } from "../components/Dialog";
 import { isSpec } from "../lib/issueOrder";
 import { useAutoGrow } from "../lib/autoGrow";
 import { atQuery, insertMention, mentionedIn, mentionGroups } from "../lib/mentionPicker";
 import { issuePickerOrder, outsideWarning, projectChoices, projectsOf } from "../lib/team";
 import { MentionMenu } from "../components/MentionMenu";
+import { AgentPicker } from "../components/AgentPicker";
 import { ActionButton } from "../components/ActionButton";
-import { StartWarning } from "../components/StartWarning";
 import { Toggle, WorkflowLine } from "../components/WorkflowWarnings";
 import { Callout, ErrorLine, ResultLine } from "../components/Callout";
-import { actionsMinutes, barSegments, ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, ticketRows, type DeliveryTone, type Segment } from "../lib/deliveryState";
+import { actionsMinutes, ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, type DeliveryTone } from "../lib/deliveryState";
 import { Sticker } from "../components/Sticker";
 import { useNow } from "../lib/useNow";
 import { useServerEvents, type ServerEvent } from "../lib/events";
@@ -194,13 +193,11 @@ function ToneIcon({ tone }: { tone: DeliveryTone }) {
 
 /** A started Delivery card's frame: its title is the state (Waiting for CI adds how long, linked to the checks), the
  *  reason under it, the button the server allows on the right, then the last action's result and the rest. */
-function StartedCard({ d, a, rowsWait = false, children }: { d: IssueDelivery; a: ReturnType<typeof useDeliveryActions>; rowsWait?: boolean; children?: ReactNode }) {
+function StartedCard({ d, a, children }: { d: IssueDelivery; a: ReturnType<typeof useDeliveryActions>; children?: ReactNode }) {
   const line = deliveryStateLine(d);
   const now = useNow(30_000, line?.tone === "ci");
   if (!line) return null;
-  const { title, reason: said } = deliveryHeader(line);
-  // A spec's rows say what each running ticket waits on.
-  const reason = rowsWait && line.tone === "running" ? "" : said;
+  const { title, reason } = deliveryHeader(line);
   const since = line.tone === "ci" ? ciWait(d, now) : null;
   return (
     <section className={cx("@container grid min-w-0 gap-3 rounded-2xl border p-4", TONE_CARD[line.tone])} aria-label={`Delivery: ${title}`} data-delivery-state={line.tone}>
@@ -238,7 +235,7 @@ function StartedCard({ d, a, rowsWait = false, children }: { d: IssueDelivery; a
 }
 
 /** The last action's answer: its first sentence with a green check, the rest (a workflow run id…) behind More. */
-function SaidLine({ said }: { said: string | null }) {
+export function SaidLine({ said }: { said: string | null }) {
   const [open, setOpen] = useState(false);
   const id = useId();
   if (!said) return null;
@@ -254,73 +251,13 @@ function SaidLine({ said }: { said: string | null }) {
 }
 
 /** An agent's sticker and name, linked to the agent. */
-function AgentLink({ id, name, agentById }: { id: string; name: string; agentById?: Map<string, Agent> }) {
+export function AgentLink({ id, name, agentById }: { id: string; name: string; agentById?: Map<string, Agent> }) {
   const a = agentById?.get(id);
   return (
     <Link to={`/agents/${id}`} className="inline-flex min-w-0 items-center gap-1.5 text-[12.5px] whitespace-nowrap text-accent hover:underline">
       {a && <Sticker avatar={a.avatar} lead={a.role === "lead"} shared={!!a.shared_by} size={18} />}
       <span className="truncate">{name}</span>
     </Link>
-  );
-}
-
-const SEGMENT: Record<Segment, string> = { done: "bg-good", active: "bg-accent", ci: "bg-accent/45", you: "bg-warn", todo: "bg-ink-600" };
-const CHIP: Record<string, string> = { good: "bg-good/15 text-good", accent: "bg-accent/15 text-accent", warn: "bg-warn/15 text-warn", muted: "bg-fg-3/15 text-fg-3", ci: "bg-info/15 text-info" };
-
-/** A spec Delivery's progress: a segment per ticket, "N of M done", the spec PR and the Actions minutes, then a row
- *  per ticket in play with its state and who has it. */
-function SpecProgress({ d, repo, agentById }: { d: IssueDelivery; repo?: string; agentById?: Map<string, Agent> }) {
-  const tickets = d.tickets ?? [];
-  const segments = barSegments(d);
-  const done = segments.filter((x) => x === "done").length;
-  const elsewhere = tickets.filter((x) => x.state === "elsewhere");
-  const minutes = actionsMinutes(d);
-  // Paused or stalled, the tickets in play don't move.
-  const still = ["paused", "stalled"].includes(d.state_line?.tone ?? d.state);
-  const rows = ticketRows(d);
-  return (
-    <>
-      <div className="grid gap-1.5">
-        {segments.length > 0 && (
-          <div className="flex h-1.5 gap-[3px]" role="img" aria-label={`${done} of ${segments.length} tickets done`}>
-            {segments.map((x, i) => <i key={i} className={cx("flex-1 rounded-full", still && x === "active" ? "bg-fg-3" : SEGMENT[x])} />)}
-          </div>
-        )}
-        <div className="flex flex-wrap justify-between gap-x-3 gap-y-0.5 text-[12.5px] text-fg-2">
-          <span>
-            <b className="font-medium text-fg">{done} of {tickets.length}</b> tickets done
-            {elsewhere.length > 0 && <span className="text-fg-3"> · {elsewhere.length} built elsewhere</span>}
-          </span>
-          <span className="inline-flex flex-wrap gap-x-1.5 text-fg-3">
-            {d.pr && <PrLink repo={repo} pr={d.pr}>Spec PR #{d.pr}</PrLink>}
-            {d.pr && minutes && <span>·</span>}
-            {minutes && <span title={minutes.title} data-delivery-minutes>{minutes.text}</span>}
-          </span>
-        </div>
-      </div>
-      {elsewhere.map((x) => <div key={x.number} className="-mt-1.5 text-[12px] text-fg-3">#{x.number} {x.skipped}: it counts as done when it closes.</div>)}
-      {rows.length > 0 && (
-        <ul className="grid border-t border-line">
-          {rows.map(({ ticket: x, who, lead }) => {
-            const st = ticketState({ ...x, waiting_for_lead: lead });
-            return (
-              <li key={x.number} className="grid grid-cols-[50px_minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-1 border-b border-line py-[7px] text-[13px] last:border-b-0 @min-[440px]:grid-cols-[50px_minmax(0,1fr)_auto_128px]">
-                <span className="font-mono text-[12px] text-fg-3">#{x.number}</span>
-                <span className="col-span-2 truncate @min-[440px]:col-span-1">{x.title}</span>
-                <span className={cx("col-start-2 justify-self-start rounded-full px-2 py-px text-[11.5px] whitespace-nowrap @min-[440px]:col-start-auto", CHIP[still && st.tone === "accent" ? "muted" : x.waiting_for_ci ? "ci" : st.tone])}>{st.text}</span>
-                <span className="col-span-2 col-start-2 flex min-w-0 items-center justify-self-start @min-[300px]:col-span-1 @min-[300px]:col-start-auto @min-[300px]:justify-self-end @min-[440px]:justify-self-start">
-                  {who?.kind === "agent" && <AgentLink id={who.id} name={who.name} agentById={agentById} />}
-                  {who?.kind === "ci" && (d.checks_url ? <a href={d.checks_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12.5px] whitespace-nowrap text-fg-3 hover:text-fg hover:underline">GitHub checks <ExternalLink className="size-3" /></a> : <span className="text-[12.5px] text-fg-3">GitHub checks</span>)}
-                  {who?.kind === "you" && <span className="text-[12.5px] text-warn">You</span>}
-                  {who?.kind === "lead" && <span className="text-[12.5px] text-fg-3">The Lead</span>}
-                </span>
-                {x.waiting && <span className="col-[2/-1] -mt-[3px] text-[12px] text-fg-3">{x.waiting}</span>}
-              </li>
-            );
-          })}
-        </ul>
-      )}
-    </>
   );
 }
 
@@ -339,7 +276,7 @@ function PrLink({ repo, pr, children }: { repo?: string; pr: number; children: R
  *  wakes. Resume, on a stalled or paused Delivery or one whose ticket or final review waits for the user after too
  *  many changes rounds, checks what was done meanwhile, then wakes only the agent its step waits on (the Dev, with
  *  a fresh set of rounds, for one waiting for the user). The card shows what it did, or why it refused. */
-function useDeliveryActions(t: Task, setD: (d: IssueDelivery) => void) {
+export function useDeliveryActions(t: Task, setD: (d: IssueDelivery) => void) {
   const pause = useAction();
   const resume = useAction();
   const reopen = useAction();
@@ -366,7 +303,7 @@ function useDeliveryActions(t: Task, setD: (d: IssueDelivery) => void) {
   };
 }
 
-function DeliveryButtons({ d, a }: { d: IssueDelivery | null; a: ReturnType<typeof useDeliveryActions> }) {
+export function DeliveryButtons({ d, a }: { d: Parameters<typeof deliveryButtons>[0]; a: ReturnType<typeof useDeliveryActions> }) {
   const show = deliveryButtons(d);
   return (
     <>
@@ -435,51 +372,6 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
         )}
       </div>
       <ErrorLine error={start.error} className="mt-2" />
-    </section>
-  );
-}
-
-/** On an open spec on GitHub: Start delivery builds its Delivery from the spec's sub-issues. Once started, the card
- *  says where it stands, how many tickets are done, and who has each ticket in play. */
-export function SpecDeliveryCard({ task: t, agentById }: { task: Task; agentById?: Map<string, Agent> }) {
-  const starting = useAction();
-  const [warn, setWarn] = useState(false);
-  // Started before (here, on another device or from the end-of-planning card): say who has it.
-  const [d, setD, reload] = useIssueDelivery(t);
-  const r = useDeliveryActions(t, setD);
-  const start = () => {
-    setWarn(false);
-    starting.run(async () => {
-      try {
-        setD(await api.startIssueDelivery(t.id));
-      } catch (e) {
-        reload();
-        throw e;
-      }
-    });
-  };
-  if (d?.started)
-    return (
-      <StartedCard d={d} a={r} rowsWait>
-        <SpecProgress d={d} repo={t.github?.repo} agentById={agentById} />
-      </StartedCard>
-    );
-  return (
-    <section className="rounded-2xl border border-accent/25 bg-accent/[0.05] p-4">
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="min-w-0 flex-1">
-          <div className="text-[14px]">Start delivery</div>
-          <div className="mt-0.5 text-[12.5px] text-fg-3">
-            Loft builds the open sub-issues of #{t.github?.number} one at a time on its spec branch and draft spec PR, starting with the first unblocked one on the team's Dev.
-          </div>
-        </div>
-        <ActionButton icon={<Play className="size-3.5" />} pending={starting.busy} pendingLabel={startDeliveryLabel(true)} onClick={d?.waits_on?.length ? () => setWarn(true) : start}>
-          {startDeliveryLabel(false)}
-        </ActionButton>
-      </div>
-      {warn && !!d?.waits_on?.length && <StartWarning waits={d.waits_on} onStart={start} startPending={starting.busy} onCancel={() => setWarn(false)} onStarted={reload} />}
-      {d?.workflows && <div className="mt-3"><WorkflowLine check={d.workflows} /></div>}
-      <ErrorLine error={starting.error} className="mt-2" />
     </section>
   );
 }
@@ -846,10 +738,7 @@ export function CommentBox({ task: t, agent: onIt, agents }: { task: Task; agent
         />
         <div className="flex flex-wrap items-center gap-3">
           {!onIt && (
-            <select value={picked} onChange={(e) => setPicked(e.target.value)} className="chip bg-ink-850 text-[11px]" aria-label="Agent to send it to">
-              <option value="">Nobody: keep it as a note</option>
-              {issuePickerOrder(agents, t.project).map((a) => <option key={a.id} value={a.id}>Send to {a.name}</option>)}
-            </select>
+            <AgentPicker agents={agents} project={t.project} value={agent} onChange={(a) => setPicked(a?.id ?? "")} />
           )}
           {onIt && (
             <label className="flex items-center gap-1.5 font-mono text-[11px] text-fg-2">

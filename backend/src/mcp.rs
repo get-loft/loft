@@ -71,6 +71,17 @@ pub(crate) fn tools(state: &AppState) -> Value {
     all
 }
 
+/// `tools`, plus the ones only a Lead whose project turned on "the Lead can start and resume Deliveries" gets.
+pub(crate) fn tools_for(state: &AppState, agent_id: &str) -> Value {
+    let mut all = tools(state);
+    if let Ok(Some(me)) = state.db.get_agent(agent_id)
+        && crate::delivery::lead_has_tools(state, &me)
+    {
+        all.as_array_mut().unwrap().extend(crate::delivery::lead_mcp_tools());
+    }
+    all
+}
+
 fn base_tools() -> Value {
     json!([
         {
@@ -583,7 +594,7 @@ pub async fn handle(State(state): State<AppState>, Path(agent_id): Path<String>,
         }),
         "ping" => json!({}),
         "tools/list" => {
-            let mut all = tools(&state);
+            let mut all = tools_for(&state, &agent_id);
             // A shared agent's hand-off tools (org.rs).
             if crate::org::on() && state.db.get_agent(&agent_id).ok().flatten().is_some_and(|a| a.shared_by.is_some()) {
                 all.as_array_mut().unwrap().extend(crate::org::tools());

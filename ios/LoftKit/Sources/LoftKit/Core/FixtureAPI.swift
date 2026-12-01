@@ -129,6 +129,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         agentList[3].intervalMinutes = 30
         agentList[3].nextRunAt = now.addingTimeInterval(12 * 60)
         agentList[3].quietHours = [QuietWindow(days: [0, 1, 2, 3, 4], start: "22:00", end: "07:00")]
+        // `-fixture-loop`: QA Agent also repeats a prompt every 2 hours (the chat's loop bar).
+        if args.contains("-fixture-loop") {
+            agentList[3].loop = AgentLoop(prompt: "Run the smoke tests", intervalMinutes: 120, nextAt: now.addingTimeInterval(45 * 60))
+        }
         // QA Agent has no sticker, so the initials fallback stays covered.
         for (id, svg) in FixtureStickers.byAgent {
             if let i = agentList.firstIndex(where: { $0.id == id }) { agentList[i].avatar = Avatar(svg: svg) }
@@ -785,7 +789,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         try check()
         await measure()
         let items: [CleanItem] = [
-            cleanItem("a2", "loft", "clone", 4_800_000_000, hoursAgo: 0.2, label: "main clone of loft", note: Self.kept, ticked: false, opens: true),
+            cleanItem("a2", "loft", "clone", 4_800_000_000, hoursAgo: 0.2, label: "main clone of loft", note: Self.kept, ticked: false, opens: true, toCheck: true),
             cleanItem("a2", ".cargo-build", "build", 2_200_000_000, hoursAgo: 2.7),
             cleanItem("a2", "loft-review", "clone", 1_900_000_000, hoursAgo: 216, ticked: false, blocked: "Checking git…", toCheck: true),
             cleanItem("a2", "wt-253", "worktree", 730_000_000, hoursAgo: 216, ticked: false, blocked: "Checking git…", toCheck: true),
@@ -807,13 +811,13 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                 : cleanItem(agentId, "\(rel)/\(name)", "folder", bytes, hoursAgo: 0.3, ticked: false, opens: true)
         }
     }
-    /// Each state Check can show: the main clone clean and pushed, a clone with unpushed work, a worktree clean and
+    /// Each state Check can show: the main clone kept for its worktree, a clone with unpushed work, a worktree clean and
     /// pushed, anything else it won't check. The worktree's takes longer, so the list shows one still checking.
     public func cleanCheck(agentId: String, rel: String) async throws -> GitCheck {
         try check()
         try await Task.sleep(for: .milliseconds(rel == "wt-253" ? 4000 : 400))
         switch rel {
-        case "loft": return GitCheck(state: "safe", lines: ["Clean, all pushed: safe to delete", "the agent clones it again on its next ticket"])
+        case "loft": return GitCheck(state: "unsafe", lines: ["Has worktrees: delete them first"])
         case "loft-review": return GitCheck(state: "unsafe", lines: ["2 commits not pushed (fix/260-clean-handles)", "Uncommitted changes (3 files)"])
         case "wt-253": return GitCheck(state: "safe", lines: ["Clean, all pushed: safe to delete"])
         default: return GitCheck(state: "unknown", lines: ["Can't check: unusual git config"])

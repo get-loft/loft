@@ -86,6 +86,22 @@ final class LoftUITests: XCTestCase {
         XCTAssertNotEqual(field.value as? String, "Run the smoke tests", "the box is empty again")
     }
 
+    /// Stop on the chat's loop bar stops the loop and leaves a half-typed message in the composer (#841).
+    func testLoopBarStopKeepsTheDraft() {
+        let app = launch(["-fixture-loop"])
+        app.tabBars.buttons["Agents"].tap()
+        openAgent("QA Agent", app)
+        app.buttons["chatWithAgent"].tap()
+        let field = app.textFields["composerField"]
+        XCTAssertTrue(field.appears(timeout: 5))
+        field.tap()
+        field.typeText("Half a thought")
+        let stop = app.buttons["loopStop"]
+        XCTAssertTrue(stop.appears(timeout: 5))
+        stop.tap()
+        XCTAssertEqual(field.value as? String, "Half a thought", "the draft stays")
+    }
+
     /// Deny a permission in the agent's chat and approve another on Overview: each goes once it's answered.
     func testApproveAndDenyAPermission() {
         let app = launch(["-fixture-risky-permission"])
