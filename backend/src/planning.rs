@@ -896,7 +896,7 @@ fn tickets_in(all: &Agent, me: &Agent, args: &Value) -> Result<Vec<Ticket>, Stri
         let mut blocked_by = vec![];
         let mut external: Vec<(String, i64)> = vec![];
         for b in t["blocked_by"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            if let Some(e) = issue_named(b) {
+            if let Some(e) = crate::delivery::parse_blocker(b).map(|(r, n)| (r.to_string(), n)) {
                 if !external.contains(&e) {
                     external.push(e);
                 }
@@ -913,14 +913,6 @@ fn tickets_in(all: &Agent, me: &Agent, args: &Value) -> Result<Vec<Ticket>, Stri
         out.push(Ticket { title, body, blocked_by, external, repo, home });
     }
     Ok(out)
-}
-
-/// `owner/repo#n`, the way a blocker outside these tickets is named.
-fn issue_named(s: &str) -> Option<(String, i64)> {
-    let (repo, n) = s.trim().split_once('#')?;
-    // It goes into a GitHub API path: `..` as owner or repo would walk out of it.
-    crate::delivery::plain_repo(repo).then_some(())?;
-    Some((repo.to_string(), n.parse::<i64>().ok().filter(|n| *n > 0)?))
 }
 
 /// Positions in publishing order: every ticket after the ones that block it, otherwise as listed.
@@ -969,7 +961,7 @@ async fn issue_id(state: &AppState, slug: &str, n: i64, known: Option<i64>) -> R
 /// Issue #n of `repo` as seen from `home`: `n` there, `owner/repo#n` from another repo. What the
 /// records of a publish are keyed by, so a plan in one repo keeps the keys it always had.
 fn seen_from(home: &str, repo: &str, n: i64) -> String {
-    if repo == home { n.to_string() } else { format!("{repo}#{n}") }
+    if repo == home { n.to_string() } else { crate::delivery::blocker_name(repo, n) }
 }
 
 /// Publishes the tickets, each in its own project's repo, noting each one on the running grill as soon
@@ -1052,7 +1044,7 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
     };
     let scope = spec.map_or("standalone".to_string(), |s| format!("#{s}"));
     let retry = "What was published so far stays: call publish_tickets again with the same tickets to finish without duplicates.";
-    let shown = |repo: &str, n: i64| if repo == slug { format!("#{n}") } else { format!("{repo}#{n}") };
+    let shown = |repo: &str, n: i64| if repo == slug { format!("#{n}") } else { crate::delivery::blocker_name(repo, n) };
     // A ticket that exists already can't wait on a blocker that waits on it. Read from the Deliveries, before
     // anything is created: a new ticket has nothing waiting on it yet.
     for (i, t) in ts.iter().enumerate().filter(|(_, t)| !t.external.is_empty()) {
@@ -1134,7 +1126,7 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
         match spec {
             Some(s) if repo == slug => {
                 let local = links.iter().filter(|l| l.3.is_some() && l.0 == slug).map(|l| l.1).collect();
-                let waiting = links.iter().filter(|l| l.4 && (l.0 != slug || l.3.is_none())).map(|l| format!("{}#{}", l.0, l.1)).collect();
+                let waiting = links.iter().filter(|l| l.4 && (l.0 != slug || l.3.is_none())).map(|l| crate::delivery::blocker_name(&l.0, l.1)).collect();
                 crate::delivery::record_ticket_waiting(state, &slug, s, n, &t.title, local, waiting)
             }
             Some(_) => {}
@@ -3127,14 +3119,6 @@ pub(crate) mod tests {
         let err = publish_tickets(&st, &a, Some(40), vec![ticket("API", &["other#4"])]).await.unwrap_err();
         assert_eq!(err, "\"API\" is blocked by \"other#4\", which isn't one of these tickets");
         assert_eq!(posts(&fake, slug, "issues").len(), 1, "only the spec");
-    }
-
-    #[test]
-    fn a_blocker_is_named_owner_repo_number_and_dot_segments_are_not_names() {
-        assert_eq!(issue_named(" octo/ext-api#9"), Some(("octo/ext-api".to_string(), 9)));
-        for bad in ["../..#5", "./x#5", "octo/..#5", "octo/x/y#5", "octo/x#0", "octo/x", "x#5", "octo/x y#5"] {
-            assert_eq!(issue_named(bad), None, "{bad}");
-        }
     }
 
     #[test]
