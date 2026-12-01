@@ -3070,13 +3070,13 @@ async fn no_ci_ran(state: &AppState, d: &Delivery, tickets: &[i64], head: &str, 
     .ok_or("The Delivery record couldn't be saved.")?;
     let names = list_of(&d.tickets.iter().filter(|t| tickets.contains(&t.number)).map(|t| tag(&d, t)).collect::<Vec<_>>());
     let Some(pr) = d.pr else { return Ok(String::new()) };
-    let (what, since) = if tickets.is_empty() {
-        (format!("the newest commit of the ready {}", pr_name(&d)), "after Loft began following its CI")
+    let what = if tickets.is_empty() {
+        format!("the newest commit of the ready {}", pr_name(&d))
     } else {
-        (format!("which includes {} {names}", if tickets.len() == 1 { "ticket" } else { "tickets" }), "of the submit")
+        format!("which includes {} {names}", if tickets.len() == 1 { "ticket" } else { "tickets" })
     };
     let body = format!(
-        "**CI**: no CI ran on `{}`, {what}. The repo has active workflows, but no check showed up within {grace} minutes {since} (a workflow's `paths` filter can skip a commit), so it passes without one.",
+        "**CI**: no CI ran on `{}`, {what}. The repo has active workflows, but no check showed up within {grace} minutes after Loft first saw it (a workflow's `paths` filter can skip a commit), so it passes without one.",
         short(head)
     );
     let what = if tickets.is_empty() { format!("the ready {}", final_tag(&d)) } else { format!("which includes {names}") };
@@ -3180,7 +3180,10 @@ async fn follow_ready_ci(state: &AppState, d: &Delivery) -> Result<String, Strin
     }
     // Exhaustive like `follow_ci`'s: what stalls a ticket's CI stalls the ready PR's too.
     let grace = ci_grace(state, d);
-    let ci = rerun_pending(d, ci_of(state, repo, &head, &d.final_ci_since, grace).await.map_err(|e| e.to_string())?, grace);
+    // No check yet counts from the later of the CI start and Loft's first sight of this head: a push moves the clock.
+    let seen = head_seen(state, d, &head)?;
+    let since = d.final_ci_since.as_str().max(seen.as_str());
+    let ci = rerun_pending(d, ci_of(state, repo, &head, since, grace).await.map_err(|e| e.to_string())?, grace);
     if let Some(stuck) = queue_clock(state, d, &ci)? {
         return Ok(ci_queued_stall(state, d, &stuck, vec![]));
     }
