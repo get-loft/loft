@@ -92,7 +92,7 @@ export const ROLES: { value: string; label: string; hint: string }[] = [
 /** The label an agent goes by, from its role: "Code reviewer", "Custom". No role yet reads as Custom. */
 export const roleLabel = (role?: string) => ROLES.find((r) => r.value === (role || "custom"))?.label ?? role ?? "Custom";
 
-export type RunningSubagent = { id: string; description: string; type: string; started_at: string };
+type RunningSubagent = { id: string; description: string; type: string; started_at: string };
 
 export type Message = {
   id: number;
@@ -550,7 +550,7 @@ export type AgentsSummary = {
 export type FileEntry = { path: string; dir: boolean; depth: number; size: number; is_repo: boolean };
 
 /** Herdr UI on this machine (`GET /api/herdr`). */
-export type HerdrStatus = {
+type HerdrStatus = {
   herdr: { path: string; version: string | null } | null;
   /** Loft's plugin as Herdr has it linked, if it is. */
   linked: { root: string; enabled: boolean } | null;
@@ -672,7 +672,7 @@ export type GithubBudget = {
 
 /** A Billing account's Included usage in Linux minutes and dollars: the plan GitHub says (`github`, when the token may
  *  read it), else the one the user picked (`chosen`), else Free (`presumed`). */
-export type IncludedUsage = { plan: PlanName; minutes: number; dollars: number; source: "github" | "chosen" | "presumed" };
+type IncludedUsage = { plan: PlanName; minutes: number; dollars: number; source: "github" | "chosen" | "presumed" };
 
 /** A Billing account's (org or account) GitHub Actions minutes this month, in UTC, as Linux minutes and dollars: the
  *  minutes GitHub's billing took off the org's Included usage, its private repos' (`billing`, when the token has
@@ -707,7 +707,7 @@ export type ActionsAccounts = {
 };
 
 /** A plan to pick for a Billing account: one of GitHub's, or other minutes. */
-export type PlanChoice = { plan: Exclude<PlanName, "other"> } | { plan: "other"; minutes: number };
+type PlanChoice = { plan: Exclude<PlanName, "other"> } | { plan: "other"; minutes: number };
 
 /** A project's repo minutes this month and its Billing account's month; `repo` is null when the project isn't on GitHub. */
 export type ProjectActions =
@@ -769,7 +769,7 @@ export type SettingsView = {
 export type ClaudeLogin = { logged_in: boolean; account: string | null; plan: string | null; note: string | null; steps: string };
 
 /** Claude plan limits, as in Claude Code's /usage. percent is 0–100. */
-export type UsageWindow = { key: string; label: string; percent: number; resets_at: string | null };
+type UsageWindow = { key: string; label: string; percent: number; resets_at: string | null };
 export type Usage = { windows: UsageWindow[]; error: string | null };
 
 /** The Mac's hottest CPU die sensor and memory, sampled every 30 s. Null where it can't be read. */
@@ -1006,7 +1006,6 @@ export const api = {
   tasks: () => req<Task[]>("GET", "/issues"),
   /** Reads the projects' GitHub issues now; new and changed ones arrive as task events. */
   syncIssues: () => req<MirrorSync>("POST", "/issues/sync", {}),
-  task: (id: string) => req<Task>("GET", `/issues/${id}`),
   pushStatus: () => req<PushStatus>("GET", "/push"),
   configurePush: (b: { key_id?: string; team_id?: string; bundle_id?: string; key_p8?: string; remove_key?: boolean; relay_key?: string; remove_relay_key?: boolean; relay_url?: string }) =>
     req<PushStatus>("PUT", "/push", b),
