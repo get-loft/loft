@@ -518,11 +518,12 @@ extension ChatView {
     fileprivate var grill: GrillSession? { store.openGrill(for: agentId) }
 
     /// The agent's latest message, when it's the last word in the chat and ends on a question (not during an
-    /// interview, which has its own choices, nor while a message of yours is on its way).
+    /// interview, which has its own choices, nor for an `ask_user` question, which has its buttons, nor while a
+    /// message of yours is on its way).
     private var askingMessage: ChatMessage? {
         guard grill == nil, store.pending(for: agentId).isEmpty,
               let m = store.conversation(agentId).last(where: { $0.kind == "text" || $0.role == "user" }),
-              m.role == "assistant", m.kind == "text", ChatReplies.asksSomething(m.displayContent) else { return nil }
+              ChatReplies.wanted(for: m) else { return nil }
         return m
     }
 

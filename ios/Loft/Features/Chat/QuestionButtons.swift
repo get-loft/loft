@@ -26,6 +26,7 @@ struct QuestionButtons: View {
                 } label: {
                     HStack(spacing: 6) {
                         if picked { Image(systemName: "checkmark").font(.caption.weight(.bold)) }
+                        else if o.recommended { Image(systemName: "sparkles").font(.caption.weight(.bold)).accessibilityHidden(true) }
                         Text(o.label).multilineTextAlignment(.leading)
                     }
                     .font(o.recommended ? .subheadline.weight(.semibold) : .subheadline)
