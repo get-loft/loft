@@ -48,6 +48,25 @@ final class CleanCheckTests: XCTestCase {
         XCTAssertEqual(item("folder", label: "reports and notes").afterCheck(safe).label, "reports and notes")
     }
 
+    func testAMainCloneFoundUnsafeSaysWhyUnderItsKeptStatus() {
+        let main = item("clone", label: "main clone of loft", opens: true, toCheck: true)
+        let worktrees = GitCheck(state: "unsafe", lines: ["Has worktrees: delete them first"])
+        XCTAssertEqual(main.afterCheck(worktrees).status(checking: false, check: worktrees).text, "Kept: main clone of loft")
+        XCTAssertFalse(main.afterCheck(worktrees).statusShowsCheck, "the reason goes on the check's line")
+        XCTAssertFalse(main.statusShowsCheck, "so does Checking git…")
+        XCTAssertTrue(main.afterCheck(safe).statusShowsCheck, "Deletable · checked says it once")
+        XCTAssertTrue(item("clone", toCheck: true).statusShowsCheck)
+        XCTAssertFalse(item("clone").statusShowsCheck, "an older Mac's preview check is shown under the status")
+    }
+
+    func testTheDeleteCommandShowsOnlyOnceTheRowMayBeTicked() {
+        let clone = item("clone", toCheck: true)
+        XCTAssertEqual(clone.shownCommand(after: nil), "", "still checking")
+        XCTAssertEqual(clone.shownCommand(after: unsafe), "")
+        XCTAssertEqual(clone.shownCommand(after: safe), "rm -rf /w/a/x")
+        XCTAssertEqual(item("build").shownCommand(after: nil), "rm -rf /w/a/x")
+    }
+
     func testDeleteSelectedTakesOnlyTheTickedRowsShownAndTheirOpenedFolders() {
         func row(_ rel: String) -> CleanItem {
             CleanItem(agent: "a", path: "/w/a/\(rel)", rel: rel, name: rel, kind: "folder", bytes: 1, changed: Date(), command: "",

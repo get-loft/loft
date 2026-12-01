@@ -86,6 +86,12 @@ public struct CleanItem: Codable, Hashable, Identifiable {
     public var waitsForCheck: Bool { toCheck == true && canCheck }
     /// Clean checks this one as soon as the list shows.
     public var checksOnOpen: Bool { waitsForCheck && !status.locked }
+    /// Its Status line says what the check found ("Checking git…", "Deletable · checked", the reason it can't go), so the
+    /// check's own line needn't repeat it. A locked row, like a kept main clone, keeps its Status and needs that line.
+    public var statusShowsCheck: Bool { waitsForCheck && !status.locked }
+    /// The `rm -rf` shown under it, given its check: none until it may be ticked, so no copyable command sits under a
+    /// clone still checking or found unsafe.
+    public func shownCommand(after check: GitCheck?) -> String { tickable(after: check) ? shownCommand : "" }
     /// Whether it may be ticked, given its check so far: a clone or worktree left to check only once it said safe.
     public func tickable(after check: GitCheck?) -> Bool {
         !status.locked && (!waitsForCheck || check?.state == "safe")

@@ -218,7 +218,8 @@ struct CleanSheet: View {
                 if on && !i.warning.isEmpty && checks[i.path] == nil { Text(i.warning).font(.caption).foregroundStyle(Theme.attentionInk) }
                 if i.canCheck { checkLine(i) }
                 if !i.note.isEmpty { Text(i.note).font(.caption).foregroundStyle(.secondary) }
-                if !i.shownCommand.isEmpty { Text(i.shownCommand).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled) }
+                let command = i.shownCommand(after: checks[i.path] ?? nil)
+                if !command.isEmpty { Text(command).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled) }
             }
         }
         .padding(.leading, CGFloat(depth) * 16)
@@ -226,18 +227,18 @@ struct CleanSheet: View {
         .accessibilityIdentifier("cleanItem-\(i.rel)")
     }
 
-    /// What the check found, unless the Status line above already says it (a row left to check, not safe).
+    /// What the check found, unless the Status line above already says it.
     @ViewBuilder
     private func checkLine(_ i: CleanItem) -> some View {
         switch checks[i.path] {
         case .some(.none):
-            if i.waitsForCheck {
+            if i.statusShowsCheck {
                 ProgressView().controlSize(.mini)
             } else {
                 HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Checking git…") }.font(.caption).foregroundStyle(.secondary)
             }
         case .some(.some(let c)):
-            if !i.waitsForCheck || c.state == "safe" {
+            if !i.statusShowsCheck {
                 Text(c.text).font(.caption)
                     .foregroundStyle(c.state == "safe" ? Color.green : c.state == "unsafe" ? Theme.attentionInk : Color.secondary)
                     .accessibilityIdentifier("check-\(i.rel)")
@@ -248,10 +249,11 @@ struct CleanSheet: View {
         }
     }
 
-    /// A 44 pt tall tap target, whatever the caption's size.
+    /// A 44 pt tall tap target, whatever the caption's size, that takes no more room than its text, so no gap opens
+    /// around it.
     private func checkButton(_ title: String, _ i: CleanItem) -> some View {
         Button { check(i) } label: {
-            Text(title).font(.caption).frame(minWidth: 44, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+            Text(title).font(.caption).frame(minWidth: 44, alignment: .leading).contentShape(Rectangle().inset(by: -14))
         }
         .buttonStyle(.borderless)
         .accessibilityIdentifier("checkButton-\(i.rel)")
