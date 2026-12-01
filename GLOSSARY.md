@@ -204,6 +204,10 @@ _Avoid_: Sandbox, storage, folder (alone)
 Folders in a workspace that a build or an install can recreate: dependencies (`node_modules`, `.venv`), compiled output (`target`, `.cargo-build`, `build`) and build caches. Loft may delete it; nothing else in a workspace is treated as rebuildable.
 _Avoid_: Junk, temp files
 
+**Build cache**:
+The part of build output that only speeds up the next build of the same tree, such as Rust's `incremental` or Next.js's `.next/cache`. Deleting it costs only a slower next build, so reviewers don't keep it between tickets.
+_Avoid_: Incremental (alone), temp build
+
 **Sweep**:
 Loft's automatic cleanup of workspaces: it deletes build output and expired `scratch/` and test output under fixed rules, and never touches an agent that is in a run.
 _Avoid_: Garbage collection, auto-clean
