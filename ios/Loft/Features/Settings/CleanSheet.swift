@@ -38,9 +38,10 @@ struct CleanSheet: View {
     /// What idle agents left running, by agent id, and the agent whose Stop them is working.
     @State private var left: [String: [LeftProcess]] = [:]
     @State private var stoppingId: String?
-    /// Every item listed so far, opened folders' included, and those ticked.
-    private var known: [CleanItem] { (items ?? []) + inside.values.flatMap { $0 ?? [] } }
-    private var chosen: [CleanItem] { known.filter { ticked.contains($0.path) } }
+    /// Bumped by each load, so the checks run again even when the reloaded list is the same.
+    @State private var loads = 0
+    /// What Delete selected removes: the ticked rows shown, never a folder under a parent closed since.
+    private var chosen: [CleanItem] { CleanItem.chosen(shown: items ?? [], inside: inside, ticked: ticked) }
 
     var body: some View {
         NavigationStack {
@@ -66,7 +67,7 @@ struct CleanSheet: View {
             case .check: await load()
             }
         }
-        .task(id: items) { await checkOnOpen() }
+        .task(id: loads) { await checkOnOpen() }
     }
 
     /// Lists every agent's items; nothing is ticked.
@@ -76,6 +77,9 @@ struct CleanSheet: View {
             // Clones come unchecked ("Checking git…"); `checkOnOpen` checks each.
             items = CleanItem.unlockingToCheck(try await store.cleanPreview(agentId: nil))
             ticked = []
+            // No result from before the reload stands: each row is checked again.
+            checks = [:]
+            loads += 1
         } catch { self.error = APIError.from(error) }
     }
 
@@ -211,9 +215,11 @@ struct CleanSheet: View {
                     .accessibilityIdentifier("status-\(i.rel)")
                 if !i.status.locked && !i.label.isEmpty { Text(i.label).font(.caption).foregroundStyle(.secondary) }
                 if on && !i.warning.isEmpty && checks[i.path] == nil { Text(i.warning).font(.caption).foregroundStyle(Theme.attentionInk) }
-                if i.canCheck { checkLine(i) }
+                // Above the selectable `rm -rf` line, whose touch area reaches past its text into Check's 44 pt.
+                if i.canCheck { checkLine(i).zIndex(1) }
                 if !i.note.isEmpty { Text(i.note).font(.caption).foregroundStyle(.secondary) }
-                if !i.shownCommand.isEmpty { Text(i.shownCommand).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled) }
+                let command = i.shownCommand(after: checks[i.path] ?? nil)
+                if !command.isEmpty { Text(command).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled) }
             }
         }
         .padding(.leading, CGFloat(depth) * 16)
@@ -221,18 +227,18 @@ struct CleanSheet: View {
         .accessibilityIdentifier("cleanItem-\(i.rel)")
     }
 
-    /// What the check found, unless the Status line above already says it (a row left to check, not safe).
+    /// What the check found, unless the Status line above already says it.
     @ViewBuilder
     private func checkLine(_ i: CleanItem) -> some View {
         switch checks[i.path] {
         case .some(.none):
-            if i.waitsForCheck {
+            if i.statusShowsCheck {
                 ProgressView().controlSize(.mini)
             } else {
                 HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Checking git…") }.font(.caption).foregroundStyle(.secondary)
             }
         case .some(.some(let c)):
-            if !i.waitsForCheck || c.state == "safe" {
+            if !i.statusShowsCheck {
                 Text(c.text).font(.caption)
                     .foregroundStyle(c.state == "safe" ? Color.green : c.state == "unsafe" ? Theme.attentionInk : Color.secondary)
                     .accessibilityIdentifier("check-\(i.rel)")
@@ -256,7 +262,8 @@ struct CleanSheet: View {
     private func statusText(_ i: CleanItem) -> (text: String, color: Color) {
         let check = checks[i.path] ?? nil
         let s = i.status(checking: checks[i.path] != nil && check == nil, check: check)
-        if s.locked || check.map({ $0.state != "safe" }) == true { return (s.text, Theme.attentionInk) }
+        // Locked is a warning; a clone not yet found safe (checking, unsafe, unknown) is neutral, as on the web.
+        if s.locked { return (s.text, Theme.attentionInk) }
         return (s.text, i.tickable(after: check) ? .green : .secondary)
     }
 
@@ -276,15 +283,23 @@ struct CleanSheet: View {
         Task { await runCheck(i) }
     }
 
+    /// A check belongs to the list it started on: one a reload cancelled, or a Check tapped before the reload (an
+    /// unstructured task the reload can't cancel), changes nothing, so an old safe result never unlocks a new row.
     private func runCheck(_ i: CleanItem) async {
+        let load = loads
+        if Task.isCancelled { return }
         checks[i.path] = .some(nil)
+        // Not deletable while it is checked again; a safe result leaves it for the user to tick (git-ignored files like
+        // `.env` go with a clone).
+        tick(i.path, false)
         let c: GitCheck
         do { c = try await store.cleanCheck(agentId: i.agent, rel: i.rel) } catch {
-            if Task.isCancelled { return }
             c = GitCheck(state: "unknown", lines: ["Can't check: \(APIError.from(error).localizedDescription)"])
         }
+        if Task.isCancelled || load != loads { return }
         checks[i.path] = .some(c)
-        // A safe check only unlocks the row (git-ignored files like `.env` go with a clone); any other result unticks it.
+        // A tick made while it was checked (a Mac that sends no `to_check` leaves it tickable) doesn't outlive a
+        // result that isn't safe.
         if c.state != "safe" { tick(i.path, false) }
     }
 

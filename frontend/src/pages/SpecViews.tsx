@@ -1,10 +1,20 @@
-import { Check, CircleDot, ExternalLink, GitPullRequest } from "lucide-react";
-import type { Agent, Task } from "../lib/api";
+import { useState } from "react";
+import { Check, CircleDot, ExternalLink, GitPullRequest, Play } from "lucide-react";
+import { api, type Agent, type Task } from "../lib/api";
 import { cx } from "../lib/format";
 import { Sticker } from "../components/Sticker";
 import { specProgress } from "../lib/issueOrder";
-import { badgeText, deliveryWaits, deliveryOf, stageOf, ticketState, ticketsOf, waitsForYou, type DeliverySummary, type Stage } from "../lib/specViews";
+import { badgeText, deliveryWaits, deliveryOf, elsewhereNote, panelBadge, stageOf, ticketState, ticketsOf, waitsForYou, type DeliverySummary, type Stage } from "../lib/specViews";
+import { barSegments, deliveryHeader, deliveryStateLine, ticketRows, type Segment } from "../lib/deliveryState";
+import { isDeliverableSpec } from "../lib/standaloneTicket";
+import { startDeliveryLabel } from "../lib/startDelivery";
+import { useAction } from "../lib/useAction";
 import { DeliveryLine } from "../components/DeliveryLine";
+import { ActionButton } from "../components/ActionButton";
+import { ErrorLine } from "../components/Callout";
+import { StartWarning } from "../components/StartWarning";
+import { WorkflowLine } from "../components/WorkflowWarnings";
+import { AgentLink, DeliveryButtons, SaidLine, useDeliveryActions } from "./TaskActions";
 
 /* Pieces shared by the Issues page's Specs board (./SpecBoard) and a spec's own page, which opens with its Delivery timeline (`SpecPanel`). */
 
@@ -83,57 +93,114 @@ export function Who({ d, agentById }: { d: DeliverySummary | null; agentById: Ma
 
 const prUrl = (spec: Task, d: DeliverySummary | null) => (d?.pr && spec.github ? `https://github.com/${spec.github.repo}/pull/${d.pr}` : null);
 
-function TicketLine({ t, current, open }: { t: DeliverySummary["tickets"][number] & { waiting_for_lead?: boolean }; current: boolean; open?: () => void }) {
-  const l = ticketState(t);
-  const row = "flex w-full items-center gap-2 py-0.5 text-left text-[12.5px]";
-  const body = (
-    <>
-      <span className={cx("grid size-4 shrink-0 place-items-center rounded-full", TONE_BG[l.tone], l.tone === "muted" ? "text-fg-3" : "text-ink-950")}>
-        {t.state === "closed" ? <Check className="size-3" /> : current ? <CircleDot className="size-3" /> : null}
-      </span>
-      <span className="font-mono text-[10.5px] text-fg-3">#{t.number}</span>
-      <span className={cx("min-w-0 flex-1 truncate", t.state === "closed" ? "text-fg-3" : "text-fg")}>{t.title}</span>
-      {Object.entries(t.verdicts ?? {}).map(([role, v]) => (
-        <span key={role} className={cx("font-mono text-[10px]", v === "pass" ? "text-good" : "text-fg-3")} title={`${role}: ${v}`}>{role} {v === "pass" ? "✓" : "…"}</span>
-      ))}
-      <span className={cx("shrink-0 font-mono text-[10.5px]", TONE_TEXT[l.tone])} title={t.waiting ?? undefined}>{l.text}</span>
-    </>
-  );
-  return <li>{open ? <button onClick={open} className={cx(row, "rounded-md hover:bg-white/[0.04]")}>{body}</button> : <div className={row}>{body}</div>}</li>;
-}
+const BADGE = { accent: "bg-accent/15 text-accent", bad: "bg-bad/15 text-bad", warn: "bg-warn/15 text-warn", good: "bg-good/15 text-good", muted: "bg-fg-3/15 text-fg-3" } as const;
+const DOT = { accent: "bg-accent", bad: "bg-bad", warn: "bg-warn", good: "bg-good", muted: "bg-fg-3" } as const;
+const SEGMENT: Record<Segment, string> = { done: "bg-good", active: "bg-accent", ci: "bg-accent/45", you: "bg-warn", todo: "bg-ink-600" };
 
-/** The top of a spec's own page: its Delivery as a timeline, who has what, the PR and each ticket's verdicts. */
-export function SpecPanel({ spec, openTicket, ...c }: Ctx & { spec: Task; openTicket: (id: string) => void }) {
+/** A spec's Delivery on its own page: where it stands, its buttons, a segment per ticket, then every ticket with its
+ *  verdicts, its state and who has it, and the workflows warning. Pause, Resume, Reopen and Start delivery show on an
+ *  open spec on GitHub, as the server allows them. */
+export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task; openTicket: (id: string) => void; reload: () => void }) {
   const d = deliveryOf(spec, c.deliveries), stage = stageOf(spec, d), p = progressOf(spec, d, c.tasks), url = prUrl(spec, d);
-  const own = d?.tickets.length ? ticketsOf(spec, d, c.tasks) : []; // same order as d.tickets, each with its own issue
-  const verdicts = (d?.tickets ?? []).filter((t) => t.state === "review" && !t.waiting_for_ci);
+  const own = ticketsOf(spec, d, c.tasks); // d.tickets' order when it has them, else the spec's sub-issues
+  const controls = isDeliverableSpec(spec);
+  const a = useDeliveryActions(spec, reload);
+  const starting = useAction();
+  const [warn, setWarn] = useState(false);
+  const start = () => {
+    setWarn(false);
+    starting.run(async () => {
+      try {
+        await api.startIssueDelivery(spec.id);
+      } finally {
+        reload();
+      }
+    });
+  };
+  const badge = panelBadge(stage, d);
+  const line = deliveryStateLine(d);
+  // A running Delivery's rows say what each ticket waits on: no reason line.
+  const reason = line && line.tone !== "ci" && line.tone !== "running" && stage === "delivery" ? deliveryHeader(line).reason : "";
+  const segments: Segment[] = d?.tickets.length ? barSegments(d) : p ? Array.from({ length: p.total }, (_, i) => (i < p.done ? "done" : "todo")) : [];
+  // Paused or stalled, the tickets in play don't move.
+  const still = ["paused", "stalled"].includes(d?.state_line?.tone ?? d?.state ?? "");
+  const who = new Map(ticketRows(d).map((r) => [r.ticket.number, r.who]));
+  const rows = own.map((x, i) => ({ x, who: d?.tickets[i] ? who.get(d.tickets[i].number) ?? null : null }));
   return (
-    <section className="panel space-y-4 p-4" aria-label="Delivery">
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="eyebrow">Delivery</div><Badge stage={stage} d={d} />
-        {url && <a href={url} target="_blank" rel="noreferrer" className="chip gap-1 text-[11px] hover:text-fg"><GitPullRequest className="size-3" /> Spec PR #{d!.pr} <ExternalLink className="size-3" /></a>}
-        {stage === "ready" && (d?.can_reopen
-          ? <span className="text-[12px] text-warn">Done, but tickets published since are open: Reopen delivery builds them.</span>
-          : <span className="text-[12px] text-warn">Marked ready: waiting for you to merge.</span>)}
+    <section className="panel @container grid min-w-0 gap-3.5 p-4" aria-label="Delivery">
+      <div className="flex items-start gap-2">
+        <div className="flex min-h-[30px] min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1.5">
+          <div className="eyebrow">Delivery</div>
+          <span className={cx("inline-flex items-center gap-1.5 rounded-full py-0.5 pr-2.5 pl-2 text-[12px] font-medium whitespace-nowrap", BADGE[badge.tone])} data-delivery-badge={badge.tone}>
+            <span className={cx("size-[7px] rounded-full", DOT[badge.tone], badge.live && "motion-safe:animate-[pulse-soft_1.8s_ease-in-out_infinite]")} />
+            {badge.text}
+          </span>
+          {url && <a href={url} target="_blank" rel="noreferrer" className="chip gap-1 text-[11px] whitespace-nowrap hover:text-fg"><GitPullRequest className="size-3" /> Spec PR #{d!.pr} <ExternalLink className="size-3" /></a>}
+        </div>
+        {controls && (d?.started ? <DeliveryButtons d={d} a={a} /> : (
+          <ActionButton icon={<Play className="size-3.5" />} pending={starting.busy} pendingLabel={startDeliveryLabel(true)} onClick={d?.waits_on?.length ? () => setWarn(true) : start}>
+            {startDeliveryLabel(false)}
+          </ActionButton>
+        ))}
       </div>
-      {p && <Bar {...p} stage={stage} />}
-      {!d || d.state === "planned" ? (
-        <div className="text-[13px] text-fg-3">Not started: no ticket has been handed to an agent yet.</div>
-      ) : (
-        <>
-          {d.state_line?.tone === "ci" && <DeliveryLine d={d} />}
-          <Who d={d} agentById={c.agentById} />
-          {verdicts.length > 0 && (
-            <div className="space-y-1 rounded-xl border border-line bg-ink-950/40 p-3">
-              <div className="eyebrow">In review now</div>
-              {verdicts.map((t) => <div key={t.number} className="flex flex-wrap items-center gap-2 text-[12.5px]"><span className="font-mono text-[10.5px] text-fg-3">#{t.number}</span><span className="min-w-0 flex-1 truncate">{t.title}</span>{Object.entries(t.verdicts ?? {}).map(([r, v]) => <span key={r} className={cx("chip text-[11px]", v === "pass" ? "text-good" : "text-fg-3")}>{r}: {v}</span>)}</div>)}
-            </div>
-          )}
-          <ol className="relative ml-2 border-l border-line pl-4">
-            {d.tickets.map((t, i) => <TicketLine key={t.number} t={{ ...t, waiting_for_lead: !!d.waiting_for_lead?.includes(t.number) }} current={!!t.agent_id} open={own[i]?.taskId ? () => openTicket(own[i].taskId!) : undefined} />)}
-          </ol>
-        </>
+      {stage === "planned" && <div className="-mt-1.5 text-[12.5px] text-fg-3">Not started: no ticket has been handed to an agent yet.</div>}
+      {line?.tone === "ci" && stage === "delivery" && <DeliveryLine d={d} className="-mt-1.5" />}
+      {reason && (
+        <div className={cx("-mt-1.5 text-[12.5px]", line?.tone === "stalled" ? "text-bad" : line?.tone === "needs_you" ? "text-warn" : "text-fg-2")}>
+          {line?.href ? <a href={line.href} target="_blank" rel="noreferrer" className="underline">{reason}</a> : reason}
+        </div>
       )}
+      {stage === "ready" && <div className="-mt-1.5 text-[12.5px] text-warn">{d?.can_reopen ? "Done, but tickets published since are open: Reopen delivery builds them." : "Marked ready: waiting for you to merge."}</div>}
+      {warn && !!d?.waits_on?.length && <StartWarning waits={d.waits_on} onStart={start} startPending={starting.busy} onCancel={() => setWarn(false)} onStarted={reload} />}
+      <SaidLine said={a.said} />
+      <ErrorLine error={a.error ?? starting.error} />
+      {d?.behind && <div className="text-[12.5px] text-warn" data-delivery-behind>{d.behind.count} behind {d.behind.base}: the Dev merges it in before submitting.</div>}
+      {d?.draft_again && <div className={`text-[12.5px] ${d.draft_again.ok ? "text-fg-3" : "text-warn"}`} data-delivery-draft-again>{d.draft_again.text}</div>}
+      {d?.no_ci?.map((l) => <div key={l} className="text-[12.5px] text-warn" data-delivery-no-ci>{l}</div>)}
+      {segments.length > 0 && (
+        <div className="flex items-center gap-2">
+          <div className="flex h-1.5 flex-1 gap-[3px]" role="img" aria-label={`${p?.done ?? 0} of ${segments.length} tickets done`}>
+            {segments.map((x, i) => <i key={i} className={cx("flex-1 rounded-full", still && x === "active" ? "bg-fg-3" : SEGMENT[x])} />)}
+          </div>
+          <span className="shrink-0 font-mono text-[10.5px] text-fg-2">{p?.done ?? 0}/{segments.length}</span>
+        </div>
+      )}
+      {rows.length > 0 && (
+        <ol className="ml-2 grid border-l border-line pl-4">
+          {rows.map(({ x, who }) => {
+            const l = ticketState(x);
+            const verdicts = Object.entries(x.verdicts);
+            return (
+              <li key={x.key} className="relative -ml-[25px] grid grid-cols-[16px_46px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 rounded-md px-1.5 py-1 text-[12.5px] hover:bg-white/[0.04] @min-[521px]:grid-cols-[16px_46px_minmax(0,1fr)_auto_auto_150px]">
+                <span className={cx("grid size-4 place-items-center rounded-full", TONE_BG[l.tone], l.tone === "muted" ? "text-fg-3" : "text-ink-950")}>
+                  {x.state === "closed" ? <Check className="size-3" /> : x.current ? <CircleDot className="size-3" /> : null}
+                </span>
+                <span className="font-mono text-[10.5px] text-fg-3">{x.number !== null && `#${x.number}`}</span>
+                {x.taskId ? (
+                  <button onClick={() => openTicket(x.taskId!)} className={cx("col-[3/-1] truncate text-left after:absolute after:inset-0 after:content-[''] @min-[521px]:col-auto", x.state === "closed" ? "text-fg-3" : "text-fg")}>{x.title}</button>
+                ) : (
+                  <span className={cx("col-[3/-1] truncate @min-[521px]:col-auto", x.state === "closed" ? "text-fg-3" : "text-fg")}>{x.title}</span>
+                )}
+                {verdicts.length > 0 && (
+                  <span className="col-start-3 inline-flex gap-2 font-mono text-[10px] whitespace-nowrap @min-[521px]:col-auto">
+                    {verdicts.map(([role, v]) => <span key={role} className={v === "pass" ? "text-good" : "text-fg-3"} title={`${role}: ${v}`}>{role} {v === "pass" ? "✓" : "…"}</span>)}
+                  </span>
+                )}
+                <span className={cx("font-mono text-[10.5px] whitespace-nowrap @min-[521px]:col-start-5 @min-[521px]:justify-self-auto", verdicts.length ? "col-start-4 justify-self-end" : "col-start-3 justify-self-start", TONE_TEXT[still && l.tone === "accent" ? "muted" : l.tone])} title={x.waiting ?? undefined}>{l.text}</span>
+                <span className={cx("relative z-10 col-[3/-1] flex min-w-0 justify-self-start @min-[521px]:col-start-6", !who && "hidden @min-[521px]:flex")}>
+                  {who?.kind === "agent" && <AgentLink id={who.id} name={who.name} agentById={c.agentById} />}
+                  {who?.kind === "ci" && (d?.checks_url ? <a href={d.checks_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] whitespace-nowrap text-fg-3 hover:text-fg hover:underline">GitHub checks <ExternalLink className="size-3" /></a> : <span className="text-[12px] text-fg-3">GitHub checks</span>)}
+                  {who?.kind === "you" && <span className="text-[12px] text-warn">You</span>}
+                  {who?.kind === "lead" && <span className="text-[12px] text-fg-3">The Lead</span>}
+                </span>
+                {x.waiting && <span className="col-[3/-1] text-[12px] text-fg-3">{x.waiting}</span>}
+                {x.state === "elsewhere" && x.skipped && <span className="col-[3/-1] text-[12px] text-fg-3">{elsewhereNote(x.skipped)}</span>}
+              </li>
+            );
+          })}
+        </ol>
+      )}
+      {d?.workflows && <WorkflowLine check={d.workflows} />}
     </section>
   );
 }
