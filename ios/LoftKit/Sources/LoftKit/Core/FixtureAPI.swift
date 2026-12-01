@@ -129,6 +129,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         agentList[3].intervalMinutes = 30
         agentList[3].nextRunAt = now.addingTimeInterval(12 * 60)
         agentList[3].quietHours = [QuietWindow(days: [0, 1, 2, 3, 4], start: "22:00", end: "07:00")]
+        // `-fixture-loop`: QA Agent also repeats a prompt every 2 hours (the chat's loop bar).
+        if args.contains("-fixture-loop") {
+            agentList[3].loop = AgentLoop(prompt: "Run the smoke tests", intervalMinutes: 120, nextAt: now.addingTimeInterval(45 * 60))
+        }
         // QA Agent has no sticker, so the initials fallback stays covered.
         for (id, svg) in FixtureStickers.byAgent {
             if let i = agentList.firstIndex(where: { $0.id == id }) { agentList[i].avatar = Avatar(svg: svg) }
