@@ -158,9 +158,9 @@ pub struct Item {
     pub doubt: bool,
     /// A clone or worktree kept only by these ignored files that aren't build output: Clean offers Delete anyway.
     pub ignored: Vec<String>,
-    /// A `scratch/` entry with git repos in it: locked until the git check clears it.
+    /// A `scratch/` entry or a top-level folder with git repos in it: locked until the git check clears it.
     #[serde(skip)]
-    scratch_git: bool,
+    holds_repos: bool,
 }
 
 /// `GET /api/workspaces/clean/preview` and `.../folders`.
@@ -321,19 +321,20 @@ async fn git_checked(state: &AppState, items: Vec<Item>, defer: bool) -> Vec<Ite
     let mut set = tokio::task::JoinSet::new();
     let mut items = items;
     for (n, i) in items.iter_mut().enumerate() {
-        let scratch = i.scratch_git.then(|| i.rel.strip_prefix("scratch/").unwrap_or_default().to_string());
-        if scratch.is_none() && (!matches!(i.kind, "clone" | "worktree") || !i.blocked.is_empty()) {
+        let holding = i.holds_repos.then(|| i.rel.clone());
+        if holding.is_none() && (!matches!(i.kind, "clone" | "worktree") || !i.blocked.is_empty()) {
             continue;
         }
-        if defer && scratch.is_none() {
+        if defer && holding.is_none() {
             (i.blocked, i.ticked, i.to_check) = ("Checking git…".into(), false, true);
             continue;
         }
         let (storage, agent, name, projects, gate) = (storage.clone(), i.agent.clone(), i.name.clone(), projects.get(&i.agent).cloned().unwrap_or_default(), gate.clone());
         set.spawn(async move {
             let _turn = gate.acquire().await;
-            let c = match scratch {
-                Some(entry) => crate::git_check::scratch(&storage, &agent, &entry).await,
+            let c = match holding.as_deref().map(|r| (r, r.strip_prefix("scratch/"))) {
+                Some((_, Some(entry))) => crate::git_check::scratch(&storage, &agent, entry).await,
+                Some((rel, None)) => crate::git_check::folder(&storage, &agent, rel).await,
                 None => crate::git_check::run(&storage, &agent, &name, &projects).await,
             };
             (n, c)
@@ -342,7 +343,7 @@ async fn git_checked(state: &AppState, items: Vec<Item>, defer: bool) -> Vec<Ite
     while let Some(Ok((n, c))) = set.join_next().await {
         let i = &mut items[n];
         i.warning.clear();
-        if i.scratch_git && c.state == "safe" {
+        if i.holds_repos && c.state == "safe" {
             // `ticketed` then ticks it by its ticket, as any other scratch entry.
             (i.blocked, i.note, i.ticked) = (String::new(), c.lines.join(" · "), true);
         } else if c.state == "safe" {
@@ -418,12 +419,15 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                 }
                 Ok((id, _)) if b.agent.as_ref().is_some_and(|a| *a != id) => log.skipped.push(skip(&id, "", "another agent's")),
                 Ok((id, rel)) => {
-                    // A clone, or a scratch entry with repos in it, goes only when the git check, run again now, says it is safe.
+                    // A clone, or a scratch entry or top-level folder with repos in it, goes only when the git check, run
+                    // again now, says it is safe.
                     let entry = rel.strip_prefix("scratch/").filter(|e| !e.contains('/') && holds_git(&path));
                     let c = if let Some(entry) = entry {
                         Some(rt.block_on(crate::git_check::scratch(storage, &id, entry)))
                     } else if !rel.contains('/') && path.join(".git").symlink_metadata().is_ok() {
                         Some(rt.block_on(crate::git_check::run(storage, &id, &rel, projects.get(&id).map(Vec::as_slice).unwrap_or_default())))
+                    } else if !rel.contains('/') && holds_git(&path) {
+                        Some(rt.block_on(crate::git_check::folder(storage, &id, &rel)))
                     } else {
                         None
                     };
@@ -585,6 +589,9 @@ pub fn listing(storage: &Path, only: Option<&str>, projects: &dyn Fn(&str) -> Ve
                 }
                 if working {
                     (i.blocked, i.ticked) = ("Working".into(), false);
+                } else if dir && holds_git(&e.path()) {
+                    // A plain folder with repos in it (`projects/demo/.git`) goes only once each is checked.
+                    (i.blocked, i.ticked, i.holds_repos) = ("Holds a git clone: not checked".into(), false, true);
                 }
                 i
             })
@@ -601,7 +608,7 @@ pub fn listing(storage: &Path, only: Option<&str>, projects: &dyn Fn(&str) -> Ve
             if working {
                 (i.blocked, i.ticked) = ("Working".into(), false);
             } else if holds_git(&e.path()) {
-                (i.blocked, i.ticked, i.scratch_git) = ("Holds a git clone: not checked".into(), false, true);
+                (i.blocked, i.ticked, i.holds_repos) = ("Holds a git clone: not checked".into(), false, true);
             }
             items.push(i);
         }
@@ -883,7 +890,7 @@ fn item(agent: &str, rel: String, path: PathBuf) -> Item {
         to_check: false,
         doubt: false,
         ignored: vec![],
-        scratch_git: false,
+        holds_repos: false,
     }
 }
 
@@ -1001,6 +1008,17 @@ fn untracked(rt: &tokio::runtime::Handle, mut p: Plan) -> Plan {
         // The clone or worktree it's in: the nearest folder above it with a `.git`, inside the workspace.
         let ws = f.path.ancestors().nth(f.rel.split('/').count()).unwrap_or(&f.path).to_path_buf();
         let repo = f.path.ancestors().skip(1).take_while(|a| a.starts_with(&ws)).find(|a| a.join(".git").symlink_metadata().is_ok());
+        if needs_ignored(&f.path, f.path.is_dir()) {
+            let why = match repo.map(|r| rt.block_on(crate::git_check::ignores(&ws, r, &f.path))) {
+                Some(Some(true)) => None,
+                None | Some(Some(false)) => Some("git doesn't ignore it"),
+                Some(None) => Some("git can't say whether it ignores it"),
+            };
+            if let Some(why) = why {
+                p.skipped.push(skip(&f.agent, &f.rel, why));
+                continue;
+            }
+        }
         match repo.map(|r| rt.block_on(crate::git_check::tracks(&ws, r, &f.path))) {
             None | Some(Some(false)) => p.folders.push(f),
             Some(Some(true)) => p.skipped.push(skip(&f.agent, &f.rel, "tracked by git")),
@@ -1252,10 +1270,17 @@ fn find_clones(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 struct Rule {
     folder: &'static str,
     markers: &'static [&'static str],
+    /// A name people also give their own folders (`dist`, `build`, `bin`, `obj`): the sweep takes it only when git
+    /// ignores it, so an untracked one nobody ignored, which Check calls uncommitted, stays.
+    ignored_only: bool,
 }
 
 const fn rule(folder: &'static str, markers: &'static [&'static str]) -> Rule {
-    Rule { folder, markers }
+    Rule { folder, markers, ignored_only: false }
+}
+
+const fn generic(folder: &'static str, markers: &'static [&'static str]) -> Rule {
+    Rule { folder, markers, ignored_only: true }
 }
 
 const GRADLE: &[&str] = &["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"];
@@ -1271,18 +1296,18 @@ const RULES: &[Rule] = &[
     // Node, Next.js, Nuxt, Expo
     rule("node_modules", &[]),
     rule(".next", &["package.json"]),
-    rule("dist", &["package.json"]),
+    generic("dist", &["package.json"]),
     // TypeScript's incremental build state, a file
     rule("*.tsbuildinfo", &[]),
     rule(".nuxt", &["package.json"]),
     rule(".expo", &["app.json", "package.json"]),
     // .NET
-    rule("bin", DOTNET),
-    rule("obj", DOTNET),
+    generic("bin", DOTNET),
+    generic("obj", DOTNET),
     // Java (Maven)
     rule("target", &["pom.xml"]),
     // Gradle: Java, Kotlin, Android (also React Native's and Flutter's android/)
-    rule("build", GRADLE),
+    generic("build", GRADLE),
     rule(".gradle", GRADLE),
     rule(".cxx", GRADLE),
     // iOS: CocoaPods, Carthage, Xcode, Swift
@@ -1292,7 +1317,7 @@ const RULES: &[Rule] = &[
     rule("ios/build", &[]),
     rule(".build", &[]),
     // Flutter
-    rule("build", &["pubspec.yaml"]),
+    generic("build", &["pubspec.yaml"]),
     rule(".dart_tool", &["pubspec.yaml"]),
     // Python
     rule(".venv", PYTHON),
@@ -1334,6 +1359,12 @@ fn has_marker(dir: &Path, marker: &str) -> bool {
 /// Whether `path`, a folder (`dir`) or a file, is build output.
 pub(crate) fn is_build(path: &Path, dir: bool) -> bool {
     RULES.iter().any(|r| r.matches(path, dir))
+}
+
+/// Whether `path`, build output, is so only by a rule that also needs git to ignore it.
+fn needs_ignored(path: &Path, dir: bool) -> bool {
+    let (generic, other): (Vec<&Rule>, Vec<&Rule>) = RULES.iter().filter(|r| r.matches(path, dir)).partition(|r| r.ignored_only);
+    !generic.is_empty() && other.is_empty()
 }
 
 /// Collects the clone's build folders (and build files, like `*.tsbuildinfo`) and the symlinked ones it leaves,
@@ -1789,6 +1820,8 @@ mod tests {
             let base = clone.join(folder).ancestors().nth(folder.split('/').count()).unwrap().to_path_buf();
             file(&base.join(m));
         }
+        // As the stack's own .gitignore has it: `dist`, `build`, `bin` and `obj` go only when git ignores them.
+        fs::write(clone.join(".gitignore"), format!("/{folder}\n")).unwrap();
         let log = sweep(&storage, None, &|_| false, later(), IDLE);
         assert!(clone.join("src/Program.cs").exists(), "source files stay");
         log.removed_paths().contains(&clone.join(folder))
@@ -1889,12 +1922,36 @@ mod tests {
     }
 
     #[test]
+    fn an_untracked_dist_goes_only_when_git_ignores_it() {
+        for ignored in [false, true] {
+            let storage = temp();
+            let clone = storage.join("agent/app");
+            git(&clone, &["init", "-q"]);
+            file(&clone.join("web/package.json"));
+            file(&clone.join("web/dist/index.html"));
+            if ignored {
+                fs::write(clone.join(".gitignore"), "dist/\n").unwrap();
+            }
+            let log = sweep(&storage, None, &|_| false, later(), IDLE);
+            assert_eq!(clone.join("web/dist/index.html").exists(), !ignored, "ignored: {ignored}: {:?}", log.skipped);
+            assert_eq!(log.skipped.contains(&skip("agent", "app/web/dist", "git doesn't ignore it")), !ignored, "{:?}", log.skipped);
+        }
+        // Outside any repo nothing ignores it.
+        let storage = temp();
+        file(&storage.join("agent/web/package.json"));
+        file(&storage.join("agent/web/dist/index.html"));
+        sweep(&storage, None, &|_| false, later(), IDLE);
+        assert!(storage.join("agent/web/dist/index.html").exists());
+    }
+
+    #[test]
     fn a_dotnet_projects_stale_bin_and_obj_are_planned_and_go_with_the_sweep() {
         let storage = temp();
         let ws = storage.join("agent");
-        for f in ["Api/Api.csproj", "Api/Program.cs", "Api/bin/Debug/Api.dll", "Api/obj/project.assets.json"] {
+        for f in ["Api/Api.csproj", "Api/Program.cs", "Api/bin/Debug/Api.dll", "Api/obj/project.assets.json", ".gitignore"] {
             file(&ws.join("app").join(f));
         }
+        fs::write(ws.join("app/.gitignore"), "bin/\nobj/\n").unwrap();
         git(&ws.join("app"), &["init", "-q"]);
         let planned = plan(&storage, None, &|_| false, later(), IDLE);
         let rels: Vec<&str> = planned.folders.iter().map(|f| f.rel.as_str()).collect();
@@ -1920,6 +1977,31 @@ mod tests {
     async fn folders_of(st: &AppState, agent: &str, rel: &str) -> Result<Vec<Item>, axum::http::StatusCode> {
         let q: axum::http::Uri = format!("/?agent={agent}&rel={rel}").parse().unwrap();
         folders(axum::extract::State(st.clone()), axum::extract::Query::try_from_uri(&q).unwrap()).await.map(|j| j.0.items).map_err(|e| e.0)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_top_level_folder_holding_a_repo_goes_only_when_each_repo_in_it_is_safe() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Holder");
+        let ws = crate::agents::workspace(&st, &a.id);
+        let demo = ws.join("projects/demo");
+        git(&demo, &["init", "-q"]);
+        file(&demo.join("a.txt"));
+        git(&demo, &["add", "a.txt"]);
+        git(&demo, &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", "a"]);
+        git(&ws.join("empty/repo"), &["init", "-q"]);
+
+        let items = preview_of(&st, Some(&a.id)).await;
+        let by = |rel: &str| items.iter().find(|i| i.rel == rel).unwrap_or_else(|| panic!("no {rel}: {items:?}")).clone();
+        let projects = by("projects");
+        assert!(!projects.ticked && projects.blocked.starts_with("demo: "), "{projects:?}");
+        let empty = by("empty");
+        assert!(empty.ticked && empty.blocked.is_empty(), "{empty:?}");
+
+        let log = clean_paths(&st, Some(&a.id), vec![projects.path.clone(), empty.path.clone()]).await;
+        assert!(demo.join("a.txt").exists(), "{:?}", log.lines);
+        assert!(log.skipped.iter().any(|s| s.rel == "projects" && s.reason.starts_with("kept: demo: ")), "{:?}", log.skipped);
+        assert_eq!(removed_rels(&log), ["empty"]);
     }
 
     async fn clean_paths(st: &AppState, agent: Option<&str>, paths: Vec<PathBuf>) -> Log {
