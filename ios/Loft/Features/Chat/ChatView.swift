@@ -263,7 +263,10 @@ struct ChatView: View {
                 }
                 if agent.loop != nil || !(agent.schedules ?? []).isEmpty {
                     LoopScheduleBar(agent: agent,
-                                    stop: { runCommand(.loop("stop"), text: "") },
+                                    stop: {
+                                        // Not runCommand: that empties the composer, and Stop isn't sent from it (#841).
+                                        Task { do { try await store.run(.loop("stop"), agentId: agentId) } catch { actionError = APIError.from(error) } }
+                                    },
                                     cancel: { id in
                                         Task { do { try await store.cancelSchedule(agentId, id: id) } catch { actionError = APIError.from(error) } }
                                     })
