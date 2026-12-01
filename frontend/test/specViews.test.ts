@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { arrange, boardIssues, deliveryOf, parseBoard, specOfAgent, specRef, stageOf, ticketLabel, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
+import { readFileSync } from "node:fs";
+import { arrange, badgeText, elsewhereNote, panelBadge, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { Task } from "../src/lib/api.ts";
+import { specProgress } from "../src/lib/issueOrder.ts";
 
 const spec = (o: Partial<Task> & { gh?: [string, number] }): Task =>
   ({ id: "s1", state: "open", github: o.gh ? { repo: o.gh[0], number: o.gh[1] } : null, ...o }) as unknown as Task;
@@ -30,10 +32,12 @@ test("the stage follows the Delivery and the issue", () => {
 });
 
 test("ticket states read in words", () => {
-  assert.deepEqual(ticketLabel("closed"), { text: "done", tone: "good" });
-  assert.equal(ticketLabel("needs_human").tone, "warn");
-  assert.equal(ticketLabel("needs_human").text, "Waiting on you");
-  assert.equal(ticketLabel("whatever").text, "open");
+  assert.deepEqual(ticketState({ state: "closed" }), { text: "done", tone: "good" });
+  assert.equal(ticketState({ state: "needs_human" }).tone, "warn");
+  assert.equal(ticketState({ state: "needs_human" }).text, "Needs you");
+  assert.equal(ticketState({ state: "whatever" }).text, "open");
+  assert.deepEqual(ticketState({ state: "changes" }), { text: "fixing", tone: "accent" });
+  assert.equal(ticketState({ state: "review", waiting_for_ci: true }).text, "waiting for CI");
 });
 
 const task = (o: Record<string, unknown>) => ({ labels: ["spec"], state: "open", status: "inbox", parent_id: null, updated_at: "2026-01-01", github: null, ...o }) as unknown as Task;
@@ -78,6 +82,12 @@ test("dropped specs stay off the board unless asked for, and a fork's spec and i
   assert.deepEqual(ids({ stages: ["shipped"], showDropped: true }), ["d", "u"]);
   assert.deepEqual(all.map(specRef), ["me/loft#26", "me/loft#83", "up/loft#265"], "each card says which repo it is");
   assert.equal(specRef(task({ project: "web" })), "Loft · web");
+});
+
+test("a spec card names its project once: next to a GitHub ref, and only in the ref of a plan kept in Loft", () => {
+  assert.deepEqual(specMeta(task({ project: "web", github: { repo: "me/loft", number: 26 } })), { ref: "me/loft#26", project: "web" });
+  assert.deepEqual(specMeta(task({ project: "web" })), { ref: "Loft · web", project: null }, "not twice");
+  assert.deepEqual(specMeta(task({ project: "", github: { repo: "me/loft", number: 26 } })), { ref: "me/loft#26", project: null }, "no project, nothing added");
 });
 
 test("the board's open pane is in the URL, with the spec it came from, and leaves the filters alone", () => {
@@ -126,4 +136,122 @@ test("the Issues column holds the issues that are no spec and no spec's ticket, 
   assert.deepEqual(boardIssues(all.map((x) => (x.id === "a" ? { ...x, status: "blocked" } : x)), ds, true, { ...o, needsMe: true }, false).map((x) => x.id), ["a"]);
   assert.deepEqual(boardIssues(all, ds, false, o, true), [], "nothing is decided before the Deliveries load, so no ticket flickers in");
   assert.deepEqual(boardIssues(all, [], true, o, false).map((x) => x.id), ["b", "a", "e"], "loaded with no Deliveries: all stay");
+});
+
+test("a standalone ticket leaves the Issues column for the stages when its Delivery starts, on GitHub or kept in Loft", () => {
+  const t = (o: object) => ({ id: "x", state: "open", status: "inbox", labels: [], description: "", parent_id: null, updated_at: "2026-01-01", github: null, ...o }) as unknown as Task;
+  const gh = t({ id: "g", github: { repo: "o/r", number: 5 } }), loft = t({ id: "l", project: "web" });
+  const ghD = (o: Partial<DeliverySummary>) => del({ spec: 5, standalone: true, ...o });
+  const loftD = (o: Partial<DeliverySummary>) => del({ repo: "loft:web", spec: 1, local: true, spec_id: "l", standalone: true, ...o });
+  const o = parseBoard(new URLSearchParams());
+  for (const [issue, d] of [[gh, ghD], [loft, loftD]] as const) {
+    const planned = [d({ state: "planned", started: false })];
+    assert.ok(!standaloneOnStages(issue, planned), "not started: still an issue");
+    assert.deepEqual(boardIssues([issue], planned, true, o, false), [issue]);
+    const running = [d({ state: "running" })];
+    assert.ok(standaloneOnStages(issue, running));
+    assert.deepEqual(boardIssues([issue], running, true, o, false), [], "on the stages, so out of Issues in the same step");
+    assert.equal(stageOf(issue, running[0]), "delivery");
+    assert.equal(stageOf(issue, d({ state: "ready" })), "ready");
+    assert.equal(stageOf(issue, d({ state: "settled" })), "ready");
+    assert.equal(stageOf(issue, d({ state: "merged" })), "shipped");
+    assert.equal(stageOf({ ...issue, state: "closed", status: "done" }, d({ state: "merged" })), "shipped");
+    // Its card is a ticket's: no tickets of its own to list or count.
+    assert.deepEqual(ticketsOf(issue, running[0], [issue]), []);
+    assert.equal(specProgress(issue, [issue]), null);
+  }
+  assert.ok(!standaloneOnStages(gh, [del({ spec: 5, state: "running" })]), "a spec's Delivery numbered like it isn't its own");
+});
+
+test("a standalone ticket's badge reads the same suffixes as a spec's, Needs you from its Delivery", () => {
+  const one = (o: Partial<DeliverySummary>) => del({ spec: 5, standalone: true, ...o });
+  assert.equal(badgeText("delivery", one({ state_line: { tone: "ci", text: "Waiting for CI on #5" } })), "Waiting for CI");
+  assert.equal(badgeText("delivery", one({ needs_human: true, state_line: { tone: "needs_you", text: "Needs you: a ticket had too many rounds of changes." } })), "In Delivery · Needs you");
+  assert.equal(badgeText("delivery", one({ state: "final_fixes" })), "In Delivery · fixing");
+  assert.ok(needsMe("delivery", one({ needs_human: true })));
+  assert.ok(!needsMe("delivery", one({})));
+  assert.equal(badgeText("delivery", del({ needs_human: true })), "In Delivery", "a spec's ticket that needs you shows on the ticket, as before");
+});
+
+test("a ticket in review whose reviewers all passed reads waiting for CI", () => {
+  assert.deepEqual(ticketState({ state: "review", waiting_for_ci: true }), { text: "waiting for CI", tone: "accent" });
+  assert.equal(ticketState({ state: "review" }).text, "in review");
+  assert.equal(ticketState({ state: "started", waiting_for_ci: true }).text, "building", "only a ticket in review waits for CI");
+  const s = task({ id: "s", github: { repo: "o/r", number: 9 } });
+  const d = del({ tickets: [{ number: 10, title: "A", state: "review", skipped: "", agent_id: null, waiting_for_ci: true, ci_since: "2026-11-13T10:00:00Z", verdicts: { qa: "pass", ci: "pending" } }] });
+  assert.deepEqual(ticketsOf(s, d, [s]).map((t) => [t.waiting_for_ci, t.current, t.agentId]), [[true, false, null]]);
+});
+
+test("the spec card badge reads Waiting for CI when only CI is left", () => {
+  const ci = { tone: "ci", text: "Waiting for CI on #10" };
+  assert.equal(badgeText("delivery", del({ state_line: ci })), "Waiting for CI");
+  assert.equal(badgeText("delivery", del({ state_line: { tone: "running", text: "Running." } })), "In Delivery", "an agent is at work on another ticket");
+  assert.equal(badgeText("delivery", del({ state: "final_review", state_line: { tone: "final", text: "Final review" } })), "In Delivery · final review");
+  assert.equal(badgeText("delivery", del({ state: "needs_human" })), "In Delivery · Needs you");
+  assert.equal(badgeText("ready", del({ state: "ready", state_line: ci })), "Ready to merge", "only while In Delivery");
+  assert.equal(badgeText("planned", null), "Planned");
+});
+
+test("an open ticket waiting on another spec's ticket says which", () => {
+  assert.deepEqual(ticketState({ state: "open", waiting_on: ["o/ext#9", "o/ext#10"] }), { text: "waiting on o/ext#9, o/ext#10", tone: "warn" });
+  assert.equal(ticketState({ state: "open", waiting_on: [] }).text, "open");
+  assert.equal(ticketState({ state: "started", waiting_on: ["o/ext#9"] }).text, "building");
+});
+
+test("one state for every ticket, whichever page asks", () => {
+  const at = (state: string, more: object = {}) => ticketState({ state, ...more });
+  assert.deepEqual(at("open"), { text: "open", tone: "muted" });
+  assert.deepEqual(at("started"), { text: "building", tone: "accent" });
+  assert.deepEqual(at("review"), { text: "in review", tone: "accent" });
+  assert.deepEqual(at("changes"), { text: "fixing", tone: "accent" });
+  assert.deepEqual(at("review", { waiting_for_ci: true }), { text: "waiting for CI", tone: "accent" });
+  assert.deepEqual(at("needs_human"), { text: "Needs you", tone: "warn" });
+  assert.deepEqual(at("closing"), { text: "closing", tone: "accent" });
+  assert.deepEqual(at("closed"), { text: "done", tone: "good" });
+  assert.deepEqual(at("started", { waiting: "the lead" }), { text: "waiting", tone: "muted" }, "a Dev's own wait");
+  assert.equal(at("closed", { waiting: "stale" }).text, "done");
+});
+
+test("the waiting lines read Needs you for the user and Waiting for the Lead", () => {
+  assert.deepEqual(deliveryWaits({ waiting_on_you: [4, 7], waiting_for_lead: [9] }), [{ text: "Needs you: #4, #7", tone: "warn" }, { text: "Waiting for the Lead: #9", tone: "muted" }]);
+  assert.deepEqual(deliveryWaits({ waiting_on_you: [] }), []);
+  assert.deepEqual(deliveryWaits(null), []);
+});
+
+test("a ready ticket the Lead hasn't assigned yet waits for the Lead", () => {
+  assert.deepEqual(ticketState({ state: "open", waiting_for_lead: true }), { text: "waiting for the Lead", tone: "muted" });
+  assert.equal(ticketState({ state: "started", waiting_for_lead: true }).text, "building");
+  const s = spec({ gh: ["o/r", 9] });
+  const d = del({ waiting_for_lead: [5], tickets: [{ number: 5, title: "t", state: "open", skipped: "" }, { number: 6, title: "u", state: "open", skipped: "" }] });
+  assert.deepEqual(ticketsOf(s, d, [s]).map((t) => t.waiting_for_lead), [true, false]);
+});
+
+test("the spec panel's rows show the Dev's own wait in full under its state", () => {
+  const src = readFileSync(new URL("../src/pages/SpecViews.tsx", import.meta.url), "utf8");
+  const row = src.slice(src.indexOf("rows.map("), src.indexOf("</ol>", src.indexOf("rows.map(")));
+  assert.match(row, /\{x\.waiting && <span[^>]*>\{x\.waiting\}<\/span>\}/);
+});
+
+test("the spec panel's badge is the stage, and while In Delivery the Delivery card's title and tone", () => {
+  const s = spec({ gh: ["o/r", 9] });
+  const at = (d: DeliverySummary | null, sp = s) => panelBadge(stageOf(sp, d), d);
+  assert.deepEqual(at(null), { text: "Not started", tone: "muted", live: false });
+  assert.deepEqual(at(del({ state: "planned", started: false })), { text: "Not started", tone: "muted", live: false });
+  assert.deepEqual(at(del({ state_line: { tone: "running", text: "Running." } })), { text: "Running", tone: "accent", live: true });
+  assert.deepEqual(at(del({ state_line: { tone: "ci", text: "Waiting for CI on #4" } })), { text: "Waiting for CI", tone: "accent", live: false });
+  assert.deepEqual(at(del({ state: "stalled", state_line: { tone: "stalled", text: "Stalled: x." } })), { text: "Stalled", tone: "bad", live: false });
+  assert.deepEqual(at(del({ state: "paused", state_line: { tone: "paused", text: "Paused: x." } })), { text: "Paused", tone: "muted", live: false });
+  assert.deepEqual(at(del({ state: "needs_human", state_line: { tone: "needs_you", text: "Needs you: x." } })), { text: "Needs you", tone: "warn", live: false });
+  assert.deepEqual(at(del({ state: "final_review", state_line: { tone: "final", text: "Final review: x." } })), { text: "Final review", tone: "accent", live: false });
+  assert.deepEqual(at(del({ state: "ready", state_line: { tone: "done", text: "Done: x." } })), { text: "Ready to merge", tone: "warn", live: false });
+  assert.deepEqual(at(del({ state: "settled" })), { text: "Ready to merge", tone: "warn", live: false });
+  assert.deepEqual(at(del({ state: "merged" })), { text: "Done", tone: "good", live: false });
+  assert.deepEqual(at(null, spec({ state: "closed", status: "cancelled" })), { text: "Dropped", tone: "muted", live: false });
+});
+
+test("a ticket built elsewhere says why under its row, and carries its reason from the Delivery", () => {
+  assert.equal(elsewhereNote("has its own open PR #12"), "Has its own open PR #12: it counts as done when it closes.");
+  const s = spec({ gh: ["o/r", 9] });
+  const d = del({ tickets: [{ number: 5, title: "b", state: "elsewhere", skipped: "is labelled in-progress" }] });
+  assert.equal(ticketsOf(s, d, [s])[0].skipped, "is labelled in-progress");
 });

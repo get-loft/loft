@@ -10,9 +10,9 @@ use anyhow::{Context, Result};
 use chrono::{Local, TimeZone};
 use serde::Serialize;
 use serde_json::Value;
-use tokio::process::Command;
 
 use crate::state::AppState;
+use crate::sys::Canonical;
 
 const ACTIVITY_DAYS: i64 = 182;
 const GIT_TTL: Duration = Duration::from_secs(120);
@@ -27,7 +27,7 @@ const PROBLEM_TTL: Duration = Duration::from_secs(10);
 pub struct RepoCache {
     git: Mutex<Option<(Instant, Vec<RepoSummary>)>>,
     github: Mutex<HashMap<String, Cached>>,
-    problems: Mutex<HashMap<String, (Instant, Option<String>)>>,
+    problems: Mutex<HashMap<String, (Instant, Option<Flag>)>>,
 }
 
 /// A repo's GitHub numbers as last read, with what's needed to ask again cheaply.
@@ -152,7 +152,7 @@ pub(crate) const SAFE_GIT: [&str; 4] = ["-c", "core.fsmonitor=false", "-c", "cor
 /// Runs git in `dir` with [`SAFE_GIT`]; its output, or what git said.
 pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let _slot = GIT_SLOTS.acquire().await?;
-    let out = Command::new("git")
+    let out = crate::sys::async_command("git")
         .arg("-C")
         .arg(dir)
         .args(crate::repos::SAFE_GIT)
@@ -191,39 +191,50 @@ pub fn project_name(raw: &str) -> Result<String, String> {
 /// can make a repo there with any origin.
 pub fn project_dir(state: &AppState, project: &str) -> Option<std::path::PathBuf> {
     let name = project_name(project).ok().filter(|n| !n.is_empty())?;
-    let root = state.settings.boot().projects_dir.canonicalize().ok()?;
-    let dir = root.join(&name).canonicalize().ok()?;
-    let workspaces = state.cfg.storage_dir.canonicalize().unwrap_or_else(|_| state.cfg.storage_dir.clone());
-    (dir.starts_with(&root) && !dir.starts_with(&workspaces)).then_some(dir)
+    let root = state.settings.boot().projects_dir.canonical().ok()?;
+    let dir = root.join(&name).canonical().ok()?;
+    let workspaces = state.cfg.storage_dir.canonical().unwrap_or_else(|_| state.cfg.storage_dir.clone());
+    (crate::sys::within(&dir, &root) && !crate::sys::within(&dir, &workspaces)).then_some(dir)
 }
 
-/// Why `project` can't be a project, if it can't: it must be one folder that is, or will become, one repo,
-/// so a missing folder and a folder holding several repos are out. None when it is fine.
+/// What's off about a project: `hint` is only worth a neutral note, otherwise the agent really can't work there.
+#[derive(Clone)]
+struct Flag {
+    hint: bool,
+    text: String,
+}
+
+/// Why `project` can't be a project, if it can't: its folder must exist. None when it is fine.
 pub fn project_problem(state: &AppState, project: &str) -> Option<String> {
-    let Some(dir) = project_dir(state, project).filter(|d| d.is_dir()) else {
-        return Some(format!("There's no folder {} in the projects folder", project.trim()));
-    };
+    project_dir(state, project).filter(|d| d.is_dir()).is_none().then(|| format!("There's no folder {} in the projects folder", project.trim()))
+}
+
+/// A folder holding several repos is allowed, and its issues stay in Loft: a hint, not a problem. Callers end
+/// the sentence.
+pub(crate) fn project_hint(state: &AppState, project: &str) -> Option<String> {
+    let dir = project_dir(state, project).filter(|d| d.is_dir())?;
     let holds_repos = !dir.join(".git").exists()
         && std::fs::read_dir(&dir).is_ok_and(|rd| rd.flatten().any(|e| e.path().is_dir() && e.path().join(".git").exists()));
-    holds_repos.then(|| format!("{} holds several repos: pick one of them", project.trim()))
+    holds_repos.then(|| format!("{} holds several repos", project.trim()))
 }
 
-/// An agent's projects that `project_problem` refuses, each with why, for clients to flag. Each answer
-/// is kept `PROBLEM_TTL`; saving a project (`new_agent`, a patch) checks the disk itself and drops it.
+/// An agent's projects that `project_problem` refuses, each with why, for clients to flag; a folder of several
+/// repos comes with `hint: true`, for a neutral note instead. Each answer is kept `PROBLEM_TTL`; saving a
+/// project (`new_agent`, a patch) checks the disk itself and drops it.
 pub fn project_problems(state: &AppState, a: &crate::db::Agent) -> serde_json::Value {
     let cache = &state.repos.problems;
     let problems: Vec<serde_json::Value> = a
         .projects
         .iter()
         .filter_map(|p| {
-            let kept = cache.lock().unwrap_or_else(|e| e.into_inner()).get(p).filter(|(at, _)| at.elapsed() < PROBLEM_TTL).map(|(_, why)| why.clone());
-            let why = kept.unwrap_or_else(|| {
+            let kept = cache.lock().unwrap_or_else(|e| e.into_inner()).get(p).filter(|(at, _)| at.elapsed() < PROBLEM_TTL).map(|(_, flag)| flag.clone());
+            let flag = kept.unwrap_or_else(|| {
                 // Read outside the lock, so a slow disk doesn't hold up other agents' events.
-                let why = project_problem(state, p);
-                cache.lock().unwrap_or_else(|e| e.into_inner()).insert(p.clone(), (Instant::now(), why.clone()));
-                why
+                let flag = project_problem(state, p).map(|text| Flag { hint: false, text }).or_else(|| project_hint(state, p).map(|h| Flag { hint: true, text: format!("{h}, so its issues stay in Loft") }));
+                cache.lock().unwrap_or_else(|e| e.into_inner()).insert(p.clone(), (Instant::now(), flag.clone()));
+                flag
             });
-            why.map(|why| serde_json::json!({ "project": p, "problem": why }))
+            flag.map(|f| serde_json::json!({ "project": p, "problem": f.text, "hint": f.hint }))
         })
         .collect();
     serde_json::json!(problems)
@@ -251,6 +262,9 @@ pub async fn github_repo(state: &AppState, project: &str) -> Result<String, Stri
         return Err(format!("The project folder {} isn't a git repo", state.settings.boot().projects_dir.join(project).display()));
     };
     if !dir.join(".git").exists() {
+        if let Some(hint) = project_hint(state, project) {
+            return Err(hint);
+        }
         return Err(format!("The project folder {} isn't a git repo", dir.display()));
     }
     if !own_git_dir(&dir) {
@@ -467,7 +481,7 @@ fn discover(root: &Path) -> Vec<(String, PathBuf)> {
                 continue;
             }
             if p.join(".git").is_dir() {
-                let name = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                let name = crate::sys::forward_slashes(p.strip_prefix(root).unwrap());
                 out.push((name, p));
             } else if depth < MAX_DEPTH {
                 walk(root, &p, depth + 1, out);
@@ -499,11 +513,10 @@ pub async fn list(state: &AppState, force: bool) -> Vec<RepoSummary> {
 }
 
 pub async fn recent_commits(state: &AppState, name: &str, limit: usize) -> Result<Vec<Commit>> {
-    let dir = state.settings.boot().projects_dir.join(name);
-    anyhow::ensure!(
-        name.split('/').all(|c| !c.is_empty() && c != "." && c != "..") && dir.join(".git").is_dir(),
-        "unknown repo {name}"
-    );
+    // Checked before it is joined: on Windows `\\host\share\x` would replace the projects folder and open a share.
+    let Some(name) = project_name(name).ok().filter(|n| !n.is_empty()) else { anyhow::bail!("unknown repo {name}") };
+    let dir = state.settings.boot().projects_dir.join(&name);
+    anyhow::ensure!(dir.join(".git").is_dir(), "unknown repo {name}");
     let out = git(
         &dir,
         &["log", &format!("-{limit}"), "--shortstat", "--format=@@%H%x1f%s%x1f%an%x1f%ct"],
@@ -726,6 +739,7 @@ mod tests {
         assert_eq!(super::strip_userinfo("git@gitlab.com:o/r.git"), "git@gitlab.com:o/r.git");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_project_outside_the_projects_folder_reaches_no_repo_and_no_github() {
         use serde_json::json;
@@ -734,7 +748,7 @@ mod tests {
         // A repo outside the projects folder, with a GitHub origin, reachable by `..`, an absolute path or a symlink.
         let outside = st.settings.boot().projects_dir.parent().unwrap().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
-        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&outside).args(args).output().unwrap().status.success());
+        let git = |args: &[&str]| assert!(crate::sys::command("git").arg("-C").arg(&outside).args(args).output().unwrap().status.success());
         git(&["init", "-q"]);
         git(&["remote", "add", "origin", "https://github.com/victim/private"]);
         std::os::unix::fs::symlink(&outside, st.settings.boot().projects_dir.join("link")).unwrap();
@@ -759,15 +773,16 @@ mod tests {
     }
 
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_project_cant_borrow_another_repos_origin_from_inside_the_projects_folder() {
         let st = crate::mirror::tests::state();
         let projects = st.settings.boot().projects_dir.clone();
         // Agents' workspaces inside the projects folder, as with ~/dev/loft/agent-local-storage.
-        let cfg = crate::state::Config { port: 0, storage_dir: projects.join("loft").join("agent-local-storage"), xcrun: "no-xcrun".into(), xcode: st.cfg.xcode.clone() };
+        let cfg = crate::state::Config { port: 0, storage_dir: projects.join("loft").join("agent-local-storage"), xcrun: "no-xcrun".into(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone() };
         let st = crate::state::AppState { cfg: std::sync::Arc::new(cfg), ..st };
         let fake = crate::github::tests::own_fake(&st);
-        let git_in = |d: &std::path::Path, args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(d).args(args).output().unwrap().status.success());
+        let git_in = |d: &std::path::Path, args: &[&str]| assert!(crate::sys::command("git").arg("-C").arg(d).args(args).output().unwrap().status.success());
         // A repo outside the projects folder, with a GitHub origin.
         let outside = projects.parent().unwrap().join("outside2");
         std::fs::create_dir_all(&outside).unwrap();
@@ -795,6 +810,11 @@ mod tests {
         let p = "loft/agent-local-storage/agent-1/evil";
         assert!(super::project_dir(&st, p).is_none(), "an agent's workspace is never a project");
         assert!(super::github_repo(&st, p).await.is_err());
+        // A folder of several repos says so, instead of "isn't a git repo".
+        std::fs::create_dir_all(projects.join("many/a/.git")).unwrap();
+        std::fs::create_dir_all(projects.join("plain")).unwrap();
+        assert!(super::github_repo(&st, "many").await.unwrap_err().ends_with("many holds several repos"));
+        assert!(super::github_repo(&st, "plain").await.unwrap_err().ends_with("plain isn't a git repo"));
         // A real repo inside the projects folder still works.
         let real = projects.join("real");
         std::fs::create_dir_all(&real).unwrap();
@@ -811,7 +831,7 @@ mod tests {
         for n in 0..40 {
             let d = root.join(format!("r{n}"));
             std::fs::create_dir_all(&d).unwrap();
-            let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&d).args(args).output().unwrap().status.success());
+            let git = |args: &[&str]| assert!(crate::sys::command("git").arg("-C").arg(&d).args(args).output().unwrap().status.success());
             git(&["init", "-q"]);
             git(&["remote", "add", "origin", &format!("git@github.com:octo/r{n}.git")]);
         }

@@ -17,8 +17,21 @@ const END: u16 = 49152;
 /// The variable holding the whole range (`20000-20009`); `PORT` holds its first port.
 pub const RANGE_VAR: &str = "LOFT_PORT_RANGE";
 
+/// The block this Loft hands ranges out of: `LOFT_AGENT_PORTS` (`20000-21999`) when set, which a machine running
+/// one Loft per member sets so their agents never collide (org.rs), else all of it.
+fn bounds() -> (u16, u16) {
+    std::env::var("LOFT_AGENT_PORTS")
+        .ok()
+        .and_then(|v| {
+            let (a, b) = v.trim().split_once('-')?;
+            let (a, b) = (a.parse::<u16>().ok()?, b.parse::<u16>().ok()?);
+            (b > a + SIZE).then_some((a, b + 1))
+        })
+        .unwrap_or((FIRST, END))
+}
+
 fn ports(slot: i64) -> RangeInclusive<u16> {
-    let first = FIRST + slot as u16 * SIZE;
+    let first = bounds().0 + slot as u16 * SIZE;
     first..=first + SIZE - 1
 }
 
@@ -34,7 +47,8 @@ fn loft_ports(state: &AppState) -> Vec<u16> {
 /// The agent's port range, given it the first time it needs one.
 pub fn range(state: &AppState, agent_id: &str) -> Result<RangeInclusive<u16>> {
     let loft = loft_ports(state);
-    let slots = ((END - FIRST) / SIZE) as i64;
+    let (first, end) = bounds();
+    let slots = ((end - first) / SIZE) as i64;
     let usable = |slot: i64| slot < slots && !loft.iter().any(|p| ports(slot).contains(p));
     let slot = state.db.port_slot(agent_id, usable, slots)?.ok_or_else(|| anyhow!("every port range is taken"))?;
     Ok(ports(slot))
@@ -59,7 +73,7 @@ mod tests {
         assert_eq!(b, 20010..=20019);
         // The same on every call, and after a restart (a new connection to the same db).
         assert_eq!(range(&st, "a").unwrap(), a);
-        let reopened = crate::db::Db::open(&st.cfg.storage_dir.parent().unwrap().join("loft.db")).unwrap();
+        let reopened = crate::db::Db::open(&st.db.path().unwrap()).unwrap();
         assert_eq!(reopened.port_slot("b", |_| true, 10).unwrap(), Some(1));
 
         st.db.delete_agent("a").unwrap();
@@ -72,7 +86,7 @@ mod tests {
         let mut st = crate::tasks::tests::state();
         let a = range(&st, "a").unwrap();
         // Loft now serves inside a's range (and its web app one port up, in the next): both move on.
-        st.cfg = Arc::new(crate::state::Config { port: 20009, storage_dir: st.cfg.storage_dir.clone(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone() });
+        st.cfg = Arc::new(crate::state::Config { port: 20009, storage_dir: st.cfg.storage_dir.clone(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone() });
         let moved = range(&st, "a").unwrap();
         assert!(!moved.contains(&20009) && !moved.contains(&20010), "{moved:?}");
         assert_ne!(moved, a);

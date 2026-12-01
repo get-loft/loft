@@ -235,6 +235,8 @@ pub async fn configure(State(state): State<AppState>, headers: HeaderMap, Json(b
 }
 
 #[cfg(test)]
+// Most of these fake commands with shell scripts, which run on Unix only.
+#[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 mod tests {
     use super::*;
     use p256::ecdsa::signature::Verifier;
@@ -347,13 +349,14 @@ mod tests {
         assert!(!tools.contains("relay_url") && !tools.contains("relay_key"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn register_configure_and_push_through_a_fake_apns() {
         let st = crate::tasks::tests::state();
         let seen = crate::apns::tests::fake_apns();
         let dir = crate::apns::key_dir();
         let mut s = st.settings.get();
-        s.projects_dir = st.cfg.storage_dir.parent().unwrap().to_path_buf();
+        s.projects_dir = st.cfg.root.as_path().to_path_buf();
         st.settings.save(s).unwrap();
         let good = "ab".repeat(32);
         let gone = format!("dead{}", "cd".repeat(30));

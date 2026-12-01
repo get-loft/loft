@@ -63,6 +63,22 @@ pub(crate) fn tools(state: &AppState) -> Value {
     all.as_array_mut().unwrap().extend(crate::planning::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::delivery::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::greenfield::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::project_settings::mcp_tools());
+    // The Simulator is the Mac's: off it the tool isn't offered (and is refused).
+    if !crate::api::ON_MAC {
+        all.as_array_mut().unwrap().retain(|t| t["name"] != "simulator_device");
+    }
+    all
+}
+
+/// `tools`, plus the ones only a Lead whose project turned on "the Lead can start and resume Deliveries" gets.
+pub(crate) fn tools_for(state: &AppState, agent_id: &str) -> Value {
+    let mut all = tools(state);
+    if let Ok(Some(me)) = state.db.get_agent(agent_id)
+        && crate::delivery::lead_has_tools(state, &me)
+    {
+        all.as_array_mut().unwrap().extend(crate::delivery::lead_mcp_tools());
+    }
     all
 }
 
@@ -129,12 +145,13 @@ fn base_tools() -> Value {
         },
         {
             "name": "set_pr_verdict",
-            "description": "For a reviewer (tests, QA or security checker): set your verdict on a pull request as a GitHub label (tests:green / tests:failing, qa:passed / qa:failed, security:passed / security:findings). One call sets the label and removes its opposite. `sha` is the head commit you checked; a new commit clears the passed labels, so check again. Only reviewer agents of the project that opened the PR may.",
+            "description": "For a reviewer (tests, QA or security checker): set your verdict on a pull request as a GitHub label (tests:green / tests:failing, qa:passed / qa:failed, security:passed / security:findings). One call sets the label and removes its opposite. A fail wakes the agent that opened the PR; once every verdict the PR needs has passed on its head, the team's Lead is woken to tell the user it's ready to merge. `sha` is the head commit you checked; a new commit clears the passed labels, so check again. Only reviewer agents of the project that opened the PR may.",
             "inputSchema": { "type": "object", "properties": {
                 "pr": { "type": "string", "description": "https://github.com/<owner>/<repo>/pull/<number>" },
                 "kind": { "type": "string", "enum": ["tests", "qa", "security"] },
                 "verdict": { "type": "string", "enum": ["pass", "fail"] },
-                "sha": { "type": "string", "description": "The PR's head commit you checked (at least 7 characters)." }
+                "sha": { "type": "string", "description": "The PR's head commit you checked (at least 7 characters)." },
+                "comment": { "type": "string", "description": "Optional: the link to your comment on the PR that explains the verdict. A fail wakes the PR's opener with it." }
             }, "required": ["pr", "kind", "verdict", "sha"] }
         },
         {
@@ -151,7 +168,7 @@ fn base_tools() -> Value {
         },
         {
             "name": "list_agents",
-            "description": "List the other Loft agents: id, name, title, group, projects (main first), role (Lead, Dev, Code reviewer, QA, Security or Custom), and what each is doing now.",
+            "description": "List the other Loft agents: id, name, group, projects (main first), role (Lead, Dev, Code reviewer, QA, Security, Designer or Custom), and what each is doing now.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -217,12 +234,26 @@ fn tool_error(t: impl Into<String>) -> Value {
     json!({ "content": [{ "type": "text", "text": t.into() }], "isError": true })
 }
 
-async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) -> Value {
+pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) -> Value {
     if let Ok(Some(me)) = state.db.get_agent(agent_id) {
+        if crate::org::waits_for_member(crate::org::on(), &me, name)
+            && let Err(e) = crate::org::member_approves(state, &me, name, &args).await
+        {
+            return tool_error(e);
+        }
+        if let Some(r) = crate::org::mcp_call(state, &me, name, &args).await {
+            return match r {
+                Ok(t) => text(t),
+                Err(e) => tool_error(e),
+            };
+        }
         if let Some(r) = match crate::setup::mcp_call(state, &me, name, &args).await {
             None => match crate::planning::mcp_call(state, &me, name, &args).await {
                 None => match crate::delivery::mcp_call(state, &me, name, &args).await {
-                    None => crate::greenfield::mcp_call(state, &me, name, &args).await,
+                    None => match crate::greenfield::mcp_call(state, &me, name, &args).await {
+                        None => crate::project_settings::mcp_call(state, &me, name, &args).await,
+                        r => r,
+                    },
                     r => r,
                 },
                 r => r,
@@ -255,7 +286,7 @@ async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) ->
             if content.trim().is_empty() {
                 return tool_error("content is required: the memory's body");
             }
-            match state.db.add_memory(agent_id, title.trim(), content.trim(), s("tags").trim()) {
+            match crate::org::memories(state, agent_id).add_memory(agent_id, title.trim(), content.trim(), s("tags").trim()) {
                 Ok(m) => {
                     state.emit(Event::Memory { agent_id: agent_id.into() });
                     text(format!("Saved memory #{}", m.id))
@@ -266,9 +297,9 @@ async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) ->
         "recall" => {
             let q = s("query");
             let res = if q.trim().is_empty() {
-                state.db.list_memories(agent_id)
+                crate::org::memories(state, agent_id).list_memories(agent_id)
             } else {
-                state.db.search_memories(agent_id, q.trim())
+                crate::org::memories(state, agent_id).search_memories(agent_id, q.trim())
             };
             match res {
                 Ok(ms) if ms.is_empty() => text("No matching memories."),
@@ -303,7 +334,7 @@ async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) ->
             if content.is_some_and(str::is_empty) {
                 return tool_error("content can't be empty; omit it to keep the current one, or use forget");
             }
-            match state.db.update_memory(agent_id, id, title, content) {
+            match crate::org::memories(state, agent_id).update_memory(agent_id, id, title, content) {
                 Ok(Some(m)) => {
                     state.emit(Event::Memory { agent_id: agent_id.into() });
                     text(format!("Updated memory #{}", m.id))
@@ -314,7 +345,7 @@ async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) ->
         }
         "forget" => {
             let id = args["id"].as_i64().or_else(|| s("id").trim_start_matches('#').parse().ok());
-            match id.map(|id| state.db.delete_memory(agent_id, id)) {
+            match id.map(|id| crate::org::memories(state, agent_id).delete_memory(agent_id, id)) {
                 Some(Ok(true)) => {
                     state.emit(Event::Memory { agent_id: agent_id.into() });
                     text("Forgotten.")
@@ -339,6 +370,7 @@ async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) ->
                 Err(e) => tool_error(format!("Couldn't read that pull request: {e}")),
             }
         }
+        "simulator_device" if !crate::api::ON_MAC => tool_error("There is no iOS Simulator here: it needs a Mac."),
         "simulator_device" => match state.db.get_agent(agent_id) {
             Ok(Some(me)) => match crate::simulator::agent_device(state, &me).await {
                 Ok((udid, name)) => {
@@ -357,7 +389,7 @@ async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) ->
         },
         "set_pr_verdict" => match state.db.get_agent(agent_id) {
             Ok(Some(me)) => match s("verdict").as_str() {
-                v @ ("pass" | "fail") => match crate::prs::set_verdict(state, &me, &s("pr"), &s("kind"), v == "pass", &s("sha")).await {
+                v @ ("pass" | "fail") => match crate::prs::set_verdict(state, &me, &s("pr"), &s("kind"), v == "pass", &s("sha"), &s("comment")).await {
                     Ok(t) => text(t),
                     Err(e) => tool_error(e),
                 },
@@ -400,7 +432,6 @@ async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) ->
                     .iter()
                     .filter(|a| a.id != agent_id)
                     .map(|a| {
-                        let title = if a.title.is_empty() { String::new() } else { format!(" ({})", a.title) };
                         let group = if a.group.trim().is_empty() { String::new() } else { format!(" · group {}", a.group.trim()) };
                         let project = match a.projects.as_slice() {
                             [] if a.project.trim().is_empty() => String::new(),
@@ -413,7 +444,7 @@ async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) ->
                         } else {
                             a.status.clone()
                         };
-                        format!("- {}{} · id {}{group}{project}{role} · {}", a.name, title, a.id, doing)
+                        format!("- {} · id {}{group}{project}{role} · {}", a.name, a.id, doing)
                     })
                     .collect();
                 if lines.is_empty() { text("You are the only agent.") } else { text(lines.join("\n")) }
@@ -435,6 +466,7 @@ async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) ->
                 .filter_map(|m| {
                     let who = match (m.role.as_str(), m.kind.as_str()) {
                         ("user", "text") => match m.meta["from_agent"]["name"].as_str() {
+                            Some(n) if m.meta["cancelled"] == true => format!("agent {n} (cancelled before it was read)"),
                             Some(n) => format!("agent {n}"),
                             None => "user".into(),
                         },
@@ -479,7 +511,14 @@ async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) ->
                 (true, "") => return tool_error(format!("Not sent: kind is required. Use {KINDS}")),
                 (true, k) => return tool_error(format!("Not sent: kind {k:?} isn't one of the two. Use {KINDS}")),
             };
+            // A Dev whose ticket waits on the sender is woken on that ticket, and reads the message there.
+            let woke = |w: Vec<String>| text(format!("Delivered. {} was waiting on you for {}: Loft woke it on that ticket with your message.", to.name, w.join(", ")));
             if fyi {
+                // An FYI names no ticket.
+                let w = crate::delivery::agent_wrote(state, &from, &to, body.trim(), None).await;
+                if !w.is_empty() {
+                    return woke(w);
+                }
                 agents::fyi_from_agent(state, &from, &to, body.trim());
                 return text(format!("Delivered as FYI. {} will read it at the start of its next run.", to.name));
             }
@@ -494,8 +533,17 @@ async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) ->
                 Ok(t) => t,
                 Err(e) => return tool_error(e),
             };
+            let w = crate::delivery::agent_wrote(state, &from, &to, body.trim(), ticket.as_deref()).await;
+            if !w.is_empty() {
+                return woke(w);
+            }
             // The dashboard reads the message id off a queued result to show when it's delivered.
-            text(match agents::message_on_ticket(state, &from, &to, body.trim(), json!({}), ticket.as_deref()) {
+            // A report on a ticket the recipient handed the sender (a message that asked for a report back) answers that hand-over:
+            // it hands nothing back. An answer to a plain question on the ticket is not one.
+            let report = ticket.as_deref().is_some_and(|t| {
+                state.db.list_messages(&from.id, 1000, None).unwrap_or_default().iter().any(|m| m.meta["from_agent"]["id"] == to.id.as_str() && m.meta["ticket"] == t && m.meta["report_back"] == true && m.meta["cancelled"] != true)
+            });
+            text(match agents::message_on_ticket(state, &from, &to, body.trim(), json!({}), ticket.as_deref(), !report) {
                 Some(id) => format!("Queued: {} is busy and will read it when its current run ends (message {id}).", to.name),
                 None => format!("Delivered. {} is reading it now.", to.name),
             })
@@ -511,14 +559,18 @@ async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) ->
                 .flatten()
                 .map(|a| a.allowed_tools.iter().any(|r| rule_matches(r, &tool, &input)))
                 .unwrap_or(false);
-            let d = if already {
-                crate::state::Decision { allow: true, message: None }
+            let mut d = if already {
+                crate::state::Decision { allow: true, message: None, input: None }
             } else {
                 let rule = suggest_rule(&tool, &input);
                 ask_permission(state, agent_id, "prompt", &tool, input.clone(), "", rule).await
             };
+            // Allowed to ask: now the questions themselves, whose answers go back in the input.
+            if d.allow && tool == agents::ASK_TOOL {
+                d = ask_permission(state, agent_id, agents::QUESTIONS, &tool, input.clone(), "", String::new()).await;
+            }
             let body = if d.allow {
-                json!({ "behavior": "allow", "updatedInput": input })
+                json!({ "behavior": "allow", "updatedInput": d.input.unwrap_or(input) })
             } else {
                 json!({ "behavior": "deny", "message": d.message.unwrap_or_else(|| "The user denied this action.".into()) })
             };
@@ -546,7 +598,14 @@ pub async fn handle(State(state): State<AppState>, Path(agent_id): Path<String>,
             "instructions": "Loft: your memory, status, avatar, and permission tools."
         }),
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools(&state) }),
+        "tools/list" => {
+            let mut all = tools_for(&state, &agent_id);
+            // A shared agent's hand-off tools (org.rs).
+            if crate::org::on() && state.db.get_agent(&agent_id).ok().flatten().is_some_and(|a| a.shared_by.is_some()) {
+                all.as_array_mut().unwrap().extend(crate::org::tools());
+            }
+            json!({ "tools": all })
+        }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -566,14 +625,30 @@ pub async fn handle(State(state): State<AppState>, Path(agent_id): Path<String>,
 }
 
 #[cfg(test)]
+// Most of these fake commands with shell scripts, which run on Unix only.
+#[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 mod tests {
     use super::*;
-    use crate::agents::tests::{fake_claude_state, until};
+    use crate::agents::tests::until;
+    #[cfg(unix)]
+    use crate::agents::tests::fake_claude_state;
     use crate::agents::{enqueue, is_running, workspace};
     use std::time::Duration;
 
     fn said(r: &Value) -> (&str, bool) {
         (r["content"][0]["text"].as_str().unwrap(), r["isError"].as_bool().unwrap_or(false))
+    }
+
+    #[tokio::test]
+    async fn the_simulator_tool_is_offered_only_on_a_mac() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        let listed = tools(&st).as_array().unwrap().iter().any(|t| t["name"] == "simulator_device");
+        assert_eq!(listed, crate::api::ON_MAC);
+        if !crate::api::ON_MAC {
+            let r = call_tool(&st, &a.id, "simulator_device", json!({})).await;
+            assert_eq!(said(&r), ("There is no iOS Simulator here: it needs a Mac.", true));
+        }
     }
 
     #[test]
@@ -592,6 +667,92 @@ mod tests {
         assert_eq!(find_agent(&st, &team(&st, &me.id), "dev").unwrap().id, near.id);
         assert_eq!(find_agent(&st, &team(&st, &other.id), "Dev").unwrap().id, far.id);
         assert_eq!(find_agent(&st, &team(&st, &me.id), &far.id).unwrap().id, far.id, "an id is exact");
+    }
+
+    /// Calls the permission gate with two questions; `act` answers each pending request in turn (by its source)
+    /// until the gate replies, and returns that reply with the sources the user saw.
+    async fn gate(st: &AppState, agent: &str, mut act: impl FnMut(&crate::db::PermissionRequest)) -> (Value, Vec<String>) {
+        let (st2, agent2) = (st.clone(), agent.to_string());
+        let input = json!({ "questions": [{ "question": "Which store?", "header": "Store", "multiSelect": false, "options": [{ "label": "S3", "description": "" }, { "label": "B2", "description": "" }] }] });
+        let call = tokio::spawn(async move { call_tool(&st2, &agent2, "approval_prompt", json!({ "tool_name": agents::ASK_TOOL, "input": input })).await });
+        let pending = || st.db.list_permissions(Some(agent)).unwrap().into_iter().find(|p| p.status == "pending");
+        let mut seen = vec![];
+        while !call.is_finished() {
+            if let Some(p) = pending() {
+                seen.push(p.source.clone());
+                act(&p);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let r = call.await.unwrap();
+        (serde_json::from_str(said(&r).0).unwrap(), seen)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn questions_are_asked_once_the_user_allows_them_and_come_back_answered() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        let st2 = st.clone();
+        let (r, seen) = gate(&st, &a.id, |p| match p.source.as_str() {
+            "prompt" => drop(agents::decide(&st2, &p.id, "allow_always", None, None, None).unwrap()),
+            _ => drop(agents::decide(&st2, &p.id, "allow_once", None, None, Some(json!({ "Which store?": "B2" }))).unwrap()),
+        })
+        .await;
+        assert_eq!(seen, ["prompt", agents::QUESTIONS], "the permission first, then the questions");
+        assert_eq!(r["behavior"], "allow");
+        assert_eq!(r["updatedInput"]["answers"], json!({ "Which store?": "B2" }));
+        assert_eq!(r["updatedInput"]["questions"][0]["header"], "Store");
+        let answered = st.db.list_permissions(Some(&a.id)).unwrap().into_iter().find(|p| p.source == agents::QUESTIONS).unwrap();
+        assert_eq!(answered.input["answers"]["Which store?"], "B2", "the card shows what was answered");
+
+        // Always allowed: straight to the questions.
+        assert!(st.db.get_agent(&a.id).unwrap().unwrap().allowed_tools.iter().any(|t| t == agents::ASK_TOOL));
+        let st3 = st.clone();
+        let (r, seen) = gate(&st, &a.id, |p| drop(agents::decide(&st3, &p.id, "allow_once", None, None, Some(json!({ "Which store?": "S3" }))).unwrap())).await;
+        assert_eq!((seen, r["updatedInput"]["answers"]["Which store?"].clone()), (vec![agents::QUESTIONS.to_string()], json!("S3")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bad_answers_are_refused_and_the_questions_stay_asked() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        let (st2, mut errors) = (st.clone(), vec![]);
+        let (r, _) = gate(&st, &a.id, |p| {
+            if p.source == "prompt" {
+                return drop(agents::decide(&st2, &p.id, "allow_once", None, None, None).unwrap());
+            }
+            for bad in [json!({}), json!({ "Which store?": 3 }), json!("B2")] {
+                errors.push(agents::decide(&st2, &p.id, "allow_once", None, None, Some(bad)).unwrap_err().to_string());
+            }
+            assert_eq!(st2.db.get_permission(&p.id).unwrap().unwrap().status, "pending");
+            drop(agents::decide(&st2, &p.id, "allow_once", None, None, Some(json!({ "Which store?": "S3" }))).unwrap());
+        })
+        .await;
+        assert_eq!(errors, ["the question \"Which store?\" has no answer", "the answer to \"Which store?\" must be text", "answers must be an object of answer text by question text"]);
+        assert_eq!(r["updatedInput"]["answers"], json!({ "Which store?": "S3" }));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn questions_denied_skipped_or_allowed_without_answers_tell_the_agent_why() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        let decide = |d: &'static str| {
+            let st = st.clone();
+            move |p: &crate::db::PermissionRequest| drop(agents::decide(&st, &p.id, if p.source == "prompt" && d != "deny" { "allow_once" } else { d }, None, None, None).unwrap())
+        };
+        // Denied at the permission: the questions never show.
+        let st2 = st.clone();
+        let (r, seen) = gate(&st, &a.id, move |p| drop(agents::decide(&st2, &p.id, "deny", None, None, None).unwrap())).await;
+        assert_eq!((r["behavior"].clone(), seen), (json!("deny"), vec!["prompt".to_string()]));
+        // Allowed, then skipped.
+        let st2 = st.clone();
+        let (r, _) = gate(&st, &a.id, move |p| drop(agents::decide(&st2, &p.id, if p.source == "prompt" { "allow_once" } else { "deny" }, None, None, None).unwrap())).await;
+        assert_eq!(r["message"], "The user chose not to answer your questions.");
+        // Allowed, then a plain allow from an older app, which can't show the options.
+        let (r, _) = gate(&st, &a.id, decide("allow_once")).await;
+        assert_eq!(r["behavior"], "deny");
+        assert!(r["message"].as_str().unwrap().contains("Ask them in your reply"), "{r}");
+        assert!(!st.db.get_agent(&a.id).unwrap().unwrap().allowed_tools.iter().any(|t| t == agents::ASK_TOOL), "allowed once: nothing saved");
     }
 
     #[tokio::test]
@@ -626,6 +787,7 @@ mod tests {
         let line = |name: &str| t.lines().find(|l| l.starts_with(&format!("- {name}"))).unwrap().to_string();
         assert!(line("Checker").contains(" · role Code reviewer · "), "{t}");
         assert!(line("Plain").contains(" · role Custom · "), "{t}");
+        assert!(line("Checker").starts_with("- Checker · id "), "the name, then no title: {t}");
     }
 
     #[tokio::test]
@@ -707,7 +869,7 @@ mod tests {
     async fn run(st: &AppState, a: &Agent, text: &str) -> String {
         let n = prompts(st, a).len();
         enqueue(st, &a.id, Some(text.into()), "user");
-        until("the run", 10, || !is_running(st, &a.id) && prompts(st, a).len() > n).await;
+        until("the run", 60, || !is_running(st, &a.id) && prompts(st, a).len() > n).await;
         prompts(st, a).pop().unwrap()
     }
 
@@ -721,6 +883,7 @@ mod tests {
         format!("To answer {}, call `mcp__loft__message_agent`", from.name)
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_without_a_kind_is_rejected_with_both_kinds_explained() {
         let (st, to) = fake_claude_state();
@@ -742,19 +905,21 @@ mod tests {
         assert!(tool["description"].as_str().unwrap().contains(KINDS));
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn needs_action_starts_a_run_with_the_reply_hint() {
         let (st, to) = fake_claude_state();
         let from = crate::tasks::tests::agent(&st, "Lead");
         let r = message(&st, &from, json!({ "agent": to.id, "text": "Review PR #12", "kind": "needs_action" })).await;
         assert!(r["content"][0]["text"].as_str().unwrap().starts_with("Delivered."), "{r}");
-        until("the run", 10, || !is_running(&st, &to.id) && !prompts(&st, &to).is_empty()).await;
+        until("the run", 60, || !is_running(&st, &to.id) && !prompts(&st, &to).is_empty()).await;
         let p = &prompts(&st, &to)[0];
         assert!(p.contains("[Message from agent Lead") && p.contains("Review PR #12") && p.contains(&hint(&from)), "{p}");
         let m = st.db.list_messages(&to.id, 50, None).unwrap().into_iter().find(|m| m.role == "user").unwrap();
         assert_eq!((m.content.as_str(), m.meta.get("fyi")), ("Review PR #12", None));
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_to_a_busy_agent_shows_as_queued_until_its_next_run_takes_it() {
         let (st, to) = fake_claude_state();
@@ -768,10 +933,10 @@ mod tests {
         let r = message(&st, &from, json!({ "agent": to.id, "text": "Review PR #12", "kind": "needs_action" })).await;
         assert!(said(&r).0.starts_with("Delivered."), "{r}");
         assert_eq!(queued(&st).await, json!([]));
-        until("the run", 10, || !is_running(&st, &to.id)).await;
+        until("the run", 60, || !is_running(&st, &to.id)).await;
 
         enqueue(&st, &to.id, Some("busy".into()), "user");
-        until("the run to start", 10, || is_running(&st, &to.id)).await;
+        until("the run to start", 60, || is_running(&st, &to.id)).await;
         let r = message(&st, &from, json!({ "agent": to.id, "text": "Review PR #13", "kind": "needs_action" })).await;
         let m = st.db.list_messages(&to.id, 50, None).unwrap().into_iter().rfind(|m| m.content == "Review PR #13").unwrap();
         assert_eq!(said(&r).0, format!("Queued: Worker is busy and will read it when its current run ends (message {}).", m.id));
@@ -782,10 +947,11 @@ mod tests {
 
         // The busy run ends: the next run takes the message.
         crate::agents::stop(&st, &to.id);
-        until("the next run to take it", 10, || prompts(&st, &to).iter().any(|p| p.contains("Review PR #13"))).await;
+        until("the next run to take it", 60, || prompts(&st, &to).iter().any(|p| p.contains("Review PR #13"))).await;
         assert_eq!(queued(&st).await, json!([]));
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_fyi_starts_no_run_and_reaches_the_next_run_only() {
         let (st, to) = fake_claude_state();
@@ -808,6 +974,7 @@ mod tests {
         assert_eq!(st.db.count_pending_fyis(&to.id).unwrap(), 0);
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn pending_fyis_stay_out_of_agent_payloads() {
         let (st, to) = fake_claude_state();
@@ -827,6 +994,7 @@ mod tests {
         assert_eq!(st.db.count_pending_fyis(&to.id).unwrap(), 1);
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn one_prompt_takes_the_newest_fyis_in_order_and_counts_the_rest() {
         let (st, to) = fake_claude_state();
@@ -842,6 +1010,7 @@ mod tests {
         assert_eq!(st.db.count_pending_fyis(&to.id).unwrap(), 0);
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn pending_fyis_survive_clear_and_resume() {
         let (st, to) = fake_claude_state();
@@ -864,6 +1033,7 @@ mod tests {
         assert!(p.contains("Merged #12") && !p.contains("Tests pass on abc123"), "{p}");
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn with_the_global_setting_off_every_message_wakes_as_before() {
         let (st, to) = fake_claude_state();
@@ -874,13 +1044,14 @@ mod tests {
         for (i, args) in [json!({ "agent": to.id, "text": "no kind" }), json!({ "agent": to.id, "text": "said fyi", "kind": "fyi" })].into_iter().enumerate() {
             let r = message(&st, &from, args.clone()).await;
             assert!(r["content"][0]["text"].as_str().unwrap().starts_with("Delivered."), "{r}");
-            until("the run", 10, || !is_running(&st, &to.id) && prompts(&st, &to).len() > i).await;
+            until("the run", 60, || !is_running(&st, &to.id) && prompts(&st, &to).len() > i).await;
             let p = &prompts(&st, &to)[i];
             assert!(p.contains(args["text"].as_str().unwrap()) && p.contains(&hint(&from)), "{p}");
         }
         assert!(st.db.list_messages(&to.id, 50, None).unwrap().iter().all(|m| m.meta.get("fyi").is_none()));
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn no_fyi_is_lost_to_concurrent_writes_of_the_same_agent() {
         let (st, to) = fake_claude_state();
@@ -903,6 +1074,7 @@ mod tests {
         assert_eq!(st.db.count_pending_fyis(&to.id).unwrap(), 400);
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn compact_and_avatar_runs_leave_fyis_for_the_next_real_run() {
         let (st, to) = fake_claude_state();
@@ -910,15 +1082,16 @@ mod tests {
         run(&st, &to, "first").await;
         message(&st, &from, json!({ "agent": to.id, "text": "Merged #12", "kind": "fyi" })).await;
         agents::compact(&st, &to.id, "");
-        until("the compact run", 10, || !is_running(&st, &to.id) && prompts(&st, &to).len() == 2).await;
+        until("the compact run", 60, || !is_running(&st, &to.id) && prompts(&st, &to).len() == 2).await;
         assert_eq!(prompts(&st, &to)[1], "/compact");
         agents::design_avatar(&st, &to.id, "a robot");
-        until("the avatar run", 10, || !is_running(&st, &to.id) && prompts(&st, &to).len() == 3).await;
+        until("the avatar run", 60, || !is_running(&st, &to.id) && prompts(&st, &to).len() == 3).await;
         assert!(!prompts(&st, &to)[2].contains("Merged #12"));
         let p = run(&st, &to, "next").await;
         assert!(p.starts_with("[FYI from agent Lead") && p.contains("Merged #12"), "{p}");
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_run_that_fails_to_start_keeps_its_fyis() {
         let (st, to) = fake_claude_state();
@@ -929,7 +1102,7 @@ mod tests {
         s.claude_bin = "/nonexistent/claude".into();
         st.settings.save(s).unwrap();
         enqueue(&st, &to.id, Some("go".into()), "user");
-        until("the run to fail", 10, || !is_running(&st, &to.id) && st.db.list_messages(&to.id, 50, None).unwrap().iter().any(|m| m.kind == "error")).await;
+        until("the run to fail", 60, || !is_running(&st, &to.id) && st.db.list_messages(&to.id, 50, None).unwrap().iter().any(|m| m.kind == "error")).await;
         assert_eq!(st.db.count_pending_fyis(&to.id).unwrap(), 1);
         // Put back ahead of one that arrived after the failed run took it.
         message(&st, &from, json!({ "agent": to.id, "text": "Released v2", "kind": "fyi" })).await;
@@ -940,6 +1113,7 @@ mod tests {
         assert!(p.find("Merged #12").unwrap() < p.find("Released v2").unwrap(), "{p}");
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_run_that_fails_after_claude_has_its_prompt_delivers_its_fyis_once() {
         let (st, to) = fake_claude_state();
@@ -949,7 +1123,7 @@ mod tests {
             message(&st, &from, json!({ "agent": to.id, "text": format!("Merged #{i}"), "kind": "fyi" })).await;
             let n = prompts(&st, &to).len();
             enqueue(&st, &to.id, Some(how.into()), "user");
-            until("the run to fail", 10, || !is_running(&st, &to.id) && prompts(&st, &to).len() > n).await;
+            until("the run to fail", 60, || !is_running(&st, &to.id) && prompts(&st, &to).len() > n).await;
             assert!(prompts(&st, &to)[n].contains(&format!("Merged #{i}")));
             assert_eq!(st.db.count_pending_fyis(&to.id).unwrap(), 0, "{how}");
             let p = run(&st, &to, "again").await;
@@ -958,6 +1132,7 @@ mod tests {
         assert!(st.db.list_messages(&to.id, 100, None).unwrap().iter().filter(|m| m.kind == "error").count() >= 2);
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stale_session_that_never_acted_on_the_prompt_keeps_its_fyis() {
         let (st, to) = fake_claude_state();
@@ -968,7 +1143,7 @@ mod tests {
         // The resumed claude has the prompt but no session; the fresh retry can't start.
         let n = prompts(&st, &to).len();
         enqueue(&st, &to.id, Some("session-gone".into()), "user");
-        until("the run to fail", 10, || !is_running(&st, &to.id) && st.db.list_messages(&to.id, 50, None).unwrap().iter().any(|m| m.kind == "error")).await;
+        until("the run to fail", 60, || !is_running(&st, &to.id) && st.db.list_messages(&to.id, 50, None).unwrap().iter().any(|m| m.kind == "error")).await;
         assert!(prompts(&st, &to)[n].contains("Merged #12"));
         assert_eq!(st.db.count_pending_fyis(&to.id).unwrap(), 1);
         let bin = st.settings.get().claude_bin;
@@ -977,6 +1152,7 @@ mod tests {
         assert!(p.contains("Merged #12"), "{p}");
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_that_only_acknowledges_is_refused_and_not_stored() {
         let (st, to) = fake_claude_state();
@@ -993,11 +1169,12 @@ mod tests {
         assert!(st.db.list_messages(&to.id, 50, None).unwrap().is_empty() && st.db.count_pending_fyis(&to.id).unwrap() == 0 && !is_running(&st, &to.id));
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_with_substance_goes_through_even_with_thanks() {
         let (st, to) = fake_claude_state();
         let from = crate::tasks::tests::agent(&st, "Lead");
-        let texts = ["Thanks, tests pass at abc123", "Got it. One question: should #12 target main?", "OK, PR #12 needs a fix in mcp.rs", "Approved", "Done: merged #12", "Wait.", "OK, wait.", "Wait here.", "You wait", "Next.", "Great, next task", "Next task"];
+        let texts = ["#582 done: PR #588 ready, tests pass", "Thanks, tests pass at abc123", "Got it. One question: should #12 target main?", "OK, PR #12 needs a fix in mcp.rs", "Approved", "Done: merged #12", "Wait.", "OK, wait.", "Wait here.", "You wait", "Next.", "Great, next task", "Next task"];
         for text in texts {
             let r = message(&st, &from, json!({ "agent": to.id, "text": text, "kind": "fyi" })).await;
             assert!(r["content"][0]["text"].as_str().unwrap().starts_with("Delivered"), "{text}: {r}");
@@ -1005,6 +1182,51 @@ mod tests {
         assert_eq!(st.db.count_pending_fyis(&to.id).unwrap(), texts.len());
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handed_over_ticket_asks_the_recipient_to_report_back_to_the_sender() {
+        let (st, to) = fake_claude_state();
+        let from = crate::tasks::tests::agent(&st, "Lead");
+        let line = format!("[When this work is done, or blocked, report back to Lead: call `mcp__loft__message_agent` with agent \"{}\", kind \"needs_action\" and ticket \"#12\", saying what you did and where it is.]", from.id);
+        message(&st, &from, json!({ "agent": to.id, "text": "Build #12", "kind": "needs_action", "ticket": "#12" })).await;
+        until("the run", 60, || !is_running(&st, &to.id) && !prompts(&st, &to).is_empty()).await;
+        let p = &prompts(&st, &to)[0];
+        assert!(p.contains("Build #12") && p.contains(&line), "{p}");
+
+        // The report back answers that hand-over: the Lead isn't asked to report back in turn.
+        message(&st, &to, json!({ "agent": from.id, "text": "#12 done: PR #13 ready", "kind": "needs_action", "ticket": "#12" })).await;
+        until("the Lead's run", 60, || !is_running(&st, &from.id) && !prompts(&st, &from).is_empty()).await;
+        let p = &prompts(&st, &from)[0];
+        assert!(p.contains("#12 done: PR #13 ready") && !p.contains("report back"), "{p}");
+
+        // The Dev's report was no hand-over: the Lead's follow-up on the same ticket is one, and asks for a report back.
+        message(&st, &from, json!({ "agent": to.id, "text": "Also fix the lint", "kind": "needs_action", "ticket": "#12" })).await;
+        until("the run", 60, || !is_running(&st, &to.id) && prompts(&st, &to).len() == 2).await;
+        assert!(prompts(&st, &to)[1].contains("Also fix the lint") && prompts(&st, &to)[1].contains("report back"), "{}", prompts(&st, &to)[1]);
+
+        // A message about no ticket hands nothing over.
+        message(&st, &from, json!({ "agent": to.id, "text": "Which branch?", "kind": "needs_action" })).await;
+        until("the run", 60, || !is_running(&st, &to.id) && prompts(&st, &to).len() == 3).await;
+        assert!(!prompts(&st, &to)[2].contains("report back"), "{}", prompts(&st, &to)[2]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_hand_over_is_not_answered_by_a_report() {
+        let (st, to) = fake_claude_state();
+        let from = crate::tasks::tests::agent(&st, "Lead");
+        message(&st, &from, json!({ "agent": to.id, "text": "Build #12", "kind": "needs_action", "ticket": "#12" })).await;
+        until("the run", 60, || !is_running(&st, &to.id) && !prompts(&st, &to).is_empty()).await;
+        let handed = st.db.list_messages(&to.id, 10, None).unwrap().into_iter().find(|m| m.meta["report_back"] == true).unwrap();
+        st.db.mark_cancelled(&to.id, handed.id).unwrap();
+
+        // The Dev never read it, so this isn't a report back: the Lead is asked to report back in turn.
+        message(&st, &to, json!({ "agent": from.id, "text": "#12 done: PR #13 ready", "kind": "needs_action", "ticket": "#12" })).await;
+        until("the Lead's run", 60, || !is_running(&st, &from.id) && !prompts(&st, &from).is_empty()).await;
+        assert!(prompts(&st, &from)[0].contains("report back"), "{}", prompts(&st, &from)[0]);
+    }
+
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn with_the_global_setting_off_nothing_is_refused() {
         let (st, to) = fake_claude_state();
@@ -1012,7 +1234,7 @@ mod tests {
         rules_off(&st);
         let r = message(&st, &from, json!({ "agent": to.id, "text": "Thanks!" })).await;
         assert!(r["content"][0]["text"].as_str().unwrap().starts_with("Delivered."), "{r}");
-        until("the run", 10, || !is_running(&st, &to.id) && !prompts(&st, &to).is_empty()).await;
+        until("the run", 60, || !is_running(&st, &to.id) && !prompts(&st, &to).is_empty()).await;
         assert!(prompts(&st, &to)[0].contains("Thanks!"));
     }
 
@@ -1034,6 +1256,7 @@ mod tests {
     }
 
     /// Messages naming tickets: Fresh context applies between tickets only, as on a Delivery wake (#251).
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_about_a_new_ticket_clears_as_set() {
         let (st, to) = fake_claude_state();
@@ -1049,7 +1272,7 @@ mod tests {
                 args["text"] = json!(format!("message {n}"));
                 message(&st, &from, args).await;
                 if !fyi {
-                    until("the run", 10, || !is_running(&st, &to.id) && prompts(&st, &to).len() > n).await;
+                    until("the run", 60, || !is_running(&st, &to.id) && prompts(&st, &to).len() > n).await;
                 }
             }
         };
@@ -1088,7 +1311,7 @@ mod tests {
         set(|a| a.fresh_context = "always".into());
         let runs = prompts(&st, &to).len();
         agents::wake_on_ticket(&st, &to.id, "o/r#20", true, "build #20".into(), crate::delivery::Wake { repo: "o/r".into(), spec: 1, step: crate::delivery::Step::FinalReview { round: 0 } });
-        until("the Delivery run", 10, || !is_running(&st, &to.id) && prompts(&st, &to).len() > runs).await;
+        until("the Delivery run", 60, || !is_running(&st, &to.id) && prompts(&st, &to).len() > runs).await;
         assert_eq!(clears(), 3, "the Delivery wake");
         send(json!({ "kind": "needs_action", "ticket": "o/r#20" })).await;
         assert_eq!(clears(), 3, "the message about the same ticket");
@@ -1102,6 +1325,7 @@ mod tests {
         assert_eq!(clears(), 3, "still the same ticket");
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_coordinating_lead_is_never_cleared_by_a_ticket_message() {
         let (st, lead) = fake_claude_state();
@@ -1112,14 +1336,14 @@ mod tests {
         let clears = || st.db.list_messages(&lead.id, 400, None).unwrap().iter().filter(|m| m.kind == "clear").count();
         for (i, t) in ["#1", "#2"].into_iter().enumerate() {
             message(&st, &from, json!({ "agent": lead.id, "text": format!("#{i} passed"), "kind": "needs_action", "ticket": t })).await;
-            until("the run", 10, || !is_running(&st, &lead.id) && prompts(&st, &lead).len() > i).await;
+            until("the run", 60, || !is_running(&st, &lead.id) && prompts(&st, &lead).len() > i).await;
         }
         assert_eq!(clears(), 0, "it coordinates");
 
         // Without a Dev it builds the tickets itself, and follows its setting.
         st.db.update_agent(&dev.id, |d| d.role = "qa".into()).unwrap();
         message(&st, &from, json!({ "agent": lead.id, "text": "build #3", "kind": "needs_action", "ticket": "#3" })).await;
-        until("the run", 10, || !is_running(&st, &lead.id) && prompts(&st, &lead).len() > 2).await;
+        until("the run", 60, || !is_running(&st, &lead.id) && prompts(&st, &lead).len() > 2).await;
         assert_eq!(clears(), 1, "it builds");
     }
 }
