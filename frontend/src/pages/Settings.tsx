@@ -20,6 +20,7 @@ import { FloatingBar } from "../components/FloatingBar";
 import { ConfirmDialog, Dialog } from "../components/Dialog";
 import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
+import { LeadDeliveryOption } from "./LeadDeliveryOption";
 import { cleanLineText, cx, fmtBytes, oneLine } from "../lib/format";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
 import { comboFromEvent, fixedShortcuts, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
@@ -864,6 +865,8 @@ export default function SettingsPage() {
             />
           </SettingsCard>
         )}
+
+        <LeadDeliveryOption />
 
         <SettingsCard id="shortcuts" title="Keyboard shortcuts">
           <ShortcutSettings />
