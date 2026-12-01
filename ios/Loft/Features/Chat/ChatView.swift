@@ -156,7 +156,9 @@ struct ChatView: View {
                         ChatItemView(item: item, agent: agent, currentQuestionId: currentQuestion?.id, command: grillCommand, clearWith: clearWith,
                                      reply: store.info?.supports(.reply) == true ? { replyingTo = MessageQuote(of: $0, agentName: agent.name) } : nil,
                                      copyToBox: { draft = QueueMark.copiedToBox(draft, $0) },
-                                     jump: { _ = reveal($0, proxy) })
+                                     jump: { _ = reveal($0, proxy) },
+                                     questionState: { ChatQuestion.state(of: $0, in: store.conversation(agentId)) },
+                                     answer: { label in Task { await store.send(label, to: agentId) } })
                             .id(item.id)
                     }
                     ForEach(store.pending(for: agentId)) { p in
@@ -896,6 +898,9 @@ private struct ChatItemView: View {
     /// Copy to box on a cancelled message: its text goes into the message box, after any draft.
     var copyToBox: (ChatMessage) -> Void = { _ in }
     var jump: (Int64) -> Void = { _ in }
+    /// An `ask_user` question's state in the chat, and the reply a tap on one of its answers sends (spec #803).
+    var questionState: (ChatMessage) -> (answered: Bool, chosen: String?) = { _ in (false, nil) }
+    var answer: (String) -> Void = { _ in }
 
     var body: some View {
         switch item {
@@ -910,6 +915,14 @@ private struct ChatItemView: View {
                     .foregroundStyle(Theme.accent)
                 MessageBubble(message: m, agent: agent)
                 if let card = m.grill?.endCard { EndCardView(message: m, card: card, clearWith: clearWith) }
+            }
+        case .message(let m) where m.question != nil:
+            VStack(alignment: .leading, spacing: 6) {
+                MessageBubble(message: m, agent: agent, reply: reply, copyToBox: copyToBox, jump: jump)
+                if let q = m.question {
+                    let s = questionState(m)
+                    QuestionButtons(question: q, answered: s.answered, chosen: s.chosen, answer: answer)
+                }
             }
         case .message(let m): MessageBubble(message: m, agent: agent, reply: m.isQuotable && !m.isCancelled ? reply : nil, copyToBox: copyToBox, jump: jump)
         case .tools(_, let calls): ToolGroup(calls: calls)
