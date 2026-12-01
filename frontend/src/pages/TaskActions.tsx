@@ -9,6 +9,7 @@ import { useAutoGrow } from "../lib/autoGrow";
 import { atQuery, insertMention, mentionedIn, mentionGroups } from "../lib/mentionPicker";
 import { issuePickerOrder, outsideWarning, projectChoices, projectsOf } from "../lib/team";
 import { MentionMenu } from "../components/MentionMenu";
+import { AgentPicker } from "../components/AgentPicker";
 import { ActionButton } from "../components/ActionButton";
 import { useCopied } from "../lib/useCopied";
 import { Disclosure, WorkflowLine } from "../components/WorkflowWarnings";
@@ -736,10 +737,7 @@ export function CommentBox({ task: t, agent: onIt, agents }: { task: Task; agent
         />
         <div className="flex flex-wrap items-center gap-3">
           {!onIt && (
-            <select value={picked} onChange={(e) => setPicked(e.target.value)} className="chip bg-ink-850 text-[11px]" aria-label="Agent to send it to">
-              <option value="">Nobody: keep it as a note</option>
-              {issuePickerOrder(agents, t.project).map((a) => <option key={a.id} value={a.id}>Send to {a.name}</option>)}
-            </select>
+            <AgentPicker agents={agents} project={t.project} value={agent} onChange={(a) => setPicked(a?.id ?? "")} />
           )}
           {onIt && (
             <label className="flex items-center gap-1.5 font-mono text-[11px] text-fg-2">
