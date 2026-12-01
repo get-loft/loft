@@ -2416,6 +2416,9 @@ pub(crate) mod tests {
         };
         fake.in_turn("POST", &format!("/repos/{slug}/issues"), vec![(201, created(slug, 41, "Store", "ready-for-agent")), (201, screen())]);
         fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, created(slug, 40, "Offline mode", "spec"));
+        // The tickets once created: the mirror's read after each publish finds them there, not deleted.
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, created(slug, 41, "Store", "ready-for-agent"));
+        fake.route("GET", &format!("/repos/{slug}/issues/42"), 200, screen());
         fake.route("GET", &format!("/repos/{slug}/issues/40/sub_issues"), 200, json!([]));
         fake.route("POST", &format!("/repos/{slug}/issues/40/sub_issues"), 201, json!({}));
         fake.route("POST", &format!("/repos/{slug}/issues/42/dependencies/blocked_by"), 201, json!({}));
@@ -2443,13 +2446,19 @@ pub(crate) mod tests {
         assert_eq!((posts(&fake, slug, "issues").len(), st.db.list_tasks().unwrap().len()), (2, 3));
 
         // "Store" again, now marked `ui`: the published ticket gets the label, on GitHub and as a Loft issue.
-        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, created(slug, 41, "Store", "ready-for-agent"));
-        fake.route("GET", &format!("/repos/{slug}/issues/42"), 200, screen());
+        crate::mirror::tests::reads_done("tickets-ui").await;
         let mut store = ticket("Store", &[]);
         store["ui"] = json!(true);
         let out = publish_tickets(&st, &a, Some(40), vec![store]).await.unwrap();
         assert!(out.contains("- #41 Store, labelled `ui`, already published"), "{out}");
         assert_eq!(posts(&fake, slug, "issues/41/labels"), [json!({ "labels": ["ui"] })]);
+        assert_eq!(by(41).labels, ["ready-for-agent", "ui"]);
+        // GitHub's answer shows it too once the mirror reads it.
+        let mut labelled = created(slug, 41, "Store", "ready-for-agent");
+        labelled["labels"] = json!([{ "name": "ready-for-agent" }, { "name": "ui" }]);
+        labelled["updated_at"] = json!("2026-10-28T11:00:00Z");
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, labelled);
+        crate::mirror::tests::reads_done("tickets-ui").await;
         assert_eq!(by(41).labels, ["ready-for-agent", "ui"]);
         assert_eq!(posts(&fake, slug, "issues").len(), 2, "nothing created");
     }
