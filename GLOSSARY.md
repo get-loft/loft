@@ -171,12 +171,16 @@ Free text the user sends with a round, for ideas or questions the round doesn't 
 _Avoid_: Extra answer, comment (that is a question's discuss answer)
 
 **UI grill**:
-A grill the team's Designer runs with the user on the screens of a published spec: flows, states and copy, decided over mockup previews. The user starts it from the end of the Lead's planning when a ticket is marked UI; it ends with a UI section on the spec and its UI tickets.
+A grill the team's Designer runs with the user on the screens of a published spec: flows, states and copy, decided over mockup previews. The user starts it from the end of the Lead's planning when a ticket is marked UI; it ends with a UI section, in text, on the spec and its UI tickets, and the spec mockups.
 _Avoid_: Design grill, design review, UI round
 
 **UI ticket**:
 A ticket the Lead marks as touching the UI when it publishes it (the `ui` label). Only UI tickets get the UI grill's UI section and the Designer's review.
 _Avoid_: Frontend ticket, design ticket
+
+**Spec mockups**:
+The final mockups of a spec's UI grill, kept by Loft in a temporary folder per spec, never in the repo. The Dev and reviewers get their paths in the brief, and Loft deletes them when the spec ends (its PR merged or its Delivery closed).
+_Avoid_: Design history, design files, assets
 
 **Spec**:
 An issue labelled `spec` that describes a feature from the user's perspective, written from a grill: on GitHub, or a Loft issue when the project has no GitHub repo.
