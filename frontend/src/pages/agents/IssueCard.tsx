@@ -1,0 +1,83 @@
+import { useEffect, useState } from "react";
+import { Link } from "react-router";
+import { CircleDot, Play } from "lucide-react";
+import { api, type IssueDelivery, type Task } from "../../lib/api";
+import { useTasks } from "../../hooks/lists";
+import { issueIds } from "../../lib/issueLinks";
+import { isDeliverableSpec } from "../../lib/standaloneTicket";
+import { startDeliveryLabel } from "../../lib/startDelivery";
+import { taskStatus, toneText } from "../../lib/taskStatus";
+import { useAction } from "../../lib/useAction";
+import { cx } from "../../lib/format";
+import { ActionButton } from "../../components/ActionButton";
+import { ErrorLine } from "../../components/Callout";
+import { StartWarning } from "../../components/StartWarning";
+import { TaskStatus } from "../../components/TaskStatus";
+
+const isSpec = (t: Task) => t.labels.some((l) => l.toLowerCase() === "spec");
+
+/** The cards for the Loft issues `text` links to (`/issues/<id>`); a link to an issue Loft doesn't list gets none. */
+export function MessageIssues({ text, className }: { text: string; className?: string }) {
+  const ids = issueIds(text);
+  // Only a message that links an issue reads the issue list.
+  return ids.length ? <LinkedIssues ids={ids} className={className} /> : null;
+}
+
+function LinkedIssues({ ids, className }: { ids: string[]; className?: string }) {
+  const all = useTasks().items;
+  const found = ids.map((id) => all?.find((t) => t.id === id)).filter((t): t is Task => !!t);
+  return found.length ? <div className={cx("grid gap-2", className)}>{found.map((t) => <IssueCard key={t.id} task={t} all={all ?? []} />)}</div> : null;
+}
+
+/** A Loft issue as a card, like pull request cards: status, spec or ticket, title, project, a spec's ticket count or a
+ *  ticket's parent, and Start delivery on a spec waiting for one (the issue page's action). The card opens the issue. */
+export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
+  const spec = isSpec(t);
+  const deliverable = isDeliverableSpec(t);
+  const [d, setD] = useState<IssueDelivery | null | undefined>(undefined);
+  const [warn, setWarn] = useState(false);
+  const start = useAction();
+  useEffect(() => {
+    if (deliverable) api.issueDelivery(t.id).then(setD).catch(() => setD(null));
+  }, [t.id, deliverable]);
+  const count = spec ? t.github?.sub_total ?? all.filter((x) => x.parent_id === t.id).length : 0;
+  const parent = !spec && t.parent_id ? all.find((x) => x.id === t.parent_id) : undefined;
+  const relation = spec ? (count ? `${count} ticket${count === 1 ? "" : "s"}` : null) : parent ? `Part of ${parent.title}` : null;
+  const facts = [t.project || null, relation].filter(Boolean).join(" · ");
+  const waiting = deliverable && d !== undefined && !d?.started;
+  const go = () => {
+    setWarn(false);
+    start.run(async () => setD(await api.startIssueDelivery(t.id)));
+  };
+  return (
+    <div className="relative rounded-2xl border border-line-strong bg-ink-900/80 px-4 py-3" data-issue-card={t.id}>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px]">
+        <CircleDot className={cx("size-3.5", toneText(taskStatus(t.status).tone))} />
+        <TaskStatus status={t.status} />
+        <span className="text-fg-3">{spec ? "Spec" : "Ticket"}</span>
+        {t.github && <span className="text-fg-3">{t.github.repo}#{t.github.number}</span>}
+      </div>
+      <Link to={`/issues/${t.id}`} className="mt-1 block text-[14px] font-medium text-fg after:absolute after:inset-0 after:content-[''] hover:underline">
+        {t.title || "Untitled"}
+      </Link>
+      {facts && <div className="mt-0.5 text-[12.5px] text-fg-3">{facts}</div>}
+      {waiting && !warn && (
+        <ActionButton
+          className="relative z-10 mt-2.5"
+          icon={<Play className="size-3.5" />}
+          pending={start.busy}
+          pendingLabel={startDeliveryLabel(true)}
+          onClick={d?.waits_on?.length ? () => setWarn(true) : go}
+        >
+          {startDeliveryLabel(false)}
+        </ActionButton>
+      )}
+      {waiting && warn && !!d?.waits_on?.length && (
+        <div className="relative z-10">
+          <StartWarning waits={d.waits_on} onStart={go} startPending={start.busy} onCancel={() => setWarn(false)} onStarted={() => api.issueDelivery(t.id).then(setD).catch(() => {})} />
+        </div>
+      )}
+      {start.error && <div className="relative z-10"><ErrorLine error={start.error} /></div>}
+    </div>
+  );
+}
