@@ -59,6 +59,8 @@ import { SaveButton } from "./SaveMessage";
 import { linkedMessage } from "../../lib/saved";
 import { AnswerCard } from "./AnswerCard";
 import { answerCard } from "../../lib/answerCard";
+import { askQuestion, chosenAnswers } from "../../lib/askUser";
+import { AskButtons } from "./AskButtons";
 import { useOffered } from "../../hooks/useOffered";
 import { QUOTE_GONE_NOTE, jumpStep, messageAnchor, quotable, quoteGone, quoteOf, replyLabel, replyOf, copiedToBox } from "../../lib/reply";
 
@@ -423,6 +425,12 @@ export function Chat({
   const waitingOnYou = [...perms.values()].some((p) => p.agent_id === agent.id && p.status === "pending") || (!!grill && (grill.state === "active" || grill.state === "paused"));
   const asked = useMemo(() => answerCard(messages, waitingOnYou), [messages, waitingOnYou]);
   const card = asked && asked.message.id !== answered ? asked : null;
+  // `ask_user` questions' buttons: the option each answered one was answered with, and a tap sends its label.
+  const chosen = useMemo(() => chosenAnswers(messages), [messages]);
+  const onAnswer = useCallback(async (label: string) => {
+    stick.current = true;
+    await api.send(agent.id, label);
+  }, [agent.id]);
 
   // `pick`: the command picked from the menu, which runs mid-message (see `picked`).
   const send = async (t = text, pick: CommandWord | null = picked): Promise<void> => {
@@ -646,7 +654,7 @@ export function Chat({
             }
             // Only round cards read the session: other rows get null and skip re-rendering on grill events.
             const session = it.m.meta?.grill?.role === "round" ? grill : null;
-            return <MessageRow key={it.m.id} m={it.m} agent={agent} agents={agents} grill={session} onClearWith={clearWith} onReply={onReply} onCopy={onCopy} onJump={onJump} />;
+            return <MessageRow key={it.m.id} m={it.m} agent={agent} agents={agents} grill={session} chosen={chosen.get(it.m.id)} onAnswer={onAnswer} onClearWith={clearWith} onReply={onReply} onCopy={onCopy} onJump={onJump} />;
           })}
           </PrsContext.Provider>
           {loading && items.length === 0 && <ChatLoading agent={agent} />}
@@ -992,11 +1000,14 @@ function ChatLoading({ agent }: { agent: Agent }) {
   );
 }
 
-export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, onClearWith, onReply, onCopy, onJump }: {
+export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, chosen, onAnswer, onClearWith, onReply, onCopy, onJump }: {
   m: Message;
   agent: Agent;
   agents: Agent[];
   grill: GrillSession | null;
+  /** An `ask_user` question's chosen option, and what a tap on one does. */
+  chosen?: string;
+  onAnswer?: (label: string) => Promise<unknown>;
   onClearWith: (next: string) => Promise<void>;
   onReply: (m: Message) => void;
   onCopy: (m: Message) => void;
@@ -1171,13 +1182,14 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
   if (m.meta?.grill?.end_card) {
     return (
       <div className="space-y-2">
-        <MessageRow m={{ ...m, meta: { ...m.meta, grill: { ...m.meta.grill, end_card: null } } }} agent={agent} agents={agents} grill={grill} onClearWith={onClearWith} onReply={onReply} onCopy={onCopy} onJump={onJump} />
+        <MessageRow m={{ ...m, meta: { ...m.meta, grill: { ...m.meta.grill, end_card: null } } }} agent={agent} agents={agents} grill={grill} chosen={chosen} onAnswer={onAnswer} onClearWith={onClearWith} onReply={onReply} onCopy={onCopy} onJump={onJump} />
         <EndCard agentId={m.agent_id} messageId={m.id} card={m.meta.grill.end_card} onClear={onClearWith} />
       </div>
     );
   }
   // A mentioned agent's reply, copied into this chat.
   const replier = m.meta?.mention_reply ? findAgent(agents, m.meta.from_agent?.id) : undefined;
+  const asked = askQuestion(m);
   return (
     <div id={messageAnchor(m.id)} className="flex gap-3 pt-1" {...press}>
       <Sticker avatar={(replier ?? agent).avatar} lead={(replier ?? agent).role === "lead"} shared={!!(replier ?? agent).shared_by} size={26} className="mt-0.5" />
@@ -1188,6 +1200,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
         )}
         <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>{m.content}</Markdown>
       </div>
+      {asked && onAnswer && <AskButtons q={asked} chosen={chosen} onAnswer={onAnswer} />}
       <MessagePrs text={m.content ?? ""} project={agent.project} className="mt-2" />
       <MessageFooter m={m} side="left" reply={<>{reply}{save}</>} />
       </div>
