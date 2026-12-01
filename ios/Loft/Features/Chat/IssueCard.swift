@@ -14,11 +14,13 @@ struct IssueCard: View {
 
     private var isSpec: Bool { (task.labels ?? []).contains { $0.lowercased() == "spec" } }
 
-    /// The spec's tickets, or the ticket's parent.
+    /// The spec's tickets, as the Specs list counts them, or the ticket's parent.
     private var relation: String? {
         if isSpec {
-            let n = task.github?.subTotal ?? store.tasks.filter { $0.parentId == task.id }.count
-            return n > 0 ? "\(n) ticket\(n == 1 ? "" : "s")" : nil
+            // Its live Delivery (loaded for Start delivery) first: the Specs list's summaries may predate a start here.
+            if let d = store.deliveries[task.id], let t = d.tickets, !t.isEmpty { return "\(d.ticketsDone) of \(t.count) tickets done" }
+            guard let p = SpecViews.progress(of: task, SpecViews.delivery(of: task, in: store.deliverySummaries), tasks: store.tasks) else { return nil }
+            return "\(p.done) of \(p.total) ticket\(p.total == 1 ? "" : "s") done"
         }
         return store.task(task.parentId).map { "Part of \($0.title)" }
     }
@@ -56,6 +58,8 @@ struct IssueCard: View {
                 if warn, let waits = store.deliveries[task.id]?.waitsOn, !waits.isEmpty {
                     StartWarning(waits: waits, onStart: { warn = false; start() }, onCancel: { warn = false },
                                  onStarted: { Task { try? await store.loadDelivery(task.id) } })
+                        // In the message's row it would stay on one line, cutting off why it warns.
+                        .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Button {
                         if store.deliveries[task.id]?.waitsOn?.isEmpty == false { warn = true; said = nil } else { start() }

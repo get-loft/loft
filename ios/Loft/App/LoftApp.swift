@@ -175,6 +175,16 @@ final class Router {
         }
     }
 
+    /// Pushes `route` on the current tab's stack: Back returns to the screen it was opened from.
+    func push<R: Hashable>(_ route: R) {
+        switch tab {
+        case .overview: overviewPath.append(route)
+        case .agents: agentsPath.append(route)
+        case .tasks: tasksPath.append(route)
+        case .chat: chatPath.append(route)
+        }
+    }
+
     func openChat(_ agentId: String, draft: String? = nil, dictate: Bool = false) {
         tab = .chat
         chatPath = NavigationPath()

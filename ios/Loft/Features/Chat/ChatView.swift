@@ -1121,12 +1121,12 @@ private struct MessageBubble: View {
                             .sheet(isPresented: $saving) { SaveMessageSheet(message: message) { savedAs = $0.title } }
                             // A Loft issue link opens the issue here, not in the browser (#798).
                             .environment(\.openURL, OpenURLAction { url in
-                                guard let id = IssueLink.id(from: url) else { return .systemAction }
-                                router.open(.task(taskId: id))
+                                guard let id = IssueLink.id(from: url, loftHost: store.api?.baseURL.host()) else { return .systemAction }
+                                router.push(TaskRoute(id: id))
                                 return .handled
                             })
                     }
-                    ForEach(IssueLink.ids(in: message.content).compactMap { store.task($0) }) { IssueCard(task: $0) }
+                    ForEach(IssueLink.ids(in: message.content, loftHost: store.api?.baseURL.host()).compactMap { store.task($0) }) { IssueCard(task: $0) }
                     // One row: yours (right) the queue status, then the time; the others' (left) the time, then the status.
                     // On a narrow phone it wraps, with the status above and the time and actions on the last line (#666).
                     ViewThatFits(in: .horizontal) {
