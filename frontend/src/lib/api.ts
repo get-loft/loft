@@ -317,6 +317,8 @@ export type CardSpec = {
 
 /** The first spec sits at the top (older cards have only that one); further specs of the grill are in `more`. */
 export type EndCard = CardSpec & {
+  /** "ui" for the end of a UI grill: its spec, its UI tickets and the spec's Start delivery, with no team check. */
+  kind?: "ui";
   more?: CardSpec[];
   /** Left in the composer after Clear context, never sent by Loft. Empty once every spec has a Delivery. */
   next_message: string;

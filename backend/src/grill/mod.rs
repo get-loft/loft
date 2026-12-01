@@ -384,6 +384,9 @@ fn which_project(a: &Agent) -> String {
 /// composer after clearing context), the UI grill of a spec with UI tickets when the team has a Designer,
 /// and the roles the team lacks (the Designer too, when a spec has UI tickets).
 fn end_card(state: &AppState, me: &Agent, s: &Session) -> Option<Value> {
+    if s.is_ui() {
+        return ui_end_card(state, s);
+    }
     let groups: Vec<&Published> = s.published.iter().filter(|p| p.spec.is_some() || !p.tickets.is_empty()).collect();
     if groups.is_empty() {
         return None;
@@ -480,6 +483,27 @@ fn end_card(state: &AppState, me: &Agent, s: &Session) -> Option<Value> {
         card["more"] = json!(entries[1..].iter().map(|(e, _)| e).collect::<Vec<_>>());
     }
     Some(card)
+}
+
+/// The end of a UI grill: its spec with the UI tickets and the spec's Delivery, for Start delivery from the Designer's
+/// chat. Marked `kind: ui`; it has no team check and no UI grill of its own.
+fn ui_end_card(state: &AppState, s: &Session) -> Option<Value> {
+    let sp = s.spec.as_ref()?;
+    let delivery = if sp.repo.is_empty() {
+        crate::delivery::local_of_issue(state, &sp.id).map(|d| json!({ "repo": d.repo, "spec": d.spec, "local": true }))
+    } else {
+        matches!(state.db.get_delivery(&sp.repo, sp.number), Ok(Some(_))).then(|| json!({ "repo": sp.repo, "spec": sp.number }))
+    };
+    Some(json!({
+        "kind": UI,
+        "repo": sp.repo,
+        "spec": { "number": sp.number, "title": sp.title, "url": sp.url },
+        "tickets": sp.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "url": t.url, "ui": true })).collect::<Vec<_>>(),
+        "delivery": delivery,
+        "next_message": "",
+        "missing_roles": [],
+        "setup": null,
+    }))
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -856,7 +880,7 @@ fn round_prompt(s: &Session, r: &Round, context: Option<u64>) -> String {
     };
     if s.is_ui() {
         return format!(
-            "[UI grill {} on \"{}\": the user sent round {}]\n\n{}\n\nUpdate the screens with these answers. Questions left to you are decided: your recommendation stands. For each question the user wants to discuss, answer their comment in the new question's text and ask again.{note} Unanswered questions are carried into the next round unchanged by Loft: don't ask them again (pass their ids in `drop` if one no longer matters). If flows, states or copy are still open, render the mockups they need as previews and post every question whose prerequisites are now settled as round {} with `mcp__loft__grill_round`. When every screen is settled, finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill). Don't offer a spec or tickets, and don't write a reply: the round or the summary is what the user sees.",
+            "[UI grill {} on \"{}\": the user sent round {}]\n\n{}\n\nUpdate the screens with these answers. Questions left to you are decided: your recommendation stands. For each question the user wants to discuss, answer their comment in the new question's text and ask again.{note} Unanswered questions are carried into the next round unchanged by Loft: don't ask them again (pass their ids in `drop` if one no longer matters). If flows, states or copy are still open, render the mockups they need as previews and post every question whose prerequisites are now settled as round {} with `mcp__loft__grill_round`. When every screen is settled, attach the design with `mcp__loft__attach_design` (the UI sections and the final mockups), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill). Don't offer a spec or tickets, and don't write a reply: the round or the summary is what the user sees.",
             s.id,
             s.topic,
             r.index,
@@ -1564,7 +1588,11 @@ pub fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) -> Optio
             Ok(format!(
                 "Grill ended; the summary is in the chat{}{}. End your turn now without any reply text.",
                 s.notes_path.as_deref().map(|p| format!(" and the full record is in `{p}` in your workspace")).unwrap_or_default(),
-                if card.is_some() { ", with the end-of-planning card (spec and ticket links, Clear context, and the team check)" } else { "" }
+                match &card {
+                    None => "",
+                    Some(_) if s.is_ui() => ", with the card that offers the spec's Start delivery",
+                    Some(_) => ", with the end-of-planning card (spec and ticket links, Clear context, and the team check)",
+                }
             ))
         }
         _ => Err(format!("unknown tool {name}")),
@@ -1806,7 +1834,7 @@ The user started this grill from the Lead's end-of-planning card: the spec and i
 - Ask in the language the user used (pass it as `language` in the first round), and write the summary in it too.
 - Loft holds the answers until the user sends the round, then wakes you once with all of them. Questions left to you are decided; a comment to discuss gets your explanation in the next round's question. Unanswered questions are carried into the next round by Loft. What the user types in chat while a round is open is ordinary chat: reply briefly.
 - Never mention, list or repeat questions in your own replies: rounds and the summary appear in the chat by themselves. After a grill tool, end your turn with no text.
-- The end: when every screen is settled, finish with `mcp__loft__grill_end` and a summary per screen: its flow, its states, its copy and the components to reuse."#;
+- The end: when every screen is settled, attach the design with `mcp__loft__attach_design`: the spec's UI section and each UI ticket's (per screen: its flow, its states, its copy, the components to reuse and the names of its mockups), with the final mockups as local image files named as the sections name them. Loft writes the sections on the spec and its tickets (calling it again replaces them) and keeps the mockups outside the repo for the Dev and the reviewers. Then finish with `mcp__loft__grill_end` and a summary per screen; its card offers the user Start delivery."#;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -2654,7 +2682,7 @@ pub(crate) mod tests {
         assert_eq!(old.iter().find(|s| s.kind == NORMAL).and_then(|s| s.end_reason.clone()).as_deref(), Some("superseded"));
         let brief = with_brief(&st, &d.id, "round 1".into());
         assert!(brief.starts_with(UI_BRIEF) && brief.ends_with("round 1"), "{brief}");
-        for want in ["the flow", "the states (empty, loading, error, and full)", "the copy", "`preview`", "never call `mcp__loft__publish_spec` or `mcp__loft__publish_tickets`", "Decisions only in rounds"] {
+        for want in ["the flow", "the states (empty, loading, error, and full)", "the copy", "`preview`", "never call `mcp__loft__publish_spec` or `mcp__loft__publish_tickets`", "Decisions only in rounds", "`mcp__loft__attach_design`"] {
             assert!(UI_BRIEF.contains(want), "missing {want}");
         }
 

@@ -145,6 +145,20 @@ final class GrillDecodingTests: XCTestCase {
         XCTAssertEqual(old.grill?.endCard?.teamNote, "Delivery works with this team. Add a Designer to grill you on the screens of the UI tickets.")
     }
 
+    /// The end of a UI grill (`kind: "ui"`): its spec and UI tickets with the spec's Start delivery, and its own heading.
+    func testEndCardOfAUIGrill() throws {
+        let m = try message(#"{"id": 18, "agent_id": "d1", "role": "assistant", "kind": "text", "content": "Home: empty and full.", "created_at": "2026-12-01T11:00:00Z", "meta": {"grill": {"role": "summary", "final": true, "end_card": {"kind": "ui", "repo": "octo/x", "spec": {"number": 40, "title": "Offline", "url": "https://github.com/octo/x/issues/40"}, "tickets": [{"number": 42, "title": "Screen", "url": "https://github.com/octo/x/issues/42", "ui": true}], "delivery": {"repo": "octo/x", "spec": 40}, "next_message": "", "missing_roles": [], "setup": null}}}}"#)
+        let card = try XCTUnwrap(m.grill?.endCard)
+        XCTAssertEqual(card.kind, "ui")
+        XCTAssertEqual(card.heading, "UI grill done · octo/x")
+        XCTAssertEqual(card.delivery?.key, "octo/x#40")
+        XCTAssertEqual(card.tickets.map { $0.ui ?? false }, [true])
+        XCTAssertEqual(card.teamNote, "")
+        // A planning grill's card keeps its heading.
+        let plan = try message(#"{"id": 19, "agent_id": "a", "role": "assistant", "kind": "text", "content": "x", "created_at": "2026-12-01T10:00:00Z", "meta": {"grill": {"role": "summary", "final": true, "end_card": {"repo": "", "spec": null, "tickets": [], "next_message": "", "missing_roles": [], "setup": null}}}}"#)
+        XCTAssertEqual(plan.grill?.endCard?.heading, "Planning done · Loft")
+    }
+
     /// A plan kept in Loft (`repo: ""`) links its issues as `/tasks/<id>`: they open in the app, GitHub links don't.
     func testEndCardKeptInLoftLinksToLoftIssues() throws {
         let m = try message(#"{"id": 14, "agent_id": "a", "role": "assistant", "kind": "text", "content": "x", "created_at": "2026-10-22T10:00:00Z", "meta": {"grill": {"role": "summary", "final": true, "end_card": {"repo": "", "spec": {"number": 1, "title": "Rounds", "url": "/issues/6f1d"}, "tickets": [{"number": 2, "title": "Store", "url": "/issues/9a2b"}, {"number": 3, "title": "Sync", "url": "/tasks/7c3d"}], "next_message": "Implement the plan", "missing_roles": [], "setup": null}}}}"#)

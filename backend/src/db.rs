@@ -167,7 +167,27 @@ pub struct Delivery {
     /// For a plan kept in Loft: the spec's title, to name it.
     #[serde(default)]
     pub title: String,
+    /// The design its UI grill attached (`attach_design`): where the spec mockups are, for the briefs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design: Option<Design>,
     pub created_at: String,
+}
+
+/// See [`Delivery::design`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Design {
+    /// The spec mockups folder, in Loft's storage (`crate::design::mockups_dir`).
+    pub dir: String,
+    /// The mockups' file names in it.
+    #[serde(default)]
+    pub mockups: Vec<String>,
+    /// The tickets that got a UI section: the UI tickets, by their number in the Delivery.
+    #[serde(default)]
+    pub tickets: Vec<i64>,
+    /// The Designer that attached it.
+    pub by: String,
+    /// When (RFC 3339).
+    pub attached_at: String,
 }
 
 impl Delivery {
@@ -1930,6 +1950,7 @@ impl Db {
                 base: String::new(),
                 bases: Default::default(),
                 title: String::new(),
+                design: None,
                 created_at: now(),
             };
             tx.execute("INSERT OR IGNORE INTO deliveries (repo, spec, state, data) VALUES (?1, ?2, ?3, ?4)", params![d.repo, d.spec, d.state, serde_json::to_string(&d)?])?;

@@ -11,3 +11,10 @@ export function uiGrillState(g: UiGrill | null | undefined, startedHere: boolean
 
 /** The link that replaces the button once the UI grill started. */
 export const uiGrillStartedLabel = (g: UiGrill) => `UI grill started · open ${g.agent_name}'s chat`;
+
+/** The end card's heading: a UI grill's (`kind: "ui"`) offers its spec's Start delivery; a planning grill's lists
+ *  what it published. One spec names its repo, or "kept in Loft". */
+export function endCardHeading(card: { kind?: string; repo: string }, specs: number): string {
+  const what = card.kind === "ui" ? "UI grill done" : "Planning done";
+  return specs === 1 ? `${what} · ${card.repo || "kept in Loft"}` : what;
+}

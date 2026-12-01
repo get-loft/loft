@@ -192,6 +192,14 @@ public struct EndCard: Codable, Hashable {
     public var delivery: Delivery? = nil
     public var more: [Spec]? = nil
     public var uiGrill: UIGrill? = nil
+    /// "ui" for the end of a UI grill: its spec, its UI tickets and the spec's Start delivery, with no team check.
+    public var kind: String? = nil
+
+    /// "UI grill done" or "Planning done", with the repo when the card has one spec.
+    public var heading: String {
+        let what = kind == "ui" ? "UI grill done" : "Planning done"
+        return specs.count == 1 ? "\(what) · \(repo.isEmpty ? "Loft" : repo)" : what
+    }
 
     /// Every spec the grill published, the top-level one first.
     public var specs: [Spec] { [Spec(repo: repo, spec: spec, tickets: tickets, delivery: delivery, uiGrill: uiGrill)] + (more ?? []) }

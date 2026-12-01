@@ -96,6 +96,7 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
             base: String::new(),
             bases: Default::default(),
             title: String::new(),
+            design: None,
             created_at: crate::db::now(),
         },
         Err(e) => return tracing::warn!("delivery {repo}#{spec}: {e}"),
@@ -133,7 +134,7 @@ pub fn local_of(state: &AppState, project: &str, spec_id: &str) -> Option<Delive
 
 /// The Delivery kept in Loft whose spec (or standalone ticket) is Loft issue `id`, in whichever project it
 /// started: one whose issue moved to another project since keeps it.
-fn local_of_issue(state: &AppState, id: &str) -> Option<Delivery> {
+pub(crate) fn local_of_issue(state: &AppState, id: &str) -> Option<Delivery> {
     state.db.all_deliveries().ok()?.into_iter().find(|d| d.local && d.spec_id == id)
 }
 
@@ -978,7 +979,7 @@ fn one_push(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>) -> Strin
 }
 
 /// The Dev role brief, sent with the wake that hands a ticket to the Dev.
-fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> String {
+pub(crate) fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> String {
     let repo = &d.repo;
     let whose = if d.standalone { "ticket" } else { "spec" };
     let pr = d.pr.map(|pr| format!(" Open no PR: the {} https://github.com/{repo}/pull/{pr} is the {whose}'s only one.", pr_name(d))).unwrap_or_default();
@@ -995,7 +996,7 @@ fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> String {
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. You are the Dev on this Delivery: build ticket {ticket}.\n\
          - Read the ticket{spec} first, and build only what the ticket asks.\n\
-         - {work}\n\
+         {design}- {work}\n\
          - {push}\n\
          - One or more commits, each message ending with `{refs}`.\n\
          - {own}\n\
@@ -1003,6 +1004,7 @@ fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> String {
          - If the ticket can't go on until another issue closes or another agent answers, commit what you have, without pushing it, and call `mcp__loft__wait_ticket` with {arg}, what it waits on and why, then end your run. Never end your run mid-ticket without `submit_ticket` or `wait_ticket`: Loft would report the Delivery as stalled. Loft wakes you on the ticket when that issue closes or that agent messages you.",
         about = subject(d),
         ticket = ticket_ref(d, t),
+        design = crate::design::brief_line(d, t.number, "build its screens from").map(|l| format!("- {l}\n")).unwrap_or_default(),
         refs = refs(d, t),
         arg = ticket_arg(d, t),
         own = own_rules("build and check the work"),
@@ -1479,7 +1481,7 @@ fn short(sha: &str) -> &str {
 
 /// The ticket reviewers' role briefs (QA, Security and, when the project turns it on, the Code reviewer), sent
 /// with the wake that asks for a ticket's review.
-fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, role: &str) -> String {
+pub(crate) fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, role: &str) -> String {
     let repo = &d.repo;
     let commits = t.commits.iter().map(|c| format!("`{}`", short(c))).collect::<Vec<_>>().join(", ");
     let pr = d.pr.map(|pr| format!(" ({} https://github.com/{repo}/pull/{pr})", pr_name(d))).unwrap_or_default();
@@ -1493,7 +1495,7 @@ fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, role: &str) 
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. You are {who} on this Delivery: review ticket {ticket}, submitted as {commits} on the {bname} `{branch}`{place}{pr}.\n\
          - Pull the branch and read the ticket and only these commits. {job}\n\
-         - Don't fix the work yourself: say what's wrong and the Dev fixes it.\n\
+         {design}- Don't fix the work yourself: say what's wrong and the Dev fixes it.\n\
          - {own}\n\
          - When you're done, call `mcp__loft__review_ticket` with {arg}, `verdict` \"pass\" or \"changes\", and `notes`: what you checked and, for changes, each problem and how to see it. Loft posts it {posted}.",
         about = subject(d),
@@ -1501,6 +1503,7 @@ fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, role: &str) 
         ticket = ticket_ref(d, t),
         arg = ticket_arg(d, t),
         branch = d.branch,
+        design = crate::design::brief_line(d, t.number, "check the built screens against").map(|l| format!("- {l}\n")).unwrap_or_default(),
         own = own_rules(match role {
             "qa" => "test it",
             "code_reviewer" => "review code",

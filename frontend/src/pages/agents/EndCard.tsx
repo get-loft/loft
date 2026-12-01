@@ -6,7 +6,7 @@ import { teamNote } from "../../lib/teamNote";
 import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
 import { startDeliveryLabel } from "../../lib/startDelivery";
-import { uiGrillStartedLabel, uiGrillState } from "../../lib/uiGrill";
+import { endCardHeading, uiGrillStartedLabel, uiGrillState } from "../../lib/uiGrill";
 import { errorText, useAction } from "../../lib/useAction";
 import { StartWarning } from "../../components/StartWarning";
 import { WorkflowWarnings } from "../../components/WorkflowWarnings";
@@ -167,7 +167,8 @@ function SpecBlock({ agentId, messageId, entry, item, busy, run, starting, mergi
 }
 
 /** The end of a planning grill: the specs and tickets it published, each with Start delivery when it has a
- *  Delivery (otherwise Clear context leaves the next message in the composer), and the team check. */
+ *  Delivery (otherwise Clear context leaves the next message in the composer), and the team check. The end of a
+ *  UI grill (`kind: "ui"`): its spec and UI tickets, with the spec's Start delivery. */
 export function EndCard({ agentId, messageId, card, onClear }: { agentId: string; messageId: number; card: Card; onClear: (next: string) => Promise<void> }) {
   const clear = useAction();
   const sendSetup = useAction();
@@ -249,7 +250,7 @@ export function EndCard({ agentId, messageId, card, onClear }: { agentId: string
   return (
     <div className="ml-9 rounded-2xl border border-line-strong bg-ink-850 p-4">
       {/* No repo: the plan was kept as Loft issues. */}
-      <div className="font-mono text-[10.5px] uppercase tracking-wider text-fg-3">Planning done{items.length === 1 && ` · ${card.repo || "kept in Loft"}`}</div>
+      <div className="font-mono text-[10.5px] uppercase tracking-wider text-fg-3">{endCardHeading(card, items.length)}</div>
       <div className="mt-2 space-y-3 divide-y divide-line [&>*:not(:first-child)]:pt-3">
         {items.map((item, i) => <SpecBlock key={item.delivery ? keyOf(item.delivery) : (item.spec?.url ?? i)} agentId={agentId} messageId={messageId} entry={i} item={item} busy={busy} run={run} starting={starting} merging={merging} grilling={grilling} outcome={item.delivery ? outcome[keyOf(item.delivery)] : undefined} showRepo={items.length > 1} note={items.length === 1 ? teamLine : undefined} extra={items.length === 1 ? actions : undefined} />)}
       </div>

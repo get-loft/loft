@@ -3027,6 +3027,173 @@ pub(crate) mod tests {
         assert!(woken[0].contains("`mcp__loft__get_issue`") && woken[0].contains(&format!("\n- Screen: /issues/{}", screen.id)), "{}", woken[0]);
     }
 
+    /// A file the Designer made in its workspace (relative path): a PNG named `name`.
+    fn mockup(st: &AppState, d: &Agent, name: &str) -> String {
+        let dir = crate::agents::workspace(st, &d.id).join("shots");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), [&b"\x89PNG\r\n\x1a\n"[..], name.as_bytes()].concat()).unwrap();
+        format!("shots/{name}")
+    }
+
+    async fn attach(st: &AppState, d: &Agent, args: Value) -> Result<String, String> {
+        crate::design::mcp_call(st, d, "attach_design", &args).await.unwrap()
+    }
+
+    fn files_in(dir: &std::path::Path) -> Vec<String> {
+        let mut f: Vec<String> = std::fs::read_dir(dir).map(|d| d.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect()).unwrap_or_default();
+        f.sort();
+        f
+    }
+
+    #[tokio::test]
+    async fn attach_design_writes_the_ui_sections_keeps_the_mockups_and_its_card_starts_the_delivery() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("design-gh", "octo/design-gh");
+        let mut d = crate::tasks::tests::agent(&st, "Iris");
+        (d.group, d.project, d.role) = (name.into(), name.into(), "designer".into());
+        st.db.save_agent(&d).unwrap();
+        st.rt.lock().unwrap().running.insert(d.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let mut screen = ticket("Screen", &[]);
+        screen["ui"] = json!(true);
+        let (lead, card, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
+        start_ui_grill(State(st.clone()), Path((lead.id.clone(), card.id)), axum::extract::Query(UiGrillQuery { entry: 0 })).await.unwrap();
+
+        let spec_body = "## Problem Statement\n\nIt hurts.";
+        let ticket_body = "## What to build\n\nScreen.\n\n## Branch\n\nCommit on the spec branch `spec/40-rounds`.";
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_ticket(slug, 40, "open", spec_body));
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_ticket(slug, 41, "open", ticket_body));
+        for n in [40, 41] {
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "patched"));
+        }
+        let patches = |n: i64| fake.seen(&format!("/repos/{slug}/issues/{n}")).into_iter().filter(|s| s.method == "PATCH").map(|s| s.body["body"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
+        let (empty, full) = (mockup(&st, &d, "home-empty.png"), mockup(&st, &d, "home-full.png"));
+        let full_abs = crate::agents::workspace(&st, &d.id).join(&full).display().to_string();
+        let good = |spec: &str, ticket: Value| json!({ "spec": spec, "tickets": [{ "ticket": ticket, "section": "### Home\n\nFull list (`home-full.png`)." }], "mockups": [empty, full_abs] });
+
+        // Refused before anything is written: not a UI grill's agent, a UI ticket left out, a ticket that isn't one of its
+        // UI tickets, a `##` heading, a body over what a Loft issue keeps, a mockup that isn't an image.
+        let e = attach(&st, &lead, good("### Home", json!(41))).await.unwrap_err();
+        assert!(e.contains("ends a UI grill, and you have none"), "{e}");
+        let e = attach(&st, &d, json!({ "spec": "### Home", "tickets": [] })).await.unwrap_err();
+        assert_eq!(e, "#41 is a UI ticket of spec #40 and has no UI section: give one for every UI ticket. Nothing was written.");
+        let mut extra = good("### Home", json!(41));
+        extra["tickets"].as_array_mut().unwrap().push(json!({ "ticket": 7, "section": "x" }));
+        let e = attach(&st, &d, extra).await.unwrap_err();
+        assert!(e.starts_with("7 isn't a UI ticket of spec #40 (they are #41)"), "{e}");
+        let e = attach(&st, &d, good("### Home\n\n## States", json!(41))).await.unwrap_err();
+        assert!(e.contains("`##` heading"), "{e}");
+        let e = attach(&st, &d, good(&"x".repeat(crate::mirror::MAX_BODY), json!("#41"))).await.unwrap_err();
+        assert!(e.starts_with("spec #40 would be ") && e.contains("over the 20000 a Loft issue keeps"), "{e}");
+        let mut bad_mockup = good("### Home", json!(41));
+        std::fs::write(crate::agents::workspace(&st, &d.id).join("shots/notes.png"), "not an image").unwrap();
+        bad_mockup["mockups"] = json!(["shots/notes.png"]);
+        assert!(attach(&st, &d, bad_mockup).await.unwrap_err().contains("isn't a PNG, JPEG, GIF or WebP image"));
+        assert!(patches(40).is_empty() && patches(41).is_empty(), "nothing written");
+        let dir = crate::design::mockups_dir(&st, slug, 40);
+        assert!(!dir.exists());
+
+        // The UI section goes on the spec and the UI ticket (before its Branch section), and the mockups into the spec's folder.
+        let out = attach(&st, &d, good("### Home\n\nEmpty: “Nothing yet” (`home-empty.png`).", json!(41))).await.unwrap();
+        assert!(out.starts_with("Attached the design: the `## UI` section is on spec #40, #41. 2 mockup(s) are in "), "{out}");
+        assert_eq!(patches(40), [format!("{spec_body}\n\n## UI\n\n### Home\n\nEmpty: “Nothing yet” (`home-empty.png`).")]);
+        let ticket_ui = "## What to build\n\nScreen.\n\n## UI\n\n### Home\n\nFull list (`home-full.png`).\n\n## Branch\n\nCommit on the spec branch `spec/40-rounds`.";
+        assert_eq!(patches(41), [ticket_ui]);
+        assert_eq!(files_in(&dir), ["home-empty.png", "home-full.png"]);
+        assert_eq!(std::fs::read(dir.join("home-full.png")).unwrap(), b"\x89PNG\r\n\x1a\nhome-full.png");
+        // Outside the workspaces (and so the uploads) and the repo.
+        assert!(!dir.starts_with(&st.cfg.storage_dir) && !dir.starts_with(&st.settings.boot().projects_dir), "{}", dir.display());
+        let delivery = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        let design = delivery.design.clone().unwrap();
+        assert_eq!((design.dir.as_str(), design.mockups.clone(), design.tickets.clone(), design.by.as_str()), (dir.to_str().unwrap(), vec!["home-empty.png".to_string(), "home-full.png".into()], vec![41], d.id.as_str()));
+
+        // Again, with the section as GitHub has it now: replaced, never doubled; the new mockups replace the old ones.
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_ticket(slug, 41, "open", ticket_ui));
+        let mut again = good("### Home", json!(41));
+        again["tickets"][0]["section"] = json!("### Home\n\nFull list, newest first.");
+        again["mockups"] = json!([empty]);
+        attach(&st, &d, again).await.unwrap();
+        assert_eq!(patches(41)[1], ticket_ui.replace("Full list (`home-full.png`).", "Full list, newest first."));
+        assert_eq!(patches(41)[1].matches("## UI").count(), 1);
+        assert_eq!(files_in(&dir), ["home-empty.png"]);
+        // Without `mockups`, the ones attached stay.
+        attach(&st, &d, json!({ "spec": "### Home", "tickets": [{ "ticket": 41, "section": "### Home" }] })).await.unwrap();
+        assert_eq!((files_in(&dir), st.db.get_delivery(slug, 40).unwrap().unwrap().design.unwrap().mockups), (vec!["home-empty.png".to_string()], vec!["home-empty.png".to_string()]));
+
+        // The briefs of the UI ticket name the mockups; a ticket that isn't one of its UI tickets gets nothing.
+        let delivery = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        let t = delivery.ticket(41).unwrap();
+        let line = format!("the ticket's `## UI` section and the spec mockups it names, in `{}`: `home-empty.png`.", dir.display());
+        let dev = crate::delivery::dev_brief(&st, &delivery, t);
+        assert!(dev.contains(&format!("- This is a UI ticket whose screens the UI grill decided: build its screens from {line}\n")), "{dev}");
+        for role in ["qa", "security", "code_reviewer"] {
+            let r = crate::delivery::review_brief(&st, &delivery, t, role);
+            assert!(r.contains(&format!("- This is a UI ticket whose screens the UI grill decided: check the built screens against {line}\n")), "{r}");
+        }
+        let other = crate::db::DeliveryTicket::new(43, "Store", vec![], "open");
+        assert!(!crate::delivery::dev_brief(&st, &delivery, &other).contains("spec mockups"));
+
+        // The end of the UI grill: its card has the spec's Start delivery, which starts it from the Designer's chat.
+        let out = crate::grill::mcp_call(&st, &d, "grill_end", &json!({ "summary": "Home: empty and full." })).unwrap().unwrap();
+        assert!(out.contains("with the card that offers the spec's Start delivery"), "{out}");
+        let end = summary(&st, &d);
+        assert_eq!(end.meta["grill"]["end_card"], json!({
+            "kind": "ui",
+            "repo": slug,
+            "spec": { "number": 40, "title": "Rounds", "url": format!("https://github.com/{slug}/issues/40") },
+            "tickets": [{ "number": 41, "title": "Screen", "url": format!("https://github.com/{slug}/issues/41"), "ui": true }],
+            "delivery": { "repo": slug, "spec": 40 },
+            "next_message": "",
+            "missing_roles": [],
+            "setup": null,
+        }));
+        let dev = busy(&st, "Builder", name, "dev");
+        let v = press(&st, &d, &end).await.unwrap();
+        assert_eq!(v["message"]["meta"]["grill"]["end_card"]["delivery"]["started"]["agent_name"], "Builder");
+        let w = woken(&st, &dev);
+        assert!(w.len() == 1 && w[0].contains("build ticket #41") && w[0].contains(&line), "{w:?}");
+    }
+
+    #[tokio::test]
+    async fn attach_design_on_a_plan_kept_in_loft_writes_its_loft_issues() {
+        let st = state();
+        let _fake = own_fake(&st);
+        let a = planner_on(&st, "plan-design", None);
+        let mut d = crate::tasks::tests::agent(&st, "Iris");
+        (d.group, d.role) = ("plan-design".into(), "designer".into());
+        st.db.save_agent(&d).unwrap();
+        st.rt.lock().unwrap().running.insert(d.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        crate::grill::tests::round(&st, &a, &["Spec?"]).unwrap();
+        crate::grill::tests::send(&st, &a).unwrap();
+        publish(&st, &a, "Offline mode").await.unwrap();
+        let spec = st.db.list_tasks().unwrap().into_iter().find(|t| t.labels == ["spec"]).unwrap();
+        let mut ui = ticket("Screen", &[]);
+        ui["ui"] = json!(true);
+        mcp_call(&st, &a, "publish_tickets", &json!({ "spec": spec.id, "tickets": [ticket("Store", &[]), ui] })).await.unwrap().unwrap();
+        crate::grill::mcp_call(&st, &a, "grill_end", &json!({ "summary": "Done." })).unwrap().unwrap();
+        start_ui_grill(State(st.clone()), Path((a.id.clone(), summary(&st, &a).id)), axum::extract::Query(UiGrillQuery { entry: 0 })).await.unwrap();
+        let task = |title: &str| st.db.list_tasks().unwrap().into_iter().find(|t| t.title == title).unwrap();
+        let screen = task("Screen");
+
+        let shot = mockup(&st, &d, "list.png");
+        let args = |text: &str| json!({ "spec": text, "tickets": [{ "ticket": screen.id, "section": text }], "mockups": [shot] });
+        let out = attach(&st, &d, args("### List\n\nEmpty: “No items”.")).await.unwrap();
+        assert!(out.starts_with("Attached the design: the `## UI` section is on the spec “Offline mode”, “Screen”."), "{out}");
+        assert_eq!(task("Offline mode").description, "## Problem Statement\n\nIt hurts.\n\n## UI\n\n### List\n\nEmpty: “No items”.");
+        assert_eq!(task("Screen").description, "## What to build\n\nScreen.\n\n## UI\n\n### List\n\nEmpty: “No items”.");
+        assert_eq!(task("Store").description, "## What to build\n\nStore.", "only the UI tickets");
+        attach(&st, &d, args("### List\n\nEmpty: “Nothing here”.")).await.unwrap();
+        assert_eq!(task("Screen").description, "## What to build\n\nScreen.\n\n## UI\n\n### List\n\nEmpty: “Nothing here”.", "replaced");
+
+        let delivery = crate::delivery::local_of(&st, "plan-design", &spec.id).unwrap();
+        let n = delivery.tickets.iter().find(|t| t.id == screen.id).unwrap().number;
+        let design = delivery.design.clone().unwrap();
+        assert_eq!((design.tickets, design.mockups), (vec![n], vec!["list.png".to_string()]));
+        assert_eq!(files_in(&crate::design::mockups_dir(&st, &delivery.repo, delivery.spec)), ["list.png"]);
+        let end = crate::grill::mcp_call(&st, &d, "grill_end", &json!({ "summary": "List." })).unwrap().unwrap();
+        assert!(end.contains("Start delivery"), "{end}");
+        assert_eq!(summary(&st, &d).meta["grill"]["end_card"]["delivery"], json!({ "repo": delivery.repo, "spec": delivery.spec, "local": true }));
+    }
+
     #[tokio::test]
     async fn the_card_lists_tickets_published_before_a_failure() {
         let (fake, st) = (fake_github(), state());

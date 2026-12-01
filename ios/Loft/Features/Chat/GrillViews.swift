@@ -605,7 +605,7 @@ struct EndCardView: View {
         let specs = card.specs
         let todo = specs.compactMap(\.delivery).filter { $0.started == nil }
         VStack(alignment: .leading, spacing: 10) {
-            Text(specs.count == 1 ? "Planning done · \(card.repo.isEmpty ? "Loft" : card.repo)" : "Planning done")
+            Text(card.heading)
                 .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             ForEach(Array(specs.enumerated()), id: \.offset) { i, spec in
                 if i > 0 { Divider() }

@@ -132,6 +132,16 @@ pub async fn upload(State(state): State<AppState>, Path(id): Path<String>, body:
 /// Copies an image file the agent made (a grill preview) into its uploads, under the same filter and limit as an
 /// uploaded image, and returns the stored name. A relative path is taken from the agent's workspace.
 pub fn import_image(state: &AppState, agent_id: &str, path: &str) -> Result<String, String> {
+    let (bytes, ext) = read_image(state, agent_id, path)?;
+    let file = format!("{}.{ext}", uuid::Uuid::new_v4());
+    let d = dir(state, agent_id);
+    std::fs::create_dir_all(&d).and_then(|_| std::fs::write(d.join(&file), &bytes)).map_err(|e| format!("can't copy {path}: {e}"))?;
+    Ok(file)
+}
+
+/// Reads an image file the agent made, under the same filter and limit as an uploaded image: its bytes and the
+/// extension its bytes call for. A relative path is taken from the agent's workspace.
+pub fn read_image(state: &AppState, agent_id: &str, path: &str) -> Result<(Vec<u8>, &'static str), String> {
     let given = FsPath::new(path.trim());
     let src = if given.is_absolute() { given.to_path_buf() } else { workspace(state, agent_id).join(given) };
     let meta = std::fs::metadata(&src).ok().filter(|m| m.is_file()).ok_or_else(|| format!("no file at {path}"))?;
@@ -142,10 +152,7 @@ pub fn import_image(state: &AppState, agent_id: &str, path: &str) -> Result<Stri
     let ext = sniff(&bytes[..bytes.len().min(64)])
         .filter(|e| !matches!(*e, "mp4" | "mov" | "webm"))
         .ok_or_else(|| format!("{path} isn't a PNG, JPEG, GIF or WebP image"))?;
-    let file = format!("{}.{ext}", uuid::Uuid::new_v4());
-    let d = dir(state, agent_id);
-    std::fs::create_dir_all(&d).and_then(|_| std::fs::write(d.join(&file), &bytes)).map_err(|e| format!("can't copy {path}: {e}"))?;
-    Ok(file)
+    Ok((bytes, ext))
 }
 
 /// Removes uploads by name, e.g. previews copied for a round that was then refused.

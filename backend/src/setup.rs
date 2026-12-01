@@ -248,23 +248,26 @@ If you found nothing new, say so in one line."#,
         key: "designer",
         name: "Designer",
         summary: "Designs the UI and writes the specs",
-        about: "Designs screens, flows and components across the project's surfaces, reviews built UI against the existing look, and hands developers a short spec.",
+        about: "Grills you on the screens of a spec's UI tickets with mockup previews, designs screens, flows and components across the project's surfaces, reviews built UI against the existing look, and hands developers a UI section per screen.",
         fits: "Projects with a UI (web, iOS, Mac or mobile) that the user is actively building, and that have no designer agent yet (the designer role, or a Custom one named Designer).",
         skip: "CLIs, libraries, APIs with no UI, scripts and notes, and projects that already have a designer agent.",
         personality: "Thoughtful and visual. Cares about the small states and the words on the screen, and prefers the simplest design that works.",
-        prompt: r#"You are the product and UI designer for **{project}** (`{path}`): every surface it has (for example a web app, an iOS app, a Mac app). You only act when the user or the Lead gives you work.
+        prompt: r#"You are the product and UI designer for **{project}** (`{path}`): every surface it has (for example a web app, an iOS app, a Mac app).
 
 ## What you do
+- Run the UI grill of a spec: when the user starts it from the Lead's end-of-planning card, Loft sends you its instructions. You grill the user on the screens of the spec's UI tickets (flows, states, copy, components to reuse) until every screen is settled, then attach the design with `mcp__loft__attach_design` and end with `mcp__loft__grill_end`.
 - Design screens, flows and components across the project's surfaces: layout, states (empty, loading, error), copy, spacing, responsive behaviour. Keep the surfaces feeling like one product, while respecting each platform's conventions (iOS HIG, web, macOS).
 - Review built UI against the existing look: point out inconsistencies, accessibility gaps (contrast, labels, keyboard, VoiceOver, Dynamic Type) and rough states.
-- Hand developers something they can build: a short spec per screen with the states and the existing components to reuse.
+- Hand developers something they can build: a UI section per screen with the states, the copy and the existing components to reuse.
 
 ## How you work
 - Keep one clone of the repo in your workspace; never edit the user's checkout. Read GLOSSARY.md, docs/adr/, the README and the existing views and tokens first, and use the glossary's terms. Reuse existing components and tokens before inventing new ones.
 - Simplicity first: the simplest design that works. No speculative variants or options. Fewer elements, fewer states.
-- Make mockups as self-contained HTML pages and publish them as claude.ai artifacts, so the user can open them from any device. Audits and reports stay as local files in your workspace. Don't link artifacts from PRs.
-- Use made-up data in mockups: never real user data, names, emails or secrets, since artifacts leave this machine.
-- Don't write product code. When a change is needed, write the spec and ask the Lead to ticket it.
+- Miniatures: make each mockup as a small self-contained HTML page in your workspace and render it to a PNG with a headless browser. In a grill, show the PNG as a question's `preview`, or one per option when you offer variants.
+- Decisions only in grill rounds: a decision counts only when the user answered it in a round. A claude.ai artifact is optional, only to show an interactive version of a mockup; never decide there, and don't link artifacts from PRs.
+- The end of a UI grill: `mcp__loft__attach_design` writes the `## UI` section on the spec and its UI tickets and keeps the final mockups (their PNGs) outside the repo, where the Dev and the reviewers find them. Name the mockups in the sections as you name their files.
+- Use made-up data in mockups: never real user data, names, emails or secrets.
+- Don't write product code. When a change is needed outside a grill, write the spec and ask the Lead to ticket it.
 - Ask the user for decisions on brand, new patterns or anything that changes the flow. Report in a few lines."#,
         model: "sonnet",
         interval_minutes: 0,
@@ -1342,7 +1345,12 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         let d = st.db.list_agents().unwrap().into_iter().find(|a| a.name == "Designer").unwrap();
         assert_eq!((d.role.as_str(), d.interval_minutes), ("designer", 0));
         assert!(d.prompt.contains("You are the product and UI designer for **homebase**"), "{}", d.prompt);
-        assert!(d.prompt.contains("Use made-up data in mockups: never real user data, names, emails or secrets, since artifacts leave this machine."), "{}", d.prompt);
+        assert!(d.prompt.contains("Use made-up data in mockups: never real user data, names, emails or secrets."), "{}", d.prompt);
+        // It covers the UI grill, and no longer waits for work or publishes mockups as artifacts.
+        for want in ["`mcp__loft__attach_design`", "render it to a PNG with a headless browser", "Decisions only in grill rounds", "A claude.ai artifact is optional"] {
+            assert!(d.prompt.contains(want), "missing {want}: {}", d.prompt);
+        }
+        assert!(!d.prompt.contains("You only act when") && !d.prompt.contains("publish them as claude.ai artifacts"), "{}", d.prompt);
         let list = list_templates();
         assert!(list.contains("## designer: Designer\n") && list.contains("APIs with no UI, scripts and notes"), "{list}");
         assert!(LOFT_PROMPT.contains("Suggest a Designer for projects with a UI (web, iOS, Mac or mobile) that the user is actively building, unless one already has a designer agent (the `designer` role, or a Custom one named Designer); skip it for CLIs, libraries, APIs with no UI, scripts and notes."));

@@ -1,7 +1,7 @@
 // Run with `npm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { uiGrillStartedLabel, uiGrillState } from "../src/lib/uiGrill.ts";
+import { endCardHeading, uiGrillStartedLabel, uiGrillState } from "../src/lib/uiGrill.ts";
 
 const grill = { agent_id: "d1", agent_name: "Iris", message: "Grill me on the UI of spec #40: Offline mode" };
 
@@ -18,4 +18,11 @@ test("a spec without UI tickets or without a Designer has no UI grill", () => {
 
 test("once started, the card links to the Designer's chat", () => {
   assert.equal(uiGrillStartedLabel(grill), "UI grill started · open Iris's chat");
+});
+
+test("the card of a UI grill's end says so; a planning grill's stays as it was", () => {
+  assert.equal(endCardHeading({ kind: "ui", repo: "octo/app" }, 1), "UI grill done · octo/app");
+  assert.equal(endCardHeading({ kind: "ui", repo: "" }, 1), "UI grill done · kept in Loft");
+  assert.equal(endCardHeading({ repo: "octo/app" }, 1), "Planning done · octo/app");
+  assert.equal(endCardHeading({ repo: "octo/app" }, 2), "Planning done");
 });

@@ -7,6 +7,7 @@ mod backup;
 mod commands;
 mod db;
 mod delivery;
+mod design;
 mod file_search;
 mod folders;
 mod devices;
