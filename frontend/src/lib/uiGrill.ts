@@ -18,3 +18,11 @@ export function endCardHeading(card: { kind?: string; repo: string }, specs: num
   const what = card.kind === "ui" ? "UI grill done" : "Planning done";
   return specs === 1 ? `${what} · ${card.repo || "kept in Loft"}` : what;
 }
+
+/** What a spec's card shows while its UI grill runs (`ui_grill` on its Delivery): Start delivery disabled, with why and
+ *  a link to the Designer's chat. Null when the Delivery can start, or already did. */
+export function uiGrillHold(d: { started?: boolean; ui_grill?: { agent_id: string; agent_name: string } | null } | null | undefined): { agent_id: string; label: string; title: string } | null {
+  const g = d && !d.started ? d.ui_grill : null;
+  if (!g) return null;
+  return { agent_id: g.agent_id, label: `UI grill in progress · open ${g.agent_name}'s chat`, title: `Start delivery waits for ${g.agent_name}'s UI grill on this spec: it starts once that grill ends or is stopped.` };
+}

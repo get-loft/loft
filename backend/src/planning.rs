@@ -3154,6 +3154,99 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn start_delivery_waits_while_the_specs_ui_grill_runs() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("ui-block", "octo/ui-block");
+        let mut d = crate::tasks::tests::agent(&st, "Iris");
+        (d.group, d.project, d.role) = (name.into(), name.into(), "designer".into());
+        st.db.save_agent(&d).unwrap();
+        st.rt.lock().unwrap().running.insert(d.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let mut screen = ticket("Screen", &[]);
+        screen["ui"] = json!(true);
+        let (lead, card, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
+        let dev = busy(&st, "Builder", name, "dev");
+        let delivery = || async {
+            let all = crate::delivery::summary_route(State(st.clone())).await.unwrap().0;
+            all.as_array().unwrap().iter().find(|d| d["repo"] == slug && d["spec"] == 40).cloned().unwrap()
+        };
+        assert_eq!(delivery().await.get("ui_grill"), None, "no UI grill, nothing in the way");
+
+        // The UI grill starts: the cards showing the Delivery reload, and say who has it.
+        let mut events = st.events.subscribe();
+        start_ui_grill(State(st.clone()), Path((lead.id.clone(), card.id)), axum::extract::Query(UiGrillQuery { entry: 0 })).await.unwrap();
+        let told = |events: &mut tokio::sync::broadcast::Receiver<crate::state::Event>| std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, crate::state::Event::Delivery { ref repo, spec: 40 } if repo == slug));
+        assert!(told(&mut events), "the Delivery's cards are told");
+        assert_eq!(delivery().await["ui_grill"], json!({ "agent_id": d.id, "agent_name": "Iris" }));
+        // The spec's Loft issue, as the mirror brings it in: its page has Start delivery too.
+        let mut issue = gh_ticket(slug, 40, "open", "## Problem Statement\n\nIt hurts.");
+        (issue["title"], issue["labels"]) = (json!("Rounds"), json!([{ "name": "spec" }]));
+        let spec = crate::mirror::bring_in(&st, name, slug, &issue).unwrap().0;
+        assert_eq!(crate::delivery::issue_delivery(State(st.clone()), Path(spec.id.clone())).await.unwrap().0["ui_grill"]["agent_name"], "Iris");
+
+        // Start delivery is refused, from the card and from the spec's page, and nothing starts.
+        let why = "The Delivery didn't start: the UI grill of spec #40 is still running with Iris. Start it once that grill ends, or stop the grill first.";
+        let err = press(&st, &lead, &card).await.unwrap_err();
+        assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, why));
+        assert_eq!(crate::delivery::start_from_issue(State(st.clone()), Path(spec.id.clone())).await.unwrap_err().1, why);
+        assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().state, "planned");
+        assert!(woken(&st, &dev).is_empty() && posts(&fake, slug, "issues/41/labels").is_empty());
+        assert_eq!(summary(&st, &lead).meta["grill"]["end_card"]["delivery"]["started"], Value::Null);
+
+        // Paused, it still runs; an answer the Designer waits on isn't the end of it.
+        let s = crate::grill::active(&st, &d.id).unwrap();
+        crate::grill::tests::round(&st, &d, &["Empty state?"]).unwrap();
+        crate::grill::on_user_message(&st, &d, "hold on", None, json!({})).unwrap();
+        assert_eq!(crate::grill::active(&st, &d.id).unwrap().status, "paused");
+        assert_eq!(press(&st, &lead, &card).await.unwrap_err().1, why);
+
+        // The user stops it: the Delivery starts as before.
+        let stop = serde_json::from_value(json!({ "command": "end" })).unwrap();
+        crate::grill::command(State(st.clone()), Path(s.id.clone()), Json(stop)).await.unwrap();
+        assert!(crate::grill::active(&st, &d.id).is_none());
+        assert!(told(&mut events), "the Delivery's cards are told it can start");
+        assert_eq!(delivery().await.get("ui_grill"), None);
+        let v = press(&st, &lead, &card).await.unwrap();
+        assert_eq!(v["message"]["meta"]["grill"]["end_card"]["delivery"]["started"]["agent_name"], "Builder");
+        assert_eq!(woken(&st, &dev).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_ui_grill_blocks_only_its_own_spec_kept_in_loft_too() {
+        let st = state();
+        let _fake = own_fake(&st);
+        let a = planner_on(&st, "plan-ui-block", None);
+        let mut d = crate::tasks::tests::agent(&st, "Iris");
+        (d.group, d.role) = ("plan-ui-block".into(), "designer".into());
+        st.db.save_agent(&d).unwrap();
+        st.rt.lock().unwrap().running.insert(d.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        crate::grill::tests::round(&st, &a, &["Spec?"]).unwrap();
+        crate::grill::tests::send(&st, &a).unwrap();
+        publish(&st, &a, "Offline mode").await.unwrap();
+        let spec = st.db.list_tasks().unwrap().into_iter().find(|t| t.labels == ["spec"]).unwrap();
+        let mut ui = ticket("Screen", &[]);
+        ui["ui"] = json!(true);
+        mcp_call(&st, &a, "publish_tickets", &json!({ "spec": spec.id, "tickets": [ui] })).await.unwrap().unwrap();
+        crate::grill::mcp_call(&st, &a, "grill_end", &json!({ "summary": "Done." })).unwrap().unwrap();
+        let d_of = || crate::delivery::local_of_issue(&st, &spec.id).unwrap();
+        assert_eq!(crate::delivery::delivery_json(&st, &d_of()).get("ui_grill"), None);
+
+        start_ui_grill(State(st.clone()), Path((a.id.clone(), summary(&st, &a).id)), axum::extract::Query(UiGrillQuery { entry: 0 })).await.unwrap();
+        assert_eq!(crate::delivery::delivery_json(&st, &d_of())["ui_grill"]["agent_name"], "Iris");
+        let err = crate::delivery::start(&st, &d_of().repo, d_of().spec, "").await.err().unwrap();
+        assert_eq!(err, "The Delivery didn't start: the UI grill of spec \"Offline mode\" is still running with Iris. Start it once that grill ends, or stop the grill first.");
+        // A UI grill on another spec, or on the same number in another repo, is none of its business.
+        assert!(crate::grill::ui_grill_on(&st, "", 0, "some-other-issue").is_none());
+        assert!(crate::grill::ui_grill_on(&st, "octo/elsewhere", d_of().spec, "").is_none());
+
+        // It ends with its summary: nothing holds the Delivery any more.
+        crate::grill::tests::round(&st, &d, &["Empty state?"]).unwrap();
+        crate::grill::tests::send(&st, &d).unwrap();
+        crate::grill::mcp_call(&st, &d, "grill_end", &json!({ "summary": "Empty: “No items”." })).unwrap().unwrap();
+        assert_eq!(crate::delivery::delivery_json(&st, &d_of()).get("ui_grill"), None);
+        assert!(crate::grill::ui_grill_on(&st, "", 0, &spec.id).is_none());
+    }
+
+    #[tokio::test]
     async fn attach_design_on_a_plan_kept_in_loft_writes_its_loft_issues() {
         let st = state();
         let _fake = own_fake(&st);

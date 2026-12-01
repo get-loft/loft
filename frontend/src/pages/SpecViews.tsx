@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Link } from "react-router";
 import { Check, CircleDot, ExternalLink, GitPullRequest, Play } from "lucide-react";
 import { api, type Agent, type Task } from "../lib/api";
 import { cx } from "../lib/format";
@@ -8,6 +9,7 @@ import { badgeText, deliveryWaits, deliveryOf, elsewhereNote, panelBadge, stageO
 import { barSegments, deliveryHeader, deliveryStateLine, ticketRows, type Segment } from "../lib/deliveryState";
 import { isDeliverableSpec } from "../lib/standaloneTicket";
 import { startDeliveryLabel } from "../lib/startDelivery";
+import { uiGrillHold } from "../lib/uiGrill";
 import { useAction } from "../lib/useAction";
 import { DeliveryLine } from "../components/DeliveryLine";
 import { ActionButton } from "../components/ActionButton";
@@ -117,6 +119,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
       }
     });
   };
+  const hold = uiGrillHold(d);
   const badge = panelBadge(stage, d);
   const line = deliveryStateLine(d);
   // A running Delivery's rows say what each ticket waits on: no reason line.
@@ -138,12 +141,17 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
           {url && <a href={url} target="_blank" rel="noreferrer" className="chip gap-1 text-[11px] whitespace-nowrap hover:text-fg"><GitPullRequest className="size-3" /> Spec PR #{d!.pr} <ExternalLink className="size-3" /></a>}
         </div>
         {controls && (d?.started ? <DeliveryButtons d={d} a={a} /> : (
-          <ActionButton icon={<Play className="size-3.5" />} pending={starting.busy} pendingLabel={startDeliveryLabel(true)} onClick={d?.waits_on?.length ? () => setWarn(true) : start}>
+          <ActionButton icon={<Play className="size-3.5" />} pending={starting.busy} pendingLabel={startDeliveryLabel(true)} disabled={!!hold} title={hold?.title} onClick={d?.waits_on?.length ? () => setWarn(true) : start}>
             {startDeliveryLabel(false)}
           </ActionButton>
         ))}
       </div>
-      {stage === "planned" && <div className="-mt-1.5 text-[12.5px] text-fg-3">Not started: no ticket has been handed to an agent yet.</div>}
+      {stage === "planned" && !hold && <div className="-mt-1.5 text-[12.5px] text-fg-3">Not started: no ticket has been handed to an agent yet.</div>}
+      {controls && hold && (
+        <Link to={`/agents/${hold.agent_id}`} title={hold.title} className="-mt-1.5 text-[12.5px] text-accent hover:underline" data-ui-grill-hold>
+          {hold.label}
+        </Link>
+      )}
       {line?.tone === "ci" && stage === "delivery" && <DeliveryLine d={d} className="-mt-1.5" />}
       {reason && (
         <div className={cx("-mt-1.5 text-[12.5px]", line?.tone === "stalled" ? "text-bad" : line?.tone === "needs_you" ? "text-warn" : "text-fg-2")}>

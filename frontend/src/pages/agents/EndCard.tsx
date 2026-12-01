@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router";
 import { CircleDot, Eraser, ExternalLink, FileText, GitBranch, GitMerge, Palette, Play, Users } from "lucide-react";
 import { cx } from "../../lib/format";
@@ -6,7 +6,8 @@ import { teamNote } from "../../lib/teamNote";
 import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
 import { startDeliveryLabel } from "../../lib/startDelivery";
-import { endCardHeading, uiGrillStartedLabel, uiGrillState } from "../../lib/uiGrill";
+import { endCardHeading, uiGrillHold, uiGrillStartedLabel, uiGrillState } from "../../lib/uiGrill";
+import { useServerEvents, type ServerEvent } from "../../lib/events";
 import { errorText, useAction } from "../../lib/useAction";
 import { StartWarning } from "../../components/StartWarning";
 import { WorkflowWarnings } from "../../components/WorkflowWarnings";
@@ -49,14 +50,25 @@ function SpecBlock({ agentId, messageId, entry, item, busy, run, starting, mergi
   const [askGit, setAskGit] = useState<string | null>(null);
   const [declined, setDeclined] = useState(false);
   const delivery = item.delivery;
-  // What the spec's tickets wait on in another spec, read while it hasn't started: Start delivery warns first.
+  // What the spec's tickets wait on in another spec, read while it hasn't started: Start delivery warns first. And
+  // whether its UI grill is running: Start delivery waits for it.
   const [waits, setWaits] = useState<WaitsOn[]>([]);
+  const [hold, setHold] = useState<ReturnType<typeof uiGrillHold>>(null);
   const [warn, setWarn] = useState(false);
   const notStarted = !!delivery && !delivery.started && !started;
-  const reloadWaits = () => {
-    if (delivery) api.deliverySummaries().then((all) => setWaits(all.find((d) => d.repo === delivery.repo && d.spec === delivery.spec)?.waits_on ?? [])).catch(() => {});
-  };
-  useEffect(reloadWaits, [delivery?.repo, delivery?.spec, notStarted]);
+  const reloadWaits = useCallback(() => {
+    if (!delivery) return;
+    api.deliverySummaries().then((all) => {
+      const d = all.find((d) => d.repo === delivery.repo && d.spec === delivery.spec);
+      setWaits(d?.waits_on ?? []);
+      setHold(uiGrillHold(d));
+    }).catch(() => {});
+  }, [delivery?.repo, delivery?.spec]);
+  useEffect(reloadWaits, [reloadWaits, notStarted, grillStarted]);
+  // A UI grill that starts or ends changes the Delivery: read it again.
+  useServerEvents(useCallback((e: ServerEvent) => {
+    if (notStarted && ((e.type === "delivery" && e.repo === delivery?.repo && e.spec === delivery?.spec) || e.type === "resync")) reloadWaits();
+  }, [notStarted, delivery?.repo, delivery?.spec, reloadWaits]));
   const start = (initGit: boolean) =>
     run(starting, async () => {
       setWarn(false);
@@ -111,12 +123,17 @@ function SpecBlock({ agentId, messageId, entry, item, busy, run, starting, mergi
             icon={<Play className="size-3.5" />}
             pending={starting.busy}
             pendingLabel={startDeliveryLabel(true)}
-            disabled={busy}
-            title={delivery.standalone ? `Opens #${delivery.spec}'s branch and draft PR and starts it on the team's Dev.` : `Starts spec #${delivery.spec}'s first ready ticket on the team's Dev.`}
+            disabled={busy || !!hold}
+            title={hold?.title ?? (delivery.standalone ? `Opens #${delivery.spec}'s branch and draft PR and starts it on the team's Dev.` : `Starts spec #${delivery.spec}'s first ready ticket on the team's Dev.`)}
             onClick={() => (waits.length ? setWarn(true) : start(false))}
           >
             {startDeliveryLabel(false)}
           </ActionButton>
+        )}
+        {delivery && !startedOn && hold && (
+          <Link to={`/agents/${hold.agent_id}`} title={hold.title} className="font-mono text-[11.5px] text-accent hover:underline" data-ui-grill-hold>
+            {hold.label}
+          </Link>
         )}
         {delivery && startedOn && (
           <Link to={`/agents/${startedOn.agent_id}`} className="font-mono text-[11.5px] text-accent hover:underline">
@@ -153,7 +170,8 @@ function SpecBlock({ agentId, messageId, entry, item, busy, run, starting, mergi
             UI grill
           </ActionButton>
         )}
-        {uiGrill && grill === "started" && (
+        {/* While it runs, the line beside Start delivery links to the Designer's chat already. */}
+        {uiGrill && grill === "started" && !(hold && delivery && !startedOn) && (
           <Link to={`/agents/${uiGrill.agent_id}`} className="font-mono text-[11.5px] text-accent hover:underline">
             {uiGrillStartedLabel(uiGrill)}
           </Link>

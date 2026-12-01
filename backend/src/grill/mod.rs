@@ -566,9 +566,30 @@ pub fn view(s: &Session) -> Value {
 
 fn save(state: &AppState, s: &mut Session) -> Result<(), String> {
     s.updated_at = now();
+    // A UI grill that starts or ends blocks or frees its spec's Start delivery: the cards showing it reload.
+    let was_open = s.is_ui() && state.db.get_grill(&s.id).ok().flatten().is_some_and(|o| o.status != "ended");
     state.db.save_grill(s).map_err(|e| e.to_string())?;
     state.emit(Event::Grill { session: view(s) });
+    if s.is_ui() && was_open != (s.status != "ended") {
+        delivery_changed(state, s);
+    }
     Ok(())
+}
+
+/// Tells the clients showing the Delivery of UI grill `s`'s spec that it changed.
+fn delivery_changed(state: &AppState, s: &Session) {
+    let Some(sp) = &s.spec else { return };
+    let d = if sp.repo.is_empty() { crate::delivery::local_of_issue(state, &sp.id) } else { state.db.get_delivery(&sp.repo, sp.number).ok().flatten() };
+    if let Some(d) = d {
+        state.emit(Event::Delivery { repo: d.repo, spec: d.spec });
+    }
+}
+
+/// The UI grill running (preparing, active or paused) on spec #`number` of `repo`, or for a plan kept in Loft (no
+/// `repo`) on the spec whose Loft issue is `id`. Its spec's Start delivery waits until it ends or is stopped.
+pub fn ui_grill_on(state: &AppState, repo: &str, number: i64, id: &str) -> Option<Session> {
+    let about = |sp: &GrillSpec| if repo.is_empty() { sp.repo.is_empty() && !id.is_empty() && sp.id == id } else { sp.repo.eq_ignore_ascii_case(repo) && sp.number == number };
+    state.db.open_grills().ok()?.into_iter().find(|s| s.is_ui() && s.spec.as_ref().is_some_and(about))
 }
 
 /// en or pt, by counting common words of each.

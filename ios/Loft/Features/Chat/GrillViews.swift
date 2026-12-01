@@ -747,9 +747,19 @@ private struct EndCardSpecView: View {
     @State private var startingGrill = false
     @State private var grillError: String?
 
+    /// While its Delivery hasn't started, the card follows the Deliveries list (a UI grill that starts or ends changes it).
+    @State private var watching = false
+
     /// What the spec's tickets wait on in another spec, from the Deliveries list.
     private var waits: [WaitsOn] {
         spec.delivery.flatMap { store.deliverySummaries["\($0.repo)#\($0.spec)"]?.waitsOn } ?? []
+    }
+
+    /// The spec's UI grill while it runs: Start delivery waits for it. A plan kept in Loft is listed by its issue, so
+    /// it's found by repo and number.
+    private var hold: IssueDelivery.UIGrillRunning? {
+        guard let d = spec.delivery, d.started == nil else { return nil }
+        return store.deliverySummaries.values.first { $0.repo == d.repo && $0.spec == d.spec }?.uiGrillHold
     }
 
     var body: some View {
@@ -781,8 +791,17 @@ private struct EndCardSpecView: View {
                     }
                     .buttonStyle(.accent)
                     .font(.footnote)
-                    .disabled(starting || busy)
+                    .disabled(starting || busy || hold != nil)
                     .accessibilityIdentifier("endCardStart")
+                    if let hold {
+                        Button { router.open(.chat(agentId: hold.agentId)) } label: {
+                            Label(hold.label, systemImage: "paintpalette")
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.footnote)
+                        .accessibilityHint(hold.why)
+                        .accessibilityIdentifier("endCardUIGrillHold")
+                    }
                     if let why = startError ?? failure {
                         Text("Not started: \(why)").font(.caption2).foregroundStyle(.red).accessibilityIdentifier("endCardNotStarted")
                     }
@@ -791,7 +810,8 @@ private struct EndCardSpecView: View {
                     }
                 }
             }
-            if let g = spec.uiGrill {
+            // While it runs, the line under Start delivery links to the Designer's chat already.
+            if let g = spec.uiGrill, hold == nil {
                 if g.sentAt != nil {
                     Button { router.open(.chat(agentId: g.agentId)) } label: {
                         Label("UI grill started · open \(g.agentName)'s chat", systemImage: "paintpalette")
@@ -817,8 +837,16 @@ private struct EndCardSpecView: View {
                 }
             }
         }
-        // Reads what its tickets wait on before Start delivery is tapped.
-        .onAppear { if spec.delivery.map({ $0.started == nil }) == true { store.loadDeliveries() } }
+        // Reads what its tickets wait on, and whether its UI grill runs, before Start delivery is tapped, and follows it.
+        .onAppear {
+            guard spec.delivery.map({ $0.started == nil }) == true, !watching else { return }
+            watching = true
+            store.deliveryWatchers += 1
+            store.loadDeliveries()
+        }
+        .onDisappear {
+            if watching { watching = false; store.deliveryWatchers -= 1 }
+        }
         .confirmationDialog(
             "Set up git?",
             isPresented: Binding(get: { askGitDir != nil }, set: { if !$0 { askGitDir = nil } }),
@@ -836,8 +864,11 @@ private struct EndCardSpecView: View {
         startingGrill = true
         grillError = nil
         Task {
-            do { try await store.startUIGrill(agentId: message.agentId, messageId: message.id, entry: entry) }
-            catch { grillError = error.localizedDescription }
+            do {
+                try await store.startUIGrill(agentId: message.agentId, messageId: message.id, entry: entry)
+                // Start delivery now waits for it.
+                store.loadDeliveries()
+            } catch { grillError = error.localizedDescription }
             startingGrill = false
         }
     }

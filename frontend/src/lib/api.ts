@@ -147,6 +147,8 @@ export type IssueDelivery = {
   started: boolean;
   /** A Loft issue whose project can't hold its Delivery (no git repo of its own): why, instead of a Start button. */
   cannot_start?: string;
+  /** The spec's UI grill is running on this Designer: Start delivery waits until it ends or is stopped. Only before it started; an older server doesn't send it. */
+  ui_grill?: { agent_id: string; agent_name: string } | null;
   agent_id: string | null;
   agent_name: string | null;
   pr: number | null;

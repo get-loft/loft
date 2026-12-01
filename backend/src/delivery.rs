@@ -1036,6 +1036,23 @@ fn builder(state: &AppState, d: &Delivery, fallback: &str) -> Option<crate::db::
     dev.or_else(planner).cloned()
 }
 
+/// The UI grill running on `d`'s spec (`grill::ui_grill_on`) with the Designer running it: Start delivery waits for it.
+/// As `(agent id, name)`.
+fn ui_grill(state: &AppState, d: &Delivery) -> Option<(String, String)> {
+    if d.standalone {
+        return None;
+    }
+    let s = if d.local { crate::grill::ui_grill_on(state, "", 0, &d.spec_id) } else { crate::grill::ui_grill_on(state, &d.repo, d.spec, "") }?;
+    let name = state.db.get_agent(&s.agent_id).ok().flatten().map_or_else(|| "the Designer".to_string(), |a| a.name);
+    Some((s.agent_id, name))
+}
+
+/// Why `d` can't start yet: its spec's UI grill is still running.
+fn ui_grill_refusal(state: &AppState, d: &Delivery) -> Option<String> {
+    let (_, name) = ui_grill(state, d)?;
+    Some(format!("The Delivery didn't start: the UI grill of {} is still running with {name}. Start it once that grill ends, or stop the grill first.", subject(d)))
+}
+
 /// What Start delivery did: the ticket and the agent building it, and whether it had already started.
 pub struct Started {
     pub ticket: i64,
@@ -1052,6 +1069,9 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str) -> R
     let agent = builder(state, &d, fallback).ok_or_else(|| format!("Nobody can build the tickets: {} has no Dev, and the agent that planned it is gone or doesn't work in it.", d.project.trim()))?;
     if d.state != "planned" {
         return Ok(Started { ticket: d.current.unwrap_or_default(), agent, already: true });
+    }
+    if let Some(why) = ui_grill_refusal(state, &d) {
+        return Err(why);
     }
     let d = if d.local && d.base.is_empty() && d.bases.is_empty() {
         let repos = repos_of(&d);
@@ -4084,6 +4104,10 @@ async fn forget_unstarted(state: &AppState, repo: &str, spec: i64) -> Result<(),
 /// the first unblocked ticket on the team's Dev.
 async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64) -> ApiResult<Value> {
     let planned = |d: &Delivery| d.state == "planned" && !d.local;
+    // Refused before it is read again from GitHub: nothing changes while the spec's UI grill runs.
+    if let Some(why) = state.db.get_delivery(repo, spec)?.filter(|d| d.state == "planned").and_then(|d| ui_grill_refusal(state, &d)) {
+        return Err(bad(why));
+    }
     if state.db.get_delivery(repo, spec)?.is_none_or(|d| planned(&d)) {
         let read = |path: String| async move { crate::github::get(state, &format!("/repos/{repo}{path}")).await.map_err(|e| bad(format!("Couldn't read spec #{spec} on {repo}: {e}"))) };
         let i = read(format!("/issues/{spec}")).await?;
@@ -4263,6 +4287,10 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
         "no_ci": no_ci_lines(d),
         "behind": tracked_pr(state, d).filter(|p| p.behind_by > 0 && p.state == "open").map(|p| json!({ "count": p.behind_by, "base": p.base_ref })),
     });
+    // A spec whose UI grill is running can't start yet: its cards say so in place of Start delivery.
+    if let Some((id, name)) = ui_grill(state, d).filter(|_| d.state == "planned") {
+        v["ui_grill"] = json!({ "agent_id": id, "agent_name": name });
+    }
     // The workflow check warns until the Delivery is done.
     if let Some(w) = d.workflows.as_ref().filter(|_| !matches!(d.state.as_str(), "ready" | "settled" | "merged")) {
         v["workflows"] = json!(w);
@@ -4383,6 +4411,10 @@ pub async fn start_from_card(State(state): State<AppState>, Path((id, mid)): Pat
     let (Some(repo), Some(spec)) = (card["repo"].as_str(), card["spec"].as_i64()) else {
         return Err(bad("This card has no Delivery."));
     };
+    // Refused before the git question: nothing is set up for a Delivery that can't start yet.
+    if let Some(why) = state.db.get_delivery(repo, spec)?.filter(|d| d.state == "planned").and_then(|d| ui_grill_refusal(&state, &d)) {
+        return Err(bad(why));
+    }
     // A plan kept in Loft in a folder with no git: ask first, and set it up only on the user's yes.
     if let Some(dir) = state.db.get_delivery(repo, spec)?.and_then(|d| without_git(&state, &d)) {
         if !q.init_git {
