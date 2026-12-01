@@ -4567,7 +4567,7 @@ pub(crate) mod tests {
         assert_eq!(standing(&st, slug, 41), ("closed".into(), Some(42), None));
         assert_eq!(said(&fake, slug), 1);
         let body = posts(&fake, slug, "issues/500/comments").into_iter().rev().find(|c| c["body"].as_str().unwrap_or_default().starts_with("**CI**: no CI ran")).unwrap();
-        assert_eq!(body["body"], "**CI**: no CI ran on `c1c1c1c`, which includes ticket #41. The repo has active workflows, but no check showed up within 10 minutes of the submit (a workflow's `paths` filter can skip a commit), so it passes without one.");
+        assert_eq!(body["body"], "**CI**: no CI ran on `c1c1c1c`, which includes ticket #41. The repo has active workflows, but no check showed up within 10 minutes after Loft first saw it (a workflow's `paths` filter can skip a commit), so it passes without one.");
         let d = delivery(&st, slug);
         assert_eq!(d.ticket(41).unwrap().no_ci, "c1c1c1c");
         assert_eq!(crate::delivery::delivery_json(&st, &d)["no_ci"], json!(["No CI ran on c1c1c1c for #41: it passed without one."]));
@@ -9070,14 +9070,41 @@ pub(crate) mod tests {
         assert!(said(&fake).is_empty(), "within the grace: nothing said yet");
 
         // Past the grace with no check: done, as before, and Loft says so on the PR and the card.
-        crate::delivery::update(&st, slug, 40, |d| d.final_ci_since = (chrono::Utc::now() - chrono::Duration::minutes(11)).to_rfc3339());
+        let ago = (chrono::Utc::now() - chrono::Duration::minutes(11)).to_rfc3339();
+        crate::delivery::update(&st, slug, 40, |d| (d.final_ci_since, d.ci_head_seen) = (ago.clone(), ago.clone()));
         crate::delivery::follow_all(&st).await;
         let d = delivery(&st, slug);
         assert!(d.final_ci.is_empty() && !d.done_at.is_empty(), "{d:?}");
-        assert_eq!(said(&fake), vec![json!("**CI**: no CI ran on `c1c1c1c`, the newest commit of the ready spec PR. The repo has active workflows, but no check showed up within 10 minutes after Loft began following its CI (a workflow's `paths` filter can skip a commit), so it passes without one.")]);
+        assert_eq!(said(&fake), vec![json!("**CI**: no CI ran on `c1c1c1c`, the newest commit of the ready spec PR. The repo has active workflows, but no check showed up within 10 minutes after Loft first saw it (a workflow's `paths` filter can skip a commit), so it passes without one.")]);
         assert_eq!(crate::delivery::delivery_json(&st, &d)["no_ci"], json!(["No CI ran on c1c1c1c of the ready spec PR #500: it passed without one."]));
         crate::delivery::follow_all(&st).await;
         assert_eq!(said(&fake).len(), 1, "said once");
+    }
+
+    #[tokio::test]
+    async fn a_push_to_the_ready_pr_with_no_check_yet_waits_the_grace_from_its_first_sighting() {
+        let ago = |m: i64| (chrono::Utc::now() - chrono::Duration::minutes(m)).to_rfc3339();
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ready-push";
+        ready_with_ci(&st, &fake, "ready-push", json!([run("in_progress", None)])).await;
+        fake.route("GET", &format!("/repos/{slug}/actions/workflows"), 200, json!({ "total_count": 1, "workflows": [{ "name": "CI", "state": "active" }] }));
+        // The ready PR's CI is still running 11 minutes in.
+        crate::delivery::update(&st, slug, 40, |d| d.final_ci_since = ago(11));
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(delivery(&st, slug).final_ci, "following");
+
+        // A push that isn't the Dev's fix moves the head, and GitHub lists no check on it yet.
+        pr_at(&fake, slug, "d2d2d2d2d2", json!([]));
+        crate::delivery::follow_all(&st).await;
+        let d = delivery(&st, slug);
+        assert_eq!((d.final_ci.as_str(), d.done_at.as_str()), ("following", ""), "a head seen seconds ago doesn't end the Delivery");
+
+        // Still no check a grace after Loft first saw it: no CI ran, done.
+        crate::delivery::update(&st, slug, 40, |d| d.ci_head_seen = ago(11));
+        crate::delivery::follow_all(&st).await;
+        let d = delivery(&st, slug);
+        assert!(d.final_ci.is_empty() && !d.done_at.is_empty(), "no CI ran: done. {d:?}");
     }
 
     #[tokio::test]
@@ -9097,7 +9124,7 @@ pub(crate) mod tests {
         crate::delivery::follow_all(&st).await;
         let d = delivery(&st, slug);
         assert_eq!((d.final_ci.as_str(), d.done_at.as_str()), ("following", ""));
-        crate::delivery::update(&st, slug, 40, |d| d.final_ci_since = ago(31));
+        crate::delivery::update(&st, slug, 40, |d| (d.final_ci_since, d.ci_head_seen) = (ago(31), ago(31)));
         crate::delivery::follow_all(&st).await;
         let d = delivery(&st, slug);
         assert!(d.final_ci.is_empty() && !d.done_at.is_empty(), "no CI ran: done. {d:?}");
