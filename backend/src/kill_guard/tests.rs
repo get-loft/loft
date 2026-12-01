@@ -1838,6 +1838,21 @@ fn a_command_nested_past_the_depth_cap_asks_instead_of_hanging() {
     assert!(asks_all(&format!("{}git status", "eval ".repeat(MAX_DEPTH)), CLONE).is_empty());
 }
 
+/// `$( )` and backticks nested in one another count toward the cap too, so a long run of them answers instead of
+/// running the stack out.
+#[test]
+fn a_substitution_nested_past_the_depth_cap_asks_instead_of_crashing() {
+    let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
+    for opener in ["$(", "\"$(", "'\"`$("] {
+        let deep = opener.repeat(50_000);
+        assert_eq!(outside_changes(&input(&deep), &[PathBuf::from(STORAGE)]), vec![Change { folder: CLONE.into(), command: TOO_COMPLEX.into() }], "{opener}");
+    }
+    let nested = |n: usize, cmd: &str| format!("{}{cmd}{}", "echo $(".repeat(n), ")".repeat(n));
+    assert_eq!(outside_changes(&input(&nested(12, "git status")), &[PathBuf::from(STORAGE)]), vec![Change { folder: CLONE.into(), command: TOO_COMPLEX.into() }]);
+    assert_eq!(asks_all(&nested(MAX_DEPTH, &format!("git -C {USER} reset --hard")), CLONE), vec![PathBuf::from(USER)]);
+    assert!(asks_all(&nested(MAX_DEPTH, "git status"), CLONE).is_empty());
+}
+
 /// Each real backtick in a heredoc body is found, however the ones around it pair up or nest.
 #[cfg(unix)]
 #[test]

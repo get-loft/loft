@@ -249,6 +249,9 @@ pub(super) struct Parse {
     /// The subshells open, and how many there have been.
     pub(super) scope: Vec<usize>,
     pub(super) scopes: usize,
+    /// The substitutions open, and whether one went past `MAX_DEPTH`.
+    pub(super) nest: usize,
+    pub(super) too_deep: bool,
 }
 
 impl Parse {
@@ -259,11 +262,12 @@ impl Parse {
 }
 
 /// Splits shell text into its simple commands, including the commands inside `$(...)`, backticks and `<(...)`.
-pub(super) fn parse(text: &str) -> Vec<Cmd> {
+/// None when substitutions nest deeper than `MAX_DEPTH`: too complex to check.
+pub(super) fn parse(text: &str) -> Option<Vec<Cmd>> {
     let c: Vec<char> = text.chars().collect();
     let mut p = Parse::default();
     lex(&mut p, &c, 0, None);
-    p.cmds
+    (!p.too_deep).then_some(p.cmds)
 }
 
 /// The state of one `lex`: the top level or one substitution.
@@ -417,6 +421,12 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
     let mut l = Level::new();
     let scope = p.scope.len();
     if stop.is_some() {
+        // Deeper would only run the stack out: nothing past here is read.
+        if p.nest >= MAX_DEPTH {
+            p.too_deep = true;
+            return c.len();
+        }
+        p.nest += 1;
         p.open_scope();
     }
     let mut depth = 0; // subshell parens open inside a `$(`
@@ -708,6 +718,9 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
     }
     l.end(p);
     p.scope.truncate(scope);
+    if stop.is_some() {
+        p.nest -= 1;
+    }
     i
 }
 

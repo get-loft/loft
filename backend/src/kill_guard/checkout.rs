@@ -115,19 +115,19 @@ pub(crate) fn checkout_changes(command: &str, cwd: &Path, ceiling: &[PathBuf]) -
 /// The command of the Change a command gets when its shell text nests deeper than `MAX_DEPTH`.
 pub(super) const TOO_COMPLEX: &str = "(too complex for Loft to check)";
 
-/// Shell text nested deeper than this (`sh -c "eval '...'"`) isn't scanned: a kill there runs, and a command there asks.
+/// Shell text nested deeper than this (`sh -c "eval '...'"`, or `$( )` and backticks in one another) isn't scanned: a kill there runs, and a command there asks.
 /// It keeps the hook from running on and on.
 pub(super) const MAX_DEPTH: usize = 8;
 
 pub(super) fn changes(text: &str, dirs: &mut Dirs, depth: usize, out: &mut Vec<Change>) {
-    if depth > MAX_DEPTH {
-        // Too deep to follow: it asks, in the folder it starts in, wherever that is.
-        let folder = dirs.start.as_deref().map(outermost_checkout).unwrap_or_default();
-        out.push(Change { folder, command: TOO_COMPLEX.into() });
-        return;
+    match (depth <= MAX_DEPTH).then(|| parse(text)).flatten() {
+        Some(cmds) => run(&cmds, dirs, depth, out),
+        None => {
+            // Too deep to follow: it asks, in the folder it starts in, wherever that is.
+            let folder = dirs.start.as_deref().map(outermost_checkout).unwrap_or_default();
+            out.push(Change { folder, command: TOO_COMPLEX.into() });
+        }
     }
-    let cmds = parse(text);
-    run(&cmds, dirs, depth, out);
 }
 
 /// The commands `cmds` (a parse), run in order.
@@ -512,7 +512,7 @@ pub(super) const GIT_PLAIN_OPTIONS: &[&str] = &["-p", "--paginate", "-P", "--no-
 /// one or more joined by `&&` or `;`, each run directly (`plain_shell`), with only the global options git can't be
 /// moved by and a built-in subcommand (`plain_git_args`). Anything else may move the ceiling, so the guard walks up.
 pub(super) fn plain_git(command: &str, cwd: &Path, ceiling: &[PathBuf]) -> bool {
-    let cmds = if plain_shell(command) { parse(command) } else { vec![] };
+    let cmds = if plain_shell(command) { parse(command).unwrap_or_default() } else { vec![] };
     !cmds.is_empty()
         && cmds.iter().all(|c| match c.words.split_first() {
             Some((git, args)) if git == "git" => plain_git_args(args, cwd, ceiling),

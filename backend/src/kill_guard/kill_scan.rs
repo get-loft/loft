@@ -28,10 +28,9 @@ impl Found {
 /// `shell`: the text runs in a shell of its own, which has no `kill` function from Loft.
 pub(super) fn scan(text: &str, depth: usize, shell: bool) -> Found {
     let mut f = Found::default();
-    if depth > MAX_DEPTH {
+    let Some(cmds) = (depth <= MAX_DEPTH).then(|| parse(text)).flatten() else {
         return f;
-    }
-    let cmds = parse(text);
+    };
     for i in 0..cmds.len() {
         f.add(scan_command(&cmds, i, depth, shell));
     }
