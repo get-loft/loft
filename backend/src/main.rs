@@ -141,6 +141,7 @@ fn api_routes() -> Router<AppState> {
         .route("/workspaces/{id}/stop-processes", post(processes::stop_left_running))
         .route("/agents/{id}/messages", get(api::list_messages).post(api::send_message).delete(api::clear_messages))
         .route("/agents/{id}/messages/{mid}/team-setup", post(planning::send_team_setup))
+        .route("/agents/{id}/messages/{mid}/ui-grill", post(planning::start_ui_grill))
         .route("/agents/{id}/messages/{mid}/start-delivery", post(delivery::start_from_card))
         .route("/deliveries/state", get(delivery::state_route))
         .route("/deliveries/summary", get(delivery::summary_route))

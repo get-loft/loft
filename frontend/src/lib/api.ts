@@ -2,6 +2,7 @@ import type { NeedsYouAction, NeedsYouList } from "./needsYou";
 import { errorText } from "./useAction.ts";
 import type { AgentTemplate } from "./newAgent";
 import type { PlanName } from "./includedUsage";
+import type { UiGrill } from "./uiGrill";
 
 export type Avatar = { svg: string };
 
@@ -299,7 +300,7 @@ export type GrillSession = {
 };
 
 /** A link to an issue the planning published. */
-export type PlannedIssue = { number: number; title: string; url: string };
+export type PlannedIssue = { number: number; title: string; url: string; /** A UI ticket. */ ui?: boolean };
 
 /** The end-of-planning card on a grill's final summary (`meta.grill.end_card`). */
 export type CardSpec = {
@@ -310,6 +311,8 @@ export type CardSpec = {
   delivery?: { repo: string; spec: number; standalone?: boolean; local?: boolean; started?: DeliveryStarted } | null;
   /** On a private repo whose workflows spend more than they need to: the workflow check, when the spec was published. */
   workflows?: WorkflowCheck;
+  /** A spec with UI tickets, when the team has a Designer: its UI grill. */
+  ui_grill?: UiGrill | null;
 };
 
 /** The first spec sits at the top (older cards have only that one); further specs of the grill are in `more`. */
@@ -317,7 +320,7 @@ export type EndCard = CardSpec & {
   more?: CardSpec[];
   /** Left in the composer after Clear context, never sent by Loft. Empty once every spec has a Delivery. */
   next_message: string;
-  /** Roles no agent in the project fills: "dev", "code_reviewer", "qa", "security". */
+  /** Roles no agent in the project fills: "dev", "code_reviewer", "qa", "security", and "designer" for a spec with UI tickets. */
   missing_roles: string[];
   /** The message "Set up the team with lofty" sends, when roles are missing; `sent_at` once it was sent. */
   setup: { agent_id: string; message: string; sent_at?: string } | null;
@@ -977,6 +980,9 @@ export const api = {
   /** "Set up the team with lofty" on an end-of-planning card: sends its setup message once. */
   sendTeamSetup: (id: string, messageId: number) =>
     req<{ ok: boolean; duplicate?: boolean; message: Message }>("POST", `/agents/${id}/messages/${messageId}/team-setup`),
+  /** "UI grill" on an end-of-planning card's spec `entry` (0 the top one, then `more`'s): starts the Designer's UI grill, once. */
+  startUiGrill: (id: string, messageId: number, entry: number) =>
+    req<{ ok: boolean; duplicate?: boolean; message: Message }>("POST", `/agents/${id}/messages/${messageId}/ui-grill?entry=${entry}`),
   /** "Start delivery" on an end-of-planning card: starts the spec's first ready ticket on the team's Dev, once. */
   startDelivery: (id: string, messageId: number, repo: string, spec: number, initGit = false) =>
     req<{ ok: boolean; duplicate?: boolean; needs_git?: boolean; dir?: string; message: Message }>("POST", `/agents/${id}/messages/${messageId}/start-delivery?repo=${encodeURIComponent(repo)}&spec=${spec}${initGit ? "&init_git=true" : ""}`),

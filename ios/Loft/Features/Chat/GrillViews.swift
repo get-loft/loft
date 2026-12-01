@@ -538,7 +538,7 @@ struct EndCardView: View {
                 .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             ForEach(Array(specs.enumerated()), id: \.offset) { i, spec in
                 if i > 0 { Divider() }
-                EndCardSpecView(message: message, spec: spec, showRepo: specs.count > 1, busy: startingAll || startingOne, startingOne: $startingOne,
+                EndCardSpecView(message: message, spec: spec, entry: i, showRepo: specs.count > 1, busy: startingAll || startingOne, startingOne: $startingOne,
                                 failure: spec.delivery.flatMap { failed[$0.key] }, teamNote: specs.count == 1 && card.setup != nil ? card.teamNote : nil)
             }
             // Several specs: what follows is for the whole card, so it doesn't read as part of the last spec, and
@@ -647,12 +647,15 @@ private struct EndCardTeamNote: View {
     }
 }
 
-/// One spec on the end card: its tickets and its own Start delivery, then who has it or why it didn't start.
+/// One spec on the end card: its tickets and its own Start delivery, then who has it or why it didn't start, and, with
+/// UI tickets and a Designer in the team, its UI grill.
 private struct EndCardSpecView: View {
     @Environment(LoftStore.self) private var store
     @Environment(Router.self) private var router
     let message: ChatMessage
     let spec: EndCard.Spec
+    /// Its place on the card: 0 the top one, then `more`'s.
+    let entry: Int
     /// Several specs: each names its repo.
     let showRepo: Bool
     /// Start all or another spec's Start delivery is running.
@@ -670,6 +673,8 @@ private struct EndCardSpecView: View {
     @State private var declinedGit = false
     /// Start delivery was tapped while its tickets wait on another spec: the warning shows in its place.
     @State private var warn = false
+    @State private var startingGrill = false
+    @State private var grillError: String?
 
     /// What the spec's tickets wait on in another spec, from the Deliveries list.
     private var waits: [WaitsOn] {
@@ -715,6 +720,31 @@ private struct EndCardSpecView: View {
                     }
                 }
             }
+            if let g = spec.uiGrill {
+                if g.sentAt != nil {
+                    Button { router.open(.chat(agentId: g.agentId)) } label: {
+                        Label("UI grill started · open \(g.agentName)'s chat", systemImage: "paintpalette")
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.footnote)
+                    .accessibilityIdentifier("endCardUIGrillStarted")
+                } else {
+                    Button { startGrill() } label: {
+                        Label {
+                            Text(startingGrill ? "Starting…" : "UI grill")
+                        } icon: {
+                            if startingGrill { ProgressView().controlSize(.mini) } else { Image(systemName: "paintpalette") }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.footnote)
+                    .disabled(startingGrill || busy)
+                    .accessibilityIdentifier("endCardUIGrill")
+                    if let grillError {
+                        Text("Not started: \(grillError)").font(.caption2).foregroundStyle(.red)
+                    }
+                }
+            }
         }
         // Reads what its tickets wait on before Start delivery is tapped.
         .onAppear { if spec.delivery.map({ $0.started == nil }) == true { store.loadDeliveries() } }
@@ -727,6 +757,17 @@ private struct EndCardSpecView: View {
             Button("Not now", role: .cancel) { declinedGit = true }
         } message: {
             Text("\(askGitDir ?? "") has no git yet. Loft runs git init, adds a .gitignore for .DS_Store and .remember/, and commits the folder as it is. Then the Delivery starts.")
+        }
+    }
+
+    /// Starts the Designer's UI grill once; the card comes back with `sentAt` and shows the link to its chat.
+    private func startGrill() {
+        startingGrill = true
+        grillError = nil
+        Task {
+            do { try await store.startUIGrill(agentId: message.agentId, messageId: message.id, entry: entry) }
+            catch { grillError = error.localizedDescription }
+            startingGrill = false
         }
     }
 

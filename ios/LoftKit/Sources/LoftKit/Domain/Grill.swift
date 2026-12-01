@@ -98,6 +98,8 @@ public struct EndCard: Codable, Hashable {
         public var number: Int
         public var title: String
         public var url: URL
+        /// A UI ticket.
+        public var ui: Bool? = nil
 
         /// A plan kept in Loft links its issues as `/issues/<id>` (or the old `/tasks/<id>`): the Loft issue to open in the app. Nil for a GitHub link.
         public var loftTaskId: String? {
@@ -110,6 +112,14 @@ public struct EndCard: Codable, Hashable {
         public var message: String
         /// When the server sent it to `loft` (RFC 3339), from this phone, another one or the web; nil until then.
         public var sentAt: String?
+    }
+    /// A spec with UI tickets, when the team has a Designer: the Designer and the message that starts its UI grill.
+    public struct UIGrill: Codable, Hashable {
+        public var agentId: String
+        public var agentName: String
+        public var message: String
+        /// When the server started it (RFC 3339), from this phone, another one or the web; nil until then.
+        public var sentAt: String? = nil
     }
     /// The spec's Delivery, for "Start delivery"; `started` once it started: who got which ticket.
     public struct Delivery: Codable, Hashable {
@@ -135,20 +145,22 @@ public struct EndCard: Codable, Hashable {
         public var spec: Issue?
         public var tickets: [Issue]
         public var delivery: Delivery? = nil
+        public var uiGrill: UIGrill? = nil
     }
     public var repo: String
     public var spec: Issue?
     public var tickets: [Issue]
     /// Left in the composer after Clear context; empty for a spec with a Delivery.
     public var nextMessage: String
-    /// "dev", "code_reviewer", "qa", "security".
+    /// "dev", "code_reviewer", "qa", "security", and "designer" for a spec with UI tickets.
     public var missingRoles: [String]
     public var setup: Setup?
     public var delivery: Delivery? = nil
     public var more: [Spec]? = nil
+    public var uiGrill: UIGrill? = nil
 
     /// Every spec the grill published, the top-level one first.
-    public var specs: [Spec] { [Spec(repo: repo, spec: spec, tickets: tickets, delivery: delivery)] + (more ?? []) }
+    public var specs: [Spec] { [Spec(repo: repo, spec: spec, tickets: tickets, delivery: delivery, uiGrill: uiGrill)] + (more ?? []) }
 
     /// The team check as a suggestion: a missing role never stops a Delivery (the planning agent builds when there
     /// is no Dev, and a missing reviewer is skipped), so say that, then which agents would help. Empty for a full team.
@@ -159,6 +171,7 @@ public struct EndCard: Codable, Hashable {
             has("dev") ? "a Dev to build them" : nil,
             reviewers.isEmpty ? nil : reviewers.joined(separator: " and ") + " agent to have each ticket reviewed",
             has("code_reviewer") ? "a Code reviewer for the spec PR" : nil,
+            has("designer") ? "a Designer to grill you on the screens of the UI tickets" : nil,
         ].compactMap { $0 }
         guard let last = parts.popLast() else { return "" }
         let works = has("dev") ? "Delivery works with this agent building the tickets." : "Delivery works with this team."

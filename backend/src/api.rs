@@ -418,6 +418,7 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
         subagent_model: String::new(),
         max_subagents: None,
         grill_briefed: false,
+        grill_brief: String::new(),
         memory_index: None,
         role: "custom".into(),
         fresh_context: crate::db::NEW_AGENT_FRESH_CONTEXT.into(),

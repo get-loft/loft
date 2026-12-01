@@ -26,6 +26,8 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     public var failNextGrillCommand: APIError?
     /// Team setup messages the server sent to `loft`, for tests to check it happens once.
     public private(set) var teamSetupsSent = 0
+    /// UI grills the server started on the Designer, for tests to check it happens once.
+    public private(set) var uiGrillsStarted = 0
     public private(set) var deliveriesStarted = 0
     /// The chat header's actions the app sent, as "stop:a1", "wake:a1"…, for tests to check.
     public private(set) var agentActionsSent: [String] = []
@@ -418,7 +420,8 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                            setup: .init(agentId: "loft", message: "Set up the team for the site project: it has no Code reviewer or QA yet.",
                                         sentAt: setupSent ? JSONCoding.formatDate(Date()) : nil),
                            delivery: inLoft ? nil : .init(repo: "octo/site", spec: 40),
-                           more: moreSpecs ? Self.moreSpecs : nil)
+                           more: moreSpecs ? Self.moreSpecs : nil,
+                           uiGrill: .init(agentId: "designer", agentName: "Iris", message: "Grill me on the UI of spec #40: Pricing page"))
         grillMessage("**Summary:** new visitors are the audience; show monthly and yearly, yearly highlighted.",
                      GrillMeta(sessionId: s.sessionId, role: .summary, final: true, endCard: card), role: "assistant")
     }
@@ -496,6 +499,38 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             m.meta = ["grill": Self.wire(g)]
             msgs[agentId]?[i] = m
             deliveriesStarted += 1
+            return SendMessageResponse(ok: true, queued: nil, duplicate: false, message: m)
+        }
+    }
+
+    /// Like the backend: marks the spec's UI grill started once and only then starts it on the Designer; a repeat is a duplicate.
+    public func startUIGrill(agentId: String, messageId: Int64, entry: Int) async throws -> SendMessageResponse {
+        try check()
+        await slowEndCard()
+        return try locked {
+            guard let i = msgs[agentId]?.firstIndex(where: { $0.id == messageId }), var m = msgs[agentId]?[i] else {
+                throw APIError.server(status: 404, message: "not found")
+            }
+            let none = APIError.server(status: 400, message: "This card has no UI grill.")
+            guard var g = m.grill, var card = g.endCard else { throw none }
+            var ui: EndCard.UIGrill
+            if entry == 0 {
+                guard let u = card.uiGrill else { throw none }
+                ui = u
+            } else {
+                guard let u = card.more?.indices.contains(entry - 1) == true ? card.more?[entry - 1].uiGrill : nil else { throw none }
+                ui = u
+            }
+            if ui.sentAt != nil { return SendMessageResponse(ok: true, queued: nil, duplicate: true, message: m) }
+            ui.sentAt = JSONCoding.formatDate(Date())
+            if entry == 0 { card.uiGrill = ui } else { card.more?[entry - 1].uiGrill = ui }
+            g.endCard = card
+            m.meta = ["grill": Self.wire(g)]
+            msgs[agentId]?[i] = m
+            nextId += 1
+            msgs[ui.agentId, default: []].append(ChatMessage(id: nextId, agentId: ui.agentId, runId: nil, role: "user", kind: "text",
+                                                             content: ui.message, meta: nil, createdAt: Date()))
+            uiGrillsStarted += 1
             return SendMessageResponse(ok: true, queued: nil, duplicate: false, message: m)
         }
     }

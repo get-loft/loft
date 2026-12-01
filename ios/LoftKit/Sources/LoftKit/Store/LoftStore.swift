@@ -1180,6 +1180,14 @@ public final class LoftStore {
         return nil
     }
 
+    /// "UI grill" on an end-of-planning card, for its spec `entry` (0 the top one, then `more`'s). The server starts the
+    /// Designer's UI grill once and marks the card, so a second tap, another device or the web starts nothing more.
+    public func startUIGrill(agentId: String, messageId: Int64, entry: Int) async throws {
+        let r = try await requireWrite().startUIGrill(agentId: agentId, messageId: messageId, entry: entry)
+        if let m = r.message { insert(m) }
+        scheduleSave()
+    }
+
     /// Load issue `taskId`'s Delivery for its card.
     public func loadDelivery(_ taskId: String) async throws {
         guard let api else { throw APIError.notConfigured }

@@ -404,6 +404,9 @@ pub struct Agent {
     /// or compacted, so the next grill run sends them again.
     #[serde(default)]
     pub grill_briefed: bool,
+    /// Which grill instructions those are: empty for a planning grill's, `ui` for a UI grill's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub grill_brief: String,
     /// The memory part of its system prompt, built when its Session starts and resent unchanged by every
     /// run of that Session, so saving a memory doesn't break the prompt cache. Clear and Compact drop it.
     #[serde(default)]
@@ -2127,6 +2130,28 @@ impl Db {
             params![agent_id, id, now()],
         )?;
         Ok(n == 1)
+    }
+
+    /// Marks the UI grill of an end-of-planning card's spec (`entry` in `more`, or the top one) as started, once:
+    /// false when that spec has no UI grill or it was already started, so two clicks can't both start it.
+    pub fn mark_ui_grill_sent(&self, agent_id: &str, id: i64, entry: Option<usize>) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        let at = entry.map_or("$.grill.end_card".to_string(), |i| format!("$.grill.end_card.more[{i}]"));
+        let n = c.execute(
+            "UPDATE messages SET meta = json_set(meta, ?3 || '.ui_grill.sent_at', ?4)
+             WHERE agent_id = ?1 AND id = ?2 AND json_type(meta, ?3 || '.ui_grill') = 'object'
+               AND json_extract(meta, ?3 || '.ui_grill.sent_at') IS NULL",
+            params![agent_id, id, at, now()],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Takes back `mark_ui_grill_sent` when the UI grill couldn't start, so the button works again.
+    pub fn unmark_ui_grill_sent(&self, agent_id: &str, id: i64, entry: Option<usize>) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        let at = entry.map_or("$.grill.end_card".to_string(), |i| format!("$.grill.end_card.more[{i}]"));
+        c.execute("UPDATE messages SET meta = json_remove(meta, ?3 || '.ui_grill.sent_at') WHERE agent_id = ?1 AND id = ?2", params![agent_id, id, at])?;
+        Ok(())
     }
 
     /// Most recent `limit` messages, returned oldest-first. `before` pages backwards.

@@ -91,6 +91,21 @@ final class GrillDecodingTests: XCTestCase {
         XCTAssertEqual(card.specs[1].delivery?.started?.agentName, "Lead")
     }
 
+    /// A spec with UI tickets: the UI ticket is marked, the Designer's UI grill comes on the spec it's for (top or
+    /// `more`), `sent_at` once it started; a team without a Designer names one in the team check.
+    func testEndCardWithAUIGrill() throws {
+        let m = try message(#"{"id": 16, "agent_id": "a", "role": "assistant", "kind": "text", "content": "x", "created_at": "2026-12-01T10:00:00Z", "meta": {"grill": {"role": "summary", "final": true, "end_card": {"repo": "octo/x", "spec": {"number": 40, "title": "Offline", "url": "https://github.com/octo/x/issues/40"}, "tickets": [{"number": 41, "title": "Store", "url": "https://github.com/octo/x/issues/41"}, {"number": 42, "title": "Screen", "url": "https://github.com/octo/x/issues/42", "ui": true}], "delivery": {"repo": "octo/x", "spec": 40}, "ui_grill": {"agent_id": "d1", "agent_name": "Iris", "message": "Grill me on the UI of spec #40: Offline"}, "more": [{"repo": "octo/y", "spec": {"number": 1, "title": "B", "url": "https://github.com/octo/y/issues/1"}, "tickets": [], "ui_grill": {"agent_id": "d1", "agent_name": "Iris", "message": "Grill me on the UI of spec #1: B", "sent_at": "2026-12-01T10:01:00Z"}}], "next_message": "", "missing_roles": [], "setup": null}}}}"#)
+        let card = try XCTUnwrap(m.grill?.endCard)
+        XCTAssertEqual(card.tickets.map { $0.ui ?? false }, [false, true])
+        XCTAssertEqual(card.specs[0].uiGrill, EndCard.UIGrill(agentId: "d1", agentName: "Iris", message: "Grill me on the UI of spec #40: Offline"))
+        XCTAssertNil(card.specs[0].uiGrill?.sentAt, "not started yet")
+        XCTAssertEqual(card.specs[1].uiGrill?.sentAt, "2026-12-01T10:01:00Z")
+        // An older card has no UI grill.
+        let old = try message(#"{"id": 17, "agent_id": "a", "role": "assistant", "kind": "text", "content": "x", "created_at": "2026-12-01T10:00:00Z", "meta": {"grill": {"role": "summary", "final": true, "end_card": {"repo": "octo/x", "spec": null, "tickets": [], "next_message": "", "missing_roles": ["designer"], "setup": {"agent_id": "loft", "message": "Set up the team"}}}}}"#)
+        XCTAssertNil(old.grill?.endCard?.specs[0].uiGrill)
+        XCTAssertEqual(old.grill?.endCard?.teamNote, "Delivery works with this team. Add a Designer to grill you on the screens of the UI tickets.")
+    }
+
     /// A plan kept in Loft (`repo: ""`) links its issues as `/tasks/<id>`: they open in the app, GitHub links don't.
     func testEndCardKeptInLoftLinksToLoftIssues() throws {
         let m = try message(#"{"id": 14, "agent_id": "a", "role": "assistant", "kind": "text", "content": "x", "created_at": "2026-10-22T10:00:00Z", "meta": {"grill": {"role": "summary", "final": true, "end_card": {"repo": "", "spec": {"number": 1, "title": "Rounds", "url": "/issues/6f1d"}, "tickets": [{"number": 2, "title": "Store", "url": "/issues/9a2b"}, {"number": 3, "title": "Sync", "url": "/tasks/7c3d"}], "next_message": "Implement the plan", "missing_roles": [], "setup": null}}}}"#)
@@ -307,6 +322,25 @@ final class GrillStoreTests: XCTestCase {
             XCTFail("octo/docs can't start")
         } catch {}
         XCTAssertEqual(api.deliveriesStarted, 1)
+        store.deactivate()
+    }
+
+    /// "UI grill" goes through the server, which starts it once: the card shows it started, and a second tap starts nothing.
+    func testTheUIGrillStartsOnce() async throws {
+        let api = FixtureAPI(grill: true, grillEnded: true)
+        let store = try await store(api)
+        try await store.loadConversation("orch")
+        let card = try endCard(store)
+        XCTAssertNil(card.grill?.endCard?.uiGrill?.sentAt)
+
+        try await store.startUIGrill(agentId: "orch", messageId: card.id, entry: 0)
+        XCTAssertNotNil(try endCard(store).grill?.endCard?.uiGrill?.sentAt, "the card shows it started")
+        try await store.startUIGrill(agentId: "orch", messageId: card.id, entry: 0)
+        XCTAssertEqual(api.uiGrillsStarted, 1, "a second tap starts nothing")
+        do {
+            try await store.startUIGrill(agentId: "orch", messageId: card.id, entry: 1)
+            XCTFail("the card has no second spec")
+        } catch {}
         store.deactivate()
     }
 

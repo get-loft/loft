@@ -184,11 +184,75 @@ pub async fn send_team_setup(State(state): State<AppState>, Path((id, mid)): Pat
     Ok(Json(json!({ "ok": true, "message": m })))
 }
 
-/// The team check: the roles no agent of `team` (a group) fills, going by their stored roles.
-pub fn missing_roles(state: &AppState, team: &str) -> Vec<&'static str> {
+/// The agents of `team` (a group).
+fn team_agents(state: &AppState, team: &str) -> Vec<Agent> {
     let name = team.trim();
-    let team: Vec<String> = state.db.list_agents().unwrap_or_default().into_iter().filter(|a| !name.is_empty() && a.team() == name).map(|a| a.role).collect();
-    TEAM_ROLES.iter().copied().filter(|r| !team.iter().any(|t| t == r)).collect()
+    state.db.list_agents().unwrap_or_default().into_iter().filter(|a| !name.is_empty() && a.team() == name).collect()
+}
+
+/// The team check: the roles no agent of `team` (a group) fills, going by their stored roles. With `ui` (a spec
+/// with UI tickets) the Designer too, for its UI grill.
+pub fn missing_roles(state: &AppState, team: &str, ui: bool) -> Vec<&'static str> {
+    let team: Vec<String> = team_agents(state, team).into_iter().map(|a| a.role).collect();
+    let roles = TEAM_ROLES.iter().copied().chain(ui.then_some("designer"));
+    roles.filter(|r| !team.iter().any(|t| t == r)).collect()
+}
+
+/// The Designer of `team` (a group), who runs the UI grill of a spec with UI tickets.
+pub fn designer(state: &AppState, team: &str) -> Option<Agent> {
+    team_agents(state, team).into_iter().find(|a| a.role == "designer")
+}
+
+#[derive(serde::Deserialize)]
+pub struct UiGrillQuery {
+    /// Which spec of the card: 0 the top one, then `more`'s from 1.
+    #[serde(default)]
+    entry: usize,
+}
+
+/// `POST /api/agents/{id}/messages/{mid}/ui-grill?entry=N`: the end-of-planning card's "UI grill" on its spec N.
+/// Starts a UI grill about that spec on the Designer the card names, with the card's start message, once: it
+/// records `sent_at` on the card's `ui_grill`, so it shows as started after a reload and a second click (or another
+/// device) gets the card back instead of a second grill.
+pub async fn start_ui_grill(State(state): State<AppState>, Path((id, mid)): Path<(String, i64)>, axum::extract::Query(q): axum::extract::Query<UiGrillQuery>) -> ApiResult<Value> {
+    let m = state.db.get_message(&id, mid)?.ok_or_else(not_found)?;
+    let end = &m.meta["grill"]["end_card"];
+    let entry = q.entry.checked_sub(1);
+    let item = match entry {
+        Some(i) => &end["more"][i],
+        None => end,
+    };
+    let ui = &item["ui_grill"];
+    let (Some(to), Some(text)) = (ui["agent_id"].as_str(), ui["message"].as_str()) else {
+        return Err(bad("This card has no UI grill."));
+    };
+    let Some(designer) = state.db.get_agent(to)? else {
+        return Err(bad(&format!("{} is no longer in the team: add a Designer and plan again.", ui["agent_name"].as_str().unwrap_or("The Designer"))));
+    };
+    let repo = item["repo"].as_str().unwrap_or("").to_string();
+    let link = |l: &Value| (l["number"].as_i64().unwrap_or(0), l["title"].as_str().unwrap_or("").to_string(), l["url"].as_str().unwrap_or("").to_string());
+    let (number, title, url) = link(&item["spec"]);
+    // A plan kept in Loft links its spec as `/issues/<id>`.
+    let spec_id = if repo.is_empty() { url.trim_start_matches("/issues/").to_string() } else { String::new() };
+    let tickets = item["tickets"].as_array().into_iter().flatten().filter(|t| t["ui"] == true).map(|t| {
+        let (number, title, url) = link(t);
+        crate::grill::GrillTicket { number, title, url }
+    });
+    let spec = crate::grill::GrillSpec { repo, number, title, id: spec_id, url, tickets: tickets.collect() };
+    if !state.db.mark_ui_grill_sent(&id, mid, entry)? {
+        return Ok(Json(json!({ "ok": true, "duplicate": true, "message": m })));
+    }
+    let wake = match crate::grill::start_ui(&state, &designer, text, spec) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = state.db.unmark_ui_grill_sent(&id, mid, entry);
+            return Err(e);
+        }
+    };
+    crate::agents::wake(&state, &designer.id, wake, "grill");
+    let m = state.db.get_message(&id, mid)?.ok_or_else(not_found)?;
+    state.emit(crate::state::Event::Message { message: json!(m) });
+    Ok(Json(json!({ "ok": true, "message": m })))
 }
 
 /// The words of an agent's name and title, lowercased.
@@ -310,7 +374,7 @@ mod in_loft {
             }
         };
         crate::delivery::record_local_spec(state, &project, &t.id, &t.title, &me.id);
-        Ok((msg, String::new(), IssueLink { number: 0, title: t.title.clone(), id: t.id.clone(), repo: String::new() }))
+        Ok((msg, String::new(), IssueLink { number: 0, title: t.title.clone(), id: t.id.clone(), repo: String::new(), ui: false }))
     }
 
     /// The tickets as Loft issues labelled `ready-for-agent`: subtasks of the spec, blockers first,
@@ -366,8 +430,8 @@ mod in_loft {
             if let Some(s) = &spec {
                 crate::delivery::record_local_ticket(state, &project, &s.id, &made.id, &t.title, &blockers, &t.repo);
             }
-            let spec_link = spec.as_ref().map(|s| IssueLink { number: 0, title: s.title.clone(), id: s.id.clone(), repo: String::new() });
-            crate::grill::record_published(state, &me.id, "", spec_link, vec![IssueLink { number: pos as i64 + 1, title: t.title.clone(), id: made.id.clone(), repo: String::new() }]);
+            let spec_link = spec.as_ref().map(|s| IssueLink { number: 0, title: s.title.clone(), id: s.id.clone(), repo: String::new(), ui: false });
+            crate::grill::record_published(state, &me.id, "", spec_link, vec![IssueLink { number: pos as i64 + 1, title: t.title.clone(), id: made.id.clone(), repo: String::new(), ui: made.labels.iter().any(|l| l == UI_LABEL.0) }]);
             let by: Vec<String> = t.blocked_by.iter().map(|&b| format!("\"{}\"", ts[b].title)).collect();
             let by = if by.is_empty() { String::new() } else { format!(", blocked by {}", by.join(", ")) };
             let was = if new { "" } else { ", already saved" };
@@ -469,7 +533,7 @@ async fn publish_spec(state: &AppState, me: &Agent, title: &str, body: &str, doc
         None => crate::workflows::record(state, &slug, n).await,
     };
     let warn = check.map(|c| crate::workflows::reply_lines(&c)).unwrap_or_default();
-    Ok((format!("{msg}\n{pr}{warn}"), slug, IssueLink { number: n, title, id: String::new(), repo: String::new() }))
+    Ok((format!("{msg}\n{pr}{warn}"), slug, IssueLink { number: n, title, id: String::new(), repo: String::new(), ui: false }))
 }
 
 /// The spec's issue on `slug`: the reply and its number, published now or found already there.
@@ -1142,9 +1206,9 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
                 .await
                 .map_err(|e| format!("Couldn't label {} `ui`: {e}. {retry}", shown(repo, n)))?;
         }
-        let spec_link = spec.map(|number| IssueLink { number, title: String::new(), id: String::new(), repo: String::new() });
+        let spec_link = spec.map(|number| IssueLink { number, title: String::new(), id: String::new(), repo: String::new(), ui: false });
         let other = if repo == slug { String::new() } else { repo.to_string() };
-        crate::grill::record_published(state, &me.id, &slug, spec_link, vec![IssueLink { number: n, title: t.title.clone(), id: String::new(), repo: other }]);
+        crate::grill::record_published(state, &me.id, &slug, spec_link, vec![IssueLink { number: n, title: t.title.clone(), id: String::new(), repo: other, ui: t.ui }]);
         if let Some(s) = spec {
             let lk = format!("{s}/{}", seen_from(&slug, repo, n));
             if !matches!(state.db.published_issue(&slug, "sub_issue", &lk), Ok(Some(_))) {
@@ -2833,6 +2897,125 @@ pub(crate) mod tests {
         assert_eq!(send_team_setup(State(st.clone()), Path((plain.id.clone(), card.id))).await.err().unwrap().0, axum::http::StatusCode::NOT_FOUND);
         let note = crate::agents::add_msg(&st, &a.id, None, "assistant", "text", "hi", json!({})).unwrap();
         assert_eq!(send_team_setup(State(st.clone()), Path((a.id.clone(), note.id))).await.err().unwrap().0, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    /// A planner whose grill published spec 40 of `slug` with the tickets "Store" (#41) and the UI ticket "Screen"
+    /// (#42), then ended: its end-of-planning card.
+    async fn ui_card(fake: &Fake, st: &AppState, name: &str) -> (Agent, crate::db::Message) {
+        let slug = format!("octo/{name}");
+        let a = planner_on(st, name, Some(&format!("git@github.com:{slug}.git")));
+        tickets_repo(fake, &slug, 40, &[40, 41, 42]);
+        crate::grill::tests::round(st, &a, &["Spec?"]).unwrap();
+        crate::grill::tests::send(st, &a).unwrap();
+        publish(st, &a, "Offline mode").await.unwrap();
+        let mut screen = ticket("Screen", &["Store"]);
+        screen["ui"] = json!(true);
+        publish_tickets(st, &a, Some(40), vec![screen, ticket("Store", &[])]).await.unwrap();
+        crate::grill::mcp_call(st, &a, "grill_end", &json!({ "summary": "Done." })).unwrap().unwrap();
+        (a.clone(), summary(st, &a))
+    }
+
+    #[tokio::test]
+    async fn a_spec_with_ui_tickets_starts_the_ui_grill_on_the_designer_once() {
+        let (fake, st) = (fake_github(), state());
+        // No Designer: the team check names one, and there is no UI grill.
+        let (lonely, card) = ui_card(&fake, &st, "card-ui-none").await;
+        let end = &card.meta["grill"]["end_card"];
+        assert_eq!(end["missing_roles"], json!(["dev", "code_reviewer", "qa", "security", "designer"]));
+        assert!(end["setup"]["message"].as_str().unwrap().contains("it has no Dev, Code reviewer, QA, Security or Designer yet"), "{end}");
+        assert_eq!(end["ui_grill"], Value::Null);
+        let err = start_ui_grill(State(st.clone()), Path((lonely.id.clone(), card.id)), axum::extract::Query(UiGrillQuery { entry: 0 })).await.err().unwrap();
+        assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "This card has no UI grill."));
+
+        // With a Designer in the team: the card offers its UI grill, and the UI ticket is marked.
+        let mut d = crate::tasks::tests::agent(&st, "Iris");
+        (d.group, d.role) = ("card-ui".into(), "designer".into());
+        st.db.save_agent(&d).unwrap();
+        // Busy, so the grill's wake is queued instead of starting a real claude run.
+        st.rt.lock().unwrap().running.insert(d.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let (a, card) = ui_card(&fake, &st, "card-ui").await;
+        let end = &card.meta["grill"]["end_card"];
+        assert!(!end["missing_roles"].as_array().unwrap().contains(&json!("designer")), "{end}");
+        assert_eq!(end["tickets"], json!([
+            { "number": 41, "title": "Store", "url": "https://github.com/octo/card-ui/issues/41" },
+            { "number": 42, "title": "Screen", "url": "https://github.com/octo/card-ui/issues/42", "ui": true },
+        ]));
+        assert_eq!(end["ui_grill"], json!({ "agent_id": d.id, "agent_name": "Iris", "message": "Grill me on the UI of spec #40: Offline mode" }));
+
+        let click = || start_ui_grill(State(st.clone()), Path((a.id.clone(), card.id)), axum::extract::Query(UiGrillQuery { entry: 0 }));
+        let first = click().await.unwrap().0;
+        let sent_at = first["message"]["meta"]["grill"]["end_card"]["ui_grill"]["sent_at"].clone();
+        assert!(sent_at.is_string(), "{first}");
+        let second = click().await.unwrap().0;
+        assert_eq!(second["duplicate"], true);
+        assert_eq!(summary(&st, &a).meta["grill"]["end_card"]["ui_grill"]["sent_at"], sent_at, "a reload shows it started");
+
+        // The Designer runs one UI grill about the spec, started with the card's message in its chat.
+        let s = crate::grill::active(&st, &d.id).unwrap();
+        assert_eq!((s.kind.as_str(), s.status.as_str()), ("ui", "preparing"));
+        assert_eq!(s.spec, Some(crate::grill::GrillSpec {
+            repo: "octo/card-ui".into(), number: 40, title: "Offline mode".into(), id: String::new(), url: "https://github.com/octo/card-ui/issues/40".into(),
+            tickets: vec![crate::grill::GrillTicket { number: 42, title: "Screen".into(), url: "https://github.com/octo/card-ui/issues/42".into() }],
+        }));
+        let starts: Vec<crate::db::Message> = st.db.list_messages(&d.id, 50, None).unwrap().into_iter().filter(|m| m.role == "user").collect();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].content, "Grill me on the UI of spec #40: Offline mode");
+        assert_eq!(starts[0].meta["grill"], json!({ "session_id": s.id, "role": "start_request", "kind": "ui" }));
+        let woken = st.rt.lock().unwrap().grill_queued.get(&d.id).cloned().unwrap_or_default();
+        assert_eq!(woken.len(), 1, "woken once");
+        assert!(woken[0].contains("[UI grill: ") && woken[0].contains("\n- #42 Screen: https://github.com/octo/card-ui/issues/42\n"), "{}", woken[0]);
+        assert!(!woken[0].contains("Store"), "only the UI tickets: {}", woken[0]);
+
+        // Its runs get the UI grill instructions, not the planning ones.
+        let brief = crate::grill::with_brief(&st, &d.id, "round 1".into());
+        assert!(brief.starts_with(crate::grill::UI_BRIEF) && !brief.contains("# Planning: grilling"), "{brief}");
+        assert_eq!(crate::grill::with_brief(&st, &d.id, "round 2".into()), "round 2", "the context already has them");
+
+        // Another agent's message, or a spec the card doesn't have, starts nothing.
+        let other = crate::tasks::tests::agent(&st, "card-ui-other");
+        assert_eq!(start_ui_grill(State(st.clone()), Path((other.id.clone(), card.id)), axum::extract::Query(UiGrillQuery { entry: 0 })).await.err().unwrap().0, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(start_ui_grill(State(st.clone()), Path((a.id.clone(), card.id)), axum::extract::Query(UiGrillQuery { entry: 2 })).await.err().unwrap().0, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_ui_grill_that_cannot_start_leaves_the_button_working() {
+        let (fake, st) = (fake_github(), state());
+        let mut d = crate::tasks::tests::agent(&st, "Iris");
+        (d.group, d.role) = ("card-ui-gone".into(), "designer".into());
+        st.db.save_agent(&d).unwrap();
+        let (a, card) = ui_card(&fake, &st, "card-ui-gone").await;
+        st.db.delete_agent(&d.id).unwrap();
+        let err = start_ui_grill(State(st.clone()), Path((a.id.clone(), card.id)), axum::extract::Query(UiGrillQuery { entry: 0 })).await.err().unwrap();
+        assert_eq!(err.1, "Iris is no longer in the team: add a Designer and plan again.");
+        assert_eq!(summary(&st, &a).meta["grill"]["end_card"]["ui_grill"]["sent_at"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_plan_kept_in_loft_offers_the_ui_grill_too() {
+        let st = state();
+        let _fake = own_fake(&st);
+        let a = planner_on(&st, "plan-ui-grill", None);
+        let mut d = crate::tasks::tests::agent(&st, "Iris");
+        (d.group, d.role) = ("plan-ui-grill".into(), "designer".into());
+        st.db.save_agent(&d).unwrap();
+        st.rt.lock().unwrap().running.insert(d.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        crate::grill::tests::round(&st, &a, &["Spec?"]).unwrap();
+        crate::grill::tests::send(&st, &a).unwrap();
+        publish(&st, &a, "Offline mode").await.unwrap();
+        let spec = st.db.list_tasks().unwrap().into_iter().find(|t| t.labels == ["spec"]).unwrap();
+        let mut ui = ticket("Screen", &[]);
+        ui["ui"] = json!(true);
+        mcp_call(&st, &a, "publish_tickets", &json!({ "spec": spec.id, "tickets": [ui] })).await.unwrap().unwrap();
+        crate::grill::mcp_call(&st, &a, "grill_end", &json!({ "summary": "Done." })).unwrap().unwrap();
+        let card = summary(&st, &a);
+        assert_eq!(card.meta["grill"]["end_card"]["ui_grill"]["message"], "Grill me on the UI of the spec “Offline mode”");
+
+        start_ui_grill(State(st.clone()), Path((a.id.clone(), card.id)), axum::extract::Query(UiGrillQuery { entry: 0 })).await.unwrap();
+        let s = crate::grill::active(&st, &d.id).unwrap().spec.unwrap();
+        let screen = st.db.list_tasks().unwrap().into_iter().find(|t| t.title == "Screen").unwrap();
+        assert_eq!((s.repo.as_str(), s.id.as_str(), s.tickets[0].url.clone()), ("", spec.id.as_str(), format!("/issues/{}", screen.id)));
+        let woken = st.rt.lock().unwrap().grill_queued.get(&d.id).cloned().unwrap_or_default();
+        assert!(woken[0].contains("`mcp__loft__get_issue`") && woken[0].contains(&format!("\n- Screen: /issues/{}", screen.id)), "{}", woken[0]);
     }
 
     #[tokio::test]
@@ -6392,22 +6575,27 @@ pub(crate) mod tests {
             x
         };
         let all = ["dev", "code_reviewer", "qa", "security"];
-        assert_eq!(missing_roles(&st, "team-a"), all);
+        assert_eq!(missing_roles(&st, "team-a", false), all);
         add("Lead", "lead", "team-a");
         add("Dev", "custom", "team-a");
         add("Builder", "dev", "team-b");
-        assert_eq!(missing_roles(&st, "team-a"), all, "names, the Lead and other projects don't count");
+        assert_eq!(missing_roles(&st, "team-a", false), all, "names, the Lead and other projects don't count");
         // A QA engineer is QA: it doesn't make the team's Dev or its other reviewers.
         add("QA", "qa", "team-a");
-        assert_eq!(missing_roles(&st, "team-a"), ["dev", "code_reviewer", "security"]);
+        assert_eq!(missing_roles(&st, "team-a", false), ["dev", "code_reviewer", "security"]);
         add("Reviewer", "code_reviewer", "team-a");
         add("Guard", "security", "team-a");
         // A renamed Dev still counts.
         let mut dev = add("Dev", "dev", "team-a");
         dev.name = "Ana".into();
         st.db.save_agent(&dev).unwrap();
-        assert!(missing_roles(&st, "team-a").is_empty(), "a full team");
-        assert_eq!(missing_roles(&st, " "), all, "no project, no team");
+        assert!(missing_roles(&st, "team-a", false).is_empty(), "a full team");
+        // A spec with UI tickets also wants a Designer.
+        assert_eq!(missing_roles(&st, "team-a", true), ["designer"]);
+        add("Iris", "designer", "team-a");
+        assert!(missing_roles(&st, "team-a", true).is_empty());
+        assert!(designer(&st, "team-a").is_some_and(|d| d.name == "Iris") && designer(&st, "team-b").is_none());
+        assert_eq!(missing_roles(&st, " ", false), all, "no project, no team");
         // A group is one team across its projects; its agents leave their projects' teams.
         let mut b = add("Web", "qa", "team-b");
         b.group = "Acme".into();
@@ -6417,8 +6605,8 @@ pub(crate) mod tests {
             c.group = "Acme".into();
             st.db.save_agent(&c).unwrap();
         }
-        assert!(missing_roles(&st, "Acme").is_empty());
-        assert_eq!(missing_roles(&st, "team-b"), ["code_reviewer", "qa", "security"], "Web is in Acme now: team-b keeps only Builder, a Dev");
+        assert!(missing_roles(&st, "Acme", false).is_empty());
+        assert_eq!(missing_roles(&st, "team-b", false), ["code_reviewer", "qa", "security"], "Web is in Acme now: team-b keeps only Builder, a Dev");
     }
 
     #[test]

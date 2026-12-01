@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
-import { CircleDot, Eraser, ExternalLink, FileText, GitBranch, GitMerge, Play, Users } from "lucide-react";
+import { CircleDot, Eraser, ExternalLink, FileText, GitBranch, GitMerge, Palette, Play, Users } from "lucide-react";
 import { cx } from "../../lib/format";
 import { teamNote } from "../../lib/teamNote";
 import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
 import { startDeliveryLabel } from "../../lib/startDelivery";
+import { uiGrillStartedLabel, uiGrillState } from "../../lib/uiGrill";
 import { errorText, useAction } from "../../lib/useAction";
 import { StartWarning } from "../../components/StartWarning";
 import { WorkflowWarnings } from "../../components/WorkflowWarnings";
@@ -37,9 +38,13 @@ function startedOf(card: Card | undefined, d: { repo: string; spec: number }): D
 type Action = ReturnType<typeof useAction>;
 type Run = (a: Action, f: () => Promise<unknown>) => Promise<unknown>;
 
-/** One published spec (or standalone ticket) with its tickets and its own Start delivery. */
-function SpecBlock({ agentId, messageId, item, busy, run, starting, merging, outcome, showRepo, note, extra }: { agentId: string; messageId: number; item: CardSpec; busy: boolean; run: Run; starting: Action; merging: Action; outcome?: DeliveryStarted | string; showRepo: boolean; note?: React.ReactNode; extra?: React.ReactNode }) {
+/** One published spec (or standalone ticket) with its tickets, its own Start delivery and, with UI tickets and a
+ *  Designer in the team, its UI grill. `entry` is its place on the card: 0 the top one, then `more`'s. */
+function SpecBlock({ agentId, messageId, entry, item, busy, run, starting, merging, grilling, outcome, showRepo, note, extra }: { agentId: string; messageId: number; entry: number; item: CardSpec; busy: boolean; run: Run; starting: Action; merging: Action; grilling: Action; outcome?: DeliveryStarted | string; showRepo: boolean; note?: React.ReactNode; extra?: React.ReactNode }) {
   const [started, setStarted] = useState<DeliveryStarted | null>(null);
+  const [grillStarted, setGrillStarted] = useState(false);
+  const uiGrill = item.ui_grill;
+  const grill = uiGrillState(uiGrill, grillStarted);
   // A plan kept in a folder with no git: Start delivery asks before setting it up.
   const [askGit, setAskGit] = useState<string | null>(null);
   const [declined, setDeclined] = useState(false);
@@ -131,6 +136,28 @@ function SpecBlock({ agentId, messageId, item, busy, run, starting, merging, out
             Merge
           </ActionButton>
         )}
+        {uiGrill && grill === "offer" && (
+          <ActionButton
+            variant="secondary"
+            className="text-[12.5px]"
+            icon={<Palette className="size-3.5" />}
+            pending={grilling.busy}
+            pendingLabel="Starting…"
+            disabled={busy}
+            title={`Starts ${uiGrill.agent_name}'s UI grill on this spec's screens: “${uiGrill.message}”`}
+            onClick={() => run(grilling, async () => {
+              await api.startUiGrill(agentId, messageId, entry);
+              setGrillStarted(true);
+            })}
+          >
+            UI grill
+          </ActionButton>
+        )}
+        {uiGrill && grill === "started" && (
+          <Link to={`/agents/${uiGrill.agent_id}`} className="font-mono text-[11.5px] text-accent hover:underline">
+            {uiGrillStartedLabel(uiGrill)}
+          </Link>
+        )}
         {typeof outcome === "string" && !startedOn && <span className="text-[12px] text-bad">{outcome}</span>}
         {delivery?.local && (merged || stage?.state === "merged") && <span className="font-mono text-[11.5px] text-good">{merged ?? `Merged ${stage?.branch} into ${stage?.base}`}</span>}
         {extra}
@@ -146,7 +173,8 @@ export function EndCard({ agentId, messageId, card, onClear }: { agentId: string
   const sendSetup = useAction();
   const starting = useAction();
   const merging = useAction();
-  const all = [clear, sendSetup, starting, merging];
+  const grilling = useAction();
+  const all = [clear, sendSetup, starting, merging, grilling];
   const busy = all.some((a) => a.busy);
   const [sent, setSent] = useState(false);
   // One error line for the card: the last action's.
@@ -223,7 +251,7 @@ export function EndCard({ agentId, messageId, card, onClear }: { agentId: string
       {/* No repo: the plan was kept as Loft issues. */}
       <div className="font-mono text-[10.5px] uppercase tracking-wider text-fg-3">Planning done{items.length === 1 && ` · ${card.repo || "kept in Loft"}`}</div>
       <div className="mt-2 space-y-3 divide-y divide-line [&>*:not(:first-child)]:pt-3">
-        {items.map((item, i) => <SpecBlock key={item.delivery ? keyOf(item.delivery) : (item.spec?.url ?? i)} agentId={agentId} messageId={messageId} item={item} busy={busy} run={run} starting={starting} merging={merging} outcome={item.delivery ? outcome[keyOf(item.delivery)] : undefined} showRepo={items.length > 1} note={items.length === 1 ? teamLine : undefined} extra={items.length === 1 ? actions : undefined} />)}
+        {items.map((item, i) => <SpecBlock key={item.delivery ? keyOf(item.delivery) : (item.spec?.url ?? i)} agentId={agentId} messageId={messageId} entry={i} item={item} busy={busy} run={run} starting={starting} merging={merging} grilling={grilling} outcome={item.delivery ? outcome[keyOf(item.delivery)] : undefined} showRepo={items.length > 1} note={items.length === 1 ? teamLine : undefined} extra={items.length === 1 ? actions : undefined} />)}
       </div>
       {items.length > 1 && teamLine}
       {items.length > 1 && (
