@@ -45,6 +45,9 @@ const MAX_REPOS: usize = 20;
 const MAX_ASK: usize = 20;
 const MAX_COMPARE: usize = 100;
 const MAX_COMPARE_CALLS: usize = 4;
+/// Past this many GitHub repos (remotes) asked about in one check, the tips still unproven are "Can't confirm": each
+/// costs up to five calls of [`TIMEOUT`] on the user's rate limit, inside Clean's lock.
+const MAX_GITHUB_REPOS: usize = 3;
 /// Past this many ignored files, Clean doesn't offer Delete anyway: the user couldn't read the list.
 const MAX_ANYWAY: usize = 200;
 /// Why a repo whose git folders lead out of where it may be read isn't checked.
@@ -102,6 +105,16 @@ pub async fn tracks(ws: &Path, repo: &Path, folder: &Path) -> Option<bool> {
     Some(!out.is_empty())
 }
 
+/// Whether git ignores `folder` itself (not only files in it), inside the clone or worktree `repo` of workspace `ws`;
+/// None when git can't answer, as for [`tracks`].
+pub async fn ignores(ws: &Path, repo: &Path, folder: &Path) -> Option<bool> {
+    let rel = crate::sys::forward_slashes(folder.strip_prefix(repo).ok()?);
+    let dirs = plain_config(ws, repo).ok()?;
+    let out = git(repo, &dirs, &["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory", "--", &format!(":(literal){rel}")]).await?;
+    let whole = format!("{rel}/");
+    Some(out.split('\0').any(|f| f == whole))
+}
+
 /// The repo's git folders, found by Loft: `dir` (the clone's `.git`, or a worktree's folder in its base clone) and
 /// `common` (the folder with the refs and config: the same, or the base clone's `.git`).
 struct GitDirs {
@@ -135,10 +148,25 @@ pub async fn run(storage: &Path, agent: &str, rel: &str, projects: &[String]) ->
 /// clone, its git folders inside the entry. Safe when every one is (a repo with no commit and no file is); otherwise
 /// each line names its repo, like "projects/demo: 1 commit not pushed (main)".
 pub async fn scratch(storage: &Path, agent: &str, name: &str) -> GitCheck {
-    let entry = match scratch_place(storage, agent, name) {
-        Ok(e) => e,
-        Err(why) => return unknown(why),
-    };
+    match scratch_place(storage, agent, name) {
+        Ok(entry) => repos_check(storage, &entry, name, &format!("scratch/{name}")).await,
+        Err(why) => unknown(why),
+    }
+}
+
+/// The check of a folder at the top of `agent`'s workspace that isn't a repo but holds some (`projects/demo/.git`):
+/// each checked as for a `scratch/` entry, its git folders inside this one.
+pub async fn folder(storage: &Path, agent: &str, name: &str) -> GitCheck {
+    match place(storage, agent, name) {
+        Ok((_, dir)) if dir.join(".git").symlink_metadata().is_err() => repos_check(storage, &dir, name, name).await,
+        Ok(_) => unknown("a git repo itself"),
+        Err(why) => unknown(why),
+    }
+}
+
+/// Each repo in `entry` (`name` in the lines, `shown` where its git folders must be), as for [`scratch`].
+async fn repos_check(storage: &Path, entry: &Path, name: &str, shown: &str) -> GitCheck {
+    let entry = entry.to_path_buf();
     let Some(repos) = repos_in(&entry) else { return unknown("too many git repos in it") };
     let (mut state, mut lines) = ("safe", vec![]);
     for repo in &repos {
@@ -151,7 +179,7 @@ pub async fn scratch(storage: &Path, agent: &str, name: &str) -> GitCheck {
         }
         let at = repo.strip_prefix(&entry).ok().filter(|r| !r.as_os_str().is_empty()).map_or_else(|| name.to_string(), |r| r.to_string_lossy().into_owned());
         let outside = format!("Can't check: {OUTSIDE}");
-        lines.extend(c.lines.into_iter().map(|l| if l == outside { format!("{at}: Can't check: git folder outside scratch/{name}") } else { format!("{at}: {l}") }));
+        lines.extend(c.lines.into_iter().map(|l| if l == outside { format!("{at}: Can't check: git folder outside {shown}") } else { format!("{at}: {l}") }));
     }
     if state == "safe" {
         let n = repos.len();
@@ -410,6 +438,11 @@ async fn on_github(repo: &Path, dirs: &GitDirs, remotes: &[(String, Remote)], fe
         let todo: Vec<String> = tips.iter().filter(|t| !placed.proven.contains(t)).cloned().collect();
         if todo.is_empty() || asked.contains(&slug.as_str()) {
             continue;
+        }
+        if asked.len() == MAX_GITHUB_REPOS {
+            placed.why.push("Too many GitHub remotes to ask about".into());
+            placed.doubt.extend(todo);
+            break;
         }
         asked.push(slug);
         let prs = match github(slug, &prs_query(slug, &todo)).await {
@@ -1572,6 +1605,27 @@ node_modules
         let mut lines: Vec<String> = (0..=MAX_ASK).map(|i| format!("Can't confirm 1 commit is pushed (b{i:02})")).collect();
         lines.push("Too many commits to ask GitHub about".into());
         assert_eq!(c.lines, lines);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn past_a_few_github_repos_the_rest_aren_t_asked_and_their_tips_are_can_t_confirm() {
+        let (storage, loft, _) = github_clone("many1", true);
+        sh(&loft, &["switch", "-q", "--detach"]);
+        commit(&loft, "x.txt");
+        // More GitHub remotes than one check asks; only the last one asked, by name, has the commit.
+        let base = storage.parent().unwrap().join("github.com/octo");
+        let mut last = PathBuf::new();
+        for i in 0..MAX_GITHUB_REPOS {
+            let name = format!("many1-{i}");
+            sh(&base, &["clone", "-q", "--bare", storage.parent().unwrap().join("origin.git").to_str().unwrap(), &format!("{name}.git")]);
+            last = base.join(format!("{name}.git"));
+            FAKE_GITHUB.lock().unwrap().push((format!("octo/{name}"), Some(last.clone())));
+            sh(&loft, &["remote", "add", &format!("r{i}"), last.to_str().unwrap()]);
+        }
+        sh(&loft, &["push", "-q", last.to_str().unwrap(), "HEAD:refs/pull/1/head"]);
+        let c = run(&storage, "a", "loft", &[]).await;
+        assert_eq!(c, GitCheck { state: "unknown", lines: vec!["Can't confirm 1 commit is pushed (detached HEAD)".into(), "Too many GitHub remotes to ask about".into()], ignored: vec![] });
     }
 
     #[cfg(unix)]
