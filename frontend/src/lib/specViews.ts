@@ -75,6 +75,12 @@ export function panelBadge(stage: Stage, d: Parameters<typeof deliveryStateLine>
   return { text: deliveryHeader(line).title, tone, live: line.tone === "running" };
 }
 
+/** The lines under a spec panel's bar for its tickets built elsewhere: how many, then each with why it was skipped. */
+export function elsewhereLines(d: Pick<DeliverySummary, "tickets"> | null): string[] {
+  const xs = d?.tickets.filter((x) => x.state === "elsewhere") ?? [];
+  return xs.length ? [`${xs.length} built elsewhere`, ...xs.map((x) => `#${x.number} ${x.skipped}: it counts as done when it closes.`)] : [];
+}
+
 /** The Delivery's "Needs you" (warn: the user acts) and "Waiting for the Lead" (muted: the Lead acts) lines; none when nobody waits. */
 export function deliveryWaits(d: { waiting_on_you?: number[]; waiting_for_lead?: number[] } | null): { text: string; tone: "warn" | "muted" }[] {
   const list = (ns: number[]) => ns.map((n) => `#${n}`).join(", ");

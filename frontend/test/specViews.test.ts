@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { arrange, badgeText, panelBadge, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
+import { arrange, badgeText, elsewhereLines, panelBadge, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { Task } from "../src/lib/api.ts";
 import { specProgress } from "../src/lib/issueOrder.ts";
 
@@ -247,4 +247,11 @@ test("the spec panel's badge is the stage, and while In Delivery the Delivery ca
   assert.deepEqual(at(del({ state: "settled" })), { text: "Ready to merge", tone: "warn", live: false });
   assert.deepEqual(at(del({ state: "merged" })), { text: "Done", tone: "good", live: false });
   assert.deepEqual(at(null, spec({ state: "closed", status: "cancelled" })), { text: "Dropped", tone: "muted", live: false });
+});
+
+test("the spec panel says how many tickets were built elsewhere, and why each was skipped", () => {
+  const d = del({ tickets: [{ number: 4, title: "a", state: "closed", skipped: "" }, { number: 5, title: "b", state: "elsewhere", skipped: "built on its own branch" }, { number: 6, title: "c", state: "elsewhere", skipped: "in another spec" }] });
+  assert.deepEqual(elsewhereLines(d), ["2 built elsewhere", "#5 built on its own branch: it counts as done when it closes.", "#6 in another spec: it counts as done when it closes."]);
+  assert.deepEqual(elsewhereLines(del({ tickets: [{ number: 4, title: "a", state: "open", skipped: "" }] })), []);
+  assert.deepEqual(elsewhereLines(null), []);
 });

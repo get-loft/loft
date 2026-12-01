@@ -4,7 +4,7 @@ import { api, type Agent, type Task } from "../lib/api";
 import { cx } from "../lib/format";
 import { Sticker } from "../components/Sticker";
 import { specProgress } from "../lib/issueOrder";
-import { badgeText, deliveryWaits, deliveryOf, panelBadge, stageOf, ticketState, ticketsOf, waitsForYou, type DeliverySummary, type Stage } from "../lib/specViews";
+import { badgeText, deliveryWaits, deliveryOf, elsewhereLines, panelBadge, stageOf, ticketState, ticketsOf, waitsForYou, type DeliverySummary, type Stage } from "../lib/specViews";
 import { barSegments, deliveryHeader, deliveryStateLine, ticketRows, type Segment } from "../lib/deliveryState";
 import { isDeliverableSpec } from "../lib/standaloneTicket";
 import { startDeliveryLabel } from "../lib/startDelivery";
@@ -125,6 +125,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
   // Paused or stalled, the tickets in play don't move.
   const still = ["paused", "stalled"].includes(d?.state_line?.tone ?? d?.state ?? "");
   const who = new Map(ticketRows(d).map((r) => [r.ticket.number, r.who]));
+  const elsewhere = elsewhereLines(d);
   const rows = own.map((x, i) => ({ x, who: d?.tickets[i] ? who.get(d.tickets[i].number) ?? null : null }));
   return (
     <section className="panel @container grid min-w-0 gap-3.5 p-4" aria-label="Delivery">
@@ -163,6 +164,11 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
             {segments.map((x, i) => <i key={i} className={cx("flex-1 rounded-full", still && x === "active" ? "bg-fg-3" : SEGMENT[x])} />)}
           </div>
           <span className="shrink-0 font-mono text-[10.5px] text-fg-2">{p?.done ?? 0}/{segments.length}</span>
+        </div>
+      )}
+      {elsewhere.length > 0 && (
+        <div className="-mt-1.5 grid gap-0.5 text-[12px] text-fg-3" data-delivery-elsewhere>
+          {elsewhere.map((l) => <div key={l}>{l}</div>)}
         </div>
       )}
       {rows.length > 0 && (
