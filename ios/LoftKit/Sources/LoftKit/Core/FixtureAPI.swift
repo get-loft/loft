@@ -296,6 +296,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             // The Orchestrator's last word is a question: suggested replies show under it.
             msgs["orch"]?.append(m(20, "orch", "assistant", "text", "Tests are green on the settings PR. Should I merge it now or wait for QA?", 1))
         }
+        if args.contains("-fixture-issue-links") {
+            // Loft issue links (#798): a spec waiting for its Delivery (with `-fixture-specs`), a ticket, and one that doesn't exist.
+            msgs["orch"]?.append(m(22, "orch", "assistant", "text",
+                                   "Published [Offline mode](/issues/s2) and its first ticket [Implement backend endpoints](/issues/t2). [This one](/issues/gone) was dropped.", 1))
+        }
         if args.contains("-fixture-long-chat") {
             // The Backend Agent's chat is longer than a page: "Load earlier messages" is far above its newest reply
             // (and, with `-fixture-risky-permission`, the approval card in its chat). A run of tool calls straddles
