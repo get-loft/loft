@@ -92,6 +92,14 @@ test("a link to /issues/<id> on another host is not a Loft issue's", () => {
   assert.deepEqual(issueIds("see https://redmine.example.com/issues/t1 and [x](https://redmine.example.com/issues/t2)", "my-mac.ts.net"), []);
 });
 
+test("a link with a malformed escape is no Loft issue's, and its message still renders", async () => {
+  for (const bad of ["/issues/%ff", "/issues/100%", "http://localhost/issues/100%"]) assert.equal(issueIdFrom(bad, "h"), undefined, bad);
+  assert.deepEqual(issueIds("[x](/issues/100%) and http://localhost/issues/%ff", "h"), []);
+  const { div, unmount } = await message("See [x](/issues/%ff) and plain http://localhost/issues/100% done");
+  assert.ok(div.textContent!.includes("See x and plain"), div.innerHTML);
+  unmount();
+});
+
 test("a spec waiting for its Delivery shows its fields and Start delivery, which starts it", async () => {
   started = false;
   const { div, unmount } = await message("Start [Loft issue links](/issues/spec-1) when you can.");

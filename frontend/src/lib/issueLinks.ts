@@ -20,7 +20,13 @@ export function issueIdFrom(href: string | undefined, here = globalThis.location
     }
   } else if (!href.startsWith("/")) return undefined;
   const parts = path.split(/[?#]/)[0].split("/").filter(Boolean);
-  return parts.length === 2 && parts[0] === "issues" ? decodeURIComponent(parts[1]) : undefined;
+  if (parts.length !== 2 || parts[0] !== "issues") return undefined;
+  // A malformed escape ("/issues/100%") isn't an issue's link: it stays a plain one.
+  try {
+    return decodeURIComponent(parts[1]);
+  } catch {
+    return undefined;
+  }
 }
 
 /** The Loft issues a message's text links to, in order and once each: Markdown link targets and bare URLs. */
