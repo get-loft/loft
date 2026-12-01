@@ -1,7 +1,7 @@
 // Run with `pnpm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { afterCheck, anywayFiles, statusTone, unticksAfter, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, gitCheckText, oneLine } from "../src/lib/format.ts";
+import { afterSafeCheck, anywayFiles, statusTone, unticksAfter, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, gitCheckText, oneLine } from "../src/lib/clean.ts";
 
 const item = (o: Partial<{ label: string; blocked: string; opens: boolean; ticked: boolean; to_check: boolean; path: string; doubt: boolean; ignored: string[] }> = {}) => ({
   agent: "a", path: "/s/a/loft", rel: "loft", name: "loft", kind: "clone" as const, bytes: 1, changed: "", command: "rm -rf /s/a/loft",
@@ -41,7 +41,7 @@ test("a check reads as its sign and lines", () => {
 });
 
 test("status says Working, why a row is locked, or Deletable", async () => {
-  const { cleanStatus, cleanType } = await import("../src/lib/format.ts");
+  const { cleanStatus, cleanType } = await import("../src/lib/clean.ts");
   assert.deepEqual(cleanStatus(item({ blocked: "Working" }), 0), { text: "Working", locked: true });
   assert.deepEqual(cleanStatus(item({ blocked: "symlink" }), 0), { text: "Locked: symlink", locked: true });
   assert.deepEqual(cleanStatus(item({ opens: true, note: "Clean, all pushed: safe to delete" }), 0), { text: "Deletable", locked: false }, "a main clone git says is safe");
@@ -56,7 +56,7 @@ test("status says Working, why a row is locked, or Deletable", async () => {
 });
 
 test("the table sorts by size, agent or last change, either way", async () => {
-  const { sortClean } = await import("../src/lib/format.ts");
+  const { sortClean } = await import("../src/lib/clean.ts");
   const a = { ...item(), agent: "b", name: "x", bytes: 5, changed: "2026-01-02T00:00:00Z" };
   const b = { ...item(), agent: "a", name: "y", bytes: 9, changed: "2026-01-01T00:00:00Z" };
   const c = { ...item(), agent: "a", name: "z", bytes: 1, changed: "2026-01-03T00:00:00Z" };
@@ -68,7 +68,7 @@ test("the table sorts by size, agent or last change, either way", async () => {
 });
 
 test("an empty or invalid last change sorts as the oldest, not as NaN", async () => {
-  const { sortClean } = await import("../src/lib/format.ts");
+  const { sortClean } = await import("../src/lib/clean.ts");
   const at = (name: string, changed: string) => ({ ...item(), name, bytes: 1, changed });
   const rows = [at("a", "2026-01-02T00:00:00Z"), at("b", ""), at("c", "not a date"), at("d", "2026-01-01T00:00:00Z")];
   const names = (desc: boolean) => sortClean(rows, { by: "changed", desc }, (id) => id).map((i) => i.name).join("");
@@ -77,7 +77,7 @@ test("an empty or invalid last change sorts as the oldest, not as NaN", async ()
 });
 
 test("a locked reason splits into its lines, and the filters keep one agent, one type, or what can be ticked", async () => {
-  const { reasonLines, filterClean } = await import("../src/lib/format.ts");
+  const { reasonLines, filterClean } = await import("../src/lib/clean.ts");
   assert.deepEqual(reasonLines("2 commits not pushed (main) · Stashed changes · Uncommitted changes (3 files)"), ["2 commits not pushed (main)", "Stashed changes", "Uncommitted changes (3 files)"]);
   assert.deepEqual(reasonLines(""), []);
   const a = { ...item(), agent: "a", name: "x" };
@@ -194,13 +194,13 @@ test("a main clone found safe becomes selectable and tickable; before, or when u
   const safe = { state: "safe" as const, lines: [] };
   assert.equal(cleanState(main, 0, safe).locked, true, "kept until checked");
   assert.equal(selectable([main], new Map([[main.path, safe]])).length, 0);
-  const after = afterCheck(main, safe);
+  const after = afterSafeCheck(main, safe);
   assert.equal(cleanState(after, 0, safe).locked, false);
   assert.equal(cleanState(after, 0, safe).text, "Deletable · checked");
   assert.deepEqual(selectable([after], new Map([[main.path, safe]])).map((i) => i.path), [main.path]);
-  assert.equal(afterCheck(main, { state: "unsafe", lines: [] }), main);
-  assert.equal(afterCheck(main, null), main);
-  assert.equal(afterCheck(main), main);
+  assert.equal(afterSafeCheck(main, { state: "unsafe", lines: [] }), main);
+  assert.equal(afterSafeCheck(main, null), main);
+  assert.equal(afterSafeCheck(main), main);
 });
 
 test("a safe check result leaves the user's tick alone; only another result unticks; Status is warn, neutral or good", () => {
