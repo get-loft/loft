@@ -5,6 +5,7 @@ import { api, type IssueDelivery, type Task } from "../../lib/api";
 import { useTasks } from "../../hooks/lists";
 import { issueIds } from "../../lib/issueLinks";
 import { isDeliverableSpec } from "../../lib/standaloneTicket";
+import { isSpec, specProgress } from "../../lib/issueOrder";
 import { startDeliveryLabel } from "../../lib/startDelivery";
 import { taskStatus, toneText } from "../../lib/taskStatus";
 import { useAction } from "../../lib/useAction";
@@ -13,8 +14,6 @@ import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
 import { StartWarning } from "../../components/StartWarning";
 import { TaskStatus } from "../../components/TaskStatus";
-
-const isSpec = (t: Task) => t.labels.some((l) => l.toLowerCase() === "spec");
 
 /** The cards for the Loft issues `text` links to (`/issues/<id>`); a link to an issue Loft doesn't list gets none. */
 export function MessageIssues({ text, className }: { text: string; className?: string }) {
@@ -40,7 +39,8 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
   useEffect(() => {
     if (deliverable) api.issueDelivery(t.id).then(setD).catch(() => setD(null));
   }, [t.id, deliverable]);
-  const count = spec ? t.github?.sub_total ?? all.filter((x) => x.parent_id === t.id).length : 0;
+  // As the issue page and the Specs list count them: the Delivery's tickets, else GitHub's sub-issues, else its Loft children.
+  const count = spec ? d?.tickets?.length || specProgress(t, all)?.total || 0 : 0;
   const parent = !spec && t.parent_id ? all.find((x) => x.id === t.parent_id) : undefined;
   const relation = spec ? (count ? `${count} ticket${count === 1 ? "" : "s"}` : null) : parent ? `Part of ${parent.title}` : null;
   const facts = [t.project || null, relation].filter(Boolean).join(" · ");

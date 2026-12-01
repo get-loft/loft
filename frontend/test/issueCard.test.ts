@@ -18,13 +18,20 @@ const task = (id: string, o: object) => ({
 });
 const SPEC = task("spec-1", { title: "Loft issue links", labels: ["spec"], github: { repo: "octo/loft", number: 798, url: "", state: "open", updated_at: "", sub_total: 4 } });
 const TICKET = task("tick-1", { title: "Issue cards on the web", labels: ["ticket"], parent_id: "spec-1", status: "in_progress" });
+// A spec GitHub reports no sub-issues for yet (just published), whose planned Delivery has 3 tickets.
+const FRESH = task("spec-2", { title: "Offline mode", labels: ["spec"], github: { repo: "octo/loft", number: 10, url: "", state: "open", updated_at: "", sub_total: 0 } });
+const planned = (n: number) => ({ number: n, title: `t${n}`, state: "open", skipped: "" });
+// A Loft-only spec: two open tickets and a cancelled one.
+const LOCAL = task("spec-3", { title: "Local spec", labels: ["spec"] });
+const KIDS = ["a", "b", "c"].map((k, i) => task(`kid-${k}`, { labels: ["ticket"], parent_id: "spec-3", status: i === 2 ? "cancelled" : "todo" }));
 
 let calls: { method: string; url: string }[] = [];
 let started = false;
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   const method = init?.method ?? "GET";
   calls.push({ method, url });
-  const body = url.endsWith("/api/issues") ? [SPEC, TICKET]
+  const body = url.endsWith("/api/issues") ? [SPEC, TICKET, FRESH, LOCAL, ...KIDS]
+    : url.endsWith("/spec-2/delivery") ? { state: "planned", started: false, tickets: [planned(11), planned(12), planned(13)] }
     : url.endsWith("/spec-1/start-delivery") ? ((started = true), { ok: true, duplicate: false, ticket: 801, state: "running", started: true })
     : url.endsWith("/spec-1/delivery") ? (started ? { state: "running", started: true } : null)
     : {};
@@ -65,12 +72,24 @@ async function message(text: string) {
   return { div, unmount: () => act(() => root.unmount()) };
 }
 
-test("a link is a Loft issue's when its path is /issues/<id>, relative or a full Loft URL", () => {
-  assert.equal(issueIdFrom("/issues/spec-1"), "spec-1");
-  assert.equal(issueIdFrom("http://my-mac.ts.net:4000/issues/t1?x=1"), "t1");
-  assert.equal(issueIdFrom("https://github.com/octo/loft/issues/42"), undefined);
-  for (const no of ["/issues/t1/comments", "/issues/", "loft://issues/t1", "issues/t1", "/agents/dev"]) assert.equal(issueIdFrom(no), undefined, no);
-  assert.deepEqual(issueIds("[a](/issues/t2) see https://x.ts.net/issues/t1 and [b](/issues/t2) /issues/t9 in plain text"), ["t2", "t1"]);
+test("a link is a Loft issue's when its path is /issues/<id>, relative or a full URL on this Loft's host", () => {
+  const here = "my-mac.ts.net";
+  assert.equal(issueIdFrom("/issues/spec-1", here), "spec-1");
+  assert.equal(issueIdFrom("http://my-mac.ts.net:4000/issues/t1?x=1", here), "t1");
+  assert.equal(issueIdFrom("http://MY-MAC.ts.net/issues/t1", here), "t1");
+  assert.equal(issueIdFrom("http://127.0.0.1:7420/issues/t1", here), "t1", "a loopback link, which the chat points at this host");
+  assert.equal(issueIdFrom("http://localhost/issues/t1", here), "t1");
+  assert.equal(issueIdFrom("https://github.com/octo/loft/issues/42", here), undefined);
+  for (const no of ["/issues/t1/comments", "/issues/", "loft://issues/t1", "issues/t1", "/agents/dev"]) assert.equal(issueIdFrom(no, here), undefined, no);
+  assert.deepEqual(issueIds("[a](/issues/t2) see https://my-mac.ts.net/issues/t1 and [b](/issues/t2) /issues/t9 in plain text", here), ["t2", "t1"]);
+  // The page's own host is the default.
+  assert.equal(issueIdFrom("http://localhost:4000/issues/t1"), "t1");
+});
+
+test("a link to /issues/<id> on another host is not a Loft issue's", () => {
+  assert.equal(issueIdFrom("https://redmine.example.com/issues/t1", "my-mac.ts.net"), undefined);
+  assert.equal(issueIdFrom("https://my-mac.ts.net.evil.com/issues/t1", "my-mac.ts.net"), undefined);
+  assert.deepEqual(issueIds("see https://redmine.example.com/issues/t1 and [x](https://redmine.example.com/issues/t2)", "my-mac.ts.net"), []);
 });
 
 test("a spec waiting for its Delivery shows its fields and Start delivery, which starts it", async () => {
@@ -85,6 +104,14 @@ test("a spec waiting for its Delivery shows its fields and Start delivery, which
   await settle();
   assert.ok(calls.some((c) => c.method === "POST" && c.url.endsWith("/issues/spec-1/start-delivery")), JSON.stringify(calls));
   assert.ok(![...card.querySelectorAll("button")].some((b) => b.textContent === "Start delivery"), "gone once it started");
+  unmount();
+});
+
+test("a spec's card counts its tickets as the issue page does: the Delivery's, else GitHub's, else its open Loft children", async () => {
+  const { div, unmount } = await message("See [a](/issues/spec-2) and [b](/issues/spec-3).");
+  const text = (id: string) => div.querySelector(`[data-issue-card="${id}"]`)?.textContent ?? "";
+  assert.ok(text("spec-2").includes("loft · 3 tickets"), text("spec-2"));
+  assert.ok(text("spec-3").includes("2 tickets"), text("spec-3"));
   unmount();
 });
 

@@ -1,14 +1,20 @@
-/** Loft issue links (#798): `/issues/<id>`, the issue's page in Loft, relative or as a full Loft URL ending in it.
- *  A GitHub issue link (`/<owner>/<repo>/issues/<n>`) is not one. Mirrors LoftKit's `IssueLink`. */
+/** Loft issue links (#798): `/issues/<id>`, the issue's page in Loft, relative or as a full URL on this Loft's host
+ *  (or a loopback one, which the chat points at this host). A GitHub issue link (`/<owner>/<repo>/issues/<n>`) or one
+ *  on another host is not one. Mirrors LoftKit's `IssueLink`. */
 
-/** The Loft issue a link points to, or undefined. */
-export function issueIdFrom(href: string | undefined): string | undefined {
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "0.0.0.0", "[::1]"]);
+
+/** The Loft issue a link points to, or undefined. `here`: the host serving this Loft. */
+export function issueIdFrom(href: string | undefined, here = globalThis.location?.hostname ?? ""): string | undefined {
   if (!href) return undefined;
   let path = href;
   if (/^[a-z][a-z0-9+.-]*:/i.test(href)) {
     if (!/^https?:\/\//i.test(href)) return undefined;
     try {
-      path = new URL(href).pathname;
+      const url = new URL(href);
+      const host = url.hostname.toLowerCase();
+      if (host !== here.toLowerCase() && !LOOPBACK.has(host)) return undefined;
+      path = url.pathname;
     } catch {
       return undefined;
     }
@@ -18,10 +24,10 @@ export function issueIdFrom(href: string | undefined): string | undefined {
 }
 
 /** The Loft issues a message's text links to, in order and once each: Markdown link targets and bare URLs. */
-export function issueIds(text: string): string[] {
+export function issueIds(text: string, here = globalThis.location?.hostname ?? ""): string[] {
   const ids: string[] = [];
   for (const m of text.matchAll(/\]\(([^)\s]+)\)|(https?:\/\/[^\s)\]>]+)/g)) {
-    const id = issueIdFrom(m[1] ?? m[2]);
+    const id = issueIdFrom(m[1] ?? m[2], here);
     if (id && !ids.includes(id)) ids.push(id);
   }
   return ids;
