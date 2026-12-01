@@ -7,6 +7,7 @@ import { cx } from "../../lib/format";
 import { NOTE_DRAFT, clearAnswerDrafts } from "../../lib/draft";
 import { AttachmentTile } from "../../components/AttachmentTile";
 import { questionAnchor } from "../../lib/interview";
+import { chipChosen, tapChip } from "../../lib/optionChips";
 import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
 import { useAction } from "../../lib/useAction";
@@ -78,8 +79,8 @@ export function GrillRound({ m, agentId, session }: { m: Message; agentId: strin
   );
 }
 
-/** One question of the open round: the recommendation with Accept or Decide for me, and a field for any
- * other answer, saved as a decision or as a comment to discuss. */
+/** One question of the open round: the recommendation with Accept or Decide for me, chips for its options, and a
+ * field for any other answer, saved as a decision or as a comment to discuss. */
 type Doing = "accept" | "decide" | "save" | "discuss";
 
 export function QuestionCard({ n, q, agentId, sessionId, round }: { n: number; q: GrillQuestion; agentId: string; sessionId: string; round: number }) {
@@ -158,6 +159,28 @@ export function QuestionCard({ n, q, agentId, sessionId, round }: { n: number; q
           </ActionButton>
         )}
       </div>
+      {(q.options ?? []).length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label={`Options for question ${n}`}>
+          {q.options.map((o) => {
+            const on = chipChosen(draft, o, q.kind, q.options);
+            return (
+              <button
+                key={o}
+                type="button"
+                aria-pressed={on}
+                onClick={() => setDraft(tapChip(draft, o, q.kind, q.options))}
+                title={q.kind === "multi_choice" ? "Adds or removes this option in your answer" : "Puts this answer in the field"}
+                className={cx(
+                  "rounded-xl border px-3 py-1.5 text-left text-[13px] transition-colors",
+                  on ? "border-accent/50 bg-accent/10 text-accent" : "border-line-strong bg-ink-800 text-fg-2 hover:border-white/20 hover:text-fg",
+                )}
+              >
+                {o}
+              </button>
+            );
+          })}
+        </div>
+      )}
       {attachments.length > 0 && (
         <div className="mt-2 flex flex-wrap gap-2">
           {attachments.map((a) => <AttachmentTile key={a.key} a={a} onRemove={() => removeImage(a.key)} onMissing={() => removeImage(a.key)} />)}
