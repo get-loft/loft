@@ -15,6 +15,7 @@ use crate::api::{ApiError, ApiResult};
 use crate::db::Agent;
 use crate::grill::NewProject;
 use crate::state::AppState;
+use crate::sys::Canonical;
 
 const MAX_NAME: usize = 100;
 const MAX_IDEA: usize = 500;
@@ -117,9 +118,9 @@ fn pick_lead(state: &AppState, id: Option<&str>) -> Result<Agent, ApiError> {
 /// Makes the empty folder for `name` (fixed and checked), refusing one outside the projects folder.
 fn make_dir(state: &AppState, name: &str) -> Result<PathBuf, ApiError> {
     let root = state.settings.boot().projects_dir.clone();
-    let root = root.canonicalize().map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("the projects folder {} can't be read ({e})", root.display())))?;
+    let root = root.canonical().map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("the projects folder {} can't be read ({e})", root.display())))?;
     let dir = root.join(name);
-    let workspaces = state.cfg.storage_dir.canonicalize().unwrap_or_else(|_| state.cfg.storage_dir.clone());
+    let workspaces = state.cfg.storage_dir.canonical().unwrap_or_else(|_| state.cfg.storage_dir.clone());
     if dir.parent() != Some(root.as_path()) || dir.starts_with(&workspaces) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "That name points outside the projects folder.".into()));
     }
