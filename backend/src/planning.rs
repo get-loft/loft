@@ -34,6 +34,9 @@ const LABELS: &[(&str, &str, &str)] = &[
     ("ready-for-agent", "0e8a16", "A ticket an agent can pick up"),
 ];
 
+/// The label of a UI ticket, created on a repo the first time one goes there.
+const UI_LABEL: (&str, &str, &str) = ("ui", "c5def5", "A ticket that changes the UI");
+
 const MAX_TITLE: usize = 200;
 const MAX_TICKETS: usize = 50;
 
@@ -50,7 +53,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["title", "body"] }
     }), json!({
         "name": "publish_tickets",
-        "description": "Publish tickets as GitHub issues, each on its project's repo (the spec's unless the ticket names another), only after the user approved the breakdown. Loft creates them blockers first as sub-issues of the spec, labelled `ready-for-agent` and assigned to the user, and links each blocker as a GitHub issue dependency. Under a spec with a spec PR, Loft adds a \"## Branch\" section to each ticket naming the spec branch and the spec PR. When the project has no GitHub repo they become Loft issues under the spec instead, with the blockers as dependencies, and nothing goes to GitHub. Without `spec` it publishes one standalone ticket. Calling it again with the same tickets skips what is already published, so a retry after a failure is safe.",
+        "description": "Publish tickets as GitHub issues, each on its project's repo (the spec's unless the ticket names another), only after the user approved the breakdown. Loft creates them blockers first as sub-issues of the spec, labelled `ready-for-agent` (plus `ui` for a ticket marked `ui`) and assigned to the user, and links each blocker as a GitHub issue dependency. Under a spec with a spec PR, Loft adds a \"## Branch\" section to each ticket naming the spec branch and the spec PR. When the project has no GitHub repo they become Loft issues under the spec instead, with the blockers as dependencies, and nothing goes to GitHub. Without `spec` it publishes one standalone ticket. Calling it again with the same tickets skips what is already published, so a retry after a failure is safe.",
         "inputSchema": { "type": "object", "properties": {
             "spec": { "type": ["integer", "string"], "description": "The spec from publish_spec: its GitHub issue number, or its Loft issue id when the plan is kept in Loft. Leave it out only for a single standalone ticket." },
             "project": { "type": "string", "description": "When you work in several projects: the spec's project. Defaults to your starred main project." },
@@ -58,6 +61,7 @@ pub fn mcp_tools() -> Vec<Value> {
                 "title": { "type": "string", "description": "What the slice delivers, in a few words." },
                 "body": { "type": "string", "description": "The ticket in Markdown, following the ticket template." },
                 "project": { "type": "string", "description": "The project whose repo gets this ticket, one of yours: its Repo line. Defaults to the spec's project. On GitHub it stays a sub-issue of the spec and keeps its blockers across repos." },
+                "ui": { "type": "boolean", "description": "True when the ticket changes the UI (screens, components, states or copy users see): Loft labels it `ui`, and only UI tickets get the Designer's UI grill and review. Leave it out otherwise." },
                 "repo": { "type": "string", "description": "Only for a plan kept in Loft whose project folder holds several repos: the repo inside it this ticket changes, as its subfolder (`api`). Its Delivery branches and merges there. Leave it out otherwise." },
                 "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "What must land before this one: the title of a ticket in this list, or a blocker outside it written `owner/repo#n` (a ticket of another spec or repo, say one of the API that a UI ticket needs). Loft links it as a GitHub dependency and the Delivery waits until it closes. Publish the spec with the blockers first, so you have their numbers. Never guess a blocker: name only what the ticket needs, and the breakdown round lets the user confirm it." }
             }, "required": ["title", "body"] } }
@@ -341,7 +345,7 @@ mod in_loft {
                 Some(s) => (s.clone(), false),
                 None => {
                     let made = make(state, me, json!({
-                        "title": t.title, "description": t.body, "labels": ["ready-for-agent"], "project": t.home.project.trim(), "status": "ready",
+                        "title": t.title, "description": t.body, "labels": t.labels(), "project": t.home.project.trim(), "status": "ready",
                         "parent_id": spec.as_ref().map(|s| s.id.clone()), "depends_on": blockers,
                     }))?;
                     fresh += 1;
@@ -357,7 +361,7 @@ mod in_loft {
             let by = if by.is_empty() { String::new() } else { format!(", blocked by {}", by.join(", ")) };
             let was = if new { "" } else { ", already saved" };
             let at = if t.repo.is_empty() { String::new() } else { format!(", in `{}`", t.repo) };
-            lines.push(format!("- {} (Loft issue {}){at}{by}{was}", t.title, made.id));
+            lines.push(format!("- {} (Loft issue {}){at}{}{by}{was}", t.title, made.id, t.marked()));
             ids[i] = Some(made.id);
         }
         let head = match &spec {
@@ -859,6 +863,8 @@ struct Ticket {
     external: Vec<(String, i64)>,
     /// In a plan kept in Loft in a folder of several repos: the repo inside it the ticket changes.
     repo: String,
+    /// A UI ticket, labelled `ui` besides `ready-for-agent`.
+    ui: bool,
     /// The planner as if the ticket's project were its only one: the `project` the ticket names, one of
     /// the planner's own (`all`), else the spec's (`me`).
     home: Agent,
@@ -908,9 +914,22 @@ fn tickets_in(all: &Agent, me: &Agent, args: &Value) -> Result<Vec<Ticket>, Stri
             }
         }
         let repo = t["repo"].as_str().map(str::trim).unwrap_or("").trim_matches('/').to_string();
-        out.push(Ticket { title, body, blocked_by, external, repo, home });
+        let ui = t["ui"].as_bool().unwrap_or(false);
+        out.push(Ticket { title, body, blocked_by, external, repo, ui, home });
     }
     Ok(out)
+}
+
+impl Ticket {
+    /// The labels it's published with.
+    fn labels(&self) -> Vec<&'static str> {
+        if self.ui { vec!["ready-for-agent", UI_LABEL.0] } else { vec!["ready-for-agent"] }
+    }
+
+    /// How the result marks a UI ticket.
+    fn marked(&self) -> &'static str {
+        if self.ui { ", labelled `ui`" } else { "" }
+    }
 }
 
 /// `owner/repo#n`, the way a blocker outside these tickets is named.
@@ -1034,6 +1053,10 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
             labelled.push(s);
         }
     }
+    for (i, _) in ts.iter().enumerate().filter(|(_, t)| t.ui) {
+        let (name, color, description) = UI_LABEL;
+        ensure_label(state, &slugs[i], name, color, description).await.map_err(|e| format!("Nothing new was published: {e}."))?;
+    }
     // What GitHub already has: the spec's sub-issues (from any repo), or the open tickets for a standalone
     // one. A ticket created before but never recorded (the reply was lost) is adopted, not published twice.
     let listed = match spec {
@@ -1088,7 +1111,7 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
                 Some(b) if repo == slug => with_branch(&t.body, b),
                 _ => t.body.clone(),
             };
-            let v = crate::github::request(state, reqwest::Method::POST, &format!("/repos/{repo}/issues"), Some(json!({ "title": t.title, "body": body, "labels": ["ready-for-agent"], "assignees": [login] })))
+            let v = crate::github::request(state, reqwest::Method::POST, &format!("/repos/{repo}/issues"), Some(json!({ "title": t.title, "body": body, "labels": t.labels(), "assignees": [login] })))
                 .await
                 .map_err(|e| format!("GitHub rejected the ticket \"{}\" on {repo}: {e}. {retry}", t.title))?;
             let (Some(n), Some(id)) = (v["number"].as_i64(), v["id"].as_i64()) else {
@@ -1162,7 +1185,7 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
         made[i] = Some((repo.to_string(), n, id));
         let by = if blockers.is_empty() { String::new() } else { format!(", blocked by {}", blockers.join(", ")) };
         let was = if new { "" } else { ", already published" };
-        lines.push(format!("- {} {}{by}{was}: https://github.com/{repo}/issues/{n}", shown(repo, n), t.title));
+        lines.push(format!("- {} {}{}{by}{was}: https://github.com/{repo}/issues/{n}", shown(repo, n), t.title, t.marked()));
     }
     loft_issues_for(state, me, &slug, spec, &ts, &order, &made, &created).await;
     let head = match (spec, ts.len()) {
@@ -2286,6 +2309,76 @@ pub(crate) mod tests {
         let Json(v) = crate::tasks::update(State(st.clone()), Path(store.id.clone()), Json(json!({ "agent_id": dev.id }))).await.unwrap();
         assert_eq!(v["agent_id"], json!(dev.id));
         assert_eq!(fake.seen("/repos/").iter().filter(|r| r.method != "GET").count(), writes_before);
+    }
+
+    #[tokio::test]
+    async fn a_ui_ticket_is_labelled_ui_on_github_and_as_a_loft_issue() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/tickets-ui";
+        let a = planner_on(&st, "tickets-ui", Some("https://github.com/octo/tickets-ui"));
+        repo(&fake, slug, &["spec", "ready-for-agent"], 0);
+        let screen = || {
+            let mut v = created(slug, 42, "Screen", "ready-for-agent");
+            v["labels"] = json!([{ "name": "ready-for-agent" }, { "name": "ui" }]);
+            v
+        };
+        fake.in_turn("POST", &format!("/repos/{slug}/issues"), vec![(201, created(slug, 41, "Store", "ready-for-agent")), (201, screen())]);
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, created(slug, 40, "Offline mode", "spec"));
+        fake.route("GET", &format!("/repos/{slug}/issues/40/sub_issues"), 200, json!([]));
+        fake.route("POST", &format!("/repos/{slug}/issues/40/sub_issues"), 201, json!({}));
+        fake.route("POST", &format!("/repos/{slug}/issues/42/dependencies/blocked_by"), 201, json!({}));
+        let mut ui = ticket("Screen", &["Store"]);
+        ui["ui"] = json!(true);
+        let tickets = vec![ui, ticket("Store", &[])];
+
+        let out = publish_tickets(&st, &a, Some(40), tickets.clone()).await.unwrap();
+        assert_eq!(out, "Published 2 tickets as sub-issues of spec #40, blockers first, labelled `ready-for-agent` and assigned to octo-me:\n\
+            - #41 Store: https://github.com/octo/tickets-ui/issues/41\n\
+            - #42 Screen, labelled `ui`, blocked by #41: https://github.com/octo/tickets-ui/issues/42");
+        // Only the UI ticket carries `ui`, and the repo gets the label once.
+        let labels: Vec<Value> = posts(&fake, slug, "issues").iter().map(|i| i["labels"].clone()).collect();
+        assert_eq!(labels, [json!(["ready-for-agent"]), json!(["ready-for-agent", "ui"])]);
+        assert_eq!(posts(&fake, slug, "labels").iter().filter(|l| l["name"] == "ui").count(), 1);
+        let by = |n: i64| st.db.list_tasks().unwrap().into_iter().find(|t| t.github.as_ref().is_some_and(|g| g.number == n)).unwrap();
+        assert_eq!((by(41).labels, by(42).labels), (vec!["ready-for-agent".to_string()], vec!["ready-for-agent".to_string(), "ui".to_string()]));
+
+        // The same tickets again: nothing created twice.
+        fake.route("GET", &format!("/repos/{slug}/issues/40/sub_issues"), 200, json!([created(slug, 41, "Store", "ready-for-agent"), screen()]));
+        let again = publish_tickets(&st, &a, Some(40), tickets).await.unwrap();
+        assert!(again.contains("Nothing new was created") && again.matches(", already published").count() == 2, "{again}");
+        assert_eq!((posts(&fake, slug, "issues").len(), st.db.list_tasks().unwrap().len()), (2, 3));
+    }
+
+    #[tokio::test]
+    async fn a_ui_ticket_kept_in_loft_is_labelled_ui() {
+        let st = state();
+        let fake = own_fake(&st);
+        let a = planner_on(&st, "plan-ui", None);
+        publish(&st, &a, "Offline mode").await.unwrap();
+        let spec = st.db.list_tasks().unwrap().into_iter().find(|t| t.labels == ["spec"]).unwrap();
+        let mut ui = ticket("Screen", &["Store"]);
+        ui["ui"] = json!(true);
+        let tickets = json!([ui, ticket("Store", &[])]);
+
+        let out = mcp_call(&st, &a, "publish_tickets", &json!({ "spec": spec.id, "tickets": tickets })).await.unwrap().unwrap();
+        assert!(out.contains("- Screen (Loft issue ") && out.contains(", labelled `ui`, blocked by \"Store\""), "{out}");
+        let by = |title: &str| st.db.list_tasks().unwrap().into_iter().find(|t| t.title == title).unwrap();
+        assert_eq!((by("Store").labels, by("Screen").labels), (vec!["ready-for-agent".to_string()], vec!["ready-for-agent".to_string(), "ui".to_string()]));
+
+        let again = mcp_call(&st, &a, "publish_tickets", &json!({ "spec": spec.id, "tickets": tickets })).await.unwrap().unwrap();
+        assert!(again.contains("Nothing new was created"), "{again}");
+        assert_eq!(st.db.list_tasks().unwrap().len(), 3);
+        assert!(fake.seen("/").is_empty(), "no GitHub request at all");
+    }
+
+    #[test]
+    fn the_planning_instructions_ask_the_lead_to_mark_ui_tickets() {
+        assert!(crate::grill::TICKETS.contains("Mark each one with `ui: true`"));
+        assert!(crate::grill::brief().contains("whether it's a UI ticket"));
+        let tools = mcp_tools();
+        let publish = tools.iter().find(|t| t["name"] == "publish_tickets").unwrap();
+        assert_eq!(publish["inputSchema"]["properties"]["tickets"]["items"]["properties"]["ui"]["type"], "boolean");
     }
 
     #[tokio::test]
