@@ -40,7 +40,6 @@ struct CleanSheet: View {
     @State private var stoppingId: String?
     /// Bumped by each load, so the checks run again even when the reloaded list is the same.
     @State private var loads = 0
-    /// Every item listed so far, opened folders' included, and those ticked.
     /// What Delete selected removes: the ticked rows shown, never a folder under a parent closed since.
     private var chosen: [CleanItem] { CleanItem.chosen(shown: items ?? [], inside: inside, ticked: ticked) }
 
@@ -216,7 +215,8 @@ struct CleanSheet: View {
                     .accessibilityIdentifier("status-\(i.rel)")
                 if !i.status.locked && !i.label.isEmpty { Text(i.label).font(.caption).foregroundStyle(.secondary) }
                 if on && !i.warning.isEmpty && checks[i.path] == nil { Text(i.warning).font(.caption).foregroundStyle(Theme.attentionInk) }
-                if i.canCheck { checkLine(i) }
+                // Above the selectable `rm -rf` line, whose touch area reaches past its text into Check's 44 pt.
+                if i.canCheck { checkLine(i).zIndex(1) }
                 if !i.note.isEmpty { Text(i.note).font(.caption).foregroundStyle(.secondary) }
                 let command = i.shownCommand(after: checks[i.path] ?? nil)
                 if !command.isEmpty { Text(command).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled) }
@@ -249,11 +249,10 @@ struct CleanSheet: View {
         }
     }
 
-    /// A 44 pt tall tap target, whatever the caption's size, that takes no more room than its text, so no gap opens
-    /// around it.
+    /// A 44 pt tall tap target, whatever the caption's size.
     private func checkButton(_ title: String, _ i: CleanItem) -> some View {
         Button { check(i) } label: {
-            Text(title).font(.caption).frame(minWidth: 44, alignment: .leading).contentShape(Rectangle().inset(by: -14))
+            Text(title).font(.caption).frame(minWidth: 44, minHeight: 44, alignment: .leading).contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
         .accessibilityIdentifier("checkButton-\(i.rel)")
