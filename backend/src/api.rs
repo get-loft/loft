@@ -580,6 +580,8 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
         && let Some(prev) = state.db.find_client_message(&id, c)? {
             return Ok(Json(json!({ "ok": true, "queued": false, "duplicate": true, "message": prev })));
         }
+    // Any reply, a tapped answer or typed, answers the agent's open questions.
+    crate::ask::answered(&state, &id);
     let queued = is_running(&state, &id);
     let mut meta = client_id.map(|c| json!({ "client_id": c })).unwrap_or(json!({}));
     // Images go in before routing: a grill answer keeps them too.

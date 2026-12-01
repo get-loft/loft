@@ -2551,11 +2551,11 @@ pub(crate) mod tests {
     #[test]
     fn the_planning_prompt_slices_tickets_and_covers_direct_requests() {
         let p = crate::grill::brief();
-        for want in ["Publish these N tickets?", "Vertical slices", "tracer bullet", "expand–contract", "## Acceptance criteria", "mcp__loft__publish_tickets"] {
+        for want in ["Publish these N tickets?", "outside one with `mcp__loft__ask_user`, offering Publish (recommended) and Change something", "Vertical slices", "tracer bullet", "expand–contract", "## Acceptance criteria", "mcp__loft__publish_tickets"] {
             assert!(p.contains(want), "missing {want}");
         }
         let always = crate::grill::prompt_section();
-        for want in ["# Planning: direct requests", "Never start a grill unasked", "at most one short question", "/grill", "single standalone ticket", "mcp__loft__planning_guide"] {
+        for want in ["# Planning: direct requests", "Never start a grill unasked", "at most one short question", "/grill", "single standalone ticket", "mcp__loft__planning_guide", "ask \"Publish these N tickets?\" with `mcp__loft__ask_user`, offering Publish (recommended) and Change something"] {
             assert!(always.contains(want), "missing {want}");
         }
     }

@@ -2084,6 +2084,17 @@ impl Db {
         Ok(rows.iter().map(|d| serde_json::from_str(d)).collect::<serde_json::Result<_>>()?)
     }
 
+    /// Marks the agent's open `ask_user` questions answered: the user just sent a message. Their ids.
+    pub fn answer_questions(&self, agent_id: &str) -> Result<Vec<i64>> {
+        let c = self.0.lock().unwrap();
+        let mut q = c.prepare("SELECT id FROM messages WHERE agent_id = ?1 AND json_extract(meta, '$.question.answered') = 0")?;
+        let ids = q.query_map(params![agent_id], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in &ids {
+            c.execute("UPDATE messages SET meta = json_set(meta, '$.question.answered', json('true')) WHERE id = ?1", params![id])?;
+        }
+        Ok(ids)
+    }
+
     /// Marks a message cancelled (an agent message taken back out of a queue).
     pub fn mark_cancelled(&self, agent_id: &str, id: i64) -> Result<()> {
         let c = self.0.lock().unwrap();

@@ -2,6 +2,7 @@ mod actions;
 mod agents;
 mod apns;
 mod api;
+mod ask;
 mod avatar;
 mod backup;
 mod commands;
