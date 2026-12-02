@@ -14,7 +14,9 @@
 //! default, `build_output_days`), so idle workspaces don't fill the disk.
 //! An agent that works often never leaves its `.cargo-build/` that old, so there its `*/incremental` caches go
 //! once together they pass 2 GB, and once it passes 8 GB the `*/deps` files no build wrote for a day go, oldest
-//! first, until it's under (cargo keeps every old build's set there, and rebuilds what it still needs). It
+//! first, until it's under (cargo keeps every old build's set there, and rebuilds what it still needs). At the end of
+//! a ticket the Build cache rows of `RULES` (`*/incremental`, `.next/cache`…) go from reviewers' workspaces whatever
+//! their age ([`drops_build_cache`]); a Dev keeps its. It
 //! runs once a day, before Loft restarts into an update, and on a workspace whose agent was deleted with its
 //! files kept, and skips agents in a run. A process an idle agent left running (a dev server) doesn't keep its
 //! build output: the idle timeout (4 h by default) stops such processes long before output is a day old.
@@ -549,11 +551,16 @@ pub async fn log(axum::extract::State(state): axum::extract::State<AppState>) ->
 static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Removes the build output untouched for Settings → Disk's days from every workspace but those of agents in a run,
-/// or just from `only`'s; without `only`, the mockups of closed specs too. With `what`, the run's log is the one Settings shows, live and
-/// saved; without, it is only returned.
-pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str>) -> Log {
+/// or just from `only`'s; without `only`, the mockups of closed specs too. At the end of a ticket (`ticket_end`), the
+/// Build cache of the agents whose role [`drops_build_cache`] goes too, whatever its age. With `what`, the run's log is
+/// the one Settings shows, live and saved; without, it is only returned.
+pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str>, ticket_end: bool) -> Log {
     let _one = RUNNING.lock().await;
     let idle = idle(&state.settings.get());
+    let reviewers: Vec<String> = match ticket_end {
+        true => state.db.list_agents().unwrap_or_default().into_iter().filter(|a| drops_build_cache(&a.role)).map(|a| a.id).collect(),
+        false => vec![],
+    };
     // Spec mockups belong to no workspace: a sweep of them all removes the closed specs'.
     let leftovers = if only.is_none() { crate::design::leftovers(state).await } else { vec![] };
     let (st, only) = (state.clone(), only.map(str::to_string));
@@ -562,7 +569,7 @@ pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str
         let storage = &st.cfg.storage_dir;
         // Asked again before each removal, so a run that starts mid-sweep keeps its build output.
         let busy = busy_check(&st);
-        let p = plan(storage, only.as_deref(), &busy, SystemTime::now(), idle);
+        let p = plan(storage, only.as_deref(), &busy, SystemTime::now(), idle, &|id| reviewers.iter().any(|r| r == id));
         let mut p = untracked(&rt, p);
         let git = |id: &str, entry: &str| rt.block_on(crate::git_check::scratch(storage, id, entry));
         let repos = std::cell::RefCell::new(HashMap::new());
@@ -621,7 +628,7 @@ pub async fn scheduler(state: AppState) {
     loop {
         tick.tick().await;
         crate::updater::sweep_set_aside();
-        run(&state, Some("Daily sweep"), None).await;
+        run(&state, Some("Daily sweep"), None, false).await;
     }
 }
 
@@ -1050,8 +1057,9 @@ fn remove_item(root: &Path, path: &Path) -> Result<(), String> {
 }
 
 /// What a sweep of the workspaces in `storage` (or only `only`'s) would remove as of `now`: build output whose
-/// newest file is `idle` old, in workspaces of agents `busy` doesn't name.
-pub fn plan(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration) -> Plan {
+/// newest file is `idle` old, in workspaces of agents `busy` doesn't name, and all the Build cache of the agents
+/// `cache` names.
+pub fn plan(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration, cache: &dyn Fn(&str) -> bool) -> Plan {
     let mut p = Plan::default();
     let Ok(root) = storage.canonical() else { return p };
     for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
@@ -1067,7 +1075,7 @@ pub fn plan(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now
         } else if t.is_dir() && busy(&id) {
             p.skipped.push(skip(&id, "", "agent is working"));
         } else if t.is_dir() {
-            workspace(&root, &id, &e.path(), now, idle, &mut p);
+            workspace(&root, &id, &e.path(), now, idle, cache(&id), &mut p);
         }
     }
     p
@@ -1132,7 +1140,8 @@ fn one_line(s: &str) -> String {
         .collect()
 }
 
-fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, p: &mut Plan) {
+/// Plans `ws`'s build output older than `idle`, and with `cache` all its Build cache.
+fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, cache: bool, p: &mut Plan) {
     let rel = |path: &Path| crate::sys::forward_slashes(path.strip_prefix(ws).unwrap_or(path));
     let mut clones = vec![];
     find_clones(ws, DEPTH, &mut clones);
@@ -1153,13 +1162,18 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
             folder(root, id, &rel(&b), b, changed, p);
             continue;
         }
+        let caches = if cache { caches_in(&b) } else { vec![] };
+        if caches.contains(&b) {
+            folder(root, id, &rel(&b), b, changed, p);
+            continue;
+        }
         p.skipped.push(skip(id, &rel(&b), &format!("younger than {}", days(idle))));
         // An agent that works often keeps it young, so its incremental caches are capped instead.
         if shared_dir && b == shared {
             let caches: Vec<_> = subdirs(&b).map(|(_, profile)| profile.join("incremental")).filter(|d| d.symlink_metadata().is_ok_and(|m| m.is_dir())).collect();
             let cached = caches.iter().map(|d| size(d)).sum::<u64>();
             let mut total = size(&b);
-            if cached > incremental_cap() {
+            if cache || cached > incremental_cap() {
                 total = total.saturating_sub(cached);
                 for d in caches {
                     let (_, changed) = measure(&d);
@@ -1180,6 +1194,13 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
                         folder(root, id, &rel(&dir), dir, changed, p);
                     }
                 }
+            }
+        }
+        // The rest of a young build folder stays: only its Build cache goes.
+        for c in caches {
+            if !p.folders.iter().any(|f| c.starts_with(&f.path)) {
+                let (_, changed) = measure(&c);
+                folder(root, id, &rel(&c), c, changed, p);
             }
         }
     }
@@ -1335,8 +1356,9 @@ fn find_clones(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// One kind of build output: a `folder` (a name, or a path like `ios/build`; a name with a `*`, like `*.tsbuildinfo`,
-/// names files instead, never a folder) and the `markers` that must sit
+/// One kind of build output: a `folder` (a name, or a path like `ios/build`, where a `*` stands for any one folder:
+/// `target/*/incremental`; a last name with a `*`, like `*.tsbuildinfo`, names files instead, never a folder) and the
+/// `markers` that must sit
 /// beside it, in the folder's parent (a `*` matches any run of characters: `*.csproj`, `requirements*.txt`). A folder is build output
 /// only when one marker is there, so a `build/` or `bin/` that is somebody's real files stays. No markers means
 /// the name never holds anything but rebuildable files.
@@ -1346,14 +1368,21 @@ struct Rule {
     /// A name people also give their own folders (`dist`, `build`, `bin`, `obj`): the sweep takes it only when git
     /// ignores it, so an untracked one nobody ignored, which Check calls uncommitted, stays.
     ignored_only: bool,
+    /// Build cache: it only speeds up the next build (Rust's `incremental`, `.next/cache`). A reviewer's goes in the
+    /// Sweep at the end of a ticket whatever its age. Its folder may sit inside another rule's (`target/*/incremental`).
+    cache: bool,
 }
 
 const fn rule(folder: &'static str, markers: &'static [&'static str]) -> Rule {
-    Rule { folder, markers, ignored_only: false }
+    Rule { folder, markers, ignored_only: false, cache: false }
 }
 
 const fn generic(folder: &'static str, markers: &'static [&'static str]) -> Rule {
-    Rule { folder, markers, ignored_only: true }
+    Rule { folder, markers, ignored_only: true, cache: false }
+}
+
+const fn cache(folder: &'static str, markers: &'static [&'static str]) -> Rule {
+    Rule { folder, markers, ignored_only: false, cache: true }
 }
 
 const GRADLE: &[&str] = &["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"];
@@ -1366,9 +1395,16 @@ const RULES: &[Rule] = &[
     // Rust
     rule("target", &["Cargo.toml"]),
     rule(".cargo-build", &[]),
+    cache("target/*/incremental", &["Cargo.toml"]),
+    cache(".cargo-build/*/incremental", &[]),
     // Node, Next.js, Nuxt, Expo
     rule("node_modules", &[]),
+    cache("node_modules/.cache", &[]),
     rule(".next", &["package.json"]),
+    cache(".next/cache", &["package.json"]),
+    // Turborepo, Nx
+    cache(".turbo", &["package.json"]),
+    cache(".nx/cache", &["nx.json"]),
     generic("dist", &["package.json"]),
     // TypeScript's incremental build state, a file
     rule("*.tsbuildinfo", &[]),
@@ -1404,13 +1440,51 @@ impl Rule {
     /// Whether `path` is the folder (`dir`) or the file this rule names, with a marker beside it. A plain name is
     /// only ever a folder, so a file called `dist` or `target` is somebody's file.
     fn matches(&self, path: &Path, dir: bool) -> bool {
-        if self.folder.contains('*') == dir {
+        let parts: Vec<&str> = self.folder.split('/').collect();
+        if parts.last().is_some_and(|p| p.contains('*')) == dir {
             return false;
         }
-        let Some(base) = path.ancestors().nth(self.folder.split('/').count()) else { return false };
-        let named = if self.folder.contains('*') { path.file_name().is_some_and(|n| glob(self.folder, &n.to_string_lossy())) } else { path.ends_with(self.folder) };
-        named && (self.markers.is_empty() || self.markers.iter().any(|m| has_marker(base, m)))
+        let Some(base) = path.ancestors().nth(parts.len()) else { return false };
+        ends_with(path, &parts) && (self.markers.is_empty() || self.markers.iter().any(|m| has_marker(base, m)))
     }
+}
+
+/// Whether `path`'s last names match `parts`, each a [`glob`].
+fn ends_with(path: &Path, parts: &[&str]) -> bool {
+    let mut names = path.components().rev();
+    parts.iter().rev().all(|p| names.next().is_some_and(|c| glob(p, &c.as_os_str().to_string_lossy())))
+}
+
+/// The Build cache in build folder `b`: `b` itself when it is one (`.turbo`), or the folders a cache rule names
+/// inside it (`target/*/incremental` in a `target/`).
+fn caches_in(b: &Path) -> Vec<PathBuf> {
+    // Real folders, dot ones too (`node_modules/.cache`).
+    let dirs = |d: &Path, part: &str| -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(d).into_iter().flatten().flatten();
+        entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && glob(part, &e.file_name().to_string_lossy())).map(|e| e.path()).collect()
+    };
+    let mut out = vec![];
+    for r in RULES.iter().filter(|r| r.cache) {
+        let parts: Vec<&str> = r.folder.split('/').collect();
+        for k in (1..=parts.len()).filter(|&k| ends_with(b, &parts[..k])) {
+            let mut found = vec![b.to_path_buf()];
+            for part in &parts[k..] {
+                found = found.iter().flat_map(|d| dirs(d, part)).collect();
+            }
+            for f in found {
+                if r.matches(&f, true) && !out.contains(&f) {
+                    out.push(f);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether an agent with `role` loses its Build cache at the end of each ticket, and builds Rust with no incremental
+/// cache at all: Code reviewer, QA and Security build each PR a few times, so a cache isn't worth its disk.
+pub fn drops_build_cache(role: &str) -> bool {
+    matches!(role, "code_reviewer" | "qa" | "security")
 }
 
 /// Whether `name` matches `pattern`, whose one `*` matches any run of characters.
@@ -1818,9 +1892,14 @@ mod tests {
 
     /// Plans and removes everything, as the daily sweep does.
     fn sweep(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration) -> Log {
+        sweep_with(storage, only, busy, now, idle, &|_| false)
+    }
+
+    /// `sweep`, with all the Build cache of the agents `cache` names going, as at the end of a ticket for reviewers.
+    fn sweep_with(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration, cache: &dyn Fn(&str) -> bool) -> Log {
         *SIZES.lock().unwrap() = None;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-        let p = untracked(rt.handle(), plan(storage, only, busy, now, idle));
+        let p = untracked(rt.handle(), plan(storage, only, busy, now, idle, cache));
         let mut log = Log { skipped: p.skipped, ..Default::default() };
         apply(&storage.canonical().unwrap(), p.folders, busy, &no_git, &mut log, &|_| {});
         log
@@ -1842,8 +1921,14 @@ mod tests {
     const CASES: &[(&str, Option<&str>)] = &[
         ("target", Some("Cargo.toml")),
         (".cargo-build", None),
+        ("target/*/incremental", Some("Cargo.toml")),
+        (".cargo-build/*/incremental", None),
         ("node_modules", None),
+        ("node_modules/.cache", None),
         (".next", Some("package.json")),
+        (".next/cache", Some("package.json")),
+        (".turbo", Some("package.json")),
+        (".nx/cache", Some("nx.json")),
         ("dist", Some("package.json")),
         ("*.tsbuildinfo", None),
         (".nuxt", Some("package.json")),
@@ -1879,14 +1964,22 @@ mod tests {
         (".ruff_cache", None),
     ];
 
+    /// `folder` as a path in a clone: a `*` file name is `web/tsconfig…`, a `*` folder is `debug`.
+    fn case_path(folder: &str) -> String {
+        match folder.rsplit('/').next().is_some_and(|n| n.contains('*')) {
+            true => folder.replace('*', "web/tsconfig"),
+            false => folder.replace('*', "debug"),
+        }
+    }
+
     /// A clone holding `folder` (with a file in it; a file of that name for a `*` rule, in `web/`) and, beside it,
-    /// `marker`; whether a sweep removes the folder.
+    /// `marker`; whether a sweep removes the folder, or the build folder it is in (`.next` for `.next/cache`).
     fn swept(folder: &str, marker: Option<&str>) -> bool {
         let storage = temp();
         let clone = storage.join("agent/app");
         git(&clone, &["init", "-q"]);
         file(&clone.join("src/Program.cs"));
-        let folder = &folder.replace('*', "web/tsconfig");
+        let folder = &case_path(folder);
         if folder.contains("web/") {
             file(&clone.join(folder));
         } else {
@@ -1900,7 +1993,59 @@ mod tests {
         fs::write(clone.join(".gitignore"), format!("/{folder}\n")).unwrap();
         let log = sweep(&storage, None, &|_| false, later(), IDLE);
         assert!(clone.join("src/Program.cs").exists(), "source files stay");
-        log.removed_paths().contains(&clone.join(folder))
+        log.removed_paths().iter().any(|p| clone.join(folder).starts_with(p))
+    }
+
+    /// Each Build cache rule's folder, built today in a clone beside its marker, with a fresh file next to it in the
+    /// build folder it is in (or in the clone): what a sweep at the end of a ticket removes when `reviewer`.
+    fn cache_swept(folder: &str, marker: Option<&str>, reviewer: bool) -> Vec<String> {
+        let storage = temp();
+        let clone = storage.join("agent/app");
+        git(&clone, &["init", "-q"]);
+        let folder = case_path(folder);
+        file(&clone.join(&folder).join("cache.bin"));
+        file(&clone.join(&folder).parent().unwrap().join("kept.bin"));
+        if let Some(m) = marker {
+            file(&clone.join(&folder).ancestors().nth(folder.split('/').count()).unwrap().join(m));
+        }
+        fs::write(clone.join(".gitignore"), format!("/{folder}\n")).unwrap();
+        let log = sweep_with(&storage, None, &|_| false, SystemTime::now(), IDLE, &|id| reviewer && id == "agent");
+        assert!(clone.join(&folder).parent().unwrap().join("kept.bin").exists(), "{folder}: the rest of the build output stays");
+        log.lines.iter().filter(|l| l.error.is_none()).map(|l| l.rel.clone()).collect()
+    }
+
+    #[test]
+    fn at_the_end_of_a_ticket_a_reviewer_s_build_cache_goes_whatever_its_age_and_a_dev_s_stays() {
+        let caches: Vec<_> = CASES.iter().filter(|(f, _)| RULES.iter().any(|r| r.cache && r.folder == *f)).collect();
+        assert_eq!(caches.len(), 6);
+        for (folder, marker) in caches {
+            assert_eq!(cache_swept(folder, *marker, true), [format!("app/{}", case_path(folder))], "{folder}");
+            assert!(cache_swept(folder, *marker, false).is_empty(), "{folder}: a dev's stays");
+        }
+    }
+
+    #[test]
+    fn a_reviewer_s_young_deps_and_node_modules_stay_and_old_build_output_goes_once() {
+        let storage = temp();
+        let ws = storage.join("qa");
+        clone(&ws.join("loft"));
+        cargo_build(&ws);
+        file(&ws.join("loft/frontend/node_modules/.cache/vite/x"));
+        file(&ws.join("loft/frontend/.next/cache/webpack/x"));
+        file(&ws.join("loft/frontend/.next/server/page.js"));
+        let l = sweep_with(&storage, None, &|_| false, SystemTime::now(), IDLE, &|_| true);
+        let mut rels: Vec<_> = l.lines.iter().filter(|x| x.error.is_none()).map(|x| x.rel.as_str()).collect();
+        rels.sort();
+        assert_eq!(rels, [".cargo-build/debug/incremental", ".cargo-build/release/incremental", "loft/frontend/.next/cache", "loft/frontend/node_modules/.cache"]);
+        for kept in [".cargo-build/debug/deps/libx.rlib", "loft/frontend/node_modules/vite/index.js", "loft/frontend/.next/server/page.js", "loft/target/debug/app"] {
+            assert!(ws.join(kept).exists(), "{kept} removed");
+        }
+
+        // Old enough, a build folder goes whole, its cache with it, logged once.
+        file(&ws.join("loft/frontend/.next/cache/webpack/x"));
+        let l = sweep_with(&storage, None, &|_| false, later(), IDLE, &|_| true);
+        assert!(l.lines.iter().any(|x| x.rel == "loft/frontend/.next"), "{:?}", l.lines);
+        assert!(l.lines.iter().all(|x| x.error.is_none() && !x.rel.ends_with("/cache")), "{:?}", l.lines);
     }
 
     #[test]
@@ -1956,7 +2101,9 @@ mod tests {
 
     #[test]
     fn a_file_named_like_a_folder_rule_is_kept() {
-        for (folder, marker) in CASES.iter().filter(|(f, _)| !f.contains('*')) {
+        // A cache inside another rule's folder (`.next/cache`) goes with that folder.
+        let inside_another = |f: &str| CASES.iter().any(|(g, _)| f.starts_with(&format!("{g}/")));
+        for (folder, marker) in CASES.iter().filter(|(f, _)| !f.contains('*') && !inside_another(f)) {
             let storage = temp();
             let clone = storage.join("agent/app");
             git(&clone, &["init", "-q"]);
@@ -2029,7 +2176,7 @@ mod tests {
         }
         fs::write(ws.join("app/.gitignore"), "bin/\nobj/\n").unwrap();
         git(&ws.join("app"), &["init", "-q"]);
-        let planned = plan(&storage, None, &|_| false, later(), IDLE);
+        let planned = plan(&storage, None, &|_| false, later(), IDLE, &|_| false);
         let rels: Vec<&str> = planned.folders.iter().map(|f| f.rel.as_str()).collect();
         assert!(rels.contains(&"app/Api/bin") && rels.contains(&"app/Api/obj"), "{rels:?}");
         let log = sweep(&storage, None, &|_| false, later(), IDLE);
@@ -2297,6 +2444,32 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_sweep_at_the_end_of_a_ticket_takes_the_build_cache_of_code_reviewer_qa_and_security_only() {
+        let st = crate::tasks::tests::state();
+        let ws: Vec<(&str, PathBuf)> = ["code_reviewer", "qa", "security", "dev", "designer"]
+            .into_iter()
+            .map(|role| {
+                let a = crate::tasks::tests::agent(&st, role);
+                st.db.update_agent(&a.id, |a| a.role = role.into()).unwrap();
+                let ws = crate::agents::workspace(&st, &a.id);
+                cargo_build(&ws);
+                (role, ws)
+            })
+            .collect();
+        let cached = |ws: &Path| ws.join(".cargo-build/debug/incremental").exists();
+
+        run(&st, None, None, false).await;
+        assert!(ws.iter().all(|(_, ws)| cached(ws)), "the daily sweep keeps a young cache");
+
+        run(&st, None, None, true).await;
+        for (role, ws) in &ws {
+            assert_eq!(cached(ws), !drops_build_cache(role), "{role}");
+            assert!(ws.join(".cargo-build/debug/deps/libx.rlib").exists(), "{role}'s deps stay");
+        }
+        assert_eq!(ws.iter().filter(|(r, _)| drops_build_cache(r)).count(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_log_says_what_happened_in_the_past_tense_with_the_agent_s_name() {
         let st = crate::tasks::tests::state();
         let (a, ws) = workspace_with_everything(&st, "Loft Tester");
@@ -2304,7 +2477,7 @@ mod tests {
         assert_eq!((l.what.as_str(), l.title.as_str()), ("Clean", "Cleaned Loft Tester"));
         let l = clean_paths(&st, None, vec![]).await;
         assert_eq!((l.what.as_str(), l.title.as_str()), ("Clean all", "Cleaned all agents"));
-        let l = run(&st, Some("Daily sweep"), None).await;
+        let l = run(&st, Some("Daily sweep"), None, false).await;
         assert_eq!(l.title, "Daily sweep");
         // A log saved before titles still reads.
         let old: Log = serde_json::from_str(r#"{"at":null,"what":"Clean","running":false,"lines":[],"skipped":[],"freed_bytes":0,"removed":0,"failed":0}"#).unwrap();
@@ -2338,7 +2511,7 @@ mod tests {
         let axum::Json(empty) = log(axum::extract::State(st.clone())).await;
         assert!(empty.at.is_none());
 
-        run(&st, Some("Daily sweep"), None).await;
+        run(&st, Some("Daily sweep"), None, false).await;
         let axum::Json(l) = log(axum::extract::State(st.clone())).await;
         assert_eq!((l.what.as_str(), l.removed, l.running), ("Daily sweep", 5, false));
         let target = ws.canonical().unwrap().join("loft/target");
@@ -2402,7 +2575,7 @@ mod tests {
 
         let items = preview_of(&st, None).await;
         assert!(items.iter().all(|i| i.agent == a.id), "{items:?}");
-        let p = plan(&root, None, &|_| false, later(), IDLE);
+        let p = plan(&root, None, &|_| false, later(), IDLE, &|_| false);
         assert!(p.folders.iter().all(|f| f.agent == a.id) && p.skipped.iter().all(|s| !s.agent.contains('\n')), "{p:?}");
         let l = clean_paths(&st, None, vec![odd.join("scratch"), odd.join("app/target")]).await;
         assert_eq!(l.removed, 0, "{l:?}");
@@ -2421,7 +2594,7 @@ mod tests {
         let ws = storage.join("a");
         clone(&ws.join("app"));
         file(&ws.join("scratch/x"));
-        let p = plan(&storage, None, &|_| false, later(), IDLE);
+        let p = plan(&storage, None, &|_| false, later(), IDLE, &|_| false);
         assert!(p.folders.iter().any(|f| f.rel == "app/target"));
 
         // Between the checks and the removal, the clone and `scratch` become symlinks to folders outside.
@@ -2577,7 +2750,7 @@ mod tests {
         *SIZES.lock().unwrap() = None;
         let (total, _) = du(&storage.join("a/.cargo-build"));
         FAKE_DEPS_CAP.with(|c| c.set(Some(total - 100_000)));
-        let p = plan(storage, Some("a"), &|_| false, SystemTime::now(), IDLE);
+        let p = plan(storage, Some("a"), &|_| false, SystemTime::now(), IDLE, &|_| false);
         FAKE_DEPS_CAP.with(|c| c.set(None));
         p
     }
@@ -2707,7 +2880,7 @@ mod tests {
         age_by(&ws, Duration::from_secs(2 * 24 * 60 * 60));
         assert_eq!(idle(&st.settings.get()), IDLE, "with nothing saved, 3 days as before");
 
-        let l = run(&st, None, Some(&a.id)).await;
+        let l = run(&st, None, Some(&a.id), false).await;
         assert_eq!(l.removed, 0, "{:?}", l.lines);
         assert!(l.skipped.contains(&skip(&a.id, "loft/target", "younger than 3 days")), "{:?}", l.skipped);
         assert!(ws.join("loft/target/debug/app").exists());
@@ -2716,7 +2889,7 @@ mod tests {
         s.build_output_days = 1;
         st.settings.save(s).unwrap();
         file(&ws.join("loft/frontend/node_modules/fresh/index.js"));
-        let l = run(&st, None, Some(&a.id)).await;
+        let l = run(&st, None, Some(&a.id), false).await;
         for gone in ["loft/target", "loft/ios/build", "loft/Pkg/.build"] {
             assert!(!ws.join(gone).exists(), "{gone} stays: {:?}", l.skipped);
         }
@@ -2774,7 +2947,7 @@ mod tests {
         }
         file(&ws.join("scratch/loose.txt"));
 
-        let l = run(&st, None, None).await;
+        let l = run(&st, None, None, false).await;
         // Fresh folders stay, even for a closed ticket (it may be another project's number).
         assert!(l.lines.is_empty(), "{:?}", l.lines);
         assert!(l.skipped.contains(&skip(&a.id, "scratch/413", "#413 is open")));
@@ -2836,7 +3009,7 @@ mod tests {
         plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), &ticket_of, &git_of(&st.cfg.storage_dir), &mut p);
         assert!(p.folders.is_empty(), "young test output stays: {:?}", p.folders);
         // Run for real: nothing is removed, and no report is ever.
-        run(&st, None, None).await;
+        run(&st, None, None, false).await;
         for f in keep {
             assert!(ws.join("notes").join(f).exists(), "{f}");
         }
@@ -3132,13 +3305,13 @@ mod tests {
 
         // In a run, its dev server is its own.
         st.rt.lock().unwrap().running.insert(server.id.clone(), Default::default());
-        run(&st, None, None).await;
+        run(&st, None, None, false).await;
         assert!(crate::agents::workspace(&st, &server.id).join("loft/target").exists(), "an agent in a run lost its build output");
         assert!(!crate::agents::workspace(&st, &idle.id).join("loft/target").exists());
 
         // Out of the run, a leftover server doesn't lock it.
         st.rt.lock().unwrap().running.remove(&server.id);
-        run(&st, None, None).await;
+        run(&st, None, None, false).await;
         let _ = dev.kill();
         let _ = dev.wait();
         assert!(!crate::agents::workspace(&st, &server.id).join("loft/target").exists());
@@ -3151,10 +3324,10 @@ mod tests {
         let ws = crate::agents::workspace(&st, &a.id);
         clone(&ws.join("loft"));
         age(&ws);
-        let one = run(&st, None, Some(&a.id)).await;
+        let one = run(&st, None, Some(&a.id), false).await;
         assert!(one.removed > 0);
         assert!(st.rt.lock().unwrap().clean.at.is_none(), "the last log is a deleted agent's");
-        run(&st, Some("Daily sweep"), None).await;
+        run(&st, Some("Daily sweep"), None, false).await;
         assert!(st.rt.lock().unwrap().clean.at.is_some());
     }
 
@@ -3182,7 +3355,7 @@ mod tests {
         file(&ws.join(".cargo-build/debug/deps/x.rlib"));
 
         // Built just now: only the duplicates go.
-        let p = plan(&storage, None, &|_| false, SystemTime::now(), IDLE);
+        let p = plan(&storage, None, &|_| false, SystemTime::now(), IDLE, &|_| false);
         let mut rels: Vec<_> = p.folders.iter().map(|f| f.rel.as_str()).collect();
         rels.sort();
         assert_eq!(rels, ["loft/target/debug/build", "loft/target/debug/deps", "loft/target/debug/incremental", "loft/target/release/deps"]);
@@ -3200,14 +3373,14 @@ mod tests {
         let ws = storage.join("a");
         clone(&ws.join("loft"));
         file(&ws.join("loft/target/debug/deps/x.rlib"));
-        assert!(plan(&storage, None, &|_| false, SystemTime::now(), IDLE).folders.is_empty());
+        assert!(plan(&storage, None, &|_| false, SystemTime::now(), IDLE, &|_| false).folders.is_empty());
     }
 
     #[test]
     fn each_folder_carries_its_equivalent_command() {
         let storage = temp();
         clone(&storage.join("a/loft"));
-        let p = plan(&storage, None, &|_| false, later(), IDLE);
+        let p = plan(&storage, None, &|_| false, later(), IDLE, &|_| false);
         let f = p.folders.iter().find(|f| f.rel == "loft/target").unwrap();
         assert!(f.path.is_absolute());
         assert_eq!(f.command, rm_command(&f.path));
@@ -3710,7 +3883,7 @@ mod tests {
         assert!(!dirs[1].exists() && dirs[0].exists());
 
         // The daily sweep removes what is left of closed specs and keeps the open ones'.
-        let l = run(&st, Some("Daily sweep"), None).await;
+        let l = run(&st, Some("Daily sweep"), None, false).await;
         let mut gone = l.removed_paths();
         gone.sort();
         let mut want = vec![d42.clone(), stray.clone(), done.clone(), dirs[4].clone()];
@@ -3720,9 +3893,9 @@ mod tests {
         assert!(l.skipped.iter().any(|s| s.rel.ends_with(&*dirs[0].file_name().unwrap().to_string_lossy()) && s.reason == "spec #40 in progress"), "{:?}", l.skipped);
         // A sweep of one workspace leaves them.
         fake.route("GET", &format!("/repos/{repo}/issues/40"), 200, serde_json::json!({ "number": 40, "state": "closed" }));
-        run(&st, None, Some("someone")).await;
+        run(&st, None, Some("someone"), false).await;
         assert!(dirs[0].exists());
-        run(&st, None, None).await;
+        run(&st, None, None, false).await;
         assert!(!dirs[0].exists());
     }
 
@@ -3746,7 +3919,7 @@ mod tests {
         assert_eq!(row(&d41), (true, "ticket #41 closed", ""));
         assert_eq!(row(&d42), (false, "", "ticket #42 in progress"));
         // The daily sweep removes the closed ticket's.
-        let l = run(&st, Some("Daily sweep"), None).await;
+        let l = run(&st, Some("Daily sweep"), None, false).await;
         assert_eq!(l.removed_paths(), [d41.clone()]);
         assert!(!d41.exists() && d42.exists());
     }

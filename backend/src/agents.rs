@@ -1699,10 +1699,14 @@ fn loft_exe() -> Result<PathBuf> {
 /// Cargo keeps compiled dependencies in the workspace's `.cargo-build/`, shared by all the agent's clones; binaries
 /// stay in each clone's `target/`. It's set in the workspace's `.cargo/config.toml`, which every clone inside finds,
 /// and not in the environment: sccache hashes `CARGO_*` variables, so a build dir that differs per agent in the
-/// environment keeps agents from sharing cache hits.
-fn write_cargo_config(ws: &Path) -> Result<()> {
+/// environment keeps agents from sharing cache hits. A reviewer (`role`, [`crate::sweep::drops_build_cache`]) builds
+/// with no incremental cache: the Sweep would remove it at the end of each ticket anyway.
+fn write_cargo_config(ws: &Path, role: &str) -> Result<()> {
     let dir = serde_json::to_string(&ws.join(".cargo-build").to_string_lossy())?;
-    let text = format!("[build]\nbuild-dir = {dir}\n");
+    let mut text = format!("[build]\nbuild-dir = {dir}\n");
+    if crate::sweep::drops_build_cache(role) {
+        text.push_str("incremental = false\n");
+    }
     let path = ws.join(".cargo/config.toml");
     if std::fs::read_to_string(&path).ok().as_deref() != Some(&text) {
         std::fs::create_dir_all(ws.join(".cargo"))?;
@@ -1713,7 +1717,7 @@ fn write_cargo_config(ws: &Path) -> Result<()> {
 
 /// The claude command for a run. Writing its files fails the run rather than putting them on argv.
 fn build_command(state: &AppState, a: &Agent, resume: bool) -> Result<Command> {
-    write_cargo_config(&workspace(state, &a.id))?;
+    write_cargo_config(&workspace(state, &a.id), &a.role)?;
     let mut servers = serde_json::Map::new();
     if let Value::Object(user) = &a.mcp_servers {
         for (k, v) in user {
@@ -3610,6 +3614,20 @@ esac
         let seen = |id: &str| std::fs::read_to_string(workspace(&st, id).join(".cargo/config.toml")).unwrap();
         assert_eq!(seen(&a.id), format!("[build]\nbuild-dir = {:?}\n", workspace(&st, &a.id).join(".cargo-build").to_string_lossy()));
         assert_ne!(seen(&a.id), seen(&b.id));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reviewer_builds_rust_with_no_incremental_cache_from_its_next_run_and_a_dev_with_one() {
+        let (st, a) = fake_claude_state();
+        let seen = || std::fs::read_to_string(workspace(&st, &a.id).join(".cargo/config.toml")).unwrap();
+        let build_dir = format!("[build]\nbuild-dir = {:?}\n", workspace(&st, &a.id).join(".cargo-build").to_string_lossy());
+        for (n, role) in ["dev", "qa", "code_reviewer", "security", "dev"].into_iter().enumerate() {
+            st.db.update_agent(&a.id, |a| a.role = role.into()).unwrap();
+            run(&st, &a.id, "hello", n + 1).await;
+            let off = if role == "dev" { "" } else { "incremental = false\n" };
+            assert_eq!(seen(), format!("{build_dir}{off}"), "{role}");
+        }
     }
 
     #[cfg(target_os = "macos")]

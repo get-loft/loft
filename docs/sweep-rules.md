@@ -23,6 +23,37 @@ rule("*.tsbuildinfo", &[]),
   `DerivedData`). `.venv` needs a Python project beside it (`pyproject.toml`, `requirements*.txt`, `setup.py`,
   `setup.cfg` or `Pipfile`).
 
+## Build cache
+
+Some build output only speeds up the next build of the same tree: deleting it costs a slower build, never a
+download. Those rows are `cache(…)` instead of `rule(…)`:
+
+```rust
+cache("target/*/incremental", &["Cargo.toml"]),  // a `*` in a path stands for any one folder
+cache(".next/cache", &["package.json"]),
+```
+
+| Stack | Build cache |
+| --- | --- |
+| Rust | `target/<profile>/incremental` (beside `Cargo.toml`), `.cargo-build/<profile>/incremental` |
+| Next.js | `.next/cache` (beside `package.json`) |
+| Turborepo | `.turbo` (beside `package.json`) |
+| Nx | `.nx/cache` (beside `nx.json`) |
+| Node tools (Babel, Vite, ESLint, Webpack…) | `node_modules/.cache` |
+
+A Build cache row is build output like any other: the daily sweep takes it by age, and Clean's Check doesn't let it lock
+a clone. Its folder may sit inside another row's (`.next/cache` in `.next`): the sweep looks for it there too.
+
+What the type changes is the Sweep at the end of a ticket for reviewers (Code reviewer, QA and Security,
+`drops_build_cache` in `sweep.rs`): their Build cache goes whatever its age, since they build each PR only a few
+times. The rest of their build output (`deps`, `node_modules`, `.next/server`) keeps the age rule, and a Dev keeps
+its Build cache under the usual caps. Where the tool has a switch Loft can write in the workspace, a reviewer's cache
+isn't even made: the `.cargo/config.toml` Loft writes in every workspace before each run has `incremental = false`
+for a reviewer, and a role change takes effect from the agent's next run.
+
+A new stack's cache is one more `cache(…)` row and its case in `CASES`;
+`at_the_end_of_a_ticket_a_reviewer_s_build_cache_goes_whatever_its_age_and_a_dev_s_stays` checks every cache row.
+
 ## Why the marker is required
 
 The sweep deletes. A bare `build/`, `dist/`, `bin/` or `out/` may be someone's real files (a script folder, a
