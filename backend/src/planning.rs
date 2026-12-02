@@ -5530,6 +5530,44 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_ticket_in_another_repo_keeps_its_repo_is_never_handed_out_and_is_done_when_it_closes() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/spec-cross";
+        planner_on(&st, "spec-cross", Some("git@github.com:octo/spec-cross.git"));
+        spec_pr_on(&fake, slug);
+        let dev = busy(&st, "Builder", "spec-cross", "dev");
+        // #41 here, and a #41 and #42 in octo/agent, a repo that is no project's.
+        let agent = |n: i64| {
+            let mut x = gh_ticket("octo/agent", n, "open", "x");
+            x["repository_url"] = json!(format!("{}/repos/octo/agent", crate::github::api_base()));
+            x
+        };
+        let spec = spec_40_on(&st, &fake, "spec-cross", slug, json!([gh_ticket(slug, 41, "open", "x"), agent(41), agent(42)]));
+
+        let v = crate::delivery::start_from_issue(State(st.clone()), Path(spec.id.clone())).await.unwrap().0;
+        assert_eq!(v["ticket"], json!(41));
+        assert!(woken(&st, &dev)[0].contains("build ticket #41 \"Ticket 41\""), "the spec's own #41");
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        let shape: Vec<(&str, i64, &str)> = d.tickets.iter().map(|t| (t.repo.as_str(), t.number, t.state.as_str())).collect();
+        assert_eq!(shape, [("", 41, "started"), ("octo/agent", 41, "elsewhere"), ("octo/agent", 42, "elsewhere")]);
+        assert_eq!(v["tickets"][1]["skipped"], "octo/agent#41 is in octo/agent, not the spec's repo octo/spec-cross: a Delivery builds tickets in its spec's repo only. Build it with its own PR there, or move it, then close it.");
+        assert!(fake.seen("/repos/octo/agent").is_empty() && fake.seen(&format!("/repos/{slug}/issues/42")).is_empty(), "nothing read or labelled for the other repo's tickets");
+
+        // octo/agent#41 closes: it's done, and the spec's own #41 is untouched.
+        fake.route("GET", "/repos/octo/agent/issues/41", 200, json!({ "number": 41, "state": "closed" }));
+        fake.route("GET", "/repos/octo/agent/issues/42", 200, json!({ "number": 42, "state": "open" }));
+        crate::delivery::retry(&st, slug).await;
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        let shape: Vec<(&str, i64, &str)> = d.tickets.iter().map(|t| (t.repo.as_str(), t.number, t.state.as_str())).collect();
+        assert_eq!(shape, [("", 41, "started"), ("octo/agent", 41, "closed"), ("octo/agent", 42, "elsewhere")]);
+        // And the spec's own #41 closing leaves octo/agent#42 as it is.
+        crate::delivery::ticket_closed(&st, slug, 41);
+        let states: Vec<String> = st.db.get_delivery(slug, 40).unwrap().unwrap().tickets.into_iter().map(|t| t.state).collect();
+        assert_eq!(states, ["closed", "closed", "elsewhere"]);
+    }
+
+    #[tokio::test]
     async fn start_delivery_on_a_spec_ignores_fork_prs() {
         let st = state();
         let fake = own_fake(&st);
