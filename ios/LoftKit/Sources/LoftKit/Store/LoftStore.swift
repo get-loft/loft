@@ -1249,6 +1249,12 @@ public final class LoftStore {
 
     public func repos() async throws -> [RepoSummary] { try await requireWrite().repos() }
     public func repoGithub() async throws -> [String: RepoGithub] { try await requireWrite().repoGithub() }
+    /// New project: the server makes the folder and wakes the planner; then the agents are reloaded so its chat opens.
+    public func createProject(name: String, idea: String, plannerId: String) async throws -> NewProject.Created {
+        let created = try await requireWrite().createProject(name: name, idea: idea, plannerId: plannerId)
+        try? await refresh()
+        return created
+    }
     public func agentsTotals() async throws -> AgentsTotals { try await requireWrite().agentsTotals() }
     public func settingsView() async throws -> JSONValue { try await requireWrite().settingsView() }
     /// Saves only `changes`: the server keeps every key left out, and an absent `github_token` keeps the saved one.

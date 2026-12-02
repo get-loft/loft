@@ -1312,6 +1312,22 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         return locked { settings }
     }
 
+    /// New project: Loft's own agent (added on first use) gets the set-up message; a Lead's grill isn't simulated.
+    public func createProject(name: String, idea: String, plannerId: String) async throws -> NewProject.Created {
+        try check()
+        if mode == .failSends { throw APIError.timeout }
+        let project = NewProject.Created.Project(name: name, path: "~/projects/\(name)")
+        if plannerId == NewProject.guideId {
+            locked {
+                if !agentList.contains(where: { $0.id == NewProject.guideId }) {
+                    agentList.insert(Agent(id: NewProject.guideId, name: "Loft", status: "idle"), at: 0)
+                }
+            }
+            _ = try await sendMessage(agentId: plannerId, text: "Set up the team for the new project \(name) (\(project.path)), which I just created from New project: \(idea)", clientId: UUID().uuidString)
+        }
+        return NewProject.Created(project: project, agentId: plannerId)
+    }
+
     /// Three repos in the projects folder, one with local changes, and their open PRs and issues.
     public func repos() async throws -> [RepoSummary] {
         try check()
