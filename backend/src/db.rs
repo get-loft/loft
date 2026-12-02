@@ -171,13 +171,14 @@ pub struct Delivery {
 }
 
 impl Delivery {
-    /// Ticket #n of the record.
+    /// Ticket #n: on GitHub, the one in the spec's own repo (a ticket in another repo can have the same number).
     pub fn ticket(&self, n: i64) -> Option<&DeliveryTicket> {
-        self.tickets.iter().find(|t| t.number == n)
+        self.tickets.iter().find(|t| t.number == n && (self.local || t.repo.is_empty()))
     }
 
     pub fn ticket_mut(&mut self, n: i64) -> Option<&mut DeliveryTicket> {
-        self.tickets.iter_mut().find(|t| t.number == n)
+        let local = self.local;
+        self.tickets.iter_mut().find(|t| t.number == n && (local || t.repo.is_empty()))
     }
 
     /// The state its step is in: a stalled or paused one's is the state it goes back to.
@@ -328,6 +329,8 @@ pub struct DeliveryTicket {
     pub id: String,
     /// In a plan kept in Loft in a folder of several repos: the repo inside the project folder it changes, its
     /// subfolder (`api`). Its spec branch is made and merged there. Empty: the project folder itself.
+    /// On GitHub: the ticket's own `owner/repo` when it isn't the spec's (a sub-issue in another repo), which the
+    /// Delivery never hands out ("elsewhere"). Empty: the spec's repo.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub repo: String,
     /// Why an "elsewhere" ticket is skipped: "is labelled in-progress" or "has its own open PR #12".
