@@ -251,6 +251,42 @@ final class GrillDecodingTests: XCTestCase {
         let none = try XCTUnwrap(LiveLoftAPI.decodeGrillSession(Data(#"{"session_id": "g1", "state": "preparing", "language": null}"#.utf8)))
         XCTAssertNil(none.language)
     }
+
+    /// The line `/grill-ui` leaves in the chat it was typed in: started on the Designer, refused while it's in another
+    /// grill, or running here with the button asking lofty for a Designer, then sent.
+    func testUIGrillRouteLines() throws {
+        func line(_ route: String) throws -> ChatMessage {
+            try message(#"{"id": 9, "agent_id": "lead", "role": "system", "kind": "notice", "created_at": "2026-12-02T10:00:00Z", "content": "line", "meta": {"ui_grill_route": "# + route + #"}}"#)
+        }
+        let started = try XCTUnwrap(try line(#"{"outcome": "started", "agent_id": "d1", "agent_name": "Iris", "topic": "the PR card"}"#).uiGrillRoute)
+        XCTAssertEqual(started, UIGrillRoute(outcome: .started, agentId: "d1", agentName: "Iris", topic: "the PR card"))
+        XCTAssertEqual(started.view, .init(warn: false, link: ("d1", "open Iris's chat"), offer: false))
+
+        let busy = try XCTUnwrap(try line(##"{"outcome": "busy", "agent_id": "d1", "agent_name": "Iris", "topic": "#40"}"##).uiGrillRoute)
+        XCTAssertEqual(busy.view, .init(warn: true, link: ("d1", "open Iris's chat"), offer: false))
+
+        let alone = try XCTUnwrap(try line(#"{"outcome": "no_designer", "topic": "the PR card", "setup": {"agent_id": "loft", "message": "Set up a Designer"}}"#).uiGrillRoute)
+        XCTAssertEqual(alone.setup?.message, "Set up a Designer")
+        XCTAssertEqual(alone.view, .init(warn: true, link: nil, offer: true), "the button, until it's sent")
+        let sent = try XCTUnwrap(try line(#"{"outcome": "no_designer", "topic": "x", "setup": {"agent_id": "loft", "message": "m", "sent_at": "2026-12-02T10:01:00Z"}}"#).uiGrillRoute)
+        XCTAssertEqual(sent.view, .init(warn: true, link: ("loft", "Sent to lofty · open its chat"), offer: false))
+
+        XCTAssertNil(try line(#"{"outcome": "elsewhere", "topic": "x"}"#).uiGrillRoute, "an outcome from a newer server is a plain notice")
+        XCTAssertNil(try message(#"{"id": 1, "agent_id": "a", "role": "system", "kind": "notice", "created_at": "2026-12-02T10:00:00Z", "content": "Hi"}"#).uiGrillRoute)
+    }
+
+    /// `POST /agents/{id}/ui-grill` answers with the line, and `busy` when nothing started.
+    func testUIGrillStartResponse() throws {
+        let r = try JSONCoding.decoder.decode(UIGrillStartResponse.self, from: Data(#"""
+        {"ok": false, "busy": true, "agent_id": "d1", "notice": {"id": 9, "agent_id": "lead", "role": "system", "kind": "notice",
+         "created_at": "2026-12-02T10:00:00Z", "content": "Iris is in another grill", "meta": {"ui_grill_route": {"outcome": "busy", "agent_id": "d1", "agent_name": "Iris", "topic": "x"}}}}
+        """#.utf8))
+        XCTAssertFalse(r.ok)
+        XCTAssertEqual(r.busy, true)
+        XCTAssertEqual(r.agentId, "d1")
+        XCTAssertEqual(r.notice?.uiGrillRoute?.outcome, .busy)
+        XCTAssertNil(r.message)
+    }
 }
 
 /// The voice walks a round one question at a time and sends it after the last.
@@ -685,6 +721,63 @@ final class GrillStoreTests: XCTestCase {
         XCTAssertFalse(store.supportsGrill)
         XCTAssertTrue(store.grillSessions.isEmpty)
         do { try await store.sendGrillCommand(.send, agentId: "orch"); XCTFail("no session") } catch {}
+        store.deactivate()
+    }
+
+    /// `/grill-ui` typed outside the Designer starts on the team's Designer, with a line linking there; while that grill
+    /// runs, another is refused with the line, and the composer keeps its text.
+    func testGrillUIGoesToTheTeamsDesigner() async throws {
+        let api = FixtureAPI(designer: true)
+        let store = try await store(api)
+        try await store.loadConversation("orch")
+
+        let busy = try await store.startUIGrill(agentId: "orch", topic: " the PR card ")
+        XCTAssertFalse(busy)
+        let line = try XCTUnwrap(store.conversation("orch").last)
+        XCTAssertEqual(line.content, "UI grill started with Iris.")
+        XCTAssertEqual(line.uiGrillRoute, UIGrillRoute(outcome: .started, agentId: "designer", agentName: "Iris", topic: "the PR card"))
+        // The Designer's chat gets its start from the live stream; read it again here.
+        try await store.loadConversation("designer")
+        XCTAssertEqual(store.conversation("designer").last?.content, "Grill me on the UI: the PR card")
+
+        let again = try await store.startUIGrill(agentId: "orch", topic: "#40")
+        XCTAssertTrue(again, "refused: the text stays in the composer")
+        XCTAssertEqual(store.conversation("orch").last?.uiGrillRoute?.outcome, .busy)
+        XCTAssertEqual(api.uiGrillsStarted, 1)
+        store.deactivate()
+    }
+
+    /// In a team with no Designer it runs where it was typed, under a line whose button asks lofty for one, once.
+    func testGrillUIWithNoDesignerRunsHereAndAsksLoftOnce() async throws {
+        let api = FixtureAPI()
+        let store = try await store(api)
+        try await store.loadConversation("orch")
+
+        try await store.run(.grillUI("the PR card"), agentId: "orch")
+        let chat = store.conversation("orch")
+        XCTAssertEqual(chat.dropLast().last?.content, "Grill me on the UI: the PR card")
+        let line = try XCTUnwrap(chat.last)
+        XCTAssertEqual(line.uiGrillRoute?.view, .init(warn: true, link: nil, offer: true))
+
+        try await store.sendTeamSetup(agentId: "orch", messageId: line.id)
+        let sent = try XCTUnwrap(store.conversation("orch").first { $0.id == line.id })
+        XCTAssertEqual(sent.uiGrillRoute?.view, .init(warn: true, link: ("loft", "Sent to lofty · open its chat"), offer: false))
+        try await store.sendTeamSetup(agentId: "orch", messageId: line.id)
+        XCTAssertEqual(api.teamSetupsSent, 1, "a second tap sends nothing")
+        store.deactivate()
+    }
+
+    /// With no topic nothing starts: the hint says what to add.
+    func testGrillUIWithNoTopicGivesTheHint() async throws {
+        let api = FixtureAPI(designer: true)
+        let store = try await store(api)
+        do {
+            try await store.run(.grillUI(""), agentId: "orch")
+            XCTFail("no topic")
+        } catch {
+            XCTAssertEqual(APIError.from(error).localizedDescription.contains("#N for a spec or ticket"), true, "\(error)")
+        }
+        XCTAssertEqual(api.uiGrillsStarted, 0)
         store.deactivate()
     }
 }

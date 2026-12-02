@@ -904,3 +904,59 @@ private struct EndCardSpecView: View {
         }
     }
 }
+
+/// The line `/grill-ui` left in this chat: where the UI grill went, why it didn't start, or why it runs here, with the
+/// button asking lofty for a Designer. The server sends the setup once and returns the line with `sent_at`.
+struct UIGrillRouteLine: View {
+    @Environment(LoftStore.self) private var store
+    @Environment(Router.self) private var router
+    let message: ChatMessage
+    let route: UIGrillRoute
+    @State private var sending = false
+    @State private var error: String?
+
+    var body: some View {
+        let v = route.view
+        VStack(spacing: 6) {
+            Label(message.content, systemImage: v.warn ? "exclamationmark.triangle" : "info.circle")
+                .font(.footnote)
+                .foregroundStyle(v.warn ? AnyShapeStyle(Theme.attentionInk) : AnyShapeStyle(.secondary))
+                .multilineTextAlignment(.center)
+                .accessibilityIdentifier("uiGrillRoute")
+            if let link = v.link {
+                Button { router.open(.chat(agentId: link.agentId)) } label: {
+                    Label(link.label, systemImage: "paintpalette")
+                }
+                .buttonStyle(.borderless)
+                .font(.footnote)
+                .accessibilityIdentifier("uiGrillRouteLink")
+            }
+            if v.offer, let setup = route.setup {
+                Button {
+                    sending = true
+                    error = nil
+                    Task {
+                        do { try await store.sendTeamSetup(agentId: message.agentId, messageId: message.id) }
+                        catch { self.error = error.localizedDescription }
+                        sending = false
+                    }
+                } label: {
+                    Label {
+                        Text(sending ? "Sending…" : "Ask lofty for a Designer")
+                    } icon: {
+                        if sending { ProgressView().controlSize(.mini) } else { Image(systemName: "paintpalette") }
+                    }
+                }
+                .buttonStyle(.bordered)
+                .font(.footnote)
+                .disabled(sending)
+                .accessibilityHint(setup.message)
+                .accessibilityIdentifier("uiGrillRouteSetup")
+            }
+            if let error {
+                Text("Not sent: \(error)").font(.caption2).foregroundStyle(.red)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+}

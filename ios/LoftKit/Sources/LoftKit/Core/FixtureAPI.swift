@@ -28,6 +28,8 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     public private(set) var teamSetupsSent = 0
     /// UI grills the server started on the Designer, for tests to check it happens once.
     public private(set) var uiGrillsStarted = 0
+    /// The Designers a fixture `/grill-ui` started a UI grill on: another one is refused while it runs.
+    private var uiGrilling: Set<String> = []
     public private(set) var deliveriesStarted = 0
     /// The chat header's actions the app sent, as "stop:a1", "wake:a1"…, for tests to check.
     public private(set) var agentActionsSent: [String] = []
@@ -69,8 +71,9 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     private let scripted: Bool
 
     /// `grillEnded`, `setupSent` and `moreSpecs` are `-fixture-grill-ended`, `-fixture-setup-sent` and `-fixture-more-specs` for unit tests.
+    /// `designer` (`-fixture-designer`) adds Iris, the Loft group's Designer, for `/grill-ui`.
     public init(mode: Mode = .normal, grill: Bool = false, replies: Bool = false, scripted: Bool = false, grillEnded: Bool = false, setupSent: Bool = false,
-         moreSpecs: Bool = false) {
+         moreSpecs: Bool = false, designer: Bool = false) {
         self.mode = mode
         self.replies = replies || scripted
         self.scripted = scripted
@@ -104,6 +107,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         // The loft agents are the group "Loft"; the Orchestrator also works on the website.
         for i in agentList.indices where agentList[i].project == "loft" { agentList[i].group = "Loft" }
         agentList[0].projects = ["loft", "website"]
+        if designer || ProcessInfo.processInfo.arguments.contains("-fixture-designer") {
+            agentList.append(agent("designer", "Iris", "loft", "idle", "", running: false, last: 120, role: "designer"))
+            agentList[agentList.count - 1].group = "Loft"
+        }
         // `-fixture-run-waiting`: the Orchestrator replied and waits on a background task; `-fixture-run-silent`: no output for a while.
         let args = ProcessInfo.processInfo.arguments
         // `-fixture-lead`: QA leads loft (initials, no sticker) and the Docs Agent leads website (with its sticker).
@@ -468,11 +475,22 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             guard let i = msgs[agentId]?.firstIndex(where: { $0.id == messageId }), var m = msgs[agentId]?[i] else {
                 throw APIError.server(status: 404, message: "not found")
             }
-            guard var g = m.grill, var setup = g.endCard?.setup else { throw APIError.server(status: 400, message: "This card has no team setup.") }
-            if setup.sentAt != nil { return SendMessageResponse(ok: true, queued: nil, duplicate: true, message: m) }
-            setup.sentAt = JSONCoding.formatDate(Date())
-            g.endCard?.setup = setup
-            m.meta = ["grill": Self.wire(g)]
+            var setup: EndCard.Setup
+            if var route = m.uiGrillRoute, let s = route.setup {
+                // The `/grill-ui` line in a team with no Designer.
+                setup = s
+                if setup.sentAt != nil { return SendMessageResponse(ok: true, queued: nil, duplicate: true, message: m) }
+                setup.sentAt = JSONCoding.formatDate(Date())
+                route.setup = setup
+                m.meta = ["ui_grill_route": Self.json(route)]
+            } else {
+                guard var g = m.grill, let s = g.endCard?.setup else { throw APIError.server(status: 400, message: "This card has no team setup.") }
+                setup = s
+                if setup.sentAt != nil { return SendMessageResponse(ok: true, queued: nil, duplicate: true, message: m) }
+                setup.sentAt = JSONCoding.formatDate(Date())
+                g.endCard?.setup = setup
+                m.meta = ["grill": Self.wire(g)]
+            }
             msgs[agentId]?[i] = m
             nextId += 1
             msgs[setup.agentId, default: []].append(ChatMessage(id: nextId, agentId: setup.agentId, runId: nil, role: "user", kind: "text",
@@ -544,6 +562,53 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             uiGrillsStarted += 1
             return SendMessageResponse(ok: true, queued: nil, duplicate: false, message: m)
         }
+    }
+
+    /// Like the backend's `/grill-ui`: typed in a Designer's chat, or in a team with none, it starts here (with a line and
+    /// the button asking lofty for one in the second case); otherwise on the team's Designer, with a line linking there,
+    /// or a line saying it's in another grill while one it started runs.
+    public func startUIGrill(agentId: String, topic: String, clientId: String) async throws -> UIGrillStartResponse {
+        try check()
+        return try locked {
+            guard let agent = agentList.first(where: { $0.id == agentId }) else { throw APIError.server(status: 404, message: "not found") }
+            if let prev = msgs[agentId]?.first(where: { $0.clientId == clientId }) { return UIGrillStartResponse(ok: true, duplicate: true, message: prev) }
+            func add(_ to: String, role: String, kind: String, _ text: String, _ meta: JSONValue) -> ChatMessage {
+                nextId += 1
+                let m = ChatMessage(id: nextId, agentId: to, runId: nil, role: role, kind: kind, content: text, meta: meta, createdAt: Date())
+                msgs[to, default: []].append(m)
+                return m
+            }
+            let start = "Grill me on the UI: \(topic)"
+            let startMeta: JSONValue = ["grill": ["role": "start_request", "kind": "ui"]]
+            let designer = agent.role == "designer" ? nil : agentList.first { $0.role == "designer" && $0.group == agent.group }
+            guard let designer else {
+                let message = add(agentId, role: "user", kind: "text", start, ["grill": startMeta["grill"] ?? .null, "client_id": .string(clientId)])
+                var notice: ChatMessage?
+                if agent.role != "designer" {
+                    let setup = EndCard.Setup(agentId: "loft", message: "Set up a Designer for \(agent.group.map { "the \($0) group" } ?? "\(agent.name)'s team"): it has none yet, so \(agent.name) is running the UI grill on “\(topic)” itself.")
+                    notice = add(agentId, role: "system", kind: "notice", "The team has no Designer, so this UI grill runs here.",
+                                 ["ui_grill_route": Self.json(UIGrillRoute(outcome: .noDesigner, topic: topic, setup: setup))])
+                }
+                uiGrillsStarted += 1
+                return UIGrillStartResponse(ok: true, message: message, notice: notice)
+            }
+            let busy = uiGrilling.contains(designer.id)
+            let route = UIGrillRoute(outcome: busy ? .busy : .started, agentId: designer.id, agentName: designer.name, topic: topic)
+            let meta: JSONValue = ["ui_grill_route": Self.json(route), "client_id": .string(clientId)]
+            if busy {
+                let notice = add(agentId, role: "system", kind: "notice", "\(designer.name) is in another grill, so the UI grill on “\(topic)” didn't start: send it again once that one ends.", meta)
+                return UIGrillStartResponse(ok: false, busy: true, agentId: designer.id, notice: notice)
+            }
+            _ = add(designer.id, role: "user", kind: "text", start, startMeta)
+            uiGrilling.insert(designer.id)
+            uiGrillsStarted += 1
+            let notice = add(agentId, role: "system", kind: "notice", "UI grill started with \(designer.name).", meta)
+            return UIGrillStartResponse(ok: true, agentId: designer.id, notice: notice)
+        }
+    }
+
+    private static func json<T: Encodable>(_ v: T) -> JSONValue {
+        (try? JSONCoding.encoder.encode(v)).flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) } ?? .null
     }
 
     /// `-fixture-slow-end-card`: the end card's buttons take two seconds, so their pending states can be seen.
