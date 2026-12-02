@@ -182,6 +182,10 @@ _Avoid_: Frontend ticket, design ticket
 The final mockups of a spec's UI grill, kept by Loft in a temporary folder per spec, never in the repo. The Dev and reviewers get their paths in the brief, and Loft deletes them when the spec ends (its PR merged or its Delivery closed).
 _Avoid_: Design history, design files, assets
 
+**DESIGN.md**:
+A project's design system, in its repo: the design tokens (the named values of its look, like a colour or a corner radius) and the rules for using them, in one file for every surface. The Designer writes it in a UI grill, only a decision of the user changes it, and UI tickets are built and reviewed against it: the code follows it.
+_Avoid_: Style guide, design doc, tokens file
+
 **Spec**:
 An issue labelled `spec` that describes a feature from the user's perspective, written from a grill: on GitHub, or a Loft issue when the project has no GitHub repo.
 _Avoid_: PRD, plan, design doc
