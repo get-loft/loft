@@ -10249,6 +10249,38 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_ui_grill_sent_to_the_designer_publishes_its_ticket_on_the_project_it_was_typed_in() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/route-pub";
+        let a = planner_on(&st, "route-pub", Some(&format!("git@github.com:{slug}.git")));
+        // The Designer's main project is another one, with its own repo.
+        let mut d = planner_on(&st, "other-pub", Some("git@github.com:octo/other-pub.git"));
+        (d.name, d.group, d.role, d.projects) = ("Iris".into(), "route-pub".into(), "designer".into(), vec!["other-pub".into(), "route-pub".into()]);
+        st.db.save_agent(&d).unwrap();
+        st.rt.lock().unwrap().running.insert(d.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        repo(&fake, slug, &["ready-for-agent", "ui"], 41);
+        fake.route("POST", &format!("/repos/{slug}/issues"), 201, json!({ "number": 41, "id": 4100, "title": "PR card" }));
+
+        assert_eq!(grill_ui(&st, &a, "the PR card", "c1").await.unwrap()["agent_id"], json!(d.id));
+        assert_eq!(crate::grill::active(&st, &d.id).unwrap().topic_project.as_deref(), Some("route-pub"));
+        crate::grill::tests::round(&st, &d, &["Publish this as a UI ticket?"]).unwrap();
+        crate::grill::tests::send(&st, &d).unwrap();
+
+        // Published with no `project`: on route-pub, not on the Designer's main project.
+        let mut t = ticket("PR card", &[]);
+        t["ui"] = json!(true);
+        publish_tickets(&st, &d, None, vec![t]).await.unwrap();
+        assert_eq!(posts(&fake, slug, "issues").len(), 1);
+        assert!(posts(&fake, "octo/other-pub", "issues").is_empty());
+        assert!(st.db.get_delivery(slug, 41).unwrap().unwrap().standalone);
+        assert_eq!(crate::grill::topic_ticket(&crate::grill::active(&st, &d.id).unwrap()).map(|(r, t)| (r, t.number)), Some((slug.to_string(), 41)));
+        // Once the grill ends, the Designer plans for its main project again.
+        crate::grill::mcp_call(&st, &d, "grill_end", &json!({ "summary": "Done." })).unwrap().unwrap();
+        assert_eq!(crate::grill::scoped(&st, &d).project, "other-pub");
+    }
+
+    #[tokio::test]
     async fn grill_ui_in_a_team_with_no_designer_runs_where_it_is_typed_and_offers_one() {
         let st = state();
         let _fake = own_fake(&st);

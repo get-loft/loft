@@ -95,6 +95,10 @@ pub struct Session {
     /// The spec a UI grill is about, with its UI tickets. None for a UI grill on a free topic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<GrillSpec>,
+    /// The project a UI grill on a free topic is for: the one `/grill-ui` was typed in, which may not be the main
+    /// project of the agent running it (a Designer working in several). Its ticket is published there (`scope`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_project: Option<String>,
 }
 
 /// A planning grill: `/grill`, or a grill started for a new Project.
@@ -288,12 +292,19 @@ pub fn active(state: &AppState, agent_id: &str) -> Option<Session> {
 }
 
 /// `a` as the grill `s` sees it. A grill started for a new Project plans for that project alone, as if it
-/// were the agent's only one; the agent's own main project and projects stay as they are.
+/// were the agent's only one; the agent's own main project and projects stay as they are. A UI grill on a free topic
+/// plans for the project it is for first, as if that were the agent's main one.
 pub fn scope(a: &Agent, s: &Session) -> Agent {
     let mut a = a.clone();
     if let Some(p) = &s.project {
         a.project = p.name.clone();
         a.projects = vec![p.name.clone()];
+    } else if let Some(p) = s.topic_project.as_ref().filter(|p| a.has_project(p)) {
+        a.project = p.clone();
+        if !a.projects.is_empty() {
+            a.projects.retain(|o| o != p);
+            a.projects.insert(0, p.clone());
+        }
     }
     a
 }
@@ -926,6 +937,7 @@ fn new_session(agent_id: &str, topic: &str, status: &str) -> Session {
         run_seen_at: None,
         kind: NORMAL.into(),
         spec: None,
+        topic_project: None,
     }
 }
 
@@ -1239,6 +1251,7 @@ pub fn start_ui_topic(state: &AppState, agent: &Agent, topic: &str, repo: Option
         let mut s = new_session(&agent.id, &topic, "preparing");
         s.kind = UI.into();
         s.lang = guess_lang(&topic).into();
+        s.topic_project = Some(agent.project.trim().to_string()).filter(|p| !p.is_empty());
         let text = say(&s, &format!("Grill me on the UI: {topic}"), &format!("Me grilla sobre a UI: {topic}"));
         let design_md = topic_design_md_note(state, agent, repo);
         let ticket = match repo {
