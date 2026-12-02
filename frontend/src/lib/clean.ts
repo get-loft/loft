@@ -114,9 +114,10 @@ export async function inBatches<T>(xs: T[], limit: number, fn: (x: T) => Promise
   await Promise.all(Array.from({ length: Math.min(limit, xs.length) }, worker));
 }
 
-/** Clean's Type column: a clone says "git clone", build output says "build output", a spec's mockups "spec mockups". */
+/** Clean's Type column: a clone says "git clone", build output says "build output", a spec's mockups "spec mockups", an
+ * agent's entry in Xcode's DerivedData "Xcode DerivedData". */
 export function cleanType(i: CleanItem): string {
-  return i.kind === "clone" ? "git clone" : i.kind === "build" ? "build output" : i.kind === "mockups" ? "spec mockups" : i.kind;
+  return i.kind === "clone" ? "git clone" : i.kind === "build" ? "build output" : i.kind === "mockups" ? "spec mockups" : i.kind === "derived" ? "Xcode DerivedData" : i.kind;
 }
 
 /** Clean's owner of a row: the agent's name, "Loft" for what no agent owns (spec mockups, `agent` empty), or a

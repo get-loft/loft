@@ -54,6 +54,19 @@ for a reviewer, and a role change takes effect from the agent's next run.
 A new stack's cache is one more `cache(…)` row and its case in `CASES`;
 `at_the_end_of_a_ticket_a_reviewer_s_build_cache_goes_whatever_its_age_and_a_dev_s_stays` checks every cache row.
 
+## Xcode DerivedData
+
+Agents build iOS apps into Xcode's global DerivedData folder (`~/Library/Developer/Xcode/DerivedData`, or the absolute
+folder Xcode's settings name), not into their workspace: one `<Name>-<hash>` entry per project path, so one per clone.
+`backend/src/derived_data.rs` reads each entry's `info.plist`: an entry whose project (`WorkspacePath`) is inside the
+agents' storage belongs to the agent whose workspace holds it. The Sweep removes such an entry once its newest file
+is as old as the build output days, or whatever its age once its project is gone (the Sweep checks after removing
+idle clones, so a clone's entries go in the same run). Clean lists each under its agent ("Xcode DerivedData", ticked,
+locked while the agent works), and deleting a clone in Clean deletes its entries too.
+
+Never touched: entries of projects anywhere else (the user's own included), symlinks, entries with no readable
+`info.plist` (Xcode's shared `ModuleCache.noindex` and the like), and anything off the Mac.
+
 ## Why the marker is required
 
 The sweep deletes. A bare `build/`, `dist/`, `bin/` or `out/` may be someone's real files (a script folder, a

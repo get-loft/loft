@@ -56,6 +56,9 @@ pub struct Config {
     pub xcrun: PathBuf,
     /// How `xcrun` finds Xcode (simulator.rs). Tests fake it.
     pub xcode: XcodeLookup,
+    /// Xcode's DerivedData folder, whose entries made from the agents' workspaces the Sweep and Clean remove
+    /// (derived_data.rs); None off the Mac. Tests point it at a temp folder.
+    pub derived_data: Option<PathBuf>,
 }
 
 /// Where Xcode is looked for when `xcode-select` points at the Command Line Tools, which have no `simctl`.

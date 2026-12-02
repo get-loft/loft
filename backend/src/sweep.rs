@@ -43,6 +43,11 @@
 //! agent clones the project again on its next ticket. Worktrees go first, so their base clone can follow in the same run.
 //! `notes/`, `uploads/` and `scratch/` entries aren't taken for clones.
 //!
+//! Xcode's DerivedData entries made from a workspace's projects ([`crate::derived_data`]) follow build output's days, and
+//! go whatever their age once their project is gone: after the idle clones, so a clone's entries go in the same run.
+//! Clean lists each under its agent, and deleting a clone in Clean deletes its entries. Every other entry, the user's
+//! own projects' included, is never touched.
+//!
 //! Spec mockups ([`crate::design`]) live outside the workspaces, in Loft's storage. The daily sweep removes the folder of
 //! every spec that is closed (or no Delivery names), and Clean all lists each folder, owned by no agent: ticked when
 //! its spec is closed, locked with the reason ("spec #40 in progress") while it is open, and checked again just
@@ -168,8 +173,8 @@ pub struct Item {
     /// Inside the agent's workspace, like `loft` or `loft/backend/target`.
     pub rel: String,
     pub name: String,
-    /// "clone", "worktree", "build" (build output), "folder", "file", "symlink" or "mockups" (a spec's mockups,
-    /// whose `agent` is empty).
+    /// "clone", "worktree", "build" (build output), "folder", "file", "symlink", "mockups" (a spec's mockups,
+    /// whose `agent` is empty) or "derived" (an entry of Xcode's DerivedData an agent's build made, outside its workspace).
     pub kind: &'static str,
     pub bytes: u64,
     /// Its newest file's change.
@@ -343,6 +348,7 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
     let st = state.clone();
     let defer = q.defer.as_deref() == Some("1");
     let all = q.agent.is_none();
+    let agent = q.agent.clone();
     let items = tokio::task::spawn_blocking(move || {
         let projects = projects(&st);
         let of = |id: &str| projects.get(id).cloned().unwrap_or_default();
@@ -351,11 +357,80 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
     .await
     .unwrap_or_default();
     let mut items = ticketed(&state, git_checked(&state, items, defer).await).await;
+    if let Some(dir) = state.cfg.derived_data.clone() {
+        let (st, only) = (state.clone(), agent);
+        items.extend(tokio::task::spawn_blocking(move || derived_items(&dir, &st.cfg.storage_dir, only.as_deref(), &busy_check(&st))).await.unwrap_or_default());
+    }
     if all {
         let leftovers = crate::design::leftovers(&state).await;
         items.extend(tokio::task::spawn_blocking(move || leftovers.into_iter().map(mockups_item).collect::<Vec<_>>()).await.unwrap_or_default());
     }
     axum::Json(Listing { items })
+}
+
+/// What Clean shows for the DerivedData entries agents' builds made (or only `only`'s): ticked, owned by their agent,
+/// locked while it works.
+fn derived_items(dir: &Path, storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool) -> Vec<Item> {
+    let Ok(dir) = dir.canonical() else { return vec![] };
+    let entries = crate::derived_data::entries(&dir, storage).into_iter().filter(|e| only.is_none_or(|o| o == e.agent));
+    entries
+        .map(|e| {
+            let mut i = item(&e.agent, e.rel(), e.path.clone());
+            (i.kind, i.note) = ("derived", format!("Xcode's build data of {}", e.project));
+            if busy(&e.agent) {
+                (i.blocked, i.ticked) = ("Working".into(), false);
+            }
+            i
+        })
+        .collect()
+}
+
+/// Removes into `log` a DerivedData entry of `dir` the user ticked in Clean (of `only`, or all), unless `entries`, read
+/// again now, doesn't make it an agent's or its agent started working.
+fn clean_derived(dir: &Path, path: PathBuf, entries: &[crate::derived_data::Entry], only: Option<&str>, busy: &dyn Fn(&str) -> bool, log: &mut Log) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match entries.iter().find(|e| e.path == path) {
+        None => log.skipped.push(skip("", &format!("DerivedData/{name}"), "not an agent's Xcode build data")),
+        Some(e) if only.is_some_and(|o| o != e.agent) => log.skipped.push(skip(&e.agent, &e.rel(), "another agent's")),
+        Some(e) => remove_derived(dir, e, busy, log),
+    }
+}
+
+/// Removes a DerivedData entry an agent's build made into `log`, unless its agent is working now.
+fn remove_derived(dir: &Path, e: &crate::derived_data::Entry, busy: &dyn Fn(&str) -> bool, log: &mut Log) {
+    let (bytes, command) = (size(&e.path), rm_command(&e.path));
+    let (error, bytes) = if busy(&e.agent) { (Some("agent started working".into()), 0) } else { removed(remove(dir, &e.path), &e.path, bytes) };
+    log.push(Line { agent: e.agent.clone(), path: e.path.clone(), rel: e.rel(), bytes, error, command, done: String::new() });
+}
+
+/// Removes into `log` the DerivedData entries agents' builds made from clone `clone` of agent `id`, which Clean just
+/// removed: they go with it.
+fn derived_of_clone(dir: Option<&Path>, storage: &Path, id: &str, clone: &str, busy: &dyn Fn(&str) -> bool, log: &mut Log) {
+    let Some(dir) = dir.and_then(|d| d.canonical().ok()) else { return };
+    for e in crate::derived_data::entries(&dir, storage).iter().filter(|e| e.agent == id && e.clone_name() == clone) {
+        remove_derived(&dir, e, busy, log);
+    }
+}
+
+/// Removes into `log` the DerivedData entries agents' builds made (or only `only`'s) whose newest file is `idle` old as
+/// of `now`, and whatever their age those whose project is gone (its clone removed, by this run too), unless their
+/// agent is `busy`.
+fn sweep_derived(dir: Option<&Path>, storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration, log: &mut Log, show: &dyn Fn(&Log)) {
+    let Some(dir) = dir.and_then(|d| d.canonical().ok()) else { return };
+    for e in crate::derived_data::entries(&dir, storage).iter().filter(|e| only.is_none_or(|o| o == e.agent)) {
+        if busy(&e.agent) {
+            log.skipped.push(skip(&e.agent, &e.rel(), "agent is working"));
+            continue;
+        }
+        let gone = storage.join(&e.agent).join(&e.project).symlink_metadata().is_err();
+        let (_, changed) = measure(&e.path);
+        if !gone && now.duration_since(changed).unwrap_or_default() < idle {
+            log.skipped.push(skip(&e.agent, &e.rel(), &format!("younger than {}", days(idle))));
+            continue;
+        }
+        remove_derived(&dir, e, busy, log);
+        show(log);
+    }
 }
 
 /// What Clean all shows for a spec mockups folder: ticked when its spec is closed, locked while it is open.
@@ -490,7 +565,16 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
         show(&st, &log);
         // Spec mockups, read once, if any was ticked: Clean all lists them, Clean of one agent doesn't.
         let mut leftovers: Option<Vec<crate::design::Leftover>> = None;
+        let derived = st.cfg.derived_data.as_deref().and_then(|d| d.canonical().ok());
+        // The agents' DerivedData entries, read once, if any was ticked.
+        let mut entries: Option<Vec<crate::derived_data::Entry>> = None;
         for path in b.paths {
+            if let Some(dir) = derived.as_deref().filter(|d| crate::derived_data::is_entry(Some(d), &path)) {
+                let e = entries.get_or_insert_with(|| crate::derived_data::entries(dir, storage));
+                clean_derived(dir, path, e, b.agent.as_deref(), &busy, &mut log);
+                show(&st, &log);
+                continue;
+            }
             if crate::design::is_mockups(&st, &path) {
                 if b.agent.is_some() {
                     log.skipped.push(skip("", &format!("spec-mockups/{}", path.file_name().unwrap_or_default().to_string_lossy()), "not in this agent's workspace"));
@@ -527,10 +611,16 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                         show(&st, &log);
                         continue;
                     }
+                    let clone = !rel.contains('/') && path.join(".git").symlink_metadata().is_ok();
                     let bytes = size(&path);
                     let command = rm_command(&path);
                     let (error, bytes) = if busy(&id) { (Some("agent started working".into()), 0) } else { removed(remove_item(&root, &path), &path, bytes) };
-                    log.push(Line { agent: id, path, rel, bytes, error, command, done: String::new() });
+                    // A clone's DerivedData entries go with it.
+                    let clone = clone && error.is_none();
+                    log.push(Line { agent: id.clone(), path, rel: rel.clone(), bytes, error, command, done: String::new() });
+                    if clone {
+                        derived_of_clone(derived.as_deref(), storage, &id, &rel, &busy, &mut log);
+                    }
                 }
             }
             show(&st, &log);
@@ -617,6 +707,8 @@ pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str
         show(&log);
         let root = storage.canonical().unwrap_or_default();
         apply(&root, p.folders, &busy, &git, &clone_git, &mut log, &show);
+        // After the clones: a removed clone's entries go with it.
+        sweep_derived(st.cfg.derived_data.as_deref(), storage, only.as_deref(), &busy, SystemTime::now(), idle, &mut log, &show);
         for l in &leftovers {
             match &l.kept {
                 Some(why) => log.skipped.push(skip("", &format!("spec-mockups/{}", l.name), why)),
@@ -3646,10 +3738,13 @@ mod tests {
         git(&loft, &["worktree", "add", "-q", "--detach", "../wt", "main"]);
         file(&ws.join("notes/report.md"));
         age_by(&ws, WEEK_AND_A_DAY);
+        // Its Xcode DerivedData entry, built from just now: it goes with the clone.
+        let dd = crate::derived_data::tests::entry(st.cfg.derived_data.as_ref().unwrap(), "Loft-aaaa", &loft.join("ios/Loft.xcodeproj"));
 
         let l = run(&st, Some("Daily sweep"), Some(&a.id), false).await;
-        assert_eq!(removed_rels(&l), ["loft", "wt"], "{:?}", l.skipped);
-        assert_eq!(l.lines.iter().map(|x| x.rel.as_str()).collect::<Vec<_>>(), ["wt", "loft"], "the worktree first, so its base clone can follow");
+        assert_eq!(removed_rels(&l), ["DerivedData/Loft-aaaa", "loft", "wt"], "{:?}", l.skipped);
+        assert_eq!(l.lines.iter().map(|x| x.rel.as_str()).collect::<Vec<_>>(), ["wt", "loft", "DerivedData/Loft-aaaa"], "the worktree first, so its base clone can follow");
+        assert!(!dd.exists());
         assert!(l.lines.iter().all(|x| x.bytes > 0 && x.command.starts_with("rm -rf ")), "{:?}", l.lines);
         assert!(!loft.exists() && !ws.join("wt").exists());
         assert!(ws.join("notes/report.md").exists());
@@ -4120,4 +4215,95 @@ mod tests {
         assert!(!d41.exists() && d42.exists());
     }
 
+
+    /// The DerivedData lines and skips of a log, as (agent, rel).
+    fn derived_lines(l: &Log) -> Vec<(String, String)> {
+        l.lines.iter().filter(|x| x.error.is_none() && x.rel.starts_with("DerivedData/")).map(|x| (x.agent.clone(), x.rel.clone())).collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn derived_data_from_a_workspace_goes_after_build_output_days_or_with_its_clone_and_others_stay() {
+        use crate::derived_data::tests::entry;
+        let st = crate::tasks::tests::state();
+        let dd = st.cfg.derived_data.clone().unwrap();
+        let (a, b) = (crate::tasks::tests::agent(&st, "Builder"), crate::tasks::tests::agent(&st, "Busy"));
+        let (ws, wb) = (crate::agents::workspace(&st, &a.id), crate::agents::workspace(&st, &b.id));
+        for p in ["app/App.xcodeproj/project.pbxproj", "young/Y.xcodeproj/project.pbxproj"] {
+            file(&ws.join(p));
+        }
+        file(&wb.join("app/App.xcodeproj/project.pbxproj"));
+        let mine = st.cfg.root.join("projects/mine");
+        file(&mine.join("Mine.xcodeproj/project.pbxproj"));
+        let old = entry(&dd, "App-aaaa", &ws.join("app/App.xcodeproj"));
+        let young = entry(&dd, "Young-bbbb", &ws.join("young/Y.xcodeproj"));
+        // Its clone was removed: it goes whatever its age.
+        let gone = entry(&dd, "Gone-cccc", &ws.join("gone/G.xcodeproj"));
+        // The user's own project's, a working agent's, one with no info.plist, and a symlink to an agent's.
+        let user = entry(&dd, "Mine-dddd", &mine.join("Mine.xcodeproj"));
+        let busy = entry(&dd, "App-eeee", &wb.join("app/App.xcodeproj"));
+        let odd = dd.join("Odd-ffff");
+        file(&odd.join("Build/x"));
+        let target = entry(&st.cfg.root.join("elsewhere"), "Link-gggg", &ws.join("app/App.xcodeproj"));
+        std::os::unix::fs::symlink(&target, dd.join("Link-gggg")).unwrap();
+        for e in [&old, &user, &busy, &odd, &target] {
+            age(e);
+        }
+        st.rt.lock().unwrap().running.insert(b.id.clone(), Default::default());
+
+        let l = run(&st, Some("Daily sweep"), None, false).await;
+        assert_eq!(derived_lines(&l), [(a.id.clone(), "DerivedData/App-aaaa".into()), (a.id.clone(), "DerivedData/Gone-cccc".into())], "{:?}", l.skipped);
+        assert!(l.lines.iter().all(|x| x.bytes > 0 && x.command.starts_with("rm -rf ")), "{:?}", l.lines);
+        assert!(!old.exists() && !gone.exists());
+        for kept in [&young, &user, &busy, &odd, &target] {
+            assert!(kept.join("Build").exists(), "{kept:?}");
+        }
+        assert!(dd.join("Link-gggg").symlink_metadata().is_ok_and(|m| m.is_symlink()));
+        assert!(l.skipped.contains(&skip(&a.id, "DerivedData/Young-bbbb", "younger than 3 days")), "{:?}", l.skipped);
+        assert!(l.skipped.contains(&skip(&b.id, "DerivedData/App-eeee", "agent is working")), "{:?}", l.skipped);
+        // What isn't an agent's isn't even in the log.
+        let named = |n: &str| l.skipped.iter().any(|s| s.rel.contains(n)) || l.lines.iter().any(|x| x.rel.contains(n));
+        assert!(!named("Mine-dddd") && !named("Odd-ffff") && !named("Link-gggg"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_lists_an_agent_s_derived_data_and_removes_it_with_its_clone() {
+        use crate::derived_data::tests::entry;
+        let st = crate::tasks::tests::state();
+        let dd = st.cfg.derived_data.clone().unwrap();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let other = crate::tasks::tests::agent(&st, "Other");
+        let wo = crate::agents::workspace(&st, &other.id);
+        let app = pushed_clone(&ws, &origin, "app");
+        let lib = pushed_clone(&ws, &origin, "lib");
+        entry(&dd, "App-aaaa", &app.join("App.xcodeproj"));
+        entry(&dd, "AppTests-bbbb", &app.join("ios/Tests.xcworkspace"));
+        entry(&dd, "Lib-cccc", &lib.join("Lib.xcodeproj"));
+        let theirs = entry(&dd, "Other-dddd", &wo.join("x/X.xcodeproj"));
+        let user = entry(&dd, "Mine-eeee", &st.cfg.root.join("projects/mine/M.xcodeproj"));
+        let dc = dd.canonical().unwrap();
+
+        // Clean of the agent lists its entries, ticked, with the project that made them; not another agent's nor the user's.
+        let rows = |items: Vec<Item>| items.into_iter().filter(|i| i.kind == "derived").map(|i| (i.agent, i.rel, i.ticked, i.note, i.blocked, i.bytes > 0 && i.command.starts_with("rm -rf "))).collect::<Vec<_>>();
+        let row = |agent: &str, name: &str, project: &str| (agent.to_string(), format!("DerivedData/{name}"), true, format!("Xcode's build data of {project}"), String::new(), true);
+        assert_eq!(rows(preview_of(&st, Some(&a.id)).await), [row(&a.id, "App-aaaa", "app/App.xcodeproj"), row(&a.id, "AppTests-bbbb", "app/ios/Tests.xcworkspace"), row(&a.id, "Lib-cccc", "lib/Lib.xcodeproj")]);
+        // Clean all lists the other agent's too, with its owner; a working agent's is locked.
+        st.rt.lock().unwrap().running.insert(other.id.clone(), Default::default());
+        let all = rows(preview_of(&st, None).await);
+        assert_eq!(all.len(), 4, "{all:?}");
+        assert_eq!(all[3], (other.id.clone(), "DerivedData/Other-dddd".into(), false, "Xcode's build data of x/X.xcodeproj".into(), "Working".into(), true));
+        st.rt.lock().unwrap().running.remove(&other.id);
+
+        // Clean of one agent removes its own ticked entry, never another agent's nor the user's.
+        let l = clean_paths(&st, Some(&a.id), vec![dc.join("Lib-cccc"), dc.join("Other-dddd"), dc.join("Mine-eeee")]).await;
+        assert_eq!(derived_lines(&l), [(a.id.clone(), "DerivedData/Lib-cccc".into())]);
+        assert_eq!(l.skipped, [skip(&other.id, "DerivedData/Other-dddd", "another agent's"), skip("", "DerivedData/Mine-eeee", "not an agent's Xcode build data")]);
+        assert!(!dc.join("Lib-cccc").exists() && theirs.exists() && user.exists());
+
+        // Removing a clone in Clean removes its entries with it.
+        let l = clean_paths(&st, Some(&a.id), vec![app.clone()]).await;
+        assert_eq!(l.lines.iter().map(|x| (x.agent.as_str(), x.rel.as_str(), x.error.is_none())).collect::<Vec<_>>(), [(a.id.as_str(), "app", true), (a.id.as_str(), "DerivedData/App-aaaa", true), (a.id.as_str(), "DerivedData/AppTests-bbbb", true)], "{:?}", l.skipped);
+        assert!(!app.exists() && !dc.join("App-aaaa").exists() && !dc.join("AppTests-bbbb").exists());
+        assert!(lib.exists() && theirs.exists() && user.exists());
+    }
 }

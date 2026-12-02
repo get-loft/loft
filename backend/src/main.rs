@@ -10,6 +10,7 @@ mod db;
 mod delivery;
 mod design;
 mod design_md;
+mod derived_data;
 mod file_search;
 mod folders;
 mod devices;
@@ -278,6 +279,7 @@ async fn serve() -> anyhow::Result<()> {
         storage_dir,
         xcrun: "xcrun".into(),
         xcode: state::XcodeLookup::system(),
+        derived_data: derived_data::dir(),
     };
     std::fs::create_dir_all(&cfg.storage_dir)?;
     agents::remove_old_agent_files(&cfg.storage_dir);

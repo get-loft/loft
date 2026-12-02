@@ -1277,6 +1277,8 @@ pub(crate) mod tests {
                 xcrun: dir.join("no-xcrun"),
                 // No xcode-select to run, so `xcrun` is run as it is.
                 xcode: crate::state::XcodeLookup { developer_dir: None, xcode_select: dir.join("no-xcode-select"), root: dir.clone() },
+                // Never the user's own.
+                derived_data: Some(dir.join("DerivedData")),
             }),
             events: tokio::sync::broadcast::channel(64).0,
             rt: Arc::new(Mutex::new(Default::default())),
