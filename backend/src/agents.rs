@@ -1992,7 +1992,6 @@ fn user_text(ev: &Value) -> String {
     content.as_str().map(String::from).unwrap_or_else(|| content.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect())
 }
 
-/// Claude stays alive while its stdin is open: Loft closes it where the run would end. Not while a message sent
 /// The run isn't waiting on background work any more: a turn runs again.
 fn stop_waiting(state: &AppState, agent_id: &str) {
     let mut rt = state.rt.lock().unwrap();
@@ -2003,6 +2002,7 @@ fn stop_waiting(state: &AppState, agent_id: &str) {
     }
 }
 
+/// Claude stays alive while its stdin is open: Loft closes it where the run would end. Not while a message sent
 /// now is still on its way in (claude takes it in a turn of its own); false then.
 fn close_input(state: &AppState, agent_id: &str, stdin: &mut Option<tokio::process::ChildStdin>) -> bool {
     if stdin.is_none() {
@@ -2757,7 +2757,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn prompt_says_background_work_ends_with_the_reply() {
+    fn prompt_says_background_work_keeps_going_on_a_new_message() {
         let st = crate::tasks::tests::state();
         let p = system_prompt(&st, &crate::tasks::tests::agent(&st, "Worker"));
         assert!(p.contains("# Runs") && p.contains("reaches you in that same run as your next turn") && p.contains("nohup <command>"));
