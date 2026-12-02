@@ -3316,6 +3316,89 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn attach_design_checks_the_design_md_and_commits_it_on_the_spec_branch() {
+        use base64::Engine;
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("design-md", "octo/design-md");
+        let mut d = crate::tasks::tests::agent(&st, "Iris");
+        (d.group, d.project, d.role) = (name.into(), name.into(), "designer".into());
+        st.db.save_agent(&d).unwrap();
+        st.rt.lock().unwrap().running.insert(d.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let mut screen = ticket("Screen", &[]);
+        screen["ui"] = json!(true);
+        let (lead, card, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
+        start_ui_grill(State(st.clone()), Path((lead.id.clone(), card.id)), axum::extract::Query(UiGrillQuery { entry: 0 })).await.unwrap();
+        for n in [40, 41] {
+            fake.route("GET", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "## What to build\n\nIt."));
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "patched"));
+        }
+        let file = format!("/repos/{slug}/contents/DESIGN.md");
+        let patched = || fake.seen(&format!("/repos/{slug}/issues/")).into_iter().filter(|s| s.method == "PATCH").count();
+        let puts = || fake.seen(&file).into_iter().filter(|s| s.method == "PUT").map(|s| s.body).collect::<Vec<_>>();
+        let shot = mockup(&st, &d, "home.png");
+        let args = |md: Option<&str>| {
+            let mut a = json!({ "spec": "### Home\n\nUses `button-primary`.", "tickets": [{ "ticket": 41, "section": "### Home" }], "mockups": [shot] });
+            if let Some(md) = md {
+                a["design_md"] = json!(md);
+            }
+            a
+        };
+        let md = "---\nname: Loft\ncolors:\n  primary: \"#2563eb\"\ncomponents:\n  button-primary:\n    backgroundColor: \"{colors.primary}\"\n---\n\n## Overview\n\nCalm.\n\n## Iconography\n\nLine icons.\n";
+
+        // The tool says what the field takes and what is checked.
+        let tool = crate::design::mcp_tools().remove(0);
+        let field = tool["inputSchema"]["properties"]["design_md"]["description"].as_str().unwrap();
+        for want in ["full text, or the local path", "google-labs-code/design.md", "front matter", "defined twice", "out of that order", "`{group.name}`", "100000 bytes", "doesn't know are fine", "no new commit", "plan kept in Loft"] {
+            assert!(field.contains(want), "{want}: {field}");
+        }
+
+        // A file the format refuses: the error says what and where, and nothing is written (no section, mockup or commit).
+        let refused = |e: String, want: &str| assert_eq!(e, format!("DESIGN.md refused: {want}. Nothing was written."));
+        refused(attach(&st, &d, args(Some(&md.replacen("---\n", "# Loft\n", 1)))).await.unwrap_err(), "line 1: the file must open with its YAML front matter, a line of exactly `---`");
+        refused(attach(&st, &d, args(Some(&md.replace("{colors.primary}", "{colors.accent}")))).await.unwrap_err(), "line 7: `{colors.accent}` refers to a token that doesn't exist");
+        refused(attach(&st, &d, args(Some(&md.replace("## Iconography", "## Overview")))).await.unwrap_err(), "line 14: the section `## Overview` is there twice (first at line 10)");
+        let big = crate::agents::workspace(&st, &d.id).join("BIG.md");
+        std::fs::write(&big, format!("{md}{}", "x".repeat(crate::design_md::MAX_BYTES))).unwrap();
+        refused(attach(&st, &d, args(Some("BIG.md"))).await.unwrap_err(), &format!("it's {} bytes, over the 100000 Loft takes", md.len() + crate::design_md::MAX_BYTES));
+        assert_eq!((patched(), puts().len()), (0, 0));
+        assert!(!crate::design::mockups_dir(&st, slug, 40).exists());
+
+        // A valid file goes at the root of the spec branch, in a commit of its own, before the sections.
+        fake.route("PUT", &file, 201, json!({ "commit": { "sha": "md1234567890" } }));
+        let out = attach(&st, &d, args(Some(md))).await.unwrap();
+        assert!(out.contains(" DESIGN.md is committed at the root of `spec/40-rounds` (md12345), so it goes in the spec PR. "), "{out}");
+        assert_eq!(puts(), [json!({ "message": "Add DESIGN.md from the UI grill of spec #40", "content": b64(md), "branch": "spec/40-rounds" })]);
+        assert_eq!(fake.seen(&file)[0].path, format!("{file}?ref=spec/40-rounds"));
+        assert_eq!(patched(), 2);
+
+        // The same text again makes no commit; a change, given as a path, makes a new one over the file there.
+        fake.route("GET", &format!("{file}?ref=spec/40-rounds"), 200, json!({ "sha": "file-sha", "encoding": "base64", "content": b64(md) }));
+        let out = attach(&st, &d, args(Some(md))).await.unwrap();
+        assert!(out.contains(" DESIGN.md is unchanged on `spec/40-rounds`: no new commit. "), "{out}");
+        assert_eq!(puts().len(), 1);
+        let changed = md.replace("#2563eb", "#1d4ed8");
+        std::fs::write(crate::agents::workspace(&st, &d.id).join("DESIGN.md"), &changed).unwrap();
+        attach(&st, &d, args(Some("DESIGN.md"))).await.unwrap();
+        assert_eq!(puts()[1], json!({ "message": "Update DESIGN.md from the UI grill of spec #40", "content": b64(&changed), "branch": "spec/40-rounds", "sha": "file-sha" }));
+
+        // Without it, attach_design works as before and never looks at the file.
+        let looked = fake.seen(&file).len();
+        let out = attach(&st, &d, args(None)).await.unwrap();
+        assert!(!out.contains("DESIGN.md"), "{out}");
+        assert_eq!(fake.seen(&file).len(), looked);
+
+        // A commit GitHub refuses leaves the sections and the mockups as they were.
+        fake.route("PUT", &file, 409, json!({ "message": "Conflict" }));
+        let before = patched();
+        let e = attach(&st, &d, args(Some(&md.replace("Calm.", "Quiet.")))).await.unwrap_err();
+        assert_eq!(e, "Couldn't commit DESIGN.md to `spec/40-rounds`: GitHub 409: Conflict. Nothing was written.");
+        assert_eq!(patched(), before);
+        let dir = crate::design::mockups_dir(&st, slug, 40);
+        assert_eq!(files_in(dir.parent().unwrap()), [dir.file_name().unwrap().to_str().unwrap()], "no staged mockups left");
+    }
+
+    #[tokio::test]
     async fn attach_design_on_a_plan_kept_in_loft_writes_its_loft_issues() {
         let st = state();
         let _fake = own_fake(&st);
@@ -3338,8 +3421,11 @@ pub(crate) mod tests {
 
         let shot = mockup(&st, &d, "list.png");
         let args = |text: &str| json!({ "spec": text, "tickets": [{ "ticket": screen.id, "section": text }], "mockups": [shot] });
-        let out = attach(&st, &d, args("### List\n\nEmpty: “No items”.")).await.unwrap();
+        let mut with_md = args("### List\n\nEmpty: “No items”.");
+        with_md["design_md"] = json!("---\nname: Offline\n---\n");
+        let out = attach(&st, &d, with_md).await.unwrap();
         assert!(out.starts_with("Attached the design: the `## UI` section is on the spec “Offline mode”, “Screen”."), "{out}");
+        assert!(out.contains(" The DESIGN.md wasn't taken: a plan kept in Loft has no repo to commit it to, so the design goes on without it. "), "{out}");
         assert_eq!(task("Offline mode").description, "## Problem Statement\n\nIt hurts.\n\n## UI\n\n### List\n\nEmpty: “No items”.");
         assert_eq!(task("Screen").description, "## What to build\n\nScreen.\n\n## UI\n\n### List\n\nEmpty: “No items”.");
         assert_eq!(task("Store").description, "## What to build\n\nStore.", "only the UI tickets");

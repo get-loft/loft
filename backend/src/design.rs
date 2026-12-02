@@ -4,6 +4,7 @@
 //! reviewers' briefs name the mockups. The folder goes when the Delivery ends (its spec PR merged or closed, or a plan
 //! kept in Loft merged); the daily sweep removes what is left of closed specs, and Clean lists every folder, the ones
 //! of closed specs ticked and the others locked ("spec #N in progress").
+//! Given the project's DESIGN.md, it checks it and commits it at the root of the spec branch (`crate::design_md`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,14 +24,15 @@ const MAX_MOCKUPS: usize = 30;
 pub fn mcp_tools() -> Vec<Value> {
     vec![json!({
         "name": "attach_design",
-        "description": "At the end of a UI grill, before `grill_end`: write the UI section (`## UI`, in text) on the grill's spec and on each of its UI tickets, and hand Loft the final mockups. Loft writes or replaces the section on GitHub (or on the Loft issues of a plan kept in Loft), so calling it again replaces it and never doubles it. It copies the mockups into the spec mockups folder in its own storage, outside the repo, and the Dev and the reviewers get their paths in their briefs. A body must stay within the 20000 characters a Loft issue keeps.",
+        "description": "At the end of a UI grill, before `grill_end`: write the UI section (`## UI`, in text) on the grill's spec and on each of its UI tickets, and hand Loft the final mockups. Loft writes or replaces the section on GitHub (or on the Loft issues of a plan kept in Loft), so calling it again replaces it and never doubles it. It copies the mockups into the spec mockups folder in its own storage, outside the repo, and the Dev and the reviewers get their paths in their briefs. A body must stay within the 20000 characters a Loft issue keeps. With `design_md`, Loft checks the project's DESIGN.md and commits it at the root of the spec branch, so it ships in the spec PR.",
         "inputSchema": { "type": "object", "properties": {
             "spec": { "type": "string", "description": "The spec's UI section in Markdown, without the `## UI` heading: per screen, its flow, states (empty, loading, error, full), copy, the components to reuse and the names of its mockups. Use `###` for subheadings, never `##`." },
             "tickets": { "type": "array", "description": "The UI section of every UI ticket of the spec.", "items": { "type": "object", "properties": {
                 "ticket": { "type": ["integer", "string"], "description": "The ticket: its GitHub issue number, or its Loft issue id in a plan kept in Loft." },
                 "section": { "type": "string", "description": "The ticket's UI section, like the spec's, for its own screens only." }
             }, "required": ["ticket", "section"] } },
-            "mockups": { "type": "array", "items": { "type": "string" }, "description": "The local paths of the final mockups (PNG, JPEG, GIF or WebP, at most 3.75 MB each), named as the sections name them (`home-empty.png`). They replace the ones attached before; leave it out to keep those." }
+            "mockups": { "type": "array", "items": { "type": "string" }, "description": "The local paths of the final mockups (PNG, JPEG, GIF or WebP, at most 3.75 MB each), named as the sections name them (`home-empty.png`). They replace the ones attached before; leave it out to keep those." },
+            "design_md": { "type": "string", "description": "The project's DESIGN.md, when the grill created or changed it: its full text, or the local path of the file. It must follow Google's DESIGN.md format (https://github.com/google-labs-code/design.md/blob/main/docs/spec.md). Loft refuses it, saying what and on which line, and writes nothing (no section, mockup or commit) when: the YAML front matter doesn't open on the first line with `---` or never closes with `---`; a top-level key (`colors`, `typography`...) is defined twice, front matter and ```yaml blocks counted together; a `##` section is there twice; the format's sections (Overview, Colors, Typography, Layout, Elevation & Depth, Shapes, Motion & Micro-interaction, Voice & Content Strategy, Components, Do's and Don'ts) are out of that order; a `{group.name}` reference names a token that doesn't exist; or the file is over 100000 bytes. Sections and tokens the format doesn't know are fine. Calling again with the same text makes no new commit. A plan kept in Loft has no repo, so it takes none. Leave it out when the grill didn't touch the file." }
         }, "required": ["spec", "tickets"] }
     })]
 }
@@ -436,6 +438,19 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
         }
     };
 
+    // The DESIGN.md, checked before anything is written. A plan kept in Loft has no repo to commit it to: the rest goes on without it.
+    let given_md = args["design_md"].as_str().filter(|s| !s.trim().is_empty());
+    let design_md = match given_md {
+        Some(v) if !spec.repo.is_empty() => {
+            let text = crate::design_md::given(state, &me.id, v).and_then(|t| crate::design_md::check(&t).map(|_| t)).map_err(|e| format!("DESIGN.md refused: {e}. Nothing was written."))?;
+            if d.branch.is_empty() {
+                return Err(format!("Loft doesn't know {spec_shown}'s branch yet, so the DESIGN.md has nowhere to go. Nothing was written."));
+            }
+            Some(format!("{}\n", text.trim_end()))
+        }
+        _ => None,
+    };
+
     // Each body with its section, all within what a Loft issue keeps, before any is written.
     let mut bodies = vec![];
     for (target, text, what) in sections {
@@ -458,6 +473,19 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
         Some(files) => files.iter().map(|(n, _)| n.clone()).collect(),
         None => d.design.as_ref().map(|g| g.mockups.clone()).unwrap_or_default(),
     };
+    // The DESIGN.md goes first: when GitHub won't take it, nothing else is written.
+    let committed = match &design_md {
+        Some(text) => match crate::design_md::commit(state, &d.repo, &d.branch, d.spec, text).await {
+            Ok(sha) => Some(sha),
+            Err(e) => {
+                if let Some(new) = &staged {
+                    let _ = std::fs::remove_dir_all(new);
+                }
+                return Err(format!("Couldn't commit DESIGN.md to `{}`: {e}. Nothing was written.", d.branch));
+            }
+        },
+        None => None,
+    };
     let mut written: Vec<String> = vec![];
     for (target, body, what) in &bodies {
         if let Err(e) = write(state, target, body).await {
@@ -466,7 +494,8 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
             }
             let done = if written.is_empty() { String::new() } else { format!(" ({} got it)", written.join(", ")) };
             let mockups = if staged.is_some() { " The new mockups weren't kept." } else { "" };
-            return Err(format!("Couldn't write {}'s UI section: {e}{done}.{mockups} Call attach_design again: it replaces the sections, so none is doubled.", target.shown()));
+            let md = if committed.is_some() { " The DESIGN.md is committed: the same text again makes no new commit." } else { "" };
+            return Err(format!("Couldn't write {}'s UI section: {e}{done}.{mockups}{md} Call attach_design again: it replaces the sections, so none is doubled.", target.shown()));
         }
         written.push(what.clone());
     }
@@ -476,8 +505,14 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
     let design = Design { dir: dir.display().to_string(), mockups: kept_names.clone(), tickets, by: me.id.clone(), attached_at: crate::db::now() };
     crate::delivery::update(state, &d.repo, d.spec, |d| d.design = Some(design)).ok_or("The Delivery record couldn't be saved.")?;
     let kept = if kept_names.is_empty() { "No mockups are attached.".to_string() } else { format!("{} mockup(s) are in `{}`: {}.", kept_names.len(), dir.display(), kept_names.join(", ")) };
+    let md = match (&committed, given_md) {
+        (Some(Some(sha)), _) => format!(" DESIGN.md is committed at the root of `{}` ({}), so it goes in the spec PR.", d.branch, &sha[..sha.len().min(7)]),
+        (Some(None), _) => format!(" DESIGN.md is unchanged on `{}`: no new commit.", d.branch),
+        (None, Some(_)) => " The DESIGN.md wasn't taken: a plan kept in Loft has no repo to commit it to, so the design goes on without it.".into(),
+        (None, None) => String::new(),
+    };
     Ok(format!(
-        "Attached the design: the `## UI` section is on {}. {kept} The Dev and the reviewers get them in their briefs. Now finish the grill with `mcp__loft__grill_end`.",
+        "Attached the design: the `## UI` section is on {}. {kept}{md} The Dev and the reviewers get them in their briefs. Now finish the grill with `mcp__loft__grill_end`.",
         written.join(", ")
     ))
 }

@@ -8,6 +8,7 @@ mod commands;
 mod db;
 mod delivery;
 mod design;
+mod design_md;
 mod file_search;
 mod folders;
 mod devices;
