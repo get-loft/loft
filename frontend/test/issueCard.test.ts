@@ -113,6 +113,12 @@ test("a flood of `](` with no `)` parses quickly", () => {
   assert.ok(performance.now() - start < 500, `took ${performance.now() - start} ms`);
 });
 
+test("a bare URL with a long run of dots parses quickly", () => {
+  const start = performance.now();
+  assert.deepEqual(issueIds("http://h/" + ".".repeat(100_000) + "a [b](/issues/t1)", "h"), ["t1"]);
+  assert.ok(performance.now() - start < 500, `took ${performance.now() - start} ms`);
+});
+
 test("a link's issue id is matched lowercase, as Loft stores its UUIDs", () => {
   assert.equal(issueIdFrom("/issues/ABC-123", "h"), "abc-123");
   assert.deepEqual(issueIds("[a](/issues/T1) [b](/issues/t1)", "h"), ["t1"]);
