@@ -156,6 +156,16 @@ impl GrillSpec {
     pub fn standalone(&self) -> bool {
         self.ticket == Some(self.number)
     }
+
+    /// What its UI grill is about, as a refusal names it: `ticket #42 of spec #40`, `spec #40`, `spec “Offline”`.
+    fn subject(&self) -> String {
+        match self.ticket {
+            Some(t) if self.standalone() => format!("ticket #{t}"),
+            Some(t) => format!("ticket #{t} of spec #{}", self.number),
+            None if self.repo.is_empty() => format!("spec “{}”", self.title),
+            None => format!("spec #{}", self.number),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1090,6 +1100,13 @@ pub fn start_ui(state: &AppState, agent: &Agent, text: &str, spec: GrillSpec) ->
 /// `BUSY` (409). Returns the start message and the prompt to wake it with (trigger `grill`).
 #[allow(clippy::too_many_arguments)]
 fn start_ui_on(state: &AppState, agent: &Agent, text: &str, lang: &str, spec: GrillSpec, how: &str, meta: Value, replace: bool) -> Result<(Option<Message>, String), ApiError> {
+    // One UI grill per spec (with its tickets) or standalone ticket at a time: a second one's design would replace the
+    // first's (`design::attach`). The agent's own is superseded below, as any grill it runs.
+    if let Some(o) = ui_grill_on(state, &spec.repo, spec.number, &spec.id).filter(|o| o.agent_id != agent.id) {
+        let name = state.db.get_agent(&o.agent_id).ok().flatten().map(|a| a.name).unwrap_or_default();
+        let about = o.spec.as_ref().map_or_else(|| spec.subject(), GrillSpec::subject);
+        return Err(ApiError(StatusCode::BAD_REQUEST, format!("The UI grill of {about} is already running with {name}, so this one didn't start: send it again once that one ends, or stop it first.")));
+    }
     locked(state, &agent.id, || {
         if let Some(mut old) = active(state, &agent.id) {
             if !replace {

@@ -12021,6 +12021,45 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn grill_ui_on_a_spec_whose_ui_grill_runs_with_another_agent_is_refused() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("hash-twice", "octo/hash-twice");
+        let mut screen = ticket("Screen", &[]);
+        screen["ui"] = json!(true);
+        let (lead, _, _) = planned_with(&st, &fake, name, vec![screen, ticket("Store", &[])], |_, _| {}).await;
+        st.rt.lock().unwrap().running.insert(lead.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        // A team with no Designer: /grill-ui runs where it is typed.
+        let mut dev = busy(&st, "Bo", name, "dev");
+        dev.group = name.into();
+        st.db.save_agent(&dev).unwrap();
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_issue(slug, 40, "Rounds", &["spec"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/42"), 200, gh_issue(slug, 42, "Store", &["ready-for-agent"]));
+
+        grill_ui(&st, &lead, "#40", "c1").await.unwrap();
+        let spec_grill = crate::grill::active(&st, &lead.id).unwrap();
+
+        // Another agent, on the spec or on one of its tickets: refused, and nothing starts or ends.
+        let refusal = format!("The UI grill of spec #40 is already running with {}, so this one didn't start: send it again once that one ends, or stop it first.", lead.name);
+        for (topic, c) in [("#42", "c2"), ("#40", "c3")] {
+            let e = grill_ui(&st, &dev, topic, c).await.unwrap_err();
+            assert_eq!((e.0, e.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, refusal.as_str()));
+        }
+        assert!(crate::grill::active(&st, &dev.id).is_none());
+        assert_eq!(crate::grill::active(&st, &lead.id).unwrap().id, spec_grill.id);
+
+        // The agent running it can move on to a ticket of it, replacing its own grill; the others still can't.
+        grill_ui(&st, &lead, "#42", "c4").await.unwrap();
+        assert_eq!(st.db.get_grill(&spec_grill.id).unwrap().unwrap().end_reason.as_deref(), Some("superseded"));
+        let e = grill_ui(&st, &dev, "#40", "c5").await.unwrap_err();
+        assert_eq!(e.1, format!("The UI grill of ticket #42 of spec #40 is already running with {}, so this one didn't start: send it again once that one ends, or stop it first.", lead.name));
+
+        // Once it ends, the other agent can start one.
+        crate::grill::mcp_call(&st, &lead, "grill_end", &json!({ "summary": "Done." })).unwrap().unwrap();
+        grill_ui(&st, &dev, "#40", "c6").await.unwrap();
+        assert_eq!(crate::grill::active(&st, &dev.id).unwrap().spec.unwrap().number, 40);
+    }
+
+    #[tokio::test]
     async fn grill_ui_on_a_ticket_of_a_spec_writes_only_that_ticket_beside_the_specs_mockups() {
         let (fake, st) = (fake_github(), state());
         let (name, slug) = ("hash-ticket", "octo/hash-ticket");
