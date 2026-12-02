@@ -55,16 +55,22 @@ function SpecBlock({ agentId, messageId, entry, item, busy, run, starting, mergi
   const [waits, setWaits] = useState<WaitsOn[]>([]);
   const [hold, setHold] = useState<ReturnType<typeof uiGrillHold>>(null);
   const [warn, setWarn] = useState(false);
-  const notStarted = !!delivery && !delivery.started && !started;
+  // Started somewhere else (the issue page, the Designer's card, another device): the summary says so, and the card
+  // stops reading it.
+  const [underWay, setUnderWay] = useState(false);
+  const notStarted = !!delivery && !delivery.started && !started && !underWay;
   const reloadWaits = useCallback(() => {
     if (!delivery) return;
     api.deliverySummaries().then((all) => {
       const d = all.find((d) => d.repo === delivery.repo && d.spec === delivery.spec);
       setWaits(d?.waits_on ?? []);
       setHold(uiGrillHold(d));
+      if (d?.started) setUnderWay(true);
     }).catch(() => {});
   }, [delivery?.repo, delivery?.spec]);
-  useEffect(reloadWaits, [reloadWaits, notStarted, grillStarted]);
+  useEffect(() => {
+    if (notStarted) reloadWaits();
+  }, [reloadWaits, notStarted, grillStarted]);
   // A UI grill that starts or ends changes the Delivery: read it again.
   useServerEvents(useCallback((e: ServerEvent) => {
     if (notStarted && ((e.type === "delivery" && e.repo === delivery?.repo && e.spec === delivery?.spec) || e.type === "resync")) reloadWaits();
