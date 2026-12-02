@@ -4325,8 +4325,10 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
         "behind": tracked_pr(state, d).filter(|p| p.behind_by > 0 && p.state == "open").map(|p| json!({ "count": p.behind_by, "base": p.base_ref })),
     });
     // A spec whose UI grill is running can't start yet: its cards say so in place of Start delivery.
-    if let Some((id, name)) = ui_grill(state, d).filter(|_| d.state == "planned") {
-        v["ui_grill"] = json!({ "agent_id": id, "agent_name": name });
+    if d.state == "planned" {
+        if let Some((id, name)) = ui_grill(state, d) {
+            v["ui_grill"] = json!({ "agent_id": id, "agent_name": name });
+        }
     }
     // The workflow check warns until the Delivery is done.
     if let Some(w) = d.workflows.as_ref().filter(|_| !matches!(d.state.as_str(), "ready" | "settled" | "merged")) {
