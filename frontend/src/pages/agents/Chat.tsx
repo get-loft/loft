@@ -4,6 +4,7 @@ import remarkGfm from "remark-gfm";
 import { Link, useLocation } from "react-router";
 import { permCard } from "../../lib/pending";
 import { uiGrillCommand } from "../../lib/uiGrill";
+import { UiGrillRouteLine } from "./UiGrillRouteLine";
 import {
   AlertCircle, ArrowUp, Brain, ChevronRight, Clock, Copy, FolderPlus, Hourglass, ImagePlus, Info, ListTodo, Loader2, Mic, Play, Plus, RefreshCw, RotateCcw, SendHorizontal, Square, Wrench, X,
 } from "lucide-react";
@@ -392,7 +393,8 @@ export function Chat({
     });
   };
 
-  // `/grill-ui <topic>`: a UI grill on that free topic, here. With no topic, the composer waits for one.
+  // `/grill-ui <topic>`: a UI grill on that free topic, here or on the team's Designer (a line in this chat says which).
+  // With no topic, the composer waits for one. Refused while the Designer is in another grill: the text stays.
   const startUiGrill = (rest: string) => {
     const c = uiGrillCommand(rest);
     if ("hint" in c) {
@@ -402,8 +404,8 @@ export function Chat({
     }
     stick.current = true;
     return act(sending, async () => {
-      await api.uiGrillStart(agent.id, c.topic);
-      putDraft(agent.id, { ...loadDraft(agent.id), text: "" });
+      const r = await api.uiGrillStart(agent.id, c.topic);
+      if (!r.busy) putDraft(agent.id, { ...loadDraft(agent.id), text: "" });
     });
   };
 
@@ -1152,6 +1154,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
     );
   }
   if (m.kind === "notice" && m.meta?.plan_task_id) return <PlanCard taskId={m.meta.plan_task_id} agents={agents} />;
+  if (m.kind === "notice" && m.meta?.ui_grill_route) return <UiGrillRouteLine m={m} />;
   if (m.kind === "notice") {
     return (
       <div className="flex items-center justify-center gap-1.5 whitespace-pre-wrap [overflow-wrap:anywhere] text-center font-mono text-[11px] text-fg-3">

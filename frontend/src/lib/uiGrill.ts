@@ -36,3 +36,25 @@ export function uiGrillCommand(rest: string): { topic: string } | { hint: string
   const topic = rest.trim();
   return topic ? { topic } : { hint: UI_GRILL_HINT };
 }
+
+/** The line `/grill-ui` adds to the chat it was typed in (`ui_grill_route` on a notice): started on the team's Designer,
+ *  refused while that Designer is in another grill, or running here in a team with no Designer, with a button asking
+ *  lofty for one (`setup`, sent once; `sent_at` from this browser, another one or the phone). */
+export type UiGrillRoute = {
+  outcome: "started" | "busy" | "no_designer";
+  agent_id?: string;
+  agent_name?: string;
+  topic: string;
+  setup?: { agent_id: string; message: string; sent_at?: string };
+};
+
+/** What that line shows: its tone, the link to the Designer's (or, once the setup is sent, lofty's) chat, and the button
+ *  while the setup isn't sent. */
+export function uiGrillRouteView(r: UiGrillRoute, sentHere: boolean): { warn: boolean; link: { to: string; label: string } | null; offer: boolean } {
+  if (r.outcome === "no_designer") {
+    const sent = !!r.setup && (sentHere || !!r.setup.sent_at);
+    return { warn: true, link: sent && r.setup ? { to: r.setup.agent_id, label: "Sent to lofty · open its chat" } : null, offer: !!r.setup && !sent };
+  }
+  const link = r.agent_id ? { to: r.agent_id, label: `open ${r.agent_name ?? "the Designer"}'s chat` } : null;
+  return { warn: r.outcome === "busy", link, offer: false };
+}

@@ -169,13 +169,17 @@ pub(crate) fn for_project(me: &Agent, args: &Value) -> Result<Agent, String> {
 /// `POST /api/agents/{id}/messages/{mid}/team-setup`: the end-of-planning card's "Set up the team with
 /// loft". Sends the card's setup message to loft once and records `sent_at` on the card, so it shows as
 /// sent after a reload and a second click (or another device) gets the card back instead of a resend.
+/// A UI grill's line in a team with no Designer (`grill::start_ui_grill`) has the same button, asking for one.
 pub async fn send_team_setup(State(state): State<AppState>, Path((id, mid)): Path<(String, i64)>) -> ApiResult<Value> {
     let m = state.db.get_message(&id, mid)?.ok_or_else(not_found)?;
-    let setup = m.meta["grill"]["end_card"]["setup"].clone();
+    let (at, setup) = match &m.meta["ui_grill_route"]["setup"] {
+        s if s.is_object() => ("$.ui_grill_route.setup", s.clone()),
+        _ => ("$.grill.end_card.setup", m.meta["grill"]["end_card"]["setup"].clone()),
+    };
     let (Some(to), Some(text)) = (setup["agent_id"].as_str(), setup["message"].as_str()) else {
         return Err(bad("This card has no team setup."));
     };
-    if !state.db.mark_team_setup_sent(&id, mid)? {
+    if !state.db.mark_team_setup_sent(&id, mid, at)? {
         return Ok(Json(json!({ "ok": true, "duplicate": true, "message": m })));
     }
     crate::agents::enqueue_with(&state, to, Some(text.to_string()), json!({}), "user");
@@ -10167,6 +10171,126 @@ pub(crate) mod tests {
         // `/grill` still starts a planning grill, replacing the UI one.
         crate::grill::on_user_message(&st, &a, "Grill me on pricing", Some(&json!({ "role": "start_request" })), json!({})).ok().unwrap();
         assert_eq!(crate::grill::active(&st, &a.id).unwrap().kind, "normal");
+    }
+
+    // ---- /grill-ui goes to the Designer (#587) ----
+
+    /// The newest message in `a`'s chat.
+    fn last_msg(st: &AppState, a: &Agent) -> crate::db::Message {
+        st.db.list_messages(&a.id, 50, None).unwrap().into_iter().max_by_key(|m| m.id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn grill_ui_typed_outside_the_designer_starts_on_the_teams_designer() {
+        let st = state();
+        let _fake = own_fake(&st);
+        let a = planner_on(&st, "route-ui", Some("git@github.com:octo/route-ui.git"));
+        let mut d = crate::tasks::tests::agent(&st, "Iris");
+        (d.group, d.role, d.project, d.projects) = ("route-ui".into(), "designer".into(), "other".into(), vec!["other".into(), "route-ui".into()]);
+        st.db.save_agent(&d).unwrap();
+        for id in [&a.id, &d.id] {
+            st.rt.lock().unwrap().running.insert(id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        }
+        crate::grill::tests::round(&st, &a, &["Spec?"]).unwrap();
+        let planning = crate::grill::active(&st, &a.id).unwrap();
+
+        // No topic: nothing starts anywhere, and no line is added.
+        let before = last_msg(&st, &a).id;
+        assert_eq!(grill_ui(&st, &a, " ", "c0").await.unwrap_err().0, axum::http::StatusCode::BAD_REQUEST);
+        assert!(crate::grill::active(&st, &d.id).is_none());
+        assert_eq!(last_msg(&st, &a).id, before);
+
+        // Typed in the Lead's chat: the UI grill starts on the Designer, on the project it was typed in, and the Lead's
+        // own grill stays.
+        let v = grill_ui(&st, &a, "the PR card", "c1").await.unwrap();
+        let s = crate::grill::active(&st, &d.id).unwrap();
+        assert_eq!((s.kind.as_str(), s.topic.as_str(), s.spec.is_none()), ("ui", "the PR card", true));
+        assert_eq!(crate::grill::active(&st, &a.id).unwrap().id, planning.id);
+        let start = last_msg(&st, &d);
+        assert_eq!((start.role.as_str(), start.content.as_str()), ("user", "Grill me on the UI: the PR card"));
+        assert_eq!(start.meta["grill"], json!({ "session_id": s.id, "role": "start_request", "kind": "ui" }));
+        let woken = st.rt.lock().unwrap().grill_queued.get(&d.id).cloned().unwrap_or_default();
+        assert_eq!(woken.len(), 1, "{woken:?}");
+        assert!(woken[0].contains("a standalone UI ticket on octo/route-ui") && woken[0].contains("DESIGN.md: on for route-ui."), "{}", woken[0]);
+        assert!(st.rt.lock().unwrap().grill_queued.get(&a.id).is_none_or(|w| w.is_empty()));
+
+        // The Lead's chat says where it went, with the link's agent.
+        assert_eq!((v["ok"].clone(), v["agent_id"].clone()), (json!(true), json!(d.id)));
+        let line = last_msg(&st, &a);
+        assert_eq!((line.role.as_str(), line.kind.as_str(), line.content.as_str()), ("system", "notice", "UI grill started with Iris."));
+        assert_eq!(line.meta["ui_grill_route"], json!({ "outcome": "started", "agent_id": d.id, "agent_name": "Iris", "topic": "the PR card" }));
+        assert_eq!(v["notice"]["id"], json!(line.id));
+        // Sent again (a retry): nothing new.
+        assert_eq!(grill_ui(&st, &a, "the PR card", "c1").await.unwrap()["duplicate"], true);
+        assert_eq!((crate::grill::active(&st, &d.id).unwrap().id, last_msg(&st, &a).id), (s.id.clone(), line.id));
+
+        // The Designer is in that grill now: another /grill-ui is refused with the link, and its grill goes on.
+        let v = grill_ui(&st, &a, "the issue modal", "c2").await.unwrap();
+        assert_eq!((v["ok"].clone(), v["busy"].clone(), v["agent_id"].clone()), (json!(false), json!(true), json!(d.id)));
+        let line = last_msg(&st, &a);
+        assert_eq!(line.content, "Iris is in another grill, so the UI grill on “the issue modal” didn't start: send it again once that one ends.");
+        assert_eq!(line.meta["ui_grill_route"]["outcome"], "busy");
+        assert_eq!(line.meta["ui_grill_route"]["agent_id"], json!(d.id));
+        let still = crate::grill::active(&st, &d.id).unwrap();
+        assert_eq!((still.id.as_str(), still.topic.as_str(), still.end_reason.is_none()), (s.id.as_str(), "the PR card", true));
+        assert_eq!(st.rt.lock().unwrap().grill_queued.get(&d.id).map(|w| w.len()), Some(1));
+        // A planning grill counts too.
+        crate::grill::mcp_call(&st, &d, "grill_end", &json!({ "summary": "Done." })).unwrap().unwrap();
+        crate::grill::on_user_message(&st, &d, "Grill me on icons", Some(&json!({ "role": "start_request" })), json!({})).ok().unwrap();
+        assert_eq!(grill_ui(&st, &a, "the issue modal", "c3").await.unwrap()["busy"], true);
+        assert_eq!(crate::grill::active(&st, &d.id).unwrap().kind, "normal");
+
+        // Typed in the Designer's own chat: it runs there, replacing the grill open there, with no line.
+        let mine = grill_ui(&st, &d, "the issue modal", "c4").await.unwrap();
+        let s = crate::grill::active(&st, &d.id).unwrap();
+        assert_eq!((s.kind.as_str(), s.topic.as_str()), ("ui", "the issue modal"));
+        assert_eq!((mine["notice"].clone(), last_msg(&st, &d).content), (Value::Null, "Grill me on the UI: the issue modal".to_string()));
+    }
+
+    #[tokio::test]
+    async fn grill_ui_in_a_team_with_no_designer_runs_where_it_is_typed_and_offers_one() {
+        let st = state();
+        let _fake = own_fake(&st);
+        let a = planner_on(&st, "route-alone", Some("git@github.com:octo/route-alone.git"));
+        for id in [a.id.as_str(), crate::setup::LOFT_ID] {
+            st.rt.lock().unwrap().running.insert(id.into(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        }
+        crate::setup::ensure_loft(&st);
+        // A Designer in another team doesn't count.
+        let mut far = crate::tasks::tests::agent(&st, "Far");
+        (far.group, far.role) = ("elsewhere".into(), "designer".into());
+        st.db.save_agent(&far).unwrap();
+
+        let v = grill_ui(&st, &a, "the PR card", "c1").await.unwrap();
+        let s = crate::grill::active(&st, &a.id).unwrap();
+        assert_eq!((s.kind.as_str(), s.topic.as_str()), ("ui", "the PR card"));
+        assert!(crate::grill::active(&st, &far.id).is_none());
+        assert_eq!(v["message"]["content"], "Grill me on the UI: the PR card");
+        // Under its start, a line says why it runs here, with the button asking loft for a Designer.
+        let line = last_msg(&st, &a);
+        assert_eq!((line.kind.as_str(), line.content.as_str()), ("notice", "The team has no Designer, so this UI grill runs here."));
+        assert_eq!(v["notice"]["id"], json!(line.id));
+        let route = &line.meta["ui_grill_route"];
+        assert_eq!((route["outcome"].as_str(), route["setup"]["agent_id"].as_str(), route["setup"]["sent_at"].clone()), (Some("no_designer"), Some(crate::setup::LOFT_ID), Value::Null));
+        let setup = route["setup"]["message"].as_str().unwrap();
+        assert_eq!(setup, format!("Set up a Designer for the route-alone group: it has none yet, so {} is running the UI grill on “the PR card” itself. Propose the Designer it needs and create it in the route-alone group if I approve.", a.name));
+
+        // The button sends it to loft once, as the end-of-planning card's does.
+        let click = || send_team_setup(State(st.clone()), Path((a.id.clone(), line.id)));
+        let first = click().await.unwrap().0;
+        assert!(first["message"]["meta"]["ui_grill_route"]["setup"]["sent_at"].is_string(), "{first}");
+        assert_eq!(click().await.unwrap().0["duplicate"], true);
+        let to_loft = st.db.list_messages(crate::setup::LOFT_ID, 50, None).unwrap().into_iter().filter(|m| m.role == "user" && m.content == setup).count();
+        assert_eq!(to_loft, 1);
+
+        // The line Loft adds for a forwarded /grill-ui has no button.
+        let mut d = crate::tasks::tests::agent(&st, "Iris");
+        (d.group, d.role) = ("route-alone".into(), "designer".into());
+        st.db.save_agent(&d).unwrap();
+        st.rt.lock().unwrap().running.insert(d.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let started = grill_ui(&st, &a, "the issue modal", "c2").await.unwrap();
+        let id = started["notice"]["id"].as_i64().unwrap();
+        assert_eq!(send_team_setup(State(st.clone()), Path((a.id.clone(), id))).await.err().unwrap().0, axum::http::StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

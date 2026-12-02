@@ -1,7 +1,7 @@
 // Run with `npm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { endCardHeading, UI_GRILL_HINT, uiGrillCommand, uiGrillHold, uiGrillStartedLabel, uiGrillState } from "../src/lib/uiGrill.ts";
+import { endCardHeading, UI_GRILL_HINT, uiGrillCommand, uiGrillHold, uiGrillRouteView, uiGrillStartedLabel, uiGrillState } from "../src/lib/uiGrill.ts";
 import { splitCommand } from "../src/lib/commandHighlight.ts";
 
 const grill = { agent_id: "d1", agent_name: "Iris", message: "Grill me on the UI of spec #40: Offline mode" };
@@ -52,4 +52,23 @@ test("/grill-ui takes the text after it as the topic, and waits for one without 
 
 test("the end of a UI grill on a free topic shows its ticket's repo", () => {
   assert.equal(endCardHeading({ kind: "ui", repo: "octo/app" }, 1), "UI grill done · octo/app");
+});
+
+test("/grill-ui sent to the team's Designer links to its chat", () => {
+  const started = { outcome: "started" as const, agent_id: "d1", agent_name: "Iris", topic: "the PR card" };
+  assert.deepEqual(uiGrillRouteView(started, false), { warn: false, link: { to: "d1", label: "open Iris's chat" }, offer: false });
+});
+
+test("/grill-ui refused while the Designer is in another grill warns, with the same link", () => {
+  const busy = { outcome: "busy" as const, agent_id: "d1", agent_name: "Iris", topic: "the PR card" };
+  assert.deepEqual(uiGrillRouteView(busy, false), { warn: true, link: { to: "d1", label: "open Iris's chat" }, offer: false });
+});
+
+test("/grill-ui in a team with no Designer offers to ask lofty for one, until it is sent", () => {
+  const setup = { agent_id: "loft", message: "Set up a Designer for the app group…" };
+  const alone = { outcome: "no_designer" as const, topic: "the PR card", setup };
+  assert.deepEqual(uiGrillRouteView(alone, false), { warn: true, link: null, offer: true });
+  const sent = { warn: true, link: { to: "loft", label: "Sent to lofty · open its chat" }, offer: false };
+  assert.deepEqual(uiGrillRouteView(alone, true), sent, "sent from this line");
+  assert.deepEqual(uiGrillRouteView({ ...alone, setup: { ...setup, sent_at: "2026-12-02T10:00:00Z" } }, false), sent, "sent elsewhere, or before a reload");
 });

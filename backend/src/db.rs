@@ -1819,12 +1819,13 @@ impl Db {
             .optional()?)
     }
 
-    /// A user message previously sent with this client id, so a retried send isn't delivered twice.
+    /// A user message (or a line Loft added for one, like `/grill-ui`'s sent to the Designer) previously sent with
+    /// this client id, so a retried send isn't delivered twice.
     pub fn find_client_message(&self, agent_id: &str, client_id: &str) -> Result<Option<Message>> {
         let c = self.0.lock().unwrap();
         Ok(c.query_row(
             "SELECT id, agent_id, run_id, role, kind, content, meta, created_at FROM messages
-             WHERE agent_id = ?1 AND role = 'user' AND json_extract(meta, '$.client_id') = ?2 LIMIT 1",
+             WHERE agent_id = ?1 AND role IN ('user', 'system') AND json_extract(meta, '$.client_id') = ?2 LIMIT 1",
             params![agent_id, client_id],
             message_from_row,
         )
@@ -2184,15 +2185,15 @@ impl Db {
         Ok(())
     }
 
-    /// Marks an end-of-planning card's team setup as sent, once: false when the card has no setup or
-    /// it was already sent, so two clicks can't both send it.
-    pub fn mark_team_setup_sent(&self, agent_id: &str, id: i64) -> Result<bool> {
+    /// Marks a team setup (`at`: the end-of-planning card's, or a UI grill line's) as sent, once: false when the
+    /// message has no setup there or it was already sent, so two clicks can't both send it.
+    pub fn mark_team_setup_sent(&self, agent_id: &str, id: i64, at: &str) -> Result<bool> {
         let c = self.0.lock().unwrap();
         let n = c.execute(
-            "UPDATE messages SET meta = json_set(meta, '$.grill.end_card.setup.sent_at', ?3)
-             WHERE agent_id = ?1 AND id = ?2 AND json_type(meta, '$.grill.end_card.setup') = 'object'
-               AND json_extract(meta, '$.grill.end_card.setup.sent_at') IS NULL",
-            params![agent_id, id, now()],
+            "UPDATE messages SET meta = json_set(meta, ?4 || '.sent_at', ?3)
+             WHERE agent_id = ?1 AND id = ?2 AND json_type(meta, ?4) = 'object'
+               AND json_extract(meta, ?4 || '.sent_at') IS NULL",
+            params![agent_id, id, now(), at],
         )?;
         Ok(n == 1)
     }

@@ -1082,15 +1082,16 @@ fn design_md_note(state: &AppState, spec: &GrillSpec) -> String {
 
 /// Starts a UI grill on `agent` about a free `topic`, for `/grill-ui <topic>`: its own way in, never a planning grill's
 /// start. The start message goes in its chat as the user's, tagged as a UI grill's, and any grill it was running is
-/// superseded. `repo`: the agent's project's GitHub repo, None when its plan is kept in Loft. Returns the start message
-/// and the prompt to wake it with (trigger `grill`, so `with_brief` puts the UI grill instructions in front).
-pub fn start_ui_topic(state: &AppState, agent: &Agent, topic: &str, repo: Option<&str>, meta: Value) -> Result<(Option<Message>, String), ApiError> {
-    let topic = clip(topic, 120);
-    if topic.is_empty() {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "Add what to design after /grill-ui, like /grill-ui the PR card.".into()));
-    }
+/// superseded, unless `replace` is false: then it starts nothing and fails with `BUSY` (409). `repo`: the agent's
+/// project's GitHub repo, None when its plan is kept in Loft. Returns the start message and the prompt to wake it with
+/// (trigger `grill`, so `with_brief` puts the UI grill instructions in front).
+pub fn start_ui_topic(state: &AppState, agent: &Agent, topic: &str, repo: Option<&str>, meta: Value, replace: bool) -> Result<(Option<Message>, String), ApiError> {
+    let topic = ui_topic(topic)?;
     locked(state, &agent.id, || {
         if let Some(mut old) = active(state, &agent.id) {
+            if !replace {
+                return Err(ApiError(StatusCode::CONFLICT, BUSY.into()));
+            }
             finish(state, &mut old, "superseded").map_err(internal)?;
         }
         let mut s = new_session(&agent.id, &topic, "preparing");
@@ -1111,6 +1112,18 @@ pub fn start_ui_topic(state: &AppState, agent: &Agent, topic: &str, repo: Option
         let message = add_msg(state, &agent.id, None, "user", "text", &text, meta);
         Ok((message, wake))
     })
+}
+
+/// `start_ui_topic`'s refusal when the agent is in another grill and it may not replace it.
+const BUSY: &str = "in another grill";
+
+/// What the user typed after `/grill-ui`, clipped; refused when there is nothing.
+fn ui_topic(topic: &str) -> Result<String, ApiError> {
+    let topic = clip(topic, 120);
+    if topic.is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "Add what to design after /grill-ui, like /grill-ui the PR card.".into()));
+    }
+    Ok(topic)
 }
 
 /// What a UI grill on a free topic tells the agent about its project's DESIGN.md: where to look for it, or that the
@@ -1456,8 +1469,11 @@ pub struct UiGrillBody {
     client_id: Option<String>,
 }
 
-/// `POST /api/agents/{id}/ui-grill`: `/grill-ui <topic>` typed in the agent's chat starts a UI grill there on that free
-/// topic (`start_ui_topic`), replacing a grill open there, as `/grill` does.
+/// `POST /api/agents/{id}/ui-grill`: `/grill-ui <topic>` typed in the agent's chat starts a UI grill on that free topic
+/// (`start_ui_topic`). Typed in a Designer's chat it runs there, replacing a grill open there, as `/grill` does. Typed in
+/// another agent's chat it starts on the team's Designer, and this chat gets a line linking to it; when that Designer is
+/// in another grill, nothing starts or is replaced and the line says so, with the same link. A team with no Designer
+/// runs it here, with a line saying so and a button asking loft for one (`planning::send_team_setup`).
 pub async fn start_ui_grill(State(state): State<AppState>, Path(id): Path<String>, Json(b): Json<UiGrillBody>) -> Result<Json<Value>, ApiError> {
     let agent = state.db.get_agent(&id)?.ok_or_else(not_found)?;
     let client_id = b.client_id.map(|c| c.trim().chars().take(64).collect::<String>()).filter(|c| !c.is_empty());
@@ -1465,12 +1481,57 @@ pub async fn start_ui_grill(State(state): State<AppState>, Path(id): Path<String
         && let Some(prev) = state.db.find_client_message(&id, c)? {
             return Ok(Json(json!({ "ok": true, "duplicate": true, "message": prev })));
         }
-    let repo = crate::planning::github_home(&state, &agent).await.ok();
+    let topic = ui_topic(&b.topic)?;
     let meta = client_id.map(|c| json!({ "client_id": c })).unwrap_or(json!({}));
-    let (message, wake) = start_ui_topic(&state, &agent, &b.topic, repo.as_deref(), meta)?;
-    crate::agents::wake(&state, &id, wake, "grill");
-    let session = active(&state, &id).map(|s| view(&s));
-    Ok(Json(json!({ "ok": true, "message": message, "session": session })))
+    let designer = if agent.role == "designer" { None } else { crate::planning::designer(&state, agent.team()) };
+    let Some(mut designer) = designer else {
+        let repo = crate::planning::github_home(&state, &agent).await.ok();
+        let (message, wake) = start_ui_topic(&state, &agent, &topic, repo.as_deref(), meta, true)?;
+        crate::agents::wake(&state, &id, wake, "grill");
+        let notice = (agent.role != "designer").then(|| no_designer_notice(&state, &agent, &topic)).flatten();
+        let session = active(&state, &id).map(|s| view(&s));
+        return Ok(Json(json!({ "ok": true, "message": message, "notice": notice, "session": session })));
+    };
+    // On the project it was typed in, when the Designer works in it too.
+    if designer.has_project(&agent.project) {
+        designer.project = agent.project.clone();
+    }
+    let repo = crate::planning::github_home(&state, &designer).await.ok();
+    let route = |outcome: &str, text: String, meta: Value| {
+        let mut meta = meta;
+        meta["ui_grill_route"] = json!({ "outcome": outcome, "agent_id": designer.id, "agent_name": designer.name, "topic": topic });
+        add_msg(&state, &id, None, "system", "notice", &text, meta)
+    };
+    match start_ui_topic(&state, &designer, &topic, repo.as_deref(), json!({}), false) {
+        Ok((_, wake)) => {
+            crate::agents::wake(&state, &designer.id, wake, "grill");
+            let notice = route("started", format!("UI grill started with {}.", designer.name), meta);
+            Ok(Json(json!({ "ok": true, "notice": notice, "agent_id": designer.id })))
+        }
+        Err(ApiError(StatusCode::CONFLICT, _)) => {
+            let notice = route("busy", format!("{} is in another grill, so the UI grill on “{topic}” didn't start: send it again once that one ends.", designer.name), meta);
+            Ok(Json(json!({ "ok": false, "busy": true, "notice": notice, "agent_id": designer.id })))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The line under a UI grill that runs where `/grill-ui` was typed because `agent`'s team has no Designer, with the
+/// button asking loft to set one up, sent once like the end-of-planning card's team setup.
+fn no_designer_notice(state: &AppState, agent: &Agent, topic: &str) -> Option<Message> {
+    let team = agent.team();
+    let designer = crate::planning::role_label("designer");
+    let group = if team.is_empty() { format!("{}'s team", agent.name) } else { format!("the {team} group") };
+    let message = format!(
+        "Set up a {designer} for {group}: it has none yet, so {} is running the UI grill on “{topic}” itself. Propose the {designer} it needs and create it in {group} if I approve.",
+        agent.name
+    );
+    let meta = json!({ "ui_grill_route": {
+        "outcome": "no_designer",
+        "topic": topic,
+        "setup": { "agent_id": crate::setup::LOFT_ID, "message": message },
+    } });
+    add_msg(state, &agent.id, None, "system", "notice", &format!("The team has no {designer}, so this UI grill runs here."), meta)
 }
 
 /// `GET /api/grill/commands`: phrase lists for on-device matching. Clients cache by `version` / ETag.
