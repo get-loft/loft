@@ -548,6 +548,12 @@ fn is_ui(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> bool {
     t.ui || d.design.as_ref().is_some_and(|g| g.tickets.contains(&t.number)) || loft_issue(state, d, Some(t)).is_some_and(|x| x.labels.iter().any(|l| l.eq_ignore_ascii_case("ui")))
 }
 
+/// Whether ticket `t` is a UI ticket whose branch has a DESIGN.md at its root: its Dev builds with it and the
+/// Designer reviews against it. Only on GitHub.
+async fn design_md(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> bool {
+    !d.local && is_ui(state, d, t) && crate::design_md::on_branch(state, &d.repo, &d.branch).await
+}
+
 /// The Loft issue of ticket `t` (with None, of the spec or the standalone ticket): its own in a plan kept in Loft,
 /// else the one mirroring its GitHub issue.
 fn loft_issue(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>) -> Option<crate::db::Task> {
@@ -1008,7 +1014,7 @@ fn one_push(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>) -> Strin
 }
 
 /// The Dev role brief, sent with the wake that hands a ticket to the Dev.
-pub(crate) fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> String {
+pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> String {
     let repo = &d.repo;
     let whose = if d.standalone { "ticket" } else { "spec" };
     let pr = d.pr.map(|pr| format!(" Open no PR: the {} https://github.com/{repo}/pull/{pr} is the {whose}'s only one.", pr_name(d))).unwrap_or_default();
@@ -1025,7 +1031,7 @@ pub(crate) fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> S
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. You are the Dev on this Delivery: build ticket {ticket}.\n\
          - Read the ticket{spec} first, and build only what the ticket asks.\n\
-         {design}- {work}\n\
+         {design}{design_md}- {work}\n\
          - {push}\n\
          - One or more commits, each message ending with `{refs}`.\n\
          - {own}\n\
@@ -1034,6 +1040,11 @@ pub(crate) fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> S
         about = subject(d),
         ticket = ticket_ref(d, t),
         design = crate::design::brief_line(d, t.number, "build its screens from").map(|l| format!("- {l}\n")).unwrap_or_default(),
+        design_md = if design_md(state, d, t).await {
+            format!("- This project's look is in `DESIGN.md` at the root of the {}: read it and build the ticket's screens with its tokens and components, by their names, without inventing values it doesn't have. Change the file only when the ticket asks for it.\n", branch_name(d))
+        } else {
+            String::new()
+        },
         refs = refs(d, t),
         arg = ticket_arg(d, t),
         own = own_rules("build and check the work"),
@@ -1300,7 +1311,7 @@ async fn assign(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
             crate::agents::fyi_from_agent(state, me, old, &format!("{name} is now with {}: the Lead moved it. Don't submit it; your commits stay on the spec branch.", dev.name));
         }
         let step = Step::Build { ticket: n, round: t.rounds };
-        let mut brief = dev_brief(state, &d, t);
+        let mut brief = dev_brief(state, &d, t).await;
         let notes = t.notes.trim();
         if t.rounds > 0 && !notes.is_empty() {
             brief.push_str(&format!("\n\nRound {} of changes was asked:\n\n{notes}", t.rounds));
@@ -1396,7 +1407,7 @@ async fn begin(state: &AppState, d: &Delivery, n: i64, agent: &crate::db::Agent)
     .ok_or("The Delivery record couldn't be saved.")?;
     let t = d.ticket(n).ok_or("The ticket left the Delivery record.")?;
     let step = Step::Build { ticket: n, round: t.rounds };
-    crate::agents::wake_on_ticket(state, &agent.id, &ticket_key(&d, Some(n)), true, dev_brief(state, &d, t), wake_for(&d, step));
+    crate::agents::wake_on_ticket(state, &agent.id, &ticket_key(&d, Some(n)), true, dev_brief(state, &d, t).await, wake_for(&d, step));
     Ok(())
 }
 
@@ -1530,7 +1541,7 @@ fn short(sha: &str) -> &str {
 
 /// The ticket reviewers' role briefs (QA, Security, the Designer on UI tickets and, when the project turns it on,
 /// the Code reviewer), sent with the wake that asks for a ticket's review.
-pub(crate) fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, role: &str) -> String {
+pub(crate) async fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, role: &str) -> String {
     let repo = &d.repo;
     let commits = t.commits.iter().map(|c| format!("`{}`", short(c))).collect::<Vec<_>>().join(", ");
     let pr = d.pr.map(|pr| format!(" ({} https://github.com/{repo}/pull/{pr})", pr_name(d))).unwrap_or_default();
@@ -1545,7 +1556,7 @@ pub(crate) fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, r
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. You are {who} on this Delivery: review ticket {ticket}, submitted as {commits} on the {bname} `{branch}`{place}{pr}.\n\
          - Pull the branch and read the ticket and only these commits. {job}\n\
-         {design}- Don't fix the work yourself: say what's wrong and the Dev fixes it.\n\
+         {design}{design_md}- Don't fix the work yourself: say what's wrong and the Dev fixes it.\n\
          - {own}\n\
          - When you're done, call `mcp__loft__review_ticket` with {arg}, `verdict` \"pass\" or \"changes\", and `notes`: what you checked and, for changes, each problem and how to see it. Loft posts it {posted}.",
         about = subject(d),
@@ -1554,6 +1565,11 @@ pub(crate) fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, r
         arg = ticket_arg(d, t),
         branch = d.branch,
         design = crate::design::brief_line(d, t.number, "check the built screens against").map(|l| format!("- {l}\n")).unwrap_or_default(),
+        design_md = if role == "designer" && design_md(state, d, t).await {
+            format!("- `DESIGN.md` at the root of the {} is this project's look: in your notes, also point out what in the built UI differs from it (a color, type, spacing, radius or component that isn't the file's), and never change the file.\n", branch_name(d))
+        } else {
+            String::new()
+        },
         own = own_rules(match role {
             "qa" => "test it",
             "code_reviewer" => "review code",
@@ -2059,7 +2075,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let t = d.ticket(n).expect("just saved");
     for (role, a) in &reviewers {
         let step = Step::Review { ticket: n, role: role.to_string(), round: t.rounds };
-        crate::agents::wake_on_ticket(state, &a.id, &ticket_key(&d, Some(n)), false, review_brief(state, &d, t, role), wake_for(&d, step));
+        crate::agents::wake_on_ticket(state, &a.id, &ticket_key(&d, Some(n)), false, review_brief(state, &d, t, role).await, wake_for(&d, step));
     }
     let names = reviewers.iter().map(|(r, a)| format!("{} ({})", a.name, crate::planning::role_label(r))).collect::<Vec<_>>().join(" and ");
     let (and_ci, fails, green) = if ci { (", and Loft follows its CI", " or the CI fails", " and the CI is green") } else { ("", "", "") };
@@ -3708,7 +3724,7 @@ async fn resume_needs_human(state: &AppState, d: Delivery) -> Result<String, Str
         Some(t) => {
             let done = build_done(state, &d, t).await;
             let t = saved.ticket(t.number).expect("just saved");
-            let brief = format!("{}{}{notes}", dev_brief(state, &saved, t), resume_section(&stopped, &done));
+            let brief = format!("{}{}{notes}", dev_brief(state, &saved, t).await, resume_section(&stopped, &done));
             crate::agents::resume_on_ticket(state, &dev.id, &ticket_key(&saved, Some(t.number)), brief, wake_for(&saved, Step::Build { ticket: t.number, round: 0 }));
             format!(" {} is fixing {what} again, with a fresh {limit} rounds of changes.", dev.name)
         }
@@ -3868,7 +3884,7 @@ async fn resume_ticket(state: &AppState, repo: &str, spec: i64, t: &DeliveryTick
                 let dev = dev_of(state, &d, builder_id(&d, &t))?;
                 let done = build_done(state, &d, &t).await;
                 let d = unstall(&|d| d.dev = dev.id.clone())?;
-                let brief = format!("{}{}", dev_brief(state, &d, &t), resume_section(stalled, &done));
+                let brief = format!("{}{}", dev_brief(state, &d, &t).await, resume_section(stalled, &done));
                 crate::agents::resume_on_ticket(state, &dev.id, &ticket_key(&d, Some(t.number)), brief, wake_for(&d, Step::Build { ticket: t.number, round: t.rounds }));
                 format!(" {} is building {} again.", dev.name, tag(&d, &t))
     } else if t.state == "review" {
@@ -3888,7 +3904,7 @@ async fn resume_ticket(state: &AppState, repo: &str, spec: i64, t: &DeliveryTick
                     let passed: Vec<&str> = t.verdicts.iter().filter(|(_, v)| *v == "pass").map(|(r, _)| crate::planning::role_label(r)).collect();
                     let done = if passed.is_empty() { vec![] } else { vec![format!("Verdicts already in: {} passed it.", passed.join(" and "))] };
                     for (role, a) in &reviewers {
-                        let brief = format!("{}{}", review_brief(state, &d, &t, role), resume_section(stalled, &done));
+                        let brief = format!("{}{}", review_brief(state, &d, &t, role).await, resume_section(stalled, &done));
                         crate::agents::resume_on_ticket(state, &a.id, &ticket_key(&d, Some(t.number)), brief, wake_for(&d, Step::Review { ticket: t.number, role: role.to_string(), round: t.rounds }));
                     }
                     let names = reviewers.iter().map(|(r, a)| format!("{} ({})", a.name, crate::planning::role_label(r))).collect::<Vec<_>>().join(" and ");

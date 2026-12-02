@@ -257,6 +257,11 @@ fn strip_comment(value: &str) -> &str {
     value
 }
 
+/// Whether `branch` of `repo` has a DESIGN.md at its root. No when GitHub can't say.
+pub async fn on_branch(state: &AppState, repo: &str, branch: &str) -> bool {
+    crate::github::get(state, &format!("/repos/{repo}/contents/{PATH}?ref={}", crate::workflows::encode(branch))).await.is_ok_and(|f| f.is_object())
+}
+
 /// Commits `text` as DESIGN.md at the root of `branch` on `repo`, unless it's there with this text already. The new
 /// commit's SHA; None when nothing changed.
 pub async fn commit(state: &AppState, repo: &str, branch: &str, spec: i64, text: &str) -> Result<Option<String>, String> {

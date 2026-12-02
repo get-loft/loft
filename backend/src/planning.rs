@@ -3140,14 +3140,22 @@ pub(crate) mod tests {
         let delivery = st.db.get_delivery(slug, 40).unwrap().unwrap();
         let t = delivery.ticket(41).unwrap();
         let line = format!("the ticket's `## UI` section and the spec mockups it names, in `{}`: `home-empty.png`.", dir.display());
-        let dev = crate::delivery::dev_brief(&st, &delivery, t);
+        let dev = crate::delivery::dev_brief(&st, &delivery, t).await;
         assert!(dev.contains(&format!("- This is a UI ticket whose screens the UI grill decided: build its screens from {line}\n")), "{dev}");
         for role in ["qa", "security", "code_reviewer"] {
-            let r = crate::delivery::review_brief(&st, &delivery, t, role);
+            let r = crate::delivery::review_brief(&st, &delivery, t, role).await;
             assert!(r.contains(&format!("- This is a UI ticket whose screens the UI grill decided: check the built screens against {line}\n")), "{r}");
         }
         let other = crate::db::DeliveryTicket::new(43, "Store", vec![], "open");
-        assert!(!crate::delivery::dev_brief(&st, &delivery, &other).contains("spec mockups"));
+        assert!(!crate::delivery::dev_brief(&st, &delivery, &other).await.contains("spec mockups"));
+        // #580: with a DESIGN.md on the spec branch, the UI grill's ticket also has it in the Dev's and the Designer's briefs.
+        design_md_on(&fake, slug, "spec/40-rounds");
+        assert!(crate::delivery::dev_brief(&st, &delivery, t).await.contains(DEV_DESIGN_MD));
+        assert!(crate::delivery::review_brief(&st, &delivery, t, "designer").await.contains(DESIGNER_DESIGN_MD));
+        for role in ["qa", "security", "code_reviewer"] {
+            assert!(!crate::delivery::review_brief(&st, &delivery, t, role).await.contains("DESIGN.md"), "{role}");
+        }
+        assert!(!crate::delivery::dev_brief(&st, &delivery, &other).await.contains("DESIGN.md"));
 
         // The end of the UI grill: its card has the spec's Start delivery, which starts it from the Designer's chat, with
         // the workflow check's warning the Lead's card shows.
@@ -6052,13 +6060,18 @@ pub(crate) mod tests {
     /// A grill on `name` that published the standalone ticket #41 "Store" and ended with its card, with
     /// the team's `roles` (a Dev first) busy and what starting and reviewing it needs routed on the fake.
     async fn standalone(st: &AppState, fake: &Fake, name: &str, roles: &[&str]) -> (Agent, crate::db::Message, Vec<Agent>) {
+        standalone_with(st, fake, name, roles, ticket("Store", &[])).await
+    }
+
+    /// [`standalone`], publishing this ticket as #41.
+    async fn standalone_with(st: &AppState, fake: &Fake, name: &str, roles: &[&str], t: Value) -> (Agent, crate::db::Message, Vec<Agent>) {
         let slug = format!("octo/{name}");
         let a = planner_on(st, name, Some(&format!("git@github.com:{slug}.git")));
         repo(fake, &slug, &["spec", "ready-for-agent"], 41);
         fake.route("POST", &format!("/repos/{slug}/issues"), 201, json!({ "number": 41, "id": 4100, "title": "Store" }));
         crate::grill::tests::round(st, &a, &["One ticket?"]).unwrap();
         crate::grill::tests::send(st, &a).unwrap();
-        publish_tickets(st, &a, None, vec![ticket("Store", &[])]).await.unwrap();
+        publish_tickets(st, &a, None, vec![t]).await.unwrap();
         crate::grill::mcp_call(st, &a, "grill_end", &json!({ "summary": "Done." })).unwrap().unwrap();
         let team = roles.iter().map(|r| busy(st, &format!("{r} agent"), name, r)).collect();
         for p in ["issues/41/labels", "issues/500/comments", "issues/500/labels", "labels"] {
@@ -9731,6 +9744,83 @@ pub(crate) mod tests {
         let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         assert!(out.starts_with("Submitted #41: designer agent (Designer) are reviewing it"), "{out}");
         assert!(woken(&st, &team[0])[0].contains("This is a UI ticket: run the app on the branch"), "{:?}", woken(&st, &team[0]));
+    }
+
+    // ---- Briefs of UI tickets name the branch's DESIGN.md (#580) ----
+
+    const DEV_DESIGN_MD: &str = "\n- This project's look is in `DESIGN.md` at the root of the spec branch: read it and build the ticket's screens with its tokens and components, by their names, without inventing values it doesn't have. Change the file only when the ticket asks for it.\n";
+    const DESIGNER_DESIGN_MD: &str = "\n- `DESIGN.md` at the root of the spec branch is this project's look: in your notes, also point out what in the built UI differs from it (a color, type, spacing, radius or component that isn't the file's), and never change the file.\n";
+
+    /// `branch` of `slug` has a DESIGN.md at its root on the fake.
+    fn design_md_on(fake: &Fake, slug: &str, branch: &str) {
+        let file = json!({ "type": "file", "name": "DESIGN.md", "path": "DESIGN.md", "sha": "d3s1gn", "encoding": "base64", "content": "LS0tCm5hbWU6IHgKLS0tCg==" });
+        fake.route("GET", &format!("/repos/{slug}/contents/DESIGN.md?ref={}", crate::workflows::encode(branch)), 200, file);
+    }
+
+    #[tokio::test]
+    async fn with_a_design_md_on_the_spec_branch_the_dev_and_the_designer_of_a_ui_ticket_get_it_in_their_briefs() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("dm-briefs", "octo/dm-briefs");
+        design_md_on(&fake, slug, "spec/40-rounds");
+        let (dev, team) = building_ui(&st, &fake, name, &["qa", "security", "designer", "code_reviewer"]).await;
+        crate::project_settings::set(&st, name, "ticket_reviewers", &json!(["qa", "security", "designer", "code_reviewer"]), None).unwrap();
+        // A spec without a UI grill: no `## UI` section or mockups, and the file still counts.
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert!(d.design.is_none());
+
+        // The Dev's brief of the UI ticket #41, from Start delivery.
+        let w = woken(&st, &dev);
+        assert!(w[0].contains("build ticket #41 \"Store\"") && w[0].contains(DEV_DESIGN_MD), "{}", w[0]);
+        assert!(!w[0].contains("spec mockups"), "{}", w[0]);
+
+        // Its reviews: only the Designer's brief has it.
+        let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(out.contains("designer agent (Designer)"), "{out}");
+        let (qa, sec, designer, cr) = (&team[0], &team[1], &team[2], &team[3]);
+        let w = woken(&st, designer);
+        assert!(w.len() == 1 && w[0].contains("This is a UI ticket: run the app on the branch") && w[0].contains(DESIGNER_DESIGN_MD), "{w:?}");
+        for a in [qa, sec, cr] {
+            let w = woken(&st, a);
+            assert!(w.len() == 1 && !w[0].contains("DESIGN.md"), "{}: {w:?}", a.name);
+        }
+
+        // #42 isn't a UI ticket: neither brief names the file.
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        let t42 = d.ticket(42).unwrap();
+        assert!(!crate::delivery::dev_brief(&st, &d, t42).await.contains("DESIGN.md"));
+        assert!(!crate::delivery::review_brief(&st, &d, t42, "designer").await.contains("DESIGN.md"));
+    }
+
+    #[tokio::test]
+    async fn without_a_design_md_on_the_branch_the_ui_tickets_briefs_stay_as_they_were() {
+        let (fake, st) = (fake_github(), state());
+        let (dev, team) = building_ui(&st, &fake, "dm-none", &["designer"]).await;
+        assert!(!woken(&st, &dev)[0].contains("DESIGN.md"), "{:?}", woken(&st, &dev));
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        let w = woken(&st, &team[0]);
+        assert!(w.len() == 1 && w[0].contains("This is a UI ticket: run the app on the branch") && !w[0].contains("DESIGN.md"), "{w:?}");
+        let checked = fake.seen("/repos/octo/dm-none/contents/DESIGN.md");
+        assert_eq!(checked.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), ["/repos/octo/dm-none/contents/DESIGN.md?ref=spec/40-rounds"; 2], "asked GitHub once per brief");
+    }
+
+    #[tokio::test]
+    async fn a_standalone_ui_ticket_names_the_design_md_of_its_ticket_branch() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/dm-solo";
+        let mut store = ticket("Store", &[]);
+        store["ui"] = json!(true);
+        let (a, m, team) = standalone_with(&st, &fake, "dm-solo", &["dev", "designer"], store).await;
+        design_md_on(&fake, slug, "ticket/41-store");
+        press(&st, &a, &m).await.unwrap();
+        let dev_line = DEV_DESIGN_MD.replace("spec branch", "ticket branch");
+        assert!(woken(&st, &team[0])[0].contains(&dev_line), "{:?}", woken(&st, &team[0]));
+
+        ci_on(&fake, slug, "ticket/41-store", json!([]));
+        fake.route("GET", &format!("/repos/{slug}/pulls/500"), 200, json!({ "number": 500, "node_id": "PR_500", "state": "open", "draft": true, "head": { "sha": CI_HEAD } }));
+        tool(&st, &team[0], "submit_ticket", submit_41()).await.unwrap();
+        let w = woken(&st, &team[1]);
+        assert!(w.len() == 1 && w[0].contains(&DESIGNER_DESIGN_MD.replace("spec branch", "ticket branch")), "{w:?}");
     }
 
     // ---- Rounds of changes and CI grace (#464) ----
