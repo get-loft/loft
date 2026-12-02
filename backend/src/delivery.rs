@@ -550,12 +550,6 @@ fn quiet_restart(d: &Delivery) -> bool {
     d.state == "stalled" && d.quiet && d.stall_reason == "restart" && d.stall_ask.is_none()
 }
 
-/// Whether GitHub's answer `e` won't change by trying again (a 4xx: the token refused, the spec gone), unlike a
-/// network error, a 5xx or a rate limit.
-fn lasting_github_error(e: &str) -> bool {
-    e.contains(": GitHub 4") && !e.contains("rate limited")
-}
-
 /// How long a quiet restart stall may wait on GitHub (unreachable since the start) before it goes loud.
 const QUIET_RESTART_MINUTES: i64 = 30;
 
@@ -604,7 +598,7 @@ pub async fn resume_after_restart(state: &AppState, stalled: Vec<(String, i64)>)
         let Some(d) = state.db.get_delivery(&repo, spec).ok().flatten().filter(quiet_restart) else { continue };
         if let Err(e) = reconcile(state, &d).await {
             let since = DateTime::parse_from_rfc3339(&d.stalled_at).map_or(chrono::Duration::zero(), |t| Utc::now() - t.with_timezone(&Utc));
-            if lasting_github_error(&e) || since >= chrono::Duration::minutes(QUIET_RESTART_MINUTES) {
+            if crate::github::is_lasting(&e) || since >= chrono::Duration::minutes(QUIET_RESTART_MINUTES) {
                 tracing::warn!("delivery {repo}#{spec}: not resumed after the restart: {e}");
                 announce(state, &repo, spec);
             } else {
