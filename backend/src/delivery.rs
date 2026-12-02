@@ -415,18 +415,22 @@ fn stall_for(state: &AppState, d: &Delivery, reason: &str, resets_at: Option<Dat
     // Already stalled: another ticket's step joins the ones that stall it.
     if d.state == "stalled" && !tickets.is_empty() {
         let new: Vec<i64> = tickets.iter().copied().filter(|n| !d.stalled_on.contains(n)).collect();
+        let was_quiet = d.quiet;
         let d = update(state, &d.repo, d.spec, |d| {
             d.stalled_on.extend(&new);
             if ask.is_some() {
                 d.stall_ask = ask;
             }
-            // Joining a quiet restart stall: Loft won't resume it now, so it's a new Needs you item, pushed.
+            // Joining a quiet restart stall: Loft won't resume it now, so it's a new Needs you item, pushed, and
+            // the Lead told even with no new ticket.
             if d.quiet {
                 (d.quiet, d.stalled_at) = (false, crate::db::now());
             }
         })?;
         if !new.is_empty() {
             tell_lead(state, &d, &new, who);
+        } else if was_quiet {
+            tell_lead(state, &d, &d.stalled_on, who);
         }
         return Some(d);
     }
@@ -577,11 +581,14 @@ fn announce(state: &AppState, repo: &str, spec: i64) {
 /// spec thread. Only one still in that stall, checked under the repo's publish lock: the server and the pollers
 /// already run, so the user may have resumed or paused it, a CI stall replaced it or a question joined it. The
 /// resume is counted before it starts, so a crash during it still counts. One Loft can't resume, even in part
-/// (a second ticket's reviewer is gone), stalls as any other.
+/// (a second ticket's reviewer is gone), stalls as any other. One whose first look at GitHub fails (Loft started
+/// before the network was up) stays quiet and uncounted, nothing woken, so the next start tries it again.
 pub async fn resume_after_restart(state: &AppState, stalled: Vec<(String, i64)>) {
     for (repo, spec) in stalled {
         let _held = state.publish_locks.of(&repo).lock_owned().await;
-        if !state.db.get_delivery(&repo, spec).ok().flatten().is_some_and(|d| quiet_restart(&d)) {
+        let Some(d) = state.db.get_delivery(&repo, spec).ok().flatten().filter(quiet_restart) else { continue };
+        if let Err(e) = reconcile(state, &d).await {
+            tracing::warn!("delivery {repo}#{spec}: not resumed after the restart, the next start tries again: {e}");
             continue;
         }
         let now = Utc::now();

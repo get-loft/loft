@@ -4558,6 +4558,47 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_start_up_resume_github_cant_answer_stays_quiet_uncounted_for_the_next_start() {
+        let (st, slug, lead, first) = auto_resume_team("dl-auto-offline").await;
+        // Loft started before the network was up: the first look at the spec's tickets fails.
+        fake_github().route("GET", &format!("/repos/{slug}/issues/40/sub_issues"), 502, json!({ "message": "Bad Gateway" }));
+        let (lead_wakes, first_wakes) = (woken(&st, &lead).len(), woken(&st, &first).len());
+        let lost = crate::delivery::stall_lost_runs(&st);
+        let quiet = delivery(&st, &slug);
+        crate::delivery::resume_after_restart(&st, lost).await;
+        let d = delivery(&st, &slug);
+        assert!(d.state == "stalled" && d.quiet && d.stalled_at == quiet.stalled_at, "{d:?}");
+        assert!(d.auto_resumes.is_empty(), "nothing was woken: the attempt doesn't count");
+        assert!(st.rt.lock().unwrap().news_at_start.is_empty());
+        assert_eq!((woken(&st, &lead).len(), woken(&st, &first).len()), (lead_wakes, first_wakes));
+
+        // GitHub answers at the next start: resumed.
+        fake_github().route("GET", &format!("/repos/{slug}/issues/40/sub_issues"), 200, json!([]));
+        let lost = crate::delivery::stall_lost_runs(&st);
+        assert_eq!(lost, [(slug.clone(), 40)]);
+        crate::delivery::resume_after_restart(&st, lost).await;
+        assert_eq!(delivery(&st, &slug).state, "running");
+        assert!(woken(&st, &first).last().is_some_and(|p| p.contains("This is a resume")));
+    }
+
+    #[tokio::test]
+    async fn a_stall_with_no_new_ticket_joining_a_quiet_stall_is_pushed_and_the_lead_told() {
+        let (st, slug, lead, first) = auto_resume_team("dl-auto-join").await;
+        crate::delivery::stall_lost_runs(&st);
+        let quiet = delivery(&st, &slug);
+        assert!(quiet.quiet && quiet.stalled_on == [41], "{quiet:?}");
+        let lead_wakes = woken(&st, &lead).len();
+        // First's run on #41, already in the stall, fails.
+        run_starts(&st, &first);
+        crate::delivery::run_ended_with(&st, &first.id, Some("boom")).await;
+        let d = delivery(&st, &slug);
+        assert!(d.state == "stalled" && !d.quiet && d.stalled_on == [41] && d.stalled_at != quiet.stalled_at, "{d:?}");
+        let w = woken(&st, &lead);
+        assert_eq!(w.len(), lead_wakes + 1, "{w:?}");
+        assert!(w.last().is_some_and(|p| p.contains("The Delivery stalled at #41")), "{w:?}");
+    }
+
+    #[tokio::test]
     async fn a_start_up_resume_that_fails_part_way_stalls_the_delivery_again_and_says_so() {
         let (st, slug, lead, _) = auto_resume_team("dl-auto-partial").await;
         // #42 waits for a QA verdict, and the team has no QA: its resume fails after #41's.
