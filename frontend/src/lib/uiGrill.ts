@@ -26,3 +26,13 @@ export function uiGrillHold(d: { started?: boolean; ui_grill?: { agent_id: strin
   if (!g) return null;
   return { agent_id: g.agent_id, label: `UI grill in progress · open ${g.agent_name}'s chat`, title: `Start delivery waits for ${g.agent_name}'s UI grill on this spec: it starts once that grill ends or is stopped.` };
 }
+
+/** What the composer shows when `/grill-ui` has no topic yet: picked from the menu, or sent alone. */
+export const UI_GRILL_HINT = "Add what to design, like the PR card, then press Enter.";
+
+/** What `/grill-ui` does with the text after it (`rest`): start a UI grill on that free topic, or, with none, wait for
+ *  one in the composer. */
+export function uiGrillCommand(rest: string): { topic: string } | { hint: string } {
+  const topic = rest.trim();
+  return topic ? { topic } : { hint: UI_GRILL_HINT };
+}

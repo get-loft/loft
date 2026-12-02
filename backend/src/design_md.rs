@@ -394,9 +394,9 @@ pub async fn on_branch(state: &AppState, repo: &str, branch: &str) -> bool {
     crate::github::get(state, &format!("/repos/{repo}/contents/{PATH}?ref={}", crate::workflows::encode(branch))).await.is_ok_and(|f| f.is_object())
 }
 
-/// Commits `text` as DESIGN.md at the root of `branch` on `repo`, unless it's there with this text already. The new
-/// commit's SHA; None when nothing changed.
-pub async fn commit(state: &AppState, repo: &str, branch: &str, spec: i64, text: &str) -> Result<Option<String>, String> {
+/// Commits `text` as DESIGN.md at the root of `branch` on `repo`, unless it's there with this text already; `what` is
+/// what the UI grill's design is for ("spec #40", "ticket #41"). The new commit's SHA; None when nothing changed.
+pub async fn commit(state: &AppState, repo: &str, branch: &str, what: &str, text: &str) -> Result<Option<String>, String> {
     use base64::Engine;
     let existing = match crate::github::get(state, &format!("/repos/{repo}/contents/{PATH}?ref={}", crate::workflows::encode(branch))).await {
         Ok(f) => Some((f["sha"].as_str().unwrap_or("").to_string(), crate::workflows::decode(&f))),
@@ -408,7 +408,7 @@ pub async fn commit(state: &AppState, repo: &str, branch: &str, spec: i64, text:
     }
     let verb = if existing.is_some() { "Update" } else { "Add" };
     let mut put = serde_json::json!({
-        "message": format!("{verb} DESIGN.md from the UI grill of spec #{spec}"),
+        "message": format!("{verb} DESIGN.md from the UI grill of {what}"),
         "content": base64::engine::general_purpose::STANDARD.encode(text),
         "branch": branch,
     });

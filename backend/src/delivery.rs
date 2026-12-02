@@ -980,7 +980,7 @@ pub(crate) fn stalled_reason(state: &AppState, d: &Delivery) -> String {
 }
 
 /// "spec PR", or "PR" for a standalone ticket.
-fn pr_name(d: &Delivery) -> &'static str {
+pub(crate) fn pr_name(d: &Delivery) -> &'static str {
     if d.standalone { "PR" } else { "spec PR" }
 }
 
@@ -990,7 +990,7 @@ fn final_tag(d: &Delivery) -> String {
 }
 
 /// "spec branch", or "ticket branch" for a standalone ticket.
-fn branch_name(d: &Delivery) -> &'static str {
+pub(crate) fn branch_name(d: &Delivery) -> &'static str {
     if d.standalone { "ticket branch" } else { "spec branch" }
 }
 

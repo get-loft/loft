@@ -636,6 +636,32 @@ pub(crate) async fn branch_and_pr(state: &AppState, slug: &str, n: i64, title: &
     let branch = branch_of(kind, n, title);
     let gh = |path: String| async move { crate::github::get(state, &format!("/repos/{slug}{path}")).await };
     let post = |path: &'static str, body: Value| async move { crate::github::request(state, reqwest::Method::POST, &format!("/repos/{slug}{path}"), Some(body)).await };
+    let (docs_note, chosen, base) = make_branch(state, slug, n, &branch, kind, docs).await?;
+    // Opened before but never recorded: adopt it rather than open a second one.
+    let owner = slug.split('/').next().unwrap_or_default();
+    let open = gh(format!("/pulls?head={owner}:{branch}&state=all")).await.map_err(|e| format!("couldn't check {slug} for the {kind} PR: {e}"))?;
+    let pr = match open.as_array().and_then(|ps| ps.first()).and_then(|p| p["number"].as_i64()) {
+        Some(pr) => pr,
+        None => {
+            let made = post("/pulls", json!({ "title": title, "head": branch, "base": base, "body": format!("Closes #{n}"), "draft": true }))
+                .await
+                .map_err(|e| format!("the draft {kind} PR from `{branch}` couldn't be opened: {e}"))?;
+            made["number"].as_i64().ok_or_else(|| format!("GitHub opened the {kind} PR but didn't return its number"))?
+        }
+    };
+    if let Some(d) = crate::delivery::update(state, slug, n, |d| d.pr = Some(pr)) {
+        crate::delivery::track_pr(state, &d).await;
+    }
+    Ok((pr, docs_note, chosen))
+}
+
+/// Makes issue #n's `branch` (`kind`: a spec's, or a standalone ticket's) on `slug` unless it's there: from `docs` when
+/// given, else with an empty "Start <kind> #n" commit on the project's base branch. One already there gets `docs`
+/// merged in. A line about the docs branch (see [`spec_pr`]), the base when it came from the project's `base_branch`
+/// setting, and the base.
+pub(crate) async fn make_branch(state: &AppState, slug: &str, n: i64, branch: &str, kind: &str, docs: Option<&str>) -> Result<(String, Option<String>, String), String> {
+    let gh = |path: String| async move { crate::github::get(state, &format!("/repos/{slug}{path}")).await };
+    let post = |path: &'static str, body: Value| async move { crate::github::request(state, reqwest::Method::POST, &format!("/repos/{slug}{path}"), Some(body)).await };
     let project = state.db.get_delivery(slug, n).ok().flatten().map(|d| d.project).unwrap_or_default();
     let chosen = crate::project_settings::base_branch(state, &project);
     let base = match &chosen {
@@ -657,7 +683,7 @@ pub(crate) async fn branch_and_pr(state: &AppState, slug: &str, n: i64, title: &
     };
     let mut docs_note = String::new();
     match gh(format!("/git/ref/heads/{branch}")).await {
-        Ok(_) => docs_note = docs_onto(state, slug, &branch, docs).await,
+        Ok(_) => docs_note = docs_onto(state, slug, branch, docs).await,
         Err(e) if crate::github::is_gone(&e) => {
             let failed = |e: anyhow::Error| format!("the {kind} branch `{branch}` couldn't be created: {e}");
             let start = match docs {
@@ -680,22 +706,7 @@ pub(crate) async fn branch_and_pr(state: &AppState, slug: &str, n: i64, title: &
         }
         Err(e) => return Err(format!("couldn't check {slug} for the {kind} branch `{branch}`: {e}")),
     }
-    // Opened before but never recorded: adopt it rather than open a second one.
-    let owner = slug.split('/').next().unwrap_or_default();
-    let open = gh(format!("/pulls?head={owner}:{branch}&state=all")).await.map_err(|e| format!("couldn't check {slug} for the {kind} PR: {e}"))?;
-    let pr = match open.as_array().and_then(|ps| ps.first()).and_then(|p| p["number"].as_i64()) {
-        Some(pr) => pr,
-        None => {
-            let made = post("/pulls", json!({ "title": title, "head": branch, "base": base, "body": format!("Closes #{n}"), "draft": true }))
-                .await
-                .map_err(|e| format!("the draft {kind} PR from `{branch}` couldn't be opened: {e}"))?;
-            made["number"].as_i64().ok_or_else(|| format!("GitHub opened the {kind} PR but didn't return its number"))?
-        }
-    };
-    if let Some(d) = crate::delivery::update(state, slug, n, |d| d.pr = Some(pr)) {
-        crate::delivery::track_pr(state, &d).await;
-    }
-    Ok((pr, docs_note, chosen))
+    Ok((docs_note, chosen, base))
 }
 
 /// Merges the grill's docs branch into a spec branch made before it (a retry, say), so its glossary
@@ -2999,7 +3010,7 @@ pub(crate) mod tests {
 
         // Its runs get the UI grill instructions, not the planning ones.
         let brief = crate::grill::with_brief(&st, &d.id, "round 1".into());
-        assert!(brief.starts_with(crate::grill::UI_BRIEF) && !brief.contains("# Planning: grilling"), "{brief}");
+        assert!(brief.starts_with(&crate::grill::ui_brief(false)) && !brief.contains("# Planning: grilling"), "{brief}");
         assert_eq!(crate::grill::with_brief(&st, &d.id, "round 2".into()), "round 2", "the context already has them");
 
         // Another agent's message, or a spec the card doesn't have, starts nothing.
@@ -9987,7 +9998,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_ui_grill_instructions_cover_the_design_md() {
-        let brief = crate::grill::UI_BRIEF;
+        let brief = &crate::grill::ui_brief(false);
         // The format in short, and the link to Google's spec.
         for want in [
             "https://github.com/google-labs-code/design.md/blob/main/docs/spec.md",
@@ -10033,7 +10044,7 @@ pub(crate) mod tests {
         // and a label that names it and describes it without the image.
         for want in [
             "the first round opens with one question that offers 2 or 3 visual directions, one per option (`{ label, preview }`)",
-            "each the same screen of the spec with the same made-up data, drawn in that direction",
+            "each the same screen of the spec (or of the topic) with the same made-up data, drawn in that direction",
             "Each option's label names the direction and describes it in one short sentence that makes sense without the image, 80 characters at most",
             "so the user can choose by voice; recommend one by its exact label",
         ] {
@@ -10059,6 +10070,245 @@ pub(crate) mod tests {
         // Off: no directions are offered.
         let off = brief.lines().find(|l| l.starts_with("- Off (Loft's start message says so)")).unwrap();
         assert!(off.contains("offer no visual directions, and never pass `design_md`"), "{off}");
+    }
+
+    // ---- /grill-ui on a free topic (#585) ----
+
+    /// `/grill-ui <topic>` typed in `a`'s chat, as the web sends it.
+    async fn grill_ui(st: &AppState, a: &Agent, topic: &str, client_id: &str) -> Result<Value, crate::api::ApiError> {
+        let body = serde_json::from_value(json!({ "topic": topic, "client_id": client_id })).unwrap();
+        crate::grill::start_ui_grill(State(st.clone()), Path(a.id.clone()), Json(body)).await.map(|j| j.0)
+    }
+
+    #[tokio::test]
+    async fn grill_ui_on_a_free_topic_starts_a_ui_grill_where_it_is_typed() {
+        let st = state();
+        let _fake = own_fake(&st);
+        let a = planner_on(&st, "topic-start", Some("git@github.com:octo/topic-start.git"));
+        // Busy, so the grill's wake is queued instead of starting a real claude run.
+        st.rt.lock().unwrap().running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        crate::grill::tests::round(&st, &a, &["Spec?"]).unwrap();
+        let planning = crate::grill::active(&st, &a.id).unwrap();
+
+        // The command is offered to every agent, described, with the topic after it.
+        let cmd = crate::commands::merged(&Default::default(), &st.cfg.root).into_iter().find(|c| c.name == "/grill-ui").unwrap();
+        assert_eq!((cmd.tag, cmd.description.contains("Add the topic after it")), ("loft", true));
+
+        // No topic: nothing starts, and the open grill stays.
+        let e = grill_ui(&st, &a, "  ", "c0").await.unwrap_err();
+        assert_eq!((e.0, e.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "Add what to design after /grill-ui, like /grill-ui the PR card."));
+        assert_eq!(crate::grill::active(&st, &a.id).unwrap().id, planning.id);
+
+        // A topic: a UI grill on it, with no spec, replacing the planning grill open there.
+        let v = grill_ui(&st, &a, "o card de PR", "c1").await.unwrap();
+        let s = crate::grill::active(&st, &a.id).unwrap();
+        assert_eq!((s.kind.as_str(), s.status.as_str(), s.topic.as_str(), s.lang.as_str(), s.spec.is_none()), ("ui", "preparing", "o card de PR", "pt", true));
+        assert_eq!(st.db.get_grill(&planning.id).unwrap().unwrap().end_reason.as_deref(), Some("superseded"));
+        assert_eq!(v["session"]["kind"], "ui");
+        let start = &v["message"];
+        assert_eq!((start["role"].as_str(), start["content"].as_str()), (Some("user"), Some("Me grilla sobre a UI: o card de PR")));
+        assert_eq!(start["meta"]["grill"], json!({ "session_id": s.id, "role": "start_request", "kind": "ui" }));
+        // Sent again (a retry): nothing new.
+        assert_eq!(grill_ui(&st, &a, "o card de PR", "c1").await.unwrap()["duplicate"], true);
+        assert_eq!(crate::grill::active(&st, &a.id).unwrap().id, s.id);
+
+        // The agent is woken once, told how the grill started and how it ends, and where the DESIGN.md is.
+        let woken = st.rt.lock().unwrap().grill_queued.get(&a.id).cloned().unwrap_or_default();
+        assert_eq!(woken.len(), 1, "{woken:?}");
+        for want in [
+            "Me grilla sobre a UI: o card de PR\n\n[UI grill: the user started it with /grill-ui on a free topic: “o card de PR”.",
+            "the grill ends in a standalone UI ticket on octo/topic-start that you publish once the screens are settled",
+            "\nDESIGN.md: on for topic-start. Look for it at the root of the project's base branch",
+            "call `mcp__loft__grill_round` with the topic and the first round",
+        ] {
+            assert!(woken[0].contains(want), "missing {want:?} in {}", woken[0]);
+        }
+        crate::project_settings::set(&st, "topic-start", "design_md", &json!("off"), None).unwrap();
+        grill_ui(&st, &a, "the PR card", "c2").await.unwrap();
+        let woken = st.rt.lock().unwrap().grill_queued.get(&a.id).cloned().unwrap_or_default();
+        assert!(woken[1].starts_with("Grill me on the UI: the PR card\n\n") && woken[1].contains("\nDESIGN.md: off. topic-start turned DESIGN.md off"), "{}", woken[1]);
+
+        // Its runs get the UI grill instructions for a free topic, whole for any agent: rounds, previews, the DESIGN.md,
+        // the ticket it publishes and attach_design.
+        let brief = crate::grill::with_brief(&st, &a.id, "round 1".into());
+        assert!(brief.starts_with(&crate::grill::ui_brief(true)) && !brief.contains("# Planning: grilling"), "{brief}");
+        for want in [
+            "They are all you need to run it, whatever your role.",
+            "How it started: the user typed `/grill-ui` on a free topic",
+            "read the code of the screens the topic touches",
+            "`mcp__loft__grill_round`",
+            "`preview`",
+            "## DESIGN.md",
+            "`mcp__loft__grill_summary`",
+            "the last round asks \"Publish this as a UI ticket?\"",
+            "publish it with `mcp__loft__publish_tickets` as one standalone ticket: no `spec`, `ui: true`",
+            "attach the design to it with `mcp__loft__attach_design`: leave out `spec`, and give the ticket's UI section in `tickets`",
+            "commits the DESIGN.md on the ticket's branch, which it creates for it and the ticket's Delivery builds on",
+            "its card offers the user the ticket's Start delivery",
+        ] {
+            assert!(brief.contains(want), "missing {want}");
+        }
+        assert!(!brief.contains("never call `mcp__loft__publish_spec` or `mcp__loft__publish_tickets`"));
+        // A card-started UI grill's context gets its own ending again.
+        assert_ne!(crate::grill::ui_brief(true), crate::grill::ui_brief(false));
+        assert!(crate::grill::ui_brief(false).contains("How it started: the user started this grill from the Lead's end-of-planning card."));
+
+        // Its rounds end in the ticket, not on a spec.
+        crate::grill::tests::round(&st, &a, &["Card shows the checks?"]).unwrap();
+        let next = crate::grill::tests::send(&st, &a).unwrap();
+        assert!(next.starts_with("[UI grill ") && next.contains("publish it with `mcp__loft__publish_tickets` (one standalone ticket: no `spec`, `ui: true`)") && next.contains("(no `spec`: the ticket's UI section in `tickets`"), "{next}");
+
+        // `/grill` still starts a planning grill, replacing the UI one.
+        crate::grill::on_user_message(&st, &a, "Grill me on pricing", Some(&json!({ "role": "start_request" })), json!({})).ok().unwrap();
+        assert_eq!(crate::grill::active(&st, &a.id).unwrap().kind, "normal");
+    }
+
+    #[tokio::test]
+    async fn a_free_topic_ui_grill_ends_in_a_standalone_ui_ticket_with_its_design_and_start_delivery() {
+        use base64::Engine;
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("topic-end", "octo/topic-end");
+        let a = planner_on(&st, name, Some(&format!("git@github.com:{slug}.git")));
+        st.rt.lock().unwrap().running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        repo(&fake, slug, &["ready-for-agent", "ui"], 41);
+        fake.route("POST", &format!("/repos/{slug}/issues"), 201, json!({ "number": 41, "id": 4100, "title": "PR card" }));
+        grill_ui(&st, &a, "the PR card", "c1").await.unwrap();
+        crate::grill::tests::round(&st, &a, &["Publish this as a UI ticket?"]).unwrap();
+        crate::grill::tests::send(&st, &a).unwrap();
+        let shot = mockup(&st, &a, "card.png");
+        let md = "---\nname: Loft\ncolors:\n  primary: \"#2563eb\"\n---\n\n## Overview\n\nCalm.\n";
+        let good = |ticket: Value| json!({ "tickets": [{ "ticket": ticket, "section": "### Card\n\nShows the checks (`card.png`).\n\n**Open**: nothing." }], "mockups": [shot], "design_md": md });
+
+        // Before its ticket is published, there is nothing to attach the design to.
+        let e = attach(&st, &a, good(json!(41))).await.unwrap_err();
+        assert!(e.starts_with("This UI grill is on a free topic and hasn't published its ticket yet:"), "{e}");
+
+        // The standalone UI ticket: labelled `ui`, with its own Delivery.
+        let mut t = ticket("PR card", &[]);
+        t["ui"] = json!(true);
+        publish_tickets(&st, &a, None, vec![t]).await.unwrap();
+        assert_eq!(posts(&fake, slug, "issues")[0]["labels"], json!(["ready-for-agent", "ui"]));
+        let d = st.db.get_delivery(slug, 41).unwrap().unwrap();
+        assert_eq!((d.standalone, d.branch.as_str(), d.tickets[0].ui), (true, "ticket/41-pr-card", true));
+
+        // Refused before anything is written: a spec section, a ticket that isn't its own, none for its ticket.
+        let mut with_spec = good(json!(41));
+        with_spec["spec"] = json!("### Card");
+        assert_eq!(attach(&st, &a, with_spec).await.unwrap_err(), "This UI grill is on a free topic, with no spec: leave out `spec` and give the ticket's UI section in `tickets`. Nothing was written.");
+        let mut other = good(json!(41));
+        other["tickets"].as_array_mut().unwrap().push(json!({ "ticket": 7, "section": "x" }));
+        assert_eq!(attach(&st, &a, other).await.unwrap_err(), "7 isn't this grill's UI ticket (it is #41). Nothing was written.");
+        assert_eq!(attach(&st, &a, json!({ "tickets": [] })).await.unwrap_err(), "#41 is this grill's UI ticket and has no UI section: give it in `tickets`. Nothing was written.");
+        let dir = crate::design::mockups_dir(&st, slug, 41);
+        assert!(!dir.exists() && posts(&fake, slug, "git/refs").is_empty());
+
+        // Attached: the section on the ticket, the mockups in the ticket's own folder, and the DESIGN.md on the ticket
+        // branch, which Loft makes for it.
+        let body = "Repo: topic-end\n\n## What to build\n\nPR card.";
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_ticket(slug, 41, "open", body));
+        fake.route("PATCH", &format!("/repos/{slug}/issues/41"), 200, gh_ticket(slug, 41, "open", "patched"));
+        let file = format!("/repos/{slug}/contents/DESIGN.md");
+        fake.route("PUT", &file, 201, json!({ "commit": { "sha": "md1234567890" } }));
+        let out = attach(&st, &a, good(json!("#41"))).await.unwrap();
+        assert!(out.starts_with("Attached the design: the `## UI` section is on #41. 1 mockup(s) are in "), "{out}");
+        assert!(out.contains(" DESIGN.md is committed at the root of the ticket branch `ticket/41-pr-card` (md12345): the ticket's Delivery builds on it, and it goes in the ticket's PR. "), "{out}");
+        let patched: Vec<String> = fake.seen(&format!("/repos/{slug}/issues/41")).into_iter().filter(|s| s.method == "PATCH").map(|s| s.body["body"].as_str().unwrap().to_string()).collect();
+        assert_eq!(patched, [format!("{body}\n\n## UI\n\n### Card\n\nShows the checks (`card.png`).\n\n**Open**: nothing.")]);
+        assert_eq!(posts(&fake, slug, "git/commits"), [json!({ "message": "Start ticket #41", "tree": "main-tree", "parents": ["main-sha"] })]);
+        assert_eq!(posts(&fake, slug, "git/refs"), [json!({ "ref": "refs/heads/ticket/41-pr-card", "sha": "start-sha" })]);
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let puts: Vec<Value> = fake.seen(&file).into_iter().filter(|s| s.method == "PUT").map(|s| s.body).collect();
+        assert_eq!(puts, [json!({ "message": "Add DESIGN.md from the UI grill of ticket #41", "content": b64(md), "branch": "ticket/41-pr-card" })]);
+        assert!(posts(&fake, slug, "pulls").is_empty(), "the PR waits for Start delivery");
+        assert_eq!(files_in(&dir), ["card.png"]);
+        assert_ne!(dir, crate::design::mockups_dir(&st, slug, 40));
+        let d = st.db.get_delivery(slug, 41).unwrap().unwrap();
+        let design = d.design.clone().unwrap();
+        assert_eq!((design.dir.as_str(), design.tickets.clone(), design.by.as_str()), (dir.to_str().unwrap(), vec![41], a.id.as_str()));
+
+        // The Dev's and the Designer's briefs name the ticket's mockups.
+        let t = d.ticket(41).unwrap();
+        let line = format!("the ticket's `## UI` section and the ticket mockups it names, in `{}`: `card.png`.", dir.display());
+        assert!(crate::delivery::dev_brief(&st, &d, t).await.contains(&format!("build its screens from {line}")));
+        assert!(crate::delivery::review_brief(&st, &d, t, "designer").await.contains(&format!("check the built screens against {line}")));
+
+        // The end card offers the ticket's Start delivery.
+        let out = crate::grill::mcp_call(&st, &a, "grill_end", &json!({ "summary": "Card: shows the checks." })).unwrap().unwrap();
+        assert!(out.contains("with the card that offers the ticket's Start delivery"), "{out}");
+        let end = summary(&st, &a);
+        assert_eq!(end.meta["grill"]["end_card"], json!({
+            "kind": "ui",
+            "repo": slug,
+            "spec": null,
+            "tickets": [{ "number": 41, "title": "PR card", "url": format!("https://github.com/{slug}/issues/41"), "ui": true }],
+            "delivery": { "repo": slug, "spec": 41, "standalone": true },
+            "next_message": "",
+            "missing_roles": [],
+            "setup": null,
+        }));
+
+        // Start delivery builds on the branch Loft made: no new branch, just its draft PR.
+        fake.route("GET", &format!("/repos/{slug}/git/ref/heads/ticket/41-pr-card"), 200, json!({ "object": { "sha": "md1234567890" } }));
+        for p in ["issues/41/labels", "labels"] {
+            fake.route("POST", &format!("/repos/{slug}/{p}"), 201, json!({}));
+        }
+        let dev = busy(&st, "Builder", name, "dev");
+        let v = press(&st, &a, &end).await.unwrap();
+        assert_eq!(v["message"]["meta"]["grill"]["end_card"]["delivery"]["started"]["agent_name"], "Builder");
+        assert_eq!(posts(&fake, slug, "git/refs").len(), 1);
+        assert_eq!(posts(&fake, slug, "pulls"), [json!({ "title": "PR card", "head": "ticket/41-pr-card", "base": "main", "body": "Closes #41", "draft": true })]);
+        let w = woken(&st, &dev);
+        assert!(w.len() == 1 && w[0].contains("build ticket #41") && w[0].contains(&line), "{w:?}");
+
+        // The ticket ends: its mockups go, as a spec's do.
+        crate::delivery::update(&st, slug, 41, |d| d.state = "settled".into()).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn a_free_topic_ui_grill_without_github_attaches_its_design_to_a_loft_issue() {
+        let st = state();
+        let _fake = own_fake(&st);
+        let a = planner_on(&st, "topic-local", None);
+        st.rt.lock().unwrap().running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        grill_ui(&st, &a, "the PR card", "c1").await.unwrap();
+        let woken = st.rt.lock().unwrap().grill_queued.get(&a.id).cloned().unwrap_or_default();
+        assert!(woken[0].contains("a standalone UI ticket, saved as a Loft issue (the project has no GitHub repo)") && woken[0].contains("\nDESIGN.md: this project has no GitHub repo, so this grill goes without one.\n"), "{}", woken[0]);
+        crate::grill::tests::round(&st, &a, &["Publish this as a UI ticket?"]).unwrap();
+        crate::grill::tests::send(&st, &a).unwrap();
+        let mut t = ticket("PR card", &[]);
+        t["ui"] = json!(true);
+        mcp_call(&st, &a, "publish_tickets", &json!({ "tickets": [t] })).await.unwrap().unwrap();
+        let issue = st.db.list_tasks().unwrap().into_iter().find(|t| t.title == "PR card").unwrap();
+        assert!(crate::delivery::local_of_issue(&st, &issue.id).is_none(), "a Loft issue's Delivery waits for its start");
+
+        // Attaching makes it, as its Start delivery would, so the design and the mockups have a home.
+        let shot = mockup(&st, &a, "card.png");
+        let out = attach(&st, &a, json!({ "tickets": [{ "ticket": issue.id, "section": "### Card" }], "mockups": [shot], "design_md": "---\nname: x\n---\n" })).await.unwrap();
+        let d = crate::delivery::local_of_issue(&st, &issue.id).unwrap();
+        assert_eq!((d.standalone, d.planner.as_str(), d.state.as_str()), (true, a.id.as_str(), "planned"));
+        assert!(out.starts_with("Attached the design: the `## UI` section is on “PR card”.") && out.contains("a plan kept in Loft has no repo"), "{out}");
+        assert_eq!(st.db.get_task(&issue.id).unwrap().unwrap().description, "## What to build\n\nPR card.\n\n## UI\n\n### Card");
+        assert_eq!(files_in(&crate::design::mockups_dir(&st, &d.repo, d.spec)), ["card.png"]);
+        assert_eq!(st.db.get_delivery(&d.repo, d.spec).unwrap().unwrap().design.unwrap().tickets, vec![1]);
+        crate::grill::mcp_call(&st, &a, "grill_end", &json!({ "summary": "Card." })).unwrap().unwrap();
+        let card = &summary(&st, &a).meta["grill"]["end_card"];
+        assert_eq!((&card["delivery"], &card["tickets"][0]["url"]), (&json!({ "repo": d.repo, "spec": d.spec, "local": true }), &json!(format!("/issues/{}", issue.id))));
+    }
+
+    #[tokio::test]
+    async fn a_free_topic_ui_grill_that_publishes_no_ticket_ends_without_a_card() {
+        let st = state();
+        let _fake = own_fake(&st);
+        let a = planner_on(&st, "topic-none", Some("git@github.com:octo/topic-none.git"));
+        st.rt.lock().unwrap().running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        grill_ui(&st, &a, "the PR card", "c1").await.unwrap();
+        crate::grill::tests::round(&st, &a, &["Publish this as a UI ticket?"]).unwrap();
+        crate::grill::tests::send(&st, &a).unwrap();
+        let out = crate::grill::mcp_call(&st, &a, "grill_end", &json!({ "summary": "No ticket." })).unwrap().unwrap();
+        assert!(!out.contains("Start delivery"), "{out}");
+        assert_eq!(summary(&st, &a).meta["grill"]["end_card"], Value::Null);
     }
 
     // ---- Rounds of changes and CI grace (#464) ----

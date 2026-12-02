@@ -3684,4 +3684,30 @@ mod tests {
         run(&st, None, None, IDLE).await;
         assert!(!dirs[0].exists());
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_standalone_tickets_mockups_go_like_a_specs() {
+        let fake = crate::github::tests::fake_github();
+        let st = crate::planning::tests::state();
+        let repo = "octo/mockups-ticket";
+        for (n, state) in [(41, "closed"), (42, "open"), (43, "open")] {
+            crate::delivery::record_standalone(&st, repo, n, "Card", "web", "");
+            fake.route("GET", &format!("/repos/{repo}/issues/{n}"), 200, serde_json::json!({ "number": n, "state": state }));
+        }
+        let (d41, d42, d43) = (mockups_of(&st, repo, 41), mockups_of(&st, repo, 42), mockups_of(&st, repo, 43));
+        // The ticket's PR merged: its folder goes.
+        crate::delivery::update(&st, repo, 43, |d| d.state = "settled".into()).unwrap();
+        assert!(!d43.exists());
+
+        // Clean lists the others as the ticket's: ticked once it's closed, locked while it's open.
+        let items: Vec<Item> = preview_of(&st, None).await.into_iter().filter(|i| i.kind == "mockups").collect();
+        let row = |p: &Path| items.iter().find(|i| i.path == p).map(|i| (i.ticked, i.label.as_str(), i.blocked.as_str())).unwrap();
+        assert_eq!(row(&d41), (true, "ticket #41 closed", ""));
+        assert_eq!(row(&d42), (false, "", "ticket #42 in progress"));
+        // The daily sweep removes the closed ticket's.
+        let l = run(&st, Some("Daily sweep"), None, IDLE).await;
+        assert_eq!(l.removed_paths(), [d41.clone()]);
+        assert!(!d41.exists() && d42.exists());
+    }
+
 }

@@ -88,18 +88,21 @@ pub struct Session {
     /// The new Project this grill was started for from Repos (`new_project`), for the chat's project strip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<NewProject>,
-    /// `normal` (a planning grill, `/grill`) or `ui` (a UI grill Loft started on a Designer for `spec`).
+    /// `normal` (a planning grill, `/grill`) or `ui` (a UI grill: Loft started it on a Designer for `spec`, or the user
+    /// typed `/grill-ui` on a free topic).
     #[serde(default = "normal_kind")]
     pub kind: String,
-    /// The spec a UI grill is about, with its UI tickets.
+    /// The spec a UI grill is about, with its UI tickets. None for a UI grill on a free topic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<GrillSpec>,
 }
 
 /// A planning grill: `/grill`, or a grill started for a new Project.
 pub const NORMAL: &str = "normal";
-/// A UI grill: the Designer grills the user on the screens of a published spec.
+/// A UI grill: the Designer grills the user on the screens of a published spec, or an agent on a free topic (`/grill-ui`).
 pub const UI: &str = "ui";
+/// The brief a context got for a UI grill on a free topic: it ends in a standalone UI ticket, not on a spec.
+const UI_TOPIC: &str = "ui-topic";
 
 fn normal_kind() -> String {
     NORMAL.into()
@@ -108,6 +111,11 @@ fn normal_kind() -> String {
 impl Session {
     pub fn is_ui(&self) -> bool {
         self.kind == UI
+    }
+
+    /// A UI grill on a free topic (`/grill-ui <topic>`): no spec yet; it ends in a standalone UI ticket.
+    pub fn is_topic(&self) -> bool {
+        self.is_ui() && self.spec.is_none()
     }
 }
 
@@ -493,9 +501,10 @@ fn end_card(state: &AppState, me: &Agent, s: &Session) -> Option<Value> {
 }
 
 /// The end of a UI grill: its spec with the UI tickets and the spec's Delivery, for Start delivery from the Designer's
-/// chat. Marked `kind: ui`; it has no team check and no UI grill of its own.
+/// chat; on a free topic, the standalone UI ticket it published, with that ticket's Delivery. Marked `kind: ui`; it has
+/// no team check and no UI grill of its own.
 fn ui_end_card(state: &AppState, s: &Session) -> Option<Value> {
-    let sp = s.spec.as_ref()?;
+    let Some(sp) = s.spec.as_ref() else { return topic_end_card(state, s) };
     let d = sp.delivery(state);
     let (delivery, workflows) = if sp.repo.is_empty() {
         (d.map(|d| json!({ "repo": d.repo, "spec": d.spec, "local": true })), None)
@@ -517,6 +526,35 @@ fn ui_end_card(state: &AppState, s: &Session) -> Option<Value> {
         card["workflows"] = json!(w);
     }
     Some(card)
+}
+
+/// The standalone UI ticket a UI grill on a free topic published (`publish_tickets` with no spec and `ui: true`): its repo
+/// (empty for a Loft issue) and its link. The newest one when it published several.
+pub fn topic_ticket(s: &Session) -> Option<(String, IssueLink)> {
+    s.published.iter().filter(|p| p.spec.is_none()).flat_map(|p| p.tickets.iter().filter(|t| t.ui).map(|t| (p.repo.clone(), t.clone()))).last()
+}
+
+/// The end of a UI grill on a free topic: the standalone UI ticket it published, with its Start delivery. None when it
+/// published none (the user said no, or stopped it first).
+fn topic_end_card(state: &AppState, s: &Session) -> Option<Value> {
+    let (repo, t) = topic_ticket(s)?;
+    let (url, delivery) = if repo.is_empty() {
+        let d = crate::delivery::local_of_issue(state, &t.id);
+        (format!("/issues/{}", t.id), d.map(|d| json!({ "repo": d.repo, "spec": d.spec, "local": true })))
+    } else {
+        let has = matches!(state.db.get_delivery(&repo, t.number), Ok(Some(_)));
+        (format!("https://github.com/{repo}/issues/{}", t.number), has.then(|| json!({ "repo": repo, "spec": t.number, "standalone": true })))
+    };
+    Some(json!({
+        "kind": UI,
+        "repo": repo,
+        "spec": null,
+        "tickets": [{ "number": t.number, "title": t.title, "url": url, "ui": true }],
+        "delivery": delivery,
+        "next_message": "",
+        "missing_roles": [],
+        "setup": null,
+    }))
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -942,8 +980,13 @@ fn round_prompt(s: &Session, r: &Round, context: Option<u64>) -> String {
         String::new()
     };
     if s.is_ui() {
+        let end = if s.is_topic() {
+            "When every screen is settled, ask in a last round whether to publish it as a UI ticket; once the user said yes in a round, publish it with `mcp__loft__publish_tickets` (one standalone ticket: no `spec`, `ui: true`), attach the design to it with `mcp__loft__attach_design` (no `spec`: the ticket's UI section in `tickets`, the final mockups and the DESIGN.md if the grill created or changed it), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill). Don't offer a spec"
+        } else {
+            "When every screen is settled, attach the design with `mcp__loft__attach_design` (the UI sections, the final mockups and the DESIGN.md if the grill created or changed it), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill). Don't offer a spec or tickets"
+        };
         return format!(
-            "[UI grill {} on \"{}\": the user sent round {}]\n\n{}\n\nUpdate the screens with these answers. Questions left to you are decided: your recommendation stands. For each question the user wants to discuss, answer their comment in the new question's text and ask again.{note} Unanswered questions are carried into the next round unchanged by Loft: don't ask them again (pass their ids in `drop` if one no longer matters). If flows, states or copy are still open, render the mockups they need as previews and post every question whose prerequisites are now settled as round {} with `mcp__loft__grill_round`. When every screen is settled, attach the design with `mcp__loft__attach_design` (the UI sections, the final mockups and the DESIGN.md if the grill created or changed it), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill). Don't offer a spec or tickets, and don't write a reply: the round or the summary is what the user sees.",
+            "[UI grill {} on \"{}\": the user sent round {}]\n\n{}\n\nUpdate the screens with these answers. Questions left to you are decided: your recommendation stands. For each question the user wants to discuss, answer their comment in the new question's text and ask again.{note} Unanswered questions are carried into the next round unchanged by Loft: don't ask them again (pass their ids in `drop` if one no longer matters). If flows, states or copy are still open, render the mockups they need as previews and post every question whose prerequisites are now settled as round {} with `mcp__loft__grill_round`. {end}, and don't write a reply: the round or the summary is what the user sees.",
             s.id,
             s.topic,
             r.index,
@@ -1034,6 +1077,53 @@ fn design_md_note(state: &AppState, spec: &GrillSpec) -> String {
         format!("DESIGN.md: on for {}. Look for it at the root of {branch}, and follow DESIGN.md in your instructions, with the file or without it.", if project.is_empty() { &spec.repo } else { &project })
     } else {
         format!("DESIGN.md: off. {project} turned DESIGN.md off in its Project settings: don't create, propose or change the file, offer no visual directions, and don't pass `design_md` to `mcp__loft__attach_design`. A DESIGN.md already at the root of {branch} is still a fact: read it.")
+    }
+}
+
+/// Starts a UI grill on `agent` about a free `topic`, for `/grill-ui <topic>`: its own way in, never a planning grill's
+/// start. The start message goes in its chat as the user's, tagged as a UI grill's, and any grill it was running is
+/// superseded. `repo`: the agent's project's GitHub repo, None when its plan is kept in Loft. Returns the start message
+/// and the prompt to wake it with (trigger `grill`, so `with_brief` puts the UI grill instructions in front).
+pub fn start_ui_topic(state: &AppState, agent: &Agent, topic: &str, repo: Option<&str>, meta: Value) -> Result<(Option<Message>, String), ApiError> {
+    let topic = clip(topic, 120);
+    if topic.is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "Add what to design after /grill-ui, like /grill-ui the PR card.".into()));
+    }
+    locked(state, &agent.id, || {
+        if let Some(mut old) = active(state, &agent.id) {
+            finish(state, &mut old, "superseded").map_err(internal)?;
+        }
+        let mut s = new_session(&agent.id, &topic, "preparing");
+        s.kind = UI.into();
+        s.lang = guess_lang(&topic).into();
+        let text = say(&s, &format!("Grill me on the UI: {topic}"), &format!("Me grilla sobre a UI: {topic}"));
+        let design_md = topic_design_md_note(state, agent, repo);
+        let ticket = match repo {
+            Some(r) => format!("a standalone UI ticket on {r}"),
+            None => "a standalone UI ticket, saved as a Loft issue (the project has no GitHub repo)".into(),
+        };
+        let wake = format!(
+            "{text}\n\n[UI grill: the user started it with /grill-ui on a free topic: “{topic}”. No spec or ticket exists for it yet: the grill ends in {ticket} that you publish once the screens are settled. Follow Planning: UI grill in your instructions.\n{design_md}\nThen look at the project's DESIGN.md, or its existing UI when it has none, and the screens this topic touches, with your sub-agents (in the foreground, or wait for their reports: a text-only reply ends the run), render the mockups the first questions need, and call `mcp__loft__grill_round` with the topic and the first round, in the language of this message.]"
+        );
+        save(state, &mut s).map_err(internal)?;
+        let mut meta = meta;
+        meta["grill"] = json!({ "session_id": s.id, "role": "start_request", "kind": UI });
+        let message = add_msg(state, &agent.id, None, "user", "text", &text, meta);
+        Ok((message, wake))
+    })
+}
+
+/// What a UI grill on a free topic tells the agent about its project's DESIGN.md: where to look for it, or that the
+/// project turned it off, or that a project with no GitHub repo goes without one.
+fn topic_design_md_note(state: &AppState, agent: &Agent, repo: Option<&str>) -> String {
+    let project = agent.project.trim();
+    if repo.is_none() {
+        return "DESIGN.md: this project has no GitHub repo, so this grill goes without one.".into();
+    }
+    if crate::project_settings::design_md_on(state, project) {
+        format!("DESIGN.md: on for {project}. Look for it at the root of the project's base branch (its `base_branch` Project setting, else the default branch), and follow DESIGN.md in your instructions, with the file or without it.")
+    } else {
+        format!("DESIGN.md: off. {project} turned DESIGN.md off in its Project settings: don't create, propose or change the file, offer no visual directions, and don't pass `design_md` to `mcp__loft__attach_design`. A DESIGN.md already at the root of the base branch is still a fact: read it.")
     }
 }
 
@@ -1356,6 +1446,31 @@ pub async fn command(State(state): State<AppState>, Path(id): Path<String>, Json
         crate::agents::wake(&state, &s.agent_id, p, "grill");
     }
     Ok(Json(json!({ "ok": true, "session": view(&s) })))
+}
+
+#[derive(Deserialize)]
+pub struct UiGrillBody {
+    /// What the user typed after `/grill-ui`.
+    topic: String,
+    /// Chosen by the client; a resend with the same id starts nothing new.
+    client_id: Option<String>,
+}
+
+/// `POST /api/agents/{id}/ui-grill`: `/grill-ui <topic>` typed in the agent's chat starts a UI grill there on that free
+/// topic (`start_ui_topic`), replacing a grill open there, as `/grill` does.
+pub async fn start_ui_grill(State(state): State<AppState>, Path(id): Path<String>, Json(b): Json<UiGrillBody>) -> Result<Json<Value>, ApiError> {
+    let agent = state.db.get_agent(&id)?.ok_or_else(not_found)?;
+    let client_id = b.client_id.map(|c| c.trim().chars().take(64).collect::<String>()).filter(|c| !c.is_empty());
+    if let Some(c) = &client_id
+        && let Some(prev) = state.db.find_client_message(&id, c)? {
+            return Ok(Json(json!({ "ok": true, "duplicate": true, "message": prev })));
+        }
+    let repo = crate::planning::github_home(&state, &agent).await.ok();
+    let meta = client_id.map(|c| json!({ "client_id": c })).unwrap_or(json!({}));
+    let (message, wake) = start_ui_topic(&state, &agent, &b.topic, repo.as_deref(), meta)?;
+    crate::agents::wake(&state, &id, wake, "grill");
+    let session = active(&state, &id).map(|s| view(&s));
+    Ok(Json(json!({ "ok": true, "message": message, "session": session })))
 }
 
 /// `GET /api/grill/commands`: phrase lists for on-device matching. Clients cache by `version` / ETag.
@@ -1684,6 +1799,7 @@ pub fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) -> Optio
                 s.notes_path.as_deref().map(|p| format!(" and the full record is in `{p}` in your workspace")).unwrap_or_default(),
                 match &card {
                     None => "",
+                    Some(_) if s.is_topic() => ", with the card that offers the ticket's Start delivery",
                     Some(_) if s.is_ui() => ", with the card that offers the spec's Start delivery",
                     Some(_) => ", with the end-of-planning card (spec and ticket links, Clear context, and the team check)",
                 }
@@ -1896,7 +2012,11 @@ pub fn brief_for(private: &[String], several: bool) -> String {
 pub fn with_brief(state: &AppState, agent_id: &str, prompt: String) -> String {
     let s = active(state, agent_id).or_else(|| resumable(state, agent_id));
     let ui = s.as_ref().is_some_and(|s| s.is_ui());
-    let kind = if ui { UI } else { "" };
+    let kind = match &s {
+        Some(s) if s.is_topic() => UI_TOPIC,
+        _ if ui => UI,
+        _ => "",
+    };
     let (mut fresh, mut several) = (false, false);
     let _ = state.db.update_agent(agent_id, |a| {
         fresh = !a.grill_briefed || a.grill_brief != kind;
@@ -1908,34 +2028,53 @@ pub fn with_brief(state: &AppState, agent_id: &str, prompt: String) -> String {
         return prompt;
     }
     if ui {
-        return format!("{UI_BRIEF}\n\n{prompt}");
+        return format!("{}\n\n{prompt}", ui_brief(kind == UI_TOPIC));
     }
     let private = s.map(|s| s.private_repos).unwrap_or_default();
     format!("{}\n\n{prompt}", brief_for(&private, several))
 }
 
-/// What a UI grill needs the Designer to know, sent with its first run in a context instead of the planning brief.
-pub const UI_BRIEF: &str = r#"[Loft: UI grill instructions. Follow them until the grill ends; for this grill they replace any planning grill instructions earlier in this conversation.]
+/// The UI grill instructions for a grill on a spec from the Lead's card, or on a free topic (`topic`, `/grill-ui`).
+pub fn ui_brief(topic: bool) -> String {
+    let (origin, read, plan, end) = if topic { (UI_TOPIC_ORIGIN, UI_TOPIC_READ, UI_TOPIC_PLAN, UI_TOPIC_END) } else { (UI_SPEC_ORIGIN, UI_SPEC_READ, UI_SPEC_PLAN, UI_SPEC_END) };
+    UI_BRIEF.replace("{ORIGIN}", origin).replace("{READ}", read).replace("{PLAN}", plan).replace("{END}", end)
+}
+
+const UI_SPEC_ORIGIN: &str = "How it started: the user started this grill from the Lead's end-of-planning card. The spec and its tickets are published, and the user wants to decide the screens of its UI tickets with you before the Delivery builds them.";
+const UI_SPEC_READ: &str = "the spec and every UI ticket Loft named";
+const UI_SPEC_PLAN: &str = "- No new plan: don't offer a spec or tickets, and never call `mcp__loft__publish_spec` or `mcp__loft__publish_tickets`: the plan is already published. No docs branch or Docs PR either.";
+const UI_SPEC_END: &str = "- The end: when every screen is settled, attach the design with `mcp__loft__attach_design`: the spec's UI section and each UI ticket's (per screen: its flow, its states, its copy, the components to reuse and the names of its mockups), with the final mockups as local image files named as the sections name them, and the DESIGN.md as `design_md` when the grill created or changed it. Each section names the tokens and components it uses as the DESIGN.md names them (`{colors.primary}`, `button-primary`), and ends with an **Open** list (“Em aberto” in Portuguese): what the grill didn't decide, or \"nothing\". Loft writes the sections on the spec and its tickets (calling it again replaces them), keeps the mockups outside the repo for the Dev and the reviewers, and commits the DESIGN.md on the spec branch. Then finish with `mcp__loft__grill_end` and a summary per screen; its card offers the user Start delivery.";
+const UI_TOPIC_ORIGIN: &str = "How it started: the user typed `/grill-ui` on a free topic (Loft's start message names it): a UI change small enough to skip a planning grill, so there is no spec or ticket yet. You decide its screens with the user, and the grill ends in one standalone UI ticket that the Delivery builds.";
+const UI_TOPIC_READ: &str = "the code of the screens the topic touches";
+const UI_TOPIC_PLAN: &str = "- One ticket, no spec: never call `mcp__loft__publish_spec`, and publish nothing before the screens are settled and the user said yes. No docs branch or Docs PR either.";
+const UI_TOPIC_END: &str = "- The end: when every screen is settled, the last round asks \"Publish this as a UI ticket?\", with the ticket's title and what it builds (recommendation: yes). After the user's yes, publish it with `mcp__loft__publish_tickets` as one standalone ticket: no `spec`, `ui: true`, and a body in the user's language with `Repo: <project>`, a `## What to build` section (the change end to end, from the user's side) and a `## Acceptance criteria` checklist of behaviours someone can check. Then attach the design to it with `mcp__loft__attach_design`: leave out `spec`, and give the ticket's UI section in `tickets` (per screen: its flow, its states, its copy, the components to reuse and the names of its mockups), with the final mockups as local image files named as the section names them, and the DESIGN.md as `design_md` when the grill created or changed it. The section names the tokens and components it uses as the DESIGN.md names them (`{colors.primary}`, `button-primary`), and ends with an **Open** list (“Em aberto” in Portuguese): what the grill didn't decide, or \"nothing\". Loft writes the section on the ticket (calling it again replaces it), keeps the mockups outside the repo in the ticket's own folder for the Dev and the reviewers, and commits the DESIGN.md on the ticket's branch, which it creates for it and the ticket's Delivery builds on. Then finish with `mcp__loft__grill_end` and a summary per screen; its card offers the user the ticket's Start delivery. If the user says no to the ticket, finish with `mcp__loft__grill_end` and the summary, publishing nothing.";
+
+/// What a UI grill needs its agent to know, sent with its first run in a context instead of the planning brief: all of
+/// it, so any agent can run one, not only a Designer. `{ORIGIN}`, `{READ}`, `{PLAN}` and `{END}` say how it started and
+/// how it ends (`ui_brief`): on a spec from the Lead's card, or on a free topic with `/grill-ui`.
+pub const UI_BRIEF: &str = r#"[Loft: UI grill instructions. Follow them until the grill ends; for this grill they replace any planning grill instructions earlier in this conversation. They are all you need to run it, whatever your role.]
 
 # Planning: UI grill
-The user started this grill from the Lead's end-of-planning card: the spec and its tickets are published, and the user wants to decide the screens of its UI tickets with you before the Delivery builds them. Interview them until every screen is settled, instead of replying normally.
-- Start from what's written: before the first round, read the spec and every UI ticket Loft named, the project's DESIGN.md when it has one (else its existing UI: screens, components, styles) and its docs (`GLOSSARY.md`, `docs/adr/`, `CLAUDE.md`), and take them as facts. Never ask what they already answer. Look facts up with your own sub-agents inside the run: in the foreground, or wait for each one's report; a reply with only text ends the run.
-- What to ask: for each screen, the flow (how the user gets there and where each action leads), the states (empty, loading, error, and full) and the copy (titles, labels, buttons, messages), and which existing components to reuse. One decision per question, most fundamental first; each round asks every question whose prerequisites are settled, and nothing that depends on an open one.
+{ORIGIN} Interview them until every screen is settled, instead of replying normally.
+- Start from what's written: before the first round, read {READ}, the project's DESIGN.md when it has one (else its existing UI: screens, components, styles) and its docs (`GLOSSARY.md`, `docs/adr/`, `CLAUDE.md`), and take them as facts. Never ask what they already answer, and never ask the user for a fact you can look up.
+- Sub-agents finish inside the run: look facts up with your own sub-agents in the foreground (the `Agent` tool without `run_in_background`; several in one message run in parallel), or wait for each one's report before your turn ends. Don't wait with `sleep`. A reply with only text ends the run, and nothing wakes you again: while you prepare a round, end your turn only with `mcp__loft__grill_round`.
+- What to ask: for each screen, the flow (how the user gets there and where each action leads), the states (empty, loading, error, and full) and the copy (titles, labels, buttons, messages), and which existing components to reuse. One decision per question, most fundamental first; each round asks every question whose prerequisites are settled, and nothing that depends on an open one. Post each round with `mcp__loft__grill_round` (at most 12 questions).
 - Miniatures: make each mockup as a small HTML page with made-up data (never real user data, names, emails or secrets) and render it to a PNG with a headless browser, in your workspace. Pass it as the question's `preview`, and when you offer variants, one per option (`{ label, preview }`: variant A, B, C). The question's text, its `speak` and every option's label must make sense without the image: the user may answer by voice.
 - Recommendations: give every question your recommended answer, and word it so that "yes" accepts it. Give every question a short, plain `speak` version, recommendation included.
 - Decisions only in rounds: a decision counts only when the user answered it in a round. A claude.ai artifact is optional, only to show an interactive version; never decide there.
-- No new plan: don't offer a spec or tickets, and never call `mcp__loft__publish_spec` or `mcp__loft__publish_tickets`: the plan is already published. No docs branch or Docs PR either.
+{PLAN}
 - Ask in the language the user used (pass it as `language` in the first round), and write the summary in it too.
-- Loft holds the answers until the user sends the round, then wakes you once with all of them. Questions left to you are decided; a comment to discuss gets your explanation in the next round's question. Unanswered questions are carried into the next round by Loft. What the user types in chat while a round is open is ordinary chat: reply briefly.
+- Loft holds the answers until the user sends the round, then wakes you once with all of them. An answer is a decision, "left to you" (your recommendation is the decision), a comment the user wants to discuss (explain it in the next round's question and ask again), or none. The user may also send a Round note with the round: ideas or questions it didn't cover, which you ask about in the next round. Unanswered questions are carried into the next round by Loft. What the user types in chat while a round is open is ordinary chat: reply briefly, and don't post another round.
 - Never mention, list or repeat questions in your own replies: rounds and the summary appear in the chat by themselves. After a grill tool, end your turn with no text.
-- The end: when every screen is settled, attach the design with `mcp__loft__attach_design`: the spec's UI section and each UI ticket's (per screen: its flow, its states, its copy, the components to reuse and the names of its mockups), with the final mockups as local image files named as the sections name them, and the DESIGN.md as `design_md` when the grill created or changed it. Each section names the tokens and components it uses as the DESIGN.md names them (`{colors.primary}`, `button-primary`), and ends with an **Open** list (“Em aberto” in Portuguese): what the grill didn't decide, or "nothing". Loft writes the sections on the spec and its tickets (calling it again replaces them), keeps the mockups outside the repo for the Dev and the reviewers, and commits the DESIGN.md on the spec branch. Then finish with `mcp__loft__grill_end` and a summary per screen; its card offers the user Start delivery.
+- The user can pause, resume, stop or ask for a summary so far; Loft handles that. You only hear about it when you have something to do: a summary so far (`mcp__loft__grill_summary`) or a stopped grill (`mcp__loft__grill_end` with what was covered).
+{END}
 
 ## DESIGN.md
 A project keeps its look in a DESIGN.md at the repo root, in Google's format (https://github.com/google-labs-code/design.md/blob/main/docs/spec.md). It is the norm (`docs/adr/0007`): the code follows its values, and only a decision of the user changes it, an answer in a round of a UI grill or a UI ticket the user asked for. Loft's start message says whether the project has it on and where to look for it.
 - The format: YAML front matter between two `---` lines opens the file, with the design tokens (named values) under `name`, `colors`, `typography`, `rounded`, `spacing` and `components` (each component's properties, like `backgroundColor` or `rounded`, usually point at other tokens). The prose follows in `##` sections, each once and in this order: Overview, Colors, Typography, Layout, Elevation & Depth, Shapes, Motion & Micro-interaction, Voice & Content Strategy, Components, Do's and Don'ts. A value refers to a token as `{group.name}` (`{colors.primary}`): only to one that exists, and to a whole group only inside `components`. Extra sections and tokens are fine; one file covers every surface, with a section per surface only for what differs. Loft checks it when you hand it over and refuses it with the error.
 - The file is in the repo: read it as a fact instead of re-reading the whole UI, and draw every mockup with its tokens and components. Before adding or changing a token or a component, ask in a round, with a preview of the change; only a yes changes the file.
 - No file, and the project has UI in its code: extract the DESIGN.md from the existing UI (its tokens, components and rules, as the code has them). The first round asks the user to approve it, with a miniature of its catalogue (colours, type, buttons, cards) as the question's `preview`; draw the mockups with it once approved.
-- No file and no UI in the code yet (a new project): the first round opens with one question that offers 2 or 3 visual directions, one per option (`{ label, preview }`), each the same screen of the spec with the same made-up data, drawn in that direction. Each option's label names the direction and describes it in one short sentence that makes sense without the image, 80 characters at most (“Calm: lots of white, one blue accent, soft rounded cards”), so the user can choose by voice; recommend one by its exact label. The chosen direction becomes the project's first DESIGN.md: write its tokens and components from that mockup, draw every later mockup of the grill with it, and hand it over as `design_md` at the end. Adjusting it (a colour, the type) is a question of a later round, with a preview.
+- No file and no UI in the code yet (a new project): the first round opens with one question that offers 2 or 3 visual directions, one per option (`{ label, preview }`), each the same screen of the spec (or of the topic) with the same made-up data, drawn in that direction. Each option's label names the direction and describes it in one short sentence that makes sense without the image, 80 characters at most (“Calm: lots of white, one blue accent, soft rounded cards”), so the user can choose by voice; recommend one by its exact label. The chosen direction becomes the project's first DESIGN.md: write its tokens and components from that mockup, draw every later mockup of the grill with it, and hand it over as `design_md` at the end. Adjusting it (a colour, the type) is a question of a later round, with a preview.
 - A reference the user cites (a site, an app, a brand): take it as inspiration for the mood, the density or the layout of a direction, never as its identity. Never copy a brand's identity: not its name, not its logo, not its exact palette.
 - A no to the file: turn the project's DESIGN.md off with `mcp__loft__set_project_setting` (`design_md` `off`), don't ask again, and go on with the grill without the file.
 - Off (Loft's start message says so): don't create, propose or change the file, offer no visual directions, and never pass `design_md`. A DESIGN.md already in the repo is still a fact; without one, draw the screens in a plain, neutral look and ask only what the screens need."#;
@@ -2836,9 +2975,9 @@ pub(crate) mod tests {
         let old = state_of(&st, &d.id);
         assert_eq!(old.iter().find(|s| s.kind == NORMAL).and_then(|s| s.end_reason.clone()).as_deref(), Some("superseded"));
         let brief = with_brief(&st, &d.id, "round 1".into());
-        assert!(brief.starts_with(UI_BRIEF) && brief.ends_with("round 1"), "{brief}");
-        for want in ["the flow", "the states (empty, loading, error, and full)", "the copy", "`preview`", "never call `mcp__loft__publish_spec` or `mcp__loft__publish_tickets`", "Decisions only in rounds", "`mcp__loft__attach_design`"] {
-            assert!(UI_BRIEF.contains(want), "missing {want}");
+        assert!(brief.starts_with(&ui_brief(false)) && brief.ends_with("round 1"), "{brief}");
+        for want in ["the flow", "the states (empty, loading, error, and full)", "the copy", "`preview`", "never call `mcp__loft__publish_spec` or `mcp__loft__publish_tickets`", "Decisions only in rounds", "`mcp__loft__attach_design`", "How it started: the user started this grill from the Lead's end-of-planning card."] {
+            assert!(brief.contains(want), "missing {want}");
         }
         // No Delivery to say which project or branch: the spec's repo and "the spec branch".
         assert!(wake.contains("\nDESIGN.md: on for octo/x. Look for it at the root of the spec branch, and follow DESIGN.md in your instructions"), "{wake}");

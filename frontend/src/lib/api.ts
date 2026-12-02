@@ -1078,6 +1078,9 @@ export const api = {
   /** Asks a Planning agent for a grill; the backend opens the session. */
   grillStart: (agentId: string, text: string) =>
     req<{ ok: boolean }>("POST", `/agents/${agentId}/messages`, { text, client_id: crypto.randomUUID(), meta: { grill: { role: "start_request" } } }),
+  /** `/grill-ui <topic>`: starts a UI grill on that free topic in this agent's chat; the backend opens the session. */
+  uiGrillStart: (agentId: string, topic: string) =>
+    req<{ ok: boolean; duplicate?: boolean }>("POST", `/agents/${agentId}/ui-grill`, { topic, client_id: crypto.randomUUID() }),
   restartRun: (id: string) => req("POST", `/agents/${id}/restart`),
   resetSession: (id: string) => req<Agent>("POST", `/agents/${id}/reset-session`),
   loopStart: (id: string, interval: string, prompt: string) => req<{ ok: boolean }>("POST", `/agents/${id}/loop`, { interval, prompt }),

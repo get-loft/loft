@@ -183,7 +183,7 @@ A ticket the Lead marks as touching the UI when it publishes it (the `ui` label)
 _Avoid_: Frontend ticket, design ticket
 
 **Spec mockups**:
-The final mockups of a spec's UI grill, kept by Loft in a temporary folder per spec, never in the repo. The Dev and reviewers get their paths in the brief, and Loft deletes them when the spec ends (its PR merged or its Delivery closed).
+The final mockups of a spec's UI grill, kept by Loft in a temporary folder per spec (per standalone UI ticket, for a UI grill on a free topic), never in the repo. The Dev and reviewers get their paths in the brief, and Loft deletes them when the spec or ticket ends (its PR merged or its Delivery closed).
 _Avoid_: Design history, design files, assets
 
 **DESIGN.md**:

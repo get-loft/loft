@@ -1,7 +1,8 @@
 // Run with `npm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { endCardHeading, uiGrillHold, uiGrillStartedLabel, uiGrillState } from "../src/lib/uiGrill.ts";
+import { endCardHeading, UI_GRILL_HINT, uiGrillCommand, uiGrillHold, uiGrillStartedLabel, uiGrillState } from "../src/lib/uiGrill.ts";
+import { splitCommand } from "../src/lib/commandHighlight.ts";
 
 const grill = { agent_id: "d1", agent_name: "Iris", message: "Grill me on the UI of spec #40: Offline mode" };
 
@@ -37,4 +38,18 @@ test("with no UI grill running, or once started, nothing holds Start delivery", 
   assert.equal(uiGrillHold({ started: false, ui_grill: null }), null, "ended or stopped");
   assert.equal(uiGrillHold({ started: true, ui_grill: { agent_id: "d1", agent_name: "Iris" } }), null);
   assert.equal(uiGrillHold(null), null, "no Delivery");
+});
+
+test("/grill-ui takes the text after it as the topic, and waits for one without it", () => {
+  const names = ["/grill", "/grill-ui", "/compact"];
+  const cmd = splitCommand("/grill-ui o card de PR", names)!;
+  assert.deepEqual(cmd, { command: "/grill-ui", rest: "o card de PR" });
+  assert.deepEqual(uiGrillCommand(cmd.rest), { topic: "o card de PR" });
+  assert.deepEqual(splitCommand("/grill the login flow", names), { command: "/grill", rest: "the login flow" }, "/grill stays a planning grill");
+  assert.deepEqual(uiGrillCommand(splitCommand("/GRILL-UI   ", names)!.rest), { hint: UI_GRILL_HINT });
+  assert.equal(UI_GRILL_HINT, "Add what to design, like the PR card, then press Enter.");
+});
+
+test("the end of a UI grill on a free topic shows its ticket's repo", () => {
+  assert.equal(endCardHeading({ kind: "ui", repo: "octo/app" }, 1), "UI grill done · octo/app");
 });

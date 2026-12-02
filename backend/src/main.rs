@@ -182,6 +182,7 @@ fn api_routes() -> Router<AppState> {
         .route("/simulator/stream", get(simulator::stream))
         .route("/simulator/input", post(simulator::input))
         .route("/agents/{id}/grill", get(grill::get_active))
+        .route("/agents/{id}/ui-grill", post(grill::start_ui_grill))
         .route("/grill/commands", get(grill::command_catalog))
         .route("/grill/{id}", get(grill::get))
         .route("/grill/{id}/command", post(grill::command))
