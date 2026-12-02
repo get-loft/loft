@@ -86,7 +86,6 @@ test("the shortcut list names the Simulator only where it's offered", () => {
 });
 
 test("the build tells the page whether it was built on a Mac", async () => {
-  const { readFile } = await import("node:fs/promises");
-  const config = await readFile(new URL("../vite.config.ts", import.meta.url), "utf8");
-  assert.match(config, /__LOFT_BUILT_ON_MAC__: JSON\.stringify\(process\.platform === "darwin"\)/);
+  const { default: config } = await import("../vite.config.ts");
+  assert.equal(config.define?.__LOFT_BUILT_ON_MAC__, JSON.stringify(process.platform === "darwin"));
 });

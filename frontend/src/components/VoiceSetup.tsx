@@ -6,6 +6,7 @@ import { useWhisper } from "../hooks/voice";
 import { RunTimer } from "./RunTimer";
 import { Dialog } from "./Dialog";
 import { ActionButton } from "./ActionButton";
+import { CopyButton } from "./CopyButton";
 import { Bars, record, type Recorder } from "./Talk";
 import { cx, fmtBytes } from "../lib/format";
 import { errorText, useAction } from "../lib/useAction";
@@ -193,7 +194,7 @@ function Install({ close, done }: { close: () => void; done: () => void }) {
         </ol>
       )}
       {step === "failed" && <pre aria-label="End of the build log" className="overflow-x-auto whitespace-pre-wrap rounded-lg border border-line bg-black/40 p-2.5 font-mono text-[11.5px] leading-relaxed text-fg-3">{logTail(update?.error ?? null)}</pre>}
-      {step === "failed" && <div className="text-center"><CopyButton text={update?.error ?? ""} label="Copy build log" /></div>}
+      {step === "failed" && <div className="text-center"><CopyButton text={update?.error ?? ""} label="Copy build log" className={COPY} /></div>}
       {step === "failed" && <p className="text-center text-[12.5px] text-fg-3">Try again checks the tools first and shows the command if one is missing.</p>}
       {working && step === "building" && <p className="text-center text-[12.5px] text-fg-3">You can close this. Settings shows how it's going.</p>}
       {act.error && <p role="alert" className="text-[12.5px] text-bad">{act.error}</p>}
@@ -219,19 +220,13 @@ function Install({ close, done }: { close: () => void; done: () => void }) {
   );
 }
 
-function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
-  const [copied, setCopied] = useState(false);
-  const copy = () => {
-    navigator.clipboard?.writeText(text).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); }, () => {});
-  };
-  return <button className="btn px-2.5 py-0.5 text-[12px]" onClick={copy} aria-label={copied ? "Copied" : label}>{copied ? "Copied" : label}</button>;
-}
+const COPY = "btn px-2.5 py-0.5 text-[12px]";
 
 function CommandBox({ command }: { command: string }) {
   return (
     <div className="flex items-start gap-2 rounded-lg border border-line-strong bg-black/40 py-2 pl-3 pr-2">
       <code className="min-w-0 flex-1 whitespace-pre-wrap break-words pt-0.5 font-mono text-[12px] leading-relaxed"><span className="select-none text-fg-4">$ </span>{command}</code>
-      <CopyButton text={command} />
+      <CopyButton text={command} label="Copy" className={COPY} />
     </div>
   );
 }

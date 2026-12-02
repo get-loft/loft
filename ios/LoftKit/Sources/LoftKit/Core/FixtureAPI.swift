@@ -265,6 +265,12 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                               reason: nil, rule: "Bash(xcodebuild *)", status: "pending", createdAt: ago(4)),
         ]
         if self.grill { addGrill(now: now) }
+        // `-fixture-question`: the Orchestrator's last message is an `ask_user` question (spec #803).
+        if args.contains("-fixture-question") {
+            msgs["orch", default: []].append(m(22, "orch", "assistant", "text", "Publish these 3 tickets?", 2, meta: ["question": [
+                "options": .array([["label": "Publish", "recommended": true], ["label": "Change something", "recommended": false]]),
+                "answered": false]]))
+        }
         // `-fixture-grill-ended`: the interview is over and its end-of-planning card is in the chat
         // (`-fixture-setup-sent`: the web already sent its team setup message).
         if self.grill, grillEnded || args.contains("-fixture-grill-ended"), var s = grillState {
@@ -295,6 +301,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         if args.contains("-fixture-agent-asks") {
             // The Orchestrator's last word is a question: suggested replies show under it.
             msgs["orch"]?.append(m(20, "orch", "assistant", "text", "Tests are green on the settings PR. Should I merge it now or wait for QA?", 1))
+        }
+        if args.contains("-fixture-issue-links") {
+            // Loft issue links (#798): a spec waiting for its Delivery (with `-fixture-specs`), a ticket, and one that doesn't exist.
+            msgs["orch"]?.append(m(22, "orch", "assistant", "text",
+                                   "Published [Offline mode](/issues/s2) and its first ticket [Implement backend endpoints](/issues/t2). [This one](/issues/gone) was dropped.", 1))
         }
         if args.contains("-fixture-long-chat") {
             // The Backend Agent's chat is longer than a page: "Load earlier messages" is far above its newest reply
@@ -1299,6 +1310,22 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     public func serverSettings() async throws -> JSONValue {
         try check()
         return locked { settings }
+    }
+
+    /// New project: Loft's own agent (added on first use) gets the set-up message; a Lead's grill isn't simulated.
+    public func createProject(name: String, idea: String, plannerId: String) async throws -> NewProject.Created {
+        try check()
+        if mode == .failSends { throw APIError.timeout }
+        let project = NewProject.Created.Project(name: name, path: "~/projects/\(name)")
+        if plannerId == NewProject.guideId {
+            locked {
+                if !agentList.contains(where: { $0.id == NewProject.guideId }) {
+                    agentList.insert(Agent(id: NewProject.guideId, name: "Loft", status: "idle"), at: 0)
+                }
+            }
+            _ = try await sendMessage(agentId: plannerId, text: "Set up the team for the new project \(name) (\(project.path)), which I just created from New project: \(idea)", clientId: UUID().uuidString)
+        }
+        return NewProject.Created(project: project, agentId: plannerId)
     }
 
     /// Three repos in the projects folder, one with local changes, and their open PRs and issues.

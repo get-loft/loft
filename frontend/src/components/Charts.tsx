@@ -1,6 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { tipPosition } from "../lib/tipPosition";
+import { Meter } from "./Meter";
 import { dayLabel, fmtMonth } from "../lib/time";
 
 const SEQ = ["var(--color-seq-0)", "var(--color-seq-1)", "var(--color-seq-2)", "var(--color-seq-3)", "var(--color-seq-4)"];
@@ -192,9 +193,7 @@ export function ShareBars({ items, unit = "files" }: { items: [string, number][]
       {items.map(([label, n]) => (
         <div key={label} className="group grid grid-cols-[88px_1fr_40px] items-center gap-2 text-[12px]" title={`${n} ${unit}`}>
           <span className="truncate text-fg-2">{label}</span>
-          <div className="h-1.5 overflow-hidden rounded-full bg-ink-700">
-            <div className="h-full rounded-full bg-accent/80 transition-all group-hover:bg-accent" style={{ width: `${(n / total) * 100}%` }} />
-          </div>
+          <Meter pct={(n / total) * 100} tone="bg-accent/80 transition-all group-hover:bg-accent" />
           <span className="text-right font-mono text-[11px] text-fg-3">{Math.round((n / total) * 100)}%</span>
         </div>
       ))}

@@ -156,7 +156,9 @@ struct ChatView: View {
                         ChatItemView(item: item, agent: agent, currentQuestionId: currentQuestion?.id, command: grillCommand, clearWith: clearWith,
                                      reply: store.info?.supports(.reply) == true ? { replyingTo = MessageQuote(of: $0, agentName: agent.name) } : nil,
                                      copyToBox: { draft = QueueMark.copiedToBox(draft, $0) },
-                                     jump: { _ = reveal($0, proxy) })
+                                     jump: { _ = reveal($0, proxy) },
+                                     questionState: { ChatQuestion.state(of: $0, in: store.conversation(agentId), pending: store.pending(for: agentId)) },
+                                     answer: { label in Task { await store.send(label, to: agentId) } })
                             .id(item.id)
                     }
                     ForEach(store.pending(for: agentId)) { p in
@@ -516,11 +518,12 @@ extension ChatView {
     fileprivate var grill: GrillSession? { store.openGrill(for: agentId) }
 
     /// The agent's latest message, when it's the last word in the chat and ends on a question (not during an
-    /// interview, which has its own choices, nor while a message of yours is on its way).
+    /// interview, which has its own choices, nor for an `ask_user` question, which has its buttons, nor while a
+    /// message of yours is on its way).
     private var askingMessage: ChatMessage? {
         guard grill == nil, store.pending(for: agentId).isEmpty,
               let m = store.conversation(agentId).last(where: { $0.kind == "text" || $0.role == "user" }),
-              m.role == "assistant", m.kind == "text", ChatReplies.asksSomething(m.displayContent) else { return nil }
+              ChatReplies.wanted(for: m) else { return nil }
         return m
     }
 
@@ -896,6 +899,9 @@ private struct ChatItemView: View {
     /// Copy to box on a cancelled message: its text goes into the message box, after any draft.
     var copyToBox: (ChatMessage) -> Void = { _ in }
     var jump: (Int64) -> Void = { _ in }
+    /// An `ask_user` question's state in the chat, and the reply a tap on one of its answers sends (spec #803).
+    var questionState: (ChatMessage) -> (answered: Bool, chosen: String?) = { _ in (false, nil) }
+    var answer: (String) -> Void = { _ in }
 
     var body: some View {
         switch item {
@@ -910,6 +916,14 @@ private struct ChatItemView: View {
                     .foregroundStyle(Theme.accent)
                 MessageBubble(message: m, agent: agent)
                 if let card = m.grill?.endCard { EndCardView(message: m, card: card, clearWith: clearWith) }
+            }
+        case .message(let m) where m.question != nil:
+            VStack(alignment: .leading, spacing: 6) {
+                MessageBubble(message: m, agent: agent, reply: reply, copyToBox: copyToBox, jump: jump)
+                if let q = m.question {
+                    let s = questionState(m)
+                    QuestionButtons(question: q, answered: s.answered, chosen: s.chosen, answer: answer)
+                }
             }
         case .message(let m): MessageBubble(message: m, agent: agent, reply: m.isQuotable && !m.isCancelled ? reply : nil, copyToBox: copyToBox, jump: jump)
         case .tools(_, let calls): ToolGroup(calls: calls)
@@ -926,6 +940,7 @@ private struct ChatItemView: View {
 
 private struct MessageBubble: View {
     @Environment(LoftStore.self) private var store
+    @Environment(Router.self) private var router
     @Environment(Speaker.self) private var speaker
     let message: ChatMessage
     let agent: Agent
@@ -1118,7 +1133,14 @@ private struct MessageBubble: View {
                                 }
                             }
                             .sheet(isPresented: $saving) { SaveMessageSheet(message: message) { savedAs = $0.title } }
+                            // A Loft issue link opens the issue here, not in the browser (#798).
+                            .environment(\.openURL, OpenURLAction { url in
+                                guard let id = IssueLink.id(from: url, loftHost: store.api?.baseURL.host()) else { return .systemAction }
+                                router.push(TaskRoute(id: id))
+                                return .handled
+                            })
                     }
+                    ForEach(IssueLink.ids(in: message.content, loftHost: store.api?.baseURL.host()).compactMap { store.task($0) }) { IssueCard(task: $0) }
                     // One row: yours (right) the queue status, then the time; the others' (left) the time, then the status.
                     // On a narrow phone it wraps, with the status above and the time and actions on the last line (#666).
                     ViewThatFits(in: .horizontal) {

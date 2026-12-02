@@ -76,7 +76,7 @@ struct SettingsView: View {
     @State private var idleHours: Int?
     @State private var savedIdleHours: Int?
     @State private var idleError: APIError?
-    @State private var cleanSheet: CleanSheet.Start?
+    @State private var cleanSheet: CleanModel.Start?
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
     @State private var confirmForget = false
     /// Re-read every few seconds while Settings is open and on returning to the app, so it changes as the model gets ready.
@@ -375,7 +375,7 @@ struct SettingsView: View {
             if phase == .active { aiStatus = OnDeviceModel.status }
         }
         .fullScreenCover(item: $cleanSheet) { start in
-            CleanSheet(start: start, names: Dictionary(disk?.agents.map { ($0.id, $0.name) } ?? [], uniquingKeysWith: { a, _ in a })) {
+            CleanSheet(start: start, model: CleanModel(store: store, names: Dictionary(disk?.agents.map { ($0.id, $0.name) } ?? [], uniquingKeysWith: { a, _ in a }))) {
                 await loadDisk()
             }
         }
