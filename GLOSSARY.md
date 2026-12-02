@@ -21,7 +21,7 @@ One folder under the user's projects directory that is, or will become, one git 
 _Avoid_: Workspace (that is the agent's private folder), group
 
 **Project settings**:
-The settings one project keeps in Loft, on its own page opened from the repo panel: CI mode, per-ticket reviewers, rounds of changes, base branch, the team's default model and effort, GitHub publishing, merge method, CI grace and sccache. Each starts at Loft's default; the user changes it by hand, or the project's Lead does after the user says yes, and the page shows who changed it and when.
+The settings one project keeps in Loft, on its own page opened from the repo panel: CI mode, per-ticket reviewers, rounds of changes, base branch, the team's default model and effort, GitHub publishing, merge method, CI grace, sccache and DESIGN.md. Each starts at Loft's default; the user changes it by hand, or the project's Lead does after the user says yes, and the page shows who changed it and when. The project's Designer changes only DESIGN.md, and only to off, when the user says no to the file. Some settings only the user widens (GitHub publishing, sccache, DESIGN.md back on).
 _Avoid_: Repo config, project preferences
 
 **Lead**:
@@ -183,7 +183,7 @@ The final mockups of a spec's UI grill, kept by Loft in a temporary folder per s
 _Avoid_: Design history, design files, assets
 
 **DESIGN.md**:
-A project's design system, in its repo: the design tokens (the named values of its look, like a colour or a corner radius) and the rules for using them, in one file for every surface. The Designer writes it in a UI grill, only a decision of the user changes it, and UI tickets are built and reviewed against it: the code follows it.
+A project's design system, in its repo: the design tokens (the named values of its look, like a colour or a corner radius) and the rules for using them, in one file for every surface. The Designer writes it in a UI grill, only a decision of the user changes it, and UI tickets are built and reviewed against it: the code follows it. A project can turn it off in its Project settings: the Designer then doesn't create, propose or change it, and a file already in the repo is still read.
 _Avoid_: Style guide, design doc, tokens file
 
 **Spec**:
