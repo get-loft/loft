@@ -3,7 +3,7 @@
 //! the spec PR. The check is Loft's own, not Google's lint: the YAML of the tokens is read only as far as its keys
 //! and references, and what the format doesn't know (a section, a token, a property) is fine.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::state::AppState;
@@ -45,7 +45,8 @@ pub fn given(state: &AppState, agent_id: &str, v: &str) -> Result<String, String
 
 /// Checks a DESIGN.md against the format: the YAML front matter that opens and closes, each top-level key once (the
 /// front matter and the ```yaml blocks are one token tree), each `##` section once and the known ones in the format's
-/// order, every `{group.name}` reference to a token that exists, and the size. The error says what and where.
+/// order, every `{group.name}` reference to a token that exists (to a single value, outside `components`), and the
+/// size. The error says what and where.
 pub fn check(text: &str) -> Result<(), String> {
     if text.len() > MAX_BYTES {
         return Err(format!("it's {} bytes, over the {MAX_BYTES} Loft takes", text.len()));
@@ -114,20 +115,24 @@ pub fn check(text: &str) -> Result<(), String> {
         tree.read(block.drain(..))?;
     }
 
-    for (r, n) in &tree.refs {
+    for (r, n, components) in &tree.refs {
         if !tree.keys.contains_key(r) {
             return Err(format!("line {n}: `{{{r}}}` refers to a token that doesn't exist"));
+        }
+        if !components && tree.groups.contains(r) {
+            return Err(format!("line {n}: `{{{r}}}` refers to a group of tokens: outside `components`, a reference points to a single value"));
         }
     }
     Ok(())
 }
 
-/// What Loft reads of the YAML of the tokens: every key's dotted path with its line, and every `{group.name}`
-/// reference with its line.
+/// What Loft reads of the YAML of the tokens: every key's dotted path with its line, the keys that hold other keys,
+/// and every `{group.name}` reference with its line and whether it's under `components`.
 #[derive(Default)]
 struct Tree {
     keys: HashMap<String, usize>,
-    refs: Vec<(String, usize)>,
+    groups: HashSet<String>,
+    refs: Vec<(String, usize, bool)>,
 }
 
 /// A key on the way to the line being read.
@@ -140,13 +145,25 @@ struct Open {
 }
 
 impl Tree {
-    /// Reads one YAML block (the front matter or a ```yaml block), as `(line number, line)`: block mappings, with
-    /// sequences, block scalars and continued values read past.
+    /// Reads one YAML block (the front matter or a ```yaml block), as `(line number, line)`: block mappings and the
+    /// flow collections in their values (`{a: 1}`, `[a, b]`), with sequences, block scalars and continued values read
+    /// past.
     fn read<'a>(&mut self, lines: impl IntoIterator<Item = (usize, &'a str)>) -> Result<(), String> {
         let mut stack: Vec<Open> = vec![];
         // Lines indented past this belong to the value above them: a sequence item, a block scalar, a continued value.
         let mut past: Option<usize> = None;
+        // A flow collection that goes on over the lines below its key: its text so far, the key's path and line.
+        let mut open_flow: Option<(String, String, usize)> = None;
         for (n, line) in lines {
+            if let Some((text, ..)) = open_flow.as_mut() {
+                text.push(' ');
+                text.push_str(strip_comment(line.trim()));
+                if closed(text) {
+                    let (text, path, at) = open_flow.take().unwrap_or_default();
+                    self.flow_value(&text, &path, at)?;
+                }
+                continue;
+            }
             let body = line.trim_start_matches([' ', '\t']);
             if body.is_empty() || body.starts_with('#') {
                 continue;
@@ -156,13 +173,14 @@ impl Tree {
                 return Err(format!("line {n}: YAML is indented with spaces, not tabs"));
             }
             let indent = lead.len();
+            let components = stack.first().is_some_and(|o| o.path == "components");
             if past.is_some_and(|p| indent > p) {
-                self.refs_in(body, n);
+                self.refs_in(body, n, components);
                 continue;
             }
             past = None;
             if body == "-" || body.starts_with("- ") {
-                self.refs_in(body, n);
+                self.refs_in(body, n, components);
                 past = Some(indent);
                 continue;
             }
@@ -170,7 +188,7 @@ impl Tree {
                 // A plain value continued on the lines below its key.
                 if let Some(o) = stack.last().filter(|o| !o.map && indent > o.indent) {
                     past = Some(o.indent);
-                    self.refs_in(body, n);
+                    self.refs_in(body, n, components);
                     continue;
                 }
                 return Err(format!("line {n}: `{}` isn't `key: value`", body.trim_end()));
@@ -191,26 +209,104 @@ impl Tree {
                 }
             };
             let path = parent.map(|p| format!("{p}.{key}")).unwrap_or_else(|| key.clone());
-            if let Some(first) = self.keys.insert(path.clone(), n) {
-                return Err(if stack.is_empty() {
-                    format!("line {n}: the top-level key `{key}` is defined again (first at line {first}): each one goes once in the whole file, front matter and ```yaml blocks together")
-                } else {
-                    format!("line {n}: `{path}` is defined again (first at line {first})")
-                });
-            }
+            self.key(&path, n)?;
             let value = value.trim();
             if value.starts_with('|') || value.starts_with('>') {
                 past = Some(indent);
+            } else if value.starts_with(['{', '[']) {
+                if closed(value) {
+                    self.flow_value(value, &path, n)?;
+                } else {
+                    open_flow = Some((value.to_string(), path.clone(), n));
+                }
             } else {
-                self.refs_in(value, n);
+                self.refs_in(value, n, path.split('.').next() == Some("components"));
             }
             stack.push(Open { indent, path, map: value.is_empty(), child: None });
+        }
+        if let Some((text, path, at)) = open_flow {
+            return Err(format!("line {at}: the `{}` that opens the value of `{path}` never closes", &text[..1]));
         }
         Ok(())
     }
 
+    /// Notes a key by its dotted path, and its parent as a group; refuses it when it's there already.
+    fn key(&mut self, path: &str, n: usize) -> Result<(), String> {
+        if let Some(first) = self.keys.insert(path.to_string(), n) {
+            return Err(match path.rsplit_once('.') {
+                None => format!("line {n}: the top-level key `{path}` is defined again (first at line {first}): each one goes once in the whole file, front matter and ```yaml blocks together"),
+                Some(_) => format!("line {n}: `{path}` is defined again (first at line {first})"),
+            });
+        }
+        if let Some((parent, _)) = path.rsplit_once('.') {
+            self.groups.insert(parent.to_string());
+        }
+        Ok(())
+    }
+
+    /// Reads the flow collection that is the whole value of the key at `path` (line `n`).
+    fn flow_value(&mut self, text: &str, path: &str, n: usize) -> Result<(), String> {
+        let rest = self.flow(text, Some(path), n, path.split('.').next() == Some("components"))?;
+        match strip_comment(rest).trim() {
+            "" => Ok(()),
+            extra => Err(format!("line {n}: `{extra}` follows the end of the value of `{path}`")),
+        }
+    }
+
+    /// Reads the flow collection (`{a: 1, b: {c: 2}}` or `[x, y]`) that opens `s`: the keys of its mappings under
+    /// `path` (none inside a sequence, which a reference can't reach into) and the references in its values. Returns
+    /// what follows its closing bracket.
+    fn flow<'a>(&mut self, s: &'a str, path: Option<&str>, n: usize, components: bool) -> Result<&'a str, String> {
+        let close = if s.starts_with('{') { '}' } else { ']' };
+        let invalid = |rest: &str| format!("line {n}: `{}` isn't valid YAML at `{}`", s.trim(), rest.trim());
+        let mut rest = &s[1..];
+        loop {
+            rest = rest.trim_start();
+            if let Some(r) = rest.strip_prefix(close) {
+                return Ok(r);
+            }
+            if let Some(r) = rest.strip_prefix(',') {
+                rest = r;
+                continue;
+            }
+            let key = if rest.starts_with(['{', '[']) {
+                rest = self.flow(rest, None, n, components)?;
+                None
+            } else {
+                let (k, r) = flow_scalar(rest).ok_or_else(|| invalid(rest))?;
+                if r.len() == rest.len() {
+                    return Err(invalid(rest));
+                }
+                rest = r;
+                Some(k)
+            };
+            let child = match (key, path) {
+                (Some(k), Some(p)) if close == '}' => Some(format!("{p}.{k}")),
+                _ => None,
+            };
+            let Some(r) = rest.trim_start().strip_prefix(':') else {
+                // `{a.b}` alone is read as a reference, as Loft reads it in a plain value.
+                if let Some(k) = key {
+                    self.refs_in(&format!("{{{k}}}"), n, components);
+                }
+                continue;
+            };
+            if let Some(c) = &child {
+                self.key(c, n)?;
+            }
+            rest = r.trim_start();
+            if rest.starts_with(['{', '[']) {
+                rest = self.flow(rest, child.as_deref(), n, components)?;
+            } else {
+                let (v, r) = flow_scalar(rest).ok_or_else(|| invalid(rest))?;
+                self.refs_in(v, n, components);
+                rest = r;
+            }
+        }
+    }
+
     /// Notes the `{a.b}` references in a value: a dotted path of names between braces.
-    fn refs_in(&mut self, value: &str, n: usize) {
+    fn refs_in(&mut self, value: &str, n: usize, components: bool) {
         let mut rest = value;
         while let Some(start) = rest.find('{') {
             let after = &rest[start + 1..];
@@ -218,7 +314,7 @@ impl Tree {
             let inner = after[..end].trim();
             let named = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || "-_".contains(c));
             if inner.contains('.') && inner.split('.').all(named) {
-                self.refs.push((inner.to_string(), n));
+                self.refs.push((inner.to_string(), n, components));
             }
             rest = &after[end + 1..];
         }
@@ -239,6 +335,44 @@ fn key_value(line: &str) -> Option<(String, &str)> {
     };
     (!key.is_empty() && (rest.is_empty() || rest.starts_with([' ', '\t']))).then_some(())?;
     Some((key, strip_comment(rest)))
+}
+
+/// A scalar inside a flow collection, unquoted, and what follows it: a quoted one ends at its closing quote, a plain
+/// one before `,`, a bracket, or a `:` followed by a space. None when a quote never closes.
+fn flow_scalar(s: &str) -> Option<(&str, &str)> {
+    match s.chars().next() {
+        Some(q @ ('"' | '\'')) => {
+            let mut escaped = false;
+            let end = s[1..].char_indices().find(|&(_, c)| {
+                let ends = c == q && !escaped;
+                escaped = q == '"' && c == '\\' && !escaped;
+                ends
+            })?.0 + 1;
+            Some((&s[1..end], &s[end + 1..]))
+        }
+        _ => {
+            let b = s.as_bytes();
+            let end = (0..b.len()).find(|&i| b",[]{}".contains(&b[i]) || (b[i] == b':' && b.get(i + 1).is_none_or(|c| b" \t,[]{}".contains(c)))).unwrap_or(b.len());
+            Some((s[..end].trim(), &s[end..]))
+        }
+    }
+}
+
+/// Whether a flow collection's text closes every `{` and `[` it opens, outside quotes.
+fn closed(text: &str) -> bool {
+    let (mut depth, mut quote, mut prev, mut escaped) = (0i32, None, ' ', false);
+    for c in text.chars() {
+        match (quote, c) {
+            (Some('"'), '\\') if !escaped => escaped = true,
+            (Some(q), c) if c == q && !escaped => quote = None,
+            (None, '"' | '\'') if prev.is_whitespace() || "{[,:".contains(prev) => quote = Some(c),
+            (None, '{' | '[') => depth += 1,
+            (None, '}' | ']') => depth -= 1,
+            _ => escaped = false,
+        }
+        prev = c;
+    }
+    depth <= 0
 }
 
 /// A value without its ` # comment`, outside quotes.
@@ -319,6 +453,28 @@ mod tests {
         assert_eq!(refused("---\ncolors:\n  a: red\n   b: blue\n---\n"), "line 4: `b` is indented under `colors.a`, which already has a value");
         assert_eq!(refused("---\ncolors:\n    a: red\n  b: blue\n---\n"), "line 4: `b` is indented differently from the other keys of `colors`");
         assert_eq!(refused("---\ncolors:\n\ta: red\n---\n"), "line 3: YAML is indented with spaces, not tabs");
+    }
+
+    #[test]
+    fn flow_mappings_are_token_groups_like_block_ones() {
+        assert_eq!(check("---\ncolors: {primary: \"#fff\"}\ncomponents:\n  b:\n    textColor: \"{colors.primary}\"\n---\n"), Ok(()));
+        let md = |front: &str, uses: &str| format!("---\n{front}\ncomponents:\n  card:\n    {uses}\n---\n");
+        assert_eq!(check(&md("spacing: { sm: 8px, md: 16px } # short", "padding: \"{spacing.sm}\"")), Ok(()));
+        assert_eq!(check(&md("colors: {light: {surface: '#FAFDF7', \"on, top\": \"#000\"}, dark: {}}", "backgroundColor: \"{colors.light.surface}\"")), Ok(()));
+        assert_eq!(check(&md("rounded: {\n  sm: 4px, # small\n  md: 8px\n}\nomitted: [motion, {section: voice}]", "rounded: \"{rounded.md}\"")), Ok(()));
+        assert_eq!(check(&md("rounded:\n  sm: 4px", "style: {rounded: \"{rounded.sm}\", color: {colors.x}}")), Err("line 6: `{colors.x}` refers to a token that doesn't exist".into()));
+        assert_eq!(check(&md("spacing: { sm: 8px, md: 16px }", "padding: \"{spacing.lg}\"")), Err("line 5: `{spacing.lg}` refers to a token that doesn't exist".into()));
+        assert_eq!(check(&md("spacing: {sm: 8px, sm: 9px}", "x: 1")), Err("line 2: `spacing.sm` is defined again (first at line 2)".into()));
+        assert_eq!(check(&md("spacing: {\n  sm: 8px", "x: 1")), Err("line 2: the `{` that opens the value of `spacing` never closes".into()));
+        assert_eq!(check(&md("spacing: {sm: 8px} px", "x: 1")), Err("line 2: `px` follows the end of the value of `spacing`".into()));
+        assert_eq!(check(&md("spacing: {sm: 8px]", "x: 1")), Err("line 2: `{sm: 8px]` isn't valid YAML at `]`".into()));
+    }
+
+    #[test]
+    fn a_reference_outside_components_points_to_a_single_value() {
+        assert_eq!(check(&GOOD.replace("rounded: \"{rounded.md}\"", "surface: \"{colors.light}\"")), Ok(()));
+        assert_eq!(check(&GOOD.replace("  md: 8px", "  md: 8px\n  card: \"{colors.light}\"")), Err("line 10: `{colors.light}` refers to a group of tokens: outside `components`, a reference points to a single value".into()));
+        assert_eq!(check(&GOOD.replace("  md: 8px", "  card: \"{colors.light.surface}\"\n  md: 8px")), Ok(()));
     }
 
     #[test]
