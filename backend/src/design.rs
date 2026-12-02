@@ -387,8 +387,7 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
     let spec = ui_grill(state, me).ok_or("`attach_design` ends a UI grill, and you have none: the user starts one from the Lead's end-of-planning card.")?;
     let spec_target = if spec.repo.is_empty() { Target::Loft { id: spec.id.clone() } } else { Target::Github { repo: spec.repo.clone(), number: spec.number } };
     let spec_shown = if spec.repo.is_empty() { format!("the spec “{}”", spec.title) } else { format!("spec #{}", spec.number) };
-    let d = if spec.repo.is_empty() { crate::delivery::local_of_issue(state, &spec.id) } else { state.db.get_delivery(&spec.repo, spec.number).ok().flatten() };
-    let d = d.ok_or_else(|| format!("{spec_shown} has no Delivery, so there is nowhere to attach its design."))?;
+    let d = spec.delivery(state).ok_or_else(|| format!("{spec_shown} has no Delivery, so there is nowhere to attach its design."))?;
     if matches!(d.state.as_str(), "settled" | "merged") {
         return Err(format!("{spec_shown} has ended: its design can't be attached any more."));
     }

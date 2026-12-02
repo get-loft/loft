@@ -128,6 +128,13 @@ pub struct GrillSpec {
     pub tickets: Vec<GrillTicket>,
 }
 
+impl GrillSpec {
+    /// The spec's Delivery: kept in Loft for a plan kept in Loft, else the one of its GitHub issue.
+    pub fn delivery(&self, state: &AppState) -> Option<crate::db::Delivery> {
+        if self.repo.is_empty() { crate::delivery::local_of_issue(state, &self.id) } else { state.db.get_delivery(&self.repo, self.number).ok().flatten() }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GrillTicket {
     pub number: i64,
@@ -489,10 +496,10 @@ fn end_card(state: &AppState, me: &Agent, s: &Session) -> Option<Value> {
 /// chat. Marked `kind: ui`; it has no team check and no UI grill of its own.
 fn ui_end_card(state: &AppState, s: &Session) -> Option<Value> {
     let sp = s.spec.as_ref()?;
+    let d = sp.delivery(state);
     let (delivery, workflows) = if sp.repo.is_empty() {
-        (crate::delivery::local_of_issue(state, &sp.id).map(|d| json!({ "repo": d.repo, "spec": d.spec, "local": true })), None)
+        (d.map(|d| json!({ "repo": d.repo, "spec": d.spec, "local": true })), None)
     } else {
-        let d = state.db.get_delivery(&sp.repo, sp.number).ok().flatten();
         (d.as_ref().map(|_| json!({ "repo": sp.repo, "spec": sp.number })), d.and_then(|d| d.workflows))
     };
     let mut card = json!({
@@ -585,8 +592,7 @@ fn save(state: &AppState, s: &mut Session) -> Result<(), String> {
 /// Tells the clients showing the Delivery of UI grill `s`'s spec that it changed.
 fn delivery_changed(state: &AppState, s: &Session) {
     let Some(sp) = &s.spec else { return };
-    let d = if sp.repo.is_empty() { crate::delivery::local_of_issue(state, &sp.id) } else { state.db.get_delivery(&sp.repo, sp.number).ok().flatten() };
-    if let Some(d) = d {
+    if let Some(d) = sp.delivery(state) {
         state.emit(Event::Delivery { repo: d.repo, spec: d.spec });
     }
 }
