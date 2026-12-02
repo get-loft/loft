@@ -1118,7 +1118,11 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
             }
             match scratch_kept(&id, &path, git) {
                 Some(why) => p.skipped.push(skip(&id, &rel(&path), &why)),
-                None => folder(&root, &id, &rel(&path), path, changed, p),
+                None => {
+                    // Its build output found by signature goes with it: one line, its bytes counted once.
+                    p.folders.retain(|f| !f.path.starts_with(&path));
+                    folder(&root, &id, &rel(&path), path, changed, p);
+                }
             }
         };
         let old = |path: PathBuf, p: &mut Plan| {
@@ -3380,6 +3384,29 @@ mod tests {
         assert!(storage.join(".outside/venv/built.bin").exists());
         assert!(l.skipped.contains(&skip("b", "", "agent is working")));
         assert!(storage.join("b/.venv/built.bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scratch_entry_that_goes_takes_its_signed_build_output_in_one_line() {
+        let storage = temp();
+        let ws = storage.join("a");
+        signed(&ws.join("scratch/debug-py/py/.pytest_cache"), "CACHEDIR.TAG", TAG);
+        fs::write(ws.join("scratch/debug-py/run.log"), vec![b'x'; 8192]).unwrap();
+        let bytes = du(&ws.join("scratch/debug-py")).0;
+        // Past TEST_IDLE: the entry goes, and its signed cache is past the build output days too.
+        let now = SystemTime::now() + TEST_IDLE + Duration::from_secs(60);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        *SIZES.lock().unwrap() = None;
+        let mut p = untracked(rt.handle(), plan(&storage, None, &|_| false, now, IDLE, &|_| false));
+        assert_eq!(p.folders.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["scratch/debug-py/py/.pytest_cache"]);
+        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Unknown, &no_git, &mut p);
+        assert_eq!(p.folders.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["scratch/debug-py"], "the entry takes its cache");
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, &no_git, &no_clone, &mut log, &|_| {});
+        assert_eq!((log.lines.len(), log.removed, log.failed), (1, 1, 0), "{:?}", log.lines);
+        assert_eq!(log.freed_bytes, bytes);
+        assert!(!ws.join("scratch/debug-py").exists());
     }
 
     #[cfg(unix)]
