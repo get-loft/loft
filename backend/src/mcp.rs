@@ -58,6 +58,7 @@ pub(crate) fn tools(state: &AppState) -> Value {
         }
     }
     all.as_array_mut().unwrap().extend(crate::tasks::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::ask::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::setup::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::grill::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::design::mcp_tools());
@@ -270,7 +271,10 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             };
         }
         let find = |k: &str| find_agent(state, me.team(), k).map_err(|e| e["content"][0]["text"].as_str().unwrap_or("").to_string());
-        if let Some(r) = crate::tasks::mcp_call(state, &me, name, &args, find).or_else(|| crate::grill::mcp_call(state, &me, name, &args)) {
+        if let Some(r) = crate::tasks::mcp_call(state, &me, name, &args, find)
+            .or_else(|| crate::grill::mcp_call(state, &me, name, &args))
+            .or_else(|| crate::ask::mcp_call(state, &me, name, &args))
+        {
             return match r {
                 Ok(t) => text(t),
                 Err(e) => tool_error(e),

@@ -390,7 +390,7 @@ install_voice_tools() {
 }
 if [ "$MACOS" = 0 ]; then
   section "Voice"
-  if grep -Eq '"voice"[[:space:]]*:[[:space:]]*true' "$SETTINGS" 2>/dev/null; then ok "Voice is on"
+  if voice_wanted; then ok "Voice is on"
   elif grep -Eq '"voice"' "$SETTINGS" 2>/dev/null; then ok "Voice is off ${D}(Settings → Voice on this machine turns it on)${N}"
   elif [ -t 0 ] && [[ $(ask "Install voice? It lets you talk to your agents, on this machine. It needs CMake and LLVM ($(voice_size)) [y/N]" n) =~ ^[Yy] ]]; then
     if install_voice_tools; then set_voice true; ok "voice tools installed ${D}(Windows: open a new terminal if the build can't find them)${N}"

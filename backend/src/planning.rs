@@ -364,12 +364,12 @@ mod in_loft {
         let found = in_project(state, me).into_iter().find(|t| t.labels.iter().any(|l| l == "spec") && key(&t.title) == k);
         let (t, msg) = match found {
             Some(t) => {
-                let msg = format!("The spec \"{title}\" is already saved as Loft issue {}. Nothing new was created and its text wasn't changed.", t.id);
+                let msg = format!("The spec \"{title}\" is already saved as Loft issue {} [{}], link: {}. Nothing new was created and its text wasn't changed.", t.id, t.status, crate::tasks::link(&t.id));
                 (t, msg)
             }
             None => {
                 let t = make(state, me, json!({ "title": title, "description": body.trim(), "labels": ["spec"], "project": project, "status": "inbox" }))?;
-                let msg = format!("Saved the spec as a Loft issue labelled `spec`, id {}: {why}, so the plan stays in Loft and nothing went to GitHub. Pass `spec: \"{}\"` to publish_tickets.", t.id, t.id);
+                let msg = format!("Saved the spec as a Loft issue labelled `spec`, id {} [{}], link: {}: {why}, so the plan stays in Loft and nothing went to GitHub. Pass `spec: \"{}\"` to publish_tickets.", t.id, t.status, crate::tasks::link(&t.id), t.id);
                 (t, msg)
             }
         };
@@ -436,7 +436,7 @@ mod in_loft {
             let by = if by.is_empty() { String::new() } else { format!(", blocked by {}", by.join(", ")) };
             let was = if new { "" } else { ", already saved" };
             let at = if t.repo.is_empty() { String::new() } else { format!(", in `{}`", t.repo) };
-            lines.push(format!("- {} (Loft issue {}){at}{}{by}{was}", t.title, made.id, t.marked()));
+            lines.push(format!("- {} (Loft issue {} [{}], link: {}){at}{}{by}{was}", t.title, made.id, made.status, crate::tasks::link(&made.id), t.marked()));
             ids[i] = Some(made.id);
         }
         let head = match &spec {
@@ -533,7 +533,18 @@ async fn publish_spec(state: &AppState, me: &Agent, title: &str, body: &str, doc
         None => crate::workflows::record(state, &slug, n).await,
     };
     let warn = check.map(|c| crate::workflows::reply_lines(&c)).unwrap_or_default();
-    Ok((format!("{msg}\n{pr}{warn}"), slug, IssueLink { number: n, title, id: String::new(), repo: String::new(), ui: false }))
+    let loft = loft_issue_at(&state.db.list_tasks().unwrap_or_default(), &slug, n);
+    Ok((format!("{msg}{loft}\n{pr}{warn}"), slug, IssueLink { number: n, title, id: String::new(), repo: String::new(), ui: false }))
+}
+
+/// The Loft issue mirroring GitHub issue `n` of `repo`, for a reply: its id, status and link. Empty
+/// when it isn't in Loft yet.
+fn loft_issue_at(tasks: &[crate::db::Task], repo: &str, n: i64) -> String {
+    tasks
+        .iter()
+        .find(|t| t.github.as_ref().is_some_and(|g| g.number == n && g.repo.eq_ignore_ascii_case(repo)))
+        .map(|t| format!(" (Loft issue {} [{}], link: {})", t.id, t.status, crate::tasks::link(&t.id)))
+        .unwrap_or_default()
 }
 
 /// The spec's issue on `slug`: the reply and its number, published now or found already there.
@@ -975,7 +986,7 @@ fn tickets_in(all: &Agent, me: &Agent, args: &Value) -> Result<Vec<Ticket>, Stri
         let mut blocked_by = vec![];
         let mut external: Vec<(String, i64)> = vec![];
         for b in t["blocked_by"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            if let Some(e) = issue_named(b) {
+            if let Some(e) = crate::delivery::parse_blocker(b).map(|(r, n)| (r.to_string(), n)) {
                 if !external.contains(&e) {
                     external.push(e);
                 }
@@ -1008,14 +1019,6 @@ impl Ticket {
     fn marked(&self) -> &'static str {
         if self.ui { ", labelled `ui`" } else { "" }
     }
-}
-
-/// `owner/repo#n`, the way a blocker outside these tickets is named.
-fn issue_named(s: &str) -> Option<(String, i64)> {
-    let (repo, n) = s.trim().split_once('#')?;
-    // It goes into a GitHub API path: `..` as owner or repo would walk out of it.
-    crate::delivery::plain_repo(repo).then_some(())?;
-    Some((repo.to_string(), n.parse::<i64>().ok().filter(|n| *n > 0)?))
 }
 
 /// Positions in publishing order: every ticket after the ones that block it, otherwise as listed.
@@ -1064,7 +1067,7 @@ async fn issue_id(state: &AppState, slug: &str, n: i64, known: Option<i64>) -> R
 /// Issue #n of `repo` as seen from `home`: `n` there, `owner/repo#n` from another repo. What the
 /// records of a publish are keyed by, so a plan in one repo keeps the keys it always had.
 fn seen_from(home: &str, repo: &str, n: i64) -> String {
-    if repo == home { n.to_string() } else { format!("{repo}#{n}") }
+    if repo == home { n.to_string() } else { crate::delivery::blocker_name(repo, n) }
 }
 
 /// Publishes the tickets, each in its own project's repo, noting each one on the running grill as soon
@@ -1151,7 +1154,7 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
     };
     let scope = spec.map_or("standalone".to_string(), |s| format!("#{s}"));
     let retry = "What was published so far stays: call publish_tickets again with the same tickets to finish without duplicates.";
-    let shown = |repo: &str, n: i64| if repo == slug { format!("#{n}") } else { format!("{repo}#{n}") };
+    let shown = |repo: &str, n: i64| if repo == slug { format!("#{n}") } else { crate::delivery::blocker_name(repo, n) };
     // A ticket that exists already can't wait on a blocker that waits on it. Read from the Deliveries, before
     // anything is created: a new ticket has nothing waiting on it yet.
     for (i, t) in ts.iter().enumerate().filter(|(_, t)| !t.external.is_empty()) {
@@ -1239,7 +1242,7 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
         match spec {
             Some(s) if repo == slug => {
                 let local = links.iter().filter(|l| l.3.is_some() && l.0 == slug).map(|l| l.1).collect();
-                let waiting = links.iter().filter(|l| l.4 && (l.0 != slug || l.3.is_none())).map(|l| format!("{}#{}", l.0, l.1)).collect();
+                let waiting = links.iter().filter(|l| l.4 && (l.0 != slug || l.3.is_none())).map(|l| crate::delivery::blocker_name(&l.0, l.1)).collect();
                 crate::delivery::record_ticket_waiting(state, &slug, s, n, &t.title, local, waiting);
                 if t.ui {
                     crate::delivery::mark_ui(state, &slug, s, n);
@@ -1277,9 +1280,11 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
         made[i] = Some((repo.to_string(), n, id));
         let by = if blockers.is_empty() { String::new() } else { format!(", blocked by {}", blockers.join(", ")) };
         let was = if new { "" } else { ", already published" };
-        lines.push(format!("- {} {}{}{by}{was}: https://github.com/{repo}/issues/{n}", shown(repo, n), t.title, t.marked()));
+        lines.push((repo.to_string(), n, format!("- {} {}{}{by}{was}: https://github.com/{repo}/issues/{n}", shown(repo, n), t.title, t.marked())));
     }
     loft_issues_for(state, me, &slug, spec, &ts, &order, &made, &created).await;
+    let tasks = state.db.list_tasks().unwrap_or_default();
+    let lines: Vec<String> = lines.into_iter().map(|(repo, n, l)| format!("{l}{}", loft_issue_at(&tasks, &repo, n))).collect();
     let head = match (spec, ts.len()) {
         (Some(s), c) => format!("Published {c} ticket{} as sub-issues of spec #{s}, blockers first", if c == 1 { "" } else { "s" }),
         (None, _) => "Published a standalone ticket".to_string(),
@@ -2321,8 +2326,8 @@ pub(crate) mod tests {
 
         let out = publish(&st, &a, "Offline mode").await.unwrap();
         let spec = st.db.list_tasks().unwrap().into_iter().find(|t| t.labels == ["spec"]).unwrap();
-        assert!(out.contains(&format!("spec: \"{}\"", spec.id)), "{out}");
-        assert_eq!(publish(&st, &a, " offline  MODE ").await.unwrap(), format!("The spec \"offline MODE\" is already saved as Loft issue {}. Nothing new was created and its text wasn't changed.", spec.id));
+        assert!(out.contains(&format!("spec: \"{}\"", spec.id)) && out.contains(&format!("id {} [inbox], link: /issues/{}", spec.id, spec.id)), "{out}");
+        assert_eq!(publish(&st, &a, " offline  MODE ").await.unwrap(), format!("The spec \"offline MODE\" is already saved as Loft issue {} [inbox], link: /issues/{}. Nothing new was created and its text wasn't changed.", spec.id, spec.id));
 
         let tickets = json!([ticket("UI", &["Store"]), ticket("Store", &[]), ticket("Sync", &["Store", "UI"])]);
         let out = mcp_call(&st, &a, "publish_tickets", &json!({ "spec": spec.id, "tickets": tickets })).await.unwrap().unwrap();
@@ -2335,6 +2340,9 @@ pub(crate) mod tests {
             assert!(t.github.is_none() && t.agent_id.is_none() && t.created_by == a.id);
         }
         assert_eq!((store.depends_on.clone(), ui.depends_on.clone(), sync.depends_on.clone()), (vec![], vec![store.id.clone()], vec![store.id.clone(), ui.id.clone()]));
+        for t in [&store, &ui, &sync] {
+            assert!(out.contains(&format!("- {} (Loft issue {} [ready], link: /issues/{})", t.title, t.id, t.id)), "{out}");
+        }
 
         // The same tickets again: nothing new. A number for a Loft spec, or a spec from elsewhere, is refused.
         let again = mcp_call(&st, &a, "publish_tickets", &json!({ "spec": spec.id, "tickets": tickets })).await.unwrap().unwrap();
@@ -2384,10 +2392,15 @@ pub(crate) mod tests {
         fake.route("POST", &format!("/repos/{slug}/issues/40/sub_issues"), 201, json!({}));
         fake.route("POST", &format!("/repos/{slug}/issues/42/dependencies/blocked_by"), 201, json!({}));
 
-        publish(&st, &a, "Offline mode").await.unwrap();
-        publish_tickets(&st, &a, Some(40), vec![ticket("UI", &["Store"]), ticket("Store", &[])]).await.unwrap();
+        let spec_out = publish(&st, &a, "Offline mode").await.unwrap();
+        let out = publish_tickets(&st, &a, Some(40), vec![ticket("UI", &["Store"]), ticket("Store", &[])]).await.unwrap();
         let by = |n: i64| st.db.list_tasks().unwrap().into_iter().find(|t| t.github.as_ref().is_some_and(|g| g.number == n)).unwrap();
         let (spec, store, ui) = (by(40), by(41), by(42));
+        // Each reply gives the Loft issue's link next to its status.
+        assert!(spec_out.contains(&format!("(Loft issue {} [{}], link: /issues/{})", spec.id, spec.status, spec.id)), "{spec_out}");
+        for t in [&store, &ui] {
+            assert!(out.contains(&format!("(Loft issue {} [ready], link: /issues/{})", t.id, t.id)), "{out}");
+        }
         for t in [&store, &ui] {
             assert_eq!((t.status.as_str(), t.agent_id.as_deref(), t.parent_id.as_deref(), t.created_by.as_str()), ("ready", None, Some(spec.id.as_str()), a.id.as_str()));
             assert_eq!((t.labels.as_slice(), t.project.as_str()), (&["ready-for-agent".to_string()][..], "tickets-loft"));
@@ -2437,9 +2450,10 @@ pub(crate) mod tests {
         let tickets = vec![ui, ticket("Store", &[])];
 
         let out = publish_tickets(&st, &a, Some(40), tickets.clone()).await.unwrap();
-        assert_eq!(out, "Published 2 tickets as sub-issues of spec #40, blockers first, labelled `ready-for-agent` and assigned to octo-me:\n\
-            - #41 Store: https://github.com/octo/tickets-ui/issues/41\n\
-            - #42 Screen, labelled `ui`, blocked by #41: https://github.com/octo/tickets-ui/issues/42");
+        let loft = |n: i64| loft_issue_at(&st.db.list_tasks().unwrap(), slug, n);
+        assert_eq!(out, format!("Published 2 tickets as sub-issues of spec #40, blockers first, labelled `ready-for-agent` and assigned to octo-me:\n\
+            - #41 Store: https://github.com/octo/tickets-ui/issues/41{}\n\
+            - #42 Screen, labelled `ui`, blocked by #41: https://github.com/octo/tickets-ui/issues/42{}", loft(41), loft(42)));
         // Only the UI ticket carries `ui`, and the repo gets the label once.
         let labels: Vec<Value> = posts(&fake, slug, "issues").iter().map(|i| i["labels"].clone()).collect();
         assert_eq!(labels, [json!(["ready-for-agent"]), json!(["ready-for-agent", "ui"])]);
@@ -2778,11 +2792,11 @@ pub(crate) mod tests {
     #[test]
     fn the_planning_prompt_slices_tickets_and_covers_direct_requests() {
         let p = crate::grill::brief();
-        for want in ["Publish these N tickets?", "Vertical slices", "tracer bullet", "expand–contract", "## Acceptance criteria", "mcp__loft__publish_tickets"] {
+        for want in ["Publish these N tickets?", "outside one with `mcp__loft__ask_user`, offering Publish (recommended) and Change something", "Vertical slices", "tracer bullet", "expand–contract", "## Acceptance criteria", "mcp__loft__publish_tickets"] {
             assert!(p.contains(want), "missing {want}");
         }
         let always = crate::grill::prompt_section();
-        for want in ["# Planning: direct requests", "Never start a grill unasked", "at most one short question", "/grill", "single standalone ticket", "mcp__loft__planning_guide"] {
+        for want in ["# Planning: direct requests", "Never start a grill unasked", "at most one short question", "/grill", "single standalone ticket", "mcp__loft__planning_guide", "ask \"Publish these N tickets?\" with `mcp__loft__ask_user`, offering Publish (recommended) and Change something"] {
             assert!(always.contains(want), "missing {want}");
         }
     }
@@ -3889,14 +3903,6 @@ pub(crate) mod tests {
         let err = publish_tickets(&st, &a, Some(40), vec![ticket("API", &["other#4"])]).await.unwrap_err();
         assert_eq!(err, "\"API\" is blocked by \"other#4\", which isn't one of these tickets");
         assert_eq!(posts(&fake, slug, "issues").len(), 1, "only the spec");
-    }
-
-    #[test]
-    fn a_blocker_is_named_owner_repo_number_and_dot_segments_are_not_names() {
-        assert_eq!(issue_named(" octo/ext-api#9"), Some(("octo/ext-api".to_string(), 9)));
-        for bad in ["../..#5", "./x#5", "octo/..#5", "octo/x/y#5", "octo/x#0", "octo/x", "x#5", "octo/x y#5"] {
-            assert_eq!(issue_named(bad), None, "{bad}");
-        }
     }
 
     #[test]

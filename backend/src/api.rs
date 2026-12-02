@@ -606,6 +606,8 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
                 };
                 agents::wake(&state, &id, p, "grill");
             }
+            // A grill answer is the user's reply too: it answers the agent's open questions.
+            crate::ask::answered(&state, &id, message.as_ref().map(|m| m.id));
             return Ok(Json(json!({ "ok": true, "queued": queued, "message": message })));
         }
     };
@@ -643,6 +645,10 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
         agents::enqueue_chat(&state, &id, text.clone(), meta)
     };
     crate::mentions::deliver(&state, &agent, &mentioned, &text, msg.as_ref().map(|m| m.id));
+    // Any reply the agent gets, a tapped answer or typed, answers its open questions; one for others doesn't.
+    if !leading && let Some(m) = &msg {
+        crate::ask::answered(&state, &id, Some(m.id));
+    }
     Ok(Json(json!({ "ok": true, "queued": queued && !leading, "message": msg, "mentioned": crate::mentions::meta(&mentioned) })))
 }
 
@@ -988,7 +994,7 @@ fn ls(base: &FsPath, roots: &[&FsPath], path: &str) -> Result<(std::path::PathBu
     }
     // Resolved for real (`..`, symlinks, absolute paths) before checking where it landed.
     let dir = base.join(path).canonical().map_err(|_| format!("No folder {path}"))?;
-    if !roots.iter().any(|root| root.canonical().is_ok_and(|r| dir.starts_with(r))) {
+    if !roots.iter().any(|root| root.canonical().is_ok_and(|r| crate::sys::within(&dir, &r))) {
         return Err("That's outside the projects folder".into());
     }
     let mut out: Vec<(bool, String)> = std::fs::read_dir(&dir)

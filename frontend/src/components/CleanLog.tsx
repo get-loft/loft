@@ -1,0 +1,84 @@
+import type { CleanLog, CleanSkip } from "../lib/api";
+import { cleanLineText, oneLine } from "../lib/clean";
+import { fmtBytes } from "../lib/format";
+import { relTime } from "../lib/time";
+import { CopyButton } from "./CopyButton";
+import { Dialog } from "./Dialog";
+
+/** Groups items by agent, in the order they come. */
+function byAgent<T extends { agent: string }>(items: T[]): [string, T[]][] {
+  const m = new Map<string, T[]>();
+  for (const i of items) m.set(i.agent, [...(m.get(i.agent) ?? []), i]);
+  return [...m];
+}
+
+/** Copies the equivalent `rm -rf` commands, by agent. */
+export function CopyCommands({ items, name }: { items: { agent: string; command: string }[]; name: (id: string) => string }) {
+  const text = byAgent(items)
+    .map(([agent, xs]) => [`# ${oneLine(name(agent))}`, ...xs.map((x) => x.command)].join("\n"))
+    .join("\n\n");
+  return <CopyButton text={text + "\n"} label="Copy commands" className="btn-ghost text-[12.5px]" disabled={items.length === 0} />;
+}
+
+/** Says the commands shown are what Loft's removal amounts to, not what it runs. */
+export const EQUIVALENT = "Commands are the equivalent of each removal; Loft removes the paths itself.";
+
+function Skipped({ skipped, name }: { skipped: CleanSkip[]; name: (id: string) => string }) {
+  if (skipped.length === 0) return null;
+  return (
+    <div className="space-y-1">
+      <p className="eyebrow">Skipped</p>
+      <ul className="space-y-0.5 text-[12.5px] text-fg-3">
+        {skipped.map((k, i) => (
+          <li key={i} className="flex gap-2">
+            <span className="min-w-0 flex-1 truncate">
+              {name(k.agent)}
+              {k.rel && <span className="font-mono"> / {k.rel}</span>}
+            </span>
+            <span className="shrink-0">{k.reason}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** A clean's log: each removal (or its error) as it happens, with the running total, then the summary. */
+export function CleanLogView({ log, name, onClose }: { log: CleanLog; name: (id: string) => string; onClose: () => void }) {
+  return (
+    <Dialog title={log.running ? "Cleaning" : "Clean log"} size="xl" onClose={log.running ? undefined : onClose} className="flex flex-col gap-4 p-5">
+      <div>
+        <h3 className="text-[15px] font-medium">{log.running ? log.title || "Cleaning…" : `${log.title || log.what || "Clean"} ${log.at ? relTime(log.at) : ""}`}</h3>
+        <p className="mt-1 text-[13px] text-fg-2">
+          {log.running && log.lines.length === 0 ? "Removing…" : `Freed ${fmtBytes(log.freed_bytes)} · ${log.removed} removed`} · {log.skipped.length} skipped
+          {log.failed > 0 && <span className="text-bad"> · {log.failed} failed</span>}
+        </p>
+      </div>
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto">
+        {byAgent(log.lines).map(([agent, lines]) => (
+          <div key={agent} className="space-y-0.5">
+            <p className="text-[13px] font-medium">{name(agent)}</p>
+            <ul className="space-y-0.5 font-mono text-[12px]">
+              {lines.map((l) => (
+                <li key={l.path} className="break-all">
+                  <span className={l.error ? "text-bad" : "text-fg-2"}>{cleanLineText(l)}</span>
+                  {l.command && <span className="block text-[11.5px] text-fg-3">{l.command}</span>}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+        {!log.running && log.lines.length === 0 && <p className="text-[13px] text-fg-3">Nothing was removed.</p>}
+        <Skipped skipped={log.skipped} name={name} />
+      </div>
+      {log.lines.some((l) => l.command) && <p className="text-[12px] text-fg-3">{EQUIVALENT}</p>}
+      <div className="flex justify-end gap-2">
+        <CopyCommands items={log.lines.filter((l) => l.command)} name={name} />
+        <span className="flex-1" />
+        <button className="btn-primary" disabled={log.running} onClick={onClose}>
+          {log.running ? "Cleaning…" : "Done"}
+        </button>
+      </div>
+    </Dialog>
+  );
+}

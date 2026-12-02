@@ -303,7 +303,7 @@ private struct DiskSettings: View {
     @State private var sizes: WorkspaceSizes?
     @State private var devices: [AgentDevice]?
     @State private var last: CleanLog?
-    @State private var sheet: CleanSheet.Start?
+    @State private var sheet: CleanModel.Start?
 
     var body: some View {
         Section("Disk") {
@@ -349,7 +349,7 @@ private struct DiskSettings: View {
         }
         .task { await load() }
         .sheet(item: $sheet) { start in
-            CleanSheet(start: start, names: Dictionary(sizes?.agents.map { ($0.id, $0.name) } ?? [], uniquingKeysWith: { a, _ in a })) { await load() }
+            CleanSheet(start: start, model: CleanModel(store: store, names: Dictionary(sizes?.agents.map { ($0.id, $0.name) } ?? [], uniquingKeysWith: { a, _ in a }))) { await load() }
         }
     }
 
