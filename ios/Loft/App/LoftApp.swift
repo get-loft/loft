@@ -120,12 +120,14 @@ final class Router {
         case newTask(agentId: String?, parentId: String?)
         case editTask(HBTask)
         case pickRecipient
+        case newProject
 
         var id: String {
             switch self {
             case .newTask(let a, let p): "new-\(a ?? "")-\(p ?? "")"
             case .editTask(let t): "edit-\(t.id)"
             case .pickRecipient: "recipient"
+            case .newProject: "new-project"
             }
         }
     }
@@ -250,6 +252,8 @@ struct RootView: View {
                         NavigationStack { TaskEditorView(editing: t) }
                     case .pickRecipient:
                         NavigationStack { RecipientPicker() }
+                    case .newProject:
+                        NavigationStack { NewProjectView() }
                     }
                 }
             }
@@ -296,6 +300,10 @@ private struct CreateMenu: ViewModifier {
                     Button { router.composer = .pickRecipient } label: {
                         Label("Message an agent", systemImage: "bubble.left")
                     }
+                    Button { router.composer = .newProject } label: {
+                        Label("New project", systemImage: "folder.badge.plus")
+                    }
+                    .accessibilityIdentifier("newProjectButton")
                 } label: {
                     Image(systemName: "plus.circle.fill")
                         .font(.title3)

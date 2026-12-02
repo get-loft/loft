@@ -127,6 +127,8 @@ public protocol LoftAPI: Sendable {
     /// The web's home summary (Loft for Mac's Overview): the projects folder's repos and their GitHub PRs and issues.
     func repos() async throws -> [RepoSummary]
     func repoGithub() async throws -> [String: RepoGithub]
+    /// New project: makes the folder and hands it to `plannerId`, Loft's own agent (`NewProject.guideId`) or a Lead.
+    func createProject(name: String, idea: String, plannerId: String) async throws -> NewProject.Created
     func agentsTotals() async throws -> AgentsTotals
     /// `GET /api/settings` whole: `settings`, `github_token_set`, `pending_restart`, `running_agents`.
     func settingsView() async throws -> JSONValue
@@ -512,6 +514,9 @@ public struct LiveLoftAPI: LoftAPI {
 
     public func repos() async throws -> [RepoSummary] { try await get("/repos") }
     public func repoGithub() async throws -> [String: RepoGithub] { try await get("/repos/github") }
+    public func createProject(name: String, idea: String, plannerId: String) async throws -> NewProject.Created {
+        try decode(NewProject.Created.self, try await send("POST", "/projects", body: ["name": .string(name), "idea": .string(idea), "lead_id": .string(plannerId)]))
+    }
     public func agentsTotals() async throws -> AgentsTotals { try await get("/agents/summary", query: [URLQueryItem(name: "totals", value: "true")]) }
     public func settingsView() async throws -> JSONValue { try await get("/settings") }
     public func restart() async throws { _ = try await send("POST", "/restart", body: [:]) }
@@ -645,6 +650,7 @@ extension LoftAPI {
     public func updateDevice(token: String, _ fields: [String: JSONValue]) async throws { throw APIError.unsupported("Push") }
     public func repos() async throws -> [RepoSummary] { throw APIError.unsupported("Repos") }
     public func repoGithub() async throws -> [String: RepoGithub] { throw APIError.unsupported("Repos") }
+    public func createProject(name: String, idea: String, plannerId: String) async throws -> NewProject.Created { throw APIError.unsupported("New project") }
     public func agentsTotals() async throws -> AgentsTotals { throw APIError.unsupported("Spend") }
     public func settingsView() async throws -> JSONValue { throw APIError.unsupported("Server settings") }
     public func restart() async throws { throw APIError.unsupported("Restart") }
