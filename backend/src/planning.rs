@@ -1487,11 +1487,17 @@ pub(crate) mod tests {
             "base": "main", "body": "Closes #186", "draft": true,
         })]);
 
-        // The retry finds both recorded and asks GitHub nothing about them.
-        let before = fake.seen("/repos/octo/spec-branch").len();
+        // The retry finds both recorded and asks GitHub nothing about them. Each publish starts a background full read
+        // of the issues: it's waited for, and only the branch and PR requests are counted, since on a slow machine
+        // (Linux CI) a read can still be going when a count is taken.
+        let about = || fake.seen("/repos/octo/spec-branch").iter().filter(|s| s.path.contains("/git/") || s.path.contains("/pulls")).count();
+        crate::mirror::tests::reads_done("spec-branch").await;
+        let before = about();
+        assert!(before > 0, "the first publish asked GitHub about its branch and PR");
         let again = publish(&st, &a, "one pr per spec: branch & ticket closing, ready on the last close").await.unwrap();
         assert!(again.contains("already published as #186") && again.ends_with("/pull/500"), "{again}");
-        assert_eq!(fake.seen("/repos/octo/spec-branch").len(), before);
+        crate::mirror::tests::reads_done("spec-branch").await;
+        assert_eq!(about(), before);
     }
 
     #[tokio::test]
