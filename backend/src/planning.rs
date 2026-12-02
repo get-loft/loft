@@ -9708,7 +9708,7 @@ pub(crate) mod tests {
         assert_eq!(d.tickets.iter().map(|t| (t.number, t.ui)).collect::<Vec<_>>(), [(41, true), (42, false)], "published with `ui`");
         // The UI grill attached its design: the mockups' folder and names.
         crate::delivery::update(&st, slug, 40, |d| {
-            d.design = Some(crate::db::Design { dir: "/loft/mockups/rv-designer-40".into(), mockups: vec!["list.png".into()], tickets: vec![41], by: designer.id.clone(), attached_at: crate::db::now(), grill: None, before: vec![] })
+            d.design = Some(crate::db::Design { dir: "/loft/mockups/rv-designer-40".into(), mockups: vec!["list.png".into()], tickets: vec![41], by: designer.id.clone(), attached_at: crate::db::now(), grill: None, before: vec![], branch_made: false })
         });
 
         // The UI ticket: QA and the Designer, with its review brief and the mockups' paths.
@@ -12073,7 +12073,7 @@ pub(crate) mod tests {
         let dir = crate::design::mockups_dir(&st, slug, 40);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("home.png"), b"\x89PNG\r\n\x1a\nold-home").unwrap();
-        let earlier = crate::db::Design { dir: dir.display().to_string(), mockups: vec!["home.png".into()], tickets: vec![41], by: d.id.clone(), attached_at: crate::db::now(), grill: None, before: vec![] };
+        let earlier = crate::db::Design { dir: dir.display().to_string(), mockups: vec!["home.png".into()], tickets: vec![41], by: d.id.clone(), attached_at: crate::db::now(), grill: None, before: vec![], branch_made: false };
         crate::delivery::update(&st, slug, 40, |x| x.design = Some(earlier)).unwrap();
 
         // `/grill-ui #42`, typed in the Designer's chat: a UI grill on that ticket only.
@@ -12208,6 +12208,25 @@ pub(crate) mod tests {
             "setup": null,
         }));
         assert_eq!(ui_grill_of(&st, slug, 41), None);
+
+        // Grilled again: no DESIGN.md was attached, so the ticket branch isn't made yet and it still reads the base.
+        let last_wake = || st.rt.lock().unwrap().grill_queued.get(&d.id).and_then(|w| w.last().cloned()).unwrap_or_default();
+        grill_ui(&st, &lead, "#41", "c4").await.unwrap();
+        assert!(last_wake().contains("Look for it at the root of the project's base branch"), "{}", last_wake());
+        // Its attach commits a DESIGN.md, on the ticket branch Loft makes for it: the next UI grill reads it there, not on
+        // the base, whose file the design would go back to.
+        fake.route("PUT", &format!("/repos/{slug}/contents/DESIGN.md"), 201, json!({ "commit": { "sha": "md1234567890" } }));
+        let md = "---\nname: Loft\ncolors:\n  primary: \"#2563eb\"\n---\n\n## Overview\n\nCalm.\n";
+        let out = attach(&st, &d, json!({ "tickets": [{ "ticket": 41, "section": "### Card" }], "design_md": md })).await.unwrap();
+        assert!(out.contains("DESIGN.md is committed at the root of the ticket branch `ticket/41-pr-card`"), "{out}");
+        assert!(st.db.get_delivery(slug, 41).unwrap().unwrap().design.unwrap().branch_made);
+        crate::grill::mcp_call(&st, &d, "grill_end", &json!({ "summary": "Card: calm." })).unwrap().unwrap();
+        grill_ui(&st, &lead, "#41", "c5").await.unwrap();
+        assert!(last_wake().contains("\nDESIGN.md: on for hash-alone. Look for it at the root of the ticket branch `ticket/41-pr-card`,"), "{}", last_wake());
+        // An attach with no DESIGN.md leaves the branch where it is.
+        attach(&st, &d, json!({ "tickets": [{ "ticket": 41, "section": "### Card" }] })).await.unwrap();
+        assert!(st.db.get_delivery(slug, 41).unwrap().unwrap().design.unwrap().branch_made);
+        crate::grill::mcp_call(&st, &d, "grill_end", &json!({ "summary": "Card: same." })).unwrap().unwrap();
 
         // Labelled `in-progress`, or once its Delivery started, it's refused.
         let refusal = "Ticket #41 is already being built, and a UI grill only goes before that. To change its UI now, start one on a free topic: /grill-ui <what to change>.";

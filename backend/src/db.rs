@@ -195,6 +195,10 @@ pub struct Design {
     /// grill, which it can't replace. Empty otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before: Vec<String>,
+    /// On a standalone ticket: a UI grill's attach made its ticket branch for the DESIGN.md, so the next UI grill reads
+    /// the DESIGN.md there, not on the base branch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub branch_made: bool,
 }
 
 impl Delivery {

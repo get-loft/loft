@@ -648,7 +648,8 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
     if let Some(new) = &staged {
         swap_mockups(&dir, new).map_err(|e| format!("The UI sections were written, but the mockups weren't kept: {e}. Call attach_design again."))?;
     }
-    let design = Design { dir: dir.display().to_string(), mockups: kept_names.clone(), tickets, by: me.id.clone(), attached_at: crate::db::now(), grill: Some(s.id.clone()), before: taken };
+    let branch_made = (d.standalone && committed.is_some()) || d.design.as_ref().is_some_and(|g| g.branch_made);
+    let design = Design { dir: dir.display().to_string(), mockups: kept_names.clone(), tickets, by: me.id.clone(), attached_at: crate::db::now(), grill: Some(s.id.clone()), before: taken, branch_made };
     crate::delivery::update(state, &d.repo, d.spec, |d| d.design = Some(design)).ok_or("The Delivery record couldn't be saved.")?;
     let kept = if kept_names.is_empty() { "No mockups are attached.".to_string() } else { format!("{} mockup(s) are in `{}`: {}.", kept_names.len(), dir.display(), kept_names.join(", ")) };
     let md = match (&committed, given_md) {

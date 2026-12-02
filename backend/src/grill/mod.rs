@@ -1239,9 +1239,11 @@ fn design_md_note(state: &AppState, spec: &GrillSpec) -> String {
     }
     let d = spec.delivery(state);
     let project = d.as_ref().map(|d| d.project.trim().to_string()).unwrap_or_default();
-    // A standalone ticket's branch is made when its Delivery starts: until then, its base.
+    // A standalone ticket's branch is made when its Delivery starts, or when a UI grill's attach commits a DESIGN.md:
+    // until then, its base.
     let branch = match d {
-        Some(d) if d.standalone && d.pr.is_none() => "the project's base branch (its `base_branch` Project setting, else the default branch)".into(),
+        Some(d) if d.standalone && d.pr.is_none() && !d.design.as_ref().is_some_and(|g| g.branch_made) => "the project's base branch (its `base_branch` Project setting, else the default branch)".into(),
+        Some(d) if d.standalone && !d.branch.is_empty() => format!("the ticket branch `{}`", d.branch),
         d => d.map(|d| d.branch).filter(|b| !b.is_empty()).map(|b| format!("the spec branch `{b}`")).unwrap_or_else(|| "the spec branch".into()),
     };
     if crate::project_settings::design_md_on(state, &project) {
