@@ -102,7 +102,11 @@ fn outside_changes_within(input: &str, ceiling: &[PathBuf], work: Work) -> Vec<C
     let Ok(v) = serde_json::from_str::<Value>(input) else { return vec![] };
     let Some(command) = v["tool_input"]["command"].as_str() else { return vec![] };
     // On Windows the folder may come in Git Bash's form (`/c/Users/me`).
-    let Some(cwd) = v["cwd"].as_str().map(|c| PathBuf::from(&*crate::sys::from_bash_path(c))).or_else(|| std::env::current_dir().ok()) else { return vec![] };
+    let cwd = match v["cwd"].as_str() {
+        Some(c) => crate::sys::from_bash_path(c).map(|c| PathBuf::from(&*c)),
+        None => std::env::current_dir().ok(),
+    };
+    let Some(cwd) = cwd else { return vec![] };
     // Loft's ceiling is the storage folder.
     let storage = ceiling.first().map(|c| real(c.clone())).unwrap_or_default();
     // A command Loft couldn't check in time asks wherever it runs, even from an agent's own workspace.
@@ -308,7 +312,7 @@ impl Dirs {
         let home = || dirs::home_dir().map(|h| h.to_string_lossy().into_owned());
         match path {
             p if p == "~" || p.starts_with("~/") => Some(PathBuf::from(format!("{}{}", home()?, &p[1..]))),
-            p if p.starts_with('/') => Some(PathBuf::from(&*crate::sys::from_bash_path(p))),
+            p if p.starts_with('/') => crate::sys::from_bash_path(p).map(|p| PathBuf::from(&*p)),
             p if p == "~+" || p.starts_with("~+/") => Some(self.cwd.as_deref()?.join(format!(".{}", &p[2..]))),
             p if p.starts_with('~') => Some(PathBuf::from(tilde_user(p)?)),
             p => Some(self.cwd.as_deref()?.join(p)),
@@ -2007,13 +2011,13 @@ fn tilde_user(_path: &str) -> Option<String> {
     None
 }
 
-/// `path` from `cwd`, `~` and `$HOME` expanded, a Git Bash drive (`/c/...`) read as the drive on Windows, and `..`
-/// folded (after the links on the way are followed when `physical`). None when it holds another variable or a
-/// substitution.
+/// `path` from `cwd`, `~` and `$HOME` expanded, a Git Bash path (`/c/...`, `/tmp`) read where Git Bash mounts it on
+/// Windows, and `..` folded (after the links on the way are followed when `physical`). None when it holds another
+/// variable or a substitution, or is a Git Bash path Loft can't place (`/proc/self/cwd`).
 fn resolve(cwd: &Path, path: &str, physical: bool) -> Option<PathBuf> {
     let home = || dirs::home_dir().map(|h| h.to_string_lossy().into_owned());
     let path = match path {
-        p if p.starts_with('/') => crate::sys::from_bash_path(p).into_owned(),
+        p if p.starts_with('/') => crate::sys::from_bash_path(p)?.into_owned(),
         p if p == "~" || p.starts_with("~/") => format!("{}{}", home()?, &p[1..]),
         p if p.starts_with("$HOME") => format!("{}{}", home()?, &p[5..]),
         p if p.starts_with("${HOME}") => format!("{}{}", home()?, &p[7..]),

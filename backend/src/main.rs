@@ -415,6 +415,67 @@ mod tests {
         assert_eq!(status(http.get(&bin)).await, 404);
     }
 
+    /// Serves `app` on a free port; its address.
+    async fn serve(st: &AppState) -> String {
+        let dist = crate::testdir::for_this_test("dist-paths");
+        std::fs::create_dir_all(&dist).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let router = app(st, &dist);
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        addr
+    }
+
+    /// The status of a GET of `path`, sent as written: an HTTP client would take a `..` out of the URL, a page's
+    /// own request needn't.
+    async fn raw_get(addr: &str, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = vec![];
+        c.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).split(' ').nth(1).unwrap_or_default().to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_is_served_only_for_a_plain_agent_id() {
+        let st = tasks::tests::state();
+        let file = "2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.png";
+        // `<storage>/../uploads/<file>`: what an id of `..` reaches.
+        for dir in [st.cfg.storage_dir.join("a/uploads"), st.cfg.storage_dir.parent().unwrap().join("uploads")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), b"\x89PNG\r\n").unwrap();
+        }
+        let addr = serve(&st).await;
+        assert_eq!(raw_get(&addr, &format!("/api/agents/a/uploads/{file}")).await, "200");
+        assert_eq!(raw_get(&addr, &format!("/api/agents/../uploads/{file}")).await, "404", "an id of .. leaves the workspaces");
+        assert_eq!(raw_get(&addr, &format!("/api/agents/%2E%2E/uploads/{file}")).await, "404");
+    }
+
+    /// On Unix a backslash is a plain character, so these are real folders: reaching them shows the name is used
+    /// before it is checked, which on Windows replaces the base folder and opens the share.
+    #[cfg(unix)]
+    #[allow(clippy::join_absolute_paths, reason = "a plain name on Unix")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn names_shaped_like_a_windows_share_are_refused_before_they_name_a_path() {
+        let st = tasks::tests::state();
+        let share = r"\\host\share";
+        let up = st.cfg.storage_dir.join(share).join("uploads");
+        std::fs::create_dir_all(&up).unwrap();
+        let file = "2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.png";
+        std::fs::write(up.join(file), b"\x89PNG\r\n").unwrap();
+        let repo = st.settings.boot().projects_dir.join(share);
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [&["init", "-q"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]] {
+            assert!(crate::sys::command("git").arg("-C").arg(&repo).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").status().unwrap().success());
+        }
+        let addr = serve(&st).await;
+        let enc = "%5C%5Chost%5Cshare";
+        assert_eq!(raw_get(&addr, &format!("/api/agents/{enc}/uploads/{file}")).await, "404");
+        assert_eq!(raw_get(&addr, &format!("/api/repos/{enc}/commits")).await, "400");
+        assert!(repos::recent_commits(&st, share, 1).await.is_err());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn text_is_compressed_when_asked_and_images_video_small_bodies_and_events_are_not() {
         let st = tasks::tests::state();
