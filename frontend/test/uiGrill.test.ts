@@ -30,7 +30,7 @@ test("the card of a UI grill's end says so; a planning grill's stays as it was",
 
 test("while the spec's UI grill runs, Start delivery waits and says why", () => {
   const hold = uiGrillHold({ started: false, ui_grill: { agent_id: "d1", agent_name: "Iris" } });
-  assert.deepEqual(hold, { agent_id: "d1", label: "UI grill in progress · open Iris's chat", title: "Start delivery waits for Iris's UI grill on this spec: it starts once that grill ends or is stopped." });
+  assert.deepEqual(hold, { agent_id: "d1", label: "UI grill in progress · open Iris's chat", title: "Start delivery waits for Iris's UI grill: it starts once that grill ends or is stopped." });
 });
 
 test("with no UI grill running, or once started, nothing holds Start delivery", () => {
@@ -47,7 +47,7 @@ test("/grill-ui takes the text after it as the topic, and waits for one without 
   assert.deepEqual(uiGrillCommand(cmd.rest), { topic: "o card de PR" });
   assert.deepEqual(splitCommand("/grill the login flow", names), { command: "/grill", rest: "the login flow" }, "/grill stays a planning grill");
   assert.deepEqual(uiGrillCommand(splitCommand("/GRILL-UI   ", names)!.rest), { hint: UI_GRILL_HINT });
-  assert.equal(UI_GRILL_HINT, "Add what to design, like the PR card, then press Enter.");
+  assert.equal(UI_GRILL_HINT, "Add what to design, like the PR card, or #N for a spec or ticket not started yet, then press Enter.");
 });
 
 test("the end of a UI grill on a free topic shows its ticket's repo", () => {

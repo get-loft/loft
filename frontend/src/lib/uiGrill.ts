@@ -19,16 +19,17 @@ export function endCardHeading(card: { kind?: string; repo: string }, specs: num
   return specs === 1 ? `${what} · ${card.repo || "kept in Loft"}` : what;
 }
 
-/** What a spec's card shows while its UI grill runs (`ui_grill` on its Delivery): Start delivery disabled, with why and
+/** What a spec's or standalone ticket's card shows while its UI grill runs (`ui_grill` on its Delivery): Start delivery disabled, with why and
  *  a link to the Designer's chat. Null when the Delivery can start, or already did. */
 export function uiGrillHold(d: { started?: boolean; ui_grill?: { agent_id: string; agent_name: string } | null } | null | undefined): { agent_id: string; label: string; title: string } | null {
   const g = d && !d.started ? d.ui_grill : null;
   if (!g) return null;
-  return { agent_id: g.agent_id, label: `UI grill in progress · open ${g.agent_name}'s chat`, title: `Start delivery waits for ${g.agent_name}'s UI grill on this spec: it starts once that grill ends or is stopped.` };
+  return { agent_id: g.agent_id, label: `UI grill in progress · open ${g.agent_name}'s chat`, title: `Start delivery waits for ${g.agent_name}'s UI grill: it starts once that grill ends or is stopped.` };
 }
 
-/** What the composer shows when `/grill-ui` has no topic yet: picked from the menu, or sent alone. */
-export const UI_GRILL_HINT = "Add what to design, like the PR card, then press Enter.";
+/** What the composer shows when `/grill-ui` has no topic yet: picked from the menu, or sent alone. `#N` names a published
+ *  spec or ticket instead of a topic. */
+export const UI_GRILL_HINT = "Add what to design, like the PR card, or #N for a spec or ticket not started yet, then press Enter.";
 
 /** What `/grill-ui` does with the text after it (`rest`): start a UI grill on that free topic, or, with none, wait for
  *  one in the composer. */

@@ -76,7 +76,7 @@ public struct IssueDelivery: Codable, Hashable {
         /// The link to the Designer's chat beside the disabled Start delivery.
         public var label: String { "UI grill in progress · open \(agentName)'s chat" }
         /// Why Start delivery is disabled.
-        public var why: String { "Start delivery waits for \(agentName)'s UI grill on this spec: it starts once that grill ends or is stopped." }
+        public var why: String { "Start delivery waits for \(agentName)'s UI grill: it starts once that grill ends or is stopped." }
 
         /// What holds Start delivery: the UI grill of a Delivery that hasn't started; nil when it can start.
         public static func hold(_ g: UIGrillRunning?, started: Bool) -> UIGrillRunning? { started ? nil : g }

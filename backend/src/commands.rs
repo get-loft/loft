@@ -50,7 +50,7 @@ const LOFT: [(&str, &str); 13] = [
     ("status", "Show usage like /cost, plus the plan limits."),
     ("login", "Show whether Claude is logged in and how to log in."),
     ("grill", "Plan an idea: the agent grills you on it in rounds of questions, each with a recommendation. Add the topic after it."),
-    ("grill-ui", "Decide a UI change: the agent grills you on its screens in rounds with mockups, and ends with a UI ticket. Add the topic after it."),
+    ("grill-ui", "Decide a UI change: the agent grills you on its screens in rounds with mockups, and ends with a UI ticket. Add the topic after it, or #N for a spec or ticket not started yet."),
 ];
 
 /// What the CLI's own commands do, for the ones the CLI doesn't describe in its init event.

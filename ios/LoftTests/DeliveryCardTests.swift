@@ -45,7 +45,7 @@ final class DeliveryCardTests: XCTestCase {
         """#)
         XCTAssertEqual(held.uiGrillHold, .init(agentId: "d1", agentName: "Iris"))
         XCTAssertEqual(held.uiGrillHold?.label, "UI grill in progress · open Iris's chat")
-        XCTAssertEqual(held.uiGrillHold?.why, "Start delivery waits for Iris's UI grill on this spec: it starts once that grill ends or is stopped.")
+        XCTAssertEqual(held.uiGrillHold?.why, "Start delivery waits for Iris's UI grill: it starts once that grill ends or is stopped.")
         XCTAssertNil(try delivery(#"{"state":"planned","started":false,"agent_id":null,"agent_name":null,"pr":null}"#).uiGrillHold, "no UI grill, or an older backend")
         XCTAssertNil(IssueDelivery.UIGrillRunning.hold(held.uiGrill, started: true))
 

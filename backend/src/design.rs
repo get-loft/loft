@@ -7,6 +7,8 @@
 //! Given the project's DESIGN.md, it checks it and commits it at the root of the spec branch (`crate::design_md`).
 //! A UI grill on a free topic (`/grill-ui`) attaches its design the same way to the standalone UI ticket it published:
 //! the ticket's Delivery keeps it, its mockups get a folder of their own, and its DESIGN.md goes on the ticket branch.
+//! A UI grill on one published ticket (`/grill-ui #N`) writes the section on that ticket only: a ticket of a spec adds
+//! its mockups to the spec's folder and leaves the spec alone; a standalone ticket goes like a free topic's.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,10 +28,10 @@ const MAX_MOCKUPS: usize = 30;
 pub fn mcp_tools() -> Vec<Value> {
     vec![json!({
         "name": "attach_design",
-        "description": "At the end of a UI grill, before `grill_end`: write the UI section (`## UI`, in text) on the grill's spec and on each of its UI tickets (on a free topic, `/grill-ui`: on the standalone UI ticket the grill published), and hand Loft the final mockups. Each section names the tokens and components it uses as the project's DESIGN.md names them, and ends with an Open list (“Em aberto” in Portuguese) of what the grill didn't decide. Loft writes or replaces the section on GitHub (or on the Loft issues of a plan kept in Loft), so calling it again replaces it and never doubles it. It copies the mockups into the spec mockups folder in its own storage (a standalone ticket's own folder on a free topic), outside the repo, and the Dev and the reviewers get their paths in their briefs. A body must stay within the 20000 characters a Loft issue keeps. With `design_md`, Loft checks the project's DESIGN.md and commits it at the root of the spec branch, so it ships in the spec PR; on a free topic, at the root of the ticket's branch, which Loft creates and the ticket's Delivery builds on.",
+        "description": "At the end of a UI grill, before `grill_end`: write the UI section (`## UI`, in text) on the grill's spec and on each of its UI tickets (on a free topic, `/grill-ui`: on the standalone UI ticket the grill published; on one ticket, `/grill-ui #N`: on that ticket only, never its spec), and hand Loft the final mockups. Each section names the tokens and components it uses as the project's DESIGN.md names them, and ends with an Open list (“Em aberto” in Portuguese) of what the grill didn't decide. Loft writes or replaces the section on GitHub (or on the Loft issues of a plan kept in Loft), so calling it again replaces it and never doubles it. It copies the mockups into the spec mockups folder in its own storage (a standalone ticket's own folder on a free topic), outside the repo, and the Dev and the reviewers get their paths in their briefs. A body must stay within the 20000 characters a Loft issue keeps. With `design_md`, Loft checks the project's DESIGN.md and commits it at the root of the spec branch, so it ships in the spec PR; on a free topic, at the root of the ticket's branch, which Loft creates and the ticket's Delivery builds on.",
         "inputSchema": { "type": "object", "properties": {
-            "spec": { "type": "string", "description": "The spec's UI section in Markdown, without the `## UI` heading: per screen, its flow, states (empty, loading, error, full), copy, the components to reuse and the names of its mockups. Name the tokens and components as the project's DESIGN.md names them (`{colors.primary}`, `button-primary`), and end with an Open list (“Em aberto” in Portuguese): what the grill didn't decide. Use `###` for subheadings, never `##`. Leave it out on a free topic, which has no spec." },
-            "tickets": { "type": "array", "description": "The UI section of every UI ticket of the spec; on a free topic, of the one standalone UI ticket the grill published.", "items": { "type": "object", "properties": {
+            "spec": { "type": "string", "description": "The spec's UI section in Markdown, without the `## UI` heading: per screen, its flow, states (empty, loading, error, full), copy, the components to reuse and the names of its mockups. Name the tokens and components as the project's DESIGN.md names them (`{colors.primary}`, `button-primary`), and end with an Open list (“Em aberto” in Portuguese): what the grill didn't decide. Use `###` for subheadings, never `##`. Leave it out on a free topic, which has no spec, and on one ticket (`/grill-ui #N`), whose spec stays as it is." },
+            "tickets": { "type": "array", "description": "The UI section of every UI ticket of the spec; on a free topic, of the one standalone UI ticket the grill published; on one ticket (`/grill-ui #N`), of that ticket.", "items": { "type": "object", "properties": {
                 "ticket": { "type": ["integer", "string"], "description": "The ticket: its GitHub issue number, or its Loft issue id in a plan kept in Loft." },
                 "section": { "type": "string", "description": "The ticket's UI section, like the spec's, for its own screens only." }
             }, "required": ["ticket", "section"] } },
@@ -338,16 +340,22 @@ fn ui_grill(state: &AppState, me: &Agent) -> Option<Session> {
 }
 
 /// Where a UI grill's design goes: the Delivery that keeps it, how replies name what it delivers, each issue that gets a
-/// UI section (with its section and how replies name it), and the Delivery's tickets among them.
+/// UI section (with its section and how replies name it), and the Delivery's tickets among them. `merge`: the design is
+/// one ticket's, added to its spec's (`/grill-ui #N` on a ticket of a spec): its mockups join the spec's instead of
+/// replacing them.
 struct Plan {
     d: Delivery,
     shown: String,
     sections: Vec<(Target, String, String)>,
     tickets: Vec<i64>,
+    merge: bool,
 }
 
 /// The design of a UI grill on `spec`: on the spec and each of its UI tickets, in the spec's Delivery.
 fn spec_plan(state: &AppState, spec: &GrillSpec, args: &Value) -> Result<Plan, String> {
+    if let Some(n) = spec.ticket {
+        return ticket_plan(state, spec, n, args);
+    }
     let spec_target = if spec.repo.is_empty() { Target::Loft { id: spec.id.clone() } } else { Target::Github { repo: spec.repo.clone(), number: spec.number } };
     let spec_shown = if spec.repo.is_empty() { format!("the spec “{}”", spec.title) } else { format!("spec #{}", spec.number) };
     let d = spec.delivery(state).ok_or_else(|| format!("{spec_shown} has no Delivery, so there is nowhere to attach its design."))?;
@@ -379,7 +387,41 @@ fn spec_plan(state: &AppState, spec: &GrillSpec, args: &Value) -> Result<Plan, S
         let ui: Vec<String> = spec.tickets.iter().map(|t| if spec.repo.is_empty() { format!("“{}”", t.title) } else { format!("#{}", t.number) }).collect();
         return Err(format!("{} isn't a UI ticket of {spec_shown} (they are {}). Nothing was written.", g["ticket"], if ui.is_empty() { "none".into() } else { ui.join(", ") }));
     }
-    Ok(Plan { d, shown: spec_shown, sections, tickets })
+    Ok(Plan { d, shown: spec_shown, sections, tickets, merge: false })
+}
+
+/// The design of a UI grill on one published ticket (`/grill-ui #N`): on that ticket only. A ticket of a spec keeps it in
+/// the spec's Delivery, beside the spec's mockups, and the spec's own body is left alone; a standalone ticket in its own.
+fn ticket_plan(state: &AppState, spec: &GrillSpec, n: i64, args: &Value) -> Result<Plan, String> {
+    let what = format!("#{n}");
+    if args["spec"].as_str().is_some_and(|x| !x.trim().is_empty()) {
+        let spec_is = if spec.standalone() { "it has no spec".to_string() } else { format!("spec #{} stays as it is", spec.number) };
+        return Err(format!("This UI grill is on ticket {what} only, and {spec_is}: leave out `spec` and give the ticket's UI section in `tickets`. Nothing was written."));
+    }
+    let shown = if spec.standalone() { format!("ticket {what}") } else { format!("spec #{}", spec.number) };
+    let d = spec.delivery(state).ok_or_else(|| format!("{shown} has no Delivery, so there is nowhere to attach its design."))?;
+    if matches!(d.state.as_str(), "settled" | "merged") {
+        return Err(format!("{shown} has ended: its design can't be attached any more."));
+    }
+    let ticket = spec.tickets.first().cloned().unwrap_or(GrillTicket { number: n, title: String::new(), url: String::new() });
+    let target = Target::Github { repo: spec.repo.clone(), number: n };
+    let section = one_section(args, &ticket, &target, &what)?;
+    Ok(Plan { d, shown, sections: vec![(target, section, what)], tickets: vec![n], merge: !spec.standalone() })
+}
+
+/// The one UI section `args` gives, for `ticket` (named `what`): refused when it gives none, several, or one for
+/// another ticket.
+fn one_section(args: &Value, ticket: &GrillTicket, target: &Target, what: &str) -> Result<String, String> {
+    let given = args["tickets"].as_array().cloned().unwrap_or_default();
+    let section = match given.iter().filter(|g| names(&g["ticket"], ticket, target)).collect::<Vec<_>>().as_slice() {
+        [] => return Err(format!("{what} is this grill's UI ticket and has no UI section: give it in `tickets`. Nothing was written.")),
+        [g] => section_text(&g["section"], what)?,
+        _ => return Err(format!("{what} has more than one UI section: give one. Nothing was written.")),
+    };
+    if let Some(g) = given.iter().find(|g| !names(&g["ticket"], ticket, target)) {
+        return Err(format!("{} isn't this grill's UI ticket (it is {what}). Nothing was written.", g["ticket"]));
+    }
+    Ok(section)
 }
 
 /// The design of a UI grill on a free topic (`/grill-ui`): on the standalone UI ticket it published, in that ticket's
@@ -411,21 +453,13 @@ async fn topic_plan(state: &AppState, me: &Agent, s: &Session, args: &Value) -> 
         return Err(format!("{shown} has ended: its design can't be attached any more."));
     }
     let ticket = GrillTicket { number: t.number, title: t.title.clone(), url: String::new() };
-    let given = args["tickets"].as_array().cloned().unwrap_or_default();
     let what = if repo.is_empty() { format!("“{}”", t.title) } else { format!("#{}", t.number) };
-    let section = match given.iter().filter(|g| names(&g["ticket"], &ticket, &target)).collect::<Vec<_>>().as_slice() {
-        [] => return Err(format!("{what} is this grill's UI ticket and has no UI section: give it in `tickets`. Nothing was written.")),
-        [g] => section_text(&g["section"], &what)?,
-        _ => return Err(format!("{what} has more than one UI section: give one. Nothing was written.")),
-    };
-    if let Some(g) = given.iter().find(|g| !names(&g["ticket"], &ticket, &target)) {
-        return Err(format!("{} isn't this grill's UI ticket (it is {what}). Nothing was written.", g["ticket"]));
-    }
+    let section = one_section(args, &ticket, &target, &what)?;
     let n = match &target {
         Target::Loft { id } => d.tickets.iter().find(|x| &x.id == id).map_or(t.number, |x| x.number),
         Target::Github { .. } => t.number,
     };
-    Ok(Plan { d, shown, sections: vec![(target, section, what)], tickets: vec![n] })
+    Ok(Plan { d, shown, sections: vec![(target, section, what)], tickets: vec![n], merge: false })
 }
 
 async fn body_of(state: &AppState, t: &Target) -> Result<String, String> {
@@ -481,12 +515,13 @@ fn swap_mockups(dir: &std::path::Path, new: &std::path::Path) -> Result<(), Stri
 
 async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, String> {
     let s = ui_grill(state, me).ok_or("`attach_design` ends a UI grill, and you have none: the user starts one from the Lead's end-of-planning card, or with `/grill-ui`.")?;
-    let Plan { d, shown: spec_shown, sections, tickets } = match &s.spec {
+    let Plan { d, shown: spec_shown, sections, mut tickets, merge } = match &s.spec {
         Some(spec) => spec_plan(state, spec, args)?,
         None => topic_plan(state, me, &s, args).await?,
     };
     // A plan kept in Loft has no repo; only a GitHub one takes a DESIGN.md.
     let on_github = !d.local;
+    let dir = mockups_dir(state, &d.repo, d.spec);
 
     // The mockups, read and checked before anything is written.
     let mockups = match args["mockups"].as_array() {
@@ -503,9 +538,19 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
                 }
                 files.push((name, bytes));
             }
+            // One ticket's design joins its spec's: the spec's other mockups stay, and a new one replaces its namesake.
+            if merge && let Some(g) = &d.design {
+                let kept: Vec<(String, Vec<u8>)> = g.mockups.iter().filter(|m| !files.iter().any(|(n, _)| n == *m)).filter_map(|m| Some((m.clone(), std::fs::read(dir.join(m)).ok()?))).collect();
+                files.splice(0..0, kept);
+            }
             Some(files)
         }
     };
+    if merge && let Some(g) = &d.design {
+        let mut all: Vec<i64> = g.tickets.iter().copied().filter(|t| !tickets.contains(t)).collect();
+        all.append(&mut tickets);
+        tickets = all;
+    }
 
     // The DESIGN.md, checked before anything is written. A plan kept in Loft has no repo to commit it to: the rest goes on without it.
     let given_md = args["design_md"].as_str().filter(|s| !s.trim().is_empty());
@@ -539,7 +584,6 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
 
     // New mockups wait in a staging folder until every body is written, so a write that fails leaves the folder the
     // Delivery names, and the briefs, as they were.
-    let dir = mockups_dir(state, &d.repo, d.spec);
     let staged = match &mockups {
         Some(files) => Some(stage_mockups(&dir, files).map_err(|e| format!("The mockups weren't kept: {e}. Nothing was written."))?),
         None => None,

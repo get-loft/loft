@@ -544,7 +544,7 @@ pub fn mark_ui(state: &AppState, repo: &str, spec: i64, number: i64) {
 
 /// Whether ticket `t` is a UI ticket: published with `ui`, labelled `ui` on its Loft issue (mirrored from GitHub
 /// for a GitHub ticket), or given a UI section by the spec's UI grill.
-fn is_ui(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> bool {
+pub(crate) fn is_ui(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> bool {
     t.ui || d.design.as_ref().is_some_and(|g| g.tickets.contains(&t.number)) || loft_issue(state, d, Some(t)).is_some_and(|x| x.labels.iter().any(|l| l.eq_ignore_ascii_case("ui")))
 }
 
@@ -1084,12 +1084,9 @@ fn builder(state: &AppState, d: &Delivery, fallback: &str) -> Option<crate::db::
     dev.or_else(planner).cloned()
 }
 
-/// The UI grill running on `d`'s spec (`grill::ui_grill_on`) with the Designer running it: Start delivery waits for it.
-/// As `(agent id, name)`.
+/// The UI grill running on `d`'s spec, or on one of its tickets, or on its standalone ticket (`grill::ui_grill_on`), with
+/// the agent running it: Start delivery waits for it. As `(agent id, name)`.
 fn ui_grill(state: &AppState, d: &Delivery) -> Option<(String, String)> {
-    if d.standalone {
-        return None;
-    }
     let s = if d.local { crate::grill::ui_grill_on(state, "", 0, &d.spec_id) } else { crate::grill::ui_grill_on(state, &d.repo, d.spec, "") }?;
     let name = state.db.get_agent(&s.agent_id).ok().flatten().map_or_else(|| "the Designer".to_string(), |a| a.name);
     Some((s.agent_id, name))
@@ -4348,7 +4345,7 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
         "no_ci": no_ci_lines(d),
         "behind": tracked_pr(state, d).filter(|p| p.behind_by > 0 && p.state == "open").map(|p| json!({ "count": p.behind_by, "base": p.base_ref })),
     });
-    // A spec whose UI grill is running can't start yet: its cards say so in place of Start delivery.
+    // A spec or standalone ticket whose UI grill is running can't start yet: its cards say so in place of Start delivery.
     if d.state == "planned" {
         if let Some((id, name)) = ui_grill(state, d) {
             v["ui_grill"] = json!({ "agent_id": id, "agent_name": name });
