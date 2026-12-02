@@ -1029,7 +1029,7 @@ fn design_md_note(state: &AppState, spec: &GrillSpec) -> String {
     if crate::project_settings::design_md_on(state, &project) {
         format!("DESIGN.md: on for {}. Look for it at the root of {branch}, and follow DESIGN.md in your instructions, with the file or without it.", if project.is_empty() { &spec.repo } else { &project })
     } else {
-        format!("DESIGN.md: off. {project} turned DESIGN.md off in its Project settings: don't create, propose or change the file, and don't pass `design_md` to `mcp__loft__attach_design`. A DESIGN.md already at the root of {branch} is still a fact: read it.")
+        format!("DESIGN.md: off. {project} turned DESIGN.md off in its Project settings: don't create, propose or change the file, offer no visual directions, and don't pass `design_md` to `mcp__loft__attach_design`. A DESIGN.md already at the root of {branch} is still a fact: read it.")
     }
 }
 
@@ -1931,9 +1931,10 @@ A project keeps its look in a DESIGN.md at the repo root, in Google's format (ht
 - The format: YAML front matter between two `---` lines opens the file, with the design tokens (named values) under `name`, `colors`, `typography`, `rounded`, `spacing` and `components` (each component's properties, like `backgroundColor` or `rounded`, usually point at other tokens). The prose follows in `##` sections, each once and in this order: Overview, Colors, Typography, Layout, Elevation & Depth, Shapes, Motion & Micro-interaction, Voice & Content Strategy, Components, Do's and Don'ts. A value refers to a token as `{group.name}` (`{colors.primary}`): only to one that exists, and to a whole group only inside `components`. Extra sections and tokens are fine; one file covers every surface, with a section per surface only for what differs. Loft checks it when you hand it over and refuses it with the error.
 - The file is in the repo: read it as a fact instead of re-reading the whole UI, and draw every mockup with its tokens and components. Before adding or changing a token or a component, ask in a round, with a preview of the change; only a yes changes the file.
 - No file, and the project has UI in its code: extract the DESIGN.md from the existing UI (its tokens, components and rules, as the code has them). The first round asks the user to approve it, with a miniature of its catalogue (colours, type, buttons, cards) as the question's `preview`; draw the mockups with it once approved.
-- No file and no UI in the code yet: the first round offers 2 or 3 visual directions, the same screen drawn in each, one per option; the chosen one becomes the first DESIGN.md.
+- No file and no UI in the code yet (a new project): the first round opens with one question that offers 2 or 3 visual directions, one per option (`{ label, preview }`), each the same screen of the spec with the same made-up data, drawn in that direction. Each option's label names the direction and describes it in one sentence that makes sense without the image (“Calm: lots of white, one blue accent, soft rounded cards”), so the user can choose by voice; recommend one. The chosen direction becomes the project's first DESIGN.md: write its tokens and components from that mockup, draw every later mockup of the grill with it, and hand it over as `design_md` at the end. Adjusting it (a colour, the type) is a question of a later round, with a preview.
+- A reference the user cites (a site, an app, a brand): take it as inspiration for the mood, the density or the layout of a direction, never as its identity. Never copy a brand's identity: not its name, not its logo, not its exact palette.
 - A no to the file: turn the project's DESIGN.md off with `mcp__loft__set_project_setting` (`design_md` `off`), don't ask again, and go on with the grill without the file.
-- Off (Loft's start message says so): don't create, propose or change the file, and never pass `design_md`. A DESIGN.md already in the repo is still a fact."#;
+- Off (Loft's start message says so): don't create, propose or change the file, offer no visual directions, and never pass `design_md`. A DESIGN.md already in the repo is still a fact; without one, draw the screens in a plain, neutral look and ask only what the screens need."#;
 
 #[cfg(test)]
 pub(crate) mod tests {

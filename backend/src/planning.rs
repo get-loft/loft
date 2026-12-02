@@ -9975,7 +9975,7 @@ pub(crate) mod tests {
         // Off: the Designer is told not to create, propose or change it.
         crate::project_settings::set(&st, "dm-start-off", "design_md", &json!("off"), None).unwrap();
         let off = ui_grill_start(&st, &fake, "dm-start-off").await;
-        assert!(off.contains("\nDESIGN.md: off. dm-start-off turned DESIGN.md off in its Project settings: don't create, propose or change the file, and don't pass `design_md` to `mcp__loft__attach_design`. A DESIGN.md already at the root of the spec branch `spec/40-rounds` is still a fact: read it.\n"), "{off}");
+        assert!(off.contains("\nDESIGN.md: off. dm-start-off turned DESIGN.md off in its Project settings: don't create, propose or change the file, offer no visual directions, and don't pass `design_md` to `mcp__loft__attach_design`. A DESIGN.md already at the root of the spec branch `spec/40-rounds` is still a fact: read it.\n"), "{off}");
         assert!(!off.contains("DESIGN.md: on"), "{off}");
     }
 
@@ -9996,9 +9996,9 @@ pub(crate) mod tests {
             "- The file is in the repo: read it as a fact instead of re-reading the whole UI, and draw every mockup with its tokens and components. Before adding or changing a token or a component, ask in a round",
             "- No file, and the project has UI in its code: extract the DESIGN.md from the existing UI",
             "The first round asks the user to approve it, with a miniature of its catalogue (colours, type, buttons, cards) as the question's `preview`",
-            "- No file and no UI in the code yet: the first round offers 2 or 3 visual directions",
+            "- No file and no UI in the code yet (a new project): the first round opens with one question that offers 2 or 3 visual directions",
             "- A no to the file: turn the project's DESIGN.md off with `mcp__loft__set_project_setting` (`design_md` `off`), don't ask again, and go on with the grill without the file.",
-            "- Off (Loft's start message says so): don't create, propose or change the file, and never pass `design_md`.",
+            "- Off (Loft's start message says so): don't create, propose or change the file, offer no visual directions, and never pass `design_md`.",
         ] {
             assert!(brief.contains(want), "missing {want}");
         }
@@ -10015,6 +10015,39 @@ pub(crate) mod tests {
         assert!(about.contains("Each section names the tokens and components it uses as the project's DESIGN.md names them, and ends with an Open list (“Em aberto” in Portuguese)"), "{about}");
         let spec = tool["inputSchema"]["properties"]["spec"]["description"].as_str().unwrap();
         assert!(spec.contains("Name the tokens and components as the project's DESIGN.md names them") && spec.contains("end with an Open list"), "{spec}");
+    }
+
+    // ---- Visual directions for a project with no UI (#583) ----
+
+    #[test]
+    fn a_project_with_no_ui_chooses_its_first_design_md_among_visual_directions() {
+        let brief = crate::grill::UI_BRIEF;
+        let no_ui = brief.lines().find(|l| l.starts_with("- No file and no UI in the code yet")).unwrap();
+        // 2 or 3 directions in the first round: the same screen in each, one miniature per option,
+        // and a label that names it and describes it without the image.
+        for want in [
+            "the first round opens with one question that offers 2 or 3 visual directions, one per option (`{ label, preview }`)",
+            "each the same screen of the spec with the same made-up data, drawn in that direction",
+            "Each option's label names the direction and describes it in one sentence that makes sense without the image",
+            "so the user can choose by voice; recommend one",
+        ] {
+            assert!(no_ui.contains(want), "missing {want}");
+        }
+        // The chosen one becomes the DESIGN.md, the later screens use it, and the end hands it over.
+        for want in [
+            "The chosen direction becomes the project's first DESIGN.md",
+            "draw every later mockup of the grill with it, and hand it over as `design_md` at the end",
+        ] {
+            assert!(no_ui.contains(want), "missing {want}");
+        }
+        // A reference inspires; a brand's identity is never copied.
+        let reference = brief.lines().find(|l| l.starts_with("- A reference the user cites")).unwrap();
+        for want in ["take it as inspiration for the mood, the density or the layout of a direction, never as its identity", "Never copy a brand's identity: not its name, not its logo, not its exact palette."] {
+            assert!(reference.contains(want), "missing {want}");
+        }
+        // Off: no directions are offered.
+        let off = brief.lines().find(|l| l.starts_with("- Off (Loft's start message says so)")).unwrap();
+        assert!(off.contains("offer no visual directions, and never pass `design_md`"), "{off}");
     }
 
     // ---- Rounds of changes and CI grace (#464) ----
