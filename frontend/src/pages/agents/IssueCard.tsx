@@ -39,10 +39,12 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
   useEffect(() => {
     if (deliverable) api.issueDelivery(t.id).then(setD).catch(() => setD(null));
   }, [t.id, deliverable]);
-  // As the issue page and the Specs list count them: the Delivery's tickets, else GitHub's sub-issues, else its Loft children.
-  const count = spec ? d?.tickets?.length || specProgress(t, all)?.total || 0 : 0;
+  // As the issue page and the Specs list count them: the Delivery's tickets, else GitHub's sub-issues, else its Loft
+  // children. Worded as on iOS: "2 of 5 tickets done".
+  const tickets = d?.tickets?.length ? d.tickets : undefined;
+  const progress = !spec ? null : tickets ? { done: tickets.filter((x) => x.state === "closed").length, total: tickets.length } : specProgress(t, all);
   const parent = !spec && t.parent_id ? all.find((x) => x.id === t.parent_id) : undefined;
-  const relation = spec ? (count ? `${count} ticket${count === 1 ? "" : "s"}` : null) : parent ? `Part of ${parent.title}` : null;
+  const relation = progress?.total ? `${progress.done} of ${progress.total} ticket${progress.total === 1 ? "" : "s"} done` : parent ? `Part of ${parent.title}` : null;
   const facts = [t.project || null, relation].filter(Boolean).join(" · ");
   const waiting = deliverable && d !== undefined && !d?.started;
   const go = () => {

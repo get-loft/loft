@@ -31,7 +31,7 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
   const method = init?.method ?? "GET";
   calls.push({ method, url });
   const body = url.endsWith("/api/issues") ? [SPEC, TICKET, FRESH, LOCAL, ...KIDS]
-    : url.endsWith("/spec-2/delivery") ? { state: "planned", started: false, tickets: [planned(11), planned(12), planned(13)] }
+    : url.endsWith("/spec-2/delivery") ? { state: "planned", started: false, tickets: [{ ...planned(11), state: "closed" }, planned(12), planned(13)] }
     : url.endsWith("/spec-1/start-delivery") ? ((started = true), { ok: true, duplicate: false, ticket: 801, state: "running", started: true })
     : url.endsWith("/spec-1/delivery") ? (started ? { state: "running", started: true } : null)
     : {};
@@ -86,6 +86,27 @@ test("a link is a Loft issue's when its path is /issues/<id>, relative or a full
   assert.equal(issueIdFrom("http://localhost:4000/issues/t1"), "t1");
 });
 
+test("a link inside code gets no card; one with a title does", () => {
+  const text = [
+    "Link it as `[title](/issues/t1)` in your reply.",
+    "```md",
+    "[x](/issues/t2)",
+    "```",
+    "~~~",
+    "http://localhost/issues/t3",
+    "~~~",
+    "Real: [t4](/issues/t4 \"Offline mode\") and ``[t5](/issues/t5)``",
+  ].join("\n");
+  assert.deepEqual(issueIds(text, "h"), ["t4"]);
+  // An unclosed fence runs to the end of the message, as Markdown renders it.
+  assert.deepEqual(issueIds("[a](/issues/t1)\n```\n[b](/issues/t2)", "h"), ["t1"]);
+});
+
+test("a link's issue id is matched lowercase, as Loft stores its UUIDs", () => {
+  assert.equal(issueIdFrom("/issues/ABC-123", "h"), "abc-123");
+  assert.deepEqual(issueIds("[a](/issues/T1) [b](/issues/t1)", "h"), ["t1"]);
+});
+
 test("a link to /issues/<id> on another host is not a Loft issue's", () => {
   assert.equal(issueIdFrom("https://redmine.example.com/issues/t1", "my-mac.ts.net"), undefined);
   assert.equal(issueIdFrom("https://my-mac.ts.net.evil.com/issues/t1", "my-mac.ts.net"), undefined);
@@ -106,7 +127,7 @@ test("a spec waiting for its Delivery shows its fields and Start delivery, which
   const card = div.querySelector('[data-issue-card="spec-1"]')!;
   assert.ok(card, div.innerHTML);
   const text = card.textContent!;
-  for (const s of ["Spec", "octo/loft#798", "Loft issue links", "loft", "4 tickets", "Start delivery"]) assert.ok(text.includes(s), `${s} in ${text}`);
+  for (const s of ["Spec", "octo/loft#798", "Loft issue links", "loft", "0 of 4 tickets done", "Start delivery"]) assert.ok(text.includes(s), `${s} in ${text}`);
   const startBtn = [...card.querySelectorAll("button")].find((b) => b.textContent === "Start delivery")!;
   act(() => startBtn.click());
   await settle();
@@ -118,8 +139,8 @@ test("a spec waiting for its Delivery shows its fields and Start delivery, which
 test("a spec's card counts its tickets as the issue page does: the Delivery's, else GitHub's, else its open Loft children", async () => {
   const { div, unmount } = await message("See [a](/issues/spec-2) and [b](/issues/spec-3).");
   const text = (id: string) => div.querySelector(`[data-issue-card="${id}"]`)?.textContent ?? "";
-  assert.ok(text("spec-2").includes("loft · 3 tickets"), text("spec-2"));
-  assert.ok(text("spec-3").includes("2 tickets"), text("spec-3"));
+  assert.ok(text("spec-2").includes("loft · 1 of 3 tickets done"), text("spec-2"));
+  assert.ok(text("spec-3").includes("0 of 2 tickets done"), text("spec-3"));
   unmount();
 });
 

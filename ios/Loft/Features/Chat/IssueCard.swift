@@ -18,12 +18,15 @@ struct IssueCard: View {
     private var relation: String? {
         if isSpec {
             // Its live Delivery (loaded for Start delivery) first: the Specs list's summaries may predate a start here.
-            if let d = store.deliveries[task.id], let t = d.tickets, !t.isEmpty { return "\(d.ticketsDone) of \(t.count) tickets done" }
-            guard let p = SpecViews.progress(of: task, SpecViews.delivery(of: task, in: store.deliverySummaries), tasks: store.tasks) else { return nil }
-            return "\(p.done) of \(p.total) ticket\(p.total == 1 ? "" : "s") done"
+            if let d = store.deliveries[task.id], let t = d.tickets, !t.isEmpty { return Self.progress(d.ticketsDone, t.count) }
+            guard let p = SpecViews.progress(of: task, SpecViews.delivery(of: task, in: store.deliverySummaries), tasks: store.tasks), p.total > 0 else { return nil }
+            return Self.progress(p.done, p.total)
         }
         return store.task(task.parentId).map { "Part of \($0.title)" }
     }
+
+    /// "2 of 5 tickets done", as the web's card words it.
+    static func progress(_ done: Int, _ total: Int) -> String { "\(done) of \(total) ticket\(total == 1 ? "" : "s") done" }
 
     /// A spec waiting for its Delivery: Start delivery shows until it started.
     private var waiting: Bool { task.isDeliverableSpec && store.deliveries[task.id]?.started != true }
@@ -81,6 +84,8 @@ struct IssueCard: View {
         }
         .padding(12)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        // A container: its own id would replace Start delivery's.
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("issueCard")
         .task(id: task.id) { if task.isDeliverableSpec { try? await store.loadDelivery(task.id) } }
     }
