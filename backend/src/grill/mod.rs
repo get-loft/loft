@@ -31,7 +31,7 @@ const MAX_TEXT: usize = 500;
 const MAX_SPEAK: usize = 300;
 const MAX_RECOMMENDATION: usize = 500;
 const MAX_OPTIONS: usize = 6;
-const MAX_OPTION: usize = 60;
+const MAX_OPTION: usize = 80;
 const MAX_ANSWER: usize = 4000;
 /// Context size, in tokens, near the end of the smart zone (about 100k, past which models get noticeably
 /// worse): a round sent beyond it, before the tickets are published, has the agent suggest `/compact`.
@@ -761,6 +761,10 @@ fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
             // An option is its label, or `{ label, preview }`.
             if q["options"].as_array().is_some_and(|o| o.iter().any(|x| x.is_object() && x["label"].as_str().unwrap_or("").trim().is_empty())) {
                 return Err("every option needs a `label`: it's shown and read aloud without its preview".to_string());
+            }
+            // A label clipped mid-word would no longer say what the option is, nor match a recommendation that repeats it.
+            if let Some(long) = q["options"].as_array().into_iter().flatten().filter_map(|x| x.as_str().or(x["label"].as_str())).find(|l| l.trim().chars().count() > MAX_OPTION) {
+                return Err(format!("an option's label is limited to {MAX_OPTION} characters; shorten \"{}\"", long.trim()));
             }
             let (options, option_previews): (Vec<String>, Vec<Option<String>>) = q["options"]
                 .as_array()
@@ -1494,10 +1498,10 @@ pub fn mcp_tools() -> Vec<Value> {
         "options": { "type": "array", "items": { "anyOf": [
             { "type": "string" },
             { "type": "object", "properties": {
-                "label": { "type": "string", "description": "The answer, shown on the chip and read aloud." },
+                "label": { "type": "string", "description": "The answer, shown on the chip and read aloud: at most 80 characters." },
                 "preview": { "type": "string", "description": "The local path of an image of this option (e.g. variant A's mockup)." }
             }, "required": ["label"] }
-        ] }, "description": "Suggested answers (at most 6): a label, or `{ label, preview }`. Required for single_choice / multi_choice." },
+        ] }, "description": "Suggested answers (at most 6, each label at most 80 characters): a label, or `{ label, preview }`. Required for single_choice / multi_choice." },
         "preview": { "type": "string", "description": "The local path of an image shown with the question (a mockup, a diagram) that you made: PNG, JPEG, GIF or WebP, at most 3.75 MB. Loft copies it into your uploads." }
     }, "required": ["text", "recommendation", "speak"] });
     vec![
@@ -1931,7 +1935,7 @@ A project keeps its look in a DESIGN.md at the repo root, in Google's format (ht
 - The format: YAML front matter between two `---` lines opens the file, with the design tokens (named values) under `name`, `colors`, `typography`, `rounded`, `spacing` and `components` (each component's properties, like `backgroundColor` or `rounded`, usually point at other tokens). The prose follows in `##` sections, each once and in this order: Overview, Colors, Typography, Layout, Elevation & Depth, Shapes, Motion & Micro-interaction, Voice & Content Strategy, Components, Do's and Don'ts. A value refers to a token as `{group.name}` (`{colors.primary}`): only to one that exists, and to a whole group only inside `components`. Extra sections and tokens are fine; one file covers every surface, with a section per surface only for what differs. Loft checks it when you hand it over and refuses it with the error.
 - The file is in the repo: read it as a fact instead of re-reading the whole UI, and draw every mockup with its tokens and components. Before adding or changing a token or a component, ask in a round, with a preview of the change; only a yes changes the file.
 - No file, and the project has UI in its code: extract the DESIGN.md from the existing UI (its tokens, components and rules, as the code has them). The first round asks the user to approve it, with a miniature of its catalogue (colours, type, buttons, cards) as the question's `preview`; draw the mockups with it once approved.
-- No file and no UI in the code yet (a new project): the first round opens with one question that offers 2 or 3 visual directions, one per option (`{ label, preview }`), each the same screen of the spec with the same made-up data, drawn in that direction. Each option's label names the direction and describes it in one sentence that makes sense without the image (“Calm: lots of white, one blue accent, soft rounded cards”), so the user can choose by voice; recommend one. The chosen direction becomes the project's first DESIGN.md: write its tokens and components from that mockup, draw every later mockup of the grill with it, and hand it over as `design_md` at the end. Adjusting it (a colour, the type) is a question of a later round, with a preview.
+- No file and no UI in the code yet (a new project): the first round opens with one question that offers 2 or 3 visual directions, one per option (`{ label, preview }`), each the same screen of the spec with the same made-up data, drawn in that direction. Each option's label names the direction and describes it in one short sentence that makes sense without the image, 80 characters at most (“Calm: lots of white, one blue accent, soft rounded cards”), so the user can choose by voice; recommend one by its exact label. The chosen direction becomes the project's first DESIGN.md: write its tokens and components from that mockup, draw every later mockup of the grill with it, and hand it over as `design_md` at the end. Adjusting it (a colour, the type) is a question of a later round, with a preview.
 - A reference the user cites (a site, an app, a brand): take it as inspiration for the mood, the density or the layout of a direction, never as its identity. Never copy a brand's identity: not its name, not its logo, not its exact palette.
 - A no to the file: turn the project's DESIGN.md off with `mcp__loft__set_project_setting` (`design_md` `off`), don't ask again, and go on with the grill without the file.
 - Off (Loft's start message says so): don't create, propose or change the file, offer no visual directions, and never pass `design_md`. A DESIGN.md already in the repo is still a fact; without one, draw the screens in a plain, neutral look and ask only what the screens need."#;
@@ -2132,6 +2136,16 @@ pub(crate) mod tests {
         assert!(parse_questions(&json!([rec(json!({ "text": "a", "kind": "single_choice" }))])).is_err());
         assert!(parse_questions(&json!([rec(json!({ "text": "a", "kind": "single_choice", "options": ["1", "2", "3", "4", "5", "6", "7"] }))])).is_err());
         assert!(parse_questions(&json!([{ "text": "a" }])).unwrap_err().contains("recommendation"), "every question carries a recommendation");
+        // An option's label is refused past 80 characters, never clipped: the chip says the whole option, and a
+        // recommendation that repeats it still matches it (#583).
+        let calm = "Calma: muito branco, um destaque azul, cartões suaves e arredondados, sem sombras"; // 81
+        for options in [json!([calm, "Viva"]), json!([{ "label": calm }, "Viva"])] {
+            let e = parse_questions(&json!([rec(json!({ "text": "a", "kind": "single_choice", "options": options }))])).unwrap_err();
+            assert_eq!(e, format!("an option's label is limited to 80 characters; shorten \"{calm}\""));
+        }
+        let fits: String = calm.chars().take(80).collect();
+        let q = parse_questions(&json!([{ "text": "a", "kind": "single_choice", "options": [{ "label": format!(" {fits} ") }, "Viva"], "recommendation": fits }])).unwrap().remove(0);
+        assert_eq!((q.options[0].as_str(), q.recommendation == q.options[0]), (fits.as_str(), true));
         let ok = parse_questions(&json!([rec(json!({ "text": "a", "kind": "yes_no" })), rec(json!({ "text": "b" }))])).unwrap();
         assert_eq!((ok[0].kind.as_str(), ok[1].kind.as_str(), ok[0].state.as_str()), ("yes_no", "free_text", "open"));
         let st = state();

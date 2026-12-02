@@ -183,7 +183,7 @@ The final mockups of a spec's UI grill, kept by Loft in a temporary folder per s
 _Avoid_: Design history, design files, assets
 
 **DESIGN.md**:
-A project's design system, in its repo: the design tokens (the named values of its look, like a colour or a corner radius) and the rules for using them, in one file for every surface. The Designer writes it in a UI grill, only a decision of the user changes it, and UI tickets are built and reviewed against it: the code follows it. A project can turn it off in its Project settings: the Designer then doesn't create, propose or change it, and a file already in the repo is still read.
+A project's design system, in its repo: the design tokens (the named values of its look, like a colour or a corner radius) and the rules for using them, in one file for every surface. The Designer writes it in a UI grill (extracted from the existing UI, or, in a project with no UI yet, from the visual direction the user picks among 2 or 3), only a decision of the user changes it, and UI tickets are built and reviewed against it: the code follows it. A project can turn it off in its Project settings: the Designer then doesn't create, propose or change it, and a file already in the repo is still read.
 _Avoid_: Style guide, design doc, tokens file
 
 **Spec**:

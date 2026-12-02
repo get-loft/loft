@@ -10028,8 +10028,8 @@ pub(crate) mod tests {
         for want in [
             "the first round opens with one question that offers 2 or 3 visual directions, one per option (`{ label, preview }`)",
             "each the same screen of the spec with the same made-up data, drawn in that direction",
-            "Each option's label names the direction and describes it in one sentence that makes sense without the image",
-            "so the user can choose by voice; recommend one",
+            "Each option's label names the direction and describes it in one short sentence that makes sense without the image, 80 characters at most",
+            "so the user can choose by voice; recommend one by its exact label",
         ] {
             assert!(no_ui.contains(want), "missing {want}");
         }
@@ -10045,6 +10045,11 @@ pub(crate) mod tests {
         for want in ["take it as inspiration for the mood, the density or the layout of a direction, never as its identity", "Never copy a brand's identity: not its name, not its logo, not its exact palette."] {
             assert!(reference.contains(want), "missing {want}");
         }
+        // The label's limit is in grill_round's schema too: Loft refuses a longer one.
+        let round = crate::grill::mcp_tools().into_iter().find(|t| t["name"] == "grill_round").unwrap();
+        let options = &round["inputSchema"]["properties"]["questions"]["items"]["properties"]["options"];
+        assert!(options["description"].as_str().unwrap().contains("(at most 6, each label at most 80 characters)"), "{options}");
+        assert!(options["items"]["anyOf"][1]["properties"]["label"]["description"].as_str().unwrap().ends_with("at most 80 characters."), "{options}");
         // Off: no directions are offered.
         let off = brief.lines().find(|l| l.starts_with("- Off (Loft's start message says so)")).unwrap();
         assert!(off.contains("offer no visual directions, and never pass `design_md`"), "{off}");
