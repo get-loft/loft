@@ -1856,20 +1856,22 @@ fn a_substitution_nested_past_the_depth_cap_asks_instead_of_crashing() {
     assert!(asks_all(&nested(MAX_DEPTH, "git status"), CLONE).is_empty());
 }
 
-/// Substitutions in heredocs in substitutions read the same text again at every level: past `MAX_WORK` the command
-/// asks instead of running on until the hook times out.
+/// Each `$( )` of a heredoc body is read up to its `)`, not to the end of the body, so a long document answers quickly
+/// and what nested heredocs run is still found. Past `MAX_WORK` in all, however that adds up, it asks.
 #[test]
-fn heredoc_substitutions_nested_in_one_another_ask_within_the_work_cap() {
+fn heredoc_substitutions_answer_quickly_however_many_or_nested() {
     let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
     let commands = |cmd: &str| outside_changes(&input(cmd), &[PathBuf::from(STORAGE)]).into_iter().map(|c| c.command).collect::<Vec<_>>();
-    let mut s = "git status".to_string();
-    for _ in 0..4 {
-        s = format!("bash <<EOF\n$({s})\n$({s})\nEOF");
-    }
     let start = std::time::Instant::now();
-    assert_eq!(commands(&s), vec![TOO_COMPLEX]);
-    let flat = format!("cat <<EOF\n{}EOF", "text $(echo hi) more `code` here\n".repeat(2000));
-    assert_eq!(commands(&flat), vec![TOO_COMPLEX]);
+    let doc = format!("cat > notes.md <<EOF\n{}EOF", "- run `cargo test` and then `git status` to see $(date) result\n".repeat(1000));
+    assert!(commands(&doc).is_empty());
+    let nested = |k: usize, inner: &str| (0..k).fold(inner.to_string(), |s, _| format!("bash <<EOF\n$({s})\n$({s})\nEOF"));
+    assert!(commands(&nested(3, "git status")).is_empty());
+    assert_eq!(commands(&nested(3, &format!("git -C {USER} reset --hard"))), vec![format!("git -C {USER} reset --hard")]);
+    for k in [4, 6, 8] {
+        assert_eq!(commands(&nested(k, "git status")), vec![TOO_COMPLEX], "{k}");
+    }
+    assert_eq!(commands(&format!("{}git status", ": ;".repeat(MAX_WORK / 3))), vec![TOO_COMPLEX]);
     assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
 }
 

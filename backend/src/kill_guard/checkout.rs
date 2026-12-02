@@ -32,7 +32,7 @@ pub(super) struct Dirs {
     pub(super) moved: bool,
     /// The folders an earlier command of the line set `GIT_DIR` or `GIT_WORK_TREE` to (`export GIT_DIR=x/.git`): git uses them.
     pub(super) git_env: Vec<PathBuf>,
-    /// How much text the whole command has had parsed so far, shared by every copy: see `MAX_WORK`.
+    /// The work the whole command has taken so far, shared by every copy: see `MAX_WORK`.
     pub(super) work: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
@@ -121,12 +121,14 @@ pub(super) const TOO_COMPLEX: &str = "(too complex for Loft to check)";
 /// It keeps the hook from running on and on.
 pub(super) const MAX_DEPTH: usize = 8;
 
-/// The most text, in bytes, one command may have parsed in all. A heredoc's substitutions are each read to the end of
-/// the body, so nesting them repeats the same text many times over; past this, the command asks, like one too deep.
-pub(super) const MAX_WORK: usize = 1 << 18;
+/// The most work one command may take: each text it runs counts its length in bytes, plus `TEXT_WORK` for following
+/// it. Substitutions and heredocs nested in one another are each read once per level, so nesting multiplies the
+/// texts. Past this, the command asks, like one too deep.
+pub(super) const MAX_WORK: usize = 1 << 20;
+pub(super) const TEXT_WORK: usize = 100;
 
 pub(super) fn changes(text: &str, dirs: &mut Dirs, depth: usize, out: &mut Vec<Change>) {
-    let work = dirs.work.get() + text.len();
+    let work = dirs.work.get() + text.len() + TEXT_WORK;
     dirs.work.set(work);
     match (depth <= MAX_DEPTH && work <= MAX_WORK).then(|| parse(text)).flatten() {
         Some(cmds) => run(&cmds, dirs, depth, out),
@@ -319,30 +321,26 @@ pub(super) fn substitutions(s: &str) -> Vec<String> {
             _ => c.push(ch),
         }
     }
-    let mut out: Vec<String> = vec![];
-    let (mut i, mut total) = (0, 0);
+    let mut out = vec![];
+    let mut i = 0;
     while i < c.len() {
         if c[i] == '\\' {
             // `\`` and `\$(` are literal text.
             i += 2;
         } else if c[i] == '$' && c.get(i + 1) == Some(&'(') {
-            // To the end of the body: a `)` in a quote, a pattern or after a backslash can't end it early.
-            out.push(c[i + 2..].iter().collect());
-            total += c.len() - i - 2;
+            // Up to its `)`, read as the shell reads it (a `)` in a quote or after a backslash doesn't end it), or to
+            // the end of the body.
+            let end = lex(&mut Parse::default(), &c, i + 2, Some(')'));
+            let body = if end > i + 2 && c[end - 1] == ')' { &c[i + 2..end - 1] } else { &c[i + 2..end] };
+            out.push(body.iter().collect());
             i += 2;
         } else if c[i] == '`' {
             // Up to the next backtick that isn't escaped, unescaped as the shell does. Each backtick starts one, whatever
             // pairing the ones before it would make: a backtick in a quote or a comment inside `$(…)` is only text.
-            let body = backtick_body(&c, i + 1, false).0;
-            total += body.len();
-            out.push(body.into_iter().collect());
+            out.push(backtick_body(&c, i + 1, false).0.into_iter().collect());
             i += 1;
         } else {
             i += 1;
-        }
-        // Past `MAX_WORK` in all, `changes` asks anyway: the rest needn't be copied out.
-        if total > MAX_WORK {
-            break;
         }
     }
     out
