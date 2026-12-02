@@ -1308,6 +1308,8 @@ pub fn cancel_queued(state: &AppState, agent_id: &str, id: i64) -> Result<bool> 
     }
     state.db.mark_cancelled(agent_id, id)?;
     emit_message(state, agent_id, id)?;
+    // An answer taken back never reached the agent: its question is open again.
+    crate::ask::reopened(state, agent_id, id);
     emit_run(state, agent_id);
     Ok(true)
 }

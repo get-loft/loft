@@ -265,6 +265,12 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                               reason: nil, rule: "Bash(xcodebuild *)", status: "pending", createdAt: ago(4)),
         ]
         if self.grill { addGrill(now: now) }
+        // `-fixture-question`: the Orchestrator's last message is an `ask_user` question (spec #803).
+        if args.contains("-fixture-question") {
+            msgs["orch", default: []].append(m(22, "orch", "assistant", "text", "Publish these 3 tickets?", 2, meta: ["question": [
+                "options": .array([["label": "Publish", "recommended": true], ["label": "Change something", "recommended": false]]),
+                "answered": false]]))
+        }
         // `-fixture-grill-ended`: the interview is over and its end-of-planning card is in the chat
         // (`-fixture-setup-sent`: the web already sent its team setup message).
         if self.grill, grillEnded || args.contains("-fixture-grill-ended"), var s = grillState {
