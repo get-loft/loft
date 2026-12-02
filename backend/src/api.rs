@@ -124,7 +124,7 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     let Value::Object(mut body) = body else { return Err(bad("settings must be an object")) };
     let token = body.remove("github_token");
     // Checked before the merge, so a fraction or a negative number gets the field's own message, not serde's.
-    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused) {
+    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)) {
         return Err(bad(why));
     }
     // Keys a client leaves out keep their saved value, so a client can send only what it changed.
@@ -1304,6 +1304,20 @@ pub(crate) mod tests {
         assert_eq!(st.settings.get().build_output_days, 3);
         let Json(v) = put(serde_json::json!({ "build_output_days": 10 })).await.ok().unwrap();
         assert_eq!((v["settings"]["build_output_days"].as_u64(), st.settings.get().build_output_days), (Some(10), 10));
+    }
+
+    #[tokio::test]
+    async fn idle_clone_days_take_only_a_whole_number_from_1_to_365() {
+        use axum::{Json, extract::State};
+        let st = crate::tasks::tests::state();
+        let put = |body: serde_json::Value| super::put_settings(State(st.clone()), Json(body));
+        for bad in [serde_json::json!(0), serde_json::json!(366), serde_json::json!(2.5), serde_json::json!("7")] {
+            let err = put(serde_json::json!({ "idle_clone_days": bad })).await.unwrap_err();
+            assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "Idle clone days must be a whole number from 1 to 365"), "{bad}");
+        }
+        assert_eq!(st.settings.get().idle_clone_days, 7);
+        let Json(v) = put(serde_json::json!({ "idle_clone_days": 14 })).await.ok().unwrap();
+        assert_eq!((v["settings"]["idle_clone_days"].as_u64(), st.settings.get().idle_clone_days), (Some(14), 14));
     }
 
     #[tokio::test]

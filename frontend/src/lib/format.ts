@@ -74,10 +74,21 @@ export function shortToolName(name: string): string {
 /** The days Settings → Disk takes for how long build output stays untouched before the sweep removes it. */
 export const BUILD_OUTPUT_DAYS = { min: 1, max: 365, default: 3 };
 
+/** The days Settings → Disk takes for how long a clone stays untouched before the sweep deletes it, when git says it is safe. */
+export const IDLE_CLONE_DAYS = { min: 1, max: 365, default: 7 };
+
 /** Why a value typed for build output days can't be saved, or null when it can: a whole number in range. */
 export function buildOutputDaysError(days: number): string | null {
-  const { min, max } = BUILD_OUTPUT_DAYS;
-  return Number.isInteger(days) && days >= min && days <= max ? null : `Build output days must be a whole number from ${min} to ${max}`;
+  return daysError("Build output days", days, BUILD_OUTPUT_DAYS);
+}
+
+/** Why a value typed for idle clone days can't be saved, or null when it can, as for build output days. */
+export function idleCloneDaysError(days: number): string | null {
+  return daysError("Idle clone days", days, IDLE_CLONE_DAYS);
+}
+
+function daysError(what: string, days: number, { min, max }: { min: number; max: number }): string | null {
+  return Number.isInteger(days) && days >= min && days <= max ? null : `${what} must be a whole number from ${min} to ${max}`;
 }
 
 /** "1 day", "3 days". */

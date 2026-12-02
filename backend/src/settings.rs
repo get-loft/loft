@@ -50,6 +50,9 @@ pub struct Settings {
     /// Days after which the sweep removes build output no file in has changed ([`crate::sweep`]); within
     /// [`BUILD_OUTPUT_DAYS`].
     pub build_output_days: u32,
+    /// Days after which the sweep deletes a clone or worktree no file in has changed, when Check says it is safe
+    /// ([`crate::sweep`]); within [`BUILD_OUTPUT_DAYS`].
+    pub idle_clone_days: u32,
     /// Hosted, in an org: the highest risk of a colleague's hand-off that runs without asking ("none", "low",
     /// "medium" or "high"; org.rs). Riskier ones wait in Needs you.
     pub handoff_auto_approve: String,
@@ -99,6 +102,7 @@ impl Default for Settings {
             backup_dir: String::new(),
             idle_timeout_hours: 4,
             build_output_days: 3,
+            idle_clone_days: 7,
             handoff_auto_approve: "low".into(),
             voice: false,
         }
@@ -119,13 +123,22 @@ pub fn runnable(bin: &str) -> bool {
     crate::sys::find_tool(bin).is_some()
 }
 
-/// The days Settings → Disk accepts for `build_output_days`.
+/// The days Settings → Disk accepts for `build_output_days` and `idle_clone_days`.
 pub const BUILD_OUTPUT_DAYS: std::ops::RangeInclusive<u32> = 1..=365;
 
 /// Why a value for `build_output_days` is refused: anything but a whole number in [`BUILD_OUTPUT_DAYS`].
 pub fn build_output_days_refused(v: &serde_json::Value) -> Option<String> {
+    days_refused("Build output days", v)
+}
+
+/// Why a value for `idle_clone_days` is refused, as for [`build_output_days_refused`].
+pub fn idle_clone_days_refused(v: &serde_json::Value) -> Option<String> {
+    days_refused("Idle clone days", v)
+}
+
+fn days_refused(what: &str, v: &serde_json::Value) -> Option<String> {
     let ok = v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(|n| BUILD_OUTPUT_DAYS.contains(&n));
-    (!ok).then(|| format!("Build output days must be a whole number from {} to {}", BUILD_OUTPUT_DAYS.start(), BUILD_OUTPUT_DAYS.end()))
+    (!ok).then(|| format!("{what} must be a whole number from {} to {}", BUILD_OUTPUT_DAYS.start(), BUILD_OUTPUT_DAYS.end()))
 }
 
 /// Settings read once at startup; changing them asks for a restart.
@@ -183,7 +196,7 @@ impl Store {
         if s.idle_timeout_hours == 0 {
             bail!("Idle timeout must be at least 1 hour");
         }
-        if let Some(why) = build_output_days_refused(&s.build_output_days.into()) {
+        if let Some(why) = build_output_days_refused(&s.build_output_days.into()).or_else(|| idle_clone_days_refused(&s.idle_clone_days.into())) {
             bail!(why);
         }
         let tmp = self.path.with_extension("json.tmp");
@@ -396,6 +409,22 @@ mod tests {
             assert!(build_output_days_refused(&bad).is_some(), "{bad}");
         }
         assert!(build_output_days_refused(&serde_json::json!(365)).is_none());
+    }
+
+    #[test]
+    fn idle_clone_days_default_to_7_and_take_only_whole_numbers_from_1_to_365() {
+        let s = store(r#"{ "projects_dir": "PROJECTS" }"#);
+        assert_eq!(s.get().idle_clone_days, 7, "settings saved before it");
+        for bad in [0, 366] {
+            let mut b = s.get();
+            b.idle_clone_days = bad;
+            assert_eq!(s.save(b).unwrap_err().to_string(), "Idle clone days must be a whole number from 1 to 365", "{bad}");
+        }
+        let mut two = s.get();
+        two.idle_clone_days = 2;
+        s.save(two).unwrap();
+        assert_eq!(s.get().idle_clone_days, 2);
+        assert!(idle_clone_days_refused(&serde_json::json!(1.5)).is_some());
     }
 
     #[test]

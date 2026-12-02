@@ -33,6 +33,12 @@
 //! stray in `notes/` (`.xcresult`, `.logarchive`, `.ips`, `*.log`, `*.txt` over 10 MB) goes after `TEST_IDLE` too;
 //! Clean lists all of those ticked. Reports and images in `notes/` are never swept.
 //!
+//! A clone or worktree at the top of a workspace whose newest file is as old as Settings → Disk's clone days say (7 by
+//! default, `idle_clone_days`) goes whole when Check ([`crate::git_check`]), asked just before, says it is safe, as in
+//! Clean: anything uncommitted, unpushed, stashed or tagged only locally keeps it, with Check's reason in the log. Its
+//! agent clones the project again on its next ticket. Worktrees go first, so their base clone can follow in the same run.
+//! `notes/`, `uploads/` and `scratch/` entries aren't taken for clones.
+//!
 //! Spec mockups ([`crate::design`]) live outside the workspaces, in Loft's storage. The daily sweep removes the folder of
 //! every spec that is closed (or no Delivery names), and Clean all lists each folder, owned by no agent: ticked when
 //! its spec is closed, locked with the reason ("spec #40 in progress") while it is open, and checked again just
@@ -59,6 +65,12 @@ use crate::sys::Canonical;
 /// Build output whose newest file is this old goes in the sweep: Settings → Disk's days.
 pub fn idle(s: &crate::settings::Settings) -> Duration {
     Duration::from_secs(u64::from(s.build_output_days.max(1)) * 24 * 60 * 60)
+}
+
+/// A clone or worktree no file in has changed for this long goes in the sweep when Check says it is safe:
+/// Settings → Disk's days.
+pub fn clone_idle(s: &crate::settings::Settings) -> Duration {
+    Duration::from_secs(u64::from(s.idle_clone_days.max(1)) * 24 * 60 * 60)
 }
 
 /// `idle` in whole days, as the reasons say it: "1 day", "3 days".
@@ -551,12 +563,13 @@ pub async fn log(axum::extract::State(state): axum::extract::State<AppState>) ->
 static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Removes the build output untouched for Settings → Disk's days from every workspace but those of agents in a run,
-/// or just from `only`'s; without `only`, the mockups of closed specs too. At the end of a ticket (`ticket_end`), the
+/// or just from `only`'s, and the clones and worktrees untouched for its clone days that Check finds safe; without
+/// `only`, the mockups of closed specs too. At the end of a ticket (`ticket_end`), the
 /// Build cache of the agents whose role [`drops_build_cache`] goes too, whatever its age. With `what`, the run's log is
 /// the one Settings shows, live and saved; without, it is only returned.
 pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str>, ticket_end: bool) -> Log {
     let _one = RUNNING.lock().await;
-    let idle = idle(&state.settings.get());
+    let (idle, clone_idle) = (idle(&state.settings.get()), clone_idle(&state.settings.get()));
     let reviewers: Vec<String> = match ticket_end {
         true => state.db.list_agents().unwrap_or_default().into_iter().filter(|a| drops_build_cache(&a.role)).map(|a| a.id).collect(),
         false => vec![],
@@ -578,6 +591,9 @@ pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str
             repo.map_or(Ticket::Unknown, |r| rt.block_on(ticket(&st, &r, n)))
         };
         plan_scratch(storage, only.as_deref(), &busy, SystemTime::now(), &tickets, &git, &mut p);
+        plan_clones(storage, only.as_deref(), &busy, SystemTime::now(), clone_idle, &mut p);
+        let projects = projects(&st);
+        let clone_git = |id: &str, rel: &str| rt.block_on(crate::git_check::run(storage, id, rel, projects.get(id).map(Vec::as_slice).unwrap_or_default()));
         let what = what.unwrap_or_default();
         let mut log = Log { at: Some(Local::now()), what: what.into(), title: format!("{what}…"), running: true, skipped: p.skipped, ..Default::default() };
         let show = |log: &Log| {
@@ -587,7 +603,7 @@ pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str
         };
         show(&log);
         let root = storage.canonical().unwrap_or_default();
-        apply(&root, p.folders, &busy, &git, &mut log, &show);
+        apply(&root, p.folders, &busy, &git, &clone_git, &mut log, &show);
         for l in &leftovers {
             match &l.kept {
                 Some(why) => log.skipped.push(skip("", &format!("spec-mockups/{}", l.name), why)),
@@ -897,6 +913,42 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
             old(path, p);
         }
     }
+}
+
+/// Adds to `p` the clones and worktrees at the top of each workspace (or only `only`'s) whose newest file is `idle` old
+/// as of `now`, worktrees first so their base clone can follow in the same run; [`apply`] deletes each only when Check,
+/// asked just before, says it is safe. Workspaces of agents `busy` names, `notes/`, `uploads/` and `scratch/` are
+/// left: `scratch/` entries go by their own rules.
+fn plan_clones(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration, p: &mut Plan) {
+    let Ok(root) = storage.canonical() else { return };
+    for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+        let id = e.file_name().to_string_lossy().to_string();
+        if id.starts_with('.') || id.contains(char::is_control) || only.is_some_and(|o| o != id) || !e.file_type().is_ok_and(|t| t.is_dir()) || busy(&id) {
+            continue;
+        }
+        let mut found: Vec<(bool, String, PathBuf, SystemTime)> = vec![];
+        for (name, dir) in subdirs(&e.path()) {
+            let Ok(git) = dir.join(".git").symlink_metadata() else { continue };
+            if ["notes", "uploads", "scratch"].contains(&name.as_str()) {
+                continue;
+            }
+            let (_, changed) = measure(&dir);
+            if now.duration_since(changed).unwrap_or_default() >= idle {
+                found.push((git.is_dir(), name, dir, changed));
+            } else {
+                p.skipped.push(skip(&id, &name, &format!("younger than {}", days(idle))));
+            }
+        }
+        found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        for (_, name, dir, changed) in found {
+            folder(&root, &id, &name, dir, changed, p);
+        }
+    }
+}
+
+/// Whether a planned folder is a whole clone or worktree, which goes only when Check says it is safe.
+fn is_clone(f: &Folder) -> bool {
+    f.files.is_empty() && !f.rel.contains('/') && f.path.join(".git").symlink_metadata().is_ok()
 }
 
 /// The folders in `rel` inside one of agent `id`'s main clones, all unticked, biggest first.
@@ -1281,15 +1333,31 @@ fn quoted(path: &Path) -> String {
 }
 
 /// Removes the folders (or only their planned files) into `log`, showing it after each; an agent that started
-/// working keeps its, and a `scratch/` entry with git repos in it goes only when `git` (agent, entry), asked just
-/// before, still finds nothing to lose.
-fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, log: &mut Log, show: &dyn Fn(&Log)) {
+/// working keeps its, a `scratch/` entry with git repos in it goes only when `git` (agent, entry), asked just
+/// before, still finds nothing to lose, and a clone or worktree only when `clone_git` (agent, its name), Check asked
+/// just before, says it is safe.
+fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, clone_git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, log: &mut Log, show: &dyn Fn(&Log)) {
     for f in folders {
         let (error, bytes, done) = if !f.files.is_empty() {
             let (e, b) = trim(root, &f, busy);
             (e, b, "Trimmed old build files in".into())
         } else if busy(&f.agent) {
             (Some("agent started working".into()), 0, String::new())
+        } else if is_clone(&f) {
+            let c = clone_git(&f.agent, &f.rel);
+            if c.state != "safe" {
+                log.skipped.push(skip(&f.agent, &f.rel, &format!("kept: {}", c.lines.join(" · "))));
+                show(log);
+                continue;
+            }
+            if busy(&f.agent) {
+                (Some("agent started working".into()), 0, String::new())
+            } else {
+                // Measured now: the build output in it may have gone earlier in this run.
+                let bytes = du(&f.path).0;
+                let (e, b) = removed(remove(root, &f.path), &f.path, bytes);
+                (e, b, String::new())
+            }
         } else if let Some(why) = scratch_kept(&f.agent, &f.path, git) {
             log.skipped.push(skip(&f.agent, &f.rel, &why));
             show(log);
@@ -1901,8 +1969,13 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let p = untracked(rt.handle(), plan(storage, only, busy, now, idle, cache));
         let mut log = Log { skipped: p.skipped, ..Default::default() };
-        apply(&storage.canonical().unwrap(), p.folders, busy, &no_git, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, busy, &no_git, &no_clone, &mut log, &|_| {});
         log
+    }
+
+    /// Check, for a sweep that plans no whole clone.
+    fn no_clone(id: &str, rel: &str) -> crate::git_check::GitCheck {
+        unreachable!("no check of the clone {id}/{rel}")
     }
 
     /// The git check for a sweep with no `scratch/` entry holding repos.
@@ -2794,7 +2867,7 @@ mod tests {
         let p = deps_plan(&storage);
         fs::remove_file(deps.join("a.o")).unwrap();
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders.clone(), &|_| false, &no_git, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders.clone(), &|_| false, &no_git, &no_clone, &mut log, &|_| {});
         assert_eq!((log.removed, log.failed, log.lines[0].bytes > 0), (1, 0, true), "{:?}", log.lines);
 
         let deps = deps_by_age(&storage.join("a"));
@@ -2806,7 +2879,7 @@ mod tests {
             asked.get() > 1
         };
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &busy, &no_git, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &busy, &no_git, &no_clone, &mut log, &|_| {});
         assert!(!deps.join("a.o").exists() && deps.join("b.o").exists());
         assert_eq!(log.lines[0].error.as_deref(), Some("agent started working"));
         assert_eq!(log.freed_bytes, fs::metadata(deps.join("b.o")).unwrap().blocks() * 512, "the first file's freed bytes count");
@@ -3163,7 +3236,7 @@ mod tests {
         }
         commit_in(&demo, "a.txt");
         let mut log = Log::default();
-        apply(&st.cfg.storage_dir.canonical().unwrap(), p.folders, &|_| false, &git_check, &mut log, &|_| {});
+        apply(&st.cfg.storage_dir.canonical().unwrap(), p.folders, &|_| false, &git_check, &no_clone, &mut log, &|_| {});
         assert_eq!(log.skipped, [skip(&a.id, "scratch/412", "kept: projects/demo: Can't check: remote origin can't be reached")]);
         assert_eq!(removed_rels(&log), ["scratch/deep", "scratch/no-remote", "scratch/plain", "scratch/pushed"]);
         assert!(demo.join("a.txt").exists());
@@ -3508,6 +3581,86 @@ mod tests {
         file(&dir.join(f));
         git(dir, &["add", f]);
         git(dir, &["commit", "-q", "-m", f]);
+    }
+
+    const WEEK_AND_A_DAY: Duration = Duration::from_secs(8 * 24 * 60 * 60);
+
+    // The GitHub remote is a local folder named like its url (`/…/github.com/octo/r.git`): a Unix path.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_clone_and_its_worktree_with_everything_on_github_go_with_the_sweep() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let remote = temp().join("github.com/octo/sweepidle.git");
+        git(remote.parent().unwrap(), &["clone", "-q", "--bare", origin.to_str().unwrap(), "sweepidle.git"]);
+        crate::git_check::FAKE_GITHUB.lock().unwrap().push(("octo/sweepidle".into(), Some(remote.clone())));
+        let loft = pushed_clone(&ws, &remote, "loft");
+        // A branch whose pull request was merged and its branch deleted: only GitHub can tell it is pushed.
+        git(&loft, &["switch", "-q", "-c", "feat"]);
+        commit_in(&loft, "f.txt");
+        git(&loft, &["push", "-q", "origin", "feat:refs/pull/1/head"]);
+        git(&loft, &["switch", "-q", "main"]);
+        git(&loft, &["worktree", "add", "-q", "--detach", "../wt", "main"]);
+        file(&ws.join("notes/report.md"));
+        age_by(&ws, WEEK_AND_A_DAY);
+
+        let l = run(&st, Some("Daily sweep"), Some(&a.id), false).await;
+        assert_eq!(removed_rels(&l), ["loft", "wt"], "{:?}", l.skipped);
+        assert_eq!(l.lines.iter().map(|x| x.rel.as_str()).collect::<Vec<_>>(), ["wt", "loft"], "the worktree first, so its base clone can follow");
+        assert!(l.lines.iter().all(|x| x.bytes > 0 && x.command.starts_with("rm -rf ")), "{:?}", l.lines);
+        assert!(!loft.exists() && !ws.join("wt").exists());
+        assert!(ws.join("notes/report.md").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_clone_with_work_to_lose_stays_with_check_s_reason() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let committed = pushed_clone(&ws, &origin, "committed");
+        commit_in(&committed, "b.txt");
+        let changed = pushed_clone(&ws, &origin, "changed");
+        file(&changed.join("new.txt"));
+        let stashed = pushed_clone(&ws, &origin, "stashed");
+        fs::write(stashed.join("a.txt"), "changed").unwrap();
+        git(&stashed, &["stash", "-q"]);
+        let tagged = pushed_clone(&ws, &origin, "tagged");
+        git(&tagged, &["tag", "v1"]);
+        let safe = pushed_clone(&ws, &origin, "safe");
+        age_by(&ws, WEEK_AND_A_DAY);
+
+        let l = run(&st, None, Some(&a.id), false).await;
+        assert_eq!(removed_rels(&l), ["safe"], "{:?}", l.skipped);
+        assert!(!safe.exists());
+        for (rel, why) in [("committed", "1 commit not pushed (main)"), ("changed", "Uncommitted changes (1 file)"), ("stashed", "Stashed changes"), ("tagged", "1 tag not pushed (v1)")] {
+            assert!(l.skipped.contains(&skip(&a.id, rel, &format!("kept: {why}"))), "{rel}: {:?}", l.skipped);
+            assert!(ws.join(rel).join("a.txt").exists(), "{rel}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clone_within_settings_days_or_of_a_working_agent_stays() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let loft = pushed_clone(&ws, &origin, "loft");
+        age_by(&ws, Duration::from_secs(2 * 24 * 60 * 60));
+        assert_eq!(clone_idle(&st.settings.get()), Duration::from_secs(7 * 24 * 60 * 60), "7 days with nothing saved");
+
+        let l = run(&st, None, Some(&a.id), false).await;
+        assert!(l.lines.is_empty(), "{:?}", l.lines);
+        assert!(l.skipped.contains(&skip(&a.id, "loft", "younger than 7 days")), "{:?}", l.skipped);
+
+        let mut s = st.settings.get();
+        s.idle_clone_days = 1;
+        st.settings.save(s).unwrap();
+        st.rt.lock().unwrap().running.insert(a.id.clone(), Default::default());
+        let l = run(&st, None, Some(&a.id), false).await;
+        assert!(l.lines.is_empty(), "{:?}", l.lines);
+        assert!(l.skipped.contains(&skip(&a.id, "", "agent is working")), "{:?}", l.skipped);
+        assert!(loft.join("a.txt").exists());
+
+        st.rt.lock().unwrap().running.remove(&a.id);
+        let l = run(&st, None, Some(&a.id), false).await;
+        assert_eq!(removed_rels(&l), ["loft"], "{:?}", l.skipped);
     }
 
     #[tokio::test(flavor = "multi_thread")]

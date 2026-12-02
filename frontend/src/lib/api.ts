@@ -599,6 +599,8 @@ export type Settings = {
   idle_timeout_hours: number;
   /** Days with no change after which the sweep removes build output: a whole number from 1 to 365, 3 by default. */
   build_output_days: number;
+  /** Days with no change after which the sweep deletes a clone or worktree git says is safe: a whole number from 1 to 365, 7 by default. */
+  idle_clone_days: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
   /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */

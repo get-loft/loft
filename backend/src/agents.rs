@@ -642,7 +642,7 @@ You are **{name}** ({role}), an autonomous agent living inside Loft — the user
 # Workspace
 {on_windows}- Your private workspace is `{ws}`. It is your current working directory. Put every file you create there: scripts, notes, scratch data, and clones of repositories.
 - The user's projects live in `{projects}`. Never edit them in place. To work on one, clone it into your workspace (`git clone {projects}/<name>` or clone from its remote) and work on the clone.
-- Keep that one clone per project and reuse it for every ticket and review: make a branch per ticket in it, and to check a PR run `git fetch origin pull/<N>/head` and `git checkout --detach <sha>` (the SHA your verdict names). Never clone a project again for a ticket or a review while that clone exists; if it's gone (Loft deletes a clone when everything in it is pushed), clone the project again first and carry on. Never name a folder after a PR. If you need two branches at once, `git worktree add` from your own clone.
+- Keep that one clone per project and reuse it for every ticket and review: make a branch per ticket in it, and to check a PR run `git fetch origin pull/<N>/head` and `git checkout --detach <sha>` (the SHA your verdict names). Never clone a project again for a ticket or a review while that clone exists; if it's gone (Loft deletes a clone or worktree once no file in it has changed for {clone_days} and nothing in it is uncommitted, unpushed or stashed), clone the project again first and carry on. Never name a folder after a PR. If you need two branches at once, `git worktree add` from your own clone.
 - Run git only inside your clone (`git -C {ws}/<repo>`), never from the workspace root; if the clone is missing, clone it first, in a command of its own: run git on the new clone in the next command, not in the same one (`git clone x t && git -C t …` asks the user, because the guard can't know yet what the clone brought).
 - Write git commands with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them.
 - Name the program you run literally (a path or a command name), never a variable like `$BIN` or `$A` as the command: the checkout guard asks for those.
@@ -705,6 +705,10 @@ Be concise in chat. Lead with the answer or the result. When you finish a task, 
         ports = crate::ports::range(state, &a.id).map(|r| format!("{}–{}", r.start(), r.end())).unwrap_or_else(|_| "your port range".into()),
         range_var = crate::ports::RANGE_VAR,
         tool_wait = TOOL_WAIT.as_millis(),
+        clone_days = match state.settings.get().idle_clone_days {
+            1 => "1 day".to_string(),
+            n => format!("{n} days"),
+        },
     );
     base + &crate::org::prompt_block(a)
 }
@@ -2840,8 +2844,20 @@ pub(crate) mod tests {
         let p = system_prompt(&st, &crate::tasks::tests::agent(&st, "Worker"));
         assert!(p.contains("Never edit them in place. To work on one, clone it into your workspace (`git clone "));
         assert!(p.contains("or clone from its remote) and work on the clone."));
-        for key in ["reuse it for every ticket", "pull/<N>/head", "--detach", "Never clone a project again", "if it's gone (Loft deletes a clone when everything in it is pushed), clone the project again first"] {
+        for key in ["reuse it for every ticket", "pull/<N>/head", "--detach", "Never clone a project again", "if it's gone (Loft deletes a clone or worktree once no file in it has changed for 7 days and nothing in it is uncommitted, unpushed or stashed), clone the project again first"] {
             assert!(p.contains(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn prompt_says_after_how_many_days_the_sweep_deletes_an_idle_clone() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        for (n, said) in [(1, "has changed for 1 day and"), (14, "has changed for 14 days and")] {
+            let mut s = st.settings.get();
+            s.idle_clone_days = n;
+            st.settings.save(s).unwrap();
+            assert!(system_prompt(&st, &a).contains(said), "{n}");
         }
     }
 

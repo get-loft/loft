@@ -229,7 +229,7 @@ The part of build output that only speeds up the next build of the same tree, su
 _Avoid_: Incremental (alone), temp build
 
 **Sweep**:
-Loft's automatic cleanup of workspaces: it deletes build output and expired `scratch/` and test output under fixed rules, and never touches an agent that is in a run.
+Loft's automatic cleanup of workspaces: it deletes build output, expired `scratch/` and test output, and idle clones the Check says are safe, under fixed rules, and never touches an agent that is in a run.
 _Avoid_: Garbage collection, auto-clean
 
 **Clean**:
