@@ -642,12 +642,25 @@ async fn clear_closed_blockers(state: &AppState, repo: &str) {
     }
 }
 
-/// Stalls each running Delivery of `repo` with a ticket waiting on `blocker`, which Loft can't read any more.
+/// Stalls each running Delivery of `repo` with a ticket waiting on `blocker`, which Loft can't read any more. A
+/// ticket in another repo that is `blocker` itself says so, and stalls the Delivery once nothing else is left to
+/// build: Loft can't tell when it closes.
 fn stall_on_lost_blocker(state: &AppState, repo: &str, blocker: &str) {
     for d in state.db.deliveries(repo, true).unwrap_or_default() {
         let waiting: Vec<i64> = d.tickets.iter().filter(|t| t.state != "closed" && t.waiting_on.iter().any(|w| w.eq_ignore_ascii_case(blocker))).map(|t| t.number).collect();
         if !waiting.is_empty() {
             stall(state, &d, "blocker_gone", waiting, None, None);
+            continue;
+        }
+        let Some((r, n)) = parse_blocker(blocker) else { continue };
+        let lost = |t: &DeliveryTicket| t.state == "elsewhere" && t.number == n && t.repo.eq_ignore_ascii_case(r);
+        if d.local || !d.tickets.iter().any(lost) {
+            continue;
+        }
+        let why = format!("{} Loft can't read it now (deleted, or no access), so it can't tell when it closes: restore its access, or take it off the spec.", elsewhere_in(r, n, &d.repo));
+        let Some(d) = update(state, &d.repo, d.spec, |d| d.tickets.iter_mut().filter(|t| lost(t)).for_each(|t| t.skipped = why.clone())) else { continue };
+        if d.state == "running" && d.tickets.iter().all(|t| matches!(t.state.as_str(), "closed" | "elsewhere")) {
+            stall(state, &d, "elsewhere_gone", vec![], None, None);
         }
     }
 }
@@ -912,6 +925,7 @@ fn stall_why_fixed(reason: &str) -> &'static str {
         "restart" => "its run was lost when Loft restarted",
         "wait_gone" => "a ticket waited on an issue or agent that is gone (deleted, or Loft can no longer read it): tell its Dev what to do, then Resume",
         "blocker_gone" => "a ticket waits on an issue in another spec or repo that is gone or that Loft can no longer read: restore access to it, then Resume",
+        "elsewhere_gone" => "a ticket in another repo is gone or Loft can no longer read it, so Loft can't tell when it closes: restore access to it, or take it off the spec, then Resume",
         "ci_missing" => "its submitted commits aren't on its branch on GitHub, so Loft can't follow its CI: push them, then Resume",
         "billing" => "GitHub Actions is blocked by billing (a failed payment or the spending limit): fix it on GitHub, then Resume, and Loft re-runs the failed jobs",
         "infra" => "its CI failed twice for GitHub's infrastructure, not the code: check GitHub Actions, then Resume, and Loft re-runs the failed jobs",

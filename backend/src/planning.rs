@@ -5572,6 +5572,33 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_ticket_in_another_repo_loft_cant_read_says_so_and_stalls_once_nothing_else_is_left() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/spec-lost";
+        planner_on(&st, "spec-lost", Some("git@github.com:octo/spec-lost.git"));
+        spec_pr_on(&fake, slug);
+        busy(&st, "Builder", "spec-lost", "dev");
+        let mut gone = gh_ticket("octo/private", 42, "open", "x");
+        gone["repository_url"] = json!(format!("{}/repos/octo/private", crate::github::api_base()));
+        let spec = spec_40_on(&st, &fake, "spec-lost", slug, json!([gh_ticket(slug, 41, "open", "x"), gone]));
+        crate::delivery::start_from_issue(State(st.clone()), Path(spec.id.clone())).await.unwrap();
+        fake.route("GET", "/repos/octo/private/issues/42", 404, json!({ "message": "Not Found" }));
+
+        // #41 is still being built: the ticket says why it can't close, and the Delivery runs on.
+        crate::delivery::retry(&st, slug).await;
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert_eq!(d.state, "running");
+        assert_eq!((d.tickets[1].state.as_str(), d.tickets[1].skipped.as_str()), ("elsewhere", "octo/private#42 is in octo/private, not the spec's repo octo/spec-lost: a Delivery builds tickets in its spec's repo only. Build it with its own PR there, or move it, then close it. Loft can't read it now (deleted, or no access), so it can't tell when it closes: restore its access, or take it off the spec."));
+
+        // Once #41 is done it's all that's left: the Delivery stalls and says why.
+        crate::delivery::ticket_closed(&st, slug, 41);
+        crate::delivery::retry(&st, slug).await;
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert_eq!((d.state.as_str(), d.stall_reason.as_str()), ("stalled", "elsewhere_gone"));
+    }
+
+    #[tokio::test]
     async fn start_delivery_on_a_spec_ignores_fork_prs() {
         let st = state();
         let fake = own_fake(&st);

@@ -171,7 +171,6 @@ pub struct Delivery {
 }
 
 impl Delivery {
-    /// Ticket #n of the record.
     /// Ticket #n: on GitHub, the one in the spec's own repo (a ticket in another repo can have the same number).
     pub fn ticket(&self, n: i64) -> Option<&DeliveryTicket> {
         self.tickets.iter().find(|t| t.number == n && (self.local || t.repo.is_empty()))
