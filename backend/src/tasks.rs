@@ -967,10 +967,20 @@ pub fn link(id: &str) -> String {
     format!("/issues/{id}")
 }
 
-/// The Loft issue id in `id`: the id itself, or its link (`/issues/<id>`, or a full Loft URL ending in it).
-fn id_of(id: &str) -> &str {
-    let id = id.split(['?', '#']).next().unwrap_or(id).trim_end_matches('/');
-    id.rsplit_once("/issues/").map_or(id, |(_, id)| id)
+/// The Loft issue id in `id`: the id itself, or its link, a path that is exactly `/issues/<id>` (relative or on any
+/// host). A GitHub issue's (`owner/repo/issues/5`) is no Loft issue's: it stays as it is and finds none. Lowercase,
+/// as Loft stores its ids (UUIDs) and as the web and iOS match them.
+fn id_of(id: &str) -> String {
+    let id = id.trim();
+    let path = match id.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") => rest.find('/').map_or("", |i| &rest[i..]),
+        _ => id,
+    };
+    let path = path.split(['?', '#']).next().unwrap_or(path).trim_end_matches('/');
+    match path.strip_prefix("/issues/") {
+        Some(x) if !x.is_empty() && !x.contains('/') => x.to_lowercase(),
+        _ => id.to_lowercase(),
+    }
 }
 
 /// The issue tool a name means: itself, or the issue tool an old task name stands for.
@@ -1152,7 +1162,7 @@ pub fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value, find_age
             }
         })(),
         "get_issue" => (|| {
-            let t = state.db.get_task(id_of(&s("id"))).map_err(|e| e.to_string())?.ok_or("No task with that id. Call list_tasks.")?;
+            let t = state.db.get_task(&id_of(&s("id"))).map_err(|e| e.to_string())?.ok_or("No task with that id. Call list_tasks.")?;
             let mut out = vec![line(&t)];
             for (k, v) in [("Description", &t.description), ("Latest note", &t.note), ("Summary", &t.summary), ("Problem", &t.error)] {
                 if !v.trim().is_empty() {
@@ -1923,6 +1933,18 @@ pub(crate) mod tests {
             assert_eq!(mcp_call(&st, &me, "get_issue", &json!({ "id": l }), find).unwrap().unwrap(), by_id, "{l}");
         }
         assert!(mcp_call(&st, &me, "get_issue", &json!({ "id": "/issues/nope" }), find).unwrap().is_err());
+        assert_eq!(mcp_call(&st, &me, "get_issue", &json!({ "id": a.to_uppercase() }), find).unwrap().unwrap(), by_id, "ids match lowercase");
+    }
+
+    #[test]
+    fn only_a_path_that_is_exactly_issues_id_is_a_loft_issue_link() {
+        assert_eq!(id_of("/issues/abc"), "abc");
+        assert_eq!(id_of("https://loft.example:5173/issues/ABC/?tab=1"), "abc");
+        assert_eq!(id_of(" abc "), "abc");
+        // A GitHub issue's link isn't one: it stays as it is, so it finds no Loft issue "5".
+        for gh in ["owner/repo/issues/5", "https://github.com/owner/repo/issues/5", "/issues/5/comments"] {
+            assert_eq!(id_of(gh), gh, "{gh}");
+        }
     }
 
     #[test]
