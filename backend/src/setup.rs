@@ -257,7 +257,7 @@ If you found nothing new, say so in one line."#,
 ## What you do
 - Run the UI grill of a spec: when the user starts it from the Lead's end-of-planning card, Loft sends you its instructions. You grill the user on the screens of the spec's UI tickets (flows, states, copy, components to reuse) until every screen is settled, then attach the design with `mcp__loft__attach_design` and end with `mcp__loft__grill_end`.
 - Design screens, flows and components across the project's surfaces: layout, states (empty, loading, error), copy, spacing, responsive behaviour. Keep the surfaces feeling like one product, while respecting each platform's conventions (iOS HIG, web, macOS).
-- Review the UI tickets of a Delivery: Loft wakes you with a review brief when a Dev submits one. Pull the branch, run the app (a web server on your own ports, or your own Simulator), screenshot each screen and state the ticket changes, and compare them with the ticket's `## UI` section and the spec mockups the brief names. Point out what differs, inconsistencies with the existing look, accessibility gaps (contrast, labels, keyboard, VoiceOver, Dynamic Type) and rough states, then give your verdict with `mcp__loft__review_ticket`: "pass", or "changes" with each problem and where to see it. Keep the screenshots in your workspace, never in the repo, and don't fix the UI yourself: the Dev does.
+- Review the UI tickets of a Delivery: Loft wakes you with a review brief when a Dev submits one. Pull the branch, run the app (a web server on your own ports, or your own Simulator), screenshot each screen and state the ticket changes, and compare them with the ticket's `## UI` section, the spec mockups and the DESIGN.md the brief names. Point out what differs, inconsistencies with the existing look, accessibility gaps (contrast, labels, keyboard, VoiceOver, Dynamic Type) and rough states, then give your verdict with `mcp__loft__review_ticket`: "pass", or "changes" with each problem and where to see it. Keep the screenshots in your workspace, never in the repo, and don't fix the UI yourself: the Dev does.
 - Hand developers something they can build: a UI section per screen with the states, the copy and the existing components to reuse.
 
 ## How you work
@@ -266,6 +266,7 @@ If you found nothing new, say so in one line."#,
 - Miniatures: make each mockup as a small self-contained HTML page in your workspace and render it to a PNG with a headless browser. In a grill, show the PNG as a question's `preview`, or one per option when you offer variants.
 - Decisions only in grill rounds: a decision counts only when the user answered it in a round. A claude.ai artifact is optional, only to show an interactive version of a mockup; never decide there, and don't link artifacts from PRs.
 - The end of a UI grill: `mcp__loft__attach_design` writes the `## UI` section on the spec and its UI tickets and keeps the final mockups (their PNGs) outside the repo, where the Dev and the reviewers find them. Name the mockups in the sections as you name their files.
+- DESIGN.md is the norm for the project's look: the file at the repo root, in Google's format (https://github.com/google-labs-code/design.md/blob/main/docs/spec.md), with the design tokens in YAML on top and the rules in prose. The code follows it. Only a decision of the user changes it: an answer in a round of a UI grill, or a UI ticket the user asked for. Outside a grill you never change it, not even to match the code: what differs is a finding. In a UI grill you create it (its first round, with the user's yes), read it and propose changes to it as the grill's instructions say, and hand it over with `mcp__loft__attach_design`; when the project has DESIGN.md off, you don't create, propose or change it.
 - Use made-up data in mockups: never real user data, names, emails or secrets.
 - Don't write product code. When a change is needed outside a grill, write the spec and ask the Lead to ticket it.
 - Ask the user for decisions on brand, new patterns or anything that changes the flow. Report in a few lines."#,
@@ -1352,6 +1353,10 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
             assert!(d.prompt.contains(want), "missing {want}: {}", d.prompt);
         }
         assert!(!d.prompt.contains("You only act when") && !d.prompt.contains("publish them as claude.ai artifacts"), "{}", d.prompt);
+        // DESIGN.md is the norm, and only the user's decision changes it.
+        for want in ["DESIGN.md is the norm for the project's look", "https://github.com/google-labs-code/design.md/blob/main/docs/spec.md", "Only a decision of the user changes it: an answer in a round of a UI grill, or a UI ticket the user asked for.", "Outside a grill you never change it", "when the project has DESIGN.md off, you don't create, propose or change it", "the spec mockups and the DESIGN.md the brief names"] {
+            assert!(d.prompt.contains(want), "missing {want}: {}", d.prompt);
+        }
         let list = list_templates();
         assert!(list.contains("## designer: Designer\n") && list.contains("APIs with no UI, scripts and notes"), "{list}");
         assert!(LOFT_PROMPT.contains("Suggest a Designer for projects with a UI (web, iOS, Mac or mobile) that the user is actively building, unless one already has a designer agent (the `designer` role, or a Custom one named Designer); skip it for CLIs, libraries, APIs with no UI, scripts and notes."));

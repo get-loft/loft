@@ -3033,6 +3033,7 @@ pub(crate) mod tests {
         assert_eq!((s.repo.as_str(), s.id.as_str(), s.tickets[0].url.clone()), ("", spec.id.as_str(), format!("/issues/{}", screen.id)));
         let woken = st.rt.lock().unwrap().grill_queued.get(&d.id).cloned().unwrap_or_default();
         assert!(woken[0].contains("`mcp__loft__get_issue`") && woken[0].contains(&format!("\n- Screen: /issues/{}", screen.id)), "{}", woken[0]);
+        assert!(woken[0].contains("\nDESIGN.md: this plan is kept in Loft, with no repo, so this grill goes without one.\n"), "{}", woken[0]);
     }
 
     /// A file the Designer made in its workspace (relative path): a PNG named `name`.
@@ -9944,6 +9945,76 @@ pub(crate) mod tests {
         assert!(woken(&st, &dev)[0].contains(DEV_DESIGN_MD), "{:?}", woken(&st, &dev));
         let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
         assert!(crate::delivery::review_brief(&st, &d, d.ticket(41).unwrap(), "designer").await.contains(DESIGNER_DESIGN_MD));
+    }
+
+    // ---- The UI grill creates and uses the DESIGN.md (#582) ----
+
+    /// The Designer of `name`, busy so a wake is queued, and the UI grill it was woken with for spec 40.
+    async fn ui_grill_start(st: &AppState, fake: &Fake, name: &str) -> String {
+        let mut d = crate::tasks::tests::agent(st, "Iris");
+        (d.group, d.project, d.role) = (name.into(), name.into(), "designer".into());
+        st.db.save_agent(&d).unwrap();
+        st.rt.lock().unwrap().running.insert(d.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let mut screen = ticket("Screen", &[]);
+        screen["ui"] = json!(true);
+        let (lead, card, _) = planned_with(st, fake, name, vec![screen], |_, _| {}).await;
+        start_ui_grill(State(st.clone()), Path((lead.id.clone(), card.id)), axum::extract::Query(UiGrillQuery { entry: 0 })).await.unwrap();
+        let woken = st.rt.lock().unwrap().grill_queued.get(&d.id).cloned().unwrap_or_default();
+        assert_eq!(woken.len(), 1);
+        woken[0].clone()
+    }
+
+    #[tokio::test]
+    async fn the_ui_grill_start_says_where_the_design_md_is_or_that_the_project_turned_it_off() {
+        let (fake, st) = (fake_github(), state());
+        // On (the default): where to look, and the instructions that say what to do with it or without it.
+        let on = ui_grill_start(&st, &fake, "dm-start-on").await;
+        assert!(on.contains("\nDESIGN.md: on for dm-start-on. Look for it at the root of the spec branch `spec/40-rounds`, and follow DESIGN.md in your instructions, with the file or without it.\nThen look at the project's DESIGN.md, or its existing UI when it has none,"), "{on}");
+        assert!(!on.contains("turned DESIGN.md off"), "{on}");
+
+        // Off: the Designer is told not to create, propose or change it.
+        crate::project_settings::set(&st, "dm-start-off", "design_md", &json!("off"), None).unwrap();
+        let off = ui_grill_start(&st, &fake, "dm-start-off").await;
+        assert!(off.contains("\nDESIGN.md: off. dm-start-off turned DESIGN.md off in its Project settings: don't create, propose or change the file, and don't pass `design_md` to `mcp__loft__attach_design`. A DESIGN.md already at the root of the spec branch `spec/40-rounds` is still a fact: read it.\n"), "{off}");
+        assert!(!off.contains("DESIGN.md: on"), "{off}");
+    }
+
+    #[test]
+    fn the_ui_grill_instructions_cover_the_design_md() {
+        let brief = crate::grill::UI_BRIEF;
+        // The format in short, and the link to Google's spec.
+        for want in [
+            "https://github.com/google-labs-code/design.md/blob/main/docs/spec.md",
+            "under `name`, `colors`, `typography`, `rounded`, `spacing` and `components`",
+            "Overview, Colors, Typography, Layout, Elevation & Depth, Shapes, Motion & Micro-interaction, Voice & Content Strategy, Components, Do's and Don'ts",
+            "A value refers to a token as `{group.name}` (`{colors.primary}`)",
+        ] {
+            assert!(brief.contains(want), "missing {want}");
+        }
+        // Each case: in the repo, extracted from the UI, no UI yet, a no, and off.
+        for want in [
+            "- The file is in the repo: read it as a fact instead of re-reading the whole UI, and draw every mockup with its tokens and components. Before adding or changing a token or a component, ask in a round",
+            "- No file, and the project has UI in its code: extract the DESIGN.md from the existing UI",
+            "The first round asks the user to approve it, with a miniature of its catalogue (colours, type, buttons, cards) as the question's `preview`",
+            "- No file and no UI in the code yet: the first round offers 2 or 3 visual directions",
+            "- A no to the file: turn the project's DESIGN.md off with `mcp__loft__set_project_setting` (`design_md` `off`), don't ask again, and go on with the grill without the file.",
+            "- Off (Loft's start message says so): don't create, propose or change the file, and never pass `design_md`.",
+        ] {
+            assert!(brief.contains(want), "missing {want}");
+        }
+        // The end hands it over, and the sections name tokens and components and list what's open.
+        for want in [
+            "and the DESIGN.md as `design_md` when the grill created or changed it",
+            "Each section names the tokens and components it uses as the DESIGN.md names them",
+            "ends with an **Open** list (“Em aberto” in Portuguese): what the grill didn't decide",
+        ] {
+            assert!(brief.contains(want), "missing {want}");
+        }
+        let tool = crate::design::mcp_tools().remove(0);
+        let about = tool["description"].as_str().unwrap();
+        assert!(about.contains("Each section names the tokens and components it uses as the project's DESIGN.md names them, and ends with an Open list (“Em aberto” in Portuguese)"), "{about}");
+        let spec = tool["inputSchema"]["properties"]["spec"]["description"].as_str().unwrap();
+        assert!(spec.contains("Name the tokens and components as the project's DESIGN.md names them") && spec.contains("end with an Open list"), "{spec}");
     }
 
     // ---- Rounds of changes and CI grace (#464) ----
