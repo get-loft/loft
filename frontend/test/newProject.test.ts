@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  TRY_IDEAS, createError, defaultLead, fixName, formView, leadsOf, loadProjectDraft, nameProblem, projectPath, saveProjectDraft,
+  GUIDE_ID, TRY_IDEAS, createError, fixName, formView, leadsOf, loadProjectDraft, nameProblem, planners, projectPath, saveProjectDraft,
   type FormInput, type NameCheck,
 } from "../src/lib/newProject.ts";
 
@@ -30,18 +30,20 @@ test("Try chips are example sentences, not templates", () => {
   for (const t of TRY_IDEAS) assert.ok(t.idea.endsWith("."), t.label);
 });
 
-test("the Lead defaults to the last one talked to, else the first in team order", () => {
+test("Loft plans it first and by default, then the Leads in team order; Loft alone with no Lead", () => {
   const agents = [
     { id: "d", name: "Dev", role: "dev" },
     { id: "a", name: "A", role: "lead", group: "Acme" },
-    { id: "b", name: "B", role: "lead", group: "Beta" },
+    { id: "b", name: "B", role: "lead" },
   ];
-  const leads = leadsOf(agents);
-  assert.deepEqual(leads.map((l) => l.id), ["a", "b"]);
-  assert.equal(defaultLead(leads, "b"), "b");
-  assert.equal(defaultLead(leads, "d"), "a", "the last agent isn't a Lead");
-  assert.equal(defaultLead(leads, null), "a");
-  assert.equal(defaultLead([], "b"), null, "no Lead");
+  assert.deepEqual(leadsOf(agents).map((l) => l.id), ["a", "b"]);
+  assert.deepEqual(planners(agents), [
+    { id: GUIDE_ID, label: "Loft (sets up a new team)" },
+    { id: "a", label: "A · Acme" },
+    { id: "b", label: "B" },
+  ]);
+  assert.equal(GUIDE_ID, "loft", "the backend's LOFT_ID");
+  assert.deepEqual(planners([{ id: "d", name: "Dev", role: "dev" }]), [{ id: GUIDE_ID, label: "Loft (sets up a new team)" }]);
 });
 
 const ok = (name: string): NameCheck => ({ name, path: `~/projects/${name}`, problem: null });
