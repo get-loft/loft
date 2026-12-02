@@ -564,6 +564,17 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         }
     }
 
+    /// A few of Loft's own commands, worded as the backend's (commands.rs), so `/grill` and `/grill-ui` work from the
+    /// composer here.
+    public func commands(agentId: String) async throws -> [AgentCommand] {
+        try check()
+        return [
+            .init(name: "/clear", description: "Clear the conversation context and start fresh. Memory is kept.", tag: "loft"),
+            .init(name: "/grill", description: "Plan an idea: the agent grills you on it in rounds of questions, each with a recommendation. Add the topic after it.", tag: "loft"),
+            .init(name: "/grill-ui", description: "Decide a UI change: the agent grills you on its screens in rounds with mockups, and ends with a UI ticket. Add the topic after it, or #N for a spec or ticket not started yet.", tag: "loft"),
+        ]
+    }
+
     /// Like the backend's `/grill-ui`: typed in a Designer's chat, or in a team with none, it starts here (with a line and
     /// the button asking lofty for one in the second case); otherwise on the team's Designer, with a line linking there,
     /// or a line saying it's in another grill while one it started runs.

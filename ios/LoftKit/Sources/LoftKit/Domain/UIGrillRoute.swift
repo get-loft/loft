@@ -23,8 +23,15 @@ public struct UIGrillRoute: Codable, Hashable {
         self.setup = setup
     }
 
-    /// What the composer shows when `/grill-ui` is sent with no topic yet.
+    /// What the composer shows under the box while `/grill-ui` waits for its topic.
     public static let hint = "Add what to design, like the PR card, or #N for a spec or ticket not started yet, then send."
+
+    /// Whether `text` is `/grill-ui` picked from the menu (or sent alone) with no topic after it yet: the composer then
+    /// shows `hint` in place of its usual line.
+    public static func awaitsTopic(_ text: String) -> Bool {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        return parts.count == 1 && parts[0].lowercased() == "/grill-ui" && text.last?.isWhitespace == true
+    }
 
     /// What the line shows: its tone, the link to the Designer's (or, once the setup is sent, lofty's) chat, and the
     /// button while the setup isn't sent.
@@ -41,9 +48,9 @@ public struct UIGrillRoute: Codable, Hashable {
     public var view: View {
         if outcome == .noDesigner {
             let sent = setup?.sentAt != nil
-            return View(warn: true, link: sent ? setup.map { ($0.agentId, "Sent to lofty · open its chat") } : nil, offer: setup != nil && !sent)
+            return View(warn: true, link: sent ? setup.map { ($0.agentId, "Sent to lofty · Open its chat") } : nil, offer: setup != nil && !sent)
         }
-        return View(warn: outcome == .busy, link: agentId.map { ($0, "open \(agentName ?? "the Designer")'s chat") }, offer: false)
+        return View(warn: outcome == .busy, link: agentId.map { ($0, "Open \(agentName ?? "the Designer")'s chat") }, offer: false)
     }
 }
 

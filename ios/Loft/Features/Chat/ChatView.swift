@@ -806,14 +806,16 @@ extension ChatView {
     /// A command typed or picked from the "/" menu, sent: the composer is emptied once it ran, kept if it failed.
     /// `text` is what was sent: the composer has already emptied itself by then.
     fileprivate func runCommand(_ action: CommandQuery.Action, text: String) {
+        // `/grill-ui` sent alone waits for its topic: the composer keeps it and its line says what to add.
+        if case .grillUI(let topic) = action, topic.isEmpty { return draft = "/grill-ui " }
         draft = ""
         if action == .resume { return resuming = true }
         Task {
             // `/grill-ui`: the line it adds says where the UI grill went; refused while the Designer is in another
-            // grill, the text stays. With no topic, the hint says what to add after it.
+            // grill, the text stays.
             if case .grillUI(let topic) = action {
                 do { if try await store.startUIGrill(agentId: agentId, topic: topic) { draft = text } } catch {
-                    draft = topic.isEmpty ? "/grill-ui " : text
+                    draft = text
                     actionError = APIError.from(error)
                 }
                 return

@@ -53,6 +53,16 @@ final class AgentCommandsTests: XCTestCase {
         XCTAssertNil(CommandQuery.action(for: "/clear", commands: []), "no list yet: a plain message")
     }
 
+    /// `/grill-ui ` picked or sent alone: the composer's line says what to add, until a topic follows.
+    func testGrillUIWaitingForATopicShowsTheHint() {
+        XCTAssertTrue(UIGrillRoute.awaitsTopic("/grill-ui "))
+        XCTAssertTrue(UIGrillRoute.awaitsTopic(" /Grill-UI  "))
+        XCTAssertFalse(UIGrillRoute.awaitsTopic("/grill-ui"), "still typing the command: the menu is up")
+        XCTAssertFalse(UIGrillRoute.awaitsTopic("/grill-ui the PR card"))
+        XCTAssertFalse(UIGrillRoute.awaitsTopic("/grill "))
+        XCTAssertFalse(UIGrillRoute.awaitsTopic(""))
+    }
+
     func testLoopTakesAnIntervalAndAPrompt() {
         XCTAssertEqual(CommandQuery.parseLoop("10m check the deploy")?.interval, "10m")
         XCTAssertEqual(CommandQuery.parseLoop("2H go")?.prompt, "go")

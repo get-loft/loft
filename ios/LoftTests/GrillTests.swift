@@ -260,16 +260,16 @@ final class GrillDecodingTests: XCTestCase {
         }
         let started = try XCTUnwrap(try line(#"{"outcome": "started", "agent_id": "d1", "agent_name": "Iris", "topic": "the PR card"}"#).uiGrillRoute)
         XCTAssertEqual(started, UIGrillRoute(outcome: .started, agentId: "d1", agentName: "Iris", topic: "the PR card"))
-        XCTAssertEqual(started.view, .init(warn: false, link: ("d1", "open Iris's chat"), offer: false))
+        XCTAssertEqual(started.view, .init(warn: false, link: ("d1", "Open Iris's chat"), offer: false))
 
         let busy = try XCTUnwrap(try line(##"{"outcome": "busy", "agent_id": "d1", "agent_name": "Iris", "topic": "#40"}"##).uiGrillRoute)
-        XCTAssertEqual(busy.view, .init(warn: true, link: ("d1", "open Iris's chat"), offer: false))
+        XCTAssertEqual(busy.view, .init(warn: true, link: ("d1", "Open Iris's chat"), offer: false))
 
         let alone = try XCTUnwrap(try line(#"{"outcome": "no_designer", "topic": "the PR card", "setup": {"agent_id": "loft", "message": "Set up a Designer"}}"#).uiGrillRoute)
         XCTAssertEqual(alone.setup?.message, "Set up a Designer")
         XCTAssertEqual(alone.view, .init(warn: true, link: nil, offer: true), "the button, until it's sent")
         let sent = try XCTUnwrap(try line(#"{"outcome": "no_designer", "topic": "x", "setup": {"agent_id": "loft", "message": "m", "sent_at": "2026-12-02T10:01:00Z"}}"#).uiGrillRoute)
-        XCTAssertEqual(sent.view, .init(warn: true, link: ("loft", "Sent to lofty · open its chat"), offer: false))
+        XCTAssertEqual(sent.view, .init(warn: true, link: ("loft", "Sent to lofty · Open its chat"), offer: false))
 
         XCTAssertNil(try line(#"{"outcome": "elsewhere", "topic": "x"}"#).uiGrillRoute, "an outcome from a newer server is a plain notice")
         XCTAssertNil(try message(#"{"id": 1, "agent_id": "a", "role": "system", "kind": "notice", "created_at": "2026-12-02T10:00:00Z", "content": "Hi"}"#).uiGrillRoute)
@@ -761,7 +761,7 @@ final class GrillStoreTests: XCTestCase {
 
         try await store.sendTeamSetup(agentId: "orch", messageId: line.id)
         let sent = try XCTUnwrap(store.conversation("orch").first { $0.id == line.id })
-        XCTAssertEqual(sent.uiGrillRoute?.view, .init(warn: true, link: ("loft", "Sent to lofty · open its chat"), offer: false))
+        XCTAssertEqual(sent.uiGrillRoute?.view, .init(warn: true, link: ("loft", "Sent to lofty · Open its chat"), offer: false))
         try await store.sendTeamSetup(agentId: "orch", messageId: line.id)
         XCTAssertEqual(api.teamSetupsSent, 1, "a second tap sends nothing")
         store.deactivate()
