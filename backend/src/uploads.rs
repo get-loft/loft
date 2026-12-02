@@ -130,6 +130,10 @@ pub async fn upload(State(state): State<AppState>, Path(id): Path<String>, body:
 }
 
 pub async fn get(State(state): State<AppState>, Path((id, file)): Path<(String, String)>, req: Request) -> Response {
+    // A UUID only: `..` would leave the workspaces, and on Windows `\\host\share` would replace the path and open a share.
+    if !crate::api::is_plain_id(&id) {
+        return not_found().into_response();
+    }
     let Some(ty) = media_type(&file) else { return not_found().into_response() };
     let path = dir(&state, &id).join(&file);
     if !path.is_file() {

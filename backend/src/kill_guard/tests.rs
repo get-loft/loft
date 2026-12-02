@@ -364,16 +364,22 @@ fn during_an_update_s_build_the_hook_runs_the_set_aside_build() {
 }
 
 // A user's checkout and an agent's clone of it, as the Loft workspace sits inside the user's repo. Unix paths:
-// Windows reads `/nowhere` as a folder on the current drive (`D:\nowhere`), so the tests that compare the folders
-// found run on Unix only.
+// Windows reads `/nowhere` where Git Bash mounts it (`C:\Program Files\Git\nowhere`), so the tests that compare the
+// folders found run on Unix only.
 const USER: &str = "/nowhere/dev/loft";
 const STORAGE: &str = "/nowhere/dev/loft/agent-local-storage";
 const CLONE: &str = "/nowhere/dev/loft/agent-local-storage/abc/loft";
 
+/// Loft's ceiling, `STORAGE`, where the guard reads the commands' `/nowhere` paths: itself on Unix, under Git's folder on
+/// Windows.
+fn storage() -> PathBuf {
+    PathBuf::from(&*crate::sys::from_bash_path(STORAGE).expect("Git Bash's folder (tests on Windows need Git)"))
+}
+
 /// The folders the hook would ask Loft about, for `cmd` run in `cwd`, with Loft's ceiling at `STORAGE`.
 fn asks_all(cmd: &str, cwd: &str) -> Vec<PathBuf> {
     let input = json!({ "tool_name": "Bash", "cwd": cwd, "tool_input": { "command": cmd } }).to_string();
-    outside_changes(&input, &[PathBuf::from(STORAGE)]).into_iter().map(|c| c.folder).collect()
+    outside_changes(&input, &[storage()]).into_iter().map(|c| c.folder).collect()
 }
 
 #[cfg(unix)]
@@ -1835,7 +1841,7 @@ fn a_command_nested_past_the_depth_cap_asks_instead_of_hanging() {
     let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
     let start = std::time::Instant::now();
     let deep = format!("{}git -C {USER} reset --hard", "eval ".repeat(10_000));
-    assert_eq!(outside_changes(&input(&deep), &[PathBuf::from(STORAGE)]), vec![Change { folder: CLONE.into(), command: TOO_COMPLEX.into() }]);
+    assert_eq!(outside_changes(&input(&deep), &[storage()]), vec![Change { folder: CLONE.into(), command: TOO_COMPLEX.into() }]);
     assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
     assert_eq!(asks_all(&format!("{}git -C {USER} reset --hard", "eval ".repeat(MAX_DEPTH)), CLONE), vec![PathBuf::from(USER)]);
     assert!(asks_all(&format!("{}git status", "eval ".repeat(MAX_DEPTH)), CLONE).is_empty());
@@ -1846,7 +1852,7 @@ fn a_command_nested_past_the_depth_cap_asks_instead_of_hanging() {
 #[test]
 fn a_substitution_nested_past_the_depth_cap_asks_instead_of_crashing() {
     let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
-    let commands = |cmd: &str| outside_changes(&input(cmd), &[PathBuf::from(STORAGE)]).into_iter().map(|c| c.command).collect::<Vec<_>>();
+    let commands = |cmd: &str| outside_changes(&input(cmd), &[storage()]).into_iter().map(|c| c.command).collect::<Vec<_>>();
     for opener in ["$(", "\"$(", "'\"`$("] {
         assert_eq!(commands(&opener.repeat(50_000)), vec![TOO_COMPLEX], "{opener}");
     }
@@ -1862,7 +1868,7 @@ fn a_substitution_nested_past_the_depth_cap_asks_instead_of_crashing() {
 #[test]
 fn heredoc_substitutions_answer_quickly_however_many_or_nested() {
     let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
-    let commands = |cmd: &str| outside_changes(&input(cmd), &[PathBuf::from(STORAGE)]).into_iter().map(|c| c.command).collect::<Vec<_>>();
+    let commands = |cmd: &str| outside_changes(&input(cmd), &[storage()]).into_iter().map(|c| c.command).collect::<Vec<_>>();
     let start = std::time::Instant::now();
     let doc = format!("cat > notes.md <<EOF\n{}EOF", "- run `cargo test` and then `git status` to see $(date) result\n".repeat(1000));
     assert!(commands(&doc).is_empty());

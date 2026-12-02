@@ -973,13 +973,13 @@ pub(super) fn tilde_user(_path: &str) -> Option<String> {
     None
 }
 
-/// `path` from `cwd`, `~` and `$HOME` expanded, a Git Bash drive (`/c/...`) read as the drive on Windows, and `..`
-/// folded (after the links on the way are followed when `physical`). None when it holds another variable or a
-/// substitution.
+/// `path` from `cwd`, `~` and `$HOME` expanded, a Git Bash path (`/c/...`, `/tmp`) read where Git Bash mounts it on
+/// Windows, and `..` folded (after the links on the way are followed when `physical`). None when it holds another
+/// variable or a substitution, or is a Git Bash path Loft can't place (`/proc/self/cwd`).
 pub(super) fn resolve(cwd: &Path, path: &str, physical: bool) -> Option<PathBuf> {
     let home = || dirs::home_dir().map(|h| h.to_string_lossy().into_owned());
     let path = match path {
-        p if p.starts_with('/') => crate::sys::from_bash_path(p).into_owned(),
+        p if p.starts_with('/') => crate::sys::from_bash_path(p)?.into_owned(),
         p if p == "~" || p.starts_with("~/") => format!("{}{}", home()?, &p[1..]),
         p if p.starts_with("$HOME") => format!("{}{}", home()?, &p[5..]),
         p if p.starts_with("${HOME}") => format!("{}{}", home()?, &p[7..]),

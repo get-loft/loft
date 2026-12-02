@@ -110,7 +110,11 @@ fn outside_changes(input: &str, ceiling: &[PathBuf]) -> Vec<Change> {
     let Ok(v) = serde_json::from_str::<Value>(input) else { return vec![] };
     let Some(command) = v["tool_input"]["command"].as_str() else { return vec![] };
     // On Windows the folder may come in Git Bash's form (`/c/Users/me`).
-    let Some(cwd) = v["cwd"].as_str().map(|c| PathBuf::from(&*crate::sys::from_bash_path(c))).or_else(|| std::env::current_dir().ok()) else { return vec![] };
+    let cwd = match v["cwd"].as_str() {
+        Some(c) => crate::sys::from_bash_path(c).map(|c| PathBuf::from(&*c)),
+        None => std::env::current_dir().ok(),
+    };
+    let Some(cwd) = cwd else { return vec![] };
     // Loft's ceiling is the storage folder.
     let storage = ceiling.first().map(|c| real(c.clone())).unwrap_or_default();
     // A command too deep for Loft to check asks wherever it runs, even from an agent's own workspace.

@@ -237,6 +237,11 @@ fn tool_error(t: impl Into<String>) -> Value {
 
 pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) -> Value {
     if let Ok(Some(me)) = state.db.get_agent(agent_id) {
+        if crate::org::waits_for_member(crate::org::on(), &me, name)
+            && let Err(e) = crate::org::member_approves(state, &me, name, &args).await
+        {
+            return tool_error(e);
+        }
         if let Some(r) = crate::org::mcp_call(state, &me, name, &args).await {
             return match r {
                 Ok(t) => text(t),
