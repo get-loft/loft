@@ -70,6 +70,10 @@ pub struct Delivery {
     /// While stalled: the brake that held the Lead's resume back (shown in Needs you), empty when none did.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub brake: String,
+    /// When Loft last resumed it on its own after a restart (RFC 3339), empty if never: a `restart` stall
+    /// soon after stays stalled for the user, so a crash loop doesn't resume forever.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auto_resumed_at: String,
     /// When Loft marked its spec PR ready, or set a plan kept in Loft to ready (RFC 3339): the Delivery done
     /// item and the planner's wake, once. Empty before.
     #[serde(default)]
@@ -1921,6 +1925,7 @@ impl Db {
                 stall_ask: None,
                 lead_resumes: vec![],
                 brake: String::new(),
+                auto_resumed_at: String::new(),
                 done_at: String::new(),
                 ready_retry: has(&retry),
                 tickets,

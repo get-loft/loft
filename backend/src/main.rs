@@ -314,13 +314,18 @@ async fn serve() -> anyhow::Result<()> {
     // The cache that filled while sccache was on by default isn't trusted (#757).
     sccache::reset_once(state.settings.dir()).await;
     // Before any run starts: the runs Deliveries were waiting on were lost with the last process.
-    delivery::stall_lost_runs(&state);
+    let lost = delivery::stall_lost_runs(&state);
     tokio::spawn(agents::scheduler(state.clone()));
     tokio::spawn(loops::scheduler(state.clone()));
     tokio::spawn(prs::poller(state.clone()));
     tokio::spawn(github_inbox::poller(state.clone()));
     tokio::spawn(prs::backfill(state.clone()));
     tokio::spawn(delivery::track_open_prs(state.clone()));
+    // Agents can run now: the Deliveries the restart stalled carry on, as the user's Resume would.
+    tokio::spawn({
+        let state = state.clone();
+        async move { delivery::resume_after_restart(&state, lost).await }
+    });
     tokio::spawn(agents::backfill_context(state.clone()));
     tokio::spawn(updater::clear_set_aside());
     // Hosted machines get new versions from the control plane, never by pulling and building on the machine.

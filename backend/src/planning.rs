@@ -3621,6 +3621,46 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_restart_resumes_the_delivery_on_its_own_once_and_a_second_restart_soon_after_stays_stalled() {
+        let (fake, st) = (fake_github(), state());
+        let slug = "octo/dl-auto-resume";
+        let (a, m) = planned(&st, &fake, "dl-auto-resume", vec![ticket("Store", &[]), ticket("API", &[])]).await;
+        let lead = busy(&st, "Lofty", "dl-auto-resume", "lead");
+        let first = busy(&st, "First", "dl-auto-resume", "dev");
+        press(&st, &a, &m).await.unwrap();
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "First" })).await.unwrap();
+        let lead_wakes = woken(&st, &lead).len();
+        let stalled = |st: &AppState| crate::needs_you::snapshot(st).unwrap()["items"].as_array().unwrap().iter().any(|i| i["type"] == "delivery_stalled");
+
+        // The restart: the stall is quiet (nothing to push, no Lead wake), and Loft resumes it itself.
+        let lost = crate::delivery::stall_lost_runs(&st);
+        assert_eq!(lost, [(slug.to_string(), 40)]);
+        assert_eq!(delivery(&st, slug).stall_reason, "restart");
+        assert!(st.rt.lock().unwrap().news_at_start.is_empty(), "no push for a stall Loft resumes");
+        assert_eq!(woken(&st, &lead).len(), lead_wakes, "the Lead isn't told of a stall Loft resumes");
+        crate::delivery::resume_after_restart(&st, lost).await;
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.stall_reason.as_str()), ("running", ""));
+        assert!(!d.auto_resumed_at.is_empty());
+        assert!(!stalled(&st));
+        let w = woken(&st, &first);
+        assert!(w.last().is_some_and(|p| p.contains("build ticket #41") && p.contains("This is a resume")), "{w:?}");
+
+        // Another restart within 10 minutes: it stays stalled for the user, pushed, and the Lead is told.
+        assert!(crate::delivery::stall_lost_runs(&st).is_empty());
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.stall_reason.as_str()), ("stalled", "restart"));
+        assert!(stalled(&st));
+        assert!(st.rt.lock().unwrap().news_at_start.contains(&crate::delivery::stalled_item_id(&d)));
+        assert!(woken(&st, &lead).last().is_some_and(|p| p.contains("The Delivery stalled")));
+
+        // Its Resume clears it; a restart later than 10 minutes after the automatic resume is resumed on its own again.
+        crate::delivery::resume(&st, slug, 40).await.unwrap();
+        crate::delivery::update(&st, slug, 40, |d| d.auto_resumed_at = (chrono::Utc::now() - chrono::Duration::minutes(11)).to_rfc3339());
+        assert_eq!(crate::delivery::stall_lost_runs(&st), [(slug.to_string(), 40)]);
+    }
+
+    #[tokio::test]
     async fn assign_ticket_refuses_a_delivery_with_no_project() {
         let (fake, st) = (fake_github(), state());
         let slug = "octo/dl-no-project";
@@ -6825,7 +6865,11 @@ pub(crate) mod tests {
             lead_may_resume(&st, &name, true).await;
             run_starts(&st, &dev);
             match reason {
-                "restart" => crate::delivery::stall_lost_runs(&st),
+                // Soon after Loft's own resume: it stays stalled, for the Lead.
+                "restart" => {
+                    crate::delivery::update(&st, &slug, 40, |d| d.auto_resumed_at = crate::db::now());
+                    crate::delivery::stall_lost_runs(&st);
+                }
                 _ => crate::delivery::run_ended_with(&st, &dev.id, error).await,
             }
             let d = delivery(&st, &slug);
@@ -7331,7 +7375,9 @@ pub(crate) mod tests {
         save(120, "final_review", vec![t(121, "closed")]);
         crate::delivery::update(&st, slug, 120, |d| d.ready_retry = true);
 
-        crate::delivery::stall_lost_runs(&st);
+        let mut lost = crate::delivery::stall_lost_runs(&st);
+        lost.sort();
+        assert_eq!(lost, [40, 50, 60, 70].map(|n| (slug.to_string(), n)), "each resumes on its own once agents can run");
         let state_of = |spec: i64| {
             let d = st.db.get_delivery(slug, spec).unwrap().unwrap();
             (d.state, d.resume_to, d.stall_reason)
