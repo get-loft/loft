@@ -59,6 +59,31 @@ public struct IssueDelivery: Codable, Hashable {
     public var waitingOnYou: [Int]? = nil
     /// What the spec's tickets wait on outside it: starting it before those close leaves them waiting.
     public var waitsOn: [WaitsOn]? = nil
+    /// The spec's UI grill is running on this Designer: Start delivery waits until it ends or is stopped. Only
+    /// before it started; nil from an older backend.
+    public var uiGrill: UIGrillRunning? = nil
+
+    /// The Designer running a spec's UI grill, and what its cards say in place of a working Start delivery.
+    public struct UIGrillRunning: Codable, Hashable {
+        public var agentId: String
+        public var agentName: String
+
+        public init(agentId: String, agentName: String) {
+            self.agentId = agentId
+            self.agentName = agentName
+        }
+
+        /// The link to the Designer's chat beside the disabled Start delivery.
+        public var label: String { "UI grill in progress · open \(agentName)'s chat" }
+        /// Why Start delivery is disabled.
+        public var why: String { "Start delivery waits for \(agentName)'s UI grill: it starts once that grill ends or is stopped." }
+
+        /// What holds Start delivery: the UI grill of a Delivery that hasn't started; nil when it can start.
+        public static func hold(_ g: UIGrillRunning?, started: Bool) -> UIGrillRunning? { started ? nil : g }
+    }
+
+    /// What holds Start delivery on this card, or nil when it can start.
+    public var uiGrillHold: UIGrillRunning? { UIGrillRunning.hold(uiGrill, started: started) }
 
     /// How a card's state line reads: the colour it takes.
     public enum Tone: String { case running, ci, stalled, paused, needsYou = "needs_you", final, done }

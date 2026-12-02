@@ -7,6 +7,7 @@ import SwiftUI
 /// server's `delivery` events.
 struct DeliveryCardSection: View {
     @Environment(LoftStore.self) private var store
+    @Environment(Router.self) private var router
     let task: HBTask
     @State private var busy: IssueDeliveryAction?
     @State private var said: (ok: Bool, text: String)?
@@ -65,6 +66,15 @@ struct DeliveryCardSection: View {
                 } else {
                     button(.start, "Start delivery", "Starting delivery…", symbol: "play.fill")
                 }
+                // The spec's UI grill is running: Start delivery waits for it, and this opens the Designer's chat.
+                if let hold = d?.uiGrillHold {
+                    Button { router.open(.chat(agentId: hold.agentId)) } label: {
+                        Label(hold.label, systemImage: "paintpalette")
+                    }
+                    .font(.footnote)
+                    .accessibilityHint(hold.why)
+                    .accessibilityIdentifier("deliveryUIGrillHold")
+                }
             }
             if d?.showsPause == true {
                 button(.pause, "Pause", "Pausing…", symbol: "pause.fill")
@@ -120,7 +130,7 @@ struct DeliveryCardSection: View {
                 if busy == action { ProgressView().controlSize(.mini) } else { Image(systemName: symbol) }
             }
         }
-        .disabled(busy != nil || !store.canWrite)
+        .disabled(busy != nil || !store.canWrite || (action == .start && store.deliveries[task.id]?.uiGrillHold != nil))
         .accessibilityIdentifier("delivery-\(action.rawValue)")
     }
 

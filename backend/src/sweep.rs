@@ -10,13 +10,19 @@
 //! removed, and each path is checked again just before it goes.
 //!
 //! The sweep deletes rebuildable build output (the table of `RULES`: Rust, Node, TypeScript, .NET, Gradle, Pods, Flutter,
-//! Python and the like, each only beside its marker file) whose newest file is 3 days old, so idle workspaces don't fill the disk.
+//! Python and the like, each only beside its marker file) whose newest file is as old as Settings → Disk says (3 days by
+//! default, `build_output_days`), so idle workspaces don't fill the disk. Outside clones (at a workspace's top, in
+//! `notes/`, in `scratch/`) no project file sits beside it, so there build output counts only by the file its tool
+//! leaves in it (`SIGNED`: a `target` with Cargo's `CACHEDIR.TAG`, a `.venv` with its `pyvenv.cfg`), with the same days.
 //! An agent that works often never leaves its `.cargo-build/` that old, so there its `*/incremental` caches go
 //! once together they pass 2 GB, and once it passes 8 GB the `*/deps` files no build wrote for a day go, oldest
-//! first, until it's under (cargo keeps every old build's set there, and rebuilds what it still needs). It
-//! runs once a day, before Loft restarts into an update, and on a workspace whose agent was deleted with its
-//! files kept, and skips agents in a run. A process an idle agent left running (a dev server) doesn't keep its
-//! build output: the idle timeout (4 h by default) stops such processes long before output is 3 days old.
+//! first, until it's under (cargo keeps every old build's set there, and rebuilds what it still needs). At the end of
+//! a ticket the Build cache rows of `RULES` (`*/incremental`, `.next/cache`…) go from reviewers' workspaces whatever
+//! their age ([`drops_build_cache`]); a Dev keeps its. It
+//! runs once a day, before Loft restarts into an update, on a workspace whose agent was deleted with its
+//! files kept, and in the workspace of each agent that worked on a ticket once the Delivery ends it ([`ticket_ended`]),
+//! and skips agents in a run. A process an idle agent left running (a dev server) doesn't keep its
+//! build output: the idle timeout (4 h by default) stops such processes long before output is a day old.
 //! The daily sweep also removes Loft's own `loft.old.exe` an update set aside on Windows, if it was still in use
 //! when the new Loft started ([`crate::updater`]).
 //!
@@ -29,6 +35,27 @@
 //! `git init` with no commit has nothing), and otherwise stays locked with the repo and what it holds. Test output
 //! stray in `notes/` (`.xcresult`, `.logarchive`, `.ips`, `*.log`, `*.txt` over 10 MB) goes after `TEST_IDLE` too;
 //! Clean lists all of those ticked. Reports and images in `notes/` are never swept.
+//!
+//! `notes/` and `scratch/` together are measured when Loft starts, after each sweep or clean ([`measure_notes`]) and
+//! for one agent when its run ends ([`run_left`]): agents only write there in their runs. An agent's past Settings →
+//! Disk's warning (500 MB by default, `notes_warn_mb`) shows in Needs you and stands out in Clean, until it is back
+//! under; a warning dismissed then shows again the next time it passes. Nothing is removed for it.
+//!
+//! A clone or worktree at the top of a workspace whose newest file is as old as Settings → Disk's clone days say (7 by
+//! default, `idle_clone_days`) goes whole when Check ([`crate::git_check`]), asked just before, says it is safe, as in
+//! Clean: anything uncommitted, unpushed, stashed or tagged only locally keeps it, with Check's reason in the log. Its
+//! agent clones the project again on its next ticket. Worktrees go first, so their base clone can follow in the same run.
+//! `notes/`, `uploads/` and `scratch/` entries aren't taken for clones.
+//!
+//! Xcode's DerivedData entries made from a workspace's projects ([`crate::derived_data`]) follow build output's days, and
+//! go whatever their age once their project is gone: after the idle clones, so a clone's entries go in the same run.
+//! Clean lists each under its agent, and deleting a clone in Clean deletes its entries. Every other entry, the user's
+//! own projects' included, is never touched.
+//!
+//! Spec mockups ([`crate::design`]) live outside the workspaces, in Loft's storage. The daily sweep removes the folder of
+//! every spec that is closed (or no Delivery names), and Clean all lists each folder, owned by no agent: ticked when
+//! its spec is closed, locked with the reason ("spec #40 in progress") while it is open, and checked again just
+//! before it goes.
 //!
 //! Neither follows a symlink or removes anything outside the agent's own workspace in `agent-local-storage/`,
 //! so Loft's own checkout stays; on Windows a junction counts as a symlink, and a file in use is left, with the rest
@@ -48,8 +75,29 @@ use serde::{Deserialize, Serialize};
 use crate::state::AppState;
 use crate::sys::Canonical;
 
-/// Build output whose newest file is this old goes in the daily sweep.
-pub const IDLE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+/// Build output whose newest file is this old goes in the sweep: Settings → Disk's days.
+pub fn idle(s: &crate::settings::Settings) -> Duration {
+    Duration::from_secs(u64::from(s.build_output_days.max(1)) * 24 * 60 * 60)
+}
+
+/// A clone or worktree no file in has changed for this long goes in the sweep when Check says it is safe:
+/// Settings → Disk's days.
+pub fn clone_idle(s: &crate::settings::Settings) -> Duration {
+    Duration::from_secs(u64::from(s.idle_clone_days.max(1)) * 24 * 60 * 60)
+}
+
+/// `idle` in whole days, as the reasons say it: "1 day", "3 days".
+fn days(idle: Duration) -> String {
+    days_text(idle.as_secs() / (24 * 60 * 60))
+}
+
+/// `n` days as Loft says it: "1 day", "3 days".
+pub fn days_text(n: u64) -> String {
+    match n {
+        1 => "1 day".into(),
+        n => format!("{n} days"),
+    }
+}
 /// How deep in a workspace clones are looked for (`<workspace>/a/b/<clone>`).
 const DEPTH: usize = 3;
 /// How often the day's sweep runs.
@@ -132,7 +180,8 @@ pub struct Item {
     /// Inside the agent's workspace, like `loft` or `loft/backend/target`.
     pub rel: String,
     pub name: String,
-    /// "clone", "worktree", "build" (build output), "folder", "file" or "symlink".
+    /// "clone", "worktree", "build" (build output), "folder", "file", "symlink", "mockups" (a spec's mockups,
+    /// whose `agent` is empty) or "derived" (an entry of Xcode's DerivedData an agent's build made, outside its workspace).
     pub kind: &'static str,
     pub bytes: u64,
     /// Its newest file's change.
@@ -250,11 +299,16 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 }
 
 /// `GET /api/workspaces`: every agent's workspace size, whether it is busy (in a run, so Clean can't remove its
-/// items) and how many processes it left running, and the disk's free space.
+/// items), how many processes it left running and what its `notes/` + `scratch/` take as last measured, the disk's
+/// free space, and the size past which `notes/` + `scratch/` gets a warning.
 pub async fn sizes(axum::extract::State(state): axum::extract::State<AppState>) -> crate::api::ApiResult<serde_json::Value> {
     let agents = state.db.list_agents()?;
     let storage = state.cfg.storage_dir.clone();
-    let running: Vec<String> = state.rt.lock().unwrap().running.keys().cloned().collect();
+    let (running, notes): (Vec<String>, HashMap<String, u64>) = {
+        let rt = state.rt.lock().unwrap();
+        (rt.running.keys().cloned().collect(), rt.notes_bytes.clone())
+    };
+    let notes_warn = notes_warn(&state.settings.get());
     let dirs: Vec<(String, String, PathBuf)> = agents.iter().map(|a| (a.id.clone(), a.name.clone(), crate::agents::workspace(&state, &a.id))).collect();
     let (rows, free) = tokio::task::spawn_blocking(move || {
         let ids: Vec<String> = dirs.iter().map(|(id, _, _)| id.clone()).collect();
@@ -264,7 +318,8 @@ pub async fn sizes(axum::extract::State(state): axum::extract::State<AppState>) 
             .map(|(id, name, d)| {
                 let busy = running.contains(&id);
                 let left = if busy { 0 } else { live.get(&id).map_or(0, Vec::len) };
-                serde_json::json!({ "id": id, "name": name, "bytes": size(&d), "busy": busy, "processes": left })
+                let notes = notes.get(&id).copied().unwrap_or(0);
+                serde_json::json!({ "id": id, "name": name, "bytes": size(&d), "busy": busy, "processes": left, "notes_bytes": notes })
             })
             .collect();
         (rows, free_bytes(&storage))
@@ -273,7 +328,7 @@ pub async fn sizes(axum::extract::State(state): axum::extract::State<AppState>) 
     .unwrap_or_default();
     let cache = crate::sccache::cache_dir(state.settings.dir());
     let sccache = tokio::task::spawn_blocking(move || serde_json::json!({ "installed": crate::sccache::installed().is_some(), "bytes": size(&cache), "limit_bytes": crate::sccache::LIMIT_BYTES })).await.unwrap_or_default();
-    Ok(axum::Json(serde_json::json!({ "agents": rows, "free_bytes": free, "low_disk_bytes": LOW_DISK, "sccache": sccache })))
+    Ok(axum::Json(serde_json::json!({ "agents": rows, "free_bytes": free, "low_disk_bytes": LOW_DISK, "notes_warn_bytes": notes_warn, "sccache": sccache })))
 }
 
 /// Each agent's projects by id, main first.
@@ -299,6 +354,8 @@ pub struct PreviewOpts {
 pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>, axum::extract::Query(q): axum::extract::Query<PreviewOpts>) -> axum::Json<Listing> {
     let st = state.clone();
     let defer = q.defer.as_deref() == Some("1");
+    let all = q.agent.is_none();
+    let agent = q.agent.clone();
     let items = tokio::task::spawn_blocking(move || {
         let projects = projects(&st);
         let of = |id: &str| projects.get(id).cloned().unwrap_or_default();
@@ -306,7 +363,120 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
     })
     .await
     .unwrap_or_default();
-    axum::Json(Listing { items: ticketed(&state, git_checked(&state, items, defer).await).await })
+    let mut items = ticketed(&state, git_checked(&state, items, defer).await).await;
+    let (st, only) = (state.clone(), agent);
+    items.extend(tokio::task::spawn_blocking(move || derived_root(&st).map(|dir| derived_items(&dir, &st.cfg.storage_dir, only.as_deref(), &busy_check(&st))).unwrap_or_default()).await.unwrap_or_default());
+    if all {
+        let leftovers = crate::design::leftovers(&state).await;
+        items.extend(tokio::task::spawn_blocking(move || leftovers.into_iter().map(mockups_item).collect::<Vec<_>>()).await.unwrap_or_default());
+    }
+    axum::Json(Listing { items })
+}
+
+/// Xcode's DerivedData folder, when the Sweep and Clean may remove its entries ([`crate::derived_data::root`]): away
+/// from the home folder, the projects folder, Loft's checkout and the agents' storage.
+fn derived_root(st: &AppState) -> Option<PathBuf> {
+    let home = dirs::home_dir();
+    let real = |p: &Path| p.canonical().unwrap_or_else(|_| p.to_path_buf());
+    let projects = [st.settings.boot().projects_dir.clone(), st.settings.get().projects_dir];
+    // A projects folder that holds the home folder holds Xcode's folder by design: only the home rule applies then.
+    let projects = projects.iter().filter(|p| !home.as_deref().is_some_and(|h| crate::sys::within(&real(h), &real(p))));
+    let kept: Vec<&Path> = projects.map(PathBuf::as_path).chain([st.cfg.root.as_path(), st.cfg.storage_dir.as_path()]).collect();
+    crate::derived_data::root(st.cfg.derived_data.as_deref()?, home.as_deref(), &kept)
+}
+
+/// What Clean shows for the DerivedData entries agents' builds made (or only `only`'s) in `dir`, from [`derived_root`]:
+/// ticked, owned by their agent, locked while it works.
+fn derived_items(dir: &Path, storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool) -> Vec<Item> {
+    let entries = crate::derived_data::entries(dir, storage).into_iter().filter(|e| only.is_none_or(|o| o == e.agent));
+    entries
+        .map(|e| {
+            let mut i = item(&e.agent, e.rel(), e.path.clone());
+            (i.kind, i.note) = ("derived", format!("Xcode's build data of {}", e.project));
+            if busy(&e.agent) {
+                (i.blocked, i.ticked) = ("Working".into(), false);
+            }
+            i
+        })
+        .collect()
+}
+
+/// Removes into `log` a DerivedData entry of `dir` the user ticked in Clean (of `only`, or all), unless `entries`, read
+/// again now, doesn't make it an agent's or its agent started working.
+fn clean_derived(dir: &Path, path: PathBuf, entries: &[crate::derived_data::Entry], only: Option<&str>, busy: &dyn Fn(&str) -> bool, log: &mut Log) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match entries.iter().find(|e| e.path == path) {
+        None => log.skipped.push(skip("", &format!("DerivedData/{name}"), "not an agent's Xcode build data")),
+        Some(e) if only.is_some_and(|o| o != e.agent) => log.skipped.push(skip(&e.agent, &e.rel(), "another agent's")),
+        Some(e) => remove_derived(dir, e, busy, log),
+    }
+}
+
+/// Removes a DerivedData entry an agent's build made into `log`, unless its agent is working now.
+fn remove_derived(dir: &Path, e: &crate::derived_data::Entry, busy: &dyn Fn(&str) -> bool, log: &mut Log) {
+    let (bytes, command) = (size(&e.path), rm_command(&e.path));
+    let (error, bytes) = if busy(&e.agent) { (Some("agent started working".into()), 0) } else { removed(remove(dir, &e.path), &e.path, bytes) };
+    log.push(Line { agent: e.agent.clone(), path: e.path.clone(), rel: e.rel(), bytes, error, command, done: String::new() });
+}
+
+/// Removes into `log` the DerivedData entries of `dir` ([`derived_root`]) agents' builds made from clone `clone` of
+/// agent `id`, which Clean just removed: they go with it.
+fn derived_of_clone(dir: Option<&Path>, storage: &Path, id: &str, clone: &str, busy: &dyn Fn(&str) -> bool, log: &mut Log) {
+    let Some(dir) = dir else { return };
+    for e in crate::derived_data::entries(dir, storage).iter().filter(|e| e.agent == id && e.clone_name() == clone) {
+        remove_derived(dir, e, busy, log);
+    }
+}
+
+/// Removes into `log` the DerivedData entries of `dir` ([`derived_root`]) agents' builds made (or only `only`'s) whose
+/// newest file is `idle` old as
+/// of `now`, and whatever their age those whose clone is gone (removed, by this run too), unless their
+/// agent is `busy`.
+fn sweep_derived(dir: Option<&Path>, storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration, log: &mut Log, show: &dyn Fn(&Log)) {
+    let Some(dir) = dir else { return };
+    for e in crate::derived_data::entries(dir, storage).iter().filter(|e| only.is_none_or(|o| o == e.agent)) {
+        if busy(&e.agent) {
+            log.skipped.push(skip(&e.agent, &e.rel(), "agent is working"));
+            continue;
+        }
+        // Its clone, not its project: a project the clone's current commit lacks is still the clone's.
+        let gone = storage.join(&e.agent).join(e.clone_name()).symlink_metadata().is_err();
+        let (_, changed) = measure(&e.path);
+        if !gone && now.duration_since(changed).unwrap_or_default() < idle {
+            log.skipped.push(skip(&e.agent, &e.rel(), &format!("younger than {}", days(idle))));
+            continue;
+        }
+        remove_derived(dir, e, busy, log);
+        show(log);
+    }
+}
+
+/// What Clean all shows for a spec mockups folder: ticked when its spec is closed, locked while it is open.
+fn mockups_item(l: crate::design::Leftover) -> Item {
+    let mut i = item("", format!("spec-mockups/{}", l.name), l.path);
+    i.kind = "mockups";
+    match l.kept {
+        Some(why) => (i.blocked, i.ticked) = (why, false),
+        None => (i.label, i.ticked) = (l.why, i.blocked.is_empty()),
+    }
+    i
+}
+
+/// Removes a spec mockups folder the user ticked in Clean all, or the sweep found left over, into `log`, unless
+/// `leftovers`, read again now, keeps it.
+fn clean_mockups(st: &AppState, path: PathBuf, leftovers: &[crate::design::Leftover], log: &mut Log) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let rel = format!("spec-mockups/{name}");
+    match leftovers.iter().find(|l| l.path == path) {
+        None => log.skipped.push(skip("", &rel, "gone")),
+        Some(crate::design::Leftover { kept: Some(why), .. }) => log.skipped.push(skip("", &rel, &format!("kept: {why}"))),
+        Some(_) => {
+            let bytes = size(&path);
+            let command = rm_command(&path);
+            let (error, bytes) = removed(crate::design::remove_folder(st, &path), &path, bytes);
+            log.push(Line { agent: String::new(), path, rel, bytes, error, command, done: String::new() });
+        }
+    }
 }
 
 /// `items` with the git check run on each clone and worktree of an agent that isn't working, and on each `scratch/`
@@ -411,7 +581,32 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
         let busy = busy_check(&st);
         let mut log = Log { at: Some(Local::now()), what: what.into(), title: running, running: true, ..Default::default() };
         show(&st, &log);
+        // Spec mockups, read once, if any was ticked: Clean all lists them, Clean of one agent doesn't.
+        let mut leftovers: Option<Vec<crate::design::Leftover>> = None;
+        let derived = derived_root(&st);
+        // The agents' DerivedData entries, read once, if any was ticked, and again after a clone took its own.
+        let mut entries: Option<Vec<crate::derived_data::Entry>> = None;
         for path in b.paths {
+            if let Some(dir) = derived.as_deref().filter(|d| crate::derived_data::is_entry(Some(d), &path)) {
+                // One that went with its clone, ticked too, already has its line.
+                if log.lines.iter().any(|l| l.path == path) {
+                    continue;
+                }
+                let e = entries.get_or_insert_with(|| crate::derived_data::entries(dir, storage));
+                clean_derived(dir, path, e, b.agent.as_deref(), &busy, &mut log);
+                show(&st, &log);
+                continue;
+            }
+            if crate::design::is_mockups(&st, &path) {
+                if b.agent.is_some() {
+                    log.skipped.push(skip("", &format!("spec-mockups/{}", path.file_name().unwrap_or_default().to_string_lossy()), "not in this agent's workspace"));
+                } else {
+                    let l = leftovers.get_or_insert_with(|| rt.block_on(crate::design::leftovers(&st)));
+                    clean_mockups(&st, path, l, &mut log);
+                }
+                show(&st, &log);
+                continue;
+            }
             match check(&root, &path, &mains) {
                 Err(reason) => {
                     let (agent, rel) = split(&root, &path);
@@ -438,10 +633,17 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                         show(&st, &log);
                         continue;
                     }
+                    let clone = !rel.contains('/') && path.join(".git").symlink_metadata().is_ok();
                     let bytes = size(&path);
                     let command = rm_command(&path);
                     let (error, bytes) = if busy(&id) { (Some("agent started working".into()), 0) } else { removed(remove_item(&root, &path), &path, bytes) };
-                    log.push(Line { agent: id, path, rel, bytes, error, command, done: String::new() });
+                    // A clone's DerivedData entries go with it.
+                    let clone = clone && error.is_none();
+                    log.push(Line { agent: id.clone(), path, rel: rel.clone(), bytes, error, command, done: String::new() });
+                    if clone {
+                        derived_of_clone(derived.as_deref(), storage, &id, &rel, &busy, &mut log);
+                        entries = None;
+                    }
                 }
             }
             show(&st, &log);
@@ -450,6 +652,7 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
         log.title = done;
         show(&st, &log);
         save(&st, &log);
+        measure_notes(&st);
         log
     })
     .await
@@ -485,18 +688,27 @@ pub async fn log(axum::extract::State(state): axum::extract::State<AppState>) ->
 /// One sweep or clean at a time.
 static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Removes the build output untouched for `idle` from every workspace but those of agents in a run, or just
-/// from `only`'s. With `what`, the run's log is the one Settings shows, live and
-/// saved; without, it is only returned.
-pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str>, idle: Duration) -> Log {
+/// Removes the build output untouched for Settings → Disk's days from every workspace but those of agents in a run,
+/// or just from `only`'s, and the clones and worktrees untouched for its clone days that Check finds safe; without
+/// `only`, the mockups of closed specs too. At the end of a ticket (`ticket_end`), the
+/// Build cache of the agents whose role [`drops_build_cache`] goes too, whatever its age. With `what`, the run's log is
+/// the one Settings shows, live and saved; without, it is only returned.
+pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticket_end: bool) -> Log {
     let _one = RUNNING.lock().await;
-    let (st, only) = (state.clone(), only.map(str::to_string));
+    let (idle, clone_idle) = (idle(&state.settings.get()), clone_idle(&state.settings.get()));
+    let reviewers: Vec<String> = match ticket_end {
+        true => state.db.list_agents().unwrap_or_default().into_iter().filter(|a| drops_build_cache(&a.role)).map(|a| a.id).collect(),
+        false => vec![],
+    };
+    // Spec mockups belong to no workspace: a sweep of them all removes the closed specs'.
+    let leftovers = if only.is_none() { crate::design::leftovers(state).await } else { vec![] };
+    let (st, only, what) = (state.clone(), only.map(str::to_string), what.unwrap_or_default().to_string());
     let rt = tokio::runtime::Handle::current();
     let log = tokio::task::spawn_blocking(move || {
         let storage = &st.cfg.storage_dir;
         // Asked again before each removal, so a run that starts mid-sweep keeps its build output.
         let busy = busy_check(&st);
-        let p = plan(storage, only.as_deref(), &busy, SystemTime::now(), idle);
+        let p = plan(storage, only.as_deref(), &busy, SystemTime::now(), idle, &|id| reviewers.iter().any(|r| r == id));
         let mut p = untracked(&rt, p);
         let git = |id: &str, entry: &str| rt.block_on(crate::git_check::scratch(storage, id, entry));
         let repos = std::cell::RefCell::new(HashMap::new());
@@ -505,7 +717,10 @@ pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str
             repo.map_or(Ticket::Unknown, |r| rt.block_on(ticket(&st, &r, n)))
         };
         plan_scratch(storage, only.as_deref(), &busy, SystemTime::now(), &tickets, &git, &mut p);
-        let what = what.unwrap_or_default();
+        plan_clones(storage, only.as_deref(), &busy, SystemTime::now(), clone_idle, &mut p);
+        let projects = projects(&st);
+        let clone_git = |id: &str, rel: &str| rt.block_on(crate::git_check::run(storage, id, rel, projects.get(id).map(Vec::as_slice).unwrap_or_default()));
+        let what = what.as_str();
         let mut log = Log { at: Some(Local::now()), what: what.into(), title: format!("{what}…"), running: true, skipped: p.skipped, ..Default::default() };
         let show = |log: &Log| {
             if !what.is_empty() {
@@ -514,13 +729,23 @@ pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str
         };
         show(&log);
         let root = storage.canonical().unwrap_or_default();
-        apply(&root, p.folders, &busy, &git, &mut log, &show);
+        apply(&root, p.folders, &busy, &git, &clone_git, &mut log, &show);
+        // After the clones: a removed clone's entries go with it.
+        sweep_derived(derived_root(&st).as_deref(), storage, only.as_deref(), &busy, SystemTime::now(), idle, &mut log, &show);
+        for l in &leftovers {
+            match &l.kept {
+                Some(why) => log.skipped.push(skip("", &format!("spec-mockups/{}", l.name), why)),
+                None => clean_mockups(&st, l.path.clone(), &leftovers, &mut log),
+            }
+            show(&log);
+        }
         log.running = false;
         log.title = what.into();
         show(&log);
         if !what.is_empty() {
             save(&st, &log);
         }
+        measure_notes(&st);
         log
     })
     .await
@@ -548,7 +773,102 @@ pub async fn scheduler(state: AppState) {
     loop {
         tick.tick().await;
         crate::updater::sweep_set_aside();
-        run(&state, Some("Daily sweep"), None, IDLE).await;
+        run(&state, Some("Daily sweep"), None, false).await;
+    }
+}
+
+/// Bytes past which `notes/` + `scratch/` gets Needs you's warning: Settings → Disk's megabytes.
+pub fn notes_warn(s: &crate::settings::Settings) -> u64 {
+    u64::from(s.notes_warn_mb) * 1_000_000
+}
+
+/// Measures what `notes/` and `scratch/` take together in each agent's workspace, symlinks not followed, into the
+/// runtime state Needs you's warning and `GET /api/workspaces` read. Blocking.
+pub fn measure_notes(state: &AppState) {
+    let agents = state.db.list_agents().unwrap_or_default();
+    let sizes: HashMap<String, u64> = agents
+        .into_iter()
+        .map(|a| {
+            let bytes = notes_size(state, &a.id);
+            (a.id, bytes)
+        })
+        .collect();
+    for (id, bytes) in &sizes {
+        under_warning(state, id, *bytes);
+    }
+    state.rt.lock().unwrap().notes_bytes = sizes;
+}
+
+/// Measures agent `id`'s `notes/` + `scratch/` alone, like [`measure_notes`]. Blocking.
+pub fn measure_notes_of(state: &AppState, id: &str) {
+    let bytes = notes_size(state, id);
+    under_warning(state, id, bytes);
+    state.rt.lock().unwrap().notes_bytes.insert(id.to_string(), bytes);
+}
+
+fn notes_size(state: &AppState, id: &str) -> u64 {
+    let ws = crate::agents::workspace(state, id);
+    du(&ws.join("notes")).0 + du(&ws.join("scratch")).0
+}
+
+/// Back under the warning, an agent's dismissed `notes_big` is forgotten: when it passes again, it shows again.
+fn under_warning(state: &AppState, id: &str, bytes: u64) {
+    if bytes <= notes_warn(&state.settings.get()) {
+        let _ = state.db.undismiss_needs_you(&format!("notes_big:{id}"));
+    }
+}
+
+/// Agent `id`'s run ended: its `notes/` + `scratch/` are measured again, and the Sweeps that waited for it run.
+pub fn run_left(state: &AppState, id: &str) {
+    let (st, id) = (state.clone(), id.to_string());
+    tokio::task::spawn_blocking(move || measure_notes_of(&st, &id));
+    tokio::spawn(sweep_queued(state.clone()));
+}
+
+/// Ticket `tag` ("#7") ended: queues a Sweep of each of `agents`' workspaces, as at the end of a ticket (`run`'s
+/// `ticket_end`), one per agent however many tickets end before it runs. Each runs once its agent is out of a run,
+/// so it never removes anything in the middle of its work.
+pub fn ticket_ended(state: &AppState, tag: &str, agents: &[String]) {
+    {
+        let mut rt = state.rt.lock().unwrap();
+        for a in agents.iter().filter(|a| !a.is_empty()) {
+            queue(&mut rt.sweep_queue, a, std::slice::from_ref(&tag.to_string()));
+        }
+    }
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+        h.spawn(sweep_queued(state.clone()));
+    }
+}
+
+/// Adds `tags` to agent `id`'s queued Sweep, or queues one.
+fn queue(q: &mut Vec<(String, Vec<String>)>, id: &str, tags: &[String]) {
+    let i = q.iter().position(|(a, _)| a == id).unwrap_or_else(|| {
+        q.push((id.to_string(), vec![]));
+        q.len() - 1
+    });
+    for t in tags {
+        if !q[i].1.contains(t) {
+            q[i].1.push(t.clone());
+        }
+    }
+}
+
+/// Runs the queued Sweeps of agents out of a run, one after the other. One whose agent started a run before its
+/// sweep looked goes back in the queue, for the end of that run.
+pub async fn sweep_queued(state: AppState) {
+    loop {
+        let next = {
+            let mut g = state.rt.lock().unwrap();
+            let rt = &mut *g;
+            let i = rt.sweep_queue.iter().position(|(id, _)| !rt.running.contains_key(id));
+            i.map(|i| rt.sweep_queue.remove(i))
+        };
+        let Some((id, tags)) = next else { return };
+        let what = format!("Sweep at ticket end {}", tags.join(", "));
+        let log = run(&state, Some(&what), Some(&id), true).await;
+        if log.skipped.iter().any(|s| s.agent == id && s.rel.is_empty() && s.reason == "agent is working") {
+            queue(&mut state.rt.lock().unwrap().sweep_queue, &id, &tags);
+        }
     }
 }
 
@@ -609,6 +929,18 @@ pub fn listing(storage: &Path, only: Option<&str>, projects: &dyn Fn(&str) -> Ve
                 (i.blocked, i.ticked) = ("Working".into(), false);
             } else if holds_git(&e.path()) {
                 (i.blocked, i.ticked, i.holds_repos) = ("Holds a git clone: not checked".into(), false, true);
+            }
+            items.push(i);
+        }
+        // Build output found by its signature below the top: a top-level folder and a scratch entry are listed whole.
+        let signed = signed_in(&ws, &mut vec![]).into_iter().filter(|b| b.parent() != Some(ws.as_path()) && b.strip_prefix(ws.join("scratch")).is_err());
+        for path in signed {
+            let rel = crate::sys::forward_slashes(path.strip_prefix(&ws).unwrap_or(&path));
+            let mut i = item(&id, rel, path);
+            i.name = i.rel.clone();
+            (i.label, i.ticked) = ("build output".into(), true);
+            if working {
+                (i.blocked, i.ticked) = ("Working".into(), false);
             }
             items.push(i);
         }
@@ -780,9 +1112,17 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
         let rel = |path: &Path| crate::sys::forward_slashes(path.strip_prefix(&ws).unwrap_or(path));
         // A scratch entry with repos in it is planned only when the git check finds nothing to lose.
         let go = |path: PathBuf, changed: SystemTime, p: &mut Plan| {
+            // A scratch entry that is build output by its signature is already planned.
+            if p.folders.iter().any(|f| f.path == path) {
+                return;
+            }
             match scratch_kept(&id, &path, git) {
                 Some(why) => p.skipped.push(skip(&id, &rel(&path), &why)),
-                None => folder(&root, &id, &rel(&path), path, changed, p),
+                None => {
+                    // Its build output found by signature goes with it: one line, its bytes counted once.
+                    p.folders.retain(|f| !f.path.starts_with(&path));
+                    folder(&root, &id, &rel(&path), path, changed, p);
+                }
             }
         };
         let old = |path: PathBuf, p: &mut Plan| {
@@ -817,6 +1157,42 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
             old(path, p);
         }
     }
+}
+
+/// Adds to `p` the clones and worktrees at the top of each workspace (or only `only`'s) whose newest file is `idle` old
+/// as of `now`, worktrees first so their base clone can follow in the same run; [`apply`] deletes each only when Check,
+/// asked just before, says it is safe. Workspaces of agents `busy` names, `notes/`, `uploads/` and `scratch/` are
+/// left: `scratch/` entries go by their own rules.
+fn plan_clones(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration, p: &mut Plan) {
+    let Ok(root) = storage.canonical() else { return };
+    for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+        let id = e.file_name().to_string_lossy().to_string();
+        if id.starts_with('.') || id.contains(char::is_control) || only.is_some_and(|o| o != id) || !e.file_type().is_ok_and(|t| t.is_dir()) || busy(&id) {
+            continue;
+        }
+        let mut found: Vec<(bool, String, PathBuf, SystemTime)> = vec![];
+        for (name, dir) in subdirs(&e.path()) {
+            let Ok(git) = dir.join(".git").symlink_metadata() else { continue };
+            if ["notes", "uploads", "scratch"].contains(&name.as_str()) {
+                continue;
+            }
+            let (_, changed) = measure(&dir);
+            if now.duration_since(changed).unwrap_or_default() >= idle {
+                found.push((git.is_dir(), name, dir, changed));
+            } else {
+                p.skipped.push(skip(&id, &name, &format!("younger than {}", days(idle))));
+            }
+        }
+        found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        for (_, name, dir, changed) in found {
+            folder(&root, &id, &name, dir, changed, p);
+        }
+    }
+}
+
+/// Whether a planned folder is a whole clone or worktree, which goes only when Check says it is safe.
+fn is_clone(f: &Folder) -> bool {
+    f.files.is_empty() && !f.rel.contains('/') && f.path.join(".git").symlink_metadata().is_ok()
 }
 
 /// The folders in `rel` inside one of agent `id`'s main clones, all unticked, biggest first.
@@ -865,7 +1241,7 @@ fn item(agent: &str, rel: String, path: PathBuf) -> Item {
         Some(m) if m.is_dir() => match path.join(".git").symlink_metadata() {
             Ok(g) if g.is_dir() => "clone",
             Ok(_) => "worktree",
-            Err(_) if is_build(&path, true) => "build",
+            Err(_) if is_build(&path, true) || is_signed(&path) => "build",
             Err(_) => "folder",
         },
         _ => "file",
@@ -977,8 +1353,9 @@ fn remove_item(root: &Path, path: &Path) -> Result<(), String> {
 }
 
 /// What a sweep of the workspaces in `storage` (or only `only`'s) would remove as of `now`: build output whose
-/// newest file is `idle` old, in workspaces of agents `busy` doesn't name.
-pub fn plan(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration) -> Plan {
+/// newest file is `idle` old, in workspaces of agents `busy` doesn't name, and all the Build cache of the agents
+/// `cache` names.
+pub fn plan(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration, cache: &dyn Fn(&str) -> bool) -> Plan {
     let mut p = Plan::default();
     let Ok(root) = storage.canonical() else { return p };
     for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
@@ -994,7 +1371,7 @@ pub fn plan(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now
         } else if t.is_dir() && busy(&id) {
             p.skipped.push(skip(&id, "", "agent is working"));
         } else if t.is_dir() {
-            workspace(&root, &id, &e.path(), now, idle, &mut p);
+            workspace(&root, &id, &e.path(), now, idle, cache(&id), &mut p);
         }
     }
     p
@@ -1059,7 +1436,8 @@ fn one_line(s: &str) -> String {
         .collect()
 }
 
-fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, p: &mut Plan) {
+/// Plans `ws`'s build output older than `idle`, and with `cache` all its Build cache.
+fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, cache: bool, p: &mut Plan) {
     let rel = |path: &Path| crate::sys::forward_slashes(path.strip_prefix(ws).unwrap_or(path));
     let mut clones = vec![];
     find_clones(ws, DEPTH, &mut clones);
@@ -1074,19 +1452,35 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
     if shared_dir {
         builds.push(shared.clone());
     }
+    // Outside the clones, only by its signature, and only by age.
+    let mut links = vec![];
+    for b in signed_in(ws, &mut links) {
+        let (_, changed) = measure(&b);
+        if now.duration_since(changed).unwrap_or_default() >= idle {
+            folder(root, id, &rel(&b), b, changed, p);
+        } else {
+            p.skipped.push(skip(id, &rel(&b), &format!("younger than {}", days(idle))));
+        }
+    }
+    p.skipped.extend(links.iter().map(|l| skip(id, &rel(l), "symlink")));
     for b in builds {
         let (_, changed) = measure(&b);
         if now.duration_since(changed).unwrap_or_default() >= idle {
             folder(root, id, &rel(&b), b, changed, p);
             continue;
         }
-        p.skipped.push(skip(id, &rel(&b), "younger than 3 days"));
+        let caches = if cache { caches_in(&b) } else { vec![] };
+        if caches.contains(&b) {
+            folder(root, id, &rel(&b), b, changed, p);
+            continue;
+        }
+        p.skipped.push(skip(id, &rel(&b), &format!("younger than {}", days(idle))));
         // An agent that works often keeps it young, so its incremental caches are capped instead.
         if shared_dir && b == shared {
             let caches: Vec<_> = subdirs(&b).map(|(_, profile)| profile.join("incremental")).filter(|d| d.symlink_metadata().is_ok_and(|m| m.is_dir())).collect();
             let cached = caches.iter().map(|d| size(d)).sum::<u64>();
             let mut total = size(&b);
-            if cached > incremental_cap() {
+            if cache || cached > incremental_cap() {
                 total = total.saturating_sub(cached);
                 for d in caches {
                     let (_, changed) = measure(&d);
@@ -1107,6 +1501,13 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
                         folder(root, id, &rel(&dir), dir, changed, p);
                     }
                 }
+            }
+        }
+        // The rest of a young build folder stays: only its Build cache goes.
+        for c in caches {
+            if !p.folders.iter().any(|f| c.starts_with(&f.path)) {
+                let (_, changed) = measure(&c);
+                folder(root, id, &rel(&c), c, changed, p);
             }
         }
     }
@@ -1187,15 +1588,31 @@ fn quoted(path: &Path) -> String {
 }
 
 /// Removes the folders (or only their planned files) into `log`, showing it after each; an agent that started
-/// working keeps its, and a `scratch/` entry with git repos in it goes only when `git` (agent, entry), asked just
-/// before, still finds nothing to lose.
-fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, log: &mut Log, show: &dyn Fn(&Log)) {
+/// working keeps its, a `scratch/` entry with git repos in it goes only when `git` (agent, entry), asked just
+/// before, still finds nothing to lose, and a clone or worktree only when `clone_git` (agent, its name), Check asked
+/// just before, says it is safe.
+fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, clone_git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, log: &mut Log, show: &dyn Fn(&Log)) {
     for f in folders {
         let (error, bytes, done) = if !f.files.is_empty() {
             let (e, b) = trim(root, &f, busy);
             (e, b, "Trimmed old build files in".into())
         } else if busy(&f.agent) {
             (Some("agent started working".into()), 0, String::new())
+        } else if is_clone(&f) {
+            let c = clone_git(&f.agent, &f.rel);
+            if c.state != "safe" {
+                log.skipped.push(skip(&f.agent, &f.rel, &format!("kept: {}", c.lines.join(" · "))));
+                show(log);
+                continue;
+            }
+            if busy(&f.agent) {
+                (Some("agent started working".into()), 0, String::new())
+            } else {
+                // Measured now: the build output in it may have gone earlier in this run.
+                let bytes = du(&f.path).0;
+                let (e, b) = removed(remove(root, &f.path), &f.path, bytes);
+                (e, b, String::new())
+            }
         } else if let Some(why) = scratch_kept(&f.agent, &f.path, git) {
             log.skipped.push(skip(&f.agent, &f.rel, &why));
             show(log);
@@ -1262,8 +1679,9 @@ fn find_clones(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// One kind of build output: a `folder` (a name, or a path like `ios/build`; a name with a `*`, like `*.tsbuildinfo`,
-/// names files instead, never a folder) and the `markers` that must sit
+/// One kind of build output: a `folder` (a name, or a path like `ios/build`, where a `*` stands for any one folder:
+/// `target/*/incremental`; a last name with a `*`, like `*.tsbuildinfo`, names files instead, never a folder) and the
+/// `markers` that must sit
 /// beside it, in the folder's parent (a `*` matches any run of characters: `*.csproj`, `requirements*.txt`). A folder is build output
 /// only when one marker is there, so a `build/` or `bin/` that is somebody's real files stays. No markers means
 /// the name never holds anything but rebuildable files.
@@ -1273,14 +1691,21 @@ struct Rule {
     /// A name people also give their own folders (`dist`, `build`, `bin`, `obj`): the sweep takes it only when git
     /// ignores it, so an untracked one nobody ignored, which Check calls uncommitted, stays.
     ignored_only: bool,
+    /// Build cache: it only speeds up the next build (Rust's `incremental`, `.next/cache`). A reviewer's goes in the
+    /// Sweep at the end of a ticket whatever its age. Its folder may sit inside another rule's (`target/*/incremental`).
+    cache: bool,
 }
 
 const fn rule(folder: &'static str, markers: &'static [&'static str]) -> Rule {
-    Rule { folder, markers, ignored_only: false }
+    Rule { folder, markers, ignored_only: false, cache: false }
 }
 
 const fn generic(folder: &'static str, markers: &'static [&'static str]) -> Rule {
-    Rule { folder, markers, ignored_only: true }
+    Rule { folder, markers, ignored_only: true, cache: false }
+}
+
+const fn cache(folder: &'static str, markers: &'static [&'static str]) -> Rule {
+    Rule { folder, markers, ignored_only: false, cache: true }
 }
 
 const GRADLE: &[&str] = &["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"];
@@ -1293,9 +1718,16 @@ const RULES: &[Rule] = &[
     // Rust
     rule("target", &["Cargo.toml"]),
     rule(".cargo-build", &[]),
+    cache("target/*/incremental", &["Cargo.toml"]),
+    cache(".cargo-build/*/incremental", &[]),
     // Node, Next.js, Nuxt, Expo
     rule("node_modules", &[]),
+    cache("node_modules/.cache", &[]),
     rule(".next", &["package.json"]),
+    cache(".next/cache", &["package.json"]),
+    // Turborepo, Nx
+    cache(".turbo", &["package.json"]),
+    cache(".nx/cache", &["nx.json"]),
     generic("dist", &["package.json"]),
     // TypeScript's incremental build state, a file
     rule("*.tsbuildinfo", &[]),
@@ -1327,17 +1759,128 @@ const RULES: &[Rule] = &[
     rule(".ruff_cache", &[]),
 ];
 
+/// Build output outside clones (at a workspace's top, in `notes/`, in `scratch/`), where no project file sits beside
+/// it to prove what it is: a `folder` with the `file` its tool leaves in it, and when `tag`, that file starts with the
+/// Cache Directory Tagging signature ([`CACHEDIR_TAG`]).
+struct Signed {
+    folder: &'static str,
+    file: &'static str,
+    tag: bool,
+}
+
+/// How a `CACHEDIR.TAG` starts (https://bford.info/cachedir/): Cargo, pytest, mypy and Ruff write it.
+const CACHEDIR_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+const fn tagged(folder: &'static str) -> Signed {
+    Signed { folder, file: "CACHEDIR.TAG", tag: true }
+}
+
+/// Everything the sweep and Clean count as build output outside clones; see docs/sweep-rules.md#outside-clones.
+const SIGNED: &[Signed] = &[
+    // Rust
+    tagged("target"),
+    // Python
+    Signed { folder: ".venv", file: "pyvenv.cfg", tag: false },
+    Signed { folder: "venv", file: "pyvenv.cfg", tag: false },
+    tagged(".pytest_cache"),
+    tagged(".mypy_cache"),
+    tagged(".ruff_cache"),
+    // Node (npm 7 and later)
+    Signed { folder: "node_modules", file: ".package-lock.json", tag: false },
+];
+
+/// How far below a workspace's top signed build output is looked for (`scratch/12/demo/target`).
+const SIGNED_DEPTH: usize = 4;
+
+/// Whether `path` is a real folder that [`SIGNED`] makes build output: its name, and its tool's file in it.
+fn is_signed(path: &Path) -> bool {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else { return false };
+    real_dir(path)
+        && SIGNED.iter().any(|s| {
+            let file = path.join(s.file);
+            s.folder == name && file.symlink_metadata().is_ok_and(|m| m.is_file()) && (!s.tag || std::fs::read(&file).is_ok_and(|b| b.starts_with(CACHEDIR_TAG)))
+        })
+}
+
+/// The signed build folders in workspace `ws` outside its clones ([`SIGNED`]), down to `SIGNED_DEPTH`, and in `links`
+/// the symlinks named like one: never followed. A match isn't opened; neither are clones (their own rules apply),
+/// `.git`, `.cargo-build` (its own rules), `uploads/` (chat attachments) or a `node_modules` without a signature.
+fn signed_in(ws: &Path, links: &mut Vec<PathBuf>) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, top: bool, out: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let path = e.path();
+            let Ok(t) = e.file_type() else { continue };
+            if t.is_symlink() {
+                if SIGNED.iter().any(|s| s.folder == name) {
+                    links.push(path);
+                }
+                continue;
+            }
+            if !t.is_dir() || name == ".git" || (top && [".cargo-build", "uploads"].contains(&name.as_str())) {
+                continue;
+            }
+            if is_signed(&path) {
+                out.push(path);
+            } else if depth > 0 && name != "node_modules" && path.join(".git").symlink_metadata().is_err() {
+                walk(&path, depth - 1, false, out, links);
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(ws, SIGNED_DEPTH, true, &mut out, links);
+    out
+}
+
 impl Rule {
     /// Whether `path` is the folder (`dir`) or the file this rule names, with a marker beside it. A plain name is
     /// only ever a folder, so a file called `dist` or `target` is somebody's file.
     fn matches(&self, path: &Path, dir: bool) -> bool {
-        if self.folder.contains('*') == dir {
+        let parts: Vec<&str> = self.folder.split('/').collect();
+        if parts.last().is_some_and(|p| p.contains('*')) == dir {
             return false;
         }
-        let Some(base) = path.ancestors().nth(self.folder.split('/').count()) else { return false };
-        let named = if self.folder.contains('*') { path.file_name().is_some_and(|n| glob(self.folder, &n.to_string_lossy())) } else { path.ends_with(self.folder) };
-        named && (self.markers.is_empty() || self.markers.iter().any(|m| has_marker(base, m)))
+        let Some(base) = path.ancestors().nth(parts.len()) else { return false };
+        ends_with(path, &parts) && (self.markers.is_empty() || self.markers.iter().any(|m| has_marker(base, m)))
     }
+}
+
+/// Whether `path`'s last names match `parts`, each a [`glob`].
+fn ends_with(path: &Path, parts: &[&str]) -> bool {
+    let mut names = path.components().rev();
+    parts.iter().rev().all(|p| names.next().is_some_and(|c| glob(p, &c.as_os_str().to_string_lossy())))
+}
+
+/// The Build cache in build folder `b`: `b` itself when it is one (`.turbo`), or the folders a cache rule names
+/// inside it (`target/*/incremental` in a `target/`).
+fn caches_in(b: &Path) -> Vec<PathBuf> {
+    // Real folders, dot ones too (`node_modules/.cache`).
+    let dirs = |d: &Path, part: &str| -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(d).into_iter().flatten().flatten();
+        entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && glob(part, &e.file_name().to_string_lossy())).map(|e| e.path()).collect()
+    };
+    let mut out = vec![];
+    for r in RULES.iter().filter(|r| r.cache) {
+        let parts: Vec<&str> = r.folder.split('/').collect();
+        for k in (1..=parts.len()).filter(|&k| ends_with(b, &parts[..k])) {
+            let mut found = vec![b.to_path_buf()];
+            for part in &parts[k..] {
+                found = found.iter().flat_map(|d| dirs(d, part)).collect();
+            }
+            for f in found {
+                if r.matches(&f, true) && !out.contains(&f) {
+                    out.push(f);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether an agent with `role` loses its Build cache at the end of each ticket, and builds Rust with no incremental
+/// cache at all: Code reviewer, QA and Security build each PR a few times, so a cache isn't worth its disk.
+pub fn drops_build_cache(role: &str) -> bool {
+    matches!(role, "code_reviewer" | "qa" | "security")
 }
 
 /// Whether `name` matches `pattern`, whose one `*` matches any run of characters.
@@ -1687,6 +2230,9 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
+    /// Settings' default days, what the plan tests sweep by.
+    const IDLE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+
     fn temp() -> PathBuf {
         let d = crate::testdir::for_this_test("sweep");
         fs::create_dir_all(&d).unwrap();
@@ -1742,12 +2288,22 @@ mod tests {
 
     /// Plans and removes everything, as the daily sweep does.
     fn sweep(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration) -> Log {
+        sweep_with(storage, only, busy, now, idle, &|_| false)
+    }
+
+    /// `sweep`, with all the Build cache of the agents `cache` names going, as at the end of a ticket for reviewers.
+    fn sweep_with(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration, cache: &dyn Fn(&str) -> bool) -> Log {
         *SIZES.lock().unwrap() = None;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-        let p = untracked(rt.handle(), plan(storage, only, busy, now, idle));
+        let p = untracked(rt.handle(), plan(storage, only, busy, now, idle, cache));
         let mut log = Log { skipped: p.skipped, ..Default::default() };
-        apply(&storage.canonical().unwrap(), p.folders, busy, &no_git, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, busy, &no_git, &no_clone, &mut log, &|_| {});
         log
+    }
+
+    /// Check, for a sweep that plans no whole clone.
+    fn no_clone(id: &str, rel: &str) -> crate::git_check::GitCheck {
+        unreachable!("no check of the clone {id}/{rel}")
     }
 
     /// The git check for a sweep with no `scratch/` entry holding repos.
@@ -1766,8 +2322,14 @@ mod tests {
     const CASES: &[(&str, Option<&str>)] = &[
         ("target", Some("Cargo.toml")),
         (".cargo-build", None),
+        ("target/*/incremental", Some("Cargo.toml")),
+        (".cargo-build/*/incremental", None),
         ("node_modules", None),
+        ("node_modules/.cache", None),
         (".next", Some("package.json")),
+        (".next/cache", Some("package.json")),
+        (".turbo", Some("package.json")),
+        (".nx/cache", Some("nx.json")),
         ("dist", Some("package.json")),
         ("*.tsbuildinfo", None),
         (".nuxt", Some("package.json")),
@@ -1803,14 +2365,22 @@ mod tests {
         (".ruff_cache", None),
     ];
 
+    /// `folder` as a path in a clone: a `*` file name is `web/tsconfig…`, a `*` folder is `debug`.
+    fn case_path(folder: &str) -> String {
+        match folder.rsplit('/').next().is_some_and(|n| n.contains('*')) {
+            true => folder.replace('*', "web/tsconfig"),
+            false => folder.replace('*', "debug"),
+        }
+    }
+
     /// A clone holding `folder` (with a file in it; a file of that name for a `*` rule, in `web/`) and, beside it,
-    /// `marker`; whether a sweep removes the folder.
+    /// `marker`; whether a sweep removes the folder, or the build folder it is in (`.next` for `.next/cache`).
     fn swept(folder: &str, marker: Option<&str>) -> bool {
         let storage = temp();
         let clone = storage.join("agent/app");
         git(&clone, &["init", "-q"]);
         file(&clone.join("src/Program.cs"));
-        let folder = &folder.replace('*', "web/tsconfig");
+        let folder = &case_path(folder);
         if folder.contains("web/") {
             file(&clone.join(folder));
         } else {
@@ -1824,7 +2394,59 @@ mod tests {
         fs::write(clone.join(".gitignore"), format!("/{folder}\n")).unwrap();
         let log = sweep(&storage, None, &|_| false, later(), IDLE);
         assert!(clone.join("src/Program.cs").exists(), "source files stay");
-        log.removed_paths().contains(&clone.join(folder))
+        log.removed_paths().iter().any(|p| clone.join(folder).starts_with(p))
+    }
+
+    /// Each Build cache rule's folder, built today in a clone beside its marker, with a fresh file next to it in the
+    /// build folder it is in (or in the clone): what a sweep at the end of a ticket removes when `reviewer`.
+    fn cache_swept(folder: &str, marker: Option<&str>, reviewer: bool) -> Vec<String> {
+        let storage = temp();
+        let clone = storage.join("agent/app");
+        git(&clone, &["init", "-q"]);
+        let folder = case_path(folder);
+        file(&clone.join(&folder).join("cache.bin"));
+        file(&clone.join(&folder).parent().unwrap().join("kept.bin"));
+        if let Some(m) = marker {
+            file(&clone.join(&folder).ancestors().nth(folder.split('/').count()).unwrap().join(m));
+        }
+        fs::write(clone.join(".gitignore"), format!("/{folder}\n")).unwrap();
+        let log = sweep_with(&storage, None, &|_| false, SystemTime::now(), IDLE, &|id| reviewer && id == "agent");
+        assert!(clone.join(&folder).parent().unwrap().join("kept.bin").exists(), "{folder}: the rest of the build output stays");
+        log.lines.iter().filter(|l| l.error.is_none()).map(|l| l.rel.clone()).collect()
+    }
+
+    #[test]
+    fn at_the_end_of_a_ticket_a_reviewer_s_build_cache_goes_whatever_its_age_and_a_dev_s_stays() {
+        let caches: Vec<_> = CASES.iter().filter(|(f, _)| RULES.iter().any(|r| r.cache && r.folder == *f)).collect();
+        assert_eq!(caches.len(), 6);
+        for (folder, marker) in caches {
+            assert_eq!(cache_swept(folder, *marker, true), [format!("app/{}", case_path(folder))], "{folder}");
+            assert!(cache_swept(folder, *marker, false).is_empty(), "{folder}: a dev's stays");
+        }
+    }
+
+    #[test]
+    fn a_reviewer_s_young_deps_and_node_modules_stay_and_old_build_output_goes_once() {
+        let storage = temp();
+        let ws = storage.join("qa");
+        clone(&ws.join("loft"));
+        cargo_build(&ws);
+        file(&ws.join("loft/frontend/node_modules/.cache/vite/x"));
+        file(&ws.join("loft/frontend/.next/cache/webpack/x"));
+        file(&ws.join("loft/frontend/.next/server/page.js"));
+        let l = sweep_with(&storage, None, &|_| false, SystemTime::now(), IDLE, &|_| true);
+        let mut rels: Vec<_> = l.lines.iter().filter(|x| x.error.is_none()).map(|x| x.rel.as_str()).collect();
+        rels.sort();
+        assert_eq!(rels, [".cargo-build/debug/incremental", ".cargo-build/release/incremental", "loft/frontend/.next/cache", "loft/frontend/node_modules/.cache"]);
+        for kept in [".cargo-build/debug/deps/libx.rlib", "loft/frontend/node_modules/vite/index.js", "loft/frontend/.next/server/page.js", "loft/target/debug/app"] {
+            assert!(ws.join(kept).exists(), "{kept} removed");
+        }
+
+        // Old enough, a build folder goes whole, its cache with it, logged once.
+        file(&ws.join("loft/frontend/.next/cache/webpack/x"));
+        let l = sweep_with(&storage, None, &|_| false, later(), IDLE, &|_| true);
+        assert!(l.lines.iter().any(|x| x.rel == "loft/frontend/.next"), "{:?}", l.lines);
+        assert!(l.lines.iter().all(|x| x.error.is_none() && !x.rel.ends_with("/cache")), "{:?}", l.lines);
     }
 
     #[test]
@@ -1880,7 +2502,9 @@ mod tests {
 
     #[test]
     fn a_file_named_like_a_folder_rule_is_kept() {
-        for (folder, marker) in CASES.iter().filter(|(f, _)| !f.contains('*')) {
+        // A cache inside another rule's folder (`.next/cache`) goes with that folder.
+        let inside_another = |f: &str| CASES.iter().any(|(g, _)| f.starts_with(&format!("{g}/")));
+        for (folder, marker) in CASES.iter().filter(|(f, _)| !f.contains('*') && !inside_another(f)) {
             let storage = temp();
             let clone = storage.join("agent/app");
             git(&clone, &["init", "-q"]);
@@ -1953,7 +2577,7 @@ mod tests {
         }
         fs::write(ws.join("app/.gitignore"), "bin/\nobj/\n").unwrap();
         git(&ws.join("app"), &["init", "-q"]);
-        let planned = plan(&storage, None, &|_| false, later(), IDLE);
+        let planned = plan(&storage, None, &|_| false, later(), IDLE, &|_| false);
         let rels: Vec<&str> = planned.folders.iter().map(|f| f.rel.as_str()).collect();
         assert!(rels.contains(&"app/Api/bin") && rels.contains(&"app/Api/obj"), "{rels:?}");
         let log = sweep(&storage, None, &|_| false, later(), IDLE);
@@ -2221,6 +2845,72 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_sweep_at_the_end_of_a_ticket_takes_the_build_cache_of_code_reviewer_qa_and_security_only() {
+        let st = crate::tasks::tests::state();
+        let ws: Vec<(&str, PathBuf)> = ["code_reviewer", "qa", "security", "dev", "designer"]
+            .into_iter()
+            .map(|role| {
+                let a = crate::tasks::tests::agent(&st, role);
+                st.db.update_agent(&a.id, |a| a.role = role.into()).unwrap();
+                let ws = crate::agents::workspace(&st, &a.id);
+                cargo_build(&ws);
+                (role, ws)
+            })
+            .collect();
+        let cached = |ws: &Path| ws.join(".cargo-build/debug/incremental").exists();
+
+        run(&st, None, None, false).await;
+        assert!(ws.iter().all(|(_, ws)| cached(ws)), "the daily sweep keeps a young cache");
+
+        run(&st, None, None, true).await;
+        for (role, ws) in &ws {
+            assert_eq!(cached(ws), !drops_build_cache(role), "{role}");
+            assert!(ws.join(".cargo-build/debug/deps/libx.rlib").exists(), "{role}'s deps stay");
+        }
+        assert_eq!(ws.iter().filter(|(r, _)| drops_build_cache(r)).count(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sweep_at_a_ticket_s_end_waits_for_each_agent_s_run_and_runs_once_for_tickets_ending_back_to_back() {
+        let st = crate::tasks::tests::state();
+        let agent = |role: &str| {
+            let a = crate::tasks::tests::agent(&st, role);
+            st.db.update_agent(&a.id, |a| a.role = role.into()).unwrap();
+            let ws = crate::agents::workspace(&st, &a.id);
+            cargo_build(&ws);
+            (a.id, ws)
+        };
+        let ((qa, qa_ws), (sec, sec_ws), (_, other_ws)) = (agent("qa"), agent("security"), agent("code_reviewer"));
+        let cached = |ws: &Path| ws.join(".cargo-build/debug/incremental").exists();
+        let working = |id: &str| st.rt.lock().unwrap().running.insert(id.to_string(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        working(&qa);
+        working(&sec);
+
+        ticket_ended(&st, "#5", &[qa.clone(), sec.clone()]);
+        ticket_ended(&st, "#6", &[sec.clone(), qa.clone()]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(cached(&qa_ws) && cached(&sec_ws), "nothing goes while they work");
+        let two = vec!["#5".to_string(), "#6".to_string()];
+        assert_eq!(st.rt.lock().unwrap().sweep_queue, vec![(qa.clone(), two.clone()), (sec.clone(), two.clone())], "one sweep each");
+
+        // Security's run ends: its sweep runs right after, once, for both tickets.
+        st.rt.lock().unwrap().running.remove(&sec);
+        run_left(&st, &sec);
+        let start = Instant::now();
+        while cached(&sec_ws) && start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!cached(&sec_ws), "swept once out of its run");
+        let _one = RUNNING.lock().await;
+        let axum::Json(l) = log(axum::extract::State(st.clone())).await;
+        assert_eq!(l.what, "Sweep at ticket end #5, #6");
+        assert!(l.lines.iter().all(|line| line.agent == sec), "{l:?}");
+        assert!(cached(&qa_ws), "QA still works");
+        assert!(cached(&other_ws), "not one of the tickets' agents");
+        assert_eq!(st.rt.lock().unwrap().sweep_queue, vec![(qa.clone(), two)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_log_says_what_happened_in_the_past_tense_with_the_agent_s_name() {
         let st = crate::tasks::tests::state();
         let (a, ws) = workspace_with_everything(&st, "Loft Tester");
@@ -2228,7 +2918,7 @@ mod tests {
         assert_eq!((l.what.as_str(), l.title.as_str()), ("Clean", "Cleaned Loft Tester"));
         let l = clean_paths(&st, None, vec![]).await;
         assert_eq!((l.what.as_str(), l.title.as_str()), ("Clean all", "Cleaned all agents"));
-        let l = run(&st, Some("Daily sweep"), None, IDLE).await;
+        let l = run(&st, Some("Daily sweep"), None, false).await;
         assert_eq!(l.title, "Daily sweep");
         // A log saved before titles still reads.
         let old: Log = serde_json::from_str(r#"{"at":null,"what":"Clean","running":false,"lines":[],"skipped":[],"freed_bytes":0,"removed":0,"failed":0}"#).unwrap();
@@ -2262,7 +2952,7 @@ mod tests {
         let axum::Json(empty) = log(axum::extract::State(st.clone())).await;
         assert!(empty.at.is_none());
 
-        run(&st, Some("Daily sweep"), None, IDLE).await;
+        run(&st, Some("Daily sweep"), None, false).await;
         let axum::Json(l) = log(axum::extract::State(st.clone())).await;
         assert_eq!((l.what.as_str(), l.removed, l.running), ("Daily sweep", 5, false));
         let target = ws.canonical().unwrap().join("loft/target");
@@ -2326,7 +3016,7 @@ mod tests {
 
         let items = preview_of(&st, None).await;
         assert!(items.iter().all(|i| i.agent == a.id), "{items:?}");
-        let p = plan(&root, None, &|_| false, later(), IDLE);
+        let p = plan(&root, None, &|_| false, later(), IDLE, &|_| false);
         assert!(p.folders.iter().all(|f| f.agent == a.id) && p.skipped.iter().all(|s| !s.agent.contains('\n')), "{p:?}");
         let l = clean_paths(&st, None, vec![odd.join("scratch"), odd.join("app/target")]).await;
         assert_eq!(l.removed, 0, "{l:?}");
@@ -2345,7 +3035,7 @@ mod tests {
         let ws = storage.join("a");
         clone(&ws.join("app"));
         file(&ws.join("scratch/x"));
-        let p = plan(&storage, None, &|_| false, later(), IDLE);
+        let p = plan(&storage, None, &|_| false, later(), IDLE, &|_| false);
         assert!(p.folders.iter().any(|f| f.rel == "app/target"));
 
         // Between the checks and the removal, the clone and `scratch` become symlinks to folders outside.
@@ -2501,7 +3191,7 @@ mod tests {
         *SIZES.lock().unwrap() = None;
         let (total, _) = du(&storage.join("a/.cargo-build"));
         FAKE_DEPS_CAP.with(|c| c.set(Some(total - 100_000)));
-        let p = plan(storage, Some("a"), &|_| false, SystemTime::now(), IDLE);
+        let p = plan(storage, Some("a"), &|_| false, SystemTime::now(), IDLE, &|_| false);
         FAKE_DEPS_CAP.with(|c| c.set(None));
         p
     }
@@ -2545,7 +3235,7 @@ mod tests {
         let p = deps_plan(&storage);
         fs::remove_file(deps.join("a.o")).unwrap();
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders.clone(), &|_| false, &no_git, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders.clone(), &|_| false, &no_git, &no_clone, &mut log, &|_| {});
         assert_eq!((log.removed, log.failed, log.lines[0].bytes > 0), (1, 0, true), "{:?}", log.lines);
 
         let deps = deps_by_age(&storage.join("a"));
@@ -2557,7 +3247,7 @@ mod tests {
             asked.get() > 1
         };
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &busy, &no_git, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &busy, &no_git, &no_clone, &mut log, &|_| {});
         assert!(!deps.join("a.o").exists() && deps.join("b.o").exists());
         assert_eq!(log.lines[0].error.as_deref(), Some("agent started working"));
         assert_eq!(log.freed_bytes, fs::metadata(deps.join("b.o")).unwrap().blocks() * 512, "the first file's freed bytes count");
@@ -2622,6 +3312,120 @@ mod tests {
         assert!(r.skipped.contains(&skip("a", "loft/frontend/node_modules", "younger than 3 days")), "{:?}", r.skipped);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn build_output_goes_after_settings_days_and_the_reason_it_stays_names_them() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Idle");
+        let ws = crate::agents::workspace(&st, &a.id);
+        clone(&ws.join("loft"));
+        age_by(&ws, Duration::from_secs(2 * 24 * 60 * 60));
+        assert_eq!(idle(&st.settings.get()), IDLE, "with nothing saved, 3 days as before");
+
+        let l = run(&st, None, Some(&a.id), false).await;
+        assert_eq!(l.removed, 0, "{:?}", l.lines);
+        assert!(l.skipped.contains(&skip(&a.id, "loft/target", "younger than 3 days")), "{:?}", l.skipped);
+        assert!(ws.join("loft/target/debug/app").exists());
+
+        let mut s = st.settings.get();
+        s.build_output_days = 1;
+        st.settings.save(s).unwrap();
+        file(&ws.join("loft/frontend/node_modules/fresh/index.js"));
+        let l = run(&st, None, Some(&a.id), false).await;
+        for gone in ["loft/target", "loft/ios/build", "loft/Pkg/.build"] {
+            assert!(!ws.join(gone).exists(), "{gone} stays: {:?}", l.skipped);
+        }
+        assert!(ws.join("loft/frontend/node_modules/fresh/index.js").exists());
+        assert!(l.skipped.contains(&skip(&a.id, "loft/frontend/node_modules", "younger than 1 day")), "{:?}", l.skipped);
+    }
+
+    /// A folder `dir` its tool signed: `file` in it with `text`, and a build file.
+    fn signed(dir: &Path, file: &str, text: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(file), text).unwrap();
+        fs::write(dir.join("built.bin"), vec![0u8; 4096]).unwrap();
+    }
+
+    const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn outside_clones_build_output_goes_by_its_signature_and_its_age_and_the_same_name_without_one_stays() {
+        let storage = temp();
+        let ws = storage.join("a");
+        signed(&ws.join("notes/rust-demo/target"), "CACHEDIR.TAG", TAG);
+        signed(&ws.join(".venv"), "pyvenv.cfg", "home = /usr/bin\n");
+        signed(&ws.join("scratch/7/py/.pytest_cache"), "CACHEDIR.TAG", TAG);
+        // Same names, no signature: somebody's files.
+        file(&ws.join("notes/target/report.md"));
+        signed(&ws.join("notes/fake/target"), "CACHEDIR.TAG", "not a cache tag");
+        signed(&ws.join("uploads/target"), "CACHEDIR.TAG", TAG);
+        // Never followed.
+        signed(&storage.join(".outside/venv"), "pyvenv.cfg", "home = /usr/bin\n");
+        std::os::unix::fs::symlink(storage.join(".outside/venv"), ws.join("notes/venv")).unwrap();
+        // An agent in a run.
+        signed(&storage.join("b/.venv"), "pyvenv.cfg", "home = /usr/bin\n");
+        let busy = |id: &str| id == "b";
+
+        let young = sweep(&storage, None, &busy, SystemTime::now(), IDLE);
+        assert!(young.lines.is_empty(), "{:?}", young.lines);
+        for rel in ["notes/rust-demo/target", ".venv", "scratch/7/py/.pytest_cache"] {
+            assert!(young.skipped.contains(&skip("a", rel, "younger than 3 days")), "{rel}: {:?}", young.skipped);
+        }
+
+        let l = sweep(&storage, None, &busy, later(), IDLE);
+        let mut gone: Vec<String> = l.lines.iter().filter(|l| l.error.is_none()).map(|l| l.rel.clone()).collect();
+        gone.sort();
+        assert_eq!(gone, [".venv", "notes/rust-demo/target", "scratch/7/py/.pytest_cache"], "{:?}", l.skipped);
+        assert!(ws.join("notes/rust-demo").exists() && ws.join("scratch/7/py").exists(), "only the build folder");
+        for kept in ["notes/target/report.md", "notes/fake/target/built.bin", "uploads/target/built.bin"] {
+            assert!(ws.join(kept).exists(), "{kept}");
+        }
+        assert!(l.skipped.contains(&skip("a", "notes/venv", "symlink")), "{:?}", l.skipped);
+        assert!(storage.join(".outside/venv/built.bin").exists());
+        assert!(l.skipped.contains(&skip("b", "", "agent is working")));
+        assert!(storage.join("b/.venv/built.bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scratch_entry_that_goes_takes_its_signed_build_output_in_one_line() {
+        let storage = temp();
+        let ws = storage.join("a");
+        signed(&ws.join("scratch/debug-py/py/.pytest_cache"), "CACHEDIR.TAG", TAG);
+        fs::write(ws.join("scratch/debug-py/run.log"), vec![b'x'; 8192]).unwrap();
+        let bytes = du(&ws.join("scratch/debug-py")).0;
+        // Past TEST_IDLE: the entry goes, and its signed cache is past the build output days too.
+        let now = SystemTime::now() + TEST_IDLE + Duration::from_secs(60);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        *SIZES.lock().unwrap() = None;
+        let mut p = untracked(rt.handle(), plan(&storage, None, &|_| false, now, IDLE, &|_| false));
+        assert_eq!(p.folders.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["scratch/debug-py/py/.pytest_cache"]);
+        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Unknown, &no_git, &mut p);
+        assert_eq!(p.folders.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["scratch/debug-py"], "the entry takes its cache");
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, &no_git, &no_clone, &mut log, &|_| {});
+        assert_eq!((log.lines.len(), log.removed, log.failed), (1, 1, 0), "{:?}", log.lines);
+        assert_eq!(log.freed_bytes, bytes);
+        assert!(!ws.join("scratch/debug-py").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_lists_build_output_outside_clones_as_build_output() {
+        let storage = temp();
+        let ws = storage.join("a");
+        signed(&ws.join("notes/rust-demo/target"), "CACHEDIR.TAG", TAG);
+        signed(&ws.join(".venv"), "pyvenv.cfg", "home = /usr/bin\n");
+        file(&ws.join("notes/report.md"));
+        let items = listing(&storage, None, &|_| vec![], &|_| false);
+        let find = |rel: &str| items.iter().find(|i| i.rel == rel).unwrap_or_else(|| panic!("{rel}: {items:?}"));
+        let t = find("notes/rust-demo/target");
+        assert_eq!((t.kind, t.label.as_str(), t.ticked), ("build", "build output", true));
+        let v = find(".venv");
+        assert_eq!((v.kind, v.ticked), ("build", true));
+        assert!(!find("notes").ticked, "reports stay unticked");
+    }
+
     /// Dates everything in `dir` 4 days back.
     fn age(dir: &Path) {
         age_by(dir, Duration::from_secs(4 * 24 * 60 * 60));
@@ -2672,7 +3476,7 @@ mod tests {
         }
         file(&ws.join("scratch/loose.txt"));
 
-        let l = run(&st, None, None, IDLE).await;
+        let l = run(&st, None, None, false).await;
         // Fresh folders stay, even for a closed ticket (it may be another project's number).
         assert!(l.lines.is_empty(), "{:?}", l.lines);
         assert!(l.skipped.contains(&skip(&a.id, "scratch/413", "#413 is open")));
@@ -2734,7 +3538,7 @@ mod tests {
         plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), &ticket_of, &git_of(&st.cfg.storage_dir), &mut p);
         assert!(p.folders.is_empty(), "young test output stays: {:?}", p.folders);
         // Run for real: nothing is removed, and no report is ever.
-        run(&st, None, None, IDLE).await;
+        run(&st, None, None, false).await;
         for f in keep {
             assert!(ws.join("notes").join(f).exists(), "{f}");
         }
@@ -2888,7 +3692,7 @@ mod tests {
         }
         commit_in(&demo, "a.txt");
         let mut log = Log::default();
-        apply(&st.cfg.storage_dir.canonical().unwrap(), p.folders, &|_| false, &git_check, &mut log, &|_| {});
+        apply(&st.cfg.storage_dir.canonical().unwrap(), p.folders, &|_| false, &git_check, &no_clone, &mut log, &|_| {});
         assert_eq!(log.skipped, [skip(&a.id, "scratch/412", "kept: projects/demo: Can't check: remote origin can't be reached")]);
         assert_eq!(removed_rels(&log), ["scratch/deep", "scratch/no-remote", "scratch/plain", "scratch/pushed"]);
         assert!(demo.join("a.txt").exists());
@@ -3030,13 +3834,13 @@ mod tests {
 
         // In a run, its dev server is its own.
         st.rt.lock().unwrap().running.insert(server.id.clone(), Default::default());
-        run(&st, None, None, IDLE).await;
+        run(&st, None, None, false).await;
         assert!(crate::agents::workspace(&st, &server.id).join("loft/target").exists(), "an agent in a run lost its build output");
         assert!(!crate::agents::workspace(&st, &idle.id).join("loft/target").exists());
 
         // Out of the run, a leftover server doesn't lock it.
         st.rt.lock().unwrap().running.remove(&server.id);
-        run(&st, None, None, IDLE).await;
+        run(&st, None, None, false).await;
         let _ = dev.kill();
         let _ = dev.wait();
         assert!(!crate::agents::workspace(&st, &server.id).join("loft/target").exists());
@@ -3049,10 +3853,10 @@ mod tests {
         let ws = crate::agents::workspace(&st, &a.id);
         clone(&ws.join("loft"));
         age(&ws);
-        let one = run(&st, None, Some(&a.id), IDLE).await;
+        let one = run(&st, None, Some(&a.id), false).await;
         assert!(one.removed > 0);
         assert!(st.rt.lock().unwrap().clean.at.is_none(), "the last log is a deleted agent's");
-        run(&st, Some("Daily sweep"), None, IDLE).await;
+        run(&st, Some("Daily sweep"), None, false).await;
         assert!(st.rt.lock().unwrap().clean.at.is_some());
     }
 
@@ -3080,7 +3884,7 @@ mod tests {
         file(&ws.join(".cargo-build/debug/deps/x.rlib"));
 
         // Built just now: only the duplicates go.
-        let p = plan(&storage, None, &|_| false, SystemTime::now(), IDLE);
+        let p = plan(&storage, None, &|_| false, SystemTime::now(), IDLE, &|_| false);
         let mut rels: Vec<_> = p.folders.iter().map(|f| f.rel.as_str()).collect();
         rels.sort();
         assert_eq!(rels, ["loft/target/debug/build", "loft/target/debug/deps", "loft/target/debug/incremental", "loft/target/release/deps"]);
@@ -3098,14 +3902,14 @@ mod tests {
         let ws = storage.join("a");
         clone(&ws.join("loft"));
         file(&ws.join("loft/target/debug/deps/x.rlib"));
-        assert!(plan(&storage, None, &|_| false, SystemTime::now(), IDLE).folders.is_empty());
+        assert!(plan(&storage, None, &|_| false, SystemTime::now(), IDLE, &|_| false).folders.is_empty());
     }
 
     #[test]
     fn each_folder_carries_its_equivalent_command() {
         let storage = temp();
         clone(&storage.join("a/loft"));
-        let p = plan(&storage, None, &|_| false, later(), IDLE);
+        let p = plan(&storage, None, &|_| false, later(), IDLE, &|_| false);
         let f = p.folders.iter().find(|f| f.rel == "loft/target").unwrap();
         assert!(f.path.is_absolute());
         assert_eq!(f.command, rm_command(&f.path));
@@ -3233,6 +4037,89 @@ mod tests {
         file(&dir.join(f));
         git(dir, &["add", f]);
         git(dir, &["commit", "-q", "-m", f]);
+    }
+
+    const WEEK_AND_A_DAY: Duration = Duration::from_secs(8 * 24 * 60 * 60);
+
+    // The GitHub remote is a local folder named like its url (`/…/github.com/octo/r.git`): a Unix path.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_clone_and_its_worktree_with_everything_on_github_go_with_the_sweep() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let remote = temp().join("github.com/octo/sweepidle.git");
+        git(remote.parent().unwrap(), &["clone", "-q", "--bare", origin.to_str().unwrap(), "sweepidle.git"]);
+        crate::git_check::FAKE_GITHUB.lock().unwrap().push(("octo/sweepidle".into(), Some(remote.clone())));
+        let loft = pushed_clone(&ws, &remote, "loft");
+        // A branch whose pull request was merged and its branch deleted: only GitHub can tell it is pushed.
+        git(&loft, &["switch", "-q", "-c", "feat"]);
+        commit_in(&loft, "f.txt");
+        git(&loft, &["push", "-q", "origin", "feat:refs/pull/1/head"]);
+        git(&loft, &["switch", "-q", "main"]);
+        git(&loft, &["worktree", "add", "-q", "--detach", "../wt", "main"]);
+        file(&ws.join("notes/report.md"));
+        age_by(&ws, WEEK_AND_A_DAY);
+        // Its Xcode DerivedData entry, built from just now: it goes with the clone.
+        let dd = crate::derived_data::tests::entry(st.cfg.derived_data.as_ref().unwrap(), "Loft-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", &loft.join("ios/Loft.xcodeproj"));
+
+        let l = run(&st, Some("Daily sweep"), Some(&a.id), false).await;
+        assert_eq!(removed_rels(&l), ["DerivedData/Loft-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", "loft", "wt"], "{:?}", l.skipped);
+        assert_eq!(l.lines.iter().map(|x| x.rel.as_str()).collect::<Vec<_>>(), ["wt", "loft", "DerivedData/Loft-aaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "the worktree first, so its base clone can follow");
+        assert!(!dd.exists());
+        assert!(l.lines.iter().all(|x| x.bytes > 0 && x.command.starts_with("rm -rf ")), "{:?}", l.lines);
+        assert!(!loft.exists() && !ws.join("wt").exists());
+        assert!(ws.join("notes/report.md").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_clone_with_work_to_lose_stays_with_check_s_reason() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let committed = pushed_clone(&ws, &origin, "committed");
+        commit_in(&committed, "b.txt");
+        let changed = pushed_clone(&ws, &origin, "changed");
+        file(&changed.join("new.txt"));
+        let stashed = pushed_clone(&ws, &origin, "stashed");
+        fs::write(stashed.join("a.txt"), "changed").unwrap();
+        git(&stashed, &["stash", "-q"]);
+        let tagged = pushed_clone(&ws, &origin, "tagged");
+        git(&tagged, &["tag", "v1"]);
+        let safe = pushed_clone(&ws, &origin, "safe");
+        age_by(&ws, WEEK_AND_A_DAY);
+
+        let l = run(&st, None, Some(&a.id), false).await;
+        assert_eq!(removed_rels(&l), ["safe"], "{:?}", l.skipped);
+        assert!(!safe.exists());
+        for (rel, why) in [("committed", "1 commit not pushed (main)"), ("changed", "Uncommitted changes (1 file)"), ("stashed", "Stashed changes"), ("tagged", "1 tag not pushed (v1)")] {
+            assert!(l.skipped.contains(&skip(&a.id, rel, &format!("kept: {why}"))), "{rel}: {:?}", l.skipped);
+            assert!(ws.join(rel).join("a.txt").exists(), "{rel}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clone_within_settings_days_or_of_a_working_agent_stays() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let loft = pushed_clone(&ws, &origin, "loft");
+        age_by(&ws, Duration::from_secs(2 * 24 * 60 * 60));
+        assert_eq!(clone_idle(&st.settings.get()), Duration::from_secs(7 * 24 * 60 * 60), "7 days with nothing saved");
+
+        let l = run(&st, None, Some(&a.id), false).await;
+        assert!(l.lines.is_empty(), "{:?}", l.lines);
+        assert!(l.skipped.contains(&skip(&a.id, "loft", "younger than 7 days")), "{:?}", l.skipped);
+
+        let mut s = st.settings.get();
+        s.idle_clone_days = 1;
+        st.settings.save(s).unwrap();
+        st.rt.lock().unwrap().running.insert(a.id.clone(), Default::default());
+        let l = run(&st, None, Some(&a.id), false).await;
+        assert!(l.lines.is_empty(), "{:?}", l.lines);
+        assert!(l.skipped.contains(&skip(&a.id, "", "agent is working")), "{:?}", l.skipped);
+        assert!(loft.join("a.txt").exists());
+
+        st.rt.lock().unwrap().running.remove(&a.id);
+        let l = run(&st, None, Some(&a.id), false).await;
+        assert_eq!(removed_rels(&l), ["loft"], "{:?}", l.skipped);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3508,5 +4395,277 @@ mod tests {
             assert_eq!(split(&storage, &ws.join("scratch").join("1")), ("a".into(), "scratch/1".into()));
             assert_eq!(rm_command(Path::new(r"C:\Users\me\loft\target")), "rm -rf 'C:/Users/me/loft/target'");
         }
+    }
+
+    /// A spec mockups folder for spec #spec on `repo`, with one mockup in it.
+    fn mockups_of(st: &AppState, repo: &str, spec: i64) -> PathBuf {
+        let dir = crate::design::mockups_dir(st, repo, spec);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("home.png"), b"\x89PNG\r\n\x1a\nhome").unwrap();
+        dir
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spec_mockups_go_when_the_delivery_ends() {
+        let st = crate::tasks::tests::state();
+        let repo = "octo/mockups-end";
+        for spec in [40, 41, 42] {
+            crate::delivery::record_spec(&st, repo, spec, "web", "", &format!("spec/{spec}-x"));
+            crate::delivery::update(&st, repo, spec, |d| d.state = "running".into()).unwrap();
+        }
+        let (d40, d41, d42) = (mockups_of(&st, repo, 40), mockups_of(&st, repo, 41), mockups_of(&st, repo, 42));
+        let staged = d40.with_file_name(format!("{}.new", d40.file_name().unwrap().to_string_lossy()));
+        fs::create_dir_all(&staged).unwrap();
+        // A change that doesn't end the Delivery keeps them.
+        crate::delivery::update(&st, repo, 40, |d| d.ready_retry = true).unwrap();
+        assert!(d40.exists() && staged.exists());
+        // The spec PR merged or closed: the folder goes, staged mockups too, and only that spec's.
+        crate::delivery::update(&st, repo, 40, |d| d.state = "settled".into()).unwrap();
+        assert!(!d40.exists() && !staged.exists() && d41.exists() && d42.exists());
+        // A plan kept in Loft merged.
+        crate::delivery::update(&st, repo, 41, |d| d.state = "merged".into()).unwrap();
+        assert!(!d41.exists() && d42.exists());
+        // A folder that is a symlink: the link goes, never what it points to.
+        let elsewhere = st.cfg.root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("keep.txt"), "x").unwrap();
+        fs::remove_dir_all(&d42).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, &d42).unwrap();
+        crate::delivery::update(&st, repo, 42, |d| d.state = "settled".into()).unwrap();
+        assert!(d42.symlink_metadata().is_err() && elsewhere.join("keep.txt").exists());
+        // Nothing outside the spec mockups folder is ever removed.
+        assert_eq!(crate::design::remove_folder(&st, &elsewhere), Err("not a spec mockups folder".into()));
+        assert!(elsewhere.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_lists_spec_mockups_ticked_when_the_spec_is_closed_and_the_sweep_removes_those() {
+        let fake = crate::github::tests::fake_github();
+        let st = crate::planning::tests::state();
+        let repo = "octo/mockups-clean";
+        for (spec, issue) in [(40, Some((200, "open"))), (41, Some((200, "closed"))), (42, None), (43, Some((500, ""))), (44, Some((404, "")))] {
+            crate::delivery::record_spec(&st, repo, spec, "web", "", &format!("spec/{spec}-x"));
+            crate::delivery::update(&st, repo, spec, |d| d.state = "running".into()).unwrap();
+            if let Some((code, state)) = issue {
+                fake.route("GET", &format!("/repos/{repo}/issues/{spec}"), code, serde_json::json!({ "number": spec, "state": state }));
+            }
+        }
+        let dirs: Vec<PathBuf> = [40, 41, 42, 43, 44].into_iter().map(|n| mockups_of(&st, repo, n)).collect();
+        // Spec #42 ended, but its folder outlived it (a removal that failed).
+        crate::delivery::update(&st, repo, 42, |d| d.state = "settled".into()).unwrap();
+        let d42 = mockups_of(&st, repo, 42);
+        // One no Delivery names, and a plan kept in Loft whose spec is done, and one whose spec is open.
+        let stray = crate::design::mockups_root(&st).join("gone-7-00000000");
+        fs::create_dir_all(&stray).unwrap();
+        let local = crate::delivery::local_repo("web");
+        for (spec, status) in [(1, "done"), (2, "in_progress")] {
+            let id = format!("plan-{spec}");
+            st.db.save_task(&crate::db::Task { id: id.clone(), title: format!("Plan {spec}"), status: status.into(), kind: "work".into(), ..Default::default() }).unwrap();
+            crate::delivery::record_spec(&st, &local, spec, "web", "", &format!("spec/{spec}-x"));
+            crate::delivery::update(&st, &local, spec, |d| (d.local, d.spec_id, d.title, d.state) = (true, id, format!("Plan {spec}"), "running".into())).unwrap();
+        }
+        let (done, open) = (mockups_of(&st, &local, 1), mockups_of(&st, &local, 2));
+
+        // Clean all lists each folder, owned by no agent: ticked with why when its spec is closed, locked while it is open.
+        let items: Vec<Item> = preview_of(&st, None).await.into_iter().filter(|i| i.kind == "mockups").collect();
+        let row = |p: &Path| items.iter().find(|i| i.path == p).map(|i| (i.agent.as_str(), i.ticked, i.label.as_str(), i.blocked.as_str())).unwrap();
+        assert_eq!(items.len(), 8, "{items:?}");
+        assert_eq!(row(&dirs[0]), ("", false, "", "spec #40 in progress"));
+        assert_eq!(row(&dirs[1]), ("", true, "spec #41 closed", ""));
+        assert_eq!(row(&d42), ("", true, "spec #42 ended", ""));
+        assert_eq!(row(&dirs[3]), ("", false, "", "spec #43: couldn't check GitHub"));
+        assert_eq!(row(&dirs[4]), ("", true, "spec #44 not found on GitHub", ""));
+        assert_eq!(row(&stray), ("", true, "no Delivery", ""));
+        assert_eq!(row(&done), ("", true, "spec \"Plan 1\" closed", ""));
+        assert_eq!(row(&open), ("", false, "", "spec \"Plan 2\" in progress"));
+        let i = items.iter().find(|i| i.path == dirs[1]).unwrap();
+        assert_eq!((i.rel.clone(), i.bytes > 0, i.command.starts_with("rm -rf ")), (format!("spec-mockups/{}", dirs[1].file_name().unwrap().to_string_lossy()), true, true));
+        // Clean of one agent lists none, and removes none.
+        assert!(preview_of(&st, Some("someone")).await.iter().all(|i| i.kind != "mockups"));
+        let l = clean_paths(&st, Some("someone"), vec![dirs[1].clone()]).await;
+        assert_eq!((l.removed, l.skipped[0].reason.as_str()), (0, "not in this agent's workspace"));
+        assert!(dirs[1].exists());
+
+        // Clean all removes the ticked ones, and keeps an open spec's whatever is sent.
+        let l = clean_paths(&st, None, vec![dirs[1].clone(), dirs[0].clone()]).await;
+        assert_eq!(l.removed_paths(), [dirs[1].clone()]);
+        assert_eq!(l.lines[0].agent, "");
+        assert_eq!(l.skipped.iter().map(|s| s.reason.as_str()).collect::<Vec<_>>(), ["kept: spec #40 in progress"]);
+        assert!(!dirs[1].exists() && dirs[0].exists());
+
+        // The daily sweep removes what is left of closed specs and keeps the open ones'.
+        let l = run(&st, Some("Daily sweep"), None, false).await;
+        let mut gone = l.removed_paths();
+        gone.sort();
+        let mut want = vec![d42.clone(), stray.clone(), done.clone(), dirs[4].clone()];
+        want.sort();
+        assert_eq!(gone, want);
+        assert!(dirs[0].exists() && dirs[3].exists() && open.exists());
+        assert!(l.skipped.iter().any(|s| s.rel.ends_with(&*dirs[0].file_name().unwrap().to_string_lossy()) && s.reason == "spec #40 in progress"), "{:?}", l.skipped);
+        // A sweep of one workspace leaves them.
+        fake.route("GET", &format!("/repos/{repo}/issues/40"), 200, serde_json::json!({ "number": 40, "state": "closed" }));
+        run(&st, None, Some("someone"), false).await;
+        assert!(dirs[0].exists());
+        run(&st, None, None, false).await;
+        assert!(!dirs[0].exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_standalone_tickets_mockups_go_like_a_specs() {
+        let fake = crate::github::tests::fake_github();
+        let st = crate::planning::tests::state();
+        let repo = "octo/mockups-ticket";
+        for (n, state) in [(41, "closed"), (42, "open"), (43, "open")] {
+            crate::delivery::record_standalone(&st, repo, n, "Card", "web", "");
+            fake.route("GET", &format!("/repos/{repo}/issues/{n}"), 200, serde_json::json!({ "number": n, "state": state }));
+        }
+        let (d41, d42, d43) = (mockups_of(&st, repo, 41), mockups_of(&st, repo, 42), mockups_of(&st, repo, 43));
+        // The ticket's PR merged: its folder goes.
+        crate::delivery::update(&st, repo, 43, |d| d.state = "settled".into()).unwrap();
+        assert!(!d43.exists());
+
+        // Clean lists the others as the ticket's: ticked once it's closed, locked while it's open.
+        let items: Vec<Item> = preview_of(&st, None).await.into_iter().filter(|i| i.kind == "mockups").collect();
+        let row = |p: &Path| items.iter().find(|i| i.path == p).map(|i| (i.ticked, i.label.as_str(), i.blocked.as_str())).unwrap();
+        assert_eq!(row(&d41), (true, "ticket #41 closed", ""));
+        assert_eq!(row(&d42), (false, "", "ticket #42 in progress"));
+        // The daily sweep removes the closed ticket's.
+        let l = run(&st, Some("Daily sweep"), None, false).await;
+        assert_eq!(l.removed_paths(), [d41.clone()]);
+        assert!(!d41.exists() && d42.exists());
+    }
+
+
+    /// The DerivedData lines and skips of a log, as (agent, rel).
+    fn derived_lines(l: &Log) -> Vec<(String, String)> {
+        l.lines.iter().filter(|x| x.error.is_none() && x.rel.starts_with("DerivedData/")).map(|x| (x.agent.clone(), x.rel.clone())).collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn derived_data_from_a_workspace_goes_after_build_output_days_or_with_its_clone_and_others_stay() {
+        use crate::derived_data::tests::entry;
+        let st = crate::tasks::tests::state();
+        let dd = st.cfg.derived_data.clone().unwrap();
+        let (a, b) = (crate::tasks::tests::agent(&st, "Builder"), crate::tasks::tests::agent(&st, "Busy"));
+        let (ws, wb) = (crate::agents::workspace(&st, &a.id), crate::agents::workspace(&st, &b.id));
+        for p in ["app/App.xcodeproj/project.pbxproj", "young/Y.xcodeproj/project.pbxproj"] {
+            file(&ws.join(p));
+        }
+        file(&wb.join("app/App.xcodeproj/project.pbxproj"));
+        let mine = st.cfg.root.join("projects/mine");
+        file(&mine.join("Mine.xcodeproj/project.pbxproj"));
+        let old = entry(&dd, "App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", &ws.join("app/App.xcodeproj"));
+        let young = entry(&dd, "Young-bbbbbbbbbbbbbbbbbbbbbbbbbbbb", &ws.join("young/Y.xcodeproj"));
+        // A project its clone's current commit doesn't have: the clone is there, so its age decides.
+        let moved = entry(&dd, "Moved-hhhhhhhhhhhhhhhhhhhhhhhhhhhh", &ws.join("young/Old.xcodeproj"));
+        // Its clone was removed: it goes whatever its age.
+        let gone = entry(&dd, "Gone-cccccccccccccccccccccccccccc", &ws.join("gone/G.xcodeproj"));
+        // The user's own project's, a working agent's, one with no info.plist, and a symlink to an agent's.
+        let user = entry(&dd, "Mine-dddddddddddddddddddddddddddd", &mine.join("Mine.xcodeproj"));
+        let busy = entry(&dd, "App-eeeeeeeeeeeeeeeeeeeeeeeeeeee", &wb.join("app/App.xcodeproj"));
+        let odd = dd.join("Odd-ffffffffffffffffffffffffffff");
+        file(&odd.join("Build/x"));
+        let target = entry(&st.cfg.root.join("elsewhere"), "Link-gggggggggggggggggggggggggggg", &ws.join("app/App.xcodeproj"));
+        std::os::unix::fs::symlink(&target, dd.join("Link-gggggggggggggggggggggggggggg")).unwrap();
+        for e in [&old, &user, &busy, &odd, &target] {
+            age(e);
+        }
+        st.rt.lock().unwrap().running.insert(b.id.clone(), Default::default());
+
+        let l = run(&st, Some("Daily sweep"), None, false).await;
+        assert_eq!(derived_lines(&l), [(a.id.clone(), "DerivedData/App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()), (a.id.clone(), "DerivedData/Gone-cccccccccccccccccccccccccccc".into())], "{:?}", l.skipped);
+        assert!(l.lines.iter().all(|x| x.bytes > 0 && x.command.starts_with("rm -rf ")), "{:?}", l.lines);
+        assert!(!old.exists() && !gone.exists());
+        for kept in [&young, &moved, &user, &busy, &odd, &target] {
+            assert!(kept.join("Build").exists(), "{kept:?}");
+        }
+        assert!(dd.join("Link-gggggggggggggggggggggggggggg").symlink_metadata().is_ok_and(|m| m.is_symlink()));
+        assert!(l.skipped.contains(&skip(&a.id, "DerivedData/Young-bbbbbbbbbbbbbbbbbbbbbbbbbbbb", "younger than 3 days")), "{:?}", l.skipped);
+        assert!(l.skipped.contains(&skip(&a.id, "DerivedData/Moved-hhhhhhhhhhhhhhhhhhhhhhhhhhhh", "younger than 3 days")), "{:?}", l.skipped);
+        assert!(l.skipped.contains(&skip(&b.id, "DerivedData/App-eeeeeeeeeeeeeeeeeeeeeeeeeeee", "agent is working")), "{:?}", l.skipped);
+        // What isn't an agent's isn't even in the log.
+        let named = |n: &str| l.skipped.iter().any(|s| s.rel.contains(n)) || l.lines.iter().any(|x| x.rel.contains(n));
+        assert!(!named("Mine-dddddddddddddddddddddddddddd") && !named("Odd-ffffffffffffffffffffffffffff") && !named("Link-gggggggggggggggggggggggggggg"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn derived_data_pointed_at_the_user_s_files_is_left_alone() {
+        use crate::derived_data::tests::entry;
+        let st = crate::tasks::tests::state();
+        let dd = st.cfg.derived_data.clone().unwrap();
+        let a = crate::tasks::tests::agent(&st, "Builder");
+        let ws = crate::agents::workspace(&st, &a.id);
+        std::fs::create_dir_all(&ws).unwrap();
+        // An agent moved Xcode's folder aside for a symlink to the home folder, and planted an info.plist naming a
+        // project of its workspace that is gone in the folder that holds the user's checkouts, and in an Xcode-named one.
+        let home = dd.parent().unwrap().join("home");
+        let checkout = home.join("Documents/projects/mine");
+        file(&checkout.join(".git/HEAD"));
+        entry(&home, "Documents", &ws.join("gone/G.xcodeproj"));
+        let named = entry(&home, "Gone-cccccccccccccccccccccccccccc", &ws.join("gone/G.xcodeproj"));
+        std::os::unix::fs::symlink(&home, &dd).unwrap();
+
+        let l = run(&st, Some("Daily sweep"), None, false).await;
+        assert!(!l.lines.iter().any(|x| x.rel.starts_with("DerivedData/")) && !l.skipped.iter().any(|x| x.rel.starts_with("DerivedData/")), "{:?} {:?}", l.lines, l.skipped);
+        assert!(checkout.join(".git/HEAD").exists() && named.join("Build").exists());
+        let listed = preview_of(&st, None).await;
+        assert!(!listed.iter().any(|i| i.kind == "derived"), "{listed:?}");
+        let l = clean_paths(&st, None, vec![dd.join("Documents"), dd.join("Gone-cccccccccccccccccccccccccccc")]).await;
+        assert!(l.lines.iter().all(|x| x.error.is_some()), "{:?}", l.lines);
+        assert!(checkout.join(".git/HEAD").exists() && named.join("Build").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_lists_an_agent_s_derived_data_and_removes_it_with_its_clone() {
+        use crate::derived_data::tests::entry;
+        let st = crate::tasks::tests::state();
+        let dd = st.cfg.derived_data.clone().unwrap();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let other = crate::tasks::tests::agent(&st, "Other");
+        let wo = crate::agents::workspace(&st, &other.id);
+        let app = pushed_clone(&ws, &origin, "app");
+        let lib = pushed_clone(&ws, &origin, "lib");
+        entry(&dd, "App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", &app.join("App.xcodeproj"));
+        entry(&dd, "AppTests-bbbbbbbbbbbbbbbbbbbbbbbbbbbb", &app.join("ios/Tests.xcworkspace"));
+        entry(&dd, "Lib-cccccccccccccccccccccccccccc", &lib.join("Lib.xcodeproj"));
+        let theirs = entry(&dd, "Other-dddddddddddddddddddddddddddd", &wo.join("x/X.xcodeproj"));
+        let user = entry(&dd, "Mine-eeeeeeeeeeeeeeeeeeeeeeeeeeee", &st.cfg.root.join("projects/mine/M.xcodeproj"));
+        let dc = dd.canonical().unwrap();
+
+        // Clean of the agent lists its entries, ticked, with the project that made them; not another agent's nor the user's.
+        let rows = |items: Vec<Item>| items.into_iter().filter(|i| i.kind == "derived").map(|i| (i.agent, i.rel, i.ticked, i.note, i.blocked, i.bytes > 0 && i.command.starts_with("rm -rf "))).collect::<Vec<_>>();
+        let row = |agent: &str, name: &str, project: &str| (agent.to_string(), format!("DerivedData/{name}"), true, format!("Xcode's build data of {project}"), String::new(), true);
+        assert_eq!(rows(preview_of(&st, Some(&a.id)).await), [row(&a.id, "App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", "app/App.xcodeproj"), row(&a.id, "AppTests-bbbbbbbbbbbbbbbbbbbbbbbbbbbb", "app/ios/Tests.xcworkspace"), row(&a.id, "Lib-cccccccccccccccccccccccccccc", "lib/Lib.xcodeproj")]);
+        // Clean all lists the other agent's too, with its owner; a working agent's is locked.
+        st.rt.lock().unwrap().running.insert(other.id.clone(), Default::default());
+        let all = rows(preview_of(&st, None).await);
+        assert_eq!(all.len(), 4, "{all:?}");
+        assert_eq!(all[3], (other.id.clone(), "DerivedData/Other-dddddddddddddddddddddddddddd".into(), false, "Xcode's build data of x/X.xcodeproj".into(), "Working".into(), true));
+        st.rt.lock().unwrap().running.remove(&other.id);
+
+        // Clean of one agent removes its own ticked entry, never another agent's nor the user's.
+        let l = clean_paths(&st, Some(&a.id), vec![dc.join("Lib-cccccccccccccccccccccccccccc"), dc.join("Other-dddddddddddddddddddddddddddd"), dc.join("Mine-eeeeeeeeeeeeeeeeeeeeeeeeeeee")]).await;
+        assert_eq!(derived_lines(&l), [(a.id.clone(), "DerivedData/Lib-cccccccccccccccccccccccccccc".into())]);
+        assert_eq!(l.skipped, [skip(&other.id, "DerivedData/Other-dddddddddddddddddddddddddddd", "another agent's"), skip("", "DerivedData/Mine-eeeeeeeeeeeeeeeeeeeeeeeeeeee", "not an agent's Xcode build data")]);
+        assert!(!dc.join("Lib-cccccccccccccccccccccccccccc").exists() && theirs.exists() && user.exists());
+
+        // A clone ticked with its entries (as Clean ticks them): one line each, entries before or after the clone.
+        let tools = pushed_clone(&ws, &origin, "tools");
+        let (t1, t2) = (entry(&dd, "Tools-ffffffffffffffffffffffffffff", &tools.join("T.xcodeproj")), entry(&dd, "ToolsKit-gggggggggggggggggggggggggggg", &tools.join("K.xcodeproj")));
+        let l = clean_paths(&st, None, vec![dc.join(t1.file_name().unwrap()), tools.clone(), dc.join(t2.file_name().unwrap())]).await;
+        let mut got: Vec<(&str, &str, bool)> = l.lines.iter().map(|x| (x.agent.as_str(), x.rel.as_str(), x.error.is_none())).collect();
+        got.sort();
+        assert_eq!(got, [(a.id.as_str(), "DerivedData/Tools-ffffffffffffffffffffffffffff", true), (a.id.as_str(), "DerivedData/ToolsKit-gggggggggggggggggggggggggggg", true), (a.id.as_str(), "tools", true)]);
+        assert!(l.skipped.is_empty(), "{:?}", l.skipped);
+        assert!(!tools.exists() && !t1.exists() && !t2.exists());
+
+        // Removing a clone in Clean removes its entries with it.
+        let l = clean_paths(&st, Some(&a.id), vec![app.clone()]).await;
+        assert_eq!(l.lines.iter().map(|x| (x.agent.as_str(), x.rel.as_str(), x.error.is_none())).collect::<Vec<_>>(), [(a.id.as_str(), "app", true), (a.id.as_str(), "DerivedData/App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", true), (a.id.as_str(), "DerivedData/AppTests-bbbbbbbbbbbbbbbbbbbbbbbbbbbb", true)], "{:?}", l.skipped);
+        assert!(!app.exists() && !dc.join("App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa").exists() && !dc.join("AppTests-bbbbbbbbbbbbbbbbbbbbbbbbbbbb").exists());
+        assert!(lib.exists() && theirs.exists() && user.exists());
     }
 }

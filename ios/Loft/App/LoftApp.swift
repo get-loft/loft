@@ -276,7 +276,9 @@ extension View {
     func withRoutes() -> some View {
         navigationDestination(for: AgentRoute.self) { AgentDetailView(agentId: $0.id) }
             .navigationDestination(for: TaskRoute.self) { TaskDetailView(taskId: $0.id) }
-            .navigationDestination(for: ChatRoute.self) { ChatView(agentId: $0.agentId, draft: $0.draft, dictate: $0.dictate, message: $0.message) }
+            // One view per agent: opening another agent's chat from a chat (a link in it) replaces the route in place, and
+            // a reused view would carry its message box over.
+            .navigationDestination(for: ChatRoute.self) { ChatView(agentId: $0.agentId, draft: $0.draft, dictate: $0.dictate, message: $0.message).id($0.agentId) }
             .navigationDestination(for: ActivityRoute.self) { _ in ActivityListView() }
             .navigationDestination(for: SettingsRoute.self) { _ in SettingsView() }
             .navigationDestination(for: SavedRoute.self) { _ in SavedListView() }

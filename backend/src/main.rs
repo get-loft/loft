@@ -8,6 +8,9 @@ mod backup;
 mod commands;
 mod db;
 mod delivery;
+mod design;
+mod design_md;
+mod derived_data;
 mod file_search;
 mod folders;
 mod devices;
@@ -142,6 +145,7 @@ fn api_routes() -> Router<AppState> {
         .route("/workspaces/{id}/stop-processes", post(processes::stop_left_running))
         .route("/agents/{id}/messages", get(api::list_messages).post(api::send_message).delete(api::clear_messages))
         .route("/agents/{id}/messages/{mid}/team-setup", post(planning::send_team_setup))
+        .route("/agents/{id}/messages/{mid}/ui-grill", post(planning::start_ui_grill))
         .route("/agents/{id}/messages/{mid}/start-delivery", post(delivery::start_from_card))
         .route("/deliveries/state", get(delivery::state_route))
         .route("/deliveries/summary", get(delivery::summary_route))
@@ -179,6 +183,7 @@ fn api_routes() -> Router<AppState> {
         .route("/simulator/stream", get(simulator::stream))
         .route("/simulator/input", post(simulator::input))
         .route("/agents/{id}/grill", get(grill::get_active))
+        .route("/agents/{id}/ui-grill", post(grill::start_ui_grill))
         .route("/grill/commands", get(grill::command_catalog))
         .route("/grill/{id}", get(grill::get))
         .route("/grill/{id}/command", post(grill::command))
@@ -274,6 +279,7 @@ async fn serve() -> anyhow::Result<()> {
         storage_dir,
         xcrun: "xcrun".into(),
         xcode: state::XcodeLookup::system(),
+        derived_data: derived_data::dir(),
     };
     std::fs::create_dir_all(&cfg.storage_dir)?;
     agents::remove_old_agent_files(&cfg.storage_dir);
@@ -350,6 +356,9 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));
+    // Measured again after each sweep or clean, and for an agent when its run ends.
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || sweep::measure_notes(&st));
     if api::ON_MAC && !hosted::on() {
         tokio::spawn(simulator::tidier(state.clone()));
     }

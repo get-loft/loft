@@ -224,6 +224,11 @@ public func bytesText(_ n: Int64) -> String {
     n == 0 ? "0 bytes" : n.formatted(.byteCount(style: .file))
 }
 
+/// Days as Settings › Disk says them: "1 day", "7 days".
+public func daysText(_ n: Int) -> String {
+    n == 1 ? "1 day" : "\(n) days"
+}
+
 /// The commands for "Copy commands": each agent's under a `# <name>` line, kept to that line whatever the name.
 public func commandsText(_ items: [(agent: String, command: String)], name: (String) -> String) -> String {
     groupedByAgent(items, \.agent)

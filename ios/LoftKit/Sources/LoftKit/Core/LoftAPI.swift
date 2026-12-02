@@ -28,6 +28,13 @@ public protocol LoftAPI: Sendable {
     /// on the team's Dev once and returns the card with `delivery.started` (`duplicate` when it had started).
     /// `initGit`: the user said yes to setting up git in a project folder that has none (`needsGit` came back).
     func startDelivery(agentId: String, messageId: Int64, repo: String, spec: Int, initGit: Bool) async throws -> SendMessageResponse
+    /// "UI grill" on the end-of-planning card `messageId`, for its spec `entry` (0 the top one, then `more`'s): the server
+    /// starts the Designer's UI grill once and returns the card with `ui_grill.sent_at` (`duplicate` when it had started).
+    func startUIGrill(agentId: String, messageId: Int64, entry: Int) async throws -> SendMessageResponse
+    /// `/grill-ui <topic>` (a free topic or `#N`) typed in agent `agentId`'s chat: the server starts the UI grill there or
+    /// on the team's Designer and adds the line saying which; `busy` when that Designer is in another grill. A resend with
+    /// the same `clientId` starts nothing new.
+    func startUIGrill(agentId: String, topic: String, clientId: String) async throws -> UIGrillStartResponse
     /// A standalone ticket's or a spec's Delivery, for its issue page; nil when it has none.
     func issueDelivery(taskId: String) async throws -> IssueDelivery?
     /// The issue page's Delivery card buttons: Start delivery (once), Pause on a running one, Resume on a stalled
@@ -342,6 +349,16 @@ public struct LiveLoftAPI: LoftAPI {
         return try decode(SendMessageResponse.self, try await send("POST", "/agents/\(agentId)/messages/\(messageId)/start-delivery", query: query))
     }
 
+    public func startUIGrill(agentId: String, messageId: Int64, entry: Int) async throws -> SendMessageResponse {
+        try decode(SendMessageResponse.self, try await send("POST", "/agents/\(agentId)/messages/\(messageId)/ui-grill",
+                                                            query: [URLQueryItem(name: "entry", value: String(entry))]))
+    }
+
+    public func startUIGrill(agentId: String, topic: String, clientId: String) async throws -> UIGrillStartResponse {
+        try decode(UIGrillStartResponse.self, try await send("POST", "/agents/\(agentId)/ui-grill",
+                                                             body: ["topic": .string(topic), "client_id": .string(clientId)]))
+    }
+
     public func issueDelivery(taskId: String) async throws -> IssueDelivery? { try await get("/issues/\(taskId)/delivery") }
 
     public func issueDeliveryAction(taskId: String, _ action: IssueDeliveryAction) async throws -> IssueDeliveryReply {
@@ -614,6 +631,8 @@ extension LoftAPI {
     public func grillPhrases() async throws -> GrillPhrases { throw APIError.unsupported("Grill mode") }
     public func sendTeamSetup(agentId: String, messageId: Int64) async throws -> SendMessageResponse { throw APIError.unsupported("Team setup") }
     public func startDelivery(agentId: String, messageId: Int64, repo: String, spec: Int, initGit: Bool) async throws -> SendMessageResponse { throw APIError.unsupported("Delivery") }
+    public func startUIGrill(agentId: String, messageId: Int64, entry: Int) async throws -> SendMessageResponse { throw APIError.unsupported("UI grill") }
+    public func startUIGrill(agentId: String, topic: String, clientId: String) async throws -> UIGrillStartResponse { throw APIError.unsupported("UI grill") }
     public func issueDelivery(taskId: String) async throws -> IssueDelivery? { nil }
     public func issueDeliveryAction(taskId: String, _ action: IssueDeliveryAction) async throws -> IssueDeliveryReply { throw APIError.unsupported("Delivery") }
     public func publishTask(id: String) async throws -> HBTask { throw APIError.unsupported("Publishing to GitHub") }

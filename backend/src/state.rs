@@ -56,6 +56,9 @@ pub struct Config {
     pub xcrun: PathBuf,
     /// How `xcrun` finds Xcode (simulator.rs). Tests fake it.
     pub xcode: XcodeLookup,
+    /// Xcode's DerivedData folder, whose entries made from the agents' workspaces the Sweep and Clean remove
+    /// (derived_data.rs); None off the Mac. Tests point it at a temp folder.
+    pub derived_data: Option<PathBuf>,
 }
 
 /// Where Xcode is looked for when `xcode-select` points at the Command Line Tools, which have no `simctl`.
@@ -160,6 +163,12 @@ pub struct Runtime {
     pub push_off_since: Option<String>,
     /// The disk is almost full: Needs you shows `disk_low`, until free space is back over LOW_DISK + LOW_DISK_MARGIN
     pub disk_low: bool,
+    /// agent id -> what its workspace's `notes/` and `scratch/` take together, as sweep::measure_notes last measured:
+    /// Needs you shows `notes_big` for one past Settings → Disk's `notes_warn_mb`
+    pub notes_bytes: HashMap<String, u64>,
+    /// agent id -> the tickets ("#7") whose end queued a Sweep of its workspace, run once it is out of a run
+    /// (sweep::ticket_ended): one per agent, however many tickets ended meanwhile
+    pub sweep_queue: Vec<(String, Vec<String>)>,
     /// Why the agents' workspaces didn't move out of the checkout on start (storage.rs): Needs you shows
     /// `workspaces_not_moved` with it
     pub workspaces_not_moved: Option<String>,

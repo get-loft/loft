@@ -11,6 +11,7 @@ import { useAction } from "../../lib/useAction";
 import { sendRound, useNoteDraft } from "./RoundNote";
 
 /** The round bar above the composer: which round, how much of it is answered, and Send / Pause / Resume / End (the app's buttons, same endpoint).
+ * Before the first round only End: a grill still preparing can be stopped (a UI grill holds its spec's Start delivery).
  * In the chat it also opens the full-screen interview; `fullScreen` is the bar on that page. */
 type Command = "send" | "pause" | "resume" | "end";
 
@@ -21,6 +22,7 @@ export function GrillBar({ session, fullScreen = false }: { session: GrillSessio
   // The command running, so its button shows the spinner.
   const [command, setCommand] = useState<Command | null>(null);
   const paused = session.state === "paused";
+  const preparing = session.state === "preparing";
   const busy = commanding.busy;
 
   const send = (c: Command) => {
@@ -92,6 +94,7 @@ export function GrillBar({ session, fullScreen = false }: { session: GrillSessio
             <span className="max-md:hidden">Send round</span>
           </ActionButton>
         )}
+        {!preparing && (
         <ActionButton
           variant="secondary"
           className="shrink-0"
@@ -105,6 +108,7 @@ export function GrillBar({ session, fullScreen = false }: { session: GrillSessio
         >
           <span className="max-md:hidden">{paused ? "Resume" : "Pause"}</span>
         </ActionButton>
+        )}
         <button className="btn shrink-0" onClick={() => setConfirming(true)} disabled={busy} aria-label="End interview" title="End interview">
           <Square className="size-3 fill-current" /> <span className="max-md:hidden">End interview</span>
         </button>
@@ -120,7 +124,7 @@ export function GrillBar({ session, fullScreen = false }: { session: GrillSessio
       {confirming && (
         <ConfirmDialog
           title="End the interview?"
-          body="The rounds stop now. What you sent is kept, and the agent writes a summary of what was covered."
+          body={preparing ? "The agent stops preparing the first round." : "The rounds stop now. What you sent is kept, and the agent writes a summary of what was covered."}
           cancelLabel="Keep going"
           confirmLabel="End interview"
           pendingLabel="Ending…"

@@ -38,8 +38,10 @@ export type NeedsYouList = { version: number; count: number; urgent: number; new
 /** A page of this web app (`to`), or another site (`href`). */
 type Place = { to: string } | { href: string };
 
-/** A Loft page on this Mac (Settings → Push, Backups, Disk) opens here; anything else (GitHub, Screen Sharing) outside. */
+/** A Loft page on this Mac (Settings → Push, Backups, Disk), or a path of this app (`/settings/clean?agent=…`, sent
+ * when Loft has no Tailscale address), opens here; anything else (GitHub, Screen Sharing) outside. */
 function urlPlace(url: string, host: string): Place {
+  if (url.startsWith("/") && !url.startsWith("//") && !url.startsWith("/api")) return { to: url };
   try {
     const u = new URL(url);
     if ((u.protocol === "http:" || u.protocol === "https:") && u.hostname === host && !u.pathname.startsWith("/api")) return { to: `${u.pathname}${u.search}${u.hash}` };
