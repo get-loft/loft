@@ -1744,6 +1744,11 @@ mod tests {
         assert_eq!(warned(&st).len(), 1);
         assert!(bw.join("notes/report.md").exists() && bw.join("scratch/12/run.log").exists(), "nothing deleted");
 
+        // Dismissed, it stays hidden while still over.
+        let _ = dismiss_item(State(st.clone()), Path(format!("notes_big:{}", big.id))).await.unwrap();
+        crate::sweep::measure_notes_of(&st, &big.id);
+        assert!(warned(&st).is_empty(), "dismissed");
+
         // The user cleans scratch: back under, the item goes.
         use crate::sys::Canonical;
         let body = serde_json::from_value(json!({ "agent": big.id, "paths": [bw.canonical().unwrap().join("scratch")] })).unwrap();
@@ -1751,6 +1756,12 @@ mod tests {
         assert_eq!(log.removed, 1, "{log:?}");
         assert!(warned(&st).is_empty(), "under the warning after the clean");
         assert!(bw.join("notes/report.md").exists());
+
+        // A week later a run fills scratch again: the warning that was dismissed shows again.
+        std::fs::create_dir_all(bw.join("scratch/13")).unwrap();
+        std::fs::write(bw.join("scratch/13/run.log"), vec![b'x'; 600_000]).unwrap();
+        crate::sweep::measure_notes_of(&st, &big.id);
+        assert_eq!(warned(&st).iter().map(|i| i.id.clone()).collect::<Vec<_>>(), vec![format!("notes_big:{}", big.id)], "a new time over the warning");
     }
 
     #[tokio::test]

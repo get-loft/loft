@@ -4898,6 +4898,31 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_ticket_that_ends_queues_the_sweep_of_its_dev_and_reviewers_only() {
+        let (fake, st) = (fake_github(), state());
+        let (dev, team) = building(&st, &fake, "rv-sweep", &["qa", "security"]).await;
+        // In the team, but not one of the ticket's reviewers.
+        let designer = busy(&st, "Designer", "rv-sweep", "designer");
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert!(st.rt.lock().unwrap().sweep_queue.is_empty(), "not ended yet");
+
+        tool(&st, &team[1], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(standing(&st, "octo/rv-sweep", 41).0, "closed");
+        let mut queued = st.rt.lock().unwrap().sweep_queue.clone();
+        queued.sort();
+        let mut want: Vec<(String, Vec<String>)> = [&dev, &team[0], &team[1]].iter().map(|a| (a.id.clone(), vec!["#41".to_string()])).collect();
+        want.sort();
+        // All in a run here: each sweep waits for its run to end.
+        assert_eq!(queued, want);
+        assert!(!queued.iter().any(|(id, _)| *id == designer.id));
+
+        // The mirror seeing it closed afterwards queues nothing more.
+        crate::delivery::ticket_closed(&st, "octo/rv-sweep", 41);
+        assert_eq!(st.rt.lock().unwrap().sweep_queue.len(), 3);
+    }
+
+    #[tokio::test]
     async fn changes_go_back_to_the_dev_and_the_third_round_needs_the_user() {
         let (fake, st) = (fake_github(), state());
         let slug = "octo/rv-changes";

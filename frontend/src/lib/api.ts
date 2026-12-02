@@ -621,7 +621,7 @@ export type BackupStatus = {
 /** Every agent's workspace size, whether it is busy, how many processes it left running, and the disk's free space. */
 export type WorkspaceSizes = {
   /** `busy`: in a run, so Clean can't remove its items. `processes`: how many an idle agent left running.
-   * `notes_bytes`: what its notes/ + scratch/ take together, as last measured (every 10 minutes and after a clean). */
+   * `notes_bytes`: what its notes/ + scratch/ take together, as last measured (when Loft starts, when its run ends, and after a sweep or clean). */
   agents: { id: string; name: string; bytes: number; busy: boolean; processes: number; notes_bytes: number }[];
   free_bytes: number | null;
   low_disk_bytes: number;

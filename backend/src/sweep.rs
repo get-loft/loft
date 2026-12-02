@@ -11,14 +11,17 @@
 //!
 //! The sweep deletes rebuildable build output (the table of `RULES`: Rust, Node, TypeScript, .NET, Gradle, Pods, Flutter,
 //! Python and the like, each only beside its marker file) whose newest file is as old as Settings → Disk says (3 days by
-//! default, `build_output_days`), so idle workspaces don't fill the disk.
+//! default, `build_output_days`), so idle workspaces don't fill the disk. Outside clones (at a workspace's top, in
+//! `notes/`, in `scratch/`) no project file sits beside it, so there build output counts only by the file its tool
+//! leaves in it (`SIGNED`: a `target` with Cargo's `CACHEDIR.TAG`, a `.venv` with its `pyvenv.cfg`), with the same days.
 //! An agent that works often never leaves its `.cargo-build/` that old, so there its `*/incremental` caches go
 //! once together they pass 2 GB, and once it passes 8 GB the `*/deps` files no build wrote for a day go, oldest
 //! first, until it's under (cargo keeps every old build's set there, and rebuilds what it still needs). At the end of
 //! a ticket the Build cache rows of `RULES` (`*/incremental`, `.next/cache`…) go from reviewers' workspaces whatever
 //! their age ([`drops_build_cache`]); a Dev keeps its. It
-//! runs once a day, before Loft restarts into an update, and on a workspace whose agent was deleted with its
-//! files kept, and skips agents in a run. A process an idle agent left running (a dev server) doesn't keep its
+//! runs once a day, before Loft restarts into an update, on a workspace whose agent was deleted with its
+//! files kept, and in the workspace of each agent that worked on a ticket once the Delivery ends it ([`ticket_ended`]),
+//! and skips agents in a run. A process an idle agent left running (a dev server) doesn't keep its
 //! build output: the idle timeout (4 h by default) stops such processes long before output is a day old.
 //! The daily sweep also removes Loft's own `loft.old.exe` an update set aside on Windows, if it was still in use
 //! when the new Loft started ([`crate::updater`]).
@@ -33,9 +36,10 @@
 //! stray in `notes/` (`.xcresult`, `.logarchive`, `.ips`, `*.log`, `*.txt` over 10 MB) goes after `TEST_IDLE` too;
 //! Clean lists all of those ticked. Reports and images in `notes/` are never swept.
 //!
-//! `notes/` and `scratch/` together are measured every `NOTES_EVERY` and after each sweep or clean ([`measure_notes`]):
-//! an agent's past Settings → Disk's warning (500 MB by default, `notes_warn_mb`) shows in Needs you and stands out in
-//! Clean, until a clean brings it back under. Nothing is removed for it.
+//! `notes/` and `scratch/` together are measured when Loft starts, after each sweep or clean ([`measure_notes`]) and
+//! for one agent when its run ends ([`run_left`]): agents only write there in their runs. An agent's past Settings →
+//! Disk's warning (500 MB by default, `notes_warn_mb`) shows in Needs you and stands out in Clean, until it is back
+//! under; a warning dismissed then shows again the next time it passes. Nothing is removed for it.
 //!
 //! A clone or worktree at the top of a workspace whose newest file is as old as Settings → Disk's clone days say (7 by
 //! default, `idle_clone_days`) goes whole when Check ([`crate::git_check`]), asked just before, says it is safe, as in
@@ -84,7 +88,12 @@ pub fn clone_idle(s: &crate::settings::Settings) -> Duration {
 
 /// `idle` in whole days, as the reasons say it: "1 day", "3 days".
 fn days(idle: Duration) -> String {
-    match idle.as_secs() / (24 * 60 * 60) {
+    days_text(idle.as_secs() / (24 * 60 * 60))
+}
+
+/// `n` days as Loft says it: "1 day", "3 days".
+pub fn days_text(n: u64) -> String {
+    match n {
         1 => "1 day".into(),
         n => format!("{n} days"),
     }
@@ -100,8 +109,6 @@ const SIZE_FOR: Duration = Duration::from_secs(60);
 const LOG_FILE: &str = "clean-log.json";
 /// Scratch entries with no closed ticket, and test output in `notes/`, go once unchanged this long.
 const TEST_IDLE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// How often each agent's `notes/` + `scratch/` is measured for Needs you's warning, besides after a sweep or clean.
-const NOTES_EVERY: Duration = Duration::from_secs(10 * 60);
 /// A `*.txt` in `notes/` this big is test output, not a report.
 const BIG_TXT: u64 = 10_000_000;
 /// Past this, a young `.cargo-build/`'s `*/incremental` caches go.
@@ -686,7 +693,7 @@ static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// `only`, the mockups of closed specs too. At the end of a ticket (`ticket_end`), the
 /// Build cache of the agents whose role [`drops_build_cache`] goes too, whatever its age. With `what`, the run's log is
 /// the one Settings shows, live and saved; without, it is only returned.
-pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str>, ticket_end: bool) -> Log {
+pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticket_end: bool) -> Log {
     let _one = RUNNING.lock().await;
     let (idle, clone_idle) = (idle(&state.settings.get()), clone_idle(&state.settings.get()));
     let reviewers: Vec<String> = match ticket_end {
@@ -695,7 +702,7 @@ pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str
     };
     // Spec mockups belong to no workspace: a sweep of them all removes the closed specs'.
     let leftovers = if only.is_none() { crate::design::leftovers(state).await } else { vec![] };
-    let (st, only) = (state.clone(), only.map(str::to_string));
+    let (st, only, what) = (state.clone(), only.map(str::to_string), what.unwrap_or_default().to_string());
     let rt = tokio::runtime::Handle::current();
     let log = tokio::task::spawn_blocking(move || {
         let storage = &st.cfg.storage_dir;
@@ -713,7 +720,7 @@ pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str
         plan_clones(storage, only.as_deref(), &busy, SystemTime::now(), clone_idle, &mut p);
         let projects = projects(&st);
         let clone_git = |id: &str, rel: &str| rt.block_on(crate::git_check::run(storage, id, rel, projects.get(id).map(Vec::as_slice).unwrap_or_default()));
-        let what = what.unwrap_or_default();
+        let what = what.as_str();
         let mut log = Log { at: Some(Local::now()), what: what.into(), title: format!("{what}…"), running: true, skipped: p.skipped, ..Default::default() };
         let show = |log: &Log| {
             if !what.is_empty() {
@@ -779,23 +786,89 @@ pub fn notes_warn(s: &crate::settings::Settings) -> u64 {
 /// runtime state Needs you's warning and `GET /api/workspaces` read. Blocking.
 pub fn measure_notes(state: &AppState) {
     let agents = state.db.list_agents().unwrap_or_default();
-    let sizes = agents
+    let sizes: HashMap<String, u64> = agents
         .into_iter()
         .map(|a| {
-            let ws = crate::agents::workspace(state, &a.id);
-            (a.id, du(&ws.join("notes")).0 + du(&ws.join("scratch")).0)
+            let bytes = notes_size(state, &a.id);
+            (a.id, bytes)
         })
         .collect();
+    for (id, bytes) in &sizes {
+        under_warning(state, id, *bytes);
+    }
     state.rt.lock().unwrap().notes_bytes = sizes;
 }
 
-/// Measures `notes/` + `scratch/` every `NOTES_EVERY`, the first right after Loft starts.
-pub async fn notes_watcher(state: AppState) {
-    let mut tick = tokio::time::interval(NOTES_EVERY);
+/// Measures agent `id`'s `notes/` + `scratch/` alone, like [`measure_notes`]. Blocking.
+pub fn measure_notes_of(state: &AppState, id: &str) {
+    let bytes = notes_size(state, id);
+    under_warning(state, id, bytes);
+    state.rt.lock().unwrap().notes_bytes.insert(id.to_string(), bytes);
+}
+
+fn notes_size(state: &AppState, id: &str) -> u64 {
+    let ws = crate::agents::workspace(state, id);
+    du(&ws.join("notes")).0 + du(&ws.join("scratch")).0
+}
+
+/// Back under the warning, an agent's dismissed `notes_big` is forgotten: when it passes again, it shows again.
+fn under_warning(state: &AppState, id: &str, bytes: u64) {
+    if bytes <= notes_warn(&state.settings.get()) {
+        let _ = state.db.undismiss_needs_you(&format!("notes_big:{id}"));
+    }
+}
+
+/// Agent `id`'s run ended: its `notes/` + `scratch/` are measured again, and the Sweeps that waited for it run.
+pub fn run_left(state: &AppState, id: &str) {
+    let (st, id) = (state.clone(), id.to_string());
+    tokio::task::spawn_blocking(move || measure_notes_of(&st, &id));
+    tokio::spawn(sweep_queued(state.clone()));
+}
+
+/// Ticket `tag` ("#7") ended: queues a Sweep of each of `agents`' workspaces, as at the end of a ticket (`run`'s
+/// `ticket_end`), one per agent however many tickets end before it runs. Each runs once its agent is out of a run,
+/// so it never removes anything in the middle of its work.
+pub fn ticket_ended(state: &AppState, tag: &str, agents: &[String]) {
+    {
+        let mut rt = state.rt.lock().unwrap();
+        for a in agents.iter().filter(|a| !a.is_empty()) {
+            queue(&mut rt.sweep_queue, a, std::slice::from_ref(&tag.to_string()));
+        }
+    }
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+        h.spawn(sweep_queued(state.clone()));
+    }
+}
+
+/// Adds `tags` to agent `id`'s queued Sweep, or queues one.
+fn queue(q: &mut Vec<(String, Vec<String>)>, id: &str, tags: &[String]) {
+    let i = q.iter().position(|(a, _)| a == id).unwrap_or_else(|| {
+        q.push((id.to_string(), vec![]));
+        q.len() - 1
+    });
+    for t in tags {
+        if !q[i].1.contains(t) {
+            q[i].1.push(t.clone());
+        }
+    }
+}
+
+/// Runs the queued Sweeps of agents out of a run, one after the other. One whose agent started a run before its
+/// sweep looked goes back in the queue, for the end of that run.
+pub async fn sweep_queued(state: AppState) {
     loop {
-        tick.tick().await;
-        let st = state.clone();
-        let _ = tokio::task::spawn_blocking(move || measure_notes(&st)).await;
+        let next = {
+            let mut g = state.rt.lock().unwrap();
+            let rt = &mut *g;
+            let i = rt.sweep_queue.iter().position(|(id, _)| !rt.running.contains_key(id));
+            i.map(|i| rt.sweep_queue.remove(i))
+        };
+        let Some((id, tags)) = next else { return };
+        let what = format!("Sweep at ticket end {}", tags.join(", "));
+        let log = run(&state, Some(&what), Some(&id), true).await;
+        if log.skipped.iter().any(|s| s.agent == id && s.rel.is_empty() && s.reason == "agent is working") {
+            queue(&mut state.rt.lock().unwrap().sweep_queue, &id, &tags);
+        }
     }
 }
 
@@ -2691,6 +2764,46 @@ mod tests {
             assert!(ws.join(".cargo-build/debug/deps/libx.rlib").exists(), "{role}'s deps stay");
         }
         assert_eq!(ws.iter().filter(|(r, _)| drops_build_cache(r)).count(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sweep_at_a_ticket_s_end_waits_for_each_agent_s_run_and_runs_once_for_tickets_ending_back_to_back() {
+        let st = crate::tasks::tests::state();
+        let agent = |role: &str| {
+            let a = crate::tasks::tests::agent(&st, role);
+            st.db.update_agent(&a.id, |a| a.role = role.into()).unwrap();
+            let ws = crate::agents::workspace(&st, &a.id);
+            cargo_build(&ws);
+            (a.id, ws)
+        };
+        let ((qa, qa_ws), (sec, sec_ws), (_, other_ws)) = (agent("qa"), agent("security"), agent("code_reviewer"));
+        let cached = |ws: &Path| ws.join(".cargo-build/debug/incremental").exists();
+        let working = |id: &str| st.rt.lock().unwrap().running.insert(id.to_string(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        working(&qa);
+        working(&sec);
+
+        ticket_ended(&st, "#5", &[qa.clone(), sec.clone()]);
+        ticket_ended(&st, "#6", &[sec.clone(), qa.clone()]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(cached(&qa_ws) && cached(&sec_ws), "nothing goes while they work");
+        let two = vec!["#5".to_string(), "#6".to_string()];
+        assert_eq!(st.rt.lock().unwrap().sweep_queue, vec![(qa.clone(), two.clone()), (sec.clone(), two.clone())], "one sweep each");
+
+        // Security's run ends: its sweep runs right after, once, for both tickets.
+        st.rt.lock().unwrap().running.remove(&sec);
+        run_left(&st, &sec);
+        let start = Instant::now();
+        while cached(&sec_ws) && start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!cached(&sec_ws), "swept once out of its run");
+        let _one = RUNNING.lock().await;
+        let axum::Json(l) = log(axum::extract::State(st.clone())).await;
+        assert_eq!(l.what, "Sweep at ticket end #5, #6");
+        assert!(l.lines.iter().all(|line| line.agent == sec), "{l:?}");
+        assert!(cached(&qa_ws), "QA still works");
+        assert!(cached(&other_ws), "not one of the tickets' agents");
+        assert_eq!(st.rt.lock().unwrap().sweep_queue, vec![(qa.clone(), two)]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

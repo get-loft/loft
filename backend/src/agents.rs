@@ -707,10 +707,7 @@ Be concise in chat. Lead with the answer or the result. When you finish a task, 
         ports = crate::ports::range(state, &a.id).map(|r| format!("{}–{}", r.start(), r.end())).unwrap_or_else(|_| "your port range".into()),
         range_var = crate::ports::RANGE_VAR,
         tool_wait = TOOL_WAIT.as_millis(),
-        clone_days = match state.settings.get().idle_clone_days {
-            1 => "1 day".to_string(),
-            n => format!("{n} days"),
-        },
+        clone_days = crate::sweep::days_text(state.settings.get().idle_clone_days.into()),
     );
     base + &crate::org::prompt_block(a)
 }
@@ -1253,6 +1250,8 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
                 None => break,
             }
         }
+        // Out of its run: what it wrote to notes/ and scratch/ is measured, and its queued Sweep can run.
+        crate::sweep::run_left(&state, &agent_id);
         if let Ok(Some(a)) = state.db.get_agent(&agent_id) {
             emit_agent(&state, &a);
         }

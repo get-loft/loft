@@ -351,7 +351,9 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));
-    tokio::spawn(sweep::notes_watcher(state.clone()));
+    // Measured again after each sweep or clean, and for an agent when its run ends.
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || sweep::measure_notes(&st));
     if api::ON_MAC && !hosted::on() {
         tokio::spawn(simulator::tidier(state.clone()));
     }

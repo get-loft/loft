@@ -714,14 +714,28 @@ pub fn of_ticket(state: &AppState, repo: &str, number: i64) -> Option<Delivery> 
 /// Notes on its Delivery that ticket #number closed. The Delivery as it is now, if the ticket has one.
 pub fn ticket_closed(state: &AppState, repo: &str, number: i64) -> Option<Delivery> {
     let d = of_ticket(state, repo, number)?;
-    update(state, repo, d.spec, |d| {
+    let was_closed = d.ticket(number).is_some_and(|t| t.state == "closed");
+    let d = update(state, repo, d.spec, |d| {
         if let Some(t) = d.ticket_mut(number) {
             t.state = "closed".into();
         }
         if d.current == Some(number) {
             d.current = None;
         }
-    })
+    })?;
+    if !was_closed {
+        sweep_ended(state, &d, number);
+    }
+    Some(d)
+}
+
+/// Ticket #n ended: the Sweep runs in the workspaces of the agents that worked on it, its Dev and the reviewers
+/// whose verdict it has, each once out of its run ([`crate::sweep::ticket_ended`]).
+fn sweep_ended(state: &AppState, d: &Delivery, n: i64) {
+    let Some(t) = d.ticket(n) else { return };
+    let mut agents = vec![builder_id(d, t).to_string()];
+    agents.extend(t.verdicts.keys().filter(|role| *role != "ci").filter_map(|role| with_role(state, d, role)).map(|a| a.id));
+    crate::sweep::ticket_ended(state, &tag(d, t), &agents);
 }
 
 /// The next ticket to build: the first open one whose blockers are all closed.
@@ -2518,6 +2532,7 @@ async fn finish(state: &AppState, d: &Delivery, n: i64) -> Result<String, String
             }
         })
         .ok_or("The Delivery record couldn't be saved.")?;
+        sweep_ended(state, &d, n);
         let after = crate::planning::after_tickets(state, &d).await.unwrap_or_default().unwrap_or_default();
         if d.standalone {
             return Ok(format!("\n{} passed its reviews.{after}", tag(&d, t)));
@@ -2537,6 +2552,7 @@ async fn finish(state: &AppState, d: &Delivery, n: i64) -> Result<String, String
             }
         })
         .ok_or("The Delivery record couldn't be saved.")?;
+        sweep_ended(state, &d, n);
         unlabel_changes(state, &d, n).await;
         let after = crate::planning::after_tickets(state, &d).await.unwrap_or_else(|e| Some(format!("\nBut {e}: Loft tries again on its next poll.")));
         let pr = d.pr.map(|pr| format!(" PR #{pr}")).unwrap_or_default();

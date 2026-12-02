@@ -44,7 +44,10 @@ cache(".next/cache", &["package.json"]),
 A Build cache row is build output like any other: the daily sweep takes it by age, and Clean's Check doesn't let it lock
 a clone. Its folder may sit inside another row's (`.next/cache` in `.next`): the sweep looks for it there too.
 
-What the type changes is the Sweep at the end of a ticket for reviewers (Code reviewer, QA and Security,
+The Sweep at the end of a ticket runs once the Delivery ends a ticket (its reviewers passed it, or it closed), in the
+workspace of each agent that worked on it: its Dev and the reviewers whose verdict it has. It waits for each agent's
+run to end, and tickets that end before it runs share one sweep per agent ("Sweep at ticket end #5, #6" in the log).
+What the type changes is that Sweep for reviewers (Code reviewer, QA and Security,
 `drops_build_cache` in `sweep.rs`): their Build cache goes whatever its age, since they build each PR only a few
 times. The rest of their build output (`deps`, `node_modules`, `.next/server`) keeps the age rule, and a Dev keeps
 its Build cache under the usual caps. Where the tool has a switch Loft can write in the workspace, a reviewer's cache
