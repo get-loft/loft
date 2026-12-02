@@ -175,7 +175,7 @@ Free text the user sends with a round, for ideas or questions the round doesn't 
 _Avoid_: Extra answer, comment (that is a question's discuss answer)
 
 **UI grill**:
-A grill the team's Designer runs with the user on the screens of a published spec: flows, states and copy, decided over mockup previews. The user starts it from the end of the Lead's planning when a ticket is marked UI; it ends with a UI section, in text, on the spec and its UI tickets, and the spec mockups. While it runs, the spec's Start delivery waits: the user can stop it from the Designer's chat, even before its first round.
+A grill on screens: flows, states and copy, decided with the user over mockup previews. The user starts it from the end of the Lead's planning when a ticket is marked UI, or with `/grill-ui` in any chat, about a spec or ticket not yet being built (`/grill-ui #N`) or a free topic. The team's Designer runs it when there is one (a `/grill-ui` typed elsewhere starts in the Designer's chat); with no Designer, the agent it was typed to runs it. It ends with a UI section, in text, on the spec and its UI tickets (on that ticket alone for `/grill-ui #N` on a ticket; for a free topic, on a standalone UI ticket it publishes), and the spec mockups. While it runs, that spec's or ticket's Start delivery waits: the user can stop it from the chat it runs in, even before its first round.
 _Avoid_: Design grill, design review, UI round
 
 **UI ticket**:
