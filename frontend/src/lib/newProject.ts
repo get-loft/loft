@@ -49,6 +49,9 @@ export function planners(agents: Lead[]): { id: string; label: string }[] {
   return [{ id: GUIDE_ID, label: "Loft (sets up a new team)" }, ...leads];
 }
 
+/** Whether Create starts a grill after the folder is made: only for a Lead. Loft's agent gets a set-up message instead. */
+export const shouldGrill = (plannerId: string): boolean => plannerId !== GUIDE_ID;
+
 /** The server's answer for a name as you type (`GET /api/projects/check`). */
 export type NameCheck = { name: string; path: string; problem: { kind: "invalid" | "taken"; message: string } | null };
 
@@ -92,7 +95,9 @@ export function createError(path: string, reason: string): string {
   const lower = r.toLowerCase();
   const todo = lower.includes("already exists")
     ? "Pick another name."
-    : lower.includes("no lead")
+    : lower.includes("isn't set up")
+      ? "Restart Loft, then try again."
+      : lower.includes("no lead")
       ? "Create a Lead, then come back."
       : lower.includes("failed to fetch") || lower.includes("network")
         ? "Check that Loft is running, then try again."

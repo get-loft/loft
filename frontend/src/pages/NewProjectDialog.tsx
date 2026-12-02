@@ -4,7 +4,7 @@ import { AlertTriangle, Loader2, Sparkles, X } from "lucide-react";
 import { api, type Agent } from "../lib/api";
 import { cx } from "../lib/format";
 import {
-  GUIDE_ID, TRY_IDEAS, createError, fixName, formView, loadProjectDraft, planners, projectPath, saveProjectDraft, type NameCheck,
+  GUIDE_ID, TRY_IDEAS, createError, fixName, formView, loadProjectDraft, planners, projectPath, saveProjectDraft, shouldGrill, type NameCheck,
 } from "../lib/newProject";
 
 /** Repos' New project dialog (#448's design): a name and the idea, then Loft makes the folder and hands it to the planner:
@@ -56,7 +56,7 @@ export function NewProjectDialog({ projectsDir, onClose }: { projectsDir?: strin
       // Say so only when opening the chat takes a moment.
       const slow = setTimeout(() => setOpening(`${r.project.name} created. Opening ${who}'s chat…`), 500);
       // Loft's agent gets a set-up message, not a grill.
-      if (!guide) await api.grill(r.agent_id);
+      if (shouldGrill(lead)) await api.grill(r.agent_id);
       clearTimeout(slow);
       navigate(`/agents/${r.agent_id}`);
     } catch (e) {

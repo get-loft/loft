@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  GUIDE_ID, TRY_IDEAS, createError, fixName, formView, leadsOf, loadProjectDraft, nameProblem, planners, projectPath, saveProjectDraft,
+  GUIDE_ID, TRY_IDEAS, createError, fixName, formView, leadsOf, loadProjectDraft, nameProblem, planners, projectPath, saveProjectDraft, shouldGrill,
   type FormInput, type NameCheck,
 } from "../src/lib/newProject.ts";
 
@@ -49,6 +49,11 @@ test("Loft plans it first and by default, then the Leads in team order; Loft alo
 const ok = (name: string): NameCheck => ({ name, path: `~/projects/${name}`, problem: null });
 const base: FormInput = { name: "on-call", idea: "A rota", lead: "a", check: ok("on-call"), touched: false, creating: false };
 
+test("Loft's agent gets no grill on Create; a Lead does", () => {
+  assert.equal(shouldGrill(GUIDE_ID), false);
+  assert.equal(shouldGrill("lead-1"), true);
+});
+
 test("empty: Create waits for both Name and Idea, and untouched fields show no error", () => {
   assert.deepEqual(formView({ ...base, name: "", idea: "", check: null }), { nameError: null, taken: null, canCreate: false });
   assert.equal(formView({ ...base, idea: "  " }).canCreate, false);
@@ -86,6 +91,10 @@ test("the error says what failed, that nothing was created, and what to do", () 
   );
   assert.equal(createError("~/projects/x", "Failed to fetch"), "Couldn't create ~/projects/x: failed to fetch. Nothing was created. Check that Loft is running, then try again.");
   assert.match(createError("~/projects/x", "No Lead yet. A Lead plans new projects with you."), /no Lead yet\. Nothing was created\. Create a Lead/);
+  assert.equal(
+    createError("~/projects/x", "The Loft agent isn't set up. Restart Loft, then try again."),
+    "Couldn't create ~/projects/x: the Loft agent isn't set up. Nothing was created. Restart Loft, then try again.",
+  );
 });
 
 function memory() {

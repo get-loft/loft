@@ -20,7 +20,7 @@ use crate::state::AppState;
 const MAX_NAME: usize = 100;
 const MAX_IDEA: usize = 500;
 pub const NO_LEAD: &str = "No Lead yet. A Lead plans new projects with you. Create one, then come back.";
-pub const NO_GUIDE: &str = "Loft's own agent isn't set up. Restart Loft, then try again.";
+pub const NO_GUIDE: &str = "The Loft agent isn't set up. Restart Loft, then try again.";
 
 /// The name as typed, fixed the way the form fixes it as you type: lower case, and anything GitHub's repo
 /// names don't allow (spaces included) becomes one `-`, trimmed at both ends. `On Call` → `on-call`.
