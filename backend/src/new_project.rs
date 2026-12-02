@@ -20,6 +20,7 @@ use crate::state::AppState;
 const MAX_NAME: usize = 100;
 const MAX_IDEA: usize = 500;
 pub const NO_LEAD: &str = "No Lead yet. A Lead plans new projects with you. Create one, then come back.";
+pub const NO_GUIDE: &str = "Loft's own agent isn't set up. Restart Loft, then try again.";
 
 /// The name as typed, fixed the way the form fixes it as you type: lower case, and anything GitHub's repo
 /// names don't allow (spaces included) becomes one `-`, trimmed at both ends. `On Call` → `on-call`.
@@ -194,7 +195,7 @@ pub(crate) fn create_project(state: &AppState, b: &CreateBody) -> Result<(Value,
 /// The new project with Loft's own agent as its planner: the folder, and a set-up message that has it propose
 /// the team. No grill: the new Lead runs the first round once the team is made.
 fn for_guide(state: &AppState, name: &str, idea: &str) -> Result<(Value, Agent, Option<String>), ApiError> {
-    let guide = state.db.get_agent(crate::setup::LOFT_ID)?.ok_or_else(|| ApiError(StatusCode::CONFLICT, NO_LEAD.into()))?;
+    let guide = state.db.get_agent(crate::setup::LOFT_ID)?.ok_or_else(|| ApiError(StatusCode::CONFLICT, NO_GUIDE.into()))?;
     let dir = make_dir(state, name)?;
     let project = NewProject { name: name.into(), path: shown(state, name) };
     let text = format!(
@@ -446,6 +447,34 @@ mod tests {
             assert!(root(&st).join(name).is_dir());
         }
         assert_eq!(sent_to(&st, &g).len(), 2);
+    }
+
+    #[test]
+    fn picking_a_lead_keeps_the_grill_path_while_loft_exists() {
+        let st = state();
+        let g = guide(&st);
+        let l = lead(&st, "Lofty", "Acme", &["api"]);
+        let (out, got, wake) = create_project(&st, &body("pager", "A pager rota", Some(&l.id))).unwrap();
+        assert_eq!((out["agent_id"].as_str(), got.id.as_str()), (Some(l.id.as_str()), l.id.as_str()));
+        assert!(wake.is_some());
+        let s = crate::grill::active(&st, &l.id).unwrap();
+        assert_eq!(out["session_id"], s.id);
+        assert_eq!(s.project.as_ref().unwrap().name, "pager");
+        assert!(sent_to(&st, &g).is_empty(), "nothing goes to Loft's agent");
+        assert!(crate::grill::active(&st, &g.id).is_none());
+    }
+
+    #[test]
+    fn without_loft_it_says_so_not_create_a_lead() {
+        let st = state();
+        let before = listing(&st);
+        for id in [None, Some(crate::setup::LOFT_ID)] {
+            let e = create_project(&st, &body("fine", "idea", id)).unwrap_err();
+            assert_eq!((e.0, e.1.as_str()), (StatusCode::CONFLICT, NO_GUIDE));
+        }
+        assert_eq!(listing(&st), before, "no folder is made");
+        // A stale Lead id with no Lead left is still "no Lead".
+        assert_eq!(create_project(&st, &body("fine", "idea", Some("gone"))).unwrap_err().1, NO_LEAD);
     }
 
     #[test]
