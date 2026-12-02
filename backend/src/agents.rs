@@ -2366,6 +2366,7 @@ async fn run_process(
                 }
                 for b in blocks {
                     let meta_sub = json!({ "subagent": sub });
+                    // While the run only waits on background work, a background subagent's words leave "Waiting on: …".
                     match b["type"].as_str() {
                         Some("text") => {
                             let t = b["text"].as_str().unwrap_or("");
@@ -2377,14 +2378,18 @@ async fn run_process(
                                     }
                                 }
                                 run_msg(quiet, state, agent_id, rid, "assistant", "text", t, meta_sub);
-                                set_status_text(state, agent_id, "Writing…");
+                                if !replied {
+                                    set_status_text(state, agent_id, "Writing…");
+                                }
                             }
                         }
                         Some("thinking") => {
                             let t = b["thinking"].as_str().unwrap_or("");
                             if !t.trim().is_empty() {
                                 run_msg(quiet, state, agent_id, rid, "assistant", "thinking", t, meta_sub);
-                                set_status_text(state, agent_id, "Thinking…");
+                                if !replied {
+                                    set_status_text(state, agent_id, "Thinking…");
+                                }
                             }
                         }
                         Some("redacted_thinking") => {
@@ -3178,7 +3183,7 @@ case "$prompt" in *bg-chat*)
   case "$prompt" in *bg-chat-deaf*) exec 0<&-;; esac
   case "$prompt" in *bg-chat-sub*)
     while [ ! -f sub ]; do sleep 0.05; done
-    echo '{"type":"assistant","parent_tool_use_id":"tu1","message":{"content":[{"type":"text","text":"Searching the repo"}]}}'
+    echo '{"type":"assistant","parent_tool_use_id":"tu1","message":{"content":[{"type":"thinking","thinking":"Where is it"},{"type":"text","text":"Searching the repo"}]}}'
     touch sub-said;;
   esac
   n=1; case "$prompt" in *bg-chat2*) n=2;; *bg-chat-deaf*) n=0;; esac
@@ -4131,6 +4136,7 @@ esac
         std::fs::write(ws.join("sub"), "").unwrap();
         until("the subagent's event", 60, || ws.join("sub-said").exists()).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(status_text(&st, &a.id).starts_with("Waiting on: Run the QA suite"), "{}", status_text(&st, &a.id));
         enqueue(&st, &a.id, Some("what is two plus two".into()), "user");
         until("the answer", 60, || said(&st, &a.id, "Got it: what is two plus two")).await;
         std::fs::write(ws.join("go"), "").unwrap();
