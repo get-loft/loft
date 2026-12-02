@@ -9,6 +9,7 @@ import { isSpec, specProgress } from "../../lib/issueOrder";
 import { startDeliveryLabel } from "../../lib/startDelivery";
 import { taskStatus, toneText } from "../../lib/taskStatus";
 import { useAction } from "../../lib/useAction";
+import { useIssueClick } from "../../lib/openIssue";
 import { cx } from "../../lib/format";
 import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
@@ -36,6 +37,7 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
   const [d, setD] = useState<IssueDelivery | null | undefined>(undefined);
   const [warn, setWarn] = useState(false);
   const start = useAction();
+  const onClick = useIssueClick(t.id);
   useEffect(() => {
     if (deliverable) api.issueDelivery(t.id).then(setD).catch(() => setD(null));
   }, [t.id, deliverable]);
@@ -59,7 +61,7 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
         <span className="text-fg-3">{spec ? "Spec" : "Ticket"}</span>
         {t.github && <span className="text-fg-3">{t.github.repo}#{t.github.number}</span>}
       </div>
-      <Link to={`/issues/${t.id}`} className="mt-1 block text-[14px] font-medium text-fg after:absolute after:inset-0 after:content-[''] hover:underline">
+      <Link to={`/issues/${t.id}`} onClick={onClick} className="mt-1 block text-[14px] font-medium text-fg after:absolute after:inset-0 after:content-[''] hover:underline">
         {t.title || "Untitled"}
       </Link>
       {facts && <div className="mt-0.5 text-[12.5px] text-fg-3">{facts}</div>}
