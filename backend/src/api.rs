@@ -418,6 +418,7 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
         subagent_model: String::new(),
         max_subagents: None,
         grill_briefed: false,
+        grill_brief: String::new(),
         memory_index: None,
         role: "custom".into(),
         fresh_context: crate::db::NEW_AGENT_FRESH_CONTEXT.into(),
@@ -529,6 +530,7 @@ pub async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>,
     crate::processes::stop_all(&state.cfg.storage_dir, &id).await;
     crate::simulator::delete_agent_device(&state, &id).await;
     state.db.delete_agent(&id)?;
+    crate::grill::agent_deleted(&state, &id);
     crate::uploads::remove_all(&state, &id);
     agents::remove_agent_files(&state, &id);
     if q.purge_files {

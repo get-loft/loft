@@ -3,6 +3,8 @@ import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Link, useLocation } from "react-router";
 import { permCard } from "../../lib/pending";
+import { uiGrillCommand } from "../../lib/uiGrill";
+import { UiGrillRouteLine } from "./UiGrillRouteLine";
 import {
   AlertCircle, ArrowUp, Brain, ChevronRight, Clock, Copy, FolderPlus, Hourglass, ImagePlus, Info, ListTodo, Loader2, Mic, Play, Plus, RefreshCw, RotateCcw, SendHorizontal, Square, Wrench, X,
 } from "lucide-react";
@@ -391,6 +393,22 @@ export function Chat({
     });
   };
 
+  // `/grill-ui <topic>`: a UI grill on that free topic, here or on the team's Designer (a line in this chat says which).
+  // With no topic, the composer waits for one. Refused while the Designer is in another grill: the text stays.
+  const startUiGrill = (rest: string) => {
+    const c = uiGrillCommand(rest);
+    if ("hint" in c) {
+      setText("/grill-ui ");
+      setCmdNote(c.hint);
+      return;
+    }
+    stick.current = true;
+    return act(sending, async () => {
+      const r = await api.uiGrillStart(agent.id, c.topic);
+      if (!r.busy) putDraft(agent.id, { ...loadDraft(agent.id), text: "" });
+    });
+  };
+
   // `keep`: the rest of the message the command was sent in, put back in the composer once it has run.
   const runCommand = async (name: string, keep = ""): Promise<void> => {
     setCmdNote(null);
@@ -419,6 +437,7 @@ export function Chat({
       setCmdNote("Add what to plan, then press Enter.");
       return;
     }
+    if (name === "/grill-ui") return startUiGrill(keep);
     // The CLI's own: a terminal-only one says why it can't run; any other goes to the agent as the message.
     const c = commands.find((x) => x.name === name);
     if (c?.tag === "terminal") return setCmdError(terminalNote(c));
@@ -459,12 +478,13 @@ export function Chat({
       await act(sending, () => sendText(v, images));
       return;
     }
-    // The message's one command, leading or picked wherever it sits: /compact and /grill take the rest as their
-    // instructions or topic, the others run and leave the rest in the composer. Cut from the untrimmed text, so
+    // The message's one command, leading or picked wherever it sits: /compact, /grill and /grill-ui take the rest as
+    // their instructions or topic, the others run and leave the rest in the composer. Cut from the untrimmed text, so
     // the picked word's place still holds.
     const cmd = splitCommand(t, commandNames, pick);
     if (cmd?.command === "/compact") return compactContext(cmd.rest);
     if (cmd?.command === "/grill") return startGrill(cmd.rest);
+    if (cmd?.command === "/grill-ui") return startUiGrill(cmd.rest);
     if (cmd?.command === "/loop") return loopCommand(cmd.rest);
     if (cmd?.command === "/schedule") return scheduleCommand(cmd.rest);
     if (cmd && INFO_COMMANDS.includes(cmd.command)) return infoCommand(cmd.command.slice(1), cmd.rest);
@@ -751,7 +771,7 @@ export function Chat({
             />
           )}
           <SubagentBar agent={agent} />
-          {grill && (grill.state === "active" || grill.state === "paused") && <GrillBar session={grill} />}
+          {grill && grill.state !== "ended" && <GrillBar session={grill} />}
           {card && (
             <AnswerCard
               card={card}
@@ -1134,6 +1154,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
     );
   }
   if (m.kind === "notice" && m.meta?.plan_task_id) return <PlanCard taskId={m.meta.plan_task_id} agents={agents} />;
+  if (m.kind === "notice" && m.meta?.ui_grill_route) return <UiGrillRouteLine m={m} />;
   if (m.kind === "notice") {
     return (
       <div className="flex items-center justify-center gap-1.5 whitespace-pre-wrap [overflow-wrap:anywhere] text-center font-mono text-[11px] text-fg-3">

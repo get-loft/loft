@@ -25,6 +25,7 @@ import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
 import { LeadDeliveryOption } from "./LeadDeliveryOption";
 import { cx, fmtBytes } from "../lib/format";
+import { cleanOwner } from "../lib/clean";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
 import { comboFromEvent, fixedShortcuts, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
 import { Keys } from "../components/Shortcuts";
@@ -340,7 +341,7 @@ function Workspaces({ idleHours, onIdleHours }: { idleHours: number; onIdleHours
       if (window.location.hash === "#workspaces") setTimeout(() => card.current?.scrollIntoView({ block: "start" }));
     }).catch((e) => setErr(errorText(e)));
   }, []);
-  const name = (id: string) => s?.agents.find((a) => a.id === id)?.name ?? `Deleted agent ${id.slice(0, 8)}`;
+  const name = (id: string) => cleanOwner(s?.agents, id);
   const low = s?.free_bytes != null && s.free_bytes < s.low_disk_bytes;
   return (
     <div ref={card} id="workspaces">

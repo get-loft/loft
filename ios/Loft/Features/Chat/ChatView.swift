@@ -806,9 +806,20 @@ extension ChatView {
     /// A command typed or picked from the "/" menu, sent: the composer is emptied once it ran, kept if it failed.
     /// `text` is what was sent: the composer has already emptied itself by then.
     fileprivate func runCommand(_ action: CommandQuery.Action, text: String) {
+        // `/grill-ui` sent alone waits for its topic: the composer keeps it and its line says what to add.
+        if case .grillUI(let topic) = action, topic.isEmpty { return draft = "/grill-ui " }
         draft = ""
         if action == .resume { return resuming = true }
         Task {
+            // `/grill-ui`: the line it adds says where the UI grill went; refused while the Designer is in another
+            // grill, the text stays.
+            if case .grillUI(let topic) = action {
+                do { if try await store.startUIGrill(agentId: agentId, topic: topic) { draft = text } } catch {
+                    draft = text
+                    actionError = APIError.from(error)
+                }
+                return
+            }
             do { try await store.run(action, agentId: agentId) } catch {
                 draft = text
                 actionError = APIError.from(error)
@@ -1049,6 +1060,8 @@ private struct MessageBubble: View {
         case "notice":
             if let id = message.meta?["plan_task_id"]?.stringValue, store.info?.supports(.plans) == true {
                 PlanCard(taskId: id, fallback: message.content)
+            } else if let route = message.uiGrillRoute {
+                UIGrillRouteLine(message: message, route: route)
             } else {
                 Text(message.content).font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity)
             }

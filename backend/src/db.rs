@@ -167,7 +167,38 @@ pub struct Delivery {
     /// For a plan kept in Loft: the spec's title, to name it.
     #[serde(default)]
     pub title: String,
+    /// The design its UI grill attached (`attach_design`): where the spec mockups are, for the briefs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design: Option<Design>,
     pub created_at: String,
+}
+
+/// See [`Delivery::design`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Design {
+    /// The spec mockups folder, in Loft's storage (`crate::design::mockups_dir`).
+    pub dir: String,
+    /// The mockups' file names in it.
+    #[serde(default)]
+    pub mockups: Vec<String>,
+    /// The tickets that got a UI section: the UI tickets, by their number in the Delivery.
+    #[serde(default)]
+    pub tickets: Vec<i64>,
+    /// The Designer that attached it.
+    pub by: String,
+    /// When (RFC 3339).
+    pub attached_at: String,
+    /// The UI grill session that attached it last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grill: Option<String>,
+    /// On one ticket's design joined to its spec's (`/grill-ui #N`): the mockups the design already had before that
+    /// grill, which it can't replace. Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
+    /// On a standalone ticket: a UI grill's attach made its ticket branch for the DESIGN.md, so the next UI grill reads
+    /// the DESIGN.md there, not on the base branch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub branch_made: bool,
 }
 
 impl Delivery {
@@ -308,7 +339,7 @@ pub struct DeliveryTicket {
     /// The commits last submitted, oldest first.
     #[serde(default)]
     pub commits: Vec<String>,
-    /// This round's verdict per reviewing role ("qa", "security"), and "ci" for the CI Loft follows on GitHub:
+    /// This round's verdict per reviewing role ("qa", "security", "designer"), and "ci" for the CI Loft follows on GitHub:
     /// "pending" or "pass".
     #[serde(default)]
     pub verdicts: std::collections::BTreeMap<String, String>,
@@ -350,6 +381,9 @@ pub struct DeliveryTicket {
     /// Why it waits, in the Dev's words.
     #[serde(default)]
     pub wait_reason: String,
+    /// A UI ticket (labelled `ui`): the team's Designer reviews it too, when the project has it review tickets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ui: bool,
 }
 
 impl DeliveryTicket {
@@ -409,6 +443,9 @@ pub struct Agent {
     /// or compacted, so the next grill run sends them again.
     #[serde(default)]
     pub grill_briefed: bool,
+    /// Which grill instructions those are: empty for a planning grill's, `ui` for a UI grill's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub grill_brief: String,
     /// The memory part of its system prompt, built when its Session starts and resent unchanged by every
     /// run of that Session, so saving a memory doesn't break the prompt cache. Clear and Compact drop it.
     #[serde(default)]
@@ -1793,12 +1830,13 @@ impl Db {
             .optional()?)
     }
 
-    /// A user message previously sent with this client id, so a retried send isn't delivered twice.
+    /// A user message (or a line Loft added for one, like `/grill-ui`'s sent to the Designer) previously sent with
+    /// this client id, so a retried send isn't delivered twice.
     pub fn find_client_message(&self, agent_id: &str, client_id: &str) -> Result<Option<Message>> {
         let c = self.0.lock().unwrap();
         Ok(c.query_row(
             "SELECT id, agent_id, run_id, role, kind, content, meta, created_at FROM messages
-             WHERE agent_id = ?1 AND role = 'user' AND json_extract(meta, '$.client_id') = ?2 LIMIT 1",
+             WHERE agent_id = ?1 AND role IN ('user', 'system') AND json_extract(meta, '$.client_id') = ?2 LIMIT 1",
             params![agent_id, client_id],
             message_from_row,
         )
@@ -1945,6 +1983,7 @@ impl Db {
                 base: String::new(),
                 bases: Default::default(),
                 title: String::new(),
+                design: None,
                 created_at: now(),
             };
             tx.execute("INSERT OR IGNORE INTO deliveries (repo, spec, state, data) VALUES (?1, ?2, ?3, ?4)", params![d.repo, d.spec, d.state, serde_json::to_string(&d)?])?;
@@ -2157,17 +2196,39 @@ impl Db {
         Ok(())
     }
 
-    /// Marks an end-of-planning card's team setup as sent, once: false when the card has no setup or
-    /// it was already sent, so two clicks can't both send it.
-    pub fn mark_team_setup_sent(&self, agent_id: &str, id: i64) -> Result<bool> {
+    /// Marks a team setup (`at`: the end-of-planning card's, or a UI grill line's) as sent, once: false when the
+    /// message has no setup there or it was already sent, so two clicks can't both send it.
+    pub fn mark_team_setup_sent(&self, agent_id: &str, id: i64, at: &str) -> Result<bool> {
         let c = self.0.lock().unwrap();
         let n = c.execute(
-            "UPDATE messages SET meta = json_set(meta, '$.grill.end_card.setup.sent_at', ?3)
-             WHERE agent_id = ?1 AND id = ?2 AND json_type(meta, '$.grill.end_card.setup') = 'object'
-               AND json_extract(meta, '$.grill.end_card.setup.sent_at') IS NULL",
-            params![agent_id, id, now()],
+            "UPDATE messages SET meta = json_set(meta, ?4 || '.sent_at', ?3)
+             WHERE agent_id = ?1 AND id = ?2 AND json_type(meta, ?4) = 'object'
+               AND json_extract(meta, ?4 || '.sent_at') IS NULL",
+            params![agent_id, id, now(), at],
         )?;
         Ok(n == 1)
+    }
+
+    /// Marks the UI grill of an end-of-planning card's spec (`entry` in `more`, or the top one) as started, once:
+    /// false when that spec has no UI grill or it was already started, so two clicks can't both start it.
+    pub fn mark_ui_grill_sent(&self, agent_id: &str, id: i64, entry: Option<usize>) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        let at = entry.map_or("$.grill.end_card".to_string(), |i| format!("$.grill.end_card.more[{i}]"));
+        let n = c.execute(
+            "UPDATE messages SET meta = json_set(meta, ?3 || '.ui_grill.sent_at', ?4)
+             WHERE agent_id = ?1 AND id = ?2 AND json_type(meta, ?3 || '.ui_grill') = 'object'
+               AND json_extract(meta, ?3 || '.ui_grill.sent_at') IS NULL",
+            params![agent_id, id, at, now()],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Takes back `mark_ui_grill_sent` when the UI grill couldn't start, so the button works again.
+    pub fn unmark_ui_grill_sent(&self, agent_id: &str, id: i64, entry: Option<usize>) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        let at = entry.map_or("$.grill.end_card".to_string(), |i| format!("$.grill.end_card.more[{i}]"));
+        c.execute("UPDATE messages SET meta = json_remove(meta, ?3 || '.ui_grill.sent_at') WHERE agent_id = ?1 AND id = ?2", params![agent_id, id, at])?;
+        Ok(())
     }
 
     /// Most recent `limit` messages, returned oldest-first. `before` pages backwards.

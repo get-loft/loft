@@ -247,10 +247,17 @@ struct ComposerView: View {
                 .accessibilityIdentifier("sendButton")
                 .sensoryFeedback(.impact(weight: .light), trigger: store.pending.count) { old, new in new > old }
             }
-            Text("/ commands · @ agents and files · # specs, issues and PRs")
-                .font(.caption2).foregroundStyle(.tertiary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityIdentifier("composerHint")
+            // `/grill-ui ` waiting for its topic says what to add, as a quiet line like the web's.
+            Group {
+                if UIGrillRoute.awaitsTopic(text) {
+                    Text(UIGrillRoute.hint).foregroundStyle(.secondary)
+                } else {
+                    Text("/ commands · @ agents and files · # specs, issues and PRs").foregroundStyle(.tertiary)
+                }
+            }
+            .font(.caption2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityIdentifier("composerHint")
         }
         .padding(.horizontal, Theme.gutter)
         .padding(.top, 8)

@@ -61,6 +61,7 @@ pub(crate) fn tools(state: &AppState) -> Value {
     all.as_array_mut().unwrap().extend(crate::ask::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::setup::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::grill::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::design::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::planning::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::delivery::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::greenfield::mcp_tools());
@@ -252,7 +253,10 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             None => match crate::planning::mcp_call(state, &me, name, &args).await {
                 None => match crate::delivery::mcp_call(state, &me, name, &args).await {
                     None => match crate::greenfield::mcp_call(state, &me, name, &args).await {
-                        None => crate::project_settings::mcp_call(state, &me, name, &args).await,
+                        None => match crate::project_settings::mcp_call(state, &me, name, &args).await {
+                            None => crate::design::mcp_call(state, &me, name, &args).await,
+                            r => r,
+                        },
                         r => r,
                     },
                     r => r,

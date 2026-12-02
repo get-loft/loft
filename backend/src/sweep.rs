@@ -30,6 +30,11 @@
 //! stray in `notes/` (`.xcresult`, `.logarchive`, `.ips`, `*.log`, `*.txt` over 10 MB) goes after `TEST_IDLE` too;
 //! Clean lists all of those ticked. Reports and images in `notes/` are never swept.
 //!
+//! Spec mockups ([`crate::design`]) live outside the workspaces, in Loft's storage. The daily sweep removes the folder of
+//! every spec that is closed (or no Delivery names), and Clean all lists each folder, owned by no agent: ticked when
+//! its spec is closed, locked with the reason ("spec #40 in progress") while it is open, and checked again just
+//! before it goes.
+//!
 //! Neither follows a symlink or removes anything outside the agent's own workspace in `agent-local-storage/`,
 //! so Loft's own checkout stays; on Windows a junction counts as a symlink, and a file in use is left, with the rest
 //! of its folder removed, for the next run. Each run writes a log of what it removed, skipped and why, and the last one
@@ -132,7 +137,8 @@ pub struct Item {
     /// Inside the agent's workspace, like `loft` or `loft/backend/target`.
     pub rel: String,
     pub name: String,
-    /// "clone", "worktree", "build" (build output), "folder", "file" or "symlink".
+    /// "clone", "worktree", "build" (build output), "folder", "file", "symlink" or "mockups" (a spec's mockups,
+    /// whose `agent` is empty).
     pub kind: &'static str,
     pub bytes: u64,
     /// Its newest file's change.
@@ -299,6 +305,7 @@ pub struct PreviewOpts {
 pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>, axum::extract::Query(q): axum::extract::Query<PreviewOpts>) -> axum::Json<Listing> {
     let st = state.clone();
     let defer = q.defer.as_deref() == Some("1");
+    let all = q.agent.is_none();
     let items = tokio::task::spawn_blocking(move || {
         let projects = projects(&st);
         let of = |id: &str| projects.get(id).cloned().unwrap_or_default();
@@ -306,7 +313,40 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
     })
     .await
     .unwrap_or_default();
-    axum::Json(Listing { items: ticketed(&state, git_checked(&state, items, defer).await).await })
+    let mut items = ticketed(&state, git_checked(&state, items, defer).await).await;
+    if all {
+        let leftovers = crate::design::leftovers(&state).await;
+        items.extend(tokio::task::spawn_blocking(move || leftovers.into_iter().map(mockups_item).collect::<Vec<_>>()).await.unwrap_or_default());
+    }
+    axum::Json(Listing { items })
+}
+
+/// What Clean all shows for a spec mockups folder: ticked when its spec is closed, locked while it is open.
+fn mockups_item(l: crate::design::Leftover) -> Item {
+    let mut i = item("", format!("spec-mockups/{}", l.name), l.path);
+    i.kind = "mockups";
+    match l.kept {
+        Some(why) => (i.blocked, i.ticked) = (why, false),
+        None => (i.label, i.ticked) = (l.why, i.blocked.is_empty()),
+    }
+    i
+}
+
+/// Removes a spec mockups folder the user ticked in Clean all, or the sweep found left over, into `log`, unless
+/// `leftovers`, read again now, keeps it.
+fn clean_mockups(st: &AppState, path: PathBuf, leftovers: &[crate::design::Leftover], log: &mut Log) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let rel = format!("spec-mockups/{name}");
+    match leftovers.iter().find(|l| l.path == path) {
+        None => log.skipped.push(skip("", &rel, "gone")),
+        Some(crate::design::Leftover { kept: Some(why), .. }) => log.skipped.push(skip("", &rel, &format!("kept: {why}"))),
+        Some(_) => {
+            let bytes = size(&path);
+            let command = rm_command(&path);
+            let (error, bytes) = removed(crate::design::remove_folder(st, &path), &path, bytes);
+            log.push(Line { agent: String::new(), path, rel, bytes, error, command, done: String::new() });
+        }
+    }
 }
 
 /// `items` with the git check run on each clone and worktree of an agent that isn't working, and on each `scratch/`
@@ -411,7 +451,19 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
         let busy = busy_check(&st);
         let mut log = Log { at: Some(Local::now()), what: what.into(), title: running, running: true, ..Default::default() };
         show(&st, &log);
+        // Spec mockups, read once, if any was ticked: Clean all lists them, Clean of one agent doesn't.
+        let mut leftovers: Option<Vec<crate::design::Leftover>> = None;
         for path in b.paths {
+            if crate::design::is_mockups(&st, &path) {
+                if b.agent.is_some() {
+                    log.skipped.push(skip("", &format!("spec-mockups/{}", path.file_name().unwrap_or_default().to_string_lossy()), "not in this agent's workspace"));
+                } else {
+                    let l = leftovers.get_or_insert_with(|| rt.block_on(crate::design::leftovers(&st)));
+                    clean_mockups(&st, path, l, &mut log);
+                }
+                show(&st, &log);
+                continue;
+            }
             match check(&root, &path, &mains) {
                 Err(reason) => {
                     let (agent, rel) = split(&root, &path);
@@ -486,10 +538,12 @@ pub async fn log(axum::extract::State(state): axum::extract::State<AppState>) ->
 static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Removes the build output untouched for `idle` from every workspace but those of agents in a run, or just
-/// from `only`'s. With `what`, the run's log is the one Settings shows, live and
+/// from `only`'s; without `only`, the mockups of closed specs too. With `what`, the run's log is the one Settings shows, live and
 /// saved; without, it is only returned.
 pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str>, idle: Duration) -> Log {
     let _one = RUNNING.lock().await;
+    // Spec mockups belong to no workspace: a sweep of them all removes the closed specs'.
+    let leftovers = if only.is_none() { crate::design::leftovers(state).await } else { vec![] };
     let (st, only) = (state.clone(), only.map(str::to_string));
     let rt = tokio::runtime::Handle::current();
     let log = tokio::task::spawn_blocking(move || {
@@ -515,6 +569,13 @@ pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str
         show(&log);
         let root = storage.canonical().unwrap_or_default();
         apply(&root, p.folders, &busy, &git, &mut log, &show);
+        for l in &leftovers {
+            match &l.kept {
+                Some(why) => log.skipped.push(skip("", &format!("spec-mockups/{}", l.name), why)),
+                None => clean_mockups(&st, l.path.clone(), &leftovers, &mut log),
+            }
+            show(&log);
+        }
         log.running = false;
         log.title = what.into();
         show(&log);
@@ -3509,4 +3570,144 @@ mod tests {
             assert_eq!(rm_command(Path::new(r"C:\Users\me\loft\target")), "rm -rf 'C:/Users/me/loft/target'");
         }
     }
+
+    /// A spec mockups folder for spec #spec on `repo`, with one mockup in it.
+    fn mockups_of(st: &AppState, repo: &str, spec: i64) -> PathBuf {
+        let dir = crate::design::mockups_dir(st, repo, spec);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("home.png"), b"\x89PNG\r\n\x1a\nhome").unwrap();
+        dir
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spec_mockups_go_when_the_delivery_ends() {
+        let st = crate::tasks::tests::state();
+        let repo = "octo/mockups-end";
+        for spec in [40, 41, 42] {
+            crate::delivery::record_spec(&st, repo, spec, "web", "", &format!("spec/{spec}-x"));
+            crate::delivery::update(&st, repo, spec, |d| d.state = "running".into()).unwrap();
+        }
+        let (d40, d41, d42) = (mockups_of(&st, repo, 40), mockups_of(&st, repo, 41), mockups_of(&st, repo, 42));
+        let staged = d40.with_file_name(format!("{}.new", d40.file_name().unwrap().to_string_lossy()));
+        fs::create_dir_all(&staged).unwrap();
+        // A change that doesn't end the Delivery keeps them.
+        crate::delivery::update(&st, repo, 40, |d| d.ready_retry = true).unwrap();
+        assert!(d40.exists() && staged.exists());
+        // The spec PR merged or closed: the folder goes, staged mockups too, and only that spec's.
+        crate::delivery::update(&st, repo, 40, |d| d.state = "settled".into()).unwrap();
+        assert!(!d40.exists() && !staged.exists() && d41.exists() && d42.exists());
+        // A plan kept in Loft merged.
+        crate::delivery::update(&st, repo, 41, |d| d.state = "merged".into()).unwrap();
+        assert!(!d41.exists() && d42.exists());
+        // A folder that is a symlink: the link goes, never what it points to.
+        let elsewhere = st.cfg.root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("keep.txt"), "x").unwrap();
+        fs::remove_dir_all(&d42).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, &d42).unwrap();
+        crate::delivery::update(&st, repo, 42, |d| d.state = "settled".into()).unwrap();
+        assert!(d42.symlink_metadata().is_err() && elsewhere.join("keep.txt").exists());
+        // Nothing outside the spec mockups folder is ever removed.
+        assert_eq!(crate::design::remove_folder(&st, &elsewhere), Err("not a spec mockups folder".into()));
+        assert!(elsewhere.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_lists_spec_mockups_ticked_when_the_spec_is_closed_and_the_sweep_removes_those() {
+        let fake = crate::github::tests::fake_github();
+        let st = crate::planning::tests::state();
+        let repo = "octo/mockups-clean";
+        for (spec, issue) in [(40, Some((200, "open"))), (41, Some((200, "closed"))), (42, None), (43, Some((500, ""))), (44, Some((404, "")))] {
+            crate::delivery::record_spec(&st, repo, spec, "web", "", &format!("spec/{spec}-x"));
+            crate::delivery::update(&st, repo, spec, |d| d.state = "running".into()).unwrap();
+            if let Some((code, state)) = issue {
+                fake.route("GET", &format!("/repos/{repo}/issues/{spec}"), code, serde_json::json!({ "number": spec, "state": state }));
+            }
+        }
+        let dirs: Vec<PathBuf> = [40, 41, 42, 43, 44].into_iter().map(|n| mockups_of(&st, repo, n)).collect();
+        // Spec #42 ended, but its folder outlived it (a removal that failed).
+        crate::delivery::update(&st, repo, 42, |d| d.state = "settled".into()).unwrap();
+        let d42 = mockups_of(&st, repo, 42);
+        // One no Delivery names, and a plan kept in Loft whose spec is done, and one whose spec is open.
+        let stray = crate::design::mockups_root(&st).join("gone-7-00000000");
+        fs::create_dir_all(&stray).unwrap();
+        let local = crate::delivery::local_repo("web");
+        for (spec, status) in [(1, "done"), (2, "in_progress")] {
+            let id = format!("plan-{spec}");
+            st.db.save_task(&crate::db::Task { id: id.clone(), title: format!("Plan {spec}"), status: status.into(), kind: "work".into(), ..Default::default() }).unwrap();
+            crate::delivery::record_spec(&st, &local, spec, "web", "", &format!("spec/{spec}-x"));
+            crate::delivery::update(&st, &local, spec, |d| (d.local, d.spec_id, d.title, d.state) = (true, id, format!("Plan {spec}"), "running".into())).unwrap();
+        }
+        let (done, open) = (mockups_of(&st, &local, 1), mockups_of(&st, &local, 2));
+
+        // Clean all lists each folder, owned by no agent: ticked with why when its spec is closed, locked while it is open.
+        let items: Vec<Item> = preview_of(&st, None).await.into_iter().filter(|i| i.kind == "mockups").collect();
+        let row = |p: &Path| items.iter().find(|i| i.path == p).map(|i| (i.agent.as_str(), i.ticked, i.label.as_str(), i.blocked.as_str())).unwrap();
+        assert_eq!(items.len(), 8, "{items:?}");
+        assert_eq!(row(&dirs[0]), ("", false, "", "spec #40 in progress"));
+        assert_eq!(row(&dirs[1]), ("", true, "spec #41 closed", ""));
+        assert_eq!(row(&d42), ("", true, "spec #42 ended", ""));
+        assert_eq!(row(&dirs[3]), ("", false, "", "spec #43: couldn't check GitHub"));
+        assert_eq!(row(&dirs[4]), ("", true, "spec #44 not found on GitHub", ""));
+        assert_eq!(row(&stray), ("", true, "no Delivery", ""));
+        assert_eq!(row(&done), ("", true, "spec \"Plan 1\" closed", ""));
+        assert_eq!(row(&open), ("", false, "", "spec \"Plan 2\" in progress"));
+        let i = items.iter().find(|i| i.path == dirs[1]).unwrap();
+        assert_eq!((i.rel.clone(), i.bytes > 0, i.command.starts_with("rm -rf ")), (format!("spec-mockups/{}", dirs[1].file_name().unwrap().to_string_lossy()), true, true));
+        // Clean of one agent lists none, and removes none.
+        assert!(preview_of(&st, Some("someone")).await.iter().all(|i| i.kind != "mockups"));
+        let l = clean_paths(&st, Some("someone"), vec![dirs[1].clone()]).await;
+        assert_eq!((l.removed, l.skipped[0].reason.as_str()), (0, "not in this agent's workspace"));
+        assert!(dirs[1].exists());
+
+        // Clean all removes the ticked ones, and keeps an open spec's whatever is sent.
+        let l = clean_paths(&st, None, vec![dirs[1].clone(), dirs[0].clone()]).await;
+        assert_eq!(l.removed_paths(), [dirs[1].clone()]);
+        assert_eq!(l.lines[0].agent, "");
+        assert_eq!(l.skipped.iter().map(|s| s.reason.as_str()).collect::<Vec<_>>(), ["kept: spec #40 in progress"]);
+        assert!(!dirs[1].exists() && dirs[0].exists());
+
+        // The daily sweep removes what is left of closed specs and keeps the open ones'.
+        let l = run(&st, Some("Daily sweep"), None, IDLE).await;
+        let mut gone = l.removed_paths();
+        gone.sort();
+        let mut want = vec![d42.clone(), stray.clone(), done.clone(), dirs[4].clone()];
+        want.sort();
+        assert_eq!(gone, want);
+        assert!(dirs[0].exists() && dirs[3].exists() && open.exists());
+        assert!(l.skipped.iter().any(|s| s.rel.ends_with(&*dirs[0].file_name().unwrap().to_string_lossy()) && s.reason == "spec #40 in progress"), "{:?}", l.skipped);
+        // A sweep of one workspace leaves them.
+        fake.route("GET", &format!("/repos/{repo}/issues/40"), 200, serde_json::json!({ "number": 40, "state": "closed" }));
+        run(&st, None, Some("someone"), IDLE).await;
+        assert!(dirs[0].exists());
+        run(&st, None, None, IDLE).await;
+        assert!(!dirs[0].exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_standalone_tickets_mockups_go_like_a_specs() {
+        let fake = crate::github::tests::fake_github();
+        let st = crate::planning::tests::state();
+        let repo = "octo/mockups-ticket";
+        for (n, state) in [(41, "closed"), (42, "open"), (43, "open")] {
+            crate::delivery::record_standalone(&st, repo, n, "Card", "web", "");
+            fake.route("GET", &format!("/repos/{repo}/issues/{n}"), 200, serde_json::json!({ "number": n, "state": state }));
+        }
+        let (d41, d42, d43) = (mockups_of(&st, repo, 41), mockups_of(&st, repo, 42), mockups_of(&st, repo, 43));
+        // The ticket's PR merged: its folder goes.
+        crate::delivery::update(&st, repo, 43, |d| d.state = "settled".into()).unwrap();
+        assert!(!d43.exists());
+
+        // Clean lists the others as the ticket's: ticked once it's closed, locked while it's open.
+        let items: Vec<Item> = preview_of(&st, None).await.into_iter().filter(|i| i.kind == "mockups").collect();
+        let row = |p: &Path| items.iter().find(|i| i.path == p).map(|i| (i.ticked, i.label.as_str(), i.blocked.as_str())).unwrap();
+        assert_eq!(row(&d41), (true, "ticket #41 closed", ""));
+        assert_eq!(row(&d42), (false, "", "ticket #42 in progress"));
+        // The daily sweep removes the closed ticket's.
+        let l = run(&st, Some("Daily sweep"), None, IDLE).await;
+        assert_eq!(l.removed_paths(), [d41.clone()]);
+        assert!(!d41.exists() && d42.exists());
+    }
+
 }

@@ -391,6 +391,7 @@ pub fn sync(state: &AppState) {
     for a in local.iter().filter(|a| a.shared_by.is_some() && !shared.iter().any(|d| d.id == a.id)) {
         crate::agents::stop(state, &a.id);
         let _ = state.db.delete_agent(&a.id);
+        crate::grill::agent_deleted(state, &a.id);
         state.emit(Event::AgentDeleted { agent_id: a.id.clone() });
     }
 }

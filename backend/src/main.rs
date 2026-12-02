@@ -8,6 +8,8 @@ mod backup;
 mod commands;
 mod db;
 mod delivery;
+mod design;
+mod design_md;
 mod file_search;
 mod folders;
 mod devices;
@@ -142,6 +144,7 @@ fn api_routes() -> Router<AppState> {
         .route("/workspaces/{id}/stop-processes", post(processes::stop_left_running))
         .route("/agents/{id}/messages", get(api::list_messages).post(api::send_message).delete(api::clear_messages))
         .route("/agents/{id}/messages/{mid}/team-setup", post(planning::send_team_setup))
+        .route("/agents/{id}/messages/{mid}/ui-grill", post(planning::start_ui_grill))
         .route("/agents/{id}/messages/{mid}/start-delivery", post(delivery::start_from_card))
         .route("/deliveries/state", get(delivery::state_route))
         .route("/deliveries/summary", get(delivery::summary_route))
@@ -179,6 +182,7 @@ fn api_routes() -> Router<AppState> {
         .route("/simulator/stream", get(simulator::stream))
         .route("/simulator/input", post(simulator::input))
         .route("/agents/{id}/grill", get(grill::get_active))
+        .route("/agents/{id}/ui-grill", post(grill::start_ui_grill))
         .route("/grill/commands", get(grill::command_catalog))
         .route("/grill/{id}", get(grill::get))
         .route("/grill/{id}/command", post(grill::command))
