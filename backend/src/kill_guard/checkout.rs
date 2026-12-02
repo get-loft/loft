@@ -164,7 +164,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             continue;
         }
         // A here-document body may run commands (`$(…)`, backticks), whatever command reads it (a herestring's are parsed).
-        for t in substitutions(&cmd.expands) {
+        for t in substitutions(&cmd.expands, &dirs.work) {
             changes(&t, &mut dirs.clone(), depth + 1, out);
         }
         let words = match unwrap(all, &mut false) {
@@ -304,8 +304,9 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
     }
 }
 
-/// The texts `$( … )` and `` ` … ` `` in `s` run (a here-document body), each as written between its brackets.
-pub(super) fn substitutions(s: &str) -> Vec<String> {
+/// The texts `$( … )` and `` ` … ` `` in `s` run (a here-document body), each as written between its brackets. What
+/// it reads counts toward `work`: past `MAX_WORK` it stops, and `changes` asks.
+pub(super) fn substitutions(s: &str, work: &std::cell::Cell<usize>) -> Vec<String> {
     // A backslash before a newline joins the lines first (`$\<newline>(` is `$(`); an escaped backslash stays as it is.
     let mut c: Vec<char> = vec![];
     let mut chars = s.chars().peekable();
@@ -331,16 +332,23 @@ pub(super) fn substitutions(s: &str) -> Vec<String> {
             // Up to its `)`, read as the shell reads it (a `)` in a quote or after a backslash doesn't end it), or to
             // the end of the body.
             let end = lex(&mut Parse::default(), &c, i + 2, Some(')'));
+            work.set(work.get() + end - i);
             let body = if end > i + 2 && c[end - 1] == ')' { &c[i + 2..end - 1] } else { &c[i + 2..end] };
             out.push(body.iter().collect());
             i += 2;
         } else if c[i] == '`' {
             // Up to the next backtick that isn't escaped, unescaped as the shell does. Each backtick starts one, whatever
             // pairing the ones before it would make: a backtick in a quote or a comment inside `$(…)` is only text.
-            out.push(backtick_body(&c, i + 1, false).0.into_iter().collect());
+            let (body, next) = backtick_body(&c, i + 1, false);
+            work.set(work.get() + next - i);
+            out.push(body.into_iter().collect());
             i += 1;
         } else {
             i += 1;
+        }
+        // The `changes` call for the last one asks.
+        if work.get() > MAX_WORK {
+            break;
         }
     }
     out

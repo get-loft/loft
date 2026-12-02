@@ -1857,7 +1857,8 @@ fn a_substitution_nested_past_the_depth_cap_asks_instead_of_crashing() {
 }
 
 /// Each `$( )` of a heredoc body is read up to its `)`, not to the end of the body, so a long document answers quickly
-/// and what nested heredocs run is still found. Past `MAX_WORK` in all, however that adds up, it asks.
+/// and what nested heredocs run is still found. Past `MAX_WORK` in all, however that adds up (unclosed `$(` too),
+/// it asks.
 #[test]
 fn heredoc_substitutions_answer_quickly_however_many_or_nested() {
     let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
@@ -1872,7 +1873,11 @@ fn heredoc_substitutions_answer_quickly_however_many_or_nested() {
         assert_eq!(commands(&nested(k, "git status")), vec![TOO_COMPLEX], "{k}");
     }
     assert_eq!(commands(&format!("{}git status", ": ;".repeat(MAX_WORK / 3))), vec![TOO_COMPLEX]);
-    assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
+    // `$(` that never close are each read to the end of the body: that counts too.
+    for open in ["$(", "$(a) $(", "$((a;"] {
+        assert_eq!(commands(&format!("cat <<EOF\n{}\nEOF", open.repeat(50_000))), vec![TOO_COMPLEX], "{open}");
+    }
+    assert!(start.elapsed() < std::time::Duration::from_secs(10), "took {:?}", start.elapsed());
 }
 
 /// Each real backtick in a heredoc body is found, however the ones around it pair up or nest.
