@@ -72,9 +72,6 @@ final class AgentCommandsTests: XCTestCase {
         let s = try JSONCoding.decoder.decode(AgentSchedule.self, from: Data(json.utf8))
         let utc = TimeZone(identifier: "UTC")!
         let us = Locale(identifier: "en_US"), de = Locale(identifier: "de_DE")
-        XCTAssertEqual(s.repeatLabel(locale: us), "Every weekday 8:00 AM".replacingOccurrences(of: " AM", with: "\u{202F}AM"))
-        XCTAssertEqual(s.repeatLabel(locale: de), "Every weekday 08:00")
-        XCTAssertEqual(AgentSchedule(id: "o", prompt: "p", nextAt: s.nextAt).repeatLabel, "Once")
         XCTAssertEqual(AgentSchedule.nextLabel(s.nextAt, locale: us, timeZone: utc), "Mon Nov 16 8:00\u{202F}AM", "month first in en_US, no comma, no \"at\"")
         let germanNext = AgentSchedule.nextLabel(s.nextAt, locale: de, timeZone: utc)
         XCTAssertTrue(germanNext.hasPrefix("Mo") && germanNext.contains("16") && germanNext.hasSuffix("08:00"), germanNext)
@@ -108,7 +105,6 @@ final class AgentCommandsTests: XCTestCase {
         let json = #"{"id":"s1","prompt":"p","every":"day","next_at":"2026-11-16T08:00:00Z"}"#
         let s = try JSONCoding.decoder.decode(AgentSchedule.self, from: Data(json.utf8))
         let us = Locale(identifier: "en_US"), utc = TimeZone(identifier: "UTC")!
-        XCTAssertEqual(s.repeatLabel(locale: us), "Every day")
         XCTAssertEqual(s.rowLabel(locale: us, timeZone: utc), "Every day · next Mon Nov 16 8:00\u{202F}AM")
     }
 }

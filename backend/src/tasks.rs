@@ -962,6 +962,27 @@ const TOOL_ALIASES: &[(&str, &str)] = &[
     ("comment_task", "comment_issue"),
 ];
 
+/// A Loft issue's link, its page in Loft, relative so it works from any device that reaches Loft.
+pub fn link(id: &str) -> String {
+    format!("/issues/{id}")
+}
+
+/// The Loft issue id in `id`: the id itself, or its link, a path that is exactly `/issues/<id>` (relative or on any
+/// host). A GitHub issue's (`owner/repo/issues/5`) is no Loft issue's: it stays as it is and finds none. Lowercase,
+/// as Loft stores its ids (UUIDs) and as the web and iOS match them.
+fn id_of(id: &str) -> String {
+    let id = id.trim();
+    let path = match id.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") => rest.find('/').map_or("", |i| &rest[i..]),
+        _ => id,
+    };
+    let path = path.split(['?', '#']).next().unwrap_or(path).trim_end_matches('/');
+    match path.strip_prefix("/issues/") {
+        Some(x) if !x.is_empty() && !x.contains('/') => x.to_lowercase(),
+        _ => id.to_lowercase(),
+    }
+}
+
 /// The issue tool a name means: itself, or the issue tool an old task name stands for.
 pub fn tool_name(name: &str) -> &str {
     TOOL_ALIASES.iter().find(|(old, _)| *old == name).map_or(name, |(_, new)| new)
@@ -971,7 +992,7 @@ pub fn mcp_tools() -> Vec<Value> {
     let tools = vec![
         json!({
             "name": "list_issues",
-            "description": "List Loft issues: id, status, title, assignee. By default the open ones assigned to you or created by you.",
+            "description": "List Loft issues: id, status, title, link, assignee. By default the open ones assigned to you or created by you.",
             "inputSchema": { "type": "object", "properties": {
                 "all": { "type": "boolean", "description": "Every Loft issue, not just yours." },
                 "include_closed": { "type": "boolean", "description": "Include done and cancelled ones." }
@@ -1004,9 +1025,9 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "get_issue",
-            "description": "One Loft issue with its thread: comments from the user and agents, progress notes and status changes, oldest first.",
+            "description": "One Loft issue with its link and its thread: comments from the user and agents, progress notes and status changes, oldest first.",
             "inputSchema": { "type": "object", "properties": {
-                "id": { "type": "string" }
+                "id": { "type": "string", "description": "The Loft issue's id, or its link (`/issues/<id>`)." }
             }, "required": ["id"] }
         }),
         json!({
@@ -1085,7 +1106,7 @@ pub fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value, find_age
     let line = |t: &Task| {
         let who = t.agent_id.as_deref().and_then(|id| names.get(id)).map(|n| format!(" → {n}")).unwrap_or_default();
         let parent = t.parent_id.as_deref().map(|p| format!(" (subtask of {p})")).unwrap_or_default();
-        format!("- {} [{}] {}{who}{parent}", t.id, t.status, t.title)
+        format!("- {} [{}] {} link: {}{who}{parent}", t.id, t.status, t.title, link(&t.id))
     };
     Some(match tool_name(name) {
         "list_issues" => (|| {
@@ -1135,13 +1156,13 @@ pub fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value, find_age
             match assignee {
                 Some(a) if args["start"].as_bool() == Some(true) => {
                     let (t, queued) = execute(state, &t.id, Some(&a.id), "", By::Agent(me)).map_err(|e| e.1)?;
-                    Ok(format!("Created and started task {}. {} {}.", t.id, a.name, if queued { "will pick it up after its current run" } else { "is on it now" }))
+                    Ok(format!("Created and started task {} [{}] {} link: {}. {} {}.", t.id, t.status, t.title, link(&t.id), a.name, if queued { "will pick it up after its current run" } else { "is on it now" }))
                 }
-                _ => Ok(format!("Created task {}.", t.id)),
+                _ => Ok(format!("Created task {} [{}] {} link: {}.", t.id, t.status, t.title, link(&t.id))),
             }
         })(),
         "get_issue" => (|| {
-            let t = state.db.get_task(&s("id")).map_err(|e| e.to_string())?.ok_or("No task with that id. Call list_tasks.")?;
+            let t = state.db.get_task(&id_of(&s("id"))).map_err(|e| e.to_string())?.ok_or("No task with that id. Call list_tasks.")?;
             let mut out = vec![line(&t)];
             for (k, v) in [("Description", &t.description), ("Latest note", &t.note), ("Summary", &t.summary), ("Problem", &t.error)] {
                 if !v.trim().is_empty() {
@@ -1886,6 +1907,44 @@ pub(crate) mod tests {
             assert!(view.contains(text), "{text} missing from {view}");
         }
         assert!(mcp_call(&st, &me, "no_such_tool", &json!({}), find).is_none());
+    }
+
+    #[tokio::test]
+    async fn issue_tools_give_each_issue_its_link_and_get_issue_reads_one() {
+        let st = state();
+        let me = agent(&st, "Builder");
+        let find = |k: &str| if k == "Builder" { Ok(me.clone()) } else { Err(k.to_string()) };
+        let made = mcp_call(&st, &me, "create_issue", &json!({ "title": "Linked" }), find).unwrap().unwrap();
+        let started = mcp_call(&st, &me, "create_issue", &json!({ "title": "Started", "agent": "Builder", "start": true }), find).unwrap().unwrap();
+        let tasks = st.db.list_tasks().unwrap();
+        let id = |title: &str| tasks.iter().find(|t| t.title == title).unwrap().id.clone();
+        let (a, b) = (id("Linked"), id("Started"));
+        assert!(made.contains(&format!("link: /issues/{a}")), "{made}");
+        assert!(started.contains(&format!("link: /issues/{b}")), "{started}");
+
+        let list = mcp_call(&st, &me, "list_issues", &json!({}), find).unwrap().unwrap();
+        for x in [&a, &b] {
+            assert!(list.contains(&format!("link: /issues/{x}")), "{list}");
+        }
+
+        let by_id = mcp_call(&st, &me, "get_issue", &json!({ "id": a }), find).unwrap().unwrap();
+        assert!(by_id.contains(&format!("Linked link: /issues/{a}")), "{by_id}");
+        for l in [format!("/issues/{a}"), format!("http://my-mac.ts.net:5173/issues/{a}/"), format!("https://loft.example/issues/{a}?tab=thread")] {
+            assert_eq!(mcp_call(&st, &me, "get_issue", &json!({ "id": l }), find).unwrap().unwrap(), by_id, "{l}");
+        }
+        assert!(mcp_call(&st, &me, "get_issue", &json!({ "id": "/issues/nope" }), find).unwrap().is_err());
+        assert_eq!(mcp_call(&st, &me, "get_issue", &json!({ "id": a.to_uppercase() }), find).unwrap().unwrap(), by_id, "ids match lowercase");
+    }
+
+    #[test]
+    fn only_a_path_that_is_exactly_issues_id_is_a_loft_issue_link() {
+        assert_eq!(id_of("/issues/abc"), "abc");
+        assert_eq!(id_of("https://loft.example:5173/issues/ABC/?tab=1"), "abc");
+        assert_eq!(id_of(" abc "), "abc");
+        // A GitHub issue's link isn't one: it stays as it is, so it finds no Loft issue "5".
+        for gh in ["owner/repo/issues/5", "https://github.com/owner/repo/issues/5", "/issues/5/comments"] {
+            assert_eq!(id_of(gh), gh, "{gh}");
+        }
     }
 
     #[test]

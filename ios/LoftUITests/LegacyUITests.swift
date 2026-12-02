@@ -964,6 +964,32 @@ final class LoftLegacyUITests: XCTestCase {
         XCTAssertTrue(any("ticketRow-QA", app).appears(timeout: 5), "back to the spec")
     }
 
+    /// #798: Loft issue links in a message get cards: a spec waiting for its Delivery with its progress and Start
+    /// delivery, which warns first when a ticket waits on another spec; a ticket with its parent; and none for an
+    /// issue this phone can't find. A card opens its issue.
+    func testIssueLinksInAMessageShowCards() {
+        let app = launch(["-fixture-specs", "-fixture-issue-links"])
+        openOrchestratorChat(app)
+        let card = { (prefix: String) in app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", prefix)) }
+        // Its progress shows once the Specs list's Deliveries load.
+        let spec = card("Spec: Offline mode, Ready, 0 of 2 tickets done").firstMatch
+        XCTAssertTrue(spec.appears(timeout: 5))
+        let ticket = card("Ticket: Implement backend endpoints").firstMatch
+        XCTAssertTrue(ticket.exists)
+        XCTAssertTrue(ticket.label.contains("Part of"), ticket.label)
+        XCTAssertEqual(card("Spec: ").count + card("Ticket: ").count, 2, "no card for the issue that doesn't exist")
+
+        let start = app.buttons["issueCardStart"]
+        XCTAssertTrue(start.appears(timeout: 5))
+        start.tap()
+        XCTAssertTrue(any("startWarning", app).appears(timeout: 3), "a ticket waits on octo/api#8")
+        any("startWarningCancel", app).tap()
+        XCTAssertTrue(start.appears(timeout: 3))
+
+        spec.tap()
+        XCTAssertTrue(any("delivery-start", app).appears(timeout: 5), "the spec's issue page, with its Delivery card")
+    }
+
     /// #149: an open spec on GitHub starts from the Delivery card and never merges here; Merge only for a plan kept
     /// in Loft that's ready.
     func testStartDeliveryAndMergeAppearOnlyWhenTheyApply() {

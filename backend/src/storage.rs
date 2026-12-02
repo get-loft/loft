@@ -566,7 +566,7 @@ mod tests {
             let changes = crate::kill_guard::checkout_changes(command, &missing, &[]);
             assert!(!changes.is_empty(), "{command}: the guard still sees the change");
             let storage = missing.parent().unwrap().parent().unwrap();
-            assert!(changes.iter().all(|c| crate::kill_guard::in_agent_storage(&c.folder, storage) && !c.folder.starts_with(&root)), "{command}: {changes:?}");
+            assert!(changes.iter().all(|c| crate::storage::holds_in(&c.folder, storage) && !c.folder.starts_with(&root)), "{command}: {changes:?}");
         }
         // Where the workspaces used to be, git there (with no ceiling, as through `sh -c`) changed the user's checkout.
         let old = root.join(NAME).join("agent-1/loft");

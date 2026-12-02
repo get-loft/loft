@@ -13,6 +13,17 @@ final class ChatRepliesTests: XCTestCase {
         XCTAssertFalse(ChatReplies.asksSomething(""))
     }
 
+    func testAnAskUserQuestionGetsNoSuggestions() {
+        func m(_ meta: JSONValue? = nil, role: String = "assistant", kind: String = "text") -> ChatMessage {
+            ChatMessage(id: 1, agentId: "a", runId: nil, role: role, kind: kind, content: "Ship it behind a flag?", meta: meta, createdAt: .now)
+        }
+        XCTAssertTrue(ChatReplies.wanted(for: m()))
+        let question: JSONValue = ["question": ["options": .array([["label": "Behind a flag"], ["label": "Ship to everyone"]]), "answered": false]]
+        XCTAssertFalse(ChatReplies.wanted(for: m(question)), "its answers are the buttons")
+        XCTAssertFalse(ChatReplies.wanted(for: m(role: "user")))
+        XCTAssertFalse(ChatReplies.wanted(for: m(kind: "thinking")))
+    }
+
     func testABareYesOrNoIsDroppedForAnEitherOrQuestion() {
         let q = "Should I merge it now or wait for QA?"
         XCTAssertEqual(ChatReplies.shown(["Yes", "No", "Later"], for: q), [], "only Later is left: one isn't a choice")

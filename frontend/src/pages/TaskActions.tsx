@@ -11,7 +11,8 @@ import { issuePickerOrder, outsideWarning, projectChoices, projectsOf } from "..
 import { MentionMenu } from "../components/MentionMenu";
 import { AgentPicker } from "../components/AgentPicker";
 import { ActionButton } from "../components/ActionButton";
-import { Toggle, WorkflowLine } from "../components/WorkflowWarnings";
+import { useCopied } from "../lib/useCopied";
+import { Disclosure, WorkflowLine } from "../components/WorkflowWarnings";
 import { Callout, ErrorLine, ResultLine } from "../components/Callout";
 import { actionsMinutes, ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, type DeliveryTone } from "../lib/deliveryState";
 import { Sticker } from "../components/Sticker";
@@ -244,7 +245,7 @@ export function SaidLine({ said }: { said: string | null }) {
     <div role="status" className="flex flex-wrap items-baseline gap-1.5 text-[12.5px] text-fg-2">
       <Check className="size-3 shrink-0 self-center text-good" />
       <span>{head}</span>
-      {rest && <Toggle open={open} onToggle={() => setOpen(!open)} controls={id}>More</Toggle>}
+      {rest && <Disclosure open={open} onToggle={() => setOpen(!open)} controls={id}>More</Disclosure>}
       {rest && <span id={id} hidden={!open} className="basis-full pl-[18px] text-[12px] text-fg-3 [overflow-wrap:anywhere]">{rest}</span>}
     </div>
   );
@@ -429,7 +430,7 @@ export function TaskActions({ task: t, agents, projects = [], edit = 0 }: { task
   const busy = all.some((a) => a.busy);
   const [copyError, setCopyError] = useState<string | null>(null);
   const error = copyError ?? all.map((a) => a.error).find(Boolean) ?? null;
-  const [copied, setCopied] = useState(false);
+  const [copied, copy] = useCopied();
   const active = ACTIVE.includes(t.status);
   const spec = isSpec(t);
   const finished = FINISHED.includes(t.status);
@@ -448,9 +449,7 @@ export function TaskActions({ task: t, agents, projects = [], edit = 0 }: { task
 
   const copyLink = async () => {
     try {
-      await navigator.clipboard.writeText(`${window.location.origin}/issues/${t.id}`);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      await copy(`${window.location.origin}/issues/${t.id}`);
     } catch {
       setCopyError("Couldn't copy the link.");
     }
