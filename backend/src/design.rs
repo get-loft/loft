@@ -32,7 +32,7 @@ pub fn mcp_tools() -> Vec<Value> {
                 "section": { "type": "string", "description": "The ticket's UI section, like the spec's, for its own screens only." }
             }, "required": ["ticket", "section"] } },
             "mockups": { "type": "array", "items": { "type": "string" }, "description": "The local paths of the final mockups (PNG, JPEG, GIF or WebP, at most 3.75 MB each), named as the sections name them (`home-empty.png`). They replace the ones attached before; leave it out to keep those." },
-            "design_md": { "type": "string", "description": "The project's DESIGN.md, when the grill created or changed it: its full text, or the local path of the file. It must follow Google's DESIGN.md format (https://github.com/google-labs-code/design.md/blob/main/docs/spec.md). Loft refuses it, saying what and on which line, and writes nothing (no section, mockup or commit) when: the YAML front matter doesn't open on the first line with `---` or never closes with `---`; a top-level key (`colors`, `typography`...) is defined twice, front matter and ```yaml blocks counted together; a `##` section is there twice; the format's sections (Overview, Colors, Typography, Layout, Elevation & Depth, Shapes, Motion & Micro-interaction, Voice & Content Strategy, Components, Do's and Don'ts) are out of that order; a `{group.name}` reference names a token that doesn't exist, or a group of tokens outside `components`; or the file is over 100000 bytes. Sections and tokens the format doesn't know are fine. Calling again with the same text makes no new commit. A plan kept in Loft has no repo, so it takes none. Leave it out when the grill didn't touch the file." }
+            "design_md": { "type": "string", "description": "The project's DESIGN.md, when the grill created or changed it: its full text, or the local path of the file. It must follow Google's DESIGN.md format (https://github.com/google-labs-code/design.md/blob/main/docs/spec.md). Loft refuses it, saying what and on which line, and writes nothing (no section, mockup or commit) when: the YAML front matter doesn't open on the first line with `---` or never closes with `---`; a top-level key (`colors`, `typography`...) is defined twice, front matter and ```yaml blocks counted together; a `##` section is there twice; the format's sections (Overview, Colors, Typography, Layout, Elevation & Depth, Shapes, Motion & Micro-interaction, Voice & Content Strategy, Components, Do's and Don'ts) are out of that order; a `{group.name}` reference names a token that doesn't exist, or a group of tokens outside `components`; or the file is over 100000 bytes. Sections and tokens the format doesn't know are fine. Calling again with the same text makes no new commit. A plan kept in Loft has no repo, so it takes none, and neither does a project that turned its `design_md` Project setting off. Leave it out when the grill didn't touch the file." }
         }, "required": ["spec", "tickets"] }
     })]
 }
@@ -441,6 +441,12 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
     // The DESIGN.md, checked before anything is written. A plan kept in Loft has no repo to commit it to: the rest goes on without it.
     let given_md = args["design_md"].as_str().filter(|s| !s.trim().is_empty());
     let design_md = match given_md {
+        Some(_) if !spec.repo.is_empty() && !crate::project_settings::design_md_on(state, &d.project) => {
+            return Err(format!(
+                "DESIGN.md refused: {} turned DESIGN.md off in its Project settings, so Loft takes none. Call attach_design again without `design_md`: the UI sections and the mockups are still taken. Nothing was written.",
+                d.project.trim()
+            ));
+        }
         Some(v) if !spec.repo.is_empty() => {
             let text = crate::design_md::given(state, &me.id, v).and_then(|t| crate::design_md::check(&t).map(|_| t)).map_err(|e| format!("DESIGN.md refused: {e}. Nothing was written."))?;
             if d.branch.is_empty() {

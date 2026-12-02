@@ -9823,6 +9823,129 @@ pub(crate) mod tests {
         assert!(w.len() == 1 && w[0].contains(&DESIGNER_DESIGN_MD.replace("spec branch", "ticket branch")), "{w:?}");
     }
 
+    // ---- Project setting "DESIGN.md" (#581) ----
+
+    #[tokio::test]
+    async fn the_design_md_setting_starts_on_the_designer_turns_it_off_and_only_the_user_turns_it_back_on() {
+        use crate::project_settings::{design_md_on, get, put};
+        let st = state();
+        planner_on(&st, "dmset", None);
+        let read = || get(State(st.clone()), axum::extract::Query(serde_json::from_value(json!({ "project": "dmset" })).unwrap()));
+        let change = |value: &str| put(State(st.clone()), Json(serde_json::from_value(json!({ "project": "dmset", "key": "design_md", "value": value })).unwrap()));
+        let setting = |v: &Value| v["settings"].as_array().unwrap().iter().find(|s| s["key"] == "design_md").unwrap().clone();
+
+        // On by default, with help that says what off changes.
+        let s = setting(&read().await.unwrap().0);
+        assert_eq!((&s["kind"], &s["label"], &s["value"], &s["default"], &s["changed"]), (&json!("choice"), &json!("DESIGN.md"), &json!("on"), &json!("on"), &Value::Null));
+        assert_eq!(s["choices"].as_array().unwrap().iter().map(|c| c["value"].clone()).collect::<Vec<_>>(), [json!("on"), json!("off")]);
+        let help = s["help"].as_str().unwrap();
+        for want in ["Off, the Designer doesn't create, propose or change it", "Loft refuses it from attach_design", "already in the repo is still read", "only you turn it back on"] {
+            assert!(help.contains(want), "{want}: {help}");
+        }
+        assert!(design_md_on(&st, "dmset"));
+        let tools = crate::project_settings::mcp_tools();
+        let about = tools[1]["description"].as_str().unwrap();
+        assert!(about.contains("`design_md` is `on` (the default) or `off`") && about.contains("turn `design_md` `off` when the user says no"), "{about}");
+
+        // The Designer changes no other setting, and can't turn it on.
+        let designer = busy(&st, "Iris", "dmset", "designer");
+        let err = settings_tool(&st, &designer, "set_project_setting", json!({ "key": "ci_mode", "value": "at_the_end" })).await.unwrap_err();
+        assert_eq!(err, "As the Designer, the one Project setting you change is `design_md`, to `off` when the user says no to the DESIGN.md. Only the project's Lead changes the others.");
+        let err = settings_tool(&st, &designer, "set_project_setting", json!({ "key": "design_md", "value": "on" })).await.unwrap_err();
+        assert_eq!(err, "You can only turn dmset's DESIGN.md `off`: only the user turns it on, on dmset's Project settings page.");
+        let err = settings_tool(&st, &designer, "set_project_setting", json!({ "project": "web", "key": "design_md", "value": "off" })).await.unwrap_err();
+        assert_eq!(err, "web isn't one of your projects.");
+        let dev = busy(&st, "Builder", "dmset", "dev");
+        let err = settings_tool(&st, &dev, "set_project_setting", json!({ "key": "design_md", "value": "off" })).await.unwrap_err();
+        assert_eq!(err, "Only the project's Lead changes its Project settings, once the user said yes.");
+        assert!(design_md_on(&st, "dmset") && setting(&read().await.unwrap().0)["changed"].is_null(), "nothing refused was saved");
+
+        // The Designer turns it off: recorded as the Designer, and when.
+        let out = settings_tool(&st, &designer, "set_project_setting", json!({ "key": "design_md", "value": "off" })).await.unwrap();
+        assert!(out.starts_with("Saved, as changed by you now.\nProject settings of dmset:") && out.contains("- DESIGN.md (`design_md`): `off`. Loft's default: `on`."), "{out}");
+        let s = setting(&read().await.unwrap().0);
+        assert_eq!((&s["value"], &s["changed"]["agent"]), (&json!("off"), &json!({ "id": designer.id, "name": "Iris" })));
+        assert!(chrono::DateTime::parse_from_rfc3339(s["changed"]["at"].as_str().unwrap()).is_ok(), "{s}");
+        assert!(!design_md_on(&st, "dmset") && design_md_on(&st, "other"));
+
+        // No agent turns it back on: not the Designer, not the Lead.
+        let err = settings_tool(&st, &designer, "set_project_setting", json!({ "key": "design_md", "value": "on" })).await.unwrap_err();
+        assert!(err.starts_with("You can only turn dmset's DESIGN.md `off`"), "{err}");
+        let lead = busy(&st, "Lead", "dmset", "lead");
+        let err = settings_tool(&st, &lead, "set_project_setting", json!({ "key": "design_md", "value": "on" })).await.unwrap_err();
+        assert_eq!(err, "Only the user widens dmset's DESIGN.md: it is `off` and you can only narrow it. Ask the user to change it on dmset's Project settings page.");
+        assert!(!design_md_on(&st, "dmset"));
+
+        // The user does, on the page.
+        let s = setting(&change("on").await.unwrap().0);
+        assert_eq!((&s["value"], &s["changed"]["agent"]), (&json!("on"), &Value::Null));
+        assert!(design_md_on(&st, "dmset"));
+        let err = change("maybe").await.unwrap_err();
+        assert_eq!(err.1, "DESIGN.md takes `on` or `off`.");
+    }
+
+    #[tokio::test]
+    async fn attach_design_refuses_the_design_md_of_a_project_that_turned_it_off_and_still_takes_the_sections_and_mockups() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("dm-off", "octo/dm-off");
+        let mut d = crate::tasks::tests::agent(&st, "Iris");
+        (d.group, d.project, d.role) = (name.into(), name.into(), "designer".into());
+        st.db.save_agent(&d).unwrap();
+        st.rt.lock().unwrap().running.insert(d.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let mut screen = ticket("Screen", &[]);
+        screen["ui"] = json!(true);
+        let (lead, card, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
+        start_ui_grill(State(st.clone()), Path((lead.id.clone(), card.id)), axum::extract::Query(UiGrillQuery { entry: 0 })).await.unwrap();
+        for n in [40, 41] {
+            fake.route("GET", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "## What to build\n\nIt."));
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "patched"));
+        }
+        let file = format!("/repos/{slug}/contents/DESIGN.md");
+        fake.route("PUT", &file, 201, json!({ "commit": { "sha": "md1234567890" } }));
+        let patched = || fake.seen(&format!("/repos/{slug}/issues/")).into_iter().filter(|s| s.method == "PATCH").count();
+        let shot = mockup(&st, &d, "home.png");
+        let args = |md: bool| {
+            let mut a = json!({ "spec": "### Home", "tickets": [{ "ticket": 41, "section": "### Home" }], "mockups": [shot] });
+            if md {
+                a["design_md"] = json!("---\nname: Loft\n---\n\n## Overview\n\nCalm.\n");
+            }
+            a
+        };
+        let field = crate::design::mcp_tools().remove(0)["inputSchema"]["properties"]["design_md"]["description"].as_str().unwrap().to_string();
+        assert!(field.contains("neither does a project that turned its `design_md` Project setting off"), "{field}");
+
+        // Off (the user's no, through the Designer): the DESIGN.md is refused, saying why, and nothing is written.
+        settings_tool(&st, &d, "set_project_setting", json!({ "key": "design_md", "value": "off" })).await.unwrap();
+        let e = attach(&st, &d, args(true)).await.unwrap_err();
+        assert_eq!(e, "DESIGN.md refused: dm-off turned DESIGN.md off in its Project settings, so Loft takes none. Call attach_design again without `design_md`: the UI sections and the mockups are still taken. Nothing was written.");
+        assert_eq!(patched(), 0);
+        assert!(fake.seen(&file).is_empty(), "GitHub never asked");
+        assert!(!crate::design::mockups_dir(&st, slug, 40).exists());
+
+        // Without it, the sections and the mockups are taken.
+        let out = attach(&st, &d, args(false)).await.unwrap();
+        assert!(out.starts_with("Attached the design:") && !out.contains("DESIGN.md"), "{out}");
+        assert_eq!(patched(), 2);
+        assert_eq!(files_in(&crate::design::mockups_dir(&st, slug, 40)), ["home.png"]);
+
+        // Back on, by the user: it's taken again.
+        crate::project_settings::set(&st, name, "design_md", &json!("on"), None).unwrap();
+        let out = attach(&st, &d, args(true)).await.unwrap();
+        assert!(out.contains(" DESIGN.md is committed at the root of `spec/40-rounds`"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn with_the_design_md_setting_off_the_ui_tickets_briefs_still_name_the_file_on_the_branch() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("dm-read", "octo/dm-read");
+        design_md_on(&fake, slug, "spec/40-rounds");
+        crate::project_settings::set(&st, name, "design_md", &json!("off"), None).unwrap();
+        let (dev, _) = building_ui(&st, &fake, name, &["designer"]).await;
+        assert!(woken(&st, &dev)[0].contains(DEV_DESIGN_MD), "{:?}", woken(&st, &dev));
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert!(crate::delivery::review_brief(&st, &d, d.ticket(41).unwrap(), "designer").await.contains(DESIGNER_DESIGN_MD));
+    }
+
     // ---- Rounds of changes and CI grace (#464) ----
 
     #[tokio::test]

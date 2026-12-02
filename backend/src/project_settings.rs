@@ -67,11 +67,15 @@ pub const COMMENT_APPROVAL: &str = "comment_approval";
 pub const MERGE_METHOD: &str = "merge_method";
 /// Loft's merge method, when the repo allows it.
 const SQUASH: &str = "squash";
+/// Whether the Designer creates, proposes and changes the project's DESIGN.md, and `attach_design` takes it: `on`
+/// (the default) or `off`. Off, a DESIGN.md already in the repo is still read.
+pub const DESIGN_MD: &str = "design_md";
 /// The settings only the user widens, each with its choices from narrowest to widest: the GitHub publishing ones,
-/// which a Lead could be talked into by a comment mirrored from GitHub (#467), and the shared build cache, where one
-/// agent's build can change what another's gets (#749).
+/// which a Lead could be talked into by a comment mirrored from GitHub (#467), the shared build cache, where one
+/// agent's build can change what another's gets (#749), and DESIGN.md, which the Designer turns off when the user
+/// says no to the file (#581).
 const USER_WIDENS: &[(&str, &[&str])] =
-    &[(AUTO_PUBLISH, &["off", "on"]), (COMMENT_APPROVAL, &["ask", "own", "all"]), (SCCACHE, &["off", "on"])];
+    &[(AUTO_PUBLISH, &["off", "on"]), (COMMENT_APPROVAL, &["ask", "own", "all"]), (SCCACHE, &["off", "on"]), (DESIGN_MD, &["off", "on"])];
 /// The team defaults, each with the agent field it sets.
 const TEAM: &[(&str, &str)] = &[(TEAM_MODEL, "model"), (TEAM_EFFORT, "effort"), (TEAM_SUBAGENT_MODEL, "subagent_model")];
 
@@ -220,6 +224,17 @@ const DEFS: &[Def] = &[
         default: SQUASH,
         kind: Kind::MergeMethod,
     },
+    Def {
+        key: DESIGN_MD,
+        label: "DESIGN.md",
+        help: "Whether the project keeps its look in a DESIGN.md at the repo root, which the Designer creates and changes in UI grills, with your yes. Off, the Designer doesn't create, propose or change it, and Loft refuses it from attach_design; a DESIGN.md already in the repo is still read by UI tickets. The Designer turns it off when you say no to the file; only you turn it back on.",
+        choices: &[
+            ("on", "On", "The Designer keeps the project's DESIGN.md, with your yes in a UI grill."),
+            ("off", "Off", "No DESIGN.md from the Designer; one already in the repo is still read."),
+        ],
+        default: "on",
+        kind: Kind::Choice,
+    },
 ];
 
 /// A choice as text: in backticks, or "empty" for the empty one.
@@ -321,6 +336,11 @@ pub fn sccache_on(state: &AppState, project: &str) -> bool {
 /// Whether `project`'s new Loft issues are published to GitHub as they're made: no unless the project turned it on.
 pub fn auto_publish(state: &AppState, project: &str) -> bool {
     !project.trim().is_empty() && value_of(state, project.trim(), AUTO_PUBLISH) == "on"
+}
+
+/// Whether `project` takes a DESIGN.md from the Designer: yes unless the project turned it off.
+pub fn design_md_on(state: &AppState, project: &str) -> bool {
+    project.trim().is_empty() || value_of(state, project.trim(), DESIGN_MD) == "on"
 }
 
 /// How `project`'s PRs merge, from the methods their repo allows (`allowed`; none known: any): the project's merge
@@ -670,7 +690,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "set_project_setting",
-            "description": "As a project's Lead: change one of its Project settings, only once the user said yes to that change. Loft records you as who changed it, and when, on the project's settings page. Settings: `ci_mode` is `per_ticket` (each ticket closes only once its CI is green, the default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready); it never changes which workflows GitHub runs. `base_branch` is one of the repo's branches, the one the next spec PRs and standalone tickets start from and merge into, or empty for the repo's default branch on GitHub (the default); Deliveries already under way keep theirs. `ticket_reviewers` lists the roles that review each ticket of a Delivery, from `qa`, `security`, `designer` and `code_reviewer` (default `qa`, `security` and `designer`; the Designer reviews only UI tickets, the ones labelled `ui`; the Code reviewer always does the final review of the spec PR, and on, it also reviews each ticket); a role with no agent on the team is skipped. `max_rounds` is how many rounds of changes a ticket, or the final review, gets before the Delivery waits for the user, from 1 to 5 (default 3), counted from the next round on. `ci_grace_minutes` is how many minutes a commit with no check at all waits for one when the repo has workflows before Loft takes it as \"no CI ran\", from 1 to 120 (default 10). `team_model`, `team_effort` and `team_subagent_model` are what new agents of the project start on: a model (`sonnet`, `opus`, `fable`, `haiku`), an effort (`low`, `medium`, `high`, `xhigh`, `max`) and the model their subagents run on, or empty for each agent's own (the default); the agents the team has keep theirs until the user applies them to the team on the settings page. `sccache` is `off` (the default) or `on`: whether the project's agents build Rust through the shared sccache, one cache all agents share. `auto_publish` is `off` (the default) or `on`: whether each new Loft issue of the project becomes a GitHub issue as it's made. `comment_approval` is which comments on the project's GitHub issues go straight to GitHub: `ask` (every one waits for the user's approval, the default), `own` (the user's go straight, agents' wait) or `all`. You can only narrow these three (`sccache` and `auto_publish` to `off`, `comment_approval` toward `ask`): only the user widens them, on the project's settings page. `merge_method` is how Merge on the project's pull request cards merges: `squash` (the default), `merge` or `rebase`, only one the repo allows on GitHub.",
+            "description": "As a project's Lead: change one of its Project settings, only once the user said yes to that change. Loft records you as who changed it, and when, on the project's settings page. Settings: `ci_mode` is `per_ticket` (each ticket closes only once its CI is green, the default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready); it never changes which workflows GitHub runs. `base_branch` is one of the repo's branches, the one the next spec PRs and standalone tickets start from and merge into, or empty for the repo's default branch on GitHub (the default); Deliveries already under way keep theirs. `ticket_reviewers` lists the roles that review each ticket of a Delivery, from `qa`, `security`, `designer` and `code_reviewer` (default `qa`, `security` and `designer`; the Designer reviews only UI tickets, the ones labelled `ui`; the Code reviewer always does the final review of the spec PR, and on, it also reviews each ticket); a role with no agent on the team is skipped. `max_rounds` is how many rounds of changes a ticket, or the final review, gets before the Delivery waits for the user, from 1 to 5 (default 3), counted from the next round on. `ci_grace_minutes` is how many minutes a commit with no check at all waits for one when the repo has workflows before Loft takes it as \"no CI ran\", from 1 to 120 (default 10). `team_model`, `team_effort` and `team_subagent_model` are what new agents of the project start on: a model (`sonnet`, `opus`, `fable`, `haiku`), an effort (`low`, `medium`, `high`, `xhigh`, `max`) and the model their subagents run on, or empty for each agent's own (the default); the agents the team has keep theirs until the user applies them to the team on the settings page. `sccache` is `off` (the default) or `on`: whether the project's agents build Rust through the shared sccache, one cache all agents share. `auto_publish` is `off` (the default) or `on`: whether each new Loft issue of the project becomes a GitHub issue as it's made. `comment_approval` is which comments on the project's GitHub issues go straight to GitHub: `ask` (every one waits for the user's approval, the default), `own` (the user's go straight, agents' wait) or `all`. You can only narrow these three (`sccache` and `auto_publish` to `off`, `comment_approval` toward `ask`): only the user widens them, on the project's settings page. `merge_method` is how Merge on the project's pull request cards merges: `squash` (the default), `merge` or `rebase`, only one the repo allows on GitHub. `design_md` is `on` (the default) or `off`: whether the Designer keeps the project's DESIGN.md and `attach_design` takes it; off, a DESIGN.md already in the repo is still read by UI tickets. Only the user turns it on. As the project's Designer, this is the one setting you change: turn `design_md` `off` when the user says no to the file.",
             "inputSchema": { "type": "object", "properties": {
                 "project": { "type": "string", "description": "The project; your main project when omitted." },
                 "key": { "type": "string", "description": "The setting, like `ci_mode`." },
@@ -739,9 +759,9 @@ pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) ->
     }
 }
 
-/// `set_project_setting`: the project's Lead changes one setting.
+/// `set_project_setting`: the project's Lead changes one setting, or its Designer turns DESIGN.md off.
 async fn set_tool(state: &AppState, me: &Agent, args: &Value) -> Result<String, String> {
-    let project = lead_change(state, me, args).await?;
+    let project = if me.role == "designer" { designer_change(state, me, args).await? } else { lead_change(state, me, args).await? };
     Ok(format!("Saved, as changed by you now.\n{}", tool_text(state, &project)))
 }
 
@@ -753,6 +773,21 @@ pub async fn grill_ci_mode(state: &AppState, me: &Agent, mode: &str) -> Result<S
         return Err(format!("no answer in your grill chose `{mode}`, and only the Lead changes Project settings otherwise."));
     }
     save(state, &project, CI_MODE, &json!(mode), Some(me)).await?;
+    Ok(project)
+}
+
+/// The project's Designer turns DESIGN.md off, as `set_project_setting` asks: the only setting it changes, and
+/// only toward off (the user's no to the file). The project changed.
+async fn designer_change(state: &AppState, me: &Agent, args: &Value) -> Result<String, String> {
+    let project = project_arg(me, args)?;
+    let key = args["key"].as_str().map(str::trim).unwrap_or_default();
+    if key != DESIGN_MD {
+        return Err(format!("As the Designer, the one Project setting you change is `{DESIGN_MD}`, to `off` when the user says no to the DESIGN.md. Only the project's Lead changes the others."));
+    }
+    if args["value"].as_str().map(str::trim) != Some("off") {
+        return Err(format!("You can only turn {project}'s DESIGN.md `off`: only the user turns it on, on {project}'s Project settings page."));
+    }
+    save(state, &project, key, &args["value"], Some(me)).await?;
     Ok(project)
 }
 
