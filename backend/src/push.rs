@@ -307,7 +307,7 @@ mod tests {
         let mut quiet: crate::db::Delivery = serde_json::from_value(serde_json::json!({ "repo": "o/r", "spec": 60, "state": "final_review", "created_at": now() })).unwrap();
         st.db.save_delivery(&quiet).unwrap();
         // Loft resumed spec #40 on its own a moment ago, so this restart leaves it to the user.
-        (quiet.spec, quiet.auto_resumed_at) = (40, now());
+        (quiet.spec, quiet.auto_resumes) = (40, vec![now()]);
         st.db.save_delivery(&quiet).unwrap();
 
         assert_eq!(crate::delivery::stall_lost_runs(&st), [("o/r".to_string(), 60)]);

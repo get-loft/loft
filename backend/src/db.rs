@@ -70,10 +70,13 @@ pub struct Delivery {
     /// While stalled: the brake that held the Lead's resume back (shown in Needs you), empty when none did.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub brake: String,
-    /// When Loft last resumed it on its own after a restart (RFC 3339), empty if never: a `restart` stall
-    /// soon after stays stalled for the user, so a crash loop doesn't resume forever.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub auto_resumed_at: String,
+    /// Loft's own resumes of the last day after a restart (RFC 3339), for its brakes: a `restart` stall soon
+    /// after one, or past the hour's or the day's count, stays stalled for the user, so a crash loop doesn't resume forever.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_resumes: Vec<String>,
+    /// While stalled: a `restart` stall Loft resumes itself at start-up, so it's not pushed and the Lead isn't told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
     /// When Loft marked its spec PR ready, or set a plan kept in Loft to ready (RFC 3339): the Delivery done
     /// item and the planner's wake, once. Empty before.
     #[serde(default)]
@@ -230,6 +233,7 @@ impl Delivery {
         self.stalled_on.clear();
         self.stall_ask = None;
         self.brake.clear();
+        self.quiet = false;
     }
 
     /// Ticket #n's step went ahead (its call came, or it moved to another Dev): a stall goes only when no
@@ -1970,7 +1974,8 @@ impl Db {
                 stall_ask: None,
                 lead_resumes: vec![],
                 brake: String::new(),
-                auto_resumed_at: String::new(),
+                auto_resumes: vec![],
+                quiet: false,
                 done_at: String::new(),
                 ready_retry: has(&retry),
                 tickets,

@@ -4427,7 +4427,7 @@ pub(crate) mod tests {
         crate::delivery::resume_after_restart(&st, lost).await;
         let d = delivery(&st, slug);
         assert_eq!((d.state.as_str(), d.stall_reason.as_str()), ("running", ""));
-        assert!(!d.auto_resumed_at.is_empty());
+        assert_eq!(d.auto_resumes.len(), 1);
         assert!(!stalled(&st));
         let w = woken(&st, &first);
         assert!(w.last().is_some_and(|p| p.contains("build ticket #41") && p.contains("This is a resume")), "{w:?}");
@@ -4442,8 +4442,107 @@ pub(crate) mod tests {
 
         // Its Resume clears it; a restart later than 10 minutes after the automatic resume is resumed on its own again.
         crate::delivery::resume(&st, slug, 40).await.unwrap();
-        crate::delivery::update(&st, slug, 40, |d| d.auto_resumed_at = (chrono::Utc::now() - chrono::Duration::minutes(11)).to_rfc3339());
+        crate::delivery::update(&st, slug, 40, |d| d.auto_resumes = vec![(chrono::Utc::now() - chrono::Duration::minutes(11)).to_rfc3339()]);
         assert_eq!(crate::delivery::stall_lost_runs(&st), [(slug.to_string(), 40)]);
+    }
+
+    /// A Delivery building #41 with First, its Lead Lofty.
+    async fn auto_resume_team(name: &str) -> (AppState, String, Agent, Agent) {
+        let (fake, st) = (fake_github(), state());
+        let (a, m) = planned(&st, &fake, name, vec![ticket("Store", &[]), ticket("API", &[])]).await;
+        let lead = busy(&st, "Lofty", name, "lead");
+        let first = busy(&st, "First", name, "dev");
+        press(&st, &a, &m).await.unwrap();
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "First" })).await.unwrap();
+        (st, format!("octo/{name}"), lead, first)
+    }
+
+    #[tokio::test]
+    async fn restarts_more_than_10_minutes_apart_are_resumed_only_twice_an_hour_and_six_times_a_day() {
+        let (st, slug, lead, _) = auto_resume_team("dl-auto-brakes").await;
+        let ago = |m: i64| (chrono::Utc::now() - chrono::Duration::minutes(m)).to_rfc3339();
+        for (resumes, lead_restart, held) in [
+            (vec![ago(30)], None, false),
+            (vec![ago(30), ago(50)], None, true),
+            (vec![ago(90), ago(200), ago(300), ago(400), ago(500)], None, false),
+            (vec![ago(90), ago(200), ago(300), ago(400), ago(500), ago(600)], None, true),
+            // The Lead resumed it after a restart 5 minutes ago: resuming again would loop.
+            (vec![], Some(ago(5)), true),
+        ] {
+            crate::delivery::update(&st, &slug, 40, |d| {
+                d.unstall();
+                d.state = "running".into();
+                d.auto_resumes = resumes.clone();
+                d.lead_resumes = lead_restart.iter().map(|at| crate::db::LeadResumed { at: at.clone(), reason: "restart".into() }).collect();
+            });
+            st.rt.lock().unwrap().news_at_start.clear();
+            let lost = crate::delivery::stall_lost_runs(&st);
+            assert_eq!(lost.is_empty(), held, "{resumes:?} {lead_restart:?}");
+            let d = delivery(&st, &slug);
+            assert_eq!((d.state.as_str(), d.quiet), ("stalled", !held));
+            assert_eq!(st.rt.lock().unwrap().news_at_start.contains(&crate::delivery::stalled_item_id(&d)), held, "held back, it's pushed");
+        }
+        assert!(woken(&st, &lead).last().is_some_and(|p| p.contains("The Delivery stalled")));
+    }
+
+    #[tokio::test]
+    async fn the_start_up_resume_leaves_a_delivery_that_left_its_quiet_stall() {
+        let ask = crate::db::StallAsk { agent: "x".into(), ticket: Some(41), question: "Which table?".into(), text: "Which table?".into() };
+        for (what, change) in [
+            ("paused by the user", Box::new(|d: &mut crate::db::Delivery| d.state = "paused".into()) as Box<dyn Fn(&mut crate::db::Delivery)>),
+            ("replaced by a CI stall", Box::new(|d: &mut crate::db::Delivery| d.stall_reason = "billing".into())),
+            ("joined by a question", Box::new(move |d: &mut crate::db::Delivery| d.stall_ask = Some(ask.clone()))),
+        ] {
+            let (st, slug, _, first) = auto_resume_team("dl-auto-left").await;
+            let lost = crate::delivery::stall_lost_runs(&st);
+            let wakes = woken(&st, &first).len();
+            crate::delivery::update(&st, &slug, 40, |d| change(d));
+            let before = delivery(&st, &slug);
+            crate::delivery::resume_after_restart(&st, lost).await;
+            let d = delivery(&st, &slug);
+            assert_eq!((d.state.as_str(), d.stall_reason.as_str(), d.auto_resumes.len()), (before.state.as_str(), before.stall_reason.as_str(), 0), "{what}");
+            assert_eq!(woken(&st, &first).len(), wakes, "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_quiet_stall_the_last_start_didnt_resume_is_taken_at_the_next_start() {
+        let (st, slug, lead, first) = auto_resume_team("dl-auto-orphan").await;
+        // Loft exits before resuming it: the next start resumes it.
+        crate::delivery::stall_lost_runs(&st);
+        let lost = crate::delivery::stall_lost_runs(&st);
+        assert_eq!(lost, [(slug.clone(), 40)]);
+        crate::delivery::resume_after_restart(&st, lost).await;
+        assert_eq!(delivery(&st, &slug).state, "running");
+        assert!(woken(&st, &first).last().is_some_and(|p| p.contains("This is a resume")));
+
+        // Once more, but the brakes now hold it: it's announced (pushed, the Lead told) instead.
+        crate::delivery::update(&st, &slug, 40, |d| d.auto_resumes.clear());
+        crate::delivery::stall_lost_runs(&st);
+        crate::delivery::update(&st, &slug, 40, |d| d.auto_resumes = vec![crate::db::now()]);
+        assert!(crate::delivery::stall_lost_runs(&st).is_empty());
+        let d = delivery(&st, &slug);
+        assert!(d.state == "stalled" && !d.quiet, "{d:?}");
+        assert!(st.rt.lock().unwrap().news_at_start.contains(&crate::delivery::stalled_item_id(&d)));
+        assert!(woken(&st, &lead).last().is_some_and(|p| p.contains("The Delivery stalled")));
+    }
+
+    #[tokio::test]
+    async fn a_start_up_resume_that_fails_part_way_stalls_the_delivery_again_and_says_so() {
+        let (st, slug, lead, _) = auto_resume_team("dl-auto-partial").await;
+        // #42 waits for a QA verdict, and the team has no QA: its resume fails after #41's.
+        crate::delivery::update(&st, &slug, 40, |d| {
+            let t = d.ticket_mut(42).unwrap();
+            t.state = "review".into();
+            t.verdicts.insert("qa".into(), "pending".into());
+        });
+        let lost = crate::delivery::stall_lost_runs(&st);
+        assert_eq!(lost.len(), 1);
+        crate::delivery::resume_after_restart(&st, lost).await;
+        let d = delivery(&st, &slug);
+        assert!(d.state == "stalled" && !d.quiet && d.stall_reason == "restart" && d.stalled_on.contains(&42), "{d:?}");
+        assert!(st.rt.lock().unwrap().news_at_start.contains(&crate::delivery::stalled_item_id(&d)));
+        assert!(woken(&st, &lead).last().is_some_and(|p| p.contains("The Delivery stalled")));
     }
 
     #[tokio::test]
@@ -7694,7 +7793,7 @@ pub(crate) mod tests {
             match reason {
                 // Soon after Loft's own resume: it stays stalled, for the Lead.
                 "restart" => {
-                    crate::delivery::update(&st, &slug, 40, |d| d.auto_resumed_at = crate::db::now());
+                    crate::delivery::update(&st, &slug, 40, |d| d.auto_resumes = vec![crate::db::now()]);
                     crate::delivery::stall_lost_runs(&st);
                 }
                 _ => crate::delivery::run_ended_with(&st, &dev.id, error).await,
