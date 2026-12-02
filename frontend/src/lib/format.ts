@@ -74,6 +74,20 @@ export function shownCommand(i: CleanItem, depth: number): string {
   return canTick(i, depth) ? i.command : "";
 }
 
+/** The days Settings → Disk takes for how long build output stays untouched before the sweep removes it. */
+export const BUILD_OUTPUT_DAYS = { min: 1, max: 365, default: 3 };
+
+/** Why a value typed for build output days can't be saved, or null when it can: a whole number in range. */
+export function buildOutputDaysError(days: number): string | null {
+  const { min, max } = BUILD_OUTPUT_DAYS;
+  return Number.isInteger(days) && days >= min && days <= max ? null : `Build output days must be a whole number from ${min} to ${max}`;
+}
+
+/** "1 day", "3 days". */
+export function daysText(n: number): string {
+  return n === 1 ? "1 day" : `${n} days`;
+}
+
 /** `s` without control characters, so a name stays on its one line (Clean's `# <agent>` in Copy commands). */
 export function oneLine(s: string): string {
   return s.replace(/[\u0000-\u001f\u007f-\u009f]/g, "");

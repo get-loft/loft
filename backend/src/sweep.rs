@@ -10,13 +10,14 @@
 //! removed, and each path is checked again just before it goes.
 //!
 //! The sweep deletes rebuildable build output (the table of `RULES`: Rust, Node, TypeScript, .NET, Gradle, Pods, Flutter,
-//! Python and the like, each only beside its marker file) whose newest file is 3 days old, so idle workspaces don't fill the disk.
+//! Python and the like, each only beside its marker file) whose newest file is as old as Settings → Disk says (3 days by
+//! default, `build_output_days`), so idle workspaces don't fill the disk.
 //! An agent that works often never leaves its `.cargo-build/` that old, so there its `*/incremental` caches go
 //! once together they pass 2 GB, and once it passes 8 GB the `*/deps` files no build wrote for a day go, oldest
 //! first, until it's under (cargo keeps every old build's set there, and rebuilds what it still needs). It
 //! runs once a day, before Loft restarts into an update, and on a workspace whose agent was deleted with its
 //! files kept, and skips agents in a run. A process an idle agent left running (a dev server) doesn't keep its
-//! build output: the idle timeout (4 h by default) stops such processes long before output is 3 days old.
+//! build output: the idle timeout (4 h by default) stops such processes long before output is a day old.
 //! The daily sweep also removes Loft's own `loft.old.exe` an update set aside on Windows, if it was still in use
 //! when the new Loft started ([`crate::updater`]).
 //!
@@ -48,8 +49,18 @@ use serde::{Deserialize, Serialize};
 use crate::state::AppState;
 use crate::sys::Canonical;
 
-/// Build output whose newest file is this old goes in the daily sweep.
-pub const IDLE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+/// Build output whose newest file is this old goes in the sweep: Settings → Disk's days.
+pub fn idle(s: &crate::settings::Settings) -> Duration {
+    Duration::from_secs(u64::from(s.build_output_days.max(1)) * 24 * 60 * 60)
+}
+
+/// `idle` in whole days, as the reasons say it: "1 day", "3 days".
+fn days(idle: Duration) -> String {
+    match idle.as_secs() / (24 * 60 * 60) {
+        1 => "1 day".into(),
+        n => format!("{n} days"),
+    }
+}
 /// How deep in a workspace clones are looked for (`<workspace>/a/b/<clone>`).
 const DEPTH: usize = 3;
 /// How often the day's sweep runs.
@@ -481,11 +492,12 @@ pub async fn log(axum::extract::State(state): axum::extract::State<AppState>) ->
 /// One sweep or clean at a time.
 static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Removes the build output untouched for `idle` from every workspace but those of agents in a run, or just
-/// from `only`'s. With `what`, the run's log is the one Settings shows, live and
+/// Removes the build output untouched for Settings → Disk's days from every workspace but those of agents in a run,
+/// or just from `only`'s. With `what`, the run's log is the one Settings shows, live and
 /// saved; without, it is only returned.
-pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str>, idle: Duration) -> Log {
+pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str>) -> Log {
     let _one = RUNNING.lock().await;
+    let idle = idle(&state.settings.get());
     let (st, only) = (state.clone(), only.map(str::to_string));
     let rt = tokio::runtime::Handle::current();
     let log = tokio::task::spawn_blocking(move || {
@@ -544,7 +556,7 @@ pub async fn scheduler(state: AppState) {
     loop {
         tick.tick().await;
         crate::updater::sweep_set_aside();
-        run(&state, Some("Daily sweep"), None, IDLE).await;
+        run(&state, Some("Daily sweep"), None).await;
     }
 }
 
@@ -1058,7 +1070,7 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
             folder(root, id, &rel(&b), b, changed, p);
             continue;
         }
-        p.skipped.push(skip(id, &rel(&b), "younger than 3 days"));
+        p.skipped.push(skip(id, &rel(&b), &format!("younger than {}", days(idle))));
         // An agent that works often keeps it young, so its incremental caches are capped instead.
         if shared_dir && b == shared {
             let caches: Vec<_> = subdirs(&b).map(|(_, profile)| profile.join("incremental")).filter(|d| d.symlink_metadata().is_ok_and(|m| m.is_dir())).collect();
@@ -1652,6 +1664,9 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
+    /// Settings' default days, what the plan tests sweep by.
+    const IDLE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+
     fn temp() -> PathBuf {
         let d = crate::testdir::for_this_test("sweep");
         fs::create_dir_all(&d).unwrap();
@@ -2127,7 +2142,7 @@ mod tests {
         assert_eq!((l.what.as_str(), l.title.as_str()), ("Clean", "Cleaned Loft Tester"));
         let l = clean_paths(&st, None, vec![]).await;
         assert_eq!((l.what.as_str(), l.title.as_str()), ("Clean all", "Cleaned all agents"));
-        let l = run(&st, Some("Daily sweep"), None, IDLE).await;
+        let l = run(&st, Some("Daily sweep"), None).await;
         assert_eq!(l.title, "Daily sweep");
         // A log saved before titles still reads.
         let old: Log = serde_json::from_str(r#"{"at":null,"what":"Clean","running":false,"lines":[],"skipped":[],"freed_bytes":0,"removed":0,"failed":0}"#).unwrap();
@@ -2161,7 +2176,7 @@ mod tests {
         let axum::Json(empty) = log(axum::extract::State(st.clone())).await;
         assert!(empty.at.is_none());
 
-        run(&st, Some("Daily sweep"), None, IDLE).await;
+        run(&st, Some("Daily sweep"), None).await;
         let axum::Json(l) = log(axum::extract::State(st.clone())).await;
         assert_eq!((l.what.as_str(), l.removed, l.running), ("Daily sweep", 5, false));
         let target = ws.canonical().unwrap().join("loft/target");
@@ -2521,6 +2536,32 @@ mod tests {
         assert!(r.skipped.contains(&skip("a", "loft/frontend/node_modules", "younger than 3 days")), "{:?}", r.skipped);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn build_output_goes_after_settings_days_and_the_reason_it_stays_names_them() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Idle");
+        let ws = crate::agents::workspace(&st, &a.id);
+        clone(&ws.join("loft"));
+        age_by(&ws, Duration::from_secs(2 * 24 * 60 * 60));
+        assert_eq!(idle(&st.settings.get()), IDLE, "with nothing saved, 3 days as before");
+
+        let l = run(&st, None, Some(&a.id)).await;
+        assert_eq!(l.removed, 0, "{:?}", l.lines);
+        assert!(l.skipped.contains(&skip(&a.id, "loft/target", "younger than 3 days")), "{:?}", l.skipped);
+        assert!(ws.join("loft/target/debug/app").exists());
+
+        let mut s = st.settings.get();
+        s.build_output_days = 1;
+        st.settings.save(s).unwrap();
+        file(&ws.join("loft/frontend/node_modules/fresh/index.js"));
+        let l = run(&st, None, Some(&a.id)).await;
+        for gone in ["loft/target", "loft/ios/build", "loft/Pkg/.build"] {
+            assert!(!ws.join(gone).exists(), "{gone} stays: {:?}", l.skipped);
+        }
+        assert!(ws.join("loft/frontend/node_modules/fresh/index.js").exists());
+        assert!(l.skipped.contains(&skip(&a.id, "loft/frontend/node_modules", "younger than 1 day")), "{:?}", l.skipped);
+    }
+
     /// Dates everything in `dir` 4 days back.
     fn age(dir: &Path) {
         age_by(dir, Duration::from_secs(4 * 24 * 60 * 60));
@@ -2571,7 +2612,7 @@ mod tests {
         }
         file(&ws.join("scratch/loose.txt"));
 
-        let l = run(&st, None, None, IDLE).await;
+        let l = run(&st, None, None).await;
         // Fresh folders stay, even for a closed ticket (it may be another project's number).
         assert!(l.lines.is_empty(), "{:?}", l.lines);
         assert!(l.skipped.contains(&skip(&a.id, "scratch/413", "#413 is open")));
@@ -2633,7 +2674,7 @@ mod tests {
         plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), &ticket_of, &git_of(&st.cfg.storage_dir), &mut p);
         assert!(p.folders.is_empty(), "young test output stays: {:?}", p.folders);
         // Run for real: nothing is removed, and no report is ever.
-        run(&st, None, None, IDLE).await;
+        run(&st, None, None).await;
         for f in keep {
             assert!(ws.join("notes").join(f).exists(), "{f}");
         }
@@ -2929,13 +2970,13 @@ mod tests {
 
         // In a run, its dev server is its own.
         st.rt.lock().unwrap().running.insert(server.id.clone(), Default::default());
-        run(&st, None, None, IDLE).await;
+        run(&st, None, None).await;
         assert!(crate::agents::workspace(&st, &server.id).join("loft/target").exists(), "an agent in a run lost its build output");
         assert!(!crate::agents::workspace(&st, &idle.id).join("loft/target").exists());
 
         // Out of the run, a leftover server doesn't lock it.
         st.rt.lock().unwrap().running.remove(&server.id);
-        run(&st, None, None, IDLE).await;
+        run(&st, None, None).await;
         let _ = dev.kill();
         let _ = dev.wait();
         assert!(!crate::agents::workspace(&st, &server.id).join("loft/target").exists());
@@ -2948,10 +2989,10 @@ mod tests {
         let ws = crate::agents::workspace(&st, &a.id);
         clone(&ws.join("loft"));
         age(&ws);
-        let one = run(&st, None, Some(&a.id), IDLE).await;
+        let one = run(&st, None, Some(&a.id)).await;
         assert!(one.removed > 0);
         assert!(st.rt.lock().unwrap().clean.at.is_none(), "the last log is a deleted agent's");
-        run(&st, Some("Daily sweep"), None, IDLE).await;
+        run(&st, Some("Daily sweep"), None).await;
         assert!(st.rt.lock().unwrap().clean.at.is_some());
     }
 

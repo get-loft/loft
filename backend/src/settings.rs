@@ -47,6 +47,9 @@ pub struct Settings {
     pub backup_dir: String,
     /// Hours with no run after which an agent counts as idle: Loft then shuts its Simulator device down.
     pub idle_timeout_hours: u32,
+    /// Days after which the sweep removes build output no file in has changed ([`crate::sweep`]); within
+    /// [`BUILD_OUTPUT_DAYS`].
+    pub build_output_days: u32,
     /// Hosted, in an org: the highest risk of a colleague's hand-off that runs without asking ("none", "low",
     /// "medium" or "high"; org.rs). Riskier ones wait in Needs you.
     pub handoff_auto_approve: String,
@@ -95,6 +98,7 @@ impl Default for Settings {
             push: Push::default(),
             backup_dir: String::new(),
             idle_timeout_hours: 4,
+            build_output_days: 3,
             handoff_auto_approve: "low".into(),
             voice: false,
         }
@@ -113,6 +117,15 @@ struct OnDisk<'a> {
 /// it is usually installed ([`crate::sys::find_tool`]; on Windows `claude` may be `claude.exe` or `claude.cmd`).
 pub fn runnable(bin: &str) -> bool {
     crate::sys::find_tool(bin).is_some()
+}
+
+/// The days Settings → Disk accepts for `build_output_days`.
+pub const BUILD_OUTPUT_DAYS: std::ops::RangeInclusive<u32> = 1..=365;
+
+/// Why a value for `build_output_days` is refused: anything but a whole number in [`BUILD_OUTPUT_DAYS`].
+pub fn build_output_days_refused(v: &serde_json::Value) -> Option<String> {
+    let ok = v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(|n| BUILD_OUTPUT_DAYS.contains(&n));
+    (!ok).then(|| format!("Build output days must be a whole number from {} to {}", BUILD_OUTPUT_DAYS.start(), BUILD_OUTPUT_DAYS.end()))
 }
 
 /// Settings read once at startup; changing them asks for a restart.
@@ -164,6 +177,9 @@ impl Store {
         }
         if s.idle_timeout_hours == 0 {
             bail!("Idle timeout must be at least 1 hour");
+        }
+        if let Some(why) = build_output_days_refused(&s.build_output_days.into()) {
+            bail!(why);
         }
         let tmp = self.path.with_extension("json.tmp");
         let _ = std::fs::remove_file(&tmp);
@@ -356,6 +372,25 @@ mod tests {
         let mut zero = s.get();
         zero.idle_timeout_hours = 0;
         assert!(s.save(zero).is_err());
+    }
+
+    #[test]
+    fn build_output_days_default_to_3_and_take_only_whole_numbers_from_1_to_365() {
+        let s = store(r#"{ "projects_dir": "PROJECTS" }"#);
+        assert_eq!(s.get().build_output_days, 3, "settings saved before it");
+        for bad in [0, 366] {
+            let mut b = s.get();
+            b.build_output_days = bad;
+            assert_eq!(s.save(b).unwrap_err().to_string(), "Build output days must be a whole number from 1 to 365", "{bad}");
+        }
+        let mut one = s.get();
+        one.build_output_days = 1;
+        s.save(one).unwrap();
+        assert_eq!(s.get().build_output_days, 1);
+        for bad in [serde_json::json!(1.5), serde_json::json!(-2), serde_json::json!("3"), serde_json::Value::Null, serde_json::json!(4_294_967_297u64)] {
+            assert!(build_output_days_refused(&bad).is_some(), "{bad}");
+        }
+        assert!(build_output_days_refused(&serde_json::json!(365)).is_none());
     }
 
     #[test]

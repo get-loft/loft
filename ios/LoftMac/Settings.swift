@@ -47,7 +47,8 @@ struct SettingsSection: View {
                 general
                 BackupsSettings(folder: binding("backup_dir", ""), folderError: folderError)
                 DiskSettings(idleHours: Binding(get: { Int(draft["idle_timeout_hours"]?.numberValue ?? 4) },
-                                                set: { draft["idle_timeout_hours"] = .number(Double(max(1, $0))) }))
+                                                set: { draft["idle_timeout_hours"] = .number(Double(max(1, $0))) }),
+                             buildDays: Int(draft["build_output_days"]?.numberValue ?? 3))
                 GithubBudgetSettings()
                 SpendSettings()
                 Section("Updates") {
@@ -300,6 +301,8 @@ private struct BackupsSettings: View {
 private struct DiskSettings: View {
     @Environment(LoftStore.self) private var store
     @Binding var idleHours: Int
+    /// Days until the sweep removes build output untouched (Settings › Disk on the web edits it).
+    let buildDays: Int
     @State private var sizes: WorkspaceSizes?
     @State private var devices: [AgentDevice]?
     @State private var last: CleanLog?
@@ -344,7 +347,7 @@ private struct DiskSettings: View {
                 }
             }
             .accessibilityIdentifier("idleTimeout")
-            Text("Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for 3 days, daily.")
+            Text("Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for \(buildDays == 1 ? "1 day" : "\(buildDays) days"), daily.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .task { await load() }

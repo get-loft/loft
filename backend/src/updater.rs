@@ -483,7 +483,7 @@ async fn before_restart(state: &AppState, retry: bool) {
         tokio::time::sleep(IDLE_POLL).await;
     }
     if !retry {
-        crate::sweep::run(state, Some("Sweep before update"), None, crate::sweep::IDLE).await;
+        crate::sweep::run(state, Some("Sweep before update"), None).await;
     }
 }
 

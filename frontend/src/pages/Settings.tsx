@@ -20,7 +20,7 @@ import { FloatingBar } from "../components/FloatingBar";
 import { ConfirmDialog, Dialog } from "../components/Dialog";
 import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
-import { cleanLineText, cx, fmtBytes, oneLine } from "../lib/format";
+import { BUILD_OUTPUT_DAYS, buildOutputDaysError, cleanLineText, cx, daysText, fmtBytes, oneLine } from "../lib/format";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
 import { comboFromEvent, fixedShortcuts, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
 import { Keys } from "../components/Shortcuts";
@@ -339,7 +339,16 @@ function Backups({ folder, onFolder, folderErr }: { folder: string; onFolder: (v
 
 /** Disk: the free space, and Clean. Check space lists every agent's workspace items in one table to tick and
  * delete, and logs each removal; the last run's log, the daily sweep's included, stays here. */
-function Workspaces({ idleHours, onIdleHours }: { idleHours: number; onIdleHours: (v: number) => void }) {
+type WorkspacesProps = {
+  idleHours: number;
+  onIdleHours: (v: number) => void;
+  /** As typed, maybe not a whole number in range (NaN when empty); `savedBuildDays` is what the sweep goes by. */
+  buildDays: number;
+  savedBuildDays: number;
+  onBuildDays: (v: number) => void;
+};
+
+function Workspaces({ idleHours, onIdleHours, buildDays, savedBuildDays, onBuildDays }: WorkspacesProps) {
   const [s, setS] = useState<WorkspaceSizes | null>(null);
   const [devices, setDevices] = useState<AgentDevice[] | null>(null);
   // The log on screen: live while cleaning, then the summary.
@@ -412,8 +421,26 @@ function Workspaces({ idleHours, onIdleHours }: { idleHours: number; onIdleHours
             />
           )}
         </Field>
+        <Field label="Delete build output untouched for (days)" hint="The daily sweep removes build output, like target or node_modules, once no file in it has changed for this long." help={`Only folders a build tool makes again, beside the file that proves it (docs/sweep-rules.md). A working agent's folders and folders git tracks stay. ${BUILD_OUTPUT_DAYS.default} by default.`}>
+          {(id) => (
+            <div className="space-y-1">
+              <input
+                id={id}
+                className="input w-24"
+                type="number"
+                min={BUILD_OUTPUT_DAYS.min}
+                max={BUILD_OUTPUT_DAYS.max}
+                step={1}
+                value={Number.isNaN(buildDays) ? "" : buildDays}
+                aria-invalid={!!buildOutputDaysError(buildDays)}
+                onChange={(e) => onBuildDays(e.target.value.trim() === "" ? NaN : Number(e.target.value))}
+              />
+              {buildOutputDaysError(buildDays) && <p className="text-[12.5px] text-bad">{buildOutputDaysError(buildDays)}</p>}
+            </div>
+          )}
+        </Field>
         <p className="text-[12px] text-fg-3">
-          Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for 3 days, daily, a ticket's scratch folder once the ticket is closed, and other scratch and test output in notes after 7 days.
+          Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for {daysText(savedBuildDays)}, daily, a ticket's scratch folder once the ticket is closed, and other scratch and test output in notes after 7 days.
         </p>
       </SettingsCard>
       {shown && <CleanLogView log={shown} name={name} onClose={() => setShown(null)} />}
@@ -702,6 +729,8 @@ export default function SettingsPage() {
   const saveAll = () => {
     setErr(null);
     setFolderErr(null);
+    const daysErr = buildOutputDaysError(draft.build_output_days ?? BUILD_OUTPUT_DAYS.default);
+    if (daysErr) return setErr(daysErr);
     save.run(async () => {
       // The backups folder goes on its own, after the rest: a folder the server refuses fails only that field.
       let v = await api.saveSettings({ ...draft, github_token: token, backup_dir: undefined });
@@ -831,7 +860,13 @@ export default function SettingsPage() {
 
         <Handoffs value={draft.handoff_auto_approve ?? "low"} onChange={(v) => set("handoff_auto_approve", v)} />
 
-        <Workspaces idleHours={draft.idle_timeout_hours ?? 4} onIdleHours={(v) => set("idle_timeout_hours", v)} />
+        <Workspaces
+          idleHours={draft.idle_timeout_hours ?? 4}
+          onIdleHours={(v) => set("idle_timeout_hours", v)}
+          buildDays={draft.build_output_days ?? BUILD_OUTPUT_DAYS.default}
+          savedBuildDays={view.settings.build_output_days ?? BUILD_OUTPUT_DAYS.default}
+          onBuildDays={(v) => set("build_output_days", v)}
+        />
 
         <GithubUsage />
         <Spend />

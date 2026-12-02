@@ -45,8 +45,10 @@ folder stays and the log lists it as skipped, "tracked by git". Git runs the way
 git folders, read-only, with a timeout. When git can't answer (an unusual config, an error, a timeout), the
 folder stays too: "git can't say whether it tracks it".
 
-The 3-day age rule, running agents, symlink handling and the tracked-folder check apply to every rule the same
-way; a rule only says what is build output.
+The age rule, running agents, symlink handling and the tracked-folder check apply to every rule the same way; a
+rule only says what is build output. The age rule goes by Settings → Disk, "Delete build output untouched for
+(days)": a folder goes once no file in it has changed for that many days (3 by default, `build_output_days` in
+`settings.json`), and one that hasn't stays in the log as "younger than 3 days", with the days set there.
 
 ## Worked example: adding Elixir
 
