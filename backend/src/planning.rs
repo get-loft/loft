@@ -5543,15 +5543,19 @@ pub(crate) mod tests {
             x["repository_url"] = json!(format!("{}/repos/octo/agent", crate::github::api_base()));
             x
         };
-        let spec = spec_40_on(&st, &fake, "spec-cross", slug, json!([gh_ticket(slug, 41, "open", "x"), agent(41), agent(42)]));
+        // The other repo's #41 first, and the spec's #41 blocked by its #45: it keeps that blocker.
+        let mut own = gh_ticket(slug, 41, "open", "x");
+        own["issue_dependencies_summary"] = json!({ "blocked_by": 1 });
+        fake.route("GET", &format!("/repos/{slug}/issues/41/dependencies/blocked_by"), 200, json!([{ "number": 45, "state": "open" }]));
+        let spec = spec_40_on(&st, &fake, "spec-cross", slug, json!([agent(41), own, gh_ticket(slug, 45, "open", "x"), agent(42)]));
 
         let v = crate::delivery::start_from_issue(State(st.clone()), Path(spec.id.clone())).await.unwrap().0;
-        assert_eq!(v["ticket"], json!(41));
-        assert!(woken(&st, &dev)[0].contains("build ticket #41 \"Ticket 41\""), "the spec's own #41");
+        assert_eq!(v["ticket"], json!(45), "#45 first: the spec's #41 waits on it");
+        assert!(woken(&st, &dev)[0].contains("build ticket #45 \"Ticket 45\""));
         let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
-        let shape: Vec<(&str, i64, &str)> = d.tickets.iter().map(|t| (t.repo.as_str(), t.number, t.state.as_str())).collect();
-        assert_eq!(shape, [("", 41, "started"), ("octo/agent", 41, "elsewhere"), ("octo/agent", 42, "elsewhere")]);
-        assert_eq!(v["tickets"][1]["skipped"], "octo/agent#41 is in octo/agent, not the spec's repo octo/spec-cross: a Delivery builds tickets in its spec's repo only. Build it with its own PR there, or move it, then close it.");
+        let shape: Vec<(&str, i64, &str, Vec<i64>)> = d.tickets.iter().map(|t| (t.repo.as_str(), t.number, t.state.as_str(), t.blocked_by.clone())).collect();
+        assert_eq!(shape, [("octo/agent", 41, "elsewhere", vec![]), ("", 41, "open", vec![45]), ("", 45, "started", vec![]), ("octo/agent", 42, "elsewhere", vec![])]);
+        assert_eq!(v["tickets"][0]["skipped"], "octo/agent#41 is in octo/agent, not the spec's repo octo/spec-cross: a Delivery builds tickets in its spec's repo only. Build it with its own PR there, or move it, then close it.");
         assert!(fake.seen("/repos/octo/agent").is_empty() && fake.seen(&format!("/repos/{slug}/issues/42")).is_empty(), "nothing read or labelled for the other repo's tickets");
 
         // octo/agent#41 closes: it's done, and the spec's own #41 is untouched.
@@ -5560,11 +5564,11 @@ pub(crate) mod tests {
         crate::delivery::retry(&st, slug).await;
         let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
         let shape: Vec<(&str, i64, &str)> = d.tickets.iter().map(|t| (t.repo.as_str(), t.number, t.state.as_str())).collect();
-        assert_eq!(shape, [("", 41, "started"), ("octo/agent", 41, "closed"), ("octo/agent", 42, "elsewhere")]);
+        assert_eq!(shape, [("octo/agent", 41, "closed"), ("", 41, "open"), ("", 45, "started"), ("octo/agent", 42, "elsewhere")]);
         // And the spec's own #41 closing leaves octo/agent#42 as it is.
         crate::delivery::ticket_closed(&st, slug, 41);
         let states: Vec<String> = st.db.get_delivery(slug, 40).unwrap().unwrap().tickets.into_iter().map(|t| t.state).collect();
-        assert_eq!(states, ["closed", "closed", "elsewhere"]);
+        assert_eq!(states, ["closed", "closed", "started", "elsewhere"]);
     }
 
     #[tokio::test]
