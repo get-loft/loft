@@ -1856,6 +1856,23 @@ fn a_substitution_nested_past_the_depth_cap_asks_instead_of_crashing() {
     assert!(asks_all(&nested(MAX_DEPTH, "git status"), CLONE).is_empty());
 }
 
+/// Substitutions in heredocs in substitutions read the same text again at every level: past `MAX_WORK` the command
+/// asks instead of running on until the hook times out.
+#[test]
+fn heredoc_substitutions_nested_in_one_another_ask_within_the_work_cap() {
+    let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
+    let commands = |cmd: &str| outside_changes(&input(cmd), &[PathBuf::from(STORAGE)]).into_iter().map(|c| c.command).collect::<Vec<_>>();
+    let mut s = "git status".to_string();
+    for _ in 0..4 {
+        s = format!("bash <<EOF\n$({s})\n$({s})\nEOF");
+    }
+    let start = std::time::Instant::now();
+    assert_eq!(commands(&s), vec![TOO_COMPLEX]);
+    let flat = format!("cat <<EOF\n{}EOF", "text $(echo hi) more `code` here\n".repeat(2000));
+    assert_eq!(commands(&flat), vec![TOO_COMPLEX]);
+    assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
+}
+
 /// Each real backtick in a heredoc body is found, however the ones around it pair up or nest.
 #[cfg(unix)]
 #[test]
