@@ -517,7 +517,11 @@ pub fn stall_lost_runs(state: &AppState) -> Vec<(String, i64)> {
             }
             if s == "stalled" {
                 match brake {
-                    None => quiet.push((d.repo, d.spec)),
+                    // Its 30 minutes to go loud ([`QUIET_RESTART_MINUTES`]) count from this start.
+                    None => {
+                        update(state, &d.repo, d.spec, |d| d.stalled_at = crate::db::now());
+                        quiet.push((d.repo, d.spec))
+                    }
                     Some(_) => announce(state, &d.repo, d.spec),
                 }
                 continue;
@@ -545,6 +549,9 @@ pub fn stall_lost_runs(state: &AppState) -> Vec<(String, i64)> {
 fn quiet_restart(d: &Delivery) -> bool {
     d.state == "stalled" && d.quiet && d.stall_reason == "restart" && d.stall_ask.is_none()
 }
+
+/// How long a quiet restart stall may wait on GitHub (unreachable since the start) before it goes loud.
+const QUIET_RESTART_MINUTES: i64 = 30;
 
 /// Loft's automatic resumes after a restart allowed in an hour and in a day, as the Lead's defaults (ADR 0006).
 const AUTO_RESUMES_PER_HOUR: usize = 2;
@@ -582,13 +589,20 @@ fn announce(state: &AppState, repo: &str, spec: i64) {
 /// already run, so the user may have resumed or paused it, a CI stall replaced it or a question joined it. The
 /// resume is counted before it starts, so a crash during it still counts. One Loft can't resume, even in part
 /// (a second ticket's reviewer is gone), stalls as any other. One whose first look at GitHub fails (Loft started
-/// before the network was up) stays quiet and uncounted, nothing woken, so the next start tries it again.
+/// before the network was up) stays quiet and uncounted, nothing woken: the Delivery poll tries it again each
+/// tick, and after [`QUIET_RESTART_MINUTES`] it's announced instead.
 pub async fn resume_after_restart(state: &AppState, stalled: Vec<(String, i64)>) {
     for (repo, spec) in stalled {
         let _held = state.publish_locks.of(&repo).lock_owned().await;
         let Some(d) = state.db.get_delivery(&repo, spec).ok().flatten().filter(quiet_restart) else { continue };
         if let Err(e) = reconcile(state, &d).await {
-            tracing::warn!("delivery {repo}#{spec}: not resumed after the restart, the next start tries again: {e}");
+            let since = DateTime::parse_from_rfc3339(&d.stalled_at).map_or(chrono::Duration::zero(), |t| Utc::now() - t.with_timezone(&Utc));
+            if since >= chrono::Duration::minutes(QUIET_RESTART_MINUTES) {
+                tracing::warn!("delivery {repo}#{spec}: not resumed after the restart, GitHub unreachable for {QUIET_RESTART_MINUTES} minutes: {e}");
+                announce(state, &repo, spec);
+            } else {
+                tracing::warn!("delivery {repo}#{spec}: not resumed after the restart yet, the Delivery poll tries again: {e}");
+            }
             continue;
         }
         let now = Utc::now();
@@ -3557,6 +3571,9 @@ pub async fn ci_poller(state: AppState) {
 /// One tick of `ci_poller`.
 pub(crate) async fn follow_all(state: &AppState) {
     wake_closed_waits(state).await;
+    // The quiet restart stalls GitHub kept from resuming at start-up.
+    let quiet = state.db.deliveries_in_state("stalled").unwrap_or_default().into_iter().filter(quiet_restart).map(|d| (d.repo, d.spec)).collect();
+    resume_after_restart(state, quiet).await;
     for d in state.db.deliveries_in_state("running").unwrap_or_default() {
         if d.local || !d.tickets.iter().any(waits_for_ci) {
             continue;

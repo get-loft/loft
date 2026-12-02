@@ -4582,6 +4582,44 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_delivery_poll_retries_a_quiet_restart_stall_and_announces_it_after_30_minutes() {
+        let (st, slug, lead, first) = auto_resume_team("dl-auto-poll").await;
+        let subs = format!("/repos/{slug}/issues/40/sub_issues");
+        fake_github().route("GET", &subs, 502, json!({ "message": "Bad Gateway" }));
+        let lost = crate::delivery::stall_lost_runs(&st);
+        crate::delivery::resume_after_restart(&st, lost).await;
+        let (lead_wakes, first_wakes) = (woken(&st, &lead).len(), woken(&st, &first).len());
+
+        // GitHub still down on the poll's tick: quiet, uncounted, nobody told.
+        crate::delivery::follow_all(&st).await;
+        let d = delivery(&st, &slug);
+        assert!(d.state == "stalled" && d.quiet && d.auto_resumes.is_empty(), "{d:?}");
+        assert_eq!((woken(&st, &lead).len(), woken(&st, &first).len()), (lead_wakes, first_wakes));
+
+        // Back within 30 minutes: the poll resumes it, and only that counts.
+        fake_github().route("GET", &subs, 200, json!([]));
+        crate::delivery::follow_all(&st).await;
+        let d = delivery(&st, &slug);
+        assert!(d.state == "running" && d.auto_resumes.len() == 1, "{d:?}");
+        assert!(woken(&st, &first).last().is_some_and(|p| p.contains("This is a resume")));
+
+        // Another restart, and GitHub down for 30 minutes: announced once (pushed, the Lead told), uncounted.
+        crate::delivery::update(&st, &slug, 40, |d| d.auto_resumes.clear());
+        fake_github().route("GET", &subs, 502, json!({ "message": "Bad Gateway" }));
+        crate::delivery::stall_lost_runs(&st);
+        crate::delivery::update(&st, &slug, 40, |d| d.stalled_at = (chrono::Utc::now() - chrono::Duration::minutes(31)).to_rfc3339());
+        let lead_wakes = woken(&st, &lead).len();
+        crate::delivery::follow_all(&st).await;
+        let d = delivery(&st, &slug);
+        assert!(d.state == "stalled" && !d.quiet && d.auto_resumes.is_empty(), "{d:?}");
+        let w = woken(&st, &lead);
+        assert_eq!(w.len(), lead_wakes + 1, "{w:?}");
+        assert!(w.last().is_some_and(|p| p.contains("The Delivery stalled")), "{w:?}");
+        crate::delivery::follow_all(&st).await;
+        assert_eq!((woken(&st, &lead).len(), delivery(&st, &slug).stalled_at), (lead_wakes + 1, d.stalled_at));
+    }
+
+    #[tokio::test]
     async fn a_stall_with_no_new_ticket_joining_a_quiet_stall_is_pushed_and_the_lead_told() {
         let (st, slug, lead, first) = auto_resume_team("dl-auto-join").await;
         crate::delivery::stall_lost_runs(&st);
