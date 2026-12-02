@@ -46,7 +46,7 @@ pub fn at_base(state: &AppState, a: &Agent) -> PathBuf {
     let projects = &state.settings.boot().projects_dir;
     let project = projects.join(a.project.trim());
     match (a.project.trim().is_empty(), project.canonical(), projects.canonical()) {
-        (false, Ok(p), Ok(root)) if p.starts_with(&root) && p.is_dir() => p,
+        (false, Ok(p), Ok(root)) if crate::sys::within(&p, &root) && p.is_dir() => p,
         _ => workspace(state, &a.id),
     }
 }
@@ -5238,7 +5238,8 @@ esac
         // The MCP call is cancelled: a run stopped mid-call, or a kill whose command stopped.
         let h = ask(&st, &a.id, "Kill").await;
         h.abort();
-        until("the ask to expire", 60, || pending(&st, &a.id).is_empty()).await;
+        // Dropping it saves the ask as expired, then restores the status: wait for both.
+        until("the ask to expire and the status to come back", 60, || pending(&st, &a.id).is_empty() && saved(&st, &a.id).0 == "idle").await;
         assert_eq!(saved(&st, &a.id), ("idle".into(), String::new()));
         assert!(!st.rt.lock().unwrap().asks.contains_key(&a.id));
 

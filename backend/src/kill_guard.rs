@@ -364,7 +364,7 @@ impl Dirs {
         // the shell is in).
         (0..parts.len()).filter(|&u| parts[u] == "..").any(|u| {
             let before = if u == 0 { ".".to_string() } else { parts[..u].join("/") };
-            self.at_text(&before).is_some_and(|p| folders.iter().any(|t| p.starts_with(t) || real(p.clone()).starts_with(t)))
+            self.at_text(&before).is_some_and(|p| folders.iter().any(|t| crate::sys::within(&p, t) || crate::sys::within(&real(p.clone()), t)))
         })
     }
 
@@ -1587,7 +1587,7 @@ fn plain_git_args(args: &[String], cwd: &Path, ceiling: &[PathBuf]) -> bool {
 
 /// Whether `dir`, from `cwd` with symlinks followed, is in one of the `ceiling` folders.
 fn inside_ceiling(dir: &str, cwd: &Path, ceiling: &[PathBuf]) -> bool {
-    resolve(cwd, dir, true).map(real).is_some_and(|d| ceiling.iter().any(|c| d.starts_with(c)))
+    resolve(cwd, dir, true).map(real).is_some_and(|d| ceiling.iter().any(|c| crate::sys::within(&d, c)))
 }
 
 /// The folders a git command changes, past its global options: its work tree (`--work-tree`, `GIT_WORK_TREE`) and
@@ -1835,8 +1835,8 @@ fn real_at(path: PathBuf, links: usize) -> PathBuf {
 /// Symlinks are followed first, as git does. From below a `ceiling` folder, git doesn't look in it or above.
 fn repo_root(folder: PathBuf, ceiling: &[PathBuf]) -> PathBuf {
     let folder = real(folder);
-    let below = |d: &Path| ceiling.iter().any(|c| d != c && d.starts_with(c));
-    let stop = ceiling.iter().any(|c| folder != *c && folder.starts_with(c));
+    let below = |d: &Path| ceiling.iter().any(|c| d != c && crate::sys::within(d, c));
+    let stop = ceiling.iter().any(|c| folder != *c && crate::sys::within(&folder, c));
     folder.ancestors().take_while(|d| !stop || below(d)).find(|d| d.join(".git").exists()).map(Path::to_path_buf).unwrap_or(folder)
 }
 
@@ -3569,7 +3569,7 @@ pub async fn handle(
         let Ok(Some(a)) = state.db.get_agent(&agent_id) else { break };
         let at = change.folder.clone();
         let unchecked = change.command == TOO_COMPLEX;
-        if !unchecked && (!at.starts_with(&projects) || in_agent_storage(&at, &storage)) {
+        if !unchecked && (!crate::sys::within(&at, &projects) || in_agent_storage(&at, &storage)) {
             continue;
         }
         let folder = at.display().to_string();
