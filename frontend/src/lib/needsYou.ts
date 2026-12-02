@@ -3,7 +3,7 @@
 import { NEEDS_YOU_LABEL } from "./taskStatus.ts";
 
 /** Where an `open` action goes. */
-export type NeedsYouTarget = { screen?: string; agent_id?: string; task_id?: string; url?: string };
+type NeedsYouTarget = { screen?: string; agent_id?: string; task_id?: string; url?: string };
 
 export type NeedsYouAction = {
   kind: string;
@@ -36,7 +36,7 @@ export type NeedsYouItem = {
 export type NeedsYouList = { version: number; count: number; urgent: number; new: number; new_urgent: number; generated_at: string; items: NeedsYouItem[] };
 
 /** A page of this web app (`to`), or another site (`href`). */
-export type Place = { to: string } | { href: string };
+type Place = { to: string } | { href: string };
 
 /** A Loft page on this Mac (Settings → Push, Backups, Disk) opens here; anything else (GitHub, Screen Sharing) outside. */
 function urlPlace(url: string, host: string): Place {
@@ -62,7 +62,7 @@ export function placeOf(t: NeedsYouTarget | undefined, host: string): Place | nu
 /** What an item card shows besides its text: the places to go (open actions, then links, each place once, never this
  * page), the requests it can send, its answer box and its Done check (the `dismiss` action: it takes the item out of
  * the list). */
-export type ItemView = {
+type ItemView = {
   open: { label: string; place: Place }[];
   calls: NeedsYouAction[];
   answer: NeedsYouAction | null;
@@ -168,7 +168,7 @@ export function clearAll(items: NeedsYouItem[]): { ids: string[]; clear: number;
 export const clearTitle = (n: number) => `Mark ${n} ${n === 1 ? "item" : "items"} done?`;
 
 /** The tag that opens an item: what kind of thing waits, in the `.chip` look with a tone's colour. */
-export type KindTag = { label: string; tone: "bad" | "warn" | "info" | "good" };
+type KindTag = { label: string; tone: "bad" | "warn" | "info" | "good" };
 
 export function kindTag(type: string): KindTag {
   switch (type) {

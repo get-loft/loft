@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { RotateCw, TriangleAlert } from "lucide-react";
-import { api, type ActionsAccount, type ActionsAccounts, type AgentDevice, type AgentsSummary, type BackupStatus, type CleanLog, type CleanSkip, type GithubBudget, type WorkspaceSizes, type Settings, type SettingsView } from "../lib/api";
+import { api, type ActionsAccount, type ActionsAccounts, type AgentDevice, type AgentsSummary, type BackupStatus, type CleanLog, type GithubBudget, type WorkspaceSizes, type Settings, type SettingsView } from "../lib/api";
 import { ESTIMATE_COMMAND, limitLine, monthName, parseMinutes, planLabel, percentText, resetLine, usageLine, usagePercent, usageTone, type PlanName } from "../lib/includedUsage";
 import { exactDollars } from "../lib/usage";
 import { useServerEvents, type ServerEvent } from "../lib/events";
@@ -17,11 +17,14 @@ import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { errorText, useAction } from "../lib/useAction";
 import { FloatingBar } from "../components/FloatingBar";
-import { ConfirmDialog, Dialog } from "../components/Dialog";
+import { ConfirmDialog } from "../components/Dialog";
+import { CleanLogView } from "../components/CleanLog";
+import { Toggle } from "../components/Toggle";
+import { Meter } from "../components/Meter";
 import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
 import { LeadDeliveryOption } from "./LeadDeliveryOption";
-import { cleanLineText, cx, fmtBytes, oneLine } from "../lib/format";
+import { cx, fmtBytes } from "../lib/format";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
 import { comboFromEvent, fixedShortcuts, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
 import { Keys } from "../components/Shortcuts";
@@ -37,20 +40,6 @@ const LABELS: Record<string, string> = { projects_dir: "Projects folder" };
 
 /** Window event fired after a save, with the saved Settings as detail, so the navbar can follow. */
 export const SETTINGS_SAVED = "loft:settings-saved";
-
-export function Toggle({ on, onChange, label, hint }: { on: boolean; onChange: (v: boolean) => void; label: string; hint?: string }) {
-  return (
-    <button type="button" role="switch" aria-checked={on} onClick={() => onChange(!on)} className="flex w-full items-start gap-3 text-left">
-      <span className={cx("mt-0.5 flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors", on ? "bg-accent" : "bg-ink-700")}>
-        <span className={cx("size-4 rounded-full bg-ink-950 transition-transform", on && "translate-x-4")} />
-      </span>
-      <span>
-        <span className="block text-[13.5px] text-fg">{label}</span>
-        {hint && <span className="block text-[11.5px] text-fg-3">{hint}</span>}
-      </span>
-    </button>
-  );
-}
 
 /**
  * Hosted, in an org: how much a teammate's copy of a shared agent may run on this loft without asking. Each hand-off
@@ -99,9 +88,7 @@ function GithubUsage() {
                 <span className="text-fg">{name === "core" ? "REST" : name === "graphql" ? "GraphQL" : name}: {r.remaining.toLocaleString()} of {r.limit.toLocaleString()} left</span>
                 <span className="font-mono text-[11px] text-fg-3">resets {at(r.reset)}</span>
               </div>
-              <div className="h-1.5 overflow-hidden rounded-full bg-ink-700">
-                <div className={cx("h-full rounded-full", r.remaining / r.limit < 0.1 ? "bg-bad" : r.remaining / r.limit < 0.3 ? "bg-warn" : "bg-good")} style={{ width: `${Math.max(0, Math.min(100, (r.remaining / r.limit) * 100))}%` }} />
-              </div>
+              <Meter pct={(r.remaining / r.limit) * 100} tone={usageTone(100 - (r.remaining / r.limit) * 100)} />
             </div>
           ))}
           <p className="text-[11.5px] text-fg-3">The limit is per GitHub account, so the agents' own <code className="font-mono">gh</code> commands use it too.</p>
@@ -224,9 +211,7 @@ function AccountUsage({ a, plans, onSaved }: { a: ActionsAccount; plans: NonNull
           <span className="text-fg-3"> · {percentText(pct)}%</span>
         </span>
       </div>
-      <div className="h-1.5 overflow-hidden rounded-full bg-ink-700">
-        <div className={cx("h-full rounded-full", usageTone(pct))} style={{ width: `${Math.min(100, pct)}%` }} />
-      </div>
+      <Meter pct={pct} tone={usageTone(pct)} />
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[11.5px] text-fg-3">
         {inc.source === "github" ? (
           <span className="chip text-[11px]">plan on GitHub: {planLabel(inc.plan)}</span>
@@ -419,94 +404,6 @@ function Workspaces({ idleHours, onIdleHours }: { idleHours: number; onIdleHours
       </SettingsCard>
       {shown && <CleanLogView log={shown} name={name} onClose={() => setShown(null)} />}
     </div>
-  );
-}
-
-/** Groups items by agent, in the order they come. */
-function byAgent<T extends { agent: string }>(items: T[]): [string, T[]][] {
-  const m = new Map<string, T[]>();
-  for (const i of items) m.set(i.agent, [...(m.get(i.agent) ?? []), i]);
-  return [...m];
-}
-
-/** Copies the equivalent `rm -rf` commands, by agent. */
-export function CopyCommands({ items, name }: { items: { agent: string; command: string }[]; name: (id: string) => string }) {
-  const [copied, setCopied] = useState(false);
-  const text = byAgent(items)
-    .map(([agent, xs]) => [`# ${oneLine(name(agent))}`, ...xs.map((x) => x.command)].join("\n"))
-    .join("\n\n");
-  return (
-    <button
-      type="button"
-      className="btn-ghost text-[12.5px]"
-      disabled={items.length === 0}
-      onClick={() => navigator.clipboard.writeText(text + "\n").then(() => setCopied(true))}
-    >
-      {copied ? "Copied" : "Copy commands"}
-    </button>
-  );
-}
-
-/** Says the commands shown are what Loft's removal amounts to, not what it runs. */
-export const EQUIVALENT = "Commands are the equivalent of each removal; Loft removes the paths itself.";
-
-function Skipped({ skipped, name }: { skipped: CleanSkip[]; name: (id: string) => string }) {
-  if (skipped.length === 0) return null;
-  return (
-    <div className="space-y-1">
-      <p className="eyebrow">Skipped</p>
-      <ul className="space-y-0.5 text-[12.5px] text-fg-3">
-        {skipped.map((k, i) => (
-          <li key={i} className="flex gap-2">
-            <span className="min-w-0 flex-1 truncate">
-              {name(k.agent)}
-              {k.rel && <span className="font-mono"> / {k.rel}</span>}
-            </span>
-            <span className="shrink-0">{k.reason}</span>
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
-/** A clean's log: each removal (or its error) as it happens, with the running total, then the summary. */
-export function CleanLogView({ log, name, onClose }: { log: CleanLog; name: (id: string) => string; onClose: () => void }) {
-  return (
-    <Dialog title={log.running ? "Cleaning" : "Clean log"} size="xl" onClose={log.running ? undefined : onClose} className="flex flex-col gap-4 p-5">
-      <div>
-        <h3 className="text-[15px] font-medium">{log.running ? log.title || "Cleaning…" : `${log.title || log.what || "Clean"} ${log.at ? relTime(log.at) : ""}`}</h3>
-        <p className="mt-1 text-[13px] text-fg-2">
-          {log.running && log.lines.length === 0 ? "Removing…" : `Freed ${fmtBytes(log.freed_bytes)} · ${log.removed} removed`} · {log.skipped.length} skipped
-          {log.failed > 0 && <span className="text-bad"> · {log.failed} failed</span>}
-        </p>
-      </div>
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto">
-        {byAgent(log.lines).map(([agent, lines]) => (
-          <div key={agent} className="space-y-0.5">
-            <p className="text-[13px] font-medium">{name(agent)}</p>
-            <ul className="space-y-0.5 font-mono text-[12px]">
-              {lines.map((l) => (
-                <li key={l.path} className="break-all">
-                  <span className={l.error ? "text-bad" : "text-fg-2"}>{cleanLineText(l)}</span>
-                  {l.command && <span className="block text-[11.5px] text-fg-3">{l.command}</span>}
-                </li>
-              ))}
-            </ul>
-          </div>
-        ))}
-        {!log.running && log.lines.length === 0 && <p className="text-[13px] text-fg-3">Nothing was removed.</p>}
-        <Skipped skipped={log.skipped} name={name} />
-      </div>
-      {log.lines.some((l) => l.command) && <p className="text-[12px] text-fg-3">{EQUIVALENT}</p>}
-      <div className="flex justify-end gap-2">
-        <CopyCommands items={log.lines.filter((l) => l.command)} name={name} />
-        <span className="flex-1" />
-        <button className="btn-primary" disabled={log.running} onClick={onClose}>
-          {log.running ? "Cleaning…" : "Done"}
-        </button>
-      </div>
-    </Dialog>
   );
 }
 

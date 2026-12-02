@@ -357,6 +357,11 @@ impl DeliveryTicket {
     pub fn new(number: i64, title: impl Into<String>, blocked_by: Vec<i64>, state: &str) -> Self {
         DeliveryTicket { number, title: title.into(), blocked_by, state: state.into(), ..Default::default() }
     }
+
+    /// Being built: started, and its Dev isn't waiting on an issue or an agent.
+    pub fn building(&self) -> bool {
+        self.state == "started" && self.wait_for.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1526,6 +1531,19 @@ impl Db {
         Ok(data.map(|d| serde_json::from_str(&d)).transpose()?)
     }
 
+    /// The Loft issue that mirrors issue #n of `repo` (any case), the newest if more than one does.
+    pub fn task_of_issue(&self, repo: &str, n: i64) -> Result<Option<Task>> {
+        let c = self.0.lock().unwrap();
+        let data: Option<String> = c
+            .query_row(
+                "SELECT data FROM tasks WHERE json_extract(data, '$.github.number') = ?2 AND lower(json_extract(data, '$.github.repo')) = lower(?1) ORDER BY created_at DESC LIMIT 1",
+                params![repo, n],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(data.map(|d| serde_json::from_str(&d)).transpose()?)
+    }
+
     /// A task row exactly as given, for tests that start from data an older Loft wrote.
     #[cfg(test)]
     pub(crate) fn insert_raw_task(&self, id: &str, data: &str, created_at: &str) {
@@ -2558,6 +2576,21 @@ mod tests {
             "session_id": null, "last_run_at": null, "last_run_ended_at": null, "next_run_at": null, "total_cost_usd": 0.0, "created_at": now(),
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn the_loft_issue_of_a_github_issue_is_found_by_repo_in_any_case_and_number() {
+        let db = Db::open(&crate::testdir::for_this_test("task-of-issue").join("d.db")).unwrap();
+        let task = |id: &str, repo: &str, number: i64, at: &str| Task { id: id.into(), created_at: at.into(), github: Some(GithubLink { repo: repo.into(), number, ..Default::default() }), ..Default::default() };
+        db.save_task(&Task { id: "loft-only".into(), created_at: "2026-01-01T00:00:00Z".into(), ..Default::default() }).unwrap();
+        db.save_task(&task("old", "octo/api", 7, "2026-01-02T00:00:00Z")).unwrap();
+        db.save_task(&task("new", "Octo/API", 7, "2026-01-03T00:00:00Z")).unwrap();
+        db.save_task(&task("other", "octo/web", 7, "2026-01-04T00:00:00Z")).unwrap();
+        let found = |repo: &str, n: i64| db.task_of_issue(repo, n).unwrap().map(|t| t.id);
+        assert_eq!(found("OCTO/api", 7).as_deref(), Some("new"), "the newest, whatever the case");
+        assert_eq!(found("octo/web", 7).as_deref(), Some("other"));
+        assert_eq!(found("octo/api", 8), None);
+        assert_eq!(found("octo/ap", 7), None);
     }
 
     #[test]

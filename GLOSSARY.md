@@ -112,6 +112,10 @@ _Avoid_: Notification, new message, unread message
 A process started by one of an agent's runs, including servers it left running in the background. Each run starts in its own process session, so Loft knows which agent owns which process. An agent may stop its own processes freely; stopping any other process needs the user's approval.
 _Avoid_: Agent job, child process
 
+**Checkout guard**:
+The part of Loft's Bash hook (`loft kill-guard`) that asks the user before an agent's command changes one of the user's own project checkouts: a git write or a build in a folder outside the agent's workspace. It follows a literal `cd`, `pushd` and `popd` and the folder options git and the build tools take, and asks when it can't tell the folder. It catches honest mistakes, not an agent set on evading it.
+_Avoid_: Kill guard (that is the hook's check on kills), repo lock
+
 **Port range**:
 The fixed set of local ports Loft gives one agent for its dev servers, the same across runs. An agent serves only on ports in its own range, so agents never collide.
 _Avoid_: Port pool, port block

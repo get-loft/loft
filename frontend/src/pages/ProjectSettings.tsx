@@ -7,6 +7,7 @@ import { Sticker } from "../components/Sticker";
 import { ErrorLine } from "../components/Callout";
 import { errorText, useAction } from "../lib/useAction";
 import { cx } from "../lib/format";
+import { Meter } from "../components/Meter";
 import { fmtDateTime, relTime } from "../lib/time";
 import { monthName, percentText, planLabel, usageLine, usagePercent, usageTone } from "../lib/includedUsage";
 
@@ -88,9 +89,7 @@ function ActionsMinutes({ project }: { project: string }) {
           </div>
         )}
         <div className="space-y-1">
-          <div className="h-1.5 overflow-hidden rounded-full bg-ink-700">
-            <div className={cx("h-full rounded-full", usageTone(pct))} style={{ width: `${Math.min(100, pct)}%` }} />
-          </div>
+          <Meter pct={pct} tone={usageTone(pct)} />
           <p className="text-[11.5px] text-fg-3">
             {o.account}: {usageLine(o.minutes, o.dollars, o.included)}, {percentText(pct)}% of its Included usage{o.source === "billing" ? " as GitHub bills the org" : ""}, from {plan}{o.estimate ? " (an estimate)" : ""}. {o.included.source === "github" ? "Details" : "The plan is picked"} in {settingsLink}.
           </p>

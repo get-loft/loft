@@ -154,15 +154,6 @@ fn open_task(task_id: &str) -> Value {
     json!({ "kind": "open", "label": "Open issue", "target": { "screen": "task", "task_id": task_id } })
 }
 
-/// The Loft issue of a Delivery's spec (or standalone ticket).
-fn delivery_issue<'a>(tasks: &'a [Task], d: &crate::db::Delivery) -> Option<&'a Task> {
-    if d.local {
-        tasks.iter().find(|t| t.id == d.spec_id)
-    } else {
-        tasks.iter().find(|t| t.github.as_ref().is_some_and(|g| g.repo.eq_ignore_ascii_case(&d.repo) && g.number == d.spec))
-    }
-}
-
 /// Opens a Delivery's spec (or standalone ticket): its Loft issue, else its issue on GitHub.
 fn open_delivery(d: &crate::db::Delivery, issue: Option<&Task>) -> Value {
     match issue {
@@ -567,9 +558,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     // Deliveries waiting on a step no agent is working on: only the user can bring them back.
     for d in state.db.deliveries_in_state("stalled").map_err(e)? {
         let id = crate::delivery::stalled_item_id(&d);
-        let issue = delivery_issue(&tasks, &d);
-        let title = crate::delivery::title_of(&d, issue.map(|t| t.title.as_str()));
-        let open = open_delivery(&d, issue);
+        let issue = crate::delivery::delivery_task(state, &d);
+        let title = crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()));
+        let open = open_delivery(&d, issue.as_ref());
         // The run that stalled it ended asking the user something: the question leads, and Reply answers the agent
         // (its call carries the Delivery on); Resume still wakes it afresh.
         let ask = d.stall_ask.as_ref().and_then(|a| name(&a.agent).map(|who| (who, a)));
@@ -594,7 +585,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             actions.push(action("answer", "Reply", "POST", format!("/api/agents/{agent_id}/messages"), json!({ "text": "" })));
             actions.push(open_chat(agent_id));
         }
-        let mut links: Vec<Value> = issue.map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
+        let mut links: Vec<Value> = issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
         // A Billing block: the owner's billing page comes first, and tapping the push opens it.
         let billing = d.billing.as_ref().filter(|_| d.stall_reason == "billing");
         if let Some(b) = billing {
@@ -643,8 +634,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             continue;
         }
         let id = format!("done:{}:{}", d.repo, d.spec);
-        let issue = delivery_issue(&tasks, &d);
-        let title = crate::delivery::title_of(&d, issue.map(|t| t.title.as_str()));
+        let issue = crate::delivery::delivery_task(state, &d);
+        let title = crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()));
         let pr_url = d.pr.map(|n| tracked.map_or_else(|| format!("https://github.com/{}/pull/{n}", d.repo), |p| p.url.clone()));
         let (reason, act, link) = match &pr_url {
             Some(url) if !d.local => (
@@ -662,20 +653,20 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             Some(m) => format!("{reason} {m}"),
             None => reason,
         };
-        let mut links: Vec<Value> = issue.map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
+        let mut links: Vec<Value> = issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
         links.extend(Some(link).filter(|l| !l.is_null()));
         items.push(Item {
             kind: "delivery_done",
             urgency: 1,
             agent: None,
-            task_id: issue.map(|t| t.id.clone()),
+            task_id: issue.as_ref().map(|t| t.id.clone()),
             title: text(&format!("Delivery done: {title}"), MAX_TITLE),
             reason: text(&reason, MAX_REASON),
             text: String::new(),
             created_at: d.done_at.clone(),
             links,
             // The issue first: it's where the push opens.
-            actions: vec![open_delivery(&d, issue), act, dismiss(&id)],
+            actions: vec![open_delivery(&d, issue.as_ref()), act, dismiss(&id)],
             push: ("Delivery done".to_string(), title),
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
@@ -690,23 +681,23 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     for d in done.into_iter().filter(|d| crate::delivery::can_reopen(state, d)) {
         let open: Vec<&crate::db::DeliveryTicket> = d.tickets.iter().filter(|t| t.state == "open").collect();
         let id = format!("reopen:{}:{}:{}", d.repo, d.spec, open.iter().map(|t| t.number.to_string()).collect::<Vec<_>>().join(","));
-        let issue = delivery_issue(&tasks, &d);
-        let title = crate::delivery::title_of(&d, issue.map(|t| t.title.as_str()));
+        let issue = crate::delivery::delivery_task(state, &d);
+        let title = crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()));
         let names = open.iter().map(|t| format!("#{}", t.number)).collect::<Vec<_>>();
         let (pr, many) = (d.pr.unwrap_or_default(), open.len() > 1);
         items.push(Item {
             kind: "delivery_reopen",
             urgency: 1,
             agent: None,
-            task_id: issue.map(|t| t.id.clone()),
+            task_id: issue.as_ref().map(|t| t.id.clone()),
             title: text(&format!("New tickets on a done Delivery: {title}"), MAX_TITLE),
             reason: text(&format!("{} {} open, published after the Delivery was done. Reopen delivery builds {}; spec PR #{pr} goes back to draft until the final review passes again.", names.join(", "), if many { "are" } else { "is" }, if many { "them" } else { "it" }), MAX_REASON),
             text: open.iter().map(|t| format!("#{} {}", t.number, t.title)).collect::<Vec<_>>().join("\n"),
             created_at: if d.done_at.is_empty() { d.created_at.clone() } else { d.done_at.clone() },
-            links: issue.map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default(),
+            links: issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default(),
             actions: vec![
                 action("reopen", "Reopen delivery", "POST", "/api/deliveries/reopen".into(), json!({ "repo": d.repo, "spec": d.spec })),
-                open_delivery(&d, issue),
+                open_delivery(&d, issue.as_ref()),
                 dismiss(&id),
             ],
             push: ("New tickets on a done Delivery".to_string(), title),
