@@ -932,6 +932,18 @@ pub fn listing(storage: &Path, only: Option<&str>, projects: &dyn Fn(&str) -> Ve
             }
             items.push(i);
         }
+        // Build output found by its signature below the top: a top-level folder and a scratch entry are listed whole.
+        let signed = signed_in(&ws, &mut vec![]).into_iter().filter(|b| b.parent() != Some(ws.as_path()) && b.strip_prefix(ws.join("scratch")).is_err());
+        for path in signed {
+            let rel = crate::sys::forward_slashes(path.strip_prefix(&ws).unwrap_or(&path));
+            let mut i = item(&id, rel, path);
+            i.name = i.rel.clone();
+            (i.label, i.ticked) = ("build output".into(), true);
+            if working {
+                (i.blocked, i.ticked) = ("Working".into(), false);
+            }
+            items.push(i);
+        }
         for path in test_output_in(&ws.join("notes")) {
             let rel = crate::sys::forward_slashes(path.strip_prefix(&ws).unwrap_or(&path));
             let mut i = item(&id, rel, path);
@@ -1100,6 +1112,10 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
         let rel = |path: &Path| crate::sys::forward_slashes(path.strip_prefix(&ws).unwrap_or(path));
         // A scratch entry with repos in it is planned only when the git check finds nothing to lose.
         let go = |path: PathBuf, changed: SystemTime, p: &mut Plan| {
+            // A scratch entry that is build output by its signature is already planned.
+            if p.folders.iter().any(|f| f.path == path) {
+                return;
+            }
             match scratch_kept(&id, &path, git) {
                 Some(why) => p.skipped.push(skip(&id, &rel(&path), &why)),
                 None => folder(&root, &id, &rel(&path), path, changed, p),
@@ -1221,7 +1237,7 @@ fn item(agent: &str, rel: String, path: PathBuf) -> Item {
         Some(m) if m.is_dir() => match path.join(".git").symlink_metadata() {
             Ok(g) if g.is_dir() => "clone",
             Ok(_) => "worktree",
-            Err(_) if is_build(&path, true) => "build",
+            Err(_) if is_build(&path, true) || is_signed(&path) => "build",
             Err(_) => "folder",
         },
         _ => "file",
@@ -1432,6 +1448,17 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
     if shared_dir {
         builds.push(shared.clone());
     }
+    // Outside the clones, only by its signature, and only by age.
+    let mut links = vec![];
+    for b in signed_in(ws, &mut links) {
+        let (_, changed) = measure(&b);
+        if now.duration_since(changed).unwrap_or_default() >= idle {
+            folder(root, id, &rel(&b), b, changed, p);
+        } else {
+            p.skipped.push(skip(id, &rel(&b), &format!("younger than {}", days(idle))));
+        }
+    }
+    p.skipped.extend(links.iter().map(|l| skip(id, &rel(l), "symlink")));
     for b in builds {
         let (_, changed) = measure(&b);
         if now.duration_since(changed).unwrap_or_default() >= idle {
@@ -1727,6 +1754,79 @@ const RULES: &[Rule] = &[
     rule(".mypy_cache", &[]),
     rule(".ruff_cache", &[]),
 ];
+
+/// Build output outside clones (at a workspace's top, in `notes/`, in `scratch/`), where no project file sits beside
+/// it to prove what it is: a `folder` with the `file` its tool leaves in it, and when `tag`, that file starts with the
+/// Cache Directory Tagging signature ([`CACHEDIR_TAG`]).
+struct Signed {
+    folder: &'static str,
+    file: &'static str,
+    tag: bool,
+}
+
+/// How a `CACHEDIR.TAG` starts (https://bford.info/cachedir/): Cargo, pytest, mypy and Ruff write it.
+const CACHEDIR_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+const fn tagged(folder: &'static str) -> Signed {
+    Signed { folder, file: "CACHEDIR.TAG", tag: true }
+}
+
+/// Everything the sweep and Clean count as build output outside clones; see docs/sweep-rules.md#outside-clones.
+const SIGNED: &[Signed] = &[
+    // Rust
+    tagged("target"),
+    // Python
+    Signed { folder: ".venv", file: "pyvenv.cfg", tag: false },
+    Signed { folder: "venv", file: "pyvenv.cfg", tag: false },
+    tagged(".pytest_cache"),
+    tagged(".mypy_cache"),
+    tagged(".ruff_cache"),
+    // Node (npm 7 and later)
+    Signed { folder: "node_modules", file: ".package-lock.json", tag: false },
+];
+
+/// How far below a workspace's top signed build output is looked for (`scratch/12/demo/target`).
+const SIGNED_DEPTH: usize = 4;
+
+/// Whether `path` is a real folder that [`SIGNED`] makes build output: its name, and its tool's file in it.
+fn is_signed(path: &Path) -> bool {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else { return false };
+    real_dir(path)
+        && SIGNED.iter().any(|s| {
+            let file = path.join(s.file);
+            s.folder == name && file.symlink_metadata().is_ok_and(|m| m.is_file()) && (!s.tag || std::fs::read(&file).is_ok_and(|b| b.starts_with(CACHEDIR_TAG)))
+        })
+}
+
+/// The signed build folders in workspace `ws` outside its clones ([`SIGNED`]), down to `SIGNED_DEPTH`, and in `links`
+/// the symlinks named like one: never followed. A match isn't opened; neither are clones (their own rules apply),
+/// `.git`, `.cargo-build` (its own rules), `uploads/` (chat attachments) or a `node_modules` without a signature.
+fn signed_in(ws: &Path, links: &mut Vec<PathBuf>) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, top: bool, out: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let path = e.path();
+            let Ok(t) = e.file_type() else { continue };
+            if t.is_symlink() {
+                if SIGNED.iter().any(|s| s.folder == name) {
+                    links.push(path);
+                }
+                continue;
+            }
+            if !t.is_dir() || name == ".git" || (top && [".cargo-build", "uploads"].contains(&name.as_str())) {
+                continue;
+            }
+            if is_signed(&path) {
+                out.push(path);
+            } else if depth > 0 && name != "node_modules" && path.join(".git").symlink_metadata().is_err() {
+                walk(&path, depth - 1, false, out, links);
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(ws, SIGNED_DEPTH, true, &mut out, links);
+    out
+}
 
 impl Rule {
     /// Whether `path` is the folder (`dir`) or the file this rule names, with a marker beside it. A plain name is
@@ -3232,6 +3332,71 @@ mod tests {
         }
         assert!(ws.join("loft/frontend/node_modules/fresh/index.js").exists());
         assert!(l.skipped.contains(&skip(&a.id, "loft/frontend/node_modules", "younger than 1 day")), "{:?}", l.skipped);
+    }
+
+    /// A folder `dir` its tool signed: `file` in it with `text`, and a build file.
+    fn signed(dir: &Path, file: &str, text: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(file), text).unwrap();
+        fs::write(dir.join("built.bin"), vec![0u8; 4096]).unwrap();
+    }
+
+    const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn outside_clones_build_output_goes_by_its_signature_and_its_age_and_the_same_name_without_one_stays() {
+        let storage = temp();
+        let ws = storage.join("a");
+        signed(&ws.join("notes/rust-demo/target"), "CACHEDIR.TAG", TAG);
+        signed(&ws.join(".venv"), "pyvenv.cfg", "home = /usr/bin\n");
+        signed(&ws.join("scratch/7/py/.pytest_cache"), "CACHEDIR.TAG", TAG);
+        // Same names, no signature: somebody's files.
+        file(&ws.join("notes/target/report.md"));
+        signed(&ws.join("notes/fake/target"), "CACHEDIR.TAG", "not a cache tag");
+        signed(&ws.join("uploads/target"), "CACHEDIR.TAG", TAG);
+        // Never followed.
+        signed(&storage.join(".outside/venv"), "pyvenv.cfg", "home = /usr/bin\n");
+        std::os::unix::fs::symlink(storage.join(".outside/venv"), ws.join("notes/venv")).unwrap();
+        // An agent in a run.
+        signed(&storage.join("b/.venv"), "pyvenv.cfg", "home = /usr/bin\n");
+        let busy = |id: &str| id == "b";
+
+        let young = sweep(&storage, None, &busy, SystemTime::now(), IDLE);
+        assert!(young.lines.is_empty(), "{:?}", young.lines);
+        for rel in ["notes/rust-demo/target", ".venv", "scratch/7/py/.pytest_cache"] {
+            assert!(young.skipped.contains(&skip("a", rel, "younger than 3 days")), "{rel}: {:?}", young.skipped);
+        }
+
+        let l = sweep(&storage, None, &busy, later(), IDLE);
+        let mut gone: Vec<String> = l.lines.iter().filter(|l| l.error.is_none()).map(|l| l.rel.clone()).collect();
+        gone.sort();
+        assert_eq!(gone, [".venv", "notes/rust-demo/target", "scratch/7/py/.pytest_cache"], "{:?}", l.skipped);
+        assert!(ws.join("notes/rust-demo").exists() && ws.join("scratch/7/py").exists(), "only the build folder");
+        for kept in ["notes/target/report.md", "notes/fake/target/built.bin", "uploads/target/built.bin"] {
+            assert!(ws.join(kept).exists(), "{kept}");
+        }
+        assert!(l.skipped.contains(&skip("a", "notes/venv", "symlink")), "{:?}", l.skipped);
+        assert!(storage.join(".outside/venv/built.bin").exists());
+        assert!(l.skipped.contains(&skip("b", "", "agent is working")));
+        assert!(storage.join("b/.venv/built.bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_lists_build_output_outside_clones_as_build_output() {
+        let storage = temp();
+        let ws = storage.join("a");
+        signed(&ws.join("notes/rust-demo/target"), "CACHEDIR.TAG", TAG);
+        signed(&ws.join(".venv"), "pyvenv.cfg", "home = /usr/bin\n");
+        file(&ws.join("notes/report.md"));
+        let items = listing(&storage, None, &|_| vec![], &|_| false);
+        let find = |rel: &str| items.iter().find(|i| i.rel == rel).unwrap_or_else(|| panic!("{rel}: {items:?}"));
+        let t = find("notes/rust-demo/target");
+        assert_eq!((t.kind, t.label.as_str(), t.ticked), ("build", "build output", true));
+        let v = find(".venv");
+        assert_eq!((v.kind, v.ticked), ("build", true));
+        assert!(!find("notes").ticked, "reports stay unticked");
     }
 
     /// Dates everything in `dir` 4 days back.

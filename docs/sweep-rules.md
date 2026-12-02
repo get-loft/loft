@@ -1,7 +1,8 @@
 # Teaching the sweep a new stack
 
 The daily sweep and Clean's preview remove build output from the agents' workspaces. What counts as build
-output is one table, `RULES` in `backend/src/sweep.rs`. Nothing else in the sweep names a build folder.
+output is one table, `RULES` in `backend/src/sweep.rs`, and outside clones a second one, `SIGNED`
+([below](#outside-clones)). Nothing else in the sweep names a build folder.
 
 ## A rule
 
@@ -56,6 +57,36 @@ for a reviewer, and a role change takes effect from the agent's next run.
 
 A new stack's cache is one more `cache(…)` row and its case in `CASES`;
 `at_the_end_of_a_ticket_a_reviewer_s_build_cache_goes_whatever_its_age_and_a_dev_s_stays` checks every cache row.
+
+## Outside clones
+
+Agents also build outside their clones: a quick Rust experiment in `notes/`, a Python `.venv` at the workspace's top,
+a throwaway project in `scratch/<ticket>/`. There no project file sits beside the folder to prove what it is, so
+`RULES` doesn't apply. Instead the folder must hold the file its own tool writes in it: `SIGNED` in
+`backend/src/sweep.rs`.
+
+```rust
+tagged("target"),                                            // CACHEDIR.TAG with its signature in it
+Signed { folder: ".venv", file: "pyvenv.cfg", tag: false },  // just the file
+```
+
+| Stack | Folder | Signature in it |
+| --- | --- | --- |
+| Rust (Cargo) | `target` | `CACHEDIR.TAG` |
+| Python | `.venv`, `venv` | `pyvenv.cfg` |
+| pytest, mypy, Ruff | `.pytest_cache`, `.mypy_cache`, `.ruff_cache` | `CACHEDIR.TAG` |
+| Node (npm 7+) | `node_modules` | `.package-lock.json` |
+
+A `tagged(…)` row needs a `CACHEDIR.TAG` that starts with the [Cache Directory Tagging](https://bford.info/cachedir/)
+signature (`Signature: 8a477f597d28d172789f06886806bc55`): a `notes/target/` of reports, or one with any other
+`CACHEDIR.TAG`, stays. The sweep looks four folders down from the workspace's top, never inside a clone (`RULES` apply
+there), `.git`, `.cargo-build/`, `uploads/` or an unsigned `node_modules`, and never opens a match. The same locks
+hold: the build output days, agents in a run, symlinks (logged, never followed) and nothing outside the agent's
+workspace. Clean lists such a folder as build output, ticked: on its own line below `notes/` or a top-level folder,
+and as the entry itself at the top or in `scratch/`.
+
+A new tool's signature is one more row in `SIGNED`; add its case to
+`outside_clones_build_output_goes_by_its_signature_and_its_age_and_the_same_name_without_one_stays`.
 
 ## Xcode DerivedData
 
