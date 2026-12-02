@@ -96,19 +96,15 @@ fn names(given: &Value, t: &GrillTicket, target: &Target) -> bool {
     }
 }
 
-/// A line's text after up to three spaces of indent, or `None` when it's indented more (code, not markup).
-fn unindented(line: &str) -> Option<&str> {
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    (indent <= 3).then(|| &line[indent..])
-}
-
 /// The lines of `text`, each with whether it's a `##` heading (up to three spaces, then `## `) and not a line of a
-/// fenced code block, where specs and tickets quote `## UI` or `## Branch`; and whether a fence is left open.
-fn headings(text: &str) -> (Vec<(&str, bool)>, bool) {
+/// fenced code block, where specs and tickets quote `## UI` or `## Branch`; and the fence left open, if any: its
+/// character and length.
+fn headings(text: &str) -> (Vec<(&str, bool)>, Option<(char, usize)>) {
     let mut fence: Option<(char, usize)> = None;
     let mut out = vec![];
     for line in text.lines() {
-        let t = unindented(line);
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let t = (indent <= 3).then(|| &line[indent..]);
         // A run of three or more ` or ~, and what follows it; a backtick fence's info string has no backtick.
         let marker = t.and_then(|t| {
             let c = t.chars().next().filter(|c| "`~".contains(*c))?;
@@ -129,7 +125,7 @@ fn headings(text: &str) -> (Vec<(&str, bool)>, bool) {
         };
         out.push((line, heading));
     }
-    (out, fence.is_some())
+    (out, fence)
 }
 
 /// The UI section the agent wrote, without a `## UI` heading of its own. Refused when empty, when it has a `##`
@@ -145,20 +141,22 @@ fn section_text(v: &Value, what: &str) -> Result<String, String> {
     if lines.iter().any(|(_, h)| *h) {
         return Err(format!("{what}'s UI section has a `##` heading: use `###` inside it, since `##` would end the section. Nothing was written."));
     }
-    if open {
+    if open.is_some() {
         return Err(format!("{what}'s UI section leaves a code fence open: close it. Nothing was written."));
     }
     Ok(text.to_string())
 }
 
 /// `body` with this UI section in place of the one it had, or else before its "## Branch" section, or at its end.
-/// Headings inside fenced code blocks are text, not sections, unless the body leaves a fence open: then every `##`
-/// line counts, so a section written after that fence is still found and replaced, never added again on each run.
+/// Headings inside fenced code blocks are text, not sections. A fence the body leaves open is closed at its end, where
+/// GitHub ends it too: nothing the body says changes, and the section lands after it, found again on the next run.
 pub(crate) fn with_section(body: &str, text: &str) -> String {
     let section = format!("{HEADING}\n\n{text}");
+    let closed;
     let (mut lines, open) = headings(body);
-    if open {
-        lines = body.lines().map(|l| (l, unindented(l).is_some_and(|t| t.starts_with("## ")))).collect();
+    if let Some((c, n)) = open {
+        closed = format!("{}\n{}", body.trim_end(), c.to_string().repeat(n));
+        lines = headings(&closed).0;
     }
     // The part before the first `##` heading, then one block per section.
     let mut blocks: Vec<(bool, Vec<&str>)> = vec![(false, vec![])];
@@ -194,24 +192,27 @@ pub(crate) fn with_section(body: &str, text: &str) -> String {
 
 /// A mockup's name in the folder: the file's own name, with the extension its bytes call for. Letters and digits of
 /// any script stay (`Início vazio.png` is `Início-vazio.png`, as a section written in Portuguese names it), and so do
-/// other non-ASCII characters, such as the accents of a name in decomposed form; spaces, controls, invisible format
+/// other non-ASCII characters, such as the accents of a name in decomposed form; spaces, controls, invisible
 /// characters and ASCII punctuation other than `-_.` become `-`.
 fn mockup_name(path: &str, ext: &str) -> String {
     let file = std::path::Path::new(path.trim()).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let keep = |c: char| c.is_alphanumeric() || "-_.".contains(c) || !(c.is_ascii() || c.is_whitespace() || c.is_control() || is_format(c));
+    let keep = |c: char| !is_invisible(c) && (c.is_alphanumeric() || "-_.".contains(c) || !(c.is_ascii() || c.is_whitespace() || c.is_control()));
     let stem: String = file.chars().map(|c| if keep(c) { c } else { '-' }).collect();
     let stem = stem.trim_matches(['.', '-']);
     format!("{}.{ext}", if stem.is_empty() { "mockup" } else { stem })
 }
 
-/// Whether `c` is a Unicode format character (General Category Cf): invisible, such as a zero-width space, or
-/// reordering the text around it, such as a bidi override, so a name holding one doesn't read as what it is.
-fn is_format(c: char) -> bool {
+/// Whether `c` is a Unicode format character (General Category Cf), invisible, such as a zero-width space, or
+/// reordering the text around it, such as a bidi override; or another character that shows nothing: Hangul fillers,
+/// the grapheme joiner and variation selectors. A name holding one doesn't read as what it is.
+fn is_invisible(c: char) -> bool {
     const CF: &[(u32, u32)] = &[
         (0xAD, 0xAD), (0x600, 0x605), (0x61C, 0x61C), (0x6DD, 0x6DD), (0x70F, 0x70F), (0x890, 0x891), (0x8E2, 0x8E2),
         (0x180E, 0x180E), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0x2066, 0x206F), (0xFEFF, 0xFEFF),
         (0xFFF9, 0xFFFB), (0x110BD, 0x110BD), (0x110CD, 0x110CD), (0x13430, 0x1343F), (0x1BCA0, 0x1BCA3),
         (0x1D173, 0x1D17A), (0xE0001, 0xE0001), (0xE0020, 0xE007F),
+        // Not Cf, but blank all the same.
+        (0x34F, 0x34F), (0x115F, 0x1160), (0x3164, 0x3164), (0xFFA0, 0xFFA0), (0xFE00, 0xFE0F), (0xE0100, 0xE01EF),
     ];
     CF.iter().any(|&(a, b)| (a..=b).contains(&(c as u32)))
 }
@@ -405,14 +406,25 @@ mod tests {
 
     #[test]
     fn a_body_that_leaves_a_fence_open_still_has_its_section_replaced() {
-        // The fence comes from the body the Lead or a person wrote: every `##` line counts then, as before fences did.
+        // The fence comes from the body the Lead or a person wrote. It's closed at the end, where GitHub ends it: the
+        // `## Branch` after it was code already, and the section goes after the fence, replaced on the next run.
         let body = "## Problem\n\n```\nunclosed\n\n## Branch\n\nCommit.";
         let once = with_section(body, "### Home");
-        assert_eq!(once, "## Problem\n\n```\nunclosed\n\n## UI\n\n### Home\n\n## Branch\n\nCommit.");
+        assert_eq!(once, format!("{body}\n```\n\n## UI\n\n### Home"));
         assert_eq!(with_section(&once, "### List"), once.replace("### Home", "### List"), "replaced, never doubled");
-        let body = "## Problem\n\n~~~\nunclosed";
+        let body = "## Problem\n\n~~~~ md\nunclosed\n";
         let once = with_section(body, "### Home");
-        assert_eq!(with_section(&once, "### List"), format!("{body}\n\n## UI\n\n### List"));
+        assert_eq!(once, "## Problem\n\n~~~~ md\nunclosed\n~~~~\n\n## UI\n\n### Home");
+        assert_eq!(with_section(&once, "### List"), once.replace("### Home", "### List"));
+        // Closed fences still quote: a `## UI` in one and in the unclosed one stay text, through two runs.
+        let body = "## Notes\n\nExample:\n\n```md\n## UI\n\n### Quoted example\n```\n\n## Problem\n\n```\nunclosed\n\n## Branch\n\nCommit.";
+        let once = with_section(body, "### Home");
+        assert_eq!(once, format!("{body}\n```\n\n## UI\n\n### Home"));
+        assert_eq!(with_section(&once, "### List"), once.replace("### Home", "### List"));
+        let body = "```\n## UI\nall fenced";
+        let once = with_section(body, "### Home");
+        assert_eq!(once, "```\n## UI\nall fenced\n```\n\n## UI\n\n### Home");
+        assert_eq!(with_section(&once, "### List"), once.replace("### Home", "### List"));
     }
 
     #[test]
@@ -437,5 +449,6 @@ mod tests {
         assert_eq!(mockup_name("a/\u{202e}gnp.exe.png", "png"), "gnp.exe.png");
         assert_eq!(mockup_name("..\u{200b}.png", "png"), "mockup.png");
         assert_eq!(mockup_name("x/\u{feff}home\u{200d}full.png", "png"), "home-full.png");
+        assert_eq!(mockup_name("x/\u{3164}\u{115f}home\u{34f}full\u{fe0f}.png", "png"), "home-full.png");
     }
 }
