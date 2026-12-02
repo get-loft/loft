@@ -21,18 +21,23 @@ export function issueIdFrom(href: string | undefined, here = globalThis.location
   } else if (!href.startsWith("/")) return undefined;
   const parts = path.split(/[?#]/)[0].split("/").filter(Boolean);
   if (parts.length !== 2 || parts[0] !== "issues") return undefined;
-  // A malformed escape ("/issues/100%") isn't an issue's link: it stays a plain one.
+  // A malformed escape ("/issues/100%") isn't an issue's link: it stays a plain one. Loft issue ids are UUIDs the
+  // backend stores lowercase, so a capitalised one still finds its issue (as on iOS and in `get_issue`).
   try {
-    return decodeURIComponent(parts[1]);
+    return decodeURIComponent(parts[1]).toLowerCase();
   } catch {
     return undefined;
   }
 }
 
-/** The Loft issues a message's text links to, in order and once each: Markdown link targets and bare URLs. */
+/** Fenced code blocks and inline code: their links render as plain code, so they get no card. */
+const CODE = /(?:^|\n) {0,3}(`{3,}|~{3,})[^\n]*[\s\S]*?(?:\n {0,3}\1[`~]*[ \t]*(?=\n|$)|$)|(`+)[^`]*?\2/g;
+
+/** The Loft issues a message's text links to, in order and once each: Markdown link targets (with or without a
+ *  title) and bare URLs, outside code. */
 export function issueIds(text: string, here = globalThis.location?.hostname ?? ""): string[] {
   const ids: string[] = [];
-  for (const m of text.matchAll(/\]\(([^)\s]+)\)|(https?:\/\/[^\s)\]>]+)/g)) {
+  for (const m of text.replace(CODE, " ").matchAll(/\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(https?:\/\/[^\s)\]>]+)/g)) {
     const id = issueIdFrom(m[1] ?? m[2], here);
     if (id && !ids.includes(id)) ids.push(id);
   }

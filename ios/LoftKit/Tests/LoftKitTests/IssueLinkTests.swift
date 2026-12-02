@@ -30,6 +30,34 @@ final class IssueLinkTests: XCTestCase {
         XCTAssertEqual(IssueLink.ids(in: text, loftHost: "github.com"), [])
     }
 
+    func testLinksInsideCodeGetNoCardButOneWithATitleDoes() {
+        let text = """
+        Link it as `[title](/issues/t1)` in your reply.
+        ```md
+        [x](/issues/t2)
+        ```
+        ~~~
+        http://localhost/issues/t3
+        ~~~
+        Real: [t4](/issues/t4 "Offline mode") and ``[t5](/issues/t5)``
+        """
+        XCTAssertEqual(IssueLink.ids(in: text, loftHost: host), ["t4"])
+        XCTAssertEqual(IssueLink.ids(in: "[a](/issues/t1)\n```\n[b](/issues/t2)", loftHost: host), ["t1"], "an unclosed fence runs to the end")
+    }
+
+    func testIdsAreMatchedLowercase() {
+        XCTAssertEqual(IssueLink.id(from: URL(string: "/issues/ABC-123")!, loftHost: host), "abc-123")
+        XCTAssertEqual(IssueLink.ids(in: "[a](/issues/T1) [b](/issues/t1)", loftHost: host), ["t1"])
+    }
+
+    func testLoopbackHostsAreThisLoft() {
+        for l in ["http://localhost:5173/issues/t1", "http://127.0.0.1:7420/issues/t1", "http://0.0.0.0/issues/t1", "http://[::1]:7420/issues/t1"] {
+            XCTAssertEqual(IssueLink.id(from: URL(string: l)!, loftHost: host), "t1", l)
+        }
+        XCTAssertEqual(IssueLink.id(from: URL(string: "http://localhost/issues/t1")!, loftHost: nil), "t1")
+        XCTAssertNil(IssueLink.id(from: URL(string: "http://localhost.evil.com/issues/t1")!, loftHost: host))
+    }
+
     func testIdFromURL() {
         XCTAssertEqual(IssueLink.id(from: URL(string: "/issues/t1")!, loftHost: host), "t1")
         XCTAssertNil(IssueLink.id(from: URL(string: "loft://issues/t1")!, loftHost: host))
