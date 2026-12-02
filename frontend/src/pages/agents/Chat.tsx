@@ -1,4 +1,4 @@
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Link, useLocation } from "react-router";
@@ -18,6 +18,9 @@ import { memberLabel, useOrg } from "../../lib/org";
 import { PermissionCard } from "./PermissionCard";
 import { PullRequestCard } from "./PullRequestCard";
 import { MessagePrs, PrsContext } from "./TaggedPrs";
+import { MessageIssues } from "./IssueCard";
+import { useTasks } from "../../hooks/lists";
+import { issueIdFrom } from "../../lib/issueLinks";
 import { GrillBar } from "./GrillBar";
 import { SubagentBar } from "./SubagentBar";
 import { GrillRound } from "./GrillRound";
@@ -101,9 +104,18 @@ function reachable(href: string | undefined) {
   return href.replace(LOOPBACK, `$1${host}`);
 }
 
-/** How chat Markdown renders links: issue links as chips, others reachable from the phone, external ones in a new tab. */
+/** A Loft issue link (`/issues/<id>`): opens the issue in the app; its card shows under the message (MessageIssues).
+ *  An issue Loft doesn't list stays the plain link it was. */
+function IssueAnchor({ id, href, children, ...rest }: { id: string; href?: string; children?: ReactNode }) {
+  const known = useTasks().items?.some((t) => t.id === id);
+  return known ? <Link to={`/issues/${id}`} {...rest}>{children}</Link> : <a href={href} {...rest}>{children}</a>;
+}
+
+/** How chat Markdown renders links: Loft issue links in the app, other issue links as chips, others reachable from the phone, external ones in a new tab. */
 export const MD_COMPONENTS: Components = {
   a: ({ node: _node, href: raw, children, ...rest }) => {
+    const issue = issueIdFrom(raw);
+    if (issue) return <IssueAnchor id={issue} href={reachable(raw)} {...rest}>{children}</IssueAnchor>;
     const task = raw && TASK_LINK.exec(raw);
     if (task) return <TaskChip id={task[1]} />;
     const href = reachable(raw);
@@ -1160,6 +1172,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
         <MessageTasks m={m} />
         <MessageTags m={m} />
         <MessagePrs text={m.content ?? ""} project={agent.project} className="w-full max-w-[80%]" />
+        <MessageIssues text={m.content ?? ""} className="w-full max-w-[80%]" />
         {m.meta?.mentions?.length > 0 && (
           <div className="font-mono text-[10.5px] text-fg-3">→ {m.meta.mentions_only ? "sent to" : "also sent to"} {m.meta.mentions.map((x: { name: string }) => x.name).join(", ")}</div>
         )}
@@ -1189,6 +1202,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
         <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>{m.content}</Markdown>
       </div>
       <MessagePrs text={m.content ?? ""} project={agent.project} className="mt-2" />
+      <MessageIssues text={m.content ?? ""} className="mt-2" />
       <MessageFooter m={m} side="left" reply={<>{reply}{save}</>} />
       </div>
     </div>

@@ -654,6 +654,7 @@ You are **{name}** ({role}), an autonomous agent living inside Loft — the user
 - When a repo you work on has `GLOSSARY.md` or `docs/adr/`, read them before you start and use the glossary's terms in code, docs and chat; respect the decisions the ADRs record.
 - Assign every GitHub issue you create to the user (`gh issue create --assignee @me`), unless the user explicitly says to assign no one or someone else.
 - In chat, a bare `#N` means your project: write `owner/repo#N` for anything outside your project.
+- Point at a Loft issue as a link, `[title](/issues/<id>)`, never as a bare id: the issue tools give each issue's `link`.
 - `@path` in a user message (`@docs/plan.md`, `@../imole/`) points at a file or folder relative to `{at}`, not to your working directory. Read it when it matters to the request.
 
 # Runs
@@ -2845,6 +2846,13 @@ pub(crate) mod tests {
         let st = crate::tasks::tests::state();
         let p = system_prompt(&st, &crate::tasks::tests::agent(&st, "Worker"));
         assert!(p.contains("write `owner/repo#N` for anything outside your project"), "{p}");
+    }
+
+    #[test]
+    fn every_agent_links_loft_issues_instead_of_pasting_ids() {
+        let st = crate::tasks::tests::state();
+        let p = system_prompt(&st, &crate::tasks::tests::agent(&st, "Worker"));
+        assert!(p.contains("Point at a Loft issue as a link, `[title](/issues/<id>)`, never as a bare id"), "{p}");
     }
 
     /// The messaging-rules section of a system prompt, if it has one.

@@ -1,0 +1,182 @@
+// Loft issue links in the web chat show a preview card (#801), in jsdom against a fake API.
+import { after, before, beforeEach, test } from "node:test";
+import assert from "node:assert/strict";
+import { JSDOM } from "jsdom";
+import { createServer, type ViteDevServer } from "vite";
+import { act, createElement as h, type ReactNode } from "react";
+import { issueIdFrom, issueIds } from "../src/lib/issueLinks.ts";
+
+const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/", pretendToBeVisual: true });
+Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
+for (const k of ["HTMLElement", "Node", "Event", "localStorage", "matchMedia"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
+Object.assign(globalThis, { EventSource: class { addEventListener() {} removeEventListener() {} close() {} } });
+
+const task = (id: string, o: object) => ({
+  id, title: id, description: "", labels: [], owner: "", state: "open", github: null, kind: "work", status: "todo", priority: "normal",
+  project: "loft", agent_id: null, parent_id: null, depends_on: [], due_at: null, created_by: "user", note: "", summary: "", error: "",
+  created_at: "", updated_at: "", started_at: null, completed_at: null, ...o,
+});
+const SPEC = task("spec-1", { title: "Loft issue links", labels: ["spec"], github: { repo: "octo/loft", number: 798, url: "", state: "open", updated_at: "", sub_total: 4 } });
+const TICKET = task("tick-1", { title: "Issue cards on the web", labels: ["ticket"], parent_id: "spec-1", status: "in_progress" });
+// A spec GitHub reports no sub-issues for yet (just published), whose planned Delivery has 3 tickets.
+const FRESH = task("spec-2", { title: "Offline mode", labels: ["spec"], github: { repo: "octo/loft", number: 10, url: "", state: "open", updated_at: "", sub_total: 0 } });
+const planned = (n: number) => ({ number: n, title: `t${n}`, state: "open", skipped: "" });
+// A Loft-only spec: two open tickets and a cancelled one.
+const LOCAL = task("spec-3", { title: "Local spec", labels: ["spec"] });
+const KIDS = ["a", "b", "c"].map((k, i) => task(`kid-${k}`, { labels: ["ticket"], parent_id: "spec-3", status: i === 2 ? "cancelled" : "todo" }));
+
+let calls: { method: string; url: string }[] = [];
+let started = false;
+globalThis.fetch = (async (url: string, init?: RequestInit) => {
+  const method = init?.method ?? "GET";
+  calls.push({ method, url });
+  const body = url.endsWith("/api/issues") ? [SPEC, TICKET, FRESH, LOCAL, ...KIDS]
+    : url.endsWith("/spec-2/delivery") ? { state: "planned", started: false, tickets: [{ ...planned(11), state: "closed" }, planned(12), planned(13)] }
+    : url.endsWith("/spec-1/start-delivery") ? ((started = true), { ok: true, duplicate: false, ticket: 801, state: "running", started: true })
+    : url.endsWith("/spec-1/delivery") ? (started ? { state: "running", started: true } : null)
+    : {};
+  return new Response(JSON.stringify(body), { status: 200 });
+}) as typeof fetch;
+beforeEach(() => (calls = []));
+
+let vite: ViteDevServer;
+let MessageIssues: (p: object) => ReactNode;
+let MD_COMPONENTS: any;
+let Markdown: any;
+let MemoryRouter: (p: object) => ReactNode;
+let Routes: (p: object) => ReactNode;
+let Route: (p: object) => ReactNode;
+let createRoot: typeof import("react-dom/client").createRoot;
+before(async () => {
+  ({ createRoot } = await import("react-dom/client"));
+  vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
+  ({ MessageIssues } = await vite.ssrLoadModule("/src/pages/agents/IssueCard.tsx"));
+  ({ MD_COMPONENTS } = await vite.ssrLoadModule("/src/pages/agents/Chat.tsx"));
+  ({ default: Markdown } = await vite.ssrLoadModule("react-markdown"));
+  ({ MemoryRouter, Routes, Route } = await vite.ssrLoadModule("/test/withRouter.ts"));
+});
+after(() => vite.close());
+
+const settle = () => act(() => new Promise((r) => setTimeout(r, 150)));
+
+/** A chat message's text with its issue cards, on a router that names the page it lands on. */
+async function message(text: string) {
+  const div = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(div);
+  const page = h("div", null, h(Markdown, { components: MD_COMPONENTS }, text), h(MessageIssues, { text }));
+  act(() => root.render(h(MemoryRouter, { initialEntries: ["/agents/a"] }, h(Routes, null,
+    h(Route, { path: "/agents/a", element: page }),
+    h(Route, { path: "/issues/:id", element: h("p", { id: "landed" }, "issue page") }),
+  ))));
+  await settle();
+  return { div, unmount: () => act(() => root.unmount()) };
+}
+
+test("a link is a Loft issue's when its path is /issues/<id>, relative or a full URL on this Loft's host", () => {
+  const here = "my-mac.ts.net";
+  assert.equal(issueIdFrom("/issues/spec-1", here), "spec-1");
+  assert.equal(issueIdFrom("http://my-mac.ts.net:4000/issues/t1?x=1", here), "t1");
+  assert.equal(issueIdFrom("http://MY-MAC.ts.net/issues/t1", here), "t1");
+  assert.equal(issueIdFrom("http://127.0.0.1:7420/issues/t1", here), "t1", "a loopback link, which the chat points at this host");
+  assert.equal(issueIdFrom("http://localhost/issues/t1", here), "t1");
+  assert.equal(issueIdFrom("https://github.com/octo/loft/issues/42", here), undefined);
+  for (const no of ["/issues/t1/comments", "/issues/", "loft://issues/t1", "issues/t1", "/agents/dev"]) assert.equal(issueIdFrom(no, here), undefined, no);
+  assert.deepEqual(issueIds("[a](/issues/t2) see https://my-mac.ts.net/issues/t1 and [b](/issues/t2) /issues/t9 in plain text", here), ["t2", "t1"]);
+  // The page's own host is the default.
+  assert.equal(issueIdFrom("http://localhost:4000/issues/t1"), "t1");
+});
+
+test("a link inside code gets no card; one with a title does", () => {
+  const text = [
+    "Link it as `[title](/issues/t1)` in your reply.",
+    "```md",
+    "[x](/issues/t2)",
+    "```",
+    "~~~",
+    "http://localhost/issues/t3",
+    "~~~",
+    "Real: [t4](/issues/t4 \"Offline mode\") and ``[t5](/issues/t5)``",
+  ].join("\n");
+  assert.deepEqual(issueIds(text, "h"), ["t4"]);
+  // An unclosed fence runs to the end of the message, as Markdown renders it.
+  assert.deepEqual(issueIds("[a](/issues/t1)\n```\n[b](/issues/t2)", "h"), ["t1"]);
+});
+
+test("a bare issue URL at the end of a sentence leaves its punctuation out", () => {
+  assert.deepEqual(issueIds("Take a look at http://localhost:20091/issues/tk-1022.", "h"), ["tk-1022"]);
+  assert.deepEqual(issueIds("See http://h/issues/t1, http://h/issues/t2?! and 'http://h/issues/t3'", "h"), ["t1", "t2", "t3"]);
+});
+
+test("a flood of `](` with no `)` parses quickly", () => {
+  const start = performance.now();
+  assert.deepEqual(issueIds("](".repeat(50_000) + " [a](/issues/t1)", "h"), ["t1"]);
+  assert.ok(performance.now() - start < 500, `took ${performance.now() - start} ms`);
+});
+
+test("a bare URL with a long run of dots parses quickly", () => {
+  const start = performance.now();
+  assert.deepEqual(issueIds("http://h/" + ".".repeat(100_000) + "a [b](/issues/t1)", "h"), ["t1"]);
+  assert.ok(performance.now() - start < 500, `took ${performance.now() - start} ms`);
+});
+
+test("a link's issue id is matched lowercase, as Loft stores its UUIDs", () => {
+  assert.equal(issueIdFrom("/issues/ABC-123", "h"), "abc-123");
+  assert.deepEqual(issueIds("[a](/issues/T1) [b](/issues/t1)", "h"), ["t1"]);
+});
+
+test("a link to /issues/<id> on another host is not a Loft issue's", () => {
+  assert.equal(issueIdFrom("https://redmine.example.com/issues/t1", "my-mac.ts.net"), undefined);
+  assert.equal(issueIdFrom("https://my-mac.ts.net.evil.com/issues/t1", "my-mac.ts.net"), undefined);
+  assert.deepEqual(issueIds("see https://redmine.example.com/issues/t1 and [x](https://redmine.example.com/issues/t2)", "my-mac.ts.net"), []);
+});
+
+test("a link with a malformed escape is no Loft issue's, and its message still renders", async () => {
+  for (const bad of ["/issues/%ff", "/issues/100%", "http://localhost/issues/100%"]) assert.equal(issueIdFrom(bad, "h"), undefined, bad);
+  assert.deepEqual(issueIds("[x](/issues/100%) and http://localhost/issues/%ff", "h"), []);
+  const { div, unmount } = await message("See [x](/issues/%ff) and plain http://localhost/issues/100% done");
+  assert.ok(div.textContent!.includes("See x and plain"), div.innerHTML);
+  unmount();
+});
+
+test("a spec waiting for its Delivery shows its fields and Start delivery, which starts it", async () => {
+  started = false;
+  const { div, unmount } = await message("Start [Loft issue links](/issues/spec-1) when you can.");
+  const card = div.querySelector('[data-issue-card="spec-1"]')!;
+  assert.ok(card, div.innerHTML);
+  const text = card.textContent!;
+  for (const s of ["Spec", "octo/loft#798", "Loft issue links", "loft", "0 of 4 tickets done", "Start delivery"]) assert.ok(text.includes(s), `${s} in ${text}`);
+  const startBtn = [...card.querySelectorAll("button")].find((b) => b.textContent === "Start delivery")!;
+  act(() => startBtn.click());
+  await settle();
+  assert.ok(calls.some((c) => c.method === "POST" && c.url.endsWith("/issues/spec-1/start-delivery")), JSON.stringify(calls));
+  assert.ok(![...card.querySelectorAll("button")].some((b) => b.textContent === "Start delivery"), "gone once it started");
+  unmount();
+});
+
+test("a spec's card counts its tickets as the issue page does: the Delivery's, else GitHub's, else its open Loft children", async () => {
+  const { div, unmount } = await message("See [a](/issues/spec-2) and [b](/issues/spec-3).");
+  const text = (id: string) => div.querySelector(`[data-issue-card="${id}"]`)?.textContent ?? "";
+  assert.ok(text("spec-2").includes("loft · 1 of 3 tickets done"), text("spec-2"));
+  assert.ok(text("spec-3").includes("0 of 2 tickets done"), text("spec-3"));
+  unmount();
+});
+
+test("a ticket's card names its parent and no Start delivery; tapping it opens the issue", async () => {
+  const { div, unmount } = await message("Done: [Issue cards on the web](/issues/tick-1)");
+  const card = div.querySelector('[data-issue-card="tick-1"]')!;
+  const text = card.textContent!;
+  for (const s of ["Ticket", "Issue cards on the web", "Part of Loft issue links"]) assert.ok(text.includes(s), `${s} in ${text}`);
+  assert.equal(card.querySelector("button"), null);
+  act(() => (card.querySelector('a[href="/issues/tick-1"]') as HTMLElement).click());
+  assert.ok(div.querySelector("#landed"), "on the issue page");
+  unmount();
+});
+
+test("a link to an issue Loft doesn't list stays a plain link, with no card", async () => {
+  const { div, unmount } = await message("See [the old one](/issues/gone-9).");
+  assert.equal(div.querySelector("[data-issue-card]"), null);
+  const a = div.querySelector("a")!;
+  assert.equal(a.textContent, "the old one");
+  assert.equal(a.getAttribute("href"), "/issues/gone-9");
+  unmount();
+});
