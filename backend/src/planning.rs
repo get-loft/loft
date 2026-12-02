@@ -10267,6 +10267,48 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_ticket_branch_github_refuses_leaves_the_free_topic_design_unwritten() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("topic-branch", "octo/topic-branch");
+        let a = planner_on(&st, name, Some(&format!("git@github.com:{slug}.git")));
+        st.rt.lock().unwrap().running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        repo(&fake, slug, &["ready-for-agent", "ui"], 41);
+        fake.route("POST", &format!("/repos/{slug}/issues"), 201, json!({ "number": 41, "id": 4100, "title": "PR card" }));
+        grill_ui(&st, &a, "the PR card", "c1").await.unwrap();
+        crate::grill::tests::round(&st, &a, &["Publish this as a UI ticket?"]).unwrap();
+        crate::grill::tests::send(&st, &a).unwrap();
+        let mut t = ticket("PR card", &[]);
+        t["ui"] = json!(true);
+        publish_tickets(&st, &a, None, vec![t]).await.unwrap();
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_ticket(slug, 41, "open", "## What to build\n\nPR card."));
+        fake.route("PATCH", &format!("/repos/{slug}/issues/41"), 200, gh_ticket(slug, 41, "open", "patched"));
+        let file = format!("/repos/{slug}/contents/DESIGN.md");
+        fake.route("PUT", &file, 201, json!({ "commit": { "sha": "md1234567890" } }));
+        let shot = mockup(&st, &a, "card.png");
+        let args = json!({ "tickets": [{ "ticket": 41, "section": "### Card" }], "mockups": [shot], "design_md": "---\nname: Loft\n---\n\n## Overview\n\nCalm.\n" });
+        let dir = crate::design::mockups_dir(&st, slug, 41);
+        let branch = format!("/repos/{slug}/git/ref/heads/ticket/41-pr-card");
+
+        // GitHub won't say whether the branch is there (403), or won't make it (500): nothing is written.
+        for (setup, why) in [
+            (("GET", branch.as_str(), 403), "couldn't check octo/topic-branch for the ticket branch `ticket/41-pr-card`: GitHub 403: Forbidden"),
+            (("POST", &*format!("/repos/{slug}/git/refs"), 500), "the ticket branch `ticket/41-pr-card` couldn't be created: GitHub 500: Server Error"),
+        ] {
+            let (method, path, code) = setup;
+            fake.route(method, path, code, json!({ "message": if code == 403 { "Forbidden" } else { "Server Error" } }));
+            let e = attach(&st, &a, args.clone()).await.unwrap_err();
+            assert_eq!(e, format!("Couldn't make the ticket branch `ticket/41-pr-card` for the DESIGN.md: {why}. Nothing was written."));
+            assert!(fake.seen(&format!("/repos/{slug}/issues/41")).iter().all(|s| s.method != "PATCH"), "no section");
+            assert!(fake.seen(&file).iter().all(|s| s.method != "PUT"), "no commit");
+            assert!(!dir.exists() && files_in(&crate::design::mockups_root(&st)).iter().all(|f| !f.starts_with(dir.file_name().unwrap().to_str().unwrap())), "no mockups, staged or kept");
+            assert_eq!(st.db.get_delivery(slug, 41).unwrap().unwrap().design, None);
+            // Answer the check with "not there" again, so the next case reaches the create.
+            fake.route("GET", &branch, 404, json!({ "message": "Not Found" }));
+        }
+    }
+
+    #[tokio::test]
     async fn a_free_topic_ui_grill_without_github_attaches_its_design_to_a_loft_issue() {
         let st = state();
         let _fake = own_fake(&st);
@@ -10294,7 +10336,7 @@ pub(crate) mod tests {
         assert_eq!(st.db.get_delivery(&d.repo, d.spec).unwrap().unwrap().design.unwrap().tickets, vec![1]);
         crate::grill::mcp_call(&st, &a, "grill_end", &json!({ "summary": "Card." })).unwrap().unwrap();
         let card = &summary(&st, &a).meta["grill"]["end_card"];
-        assert_eq!((&card["delivery"], &card["tickets"][0]["url"]), (&json!({ "repo": d.repo, "spec": d.spec, "local": true }), &json!(format!("/issues/{}", issue.id))));
+        assert_eq!((&card["delivery"], &card["tickets"][0]["url"]), (&json!({ "repo": d.repo, "spec": d.spec, "local": true, "standalone": true }), &json!(format!("/issues/{}", issue.id))));
     }
 
     #[tokio::test]

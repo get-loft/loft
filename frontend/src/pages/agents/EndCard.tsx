@@ -5,7 +5,7 @@ import { cx } from "../../lib/format";
 import { teamNote } from "../../lib/teamNote";
 import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
-import { startDeliveryLabel } from "../../lib/startDelivery";
+import { startDeliveryLabel, startDeliveryTitle } from "../../lib/startDelivery";
 import { endCardHeading, uiGrillHold, uiGrillStartedLabel, uiGrillState } from "../../lib/uiGrill";
 import { useServerEvents, type ServerEvent } from "../../lib/events";
 import { errorText, useAction } from "../../lib/useAction";
@@ -130,7 +130,7 @@ function SpecBlock({ agentId, messageId, entry, item, busy, run, starting, mergi
             pending={starting.busy}
             pendingLabel={startDeliveryLabel(true)}
             disabled={busy || !!hold}
-            title={hold?.title ?? (delivery.standalone ? `Opens #${delivery.spec}'s branch and draft PR and starts it on the team's Dev.` : `Starts spec #${delivery.spec}'s first ready ticket on the team's Dev.`)}
+            title={hold?.title ?? startDeliveryTitle(delivery, item.tickets[0]?.title)}
             onClick={() => (waits.length ? setWarn(true) : start(false))}
           >
             {startDeliveryLabel(false)}

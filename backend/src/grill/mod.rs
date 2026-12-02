@@ -540,7 +540,7 @@ fn topic_end_card(state: &AppState, s: &Session) -> Option<Value> {
     let (repo, t) = topic_ticket(s)?;
     let (url, delivery) = if repo.is_empty() {
         let d = crate::delivery::local_of_issue(state, &t.id);
-        (format!("/issues/{}", t.id), d.map(|d| json!({ "repo": d.repo, "spec": d.spec, "local": true })))
+        (format!("/issues/{}", t.id), d.map(|d| json!({ "repo": d.repo, "spec": d.spec, "local": true, "standalone": true })))
     } else {
         let has = matches!(state.db.get_delivery(&repo, t.number), Ok(Some(_)));
         (format!("https://github.com/{repo}/issues/{}", t.number), has.then(|| json!({ "repo": repo, "spec": t.number, "standalone": true })))
