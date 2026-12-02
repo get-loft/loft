@@ -60,6 +60,18 @@ test("status says Working, why a row is locked, or Deletable", async () => {
   assert.deepEqual(cleanStatus(item(), 0), { text: "Deletable", locked: false });
   assert.equal(cleanType(item()), "git clone");
   assert.equal(cleanType({ ...item(), kind: "build" }), "build output");
+  assert.equal(cleanType({ ...item(), kind: "mockups" }), "spec mockups");
+  // A spec's mockups, locked while its spec is open.
+  assert.deepEqual(cleanStatus({ ...item({ blocked: "spec #40 in progress" }), kind: "mockups" as const, agent: "" }, 0), { text: "Locked: spec #40 in progress", locked: true });
+});
+
+test("a row no agent owns, like a spec's mockups, is Loft's", async () => {
+  const { cleanOwner } = await import("../src/lib/format.ts");
+  const agents = [{ id: "a1b2c3d4e5", name: "Dev" }];
+  assert.equal(cleanOwner(agents, "a1b2c3d4e5"), "Dev");
+  assert.equal(cleanOwner(agents, ""), "Loft");
+  assert.equal(cleanOwner(undefined, ""), "Loft");
+  assert.equal(cleanOwner(agents, "ffffffff99"), "Deleted agent ffffffff");
 });
 
 test("the table sorts by size, agent or last change, either way", async () => {

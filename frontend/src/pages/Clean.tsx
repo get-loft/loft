@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { ArrowDown, ArrowUp, ChevronRight, Loader2, TriangleAlert } from "lucide-react";
 import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
-import { afterCheck, anywayFiles, statusTone, unticksAfter, canCheck, cleanState, unlockToCheck, cleanType, cx, filterClean, fmtBytes, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/format";
+import { afterCheck, anywayFiles, statusTone, unticksAfter, canCheck, cleanOwner, cleanState, unlockToCheck, cleanType, cx, filterClean, fmtBytes, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/format";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
@@ -23,7 +23,7 @@ export default function CleanPage() {
   const [shown, setShown] = useState<CleanLog | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [checking, setChecking] = useState(true);
-  const name = (id: string) => s?.agents.find((a) => a.id === id)?.name ?? `Deleted agent ${id.slice(0, 8)}`;
+  const name = (id: string) => cleanOwner(s?.agents, id);
   const checkSpace = async () => {
     setChecking(true);
     setErr(null);

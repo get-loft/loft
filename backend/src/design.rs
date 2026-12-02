@@ -1,9 +1,12 @@
 //! The end of a UI grill: `attach_design` writes the UI section, in text, on the spec and its UI tickets, and keeps
 //! the spec mockups in a folder per spec in Loft's storage: never in the repo, and outside the workspaces and the
 //! uploads (docs/adr/0005-workspaces-outside-the-checkout.md). The Delivery records it, so the Dev's and the
-//! reviewers' briefs name the mockups.
+//! reviewers' briefs name the mockups. The folder goes when the Delivery ends (its spec PR merged or closed, or a plan
+//! kept in Loft merged); the daily sweep removes what is left of closed specs, and Clean lists every folder, the ones
+//! of closed specs ticked and the others locked ("spec #N in progress").
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -42,10 +45,115 @@ pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) ->
 /// in Loft's storage. Named after the spec, with a hash of it so two names that read alike never share one.
 pub fn mockups_dir(state: &AppState, repo: &str, spec: i64) -> PathBuf {
     use sha2::{Digest, Sha256};
-    let storage = &state.cfg.storage_dir;
     let name: String = repo.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
     let hash: String = Sha256::digest(format!("{repo}#{spec}")).iter().take(4).map(|b| format!("{b:02x}")).collect();
-    storage.parent().unwrap_or(storage).join(FOLDER).join(format!("{name}-{spec}-{hash}"))
+    mockups_root(state).join(format!("{name}-{spec}-{hash}"))
+}
+
+/// The folder that holds every spec's mockups folder.
+pub fn mockups_root(state: &AppState) -> PathBuf {
+    let storage = &state.cfg.storage_dir;
+    storage.parent().unwrap_or(storage).join(FOLDER)
+}
+
+/// Whether `path` is named as a spec mockups folder (an entry of [`mockups_root`]), for Clean to tell it from a
+/// workspace item. [`remove_folder`] checks it again on disk.
+pub fn is_mockups(state: &AppState, path: &Path) -> bool {
+    path.parent() == Some(mockups_root(state).as_path())
+}
+
+/// Removes the spec mockups of `d`, and any staged ones, now that its Delivery has ended. What can't go is left
+/// for the daily sweep.
+pub fn forget_mockups(state: &AppState, d: &Delivery) {
+    let dir = mockups_dir(state, &d.repo, d.spec);
+    for path in [staging(&dir), dir] {
+        if let Err(e) = remove_folder(state, &path) {
+            tracing::warn!("couldn't remove the spec mockups in {}: {e}", path.display());
+        }
+    }
+}
+
+/// Removes `path`, an entry of the spec mockups folder: never anything outside it, and never through a symlink (a
+/// link goes, not what it points to). One already gone is fine.
+pub fn remove_folder(state: &AppState, path: &Path) -> Result<(), String> {
+    use crate::sys::Canonical;
+    let meta = match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+        Ok(m) => m,
+    };
+    let root = mockups_root(state).canonical().map_err(|e| e.to_string())?;
+    let named = path.file_name().is_some_and(|n| n != ".." && n != ".");
+    if !named || path.parent().and_then(|p| p.canonical().ok()) != Some(root) {
+        return Err("not a spec mockups folder".into());
+    }
+    let r = if meta.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+    r.map_err(|e| e.to_string())
+}
+
+/// A spec mockups folder on disk, and whether its spec still needs it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Leftover {
+    pub path: PathBuf,
+    pub name: String,
+    /// Why it stays ("spec #40 in progress", or that Loft couldn't tell); None when it can go.
+    pub kept: Option<String>,
+    /// Why it can go ("spec #40 closed", "no Delivery"), or what it belongs to when kept.
+    pub why: String,
+}
+
+/// Every spec mockups folder (staged ones too), each with whether its spec is still open: its Delivery hasn't ended
+/// and its spec isn't closed, on GitHub or in Loft. A folder no Delivery names is left over.
+pub async fn leftovers(state: &AppState) -> Vec<Leftover> {
+    let root = mockups_root(state);
+    let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(&root).into_iter().flatten().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect();
+    if found.is_empty() {
+        return vec![];
+    }
+    found.sort();
+    let deliveries = match state.db.all_deliveries() {
+        Ok(d) => d,
+        Err(e) => {
+            let kept = format!("couldn't read the Deliveries: {e}");
+            return found.into_iter().map(|(name, path)| Leftover { path, name, kept: Some(kept.clone()), why: String::new() }).collect();
+        }
+    };
+    let by_name: HashMap<String, &Delivery> = deliveries.iter().filter_map(|d| Some((mockups_dir(state, &d.repo, d.spec).file_name()?.to_string_lossy().into_owned(), d))).collect();
+    let mut out = vec![];
+    for (name, path) in found {
+        let base = name.strip_suffix(".new").unwrap_or(&name);
+        let (kept, why) = match by_name.get(base) {
+            None => (None, "no Delivery".to_string()),
+            Some(d) => spec_state(state, d).await,
+        };
+        out.push(Leftover { path, name, kept, why });
+    }
+    out
+}
+
+/// Whether spec `d` still needs its mockups: (why it stays, None when it can go; what is said about it).
+async fn spec_state(state: &AppState, d: &Delivery) -> (Option<String>, String) {
+    let what = crate::delivery::subject(d);
+    if matches!(d.state.as_str(), "settled" | "merged") {
+        return (None, format!("{what} ended"));
+    }
+    let open = if d.local {
+        match state.db.get_task(&d.spec_id) {
+            Ok(t) => Ok(t.is_some_and(|t| t.state() == "open")),
+            Err(e) => Err(format!("{what}: couldn't read its Loft issue: {e}")),
+        }
+    } else {
+        match crate::github::get(state, &format!("/repos/{}/issues/{}", d.repo, d.spec)).await {
+            Ok(v) => Ok(v["state"] != "closed"),
+            Err(e) if crate::github::is_gone(&e) => Ok(false),
+            Err(_) => Err(format!("{what}: couldn't check GitHub")),
+        }
+    };
+    match open {
+        Ok(true) => (Some(format!("{what} in progress")), what),
+        Ok(false) => (None, format!("{what} closed")),
+        Err(e) => (Some(e), what),
+    }
 }
 
 /// The line of a ticket's brief that names the spec mockups, for a UI ticket of a Delivery whose UI grill attached its design.

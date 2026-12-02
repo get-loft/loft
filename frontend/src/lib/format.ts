@@ -182,9 +182,16 @@ export async function inBatches<T>(xs: T[], limit: number, fn: (x: T) => Promise
   await Promise.all(Array.from({ length: Math.min(limit, xs.length) }, worker));
 }
 
-/** Clean's Type column: a clone says "git clone", build output says "build output". */
+/** Clean's Type column: a clone says "git clone", build output says "build output", a spec's mockups "spec mockups". */
 export function cleanType(i: CleanItem): string {
-  return i.kind === "clone" ? "git clone" : i.kind === "build" ? "build output" : i.kind;
+  return i.kind === "clone" ? "git clone" : i.kind === "build" ? "build output" : i.kind === "mockups" ? "spec mockups" : i.kind;
+}
+
+/** Clean's owner of a row: the agent's name, "Loft" for what no agent owns (spec mockups, `agent` empty), or a
+ * deleted agent's short id. */
+export function cleanOwner(agents: { id: string; name: string }[] | undefined, id: string): string {
+  if (!id) return "Loft";
+  return agents?.find((a) => a.id === id)?.name ?? `Deleted agent ${id.slice(0, 8)}`;
 }
 
 export type CleanSort = { by: "size" | "agent" | "changed"; desc: boolean };

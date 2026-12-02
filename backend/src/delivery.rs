@@ -184,11 +184,17 @@ pub fn record_local_standalone(state: &AppState, project: &str, id: &str, title:
     });
 }
 
-/// Changes the Delivery of spec #spec on `repo`, if it has one, and saves it.
+/// Changes the Delivery of spec #spec on `repo`, if it has one, and saves it. One that ends this way loses its spec mockups.
 pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Delivery)) -> Option<Delivery> {
     let mut d = state.db.get_delivery(repo, spec).ok()??;
+    let ended = |d: &Delivery| matches!(d.state.as_str(), "settled" | "merged");
+    let was = ended(&d);
     f(&mut d);
     state.db.save_delivery(&d).ok()?;
+    // The spec has ended: its mockups go.
+    if !was && ended(&d) {
+        crate::design::forget_mockups(state, &d);
+    }
     changed(state, &d);
     Some(d)
 }
@@ -751,7 +757,7 @@ pub fn fresh_context_applies(state: &AppState, a: &crate::db::Agent) -> bool {
 
 /// What a Delivery delivers: "spec #40", "ticket #7" for a standalone ticket, or `spec "Title"` (`ticket
 /// "Title"`) kept in Loft.
-fn subject(d: &Delivery) -> String {
+pub(crate) fn subject(d: &Delivery) -> String {
     let what = if d.standalone { "ticket" } else { "spec" };
     if d.local {
         return format!("{what} \"{}\"", d.title);

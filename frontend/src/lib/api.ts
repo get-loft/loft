@@ -633,7 +633,8 @@ export type CleanItem = {
   path: string;
   rel: string;
   name: string;
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink";
+  /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups";
   bytes: number;
   changed: string;
   command: string;
