@@ -4528,6 +4528,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_start_up_resume_is_a_new_stall_pushed_once_and_the_lead_told() {
+        let (st, slug, lead, _) = auto_resume_team("dl-auto-refused").await;
+        // #41 waits for a QA verdict, and the team has no QA: the resume is refused before anything is woken.
+        crate::delivery::update(&st, &slug, 40, |d| {
+            let t = d.ticket_mut(41).unwrap();
+            t.state = "review".into();
+            t.verdicts.insert("qa".into(), "pending".into());
+        });
+        let lost = crate::delivery::stall_lost_runs(&st);
+        let quiet = delivery(&st, &slug);
+        assert!(quiet.quiet && st.rt.lock().unwrap().news_at_start.is_empty());
+        crate::delivery::resume_after_restart(&st, lost).await;
+        let d = delivery(&st, &slug);
+        assert!(d.state == "stalled" && !d.quiet && d.stall_reason == "restart", "{d:?}");
+        assert_ne!(d.stalled_at, quiet.stalled_at, "a new stall, so a new Needs you item");
+        assert!(d.auto_resumes.is_empty(), "a refused resume doesn't count against the brakes");
+        let item = crate::delivery::stalled_item_id(&d);
+        assert!(st.rt.lock().unwrap().news_at_start.contains(&item));
+        let lead_wakes = woken(&st, &lead);
+        assert!(lead_wakes.last().is_some_and(|p| p.contains("The Delivery stalled")), "{lead_wakes:?}");
+
+        // The next restart, nothing changed: no new item, no push, no Lead wake.
+        st.rt.lock().unwrap().news_at_start.clear();
+        assert!(crate::delivery::stall_lost_runs(&st).is_empty());
+        assert_eq!(delivery(&st, &slug).stalled_at, d.stalled_at);
+        assert!(st.rt.lock().unwrap().news_at_start.is_empty());
+        assert_eq!(woken(&st, &lead).len(), lead_wakes.len());
+    }
+
+    #[tokio::test]
     async fn a_start_up_resume_that_fails_part_way_stalls_the_delivery_again_and_says_so() {
         let (st, slug, lead, _) = auto_resume_team("dl-auto-partial").await;
         // #42 waits for a QA verdict, and the team has no QA: its resume fails after #41's.
@@ -4541,6 +4571,7 @@ pub(crate) mod tests {
         crate::delivery::resume_after_restart(&st, lost).await;
         let d = delivery(&st, &slug);
         assert!(d.state == "stalled" && !d.quiet && d.stall_reason == "restart" && d.stalled_on.contains(&42), "{d:?}");
+        assert_eq!(d.auto_resumes.len(), 1, "#41's Dev was woken: the attempt counts");
         assert!(st.rt.lock().unwrap().news_at_start.contains(&crate::delivery::stalled_item_id(&d)));
         assert!(woken(&st, &lead).last().is_some_and(|p| p.contains("The Delivery stalled")));
     }

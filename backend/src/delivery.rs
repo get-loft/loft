@@ -598,7 +598,14 @@ pub async fn resume_after_restart(state: &AppState, stalled: Vec<(String, i64)>)
             Err(e) => {
                 tracing::warn!("delivery {repo}#{spec}: couldn't resume it after the restart: {e}");
                 match state.db.get_delivery(&repo, spec).ok().flatten() {
-                    Some(d) if d.state == "stalled" => announce(state, &repo, spec),
+                    // Refused, nothing resumed: the attempt doesn't count against the brakes. Announced once: a
+                    // loud stall isn't read again by the next start, so it isn't pushed again until it changes.
+                    Some(d) if d.state == "stalled" => {
+                        update(state, &repo, spec, |d| {
+                            d.auto_resumes.pop();
+                        });
+                        announce(state, &repo, spec);
+                    }
                     // Resumed in part: the tickets still waiting on a run stall it again.
                     Some(d) => {
                         let tickets: Vec<i64> = d.tickets.iter().filter(|t| lost_run(t)).map(|t| t.number).collect();
