@@ -102,6 +102,11 @@ test("a link inside code gets no card; one with a title does", () => {
   assert.deepEqual(issueIds("[a](/issues/t1)\n```\n[b](/issues/t2)", "h"), ["t1"]);
 });
 
+test("a bare issue URL at the end of a sentence leaves its punctuation out", () => {
+  assert.deepEqual(issueIds("Take a look at http://localhost:20091/issues/tk-1022.", "h"), ["tk-1022"]);
+  assert.deepEqual(issueIds("See http://h/issues/t1, http://h/issues/t2?! and 'http://h/issues/t3'", "h"), ["t1", "t2", "t3"]);
+});
+
 test("a link's issue id is matched lowercase, as Loft stores its UUIDs", () => {
   assert.equal(issueIdFrom("/issues/ABC-123", "h"), "abc-123");
   assert.deepEqual(issueIds("[a](/issues/T1) [b](/issues/t1)", "h"), ["t1"]);

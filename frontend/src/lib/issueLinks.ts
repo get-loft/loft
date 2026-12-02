@@ -38,7 +38,8 @@ const CODE = /(?:^|\n) {0,3}(`{3,}|~{3,})[^\n]*[\s\S]*?(?:\n {0,3}\1[`~]*[ \t]*(
 export function issueIds(text: string, here = globalThis.location?.hostname ?? ""): string[] {
   const ids: string[] = [];
   for (const m of text.replace(CODE, " ").matchAll(/\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(https?:\/\/[^\s)\]>]+)/g)) {
-    const id = issueIdFrom(m[1] ?? m[2], here);
+    // A bare URL ends before trailing punctuation, as GFM autolinks do: "see http://…/issues/t1." links t1.
+    const id = issueIdFrom(m[1] ?? m[2].replace(/[.,;:!?'"]+$/, ""), here);
     if (id && !ids.includes(id)) ids.push(id);
   }
   return ids;

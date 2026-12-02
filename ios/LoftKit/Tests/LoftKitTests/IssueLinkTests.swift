@@ -12,6 +12,11 @@ final class IssueLinkTests: XCTestCase {
         XCTAssertEqual(IssueLink.ids(in: "See http://my-mac.ts.net:4000/issues/t1 and [it](https://MY-MAC.ts.net/issues/t2/)", loftHost: host), ["t1", "t2"])
     }
 
+    func testABareURLAtTheEndOfASentenceLeavesItsPunctuationOut() {
+        XCTAssertEqual(IssueLink.ids(in: "Take a look at http://localhost:20091/issues/tk-1022.", loftHost: host), ["tk-1022"])
+        XCTAssertEqual(IssueLink.ids(in: "See http://my-mac.ts.net/issues/t1, http://my-mac.ts.net/issues/t2?! and 'http://my-mac.ts.net/issues/t3'", loftHost: host), ["t1", "t2", "t3"])
+    }
+
     func testAnotherHostIsNotALoftIssue() {
         XCTAssertEqual(IssueLink.ids(in: "[Redmine](https://redmine.example.com/issues/42) https://other.example/issues/t1", loftHost: host), [])
         XCTAssertNil(IssueLink.id(from: URL(string: "https://redmine.example.com/issues/42")!, loftHost: host))

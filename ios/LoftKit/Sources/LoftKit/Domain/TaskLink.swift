@@ -49,7 +49,11 @@ public enum IssueLink {
         var ids: [String] = []
         for m in re.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
             let r = m.range(at: 1).location != NSNotFound ? m.range(at: 1) : m.range(at: 2)
-            guard let range = Range(r, in: text), let url = URL(string: String(text[range])),
+            guard let range = Range(r, in: text) else { continue }
+            var link = String(text[range])
+            // A bare URL ends before trailing punctuation, as GFM autolinks do: "see http://…/issues/t1." links t1.
+            if m.range(at: 1).location == NSNotFound { while let c = link.last, ".,;:!?'\"".contains(c) { link.removeLast() } }
+            guard let url = URL(string: link),
                   let id = id(from: url, loftHost: loftHost), !ids.contains(id) else { continue }
             ids.append(id)
         }
