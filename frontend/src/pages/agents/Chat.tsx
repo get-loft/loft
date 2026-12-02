@@ -21,6 +21,8 @@ import { MessagePrs, PrsContext } from "./TaggedPrs";
 import { MessageIssues } from "./IssueCard";
 import { useTasks } from "../../hooks/lists";
 import { issueIdFrom } from "../../lib/issueLinks";
+import { OpenIssue, useIssueClick } from "../../lib/openIssue";
+import { IssueModal } from "../Tasks";
 import { GrillBar } from "./GrillBar";
 import { SubagentBar } from "./SubagentBar";
 import { GrillRound } from "./GrillRound";
@@ -106,11 +108,12 @@ function reachable(href: string | undefined) {
   return href.replace(LOOPBACK, `$1${host}`);
 }
 
-/** A Loft issue link (`/issues/<id>`): opens the issue in the app; its card shows under the message (MessageIssues).
- *  An issue Loft doesn't list stays the plain link it was. */
+/** A Loft issue link (`/issues/<id>`): opens the issue in the app (in the chat, a modal over it); its card shows under
+ *  the message (MessageIssues). An issue Loft doesn't list stays the plain link it was. */
 function IssueAnchor({ id, href, children, ...rest }: { id: string; href?: string; children?: ReactNode }) {
   const known = useTasks().items?.some((t) => t.id === id);
-  return known ? <Link to={`/issues/${id}`} {...rest}>{children}</Link> : <a href={href} {...rest}>{children}</a>;
+  const onClick = useIssueClick(id);
+  return known ? <Link to={`/issues/${id}`} onClick={onClick} {...rest}>{children}</Link> : <a href={href} {...rest}>{children}</a>;
 }
 
 /** How chat Markdown renders links: Loft issue links in the app, other issue links as chips, others reachable from the phone, external ones in a new tab. */
@@ -182,6 +185,8 @@ export function Chat({
   const [menuIndex, setMenuIndex] = useState(0);
   const [showEarlier, setShowEarlier] = useState(false);
   const [resuming, setResuming] = useState(false);
+  // The Loft issue open in a modal over the chat (#886): a link or card in a message opens it.
+  const [issue, setIssue] = useState<string | null>(null);
   const picker = useRef<HTMLInputElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
@@ -535,6 +540,7 @@ export function Chat({
   const watch = runWatch(agent, messages[messages.length - 1]?.created_at, now);
 
   return (
+    <OpenIssue.Provider value={setIssue}>
     <div
       className="relative flex h-full min-w-0 flex-col"
       {...drop.handlers}
@@ -945,7 +951,9 @@ export function Chat({
         </div>
       </div>
       {resuming && <ResumeDialog agentId={agent.id} running={running} onClose={() => setResuming(false)} />}
+      {issue && <IssueModal id={issue} onClose={() => setIssue(null)} />}
     </div>
+    </OpenIssue.Provider>
   );
 }
 

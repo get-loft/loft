@@ -8,8 +8,8 @@ import { issueIdFrom, issueIds } from "../src/lib/issueLinks.ts";
 
 const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/", pretendToBeVisual: true });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
-for (const k of ["HTMLElement", "Node", "Event", "localStorage", "matchMedia"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
-Object.assign(globalThis, { EventSource: class { addEventListener() {} removeEventListener() {} close() {} } });
+for (const k of ["HTMLElement", "Node", "Event", "localStorage", "matchMedia", "getComputedStyle"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
+Object.assign(globalThis, { EventSource: class { addEventListener() {} removeEventListener() {} close() {} }, ResizeObserver: class { observe() {} unobserve() {} disconnect() {} } });
 
 const task = (id: string, o: object) => ({
   id, title: id, description: "", labels: [], owner: "", state: "open", github: null, kind: "work", status: "todo", priority: "normal",
@@ -34,6 +34,7 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
     : url.endsWith("/spec-2/delivery") ? { state: "planned", started: false, tickets: [{ ...planned(11), state: "closed" }, planned(12), planned(13)] }
     : url.endsWith("/spec-1/start-delivery") ? ((started = true), { ok: true, duplicate: false, ticket: 801, state: "running", started: true })
     : url.endsWith("/spec-1/delivery") ? (started ? { state: "running", started: true } : null)
+    : /\/api\/(agents|repos|deliveries\/summary)$|\/comments\?/.test(url) ? []
     : {};
   return new Response(JSON.stringify(body), { status: 200 });
 }) as typeof fetch;
@@ -41,6 +42,8 @@ beforeEach(() => (calls = []));
 
 let vite: ViteDevServer;
 let MessageIssues: (p: object) => ReactNode;
+let IssueModal: (p: object) => ReactNode;
+let OpenIssue: any;
 let MD_COMPONENTS: any;
 let Markdown: any;
 let MemoryRouter: (p: object) => ReactNode;
@@ -52,6 +55,8 @@ before(async () => {
   vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
   ({ MessageIssues } = await vite.ssrLoadModule("/src/pages/agents/IssueCard.tsx"));
   ({ MD_COMPONENTS } = await vite.ssrLoadModule("/src/pages/agents/Chat.tsx"));
+  ({ IssueModal } = await vite.ssrLoadModule("/src/pages/Tasks.tsx"));
+  ({ OpenIssue } = await vite.ssrLoadModule("/src/lib/openIssue.ts"));
   ({ default: Markdown } = await vite.ssrLoadModule("react-markdown"));
   ({ MemoryRouter, Routes, Route } = await vite.ssrLoadModule("/test/withRouter.ts"));
 });
@@ -60,10 +65,11 @@ after(() => vite.close());
 const settle = () => act(() => new Promise((r) => setTimeout(r, 150)));
 
 /** A chat message's text with its issue cards, on a router that names the page it lands on. */
-async function message(text: string) {
+async function message(text: string, open?: (id: string) => void) {
   const div = document.body.appendChild(document.createElement("div"));
   const root = createRoot(div);
-  const page = h("div", null, h(Markdown, { components: MD_COMPONENTS }, text), h(MessageIssues, { text }));
+  let page: ReactNode = h("div", null, h(Markdown, { components: MD_COMPONENTS }, text), h(MessageIssues, { text }));
+  if (open) page = h(OpenIssue.Provider, { value: open }, page);
   act(() => root.render(h(MemoryRouter, { initialEntries: ["/agents/a"] }, h(Routes, null,
     h(Route, { path: "/agents/a", element: page }),
     h(Route, { path: "/issues/:id", element: h("p", { id: "landed" }, "issue page") }),
@@ -179,4 +185,45 @@ test("a link to an issue Loft doesn't list stays a plain link, with no card", as
   assert.equal(a.textContent, "the old one");
   assert.equal(a.getAttribute("href"), "/issues/gone-9");
   unmount();
+});
+
+const click = (el: Element, o: MouseEventInit = {}) => act(() => { el.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ...o })); });
+
+test("in the chat, a link or card opens the issue in the modal; Cmd/Ctrl-click leaves it to the browser", async () => {
+  const opened: string[] = [];
+  const { div, unmount } = await message("See [the ticket](/issues/tick-1).", (id) => opened.push(id));
+  const [link, card] = [...div.querySelectorAll('a[href="/issues/tick-1"]')];
+  click(link);
+  click(card);
+  assert.deepEqual(opened, ["tick-1", "tick-1"]);
+  assert.ok(!div.querySelector("#landed"), "the chat stays");
+  for (const mod of [{ metaKey: true }, { ctrlKey: true }]) {
+    const e = new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ...mod });
+    link.addEventListener("click", (ev) => ev.preventDefault(), { once: true }); // jsdom can't open a tab
+    act(() => { link.dispatchEvent(e); });
+  }
+  assert.deepEqual(opened, ["tick-1", "tick-1"], "a modified click doesn't open the modal");
+  unmount();
+});
+
+test("the issue modal links to the Issues page, keeps links between issues in it, and closes on ✕", async () => {
+  const div = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(div);
+  let closed = 0;
+  act(() => root.render(h(MemoryRouter, { initialEntries: ["/agents/a"] }, h(Routes, null,
+    h(Route, { path: "/agents/a", element: h(IssueModal, { id: "tick-1", onClose: () => closed++ }) }),
+    h(Route, { path: "/issues/:id", element: h("p", { id: "landed" }, "issue page") }),
+  ))));
+  await settle();
+  const dialog = () => document.querySelector('[role="dialog"]')!;
+  assert.match(dialog().querySelector("h1")!.textContent!, /Issue cards on the web/);
+  assert.ok(dialog().querySelector('a[href="/issues/tick-1"][title="Open this issue on the Issues page"]'), "Open in Issues");
+  // Its spec, linked from the header, opens in the same modal.
+  click(dialog().querySelector('a[href="/issues/spec-1"]')!);
+  await settle();
+  assert.match(dialog().querySelector("h1")!.textContent!, /Loft issue links/);
+  assert.ok(!document.querySelector("#landed"), "still over the chat");
+  click(dialog().querySelector('button[aria-label="Close"]')!);
+  assert.equal(closed, 1);
+  act(() => root.unmount());
 });
