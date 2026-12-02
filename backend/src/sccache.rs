@@ -102,6 +102,11 @@ mod tests {
         cmd.as_std().get_envs().filter_map(|(k, v)| Some((k.to_string_lossy().into(), v?.to_string_lossy().into()))).collect()
     }
 
+    /// What a command has set when it starts: `sys::command` sets a variable of its own on Windows.
+    fn started() -> Vec<(String, String)> {
+        envs(&crate::sys::async_command("true"))
+    }
+
     #[test]
     fn an_installed_sccache_is_the_wrapper_with_one_capped_cache_in_the_data_folder() {
         let mut cmd = crate::sys::async_command("true");
@@ -118,7 +123,7 @@ mod tests {
     fn without_sccache_the_command_is_untouched() {
         let mut cmd = crate::sys::async_command("true");
         apply_with(&mut cmd, None, Path::new("/data"));
-        assert!(envs(&cmd).is_empty());
+        assert_eq!(envs(&cmd), started());
     }
 
     #[test]
@@ -130,7 +135,7 @@ mod tests {
         for var in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "SCCACHE_DIR", "SCCACHE_SERVER_UDS"] {
             assert!(gone.iter().any(|g| g == var), "{var} not cleared: {gone:?}");
         }
-        assert!(envs(&cmd).is_empty(), "nothing set");
+        assert_eq!(envs(&cmd), started(), "nothing set");
     }
 
     #[cfg(unix)]

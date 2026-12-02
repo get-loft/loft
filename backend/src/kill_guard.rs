@@ -484,7 +484,7 @@ fn missing(folder: &Path) -> bool {
 /// The same, with the tests' made-up `/nowhere` folders counted as there, but for the ones named `nope*`.
 #[cfg(test)]
 fn missing(folder: &Path) -> bool {
-    !folder.is_dir() && !(folder.starts_with("/nowhere") && !folder.components().any(|c| c.as_os_str().to_string_lossy().starts_with("nope")))
+    !folder.is_dir() && !(folder.starts_with(&*tests::bash_path("/nowhere")) && !folder.components().any(|c| c.as_os_str().to_string_lossy().starts_with("nope")))
 }
 
 /// Every change `command`, run in `cwd` with git's `ceiling` folders (GIT_CEILING_DIRECTORIES), makes to a checkout
@@ -4268,16 +4268,26 @@ mod tests {
     }
 
     // A user's checkout and an agent's clone of it, as the Loft workspace sits inside the user's repo. Unix paths:
-    // Windows reads `/nowhere` as a folder on the current drive (`D:\nowhere`), so the tests that compare the folders
-    // found run on Unix only.
+    // Windows reads `/nowhere` where Git Bash mounts it (`C:\Program Files\Git\nowhere`), so the tests that compare
+    // the folders found run on Unix only.
     const USER: &str = "/nowhere/dev/loft";
     const STORAGE: &str = "/nowhere/dev/loft/agent-local-storage";
     const CLONE: &str = "/nowhere/dev/loft/agent-local-storage/abc/loft";
 
+    /// `path` as the guard reads it in a command: itself on Unix, under Git's folder on Windows.
+    pub(super) fn bash_path(path: &str) -> PathBuf {
+        PathBuf::from(&*crate::sys::from_bash_path(path).expect("Git Bash's folder (tests on Windows need Git)"))
+    }
+
+    /// Loft's ceiling, `STORAGE`, where the guard reads the commands' `/nowhere` paths.
+    fn storage() -> PathBuf {
+        bash_path(STORAGE)
+    }
+
     /// The folders the hook would ask Loft about, for `cmd` run in `cwd`, with Loft's ceiling at `STORAGE`.
     fn asks_all(cmd: &str, cwd: &str) -> Vec<PathBuf> {
         let input = json!({ "tool_name": "Bash", "cwd": cwd, "tool_input": { "command": cmd } }).to_string();
-        outside_changes(&input, &[PathBuf::from(STORAGE)]).into_iter().map(|c| c.folder).collect()
+        outside_changes(&input, &[storage()]).into_iter().map(|c| c.folder).collect()
     }
 
     #[cfg(unix)]
@@ -6523,16 +6533,16 @@ mod tests {
     fn a_command_that_went_over_the_budget_asks_from_the_agents_own_clone() {
         let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
         let spent = Work { left: 0, started: std::time::Instant::now(), spent_up: false };
-        let found = outside_changes_within(&input("echo hello"), &[PathBuf::from(STORAGE)], spent);
+        let found = outside_changes_within(&input("echo hello"), &[storage()], spent);
         assert_eq!(found, vec![Change { folder: CLONE.into(), command: TOO_COMPLEX.into() }]);
         // Another change of its own in the clone doesn't take the ask's place.
         for first in ["git checkout -b x;", "pnpm install;"] {
             let hidden = format!("{first}{}eval 'git -C {USER} reset --hard'", "eval true;".repeat(2100));
-            let found = outside_changes(&input(&hidden), &[PathBuf::from(STORAGE)]);
+            let found = outside_changes(&input(&hidden), &[storage()]);
             assert!(found.iter().any(|c| c.command == TOO_COMPLEX), "{first}: {found:?}");
         }
         let after = format!("{}eval 'git -C {USER} reset --hard'; git commit -m x", "eval true;".repeat(2100));
-        assert!(outside_changes(&input(&after), &[PathBuf::from(STORAGE)]).iter().any(|c| c.command == TOO_COMPLEX));
+        assert!(outside_changes(&input(&after), &[storage()]).iter().any(|c| c.command == TOO_COMPLEX));
     }
 
     /// Each real backtick in a heredoc body is found, however the ones around it pair up or nest.
