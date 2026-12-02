@@ -64,8 +64,14 @@ is as old as the build output days, or whatever its age once its project is gone
 idle clones, so a clone's entries go in the same run). Clean lists each under its agent ("Xcode DerivedData", ticked,
 locked while the agent works), and deleting a clone in Clean deletes its entries too.
 
-Never touched: entries of projects anywhere else (the user's own included), symlinks, entries with no readable
-`info.plist` (Xcode's shared `ModuleCache.noindex` and the like), and anything off the Mac.
+Never touched: entries of projects anywhere else (the user's own included), symlinks, folders not named like Xcode's
+entries (`<Name>-` and 28 lowercase letters), entries with no readable `info.plist` (Xcode's shared
+`ModuleCache.noindex` and the like), and anything off the Mac.
+
+The folder itself is used only when it is a real folder at its real path (no symlink in its place or above it) that is
+neither the home folder nor above it, nor inside or around the projects folder, Loft's checkout or the agents' storage:
+an agent can change Xcode's setting or swap a symlink in, so otherwise the Sweep and Clean leave DerivedData alone and
+the log warns.
 
 ## Why the marker is required
 
