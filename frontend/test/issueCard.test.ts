@@ -107,6 +107,12 @@ test("a bare issue URL at the end of a sentence leaves its punctuation out", () 
   assert.deepEqual(issueIds("See http://h/issues/t1, http://h/issues/t2?! and 'http://h/issues/t3'", "h"), ["t1", "t2", "t3"]);
 });
 
+test("a flood of `](` with no `)` parses quickly", () => {
+  const start = performance.now();
+  assert.deepEqual(issueIds("](".repeat(50_000) + " [a](/issues/t1)", "h"), ["t1"]);
+  assert.ok(performance.now() - start < 500, `took ${performance.now() - start} ms`);
+});
+
 test("a link's issue id is matched lowercase, as Loft stores its UUIDs", () => {
   assert.equal(issueIdFrom("/issues/ABC-123", "h"), "abc-123");
   assert.deepEqual(issueIds("[a](/issues/T1) [b](/issues/t1)", "h"), ["t1"]);

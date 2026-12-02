@@ -41,9 +41,10 @@ public enum IssueLink {
     private static let code = #"(?:^|\n) {0,3}(`{3,}|~{3,})[^\n]*[\s\S]*?(?:\n {0,3}\1[`~]*[ \t]*(?=\n|$)|$)|(`+)[^`]*?\2"#
 
     /// The Loft issues a message's text links to, in order and once each: markdown link targets (with or without a
-    /// title) and bare URLs, outside code.
+    /// title) and bare URLs, outside code. A link target has no brackets and at most 2048 characters, so a flood of `](` with no `)`
+    /// stays linear instead of hanging (each scan stops at the next `](`).
     public static func ids(in text: String, loftHost: String?) -> [String] {
-        let pattern = #"\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(https?://[^\s)\]>]+)"#
+        let pattern = #"\]\(([^()\[\]\s]{1,2048})(?:\s+"[^"]*")?\)|(https?://[^\s)\]>]+)"#
         guard let re = try? NSRegularExpression(pattern: pattern), let codeRe = try? NSRegularExpression(pattern: code) else { return [] }
         let text = codeRe.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
         var ids: [String] = []

@@ -17,6 +17,12 @@ final class IssueLinkTests: XCTestCase {
         XCTAssertEqual(IssueLink.ids(in: "See http://my-mac.ts.net/issues/t1, http://my-mac.ts.net/issues/t2?! and 'http://my-mac.ts.net/issues/t3'", loftHost: host), ["t1", "t2", "t3"])
     }
 
+    func testAFloodOfLinkOpenersParsesQuickly() {
+        let start = Date()
+        XCTAssertEqual(IssueLink.ids(in: String(repeating: "](", count: 50_000) + " [a](/issues/t1)", loftHost: host), ["t1"])
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+    }
+
     func testAnotherHostIsNotALoftIssue() {
         XCTAssertEqual(IssueLink.ids(in: "[Redmine](https://redmine.example.com/issues/42) https://other.example/issues/t1", loftHost: host), [])
         XCTAssertNil(IssueLink.id(from: URL(string: "https://redmine.example.com/issues/42")!, loftHost: host))

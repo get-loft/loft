@@ -34,10 +34,11 @@ export function issueIdFrom(href: string | undefined, here = globalThis.location
 const CODE = /(?:^|\n) {0,3}(`{3,}|~{3,})[^\n]*[\s\S]*?(?:\n {0,3}\1[`~]*[ \t]*(?=\n|$)|$)|(`+)[^`]*?\2/g;
 
 /** The Loft issues a message's text links to, in order and once each: Markdown link targets (with or without a
- *  title) and bare URLs, outside code. */
+ *  title) and bare URLs, outside code. A link target has no brackets and at most 2048 characters, so a flood of `](` with no `)`
+ *  stays linear instead of freezing the tab (each scan stops at the next `](`). */
 export function issueIds(text: string, here = globalThis.location?.hostname ?? ""): string[] {
   const ids: string[] = [];
-  for (const m of text.replace(CODE, " ").matchAll(/\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(https?:\/\/[^\s)\]>]+)/g)) {
+  for (const m of text.replace(CODE, " ").matchAll(/\]\(([^()[\]\s]{1,2048})(?:\s+"[^"]*")?\)|(https?:\/\/[^\s)\]>]+)/g)) {
     // A bare URL ends before trailing punctuation, as GFM autolinks do: "see http://…/issues/t1." links t1.
     const id = issueIdFrom(m[1] ?? m[2].replace(/[.,;:!?'"]+$/, ""), here);
     if (id && !ids.includes(id)) ids.push(id);
