@@ -1127,8 +1127,8 @@ fn start_ui_on(state: &AppState, agent: &Agent, text: &str, lang: &str, spec: Gr
             }
         };
         s.spec = Some(spec);
+        // `save` tells the Delivery's clients: the session opens.
         save(state, &mut s).map_err(internal)?;
-        delivery_changed(state, &s);
         let mut meta = meta;
         meta["grill"] = json!({ "session_id": s.id, "role": "start_request", "kind": UI });
         let message = add_msg(state, &agent.id, None, "user", "text", text, meta);

@@ -3240,8 +3240,9 @@ pub(crate) mod tests {
         // The UI grill starts: the cards showing the Delivery reload, and say who has it.
         let mut events = st.events.subscribe();
         start_ui_grill(State(st.clone()), Path((lead.id.clone(), card.id)), axum::extract::Query(UiGrillQuery { entry: 0 })).await.unwrap();
-        let told = |events: &mut tokio::sync::broadcast::Receiver<crate::state::Event>| std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, crate::state::Event::Delivery { ref repo, spec: 40 } if repo == slug));
-        assert!(told(&mut events), "the Delivery's cards are told");
+        let times = |events: &mut tokio::sync::broadcast::Receiver<crate::state::Event>| std::iter::from_fn(|| events.try_recv().ok()).filter(|e| matches!(e, crate::state::Event::Delivery { repo, spec: 40 } if repo == slug)).count();
+        let told = |events: &mut tokio::sync::broadcast::Receiver<crate::state::Event>| times(events) > 0;
+        assert_eq!(times(&mut events), 1, "the Delivery's cards are told, once");
         assert_eq!(delivery().await["ui_grill"], json!({ "agent_id": d.id, "agent_name": "Iris" }));
         // The spec's Loft issue, as the mirror brings it in: its page has Start delivery too.
         let mut issue = gh_ticket(slug, 40, "open", "## Problem Statement\n\nIt hurts.");
