@@ -2,6 +2,7 @@ import type { NeedsYouAction, NeedsYouList } from "./needsYou";
 import { errorText } from "./useAction.ts";
 import type { AgentTemplate } from "./newAgent";
 import type { PlanName } from "./includedUsage";
+import type { UiGrill } from "./uiGrill";
 
 export type Avatar = { svg: string };
 
@@ -92,7 +93,7 @@ export const ROLES: { value: string; label: string; hint: string }[] = [
 /** The label an agent goes by, from its role: "Code reviewer", "Custom". No role yet reads as Custom. */
 export const roleLabel = (role?: string) => ROLES.find((r) => r.value === (role || "custom"))?.label ?? role ?? "Custom";
 
-export type RunningSubagent = { id: string; description: string; type: string; started_at: string };
+type RunningSubagent = { id: string; description: string; type: string; started_at: string };
 
 export type Message = {
   id: number;
@@ -127,8 +128,10 @@ export type WaitsOn = { blocker: string; delivery: { repo: string; spec: number;
 export type IssueDelivery = {
   /** "planned", "running", "final_review", "final_fixes", "needs_human", "stalled", "paused", "ready", "settled" or "merged". */
   state: string;
-  /** Why it stalled: "run_failed", "no_call", "restart", "ci_missing", "billing" (a Billing block), "infra" (its CI failed twice for GitHub's infrastructure) or "ci_queued" (a CI job sat queued 30 minutes without starting), among others; null unless stalled. */
+  /** Why it stalled: "usage_limit", "api_error", "run_failed", "no_call", "restart", "ci_missing", "billing" (a Billing block), "infra" (its CI failed twice for GitHub's infrastructure) or "ci_queued" (a CI job sat queued 30 minutes without starting), among others; null unless stalled. */
   stall_reason?: string | null;
+  /** When a "usage_limit" stall frees (RFC 3339); null otherwise. */
+  stall_resets_at?: string | null;
   /** Stalled by a Billing block: the repo owner's billing page on GitHub; null otherwise. An older server doesn't send it. */
   billing_url?: string | null;
   /** The card's state line as the server words it; null before it started. An older server doesn't send it. */
@@ -144,6 +147,8 @@ export type IssueDelivery = {
   started: boolean;
   /** A Loft issue whose project can't hold its Delivery (no git repo of its own): why, instead of a Start button. */
   cannot_start?: string;
+  /** The spec's UI grill is running on this Designer: Start delivery waits until it ends or is stopped. Only before it started; an older server doesn't send it. */
+  ui_grill?: { agent_id: string; agent_name: string } | null;
   agent_id: string | null;
   agent_name: string | null;
   pr: number | null;
@@ -259,6 +264,10 @@ export type GrillQuestion = {
   speak: string;
   kind: string;
   options: string[];
+  /** An image per option, in `options`' order: an upload's name, or null. Missing when no option has one, and from older Loft versions. */
+  option_previews?: (string | null)[];
+  /** An image shown with the question (an upload's name): a mockup or a diagram. Missing when there's none. */
+  preview?: string | null;
   /** The agent's proposed answer; "yes" accepts it. */
   recommendation: string;
   /** discuss: the answer is a comment, not a decision; decided: left to the agent, its recommendation stands; carried: sent unanswered. */
@@ -288,10 +297,12 @@ export type GrillSession = {
   questions: GrillQuestion[] | null;
   started_at: string;
   updated_at: string;
+  /** The new Project this grill was started for from Repos, for the chat's project strip. */
+  project?: { name: string; path: string } | null;
 };
 
 /** A link to an issue the planning published. */
-export type PlannedIssue = { number: number; title: string; url: string };
+export type PlannedIssue = { number: number; title: string; url: string; /** A UI ticket. */ ui?: boolean };
 
 /** The end-of-planning card on a grill's final summary (`meta.grill.end_card`). */
 export type CardSpec = {
@@ -302,14 +313,18 @@ export type CardSpec = {
   delivery?: { repo: string; spec: number; standalone?: boolean; local?: boolean; started?: DeliveryStarted } | null;
   /** On a private repo whose workflows spend more than they need to: the workflow check, when the spec was published. */
   workflows?: WorkflowCheck;
+  /** A spec with UI tickets, when the team has a Designer: its UI grill. */
+  ui_grill?: UiGrill | null;
 };
 
 /** The first spec sits at the top (older cards have only that one); further specs of the grill are in `more`. */
 export type EndCard = CardSpec & {
+  /** "ui" for the end of a UI grill: its spec, its UI tickets and the spec's Start delivery, with no team check. */
+  kind?: "ui";
   more?: CardSpec[];
   /** Left in the composer after Clear context, never sent by Loft. Empty once every spec has a Delivery. */
   next_message: string;
-  /** Roles no agent in the project fills: "dev", "code_reviewer", "qa", "security". */
+  /** Roles no agent in the project fills: "dev", "code_reviewer", "qa", "security", and "designer" for a spec with UI tickets. */
   missing_roles: string[];
   /** The message "Set up the team with lofty" sends, when roles are missing; `sent_at` once it was sent. */
   setup: { agent_id: string; message: string; sent_at?: string } | null;
@@ -381,6 +396,16 @@ export type Commit = {
   timestamp: number;
   insertions: number | null;
   deletions: number | null;
+};
+
+export type LeadDeliveryOptions = { enabled: boolean; resumes_per_hour: number; resumes_per_day: number; running_deliveries: number };
+export type LeadDeliveryView = {
+  project: string;
+  options: LeadDeliveryOptions;
+  /** The most each limit can be set to; the least is 1. */
+  ceilings: Omit<LeadDeliveryOptions, "enabled">;
+  /** Changes to the options, newest first. */
+  log: { at: string; by: string; before: LeadDeliveryOptions; after: LeadDeliveryOptions }[];
 };
 
 export type Repo = {
@@ -536,7 +561,7 @@ export type AgentsSummary = {
 export type FileEntry = { path: string; dir: boolean; depth: number; size: number; is_repo: boolean };
 
 /** Herdr UI on this machine (`GET /api/herdr`). */
-export type HerdrStatus = {
+type HerdrStatus = {
   herdr: { path: string; version: string | null } | null;
   /** Loft's plugin as Herdr has it linked, if it is. */
   linked: { root: string; enabled: boolean } | null;
@@ -610,7 +635,8 @@ export type CleanItem = {
   path: string;
   rel: string;
   name: string;
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink";
+  /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups";
   bytes: number;
   changed: string;
   command: string;
@@ -660,7 +686,7 @@ export type GithubBudget = {
 
 /** A Billing account's Included usage in Linux minutes and dollars: the plan GitHub says (`github`, when the token may
  *  read it), else the one the user picked (`chosen`), else Free (`presumed`). */
-export type IncludedUsage = { plan: PlanName; minutes: number; dollars: number; source: "github" | "chosen" | "presumed" };
+type IncludedUsage = { plan: PlanName; minutes: number; dollars: number; source: "github" | "chosen" | "presumed" };
 
 /** A Billing account's (org or account) GitHub Actions minutes this month, in UTC, as Linux minutes and dollars: the
  *  minutes GitHub's billing took off the org's Included usage, its private repos' (`billing`, when the token has
@@ -695,7 +721,7 @@ export type ActionsAccounts = {
 };
 
 /** A plan to pick for a Billing account: one of GitHub's, or other minutes. */
-export type PlanChoice = { plan: Exclude<PlanName, "other"> } | { plan: "other"; minutes: number };
+type PlanChoice = { plan: Exclude<PlanName, "other"> } | { plan: "other"; minutes: number };
 
 /** A project's repo minutes this month and its Billing account's month; `repo` is null when the project isn't on GitHub. */
 export type ProjectActions =
@@ -757,7 +783,7 @@ export type SettingsView = {
 export type ClaudeLogin = { logged_in: boolean; account: string | null; plan: string | null; note: string | null; steps: string };
 
 /** Claude plan limits, as in Claude Code's /usage. percent is 0–100. */
-export type UsageWindow = { key: string; label: string; percent: number; resets_at: string | null };
+type UsageWindow = { key: string; label: string; percent: number; resets_at: string | null };
 export type Usage = { windows: UsageWindow[]; error: string | null };
 
 /** The Mac's hottest CPU die sensor and memory, sampled every 30 s. Null where it can't be read. */
@@ -882,6 +908,9 @@ export const api = {
   settings: () => req<SettingsView>("GET", "/settings"),
   /** github_token: undefined keeps the saved token, "" removes it. */
   saveSettings: (s: Omit<Settings, "github_token" | "backup_dir"> & { github_token?: string; backup_dir?: string }) => req<SettingsView>("PUT", "/settings", s),
+  /** The project's option "the Lead can start and resume Deliveries", its limits and the log of changes. */
+  leadDelivery: (project: string) => req<LeadDeliveryView>("GET", `/projects/lead-delivery?project=${encodeURIComponent(project)}`),
+  saveLeadDelivery: (project: string, change: Partial<LeadDeliveryOptions>) => req<LeadDeliveryView>("PUT", "/projects/lead-delivery", { project, ...change }),
   restart: () => req<{ ok: boolean }>("POST", "/restart"),
   herdrStatus: () => req<HerdrStatus>("GET", "/herdr"),
   /** Builds the client, links Loft's plugin into this machine's Herdr and opens the agents' tabs. */
@@ -909,6 +938,11 @@ export const api = {
   setActionsPlan: (account: string, plan: PlanChoice | null) => req<ActionsAccounts>("PUT", `/actions/accounts/${encodeURIComponent(account)}`, plan ?? { plan: null }),
   projectActions: (project: string) => req<ProjectActions>("GET", `/actions/project?project=${encodeURIComponent(project)}`),
   repos: (refresh = false) => req<Repo[]>("GET", `/repos${refresh ? "?refresh=true" : ""}`),
+  /** Whether `name` can be a new Project: the fixed name, where it goes, and why it can't. */
+  checkProjectName: (name: string) => req<import("./newProject").NameCheck>("GET", `/projects/check?name=${encodeURIComponent(name)}`),
+  /** Creates the Project's folder, gives it to the Lead and starts the grill on it. */
+  createProject: (b: { name: string; idea: string; lead_id: string }) =>
+    req<{ ok: boolean; project: { name: string; path: string }; agent_id: string; session_id: string | null }>("POST", "/projects", b),
   github: (refresh = false) => req<Record<string, GithubInfo>>("GET", `/repos/github${refresh ? "?refresh=true" : ""}`),
   commits: (name: string) => req<Commit[]>("GET", `/repos/${encodeURIComponent(name)}/commits`),
   /** Folders for what's typed in Settings → Projects folder: the typed parent's, then the ones found by name in home. */
@@ -950,9 +984,12 @@ export const api = {
     req<{ ok: boolean; queued: boolean }>("POST", `/agents/${id}/messages`, {
       text, images, ...(taskId ? { meta: { task_id: taskId } } : {}), ...(replyTo != null ? { reply_to: replyTo } : {}),
     }),
-  /** "Set up the team with lofty" on an end-of-planning card: sends its setup message once. */
+  /** "Set up the team with lofty" on an end-of-planning card, or "Ask lofty for a Designer" under a UI grill: sends its setup message once. */
   sendTeamSetup: (id: string, messageId: number) =>
     req<{ ok: boolean; duplicate?: boolean; message: Message }>("POST", `/agents/${id}/messages/${messageId}/team-setup`),
+  /** "UI grill" on an end-of-planning card's spec `entry` (0 the top one, then `more`'s): starts the Designer's UI grill, once. */
+  startUiGrill: (id: string, messageId: number, entry: number) =>
+    req<{ ok: boolean; duplicate?: boolean; message: Message }>("POST", `/agents/${id}/messages/${messageId}/ui-grill?entry=${entry}`),
   /** "Start delivery" on an end-of-planning card: starts the spec's first ready ticket on the team's Dev, once. */
   startDelivery: (id: string, messageId: number, repo: string, spec: number, initGit = false) =>
     req<{ ok: boolean; duplicate?: boolean; needs_git?: boolean; dir?: string; message: Message }>("POST", `/agents/${id}/messages/${messageId}/start-delivery?repo=${encodeURIComponent(repo)}&spec=${spec}${initGit ? "&init_git=true" : ""}`),
@@ -986,7 +1023,6 @@ export const api = {
   tasks: () => req<Task[]>("GET", "/issues"),
   /** Reads the projects' GitHub issues now; new and changed ones arrive as task events. */
   syncIssues: () => req<MirrorSync>("POST", "/issues/sync", {}),
-  task: (id: string) => req<Task>("GET", `/issues/${id}`),
   pushStatus: () => req<PushStatus>("GET", "/push"),
   configurePush: (b: { key_id?: string; team_id?: string; bundle_id?: string; key_p8?: string; remove_key?: boolean; relay_key?: string; remove_relay_key?: boolean; relay_url?: string }) =>
     req<PushStatus>("PUT", "/push", b),
@@ -1044,6 +1080,10 @@ export const api = {
   /** Asks a Planning agent for a grill; the backend opens the session. */
   grillStart: (agentId: string, text: string) =>
     req<{ ok: boolean }>("POST", `/agents/${agentId}/messages`, { text, client_id: crypto.randomUUID(), meta: { grill: { role: "start_request" } } }),
+  /** `/grill-ui <topic>`: starts a UI grill on that free topic in this agent's chat, or on the team's Designer; `busy`
+   *  when that Designer is in another grill and nothing started. The backend opens the session. */
+  uiGrillStart: (agentId: string, topic: string) =>
+    req<{ ok: boolean; duplicate?: boolean; busy?: boolean; agent_id?: string }>("POST", `/agents/${agentId}/ui-grill`, { topic, client_id: crypto.randomUUID() }),
   restartRun: (id: string) => req("POST", `/agents/${id}/restart`),
   resetSession: (id: string) => req<Agent>("POST", `/agents/${id}/reset-session`),
   loopStart: (id: string, interval: string, prompt: string) => req<{ ok: boolean }>("POST", `/agents/${id}/loop`, { interval, prompt }),

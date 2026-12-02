@@ -476,10 +476,13 @@ fn same_repo(i: &Value, repo: &str) -> bool {
     i["html_url"].as_str().is_some_and(|u| u.to_lowercase().starts_with(&format!("https://github.com/{}/issues/", repo.to_lowercase())))
 }
 
+/// The longest body a Loft issue keeps of a GitHub issue's, in characters: the rest is cut off.
+pub const MAX_BODY: usize = 20_000;
+
 /// The shared fields of a GitHub issue, as a Loft issue holds them.
 fn fields(i: &Value) -> (String, String, Vec<String>, String) {
     let title: String = i["title"].as_str().unwrap_or("").trim().chars().take(200).collect();
-    let body: String = i["body"].as_str().unwrap_or("").chars().take(20_000).collect();
+    let body: String = i["body"].as_str().unwrap_or("").chars().take(MAX_BODY).collect();
     let labels = i["labels"].as_array().into_iter().flatten().filter_map(|l| l["name"].as_str().or(l.as_str()).map(String::from)).collect();
     // GitHub allows several assignees; a Loft issue has one owner, the first.
     let owner = i["assignees"].as_array().and_then(|a| a.first()).and_then(|a| a["login"].as_str()).unwrap_or("").to_string();
@@ -598,6 +601,18 @@ pub(crate) fn bring_in(state: &AppState, project: &str, repo: &str, i: &Value) -
     let n = i["number"].as_i64()?;
     let t = linked(state, repo).into_iter().find(|t| t.github.as_ref().is_some_and(|g| g.number == n))?;
     Some((t, report.created > 0))
+}
+
+/// Replaces the body of GitHub issue #n of `repo` with `body`, and the body of the Loft issue that mirrors it, if
+/// one does (`attach_design`). Held like a write-through, so the poll doesn't take Loft's own write for a change.
+pub(crate) async fn write_body(state: &AppState, repo: &str, n: i64, body: &str) -> anyhow::Result<()> {
+    let cursor = state.mirror.cursor(repo);
+    let _held = cursor.lock().await;
+    let v = crate::github::request(state, reqwest::Method::PATCH, &format!("/repos/{repo}/issues/{n}"), Some(json!({ "body": body }))).await?;
+    if let Some(t) = linked(state, repo).into_iter().find(|t| t.github.as_ref().is_some_and(|g| g.number == n)) {
+        apply(state, &t.project, repo, &v, &mut Report::default());
+    }
+    Ok(())
 }
 
 /// Publish to GitHub: creates the GitHub issue for a Loft-only issue in a project with a repo, and

@@ -559,6 +559,13 @@ func renderWindow(store: LoftStore, nav: MacNav, focus: FocusController, to fold
             try? data.write(to: URL(fileURLWithPath: folder).appendingPathComponent("focus-dock.png"))
         }
         focus.end()
+        // New project (#878): the sheet with Loft as the default planner, then Loft's chat once it's created.
+        png(NewProjectSheet(), "new-project")
+        if let c = try? await store.createProject(name: "on-call", idea: "A pager rota for the team.", plannerId: NewProject.guideId) {
+            nav.openChat(c.agentId)
+            try? await Task.sleep(for: .seconds(2))
+            png("new-project-chat")
+        }
     }
     // The menu bar item (#516) on a light and a dark bar, with and without a count.
     for dark in [false, true] {

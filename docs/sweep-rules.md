@@ -6,10 +6,10 @@ output is one table, `RULES` in `backend/src/sweep.rs`. Nothing else in the swee
 ## A rule
 
 ```rust
-rule("bin", DOTNET),            // folder, markers
+generic("bin", DOTNET),         // folder, markers; only when git ignores it
 rule("Carthage/Build", &["Cartfile"]),
 rule("node_modules", &[]),
-rule("dist", &["package.json"]),
+generic("dist", &["package.json"]),
 rule("*.tsbuildinfo", &[]),
 ```
 
@@ -29,6 +29,14 @@ The sweep deletes. A bare `build/`, `dist/`, `bin/` or `out/` may be someone's r
 checked-in release), so such a name is build output only beside a file that proves a build tool owns it: `bin/`
 beside a `.csproj`, `build/` beside `build.gradle` or `pubspec.yaml`, `dist/` beside `package.json` (what Vite,
 `tsc` and most JavaScript bundlers write). Never delete real files: when in doubt, ask for a marker.
+
+## Generic names need git to ignore them too
+
+`dist`, `build`, `bin` and `obj` are names people give their own folders even beside a marker. Their rows are
+`generic(…)` instead of `rule(…)`: the sweep takes such a folder only when git ignores the folder itself (a stack's
+own `.gitignore` always does). An untracked one nobody ignored is work Clean's Check calls "Uncommitted changes", so
+it stays, logged as "git doesn't ignore it"; outside any repo nothing ignores it. Use `generic` for any new name
+that isn't unmistakably a build tool's (`node_modules`, `.gradle`, `DerivedData` are).
 
 ## Clean's Check uses the same table
 

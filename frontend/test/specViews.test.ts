@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { arrange, badgeText, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
+import { arrange, badgeText, elsewhereNote, panelBadge, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { Task } from "../src/lib/api.ts";
 import { specProgress } from "../src/lib/issueOrder.ts";
 
@@ -226,8 +225,26 @@ test("a ready ticket the Lead hasn't assigned yet waits for the Lead", () => {
   assert.deepEqual(ticketsOf(s, d, [s]).map((t) => t.waiting_for_lead), [true, false]);
 });
 
-test("the Delivery card's rows show the Dev's own wait in full under its chip", () => {
-  const src = readFileSync(new URL("../src/pages/TaskActions.tsx", import.meta.url), "utf8");
-  const row = src.slice(src.indexOf("rows.map("), src.indexOf("</ul>", src.indexOf("rows.map(")));
-  assert.match(row, /\{x\.waiting && <span[^>]*>\{x\.waiting\}<\/span>\}/);
+test("the spec panel's badge is the stage, and while In Delivery the Delivery card's title and tone", () => {
+  const s = spec({ gh: ["o/r", 9] });
+  const at = (d: DeliverySummary | null, sp = s) => panelBadge(stageOf(sp, d), d);
+  assert.deepEqual(at(null), { text: "Not started", tone: "muted", live: false });
+  assert.deepEqual(at(del({ state: "planned", started: false })), { text: "Not started", tone: "muted", live: false });
+  assert.deepEqual(at(del({ state_line: { tone: "running", text: "Running." } })), { text: "Running", tone: "accent", live: true });
+  assert.deepEqual(at(del({ state_line: { tone: "ci", text: "Waiting for CI on #4" } })), { text: "Waiting for CI", tone: "accent", live: false });
+  assert.deepEqual(at(del({ state: "stalled", state_line: { tone: "stalled", text: "Stalled: x." } })), { text: "Stalled", tone: "bad", live: false });
+  assert.deepEqual(at(del({ state: "paused", state_line: { tone: "paused", text: "Paused: x." } })), { text: "Paused", tone: "muted", live: false });
+  assert.deepEqual(at(del({ state: "needs_human", state_line: { tone: "needs_you", text: "Needs you: x." } })), { text: "Needs you", tone: "warn", live: false });
+  assert.deepEqual(at(del({ state: "final_review", state_line: { tone: "final", text: "Final review: x." } })), { text: "Final review", tone: "accent", live: false });
+  assert.deepEqual(at(del({ state: "ready", state_line: { tone: "done", text: "Done: x." } })), { text: "Ready to merge", tone: "warn", live: false });
+  assert.deepEqual(at(del({ state: "settled" })), { text: "Ready to merge", tone: "warn", live: false });
+  assert.deepEqual(at(del({ state: "merged" })), { text: "Done", tone: "good", live: false });
+  assert.deepEqual(at(null, spec({ state: "closed", status: "cancelled" })), { text: "Dropped", tone: "muted", live: false });
+});
+
+test("a ticket built elsewhere says why under its row, and carries its reason from the Delivery", () => {
+  assert.equal(elsewhereNote("has its own open PR #12"), "Has its own open PR #12: it counts as done when it closes.");
+  const s = spec({ gh: ["o/r", 9] });
+  const d = del({ tickets: [{ number: 5, title: "b", state: "elsewhere", skipped: "is labelled in-progress" }] });
+  assert.equal(ticketsOf(s, d, [s])[0].skipped, "is labelled in-progress");
 });

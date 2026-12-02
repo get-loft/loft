@@ -643,9 +643,18 @@ async fn kill(state: &AppState, a: &Agent, req: KillRequest) -> Output {
         format!("A command outside {}'s runs (PID {caller}) asks to stop {n} process{es}: {}.", a.name, list.join(", "))
     };
     let input = json!({ "command": command, "pids": foreign });
+    let asked_at = Started::now();
     let d = crate::agents::ask_permission_for(state, &a.id, "prompt", "Kill", input, &reason, rule, ASK_TIMEOUT).await;
     if d.allow {
-        send(&foreign, signal, &tool, &mut out);
+        // The answer may come many minutes later: a process that ended meanwhile may have left its PID to another.
+        let before = Started::of(&procs, asked_at);
+        let after = tokio::task::spawn_blocking(|| Started::of(&table(), Started::now())).await.unwrap_or_default();
+        let (same, changed) = unchanged(&foreign, &before, &after);
+        send(&same, signal, &tool, &mut out);
+        for pid in changed {
+            out.stderr += &format!("{tool}: {pid}: not stopped: the process the user allowed ended while they were asked, and the PID may be another's now.\n");
+            out.code = 1;
+        }
     } else {
         let pids = foreign.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ");
         let why = d.message.unwrap_or_else(|| "The user denied it.".into());
@@ -658,6 +667,46 @@ async fn kill(state: &AppState, a: &Agent, req: KillRequest) -> Output {
         out.code = 1;
     }
     out
+}
+
+/// When each process started, in whole seconds since the epoch, with its command: what tells it from a later process
+/// that got the same PID.
+#[derive(Default)]
+struct Started(HashMap<i32, (u64, String)>);
+
+impl Started {
+    fn now() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    }
+
+    /// The processes of a table read at `at`.
+    fn of(procs: &[Proc], at: u64) -> Self {
+        Started(procs.iter().map(|p| (p.pid, (at.saturating_sub(p.age_secs), p.command.clone()))).collect())
+    }
+}
+
+/// `pids` split into those still the processes `before` saw (the same command, started within 2 s: ages are whole
+/// seconds, read at two moments) and the others.
+fn unchanged(pids: &[i32], before: &Started, after: &Started) -> (Vec<i32>, Vec<i32>) {
+    pids.iter().partition(|pid| match (before.0.get(pid), after.0.get(pid)) {
+        (Some((b, bc)), Some((a, ac))) => b.abs_diff(*a) <= 2 && bc == ac,
+        _ => false,
+    })
+}
+
+#[cfg(test)]
+mod started_tests {
+    use super::*;
+
+    #[test]
+    fn a_pid_handed_to_another_process_while_the_user_was_asked_is_not_stopped() {
+        let started = |list: &[(i32, u64, &str)]| Started(list.iter().map(|(pid, at, c)| (*pid, (*at, c.to_string()))).collect());
+        let before = started(&[(10, 1000, "node server.js"), (11, 1000, "node a.js"), (12, 1000, "node b.js"), (13, 1000, "sleep 99")]);
+        // 10 still runs (its age read a second off); 11 ended and its PID went to a new process; 12's PID went to a
+        // process with the same command started later; 13 ended.
+        let after = started(&[(10, 1001, "node server.js"), (11, 1600, "python x.py"), (12, 1600, "node b.js")]);
+        assert_eq!(unchanged(&[10, 11, 12, 13], &before, &after), (vec![10], vec![11, 12, 13]));
+    }
 }
 
 fn clip(s: &str, max: usize) -> String {

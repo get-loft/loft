@@ -11,6 +11,12 @@ public enum ChatReplies {
         return last.trimmingCharacters(in: CharacterSet(charactersIn: " *_)\"”'")).hasSuffix("?")
     }
 
+    /// An agent's text message that ends on a question gets suggestions, unless it's an `ask_user` question: its own
+    /// answers are the buttons under it (spec #803).
+    public static func wanted(for m: ChatMessage) -> Bool {
+        m.role == "assistant" && m.kind == "text" && m.question == nil && asksSomething(m.displayContent)
+    }
+
     private static let yesNo: Set<String> = ["yes", "no", "yeah", "nope", "sim", "não", "nao"]
 
     /// The question offers a choice ("merge now or wait for QA?"), so a bare "yes" or "no" means nothing.

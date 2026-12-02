@@ -5,6 +5,7 @@
 //! first one. A spec published earlier gets its record from GitHub there.
 
 use axum::Json;
+use chrono::{DateTime, Utc};
 use axum::extract::{Path, State};
 use serde_json::{Value, json};
 
@@ -62,9 +63,12 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
             state: "planned".into(),
             resume_to: String::new(),
             stall_reason: String::new(),
+            stall_resets_at: String::new(),
             stalled_at: String::new(),
             stalled_on: vec![],
             stall_ask: None,
+            lead_resumes: vec![],
+            brake: String::new(),
             done_at: String::new(),
             ready_retry: false,
             tickets: vec![],
@@ -81,6 +85,8 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
             billing: None,
             infra: None,
             ci_queued_since: String::new(),
+            ci_head: String::new(),
+            ci_head_seen: String::new(),
             workflows: None,
             last_notes: String::new(),
             migrated: false,
@@ -90,6 +96,7 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
             base: String::new(),
             bases: Default::default(),
             title: String::new(),
+            design: None,
             created_at: crate::db::now(),
         },
         Err(e) => return tracing::warn!("delivery {repo}#{spec}: {e}"),
@@ -127,7 +134,7 @@ pub fn local_of(state: &AppState, project: &str, spec_id: &str) -> Option<Delive
 
 /// The Delivery kept in Loft whose spec (or standalone ticket) is Loft issue `id`, in whichever project it
 /// started: one whose issue moved to another project since keeps it.
-fn local_of_issue(state: &AppState, id: &str) -> Option<Delivery> {
+pub(crate) fn local_of_issue(state: &AppState, id: &str) -> Option<Delivery> {
     state.db.all_deliveries().ok()?.into_iter().find(|d| d.local && d.spec_id == id)
 }
 
@@ -177,11 +184,17 @@ pub fn record_local_standalone(state: &AppState, project: &str, id: &str, title:
     });
 }
 
-/// Changes the Delivery of spec #spec on `repo`, if it has one, and saves it.
+/// Changes the Delivery of spec #spec on `repo`, if it has one, and saves it. One that ends this way loses its spec mockups.
 pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Delivery)) -> Option<Delivery> {
     let mut d = state.db.get_delivery(repo, spec).ok()??;
+    let ended = |d: &Delivery| matches!(d.state.as_str(), "settled" | "merged");
+    let was = ended(&d);
     f(&mut d);
     state.db.save_delivery(&d).ok()?;
+    // The spec has ended: its mockups go.
+    if !was && ended(&d) {
+        crate::design::forget_mockups(state, &d);
+    }
     changed(state, &d);
     Some(d)
 }
@@ -208,7 +221,7 @@ impl Step {
             // Tickets being worked keep the Delivery going, and their close wakes the Lead again; one whose Dev waits doesn't.
             Step::Assign => d.state == "running" && !ready_tickets(d).is_empty() && none_working(d),
             // A ticket its Dev reported as waiting (`wait_ticket`) waits on what it names, not on the Dev.
-            Step::Build { ticket, round } => d.ticket(*ticket).is_some_and(|t| t.state == "started" && t.rounds == *round && t.wait_for.is_empty()),
+            Step::Build { ticket, round } => d.ticket(*ticket).is_some_and(|t| t.building() && t.rounds == *round),
             Step::Review { ticket, role, round } => d.ticket(*ticket).is_some_and(|t| t.state == "review" && t.rounds == *round && t.verdicts.get(role).is_some_and(|v| v == "pending")),
             // A pass whose ready call failed waits on Loft's retry, not on the Code reviewer.
             Step::FinalReview { round } => d.step_state() == "final_review" && d.final_rounds == *round && !d.ready_retry,
@@ -233,7 +246,14 @@ fn wake_for(d: &Delivery, step: Step) -> Wake {
 /// A run of `agent_id` ended (`failed`: claude reported an error, or exited without a result nobody asked
 /// for). Each Delivery step it was woken for that still waits on its call stalls its Delivery, unless
 /// another Delivery wake for the agent is still queued: the run that takes it carries on.
+#[cfg(test)]
 pub async fn run_ended(state: &AppState, agent_id: &str, failed: bool) {
+    run_ended_with(state, agent_id, failed.then_some("")).await
+}
+
+/// Like `run_ended`, with the error the failed run ended with (None when it didn't fail): a stall says whether
+/// it was the plan's usage limit, an API error or any other failure.
+pub async fn run_ended_with(state: &AppState, agent_id: &str, error: Option<&str>) {
     let ended = {
         let mut rt = state.rt.lock().unwrap();
         let ended = rt.delivery_running.remove(agent_id).unwrap_or_default();
@@ -260,7 +280,86 @@ pub async fn run_ended(state: &AppState, agent_id: &str, failed: bool) {
                 _ => None,
             };
             let ask = last_ask(state, agent_id, ticket);
-            stall(state, &d, if failed { "run_failed" } else { "no_call" }, ticket.into_iter().collect(), Some(agent_id), ask);
+            let (reason, resets_at) = match error {
+                Some(e) => classify_run_error(state, e).await,
+                None => ("no_call", None),
+            };
+            stall_for(state, &d, reason, resets_at, ticket.into_iter().collect(), Some(agent_id), ask);
+        }
+    }
+}
+
+/// Why a failed run stalled its Delivery, from the error it ended with: "usage_limit" (Claude Code's plan limit
+/// message, with when it frees), "api_error" (529, overloaded or another 5xx from the API) or "run_failed".
+async fn classify_run_error(state: &AppState, error: &str) -> (&'static str, Option<DateTime<Utc>>) {
+    let now = Utc::now();
+    let (reason, resets_at) = classify_error_text(error, now);
+    if reason != "usage_limit" || resets_at.is_some() {
+        return (reason, resets_at);
+    }
+    // The error names no time: the plan's 5-hour window says, else five hours from now.
+    let usage = crate::usage::get(state).await;
+    let window = usage["windows"].as_array().and_then(|w| w.iter().find(|w| w["key"] == "five_hour"));
+    let from_plan = window.and_then(|w| w["resets_at"].as_str()).and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|t| t.with_timezone(&Utc)).filter(|t| *t > now);
+    (reason, Some(from_plan.unwrap_or(now + chrono::Duration::hours(5))))
+}
+
+/// The pure part of `classify_run_error`: the reason, and the reset time when the message carries one.
+fn classify_error_text(error: &str, now: DateTime<Utc>) -> (&'static str, Option<DateTime<Utc>>) {
+    let m = error.to_lowercase();
+    let limit = m.contains("usage limit") || m.contains("hit your limit") || m.contains("hit your session limit") || m.contains("hit your weekly limit") || (m.contains("limit reached") && !m.contains("rate"));
+    if limit {
+        return ("usage_limit", limit_resets_at(error, now));
+    }
+    let server = m.contains("overloaded") || m.contains("529") || m.contains("internal server error") || m.contains("service unavailable") || m.contains("bad gateway") || m.contains("gateway timeout")
+        || m.find("api error: 5").is_some_and(|i| m[i + 11..].starts_with(|c: char| c.is_ascii_digit()));
+    if server {
+        return ("api_error", None);
+    }
+    ("run_failed", None)
+}
+
+/// When a usage limit frees, from Claude Code's message: "Claude AI usage limit reached|1760000000" (Unix seconds),
+/// or "You've hit your limit · resets 3pm (America/Sao_Paulo)" / "resets 3:30pm" / "resets Nov 24, 9am", on this Mac's clock.
+fn limit_resets_at(error: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    use chrono::{Local, NaiveDate, TimeZone};
+    if let Some((_, tail)) = error.split_once('|') {
+        let digits: String = tail.trim_start().chars().take_while(char::is_ascii_digit).collect();
+        if (10..=13).contains(&digits.len()) {
+            let n: i64 = digits.parse().ok()?;
+            return DateTime::from_timestamp(if digits.len() == 13 { n / 1000 } else { n }, 0);
+        }
+    }
+    let lower = error.to_lowercase();
+    let rest = lower.split_once("resets")?.1.trim_start().trim_start_matches("at").trim_start();
+    let rest = rest.split('(').next()?.trim();
+    // An optional "Nov 24," before the time.
+    let (date, clock) = match rest.split_once(',') {
+        Some((d, c)) => (Some(d.trim()), c.trim()),
+        None => (None, rest),
+    };
+    let clock = clock.split_whitespace().collect::<String>();
+    let (num, pm) = clock.strip_suffix("pm").map(|n| (n, Some(true))).or_else(|| clock.strip_suffix("am").map(|n| (n, Some(false)))).unwrap_or((clock.as_str(), None));
+    let (h, min) = num.split_once(':').map_or((num, "0"), |(h, m)| (h, m));
+    let (mut h, min): (u32, u32) = (h.parse().ok()?, min.parse().ok()?);
+    match pm {
+        Some(true) if h < 12 => h += 12,
+        Some(false) if h == 12 => h = 0,
+        _ => {}
+    }
+    let today = now.with_timezone(&Local).date_naive();
+    let at = |day: NaiveDate| Local.from_local_datetime(&day.and_hms_opt(h, min, 0)?).earliest().map(|t| t.with_timezone(&Utc));
+    match date {
+        None => {
+            let t = at(today)?;
+            if t > now { Some(t) } else { at(today.succ_opt()?) }
+        }
+        Some(d) => {
+            let (mon, day) = d.split_once(' ')?;
+            let month = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|m| mon.starts_with(m))? as u32 + 1;
+            let day: u32 = day.trim().parse().ok()?;
+            let t = at(NaiveDate::from_ymd_opt(chrono::Datelike::year(&today), month, day)?)?;
+            if t > now { Some(t) } else { at(NaiveDate::from_ymd_opt(chrono::Datelike::year(&today) + 1, month, day)?) }
         }
     }
 }
@@ -291,6 +390,12 @@ fn asked(reply: &str) -> Option<String> {
 /// agent should be working on: never a paused one, nor one waiting for the user (`needs_human`). `who` is
 /// the agent whose run ended, and `ask` what that run asked the user. The team's Lead is woken with it.
 fn stall(state: &AppState, d: &Delivery, reason: &str, tickets: Vec<i64>, who: Option<&str>, ask: Option<crate::db::StallAsk>) -> Option<Delivery> {
+    stall_for(state, d, reason, None, tickets, who, ask)
+}
+
+/// `stall`, with the time a "usage_limit" stall frees.
+#[allow(clippy::too_many_arguments)]
+fn stall_for(state: &AppState, d: &Delivery, reason: &str, resets_at: Option<DateTime<Utc>>, tickets: Vec<i64>, who: Option<&str>, ask: Option<crate::db::StallAsk>) -> Option<Delivery> {
     // A Billing block (or an infrastructure failure) takes over a stall already there: it's what the user must fix
     // first, and its Resume resumes the tickets that stalled before it too. A new stall, so a new Needs you item. It
     // never takes over another of its kind: a Billing block stays one until its Resume.
@@ -298,10 +403,11 @@ fn stall(state: &AppState, d: &Delivery, reason: &str, tickets: Vec<i64>, who: O
         tracing::info!("delivery {}#{}: stalled ({reason})", d.repo, d.spec);
         let d = update(state, &d.repo, d.spec, |d| {
             (d.stall_reason, d.stalled_at) = (reason.into(), crate::db::now());
+            d.stall_resets_at = resets_at.map(|t| t.to_rfc3339()).unwrap_or_default();
             let new: Vec<i64> = tickets.iter().copied().filter(|n| !d.stalled_on.contains(n)).collect();
             d.stalled_on.extend(new);
         })?;
-        tell_lead(state, &d, reason, &tickets, who);
+        tell_lead(state, &d, &tickets, who);
         return Some(d);
     }
     // Already stalled: another ticket's step joins the ones that stall it.
@@ -314,7 +420,7 @@ fn stall(state: &AppState, d: &Delivery, reason: &str, tickets: Vec<i64>, who: O
             }
         })?;
         if !new.is_empty() {
-            tell_lead(state, &d, reason, &new, who);
+            tell_lead(state, &d, &new, who);
         }
         return Some(d);
     }
@@ -327,16 +433,17 @@ fn stall(state: &AppState, d: &Delivery, reason: &str, tickets: Vec<i64>, who: O
     let d = update(state, &d.repo, d.spec, |d| {
         d.resume_to = std::mem::replace(&mut d.state, "stalled".into());
         (d.stall_reason, d.stalled_at) = (reason.into(), crate::db::now());
+        d.stall_resets_at = resets_at.map(|t| t.to_rfc3339()).unwrap_or_default();
         d.stalled_on = tickets.clone();
         d.stall_ask = ask;
     })?;
-    tell_lead(state, &d, reason, &tickets, who);
+    tell_lead(state, &d, &tickets, who);
     Some(d)
 }
 
 /// A needs-action wake to the team's Lead that `d` stalled, naming the tickets and why: it can't resume it (only
 /// the user can), but it answers the question or tells the user. Not when the run that stalled it was the Lead's own.
-fn tell_lead(state: &AppState, d: &Delivery, reason: &str, tickets: &[i64], who: Option<&str>) {
+fn tell_lead(state: &AppState, d: &Delivery, tickets: &[i64], who: Option<&str>) {
     let Some(lead) = with_role(state, d, "lead") else { return };
     if who == Some(lead.id.as_str()) {
         return;
@@ -350,16 +457,19 @@ fn tell_lead(state: &AppState, d: &Delivery, reason: &str, tickets: &[i64], who:
         format!(" {name} ended its run asking: \"{}\"", a.question)
     });
     let text = format!(
-        "[Loft Delivery: {}] The Delivery stalled{at}: {}.{asked} Only the user can resume it (Needs you → Resume): answer what the agent asked if you can, and tell the user what the Delivery waits on.",
+        "[Loft Delivery: {}] The Delivery stalled{at}: {}.{asked}{resume} Answer what the agent asked if you can, and tell the user what the Delivery waits on.",
         subject(d),
-        stall_why(reason)
+        stall_why(&d.stall_reason, &d.stall_resets_at),
+        resume = lead_resume_hint(state, d).unwrap_or_else(|| " Only the user can resume it (Needs you → Resume).".into()),
     );
     crate::agents::needs_action_from_loft(state, &lead, &text);
 }
 
 /// The id of a stalled Delivery's Needs you item: a new stall is a new item, pushed again.
 pub(crate) fn stalled_item_id(d: &Delivery) -> String {
-    format!("stalled:{}:{}:{}", d.repo, d.spec, d.stalled_at)
+    // A brake that held the Lead back makes it a new item: pushed again, saying which brake.
+    let brake = if d.brake.is_empty() { "" } else { ":brake" };
+    format!("stalled:{}:{}:{}{brake}", d.repo, d.spec, d.stalled_at)
 }
 
 /// At start-up, before any run: runs and their queues live only in memory, so no agent is still working on
@@ -390,7 +500,7 @@ pub fn stall_lost_runs(state: &AppState) {
 /// One that only waits for its CI waits on Loft, which follows it again after a restart, and so does one
 /// waiting on an issue or an agent.
 fn lost_run(t: &DeliveryTicket) -> bool {
-    t.state == "started" && t.wait_for.is_empty() || t.state == "review" && !waiting_for_ci(t)
+    t.building() || t.state == "review" && !waiting_for_ci(t)
 }
 
 /// The call a stalled Delivery waited on for ticket #n came after all (say the user nudged the agent): it
@@ -416,7 +526,7 @@ pub fn record_ticket_waiting(state: &AppState, repo: &str, spec: i64, number: i6
         }
         let mut waiting = vec![];
         for w in waiting_on {
-            match w.rsplit_once('#').filter(|(r, _)| r.eq_ignore_ascii_case(&d.repo)).and_then(|(_, n)| n.parse::<i64>().ok()) {
+            match parse_blocker(&w).filter(|(r, _)| r.eq_ignore_ascii_case(&d.repo)).map(|(_, n)| n) {
                 Some(n) if d.ticket(n).is_some() => blocked_by.push(n),
                 _ => waiting.push(w),
             }
@@ -425,9 +535,46 @@ pub fn record_ticket_waiting(state: &AppState, repo: &str, spec: i64, number: i6
     });
 }
 
+/// Marks ticket #number of spec #spec's Delivery on `repo` a UI ticket (published with `ui`): its Designer reviews it.
+pub fn mark_ui(state: &AppState, repo: &str, spec: i64, number: i64) {
+    if state.db.get_delivery(repo, spec).ok().flatten().is_some_and(|d| d.ticket(number).is_some_and(|t| !t.ui)) {
+        update(state, repo, spec, |d| d.ticket_mut(number).into_iter().for_each(|t| t.ui = true));
+    }
+}
+
+/// Whether ticket `t` is a UI ticket: published with `ui`, labelled `ui` on its Loft issue (mirrored from GitHub
+/// for a GitHub ticket), or given a UI section by the spec's UI grill.
+pub(crate) fn is_ui(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> bool {
+    t.ui || d.design.as_ref().is_some_and(|g| g.tickets.contains(&t.number)) || loft_issue(state, d, Some(t)).is_some_and(|x| x.labels.iter().any(|l| l.eq_ignore_ascii_case("ui")))
+}
+
+/// Whether ticket `t` is a UI ticket whose branch has a DESIGN.md at its root: its Dev builds with it and the
+/// Designer reviews against it. Only on GitHub.
+async fn design_md(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> bool {
+    !d.local && is_ui(state, d, t) && crate::design_md::on_branch(state, &d.repo, &d.branch).await
+}
+
+/// The Loft issue of ticket `t` (with None, of the spec or the standalone ticket): its own in a plan kept in Loft,
+/// else the one mirroring its GitHub issue.
+fn loft_issue(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>) -> Option<crate::db::Task> {
+    if d.local {
+        return state.db.get_task(t.map_or(d.spec_id.as_str(), |t| t.id.as_str())).ok().flatten();
+    }
+    state.db.task_of_issue(&d.repo, t.map_or(d.spec, |t| t.number)).ok().flatten()
+}
+
 /// `owner/repo#n`: how a blocker outside the spec is named.
-fn blocker_name(repo: &str, n: i64) -> String {
+pub(crate) fn blocker_name(repo: &str, n: i64) -> String {
     format!("{repo}#{n}")
+}
+
+/// The repo and number of a blocker named `owner/repo#n` ([`blocker_name`]). None for anything else: the repo
+/// goes into a GitHub API path, so `..` as owner or repo, which would walk out of it, is refused, and so is a
+/// number that isn't positive.
+pub(crate) fn parse_blocker(s: &str) -> Option<(&str, i64)> {
+    let (repo, n) = s.trim().split_once('#')?;
+    plain_repo(repo).then_some(())?;
+    Some((repo, n.parse::<i64>().ok().filter(|n| *n > 0)?))
 }
 
 /// Issue #n of `repo` closed: no ticket waits on it any more. Wakes the Lead of a running Delivery that
@@ -475,7 +622,7 @@ async fn clear_closed_blockers(state: &AppState, repo: &str) {
     }
     for w in open {
         // The name was checked when it was stored, but it goes into an API path: check it again.
-        let Some((r, n)) = w.rsplit_once('#').and_then(|(r, n)| Some((r, n.parse::<i64>().ok()?))).filter(|(r, _)| plain_repo(r)) else {
+        let Some((r, n)) = parse_blocker(&w) else {
             tracing::warn!("delivery {repo}: {w} isn't a blocker name, left alone");
             continue;
         };
@@ -538,7 +685,7 @@ pub fn wait_loop(state: &AppState, ticket: (&str, i64), blocker: (&str, i64)) ->
         seen.push((r.clone(), n));
         for d in all.iter().filter(|d| d.repo.eq_ignore_ascii_case(&r)) {
             for t in d.tickets.iter().filter(|t| t.number == n && t.state != "closed") {
-                let outside = t.waiting_on.iter().filter_map(|w| w.rsplit_once('#').and_then(|(r, n)| Some((r.to_lowercase(), n.parse().ok()?))));
+                let outside = t.waiting_on.iter().filter_map(|w| parse_blocker(w)).map(|(r, n)| (r.to_lowercase(), n));
                 let inside = t.blocked_by.iter().map(|b| (r.clone(), *b));
                 for next in outside.chain(inside) {
                     let mut p = path.clone();
@@ -586,12 +733,12 @@ pub(crate) fn next_ticket(d: &Delivery) -> Option<&DeliveryTicket> {
 /// No ticket is being built, reviewed, waiting for its fix or waiting for the user: nothing will wake the
 /// Lead by closing. A ticket whose Dev reported waiting (`wait_ticket`) doesn't count: that Dev is free.
 fn none_working(d: &Delivery) -> bool {
-    d.tickets.iter().all(|t| !matches!(t.state.as_str(), "review" | "changes" | "closing" | "needs_human") && !(t.state == "started" && t.wait_for.is_empty()))
+    d.tickets.iter().all(|t| !matches!(t.state.as_str(), "review" | "changes" | "closing" | "needs_human") && !t.building())
 }
 
 /// Whether Dev `id` is building one of `d`'s tickets: started, and not waiting.
 fn building(d: &Delivery, id: &str) -> bool {
-    d.tickets.iter().any(|t| t.state == "started" && t.wait_for.is_empty() && builder_id(d, t) == id)
+    d.tickets.iter().any(|t| t.building() && builder_id(d, t) == id)
 }
 
 /// Whether Dev `id` can take a new ticket: it builds none and has at most one in review or waiting.
@@ -647,7 +794,7 @@ pub fn fresh_context_applies(state: &AppState, a: &crate::db::Agent) -> bool {
 
 /// What a Delivery delivers: "spec #40", "ticket #7" for a standalone ticket, or `spec "Title"` (`ticket
 /// "Title"`) kept in Loft.
-fn subject(d: &Delivery) -> String {
+pub(crate) fn subject(d: &Delivery) -> String {
     let what = if d.standalone { "ticket" } else { "spec" };
     if d.local {
         return format!("{what} \"{}\"", d.title);
@@ -705,7 +852,7 @@ pub(crate) fn repo_dir(state: &AppState, project: &str, repo: &str) -> Result<st
     }
     let root = crate::repos::project_dir(state, project).ok_or_else(|| format!("there's no folder {project} in the projects folder"))?;
     crate::repos::project_dir(state, &format!("{project}/{repo}"))
-        .filter(|dir| dir.starts_with(&root) && *dir != root && crate::repos::own_git_dir(dir))
+        .filter(|dir| crate::sys::within(dir, &root) && *dir != root && crate::repos::own_git_dir(dir))
         .ok_or_else(|| format!("`{repo}` isn't a git repo of its own inside {project}"))
 }
 
@@ -748,9 +895,27 @@ pub(crate) fn title_of(d: &Delivery, issue_title: Option<&str>) -> String {
     title.filter(|t| !t.trim().is_empty()).map_or_else(|| subject(d), str::to_string)
 }
 
-/// Why a Delivery stalled, mid-sentence.
-fn stall_why(reason: &str) -> &'static str {
+/// Why a Delivery stalled, mid-sentence. `resets_at` is when a usage limit frees (RFC 3339).
+fn stall_why(reason: &str, resets_at: &str) -> String {
+    if reason == "usage_limit" {
+        return match DateTime::parse_from_rfc3339(resets_at) {
+            Ok(t) => format!("the plan's usage limit was reached; it frees at {}", when(t.with_timezone(&Utc))),
+            Err(_) => "the plan's usage limit was reached".into(),
+        };
+    }
+    stall_why_fixed(reason).to_string()
+}
+
+/// A time for a stall's text: the hour on this Mac's clock, with the date when it isn't today.
+fn when(t: DateTime<Utc>) -> String {
+    let t = t.with_timezone(&chrono::Local);
+    let fmt = if t.date_naive() == chrono::Local::now().date_naive() { "%H:%M" } else { "%b %-d, %H:%M" };
+    t.format(fmt).to_string()
+}
+
+fn stall_why_fixed(reason: &str) -> &'static str {
     match reason {
+        "api_error" => "the Claude API failed (overloaded, 529 or a server error) while the run Loft woke for its step was working",
         "run_failed" => "the run Loft woke for its step failed",
         "restart" => "its run was lost when Loft restarted",
         "wait_gone" => "a ticket waited on an issue or agent that is gone (deleted, or Loft can no longer read it): tell its Dev what to do, then Resume",
@@ -792,7 +957,7 @@ fn list_of(items: &[String]) -> String {
 
 /// Why a Delivery stalled and what waits, for Needs you: names and titles only.
 pub(crate) fn stalled_reason(state: &AppState, d: &Delivery) -> String {
-    let why = stall_why(&d.stall_reason);
+    let why = stall_why(&d.stall_reason, &d.stall_resets_at);
     let why = format!("{}{}", why[..1].to_uppercase(), &why[1..]);
     // Every ticket in flight, with the agent on it.
     let in_flight: Vec<&DeliveryTicket> = d.tickets.iter().filter(|t| matches!(t.state.as_str(), "started" | "review" | "closing")).collect();
@@ -815,7 +980,7 @@ pub(crate) fn stalled_reason(state: &AppState, d: &Delivery) -> String {
 }
 
 /// "spec PR", or "PR" for a standalone ticket.
-fn pr_name(d: &Delivery) -> &'static str {
+pub(crate) fn pr_name(d: &Delivery) -> &'static str {
     if d.standalone { "PR" } else { "spec PR" }
 }
 
@@ -825,7 +990,7 @@ fn final_tag(d: &Delivery) -> String {
 }
 
 /// "spec branch", or "ticket branch" for a standalone ticket.
-fn branch_name(d: &Delivery) -> &'static str {
+pub(crate) fn branch_name(d: &Delivery) -> &'static str {
     if d.standalone { "ticket branch" } else { "spec branch" }
 }
 
@@ -857,7 +1022,7 @@ fn one_push(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>) -> Strin
 }
 
 /// The Dev role brief, sent with the wake that hands a ticket to the Dev.
-fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> String {
+pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> String {
     let repo = &d.repo;
     let whose = if d.standalone { "ticket" } else { "spec" };
     let pr = d.pr.map(|pr| format!(" Open no PR: the {} https://github.com/{repo}/pull/{pr} is the {whose}'s only one.", pr_name(d))).unwrap_or_default();
@@ -874,7 +1039,7 @@ fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> String {
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. You are the Dev on this Delivery: build ticket {ticket}.\n\
          - Read the ticket{spec} first, and build only what the ticket asks.\n\
-         - {work}\n\
+         {design}{design_md}- {work}\n\
          - {push}\n\
          - One or more commits, each message ending with `{refs}`.\n\
          - {own}\n\
@@ -882,6 +1047,12 @@ fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> String {
          - If the ticket can't go on until another issue closes or another agent answers, commit what you have, without pushing it, and call `mcp__loft__wait_ticket` with {arg}, what it waits on and why, then end your run. Never end your run mid-ticket without `submit_ticket` or `wait_ticket`: Loft would report the Delivery as stalled. Loft wakes you on the ticket when that issue closes or that agent messages you.",
         about = subject(d),
         ticket = ticket_ref(d, t),
+        design = crate::design::brief_line(d, t.number, "build its screens from").map(|l| format!("- {l}\n")).unwrap_or_default(),
+        design_md = if design_md(state, d, t).await {
+            format!("- This project's look is in `DESIGN.md` at the root of the {}: read it and build the ticket's screens with its tokens and components, by their names, without inventing values it doesn't have. Change the file only when the ticket asks for it.\n", branch_name(d))
+        } else {
+            String::new()
+        },
         refs = refs(d, t),
         arg = ticket_arg(d, t),
         own = own_rules("build and check the work"),
@@ -913,6 +1084,20 @@ fn builder(state: &AppState, d: &Delivery, fallback: &str) -> Option<crate::db::
     dev.or_else(planner).cloned()
 }
 
+/// The UI grill running on `d`'s spec, or on one of its tickets, or on its standalone ticket (`grill::ui_grill_on`), with
+/// the agent running it: Start delivery waits for it. As `(agent id, name)`.
+fn ui_grill(state: &AppState, d: &Delivery) -> Option<(String, String)> {
+    let s = if d.local { crate::grill::ui_grill_on(state, "", 0, &d.spec_id) } else { crate::grill::ui_grill_on(state, &d.repo, d.spec, "") }?;
+    let name = state.db.get_agent(&s.agent_id).ok().flatten().map_or_else(|| "the Designer".to_string(), |a| a.name);
+    Some((s.agent_id, name))
+}
+
+/// Why `d` can't start yet: its spec's UI grill is still running.
+fn ui_grill_refusal(state: &AppState, d: &Delivery) -> Option<String> {
+    let (_, name) = ui_grill(state, d)?;
+    Some(format!("The Delivery didn't start: the UI grill of {} is still running with {name}. Start it once that grill ends, or stop the grill first.", subject(d)))
+}
+
 /// What Start delivery did: the ticket and the agent building it, and whether it had already started.
 pub struct Started {
     pub ticket: i64,
@@ -929,6 +1114,9 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str) -> R
     let agent = builder(state, &d, fallback).ok_or_else(|| format!("Nobody can build the tickets: {} has no Dev, and the agent that planned it is gone or doesn't work in it.", d.project.trim()))?;
     if d.state != "planned" {
         return Ok(Started { ticket: d.current.unwrap_or_default(), agent, already: true });
+    }
+    if let Some(why) = ui_grill_refusal(state, &d) {
+        return Err(why);
     }
     let d = if d.local && d.base.is_empty() && d.bases.is_empty() {
         let repos = repos_of(&d);
@@ -1012,7 +1200,7 @@ fn lead_brief(state: &AppState, d: &Delivery, why: &str) -> String {
         .map(|a| {
             let mine = d.tickets.iter().filter(|t| t.agent == a.id);
             // A ticket whose Dev reported waiting (`wait_ticket`) isn't work: that Dev is free.
-            let working = |t: &&DeliveryTicket| matches!(t.state.as_str(), "review" | "changes" | "closing" | "needs_human") || t.state == "started" && t.wait_for.is_empty();
+            let working = |t: &&DeliveryTicket| matches!(t.state.as_str(), "review" | "changes" | "closing" | "needs_human") || t.building();
             let on: Vec<String> = mine.clone().filter(working).map(|t| format!("{} ({})", tag(d, t), t.state)).collect();
             let waits: Vec<String> = mine.filter(|t| t.state == "started" && !t.wait_for.is_empty()).map(|t| format!("{} {}", tag(d, t), waiting_text(state, d, t))).collect();
             let free = if waits.is_empty() { "free".to_string() } else { format!("free ({})", waits.join(", ")) };
@@ -1128,7 +1316,7 @@ async fn assign(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
             crate::agents::fyi_from_agent(state, me, old, &format!("{name} is now with {}: the Lead moved it. Don't submit it; your commits stay on the spec branch.", dev.name));
         }
         let step = Step::Build { ticket: n, round: t.rounds };
-        let mut brief = dev_brief(state, &d, t);
+        let mut brief = dev_brief(state, &d, t).await;
         let notes = t.notes.trim();
         if t.rounds > 0 && !notes.is_empty() {
             brief.push_str(&format!("\n\nRound {} of changes was asked:\n\n{notes}", t.rounds));
@@ -1224,7 +1412,7 @@ async fn begin(state: &AppState, d: &Delivery, n: i64, agent: &crate::db::Agent)
     .ok_or("The Delivery record couldn't be saved.")?;
     let t = d.ticket(n).ok_or("The ticket left the Delivery record.")?;
     let step = Step::Build { ticket: n, round: t.rounds };
-    crate::agents::wake_on_ticket(state, &agent.id, &ticket_key(&d, Some(n)), true, dev_brief(state, &d, t), wake_for(&d, step));
+    crate::agents::wake_on_ticket(state, &agent.id, &ticket_key(&d, Some(n)), true, dev_brief(state, &d, t).await, wake_for(&d, step));
     Ok(())
 }
 
@@ -1259,7 +1447,7 @@ async fn advance(state: &AppState, repo: &str, spec: i64) -> String {
         wake_lead(state, &d, &lead, &format!("Ready to hand out now: {}.", ready.join(", ")));
         return format!("{out}\nReady: {}. {} hands them out.", ready.join(", "), lead.name);
     }
-    if !out.is_empty() || d.tickets.iter().any(|t| t.state == "started" && t.wait_for.is_empty()) {
+    if !out.is_empty() || d.tickets.iter().any(DeliveryTicket::building) {
         return out;
     }
     if let Some(t) = d.tickets.iter().find(|t| t.state == "needs_human") {
@@ -1356,9 +1544,9 @@ fn short(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
 }
 
-/// The ticket reviewers' role briefs (QA, Security and, when the project turns it on, the Code reviewer), sent
-/// with the wake that asks for a ticket's review.
-fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, role: &str) -> String {
+/// The ticket reviewers' role briefs (QA, Security, the Designer on UI tickets and, when the project turns it on,
+/// the Code reviewer), sent with the wake that asks for a ticket's review.
+pub(crate) async fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, role: &str) -> String {
     let repo = &d.repo;
     let commits = t.commits.iter().map(|c| format!("`{}`", short(c))).collect::<Vec<_>>().join(", ");
     let pr = d.pr.map(|pr| format!(" ({} https://github.com/{repo}/pull/{pr})", pr_name(d))).unwrap_or_default();
@@ -1367,12 +1555,13 @@ fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, role: &str) 
     let (who, job) = match role {
         "qa" => ("QA", "Test that they deliver the ticket's acceptance criteria: run the tests and try the behaviour the ticket changes."),
         "code_reviewer" => ("Code reviewer", "Review the code: correctness, edge cases, and whether it fits the code around it. You still review the whole spec PR once every ticket is closed."),
+        "designer" => ("Designer", "This is a UI ticket: run the app on the branch (a web server on your own ports, or your own Simulator), screenshot each screen and state the ticket changes, and compare them with the ticket, its `## UI` section and the spec mockups when the UI grill left them: layout, states, copy and the components reused. Keep the screenshots in your workspace, never in the repo, and say in your notes what differs and where."),
         _ => ("Security", "Check them for security problems an attacker could really use, tracing each input to where it's used. No speculative findings."),
     };
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. You are {who} on this Delivery: review ticket {ticket}, submitted as {commits} on the {bname} `{branch}`{place}{pr}.\n\
          - Pull the branch and read the ticket and only these commits. {job}\n\
-         - Don't fix the work yourself: say what's wrong and the Dev fixes it.\n\
+         {design}{design_md}- Don't fix the work yourself: say what's wrong and the Dev fixes it.\n\
          - {own}\n\
          - When you're done, call `mcp__loft__review_ticket` with {arg}, `verdict` \"pass\" or \"changes\", and `notes`: what you checked and, for changes, each problem and how to see it. Loft posts it {posted}.",
         about = subject(d),
@@ -1380,9 +1569,16 @@ fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, role: &str) 
         ticket = ticket_ref(d, t),
         arg = ticket_arg(d, t),
         branch = d.branch,
+        design = crate::design::brief_line(d, t.number, "check the built screens against").map(|l| format!("- {l}\n")).unwrap_or_default(),
+        design_md = if role == "designer" && design_md(state, d, t).await {
+            format!("- `DESIGN.md` at the root of the {} is this project's look: in your notes, also point out what in the built UI differs from it (a color, type, spacing, radius or component that isn't the file's), and never change the file.\n", branch_name(d))
+        } else {
+            String::new()
+        },
         own = own_rules(match role {
             "qa" => "test it",
             "code_reviewer" => "review code",
+            "designer" => "run the app and screenshot it",
             _ => "check its security",
         }),
     )
@@ -1399,7 +1595,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["ticket", "dev"] }
     }), json!({
         "name": "submit_ticket",
-        "description": "As the Dev on a Delivery: hand in the ticket Loft gave you once its commits are pushed to the spec branch and your local tests pass. Don't wait for the CI: Loft follows it. Loft wakes the project's ticket reviewers (its QA and Security, unless its Project settings say otherwise) to review them, hands you the next unblocked ticket meanwhile, and closes the ticket when they pass and, unless the project's CI mode is `at the end`, the CI is green. On changes or a red CI, Loft wakes you with their notes or the failure's log, after you submit the ticket you're building: fix with new commits and submit again. Fixes asked for in the final Code Review are submitted with the spec PR's number.",
+        "description": "As the Dev on a Delivery: hand in the ticket Loft gave you once its commits are pushed to the spec branch and your local tests pass. Don't wait for the CI: Loft follows it. Loft wakes the project's ticket reviewers (its QA, its Security and, on a UI ticket, its Designer, unless its Project settings say otherwise) to review them, hands you the next unblocked ticket meanwhile, and closes the ticket when they pass and, unless the project's CI mode is `at the end`, the CI is green. On changes or a red CI, Loft wakes you with their notes or the failure's log, after you submit the ticket you're building: fix with new commits and submit again. Fixes asked for in the final Code Review are submitted with the spec PR's number.",
         "inputSchema": { "type": "object", "properties": {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number, or its Loft issue id in a plan kept in Loft; for final Code Review fixes, the spec PR's number, or the spec's Loft issue id." },
             "commits": { "type": "array", "items": { "type": "string" }, "description": "The SHAs of all the ticket's commits, oldest first." }
@@ -1414,13 +1610,262 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["number", "on", "reason"] }
     }), json!({
         "name": "review_ticket",
-        "description": "As QA or Security on a Delivery, or the Code reviewer when the project has it review each ticket: give your verdict on the ticket Loft asked you to review. As the Code reviewer: give your verdict on the whole spec PR, once every ticket is closed. Loft posts it on the spec PR as a comment with your notes and, for a ticket, a `qa-passed`, `security:passed`, `code-review:passed` or `changes-requested` label. On changes it wakes the Dev with your notes. When every reviewer passed a ticket and its CI is green, Loft closes it; when the Code reviewer passes the spec PR, Loft marks it ready to merge.",
+        "description": "As QA, Security or the Designer (on UI tickets) on a Delivery, or the Code reviewer when the project has it review each ticket: give your verdict on the ticket Loft asked you to review. As the Code reviewer: give your verdict on the whole spec PR, once every ticket is closed. Loft posts it on the spec PR as a comment with your notes and, for a ticket, a `qa-passed`, `security:passed`, `design:passed`, `code-review:passed` or `changes-requested` label. On changes it wakes the Dev with your notes. When every reviewer passed a ticket and its CI is green, Loft closes it; when the Code reviewer passes the spec PR, Loft marks it ready to merge.",
         "inputSchema": { "type": "object", "properties": {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number, or its Loft issue id in a plan kept in Loft; for the Code reviewer, the spec PR's number, or the spec's Loft issue id." },
             "verdict": { "type": "string", "enum": ["pass", "changes"], "description": "\"changes\" for any finding; \"pass\" only when nothing is left to fix." },
             "notes": { "type": "string", "description": "What you checked; for changes, each problem and how to see it." }
         }, "required": ["number", "verdict", "notes"] }
     })]
+}
+
+/// The Delivery tools only the Lead of a project with the option "the Lead can start and resume Deliveries"
+/// on gets (ADR 0006): they stay off the list of everyone else.
+pub fn lead_mcp_tools() -> Vec<Value> {
+    vec![json!({
+        "name": "start_delivery",
+        "description": "As the Lead, where the project's option \"The Lead can start and resume Deliveries\" is on: start the Delivery of a spec or standalone ticket already published, like Start delivery does. Refused, with the reason, when you aren't the project's Lead, the Delivery already started, the spec has no tickets, a ticket isn't labelled ready-for-agent, none is ready, or the project already runs its maximum of Deliveries (it lists them).",
+        "inputSchema": { "type": "object", "properties": {
+            "ticket": { "type": ["integer", "string"], "description": "The spec's (or standalone ticket's) GitHub issue number, or its Loft issue id." },
+            "reason": { "type": "string", "description": "Why you start it now: it goes in the spec's thread." }
+        }, "required": ["ticket"] }
+    }), json!({
+        "name": "resume_delivery",
+        "description": "As the Lead, where the project's option \"The Lead can start and resume Deliveries\" is on: resume a Delivery that stalled for a transient reason (usage limit, once it frees; API error; a failed or lost run; a run that ended without a question). Does what Resume does. Refused, with the reason, for a paused Delivery, anything that waits on the user, a stall that needs someone to fix something, and a usage limit that hasn't freed yet.",
+        "inputSchema": { "type": "object", "properties": {
+            "ticket": { "type": ["integer", "string"], "description": "The spec's (or standalone ticket's) GitHub issue number, or its Loft issue id in a plan kept in Loft." }
+        }, "required": ["ticket"] }
+    })]
+}
+
+/// Whether `me` is the Lead of a project whose option lets the Lead start and resume Deliveries.
+pub fn lead_has_tools(state: &AppState, me: &crate::db::Agent) -> bool {
+    me.role == "lead"
+        && std::iter::once(me.project.trim()).chain(me.projects.iter().map(|p| p.trim())).any(|p| !p.is_empty() && crate::lead_delivery::options(state, p).enabled)
+}
+
+/// Whether the Lead may resume stalled `d` at `now`, or why not, and from when for a usage limit.
+#[derive(Debug, PartialEq)]
+enum LeadResume {
+    Now,
+    After(DateTime<Utc>),
+    Never(String),
+}
+
+fn lead_resume_verdict(d: &Delivery, now: DateTime<Utc>) -> LeadResume {
+    let what = subject(d);
+    let never = |why: String| LeadResume::Never(format!("{what} {why}"));
+    if d.state == "paused" {
+        return never("is paused: the user paused it, and only the user resumes it.".into());
+    }
+    if waits_for_user(d) {
+        return never("waits for the user (too many rounds of changes): only the user resumes it.".into());
+    }
+    if d.state != "stalled" {
+        return LeadResume::Never(not_resumable(d));
+    }
+    if d.stall_ask.is_some() {
+        return never("stalled because an agent ended its run asking the user a question: only the user resumes it, after answering.".into());
+    }
+    match d.stall_reason.as_str() {
+        "usage_limit" => match DateTime::parse_from_rfc3339(&d.stall_resets_at) {
+            Ok(t) if t.with_timezone(&Utc) > now => LeadResume::After(t.with_timezone(&Utc)),
+            Ok(_) => LeadResume::Now,
+            Err(_) => never("stalled on the usage limit, and Loft doesn't know when it frees: only the user resumes it.".into()),
+        },
+        "api_error" | "run_failed" | "restart" => LeadResume::Now,
+        "no_call" => LeadResume::Now,
+        other => never(format!("stalled because {}: only the user resumes it.", stall_why_fixed(other))),
+    }
+}
+
+/// What the stall wake tells the Lead about resuming `d`: when the project's option is on, whether it can and from when.
+fn lead_resume_hint(state: &AppState, d: &Delivery) -> Option<String> {
+    if !crate::lead_delivery::options(state, d.project.trim()).enabled {
+        return None;
+    }
+    let arg = if d.local { format!("\"{}\"", d.spec_id) } else { d.spec.to_string() };
+    Some(match lead_resume_verdict(d, Utc::now()) {
+        LeadResume::Now => format!(" You can resume it now: call `mcp__loft__resume_delivery` with ticket {arg}."),
+        LeadResume::After(t) => format!(" You can resume it from {}: call `mcp__loft__resume_delivery` with ticket {arg} then, not before.", when(t)),
+        LeadResume::Never(why) => format!(" You can't resume it: {why}"),
+    })
+}
+
+/// The Lead's resumes of `d` in the last hour and the last day before `now`.
+fn lead_resume_counts(d: &Delivery, now: DateTime<Utc>) -> (u32, u32) {
+    let ages: Vec<chrono::Duration> = d.lead_resumes.iter().filter_map(|r| DateTime::parse_from_rfc3339(&r.at).ok()).map(|t| now - t.with_timezone(&Utc)).collect();
+    let within = |w: chrono::Duration| ages.iter().filter(|a| **a < w).count() as u32;
+    (within(chrono::Duration::hours(1)), within(chrono::Duration::days(1)))
+}
+
+/// How soon after a Lead's resume the same stall counts as the resume not working.
+const REPEAT_STALL_MINUTES: i64 = 10;
+
+/// The brake that holds the Lead's resume of stalled `d` back at `now` (ADR 0006), or None: the hour's or the day's
+/// resumes used up, or the Delivery stopped again for the same reason within 10 minutes of the Lead's last resume.
+fn resume_brake(d: &Delivery, opts: &crate::lead_delivery::Options, now: DateTime<Utc>) -> Option<String> {
+    let (hour, day) = lead_resume_counts(d, now);
+    if hour >= opts.resumes_per_hour {
+        return Some(format!("the Lead already resumed it {hour} time(s) in the last hour (the project allows {})", opts.resumes_per_hour));
+    }
+    if day >= opts.resumes_per_day {
+        return Some(format!("the Lead already resumed it {day} time(s) in the last day (the project allows {})", opts.resumes_per_day));
+    }
+    let at = |s: &str| DateTime::parse_from_rfc3339(s).ok().map(|t| t.with_timezone(&Utc));
+    let last = d.lead_resumes.iter().filter_map(|r| at(&r.at).map(|t| (t, r))).max_by_key(|(t, _)| *t)?;
+    let stalled = at(&d.stalled_at)?;
+    let gap = stalled - last.0;
+    (last.1.reason == d.stall_reason && gap >= chrono::Duration::zero() && gap <= chrono::Duration::minutes(REPEAT_STALL_MINUTES))
+        .then(|| format!("it stopped again for the same reason ({}) {} minute(s) after the Lead's resume, so resuming again would loop", d.stall_reason, gap.num_minutes()))
+}
+
+/// `resume_delivery`: the Lead resumes a Delivery stalled for a transient reason.
+pub(crate) async fn resume_by_lead(state: &AppState, me: &crate::db::Agent, args: &Value, now: DateTime<Utc>) -> Result<String, String> {
+    if me.role != "lead" {
+        return Err("Only the team's Lead resumes a Delivery this way.".into());
+    }
+    let want = number_of(&args["ticket"]).ok_or("ticket is required: the spec's GitHub issue number or its Loft issue id")?;
+    let mine = |d: &Delivery| me.project.trim() == d.project.trim() || me.has_project(&d.project);
+    let mut found: Vec<Delivery> = state
+        .db
+        .all_deliveries()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|d| mine(d) && match &want {
+            TicketNumber::GitHub(n) => !d.local && d.spec == *n,
+            TicketNumber::Loft(id) => d.local && d.spec_id == *id,
+        })
+        .collect();
+    if found.len() > 1 {
+        return Err("That number is on more than one of your projects' Deliveries: name it by its Loft issue id.".into());
+    }
+    let d = found.pop().ok_or("That isn't the spec or standalone ticket of a Delivery on your team.")?;
+    if d.project.trim().is_empty() {
+        return Err("That Delivery has no project (it started before Deliveries had one), so Loft can't tell whose team it is.".into());
+    }
+    // Checked again on every call: turning the option off refuses the next call at once.
+    if !crate::lead_delivery::options(state, d.project.trim()).enabled {
+        return Err(format!("The Lead can't resume Deliveries in {}: the project's option \"The Lead can start and resume Deliveries\" is off.", d.project.trim()));
+    }
+    match lead_resume_verdict(&d, now) {
+        LeadResume::Now => {}
+        LeadResume::After(t) => return Err(format!("{} stalled on the plan's usage limit, which frees at {}: resume it then, not before.", subject(&d), when(t))),
+        LeadResume::Never(why) => return Err(why),
+    }
+    let opts = crate::lead_delivery::options(state, d.project.trim());
+    if let Some(brake) = resume_brake(&d, &opts, now) {
+        // The Delivery stays stalled; the user is told which brake held it (Needs you item, push) and the thread says so.
+        if d.brake != brake {
+            update(state, &d.repo, d.spec, |d| d.brake = brake.clone());
+            if let Some(t) = delivery_task(state, &d) {
+                let text = format!("Resume by {} (Lead) refused at {}: {brake}. The Delivery stays stalled ({}) for the user to resume.", me.name, now.with_timezone(&chrono::Local).format("%b %-d, %H:%M"), d.stall_reason);
+                crate::tasks::log_status(state, &t, &me.id, &text);
+            }
+        }
+        return Err(format!("{} stays stalled: {brake}. Only the user resumes it now (Needs you → Resume); Loft told them.", subject(&d)));
+    }
+    let (reason, why) = (d.stall_reason.clone(), stall_why(&d.stall_reason, &d.stall_resets_at));
+    let line = resume(state, &d.repo, d.spec).await?;
+    let kept = |r: &&crate::db::LeadResumed| DateTime::parse_from_rfc3339(&r.at).is_ok_and(|t| now - t.with_timezone(&Utc) < chrono::Duration::days(1));
+    let done = update(state, &d.repo, d.spec, |d| {
+        d.lead_resumes = d.lead_resumes.iter().filter(kept).cloned().chain([crate::db::LeadResumed { at: now.to_rfc3339(), reason: reason.clone() }]).collect();
+    });
+    if let Some(t) = delivery_task(state, &d) {
+        let (hour, day) = done.as_ref().map_or((1, 1), |d| lead_resume_counts(d, now));
+        let text = format!(
+            "Resumed by {} (Lead) at {}: the Delivery had stalled ({reason}) because {why}. Lead resumes on it: {hour} in the last hour, {day} in the last day.",
+            me.name,
+            now.with_timezone(&chrono::Local).format("%b %-d, %H:%M")
+        );
+        crate::tasks::log_status(state, &t, &me.id, &text);
+    }
+    Ok(line)
+}
+
+/// `start_delivery`: the Lead starts the Delivery of a spec or standalone ticket, as the button does, after the
+/// option and the rules of ADR 0006: its project's Lead, not started yet, tickets all `ready-for-agent` with one
+/// ready, and fewer Deliveries running than the project allows. Each start is a line in the thread.
+async fn start_by_lead(state: &AppState, me: &crate::db::Agent, args: &Value, now: DateTime<Utc>) -> Result<String, String> {
+    if me.role != "lead" {
+        return Err("Only the team's Lead starts a Delivery this way.".into());
+    }
+    let want = number_of(&args["ticket"]).ok_or("ticket is required: the spec's GitHub issue number or its Loft issue id")?;
+    let mine = |project: &str| !project.trim().is_empty() && (me.project.trim() == project.trim() || me.has_project(project));
+    let mut found: Vec<crate::db::Task> = match &want {
+        TicketNumber::GitHub(n) => state.db.list_tasks().map_err(|e| e.to_string())?.into_iter().filter(|t| mine(&t.project) && t.github.as_ref().is_some_and(|g| g.number == *n)).collect(),
+        TicketNumber::Loft(id) => state.db.get_task(id).map_err(|e| e.to_string())?.into_iter().filter(|t| mine(&t.project)).collect(),
+    };
+    if found.len() > 1 {
+        return Err("That number is on more than one of your projects' issues: name it by its Loft issue id.".into());
+    }
+    let t = found.pop().ok_or("That isn't a spec or ticket of a project you lead.")?;
+    let project = t.project.trim().to_string();
+    // Checked again on every call: turning the option off refuses the next call at once.
+    let opts = crate::lead_delivery::options(state, &project);
+    if !opts.enabled {
+        return Err(format!("The Lead can't start Deliveries in {project}: the project's option \"The Lead can start and resume Deliveries\" is off."));
+    }
+    let is_spec = t.labels.iter().any(|l| l.eq_ignore_ascii_case("spec"));
+    let existing = match &t.github {
+        Some(g) if local_of_issue(state, &t.id).is_none() => state.db.get_delivery(&g.repo, g.number).map_err(|e| e.to_string())?,
+        _ => local_of_issue(state, &t.id),
+    };
+    if let Some(d) = existing.as_ref().filter(|d| d.state != "planned") {
+        return Err(format!("{} already started: it is {}. Nothing to start.", subject(d), d.state));
+    }
+    let not_ready = |titles: Vec<String>| format!("{} {} aren't labelled `ready-for-agent`: only a spec whose tickets all are can start.", if is_spec { "Tickets" } else { "Ticket" }, titles.join(", "));
+    if !is_spec {
+        if !t.labels.iter().any(|l| l == "ready-for-agent") {
+            return Err(not_ready(vec![format!("\"{}\"", t.title)]));
+        }
+    } else if let Some(d) = existing.as_ref().filter(|d| d.local) {
+        let open: Vec<&DeliveryTicket> = d.tickets.iter().filter(|k| k.state == "open").collect();
+        if open.is_empty() {
+            return Err(format!("{} has no tickets to deliver: publish its tickets first.", subject(d)));
+        }
+        let off: Vec<String> = open.iter().filter(|k| !state.db.get_task(&k.id).ok().flatten().is_some_and(|x| x.labels.iter().any(|l| l == "ready-for-agent"))).map(|k| format!("\"{}\"", k.title)).collect();
+        if !off.is_empty() {
+            return Err(not_ready(off));
+        }
+    } else if let Some(g) = t.github.as_ref().filter(|_| is_spec) {
+        let subs = crate::github::get(state, &format!("/repos/{}/issues/{}/sub_issues?per_page=100", g.repo, g.number)).await.map_err(|e| format!("Couldn't read spec #{} on {}: {e}", g.number, g.repo))?;
+        let open: Vec<&Value> = subs.as_array().into_iter().flatten().filter(|x| x.get("pull_request").is_none() && x["state"] == "open").collect();
+        if open.is_empty() {
+            return Err(format!("Spec #{} has no open tickets: publish its tickets first.", g.number));
+        }
+        let off: Vec<String> = open.iter().filter(|x| !x["labels"].as_array().into_iter().flatten().any(|l| l["name"] == "ready-for-agent")).map(|x| format!("#{}", x["number"])).collect();
+        if !off.is_empty() {
+            return Err(not_ready(off));
+        }
+    }
+    // A stalled Delivery counts: the Lead can resume it, and a usage limit stalls them all at once.
+    let running: Vec<String> = state
+        .db
+        .all_deliveries()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .filter(|d| d.project.trim() == project && matches!(d.state.as_str(), "running" | "final_review" | "final_fixes" | "stalled"))
+        .map(subject)
+        .collect();
+    if running.len() as u32 >= opts.running_deliveries {
+        return Err(format!("{project} already runs {} of {} Deliveries at once: {}. Start this one when one of them is done.", running.len(), opts.running_deliveries, running.join(", ")));
+    }
+    let started = start_from_issue(State(state.clone()), Path(t.id.clone())).await.map_err(|e| e.1)?.0;
+    let why = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()).unwrap_or("the Lead judged it ready");
+    let what = if is_spec { "spec" } else { "ticket" };
+    let text = format!("Delivery started by {} (Lead) at {}: {why}.", me.name, now.with_timezone(&chrono::Local).format("%b %-d, %H:%M"));
+    crate::tasks::log_status(state, &t, &me.id, &text);
+    let agent = started["agent_name"].as_str().unwrap_or("the team");
+    Ok(format!("Started the Delivery of {what} \"{}\": {agent} has its first step.", t.title))
+}
+
+/// The Loft issue of `d`'s spec (or standalone ticket): the one whose thread shows what the Lead did.
+pub(crate) fn delivery_task(state: &AppState, d: &Delivery) -> Option<crate::db::Task> {
+    if d.local {
+        return state.db.get_task(&d.spec_id).ok().flatten();
+    }
+    state.db.task_of_issue(&d.repo, d.spec).ok().flatten()
 }
 
 /// Handle the Delivery tools. None when `name` isn't one of them.
@@ -1430,6 +1875,8 @@ pub async fn mcp_call(state: &AppState, me: &crate::db::Agent, name: &str, args:
         "submit_ticket" => Some(submit(state, me, args).await),
         "wait_ticket" => Some(wait(state, me, args).await),
         "review_ticket" => Some(review(state, me, args).await),
+        "start_delivery" => Some(start_by_lead(state, me, args, Utc::now()).await),
+        "resume_delivery" => Some(resume_by_lead(state, me, args, Utc::now()).await),
         _ => None,
     }
 }
@@ -1589,7 +2036,13 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     }
     refuse_behind(state, &d).await?;
     refuse_unpushed(state, &d, &commits).await?;
-    let reviewers: Vec<(&str, crate::db::Agent)> = crate::project_settings::ticket_reviewers(state, &d.project).into_iter().filter_map(|r| with_role(state, &d, r).map(|a| (r, a))).collect();
+    // The Designer reviews only UI tickets.
+    let ui = is_ui(state, &d, t);
+    let reviewers: Vec<(&str, crate::db::Agent)> = crate::project_settings::ticket_reviewers(state, &d.project)
+        .into_iter()
+        .filter(|r| *r != "designer" || ui)
+        .filter_map(|r| with_role(state, &d, r).map(|a| (r, a)))
+        .collect();
     // A plan kept in Loft has no GitHub CI to follow, and with the CI mode `at the end` it's followed once the PR is ready.
     let ci = ci_per_ticket(state, &d);
     let d = unstalled(state, d, n);
@@ -1627,7 +2080,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let t = d.ticket(n).expect("just saved");
     for (role, a) in &reviewers {
         let step = Step::Review { ticket: n, role: role.to_string(), round: t.rounds };
-        crate::agents::wake_on_ticket(state, &a.id, &ticket_key(&d, Some(n)), false, review_brief(state, &d, t, role), wake_for(&d, step));
+        crate::agents::wake_on_ticket(state, &a.id, &ticket_key(&d, Some(n)), false, review_brief(state, &d, t, role).await, wake_for(&d, step));
     }
     let names = reviewers.iter().map(|(r, a)| format!("{} ({})", a.name, crate::planning::role_label(r))).collect::<Vec<_>>().join(" and ");
     let (and_ci, fails, green) = if ci { (", and Loft follows its CI", " or the CI fails", " and the CI is green") } else { ("", "", "") };
@@ -1909,6 +2362,7 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let (head, label_tag) = match (verdict, role) {
         ("pass", "qa") => (format!("**{label}** ({}) passed ticket {name} at `{sha}`.", me.name), "qa-passed"),
         ("pass", "code_reviewer") => (format!("**{label}** ({}) passed ticket {name} at `{sha}`.", me.name), "code-review:passed"),
+        ("pass", "designer") => (format!("**{label}** ({}) passed ticket {name} at `{sha}`.", me.name), "design:passed"),
         ("pass", _) => (format!("**{label}** ({}) passed ticket {name} at `{sha}`.", me.name), "security:passed"),
         _ => (format!("**{label}** ({}) asks for changes on ticket {name} at `{sha}`.", me.name), "changes-requested"),
     };
@@ -1990,6 +2444,7 @@ async fn label_issue(state: &AppState, slug: &str, n: i64, name: &str) -> Result
         "qa-passed" => ("0e8a16", "QA passed a ticket"),
         "security:passed" => ("1d76db", "Security passed a ticket"),
         "code-review:passed" => ("5319e7", "The Code reviewer passed a ticket"),
+        "design:passed" => ("c5def5", "The Designer passed a UI ticket"),
         "changes-requested" => ("d93f0b", "A reviewer asked for changes"),
         _ => ("b60205", "Stuck: needs the user"),
     };
@@ -2024,7 +2479,7 @@ async fn needs_human(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>,
         None => (d.pr.unwrap_or(d.spec), d.spec),
     };
     let labelled = label_issue(state, &d.repo, labelled, "needs-human").await.err().map(|e| format!(" (and {e})")).unwrap_or_default();
-    let mut task = state.db.list_tasks().unwrap_or_default().into_iter().find(|x| x.github.as_ref().is_some_and(|g| g.repo.eq_ignore_ascii_case(&d.repo) && g.number == issue));
+    let mut task = state.db.task_of_issue(&d.repo, issue).ok().flatten();
     if task.is_none() {
         // Not mirrored yet: bring it in now, so it reaches Needs you without waiting for the next poll.
         if let Ok(i) = crate::github::get(state, &format!("/repos/{}/issues/{issue}", d.repo)).await {
@@ -2165,6 +2620,11 @@ fn past_grace(since: &str, grace: i64) -> bool {
     chrono::DateTime::parse_from_rfc3339(since).map_or(true, |t| chrono::Utc::now().signed_duration_since(t) > chrono::Duration::minutes(grace))
 }
 
+/// The latest `submitted_at` of `tickets` (RFC 3339 sorts as text), or nothing.
+fn newest_submit<'a>(tickets: &[&'a DeliveryTicket]) -> &'a str {
+    tickets.iter().map(|t| t.submitted_at.as_str()).max().unwrap_or_default()
+}
+
 /// Whether ticket `t` is submitted and waits for its CI.
 pub(crate) fn waits_for_ci(t: &DeliveryTicket) -> bool {
     t.state == "review" && t.verdicts.get("ci").is_some_and(|v| v == "pending")
@@ -2242,8 +2702,11 @@ async fn follow_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
     }
     let err = |e: anyhow::Error| e.to_string();
     let head = branch_head(state, d).await?;
+    let seen = head_seen(state, d, &head)?;
     // The CI first: which tickets the commit includes only matters once it's done.
-    let since = waiting.iter().map(|t| t.submitted_at.as_str()).max().unwrap_or_default();
+    // The oldest submit (#20): a newer submit never delays a ticket that waited longer; each ticket's own grace is
+    // counted below when no check ran.
+    let since = waiting.iter().map(|t| t.submitted_at.as_str()).min().unwrap_or_default();
     let grace = ci_grace(state, d);
     let ci = rerun_pending(d, ci_of(state, &d.repo, &head, since, grace).await.map_err(err)?, grace);
     // Queued with no runner taking it: the card says so, and past `CI_QUEUE_MINUTES` the Delivery stalls for the user.
@@ -2288,9 +2751,14 @@ async fn follow_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
                 Ci::NoneRan => format!("no CI ran on `{}`, though the repo has workflows", short(&head)),
                 _ => "the repo runs no CI on its branch".to_string(),
             };
-            let numbers: Vec<i64> = ready.iter().map(|t| t.number).collect();
+            let mut numbers: Vec<i64> = ready.iter().map(|t| t.number).collect();
+            // No check ran: the head waits the grace from the newest submit it includes, or from when Loft first saw
+            // it if later, so a head pushed seconds ago (its ticket not submitted yet) never passes on an older ticket's grace.
+            if matches!(ci, Ci::NoneRan) && !past_grace(newest_submit(&ready).max(&seen), grace) {
+                numbers.clear();
+            }
             // Said before they pass: passing can close them and end the Delivery.
-            let mut out = if matches!(ci, Ci::NoneRan) { no_ci_ran(state, d, &numbers, &head, grace).await? } else { String::new() };
+            let mut out = if matches!(ci, Ci::NoneRan) && !numbers.is_empty() { no_ci_ran(state, d, &numbers, &head, grace).await? } else { String::new() };
             for n in numbers {
                 out += &ci_passed(state, &d.repo, d.spec, n, &why).await?;
             }
@@ -2308,6 +2776,16 @@ async fn follow_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
             }
         }
     }
+}
+
+/// When Loft first saw `head` as `d`'s branch head: now, the first time; kept on `d` across polls.
+fn head_seen(state: &AppState, d: &Delivery, head: &str) -> Result<String, String> {
+    if d.ci_head == head && !d.ci_head_seen.is_empty() {
+        return Ok(d.ci_head_seen.clone());
+    }
+    let now = crate::db::now();
+    update(state, &d.repo, d.spec, |d| (d.ci_head, d.ci_head_seen) = (head.to_string(), now.clone())).ok_or("The Delivery record couldn't be saved.")?;
+    Ok(now)
 }
 
 /// [`follow_ci`] for a reply: its lines, or `waiting` when nothing changed. A GitHub error is logged and counts
@@ -2675,13 +3153,13 @@ async fn no_ci_ran(state: &AppState, d: &Delivery, tickets: &[i64], head: &str, 
     .ok_or("The Delivery record couldn't be saved.")?;
     let names = list_of(&d.tickets.iter().filter(|t| tickets.contains(&t.number)).map(|t| tag(&d, t)).collect::<Vec<_>>());
     let Some(pr) = d.pr else { return Ok(String::new()) };
-    let (what, since) = if tickets.is_empty() {
-        (format!("the newest commit of the ready {}", pr_name(&d)), "after Loft began following its CI")
+    let what = if tickets.is_empty() {
+        format!("the newest commit of the ready {}", pr_name(&d))
     } else {
-        (format!("which includes {} {names}", if tickets.len() == 1 { "ticket" } else { "tickets" }), "of the submit")
+        format!("which includes {} {names}", if tickets.len() == 1 { "ticket" } else { "tickets" })
     };
     let body = format!(
-        "**CI**: no CI ran on `{}`, {what}. The repo has active workflows, but no check showed up within {grace} minutes {since} (a workflow's `paths` filter can skip a commit), so it passes without one.",
+        "**CI**: no CI ran on `{}`, {what}. The repo has active workflows, but no check showed up within {grace} minutes after Loft first saw it (a workflow's `paths` filter can skip a commit), so it passes without one.",
         short(head)
     );
     let what = if tickets.is_empty() { format!("the ready {}", final_tag(&d)) } else { format!("which includes {names}") };
@@ -2785,7 +3263,10 @@ async fn follow_ready_ci(state: &AppState, d: &Delivery) -> Result<String, Strin
     }
     // Exhaustive like `follow_ci`'s: what stalls a ticket's CI stalls the ready PR's too.
     let grace = ci_grace(state, d);
-    let ci = rerun_pending(d, ci_of(state, repo, &head, &d.final_ci_since, grace).await.map_err(|e| e.to_string())?, grace);
+    // No check yet counts from the later of the CI start and Loft's first sight of this head: a push moves the clock.
+    let seen = head_seen(state, d, &head)?;
+    let since = d.final_ci_since.as_str().max(seen.as_str());
+    let ci = rerun_pending(d, ci_of(state, repo, &head, since, grace).await.map_err(|e| e.to_string())?, grace);
     if let Some(stuck) = queue_clock(state, d, &ci)? {
         return Ok(ci_queued_stall(state, d, &stuck, vec![]));
     }
@@ -3174,13 +3655,7 @@ async fn unlabel_issue(state: &AppState, slug: &str, n: i64, name: &str) -> Resu
 /// `needs_human` blocked it.
 fn unblock(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>) {
     let limit = max_rounds(state, &d);
-    let x = if d.local {
-        state.db.get_task(t.map_or(d.spec_id.as_str(), |t| t.id.as_str())).ok().flatten()
-    } else {
-        let n = t.map_or(d.spec, |t| t.number);
-        state.db.list_tasks().unwrap_or_default().into_iter().find(|x| x.github.as_ref().is_some_and(|g| g.repo.eq_ignore_ascii_case(&d.repo) && g.number == n))
-    };
-    if let Some(mut x) = x.filter(|x| x.status == "blocked") {
+    if let Some(mut x) = loft_issue(state, d, t).filter(|x| x.status == "blocked") {
         x.error.clear();
         crate::tasks::set_status(state, &mut x, "in_progress", "user", Some(&format!("Resumed by you: a fresh {limit} rounds of changes")));
     }
@@ -3254,7 +3729,7 @@ async fn resume_needs_human(state: &AppState, d: Delivery) -> Result<String, Str
         Some(t) => {
             let done = build_done(state, &d, t).await;
             let t = saved.ticket(t.number).expect("just saved");
-            let brief = format!("{}{}{notes}", dev_brief(state, &saved, t), resume_section(&stopped, &done));
+            let brief = format!("{}{}{notes}", dev_brief(state, &saved, t).await, resume_section(&stopped, &done));
             crate::agents::resume_on_ticket(state, &dev.id, &ticket_key(&saved, Some(t.number)), brief, wake_for(&saved, Step::Build { ticket: t.number, round: 0 }));
             format!(" {} is fixing {what} again, with a fresh {limit} rounds of changes.", dev.name)
         }
@@ -3288,7 +3763,7 @@ pub async fn resume(state: &AppState, repo: &str, spec: i64) -> Result<String, S
         return resume_needs_human(state, d).await;
     }
     let stalled = match d.state.as_str() {
-        "stalled" => format!("the Delivery stalled because {}", stall_why(&d.stall_reason)),
+        "stalled" => format!("the Delivery stalled because {}", stall_why(&d.stall_reason, &d.stall_resets_at)),
         "paused" => "the user paused the Delivery, and Loft stopped the work on its step".to_string(),
         _ => return Err(not_resumable(&d)),
     };
@@ -3414,7 +3889,7 @@ async fn resume_ticket(state: &AppState, repo: &str, spec: i64, t: &DeliveryTick
                 let dev = dev_of(state, &d, builder_id(&d, &t))?;
                 let done = build_done(state, &d, &t).await;
                 let d = unstall(&|d| d.dev = dev.id.clone())?;
-                let brief = format!("{}{}", dev_brief(state, &d, &t), resume_section(stalled, &done));
+                let brief = format!("{}{}", dev_brief(state, &d, &t).await, resume_section(stalled, &done));
                 crate::agents::resume_on_ticket(state, &dev.id, &ticket_key(&d, Some(t.number)), brief, wake_for(&d, Step::Build { ticket: t.number, round: t.rounds }));
                 format!(" {} is building {} again.", dev.name, tag(&d, &t))
     } else if t.state == "review" {
@@ -3434,7 +3909,7 @@ async fn resume_ticket(state: &AppState, repo: &str, spec: i64, t: &DeliveryTick
                     let passed: Vec<&str> = t.verdicts.iter().filter(|(_, v)| *v == "pass").map(|(r, _)| crate::planning::role_label(r)).collect();
                     let done = if passed.is_empty() { vec![] } else { vec![format!("Verdicts already in: {} passed it.", passed.join(" and "))] };
                     for (role, a) in &reviewers {
-                        let brief = format!("{}{}", review_brief(state, &d, &t, role), resume_section(stalled, &done));
+                        let brief = format!("{}{}", review_brief(state, &d, &t, role).await, resume_section(stalled, &done));
                         crate::agents::resume_on_ticket(state, &a.id, &ticket_key(&d, Some(t.number)), brief, wake_for(&d, Step::Review { ticket: t.number, role: role.to_string(), round: t.rounds }));
                     }
                     let names = reviewers.iter().map(|(r, a)| format!("{} ({})", a.name, crate::planning::role_label(r))).collect::<Vec<_>>().join(" and ");
@@ -3683,6 +4158,10 @@ async fn forget_unstarted(state: &AppState, repo: &str, spec: i64) -> Result<(),
 /// the first unblocked ticket on the team's Dev.
 async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64) -> ApiResult<Value> {
     let planned = |d: &Delivery| d.state == "planned" && !d.local;
+    // Refused before it is read again from GitHub: nothing changes while the spec's UI grill runs.
+    if let Some(why) = state.db.get_delivery(repo, spec)?.filter(|d| d.state == "planned").and_then(|d| ui_grill_refusal(state, &d)) {
+        return Err(bad(why));
+    }
     if state.db.get_delivery(repo, spec)?.is_none_or(|d| planned(&d)) {
         let read = |path: String| async move { crate::github::get(state, &format!("/repos/{repo}{path}")).await.map_err(|e| bad(format!("Couldn't read spec #{spec} on {repo}: {e}"))) };
         let i = read(format!("/issues/{spec}")).await?;
@@ -3751,9 +4230,13 @@ async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64
                 };
                 let (blocked_by, waiting_on) = blockers.remove(&n).unwrap_or_default();
                 let title = x["title"].as_str().unwrap_or_default().to_string();
+                let ui = x["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("ui")));
                 match d.ticket_mut(n) {
-                    Some(k) => (k.title, k.blocked_by, k.waiting_on, k.state, k.skipped) = (title, blocked_by, waiting_on, state.into(), skipped.unwrap_or_default()),
-                    None => d.tickets.push(DeliveryTicket { skipped: skipped.unwrap_or_default(), waiting_on, ..DeliveryTicket::new(n, title, blocked_by, state) }),
+                    Some(k) => {
+                        (k.title, k.blocked_by, k.waiting_on, k.state, k.skipped) = (title, blocked_by, waiting_on, state.into(), skipped.unwrap_or_default());
+                        k.ui |= ui;
+                    }
+                    None => d.tickets.push(DeliveryTicket { skipped: skipped.unwrap_or_default(), waiting_on, ui, ..DeliveryTicket::new(n, title, blocked_by, state) }),
                 }
             }
             // A ticket taken off the spec on GitHub isn't the Delivery's any more.
@@ -3793,7 +4276,7 @@ fn state_line(state: &AppState, d: &Delivery) -> Value {
     let (tone, text) = match d.state.as_str() {
         "planned" => return Value::Null,
         "stalled" => {
-            stalled = format!("Stalled: {}.", stall_why(&d.stall_reason));
+            stalled = format!("Stalled: {}.", stall_why(&d.stall_reason, &d.stall_resets_at));
             ("stalled", stalled.as_str())
         }
         "paused" => ("paused", "Paused: Loft sends no wakes until you resume it."),
@@ -3843,6 +4326,7 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
     let mut v = json!({
         "state": d.state,
         "stall_reason": (d.state == "stalled").then_some(d.stall_reason.as_str()),
+        "stall_resets_at": (d.state == "stalled" && !d.stall_resets_at.is_empty()).then_some(d.stall_resets_at.as_str()),
         "billing_url": d.billing.as_ref().filter(|_| d.state == "stalled" && d.stall_reason == "billing").map(|b| b.url.as_str()),
         "state_line": state_line(state, d),
         "can_pause": pausable(d),
@@ -3861,6 +4345,12 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
         "no_ci": no_ci_lines(d),
         "behind": tracked_pr(state, d).filter(|p| p.behind_by > 0 && p.state == "open").map(|p| json!({ "count": p.behind_by, "base": p.base_ref })),
     });
+    // A spec or standalone ticket whose UI grill is running can't start yet: its cards say so in place of Start delivery.
+    if d.state == "planned" {
+        if let Some((id, name)) = ui_grill(state, d) {
+            v["ui_grill"] = json!({ "agent_id": id, "agent_name": name });
+        }
+    }
     // The workflow check warns until the Delivery is done.
     if let Some(w) = d.workflows.as_ref().filter(|_| !matches!(d.state.as_str(), "ready" | "settled" | "merged")) {
         v["workflows"] = json!(w);
@@ -3886,14 +4376,11 @@ fn waits_on(state: &AppState, d: &Delivery) -> Vec<Value> {
     let mut all: Vec<&String> = d.tickets.iter().filter(|t| t.state != "closed").flat_map(|t| &t.waiting_on).collect();
     all.dedup();
     let others = state.db.all_deliveries().unwrap_or_default();
-    let tasks = state.db.list_tasks().unwrap_or_default();
     all.iter()
         .map(|w| {
-            let (repo, n) = w.rsplit_once('#').unwrap_or((w, ""));
-            let n: i64 = n.parse().unwrap_or_default();
-            let of = others.iter().find(|o| o.repo.eq_ignore_ascii_case(repo) && o.tickets.iter().any(|t| t.number == n));
+            let of = parse_blocker(w).and_then(|(repo, n)| others.iter().find(|o| o.repo.eq_ignore_ascii_case(repo) && o.tickets.iter().any(|t| t.number == n)));
             // `issue_id`: the spec's Loft issue, to start its Delivery from here.
-            let issue = of.and_then(|o| tasks.iter().find(|t| t.github.as_ref().is_some_and(|g| g.repo.eq_ignore_ascii_case(&o.repo) && g.number == o.spec)));
+            let issue = of.and_then(|o| state.db.task_of_issue(&o.repo, o.spec).ok().flatten());
             json!({ "blocker": w, "delivery": of.map(|o| json!({ "repo": o.repo, "spec": o.spec, "started": o.state != "planned", "issue_id": issue.map(|t| t.id.clone()) })) })
         })
         .collect()
@@ -3932,8 +4419,15 @@ pub async fn summary_route(State(state): State<AppState>) -> ApiResult<Value> {
             v["spec_id"] = json!(d.spec_id);
             v["local"] = json!(d.local);
             v["standalone"] = json!(d.standalone);
-            let tickets = v["tickets"].take();
-            v["tickets"] = json!(d.tickets.iter().zip(tickets.as_array().into_iter().flatten()).map(|(t, j)| json!({ "number": t.number, "id": t.id, "title": t.title, "state": t.state, "skipped": t.skipped, "waiting_on": t.waiting_on, "agent_id": j["agent_id"], "agent_name": j["agent_name"], "waiting": j["waiting"], "waiting_for_ci": j["waiting_for_ci"], "ci_since": j["ci_since"], "verdicts": t.verdicts })).collect::<Vec<_>>());
+            match v["tickets"].as_array_mut() {
+                Some(tickets) => {
+                    for (t, j) in d.tickets.iter().zip(tickets) {
+                        j["id"] = json!(t.id);
+                        j["verdicts"] = json!(t.verdicts);
+                    }
+                }
+                None => v["tickets"] = json!([]),
+            }
             v
         })
         .collect();
@@ -3981,6 +4475,10 @@ pub async fn start_from_card(State(state): State<AppState>, Path((id, mid)): Pat
     let (Some(repo), Some(spec)) = (card["repo"].as_str(), card["spec"].as_i64()) else {
         return Err(bad("This card has no Delivery."));
     };
+    // Refused before the git question: nothing is set up for a Delivery that can't start yet.
+    if let Some(why) = state.db.get_delivery(repo, spec)?.filter(|d| d.state == "planned").and_then(|d| ui_grill_refusal(&state, &d)) {
+        return Err(bad(why));
+    }
     // A plan kept in Loft in a folder with no git: ask first, and set it up only on the user's yes.
     if let Some(dir) = state.db.get_delivery(repo, spec)?.and_then(|d| without_git(&state, &d)) {
         if !q.init_git {
@@ -4389,11 +4887,7 @@ pub(crate) fn minutes_line(d: &Delivery) -> Option<String> {
 
 /// The summary the done wake carries: the spec, its PR (or branch), and the tickets closed.
 fn done_brief(state: &AppState, d: &Delivery, lead: bool) -> String {
-    let issue = if d.local {
-        state.db.get_task(&d.spec_id).ok().flatten()
-    } else {
-        state.db.list_tasks().unwrap_or_default().into_iter().find(|t| t.github.as_ref().is_some_and(|g| g.repo.eq_ignore_ascii_case(&d.repo) && g.number == d.spec))
-    };
+    let issue = delivery_task(state, d);
     let title = title_of(d, issue.as_ref().map(|t| t.title.as_str()));
     let about = subject(d);
     // A plan kept in Loft's subject is its title already.
@@ -4567,6 +5061,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_blocker_is_named_owner_repo_number_and_dot_segments_are_not_names() {
+        assert_eq!(parse_blocker(" octo/ext-api#9"), Some(("octo/ext-api", 9)));
+        assert_eq!(parse_blocker("Octo/Ext.api_2#12 "), Some(("Octo/Ext.api_2", 12)));
+        assert_eq!(parse_blocker(&blocker_name("octo/ext-api", 9)), Some(("octo/ext-api", 9)));
+        for bad in ["../..#5", "./x#5", "octo/..#5", "octo/x/y#5", "octo/x#0", "octo/x#-3", "octo/x#", "octo/x", "x#5", "#5", "octo/x y#5", "octo/x#5#6", "octo/x#5 6"] {
+            assert_eq!(parse_blocker(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn a_reopened_review_leaves_out_what_came_from_the_base() {
         let path = std::env::temp_dir().join(format!("loft-reopen-diff-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&path).unwrap();
@@ -4628,6 +5132,38 @@ mod tests {
         run(Some("Pushed."));
         crate::agents::add_msg(&st, &dev.id, None, "assistant", "text", "Found it?", serde_json::json!({ "subagent": "x" }));
         assert!(last_ask(&st, &dev.id, None).is_none());
+    }
+
+    /// The messages Claude Code ends a run with: the plan's usage limit (old and current wording), a 529 and a generic failure.
+    #[test]
+    fn a_failed_runs_error_says_usage_limit_api_error_or_run_failed() {
+        use chrono::{Local, TimeZone};
+        let now = Utc.with_ymd_and_hms(2026, 11, 23, 12, 0, 0).unwrap();
+        // The older wording carries the reset as Unix seconds.
+        let (why, at) = classify_error_text("Claude AI usage limit reached|1795000000", now);
+        assert_eq!((why, at), ("usage_limit", DateTime::from_timestamp(1795000000, 0)));
+        // The current one names the hour on this Mac's clock: the next 3pm, today or tomorrow.
+        let (why, at) = classify_error_text("You've hit your limit · resets 3pm (America/Sao_Paulo)", now);
+        let at = at.expect("a reset time").with_timezone(&Local);
+        assert_eq!((why, chrono::Timelike::hour(&at), chrono::Timelike::minute(&at)), ("usage_limit", 15, 0));
+        assert!(at.with_timezone(&Utc) > now && at.with_timezone(&Utc) <= now + chrono::Duration::days(1));
+        let (_, at) = classify_error_text("5-hour limit reached ∙ resets 12:30am", now);
+        let at = at.unwrap().with_timezone(&Local);
+        assert_eq!((chrono::Timelike::hour(&at), chrono::Timelike::minute(&at)), (0, 30));
+        // No time in it: the caller falls back to the plan's window.
+        assert_eq!(classify_error_text("Claude usage limit reached", now), ("usage_limit", None));
+
+        for e in [
+            r#"API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            "API Error: 500 Internal server error",
+            "API Error: 503 Service Unavailable",
+            "Overloaded",
+        ] {
+            assert_eq!(classify_error_text(e, now), ("api_error", None), "{e}");
+        }
+        for e in ["boom", "claude exited (exit status: 1) without a result.", "API Error: 400 invalid_request_error", ""] {
+            assert_eq!(classify_error_text(e, now), ("run_failed", None), "{e}");
+        }
     }
 
     #[test]

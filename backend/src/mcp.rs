@@ -58,8 +58,10 @@ pub(crate) fn tools(state: &AppState) -> Value {
         }
     }
     all.as_array_mut().unwrap().extend(crate::tasks::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::ask::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::setup::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::grill::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::design::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::planning::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::delivery::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::greenfield::mcp_tools());
@@ -67,6 +69,17 @@ pub(crate) fn tools(state: &AppState) -> Value {
     // The Simulator is the Mac's: off it the tool isn't offered (and is refused).
     if !crate::api::ON_MAC {
         all.as_array_mut().unwrap().retain(|t| t["name"] != "simulator_device");
+    }
+    all
+}
+
+/// `tools`, plus the ones only a Lead whose project turned on "the Lead can start and resume Deliveries" gets.
+pub(crate) fn tools_for(state: &AppState, agent_id: &str) -> Value {
+    let mut all = tools(state);
+    if let Ok(Some(me)) = state.db.get_agent(agent_id)
+        && crate::delivery::lead_has_tools(state, &me)
+    {
+        all.as_array_mut().unwrap().extend(crate::delivery::lead_mcp_tools());
     }
     all
 }
@@ -225,6 +238,11 @@ fn tool_error(t: impl Into<String>) -> Value {
 
 pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) -> Value {
     if let Ok(Some(me)) = state.db.get_agent(agent_id) {
+        if crate::org::waits_for_member(crate::org::on(), &me, name)
+            && let Err(e) = crate::org::member_approves(state, &me, name, &args).await
+        {
+            return tool_error(e);
+        }
         if let Some(r) = crate::org::mcp_call(state, &me, name, &args).await {
             return match r {
                 Ok(t) => text(t),
@@ -235,7 +253,10 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             None => match crate::planning::mcp_call(state, &me, name, &args).await {
                 None => match crate::delivery::mcp_call(state, &me, name, &args).await {
                     None => match crate::greenfield::mcp_call(state, &me, name, &args).await {
-                        None => crate::project_settings::mcp_call(state, &me, name, &args).await,
+                        None => match crate::project_settings::mcp_call(state, &me, name, &args).await {
+                            None => crate::design::mcp_call(state, &me, name, &args).await,
+                            r => r,
+                        },
                         r => r,
                     },
                     r => r,
@@ -250,7 +271,10 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             };
         }
         let find = |k: &str| find_agent(state, me.team(), k).map_err(|e| e["content"][0]["text"].as_str().unwrap_or("").to_string());
-        if let Some(r) = crate::tasks::mcp_call(state, &me, name, &args, find).or_else(|| crate::grill::mcp_call(state, &me, name, &args)) {
+        if let Some(r) = crate::tasks::mcp_call(state, &me, name, &args, find)
+            .or_else(|| crate::grill::mcp_call(state, &me, name, &args))
+            .or_else(|| crate::ask::mcp_call(state, &me, name, &args))
+        {
             return match r {
                 Ok(t) => text(t),
                 Err(e) => tool_error(e),
@@ -583,7 +607,7 @@ pub async fn handle(State(state): State<AppState>, Path(agent_id): Path<String>,
         }),
         "ping" => json!({}),
         "tools/list" => {
-            let mut all = tools(&state);
+            let mut all = tools_for(&state, &agent_id);
             // A shared agent's hand-off tools (org.rs).
             if crate::org::on() && state.db.get_agent(&agent_id).ok().flatten().is_some_and(|a| a.shared_by.is_some()) {
                 all.as_array_mut().unwrap().extend(crate::org::tools());

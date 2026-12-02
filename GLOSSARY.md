@@ -21,7 +21,7 @@ One folder under the user's projects directory that is, or will become, one git 
 _Avoid_: Workspace (that is the agent's private folder), group
 
 **Project settings**:
-The settings one project keeps in Loft, on its own page opened from the repo panel: CI mode, per-ticket reviewers, rounds of changes, base branch, the team's default model and effort, GitHub publishing, merge method, CI grace and sccache. Each starts at Loft's default; the user changes it by hand, or the project's Lead does after the user says yes, and the page shows who changed it and when.
+The settings one project keeps in Loft, on its own page opened from the repo panel: CI mode, per-ticket reviewers, rounds of changes, base branch, the team's default model and effort, GitHub publishing, merge method, CI grace, sccache and DESIGN.md. Each starts at Loft's default; the user changes it by hand, or the project's Lead does after the user says yes, and the page shows who changed it and when. The project's Designer changes only DESIGN.md, and only to off, when the user says no to the file. Some settings only the user widens (GitHub publishing, sccache, DESIGN.md back on).
 _Avoid_: Repo config, project preferences
 
 **Lead**:
@@ -29,7 +29,7 @@ The agent with the Lead role: it plans with the user (grill, spec, tickets) and 
 _Avoid_: Orchestrator, manager, planner
 
 **Role**:
-What an agent does in its team: Lead, Dev, Code reviewer, QA, Security or Custom. Loft wakes an agent when its role's step in the work comes up and sends it that role's brief with the wake; a Custom agent has no step and follows only its own instructions. An agent has exactly one role, and its role is the label Loft shows for it: agents have no separate title.
+What an agent does in its team: Lead, Dev, Code reviewer, QA, Security, Designer or Custom. Loft wakes an agent when its role's step in the work comes up and sends it that role's brief with the wake; a Custom agent has no step and follows only its own instructions. An agent has exactly one role, and its role is the label Loft shows for it: agents have no separate title.
 _Avoid_: Job, type, flag, title
 
 **Agent template**:
@@ -41,7 +41,7 @@ Loft running a spec's tickets, or one standalone ticket, from published to merge
 _Avoid_: Build, run, pipeline
 
 **Stalled**:
-A Delivery waiting on a step no agent is working on: the run woken for it ended, failed or was lost to a restart without the call its step expects. It stays stalled, and tells only the user, until the user resumes it.
+A Delivery waiting on a step no agent is working on: the run woken for it ended, failed or was lost to a restart without the call its step expects. It stays stalled until the user resumes it, or until the Lead does where the project's option "The Lead can start and resume Deliveries" is on and the stall is transient (usage limit, API error, a failed or lost run, or a run that ended without a question): it then tells the Lead as well as the user. A stall that waits on the user's decision, or one the limits held back, is never resumed by the Lead.
 _Avoid_: Stuck, failed, paused
 
 **Waiting** (ticket):
@@ -69,7 +69,7 @@ A Delivery the user paused: Loft stopped the run in flight and sends no more wak
 _Avoid_: Stopped, cancelled, on hold
 
 **Resume**:
-The user's action that restarts a stalled or paused Delivery, or a ticket that needs the user after too many change rounds: Loft first checks GitHub for what is already done, then wakes only the agent the step still waits on.
+The action that restarts a stalled or paused Delivery, or a ticket that needs the user after too many change rounds: Loft first checks GitHub for what is already done, then wakes only the agent the step still waits on. The user may always resume; the Lead may resume a transient stall, never a paused Delivery or one waiting on the user, and only within the project's limits (ADR 0006).
 _Avoid_: Retry, restart
 
 **Role brief**:
@@ -111,6 +111,10 @@ _Avoid_: Notification, new message, unread message
 **Agent process**:
 A process started by one of an agent's runs, including servers it left running in the background. Each run starts in its own process session, so Loft knows which agent owns which process. An agent may stop its own processes freely; stopping any other process needs the user's approval.
 _Avoid_: Agent job, child process
+
+**Checkout guard**:
+The part of Loft's Bash hook (`loft kill-guard`) that asks the user before an agent's command changes one of the user's own project checkouts: a git write or a build in a folder outside the agent's workspace. It follows a literal `cd`, `pushd` and `popd` and the folder options git and the build tools take, and asks when it can't tell the folder. It catches honest mistakes, not an agent set on evading it.
+_Avoid_: Kill guard (that is the hook's check on kills), repo lock
 
 **Port range**:
 The fixed set of local ports Loft gives one agent for its dev servers, the same across runs. An agent serves only on ports in its own range, so agents never collide.
@@ -169,6 +173,22 @@ _Avoid_: Default, suggestion
 **Round note**:
 Free text the user sends with a round, for ideas or questions the round doesn't cover. The agent turns it into questions in the next round.
 _Avoid_: Extra answer, comment (that is a question's discuss answer)
+
+**UI grill**:
+A grill on screens: flows, states and copy, decided with the user over mockup previews. The user starts it from the end of the Lead's planning when a ticket is marked UI, or with `/grill-ui` in any chat, about a spec or ticket not yet being built (`/grill-ui #N`) or a free topic. The team's Designer runs it when there is one (a `/grill-ui` typed elsewhere starts in the Designer's chat); with no Designer, the agent it was typed to runs it. It ends with a UI section, in text, on the spec and its UI tickets (on that ticket alone for `/grill-ui #N` on a ticket; for a free topic, on a standalone UI ticket it publishes), and the spec mockups. While it runs, that spec's or ticket's Start delivery waits: the user can stop it from the chat it runs in, even before its first round.
+_Avoid_: Design grill, design review, UI round
+
+**UI ticket**:
+A ticket the Lead marks as touching the UI when it publishes it (the `ui` label). Only UI tickets get the UI grill's UI section and the Designer's review.
+_Avoid_: Frontend ticket, design ticket
+
+**Spec mockups**:
+The final mockups of a spec's UI grill, kept by Loft in a temporary folder per spec (per standalone UI ticket, for a UI grill on a free topic), never in the repo. The Dev and reviewers get their paths in the brief, and Loft deletes them when the spec or ticket ends (its PR merged or its Delivery closed).
+_Avoid_: Design history, design files, assets
+
+**DESIGN.md**:
+A project's design system, in its repo: the design tokens (the named values of its look, like a colour or a corner radius) and the rules for using them, in one file for every surface. The Designer writes it in a UI grill (extracted from the existing UI, or, in a project with no UI yet, from the visual direction the user picks among 2 or 3), only a decision of the user changes it, and UI tickets are built and reviewed against it: the code follows it. A project can turn it off in its Project settings: the Designer then doesn't create, propose or change it, and a file already in the repo is still read.
+_Avoid_: Style guide, design doc, tokens file
 
 **Spec**:
 An issue labelled `spec` that describes a feature from the user's perspective, written from a grill: on GitHub, or a Loft issue when the project has no GitHub repo.

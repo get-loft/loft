@@ -3,13 +3,14 @@ import { Link } from "react-router";
 import { ArrowDown, ArrowUp, ChevronRight, Loader2, TriangleAlert } from "lucide-react";
 import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
-import { afterCheck, anywayFiles, statusTone, unticksAfter, canCheck, cleanState, unlockToCheck, cleanType, cx, filterClean, fmtBytes, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/format";
+import { cx, fmtBytes } from "../lib/format";
+import { afterSafeCheck, anywayFiles, statusTone, unticksAfter, canCheck, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, filterClean, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
 import { errorText, useAction } from "../lib/useAction";
 import { relTime } from "../lib/time";
-import { CleanLogView, CopyCommands, EQUIVALENT } from "./Settings";
+import { CleanLogView, CopyCommands, EQUIVALENT } from "../components/CleanLog";
 import { usePoll } from "../hooks/usePoll";
 
 /** Clean: every agent's workspace items in a full-screen table at `/settings/clean`, to filter, tick and delete. */
@@ -23,7 +24,7 @@ export default function CleanPage() {
   const [shown, setShown] = useState<CleanLog | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [checking, setChecking] = useState(true);
-  const name = (id: string) => s?.agents.find((a) => a.id === id)?.name ?? `Deleted agent ${id.slice(0, 8)}`;
+  const name = (id: string) => cleanOwner(s?.agents, id);
   const checkSpace = async () => {
     setChecking(true);
     setErr(null);
@@ -238,7 +239,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
   // An idle agent's leftover processes sit in the table before its first row.
   const shownAgents = new Set<string>();
   // A main clone found safe is deletable, as the API leaves it without `defer`.
-  const rows = items.map((i) => afterCheck(i, checks.get(i.path)));
+  const rows = items.map((i) => afterSafeCheck(i, checks.get(i.path)));
   const shown = filterClean(rows, filter);
   const sorted = sortClean(shown, sort, name);
   const chosen = chosenRows(shown, inside, ticked);
@@ -291,7 +292,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
         <div className="flex flex-wrap items-center gap-2 text-[12.5px] text-fg-2">
           <select className="input min-w-0 flex-1 sm:w-48 sm:flex-none" aria-label="Agent" disabled={batch !== null} value={filter.agent} onChange={(e) => changeFilter({ ...filter, agent: e.target.value })}>
             <option value="">All agents</option>
-            {agents.map((a) => <option key={a} value={a}>{name(a)}</option>)}
+            {agents.map((a) => <option key={a} value={cleanFilterAgent(a)}>{name(a)}</option>)}
           </select>
           <select className="input min-w-0 flex-1 sm:w-48 sm:flex-none" aria-label="Type" disabled={batch !== null} value={filter.type} onChange={(e) => changeFilter({ ...filter, type: e.target.value })}>
             <option value="">All types</option>

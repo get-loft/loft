@@ -194,7 +194,7 @@ pub fn project_dir(state: &AppState, project: &str) -> Option<std::path::PathBuf
     let root = state.settings.boot().projects_dir.canonical().ok()?;
     let dir = root.join(&name).canonical().ok()?;
     let workspaces = state.cfg.storage_dir.canonical().unwrap_or_else(|_| state.cfg.storage_dir.clone());
-    (dir.starts_with(&root) && !dir.starts_with(&workspaces)).then_some(dir)
+    (crate::sys::within(&dir, &root) && !crate::sys::within(&dir, &workspaces)).then_some(dir)
 }
 
 /// What's off about a project: `hint` is only worth a neutral note, otherwise the agent really can't work there.
@@ -513,11 +513,10 @@ pub async fn list(state: &AppState, force: bool) -> Vec<RepoSummary> {
 }
 
 pub async fn recent_commits(state: &AppState, name: &str, limit: usize) -> Result<Vec<Commit>> {
-    let dir = state.settings.boot().projects_dir.join(name);
-    anyhow::ensure!(
-        name.split('/').all(|c| !c.is_empty() && c != "." && c != "..") && dir.join(".git").is_dir(),
-        "unknown repo {name}"
-    );
+    // Checked before it is joined: on Windows `\\host\share\x` would replace the projects folder and open a share.
+    let Some(name) = project_name(name).ok().filter(|n| !n.is_empty()) else { anyhow::bail!("unknown repo {name}") };
+    let dir = state.settings.boot().projects_dir.join(&name);
+    anyhow::ensure!(dir.join(".git").is_dir(), "unknown repo {name}");
     let out = git(
         &dir,
         &["log", &format!("-{limit}"), "--shortstat", "--format=@@%H%x1f%s%x1f%an%x1f%ct"],

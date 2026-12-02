@@ -42,11 +42,17 @@ pub struct Delivery {
     /// for a Billing block or an infrastructure failure on the ready PR's CI).
     #[serde(default)]
     pub resume_to: String,
-    /// Why it stalled: "run_failed", "no_call" (the run ended without its call), "restart" (the run was
-    /// lost when Loft restarted), "billing" (a Billing block: see `billing`), "infra" (its CI failed twice for
-    /// GitHub's infrastructure: see `infra`) or "ci_queued" (a CI job sat queued too long: see `ci_queued_since`), among others.
+    /// Why it stalled: "usage_limit" (the plan's usage limit; see `stall_resets_at`), "api_error" (529, overloaded
+    /// or a 5xx from the API), "run_failed" (any other error), "no_call" (the run ended without its call),
+    /// "restart" (the run was lost when Loft restarted), "billing" (a Billing block: see `billing`), "infra" (its CI
+    /// failed twice for GitHub's infrastructure: see `infra`) or "ci_queued" (a CI job sat queued too long: see
+    /// `ci_queued_since`), among others.
     #[serde(default)]
     pub stall_reason: String,
+    /// For a "usage_limit" stall: when the limit frees (RFC 3339), read from the run's error or, failing that,
+    /// from the plan's 5-hour window. Empty for any other reason.
+    #[serde(default)]
+    pub stall_resets_at: String,
     /// When it stalled (RFC 3339): a new stall is a new Needs you item.
     #[serde(default)]
     pub stalled_at: String,
@@ -57,6 +63,13 @@ pub struct Delivery {
     /// The question the stalling run ended with, when its reply asked the user to decide something.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall_ask: Option<StallAsk>,
+    /// The Lead's resumes of the last day (ADR 0006), for the brakes: how many in the hour and the day, and
+    /// whether the same stall came right back. Kept across stalls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lead_resumes: Vec<LeadResumed>,
+    /// While stalled: the brake that held the Lead's resume back (shown in Needs you), empty when none did.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub brake: String,
     /// When Loft marked its spec PR ready, or set a plan kept in Loft to ready (RFC 3339): the Delivery done
     /// item and the planner's wake, once. Empty before.
     #[serde(default)]
@@ -120,6 +133,12 @@ pub struct Delivery {
     /// queued and when the CI last moved, or when Resume gave it another `CI_QUEUE_MINUTES`. Empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ci_queued_since: String,
+    /// The branch head Loft last read while following CI, and when it first saw it (RFC 3339): a head's "no CI ran"
+    /// grace counts from when it showed up, not only from a submit. Empty until then.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ci_head: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ci_head_seen: String,
     /// The notes of the last changes verdict (a ticket's reviewer, or the final Code Review): Resume on a
     /// ticket or final review waiting for the user hands them to the Dev.
     #[serde(default)]
@@ -148,7 +167,38 @@ pub struct Delivery {
     /// For a plan kept in Loft: the spec's title, to name it.
     #[serde(default)]
     pub title: String,
+    /// The design its UI grill attached (`attach_design`): where the spec mockups are, for the briefs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design: Option<Design>,
     pub created_at: String,
+}
+
+/// See [`Delivery::design`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Design {
+    /// The spec mockups folder, in Loft's storage (`crate::design::mockups_dir`).
+    pub dir: String,
+    /// The mockups' file names in it.
+    #[serde(default)]
+    pub mockups: Vec<String>,
+    /// The tickets that got a UI section: the UI tickets, by their number in the Delivery.
+    #[serde(default)]
+    pub tickets: Vec<i64>,
+    /// The Designer that attached it.
+    pub by: String,
+    /// When (RFC 3339).
+    pub attached_at: String,
+    /// The UI grill session that attached it last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grill: Option<String>,
+    /// On one ticket's design joined to its spec's (`/grill-ui #N`): the mockups the design already had before that
+    /// grill, which it can't replace. Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
+    /// On a standalone ticket: a UI grill's attach made its ticket branch for the DESIGN.md, so the next UI grill reads
+    /// the DESIGN.md there, not on the base branch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub branch_made: bool,
 }
 
 impl Delivery {
@@ -171,9 +221,10 @@ impl Delivery {
         if matches!(self.state.as_str(), "stalled" | "paused") {
             self.state = std::mem::take(&mut self.resume_to);
         }
-        (self.resume_to, self.stall_reason, self.stalled_at) = (String::new(), String::new(), String::new());
+        (self.resume_to, self.stall_reason, self.stalled_at, self.stall_resets_at) = (String::new(), String::new(), String::new(), String::new());
         self.stalled_on.clear();
         self.stall_ask = None;
+        self.brake.clear();
     }
 
     /// Ticket #n's step went ahead (its call came, or it moved to another Dev): a stall goes only when no
@@ -190,6 +241,15 @@ impl Delivery {
             }
         }
     }
+}
+
+/// One resume of a Delivery by the Lead.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeadResumed {
+    /// When the Lead resumed it (RFC 3339).
+    pub at: String,
+    /// The stall reason it resumed.
+    pub reason: String,
 }
 
 /// See [`Delivery::draft_again`].
@@ -279,7 +339,7 @@ pub struct DeliveryTicket {
     /// The commits last submitted, oldest first.
     #[serde(default)]
     pub commits: Vec<String>,
-    /// This round's verdict per reviewing role ("qa", "security"), and "ci" for the CI Loft follows on GitHub:
+    /// This round's verdict per reviewing role ("qa", "security", "designer"), and "ci" for the CI Loft follows on GitHub:
     /// "pending" or "pass".
     #[serde(default)]
     pub verdicts: std::collections::BTreeMap<String, String>,
@@ -321,12 +381,20 @@ pub struct DeliveryTicket {
     /// Why it waits, in the Dev's words.
     #[serde(default)]
     pub wait_reason: String,
+    /// A UI ticket (labelled `ui`): the team's Designer reviews it too, when the project has it review tickets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ui: bool,
 }
 
 impl DeliveryTicket {
     /// A ticket in `state` with nothing submitted, reviewed or assigned yet.
     pub fn new(number: i64, title: impl Into<String>, blocked_by: Vec<i64>, state: &str) -> Self {
         DeliveryTicket { number, title: title.into(), blocked_by, state: state.into(), ..Default::default() }
+    }
+
+    /// Being built: started, and its Dev isn't waiting on an issue or an agent.
+    pub fn building(&self) -> bool {
+        self.state == "started" && self.wait_for.is_empty()
     }
 }
 
@@ -375,6 +443,9 @@ pub struct Agent {
     /// or compacted, so the next grill run sends them again.
     #[serde(default)]
     pub grill_briefed: bool,
+    /// Which grill instructions those are: empty for a planning grill's, `ui` for a UI grill's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub grill_brief: String,
     /// The memory part of its system prompt, built when its Session starts and resent unchanged by every
     /// run of that Session, so saving a memory doesn't break the prompt cache. Clear and Compact drop it.
     #[serde(default)]
@@ -876,6 +947,20 @@ CREATE TABLE IF NOT EXISTS all_time_spend (
 CREATE TABLE IF NOT EXISTS port_ranges (
     slot INTEGER PRIMARY KEY,
     agent_id TEXT NOT NULL UNIQUE
+);
+-- The per-project option "the Lead can start and resume Deliveries" (lead_delivery.rs): one row once changed, else defaults.
+CREATE TABLE IF NOT EXISTS lead_delivery_options (
+    project TEXT PRIMARY KEY,
+    data TEXT NOT NULL
+);
+-- Every change to it: who, when, and the values before and after.
+CREATE TABLE IF NOT EXISTS lead_delivery_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    at TEXT NOT NULL,
+    by TEXT NOT NULL,
+    before TEXT NOT NULL,
+    after TEXT NOT NULL
 );
 -- Paired clients are gone: drop the table, and the token hashes in it, where an earlier build made it.
 DROP TABLE IF EXISTS paired_clients;
@@ -1483,6 +1568,19 @@ impl Db {
         Ok(data.map(|d| serde_json::from_str(&d)).transpose()?)
     }
 
+    /// The Loft issue that mirrors issue #n of `repo` (any case), the newest if more than one does.
+    pub fn task_of_issue(&self, repo: &str, n: i64) -> Result<Option<Task>> {
+        let c = self.0.lock().unwrap();
+        let data: Option<String> = c
+            .query_row(
+                "SELECT data FROM tasks WHERE json_extract(data, '$.github.number') = ?2 AND lower(json_extract(data, '$.github.repo')) = lower(?1) ORDER BY created_at DESC LIMIT 1",
+                params![repo, n],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(data.map(|d| serde_json::from_str(&d)).transpose()?)
+    }
+
     /// A task row exactly as given, for tests that start from data an older Loft wrote.
     #[cfg(test)]
     pub(crate) fn insert_raw_task(&self, id: &str, data: &str, created_at: &str) {
@@ -1732,12 +1830,13 @@ impl Db {
             .optional()?)
     }
 
-    /// A user message previously sent with this client id, so a retried send isn't delivered twice.
+    /// A user message (or a line Loft added for one, like `/grill-ui`'s sent to the Designer) previously sent with
+    /// this client id, so a retried send isn't delivered twice.
     pub fn find_client_message(&self, agent_id: &str, client_id: &str) -> Result<Option<Message>> {
         let c = self.0.lock().unwrap();
         Ok(c.query_row(
             "SELECT id, agent_id, run_id, role, kind, content, meta, created_at FROM messages
-             WHERE agent_id = ?1 AND role = 'user' AND json_extract(meta, '$.client_id') = ?2 LIMIT 1",
+             WHERE agent_id = ?1 AND role IN ('user', 'system') AND json_extract(meta, '$.client_id') = ?2 LIMIT 1",
             params![agent_id, client_id],
             message_from_row,
         )
@@ -1851,9 +1950,12 @@ impl Db {
                 state: if has(&settled) { "settled" } else { "planned" }.into(),
                 resume_to: String::new(),
                 stall_reason: String::new(),
+                stall_resets_at: String::new(),
                 stalled_at: String::new(),
                 stalled_on: vec![],
                 stall_ask: None,
+                lead_resumes: vec![],
+                brake: String::new(),
                 done_at: String::new(),
                 ready_retry: has(&retry),
                 tickets,
@@ -1870,6 +1972,8 @@ impl Db {
                 billing: None,
                 infra: None,
                 ci_queued_since: String::new(),
+                ci_head: String::new(),
+                ci_head_seen: String::new(),
                 workflows: None,
                 last_notes: String::new(),
                 migrated: true,
@@ -1879,6 +1983,7 @@ impl Db {
                 base: String::new(),
                 bases: Default::default(),
                 title: String::new(),
+                design: None,
                 created_at: now(),
             };
             tx.execute("INSERT OR IGNORE INTO deliveries (repo, spec, state, data) VALUES (?1, ?2, ?3, ?4)", params![d.repo, d.spec, d.state, serde_json::to_string(&d)?])?;
@@ -1886,6 +1991,33 @@ impl Db {
         tx.execute("DELETE FROM published_issues WHERE kind IN ('spec_pr', 'spec_pr_settled', 'spec_pr_retry')", [])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// The saved options of a project as JSON text, if it was ever changed.
+    pub fn lead_delivery_options(&self, project: &str) -> Result<Option<String>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT data FROM lead_delivery_options WHERE project = ?1", params![project], |r| r.get(0)).optional()?)
+    }
+
+    /// Save a project's options and the log line for the change, together.
+    pub fn save_lead_delivery_options(&self, project: &str, by: &str, before: &str, after: &str) -> Result<()> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO lead_delivery_options (project, data) VALUES (?1, ?2)", params![project, after])?;
+        tx.execute(
+            "INSERT INTO lead_delivery_log (project, at, by, before, after) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![project, now(), by, before, after],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The latest changes to a project's options, newest first: (at, by, before, after) as stored.
+    pub fn lead_delivery_log(&self, project: &str, limit: usize) -> Result<Vec<(String, String, String, String)>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT at, by, before, after FROM lead_delivery_log WHERE project = ?1 ORDER BY id DESC LIMIT ?2")?;
+        let rows = st.query_map(params![project, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn get_delivery(&self, repo: &str, spec: i64) -> Result<Option<Delivery>> {
@@ -2009,6 +2141,29 @@ impl Db {
         Ok(rows.iter().map(|d| serde_json::from_str(d)).collect::<serde_json::Result<_>>()?)
     }
 
+    /// Marks the agent's open `ask_user` questions answered: the user just sent a message, `by` when it's saved
+    /// in the chat. Their ids.
+    pub fn answer_questions(&self, agent_id: &str, by: Option<i64>) -> Result<Vec<i64>> {
+        let c = self.0.lock().unwrap();
+        let mut q = c.prepare(
+            "UPDATE messages SET meta = json_set(meta, '$.question.answered', json('true'), '$.question.answered_by', ?2) \
+             WHERE agent_id = ?1 AND json_extract(meta, '$.question.answered') = 0 RETURNING id",
+        )?;
+        let ids = q.query_map(params![agent_id, by], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    }
+
+    /// Opens again the agent's `ask_user` questions message `by` answered (taken back out of the queue). Their ids.
+    pub fn reopen_questions(&self, agent_id: &str, by: i64) -> Result<Vec<i64>> {
+        let c = self.0.lock().unwrap();
+        let mut q = c.prepare(
+            "UPDATE messages SET meta = json_remove(json_set(meta, '$.question.answered', json('false')), '$.question.answered_by') \
+             WHERE agent_id = ?1 AND json_extract(meta, '$.question.answered_by') = ?2 RETURNING id",
+        )?;
+        let ids = q.query_map(params![agent_id, by], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    }
+
     /// Marks a message cancelled (an agent message taken back out of a queue).
     pub fn mark_cancelled(&self, agent_id: &str, id: i64) -> Result<()> {
         let c = self.0.lock().unwrap();
@@ -2041,17 +2196,39 @@ impl Db {
         Ok(())
     }
 
-    /// Marks an end-of-planning card's team setup as sent, once: false when the card has no setup or
-    /// it was already sent, so two clicks can't both send it.
-    pub fn mark_team_setup_sent(&self, agent_id: &str, id: i64) -> Result<bool> {
+    /// Marks a team setup (`at`: the end-of-planning card's, or a UI grill line's) as sent, once: false when the
+    /// message has no setup there or it was already sent, so two clicks can't both send it.
+    pub fn mark_team_setup_sent(&self, agent_id: &str, id: i64, at: &str) -> Result<bool> {
         let c = self.0.lock().unwrap();
         let n = c.execute(
-            "UPDATE messages SET meta = json_set(meta, '$.grill.end_card.setup.sent_at', ?3)
-             WHERE agent_id = ?1 AND id = ?2 AND json_type(meta, '$.grill.end_card.setup') = 'object'
-               AND json_extract(meta, '$.grill.end_card.setup.sent_at') IS NULL",
-            params![agent_id, id, now()],
+            "UPDATE messages SET meta = json_set(meta, ?4 || '.sent_at', ?3)
+             WHERE agent_id = ?1 AND id = ?2 AND json_type(meta, ?4) = 'object'
+               AND json_extract(meta, ?4 || '.sent_at') IS NULL",
+            params![agent_id, id, now(), at],
         )?;
         Ok(n == 1)
+    }
+
+    /// Marks the UI grill of an end-of-planning card's spec (`entry` in `more`, or the top one) as started, once:
+    /// false when that spec has no UI grill or it was already started, so two clicks can't both start it.
+    pub fn mark_ui_grill_sent(&self, agent_id: &str, id: i64, entry: Option<usize>) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        let at = entry.map_or("$.grill.end_card".to_string(), |i| format!("$.grill.end_card.more[{i}]"));
+        let n = c.execute(
+            "UPDATE messages SET meta = json_set(meta, ?3 || '.ui_grill.sent_at', ?4)
+             WHERE agent_id = ?1 AND id = ?2 AND json_type(meta, ?3 || '.ui_grill') = 'object'
+               AND json_extract(meta, ?3 || '.ui_grill.sent_at') IS NULL",
+            params![agent_id, id, at, now()],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Takes back `mark_ui_grill_sent` when the UI grill couldn't start, so the button works again.
+    pub fn unmark_ui_grill_sent(&self, agent_id: &str, id: i64, entry: Option<usize>) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        let at = entry.map_or("$.grill.end_card".to_string(), |i| format!("$.grill.end_card.more[{i}]"));
+        c.execute("UPDATE messages SET meta = json_remove(meta, ?3 || '.ui_grill.sent_at') WHERE agent_id = ?1 AND id = ?2", params![agent_id, id, at])?;
+        Ok(())
     }
 
     /// Most recent `limit` messages, returned oldest-first. `before` pages backwards.
@@ -2460,6 +2637,21 @@ mod tests {
             "session_id": null, "last_run_at": null, "last_run_ended_at": null, "next_run_at": null, "total_cost_usd": 0.0, "created_at": now(),
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn the_loft_issue_of_a_github_issue_is_found_by_repo_in_any_case_and_number() {
+        let db = Db::open(&crate::testdir::for_this_test("task-of-issue").join("d.db")).unwrap();
+        let task = |id: &str, repo: &str, number: i64, at: &str| Task { id: id.into(), created_at: at.into(), github: Some(GithubLink { repo: repo.into(), number, ..Default::default() }), ..Default::default() };
+        db.save_task(&Task { id: "loft-only".into(), created_at: "2026-01-01T00:00:00Z".into(), ..Default::default() }).unwrap();
+        db.save_task(&task("old", "octo/api", 7, "2026-01-02T00:00:00Z")).unwrap();
+        db.save_task(&task("new", "Octo/API", 7, "2026-01-03T00:00:00Z")).unwrap();
+        db.save_task(&task("other", "octo/web", 7, "2026-01-04T00:00:00Z")).unwrap();
+        let found = |repo: &str, n: i64| db.task_of_issue(repo, n).unwrap().map(|t| t.id);
+        assert_eq!(found("OCTO/api", 7).as_deref(), Some("new"), "the newest, whatever the case");
+        assert_eq!(found("octo/web", 7).as_deref(), Some("other"));
+        assert_eq!(found("octo/api", 8), None);
+        assert_eq!(found("octo/ap", 7), None);
     }
 
     #[test]

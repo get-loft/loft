@@ -165,6 +165,11 @@ impl Store {
     }
 
     pub fn save(&self, s: Settings) -> Result<()> {
+        // A share would be reached over the network just to check it.
+        let remote = |p: &str| crate::sys::remote_or_device(p.trim());
+        if remote(&s.projects_dir.to_string_lossy()) || remote(&s.backup_dir) || remote(&s.claude_bin) {
+            bail!("Folders and the Claude command must be on this computer, not a network share");
+        }
         if !s.projects_dir.is_dir() {
             bail!("Projects folder {} doesn't exist", s.projects_dir.display());
         }
