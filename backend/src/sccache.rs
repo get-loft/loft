@@ -97,8 +97,11 @@ fn apply_with(cmd: &mut tokio::process::Command, bin: Option<PathBuf>, data_dir:
 mod tests {
     use super::*;
 
+    /// What `cmd` sets, but for what every command Loft starts sets (Windows' program search, in sys::command).
     fn envs(cmd: &tokio::process::Command) -> Vec<(String, String)> {
-        cmd.as_std().get_envs().filter_map(|(k, v)| Some((k.to_string_lossy().into(), v?.to_string_lossy().into()))).collect()
+        let set = |c: &tokio::process::Command| -> Vec<(String, String)> { c.as_std().get_envs().filter_map(|(k, v)| Some((k.to_string_lossy().into(), v?.to_string_lossy().into()))).collect() };
+        let every = set(&crate::sys::async_command("true"));
+        set(cmd).into_iter().filter(|e| !every.contains(e)).collect()
     }
 
     /// What a command has set when it starts: `sys::command` sets a variable of its own on Windows.

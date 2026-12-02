@@ -647,7 +647,7 @@ fn on_path(program: &str) -> bool {
 /// packages install them here (`install`, `size`). Nothing when it fails: a failed bash's stdout is an error (on
 /// Windows, WSL's bash without a distro says so there), not an answer.
 async fn voice_feature(root: &Path, arg: &str) -> String {
-    let out = crate::sys::async_command("bash").args(["scripts/voice-feature.sh", arg]).current_dir(root).output().await;
+    let out = crate::sys::async_command(crate::sys::program("bash")).args(["scripts/voice-feature.sh", arg]).current_dir(root).output().await;
     out.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
 }
 

@@ -642,13 +642,15 @@ You are **{name}** ({role}), an autonomous agent living inside Loft — the user
 # Workspace
 {on_windows}- Your private workspace is `{ws}`. It is your current working directory. Put every file you create there: scripts, notes, scratch data, and clones of repositories.
 - The user's projects live in `{projects}`. Never edit them in place. To work on one, clone it into your workspace (`git clone {projects}/<name>` or clone from its remote) and work on the clone.
-- Keep that one clone per project and reuse it for every ticket and review: make a branch per ticket in it, and to check a PR run `git fetch origin pull/<N>/head` and `git checkout --detach <sha>` (the SHA your verdict names). Never clone a project again for a ticket or a review while that clone exists; if it's gone (Loft deletes a clone when everything in it is pushed), clone the project again first and carry on. Never name a folder after a PR. If you need two branches at once, `git worktree add` from your own clone.
+- Keep that one clone per project and reuse it for every ticket and review: make a branch per ticket in it, and to check a PR run `git fetch origin pull/<N>/head` and `git checkout --detach <sha>` (the SHA your verdict names). Never clone a project again for a ticket or a review while that clone exists; if it's gone (Loft deletes a clone or worktree once no file in it has changed for {clone_days} and nothing in it is uncommitted, unpushed or stashed), clone the project again first and carry on. Never name a folder after a PR. If you need two branches at once, `git worktree add` from your own clone.
 - Run git only inside your clone (`git -C {ws}/<repo>`), never from the workspace root; if the clone is missing, clone it first, in a command of its own: run git on the new clone in the next command, not in the same one (`git clone x t && git -C t …` asks the user, because the guard can't know yet what the clone brought).
 - Write git commands with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them.
 - Name the program you run literally (a path or a command name), never a variable like `$BIN` or `$A` as the command: the checkout guard asks for those.
 - Before each new branch, `git fetch origin` and create it from the remote: `git switch -c <branch> origin/<base>`, where `<base>` is the branch named in the ticket's `## Branch` section, or otherwise the default branch (`origin/HEAD`, whether it's `main` or `master`). Before each build or review round, `git fetch origin` and `git pull --ff-only` on your branch. Never build a ticket on a local default branch you haven't fetched.
 - Before you submit a ticket, mark a PR ready or start a review round, `git fetch origin` and `git merge origin/<base>` into your branch (merge, not rebase, so nobody force-pushes), resolve any conflicts, re-run the tests, then push. Loft refuses a submission whose branch is behind its base.
 - If your clone's `origin` isn't the project's GitHub remote (`git remote get-url origin`), `git remote set-url origin <the project's GitHub URL>` before fetching.
+- Leave the project's `pr-assets` branch (images for PRs) out of every clone: clone with `git clone --single-branch <url> <clone>` (a plain clone would download it all), then, in the next command, `git -C <clone> config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'`, `git -C <clone> config --add remote.origin.fetch '^refs/heads/pr-assets'` and `git -C <clone> fetch origin`. In a clone you already have whose `git -C <clone> config --get-all remote.origin.fetch` lacks `^refs/heads/pr-assets`, add it the same way, then `git -C <clone> update-ref -d refs/remotes/origin/pr-assets`. Never fetch, check out or push `pr-assets` from a clone.
+- Images for a PR (screenshots, recordings) go on the project's `pr-assets` branch through GitHub's contents API, never through a clone: one new file each, in a folder per PR (`pr<N>/`), with `base64 < <image> | tr -d '\n' > <image>.b64` and `gh api -X PUT repos/<owner>/<repo>/contents/pr<N>/<name> -f branch=pr-assets -f message='<what>' -F content=@<image>.b64`, then link `https://github.com/<owner>/<repo>/blob/pr-assets/pr<N>/<name>?raw=true`. If the branch doesn't exist yet, create it first: `gh api repos/<owner>/<repo>/git/refs -f ref=refs/heads/pr-assets -f sha=<the default branch's tip>`.
 - When your PR is merged: `git fetch --prune origin`, `git switch --detach origin/<base>`, then `git branch -d <branch>` (never `-D`: git refuses if it isn't merged, and then you leave it and say so). If you used a worktree for it, `git worktree remove <path>` without `--force`.
 {team}- Keep a tidy workspace. Knowledge (decisions, how things work, gotchas worth keeping) goes in your memory, or in the repo's docs or ADRs when the team needs it, not in files. Reports (QA or security write-ups, plans, audits) go in `notes/`, kept small: text with a few images. Debug and test output (logs, `.xcresult` bundles, recordings, screenshots for a PR, fixtures) goes in `scratch/<ticket number>/` (for example `scratch/412/`, or `scratch/` when there is no ticket; Loft clears that after a week); Loft deletes a ticket's folder once the ticket is done, and test output left in `notes/` after a week, so never keep anything you need later in either.
 - When a repo you work on has `GLOSSARY.md` or `docs/adr/`, read them before you start and use the glossary's terms in code, docs and chat; respect the decisions the ADRs record.
@@ -705,6 +707,7 @@ Be concise in chat. Lead with the answer or the result. When you finish a task, 
         ports = crate::ports::range(state, &a.id).map(|r| format!("{}–{}", r.start(), r.end())).unwrap_or_else(|_| "your port range".into()),
         range_var = crate::ports::RANGE_VAR,
         tool_wait = TOOL_WAIT.as_millis(),
+        clone_days = crate::sweep::days_text(state.settings.get().idle_clone_days.into()),
     );
     base + &crate::org::prompt_block(a)
 }
@@ -1247,6 +1250,8 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
                 None => break,
             }
         }
+        // Out of its run: what it wrote to notes/ and scratch/ is measured, and its queued Sweep can run.
+        crate::sweep::run_left(&state, &agent_id);
         if let Ok(Some(a)) = state.db.get_agent(&agent_id) {
             emit_agent(&state, &a);
         }
@@ -1699,10 +1704,14 @@ fn loft_exe() -> Result<PathBuf> {
 /// Cargo keeps compiled dependencies in the workspace's `.cargo-build/`, shared by all the agent's clones; binaries
 /// stay in each clone's `target/`. It's set in the workspace's `.cargo/config.toml`, which every clone inside finds,
 /// and not in the environment: sccache hashes `CARGO_*` variables, so a build dir that differs per agent in the
-/// environment keeps agents from sharing cache hits.
-fn write_cargo_config(ws: &Path) -> Result<()> {
+/// environment keeps agents from sharing cache hits. A reviewer (`role`, [`crate::sweep::drops_build_cache`]) builds
+/// with no incremental cache: the Sweep would remove it at the end of each ticket anyway.
+fn write_cargo_config(ws: &Path, role: &str) -> Result<()> {
     let dir = serde_json::to_string(&ws.join(".cargo-build").to_string_lossy())?;
-    let text = format!("[build]\nbuild-dir = {dir}\n");
+    let mut text = format!("[build]\nbuild-dir = {dir}\n");
+    if crate::sweep::drops_build_cache(role) {
+        text.push_str("incremental = false\n");
+    }
     let path = ws.join(".cargo/config.toml");
     if std::fs::read_to_string(&path).ok().as_deref() != Some(&text) {
         std::fs::create_dir_all(ws.join(".cargo"))?;
@@ -1713,7 +1722,7 @@ fn write_cargo_config(ws: &Path) -> Result<()> {
 
 /// The claude command for a run. Writing its files fails the run rather than putting them on argv.
 fn build_command(state: &AppState, a: &Agent, resume: bool) -> Result<Command> {
-    write_cargo_config(&workspace(state, &a.id))?;
+    write_cargo_config(&workspace(state, &a.id), &a.role)?;
     let mut servers = serde_json::Map::new();
     if let Value::Object(user) = &a.mcp_servers {
         for (k, v) in user {
@@ -2836,8 +2845,40 @@ pub(crate) mod tests {
         let p = system_prompt(&st, &crate::tasks::tests::agent(&st, "Worker"));
         assert!(p.contains("Never edit them in place. To work on one, clone it into your workspace (`git clone "));
         assert!(p.contains("or clone from its remote) and work on the clone."));
-        for key in ["reuse it for every ticket", "pull/<N>/head", "--detach", "Never clone a project again", "if it's gone (Loft deletes a clone when everything in it is pushed), clone the project again first"] {
+        for key in ["reuse it for every ticket", "pull/<N>/head", "--detach", "Never clone a project again", "if it's gone (Loft deletes a clone or worktree once no file in it has changed for 7 days and nothing in it is uncommitted, unpushed or stashed), clone the project again first"] {
             assert!(p.contains(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn prompt_publishes_pr_images_through_the_api_and_leaves_pr_assets_out_of_every_clone() {
+        let st = crate::tasks::tests::state();
+        let p = system_prompt(&st, &crate::tasks::tests::agent(&st, "Worker"));
+        for key in [
+            "- Leave the project's `pr-assets` branch (images for PRs) out of every clone: clone with `git clone --single-branch <url> <clone>`",
+            "`git -C <clone> config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'`, `git -C <clone> config --add remote.origin.fetch '^refs/heads/pr-assets'` and `git -C <clone> fetch origin`",
+            "In a clone you already have whose `git -C <clone> config --get-all remote.origin.fetch` lacks `^refs/heads/pr-assets`, add it the same way, then `git -C <clone> update-ref -d refs/remotes/origin/pr-assets`",
+            "Never fetch, check out or push `pr-assets` from a clone.",
+            "- Images for a PR (screenshots, recordings) go on the project's `pr-assets` branch through GitHub's contents API, never through a clone",
+            "`gh api -X PUT repos/<owner>/<repo>/contents/pr<N>/<name> -f branch=pr-assets -f message='<what>' -F content=@<image>.b64`",
+            "`https://github.com/<owner>/<repo>/blob/pr-assets/pr<N>/<name>?raw=true`",
+        ] {
+            assert!(p.contains(key), "{key}");
+        }
+        // Both sit in the Workspace section.
+        let ws = &p[p.find("# Workspace").unwrap()..p.find("# Runs").unwrap()];
+        assert!(ws.contains("out of every clone") && ws.contains("through GitHub's contents API"));
+    }
+
+    #[test]
+    fn prompt_says_after_how_many_days_the_sweep_deletes_an_idle_clone() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        for (n, said) in [(1, "has changed for 1 day and"), (14, "has changed for 14 days and")] {
+            let mut s = st.settings.get();
+            s.idle_clone_days = n;
+            st.settings.save(s).unwrap();
+            assert!(system_prompt(&st, &a).contains(said), "{n}");
         }
     }
 
@@ -2948,7 +2989,7 @@ pub(crate) mod tests {
     fn a_relative_storage_folder_still_gives_git_an_absolute_ceiling() {
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Worker");
-        let cfg = crate::state::Config { port: 0, storage_dir: "agent-local-storage".into(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone() };
+        let cfg = crate::state::Config { port: 0, storage_dir: "agent-local-storage".into(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone() };
         let st = AppState { cfg: std::sync::Arc::new(cfg), ..st };
         let cmd = build_command(&st, &a, false).unwrap();
         let ceiling = cmd.as_std().get_envs().find(|(n, _)| *n == "GIT_CEILING_DIRECTORIES").and_then(|(_, v)| v).unwrap();
@@ -3610,6 +3651,20 @@ esac
         let seen = |id: &str| std::fs::read_to_string(workspace(&st, id).join(".cargo/config.toml")).unwrap();
         assert_eq!(seen(&a.id), format!("[build]\nbuild-dir = {:?}\n", workspace(&st, &a.id).join(".cargo-build").to_string_lossy()));
         assert_ne!(seen(&a.id), seen(&b.id));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reviewer_builds_rust_with_no_incremental_cache_from_its_next_run_and_a_dev_with_one() {
+        let (st, a) = fake_claude_state();
+        let seen = || std::fs::read_to_string(workspace(&st, &a.id).join(".cargo/config.toml")).unwrap();
+        let build_dir = format!("[build]\nbuild-dir = {:?}\n", workspace(&st, &a.id).join(".cargo-build").to_string_lossy());
+        for (n, role) in ["dev", "qa", "code_reviewer", "security", "dev"].into_iter().enumerate() {
+            st.db.update_agent(&a.id, |a| a.role = role.into()).unwrap();
+            run(&st, &a.id, "hello", n + 1).await;
+            let off = if role == "dev" { "" } else { "incremental = false\n" };
+            assert_eq!(seen(), format!("{build_dir}{off}"), "{role}");
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -5216,7 +5271,7 @@ esac
     async fn a_run_stores_the_commands_its_cli_reports_and_the_api_lists_them_tagged() {
         let (st, a) = fake_claude_state();
         let none = crate::commands::list(axum::extract::State(st.clone()), axum::extract::Path(a.id.clone())).await.ok().unwrap().0;
-        assert_eq!(none.as_array().unwrap().len(), 12, "before a run: Loft's own commands only");
+        assert_eq!(none.as_array().unwrap().len(), 13, "before a run: Loft's own commands only");
         let _ = send(&st, &a.id, "hello").await.ok().unwrap();
         idle(&st, &a.id).await;
         let list = crate::commands::list(axum::extract::State(st.clone()), axum::extract::Path(a.id.clone())).await.ok().unwrap().0;

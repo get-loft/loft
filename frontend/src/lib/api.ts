@@ -2,6 +2,7 @@ import type { NeedsYouAction, NeedsYouList } from "./needsYou";
 import { errorText } from "./useAction.ts";
 import type { AgentTemplate } from "./newAgent";
 import type { PlanName } from "./includedUsage";
+import type { UiGrill } from "./uiGrill";
 
 export type Avatar = { svg: string };
 
@@ -146,6 +147,8 @@ export type IssueDelivery = {
   started: boolean;
   /** A Loft issue whose project can't hold its Delivery (no git repo of its own): why, instead of a Start button. */
   cannot_start?: string;
+  /** The spec's UI grill is running on this Designer: Start delivery waits until it ends or is stopped. Only before it started; an older server doesn't send it. */
+  ui_grill?: { agent_id: string; agent_name: string } | null;
   agent_id: string | null;
   agent_name: string | null;
   pr: number | null;
@@ -261,6 +264,10 @@ export type GrillQuestion = {
   speak: string;
   kind: string;
   options: string[];
+  /** An image per option, in `options`' order: an upload's name, or null. Missing when no option has one, and from older Loft versions. */
+  option_previews?: (string | null)[];
+  /** An image shown with the question (an upload's name): a mockup or a diagram. Missing when there's none. */
+  preview?: string | null;
   /** The agent's proposed answer; "yes" accepts it. */
   recommendation: string;
   /** discuss: the answer is a comment, not a decision; decided: left to the agent, its recommendation stands; carried: sent unanswered. */
@@ -295,7 +302,7 @@ export type GrillSession = {
 };
 
 /** A link to an issue the planning published. */
-export type PlannedIssue = { number: number; title: string; url: string };
+export type PlannedIssue = { number: number; title: string; url: string; /** A UI ticket. */ ui?: boolean };
 
 /** The end-of-planning card on a grill's final summary (`meta.grill.end_card`). */
 export type CardSpec = {
@@ -306,14 +313,18 @@ export type CardSpec = {
   delivery?: { repo: string; spec: number; standalone?: boolean; local?: boolean; started?: DeliveryStarted } | null;
   /** On a private repo whose workflows spend more than they need to: the workflow check, when the spec was published. */
   workflows?: WorkflowCheck;
+  /** A spec with UI tickets, when the team has a Designer: its UI grill. */
+  ui_grill?: UiGrill | null;
 };
 
 /** The first spec sits at the top (older cards have only that one); further specs of the grill are in `more`. */
 export type EndCard = CardSpec & {
+  /** "ui" for the end of a UI grill: its spec, its UI tickets and the spec's Start delivery, with no team check. */
+  kind?: "ui";
   more?: CardSpec[];
   /** Left in the composer after Clear context, never sent by Loft. Empty once every spec has a Delivery. */
   next_message: string;
-  /** Roles no agent in the project fills: "dev", "code_reviewer", "qa", "security". */
+  /** Roles no agent in the project fills: "dev", "code_reviewer", "qa", "security", and "designer" for a spec with UI tickets. */
   missing_roles: string[];
   /** The message "Set up the team with lofty" sends, when roles are missing; `sent_at` once it was sent. */
   setup: { agent_id: string; message: string; sent_at?: string } | null;
@@ -586,6 +597,12 @@ export type Settings = {
   backup_dir: string;
   /** Hours with no run before an agent counts as idle and Loft shuts its Simulator device down. At least 1. */
   idle_timeout_hours: number;
+  /** Days with no change after which the sweep removes build output: a whole number from 1 to 365, 3 by default. */
+  build_output_days: number;
+  /** Days with no change after which the sweep deletes a clone or worktree git says is safe: a whole number from 1 to 365, 7 by default. */
+  idle_clone_days: number;
+  /** MB an agent's notes/ + scratch/ take together past which Needs you warns and Clean shows the agent: 500 by default. */
+  notes_warn_mb: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
   /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */
@@ -603,10 +620,13 @@ export type BackupStatus = {
 
 /** Every agent's workspace size, whether it is busy, how many processes it left running, and the disk's free space. */
 export type WorkspaceSizes = {
-  /** `busy`: in a run, so Clean can't remove its items. `processes`: how many an idle agent left running. */
-  agents: { id: string; name: string; bytes: number; busy: boolean; processes: number }[];
+  /** `busy`: in a run, so Clean can't remove its items. `processes`: how many an idle agent left running.
+   * `notes_bytes`: what its notes/ + scratch/ take together, as last measured (when Loft starts, when its run ends, and after a sweep or clean). */
+  agents: { id: string; name: string; bytes: number; busy: boolean; processes: number; notes_bytes: number }[];
   free_bytes: number | null;
   low_disk_bytes: number;
+  /** Past this, an agent's notes/ + scratch/ get a warning: Settings → Disk's MB. */
+  notes_warn_bytes: number;
   /** The shared Rust build cache: whether sccache is installed, what its cache takes, and its cap. */
   sccache: { installed: boolean; bytes: number; limit_bytes: number };
 };
@@ -622,7 +642,8 @@ export type CleanItem = {
   path: string;
   rel: string;
   name: string;
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink";
+  /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived";
   bytes: number;
   changed: string;
   command: string;
@@ -970,9 +991,12 @@ export const api = {
     req<{ ok: boolean; queued: boolean }>("POST", `/agents/${id}/messages`, {
       text, images, ...(taskId ? { meta: { task_id: taskId } } : {}), ...(replyTo != null ? { reply_to: replyTo } : {}),
     }),
-  /** "Set up the team with lofty" on an end-of-planning card: sends its setup message once. */
+  /** "Set up the team with lofty" on an end-of-planning card, or "Ask lofty for a Designer" under a UI grill: sends its setup message once. */
   sendTeamSetup: (id: string, messageId: number) =>
     req<{ ok: boolean; duplicate?: boolean; message: Message }>("POST", `/agents/${id}/messages/${messageId}/team-setup`),
+  /** "UI grill" on an end-of-planning card's spec `entry` (0 the top one, then `more`'s): starts the Designer's UI grill, once. */
+  startUiGrill: (id: string, messageId: number, entry: number) =>
+    req<{ ok: boolean; duplicate?: boolean; message: Message }>("POST", `/agents/${id}/messages/${messageId}/ui-grill?entry=${entry}`),
   /** "Start delivery" on an end-of-planning card: starts the spec's first ready ticket on the team's Dev, once. */
   startDelivery: (id: string, messageId: number, repo: string, spec: number, initGit = false) =>
     req<{ ok: boolean; duplicate?: boolean; needs_git?: boolean; dir?: string; message: Message }>("POST", `/agents/${id}/messages/${messageId}/start-delivery?repo=${encodeURIComponent(repo)}&spec=${spec}${initGit ? "&init_git=true" : ""}`),
@@ -1063,6 +1087,10 @@ export const api = {
   /** Asks a Planning agent for a grill; the backend opens the session. */
   grillStart: (agentId: string, text: string) =>
     req<{ ok: boolean }>("POST", `/agents/${agentId}/messages`, { text, client_id: crypto.randomUUID(), meta: { grill: { role: "start_request" } } }),
+  /** `/grill-ui <topic>`: starts a UI grill on that free topic in this agent's chat, or on the team's Designer; `busy`
+   *  when that Designer is in another grill and nothing started. The backend opens the session. */
+  uiGrillStart: (agentId: string, topic: string) =>
+    req<{ ok: boolean; duplicate?: boolean; busy?: boolean; agent_id?: string }>("POST", `/agents/${agentId}/ui-grill`, { topic, client_id: crypto.randomUUID() }),
   restartRun: (id: string) => req("POST", `/agents/${id}/restart`),
   resetSession: (id: string) => req<Agent>("POST", `/agents/${id}/reset-session`),
   loopStart: (id: string, interval: string, prompt: string) => req<{ ok: boolean }>("POST", `/agents/${id}/loop`, { interval, prompt }),

@@ -21,6 +21,7 @@ import { useServerEvents, type ServerEvent } from "../lib/events";
 import { latestOnly } from "../lib/latest";
 import { startDeliveryLabel } from "../lib/startDelivery";
 import { useAction } from "../lib/useAction";
+import { uiGrillHold } from "../lib/uiGrill";
 
 const ACTIVE = ["in_progress", "blocked", "waiting_approval"];
 const FINISHED = ["done", "failed", "cancelled"];
@@ -355,6 +356,8 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
       </StartedCard>
     );
   }
+  // Its UI grill (`/grill-ui #N`) still running: Start delivery waits for it.
+  const hold = uiGrillHold(d);
   return (
     <section className="rounded-2xl border border-accent/25 bg-accent/[0.05] p-4">
       <div className="flex flex-wrap items-center gap-3">
@@ -367,11 +370,16 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
           </div>
         </div>
         {!d?.cannot_start && (
-          <ActionButton icon={<Play className="size-3.5" />} pending={start.busy} pendingLabel={startDeliveryLabel(true)} onClick={() => start.run(async () => setD(await api.startIssueDelivery(t.id)))}>
+          <ActionButton icon={<Play className="size-3.5" />} pending={start.busy} pendingLabel={startDeliveryLabel(true)} disabled={!!hold} title={hold?.title} onClick={() => start.run(async () => setD(await api.startIssueDelivery(t.id)))}>
             {startDeliveryLabel(false)}
           </ActionButton>
         )}
       </div>
+      {hold && (
+        <Link to={`/agents/${hold.agent_id}`} title={hold.title} className="mt-2 inline-block text-[12.5px] text-accent hover:underline" data-ui-grill-hold>
+          {hold.label}
+        </Link>
+      )}
       <ErrorLine error={start.error} className="mt-2" />
     </section>
   );

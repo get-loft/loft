@@ -70,3 +70,37 @@ export function shortToolName(name: string): string {
   if (name.startsWith("mcp__loft__")) return name.slice("mcp__loft__".length);
   return name.replace(/^mcp__/, "").replace("__", " › ");
 }
+
+/** The days Settings → Disk takes for how long build output stays untouched before the sweep removes it. */
+export const BUILD_OUTPUT_DAYS = { min: 1, max: 365, default: 3 };
+
+/** The days Settings → Disk takes for how long a clone stays untouched before the sweep deletes it, when git says it is safe. */
+export const IDLE_CLONE_DAYS = { min: 1, max: 365, default: 7 };
+
+/** The megabytes Settings → Disk takes for when an agent's notes/ + scratch/ get a warning in Needs you. */
+export const NOTES_WARN_MB = { min: 1, max: 1_000_000, default: 500 };
+
+/** Why a value typed for the notes/ + scratch/ warning can't be saved, or null when it can: a whole number of MB in range. */
+export function notesWarnMbError(mb: number): string | null {
+  const { min, max } = NOTES_WARN_MB;
+  return Number.isInteger(mb) && mb >= min && mb <= max ? null : `The notes/ + scratch/ warning must be a whole number of MB from ${min} to ${max}`;
+}
+
+/** Why a value typed for build output days can't be saved, or null when it can: a whole number in range. */
+export function buildOutputDaysError(days: number): string | null {
+  return daysError("Build output days", days, BUILD_OUTPUT_DAYS);
+}
+
+/** Why a value typed for idle clone days can't be saved, or null when it can, as for build output days. */
+export function idleCloneDaysError(days: number): string | null {
+  return daysError("Idle clone days", days, IDLE_CLONE_DAYS);
+}
+
+function daysError(what: string, days: number, { min, max }: { min: number; max: number }): string | null {
+  return Number.isInteger(days) && days >= min && days <= max ? null : `${what} must be a whole number from ${min} to ${max}`;
+}
+
+/** "1 day", "3 days". */
+export function daysText(n: number): string {
+  return n === 1 ? "1 day" : `${n} days`;
+}

@@ -1129,6 +1129,7 @@ public final class LoftStore {
         case .code: try await post("open-editor")
         case .grill(let topic):
             await send(topic.isEmpty ? "Grill me" : "Grill me on \(topic)", to: agentId, meta: ["grill": ["role": "start_request"]])
+        case .grillUI(let topic): try await startUIGrill(agentId: agentId, topic: topic)
         case .loop(let rest):
             if rest.lowercased() == "stop" {
                 try await requireWrite().needsYouRequest(method: "DELETE", path: "/api/agents/\(agentId)/loop", body: nil)
@@ -1178,6 +1179,29 @@ public final class LoftStore {
         if let m = r.message { insert(m) }
         scheduleSave()
         return nil
+    }
+
+    /// "UI grill" on an end-of-planning card, for its spec `entry` (0 the top one, then `more`'s). The server starts the
+    /// Designer's UI grill once and marks the card, so a second tap, another device or the web starts nothing more.
+    public func startUIGrill(agentId: String, messageId: Int64, entry: Int) async throws {
+        let r = try await requireWrite().startUIGrill(agentId: agentId, messageId: messageId, entry: entry)
+        if let m = r.message { insert(m) }
+        scheduleSave()
+    }
+
+    /// `/grill-ui <topic>` (a free topic or `#N`) sent from agent `agentId`'s chat. The server starts the UI grill here or
+    /// on the team's Designer and adds a line to this chat saying which. Returns true when nothing started because that
+    /// Designer is in another grill (the line says so), so the composer keeps the text. With no topic it throws the hint.
+    @discardableResult
+    public func startUIGrill(agentId: String, topic: String) async throws -> Bool {
+        let topic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !topic.isEmpty else { throw APIError.server(status: 400, message: UIGrillRoute.hint) }
+        let r = try await requireWrite().startUIGrill(agentId: agentId, topic: topic, clientId: UUID().uuidString)
+        for m in [r.message, r.notice].compactMap({ $0 }) { insert(m) }
+        scheduleSave()
+        // Running here: the round bar follows the session without waiting for the live stream.
+        if r.message != nil { await refreshGrill(agentId) }
+        return r.busy == true
     }
 
     /// Load issue `taskId`'s Delivery for its card.
@@ -1318,6 +1342,17 @@ public final class LoftStore {
     /// without it.
     public func idleTimeoutHours() async throws -> Int? {
         try await requireWrite().serverSettings()["idle_timeout_hours"]?.numberValue.map { Int($0) }
+    }
+
+    /// Settings › Disk: days until the sweep removes build output no file in has changed; nil on a Mac without it.
+    public func buildOutputDays() async throws -> Int? {
+        try await requireWrite().serverSettings()["build_output_days"]?.numberValue.map { Int($0) }
+    }
+
+    /// Settings › Disk: days until the sweep deletes a clone no file in has changed, when git says it's all pushed;
+    /// nil on a Mac without it.
+    public func idleCloneDays() async throws -> Int? {
+        try await requireWrite().serverSettings()["idle_clone_days"]?.numberValue.map { Int($0) }
     }
 
     /// Saves only the idle timeout, as `saveBackupDir` does the folder.
