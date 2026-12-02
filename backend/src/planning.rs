@@ -4620,6 +4620,44 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_start_up_resume_github_refuses_for_good_is_announced_at_once() {
+        for status in [401, 403, 404] {
+            let name = format!("dl-auto-gone-{status}");
+            let (st, slug, lead, first) = auto_resume_team(&name).await;
+            fake_github().route("GET", &format!("/repos/{slug}/issues/40/sub_issues"), status, json!({ "message": "No" }));
+            let lost = crate::delivery::stall_lost_runs(&st);
+            let (lead_wakes, first_wakes) = (woken(&st, &lead).len(), woken(&st, &first).len());
+            crate::delivery::resume_after_restart(&st, lost).await;
+            let d = delivery(&st, &slug);
+            assert!(d.state == "stalled" && !d.quiet && d.auto_resumes.is_empty(), "{status}: {d:?}");
+            assert!(st.rt.lock().unwrap().news_at_start.contains(&crate::delivery::stalled_item_id(&d)), "{status}: pushed");
+            assert_eq!((woken(&st, &lead).len(), woken(&st, &first).len()), (lead_wakes + 1, first_wakes), "{status}");
+            // Told once: the poll leaves a loud stall alone.
+            crate::delivery::follow_all(&st).await;
+            assert_eq!(woken(&st, &lead).len(), lead_wakes + 1, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stall_joining_while_the_start_up_resume_reads_github_isnt_resumed() {
+        let (st, slug, _, first) = auto_resume_team("dl-auto-race").await;
+        let subs = format!("/repos/{slug}/issues/40/sub_issues");
+        fake_github().route("GET", &subs, 200, json!([]));
+        fake_github().slow("GET", &subs, std::time::Duration::from_millis(300));
+        let lost = crate::delivery::stall_lost_runs(&st);
+        let first_wakes = woken(&st, &first).len();
+        let ask = crate::db::StallAsk { agent: "x".into(), ticket: Some(41), question: "Which table?".into(), text: "Which table?".into() };
+        let join = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            crate::delivery::update(&st, &slug, 40, |d| d.stall_ask = Some(ask.clone()));
+        };
+        tokio::join!(crate::delivery::resume_after_restart(&st, lost), join);
+        let d = delivery(&st, &slug);
+        assert!(d.state == "stalled" && d.stall_ask.is_some() && d.auto_resumes.is_empty(), "{d:?}");
+        assert_eq!(woken(&st, &first).len(), first_wakes);
+    }
+
+    #[tokio::test]
     async fn a_stall_with_no_new_ticket_joining_a_quiet_stall_is_pushed_and_the_lead_told() {
         let (st, slug, lead, first) = auto_resume_team("dl-auto-join").await;
         crate::delivery::stall_lost_runs(&st);

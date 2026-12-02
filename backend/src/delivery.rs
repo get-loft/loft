@@ -550,6 +550,12 @@ fn quiet_restart(d: &Delivery) -> bool {
     d.state == "stalled" && d.quiet && d.stall_reason == "restart" && d.stall_ask.is_none()
 }
 
+/// Whether GitHub's answer `e` won't change by trying again (a 4xx: the token refused, the spec gone), unlike a
+/// network error, a 5xx or a rate limit.
+fn lasting_github_error(e: &str) -> bool {
+    e.contains(": GitHub 4") && !e.contains("rate limited")
+}
+
 /// How long a quiet restart stall may wait on GitHub (unreachable since the start) before it goes loud.
 const QUIET_RESTART_MINUTES: i64 = 30;
 
@@ -589,22 +595,25 @@ fn announce(state: &AppState, repo: &str, spec: i64) {
 /// already run, so the user may have resumed or paused it, a CI stall replaced it or a question joined it. The
 /// resume is counted before it starts, so a crash during it still counts. One Loft can't resume, even in part
 /// (a second ticket's reviewer is gone), stalls as any other. One whose first look at GitHub fails (Loft started
-/// before the network was up) stays quiet and uncounted, nothing woken: the Delivery poll tries it again each
-/// tick, and after [`QUIET_RESTART_MINUTES`] it's announced instead.
+/// before the network was up, or a 5xx) stays quiet and uncounted, nothing woken: the Delivery poll tries it again
+/// each tick, and after [`QUIET_RESTART_MINUTES`] it's announced instead. A lasting GitHub error (a 401, a 404) is
+/// announced at once.
 pub async fn resume_after_restart(state: &AppState, stalled: Vec<(String, i64)>) {
     for (repo, spec) in stalled {
         let _held = state.publish_locks.of(&repo).lock_owned().await;
         let Some(d) = state.db.get_delivery(&repo, spec).ok().flatten().filter(quiet_restart) else { continue };
         if let Err(e) = reconcile(state, &d).await {
             let since = DateTime::parse_from_rfc3339(&d.stalled_at).map_or(chrono::Duration::zero(), |t| Utc::now() - t.with_timezone(&Utc));
-            if since >= chrono::Duration::minutes(QUIET_RESTART_MINUTES) {
-                tracing::warn!("delivery {repo}#{spec}: not resumed after the restart, GitHub unreachable for {QUIET_RESTART_MINUTES} minutes: {e}");
+            if lasting_github_error(&e) || since >= chrono::Duration::minutes(QUIET_RESTART_MINUTES) {
+                tracing::warn!("delivery {repo}#{spec}: not resumed after the restart: {e}");
                 announce(state, &repo, spec);
             } else {
                 tracing::warn!("delivery {repo}#{spec}: not resumed after the restart yet, the Delivery poll tries again: {e}");
             }
             continue;
         }
+        // Read again: a stall may have joined (without the publish lock) while GitHub answered.
+        let Some(_) = state.db.get_delivery(&repo, spec).ok().flatten().filter(quiet_restart) else { continue };
         let now = Utc::now();
         let kept = |t: &&String| DateTime::parse_from_rfc3339(t).is_ok_and(|t| now - t.with_timezone(&Utc) < chrono::Duration::days(1));
         let Some(d) = update(state, &repo, spec, |d| d.auto_resumes = d.auto_resumes.iter().filter(kept).cloned().chain([now.to_rfc3339()]).collect()) else { continue };
