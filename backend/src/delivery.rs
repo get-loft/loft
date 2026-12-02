@@ -535,6 +535,29 @@ pub fn record_ticket_waiting(state: &AppState, repo: &str, spec: i64, number: i6
     });
 }
 
+/// Marks ticket #number of spec #spec's Delivery on `repo` a UI ticket (published with `ui`): its Designer reviews it.
+pub fn mark_ui(state: &AppState, repo: &str, spec: i64, number: i64) {
+    if state.db.get_delivery(repo, spec).ok().flatten().is_some_and(|d| d.ticket(number).is_some_and(|t| !t.ui)) {
+        update(state, repo, spec, |d| d.ticket_mut(number).into_iter().for_each(|t| t.ui = true));
+    }
+}
+
+/// Whether ticket `t` is a UI ticket: published with `ui`, labelled `ui` on its Loft issue (mirrored from GitHub
+/// for a GitHub ticket), or given a UI section by the spec's UI grill.
+fn is_ui(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> bool {
+    t.ui || d.design.as_ref().is_some_and(|g| g.tickets.contains(&t.number)) || loft_issue(state, d, Some(t)).is_some_and(|x| x.labels.iter().any(|l| l.eq_ignore_ascii_case("ui")))
+}
+
+/// The Loft issue of ticket `t` (with None, of the spec or the standalone ticket): its own in a plan kept in Loft,
+/// else the one mirroring its GitHub issue.
+fn loft_issue(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>) -> Option<crate::db::Task> {
+    if d.local {
+        return state.db.get_task(t.map_or(d.spec_id.as_str(), |t| t.id.as_str())).ok().flatten();
+    }
+    let n = t.map_or(d.spec, |t| t.number);
+    state.db.list_tasks().unwrap_or_default().into_iter().find(|x| x.github.as_ref().is_some_and(|g| g.repo.eq_ignore_ascii_case(&d.repo) && g.number == n))
+}
+
 /// `owner/repo#n`: how a blocker outside the spec is named.
 fn blocker_name(repo: &str, n: i64) -> String {
     format!("{repo}#{n}")
@@ -1505,8 +1528,8 @@ fn short(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
 }
 
-/// The ticket reviewers' role briefs (QA, Security and, when the project turns it on, the Code reviewer), sent
-/// with the wake that asks for a ticket's review.
+/// The ticket reviewers' role briefs (QA, Security, the Designer on UI tickets and, when the project turns it on,
+/// the Code reviewer), sent with the wake that asks for a ticket's review.
 pub(crate) fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, role: &str) -> String {
     let repo = &d.repo;
     let commits = t.commits.iter().map(|c| format!("`{}`", short(c))).collect::<Vec<_>>().join(", ");
@@ -1516,6 +1539,7 @@ pub(crate) fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, r
     let (who, job) = match role {
         "qa" => ("QA", "Test that they deliver the ticket's acceptance criteria: run the tests and try the behaviour the ticket changes."),
         "code_reviewer" => ("Code reviewer", "Review the code: correctness, edge cases, and whether it fits the code around it. You still review the whole spec PR once every ticket is closed."),
+        "designer" => ("Designer", "This is a UI ticket: run the app on the branch (a web server on your own ports, or your own Simulator), screenshot each screen and state the ticket changes, and compare them with the ticket, its `## UI` section and the spec mockups when the UI grill left them: layout, states, copy and the components reused. Keep the screenshots in your workspace, never in the repo, and say in your notes what differs and where."),
         _ => ("Security", "Check them for security problems an attacker could really use, tracing each input to where it's used. No speculative findings."),
     };
     format!(
@@ -1533,6 +1557,7 @@ pub(crate) fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, r
         own = own_rules(match role {
             "qa" => "test it",
             "code_reviewer" => "review code",
+            "designer" => "run the app and screenshot it",
             _ => "check its security",
         }),
     )
@@ -1549,7 +1574,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["ticket", "dev"] }
     }), json!({
         "name": "submit_ticket",
-        "description": "As the Dev on a Delivery: hand in the ticket Loft gave you once its commits are pushed to the spec branch and your local tests pass. Don't wait for the CI: Loft follows it. Loft wakes the project's ticket reviewers (its QA and Security, unless its Project settings say otherwise) to review them, hands you the next unblocked ticket meanwhile, and closes the ticket when they pass and, unless the project's CI mode is `at the end`, the CI is green. On changes or a red CI, Loft wakes you with their notes or the failure's log, after you submit the ticket you're building: fix with new commits and submit again. Fixes asked for in the final Code Review are submitted with the spec PR's number.",
+        "description": "As the Dev on a Delivery: hand in the ticket Loft gave you once its commits are pushed to the spec branch and your local tests pass. Don't wait for the CI: Loft follows it. Loft wakes the project's ticket reviewers (its QA, its Security and, on a UI ticket, its Designer, unless its Project settings say otherwise) to review them, hands you the next unblocked ticket meanwhile, and closes the ticket when they pass and, unless the project's CI mode is `at the end`, the CI is green. On changes or a red CI, Loft wakes you with their notes or the failure's log, after you submit the ticket you're building: fix with new commits and submit again. Fixes asked for in the final Code Review are submitted with the spec PR's number.",
         "inputSchema": { "type": "object", "properties": {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number, or its Loft issue id in a plan kept in Loft; for final Code Review fixes, the spec PR's number, or the spec's Loft issue id." },
             "commits": { "type": "array", "items": { "type": "string" }, "description": "The SHAs of all the ticket's commits, oldest first." }
@@ -1564,7 +1589,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["number", "on", "reason"] }
     }), json!({
         "name": "review_ticket",
-        "description": "As QA or Security on a Delivery, or the Code reviewer when the project has it review each ticket: give your verdict on the ticket Loft asked you to review. As the Code reviewer: give your verdict on the whole spec PR, once every ticket is closed. Loft posts it on the spec PR as a comment with your notes and, for a ticket, a `qa-passed`, `security:passed`, `code-review:passed` or `changes-requested` label. On changes it wakes the Dev with your notes. When every reviewer passed a ticket and its CI is green, Loft closes it; when the Code reviewer passes the spec PR, Loft marks it ready to merge.",
+        "description": "As QA, Security or the Designer (on UI tickets) on a Delivery, or the Code reviewer when the project has it review each ticket: give your verdict on the ticket Loft asked you to review. As the Code reviewer: give your verdict on the whole spec PR, once every ticket is closed. Loft posts it on the spec PR as a comment with your notes and, for a ticket, a `qa-passed`, `security:passed`, `design:passed`, `code-review:passed` or `changes-requested` label. On changes it wakes the Dev with your notes. When every reviewer passed a ticket and its CI is green, Loft closes it; when the Code reviewer passes the spec PR, Loft marks it ready to merge.",
         "inputSchema": { "type": "object", "properties": {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number, or its Loft issue id in a plan kept in Loft; for the Code reviewer, the spec PR's number, or the spec's Loft issue id." },
             "verdict": { "type": "string", "enum": ["pass", "changes"], "description": "\"changes\" for any finding; \"pass\" only when nothing is left to fix." },
@@ -1990,7 +2015,13 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     }
     refuse_behind(state, &d).await?;
     refuse_unpushed(state, &d, &commits).await?;
-    let reviewers: Vec<(&str, crate::db::Agent)> = crate::project_settings::ticket_reviewers(state, &d.project).into_iter().filter_map(|r| with_role(state, &d, r).map(|a| (r, a))).collect();
+    // The Designer reviews only UI tickets.
+    let ui = is_ui(state, &d, t);
+    let reviewers: Vec<(&str, crate::db::Agent)> = crate::project_settings::ticket_reviewers(state, &d.project)
+        .into_iter()
+        .filter(|r| *r != "designer" || ui)
+        .filter_map(|r| with_role(state, &d, r).map(|a| (r, a)))
+        .collect();
     // A plan kept in Loft has no GitHub CI to follow, and with the CI mode `at the end` it's followed once the PR is ready.
     let ci = ci_per_ticket(state, &d);
     let d = unstalled(state, d, n);
@@ -2310,6 +2341,7 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let (head, label_tag) = match (verdict, role) {
         ("pass", "qa") => (format!("**{label}** ({}) passed ticket {name} at `{sha}`.", me.name), "qa-passed"),
         ("pass", "code_reviewer") => (format!("**{label}** ({}) passed ticket {name} at `{sha}`.", me.name), "code-review:passed"),
+        ("pass", "designer") => (format!("**{label}** ({}) passed ticket {name} at `{sha}`.", me.name), "design:passed"),
         ("pass", _) => (format!("**{label}** ({}) passed ticket {name} at `{sha}`.", me.name), "security:passed"),
         _ => (format!("**{label}** ({}) asks for changes on ticket {name} at `{sha}`.", me.name), "changes-requested"),
     };
@@ -2391,6 +2423,7 @@ async fn label_issue(state: &AppState, slug: &str, n: i64, name: &str) -> Result
         "qa-passed" => ("0e8a16", "QA passed a ticket"),
         "security:passed" => ("1d76db", "Security passed a ticket"),
         "code-review:passed" => ("5319e7", "The Code reviewer passed a ticket"),
+        "design:passed" => ("c5def5", "The Designer passed a UI ticket"),
         "changes-requested" => ("d93f0b", "A reviewer asked for changes"),
         _ => ("b60205", "Stuck: needs the user"),
     };
@@ -3601,13 +3634,7 @@ async fn unlabel_issue(state: &AppState, slug: &str, n: i64, name: &str) -> Resu
 /// `needs_human` blocked it.
 fn unblock(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>) {
     let limit = max_rounds(state, &d);
-    let x = if d.local {
-        state.db.get_task(t.map_or(d.spec_id.as_str(), |t| t.id.as_str())).ok().flatten()
-    } else {
-        let n = t.map_or(d.spec, |t| t.number);
-        state.db.list_tasks().unwrap_or_default().into_iter().find(|x| x.github.as_ref().is_some_and(|g| g.repo.eq_ignore_ascii_case(&d.repo) && g.number == n))
-    };
-    if let Some(mut x) = x.filter(|x| x.status == "blocked") {
+    if let Some(mut x) = loft_issue(state, d, t).filter(|x| x.status == "blocked") {
         x.error.clear();
         crate::tasks::set_status(state, &mut x, "in_progress", "user", Some(&format!("Resumed by you: a fresh {limit} rounds of changes")));
     }
@@ -4182,9 +4209,13 @@ async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64
                 };
                 let (blocked_by, waiting_on) = blockers.remove(&n).unwrap_or_default();
                 let title = x["title"].as_str().unwrap_or_default().to_string();
+                let ui = x["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("ui")));
                 match d.ticket_mut(n) {
-                    Some(k) => (k.title, k.blocked_by, k.waiting_on, k.state, k.skipped) = (title, blocked_by, waiting_on, state.into(), skipped.unwrap_or_default()),
-                    None => d.tickets.push(DeliveryTicket { skipped: skipped.unwrap_or_default(), waiting_on, ..DeliveryTicket::new(n, title, blocked_by, state) }),
+                    Some(k) => {
+                        (k.title, k.blocked_by, k.waiting_on, k.state, k.skipped) = (title, blocked_by, waiting_on, state.into(), skipped.unwrap_or_default());
+                        k.ui |= ui;
+                    }
+                    None => d.tickets.push(DeliveryTicket { skipped: skipped.unwrap_or_default(), waiting_on, ui, ..DeliveryTicket::new(n, title, blocked_by, state) }),
                 }
             }
             // A ticket taken off the spec on GitHub isn't the Delivery's any more.

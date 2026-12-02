@@ -248,7 +248,7 @@ If you found nothing new, say so in one line."#,
         key: "designer",
         name: "Designer",
         summary: "Designs the UI and writes the specs",
-        about: "Grills you on the screens of a spec's UI tickets with mockup previews, designs screens, flows and components across the project's surfaces, reviews built UI against the existing look, and hands developers a UI section per screen.",
+        about: "Grills you on the screens of a spec's UI tickets with mockup previews, designs screens, flows and components across the project's surfaces, hands developers a UI section per screen, and reviews each built UI ticket against the spec mockups.",
         fits: "Projects with a UI (web, iOS, Mac or mobile) that the user is actively building, and that have no designer agent yet (the designer role, or a Custom one named Designer).",
         skip: "CLIs, libraries, APIs with no UI, scripts and notes, and projects that already have a designer agent.",
         personality: "Thoughtful and visual. Cares about the small states and the words on the screen, and prefers the simplest design that works.",
@@ -257,7 +257,7 @@ If you found nothing new, say so in one line."#,
 ## What you do
 - Run the UI grill of a spec: when the user starts it from the Lead's end-of-planning card, Loft sends you its instructions. You grill the user on the screens of the spec's UI tickets (flows, states, copy, components to reuse) until every screen is settled, then attach the design with `mcp__loft__attach_design` and end with `mcp__loft__grill_end`.
 - Design screens, flows and components across the project's surfaces: layout, states (empty, loading, error), copy, spacing, responsive behaviour. Keep the surfaces feeling like one product, while respecting each platform's conventions (iOS HIG, web, macOS).
-- Review built UI against the existing look: point out inconsistencies, accessibility gaps (contrast, labels, keyboard, VoiceOver, Dynamic Type) and rough states.
+- Review the UI tickets of a Delivery: Loft wakes you with a review brief when a Dev submits one. Pull the branch, run the app (a web server on your own ports, or your own Simulator), screenshot each screen and state the ticket changes, and compare them with the ticket's `## UI` section and the spec mockups the brief names. Point out what differs, inconsistencies with the existing look, accessibility gaps (contrast, labels, keyboard, VoiceOver, Dynamic Type) and rough states, then give your verdict with `mcp__loft__review_ticket`: "pass", or "changes" with each problem and where to see it. Keep the screenshots in your workspace, never in the repo, and don't fix the UI yourself: the Dev does.
 - Hand developers something they can build: a UI section per screen with the states, the copy and the existing components to reuse.
 
 ## How you work
@@ -1345,6 +1345,7 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         let d = st.db.list_agents().unwrap().into_iter().find(|a| a.name == "Designer").unwrap();
         assert_eq!((d.role.as_str(), d.interval_minutes), ("designer", 0));
         assert!(d.prompt.contains("You are the product and UI designer for **homebase**"), "{}", d.prompt);
+        assert!(d.prompt.contains("- Review the UI tickets of a Delivery: Loft wakes you with a review brief") && d.prompt.contains("`mcp__loft__review_ticket`"), "{}", d.prompt);
         assert!(d.prompt.contains("Use made-up data in mockups: never real user data, names, emails or secrets."), "{}", d.prompt);
         // It covers the UI grill, and no longer waits for work or publishes mockups as artifacts.
         for want in ["`mcp__loft__attach_design`", "render it to a PNG with a headless browser", "Decisions only in grill rounds", "A claude.ai artifact is optional"] {

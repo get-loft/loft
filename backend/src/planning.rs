@@ -1240,10 +1240,18 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
             Some(s) if repo == slug => {
                 let local = links.iter().filter(|l| l.3.is_some() && l.0 == slug).map(|l| l.1).collect();
                 let waiting = links.iter().filter(|l| l.4 && (l.0 != slug || l.3.is_none())).map(|l| format!("{}#{}", l.0, l.1)).collect();
-                crate::delivery::record_ticket_waiting(state, &slug, s, n, &t.title, local, waiting)
+                crate::delivery::record_ticket_waiting(state, &slug, s, n, &t.title, local, waiting);
+                if t.ui {
+                    crate::delivery::mark_ui(state, &slug, s, n);
+                }
             }
             Some(_) => {}
-            None => crate::delivery::record_standalone(state, &slug, n, &t.title, me.project.trim(), &me.id),
+            None => {
+                crate::delivery::record_standalone(state, &slug, n, &t.title, me.project.trim(), &me.id);
+                if t.ui {
+                    crate::delivery::mark_ui(state, &slug, n, n);
+                }
+            }
         }
         let mut blockers = vec![];
         for (brepo, bn, bid, at, _) in links {
@@ -4563,8 +4571,13 @@ pub(crate) mod tests {
     /// A started Delivery on `name`: #41 then #42 (blocked by #41), #41 with the Dev, and the team's other
     /// `roles`, all busy. What reviewing and closing #41 needs on the fake is routed.
     async fn building(st: &AppState, fake: &Fake, name: &str, roles: &[&str]) -> (Agent, Vec<Agent>) {
+        building_with(st, fake, name, roles, vec![ticket("Store", &[]), ticket("API", &["Store"])]).await
+    }
+
+    /// [`building`] with these two tickets, #41 and #42 (blocked by #41).
+    async fn building_with(st: &AppState, fake: &Fake, name: &str, roles: &[&str], tickets: Vec<Value>) -> (Agent, Vec<Agent>) {
         let slug = format!("octo/{name}");
-        let (a, m) = planned(st, fake, name, vec![ticket("Store", &[]), ticket("API", &["Store"])]).await;
+        let (a, m, _) = planned_with(st, fake, name, tickets, |fake, slug| fake.route("POST", &format!("/repos/{slug}/labels"), 201, json!({}))).await;
         let dev = busy(st, "Builder", name, "dev");
         let team = roles.iter().map(|r| busy(st, &format!("{r} agent"), name, r)).collect();
         press(st, &a, &m).await.unwrap();
@@ -6126,7 +6139,7 @@ pub(crate) mod tests {
         let subs = json!([
             with(41, "closed", ready.clone(), 0),
             with(42, "open", json!([{ "name": "ready-for-agent" }, { "name": "in-progress" }]), 0),
-            with(43, "open", ready.clone(), 1),
+            with(43, "open", json!([{ "name": "ready-for-agent" }, { "name": "UI" }]), 1),
             with(45, "open", ready.clone(), 2),
             with(46, "open", ready.clone(), 1),
         ]);
@@ -6146,6 +6159,7 @@ pub(crate) mod tests {
         let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
         let shape: Vec<(i64, &str, Vec<i64>, Vec<String>)> = d.tickets.iter().map(|t| (t.number, t.state.as_str(), t.blocked_by.clone(), t.waiting_on.clone())).collect();
         assert_eq!(shape, vec![(41, "closed", vec![], vec![]), (42, "elsewhere", vec![], vec![]), (43, "open", vec![42], vec![]), (45, "started", vec![41], vec![]), (46, "open", vec![], vec!["octo/elsewhere#98".to_string()])]);
+        assert_eq!(d.tickets.iter().filter(|t| t.ui).map(|t| t.number).collect::<Vec<_>>(), [43], "labelled `ui`: the Designer reviews it");
         assert_eq!(v["tickets"][1], json!({ "number": 42, "title": "Ticket 42", "state": "elsewhere", "skipped": "is labelled in-progress", "waiting_on": [], "agent_id": null, "agent_name": null, "waiting": null, "waiting_for_ci": false, "ci_since": null }));
         assert_eq!(v["current"], json!({ "number": 45, "title": "Ticket 45" }));
 
@@ -9431,7 +9445,7 @@ pub(crate) mod tests {
     // ---- Ticket reviewers (#463) ----
 
     #[tokio::test]
-    async fn ticket_reviewers_default_to_qa_and_security_and_list_each_roles_agent() {
+    async fn ticket_reviewers_default_to_qa_security_and_the_designer_and_list_each_roles_agent() {
         use crate::project_settings::{create_reviewer, get, put, ticket_reviewers};
         let st = state();
         let name = "rv-set";
@@ -9441,28 +9455,36 @@ pub(crate) mod tests {
         let change = |value: Value| put(State(st.clone()), Json(serde_json::from_value(json!({ "project": name, "key": "ticket_reviewers", "value": value })).unwrap()));
         let revs = |v: &Value| v["settings"].as_array().unwrap().iter().find(|s| s["key"] == "ticket_reviewers").unwrap().clone();
 
-        // Loft's default is today's: QA and Security, each row with the team's agent in that role, if any.
+        // Loft's default: QA, Security and the Designer (on UI tickets), each row with the team's agent in that role, if any.
         let s = revs(&read().await.unwrap().0);
-        assert_eq!((&s["kind"], &s["value"], &s["default"], &s["changed"]), (&json!("reviewers"), &json!(["qa", "security"]), &json!(["qa", "security"]), &Value::Null));
+        let all = json!(["qa", "security", "designer"]);
+        assert_eq!((&s["kind"], &s["value"], &s["default"], &s["changed"]), (&json!("reviewers"), &all, &all, &Value::Null));
         let rows = s["reviewers"].as_array().unwrap();
         let row = |i: usize| (rows[i]["role"].clone(), rows[i]["label"].clone(), rows[i]["agent"]["name"].clone(), rows[i]["on"].clone());
         assert_eq!(row(0), (json!("qa"), json!("QA"), json!("Tester"), json!(true)));
         assert_eq!(rows[0]["agent"]["id"], json!(tester.id));
         assert!(rows[0]["agent"]["avatar"]["svg"].is_string(), "its sticker: {}", rows[0]);
         assert_eq!(row(1), (json!("security"), json!("Security"), Value::Null, json!(true)), "no Security on the team: the page offers to create one");
-        assert_eq!(row(2), (json!("code_reviewer"), json!("Code reviewer"), Value::Null, json!(false)));
-        assert!(rows[2]["note"].as_str().unwrap().starts_with("Always does the final review"), "{}", rows[2]);
+        assert_eq!(row(2), (json!("designer"), json!("Designer"), Value::Null, json!(true)));
+        assert!(rows[2]["note"].as_str().unwrap().contains("UI ticket"), "{}", rows[2]);
+        assert_eq!(row(3), (json!("code_reviewer"), json!("Code reviewer"), Value::Null, json!(false)));
+        assert!(rows[3]["note"].as_str().unwrap().starts_with("Always does the final review"), "{}", rows[3]);
+
+        // The user takes the Designer off.
+        let s = revs(&change(json!(["qa", "security"])).await.unwrap().0);
+        assert_eq!((&s["value"], &s["reviewers"][2]["on"]), (&json!(["qa", "security"]), &json!(false)));
+        assert_eq!(ticket_reviewers(&st, name), ["qa", "security"]);
 
         // The user turns the Code reviewer on: kept in the order reviewers are woken.
         let s = revs(&change(json!(["code_reviewer", "qa"])).await.unwrap().0);
         assert_eq!((&s["value"], &s["changed"]["agent"]), (&json!(["qa", "code_reviewer"]), &Value::Null));
-        assert_eq!(s["reviewers"][2]["on"], true);
+        assert_eq!(s["reviewers"][3]["on"], true);
         assert_eq!(ticket_reviewers(&st, name), ["qa", "code_reviewer"]);
-        assert_eq!(ticket_reviewers(&st, "other"), ["qa", "security"]);
+        assert_eq!(ticket_reviewers(&st, "other"), ["qa", "security", "designer"]);
 
         // Refused: a role that doesn't review tickets, or something that isn't a list of roles.
         let err = change(json!(["qa", "dev"])).await.unwrap_err();
-        assert_eq!(err.1, "Ticket reviewers takes a list of the roles that review each ticket, from `qa`, `security`, `code_reviewer`; an empty one for none. `dev` isn't one.");
+        assert_eq!(err.1, "Ticket reviewers takes a list of the roles that review each ticket, from `qa`, `security`, `designer`, `code_reviewer`; an empty one for none. `dev` isn't one.");
         assert!(change(json!(3)).await.unwrap_err().1.starts_with("Ticket reviewers takes a list"));
         assert_eq!(ticket_reviewers(&st, name), ["qa", "code_reviewer"], "nothing refused was saved");
         assert_eq!(revs(&change(json!([])).await.unwrap().0)["value"], json!([]), "none at all");
@@ -9470,7 +9492,7 @@ pub(crate) mod tests {
         // The Lead's tool takes a list, or the roles in one string.
         let lead = busy(&st, "Lead", name, "lead");
         let out = settings_tool(&st, &lead, "set_project_setting", json!({ "key": "ticket_reviewers", "value": "security, code_reviewer" })).await.unwrap();
-        assert!(out.contains("- Ticket reviewers (`ticket_reviewers`): `[security, code_reviewer]`. Loft's default: `[qa, security]`. Choices: a list of `qa` ("), "{out}");
+        assert!(out.contains("- Ticket reviewers (`ticket_reviewers`): `[security, code_reviewer]`. Loft's default: `[qa, security, designer]`. Choices: a list of `qa` ("), "{out}");
         assert!(out.contains("Changed by Lead at "), "{out}");
         settings_tool(&st, &lead, "set_project_setting", json!({ "key": "ticket_reviewers", "value": ["qa"] })).await.unwrap();
         assert_eq!(revs(&read().await.unwrap().0)["changed"]["agent"]["name"], "Lead");
@@ -9487,6 +9509,7 @@ pub(crate) mod tests {
         let to_loft: Vec<String> = st.rt.lock().unwrap().queued.get(crate::setup::LOFT_ID).cloned().unwrap_or_default();
         assert!(to_loft.contains(&message), "{to_loft:?}");
         assert!(create("code_reviewer").await.unwrap().0["message"].as_str().unwrap().contains("do the final review of each Delivery's spec PR"));
+        assert!(create("designer").await.unwrap().0["message"].as_str().unwrap().contains("review each UI ticket of its Deliveries against the spec mockups"));
         assert_eq!(create("qa").await.unwrap_err().1, "rv-set already has a QA: Tester.");
         assert_eq!(create("dev").await.unwrap_err().1, "`dev` isn't a role that reviews tickets.");
         let nowhere = create_reviewer(State(st.clone()), Json(serde_json::from_value(json!({ "project": "nowhere", "role": "qa" })).unwrap()));
@@ -9535,6 +9558,93 @@ pub(crate) mod tests {
         assert!(woken(&st, cr).last().unwrap().contains("review the whole spec PR"), "{:?}", woken(&st, cr));
         tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "pass", "notes": "ok" })).await.unwrap();
         assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().state, "ready");
+    }
+
+    // ---- The Designer reviews UI tickets (#565) ----
+
+    /// #41 a UI ticket, #42 not, with the team's other `roles`.
+    async fn building_ui(st: &AppState, fake: &Fake, name: &str, roles: &[&str]) -> (Agent, Vec<Agent>) {
+        let mut store = ticket("Store", &[]);
+        store["ui"] = json!(true);
+        building_with(st, fake, name, roles, vec![store, ticket("API", &["Store"])]).await
+    }
+
+    #[tokio::test]
+    async fn the_designer_reviews_only_ui_tickets_against_the_spec_mockups_and_its_pass_counts_to_close_them() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("rv-designer", "octo/rv-designer");
+        let (dev, team) = building_ui(&st, &fake, name, &["qa", "designer"]).await;
+        let (qa, designer) = (&team[0], &team[1]);
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert_eq!(d.tickets.iter().map(|t| (t.number, t.ui)).collect::<Vec<_>>(), [(41, true), (42, false)], "published with `ui`");
+        // The UI grill attached its design: the mockups' folder and names.
+        crate::delivery::update(&st, slug, 40, |d| {
+            d.design = Some(crate::db::Design { dir: "/loft/mockups/rv-designer-40".into(), mockups: vec!["list.png".into()], tickets: vec![41], by: designer.id.clone(), attached_at: crate::db::now() })
+        });
+
+        // The UI ticket: QA and the Designer, with its review brief and the mockups' paths.
+        let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) and designer agent (Designer) are reviewing it"), "{out}");
+        let w = woken(&st, designer);
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("You are Designer on this Delivery: review ticket #41 \"Store\""), "{}", w[0]);
+        assert!(w[0].contains("run the app on the branch (a web server on your own ports, or your own Simulator), screenshot each screen"), "{}", w[0]);
+        assert!(w[0].contains("the spec mockups it names, in `/loft/mockups/rv-designer-40`: `list.png`"), "{}", w[0]);
+        assert!(w[0].contains("call `mcp__loft__review_ticket` with 41"), "{}", w[0]);
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&d.tickets[0].verdicts).unwrap(), json!({ "ci": "pending", "designer": "pending", "qa": "pending" }));
+
+        // Its own label, and its pass counts like the others': QA's alone doesn't close #41.
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Tests pass." })).await.unwrap();
+        assert_eq!(out, "Posted your pass on #500. #41 waits for its other reviewers.");
+        let out = tool(&st, designer, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Matches list.png in every state." })).await.unwrap();
+        assert!(out.contains("Closed #41"), "{out}");
+        assert_eq!(posts(&fake, slug, "issues/500/comments").last().unwrap()["body"], "**Designer** (designer agent) passed ticket #41 at `fed4321`.\n\nMatches list.png in every state.");
+        assert_eq!(posts(&fake, slug, "issues/500/labels").last().unwrap(), &json!({ "labels": ["design:passed"] }));
+        assert!(posts(&fake, slug, "labels").iter().any(|l| l["name"] == "design:passed"), "a missing label is created");
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+
+        // A ticket without `ui`: the Designer isn't woken, and can't review it.
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        assert!(out.starts_with("Submitted #42: qa agent (QA) are reviewing it"), "{out}");
+        assert_eq!(woken(&st, designer).len(), 1, "not woken for #42");
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&d.tickets[1].verdicts).unwrap(), json!({ "ci": "pending", "qa": "pending" }));
+        let err = tool(&st, designer, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "x" })).await.unwrap_err();
+        assert_eq!(err, "#42 isn't waiting for a Designer review: only the project's ticket reviewers review tickets.");
+    }
+
+    #[tokio::test]
+    async fn a_ui_ticket_skips_the_designer_when_the_team_has_none_or_the_settings_take_it_off() {
+        // No Designer on the team: QA alone reviews the UI ticket.
+        let (fake, st) = (fake_github(), state());
+        let (dev, team) = building_ui(&st, &fake, "rv-no-designer", &["qa"]).await;
+        let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) are reviewing it"), "{out}");
+        assert_eq!(woken(&st, &team[0]).len(), 1);
+
+        // A Designer, but the Project settings took it off the ticket reviewers.
+        let (fake, st) = (fake_github(), state());
+        let name = "rv-designer-off";
+        let (dev, team) = building_ui(&st, &fake, name, &["qa", "designer"]).await;
+        crate::project_settings::set(&st, name, "ticket_reviewers", &json!(["qa", "security"]), None).unwrap();
+        let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) are reviewing it"), "{out}");
+        assert!(woken(&st, &team[1]).is_empty(), "the Designer isn't woken");
+    }
+
+    #[tokio::test]
+    async fn a_ticket_labelled_ui_on_its_loft_issue_is_a_ui_ticket_for_the_designer() {
+        // Published without `ui`, then labelled `ui` on GitHub: the mirrored Loft issue has the label.
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("rv-ui-later", "octo/rv-ui-later");
+        let (dev, team) = building(&st, &fake, name, &["designer"]).await;
+        let mut t41 = gh_ticket(slug, 41, "open", "## What to build\n\nStore.");
+        t41["labels"] = json!([{ "name": "ready-for-agent" }, { "name": "ui" }]);
+        crate::mirror::bring_in(&st, name, slug, &t41).unwrap();
+        let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(out.starts_with("Submitted #41: designer agent (Designer) are reviewing it"), "{out}");
+        assert!(woken(&st, &team[0])[0].contains("This is a UI ticket: run the app on the branch"), "{:?}", woken(&st, &team[0]));
     }
 
     // ---- Rounds of changes and CI grace (#464) ----

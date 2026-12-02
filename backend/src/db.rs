@@ -328,7 +328,7 @@ pub struct DeliveryTicket {
     /// The commits last submitted, oldest first.
     #[serde(default)]
     pub commits: Vec<String>,
-    /// This round's verdict per reviewing role ("qa", "security"), and "ci" for the CI Loft follows on GitHub:
+    /// This round's verdict per reviewing role ("qa", "security", "designer"), and "ci" for the CI Loft follows on GitHub:
     /// "pending" or "pass".
     #[serde(default)]
     pub verdicts: std::collections::BTreeMap<String, String>,
@@ -370,6 +370,9 @@ pub struct DeliveryTicket {
     /// Why it waits, in the Dev's words.
     #[serde(default)]
     pub wait_reason: String,
+    /// A UI ticket (labelled `ui`): the team's Designer reviews it too, when the project has it review tickets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ui: bool,
 }
 
 impl DeliveryTicket {
