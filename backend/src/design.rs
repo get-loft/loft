@@ -35,7 +35,7 @@ pub fn mcp_tools() -> Vec<Value> {
                 "ticket": { "type": ["integer", "string"], "description": "The ticket: its GitHub issue number, or its Loft issue id in a plan kept in Loft." },
                 "section": { "type": "string", "description": "The ticket's UI section, like the spec's, for its own screens only." }
             }, "required": ["ticket", "section"] } },
-            "mockups": { "type": "array", "items": { "type": "string" }, "description": "The local paths of the final mockups (PNG, JPEG, GIF or WebP, at most 3.75 MB each), named as the sections name them (`home-empty.png`). They replace the ones attached before; leave it out to keep those." },
+            "mockups": { "type": "array", "items": { "type": "string" }, "description": "The local paths of the final mockups (PNG, JPEG, GIF or WebP, at most 3.75 MB each), named as the sections name them (`home-empty.png`). They replace the ones attached before; leave it out to keep those. On one ticket of a spec (`/grill-ui #N`) they join the spec's mockups, so a name those already use is refused." },
             "design_md": { "type": "string", "description": "The project's DESIGN.md, when the grill created or changed it: its full text, or the local path of the file. It must follow Google's DESIGN.md format (https://github.com/google-labs-code/design.md/blob/main/docs/spec.md). Loft refuses it, saying what and on which line, and writes nothing (no section, mockup or commit) when: the YAML front matter doesn't open on the first line with `---` or never closes with `---`; a top-level key (`colors`, `typography`...) is defined twice, front matter and ```yaml blocks counted together; a `##` section is there twice; the format's sections (Overview, Colors, Typography, Layout, Elevation & Depth, Shapes, Motion & Micro-interaction, Voice & Content Strategy, Components, Do's and Don'ts) are out of that order; a `{group.name}` reference names a token that doesn't exist, or a group of tokens outside `components`; or the file is over 100000 bytes. Sections and tokens the format doesn't know are fine. Calling again with the same text makes no new commit. A plan kept in Loft has no repo, so it takes none, and neither does a project that turned its `design_md` Project setting off. Leave it out when the grill didn't touch the file." }
         }, "required": ["tickets"] }
     })]
@@ -339,6 +339,16 @@ fn ui_grill(state: &AppState, me: &Agent) -> Option<Session> {
     state.db.list_grills(&me.id).ok()?.into_iter().find(|s| s.is_ui() && s.end_reason.as_deref() != Some("superseded"))
 }
 
+/// The mockups of a spec's `design` that the UI grill `grill` on one of its tickets can't replace: the ones it had before
+/// that grill attached anything.
+pub fn taken_mockups(design: Option<&Design>, grill: &str) -> Vec<String> {
+    match design {
+        Some(g) if g.grill.as_deref() == Some(grill) => g.before.clone(),
+        Some(g) => g.mockups.clone(),
+        None => vec![],
+    }
+}
+
 /// Where a UI grill's design goes: the Delivery that keeps it, how replies name what it delivers, each issue that gets a
 /// UI section (with its section and how replies name it), and the Delivery's tickets among them. `merge`: the design is
 /// one ticket's, added to its spec's (`/grill-ui #N` on a ticket of a spec): its mockups join the spec's instead of
@@ -522,6 +532,7 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
     // A plan kept in Loft has no repo; only a GitHub one takes a DESIGN.md.
     let on_github = !d.local;
     let dir = mockups_dir(state, &d.repo, d.spec);
+    let taken = if merge { taken_mockups(d.design.as_ref(), &s.id) } else { vec![] };
 
     // The mockups, read and checked before anything is written.
     let mockups = match args["mockups"].as_array() {
@@ -538,7 +549,11 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
                 }
                 files.push((name, bytes));
             }
-            // One ticket's design joins its spec's: the spec's other mockups stay, and a new one replaces its namesake.
+            // One ticket's design joins its spec's: the spec's mockups stay, and a name they use is refused. Within the
+            // same grill, a mockup it attached before is replaced by its namesake.
+            if let Some(n) = files.iter().map(|(n, _)| n).find(|n| taken.contains(n)) {
+                return Err(format!("`{n}` is already a mockup of {spec_shown}, and this grill can't replace it ({} are taken): give this ticket's mockup another name, and name it so in the section. Nothing was written.", taken.join(", ")));
+            }
             if merge && let Some(g) = &d.design {
                 let kept: Vec<(String, Vec<u8>)> = g.mockups.iter().filter(|m| !files.iter().any(|(n, _)| n == *m)).filter_map(|m| Some((m.clone(), std::fs::read(dir.join(m)).ok()?))).collect();
                 files.splice(0..0, kept);
@@ -633,7 +648,7 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
     if let Some(new) = &staged {
         swap_mockups(&dir, new).map_err(|e| format!("The UI sections were written, but the mockups weren't kept: {e}. Call attach_design again."))?;
     }
-    let design = Design { dir: dir.display().to_string(), mockups: kept_names.clone(), tickets, by: me.id.clone(), attached_at: crate::db::now() };
+    let design = Design { dir: dir.display().to_string(), mockups: kept_names.clone(), tickets, by: me.id.clone(), attached_at: crate::db::now(), grill: Some(s.id.clone()), before: taken };
     crate::delivery::update(state, &d.repo, d.spec, |d| d.design = Some(design)).ok_or("The Delivery record couldn't be saved.")?;
     let kept = if kept_names.is_empty() { "No mockups are attached.".to_string() } else { format!("{} mockup(s) are in `{}`: {}.", kept_names.len(), dir.display(), kept_names.join(", ")) };
     let md = match (&committed, given_md) {

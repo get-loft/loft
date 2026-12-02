@@ -188,6 +188,13 @@ pub struct Design {
     pub by: String,
     /// When (RFC 3339).
     pub attached_at: String,
+    /// The UI grill session that attached it last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grill: Option<String>,
+    /// On one ticket's design joined to its spec's (`/grill-ui #N`): the mockups the design already had before that
+    /// grill, which it can't replace. Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
 }
 
 impl Delivery {

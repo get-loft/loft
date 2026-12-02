@@ -9707,7 +9707,7 @@ pub(crate) mod tests {
         assert_eq!(d.tickets.iter().map(|t| (t.number, t.ui)).collect::<Vec<_>>(), [(41, true), (42, false)], "published with `ui`");
         // The UI grill attached its design: the mockups' folder and names.
         crate::delivery::update(&st, slug, 40, |d| {
-            d.design = Some(crate::db::Design { dir: "/loft/mockups/rv-designer-40".into(), mockups: vec!["list.png".into()], tickets: vec![41], by: designer.id.clone(), attached_at: crate::db::now() })
+            d.design = Some(crate::db::Design { dir: "/loft/mockups/rv-designer-40".into(), mockups: vec!["list.png".into()], tickets: vec![41], by: designer.id.clone(), attached_at: crate::db::now(), grill: None, before: vec![] })
         });
 
         // The UI ticket: QA and the Designer, with its review brief and the mockups' paths.
@@ -12001,7 +12001,7 @@ pub(crate) mod tests {
         let dir = crate::design::mockups_dir(&st, slug, 40);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("home.png"), b"\x89PNG\r\n\x1a\nold-home").unwrap();
-        let earlier = crate::db::Design { dir: dir.display().to_string(), mockups: vec!["home.png".into()], tickets: vec![41], by: d.id.clone(), attached_at: crate::db::now() };
+        let earlier = crate::db::Design { dir: dir.display().to_string(), mockups: vec!["home.png".into()], tickets: vec![41], by: d.id.clone(), attached_at: crate::db::now(), grill: None, before: vec![] };
         crate::delivery::update(&st, slug, 40, |x| x.design = Some(earlier)).unwrap();
 
         // `/grill-ui #42`, typed in the Designer's chat: a UI grill on that ticket only.
@@ -12012,11 +12012,11 @@ pub(crate) mod tests {
         assert_eq!(last_msg(&st, &d).content, "Grill me on the UI of ticket #42: Store");
         let woken = st.rt.lock().unwrap().grill_queued.get(&d.id).cloned().unwrap_or_default();
         assert!(woken[0].contains("[UI grill: the user started it with /grill-ui #42, to decide the screens of ticket #42 “Store” (https://github.com/octo/hash-ticket/issues/42), a ticket of spec #40 “Rounds”"), "{}", woken[0]);
-        assert!(woken[0].contains("Its UI section goes on this ticket only: leave the spec as it is."), "{}", woken[0]);
+        assert!(woken[0].contains("Its UI section goes on this ticket only: leave the spec as it is. The spec's mockups already use `home.png`: give this ticket's mockups other names."), "{}", woken[0]);
         // Its runs get the instructions for one ticket.
         let brief = crate::grill::with_brief(&st, &d.id, "round 1".into());
         assert!(brief.starts_with(&crate::grill::ui_brief(crate::grill::UI_TICKET)), "{brief}");
-        for want in ["typed `/grill-ui #N` on one published ticket", "Loft writes the section on the ticket only, never on its spec", "beside its spec's mockups"] {
+        for want in ["typed `/grill-ui #N` on one published ticket", "Loft writes the section on the ticket only, never on its spec", "beside its spec's mockups, so it refuses a name those already use"] {
             assert!(brief.contains(want), "missing {want}");
         }
         crate::grill::tests::round(&st, &d, &["Empty state?"]).unwrap();
@@ -12038,15 +12038,24 @@ pub(crate) mod tests {
         assert_eq!(attach(&st, &d, with_spec).await.unwrap_err(), "This UI grill is on ticket #42 only, and spec #40 stays as it is: leave out `spec` and give the ticket's UI section in `tickets`. Nothing was written.");
         let e = attach(&st, &d, json!({ "tickets": [{ "ticket": 41, "section": "### Home" }] })).await.unwrap_err();
         assert_eq!(e, "#42 is this grill's UI ticket and has no UI section: give it in `tickets`. Nothing was written.");
-        let out = attach(&st, &d, good).await.unwrap();
+        // A name the spec's mockups use is refused: the spec's picture stays.
+        let clash = json!({ "tickets": [{ "ticket": 42, "section": "### Store\n\nEmpty (`home.png`)." }], "mockups": [mockup(&st, &d, "home.png")] });
+        assert_eq!(attach(&st, &d, clash).await.unwrap_err(), "`home.png` is already a mockup of spec #40, and this grill can't replace it (home.png are taken): give this ticket's mockup another name, and name it so in the section. Nothing was written.");
+        assert_eq!(std::fs::read(dir.join("home.png")).unwrap(), b"\x89PNG\r\n\x1a\nold-home");
+        assert!(patched(42).is_empty(), "nothing written");
+        let out = attach(&st, &d, good.clone()).await.unwrap();
         assert!(out.starts_with("Attached the design: the `## UI` section is on #42. 2 mockup(s) are in "), "{out}");
-        assert_eq!(patched(42), ["## What to build\n\nIt.\n\n## UI\n\n### Store\n\nEmpty (`store.png`)."]);
+        // Calling it again in the same grill replaces its own mockup, still not the spec's.
+        attach(&st, &d, good).await.unwrap();
+        let again = json!({ "tickets": [{ "ticket": 42, "section": "### Store" }], "mockups": [mockup(&st, &d, "home.png")] });
+        assert!(attach(&st, &d, again).await.unwrap_err().starts_with("`home.png` is already a mockup of spec #40"));
+        assert_eq!(patched(42), ["## What to build\n\nIt.\n\n## UI\n\n### Store\n\nEmpty (`store.png`)."; 2]);
         assert!(patched(40).is_empty(), "the spec is left alone");
         // Its mockups join the spec's, whose own stay.
         assert_eq!(files_in(&dir), ["home.png", "store.png"]);
         assert_eq!(std::fs::read(dir.join("home.png")).unwrap(), b"\x89PNG\r\n\x1a\nold-home");
         let design = st.db.get_delivery(slug, 40).unwrap().unwrap().design.unwrap();
-        assert_eq!((design.mockups, design.tickets), (vec!["home.png".to_string(), "store.png".into()], vec![41, 42]));
+        assert_eq!((design.mockups, design.tickets, design.before), (vec!["home.png".to_string(), "store.png".into()], vec![41, 42], vec!["home.png".to_string()]));
 
         // Its card offers the spec's Start delivery, with the ticket.
         crate::grill::mcp_call(&st, &d, "grill_end", &json!({ "summary": "Store: empty state." })).unwrap().unwrap();
