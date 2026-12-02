@@ -2344,7 +2344,8 @@ async fn run_process(
                 _ => {}
             },
             Some("assistant") => {
-                if replied {
+                // A background subagent's own events (`parent_tool_use_id`) aren't the agent's turn: it still waits.
+                if replied && sub.is_none() {
                     // A background task finished and the agent picked the work back up.
                     replied = false;
                     exit_by = None;
@@ -3109,7 +3110,8 @@ pub(crate) mod tests {
     /// then takes one line from its stdin and answers it while the task runs ("Got it: " and the line's last line of text), as the real CLI was seen to
     /// do for #839; at `go` the task ends and it reports on it in a turn of its own, then waits for its stdin to close.
     /// "bg-chat2" takes two lines, one after the other's answer; a line saying "slow" is answered once a `go1` file
-    /// exists. "bg-chat-deaf" closes its stdin after the reply and takes none.
+    /// exists. "bg-chat-deaf" closes its stdin after the reply and takes none. "bg-chat-sub" has a background subagent
+    /// say something (an assistant event with `parent_tool_use_id`) after the reply, once a `sub` file exists.
     /// "handoff" asks for a password, then takes two lines from its stdin as real claude does on Send now: each cuts the
     /// turn short with an `error_during_execution` result (`aborted_tools`), and it answers both once the second is in.
     /// "hold-block" asks for a password, waits for a `go` file, is blocked by a Stop hook and then takes two lines
@@ -3174,6 +3176,11 @@ case "$prompt" in *bg-chat*)
   echo '{"type":"assistant","message":{"content":[{"type":"text","text":"started"}]}}'
   echo '{"type":"result","subtype":"success","result":"started","num_turns":1,"session_id":"s1","total_cost_usd":0}'
   case "$prompt" in *bg-chat-deaf*) exec 0<&-;; esac
+  case "$prompt" in *bg-chat-sub*)
+    while [ ! -f sub ]; do sleep 0.05; done
+    echo '{"type":"assistant","parent_tool_use_id":"tu1","message":{"content":[{"type":"text","text":"Searching the repo"}]}}'
+    touch sub-said;;
+  esac
   n=1; case "$prompt" in *bg-chat2*) n=2;; *bg-chat-deaf*) n=0;; esac
   while [ "$n" -gt 0 ]; do
     n=$((n - 1))
@@ -4111,6 +4118,24 @@ esac
         assert_eq!(log.matches("\n---\n").count(), 1, "no new run: {log}");
         assert!(!log.contains("was stopped when new messages arrived"), "{log}");
         assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().status, "idle");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_while_a_background_subagent_talks_is_still_handed_in() {
+        let (st, a) = fake_claude_state();
+        let ws = workspace(&st, &a.id);
+        enqueue(&st, &a.id, Some("bg-chat-sub".into()), "user");
+        until("the reply", 60, || status_text(&st, &a.id).starts_with("Waiting on: Run the QA suite")).await;
+        // The subagent says something after the reply: the run still only waits on background work.
+        std::fs::write(ws.join("sub"), "").unwrap();
+        until("the subagent's event", 60, || ws.join("sub-said").exists()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        enqueue(&st, &a.id, Some("what is two plus two".into()), "user");
+        until("the answer", 60, || said(&st, &a.id, "Got it: what is two plus two")).await;
+        std::fs::write(ws.join("go"), "").unwrap();
+        idle(&st, &a.id).await;
+        assert_eq!(prompts(&st, &a.id).matches("\n---\n").count(), 1, "no new run");
     }
 
     #[cfg(unix)]
