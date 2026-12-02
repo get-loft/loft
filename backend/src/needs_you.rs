@@ -138,6 +138,18 @@ fn redact_word(word: &str, hide: bool) -> (String, bool) {
     (redact_embedded(word), next)
 }
 
+/// "620 MB", "1.2 GB": as the web app's fmtBytes says a size, from MB up.
+fn size_text(bytes: u64) -> String {
+    let (mut n, mut unit) = (bytes as f64 / 1e6, "MB");
+    for u in ["GB", "TB"] {
+        if n < 1000.0 {
+            break;
+        }
+        (n, unit) = (n / 1000.0, u);
+    }
+    if n < 10.0 { format!("{n:.1} {unit}") } else { format!("{} {unit}", n.round()) }
+}
+
 fn text(s: &str, max: usize) -> String {
     clip(&redact(s), max)
 }
@@ -1018,6 +1030,37 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
         });
     }
 
+    // An agent's notes/ + scratch/ past Settings → Disk's warning, as last measured (sweep::measure_notes): one item per
+    // agent while it stays over, leading to Clean with that agent picked. Nothing is removed for it.
+    let warn = crate::sweep::notes_warn(&state.settings.get());
+    let mut over: Vec<(String, u64)> = state.rt.lock().unwrap().notes_bytes.iter().filter(|(_, b)| **b > warn).map(|(id, b)| (id.clone(), *b)).collect();
+    over.sort();
+    for (id, bytes) in over {
+        let Some((agent_id, agent_name)) = name(&id) else { continue };
+        let item_id = format!("notes_big:{agent_id}");
+        let (size, limit) = (size_text(bytes), size_text(warn));
+        // The web app's Clean, with this agent picked; a path of its own where Loft has no Tailscale address to give.
+        let clean = format!("/settings/clean?agent={}", urlencode(&agent_id));
+        let url = crate::tailnet::web_url(state.cfg.port).map_or_else(|| clean.clone(), |web| format!("{web}{clean}"));
+        let actions = vec![json!({ "kind": "open", "label": "Open Clean", "target": { "url": url } }), dismiss(&item_id)];
+        items.push(Item {
+            kind: "notes_big",
+            urgency: 1,
+            task_id: None,
+            title: text(&format!("{agent_name}'s notes and scratch take {size}"), MAX_TITLE),
+            reason: text(&format!("notes/ + scratch/ passed the {limit} warning in Settings → Disk."), MAX_REASON),
+            text: text("Clean lists what's in them, with this agent picked: tick what to delete. Nothing is deleted for this warning; it goes once they're back under.", MAX_TEXT),
+            created_at: Utc::now().to_rfc3339(),
+            links: vec![],
+            actions,
+            push: (format!("{agent_name}'s notes and scratch take {size}"), format!("Over the {limit} warning")),
+            project: agent_project(&agent_id),
+            pr: None,
+            agent: Some((agent_id, agent_name)),
+            id: item_id,
+        });
+    }
+
     // The agents' workspaces stayed in the checkout on start (storage.rs): until a start moves them. Not dismissible:
     // the guard asks about commands in a workspace with no clone until they move.
     let not_moved = state.rt.lock().unwrap().workspaces_not_moved.clone();
@@ -1667,6 +1710,47 @@ mod tests {
         assert!(same_site(&h(Some("same-origin"))).is_ok());
         assert!(same_site(&h(Some("cross-site"))).is_err());
         assert!(same_site(&h(Some("same-site"))).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn notes_and_scratch_past_the_warning_show_until_a_clean_brings_them_under_and_nothing_is_deleted_for_it() {
+        let st = state();
+        let mut s = st.settings.get();
+        s.notes_warn_mb = 1;
+        st.settings.save(s).unwrap();
+        let (big, small) = (agent(&st, "Big"), agent(&st, "Small"));
+        let (bw, sw) = (crate::agents::workspace(&st, &big.id), crate::agents::workspace(&st, &small.id));
+        // Each folder under 1 MB, together over it.
+        std::fs::create_dir_all(bw.join("notes")).unwrap();
+        std::fs::create_dir_all(bw.join("scratch/12")).unwrap();
+        std::fs::write(bw.join("notes/report.md"), vec![b'x'; 600_000]).unwrap();
+        std::fs::write(bw.join("scratch/12/run.log"), vec![b'x'; 600_000]).unwrap();
+        std::fs::create_dir_all(sw.join("notes")).unwrap();
+        std::fs::write(sw.join("notes/report.md"), vec![b'x'; 500_000]).unwrap();
+        // Build output elsewhere in the workspace doesn't count.
+        std::fs::create_dir_all(sw.join("loft/target")).unwrap();
+        std::fs::write(sw.join("loft/target/big.bin"), vec![b'x'; 2_000_000]).unwrap();
+        crate::sweep::measure_notes(&st);
+        let warned = |st: &AppState| collect(st).unwrap().into_iter().filter(|i| i.kind == "notes_big").collect::<Vec<_>>();
+        let w = warned(&st);
+        assert_eq!(w.iter().map(|i| i.agent.clone().unwrap().0).collect::<Vec<_>>(), vec![big.id.clone()], "only the agent over the warning");
+        assert_eq!((w[0].id.as_str(), w[0].title.as_str()), (format!("notes_big:{}", big.id).as_str(), "Big's notes and scratch take 1.2 MB"));
+        assert_eq!(w[0].reason, "notes/ + scratch/ passed the 1.0 MB warning in Settings → Disk.");
+        assert!(w[0].actions[0]["target"]["url"].as_str().unwrap().ends_with(&format!("/settings/clean?agent={}", big.id)), "{:?}", w[0].actions);
+        assert!(w[0].actions.iter().any(|a| a["kind"] == "dismiss"));
+
+        // Measured again, still there: the warning removes nothing.
+        crate::sweep::measure_notes(&st);
+        assert_eq!(warned(&st).len(), 1);
+        assert!(bw.join("notes/report.md").exists() && bw.join("scratch/12/run.log").exists(), "nothing deleted");
+
+        // The user cleans scratch: back under, the item goes.
+        use crate::sys::Canonical;
+        let body = serde_json::from_value(json!({ "agent": big.id, "paths": [bw.canonical().unwrap().join("scratch")] })).unwrap();
+        let axum::Json(log) = crate::sweep::clean(State(st.clone()), axum::Json(body)).await;
+        assert_eq!(log.removed, 1, "{log:?}");
+        assert!(warned(&st).is_empty(), "under the warning after the clean");
+        assert!(bw.join("notes/report.md").exists());
     }
 
     #[tokio::test]

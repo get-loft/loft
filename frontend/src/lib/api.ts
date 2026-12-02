@@ -601,6 +601,8 @@ export type Settings = {
   build_output_days: number;
   /** Days with no change after which the sweep deletes a clone or worktree git says is safe: a whole number from 1 to 365, 7 by default. */
   idle_clone_days: number;
+  /** MB an agent's notes/ + scratch/ take together past which Needs you warns and Clean shows the agent: 500 by default. */
+  notes_warn_mb: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
   /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */
@@ -618,10 +620,13 @@ export type BackupStatus = {
 
 /** Every agent's workspace size, whether it is busy, how many processes it left running, and the disk's free space. */
 export type WorkspaceSizes = {
-  /** `busy`: in a run, so Clean can't remove its items. `processes`: how many an idle agent left running. */
-  agents: { id: string; name: string; bytes: number; busy: boolean; processes: number }[];
+  /** `busy`: in a run, so Clean can't remove its items. `processes`: how many an idle agent left running.
+   * `notes_bytes`: what its notes/ + scratch/ take together, as last measured (every 10 minutes and after a clean). */
+  agents: { id: string; name: string; bytes: number; busy: boolean; processes: number; notes_bytes: number }[];
   free_bytes: number | null;
   low_disk_bytes: number;
+  /** Past this, an agent's notes/ + scratch/ get a warning: Settings → Disk's MB. */
+  notes_warn_bytes: number;
   /** The shared Rust build cache: whether sccache is installed, what its cache takes, and its cap. */
   sccache: { installed: boolean; bytes: number; limit_bytes: number };
 };

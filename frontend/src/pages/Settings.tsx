@@ -24,7 +24,7 @@ import { Meter } from "../components/Meter";
 import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
 import { LeadDeliveryOption } from "./LeadDeliveryOption";
-import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, buildOutputDaysError, cx, daysText, fmtBytes, idleCloneDaysError } from "../lib/format";
+import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, buildOutputDaysError, cx, daysText, fmtBytes, idleCloneDaysError, notesWarnMbError } from "../lib/format";
 import { cleanOwner } from "../lib/clean";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
 import { comboFromEvent, fixedShortcuts, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
@@ -337,9 +337,12 @@ type WorkspacesProps = {
   cloneDays: number;
   savedCloneDays: number;
   onCloneDays: (v: number) => void;
+  /** As for `buildDays`, the MB an agent's notes/ + scratch/ pass for a warning in Needs you. */
+  notesMb: number;
+  onNotesMb: (v: number) => void;
 };
 
-/** A whole number of days typed in a field, NaN when empty, its refusal under it. */
+/** A whole number (of days, of MB) typed in a field, NaN when empty, its refusal under it. */
 function DaysInput({ id, days, range, error, onDays }: { id: string; days: number; range: { min: number; max: number }; error: string | null; onDays: (v: number) => void }) {
   return (
     <div className="space-y-1">
@@ -359,7 +362,7 @@ function DaysInput({ id, days, range, error, onDays }: { id: string; days: numbe
   );
 }
 
-function Workspaces({ idleHours, onIdleHours, buildDays, savedBuildDays, onBuildDays, cloneDays, savedCloneDays, onCloneDays }: WorkspacesProps) {
+function Workspaces({ idleHours, onIdleHours, buildDays, savedBuildDays, onBuildDays, cloneDays, savedCloneDays, onCloneDays, notesMb, onNotesMb }: WorkspacesProps) {
   const [s, setS] = useState<WorkspaceSizes | null>(null);
   const [devices, setDevices] = useState<AgentDevice[] | null>(null);
   // The log on screen: live while cleaning, then the summary.
@@ -438,8 +441,11 @@ function Workspaces({ idleHours, onIdleHours, buildDays, savedBuildDays, onBuild
         <Field label="Delete clones untouched for (days)" hint="The daily sweep deletes a clone or worktree in an agent's workspace once no file in it has changed for this long and git says everything in it is pushed." help={`Git is checked again just before: anything uncommitted, unpushed, stashed or tagged only locally keeps the clone, and the log says why. A working agent's clones stay. The agent clones the project again on its next ticket. ${IDLE_CLONE_DAYS.default} by default.`}>
           {(id) => <DaysInput id={id} days={cloneDays} range={IDLE_CLONE_DAYS} error={idleCloneDaysError(cloneDays)} onDays={onCloneDays} />}
         </Field>
+        <Field label="Warn when an agent's notes/ + scratch/ pass (MB)" hint="Needs you says so and Clean marks that agent, until they're back under." help={`Measured every 10 minutes and after each clean. Nothing is deleted for the warning: you pick what goes in Clean. ${NOTES_WARN_MB.default} by default.`}>
+          {(id) => <DaysInput id={id} days={notesMb} range={NOTES_WARN_MB} error={notesWarnMbError(notesMb)} onDays={onNotesMb} />}
+        </Field>
         <p className="text-[12px] text-fg-3">
-          Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for {daysText(savedBuildDays)}, daily, a clone untouched for {daysText(savedCloneDays)} once git says everything in it is pushed, a ticket's scratch folder once the ticket is closed, and other scratch and test output in notes after 7 days.
+          Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for {daysText(savedBuildDays)}, daily, a clone untouched for {daysText(savedCloneDays)} once git says everything in it is pushed, a ticket's scratch folder once the ticket is closed, and other scratch and test output in notes after 7 days. Notes and scratch past the warning above are never deleted for it: Needs you tells you, and Clean marks the agent.
         </p>
       </SettingsCard>
       {shown && <CleanLogView log={shown} name={name} onClose={() => setShown(null)} />}
@@ -640,7 +646,7 @@ export default function SettingsPage() {
   const saveAll = () => {
     setErr(null);
     setFolderErr(null);
-    const daysErr = buildOutputDaysError(draft.build_output_days ?? BUILD_OUTPUT_DAYS.default) ?? idleCloneDaysError(draft.idle_clone_days ?? IDLE_CLONE_DAYS.default);
+    const daysErr = buildOutputDaysError(draft.build_output_days ?? BUILD_OUTPUT_DAYS.default) ?? idleCloneDaysError(draft.idle_clone_days ?? IDLE_CLONE_DAYS.default) ?? notesWarnMbError(draft.notes_warn_mb ?? NOTES_WARN_MB.default);
     if (daysErr) return setErr(daysErr);
     save.run(async () => {
       // The backups folder goes on its own, after the rest: a folder the server refuses fails only that field.
@@ -780,6 +786,8 @@ export default function SettingsPage() {
           cloneDays={draft.idle_clone_days ?? IDLE_CLONE_DAYS.default}
           savedCloneDays={view.settings.idle_clone_days ?? IDLE_CLONE_DAYS.default}
           onCloneDays={(v) => set("idle_clone_days", v)}
+          notesMb={draft.notes_warn_mb ?? NOTES_WARN_MB.default}
+          onNotesMb={(v) => set("notes_warn_mb", v)}
         />
 
         <GithubUsage />

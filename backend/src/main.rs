@@ -349,6 +349,7 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));
+    tokio::spawn(sweep::notes_watcher(state.clone()));
     if api::ON_MAC && !hosted::on() {
         tokio::spawn(simulator::tidier(state.clone()));
     }

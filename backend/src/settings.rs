@@ -53,6 +53,9 @@ pub struct Settings {
     /// Days after which the sweep deletes a clone or worktree no file in has changed, when Check says it is safe
     /// ([`crate::sweep`]); within [`BUILD_OUTPUT_DAYS`].
     pub idle_clone_days: u32,
+    /// Megabytes an agent's `notes/` and `scratch/` take together past which Needs you warns ([`crate::sweep::measure_notes`]);
+    /// within [`NOTES_WARN_MB`]. Nothing is removed for it.
+    pub notes_warn_mb: u32,
     /// Hosted, in an org: the highest risk of a colleague's hand-off that runs without asking ("none", "low",
     /// "medium" or "high"; org.rs). Riskier ones wait in Needs you.
     pub handoff_auto_approve: String,
@@ -103,6 +106,7 @@ impl Default for Settings {
             idle_timeout_hours: 4,
             build_output_days: 3,
             idle_clone_days: 7,
+            notes_warn_mb: 500,
             handoff_auto_approve: "low".into(),
             voice: false,
         }
@@ -134,6 +138,15 @@ pub fn build_output_days_refused(v: &serde_json::Value) -> Option<String> {
 /// Why a value for `idle_clone_days` is refused, as for [`build_output_days_refused`].
 pub fn idle_clone_days_refused(v: &serde_json::Value) -> Option<String> {
     days_refused("Idle clone days", v)
+}
+
+/// The megabytes Settings → Disk accepts for `notes_warn_mb`: up to 1 TB.
+pub const NOTES_WARN_MB: std::ops::RangeInclusive<u32> = 1..=1_000_000;
+
+/// Why a value for `notes_warn_mb` is refused: anything but a whole number in [`NOTES_WARN_MB`].
+pub fn notes_warn_mb_refused(v: &serde_json::Value) -> Option<String> {
+    let ok = v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(|n| NOTES_WARN_MB.contains(&n));
+    (!ok).then(|| format!("The notes/ + scratch/ warning must be a whole number of MB from {} to {}", NOTES_WARN_MB.start(), NOTES_WARN_MB.end()))
 }
 
 fn days_refused(what: &str, v: &serde_json::Value) -> Option<String> {
@@ -196,7 +209,7 @@ impl Store {
         if s.idle_timeout_hours == 0 {
             bail!("Idle timeout must be at least 1 hour");
         }
-        if let Some(why) = build_output_days_refused(&s.build_output_days.into()).or_else(|| idle_clone_days_refused(&s.idle_clone_days.into())) {
+        if let Some(why) = build_output_days_refused(&s.build_output_days.into()).or_else(|| idle_clone_days_refused(&s.idle_clone_days.into())).or_else(|| notes_warn_mb_refused(&s.notes_warn_mb.into())) {
             bail!(why);
         }
         let tmp = self.path.with_extension("json.tmp");
@@ -425,6 +438,23 @@ mod tests {
         s.save(two).unwrap();
         assert_eq!(s.get().idle_clone_days, 2);
         assert!(idle_clone_days_refused(&serde_json::json!(1.5)).is_some());
+    }
+
+    #[test]
+    fn the_notes_warning_defaults_to_500_mb_and_takes_only_whole_numbers_from_1_to_1000000() {
+        let s = store(r#"{ "projects_dir": "PROJECTS" }"#);
+        assert_eq!(s.get().notes_warn_mb, 500, "settings saved before it");
+        for bad in [0, 1_000_001] {
+            let mut b = s.get();
+            b.notes_warn_mb = bad;
+            assert_eq!(s.save(b).unwrap_err().to_string(), "The notes/ + scratch/ warning must be a whole number of MB from 1 to 1000000", "{bad}");
+        }
+        let mut two = s.get();
+        two.notes_warn_mb = 2000;
+        s.save(two).unwrap();
+        assert_eq!(s.get().notes_warn_mb, 2000);
+        assert!(notes_warn_mb_refused(&serde_json::json!(1.5)).is_some());
+        assert!(notes_warn_mb_refused(&serde_json::json!("500")).is_some());
     }
 
     #[test]

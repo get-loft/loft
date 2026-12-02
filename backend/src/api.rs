@@ -124,7 +124,7 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     let Value::Object(mut body) = body else { return Err(bad("settings must be an object")) };
     let token = body.remove("github_token");
     // Checked before the merge, so a fraction or a negative number gets the field's own message, not serde's.
-    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)) {
+    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)).or_else(|| body.get("notes_warn_mb").and_then(crate::settings::notes_warn_mb_refused)) {
         return Err(bad(why));
     }
     // Keys a client leaves out keep their saved value, so a client can send only what it changed.
@@ -1318,6 +1318,20 @@ pub(crate) mod tests {
         assert_eq!(st.settings.get().idle_clone_days, 7);
         let Json(v) = put(serde_json::json!({ "idle_clone_days": 14 })).await.ok().unwrap();
         assert_eq!((v["settings"]["idle_clone_days"].as_u64(), st.settings.get().idle_clone_days), (Some(14), 14));
+    }
+
+    #[tokio::test]
+    async fn the_notes_warning_takes_only_a_whole_number_of_mb() {
+        use axum::{Json, extract::State};
+        let st = crate::tasks::tests::state();
+        let put = |body: serde_json::Value| super::put_settings(State(st.clone()), Json(body));
+        for bad in [serde_json::json!(0), serde_json::json!(2.5), serde_json::json!("500")] {
+            let err = put(serde_json::json!({ "notes_warn_mb": bad })).await.unwrap_err();
+            assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "The notes/ + scratch/ warning must be a whole number of MB from 1 to 1000000"), "{bad}");
+        }
+        assert_eq!(st.settings.get().notes_warn_mb, 500);
+        let Json(v) = put(serde_json::json!({ "notes_warn_mb": 750 })).await.ok().unwrap();
+        assert_eq!((v["settings"]["notes_warn_mb"].as_u64(), st.settings.get().notes_warn_mb), (Some(750), 750));
     }
 
     #[tokio::test]

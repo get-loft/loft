@@ -1,10 +1,10 @@
 import { Fragment, useEffect, useRef, useState } from "react";
-import { Link } from "react-router";
+import { Link, useLocation } from "react-router";
 import { ArrowDown, ArrowUp, ChevronRight, Loader2, TriangleAlert } from "lucide-react";
 import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
 import { cx, fmtBytes } from "../lib/format";
-import { afterSafeCheck, anywayFiles, statusTone, unticksAfter, canCheck, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, filterClean, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
+import { afterSafeCheck, anywayFiles, statusTone, unticksAfter, canCheck, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
@@ -25,6 +25,8 @@ export default function CleanPage() {
   const [err, setErr] = useState<string | null>(null);
   const [checking, setChecking] = useState(true);
   const name = (id: string) => cleanOwner(s?.agents, id);
+  // Needs you links here with `?agent=<id>` for an agent whose notes/ + scratch/ passed the warning.
+  const search = useLocation().search;
   const checkSpace = async () => {
     setChecking(true);
     setErr(null);
@@ -84,7 +86,7 @@ export default function CleanPage() {
           {checking && <Loader2 className="size-4 animate-spin text-fg-3" aria-label="Measuring workspaces" />}
         </div>
         {err && <Callout tone="bad" icon={<TriangleAlert />}>{err}</Callout>}
-        {table && <CleanTable table={table} name={name} left={left} stop={{ agent: stopping, busy: stop.busy, error: stop.error }} busy={busy} onTick={tick} onStop={stopThem} onConfirm={confirm} />}
+        {table && <CleanTable table={table} name={name} left={left} notes={{ over: notesOver(s), warn: s?.notes_warn_bytes ?? 0 }} search={search} stop={{ agent: stopping, busy: stop.busy, error: stop.error }} busy={busy} onTick={tick} onStop={stopThem} onConfirm={confirm} />}
       </div>
       {shown && <CleanLogView log={shown} name={name} onClose={() => setShown(null)} />}
     </div>
@@ -96,10 +98,14 @@ type Picker = { items: CleanItem[]; ticked: Set<string> };
 
 /** Every agent's top-level items in one table: agent, item, type, size, last change and status. Sort by size, agent or
  * last change; tick what to delete. A main clone opens up to its folders, loaded one level at a time. */
-function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }: {
+function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onStop, onConfirm }: {
   table: Picker;
   name: (id: string) => string;
   left: Record<string, LeftProcess[]>;
+  /** The agents whose notes/ + scratch/ are past the warning, with what they take, and the warning in bytes. */
+  notes: { over: Map<string, number>; warn: number };
+  /** The page's query: `?agent=<id>` starts the Agent filter on that agent. */
+  search: string;
   /** Stop them: the agent last stopped, whether it is going and its error. */
   stop: { agent: string | null; busy: boolean; error: string | null };
   busy: boolean;
@@ -113,7 +119,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
   // Check results by path; null while checking. Git runs after the table is shown, and a clone is ticked only once it is found safe.
   const [checks, setChecks] = useState<Map<string, GitCheck | null>>(new Map());
   const [sort, setSort] = useState<CleanSort>({ by: "size", desc: true });
-  const [filter, setFilter] = useState<CleanFilter>({ agent: "", type: "", deletable: false });
+  const [filter, setFilter] = useState<CleanFilter>(() => initialFilter(search));
   // Locked reasons opened to their full list, by path.
   const [more, setMore] = useState<Set<string>>(new Set());
   // The clone Delete anyway asks about, and the ignored files that go with it.
@@ -185,9 +191,10 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
     const on = ticked.has(i.path);
     const status = cleanState(i, depth, checked);
     const ignored = anywayFiles(i, depth, checked);
+    const big = notesHighlight(i, depth, notes.over);
     return (
       <Fragment key={i.path}>
-        <tr className="border-t border-line align-top max-sm:mx-2 max-sm:my-2 max-sm:block max-sm:rounded-xl max-sm:border max-sm:p-1">
+        <tr className={cx("border-t border-line align-top max-sm:mx-2 max-sm:my-2 max-sm:block max-sm:rounded-xl max-sm:border max-sm:p-1", big && "bg-warn/[0.06] max-sm:border-warn/30")} data-notes-over={big || undefined}>
           <td className="hidden px-2 py-1.5 text-fg-2 sm:table-cell">{depth === 0 ? name(i.agent) : ""}</td>
           <td className="px-2 py-1.5 max-sm:block">
             <div className="flex items-start gap-2" style={{ paddingLeft: depth * 18 }}>
@@ -236,8 +243,22 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
       </Fragment>
     );
   };
-  // An idle agent's leftover processes sit in the table before its first row.
+  // An idle agent's leftover processes sit in the table before its first row, and so does the warning of one whose
+  // notes/ + scratch/ passed Settings → Disk's.
   const shownAgents = new Set<string>();
+  const warnedAgents = new Set<string>();
+  const notesWarning = (agent: string): React.ReactNode => {
+    const bytes = notes.over.get(agent);
+    if (bytes === undefined || warnedAgents.has(agent)) return null;
+    warnedAgents.add(agent);
+    return (
+      <tr key={`notes-${agent}`} className="border-t border-warn/30 bg-warn/10 max-sm:block" role="note">
+        <td colSpan={6} className="px-2 py-1.5 text-[12.5px] text-warn max-sm:block">
+          <span className="flex items-start gap-2"><TriangleAlert className="mt-0.5 size-3.5 shrink-0" />{notesWarnText(name(agent), bytes, notes.warn)}</span>
+        </td>
+      </tr>
+    );
+  };
   // A main clone found safe is deletable, as the API leaves it without `defer`.
   const rows = items.map((i) => afterSafeCheck(i, checks.get(i.path)));
   const shown = filterClean(rows, filter);
@@ -334,6 +355,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
             <tbody className="max-sm:block">
               {sorted.map((i) => (
                 <Fragment key={i.path}>
+                  {notesWarning(i.agent)}
                   {processes(i.agent)}
                   {row(i, 0)}
                 </Fragment>

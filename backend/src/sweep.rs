@@ -33,6 +33,10 @@
 //! stray in `notes/` (`.xcresult`, `.logarchive`, `.ips`, `*.log`, `*.txt` over 10 MB) goes after `TEST_IDLE` too;
 //! Clean lists all of those ticked. Reports and images in `notes/` are never swept.
 //!
+//! `notes/` and `scratch/` together are measured every `NOTES_EVERY` and after each sweep or clean ([`measure_notes`]):
+//! an agent's past Settings → Disk's warning (500 MB by default, `notes_warn_mb`) shows in Needs you and stands out in
+//! Clean, until a clean brings it back under. Nothing is removed for it.
+//!
 //! A clone or worktree at the top of a workspace whose newest file is as old as Settings → Disk's clone days say (7 by
 //! default, `idle_clone_days`) goes whole when Check ([`crate::git_check`]), asked just before, says it is safe, as in
 //! Clean: anything uncommitted, unpushed, stashed or tagged only locally keeps it, with Check's reason in the log. Its
@@ -91,6 +95,8 @@ const SIZE_FOR: Duration = Duration::from_secs(60);
 const LOG_FILE: &str = "clean-log.json";
 /// Scratch entries with no closed ticket, and test output in `notes/`, go once unchanged this long.
 const TEST_IDLE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// How often each agent's `notes/` + `scratch/` is measured for Needs you's warning, besides after a sweep or clean.
+const NOTES_EVERY: Duration = Duration::from_secs(10 * 60);
 /// A `*.txt` in `notes/` this big is test output, not a report.
 const BIG_TXT: u64 = 10_000_000;
 /// Past this, a young `.cargo-build/`'s `*/incremental` caches go.
@@ -281,11 +287,16 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 }
 
 /// `GET /api/workspaces`: every agent's workspace size, whether it is busy (in a run, so Clean can't remove its
-/// items) and how many processes it left running, and the disk's free space.
+/// items), how many processes it left running and what its `notes/` + `scratch/` take as last measured, the disk's
+/// free space, and the size past which `notes/` + `scratch/` gets a warning.
 pub async fn sizes(axum::extract::State(state): axum::extract::State<AppState>) -> crate::api::ApiResult<serde_json::Value> {
     let agents = state.db.list_agents()?;
     let storage = state.cfg.storage_dir.clone();
-    let running: Vec<String> = state.rt.lock().unwrap().running.keys().cloned().collect();
+    let (running, notes): (Vec<String>, HashMap<String, u64>) = {
+        let rt = state.rt.lock().unwrap();
+        (rt.running.keys().cloned().collect(), rt.notes_bytes.clone())
+    };
+    let notes_warn = notes_warn(&state.settings.get());
     let dirs: Vec<(String, String, PathBuf)> = agents.iter().map(|a| (a.id.clone(), a.name.clone(), crate::agents::workspace(&state, &a.id))).collect();
     let (rows, free) = tokio::task::spawn_blocking(move || {
         let ids: Vec<String> = dirs.iter().map(|(id, _, _)| id.clone()).collect();
@@ -295,7 +306,8 @@ pub async fn sizes(axum::extract::State(state): axum::extract::State<AppState>) 
             .map(|(id, name, d)| {
                 let busy = running.contains(&id);
                 let left = if busy { 0 } else { live.get(&id).map_or(0, Vec::len) };
-                serde_json::json!({ "id": id, "name": name, "bytes": size(&d), "busy": busy, "processes": left })
+                let notes = notes.get(&id).copied().unwrap_or(0);
+                serde_json::json!({ "id": id, "name": name, "bytes": size(&d), "busy": busy, "processes": left, "notes_bytes": notes })
             })
             .collect();
         (rows, free_bytes(&storage))
@@ -304,7 +316,7 @@ pub async fn sizes(axum::extract::State(state): axum::extract::State<AppState>) 
     .unwrap_or_default();
     let cache = crate::sccache::cache_dir(state.settings.dir());
     let sccache = tokio::task::spawn_blocking(move || serde_json::json!({ "installed": crate::sccache::installed().is_some(), "bytes": size(&cache), "limit_bytes": crate::sccache::LIMIT_BYTES })).await.unwrap_or_default();
-    Ok(axum::Json(serde_json::json!({ "agents": rows, "free_bytes": free, "low_disk_bytes": LOW_DISK, "sccache": sccache })))
+    Ok(axum::Json(serde_json::json!({ "agents": rows, "free_bytes": free, "low_disk_bytes": LOW_DISK, "notes_warn_bytes": notes_warn, "sccache": sccache })))
 }
 
 /// Each agent's projects by id, main first.
@@ -527,6 +539,7 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
         log.title = done;
         show(&st, &log);
         save(&st, &log);
+        measure_notes(&st);
         log
     })
     .await
@@ -617,6 +630,7 @@ pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str
         if !what.is_empty() {
             save(&st, &log);
         }
+        measure_notes(&st);
         log
     })
     .await
@@ -645,6 +659,35 @@ pub async fn scheduler(state: AppState) {
         tick.tick().await;
         crate::updater::sweep_set_aside();
         run(&state, Some("Daily sweep"), None, false).await;
+    }
+}
+
+/// Bytes past which `notes/` + `scratch/` gets Needs you's warning: Settings → Disk's megabytes.
+pub fn notes_warn(s: &crate::settings::Settings) -> u64 {
+    u64::from(s.notes_warn_mb) * 1_000_000
+}
+
+/// Measures what `notes/` and `scratch/` take together in each agent's workspace, symlinks not followed, into the
+/// runtime state Needs you's warning and `GET /api/workspaces` read. Blocking.
+pub fn measure_notes(state: &AppState) {
+    let agents = state.db.list_agents().unwrap_or_default();
+    let sizes = agents
+        .into_iter()
+        .map(|a| {
+            let ws = crate::agents::workspace(state, &a.id);
+            (a.id, du(&ws.join("notes")).0 + du(&ws.join("scratch")).0)
+        })
+        .collect();
+    state.rt.lock().unwrap().notes_bytes = sizes;
+}
+
+/// Measures `notes/` + `scratch/` every `NOTES_EVERY`, the first right after Loft starts.
+pub async fn notes_watcher(state: AppState) {
+    let mut tick = tokio::time::interval(NOTES_EVERY);
+    loop {
+        tick.tick().await;
+        let st = state.clone();
+        let _ = tokio::task::spawn_blocking(move || measure_notes(&st)).await;
     }
 }
 
