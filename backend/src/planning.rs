@@ -5570,6 +5570,75 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_ticket_in_another_repo_keeps_its_repo_is_never_handed_out_and_is_done_when_it_closes() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/spec-cross";
+        planner_on(&st, "spec-cross", Some("git@github.com:octo/spec-cross.git"));
+        spec_pr_on(&fake, slug);
+        let dev = busy(&st, "Builder", "spec-cross", "dev");
+        // #41 here, and a #41 and #42 in octo/agent, a repo that is no project's.
+        let agent = |n: i64| {
+            let mut x = gh_ticket("octo/agent", n, "open", "x");
+            x["repository_url"] = json!(format!("{}/repos/octo/agent", crate::github::api_base()));
+            x
+        };
+        // The other repo's #41 first, and the spec's #41 blocked by its #45: it keeps that blocker.
+        let mut own = gh_ticket(slug, 41, "open", "x");
+        own["issue_dependencies_summary"] = json!({ "blocked_by": 1 });
+        fake.route("GET", &format!("/repos/{slug}/issues/41/dependencies/blocked_by"), 200, json!([{ "number": 45, "state": "open" }]));
+        let spec = spec_40_on(&st, &fake, "spec-cross", slug, json!([agent(41), own, gh_ticket(slug, 45, "open", "x"), agent(42)]));
+
+        let v = crate::delivery::start_from_issue(State(st.clone()), Path(spec.id.clone())).await.unwrap().0;
+        assert_eq!(v["ticket"], json!(45), "#45 first: the spec's #41 waits on it");
+        assert!(woken(&st, &dev)[0].contains("build ticket #45 \"Ticket 45\""));
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        let shape: Vec<(&str, i64, &str, Vec<i64>)> = d.tickets.iter().map(|t| (t.repo.as_str(), t.number, t.state.as_str(), t.blocked_by.clone())).collect();
+        assert_eq!(shape, [("octo/agent", 41, "elsewhere", vec![]), ("", 41, "open", vec![45]), ("", 45, "started", vec![]), ("octo/agent", 42, "elsewhere", vec![])]);
+        assert_eq!(v["tickets"][0]["skipped"], "octo/agent#41 is in octo/agent, not the spec's repo octo/spec-cross: a Delivery builds tickets in its spec's repo only. Build it with its own PR there, or move it, then close it.");
+        assert!(fake.seen("/repos/octo/agent").is_empty() && fake.seen(&format!("/repos/{slug}/issues/42")).is_empty(), "nothing read or labelled for the other repo's tickets");
+
+        // octo/agent#41 closes: it's done, and the spec's own #41 is untouched.
+        fake.route("GET", "/repos/octo/agent/issues/41", 200, json!({ "number": 41, "state": "closed" }));
+        fake.route("GET", "/repos/octo/agent/issues/42", 200, json!({ "number": 42, "state": "open" }));
+        crate::delivery::retry(&st, slug).await;
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        let shape: Vec<(&str, i64, &str)> = d.tickets.iter().map(|t| (t.repo.as_str(), t.number, t.state.as_str())).collect();
+        assert_eq!(shape, [("octo/agent", 41, "closed"), ("", 41, "open"), ("", 45, "started"), ("octo/agent", 42, "elsewhere")]);
+        // And the spec's own #41 closing leaves octo/agent#42 as it is.
+        crate::delivery::ticket_closed(&st, slug, 41);
+        let states: Vec<String> = st.db.get_delivery(slug, 40).unwrap().unwrap().tickets.into_iter().map(|t| t.state).collect();
+        assert_eq!(states, ["closed", "closed", "started", "elsewhere"]);
+    }
+
+    #[tokio::test]
+    async fn a_ticket_in_another_repo_loft_cant_read_says_so_and_stalls_once_nothing_else_is_left() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/spec-lost";
+        planner_on(&st, "spec-lost", Some("git@github.com:octo/spec-lost.git"));
+        spec_pr_on(&fake, slug);
+        busy(&st, "Builder", "spec-lost", "dev");
+        let mut gone = gh_ticket("octo/private", 42, "open", "x");
+        gone["repository_url"] = json!(format!("{}/repos/octo/private", crate::github::api_base()));
+        let spec = spec_40_on(&st, &fake, "spec-lost", slug, json!([gh_ticket(slug, 41, "open", "x"), gone]));
+        crate::delivery::start_from_issue(State(st.clone()), Path(spec.id.clone())).await.unwrap();
+        fake.route("GET", "/repos/octo/private/issues/42", 404, json!({ "message": "Not Found" }));
+
+        // #41 is still being built: the ticket says why it can't close, and the Delivery runs on.
+        crate::delivery::retry(&st, slug).await;
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert_eq!(d.state, "running");
+        assert_eq!((d.tickets[1].state.as_str(), d.tickets[1].skipped.as_str()), ("elsewhere", "octo/private#42 is in octo/private, not the spec's repo octo/spec-lost: a Delivery builds tickets in its spec's repo only. Build it with its own PR there, or move it, then close it. Loft can't read it now (deleted, or no access), so it can't tell when it closes: restore its access, or take it off the spec."));
+
+        // Once #41 is done it's all that's left: the Delivery stalls and says why.
+        crate::delivery::ticket_closed(&st, slug, 41);
+        crate::delivery::retry(&st, slug).await;
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert_eq!((d.state.as_str(), d.stall_reason.as_str()), ("stalled", "elsewhere_gone"));
+    }
+
+    #[tokio::test]
     async fn start_delivery_on_a_spec_ignores_fork_prs() {
         let st = state();
         let fake = own_fake(&st);
