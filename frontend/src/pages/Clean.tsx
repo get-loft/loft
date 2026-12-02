@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { ArrowDown, ArrowUp, ChevronRight, Loader2, TriangleAlert } from "lucide-react";
 import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
-import { afterCheck, anywayFiles, statusTone, unticksAfter, canCheck, cleanOwner, cleanState, unlockToCheck, cleanType, cx, filterClean, fmtBytes, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/format";
+import { afterCheck, anywayFiles, statusTone, unticksAfter, canCheck, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, cx, filterClean, fmtBytes, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/format";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
@@ -291,7 +291,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
         <div className="flex flex-wrap items-center gap-2 text-[12.5px] text-fg-2">
           <select className="input min-w-0 flex-1 sm:w-48 sm:flex-none" aria-label="Agent" disabled={batch !== null} value={filter.agent} onChange={(e) => changeFilter({ ...filter, agent: e.target.value })}>
             <option value="">All agents</option>
-            {agents.map((a) => <option key={a} value={a}>{name(a)}</option>)}
+            {agents.map((a) => <option key={a} value={cleanFilterAgent(a)}>{name(a)}</option>)}
           </select>
           <select className="input min-w-0 flex-1 sm:w-48 sm:flex-none" aria-label="Type" disabled={batch !== null} value={filter.type} onChange={(e) => changeFilter({ ...filter, type: e.target.value })}>
             <option value="">All types</option>

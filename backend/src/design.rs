@@ -98,7 +98,7 @@ pub struct Leftover {
     pub name: String,
     /// Why it stays ("spec #40 in progress", or that Loft couldn't tell); None when it can go.
     pub kept: Option<String>,
-    /// Why it can go ("spec #40 closed", "no Delivery"), or what it belongs to when kept.
+    /// Why it can go ("spec #40 closed", "spec #40 not found on GitHub", "no Delivery"), or what it belongs to when kept.
     pub why: String,
 }
 
@@ -145,7 +145,9 @@ async fn spec_state(state: &AppState, d: &Delivery) -> (Option<String>, String) 
     } else {
         match crate::github::get(state, &format!("/repos/{}/issues/{}", d.repo, d.spec)).await {
             Ok(v) => Ok(v["state"] != "closed"),
-            Err(e) if crate::github::is_gone(&e) => Ok(false),
+            // Gone, or the token can no longer see it: Loft reads that as gone, as it does for the Delivery itself, but
+            // says so rather than "closed".
+            Err(e) if crate::github::is_gone(&e) => return (None, format!("{what} not found on GitHub")),
             Err(_) => Err(format!("{what}: couldn't check GitHub")),
         }
     };

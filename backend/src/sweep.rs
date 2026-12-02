@@ -3618,14 +3618,14 @@ mod tests {
         let fake = crate::github::tests::fake_github();
         let st = crate::planning::tests::state();
         let repo = "octo/mockups-clean";
-        for (spec, issue) in [(40, Some((200, "open"))), (41, Some((200, "closed"))), (42, None), (43, Some((500, "")))] {
+        for (spec, issue) in [(40, Some((200, "open"))), (41, Some((200, "closed"))), (42, None), (43, Some((500, ""))), (44, Some((404, "")))] {
             crate::delivery::record_spec(&st, repo, spec, "web", "", &format!("spec/{spec}-x"));
             crate::delivery::update(&st, repo, spec, |d| d.state = "running".into()).unwrap();
             if let Some((code, state)) = issue {
                 fake.route("GET", &format!("/repos/{repo}/issues/{spec}"), code, serde_json::json!({ "number": spec, "state": state }));
             }
         }
-        let dirs: Vec<PathBuf> = [40, 41, 42, 43].into_iter().map(|n| mockups_of(&st, repo, n)).collect();
+        let dirs: Vec<PathBuf> = [40, 41, 42, 43, 44].into_iter().map(|n| mockups_of(&st, repo, n)).collect();
         // Spec #42 ended, but its folder outlived it (a removal that failed).
         crate::delivery::update(&st, repo, 42, |d| d.state = "settled".into()).unwrap();
         let d42 = mockups_of(&st, repo, 42);
@@ -3644,11 +3644,12 @@ mod tests {
         // Clean all lists each folder, owned by no agent: ticked with why when its spec is closed, locked while it is open.
         let items: Vec<Item> = preview_of(&st, None).await.into_iter().filter(|i| i.kind == "mockups").collect();
         let row = |p: &Path| items.iter().find(|i| i.path == p).map(|i| (i.agent.as_str(), i.ticked, i.label.as_str(), i.blocked.as_str())).unwrap();
-        assert_eq!(items.len(), 7, "{items:?}");
+        assert_eq!(items.len(), 8, "{items:?}");
         assert_eq!(row(&dirs[0]), ("", false, "", "spec #40 in progress"));
         assert_eq!(row(&dirs[1]), ("", true, "spec #41 closed", ""));
         assert_eq!(row(&d42), ("", true, "spec #42 ended", ""));
         assert_eq!(row(&dirs[3]), ("", false, "", "spec #43: couldn't check GitHub"));
+        assert_eq!(row(&dirs[4]), ("", true, "spec #44 not found on GitHub", ""));
         assert_eq!(row(&stray), ("", true, "no Delivery", ""));
         assert_eq!(row(&done), ("", true, "spec \"Plan 1\" closed", ""));
         assert_eq!(row(&open), ("", false, "", "spec \"Plan 2\" in progress"));
@@ -3671,7 +3672,7 @@ mod tests {
         let l = run(&st, Some("Daily sweep"), None, IDLE).await;
         let mut gone = l.removed_paths();
         gone.sort();
-        let mut want = vec![d42.clone(), stray.clone(), done.clone()];
+        let mut want = vec![d42.clone(), stray.clone(), done.clone(), dirs[4].clone()];
         want.sort();
         assert_eq!(gone, want);
         assert!(dirs[0].exists() && dirs[3].exists() && open.exists());

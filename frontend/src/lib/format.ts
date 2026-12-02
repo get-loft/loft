@@ -214,9 +214,18 @@ export function reasonLines(blocked: string): string[] {
 
 export type CleanFilter = { agent: string; type: string; deletable: boolean };
 
-/** The Clean table's filters: one agent, one type ("" is all), and only what can be ticked. */
+/** The Agent filter's value for rows no agent owns (Loft's, like a spec's mockups): "" already means all agents, and no
+ * agent id starts with a colon. */
+export const CLEAN_LOFT = ":loft";
+
+/** A row's value in the Agent filter: its agent, or CLEAN_LOFT when no agent owns it. */
+export function cleanFilterAgent(id: string): string {
+  return id || CLEAN_LOFT;
+}
+
+/** The Clean table's filters: one agent (CLEAN_LOFT for Loft's own rows), one type ("" is all), and only what can be ticked. */
 export function filterClean(items: CleanItem[], f: CleanFilter): CleanItem[] {
-  return items.filter((i) => (!f.agent || i.agent === f.agent) && (!f.type || cleanType(i) === f.type) && (!f.deletable || !cleanStatus(i, 0).locked));
+  return items.filter((i) => (!f.agent || cleanFilterAgent(i.agent) === f.agent) && (!f.type || cleanType(i) === f.type) && (!f.deletable || !cleanStatus(i, 0).locked));
 }
 
 /** A tool call's short name: Loft's own tools without their `mcp__loft__` prefix, other servers as `server › tool`. */

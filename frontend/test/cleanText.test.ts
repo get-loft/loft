@@ -108,6 +108,18 @@ test("a locked reason splits into its lines, and the filters keep one agent, one
   assert.deepEqual(filterClean([a, b], { ...all, deletable: true }).map((i) => i.name), ["x"]);
 });
 
+test("the Agent filter's Loft keeps only the rows no agent owns, not every row", async () => {
+  const { filterClean, cleanFilterAgent } = await import("../src/lib/format.ts");
+  const mine = { ...item(), agent: "a", name: "x" };
+  const loft = { ...item(), agent: "", name: "spec-1", kind: "mockups" };
+  const all = { agent: "", type: "", deletable: false };
+  assert.notEqual(cleanFilterAgent(""), "");
+  assert.equal(cleanFilterAgent("a"), "a");
+  assert.deepEqual(filterClean([mine, loft], { ...all, agent: cleanFilterAgent("") }).map((i) => i.name), ["spec-1"]);
+  assert.deepEqual(filterClean([mine, loft], { ...all, agent: cleanFilterAgent("a") }).map((i) => i.name), ["x"]);
+  assert.equal(filterClean([mine, loft], all).length, 2);
+});
+
 test("a clone is Deletable only after a clean check; select all skips unchecked and locked rows", () => {
   const clone = item({});
   const folder = { ...item(), path: "/s/a/out", kind: "build" as const };
