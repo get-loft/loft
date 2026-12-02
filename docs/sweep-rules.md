@@ -60,7 +60,7 @@ Agents build iOS apps into Xcode's global DerivedData folder (`~/Library/Develop
 folder Xcode's settings name), not into their workspace: one `<Name>-<hash>` entry per project path, so one per clone.
 `backend/src/derived_data.rs` reads each entry's `info.plist`: an entry whose project (`WorkspacePath`) is inside the
 agents' storage belongs to the agent whose workspace holds it. The Sweep removes such an entry once its newest file
-is as old as the build output days, or whatever its age once its project is gone (the Sweep checks after removing
+is as old as the build output days, or whatever its age once its clone is gone (the Sweep checks after removing
 idle clones, so a clone's entries go in the same run). Clean lists each under its agent ("Xcode DerivedData", ticked,
 locked while the agent works), and deleting a clone in Clean deletes its entries too.
 

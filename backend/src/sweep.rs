@@ -423,7 +423,7 @@ fn derived_of_clone(dir: Option<&Path>, storage: &Path, id: &str, clone: &str, b
 
 /// Removes into `log` the DerivedData entries of `dir` ([`derived_root`]) agents' builds made (or only `only`'s) whose
 /// newest file is `idle` old as
-/// of `now`, and whatever their age those whose project is gone (its clone removed, by this run too), unless their
+/// of `now`, and whatever their age those whose clone is gone (removed, by this run too), unless their
 /// agent is `busy`.
 fn sweep_derived(dir: Option<&Path>, storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration, log: &mut Log, show: &dyn Fn(&Log)) {
     let Some(dir) = dir else { return };
@@ -432,7 +432,8 @@ fn sweep_derived(dir: Option<&Path>, storage: &Path, only: Option<&str>, busy: &
             log.skipped.push(skip(&e.agent, &e.rel(), "agent is working"));
             continue;
         }
-        let gone = storage.join(&e.agent).join(&e.project).symlink_metadata().is_err();
+        // Its clone, not its project: a project the clone's current commit lacks is still the clone's.
+        let gone = storage.join(&e.agent).join(e.clone_name()).symlink_metadata().is_err();
         let (_, changed) = measure(&e.path);
         if !gone && now.duration_since(changed).unwrap_or_default() < idle {
             log.skipped.push(skip(&e.agent, &e.rel(), &format!("younger than {}", days(idle))));
@@ -576,10 +577,14 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
         // Spec mockups, read once, if any was ticked: Clean all lists them, Clean of one agent doesn't.
         let mut leftovers: Option<Vec<crate::design::Leftover>> = None;
         let derived = derived_root(&st);
-        // The agents' DerivedData entries, read once, if any was ticked.
+        // The agents' DerivedData entries, read once, if any was ticked, and again after a clone took its own.
         let mut entries: Option<Vec<crate::derived_data::Entry>> = None;
         for path in b.paths {
             if let Some(dir) = derived.as_deref().filter(|d| crate::derived_data::is_entry(Some(d), &path)) {
+                // One that went with its clone, ticked too, already has its line.
+                if log.lines.iter().any(|l| l.path == path) {
+                    continue;
+                }
                 let e = entries.get_or_insert_with(|| crate::derived_data::entries(dir, storage));
                 clean_derived(dir, path, e, b.agent.as_deref(), &busy, &mut log);
                 show(&st, &log);
@@ -630,6 +635,7 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                     log.push(Line { agent: id.clone(), path, rel: rel.clone(), bytes, error, command, done: String::new() });
                     if clone {
                         derived_of_clone(derived.as_deref(), storage, &id, &rel, &busy, &mut log);
+                        entries = None;
                     }
                 }
             }
@@ -4247,6 +4253,8 @@ mod tests {
         file(&mine.join("Mine.xcodeproj/project.pbxproj"));
         let old = entry(&dd, "App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", &ws.join("app/App.xcodeproj"));
         let young = entry(&dd, "Young-bbbbbbbbbbbbbbbbbbbbbbbbbbbb", &ws.join("young/Y.xcodeproj"));
+        // A project its clone's current commit doesn't have: the clone is there, so its age decides.
+        let moved = entry(&dd, "Moved-hhhhhhhhhhhhhhhhhhhhhhhhhhhh", &ws.join("young/Old.xcodeproj"));
         // Its clone was removed: it goes whatever its age.
         let gone = entry(&dd, "Gone-cccccccccccccccccccccccccccc", &ws.join("gone/G.xcodeproj"));
         // The user's own project's, a working agent's, one with no info.plist, and a symlink to an agent's.
@@ -4265,11 +4273,12 @@ mod tests {
         assert_eq!(derived_lines(&l), [(a.id.clone(), "DerivedData/App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()), (a.id.clone(), "DerivedData/Gone-cccccccccccccccccccccccccccc".into())], "{:?}", l.skipped);
         assert!(l.lines.iter().all(|x| x.bytes > 0 && x.command.starts_with("rm -rf ")), "{:?}", l.lines);
         assert!(!old.exists() && !gone.exists());
-        for kept in [&young, &user, &busy, &odd, &target] {
+        for kept in [&young, &moved, &user, &busy, &odd, &target] {
             assert!(kept.join("Build").exists(), "{kept:?}");
         }
         assert!(dd.join("Link-gggggggggggggggggggggggggggg").symlink_metadata().is_ok_and(|m| m.is_symlink()));
         assert!(l.skipped.contains(&skip(&a.id, "DerivedData/Young-bbbbbbbbbbbbbbbbbbbbbbbbbbbb", "younger than 3 days")), "{:?}", l.skipped);
+        assert!(l.skipped.contains(&skip(&a.id, "DerivedData/Moved-hhhhhhhhhhhhhhhhhhhhhhhhhhhh", "younger than 3 days")), "{:?}", l.skipped);
         assert!(l.skipped.contains(&skip(&b.id, "DerivedData/App-eeeeeeeeeeeeeeeeeeeeeeeeeeee", "agent is working")), "{:?}", l.skipped);
         // What isn't an agent's isn't even in the log.
         let named = |n: &str| l.skipped.iter().any(|s| s.rel.contains(n)) || l.lines.iter().any(|x| x.rel.contains(n));
@@ -4337,6 +4346,16 @@ mod tests {
         assert_eq!(derived_lines(&l), [(a.id.clone(), "DerivedData/Lib-cccccccccccccccccccccccccccc".into())]);
         assert_eq!(l.skipped, [skip(&other.id, "DerivedData/Other-dddddddddddddddddddddddddddd", "another agent's"), skip("", "DerivedData/Mine-eeeeeeeeeeeeeeeeeeeeeeeeeeee", "not an agent's Xcode build data")]);
         assert!(!dc.join("Lib-cccccccccccccccccccccccccccc").exists() && theirs.exists() && user.exists());
+
+        // A clone ticked with its entries (as Clean ticks them): one line each, entries before or after the clone.
+        let tools = pushed_clone(&ws, &origin, "tools");
+        let (t1, t2) = (entry(&dd, "Tools-ffffffffffffffffffffffffffff", &tools.join("T.xcodeproj")), entry(&dd, "ToolsKit-gggggggggggggggggggggggggggg", &tools.join("K.xcodeproj")));
+        let l = clean_paths(&st, None, vec![dc.join(t1.file_name().unwrap()), tools.clone(), dc.join(t2.file_name().unwrap())]).await;
+        let mut got: Vec<(&str, &str, bool)> = l.lines.iter().map(|x| (x.agent.as_str(), x.rel.as_str(), x.error.is_none())).collect();
+        got.sort();
+        assert_eq!(got, [(a.id.as_str(), "DerivedData/Tools-ffffffffffffffffffffffffffff", true), (a.id.as_str(), "DerivedData/ToolsKit-gggggggggggggggggggggggggggg", true), (a.id.as_str(), "tools", true)]);
+        assert!(l.skipped.is_empty(), "{:?}", l.skipped);
+        assert!(!tools.exists() && !t1.exists() && !t2.exists());
 
         // Removing a clone in Clean removes its entries with it.
         let l = clean_paths(&st, Some(&a.id), vec![app.clone()]).await;
