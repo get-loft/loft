@@ -142,17 +142,33 @@ pub fn import_image(state: &AppState, agent_id: &str, path: &str) -> Result<Stri
 /// Reads an image file the agent made, under the same filter and limit as an uploaded image: its bytes and the
 /// extension its bytes call for. A relative path is taken from the agent's workspace.
 pub fn read_image(state: &AppState, agent_id: &str, path: &str) -> Result<(Vec<u8>, &'static str), String> {
-    let given = FsPath::new(path.trim());
-    let src = if given.is_absolute() { given.to_path_buf() } else { workspace(state, agent_id).join(given) };
-    let meta = std::fs::metadata(&src).ok().filter(|m| m.is_file()).ok_or_else(|| format!("no file at {path}"))?;
-    if meta.len() > MAX_BYTES as u64 {
-        return Err(format!("{path} is over 3.75 MB"));
-    }
-    let bytes = std::fs::read(&src).map_err(|e| format!("can't read {path}: {e}"))?;
+    let bytes = read_file(state, agent_id, path, MAX_BYTES as u64).map_err(|e| match e {
+        ReadError::Missing => format!("no file at {path}"),
+        ReadError::TooBig(_) => format!("{path} is over 3.75 MB"),
+        ReadError::Io(e) => format!("can't read {path}: {e}"),
+    })?;
     let ext = sniff(&bytes[..bytes.len().min(64)])
         .filter(|e| !matches!(*e, "mp4" | "mov" | "webm"))
         .ok_or_else(|| format!("{path} isn't a PNG, JPEG, GIF or WebP image"))?;
     Ok((bytes, ext))
+}
+
+/// Why `read_file` didn't read a file: each caller says it in its own words.
+pub enum ReadError {
+    Missing,
+    TooBig(u64),
+    Io(std::io::Error),
+}
+
+/// Reads a file the agent gave by path, at most `max_bytes` long. A relative path is taken from the agent's workspace.
+pub fn read_file(state: &AppState, agent_id: &str, path: &str, max_bytes: u64) -> Result<Vec<u8>, ReadError> {
+    let given = FsPath::new(path.trim());
+    let src = if given.is_absolute() { given.to_path_buf() } else { workspace(state, agent_id).join(given) };
+    let meta = std::fs::metadata(&src).ok().filter(|m| m.is_file()).ok_or(ReadError::Missing)?;
+    if meta.len() > max_bytes {
+        return Err(ReadError::TooBig(meta.len()));
+    }
+    std::fs::read(&src).map_err(ReadError::Io)
 }
 
 /// Removes uploads by name, e.g. previews copied for a round that was then refused.

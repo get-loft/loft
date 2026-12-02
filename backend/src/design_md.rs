@@ -4,7 +4,6 @@
 //! and references, and what the format doesn't know (a section, a token, a property) is fine.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 use crate::state::AppState;
 
@@ -33,13 +32,12 @@ pub fn given(state: &AppState, agent_id: &str, v: &str) -> Result<String, String
     if v.trim().contains('\n') {
         return Ok(v.to_string());
     }
-    let given = Path::new(v.trim());
-    let src = if given.is_absolute() { given.to_path_buf() } else { crate::agents::workspace(state, agent_id).join(given) };
-    let meta = std::fs::metadata(&src).ok().filter(|m| m.is_file()).ok_or_else(|| format!("there's no file at {} (give the file's content, or its path)", v.trim()))?;
-    if meta.len() > MAX_BYTES as u64 {
-        return Err(format!("it's {} bytes, over the {MAX_BYTES} Loft takes", meta.len()));
-    }
-    let bytes = std::fs::read(&src).map_err(|e| format!("can't read {}: {e}", v.trim()))?;
+    use crate::uploads::ReadError;
+    let bytes = crate::uploads::read_file(state, agent_id, v, MAX_BYTES as u64).map_err(|e| match e {
+        ReadError::Missing => format!("there's no file at {} (give the file's content, or its path)", v.trim()),
+        ReadError::TooBig(len) => format!("it's {len} bytes, over the {MAX_BYTES} Loft takes"),
+        ReadError::Io(e) => format!("can't read {}: {e}", v.trim()),
+    })?;
     String::from_utf8(bytes).map_err(|_| format!("{} isn't UTF-8 text", v.trim()))
 }
 
