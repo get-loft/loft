@@ -123,6 +123,10 @@ pub async fn get_settings(State(state): State<AppState>) -> Json<Value> {
 pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult<Value> {
     let Value::Object(mut body) = body else { return Err(bad("settings must be an object")) };
     let token = body.remove("github_token");
+    // Checked before the merge, so a fraction or a negative number gets the field's own message, not serde's.
+    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)).or_else(|| body.get("notes_warn_mb").and_then(crate::settings::notes_warn_mb_refused)) {
+        return Err(bad(why));
+    }
     // Keys a client leaves out keep their saved value, so a client can send only what it changed.
     let mut merged = serde_json::to_value(state.settings.get()).map_err(|e| bad(e.to_string()))?;
     if let Some(o) = merged.as_object_mut() {
@@ -538,7 +542,7 @@ pub async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>,
     } else {
         // Its files stay: its clones' build output goes once they're idle.
         let (state, id) = (state.clone(), id.clone());
-        tokio::spawn(async move { crate::sweep::run(&state, None, Some(&id), crate::sweep::IDLE).await });
+        tokio::spawn(async move { crate::sweep::run(&state, None, Some(&id), false).await });
     }
     state.emit(Event::AgentDeleted { agent_id: id });
     Ok(Json(json!({ "ok": true })))
@@ -1286,6 +1290,48 @@ pub(crate) mod tests {
         assert!(put(serde_json::json!({ "claude_bin": "sh" })).await.is_ok());
         assert_eq!(st.settings.get().claude_bin, "sh");
         assert_eq!(st.settings.get().github_token, "ghp_secret", "kept when not sent");
+    }
+
+    #[tokio::test]
+    async fn build_output_days_take_only_a_whole_number_from_1_to_365() {
+        use axum::{Json, extract::State};
+        let st = crate::tasks::tests::state();
+        let put = |body: serde_json::Value| super::put_settings(State(st.clone()), Json(body));
+        for bad in [serde_json::json!(0), serde_json::json!(366), serde_json::json!(1.5), serde_json::json!(-1), serde_json::json!("7"), serde_json::Value::Null] {
+            let err = put(serde_json::json!({ "build_output_days": bad })).await.unwrap_err();
+            assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "Build output days must be a whole number from 1 to 365"), "{bad}");
+        }
+        assert_eq!(st.settings.get().build_output_days, 3);
+        let Json(v) = put(serde_json::json!({ "build_output_days": 10 })).await.ok().unwrap();
+        assert_eq!((v["settings"]["build_output_days"].as_u64(), st.settings.get().build_output_days), (Some(10), 10));
+    }
+
+    #[tokio::test]
+    async fn idle_clone_days_take_only_a_whole_number_from_1_to_365() {
+        use axum::{Json, extract::State};
+        let st = crate::tasks::tests::state();
+        let put = |body: serde_json::Value| super::put_settings(State(st.clone()), Json(body));
+        for bad in [serde_json::json!(0), serde_json::json!(366), serde_json::json!(2.5), serde_json::json!("7")] {
+            let err = put(serde_json::json!({ "idle_clone_days": bad })).await.unwrap_err();
+            assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "Idle clone days must be a whole number from 1 to 365"), "{bad}");
+        }
+        assert_eq!(st.settings.get().idle_clone_days, 7);
+        let Json(v) = put(serde_json::json!({ "idle_clone_days": 14 })).await.ok().unwrap();
+        assert_eq!((v["settings"]["idle_clone_days"].as_u64(), st.settings.get().idle_clone_days), (Some(14), 14));
+    }
+
+    #[tokio::test]
+    async fn the_notes_warning_takes_only_a_whole_number_of_mb() {
+        use axum::{Json, extract::State};
+        let st = crate::tasks::tests::state();
+        let put = |body: serde_json::Value| super::put_settings(State(st.clone()), Json(body));
+        for bad in [serde_json::json!(0), serde_json::json!(2.5), serde_json::json!("500")] {
+            let err = put(serde_json::json!({ "notes_warn_mb": bad })).await.unwrap_err();
+            assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "The notes/ + scratch/ warning must be a whole number of MB from 1 to 1000000"), "{bad}");
+        }
+        assert_eq!(st.settings.get().notes_warn_mb, 500);
+        let Json(v) = put(serde_json::json!({ "notes_warn_mb": 750 })).await.ok().unwrap();
+        assert_eq!((v["settings"]["notes_warn_mb"].as_u64(), st.settings.get().notes_warn_mb), (Some(750), 750));
     }
 
     #[tokio::test]

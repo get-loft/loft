@@ -1479,6 +1479,43 @@ node_modules
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_clone_that_leaves_pr_assets_out_of_its_fetch_is_safe_while_github_s_pr_assets_moves_on() {
+        let (storage, loft, remote) = github_clone("prassets1", true);
+        // An agent publishes PR images on pr-assets through GitHub's contents API: commits only GitHub has.
+        let api = storage.parent().unwrap().join("api-prassets1");
+        sh(storage.parent().unwrap(), &["clone", "-q", remote.to_str().unwrap(), api.to_str().unwrap()]);
+        sh(&api, &["config", "user.name", "T"]);
+        sh(&api, &["config", "user.email", "t@example.com"]);
+        sh(&api, &["switch", "-q", "--orphan", "pr-assets"]);
+        commit(&api, "shot1.png");
+        sh(&api, &["push", "-q", "origin", "pr-assets"]);
+        // The clone leaves it out, as the prompt says, and fetches: no pr-assets ref, none of its commits.
+        sh(&loft, &["config", "--add", "remote.origin.fetch", "^refs/heads/pr-assets"]);
+        sh(&loft, &["fetch", "-q", "origin"]);
+        let has = |rev: &str| crate::sys::command("git").arg("-C").arg(&loft).args(["cat-file", "-e", rev]).output().unwrap().status.success();
+        assert!(!has(&sha(&api, "HEAD")), "pr-assets wasn't fetched");
+        assert!(!loft.join(".git/refs/remotes/origin/pr-assets").exists());
+        sh(&loft, &["switch", "-q", "-c", "feat"]);
+        commit(&loft, "f.txt");
+        sh(&loft, &["push", "-q", "origin", "feat"]);
+        assert_eq!(run(&storage, "a", "loft", &[]).await, GitCheck { state: "safe", lines: vec!["Clean, all pushed: safe to delete".into()], ignored: vec![] });
+        // A local branch whose commits GitHub has only on pr-assets, which moved on since: GitHub's pr-assets holds them.
+        sh(&loft, &["switch", "-q", "-c", "shots", "main"]);
+        commit(&loft, "old.png");
+        sh(&loft, &["push", "-q", "--force", "origin", "shots:pr-assets"]);
+        sh(&api, &["fetch", "-q", "origin"]);
+        sh(&api, &["reset", "-q", "--hard", "origin/pr-assets"]);
+        commit(&api, "shot2.png");
+        sh(&api, &["push", "-q", "origin", "pr-assets"]);
+        assert!(!has(&sha(&api, "HEAD")));
+        assert_eq!(run(&storage, "a", "loft", &[]).await.state, "safe", "the commit is on GitHub's pr-assets");
+        // A commit on no GitHub ref is still not pushed, counted with what's under it as for any branch not fetched.
+        commit(&loft, "new.png");
+        assert_eq!(run(&storage, "a", "loft", &[]).await.lines, ["2 commits not pushed (shots)"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_clone_weeks_behind_with_several_open_refs_and_many_unfetched_branches_is_safe() {
         let (storage, loft, remote) = github_clone("behind1", true);
         // `dev` and `older` (under it) are on GitHub's develop; `side` on GitHub's `side`: both moved on since.

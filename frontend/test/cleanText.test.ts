@@ -54,6 +54,7 @@ test("status says Working, why a row is locked, or Deletable", async () => {
   assert.equal(cleanType(item()), "git clone");
   assert.equal(cleanType({ ...item(), kind: "build" }), "build output");
   assert.equal(cleanType({ ...item(), kind: "mockups" }), "spec mockups");
+  assert.equal(cleanType({ ...item(), kind: "derived" }), "Xcode DerivedData");
   // A spec's mockups, locked while its spec is open.
   assert.deepEqual(cleanStatus({ ...item({ blocked: "spec #40 in progress" }), kind: "mockups" as const, agent: "" }, 0), { text: "Locked: spec #40 in progress", locked: true });
 });

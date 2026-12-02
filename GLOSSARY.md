@@ -214,6 +214,32 @@ _Avoid_: Feature PR, epic PR
 The GitHub user an issue is assigned to, shown with their GitHub profile picture. Always a person, never an agent: agents act on GitHub as the user who runs Loft.
 _Avoid_: Assignee (GitHub's field name; the concept is ownership), claimer
 
+## Workspaces and disk
+
+**Workspace**:
+An agent's private folder, outside the user's projects, where it keeps its own clone of each project, its `notes/`, `scratch/` and chat uploads. Only that agent works in it.
+_Avoid_: Sandbox, storage, folder (alone)
+
+**Build output**:
+Folders in a workspace that a build or an install can recreate: dependencies (`node_modules`, `.venv`), compiled output (`target`, `.cargo-build`, `build`) and build caches. Loft may delete it; nothing else in a workspace is treated as rebuildable.
+_Avoid_: Junk, temp files
+
+**Build cache**:
+The part of build output that only speeds up the next build of the same tree, such as Rust's `incremental` or Next.js's `.next/cache`. Deleting it costs only a slower next build, so reviewers don't keep it between tickets.
+_Avoid_: Incremental (alone), temp build
+
+**Sweep**:
+Loft's automatic cleanup of workspaces: it deletes build output, expired `scratch/` and test output, and idle clones the Check says are safe, under fixed rules, and never touches an agent that is in a run.
+_Avoid_: Garbage collection, auto-clean
+
+**Clean**:
+The page where the user sees every workspace item with its size and deletes what they tick. A clone is deletable there only after its Check says it is safe.
+_Avoid_: Cleanup page, disk manager
+
+**Check**:
+Loft's read-only git check of a clone or worktree: it is safe to delete only when nothing in it (uncommitted, unpushed or stashed work, tags) exists outside GitHub or another remote.
+_Avoid_: Git scan, lock check
+
 ## Platforms
 
 **Mac-only feature**:

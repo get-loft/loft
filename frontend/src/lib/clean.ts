@@ -1,4 +1,4 @@
-import type { CleanItem, CleanLog, GitCheck } from "./api";
+import type { CleanItem, CleanLog, GitCheck, WorkspaceSizes } from "./api";
 import { fmtBytes } from "./format.ts";
 
 /** Clean: a main clone itself (labelled, opens, at the top) can't be ticked, nor can a blocked item; folders inside one can. */
@@ -114,9 +114,10 @@ export async function inBatches<T>(xs: T[], limit: number, fn: (x: T) => Promise
   await Promise.all(Array.from({ length: Math.min(limit, xs.length) }, worker));
 }
 
-/** Clean's Type column: a clone says "git clone", build output says "build output", a spec's mockups "spec mockups". */
+/** Clean's Type column: a clone says "git clone", build output says "build output", a spec's mockups "spec mockups", an
+ * agent's entry in Xcode's DerivedData "Xcode DerivedData". */
 export function cleanType(i: CleanItem): string {
-  return i.kind === "clone" ? "git clone" : i.kind === "build" ? "build output" : i.kind === "mockups" ? "spec mockups" : i.kind;
+  return i.kind === "clone" ? "git clone" : i.kind === "build" ? "build output" : i.kind === "mockups" ? "spec mockups" : i.kind === "derived" ? "Xcode DerivedData" : i.kind;
 }
 
 /** Clean's owner of a row: the agent's name, "Loft" for what no agent owns (spec mockups, `agent` empty), or a
@@ -158,4 +159,26 @@ export function cleanFilterAgent(id: string): string {
 /** The Clean table's filters: one agent (CLEAN_LOFT for Loft's own rows), one type ("" is all), and only what can be ticked. */
 export function filterClean(items: CleanItem[], f: CleanFilter): CleanItem[] {
   return items.filter((i) => (!f.agent || cleanFilterAgent(i.agent) === f.agent) && (!f.type || cleanType(i) === f.type) && (!f.deletable || !cleanStatus(i, 0).locked));
+}
+
+/** Clean: the agents whose notes/ + scratch/ are past Settings → Disk's warning, with what they take. */
+export function notesOver(sizes: WorkspaceSizes | null): Map<string, number> {
+  if (!sizes) return new Map();
+  return new Map(sizes.agents.filter((a) => a.notes_bytes > sizes.notes_warn_bytes).map((a) => [a.id, a.notes_bytes]));
+}
+
+/** Clean: what the line above an agent past the warning says. */
+export function notesWarnText(name: string, bytes: number, warnBytes: number): string {
+  return `${name}: notes/ + scratch/ take ${fmtBytes(bytes)}, over the ${fmtBytes(warnBytes)} warning in Settings → Disk. Nothing is deleted for it: tick what to delete.`;
+}
+
+/** Clean: whether a row is the notes/ or a scratch/ entry (listed one by one, `scratch/412`) of an agent past the
+ * warning, shown highlighted. */
+export function notesHighlight(i: CleanItem, depth: number, over: Map<string, number>): boolean {
+  return depth === 0 && over.has(i.agent) && (i.rel === "notes" || i.rel === "scratch" || i.rel.startsWith("scratch/"));
+}
+
+/** Clean's filters on opening: the agent `?agent=<id>` names (Needs you links there for an agent past the warning), else all. */
+export function initialFilter(search: string): CleanFilter {
+  return { agent: new URLSearchParams(search).get("agent") ?? "", type: "", deletable: false };
 }

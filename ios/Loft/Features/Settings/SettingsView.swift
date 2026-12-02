@@ -75,6 +75,9 @@ struct SettingsView: View {
     /// The idle timeout in hours as the stepper shows it, and as the server last saved it; nil on a Mac without it.
     @State private var idleHours: Int?
     @State private var savedIdleHours: Int?
+    /// Days until the Mac's sweep removes build output untouched; 3 until read, as on a Mac without the setting.
+    @State private var buildDays = 3
+    @State private var cloneDays: Int?
     @State private var idleError: APIError?
     @State private var cleanSheet: CleanModel.Start?
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
@@ -356,6 +359,8 @@ struct SettingsView: View {
         .task {
             savedIdleHours = try? await store.idleTimeoutHours()
             idleHours = savedIdleHours
+            if let d = try? await store.buildOutputDays() { buildDays = d }
+            cloneDays = try? await store.idleCloneDays()
         }
         .errorAlert($backupError)
         .errorAlert($idleError)
@@ -469,7 +474,7 @@ struct SettingsView: View {
         } header: {
             Text("Disk")
         } footer: {
-            Text("Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Your Mac also removes build output untouched for 3 days, daily, and stops the processes and shuts down the Simulator device of an agent with no run for the idle timeout.")
+            Text("Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Your Mac also removes build output untouched for \(daysText(buildDays)), daily and in the workspaces of a ticket's agents when it ends, and the same in Xcode's DerivedData from agents' builds (your projects' entries stay)\(cloneDays.map { ", deletes a clone untouched for \(daysText($0)) once git says everything in it is pushed (its DerivedData goes with it)" } ?? ""), and stops the processes and shuts down the Simulator device of an agent with no run for the idle timeout.")
         }
     }
 

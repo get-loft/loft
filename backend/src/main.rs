@@ -10,6 +10,7 @@ mod db;
 mod delivery;
 mod design;
 mod design_md;
+mod derived_data;
 mod file_search;
 mod folders;
 mod devices;
@@ -278,6 +279,7 @@ async fn serve() -> anyhow::Result<()> {
         storage_dir,
         xcrun: "xcrun".into(),
         xcode: state::XcodeLookup::system(),
+        derived_data: derived_data::dir(),
     };
     std::fs::create_dir_all(&cfg.storage_dir)?;
     agents::remove_old_agent_files(&cfg.storage_dir);
@@ -349,6 +351,9 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));
+    // Measured again after each sweep or clean, and for an agent when its run ends.
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || sweep::measure_notes(&st));
     if api::ON_MAC && !hosted::on() {
         tokio::spawn(simulator::tidier(state.clone()));
     }

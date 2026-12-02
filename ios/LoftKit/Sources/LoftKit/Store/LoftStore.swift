@@ -1344,6 +1344,17 @@ public final class LoftStore {
         try await requireWrite().serverSettings()["idle_timeout_hours"]?.numberValue.map { Int($0) }
     }
 
+    /// Settings › Disk: days until the sweep removes build output no file in has changed; nil on a Mac without it.
+    public func buildOutputDays() async throws -> Int? {
+        try await requireWrite().serverSettings()["build_output_days"]?.numberValue.map { Int($0) }
+    }
+
+    /// Settings › Disk: days until the sweep deletes a clone no file in has changed, when git says it's all pushed;
+    /// nil on a Mac without it.
+    public func idleCloneDays() async throws -> Int? {
+        try await requireWrite().serverSettings()["idle_clone_days"]?.numberValue.map { Int($0) }
+    }
+
     /// Saves only the idle timeout, as `saveBackupDir` does the folder.
     public func saveIdleTimeout(hours: Int) async throws {
         _ = try await requireWrite().putServerSettings(.object(["idle_timeout_hours": .number(Double(hours))]))

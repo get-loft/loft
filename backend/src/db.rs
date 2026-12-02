@@ -1790,6 +1790,13 @@ impl Db {
         Ok(())
     }
 
+    /// Forgets that the user dismissed `item_id`: the next time it shows, it shows again.
+    pub fn undismiss_needs_you(&self, item_id: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("DELETE FROM needs_you_dismissed WHERE item_id = ?1", [item_id])?;
+        Ok(())
+    }
+
     /// The Needs you items the user has seen (on any client). A read only: a mark goes when its item leaves the list
     /// (`forget_needs_you_seen`), or at start-up after 30 days (`open`), so one that waits longer stays seen.
     pub fn seen_needs_you(&self) -> Result<Vec<String>> {
