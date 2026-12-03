@@ -62,7 +62,7 @@ function Handoffs({ value, onChange }: { value: RiskLimit; onChange: (v: RiskLim
 const SOURCE_LABELS: Record<string, string> = {
   prs: "Pull request cards",
   mirror: "Issue mirror",
-  repos: "Repos page",
+  repos: "Projects page",
   inbox: "GitHub inbox",
   user: "Your clicks",
   agent: "Agents' Loft tools",

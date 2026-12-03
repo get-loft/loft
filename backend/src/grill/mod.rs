@@ -85,7 +85,7 @@ pub struct Session {
     /// from the later of this and `updated_at`, so it only runs while the agent has no run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_seen_at: Option<String>,
-    /// The new Project this grill was started for from Repos (`new_project`), for the chat's project strip.
+    /// The new Project this grill was started for from Projects (`new_project`), for the chat's project strip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<NewProject>,
     /// `normal` (a planning grill, `/grill`) or `ui` (a UI grill: Loft started it on a Designer for `spec`, or the user

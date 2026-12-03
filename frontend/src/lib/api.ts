@@ -297,7 +297,7 @@ export type GrillSession = {
   questions: GrillQuestion[] | null;
   started_at: string;
   updated_at: string;
-  /** The new Project this grill was started for from Repos, for the chat's project strip. */
+  /** The new Project this grill was started for from Projects, for the chat's project strip. */
   project?: { name: string; path: string } | null;
 };
 
@@ -396,6 +396,20 @@ export type Commit = {
   timestamp: number;
   insertions: number | null;
   deletions: number | null;
+  /** The author's GitHub login, when Loft could tell it; only `activity` sends it. */
+  login?: string;
+};
+
+/** One author of a project's commits in the last 30 days. */
+export type Contributor = {
+  name: string;
+  login: string | null;
+  /** commits in the last 30 days */
+  commits: number;
+  /** their newest commit, epoch seconds */
+  last: number;
+  /** their commits per day for the last 182 days, oldest first, like `Repo.daily` */
+  daily: number[];
 };
 
 export type LeadDeliveryOptions = { enabled: boolean; resumes_per_hour: number; resumes_per_day: number; running_deliveries: number };
@@ -951,7 +965,8 @@ export const api = {
   createProject: (b: { name: string; idea: string; lead_id: string }) =>
     req<{ ok: boolean; project: { name: string; path: string }; agent_id: string; session_id: string | null }>("POST", "/projects", b),
   github: (refresh = false) => req<Record<string, GithubInfo>>("GET", `/repos/github${refresh ? "?refresh=true" : ""}`),
-  commits: (name: string) => req<Commit[]>("GET", `/repos/${encodeURIComponent(name)}/commits`),
+  /** A Project page's last 30 commits and the contributors of the last 30 days, most commits first. */
+  activity: (name: string) => req<{ commits: Commit[]; contributors: Contributor[] }>("GET", `/repos/${encodeURIComponent(name)}/activity`),
   /** Folders for what's typed in Settings → Projects folder: the typed parent's, then the ones found by name in home. */
   suggestFolders: (q: string) => req<FolderSuggestion[]>("GET", `/folders/suggest?q=${encodeURIComponent(q)}`),
   /** The Agent templates, their instructions filled in for `project` ("" before one is picked). */

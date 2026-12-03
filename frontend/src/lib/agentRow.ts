@@ -1,4 +1,4 @@
-/** The Repos page's agents section: cards ordered by activity, one grid row at a time. */
+/** The Home's agents section: cards ordered by activity, one grid row at a time. */
 
 type Activity = {
   agent: { running?: boolean; last_run_at: string | null; created_at: string };

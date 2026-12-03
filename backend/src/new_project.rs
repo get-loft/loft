@@ -1,4 +1,4 @@
-//! A new Project, started from Repos: Loft makes its empty folder under the projects folder, then hands it to
+//! A new Project, started from Projects: Loft makes its empty folder under the projects folder, then hands it to
 //! the planner the user chose. Loft's own agent (the default) gets a set-up message and proposes a team for it.
 //! A Lead gets a grill on it with the user's idea, scoped to the new project (`grill::scope`); the Lead's main
 //! project stays. Loft writes nothing into the folder: `git init` and the
@@ -63,7 +63,7 @@ fn shown(state: &AppState, name: &str) -> String {
 }
 
 fn taken_message(state: &AppState, name: &str) -> String {
-    format!("{} already exists. Pick another name, or open it from Repos.", shown(state, name))
+    format!("{} already exists. Pick another name, or open it from Projects.", shown(state, name))
 }
 
 /// Anything at all, even a dangling link or a file, takes the name.
@@ -348,7 +348,7 @@ mod tests {
         }
         let e = code(body("Taken", "idea", Some(&l.id)));
         assert_eq!(e.0, StatusCode::CONFLICT);
-        assert!(e.1.ends_with("/taken already exists. Pick another name, or open it from Repos."), "{}", e.1);
+        assert!(e.1.ends_with("/taken already exists. Pick another name, or open it from Projects."), "{}", e.1);
         assert_eq!(code(body("fine", "   ", Some(&l.id))).0, StatusCode::BAD_REQUEST, "no idea");
         assert_eq!(code(body("fine", "idea", Some("nope"))).0, StatusCode::BAD_REQUEST, "not a Lead");
         let dev = agent(&st, "Dev");

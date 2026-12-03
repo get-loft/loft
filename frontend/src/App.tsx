@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
-import { Bookmark, Bot, GitBranch, Inbox, ListTodo, Settings as SettingsIcon, ShieldAlert, Smartphone } from "lucide-react";
+import { Bookmark, Bot, FolderGit2, Inbox, ListTodo, Settings as SettingsIcon, ShieldAlert, Smartphone } from "lucide-react";
 import { api, type Settings } from "./lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "./lib/events";
 import { cx } from "./lib/format";
@@ -9,8 +9,9 @@ import { unreadBadge, unreadCount, unreadTitle } from "./lib/unread";
 import { pendingItems } from "./lib/pending";
 import { useAgents, usePermissions } from "./hooks/lists";
 import { badgeText, badgeTitle, badgeTone, countAfter, countsOf, iconAction, type Counts } from "./lib/needsYou";
-import ReposPage from "./pages/Repos";
-import ProjectSettingsPage from "./pages/ProjectSettings";
+import HomePage from "./pages/Home";
+import ProjectsPage from "./pages/Projects";
+import ProjectPage from "./pages/ProjectPage";
 import AgentsPage from "./pages/agents/AgentsPage";
 import SettingsPage, { SETTINGS_SAVED } from "./pages/Settings";
 import CleanPage from "./pages/Clean";
@@ -231,9 +232,9 @@ export default function App() {
             <span className="text-[15px] font-medium tracking-tight max-sm:hidden">loft</span>
           </NavLink>
           <nav className="flex items-center gap-1 rounded-full border border-line bg-ink-900 p-1 max-[24rem]:gap-0 max-[24rem]:p-0.5">
-            <Tip left name="Repos" keys={goKeys("/repos")}>
-              <NavLink to="/repos" className={tab} aria-label="Repos">
-                <GitBranch className="size-3.5" /> <span className="max-md:hidden">Repos</span>
+            <Tip left name="Projects" keys={goKeys("/projects")}>
+              <NavLink to="/projects" className={tab} aria-label="Projects">
+                <FolderGit2 className="size-3.5" /> <span className="max-md:hidden">Projects</span>
               </NavLink>
             </Tip>
             <Tip left name="Agents" keys={goKeys("/agents")}>
@@ -296,9 +297,10 @@ export default function App() {
       <VoiceSetup />
       <main className="min-h-0 flex-1">
         <Routes>
-          <Route path="/" element={<Navigate to="/repos" replace />} />
-          <Route path="/repos" element={<ReposPage />} />
-          <Route path="/repos/:name/settings" element={<ProjectSettingsPage />} />
+          <Route path="/" element={<HomePage />} />
+          <Route path="/projects" element={<ProjectsPage />} />
+          <Route path="/projects/:name" element={<ProjectPage />} />
+          <Route path="/projects/:name/settings" element={<ProjectPage />} />
           <Route path="/agents" element={<AgentsPage />} />
           <Route path="/agents/:id" element={<AgentsPage />} />
           <Route path="/agents/:id/interview" element={<AgentsPage />} />

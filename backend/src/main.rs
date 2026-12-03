@@ -121,6 +121,7 @@ fn api_routes() -> Router<AppState> {
         .route("/repos", get(api::list_repos))
         .route("/repos/github", get(api::github))
         .route("/repos/{name}/commits", get(api::repo_commits))
+        .route("/repos/{name}/activity", get(api::repo_activity))
         .route("/projects/lead-delivery", get(lead_delivery::get_route).put(lead_delivery::put_route))
         .route("/projects", post(new_project::create))
         .route("/projects/check", get(new_project::check))
@@ -483,7 +484,9 @@ mod tests {
         let enc = "%5C%5Chost%5Cshare";
         assert_eq!(raw_get(&addr, &format!("/api/agents/{enc}/uploads/{file}")).await, "404");
         assert_eq!(raw_get(&addr, &format!("/api/repos/{enc}/commits")).await, "400");
+        assert_eq!(raw_get(&addr, &format!("/api/repos/{enc}/activity")).await, "400");
         assert!(repos::recent_commits(&st, share, 1).await.is_err());
+        assert!(repos::activity(&st, share).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

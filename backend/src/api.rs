@@ -214,6 +214,11 @@ pub async fn repo_commits(State(state): State<AppState>, Path(name): Path<String
     Ok(Json(json!(c)))
 }
 
+pub async fn repo_activity(State(state): State<AppState>, Path(name): Path<String>) -> ApiResult<Value> {
+    let a = repos::activity(&state, &name).await.map_err(|e| bad(e.to_string()))?;
+    Ok(Json(json!(a)))
+}
+
 // ---- agents -----------------------------------------------------------
 
 pub async fn list_agents(State(state): State<AppState>) -> ApiResult<Vec<Value>> {

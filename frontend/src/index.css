@@ -67,6 +67,28 @@
   border-radius: 12px;
   animation: quote-flash 1.8s ease-out;
 }
+/* A Project page's heatmap cells light column by column; contributor pictures pop in. */
+@keyframes heat-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.heat-cell {
+  animation: heat-in 0.35s ease-out both;
+}
+@keyframes pop-in {
+  from { opacity: 0; transform: scale(0.6); }
+  to { opacity: 1; transform: scale(1); }
+}
+.pop-in {
+  animation: pop-in 0.35s cubic-bezier(0.3, 1.6, 0.5, 1) both;
+}
+/* Under reduced motion, nothing inside animates: every element renders in its final state. */
+@media (prefers-reduced-motion: reduce) {
+  .motion-calm, .motion-calm * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
 @keyframes shimmer {
   0% { background-position: -200% 0; }
   100% { background-position: 200% 0; }
