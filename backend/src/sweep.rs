@@ -261,7 +261,7 @@ impl Log {
     /// Adds a removal, its path and `rel` on one line whatever the folder's name.
     fn push(&mut self, mut l: Line) {
         // Gone anyway: a sweep and a clean running side by side both had it, and the other removed it first.
-        if l.error.is_some() && l.done.is_empty() && l.path.symlink_metadata().is_err() {
+        if l.error.is_some() && l.done.is_empty() && l.path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             self.skipped.push(skip(&l.agent, &l.rel, "already removed"));
             return;
         }
@@ -3127,6 +3127,18 @@ mod tests {
         log.push(Line { agent: "a".into(), path: gone.clone(), rel: "target".into(), bytes: 0, error: Some("no longer there".into()), command: String::new(), done: String::new() });
         assert_eq!((log.failed, log.removed, log.lines.len()), (0, 0, 0));
         assert_eq!((log.skipped[0].rel.as_str(), log.skipped[0].reason.as_str()), ("target", "already removed"));
+        // One Loft can't even look at (a parent it may not read) isn't known to be gone: a failure.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = st.cfg.storage_dir.join("locked");
+            std::fs::create_dir_all(locked.join("target")).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            log.push(Line { agent: "a".into(), path: locked.join("target"), rel: "locked/target".into(), bytes: 0, error: Some("Permission denied".into()), command: String::new(), done: String::new() });
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!((log.failed, log.skipped.len()), (1, 1), "{:?}", log.skipped);
+            log = Log { skipped: log.skipped, ..Default::default() };
+        }
         // One still there that couldn't be removed is a failure.
         std::fs::create_dir_all(&gone).unwrap();
         log.push(Line { agent: "a".into(), path: gone, rel: "target".into(), bytes: 0, error: Some("Permission denied".into()), command: String::new(), done: String::new() });
