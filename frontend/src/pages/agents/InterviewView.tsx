@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { ArrowLeft, Hourglass, X } from "lucide-react";
 import type { Agent, GrillSession } from "../../lib/api";
@@ -11,13 +11,14 @@ import { RoundNote } from "./RoundNote";
 /**
  * The open interview in a modal over the chat (`?interview=1`), sized like the issue modal and full screen at phone
  * width: the round bar (progress, Send round, Pause, End) and the round's question cards and Round note, the same ones
- * the chat shows, so their Drafts are shared with it. Esc, Back or ✕ return to the chat, still mounted behind it; it
- * closes by itself when the interview ends, like the app's.
+ * the chat shows, so their Drafts are shared with it. The header is the title and ✕; the round bar is a sticky footer.
+ * Esc, Back or ✕ return to the chat, still mounted behind it; it closes by itself when the interview ends, like the app's.
  */
 export function InterviewView({ agent, session }: { agent: Agent; session: GrillSession | null }) {
   const navigate = useNavigate();
   const { state } = useLocation();
   const shows = interviewShows(session);
+  const aboveKeyboard = useAboveKeyboard();
   // Opened from the chat's button: Back, so the chat's history entry is the one left. A direct link: drop the param.
   const fromChat = !!(state as { fromChat?: boolean } | null)?.fromChat;
   const close = () => (fromChat ? navigate(-1) : navigate(`/agents/${agent.id}`, { replace: true }));
@@ -32,23 +33,26 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
   }, [shows]);
 
   return (
-    <Dialog title={`Interview with ${agent.name}`} size="page" onClose={() => closeRef.current()}>
-      {/* Opaque, no backdrop blur: a filter here would trap the End confirmation's fixed overlay inside the header. */}
-      <div className="sticky top-0 z-10 border-b border-line bg-ink-950">
-        <div className="mx-auto flex max-w-3xl items-center gap-3 px-4 py-3">
-          <h1 className="min-w-0 flex-1 truncate text-[13px] text-fg-2">Interview with {agent.name}</h1>
+    <Dialog title={`Interview with ${agent.name}`} size="page" id={BOX}
+      // A column, so a short round still puts the footer at the bottom. At phone width: fields at 16px, or iOS Safari zooms the page in on focus and
+      // leaves the footer cut off, with their placeholders on one line (a one-row field would show a sliver of a second);
+      // scroll padding, so a field scrolled into view clears the sticky header and footer.
+      className="flex scroll-pt-28 scroll-pb-24 flex-col max-sm:[&_.input]:text-base max-sm:[&_.input]:placeholder:truncate"
+      onClose={() => closeRef.current()} style={aboveKeyboard}>
+      {/* Header and footer opaque, no backdrop blur: a filter would trap the End confirmation's fixed overlay inside them. */}
+      <div className="sticky top-0 z-10 shrink-0 border-b border-line bg-ink-950">
+        <div className="mx-auto flex max-w-3xl items-start gap-3 px-4 py-3">
+          <div className="min-w-0 flex-1">
+            <h1 className="truncate text-[13px] text-fg">Interview with {agent.name}</h1>
+            {session && shows !== "none" && <p className="mt-0.5 line-clamp-2 text-[13px] text-fg-2" title={session.topic}>{session.topic}</p>}
+          </div>
           <button className="btn-ghost -mr-2 size-7 shrink-0 justify-center p-0" onClick={close} aria-label="Close" title="Close (Esc)">
             <X className="size-4" />
           </button>
         </div>
-        {session && shows !== "none" && (
-          <div className="mx-auto max-w-3xl px-4">
-            <GrillBar session={session} fullScreen />
-          </div>
-        )}
       </div>
 
-      <div className="mx-auto max-w-3xl space-y-3 px-4 py-4">
+      <div className="mx-auto w-full max-w-3xl flex-1 space-y-3 px-4 py-4">
         {shows === "round" && session ? (
           <>
             {(session.questions ?? []).map((q, i) => (
@@ -70,6 +74,54 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
           </div>
         )}
       </div>
+
+      {session && shows !== "none" && (
+        <div className="sticky bottom-0 z-10 shrink-0 border-t border-line bg-ink-950 pb-[env(safe-area-inset-bottom)]">
+          <div className="mx-auto max-w-3xl px-4 py-3">
+            <GrillBar session={session} fullScreen />
+          </div>
+        </div>
+      )}
     </Dialog>
   );
+}
+
+const BOX = "interview-modal";
+
+/**
+ * At phone width, where the modal is the whole screen: the box fits the visible part of the screen (the visual
+ * viewport), so with the keyboard up the sticky footer sits right above it. iOS Safari also scrolls the page itself to
+ * show a focused field, which moves the fixed modal up and its header off screen; the page is scrolled back, and the
+ * focused field is scrolled into view inside the box instead, clear of the header and footer.
+ */
+function useAboveKeyboard(): CSSProperties | undefined {
+  const [style, setStyle] = useState<CSSProperties>();
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const phone = window.matchMedia("(max-width: 639px)");
+    // Two frames: the box's new height is laid out by then.
+    const reveal = () =>
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          const f = document.activeElement;
+          if (phone.matches && f instanceof HTMLElement && f.closest(`#${BOX}`)) f.scrollIntoView({ block: "nearest" });
+        }),
+      );
+    const fit = () => {
+      if (phone.matches && window.scrollY) window.scrollTo(0, 0);
+      setStyle(phone.matches ? { position: "absolute", left: 0, top: vv.offsetTop, height: vv.height } : undefined);
+      reveal();
+    };
+    fit();
+    vv.addEventListener("resize", fit);
+    vv.addEventListener("scroll", fit);
+    document.addEventListener("focusin", reveal);
+    return () => {
+      vv.removeEventListener("resize", fit);
+      vv.removeEventListener("scroll", fit);
+      document.removeEventListener("focusin", reveal);
+    };
+  }, []);
+  return style;
 }
