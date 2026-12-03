@@ -42,7 +42,9 @@ async function stickerTexture(a: FlockAgent): Promise<THREE.Texture> {
 }
 
 type Sprite = {
-  agent: FlockAgent;
+  id: string;
+  /** The look its texture was drawn for: svg, dot and lead. */
+  look: string;
   mesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
   /** Its spot in world units at its depth, and its side. */
   x: number;
@@ -58,22 +60,35 @@ type Sprite = {
   scale: number;
 };
 
+/** What changes an agent's texture: its art, its dot and the lead's ring. */
+const lookOf = (a: FlockAgent) => `${a.dot}:${a.lead}:${a.svg}`;
+
 /**
  * The Home's agent flock: each agent's sticker on a plane at its own depth in a three.js scene. Stickers drift; the
  * cursor pushes them gently and they tilt toward it; the one under the cursor holds still, grows to 108% and shows its
  * tooltip; a click opens its chat. Scrolling `scroller` moves them with depth parallax. Under reduced motion nothing
  * moves. Without WebGL it draws nothing.
+ *
+ * The renderer and scene are made once per mount. A change of agents redraws only the textures whose look changed and
+ * re-places the stickers; a tooltip's text is read when it shows.
  */
 export default function AgentFlock({ agents, phone, scroller, onOpen }: { agents: FlockAgent[]; phone: boolean; scroller: HTMLElement | null; onOpen: (id: string) => void }) {
   const box = useRef<HTMLDivElement>(null);
   const tip = useRef<HTMLDivElement>(null);
   const openRef = useRef(onOpen);
   openRef.current = onOpen;
-  const key = agents.map((a) => `${a.id}:${a.working}:${a.dot}:${a.lead}:${a.tip}:${a.svg.length}`).join("|");
+  const agentsRef = useRef(agents);
+  agentsRef.current = agents;
+  const phoneRef = useRef(phone);
+  phoneRef.current = phone;
+  const scrollRef = useRef(0);
+  /** The mounted scene's update: matches its stickers to `agentsRef` and `phoneRef`. Null without WebGL. */
+  const sync = useRef<(() => void) | null>(null);
+  const key = agents.map((a) => `${a.id}:${a.working}:${a.dot}:${a.lead}:${a.svg.length}`).join("|");
 
   useEffect(() => {
     const el = box.current;
-    if (!el || agents.length === 0) return;
+    if (!el) return;
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
@@ -90,18 +105,40 @@ export default function AgentFlock({ agents, phone, scroller, onOpen }: { agents
     const camera = new THREE.PerspectiveCamera(FOV, 1, 0.1, 100);
     camera.position.z = CAMERA_Z;
     const geometry = new THREE.PlaneGeometry(1, 1);
-    const sprites: Sprite[] = [];
+    /** The stickers on screen, in the agents' order. */
+    let sprites: Sprite[] = [];
+    const byId = new Map<string, Sprite>();
+    /** The look each agent's texture is being drawn for: a texture that comes back for an older look is dropped. */
+    const drawing = new Map<string, string>();
+    let made = 0;
     let width = 0;
     let height = 0;
     let disposed = false;
 
     /** Half the visible height, in world units, of a plane at depth z. */
     const halfH = (z: number) => Math.tan(((FOV / 2) * Math.PI) / 180) * (CAMERA_Z - z);
-    const spots = flockSpots(agents.map((a) => a.working), phone);
-    const place = () => {
+    // Each sticker's spot, from the working flags of those shown, in the agents' order.
+    const arrange = () => {
+      const working = new Map(agentsRef.current.map((a) => [a.id, a.working]));
+      sprites = agentsRef.current.map((a) => byId.get(a.id)).filter((x): x is Sprite => !!x);
+      const spots = flockSpots(sprites.map((x) => working.get(x.id) ?? false), phoneRef.current);
+      sprites.forEach((x, i) => {
+        const spot = spots[i];
+        x.z = -DEPTH + spot.depth * DEPTH;
+        x.near = spot.depth;
+        // Far ones first, so the near ones draw over them.
+        x.mesh.renderOrder = Math.round(spot.depth * 1000);
+        x.mesh.material.opacity = working.get(x.id) ? 1 : 0.45;
+      });
+      place(spots);
+    };
+    let lastSpots: ReturnType<typeof flockSpots> = [];
+    const place = (spots = lastSpots) => {
+      lastSpots = spots;
       const aspect = width / Math.max(1, height);
       for (const [i, s] of sprites.entries()) {
         const spot = spots[i];
+        if (!spot) continue;
         const h = halfH(s.z);
         s.x = (spot.x - 0.5) * 2 * h * aspect;
         s.y = (0.5 - spot.y) * 2 * h;
@@ -130,15 +167,16 @@ export default function AgentFlock({ agents, phone, scroller, onOpen }: { agents
       const hit = ray.intersectObjects(sprites.map((s) => s.mesh))[0];
       return sprites.find((s) => s.mesh === hit?.object) ?? null;
     };
+    const hideTip = () => {
+      if (tip.current) tip.current.style.opacity = "0";
+    };
     const showTip = (e: PointerEvent) => {
       const t = tip.current;
       if (!t) return;
-      if (!hovered) {
-        t.style.opacity = "0";
-        return;
-      }
+      if (!hovered) return hideTip();
       const r = el.getBoundingClientRect();
-      t.textContent = hovered.agent.tip;
+      const id = hovered.id;
+      t.textContent = agentsRef.current.find((a) => a.id === id)?.tip ?? "";
       t.style.opacity = "1";
       t.style.transform = `translate(${Math.min(e.clientX - r.left + 14, r.width - t.offsetWidth - 4)}px, ${e.clientY - r.top + 16}px)`;
     };
@@ -153,26 +191,21 @@ export default function AgentFlock({ agents, phone, scroller, onOpen }: { agents
       pointer = null;
       hovered = null;
       canvas.style.cursor = "";
-      if (tip.current) tip.current.style.opacity = "0";
+      hideTip();
     };
     const onClick = () => {
-      if (hovered) openRef.current(hovered.agent.id);
+      if (hovered) openRef.current(hovered.id);
     };
     canvas.addEventListener("pointermove", onMove);
     canvas.addEventListener("pointerleave", onLeave);
     canvas.addEventListener("click", onClick);
-
-    let scroll = scroller?.scrollTop ?? 0;
-    const onScroll = () => {
-      scroll = scroller?.scrollTop ?? 0;
-    };
-    scroller?.addEventListener("scroll", onScroll, { passive: true });
 
     const ease = (from: number, to: number, k: number) => from + (to - from) * k;
     let last = performance.now();
     const draw = (now: number) => {
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
+      const scroll = scrollRef.current;
       for (const s of sprites) {
         const m = s.mesh;
         if (!calm && s !== hovered) s.t += dt;
@@ -227,6 +260,11 @@ export default function AgentFlock({ agents, phone, scroller, onOpen }: { agents
         frame = requestAnimationFrame(loop);
       }
     };
+    const refresh = () => {
+      arrange();
+      if (calm) draw(performance.now());
+      else wake();
+    };
     const seen = new IntersectionObserver(([e]) => {
       visible = e.isIntersecting;
       wake();
@@ -236,49 +274,87 @@ export default function AgentFlock({ agents, phone, scroller, onOpen }: { agents
     const sized = new ResizeObserver(resize);
     sized.observe(el);
 
-    Promise.all(agents.map((a) => stickerTexture(a).catch(() => null))).then((textures) => {
-      if (disposed) {
-        textures.forEach((t) => t?.dispose());
-        return;
+    const drop = (x: Sprite) => {
+      scene.remove(x.mesh);
+      x.mesh.material.map?.dispose();
+      x.mesh.material.dispose();
+      byId.delete(x.id);
+      if (hovered === x) onLeave();
+    };
+    sync.current = () => {
+      const now = agentsRef.current;
+      const ids = new Set(now.map((a) => a.id));
+      for (const x of [...byId.values()]) if (!ids.has(x.id)) drop(x);
+      for (const id of [...drawing.keys()]) if (!ids.has(id)) drawing.delete(id);
+      // Draw the textures of new agents and of those whose look changed; the rest keep theirs.
+      for (const a of now) {
+        const look = lookOf(a);
+        if (byId.get(a.id)?.look === look) {
+          // Back to the look it shows: a texture still being drawn for another one is dropped when it comes.
+          drawing.delete(a.id);
+          continue;
+        }
+        if (drawing.get(a.id) === look) continue;
+        drawing.set(a.id, look);
+        stickerTexture(a)
+          .catch(() => null)
+          .then((t) => {
+            if (disposed || drawing.get(a.id) !== look) {
+              t?.dispose();
+              return;
+            }
+            drawing.delete(a.id);
+            if (!t) return;
+            const x = byId.get(a.id);
+            if (x) {
+              x.mesh.material.map?.dispose();
+              x.mesh.material.map = t;
+              x.mesh.material.needsUpdate = true;
+              x.look = look;
+            } else {
+              const material = new THREE.MeshBasicMaterial({ map: t, transparent: true, opacity: a.working ? 1 : 0.45, depthWrite: false });
+              const mesh = new THREE.Mesh(geometry, material);
+              scene.add(mesh);
+              byId.set(a.id, { id: a.id, look, mesh, x: 0, y: 0, z: 0, side: 1, near: 0, phase: made++ * 1.7, t: 0, push: new THREE.Vector2(), tilt: new THREE.Vector2(), scale: 1 });
+            }
+            refresh();
+          });
       }
-      agents.forEach((a, i) => {
-        const t = textures[i];
-        if (!t) return;
-        const spot = spots[i];
-        const material = new THREE.MeshBasicMaterial({ map: t, transparent: true, opacity: a.working ? 1 : 0.45, depthWrite: false });
-        const mesh = new THREE.Mesh(geometry, material);
-        const z = -DEPTH + spot.depth * DEPTH;
-        // Far ones first, so the near ones draw over them.
-        mesh.renderOrder = Math.round(spot.depth * 1000);
-        scene.add(mesh);
-        sprites.push({ agent: a, mesh, x: 0, y: 0, z, side: 1, near: spot.depth, phase: i * 1.7, t: 0, push: new THREE.Vector2(), tilt: new THREE.Vector2(), scale: 1 });
-      });
-      // The spots go with the agents in order: keep them aligned when a texture failed.
-      const kept = agents.map((_, i) => i).filter((i) => textures[i]);
-      spots.splice(0, spots.length, ...kept.map((i) => spots[i]));
-      resize();
-      if (calm) draw(performance.now());
-      else wake();
-    });
+      // A working or phone change only moves the stickers.
+      refresh();
+    };
+    // The first sync comes from the effect below, which runs right after this one.
+    resize();
 
     return () => {
       disposed = true;
+      sync.current = null;
       cancelAnimationFrame(frame);
       seen.disconnect();
       sized.disconnect();
       document.removeEventListener("visibilitychange", wake);
-      scroller?.removeEventListener("scroll", onScroll);
-      for (const s of sprites) {
-        s.mesh.material.map?.dispose();
-        s.mesh.material.dispose();
-      }
+      for (const x of [...byId.values()]) drop(x);
       geometry.dispose();
       renderer.dispose();
+      // dispose() leaves the WebGL context to the garbage collector: free it now.
+      renderer.forceContextLoss();
       canvas.remove();
     };
-    // `key` stands for the agents' looks and states; a new array with the same agents doesn't rebuild the scene.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, phone, scroller]);
+  }, []);
+
+  // `key` stands for the agents' looks and states (not their tooltips): a new array with the same agents changes nothing.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => sync.current?.(), [key, phone]);
+
+  useEffect(() => {
+    scrollRef.current = scroller?.scrollTop ?? 0;
+    if (!scroller) return;
+    const onScroll = () => {
+      scrollRef.current = scroller.scrollTop;
+    };
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    return () => scroller.removeEventListener("scroll", onScroll);
+  }, [scroller]);
 
   return (
     <div ref={box} className="absolute inset-0">
