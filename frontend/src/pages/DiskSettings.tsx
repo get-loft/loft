@@ -11,6 +11,7 @@ import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, buildOutputDaysError
 import { cleanOwner } from "../lib/clean";
 import { relTime } from "../lib/time";
 import { useOffered } from "../hooks/useOffered";
+import { usePoll } from "../hooks/usePoll";
 
 export type DiskProps = {
   idleHours: number;
@@ -85,6 +86,8 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
     api.cleanLog().then(setLast).catch((e) => setLastErr(errorText(e)));
     api.agentDevices().then((d) => setDevices(d.devices)).catch((e) => setDevErr(errorText(e)));
   }, []);
+  // A sweep or clean that was running when the page loaded: the row and its log follow it until it ends.
+  usePoll(last?.running ? () => api.cleanLog().then((l) => { setLast(l); setShown((cur) => cur && l); }).catch(() => {}) : null, 2000);
   const name = (id: string) => cleanOwner(s?.agents, id);
   const low = s?.free_bytes != null && s.free_bytes < s.low_disk_bytes;
   const errors = [buildOutputDaysError(buildDays), idleCloneDaysError(cloneDays), notesWarnMbError(notesMb)];

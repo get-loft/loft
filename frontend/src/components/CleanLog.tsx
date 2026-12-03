@@ -1,3 +1,5 @@
+import { createPortal } from "react-dom";
+import { X } from "lucide-react";
 import type { CleanLog, CleanSkip } from "../lib/api";
 import { cleanLineText, oneLine } from "../lib/clean";
 import { fmtBytes } from "../lib/format";
@@ -43,16 +45,23 @@ function Skipped({ skipped, name }: { skipped: CleanSkip[]; name: (id: string) =
   );
 }
 
-/** A clean's log: each removal (or its error) as it happens, with the running total, then the summary. */
+/**
+ * A clean's log: each removal (or its error) as it happens, with the running total, then the summary. Only a view:
+ * closing it (Hide while it runs) leaves the clean going. Capped to the screen; only the list scrolls. On body: in a
+ * Settings card, the panel's backdrop blur would trap the fixed overlay in the card, its backdrop and Done row with it.
+ */
 export function CleanLogView({ log, name, onClose }: { log: CleanLog; name: (id: string) => string; onClose: () => void }) {
-  return (
-    <Dialog title={log.running ? "Cleaning" : "Clean log"} size="xl" onClose={log.running ? undefined : onClose} className="flex flex-col gap-4 p-5">
-      <div>
-        <h3 className="text-[15px] font-medium">{log.running ? log.title || "Cleaning…" : `${log.title || log.what || "Clean"} ${log.at ? relTime(log.at) : ""}`}</h3>
-        <p className="mt-1 text-[13px] text-fg-2">
-          {log.running && log.lines.length === 0 ? "Removing…" : `Freed ${fmtBytes(log.freed_bytes)} · ${log.removed} removed`} · {log.skipped.length} skipped
-          {log.failed > 0 && <span className="text-bad"> · {log.failed} failed</span>}
-        </p>
+  return createPortal(
+    <Dialog title={log.running ? "Cleaning" : "Clean log"} size="xl" onClose={onClose} className="flex !max-h-[85dvh] flex-col gap-4 !overflow-hidden p-5">
+      <div className="flex items-start gap-2">
+        <div className="min-w-0 flex-1">
+          <h3 className="text-[15px] font-medium">{log.running ? log.title || "Cleaning…" : `${log.title || log.what || "Clean"} ${log.at ? relTime(log.at) : ""}`}</h3>
+          <p className="mt-1 text-[13px] text-fg-2">
+            {log.running && log.lines.length === 0 ? "Removing…" : `Freed ${fmtBytes(log.freed_bytes)} · ${log.removed} removed`} · {log.skipped.length} skipped
+            {log.failed > 0 && <span className="text-bad"> · {log.failed} failed</span>}
+          </p>
+        </div>
+        <button className="btn-ghost -mr-2 -mt-1" onClick={onClose} aria-label="Close"><X className="size-4" /></button>
       </div>
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto">
         {byAgent(log.lines).map(([agent, lines]) => (
@@ -75,10 +84,11 @@ export function CleanLogView({ log, name, onClose }: { log: CleanLog; name: (id:
       <div className="flex justify-end gap-2">
         <CopyCommands items={log.lines.filter((l) => l.command)} name={name} />
         <span className="flex-1" />
-        <button className="btn-primary" disabled={log.running} onClick={onClose}>
-          {log.running ? "Cleaning…" : "Done"}
+        <button className={log.running ? "btn" : "btn-primary"} onClick={onClose} title={log.running ? "The clean keeps going" : undefined}>
+          {log.running ? "Hide" : "Done"}
         </button>
       </div>
-    </Dialog>
+    </Dialog>,
+    document.body,
   );
 }
