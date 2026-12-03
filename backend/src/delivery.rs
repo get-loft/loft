@@ -69,7 +69,8 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
             stall_ask: None,
             lead_resumes: vec![],
             brake: String::new(),
-            auto_resumed_at: String::new(),
+            auto_resumes: vec![],
+            quiet: false,
             done_at: String::new(),
             ready_retry: false,
             tickets: vec![],
@@ -403,7 +404,7 @@ fn stall_for(state: &AppState, d: &Delivery, reason: &str, resets_at: Option<Dat
     if d.state == "stalled" && crate::db::ci_stall(reason) && !crate::db::ci_stall(&d.stall_reason) {
         tracing::info!("delivery {}#{}: stalled ({reason})", d.repo, d.spec);
         let d = update(state, &d.repo, d.spec, |d| {
-            (d.stall_reason, d.stalled_at) = (reason.into(), crate::db::now());
+            (d.stall_reason, d.stalled_at, d.quiet) = (reason.into(), crate::db::now(), false);
             d.stall_resets_at = resets_at.map(|t| t.to_rfc3339()).unwrap_or_default();
             let new: Vec<i64> = tickets.iter().copied().filter(|n| !d.stalled_on.contains(n)).collect();
             d.stalled_on.extend(new);
@@ -414,14 +415,22 @@ fn stall_for(state: &AppState, d: &Delivery, reason: &str, resets_at: Option<Dat
     // Already stalled: another ticket's step joins the ones that stall it.
     if d.state == "stalled" && !tickets.is_empty() {
         let new: Vec<i64> = tickets.iter().copied().filter(|n| !d.stalled_on.contains(n)).collect();
+        let was_quiet = d.quiet;
         let d = update(state, &d.repo, d.spec, |d| {
             d.stalled_on.extend(&new);
             if ask.is_some() {
                 d.stall_ask = ask;
             }
+            // Joining a quiet restart stall: Loft won't resume it now, so it's a new Needs you item, pushed, and
+            // the Lead told even with no new ticket.
+            if d.quiet {
+                (d.quiet, d.stalled_at) = (false, crate::db::now());
+            }
         })?;
         if !new.is_empty() {
             tell_lead(state, &d, &new, who);
+        } else if was_quiet {
+            tell_lead(state, &d, &d.stalled_on, who);
         }
         return Some(d);
     }
@@ -443,6 +452,7 @@ fn mark_stalled(d: &mut Delivery, reason: &str, resets_at: Option<DateTime<Utc>>
     d.stall_resets_at = resets_at.map(|t| t.to_rfc3339()).unwrap_or_default();
     d.stalled_on = tickets;
     d.stall_ask = ask;
+    d.quiet = false;
 }
 
 /// A needs-action wake to the team's Lead that `d` stalled, naming the tickets and why: it can't resume it (only
@@ -480,28 +490,50 @@ pub(crate) fn stalled_item_id(d: &Delivery) -> String {
 /// any Delivery's step. Each Delivery with a ticket being built or in review, or in its final review or
 /// fixes, stalls: its run was lost to the restart. A final review that passed and only waits on the ready
 /// retry doesn't. The lost run is Loft's doing, so the stall is quiet (no Needs you push, no Lead wake) and
-/// the Deliveries returned are for [`resume_after_restart`] once agents can run. One that Loft already
-/// resumed on its own within `REPEAT_STALL_MINUTES` stalls as any other: its Needs you item is news, so it's
-/// pushed even though the pusher's first look takes what's already waiting as old.
+/// the Deliveries returned are for [`resume_after_restart`] once agents can run. So is a quiet stall the last
+/// start didn't get to resume (Loft exited first). One the brakes hold back ([`auto_resume_brake`]) stalls as
+/// any other: its Needs you item is news, so it's pushed even though the pusher's first look takes what's
+/// already waiting as old.
 pub fn stall_lost_runs(state: &AppState) -> Vec<(String, i64)> {
     let now = Utc::now();
     let mut quiet = vec![];
-    for s in ["running", "final_review", "final_fixes"] {
+    // The quiet stalls left by the last start first, so the ones made here aren't read again.
+    for s in ["stalled", "running", "final_review", "final_fixes"] {
         for d in state.db.deliveries_in_state(s).unwrap_or_default() {
             let lost = match s {
                 // Or the Lead's wake: it has tickets to hand out, and nothing is in flight to wake it later.
                 "running" => d.tickets.iter().any(lost_run) || waits_on_lead(state, &d),
                 // A final review that passed only waits on Loft's ready retry, which survives the restart.
                 "final_review" => !d.ready_retry,
+                "stalled" => quiet_restart(&d),
                 _ => true,
             };
             if !lost {
                 continue;
             }
+            let brake = auto_resume_brake(&d, now);
+            if let Some(why) = &brake {
+                tracing::info!("delivery {}#{}: not resumed after the restart: {why}", d.repo, d.spec);
+            }
+            if s == "stalled" {
+                match brake {
+                    // Its 30 minutes to go loud ([`QUIET_RESTART_MINUTES`]) count from this start.
+                    None => {
+                        update(state, &d.repo, d.spec, |d| d.stalled_at = crate::db::now());
+                        quiet.push((d.repo, d.spec))
+                    }
+                    Some(_) => announce(state, &d.repo, d.spec),
+                }
+                continue;
+            }
             let tickets: Vec<i64> = d.tickets.iter().filter(|t| lost_run(t)).map(|t| t.number).collect();
-            if !auto_resumed_lately(&d, now) {
+            if brake.is_none() {
                 tracing::info!("delivery {}#{}: stalled (restart), resuming it once agents can run", d.repo, d.spec);
-                if let Some(d) = update(state, &d.repo, d.spec, |d| mark_stalled(d, "restart", None, tickets, None)) {
+                let quietly = |d: &mut Delivery| {
+                    mark_stalled(d, "restart", None, tickets, None);
+                    d.quiet = true;
+                };
+                if let Some(d) = update(state, &d.repo, d.spec, quietly) {
                     quiet.push((d.repo, d.spec));
                 }
             } else if let Some(d) = stall(state, &d, "restart", tickets, None, None) {
@@ -512,36 +544,101 @@ pub fn stall_lost_runs(state: &AppState) -> Vec<(String, i64)> {
     quiet
 }
 
-/// Whether Loft resumed `d` on its own after a restart within `REPEAT_STALL_MINUTES` before `now`: another
-/// restart stall so soon means resuming loops, so it's left for the user.
-fn auto_resumed_lately(d: &Delivery, now: DateTime<Utc>) -> bool {
-    DateTime::parse_from_rfc3339(&d.auto_resumed_at).is_ok_and(|t| now - t.with_timezone(&Utc) <= chrono::Duration::minutes(REPEAT_STALL_MINUTES))
+/// Whether `d` is still the quiet `restart` stall [`stall_lost_runs`] made: nothing joined or replaced it, and
+/// nobody resumed or paused it since.
+fn quiet_restart(d: &Delivery) -> bool {
+    d.state == "stalled" && d.quiet && d.stall_reason == "restart" && d.stall_ask.is_none()
+}
+
+/// How long a quiet restart stall may wait on GitHub (unreachable since the start) before it goes loud.
+const QUIET_RESTART_MINUTES: i64 = 30;
+
+/// Loft's automatic resumes after a restart allowed in an hour and in a day, as the Lead's defaults (ADR 0006).
+const AUTO_RESUMES_PER_HOUR: usize = 2;
+const AUTO_RESUMES_PER_DAY: usize = 6;
+
+/// Why Loft doesn't resume `d` on its own after a restart at `now`, or None when it may: it (or the Lead, for a
+/// restart) resumed it within `REPEAT_STALL_MINUTES`, so resuming loops, or its resumes of the hour or the day are used up.
+fn auto_resume_brake(d: &Delivery, now: DateTime<Utc>) -> Option<String> {
+    let age = |s: &str| DateTime::parse_from_rfc3339(s).ok().map(|t| now - t.with_timezone(&Utc));
+    let lead = d.lead_resumes.iter().filter(|r| r.reason == "restart").map(|r| r.at.as_str());
+    if d.auto_resumes.iter().map(String::as_str).chain(lead).filter_map(age).any(|a| a <= chrono::Duration::minutes(REPEAT_STALL_MINUTES)) {
+        return Some(format!("it was resumed after a restart less than {REPEAT_STALL_MINUTES} minutes ago"));
+    }
+    let ages: Vec<chrono::Duration> = d.auto_resumes.iter().filter_map(|t| age(t)).collect();
+    if ages.iter().filter(|a| **a < chrono::Duration::hours(1)).count() >= AUTO_RESUMES_PER_HOUR {
+        return Some(format!("Loft already resumed it {AUTO_RESUMES_PER_HOUR} times in the last hour"));
+    }
+    (ages.iter().filter(|a| **a < chrono::Duration::days(1)).count() >= AUTO_RESUMES_PER_DAY).then(|| format!("Loft already resumed it {AUTO_RESUMES_PER_DAY} times in the last day"))
+}
+
+/// A quiet stall Loft won't resume becomes a stall as any other: a new Needs you item, pushed, and the Lead told.
+fn announce(state: &AppState, repo: &str, spec: i64) {
+    let loud = |d: &mut Delivery| {
+        if d.state == "stalled" {
+            (d.quiet, d.stalled_at) = (false, crate::db::now());
+        }
+    };
+    let Some(d) = update(state, repo, spec, loud).filter(|d| d.state == "stalled") else { return };
+    state.rt.lock().unwrap().news_at_start.insert(stalled_item_id(&d));
+    tell_lead(state, &d, &d.stalled_on, None);
 }
 
 /// Resumes the Deliveries [`stall_lost_runs`] stalled quietly, as the user's Resume does, with a line in the
-/// spec thread. One Loft can't resume stays stalled as a new stall: its Needs you item is pushed and the Lead told.
+/// spec thread. Only one still in that stall, checked under the repo's publish lock: the server and the pollers
+/// already run, so the user may have resumed or paused it, a CI stall replaced it or a question joined it. The
+/// resume is counted before it starts, so a crash during it still counts. One Loft can't resume, even in part
+/// (a second ticket's reviewer is gone), stalls as any other. One whose first look at GitHub fails (Loft started
+/// before the network was up, or a 5xx) stays quiet and uncounted, nothing woken: the Delivery poll tries it again
+/// each tick, and after [`QUIET_RESTART_MINUTES`] it's announced instead. A lasting GitHub error (a 401, a 404) is
+/// announced at once.
 pub async fn resume_after_restart(state: &AppState, stalled: Vec<(String, i64)>) {
     for (repo, spec) in stalled {
-        match resume(state, &repo, spec).await {
+        let _held = state.publish_locks.of(&repo).lock_owned().await;
+        let Some(d) = state.db.get_delivery(&repo, spec).ok().flatten().filter(quiet_restart) else { continue };
+        if let Err(e) = reconcile(state, &d).await {
+            let since = DateTime::parse_from_rfc3339(&d.stalled_at).map_or(chrono::Duration::zero(), |t| Utc::now() - t.with_timezone(&Utc));
+            if crate::github::is_lasting(&e) || since >= chrono::Duration::minutes(QUIET_RESTART_MINUTES) {
+                tracing::warn!("delivery {repo}#{spec}: not resumed after the restart: {e}");
+                announce(state, &repo, spec);
+            } else {
+                tracing::warn!("delivery {repo}#{spec}: not resumed after the restart yet, the Delivery poll tries again: {e}");
+            }
+            continue;
+        }
+        // Read again: a stall may have joined (without the publish lock) while GitHub answered.
+        let Some(_) = state.db.get_delivery(&repo, spec).ok().flatten().filter(quiet_restart) else { continue };
+        let now = Utc::now();
+        let kept = |t: &&String| DateTime::parse_from_rfc3339(t).is_ok_and(|t| now - t.with_timezone(&Utc) < chrono::Duration::days(1));
+        let Some(d) = update(state, &repo, spec, |d| d.auto_resumes = d.auto_resumes.iter().filter(kept).cloned().chain([now.to_rfc3339()]).collect()) else { continue };
+        match resume_held(state, &repo, spec, d).await {
             Ok(line) => {
-                let Some(d) = update(state, &repo, spec, |d| d.auto_resumed_at = crate::db::now()) else { continue };
                 tracing::info!("delivery {repo}#{spec}: {line}");
-                if let Some(t) = delivery_task(state, &d) {
-                    let at = Utc::now().with_timezone(&chrono::Local).format("%b %-d, %H:%M");
+                if let Some(t) = state.db.get_delivery(&repo, spec).ok().flatten().and_then(|d| delivery_task(state, &d)) {
+                    let at = now.with_timezone(&chrono::Local).format("%b %-d, %H:%M");
                     crate::tasks::log_status(state, &t, "loft", &format!("Resumed by Loft at {at}: its run was lost when Loft restarted."));
                 }
             }
             Err(e) => {
                 tracing::warn!("delivery {repo}#{spec}: couldn't resume it after the restart: {e}");
-                // A new stall, so a new Needs you item. Unless it's no longer stalled (the user resumed it meanwhile).
-                let Some(d) = update(state, &repo, spec, |d| {
-                    if d.state == "stalled" {
-                        d.stalled_at = crate::db::now();
+                match state.db.get_delivery(&repo, spec).ok().flatten() {
+                    // Refused, nothing resumed: the attempt doesn't count against the brakes. Announced once: a
+                    // loud stall isn't read again by the next start, so it isn't pushed again until it changes.
+                    Some(d) if d.state == "stalled" => {
+                        update(state, &repo, spec, |d| {
+                            d.auto_resumes.pop();
+                        });
+                        announce(state, &repo, spec);
                     }
-                })
-                .filter(|d| d.state == "stalled") else { continue };
-                state.rt.lock().unwrap().news_at_start.insert(stalled_item_id(&d));
-                tell_lead(state, &d, &d.stalled_on, None);
+                    // Resumed in part: the tickets still waiting on a run stall it again.
+                    Some(d) => {
+                        let tickets: Vec<i64> = d.tickets.iter().filter(|t| lost_run(t)).map(|t| t.number).collect();
+                        if let Some(d) = stall(state, &d, "restart", tickets, None, None) {
+                            state.rt.lock().unwrap().news_at_start.insert(stalled_item_id(&d));
+                        }
+                    }
+                    None => {}
+                }
             }
         }
     }
@@ -3477,6 +3574,9 @@ pub async fn ci_poller(state: AppState) {
 /// One tick of `ci_poller`.
 pub(crate) async fn follow_all(state: &AppState) {
     wake_closed_waits(state).await;
+    // The quiet restart stalls GitHub kept from resuming at start-up.
+    let quiet = state.db.deliveries_in_state("stalled").unwrap_or_default().into_iter().filter(quiet_restart).map(|d| (d.repo, d.spec)).collect();
+    resume_after_restart(state, quiet).await;
     for d in state.db.deliveries_in_state("running").unwrap_or_default() {
         if d.local || !d.tickets.iter().any(waits_for_ci) {
             continue;
@@ -3867,6 +3967,11 @@ async fn resume_needs_human(state: &AppState, d: Delivery) -> Result<String, Str
 pub async fn resume(state: &AppState, repo: &str, spec: i64) -> Result<String, String> {
     let _held = state.publish_locks.of(repo).lock_owned().await;
     let d = state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.ok_or_else(|| format!("Spec #{spec} on {repo} has no Delivery."))?;
+    resume_held(state, repo, spec, d).await
+}
+
+/// [`resume`] of `d`, read under the repo's publish lock, which the caller holds.
+async fn resume_held(state: &AppState, repo: &str, spec: i64, d: Delivery) -> Result<String, String> {
     if d.state == "stalled" && crate::db::ci_stall(&d.stall_reason) {
         return resume_ci(state, d).await;
     }
