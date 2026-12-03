@@ -96,6 +96,9 @@ components:
   skeleton:
     backgroundColor: "{colors.raised}"
     rounded: "{rounded.sm}"
+  run-indicator:
+    textColor: "{colors.fg-2}"
+    typography: "{typography.mono}"
 ---
 
 ## Overview
@@ -134,9 +137,11 @@ Plain, short, present tense. Say what happened and what to do next. Use the glos
 - `chip`: a small mono pill for tags, ids and counts.
 - `eyebrow`: an uppercase mono label above a section.
 - `skeleton`: a shimmering bar from `{colors.raised}` to `{colors.raised-hover}`, drawn where the real value will appear.
+- `run-indicator`: the chat's live line while work runs: a spinning `{colors.primary}` star, a ticking timer and what is happening ("✻ 1m 55s · Writing…"); "✻ Done in 2m 23s" after.
 - Message actions (`msg-act`): 28 px ghost pills with a 44 px hit area on touch.
 
 ## Do's and Don'ts
+- **Never a frozen screen.** Wherever the user waits (an agent thinking, a round being prepared, a scan, a request), the screen shows that work is going on: a `run-indicator` when an agent works, `skeleton` bars where content will appear, and a line saying what is happening. A static icon or text alone isn't enough, and a wait that stopped says so instead of spinning forever.
 - Do pair every status colour with an icon or a word.
 - Do keep one primary action per view.
 - Don't add new colours outside these tokens. Ask in a UI grill first.
