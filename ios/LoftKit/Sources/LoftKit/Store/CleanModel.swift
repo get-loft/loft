@@ -28,10 +28,12 @@ public final class CleanModel {
     public private(set) var log: CleanLog?
     public var error: APIError?
     public var copied = false
-    /// A log opened running stopped being followed: Loft stopped answering, so it can't end.
+    /// The last poll of a log opened running failed: the sheet says so, and keeps trying.
     public private(set) var lost = false
-    /// Done works, and the sheet can be swiped away, once the log has ended or can't be followed.
-    public var canClose: Bool { log?.running != true || lost }
+    /// Opened from View log: the sheet didn't start that run, so closing it stops nothing.
+    public private(set) var viewing = false
+    /// Done works, and the sheet can be swiped away, while viewing a log, or once a clean this sheet started has ended.
+    public var canClose: Bool { viewing || log?.running != true }
     /// Check results by path; nil while checking. Each clone and worktree is checked once the list shows, 4 at a time,
     /// and can be ticked only once its check says safe.
     public private(set) var checks: [String: GitCheck?] = [:]
@@ -61,21 +63,22 @@ public final class CleanModel {
         switch start {
         case .log(let l):
             log = l
+            viewing = true
             await follow()
         case .check: await load()
         }
     }
 
-    /// A log opened while its run goes on (Settings › Disk's View log): polls that run's log until it ends, or until Loft
-    /// stops answering. Ends with the sheet's task.
+    /// A log opened while its run goes on (Settings › Disk's View log): polls that run's log until it ends. A failed poll
+    /// sets `lost` until one answers again. Ends with the sheet's task.
     func follow() async {
         while let l = log, l.running, !Task.isCancelled {
             try? await Task.sleep(for: .seconds(1))
             if Task.isCancelled { return }
-            do { log = try await store.cleanLog(sweep: l.sweep) } catch {
-                lost = true
-                return
-            }
+            do {
+                log = try await store.cleanLog(sweep: l.sweep)
+                lost = false
+            } catch { lost = true }
         }
     }
 

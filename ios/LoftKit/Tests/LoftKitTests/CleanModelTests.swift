@@ -47,7 +47,8 @@ final class CleanModelTests: XCTestCase {
                  freedBytes: 0, removed: removed, failed: 0, sweep: true)
     }
 
-    /// Settings › Disk's View log on a sweep going on: the sheet follows the sweep, and Done works once it ends (#927).
+    /// Settings › Disk's View log on a sweep going on: the sheet follows the sweep to its end (#927), and can be closed
+    /// meanwhile, since it didn't start the sweep (N10).
     func testViewLogFollowsARunningSweepUntilItEnds() async throws {
         let api = FixtureAPI()
         api.sweeping = sweepLog(running: true)
@@ -55,24 +56,32 @@ final class CleanModelTests: XCTestCase {
         let following = Task { await m.begin(.log(sweepLog(running: true))) }
         try await Task.sleep(for: .milliseconds(1500))
         XCTAssertEqual(m.log?.running, true)
-        XCTAssertFalse(m.canClose, "Done waits while the sweep goes on")
+        XCTAssertTrue(m.canClose, "closing a log it only views stops nothing")
         api.sweeping = sweepLog(running: false, removed: 3)
         await following.value
         XCTAssertEqual(m.log?.running, false)
         XCTAssertEqual(m.log?.removed, 3, "the sheet shows the sweep's end, not the copy it opened with")
-        XCTAssertTrue(m.canClose)
         XCTAssertFalse(m.lost)
     }
 
-    /// Loft stops answering while a running log is open: the sheet stops following it and can be closed (#927).
-    func testViewLogOnARunningLogCanBeClosedOnceLoftStopsAnswering() async throws {
+    /// Loft stops answering while a running log is open: the sheet says so and keeps trying, and follows again once
+    /// Loft answers (N9).
+    func testViewLogSaysWhenLoftStopsAnsweringAndKeepsTrying() async throws {
         let api = FixtureAPI()
+        api.sweeping = sweepLog(running: true)
         let m = try await model(api)
         api.cleanLogFails = true
-        await m.begin(.log(sweepLog(running: true)))
+        let following = Task { await m.begin(.log(sweepLog(running: true))) }
+        try await Task.sleep(for: .milliseconds(1500))
         XCTAssertTrue(m.lost)
-        XCTAssertTrue(m.canClose)
         XCTAssertEqual(m.log?.running, true, "it says what it last knew")
+        api.cleanLogFails = false
+        api.sweeping = sweepLog(running: false, removed: 4)
+        let ended = Task { try await Task.sleep(for: .seconds(5)); following.cancel() }
+        await following.value
+        ended.cancel()
+        XCTAssertFalse(m.lost)
+        XCTAssertEqual(m.log?.removed, 4, "it follows again once Loft answers")
     }
 
     /// A finished log opens closable and isn't polled.
@@ -84,6 +93,19 @@ final class CleanModelTests: XCTestCase {
         XCTAssertTrue(m.canClose)
         XCTAssertFalse(m.lost, "a poll would have failed")
         XCTAssertEqual(m.log?.removed, 2)
+    }
+
+    /// A Clean the sheet started can't be closed until it ends (N10 keeps this rule).
+    func testACleanTheSheetStartedClosesOnlyOnceItEnds() async throws {
+        let m = try await model()
+        let path = try item(m, "a2", "test-run.log").path
+        let reloaded = expectation(description: "reloaded")
+        m.clean([path]) { reloaded.fulfill() }
+        XCTAssertEqual(m.log?.running, true)
+        XCTAssertFalse(m.canClose)
+        await fulfillment(of: [reloaded], timeout: 10)
+        XCTAssertEqual(m.log?.running, false)
+        XCTAssertTrue(m.canClose)
     }
 
     func testTickingAndUnticking() async throws {

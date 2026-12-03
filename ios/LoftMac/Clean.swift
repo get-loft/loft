@@ -212,6 +212,9 @@ struct CleanSheet: View {
     @ViewBuilder private func logView(_ log: CleanLog) -> some View {
         Text("\(log.running && log.lines.isEmpty ? "Removing…" : "Freed \(bytesText(log.freedBytes)) · \(log.removed) removed") · \(log.skipped.count) skipped\(log.failed > 0 ? " · \(log.failed) failed" : "")")
             .accessibilityIdentifier("cleanLogSummary")
+        if model.lost {
+            Label("Lost touch with Loft", systemImage: "exclamationmark.triangle").foregroundStyle(Theme.attentionInk).accessibilityIdentifier("cleanLost")
+        }
         List {
             ForEach(groupedByAgent(log.lines, \.agent), id: \.agent) { group in
                 Section(name(group.agent)) {
