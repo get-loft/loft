@@ -4562,6 +4562,7 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
         "can_reopen": can_reopen(state, d),
         "needs_human": d.state == "needs_human" || d.tickets.iter().any(|t| t.state == "needs_human"),
         "started": d.state != "planned",
+        "under_way": under_way(d),
         "agent_id": dev.as_ref().map(|a| a.id.clone()),
         "agent_name": dev.as_ref().map(|a| a.name.clone()),
         "pr": d.pr,
@@ -4668,7 +4669,7 @@ pub async fn summary_route(State(state): State<AppState>) -> ApiResult<Value> {
     Ok(Json(json!(out)))
 }
 
-/// Whether `d` is under way, for the Home's Live work: started and not done. A ready PR whose CI Loft still follows
+/// Whether `d` is under way, for the Home's Live work, Active projects and the Project page: started and not done. A ready PR whose CI Loft still follows
 /// (it must be green before the Delivery is done) counts.
 fn under_way(d: &Delivery) -> bool {
     match d.state.as_str() {
@@ -5632,6 +5633,9 @@ mod tests {
         let ds = v["deliveries"].as_array().unwrap();
         let order: Vec<(i64, &str)> = ds.iter().map(|d| (d["spec"].as_i64().unwrap(), d["state_line"]["tone"].as_str().unwrap())).collect();
         assert_eq!(order, vec![(20, "stalled"), (60, "ci"), (40, "paused"), (50, "ci"), (30, "running"), (1, "running")], "planned, done and merged ones aren't under way");
+        // The summaries Active projects and the Project page count by carry the same flag.
+        let flags: Vec<bool> = [&running, &ready_ci, &done, &planned, &merged].iter().map(|d| delivery_json(&st, d)["under_way"].as_bool().unwrap()).collect();
+        assert_eq!(flags, vec![true, true, false, false, false]);
 
         let run = &ds[5];
         assert_eq!((run["title"].as_str(), run["issue_id"].as_str(), run["project"].as_str()), (Some("Search filters"), Some(spec.id.as_str()), Some("web")));

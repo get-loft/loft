@@ -12,7 +12,7 @@ export const projectSettingsHref = (name: string) => `${projectHref(name)}/setti
 /** A Delivery as the Project page lists it: its spec's (or standalone ticket's) title, the Loft issue to open, and its tickets done of all. */
 export type ProjectDelivery = { d: DeliverySummary; title: string; ref: string; issueId: string | null; done: number; total: number };
 
-/** The project's Deliveries under way: started and not yet merged or settled, by its GitHub repo (`owner/repo`, any case)
+/** The project's Deliveries under way (as the server says: started and not done), by its GitHub repo (`owner/repo`, any case)
  *  or, for a plan kept in Loft, by project. Titles come from the mirrored issues. */
 export function projectDeliveries(all: DeliverySummary[], project: { name: string; github: string | null }, tasks: Task[]): ProjectDelivery[] {
   return all
@@ -27,9 +27,9 @@ export function projectDeliveries(all: DeliverySummary[], project: { name: strin
     });
 }
 
-/** Whether Delivery `d` is under way (started, not yet merged or settled) in `project`. */
+/** Whether Delivery `d` is under way in `project`: the server's flag, the same one Live work lists by. */
 function underWayIn(d: DeliverySummary, project: { name: string; github: string | null }): boolean {
-  if (!d.started || d.state === "merged" || d.state === "settled") return false;
+  if (!d.under_way) return false;
   return d.local ? d.repo === `loft:${project.name}` : !!project.github && d.repo.toLowerCase() === project.github.toLowerCase();
 }
 

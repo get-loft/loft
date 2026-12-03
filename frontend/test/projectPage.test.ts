@@ -5,7 +5,7 @@ import type { DeliverySummary } from "../src/lib/specViews.ts";
 import type { GithubInfo, Repo, Task } from "../src/lib/api.ts";
 
 const delivery = (d: Partial<DeliverySummary>): DeliverySummary =>
-  ({ state: "running", started: true, agent_id: null, agent_name: null, pr: null, repo: "octo/harbor", spec: 205, spec_id: "", local: false, tickets: [], ...d }) as DeliverySummary;
+  ({ state: "running", started: true, under_way: true, agent_id: null, agent_name: null, pr: null, repo: "octo/harbor", spec: 205, spec_id: "", local: false, tickets: [], ...d }) as DeliverySummary;
 const ticket = (number: number, state: string) => ({ number, title: `T${number}`, state, skipped: "" });
 const task = (t: Partial<Task>) => ({ id: "t1", title: "Voice notes in chat", github: null, ...t }) as Task;
 
@@ -14,12 +14,14 @@ test("a project's links: Overview and Settings, its name encoded", () => {
   assert.equal(projectSettingsHref("work/isa"), "/projects/work%2Fisa/settings");
 });
 
-test("a project's Deliveries are its started ones, by GitHub repo in any case or its plan kept in Loft, titled from their issue", () => {
+test("a project's Deliveries are those the server says are under way (a ready one only while Loft follows its CI), by GitHub repo in any case or its plan kept in Loft, titled from their issue", () => {
   const all = [
     delivery({ repo: "Octo/Harbor", tickets: [ticket(1, "closed"), ticket(2, "started"), ticket(3, "ready")] }),
-    delivery({ spec: 300, state: "planned", started: false }),
-    delivery({ spec: 301, state: "merged" }),
-    delivery({ spec: 302, state: "settled" }),
+    delivery({ spec: 300, state: "planned", started: false, under_way: false }),
+    delivery({ spec: 301, state: "merged", under_way: false }),
+    delivery({ spec: 302, state: "settled", under_way: false }),
+    delivery({ spec: 303, state: "ready", under_way: false }),
+    delivery({ spec: 304, state: "ready", tickets: [ticket(5, "closed")] }),
     delivery({ repo: "octo/other", spec: 9 }),
     delivery({ repo: "loft:harbor", spec: 2, local: true, spec_id: "local-spec" }),
     delivery({ spec: 77, standalone: true }),
@@ -33,6 +35,7 @@ test("a project's Deliveries are its started ones, by GitHub repo in any case or
     got.map((p) => [p.title, p.ref, p.issueId, p.done, p.total]),
     [
       ["Voice notes in chat", "spec #205", "spec-205", 1, 3],
+      ["Spec #304", "spec #304", null, 1, 1],
       ["Offline mode", "spec #2", "local-spec", 0, 0],
       ["Ticket #77", "ticket #77", null, 0, 0],
     ],
@@ -64,8 +67,9 @@ test("Active projects: only those with a Delivery under way, an open PR, local c
     delivery({ repo: "octo/delivery" }),
     delivery({ repo: "octo/delivery", spec: 2 }),
     delivery({ repo: "loft:local-plan", local: true }),
-    delivery({ repo: "octo/settled", state: "settled" }),
-    delivery({ repo: "octo/settled", spec: 3, state: "planned", started: false }),
+    delivery({ repo: "octo/settled", state: "settled", under_way: false }),
+    delivery({ repo: "octo/settled", spec: 4, state: "ready", under_way: false }),
+    delivery({ repo: "octo/settled", spec: 3, state: "planned", started: false, under_way: false }),
   ];
   const got = activeProjects(repos, ghInfo, deliveries, now);
   assert.deepEqual(
