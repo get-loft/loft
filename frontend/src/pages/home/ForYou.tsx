@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Link } from "react-router";
 import { Check, Send } from "lucide-react";
 import { api } from "../../lib/api";
@@ -119,32 +119,20 @@ function Go({ place, className, title, children }: { place: Place | null; classN
   return <a href={place.href} target="_blank" rel="noreferrer" className={className} title={title}>{children}</a>;
 }
 
-/** What an approval approves, in mono under the row's title, clamped to 3 lines with Show all when it's longer.
- *  `clamped` reports whether part of it is hidden; opened, it shows whole (the server keeps it under 2000 characters). */
-function Approving({ text, all, onAll, onClamped }: { text: string; all: boolean; onAll: (all: boolean) => void; onClamped: (clamped: boolean) => void }) {
+/** What an approval approves, in mono under the row's title, clamped to 3 lines until `all`. `onClamped` reports
+ *  whether part of it is hidden; opened, it shows whole (the server keeps it under 2000 characters). */
+function Approving({ text, all, onClamped }: { text: string; all: boolean; onClamped: (clamped: boolean) => void }) {
   const box = useRef<HTMLDivElement>(null);
-  const [long, setLong] = useState(false);
   useLayoutEffect(() => {
     const el = box.current;
-    if (el && !all) {
-      const l = el.scrollHeight > el.clientHeight + 1;
-      setLong(l);
-      onClamped(l);
-    }
+    if (el && !all) onClamped(el.scrollHeight > el.clientHeight + 1);
   }, [text, all, onClamped]);
   return (
-    <div className="mt-2">
-      <div className="rounded-lg border border-line bg-white/[0.03] px-3 py-2">
-        {/* The clamp sits inside the padding, so no sliver of a fourth line shows. */}
-        <div ref={box} data-for-you-approves className={cx("whitespace-pre-wrap font-mono text-[12px] text-fg-2 [overflow-wrap:anywhere]", !all && "line-clamp-3")}>
-          {text}
-        </div>
+    <div className="mt-2 rounded-xl border border-line bg-white/[0.03] px-3 py-2">
+      {/* The clamp sits inside the padding, so no sliver of a fourth line shows. */}
+      <div ref={box} data-for-you-approves className={cx("whitespace-pre-wrap font-mono text-[12px] text-fg-2 [overflow-wrap:anywhere]", !all && "line-clamp-3")}>
+        {text}
       </div>
-      {(long || all) && (
-        <button type="button" className="btn-ghost mt-1 !px-0 text-[12px]" onClick={() => onAll(!all)}>
-          {all ? "Show less" : "Show all"}
-        </button>
-      )}
     </div>
   );
 }
@@ -161,7 +149,9 @@ function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: To
   // An approval's text: whether part of it is hidden (until measured, assume so) and whether the user opened it all.
   const [clamped, setClamped] = useState(true);
   const [all, setAll] = useState(false);
-  const held = mustRead(what, clamped, all);
+  // Only an Approve on the row waits (a cut text's main button opens the item instead).
+  const held = main?.kind === "call" && mustRead(what, clamped, all);
+  const toggleId = useId();
   const send = (a: NeedsYouAction, body?: Record<string, unknown>) => {
     setDoing(a.kind);
     act.run(async () => {
@@ -178,6 +168,7 @@ function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: To
       disabled={act.busy || leaving || wait}
       aria-busy={pending(a)}
       title={wait ? "Show all and read it first" : a.label !== label ? a.label : undefined}
+      aria-describedby={wait ? toggleId : undefined}
       onClick={() => send(a)}
     >
       {label}
@@ -196,9 +187,15 @@ function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: To
             <div className="mt-0.5 truncate font-mono text-[11px] text-fg-3">
               {[...text.meta, ago(Date.parse(item.created_at) / 1000)].join(" · ")}
             </div>
-            {what && <Approving text={what} all={all} onAll={setAll} onClamped={setClamped} />}
+            {what && <Approving text={what} all={all} onClamped={setClamped} />}
           </div>
-          <div className={cx("flex shrink-0 items-center gap-2", what && "w-full justify-end")}>
+          <div className={cx("flex shrink-0 items-center gap-2", what && "w-full flex-wrap justify-end pl-5")}>
+            {/* Beside the buttons, so a waiting Approve says why where the eye is (a title never shows on touch). */}
+            {what && (clamped || all) && (
+              <button type="button" id={toggleId} className="btn-ghost mr-auto text-[12px]" onClick={() => setAll(!all)}>
+                {all ? "Show less" : held ? "Show all to approve" : "Show all"}
+              </button>
+            )}
             {deny && button(deny.action, deny.label, false)}
             {main?.kind === "call" && button(main.action, main.label, true, held)}
             {main?.kind === "answer" && !answering && (

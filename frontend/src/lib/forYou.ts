@@ -78,7 +78,7 @@ export function rowActions(i: NeedsYouItem, host: string): { main: Main | null; 
   const deny = no ? { action: no, label: DENY_LABEL[i.type] ?? LABEL.deny } : null;
   let main: Main | null = null;
   const approves = call?.kind === "approve" && !!i.text.trim();
-  if (approves && cut(i.text)) main = open ? { kind: "open", place: open, label: "Open" } : null;
+  if (approves && cut(i.text)) main = open ? { kind: "open", place: open, label: "Open to approve" } : null;
   else if (call) main = { kind: takesWords(call) ? "answer" : "call", action: call, label: LABEL[call.kind] };
   else if (view.answer) main = { kind: "answer", action: view.answer, label: LABEL.answer };
   else if (open) {

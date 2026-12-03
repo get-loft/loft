@@ -115,7 +115,7 @@ test("a text the server cut can't be approved from the row", () => {
   const chat = { kind: "open" as const, label: "Open chat", target: { screen: "chat" as const, agent_id: "dev" } };
   const perm = item("p", "permission", { text: long, actions: [{ ...call("approve", "Allow once"), body: { decision: "allow_once" } }, call("deny", "Deny"), chat] });
   const r = rowActions(perm, HOST);
-  assert.deepEqual(r.main, { kind: "open", place: { to: "/agents/dev" }, label: "Open" });
+  assert.deepEqual(r.main, { kind: "open", place: { to: "/agents/dev" }, label: "Open to approve" });
   assert.equal(r.what, long, "the row still shows what it can");
   assert.equal(r.deny?.label, "Deny");
   assert.equal(rowActions({ ...perm, text: "$ ls" }, HOST).main?.label, "Approve");
