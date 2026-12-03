@@ -206,7 +206,7 @@ async fn dream_inner(state: &AppState, agent_id: &str) -> Result<Outcome> {
     if ms.len() >= MIN_MEMORIES {
         let prompt = dream_prompt(&db, &a, &ms);
         let (text, cost) = ask_model(state, &prompt).await?;
-        let _ = state.db.add_unsaved_run_end(&json!({ "cost_usd": cost, "dream": true }));
+        let _ = state.db.add_unsaved_run_end(&a.id, &json!({ "cost_usd": cost, "dream": true }));
         let plan = parse_plan(&text).ok_or_else(|| anyhow!("the dream's answer wasn't a plan: {}", text.chars().take(300).collect::<String>()))?;
         let snapshot: HashMap<i64, Memory> = ms.into_iter().map(|m| (m.id, m)).collect();
         let applied = apply_plan(&db, &a.id, &team, &snapshot, &plan)?;

@@ -1,4 +1,4 @@
-// The New project dialog on Repos: its name rules (the backend's `new_project::fix_name` and `name_problem`),
+// The New project dialog on Projects: its name rules (the backend's `new_project::fix_name` and `name_problem`),
 // who plans it, what Create may do, and its Draft.
 
 /** The name as typed, fixed as you type: lower case, and anything GitHub's repo names don't allow (spaces

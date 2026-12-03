@@ -214,6 +214,11 @@ pub async fn repo_commits(State(state): State<AppState>, Path(name): Path<String
     Ok(Json(json!(c)))
 }
 
+pub async fn repo_activity(State(state): State<AppState>, Path(name): Path<String>) -> ApiResult<Value> {
+    let a = repos::activity(&state, &name).await.map_err(|e| bad(e.to_string()))?;
+    Ok(Json(json!(a)))
+}
+
 // ---- agents -----------------------------------------------------------
 
 pub async fn list_agents(State(state): State<AppState>) -> ApiResult<Vec<Value>> {
@@ -1272,6 +1277,11 @@ pub async fn agents_summary(State(state): State<AppState>, Query(q): Query<Summa
     Ok(Json(json!({ "agents": out, "period": period, "all_time": { "runs": runs, "cost_usd": cost } })))
 }
 
+/// `GET /api/stats/weeks`: the Home's Stats tab numbers for this calendar week and the 11 before (stats.rs).
+pub async fn stats_weeks(State(state): State<AppState>) -> ApiResult<Value> {
+    Ok(Json(json!(crate::stats::weeks(&state, chrono::Local::now()).await?)))
+}
+
 // ---- editor -----------------------------------------------------------
 
 /// `/code`: open the agent's workspace folder in VS Code. VS Code only: from other machines it's a Remote-SSH link.
@@ -1569,7 +1579,7 @@ pub(crate) mod tests {
         let week = |s: &serde_json::Value| (s["period"]["runs"].as_i64().unwrap(), s["period"]["cost_usd"].as_f64().unwrap());
         assert_eq!(week(&summary(&st).await), (3, 4.0));
         // A grill run's run end isn't saved in the chat, but it counts.
-        st.db.add_unsaved_run_end(&serde_json::json!({ "cost_usd": 0.5 })).unwrap();
+        st.db.add_unsaved_run_end(&a.id, &serde_json::json!({ "cost_usd": 0.5 })).unwrap();
         assert_eq!(week(&summary(&st).await), (4, 4.5));
         st.db.clear_messages(&a.id).unwrap();
         assert_eq!(week(&summary(&st).await), (4, 4.5), "clearing a chat changes nothing");

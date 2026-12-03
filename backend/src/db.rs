@@ -920,8 +920,9 @@ impl Serialize for Task {
     }
 }
 
-/// How many days of run ends the run ledger keeps: enough for the previous Usage week.
-pub const RUN_LEDGER_DAYS: i64 = 15;
+/// How many days of run ends the run ledger keeps: enough for the previous Usage week and the Stats tab's
+/// 12 calendar weeks.
+pub const RUN_LEDGER_DAYS: i64 = 85;
 
 pub fn now() -> String {
     Utc::now().to_rfc3339()
@@ -1194,12 +1195,12 @@ fn per_run_costs(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Count a run that ended at `ended_at`, and the cost its run end's `meta` holds: one more run in the
-/// All-time spend, and a row in the run ledger the Usage week figures read.
-fn count_run_end(c: &Connection, meta: &Value, ended_at: &str) -> Result<()> {
+/// Count `agent_id`'s run that ended at `ended_at`, and the cost its run end's `meta` holds: one more run in the
+/// All-time spend, and a row in the run ledger the Usage week figures and the Stats tab read.
+fn count_run_end(c: &Connection, agent_id: &str, meta: &Value, ended_at: &str) -> Result<()> {
     let cost = meta["cost_usd"].as_f64().unwrap_or(0.0);
     c.execute("UPDATE all_time_spend SET runs = runs + 1, cost_usd = cost_usd + ?1", [cost])?;
-    c.execute("INSERT INTO run_ledger (ended_at, cost_usd) VALUES (?1, ?2)", params![ended_at, cost])?;
+    c.execute("INSERT INTO run_ledger (ended_at, cost_usd, agent_id) VALUES (?1, ?2, ?3)", params![ended_at, cost, agent_id])?;
     Ok(())
 }
 
@@ -1435,10 +1436,27 @@ impl Db {
         if !has_ledger {
             conn.execute_batch(
                 "BEGIN;
-                 CREATE TABLE run_ledger (ended_at TEXT NOT NULL, cost_usd REAL NOT NULL);
+                 CREATE TABLE run_ledger (ended_at TEXT NOT NULL, cost_usd REAL NOT NULL, agent_id TEXT);
                  CREATE INDEX run_ledger_ended ON run_ledger(ended_at);
-                 INSERT INTO run_ledger (ended_at, cost_usd)
-                     SELECT created_at, COALESCE(json_extract(meta, '$.cost_usd'), 0.0) FROM messages WHERE kind = 'run_end' ORDER BY id;
+                 INSERT INTO run_ledger (ended_at, cost_usd, agent_id)
+                     SELECT created_at, COALESCE(json_extract(meta, '$.cost_usd'), 0.0), agent_id FROM messages WHERE kind = 'run_end' ORDER BY id;
+                 COMMIT;",
+            )?;
+        } else if conn.query_row("SELECT COUNT(*) FROM pragma_table_info('run_ledger') WHERE name = 'agent_id'", [], |r| r.get::<_, i64>(0))? == 0 {
+            // A ledger from before the Stats tab: each row gets the agent of its run end, and the run ends it
+            // already pruned come back from the chats, so the tab's 12 weeks start full. Quiet runs have no
+            // run end saved: theirs stay without an agent, and the older ones stay out. The run ends' agents go
+            // through a keyed temp table: looking each row up in `messages` would read all of it once per row.
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE run_ledger ADD COLUMN agent_id TEXT;
+                 CREATE TEMP TABLE run_end_agents (created_at TEXT PRIMARY KEY, agent_id TEXT) WITHOUT ROWID;
+                 INSERT OR IGNORE INTO run_end_agents SELECT created_at, agent_id FROM messages WHERE kind = 'run_end' ORDER BY id;
+                 UPDATE run_ledger SET agent_id = (SELECT a.agent_id FROM run_end_agents a WHERE a.created_at = run_ledger.ended_at);
+                 DROP TABLE run_end_agents;
+                 INSERT INTO run_ledger (ended_at, cost_usd, agent_id)
+                     SELECT created_at, COALESCE(json_extract(meta, '$.cost_usd'), 0.0), agent_id FROM messages
+                     WHERE kind = 'run_end' AND created_at < COALESCE((SELECT min(ended_at) FROM run_ledger), '') ORDER BY id;
                  COMMIT;",
             )?;
         }
@@ -2128,7 +2146,7 @@ impl Db {
         )?;
         let id = c.last_insert_rowid();
         if kind == "run_end" {
-            count_run_end(&c, &meta, &created_at)?;
+            count_run_end(&c, agent_id, &meta, &created_at)?;
         }
         Ok(Message {
             id,
@@ -2984,8 +3002,8 @@ impl Db {
 
     /// Count a run whose run end isn't saved (a quiet run's) in the All-time spend and the run ledger;
     /// saved run ends count themselves.
-    pub fn add_unsaved_run_end(&self, meta: &Value) -> Result<()> {
-        count_run_end(&self.0.lock().unwrap(), meta, &now())
+    pub fn add_unsaved_run_end(&self, agent_id: &str, meta: &Value) -> Result<()> {
+        count_run_end(&self.0.lock().unwrap(), agent_id, meta, &now())
     }
 
     /// The All-time spend: (runs, estimated cost in USD).
@@ -3006,6 +3024,15 @@ impl Db {
             params![since, until],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
+    }
+
+    /// Every run in the run ledger that ended from `since` until before `until` (RFC 3339): (ended at, agent, cost).
+    /// The agent is None for a quiet run counted before the ledger kept agents.
+    pub fn ledger_runs(&self, since: &str, until: &str) -> Result<Vec<(String, Option<String>, f64)>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT ended_at, agent_id, cost_usd FROM run_ledger WHERE ended_at >= ?1 AND ended_at < ?2 ORDER BY ended_at")?;
+        let rows = st.query_map(params![since, until], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Raw activity for one agent since `since` (RFC 3339), for the dashboard.
@@ -3512,5 +3539,43 @@ mod tests {
         let db = Db::open(&path).unwrap();
         assert_eq!(rows(&db), 4);
         assert_eq!(db.spend_between(&ago(14), None).unwrap(), (4, 3.5));
+    }
+
+    #[test]
+    fn a_ledger_from_before_agents_gets_them_and_its_pruned_runs_back() {
+        use chrono::Duration;
+        let path = crate::testdir::for_this_test("ledger-agents").join("ledger.db");
+        let now = Utc::now();
+        let ago = |d: i64| (now - Duration::days(d)).to_rfc3339();
+        {
+            let db = Db::open(&path).unwrap();
+            db.save_agent(&agent("a")).unwrap();
+            db.save_agent(&agent("b")).unwrap();
+            for (who, d, cost) in [("a", 1, 1.0), ("b", 5, 2.0), ("a", 30, 4.0), ("b", RUN_LEDGER_DAYS + 1, 8.0)] {
+                let m = db.add_message(who, None, "system", "run_end", "", serde_json::json!({ "cost_usd": cost, "session_cost_usd": cost })).unwrap();
+                db.conn().execute("UPDATE messages SET created_at = ?1 WHERE id = ?2", params![ago(d), m.id]).unwrap();
+            }
+            db.add_unsaved_run_end("a", &serde_json::json!({ "cost_usd": 0.5 })).unwrap();
+        }
+        // The ledger as 15-day builds left it: no agents, and only the runs of the last 15 days (a quiet one among them).
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&format!(
+                "DROP TABLE run_ledger;
+                 CREATE TABLE run_ledger (ended_at TEXT NOT NULL, cost_usd REAL NOT NULL);
+                 INSERT INTO run_ledger VALUES ('{}', 1.0), ('{}', 2.0), ('{}', 0.5);",
+                ago(1), ago(5), now.to_rfc3339()
+            ))
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let runs: Vec<(Option<String>, f64)> = db.ledger_runs(&ago(400), &(now + Duration::days(1)).to_rfc3339()).unwrap().into_iter().map(|(_, a, c)| (a, c)).collect();
+        assert_eq!(
+            runs,
+            [(Some("a".into()), 4.0), (Some("b".into()), 2.0), (Some("a".into()), 1.0), (None, 0.5)],
+            "the run from 30 days ago comes back from its chat; the quiet run has no agent; the run past what the ledger keeps stays out"
+        );
+        drop(db);
+        assert_eq!(Db::open(&path).unwrap().ledger_runs(&ago(400), &(now + Duration::days(1)).to_rfc3339()).unwrap().len(), 4, "only once");
     }
 }

@@ -371,7 +371,7 @@ private struct GithubBudgetSettings: View {
     @Environment(LoftStore.self) private var store
     @State private var budget: JSONValue?
 
-    private static let sources = ["prs": "Pull request cards", "mirror": "Issue mirror", "repos": "Repos page", "inbox": "GitHub inbox",
+    private static let sources = ["prs": "Pull request cards", "mirror": "Issue mirror", "repos": "Projects page", "inbox": "GitHub inbox",
                                   "user": "Your clicks", "agent": "Agents' Loft tools", "other": "Other"]
 
     var body: some View {

@@ -28,6 +28,8 @@ export type NeedsYouItem = {
   links: { label: string; url?: string; path?: string }[];
   actions: NeedsYouAction[];
   project: string | null;
+  /** PR items only: the pull request it is about. */
+  pr?: { number: number; title: string } | null;
   /** Seen on some client (the list was opened there). Seen items stay listed, less prominent. */
   seen?: boolean;
 };
@@ -36,7 +38,7 @@ export type NeedsYouItem = {
 export type NeedsYouList = { version: number; count: number; urgent: number; new: number; new_urgent: number; generated_at: string; items: NeedsYouItem[] };
 
 /** A page of this web app (`to`), or another site (`href`). */
-type Place = { to: string } | { href: string };
+export type Place = { to: string } | { href: string };
 
 /** A Loft page on this Mac (Settings → Push, Backups, Disk), or a path of this app (`/settings/clean?agent=…`, sent
  * when Loft has no Tailscale address), opens here; anything else (GitHub, Screen Sharing) outside. */

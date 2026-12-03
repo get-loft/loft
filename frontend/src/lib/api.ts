@@ -161,6 +161,8 @@ export type IssueDelivery = {
   /** A ticket, or the final review, waits for the user after too many changes rounds. */
   needs_human?: boolean;
   started: boolean;
+  /** Started and not done: a ready PR counts only while Loft still follows its CI. The Home's Live work and Active projects and the Project page count these. */
+  under_way: boolean;
   /** A Loft issue whose project can't hold its Delivery (no git repo of its own): why, instead of a Start button. */
   cannot_start?: string;
   /** The spec's UI grill is running on this Designer: Start delivery waits until it ends or is stopped. Only before it started; an older server doesn't send it. */
@@ -313,7 +315,7 @@ export type GrillSession = {
   questions: GrillQuestion[] | null;
   started_at: string;
   updated_at: string;
-  /** The new Project this grill was started for from Repos, for the chat's project strip. */
+  /** The new Project this grill was started for from Projects, for the chat's project strip. */
   project?: { name: string; path: string } | null;
 };
 
@@ -450,6 +452,20 @@ export type Commit = {
   timestamp: number;
   insertions: number | null;
   deletions: number | null;
+  /** The author's GitHub login, when Loft could tell it; only `activity` sends it. */
+  login?: string;
+};
+
+/** One author of a project's commits in the last 30 days. */
+export type Contributor = {
+  name: string;
+  login: string | null;
+  /** commits in the last 30 days */
+  commits: number;
+  /** their newest commit, epoch seconds */
+  last: number;
+  /** their commits per day for the last 182 days, oldest first, like `Repo.daily` */
+  daily: number[];
 };
 
 export type LeadDeliveryOptions = { enabled: boolean; resumes_per_hour: number; resumes_per_day: number; running_deliveries: number };
@@ -1005,7 +1021,8 @@ export const api = {
   createProject: (b: { name: string; idea: string; lead_id: string }) =>
     req<{ ok: boolean; project: { name: string; path: string }; agent_id: string; session_id: string | null }>("POST", "/projects", b),
   github: (refresh = false) => req<Record<string, GithubInfo>>("GET", `/repos/github${refresh ? "?refresh=true" : ""}`),
-  commits: (name: string) => req<Commit[]>("GET", `/repos/${encodeURIComponent(name)}/commits`),
+  /** A Project page's last 30 commits and the contributors of the last 30 days, most commits first. */
+  activity: (name: string) => req<{ commits: Commit[]; contributors: Contributor[] }>("GET", `/repos/${encodeURIComponent(name)}/activity`),
   /** Folders for what's typed in Settings → Projects folder: the typed parent's, then the ones found by name in home. */
   suggestFolders: (q: string) => req<FolderSuggestion[]>("GET", `/folders/suggest?q=${encodeURIComponent(q)}`),
   /** The Agent templates, their instructions filled in for `project` ("" before one is picked). */
@@ -1032,6 +1049,8 @@ export const api = {
   needsYouCall: (a: NeedsYouAction, body?: Record<string, unknown>) =>
     req<{ delivered_to?: unknown }>(a.method ?? "POST", (a.path ?? "").replace(/^\/api(?=\/)/, ""), body ?? a.body ?? {}),
   agentsSummary: () => req<AgentsSummary>("GET", "/agents/summary?totals=true"),
+  /** The Home's Stats tab: this calendar week and the 11 before it. */
+  weekStats: () => req<import("./weekStats").WeekStats>("GET", "/stats/weeks"),
   createAgent: (a: Partial<Agent>) => req<Agent & { notice?: string }>("POST", "/agents", a),
   reorderAgents: (ids: string[]) => req<{ ok: boolean }>("PUT", "/agents/order", { ids }),
   updateAgent: (id: string, a: Partial<Agent>) => req<Agent & { notice?: string }>("PATCH", `/agents/${id}`, a),
@@ -1117,6 +1136,8 @@ export const api = {
   /** A standalone ticket's or a spec's Delivery: whether it started, who has it, its PR and a spec's tickets; null when it has none. */
   /** Every spec's Delivery in one read, for the Issues page's spec views. */
   deliverySummaries: () => req<import("./specViews").DeliverySummary[]>("GET", "/deliveries/summary"),
+  /** The Home's Live work: the Deliveries under way in every project, the agents running outside one, the idle ones. */
+  liveWork: () => req<import("./liveWork").LiveWork>("GET", "/deliveries/live"),
   issueDelivery: (id: string) => req<IssueDelivery | null>("GET", `/issues/${id}/delivery`),
   /** "Start delivery" on a standalone ticket or a spec: its branch, its draft PR and the team's Dev, once. */
   startIssueDelivery: (id: string) => req<IssueDelivery & { ok: boolean; duplicate: boolean; ticket: number }>("POST", `/issues/${id}/start-delivery`),

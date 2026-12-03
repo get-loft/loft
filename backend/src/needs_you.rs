@@ -190,13 +190,14 @@ fn urlencode(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c.to_string() } else { format!("%{:02X}", c as u32) }).collect()
 }
 
-/// What a permission prompt is asking to run, in words a person can check.
+/// What a permission prompt is asking to run, in words a person can check. A command comes before the agent's own
+/// description of it, so a long description can't push it out of sight or past MAX_TEXT.
 fn permission_text(tool: &str, input: &Value) -> String {
     let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
     match tool {
         "Bash" => {
             let d = s("description");
-            if d.is_empty() { format!("$ {}", s("command")) } else { format!("{d}\n$ {}", s("command")) }
+            if d.is_empty() { format!("$ {}", s("command")) } else { format!("$ {}\n{d}", s("command")) }
         }
         "Edit" | "Write" | "MultiEdit" | "Read" => s("file_path"),
         "WebFetch" => s("url"),
@@ -1621,7 +1622,7 @@ mod tests {
 
         let p = item(&v, "permission");
         assert!(!p.to_string().contains("ghp_abcdef"), "the token is redacted everywhere");
-        assert_eq!(p["text"], json!("Push the fix\n$ git push https://x:[redacted]@github.com/o/r"));
+        assert_eq!(p["text"], json!("$ git push https://x:[redacted]@github.com/o/r\nPush the fix"), "the command comes first");
         assert_eq!((p["agent"]["name"].clone(), p["actions"][0]["path"].clone(), p["actions"][0]["body"].clone()), (json!("Dev"), json!("/api/permissions/p1"), json!({ "decision": "allow_once" })));
         assert_eq!(item(&v, "question")["reason"], json!("Should I use B2 or S3?"));
         assert_eq!(item(&v, "task_failed")["reason"], json!("Failed: Xcode 27 missing"));

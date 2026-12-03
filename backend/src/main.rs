@@ -59,6 +59,7 @@ mod setup;
 mod signing;
 mod simulator;
 mod state;
+mod stats;
 mod storage;
 mod sweep;
 mod sys;
@@ -124,6 +125,7 @@ fn api_routes() -> Router<AppState> {
         .route("/repos", get(api::list_repos))
         .route("/repos/github", get(api::github))
         .route("/repos/{name}/commits", get(api::repo_commits))
+        .route("/repos/{name}/activity", get(api::repo_activity))
         .route("/projects/lead-delivery", get(lead_delivery::get_route).put(lead_delivery::put_route))
         .route("/projects", post(new_project::create))
         .route("/projects/check", get(new_project::check))
@@ -135,6 +137,7 @@ fn api_routes() -> Router<AppState> {
         .route("/agents", get(api::list_agents).post(api::create_agent))
         .route("/agent-templates", get(setup::templates_route))
         .route("/agents/summary", get(api::agents_summary))
+        .route("/stats/weeks", get(api::stats_weeks))
         .route("/agents/order", put(api::reorder_agents))
         .route("/agents/{id}", get(api::get_agent).patch(api::update_agent).delete(api::delete_agent))
         .route("/agents/{id}/workspace-size", get(api::workspace_size))
@@ -152,6 +155,7 @@ fn api_routes() -> Router<AppState> {
         .route("/agents/{id}/messages/{mid}/start-delivery", post(delivery::start_from_card))
         .route("/deliveries/state", get(delivery::state_route))
         .route("/deliveries/summary", get(delivery::summary_route))
+        .route("/deliveries/live", get(delivery::live_route))
         .route("/deliveries/merge", post(delivery::merge_route))
         .route("/deliveries/resume", post(delivery::resume_route))
         .route("/deliveries/reopen", post(delivery::reopen_route))
@@ -508,7 +512,9 @@ mod tests {
         let enc = "%5C%5Chost%5Cshare";
         assert_eq!(raw_get(&addr, &format!("/api/agents/{enc}/uploads/{file}")).await, "404");
         assert_eq!(raw_get(&addr, &format!("/api/repos/{enc}/commits")).await, "400");
+        assert_eq!(raw_get(&addr, &format!("/api/repos/{enc}/activity")).await, "400");
         assert!(repos::recent_commits(&st, share, 1).await.is_err());
+        assert!(repos::activity(&st, share).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

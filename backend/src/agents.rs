@@ -920,7 +920,7 @@ const REDRAW_PROMPT: &str = "[Loft: redraw your sticker] This is not a message f
 fn run_msg(quiet: bool, state: &AppState, agent_id: &str, rid: Option<&str>, role: &str, kind: &str, content: &str, meta: Value) -> Option<Message> {
     if quiet && kind != "error" {
         if kind == "run_end"
-            && let Err(e) = state.db.add_unsaved_run_end(&meta) {
+            && let Err(e) = state.db.add_unsaved_run_end(agent_id, &meta) {
                 tracing::error!("all-time spend: {e}");
             }
         return None;
