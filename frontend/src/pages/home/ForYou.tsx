@@ -37,8 +37,7 @@ export function ForYou({ className, style }: { className?: string; style?: CSSPr
       })
       .catch((e) => setErr(loadError(e)));
   }, []);
-  useEffect(load, [load]);
-  // Events sent while offline are lost: reload on each (re)connect.
+  // The first read, then again on each reconnect: events sent while offline are lost.
   useEffect(() => {
     if (live) load();
   }, [live, load]);
