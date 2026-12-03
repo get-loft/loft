@@ -1,4 +1,4 @@
-/** The Home's Stats tab: calendar weeks (local time, starting on Monday) and the "This week so far" KPIs. */
+/** The Home's Stats tab: calendar weeks (the server's local time, starting on Monday) and the "This week so far" KPIs. */
 
 /** One number per week, oldest first (the last is this week so far), last week's up to the same moment as now, and
  *  the same split by project (commits, PRs, tickets) or by agent id (runs, cost). */
@@ -37,37 +37,34 @@ export function githubGap(s: Pick<WeekStats, "github_repos" | "github_errors">):
   return { kind: errors.length >= (s.github_repos ?? 0) ? "missing" : "partial", errors };
 }
 
-/** The Monday 00:00 (local time) that starts the week `d` is in. */
-export function weekStart(d: Date): Date {
-  const out = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  out.setDate(out.getDate() - ((out.getDay() + 6) % 7));
-  return out;
+/** The date and time written in the server's RFC 3339 string `iso` (its local time), as a Date to format in UTC: the
+ *  labels then match the server's week whatever the browser's time zone. */
+function serverClock(iso: string): Date {
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  return m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5])) : new Date(NaN);
 }
 
-/** The same moment a week before `now`: the same weekday and wall-clock time, even across a DST change. */
-export function lastWeekSameMoment(now: Date): Date {
-  const out = new Date(now);
-  out.setDate(out.getDate() - 7);
-  return out;
+const UTC = { timeZone: "UTC" } as const;
+
+/** "Mon Nov 30": the day this week started, the last of the server's week starts. */
+export function weekStartLabel(starts: string[]): string {
+  const start = starts[starts.length - 1];
+  if (!start) return "";
+  return serverClock(start).toLocaleDateString("en-US", { ...UTC, weekday: "short", month: "short", day: "numeric" }).replace(",", "");
 }
 
-/** "Mon Nov 30": the day this week started. */
-export function weekStartLabel(now: Date): string {
-  return weekStart(now).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" }).replace(",", "");
-}
-
-/** "Thu 15:40": the moment last week is counted up to. */
-export function comparedLabel(now: Date): string {
-  const d = lastWeekSameMoment(now);
-  const day = d.toLocaleDateString("en-US", { weekday: "short" });
-  const time = d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+/** "Thu 15:40": the moment last week is counted up to (the server's `previous_until`). */
+export function comparedLabel(previousUntil: string): string {
+  const d = serverClock(previousUntil);
+  const day = d.toLocaleDateString("en-US", { ...UTC, weekday: "short" });
+  const time = d.toLocaleTimeString("en-US", { ...UTC, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   return `${day} ${time}`;
 }
 
 /** A sparkline point's tooltip: "this week so far" for the last week, else "week of Nov 23". */
 export function weekTip(starts: string[], i: number): string {
   if (i === starts.length - 1) return "this week so far";
-  return `week of ${new Date(starts[i]).toLocaleDateString("en-US", { month: "short", day: "numeric" })}`;
+  return `week of ${serverClock(starts[i]).toLocaleDateString("en-US", { ...UTC, month: "short", day: "numeric" })}`;
 }
 
 /** An estimated cost: "$61", "$1,240", or cents under $10 ("$4.30"). */

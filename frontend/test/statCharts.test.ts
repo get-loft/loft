@@ -19,8 +19,9 @@ import {
 } from "../src/lib/statCharts.ts";
 import type { WeekStats } from "../src/lib/weekStats.ts";
 
-/** 12 Mondays, oldest first, ending with the week of Nov 30 2026. */
-const starts = Array.from({ length: 12 }, (_, i) => new Date(2026, 8, 14 + i * 7).toISOString());
+/** 12 Mondays, oldest first, ending with the week of Nov 30 2026, as a server at +09:00 writes them: the labels keep
+ *  its days whatever the browser's time zone. */
+const starts = Array.from({ length: 12 }, (_, i) => `${new Date(Date.UTC(2026, 8, 14 + i * 7)).toISOString().slice(0, 10)}T00:00:00+09:00`);
 /** 14 days ending Thursday Dec 3 2026. */
 const days = Array.from({ length: 14 }, (_, i) => {
   const d = new Date(2026, 10, 20 + i);

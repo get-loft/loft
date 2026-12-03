@@ -68,26 +68,27 @@ export function agentSeries(s: WeekStats): Series[] {
   return rankSeries([s.runs.by, s.cost_usd.by], WEEKS_SHOWN, (id) => names.get(id) ?? id);
 }
 
-const monthDay = (d: Date) => d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+/** Dates here hold the server's local day in their UTC fields (see `serverDay`), so they format in UTC. */
+const monthDay = (d: Date) => d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+
+/** The day written at the start of the server's `2026-11-27` or RFC 3339 string, whatever the browser's time zone. */
+function serverDay(s: string): Date {
+  const [y, m, d] = s.slice(0, 10).split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d));
+}
 
 /** The last `n` week starts as points: "Oct 5" / "Week of Oct 5", and this week "so far" / "This week so far". */
 export function weekPoints(starts: string[], n: number): Point[] {
   return starts.slice(-n).map((iso, i, all) =>
-    i === all.length - 1 ? { label: "so far", title: "This week so far", partial: true } : { label: monthDay(new Date(iso)), title: `Week of ${monthDay(new Date(iso))}`, partial: false },
+    i === all.length - 1 ? { label: "so far", title: "This week so far", partial: true } : { label: monthDay(serverDay(iso)), title: `Week of ${monthDay(serverDay(iso))}`, partial: false },
   );
-}
-
-/** "2026-11-27" as that local day. */
-function localDay(ymd: string): Date {
-  const [y, m, d] = ymd.split("-").map(Number);
-  return new Date(y, m - 1, d);
 }
 
 /** The last `n` days as points: "Fri" / "Fri, Nov 27", and the last one "Today". */
 export function dayPoints(days: string[], n: number): Point[] {
   return days.slice(-n).map((ymd, i, all) => {
-    const d = localDay(ymd);
-    const label = d.toLocaleDateString("en-US", { weekday: "short" });
+    const d = serverDay(ymd);
+    const label = d.toLocaleDateString("en-US", { weekday: "short", timeZone: "UTC" });
     return { label, title: i === all.length - 1 ? `Today, ${monthDay(d)}` : `${label}, ${monthDay(d)}`, partial: i === all.length - 1 };
   });
 }

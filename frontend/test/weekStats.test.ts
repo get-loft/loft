@@ -1,33 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { countUpAt } from "../src/hooks/useCountUp.ts";
-import { comparedLabel, fmtCost, githubGap, lastWeekSameMoment, sparkIndex, sparkPoints, weekKpis, weekStart, weekStartLabel, weekTip, type WeekStats } from "../src/lib/weekStats.ts";
+import { comparedLabel, fmtCost, githubGap, sparkIndex, sparkPoints, weekKpis, weekStartLabel, weekTip, type WeekStats } from "../src/lib/weekStats.ts";
 
-const local = (y: number, m: number, d: number, h = 0, min = 0) => new Date(y, m - 1, d, h, min);
-
-test("a week starts on Monday at midnight, local time", () => {
-  assert.deepEqual(weekStart(local(2026, 12, 3, 15, 40)), local(2026, 11, 30));
-  assert.deepEqual(weekStart(local(2026, 11, 30, 0, 0)), local(2026, 11, 30), "Monday 00:00 starts its own week");
-  assert.deepEqual(weekStart(local(2026, 11, 29, 23, 59)), local(2026, 11, 23), "Sunday is the week's last day");
-  assert.deepEqual(weekStart(local(2027, 1, 1, 10)), local(2026, 12, 28), "across a year");
-  assert.deepEqual(weekStart(local(2026, 3, 1, 9)), local(2026, 2, 23), "across a month");
-});
-
-test("last week is compared up to the same weekday and time", () => {
-  assert.deepEqual(lastWeekSameMoment(local(2026, 12, 3, 15, 40)), local(2026, 11, 26, 15, 40));
-  assert.deepEqual(lastWeekSameMoment(local(2026, 12, 1, 0, 5)), local(2026, 11, 24, 0, 5), "into the month before");
-  // Whatever DST does in between, the wall clock stays the same.
-  const after = lastWeekSameMoment(local(2026, 11, 5, 9, 30));
-  assert.equal(after.getHours(), 9);
-  assert.equal(after.getMinutes(), 30);
-  assert.equal(after.getDay(), local(2026, 11, 5).getDay());
-});
-
-test("the strip's labels", () => {
-  assert.equal(weekStartLabel(local(2026, 12, 3, 15, 40)), "Mon Nov 30");
-  assert.equal(comparedLabel(local(2026, 12, 3, 15, 40)), "Thu 15:40");
-  assert.equal(comparedLabel(local(2026, 12, 3, 9, 5)), "Thu 09:05");
-  const starts = [local(2026, 11, 23).toISOString(), local(2026, 11, 30).toISOString()];
+test("the strip's labels are the server's days and times, whatever the browser's time zone", () => {
+  // The server counts in its own zone (+09:00 here): its Monday 00:00 is still Sunday in the Americas.
+  const starts = ["2026-11-23T00:00:00+09:00", "2026-11-30T00:00:00+09:00"];
+  assert.equal(weekStartLabel(starts), "Mon Nov 30");
+  assert.equal(weekStartLabel([]), "");
+  assert.equal(comparedLabel("2026-11-26T15:40:12.5+09:00"), "Thu 15:40");
+  assert.equal(comparedLabel("2026-11-26T09:05:00-08:00"), "Thu 09:05");
+  assert.equal(comparedLabel("2026-11-26T23:30:00Z"), "Thu 23:30");
   assert.equal(weekTip(starts, 0), "week of Nov 23");
   assert.equal(weekTip(starts, 1), "this week so far");
   assert.equal(fmtCost(61.4), "$61");

@@ -33,13 +33,12 @@ export function Stats() {
 
 /** "This week so far": five `stat-tile`s in one frame, each with last week's value up to now and a 12-week sparkline. */
 function WeekKpis({ data, err, onRetry }: { data: WeekStats | null; err: string | null; onRetry: () => void }) {
-  const now = data ? new Date(data.now) : new Date();
   const kpis = data ? weekKpis(data) : null;
   return (
     <section aria-label="This week so far" className="animate-rise">
       <div className="mb-2.5 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <h2 className="eyebrow">This week so far · {weekStartLabel(now)} – now</h2>
-        <div className="font-mono text-[11px] text-fg-3">compared with last week up to {comparedLabel(now)}</div>
+        <h2 className="eyebrow">This week so far{data && ` · ${weekStartLabel(data.weeks)} – now`}</h2>
+        {data && <div className="font-mono text-[11px] text-fg-3">compared with last week up to {comparedLabel(data.previous_until)}</div>}
       </div>
       {err && !data ? (
         <div className="panel flex flex-wrap items-center gap-3 px-5 py-5">
