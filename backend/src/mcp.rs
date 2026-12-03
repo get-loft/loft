@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::agents::{self, ask_permission, emit_agent, rule_matches, suggest_rule};
 use crate::avatar::Avatar;
 use crate::db::Agent;
-use crate::state::{AppState, Event};
+use crate::state::AppState;
 
 /// The two kinds of Agent message, as `message_agent` explains them to the sender.
 const KINDS: &str = "`needs_action` when the recipient must act now (review, fix, decide, or tell the user something they must act on): it wakes them, right away or after their current run. `fyi` when they only need to know: it shows in their chat at once but doesn't wake them; they read it at the start of their next run and don't reply to it.";
@@ -67,6 +67,7 @@ pub(crate) fn tools(state: &AppState) -> Value {
     all.as_array_mut().unwrap().extend(crate::greenfield::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::project_settings::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::heartbeat::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::memory::mcp_tools());
     // The Simulator is the Mac's: off it the tool isn't offered (and is refused).
     if !crate::api::ON_MAC {
         all.as_array_mut().unwrap().retain(|t| t["name"] != "simulator_device");
@@ -87,38 +88,6 @@ pub(crate) fn tools_for(state: &AppState, agent_id: &str) -> Value {
 
 fn base_tools() -> Value {
     json!([
-        {
-            "name": "remember",
-            "description": "Save a durable long-term memory. It persists across conversations and session resets. Its title goes in your system prompt's memory index from your next session; the body is read with recall. First check your memory index (and recall): if a memory already covers this fact, change it with update instead of saving a near-copy.",
-            "inputSchema": { "type": "object", "properties": {
-                "title": { "type": "string", "description": "One line that says what the memory is about, under 80 chars." },
-                "content": { "type": "string", "description": "The body: the fact to remember, short and self-contained." },
-                "tags": { "type": "string", "description": "Optional comma-separated tags." }
-            }, "required": ["title", "content"] }
-        },
-        {
-            "name": "recall",
-            "description": "Search long-term memory by title and body; returns each match's id, date, title and body, last saved or updated first, like your memory index. Omit query to list everything.",
-            "inputSchema": { "type": "object", "properties": {
-                "query": { "type": "string" }
-            } }
-        },
-        {
-            "name": "update",
-            "description": "Rewrite a memory in place by its id (the #number), so a fact that changes (a status, a decision) stays one memory. Pass a new title, a new body, or both; what you omit stays.",
-            "inputSchema": { "type": "object", "properties": {
-                "id": { "type": "integer" },
-                "title": { "type": "string", "description": "New one-line title, under 80 chars." },
-                "content": { "type": "string", "description": "New body, short and self-contained." }
-            }, "required": ["id"] }
-        },
-        {
-            "name": "forget",
-            "description": "Delete a memory by its id (the #number).",
-            "inputSchema": { "type": "object", "properties": {
-                "id": { "type": "integer" }
-            }, "required": ["id"] }
-        },
         {
             "name": "set_status",
             "description": "Set the short live status line shown next to your avatar in the Loft UI.",
@@ -250,6 +219,12 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
                 Err(e) => tool_error(e),
             };
         }
+        if let Some(r) = crate::memory::mcp_call(state, &me, name, &args).await {
+            return match r {
+                Ok(t) => text(t),
+                Err(e) => tool_error(e),
+            };
+        }
         if let Some(r) = match crate::setup::mcp_call(state, &me, name, &args).await {
             None => match crate::planning::mcp_call(state, &me, name, &args).await {
                 None => match crate::delivery::mcp_call(state, &me, name, &args).await {
@@ -287,86 +262,6 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
     }
     let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
     match name {
-        "remember" => {
-            let (title, content) = (s("title"), s("content"));
-            if title.trim().is_empty() {
-                return tool_error("title is required: one line that says what the memory is about");
-            }
-            if title.trim().contains('\n') {
-                return tool_error("title must be one line; put the details in content");
-            }
-            if content.trim().is_empty() {
-                return tool_error("content is required: the memory's body");
-            }
-            match crate::org::memories(state, agent_id).add_memory(agent_id, title.trim(), content.trim(), s("tags").trim()) {
-                Ok(m) => {
-                    state.emit(Event::Memory { agent_id: agent_id.into() });
-                    text(format!("Saved memory #{}", m.id))
-                }
-                Err(e) => tool_error(e.to_string()),
-            }
-        }
-        "recall" => {
-            let q = s("query");
-            let res = if q.trim().is_empty() {
-                crate::org::memories(state, agent_id).list_memories(agent_id)
-            } else {
-                crate::org::memories(state, agent_id).search_memories(agent_id, q.trim())
-            };
-            match res {
-                Ok(ms) if ms.is_empty() => text("No matching memories."),
-                Ok(ms) => text(
-                    ms.iter()
-                        .rev()
-                        .map(|m| {
-                            let tags = if m.tags.is_empty() { String::new() } else { format!(" [{}]", m.tags) };
-                            let saved = m.updated_at.as_deref().unwrap_or(&m.created_at);
-                            format!("#{} ({}){} {}\n{}", m.id, &saved[..10], tags, m.title, m.content)
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n\n"),
-                ),
-                Err(e) => tool_error(e.to_string()),
-            }
-        }
-        "update" => {
-            let Some(id) = args["id"].as_i64().or_else(|| s("id").trim_start_matches('#').parse().ok()) else {
-                return tool_error("id is required");
-            };
-            let (title, content) = (args["title"].as_str().map(str::trim), args["content"].as_str().map(str::trim));
-            if title.is_none() && content.is_none() {
-                return tool_error("pass a new title, a new content, or both");
-            }
-            if title.is_some_and(str::is_empty) {
-                return tool_error("title can't be empty; omit it to keep the current one");
-            }
-            if title.is_some_and(|t| t.contains('\n')) {
-                return tool_error("title must be one line; put the details in content");
-            }
-            if content.is_some_and(str::is_empty) {
-                return tool_error("content can't be empty; omit it to keep the current one, or use forget");
-            }
-            match crate::org::memories(state, agent_id).update_memory(agent_id, id, title, content) {
-                Ok(Some(m)) => {
-                    state.emit(Event::Memory { agent_id: agent_id.into() });
-                    text(format!("Updated memory #{}", m.id))
-                }
-                Ok(None) => tool_error("No memory with that id."),
-                Err(e) => tool_error(e.to_string()),
-            }
-        }
-        "forget" => {
-            let id = args["id"].as_i64().or_else(|| s("id").trim_start_matches('#').parse().ok());
-            match id.map(|id| crate::org::memories(state, agent_id).delete_memory(agent_id, id)) {
-                Some(Ok(true)) => {
-                    state.emit(Event::Memory { agent_id: agent_id.into() });
-                    text("Forgotten.")
-                }
-                Some(Ok(false)) => tool_error("No memory with that id."),
-                Some(Err(e)) => tool_error(e.to_string()),
-                None => tool_error("id is required"),
-            }
-        }
         "set_status" => {
             agents::set_status_text(state, agent_id, &s("text"));
             text("Status updated.")
@@ -803,6 +698,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remember_takes_a_type_a_source_and_a_scope_and_guards_untrusted_ones() {
+        let st = crate::tasks::tests::state();
+        let mut a = crate::tasks::tests::agent(&st, "Worker");
+        let call = |a: &Agent, args: Value| { let st = st.clone(); let id = a.id.clone(); async move { said(&call_tool(&st, &id, "remember", args).await).0.to_string() } };
+        let r = call(&a, json!({ "title": "Use tabs", "content": "A blog says tabs.", "type": "feedback", "source": "web" })).await;
+        assert!(r.contains("only the user's own words"), "{r}");
+        let r = call(&a, json!({ "title": "x", "content": "y", "type": "mood" })).await;
+        assert!(r.starts_with("type must be one of"), "{r}");
+        let r = call(&a, json!({ "title": "CI", "content": "GitHub Actions", "type": "reference", "scope": "team" })).await;
+        assert!(r.contains("you have no team"), "{r}");
+        a.group = "Acme".into();
+        st.db.save_agent(&a).unwrap();
+        let b = crate::tasks::tests::agent(&st, "Mate");
+        st.db.update_agent(&b.id, |b| b.group = "Acme".into()).unwrap();
+        let r = call(&a, json!({ "title": "CI", "content": "GitHub Actions", "type": "reference", "scope": "team", "source": "user" })).await;
+        assert!(r.starts_with("Saved memory #"), "{r}");
+        let seen = said(&call_tool(&st, &b.id, "recall", json!({ "query": "ci" })).await).0.to_string();
+        assert!(seen.contains("reference · team Acme · the user said"), "a teammate recalls it: {seen}");
+        let m = &st.db.list_visible(&b.id, "Acme").unwrap()[0];
+        assert_eq!((m.kind.as_str(), m.source.as_str(), m.agent_id.as_str()), ("reference", "user", a.id.as_str()));
+        // Updating keeps the old text in its history; forgetting keeps it too.
+        let r = said(&call_tool(&st, &b.id, "update", json!({ "id": m.id, "content": "GitHub Actions, then Buildkite for iOS" })).await).0.to_string();
+        assert_eq!(r, format!("Updated memory #{}", m.id));
+        assert_eq!(st.db.memory_history(&b.id, "Acme", m.id).unwrap()[0].content, "GitHub Actions");
+        said(&call_tool(&st, &a.id, "forget", json!({ "id": m.id })).await);
+        let r = said(&call_tool(&st, &a.id, "update", json!({ "id": m.id, "content": "z" })).await).0.to_string();
+        assert_eq!(r, "That memory was forgotten.");
+    }
+
+    #[tokio::test]
     async fn recall_matches_title_or_body_and_returns_the_body() {
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Worker");
@@ -810,7 +735,7 @@ mod tests {
         let r = st.db.add_memory(&a.id, "Release day", "Releases ship on Friday mornings.", "").unwrap();
         let recall = |q: &'static str| { let st = st.clone(); let id = a.id.clone(); async move { said(&call_tool(&st, &id, "recall", json!({ "query": q })).await).0.to_string() } };
         let by_title = recall("deploys").await;
-        assert_eq!(by_title, format!("#{} ({}) [ops] Deploys\nEvery deploy goes to staging first.", d.id, &d.created_at[..10]));
+        assert_eq!(by_title, format!("#{} (project · {}) [ops] Deploys\nEvery deploy goes to staging first.", d.id, &d.created_at[..10]));
         let by_body = recall("friday").await;
         assert!(by_body.starts_with(&format!("#{} ", r.id)) && by_body.ends_with("Releases ship on Friday mornings."), "{by_body}");
         let all = recall("").await;

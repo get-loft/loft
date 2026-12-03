@@ -79,6 +79,10 @@ pub fn earliest_due(agents: &[Agent]) -> Option<(DateTime<Utc>, String)> {
                 due.push((t, format!("schedule: {}", a.name)));
             }
         }
+        // Memory consolidation in its off hours (dream.rs).
+        if let Some(t) = a.next_dream_at.as_deref().and_then(parse) {
+            due.push((t, format!("dream: {}", a.name)));
+        }
     }
     due.into_iter().min_by_key(|(t, _)| *t)
 }
@@ -130,6 +134,9 @@ fn busy(state: &AppState, agents: &[Agent]) -> Vec<String> {
     if rt.probing.iter().any(|id| id.starts_with("watch:")) {
         why.push("a watched command is running".into());
     }
+    let mut dreaming: Vec<String> = rt.dreaming.iter().map(|id| name(id)).collect();
+    dreaming.sort();
+    why.extend(dreaming.into_iter().map(|n| format!("{n}'s memory is being tidied")));
     if rt.clean.running {
         why.push("a clean of agents' build output is running".into());
     }

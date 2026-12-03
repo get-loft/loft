@@ -473,6 +473,19 @@ pub struct Agent {
     /// run of that Session, so saving a memory doesn't break the prompt cache. Clear and Compact drop it.
     #[serde(default)]
     pub memory_index: Option<String>,
+    /// Memories already attached to a run of this Session (automatic recall), so each comes once per Session.
+    /// Cleared with the Session, and by a compaction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recalled: Vec<i64>,
+    /// This Session already had its memory flush (research/always-on/07): asked to save what matters before its
+    /// context is summarised. Cleared with the Session, and by a compaction.
+    #[serde(default)]
+    pub memory_flushed: bool,
+    /// When its memory was last consolidated (a dream, memory.rs), and when the next one may run.
+    #[serde(default)]
+    pub last_dream_at: Option<String>,
+    #[serde(default)]
+    pub next_dream_at: Option<String>,
     /// What it does in its team: "lead", "dev", "code_reviewer", "qa", "security", "designer" or "custom"
     /// (`planning::ROLES`). A team (the agents sharing a group, `Agent::team`) has at most one Lead. Set from the
     /// template it came from; agents saved before these roles get one once at startup.
@@ -613,7 +626,7 @@ pub struct SavedItem {
     pub export_pr: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Memory {
     pub id: i64,
     pub agent_id: String,
@@ -625,6 +638,68 @@ pub struct Memory {
     pub created_at: String,
     /// When `update` last rewrote it; memories never updated (or saved before this existed) have none.
     pub updated_at: Option<String>,
+    /// What kind of fact it is (`memory::TYPES`): user, feedback, project, reference, episode or procedure.
+    /// Empty for a memory saved before types, until a dream gives it one.
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    /// "agent": the agent's own. "team": every agent of its team (`team`) sees it.
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub team: String,
+    /// The user pinned it: always in the agent's memory index.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Since when this version holds (bi-temporal: a fact's history survives its updates).
+    #[serde(default)]
+    pub valid_from: String,
+    /// When it stopped holding: forgotten, merged, contradicted or replaced by a newer version. None: current.
+    #[serde(default)]
+    pub valid_to: Option<String>,
+    /// The memory that replaced it (a merge or a contradiction).
+    #[serde(default)]
+    pub superseded_by: Option<i64>,
+    /// An old version of that memory, kept when it was rewritten.
+    #[serde(default)]
+    pub version_of: Option<i64>,
+    /// Why it ended: "updated", "forgotten", "merged", "contradicted", "edited by you"…
+    #[serde(default)]
+    pub end_reason: String,
+    /// Where the fact came from: user, agent_run, web, github, email, agent, dream, import. Empty for older ones.
+    #[serde(default)]
+    pub source: String,
+    /// The run (agent_run, user, web…) or agent (agent) behind `source`.
+    #[serde(default)]
+    pub source_ref: String,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
+    #[serde(default)]
+    pub use_count: i64,
+    /// Unused for a long time (memory.rs `STALE_AFTER_DAYS`): left out of the index, never deleted.
+    #[serde(default)]
+    pub stale: bool,
+}
+
+/// A change to a memory; `None` keeps that part.
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct MemoryEdit {
+    pub title: Option<String>,
+    pub content: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    pub pinned: Option<bool>,
+    pub tags: Option<String>,
+}
+
+/// Why `edit_memory` or `forget_memory` couldn't change a memory.
+#[derive(Debug, PartialEq)]
+pub enum MemoryGone {
+    /// The agent (or its team) has no memory with that id.
+    Missing,
+    /// It ended (forgotten, merged, or an old version); `Some` names the memory that replaced it.
+    Ended(Option<i64>),
 }
 
 /// A title for a memory saved before titles existed: its first line, cut at about 80 characters.
@@ -1165,6 +1240,11 @@ fn saved_from_row(r: &Row) -> rusqlite::Result<SavedItem> {
     })
 }
 
+pub const MEM_COLS: &str = "id, agent_id, title, content, tags, created_at, updated_at, type, scope, team, pinned, valid_from, valid_to, superseded_by, version_of, end_reason, source, source_ref, confidence, last_used_at, use_count, stale";
+
+/// The memories `agent_id` sees: its own, and its team's (`team`, empty when it has none).
+const VISIBLE: &str = "(agent_id = ?1 OR (scope = 'team' AND team = ?2 AND ?2 <> ''))";
+
 fn memory_from_row(r: &Row) -> rusqlite::Result<Memory> {
     Ok(Memory {
         id: r.get(0)?,
@@ -1174,7 +1254,107 @@ fn memory_from_row(r: &Row) -> rusqlite::Result<Memory> {
         tags: r.get(4)?,
         created_at: r.get(5)?,
         updated_at: r.get(6)?,
+        kind: r.get(7)?,
+        scope: r.get(8)?,
+        team: r.get(9)?,
+        pinned: r.get(10)?,
+        valid_from: r.get(11)?,
+        valid_to: r.get(12)?,
+        superseded_by: r.get(13)?,
+        version_of: r.get(14)?,
+        end_reason: r.get(15)?,
+        source: r.get(16)?,
+        source_ref: r.get(17)?,
+        confidence: r.get(18)?,
+        last_used_at: r.get(19)?,
+        use_count: r.get(20)?,
+        stale: r.get(21)?,
     })
+}
+
+/// Memory v2's columns, added to a database made before them (research/always-on/06), and the full-text index.
+fn memory_v2(conn: &Connection) -> Result<()> {
+    let cols: Vec<String> = {
+        let mut st = conn.prepare("SELECT name FROM pragma_table_info('memories')")?;
+        st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    let mut added_valid_from = false;
+    for (name, ddl) in [
+        ("type", "type TEXT NOT NULL DEFAULT ''"),
+        ("scope", "scope TEXT NOT NULL DEFAULT 'agent'"),
+        ("team", "team TEXT NOT NULL DEFAULT ''"),
+        ("pinned", "pinned INTEGER NOT NULL DEFAULT 0"),
+        ("valid_from", "valid_from TEXT NOT NULL DEFAULT ''"),
+        ("valid_to", "valid_to TEXT"),
+        ("superseded_by", "superseded_by INTEGER"),
+        ("version_of", "version_of INTEGER"),
+        ("end_reason", "end_reason TEXT NOT NULL DEFAULT ''"),
+        ("source", "source TEXT NOT NULL DEFAULT ''"),
+        ("source_ref", "source_ref TEXT NOT NULL DEFAULT ''"),
+        ("confidence", "confidence REAL"),
+        ("last_used_at", "last_used_at TEXT"),
+        ("use_count", "use_count INTEGER NOT NULL DEFAULT 0"),
+        ("stale", "stale INTEGER NOT NULL DEFAULT 0"),
+        ("embedding", "embedding BLOB"),
+        ("embed_hash", "embed_hash TEXT NOT NULL DEFAULT ''"),
+    ] {
+        if !cols.iter().any(|c| c == name) {
+            conn.execute(&format!("ALTER TABLE memories ADD COLUMN {ddl}"), [])?;
+            added_valid_from |= name == "valid_from";
+        }
+    }
+    if added_valid_from {
+        // A memory saved before holds since it was last saved.
+        conn.execute("UPDATE memories SET valid_from = coalesce(updated_at, created_at) WHERE valid_from = ''", [])?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS memories_team ON memories(team) WHERE scope = 'team';
+         CREATE INDEX IF NOT EXISTS memories_version ON memories(version_of) WHERE version_of IS NOT NULL;",
+    )?;
+    let had_fts: bool = conn.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'memories_fts'", [], |r| r.get(0))?;
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(title, content, tags, content='memories', content_rowid='id', tokenize='porter unicode61');
+         CREATE TRIGGER IF NOT EXISTS memories_fts_ai AFTER INSERT ON memories BEGIN
+             INSERT INTO memories_fts(rowid, title, content, tags) VALUES (new.id, new.title, new.content, new.tags);
+         END;
+         CREATE TRIGGER IF NOT EXISTS memories_fts_ad AFTER DELETE ON memories BEGIN
+             INSERT INTO memories_fts(memories_fts, rowid, title, content, tags) VALUES ('delete', old.id, old.title, old.content, old.tags);
+         END;
+         CREATE TRIGGER IF NOT EXISTS memories_fts_au AFTER UPDATE OF title, content, tags ON memories BEGIN
+             INSERT INTO memories_fts(memories_fts, rowid, title, content, tags) VALUES ('delete', old.id, old.title, old.content, old.tags);
+             INSERT INTO memories_fts(rowid, title, content, tags) VALUES (new.id, new.title, new.content, new.tags);
+         END;",
+    )?;
+    if !had_fts {
+        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')", [])?;
+    }
+    Ok(())
+}
+
+/// The words of a search, as an FTS5 query any of whose words matches. None when no word is left.
+pub fn fts_query(q: &str) -> Option<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "are", "was", "were", "with", "that", "this", "what", "when", "where", "which", "who", "how",
+        "you", "your", "our", "can", "did", "does", "has", "have", "had", "not", "but", "its", "it's", "from", "about",
+        "into", "they", "them", "then", "than", "there", "here", "will", "would", "should", "could", "a", "an", "of", "to",
+        "in", "on", "at", "is", "be", "do", "we", "i", "me", "my", "or", "if", "so", "as", "by", "it", "us", "please",
+    ];
+    let words: Vec<String> = q
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|w| w.chars().count() >= 2 && !STOP.contains(&w.as_str()))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let words: Vec<String> = words.into_iter().filter(|w| seen.insert(w.clone())).take(24).map(|w| format!("\"{w}\"")).collect();
+    (!words.is_empty()).then(|| words.join(" OR "))
+}
+
+pub fn embedding_to_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+pub fn embedding_from_bytes(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
 impl Db {
@@ -1227,6 +1407,7 @@ impl Db {
         if !has_updated {
             conn.execute("ALTER TABLE memories ADD COLUMN updated_at TEXT", [])?;
         }
+        memory_v2(&conn)?;
         // Saved items made before export had no PR of their own.
         let has_export: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('saved_items') WHERE name = 'export_pr'", [], |r| r.get(0))?;
         if !has_export {
@@ -2324,66 +2505,277 @@ impl Db {
 
     // ---- memories -----------------------------------------------------
 
+    /// Saves a new project memory, the agent's own.
     pub fn add_memory(&self, agent_id: &str, title: &str, content: &str, tags: &str) -> Result<Memory> {
-        let c = self.0.lock().unwrap();
-        let created_at = now();
-        c.execute(
-            "INSERT INTO memories (agent_id, title, content, tags, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![agent_id, title, content, tags, created_at],
-        )?;
-        Ok(Memory {
-            id: c.last_insert_rowid(),
+        self.add_memory_with(&Memory {
             agent_id: agent_id.into(),
             title: title.into(),
             content: content.into(),
             tags: tags.into(),
-            created_at,
-            updated_at: None,
+            kind: "project".into(),
+            ..Default::default()
         })
     }
 
-    /// Oldest first by when each was last saved or updated, so an updated memory counts as new.
+    /// Saves `m` as a new current memory: its id, dates, history and use are Loft's.
+    pub fn add_memory_with(&self, m: &Memory) -> Result<Memory> {
+        let c = self.0.lock().unwrap();
+        let created_at = now();
+        let scope = if m.scope == "team" && !m.team.is_empty() { "team" } else { "agent" };
+        let team = if scope == "team" { m.team.as_str() } else { "" };
+        c.execute(
+            "INSERT INTO memories (agent_id, title, content, tags, created_at, type, scope, team, pinned, valid_from, source, source_ref, confidence)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?5, ?10, ?11, ?12)",
+            params![m.agent_id, m.title, m.content, m.tags, created_at, m.kind, scope, team, m.pinned, m.source, m.source_ref, m.confidence],
+        )?;
+        let id = c.last_insert_rowid();
+        Ok(c.query_row(&format!("SELECT {MEM_COLS} FROM memories WHERE id = ?1"), [id], memory_from_row)?)
+    }
+
+    /// The agent's own current memories, oldest first by when each was last saved or updated, so an updated memory
+    /// counts as new.
     pub fn list_memories(&self, agent_id: &str) -> Result<Vec<Memory>> {
+        self.list_visible(agent_id, "")
+    }
+
+    /// The current memories `agent_id` sees: its own and its team's (`team`), ordered as `list_memories`.
+    pub fn list_visible(&self, agent_id: &str, team: &str) -> Result<Vec<Memory>> {
         let c = self.0.lock().unwrap();
-        let mut st = c.prepare(
-            "SELECT id, agent_id, title, content, tags, created_at, updated_at FROM memories WHERE agent_id = ?1 ORDER BY coalesce(updated_at, created_at), id",
-        )?;
-        let rows = st.query_map([agent_id], memory_from_row)?;
+        let mut st = c.prepare(&format!(
+            "SELECT {MEM_COLS} FROM memories WHERE {VISIBLE} AND valid_to IS NULL ORDER BY coalesce(updated_at, created_at), id"
+        ))?;
+        let rows = st.query_map(params![agent_id, team], memory_from_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// What the agent knew at `t` (RFC 3339): every version that held then, old versions included.
+    pub fn visible_as_of(&self, agent_id: &str, team: &str, t: &str) -> Result<Vec<Memory>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare(&format!(
+            "SELECT {MEM_COLS} FROM memories WHERE {VISIBLE} AND valid_from <= ?3 AND (valid_to IS NULL OR valid_to > ?3)
+             ORDER BY valid_from, id"
+        ))?;
+        let rows = st.query_map(params![agent_id, team, t], memory_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// One memory, current or not, if `agent_id` sees it.
+    pub fn get_memory(&self, agent_id: &str, team: &str, id: i64) -> Result<Option<Memory>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row(&format!("SELECT {MEM_COLS} FROM memories WHERE {VISIBLE} AND id = ?3"), params![agent_id, team, id], memory_from_row)
+            .optional()?)
+    }
+
+    /// Full-text (BM25) matches for `query` among every row, best first, with their bm25 score (lower is better).
+    /// Titles weigh most, then tags.
+    pub fn fts_ranks(&self, query: &str) -> Result<Vec<(i64, f64)>> {
+        let Some(q) = fts_query(query) else { return Ok(vec![]) };
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT rowid, bm25(memories_fts, 5.0, 1.0, 2.0) FROM memories_fts WHERE memories_fts MATCH ?1 ORDER BY 2 LIMIT 500")?;
+        let rows = st.query_map([q], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The agent's own current memories that match `query` in their words (stemmed) or as a substring.
+    #[cfg(test)]
     pub fn search_memories(&self, agent_id: &str, query: &str) -> Result<Vec<Memory>> {
-        let c = self.0.lock().unwrap();
-        let like = format!("%{}%", query.to_lowercase());
-        let mut st = c.prepare(
-            "SELECT id, agent_id, title, content, tags, created_at, updated_at FROM memories
-             WHERE agent_id = ?1 AND (lower(title) LIKE ?2 OR lower(content) LIKE ?2 OR lower(tags) LIKE ?2) ORDER BY coalesce(updated_at, created_at), id",
+        let fts: std::collections::HashSet<i64> = self.fts_ranks(query)?.into_iter().map(|(id, _)| id).collect();
+        let like = query.to_lowercase();
+        Ok(self
+            .list_memories(agent_id)?
+            .into_iter()
+            .filter(|m| fts.contains(&m.id) || [&m.title, &m.content, &m.tags].iter().any(|f| f.to_lowercase().contains(&like)))
+            .collect())
+    }
+
+    /// Rewrites the title and/or body of one of the agent's memories; `None` keeps that part. The old text is kept
+    /// as a version in its history. Returns `None` when the agent has no current memory with that id.
+    #[cfg(test)]
+    pub fn update_memory(&self, agent_id: &str, id: i64, title: Option<&str>, content: Option<&str>) -> Result<Option<Memory>> {
+        let e = MemoryEdit { title: title.map(String::from), content: content.map(String::from), ..Default::default() };
+        Ok(self.edit_memory(agent_id, "", id, &e, "updated")?.ok())
+    }
+
+    /// Changes a current memory `agent_id` sees. A new title or body keeps the old one as a version of it
+    /// (`version_of`), ended now for `reason`; its id stays, so the agent's references hold.
+    pub fn edit_memory(&self, agent_id: &str, team: &str, id: i64, e: &MemoryEdit, reason: &str) -> Result<Result<Memory, MemoryGone>> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        let Some(cur) = tx
+            .query_row(&format!("SELECT {MEM_COLS} FROM memories WHERE {VISIBLE} AND id = ?3"), params![agent_id, team, id], memory_from_row)
+            .optional()?
+        else {
+            return Ok(Err(MemoryGone::Missing));
+        };
+        if cur.valid_to.is_some() {
+            return Ok(Err(MemoryGone::Ended(cur.superseded_by.or(cur.version_of))));
+        }
+        let title = e.title.as_deref().unwrap_or(&cur.title);
+        let content = e.content.as_deref().unwrap_or(&cur.content);
+        let rewritten = title != cur.title || content != cur.content;
+        let t = now();
+        if rewritten {
+            tx.execute(
+                "INSERT INTO memories (agent_id, title, content, tags, created_at, updated_at, type, scope, team, pinned, valid_from, valid_to,
+                     version_of, end_reason, source, source_ref, confidence, last_used_at, use_count, stale, embedding, embed_hash)
+                 SELECT agent_id, title, content, tags, created_at, updated_at, type, scope, team, pinned, valid_from, ?2,
+                     id, ?3, source, source_ref, confidence, last_used_at, use_count, stale, embedding, embed_hash
+                 FROM memories WHERE id = ?1",
+                params![id, t, reason],
+            )?;
+        }
+        tx.execute(
+            "UPDATE memories SET title = ?2, content = ?3, tags = coalesce(?4, tags), type = coalesce(?5, type), pinned = coalesce(?6, pinned),
+                 updated_at = ?7, valid_from = CASE WHEN ?8 THEN ?7 ELSE valid_from END, stale = CASE WHEN ?8 THEN 0 ELSE stale END
+             WHERE id = ?1",
+            params![id, title, content, e.tags, e.kind, e.pinned, t, rewritten],
         )?;
-        let rows = st.query_map(params![agent_id, like], memory_from_row)?;
+        let m = tx.query_row(&format!("SELECT {MEM_COLS} FROM memories WHERE id = ?1"), [id], memory_from_row)?;
+        tx.commit()?;
+        Ok(Ok(m))
+    }
+
+    /// Ends a current memory `agent_id` sees, for `reason`, and replaced by `by` when another memory took its place.
+    /// Nothing is deleted: it stays in the agent's history and can be restored.
+    pub fn forget_memory(&self, agent_id: &str, team: &str, id: i64, reason: &str, by: Option<i64>) -> Result<Result<(), MemoryGone>> {
+        let c = self.0.lock().unwrap();
+        let cur: Option<(Option<String>, Option<i64>, Option<i64>)> = c
+            .query_row(&format!("SELECT valid_to, superseded_by, version_of FROM memories WHERE {VISIBLE} AND id = ?3"), params![agent_id, team, id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        match cur {
+            None => Ok(Err(MemoryGone::Missing)),
+            Some((Some(_), sup, ver)) => Ok(Err(MemoryGone::Ended(sup.or(ver)))),
+            Some((None, ..)) => {
+                c.execute("UPDATE memories SET valid_to = ?2, end_reason = ?3, superseded_by = ?4 WHERE id = ?1", params![id, now(), reason, by])?;
+                Ok(Ok(()))
+            }
+        }
+    }
+
+    /// Forgets one of the agent's own memories (it stays in the history). False when it has no current one with that id.
+    pub fn delete_memory(&self, agent_id: &str, id: i64) -> Result<bool> {
+        Ok(self.forget_memory(agent_id, "", id, "forgotten", None)?.is_ok())
+    }
+
+    /// Brings back an ended memory: a forgotten, merged or contradicted one becomes current again; an old version
+    /// becomes its memory's text again (the text it replaces is kept as a version in turn).
+    pub fn restore_memory(&self, agent_id: &str, team: &str, id: i64, reason: &str) -> Result<Option<Memory>> {
+        let Some(m) = self.get_memory(agent_id, team, id)? else { return Ok(None) };
+        if m.valid_to.is_none() {
+            return Ok(Some(m));
+        }
+        if let Some(of) = m.version_of {
+            let e = MemoryEdit { title: Some(m.title), content: Some(m.content), ..Default::default() };
+            return Ok(self.edit_memory(agent_id, team, of, &e, reason)?.ok());
+        }
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE memories SET valid_to = NULL, end_reason = '', superseded_by = NULL, updated_at = ?2, stale = 0 WHERE id = ?1", params![id, now()])?;
+        Ok(Some(c.query_row(&format!("SELECT {MEM_COLS} FROM memories WHERE id = ?1"), [id], memory_from_row)?))
+    }
+
+    /// A memory's history, newest first: its old versions, and the memories merged into it or replaced by it.
+    pub fn memory_history(&self, agent_id: &str, team: &str, id: i64) -> Result<Vec<Memory>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare(&format!(
+            "SELECT {MEM_COLS} FROM memories WHERE {VISIBLE} AND (version_of = ?3 OR (superseded_by = ?3 AND version_of IS NULL))
+             ORDER BY valid_to DESC, id DESC"
+        ))?;
+        let rows = st.query_map(params![agent_id, team, id], memory_from_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Rewrites the title and/or body of one of the agent's memories; `None` keeps that part.
-    /// Returns `None` when the agent has no memory with that id.
-    pub fn update_memory(&self, agent_id: &str, id: i64, title: Option<&str>, content: Option<&str>) -> Result<Option<Memory>> {
+    /// Memories that ended as a whole (forgotten, merged or contradicted, not old versions), last ended first.
+    pub fn ended_memories(&self, agent_id: &str, team: &str, limit: i64) -> Result<Vec<Memory>> {
         let c = self.0.lock().unwrap();
-        let n = c.execute(
-            "UPDATE memories SET title = coalesce(?3, title), content = coalesce(?4, content), updated_at = ?5 WHERE agent_id = ?1 AND id = ?2",
-            params![agent_id, id, title, content, now()],
-        )?;
-        if n == 0 {
-            return Ok(None);
-        }
-        Ok(Some(c.query_row(
-            "SELECT id, agent_id, title, content, tags, created_at, updated_at FROM memories WHERE id = ?1",
-            [id],
-            memory_from_row,
-        )?))
+        let mut st = c.prepare(&format!(
+            "SELECT {MEM_COLS} FROM memories WHERE {VISIBLE} AND valid_to IS NOT NULL AND version_of IS NULL ORDER BY valid_to DESC, id DESC LIMIT ?3"
+        ))?;
+        let rows = st.query_map(params![agent_id, team, limit], memory_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    pub fn delete_memory(&self, agent_id: &str, id: i64) -> Result<bool> {
+    /// Counts a use of each memory (recalled, or attached to a run): it is fresh again.
+    pub fn touch_memories(&self, ids: &[i64]) -> Result<()> {
         let c = self.0.lock().unwrap();
-        Ok(c.execute("DELETE FROM memories WHERE agent_id = ?1 AND id = ?2", params![agent_id, id])? > 0)
+        let t = now();
+        for id in ids {
+            c.execute("UPDATE memories SET last_used_at = ?2, use_count = use_count + 1, stale = 0 WHERE id = ?1", params![id, t])?;
+        }
+        Ok(())
+    }
+
+    /// Marks stale the current memories `agent_id` sees that weren't used or saved since `before`. Pinned memories and
+    /// the user's own facts and feedback never go stale. Returns how many it marked.
+    pub fn mark_stale(&self, agent_id: &str, team: &str, before: &str) -> Result<usize> {
+        let c = self.0.lock().unwrap();
+        Ok(c.execute(
+            &format!(
+                "UPDATE memories SET stale = 1 WHERE {VISIBLE} AND valid_to IS NULL AND stale = 0 AND pinned = 0 AND type NOT IN ('user', 'feedback')
+                 AND coalesce(last_used_at, valid_from) < ?3 AND valid_from < ?3"
+            ),
+            params![agent_id, team, before],
+        )?)
+    }
+
+    /// How many memories `agent_id` sees changed (saved, rewritten or ended) after `t`; all of them when `t` is None.
+    pub fn memories_changed_since(&self, agent_id: &str, team: &str, t: Option<&str>) -> Result<i64> {
+        let c = self.0.lock().unwrap();
+        let t = t.unwrap_or("");
+        Ok(c.query_row(
+            &format!("SELECT count(*) FROM memories WHERE {VISIBLE} AND version_of IS NULL AND (valid_from > ?3 OR coalesce(valid_to, '') > ?3)"),
+            params![agent_id, team, t],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Current memories whose embedding is missing or older than their text: (id, title, body, stored hash).
+    pub fn memories_to_embed(&self) -> Result<Vec<(i64, String, String, String)>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT id, title, content, embed_hash FROM memories WHERE valid_to IS NULL")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn set_memory_embedding(&self, id: i64, hash: &str, v: &[f32]) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE memories SET embedding = ?2, embed_hash = ?3 WHERE id = ?1", params![id, embedding_to_bytes(v), hash])?;
+        Ok(())
+    }
+
+    /// The embeddings of the given memories that have one.
+    pub fn memory_embeddings(&self, ids: &[i64]) -> Result<HashMap<i64, Vec<f32>>> {
+        let c = self.0.lock().unwrap();
+        let mut out = HashMap::new();
+        let mut st = c.prepare("SELECT embedding FROM memories WHERE id = ?1 AND embedding IS NOT NULL")?;
+        for id in ids {
+            if let Some(b) = st.query_row([id], |r| r.get::<_, Vec<u8>>(0)).optional()? {
+                out.insert(*id, embedding_from_bytes(&b));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The chat's words (the user's messages and the agent's replies, no tools) after `since`, oldest first, the latest
+    /// `limit` of them: what a dream reads as the run journal.
+    pub fn chat_text_since(&self, agent_id: &str, since: &str, limit: i64) -> Result<Vec<(String, String, String)>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT role, content, created_at FROM (
+                 SELECT id, role, content, created_at FROM messages
+                 WHERE agent_id = ?1 AND kind = 'text' AND created_at > ?2 AND json_extract(meta, '$.subagent') IS NULL
+                 ORDER BY id DESC LIMIT ?3
+             ) ORDER BY id",
+        )?;
+        let rows = st.query_map(params![agent_id, since, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The run's first message in the agent's chat, so a memory can link to the run it came from.
+    pub fn run_first_message(&self, agent_id: &str, run_id: &str) -> Result<Option<i64>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT min(id) FROM messages WHERE agent_id = ?1 AND run_id = ?2", params![agent_id, run_id], |r| r.get(0))?)
     }
 
     // ---- hand-offs (org.rs) ---------------------------------------------
@@ -2682,7 +3074,7 @@ impl Db {
             )
             .optional()?
             .and_then(|(kind, content)| (kind == "error").then_some(content));
-        let memories: i64 = c.query_row("SELECT count(*) FROM memories WHERE agent_id = ?1", [agent_id], |r| r.get(0))?;
+        let memories: i64 = c.query_row("SELECT count(*) FROM memories WHERE agent_id = ?1 AND valid_to IS NULL", [agent_id], |r| r.get(0))?;
         Ok(serde_json::json!({
             "runs": runs,
             "tool_calls": tool_calls,

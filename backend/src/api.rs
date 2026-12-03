@@ -424,6 +424,10 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
         grill_briefed: false,
         grill_brief: String::new(),
         memory_index: None,
+        recalled: vec![],
+        memory_flushed: false,
+        last_dream_at: None,
+        next_dream_at: None,
         role: "custom".into(),
         fresh_context: crate::db::NEW_AGENT_FRESH_CONTEXT.into(),
         delivery_ticket: None,
@@ -828,6 +832,8 @@ pub(crate) async fn resume_from(state: &AppState, id: &str, dir: std::path::Path
         a.goal = None;
         a.grill_briefed = false;
         a.memory_index = None;
+        a.recalled.clear();
+        a.memory_flushed = false;
     })?.ok_or_else(not_found)?;
     let day = s.started_at.get(..10).unwrap_or(&s.started_at);
     let m = state.db.add_message(id, None, "system", "resume", &format!("Resumed the Session from {day}."), json!({
@@ -853,8 +859,47 @@ pub async fn redraw_avatar(State(state): State<AppState>, Path(id): Path<String>
 
 // ---- memories ---------------------------------------------------------
 
-pub async fn list_memories(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
-    Ok(Json(json!(crate::org::memories(&state, &id).list_memories(&id)?)))
+#[derive(Deserialize, Default)]
+pub struct MemoryQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+}
+
+/// A memory as the Memory tab shows it: whose it is, and the chat message of the run it came from.
+fn memory_json(state: &AppState, agent_id: &str, m: &crate::db::Memory) -> Value {
+    let mut v = json!(m);
+    v["own"] = json!(m.agent_id == agent_id);
+    if m.source == "agent_run" || (m.source == "user" && !m.source_ref.is_empty()) {
+        v["source_msg"] = json!(state.db.run_first_message(&m.agent_id, &m.source_ref).ok().flatten());
+    }
+    if m.agent_id != agent_id {
+        v["by"] = json!(state.db.get_agent(&m.agent_id).ok().flatten().map(|a| a.name));
+    }
+    v
+}
+
+/// The agent's current memories (its own and its team's), oldest saved first; with `q`, the best matches for it first.
+pub async fn list_memories(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<MemoryQuery>) -> ApiResult<Value> {
+    let (db, team) = crate::memory::ctx(&state, &id);
+    let kind = Some(q.kind.as_str()).filter(|k| !k.is_empty());
+    let ms: Vec<crate::db::Memory> = if q.q.trim().is_empty() {
+        db.list_visible(&id, &team)?.into_iter().filter(|m| kind.is_none_or(|k| m.kind == k)).collect()
+    } else {
+        let text = q.q.trim().to_string();
+        let (db2, team2, id2) = (db.clone(), team.clone(), id.clone());
+        let kind2 = kind.map(String::from);
+        tokio::task::spawn_blocking(move || {
+            crate::memory::search(&db2, &id2, &team2, &crate::memory::Query { text: &text, kind: kind2.as_deref(), limit: 50, ..Default::default() })
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!(e))??
+        .into_iter()
+        .map(|h| h.m)
+        .collect()
+    };
+    Ok(Json(json!(ms.iter().map(|m| memory_json(&state, &id, m)).collect::<Vec<_>>())))
 }
 
 #[derive(Deserialize)]
@@ -864,25 +909,128 @@ pub struct NewMemory {
     content: String,
     #[serde(default)]
     tags: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    scope: String,
 }
 
+/// The user teaches the agent something: their own words, so its source is the user.
 pub async fn add_memory(State(state): State<AppState>, Path(id): Path<String>, Json(m): Json<NewMemory>) -> ApiResult<Value> {
     state.db.get_agent(&id)?.ok_or_else(not_found)?;
     let title = m.title.trim();
     if title.is_empty() || title.contains('\n') {
         return Err(bad("a memory needs a one-line title"));
     }
+    let kind = if m.kind.is_empty() { "user" } else { m.kind.as_str() };
+    if !crate::memory::TYPES.contains(&kind) {
+        return Err(bad("unknown memory type"));
+    }
+    let (db, team) = crate::memory::ctx(&state, &id);
+    if m.scope == "team" && team.is_empty() {
+        return Err(bad("this agent has no team"));
+    }
     // A memory added with only a title keeps the title as its body too.
     let content = if m.content.trim().is_empty() { title } else { m.content.trim() };
-    let mem = crate::org::memories(&state, &id).add_memory(&id, title, content, m.tags.trim())?;
-    state.emit(Event::Memory { agent_id: id });
-    Ok(Json(json!(mem)))
+    let mem = db.add_memory_with(&crate::db::Memory {
+        agent_id: id.clone(),
+        title: title.into(),
+        content: content.into(),
+        tags: m.tags.trim().into(),
+        kind: kind.into(),
+        pinned: m.pinned,
+        scope: if m.scope == "team" { "team".into() } else { "agent".into() },
+        team: if m.scope == "team" { team } else { String::new() },
+        source: "user".into(),
+        ..Default::default()
+    })?;
+    crate::memory::changed(&state, &db, &id);
+    Ok(Json(memory_json(&state, &id, &mem)))
 }
 
+/// The user edits a memory (title, body, type, pin, tags); a new text keeps the old one in its history.
+pub async fn edit_memory(State(state): State<AppState>, Path((id, mid)): Path<(String, i64)>, Json(e): Json<crate::db::MemoryEdit>) -> ApiResult<Value> {
+    if e.title.as_deref().is_some_and(|t| t.trim().is_empty() || t.contains('\n')) {
+        return Err(bad("a memory needs a one-line title"));
+    }
+    if e.content.as_deref().is_some_and(|c| c.trim().is_empty()) {
+        return Err(bad("a memory needs a body"));
+    }
+    if e.kind.as_deref().is_some_and(|k| !crate::memory::TYPES.contains(&k)) {
+        return Err(bad("unknown memory type"));
+    }
+    let e = crate::db::MemoryEdit { title: e.title.map(|t| t.trim().into()), content: e.content.map(|c| c.trim().into()), ..e };
+    let (db, team) = crate::memory::ctx(&state, &id);
+    match db.edit_memory(&id, &team, mid, &e, "edited by you")? {
+        Ok(m) => {
+            crate::memory::changed(&state, &db, &id);
+            Ok(Json(memory_json(&state, &id, &m)))
+        }
+        Err(_) => Err(not_found()),
+    }
+}
+
+/// Forgets a memory; it stays in the history, where `restore` brings it back.
 pub async fn delete_memory(State(state): State<AppState>, Path((id, mid)): Path<(String, i64)>) -> ApiResult<Value> {
-    crate::org::memories(&state, &id).delete_memory(&id, mid)?;
-    state.emit(Event::Memory { agent_id: id });
+    let (db, team) = crate::memory::ctx(&state, &id);
+    let _ = db.forget_memory(&id, &team, mid, "forgotten by you", None)?;
+    crate::memory::changed(&state, &db, &id);
     Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn restore_memory(State(state): State<AppState>, Path((id, mid)): Path<(String, i64)>) -> ApiResult<Value> {
+    let (db, team) = crate::memory::ctx(&state, &id);
+    let m = db.restore_memory(&id, &team, mid, "restored by you")?.ok_or_else(not_found)?;
+    crate::memory::changed(&state, &db, &id);
+    Ok(Json(memory_json(&state, &id, &m)))
+}
+
+pub async fn memory_history(State(state): State<AppState>, Path((id, mid)): Path<(String, i64)>) -> ApiResult<Value> {
+    let (db, team) = crate::memory::ctx(&state, &id);
+    let h = db.memory_history(&id, &team, mid)?;
+    Ok(Json(json!(h.iter().map(|m| memory_json(&state, &id, m)).collect::<Vec<_>>())))
+}
+
+/// Memories that ended as a whole: forgotten, merged into another, or contradicted.
+pub async fn ended_memories(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let (db, team) = crate::memory::ctx(&state, &id);
+    let ms = db.ended_memories(&id, &team, 200)?;
+    Ok(Json(json!(ms.iter().map(|m| memory_json(&state, &id, m)).collect::<Vec<_>>())))
+}
+
+pub async fn export_memories(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let a = state.db.get_agent(&id)?.ok_or_else(not_found)?;
+    let (db, team) = crate::memory::ctx(&state, &id);
+    Ok(Json(json!({ "markdown": crate::memory::export_markdown(&a.name, &db.list_visible(&id, &team)?) })))
+}
+
+#[derive(Deserialize)]
+pub struct ImportBody {
+    markdown: String,
+}
+
+pub async fn import_memories(State(state): State<AppState>, Path(id): Path<String>, Json(b): Json<ImportBody>) -> ApiResult<Value> {
+    state.db.get_agent(&id)?.ok_or_else(not_found)?;
+    let (db, team) = crate::memory::ctx(&state, &id);
+    let n = crate::memory::import_markdown(&db, &id, &team, &b.markdown)?;
+    crate::memory::changed(&state, &db, &id);
+    Ok(Json(json!({ "imported": n })))
+}
+
+/// Consolidates the agent's memory now, outside its schedule: for testing (the demo Loft); the web app has no button.
+pub async fn dream_now(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    state.db.get_agent(&id)?.ok_or_else(not_found)?;
+    match crate::dream::dream(&state, &id).await {
+        Ok(o) => Ok(Json(json!(o))),
+        Err(e) => Err(bad(e.to_string())),
+    }
+}
+
+/// Whether recall searches by meaning: the embedding model's state.
+pub async fn memory_status() -> Json<Value> {
+    Json(json!({ "embeddings": crate::memory::model_state() }))
 }
 
 // ---- permissions ------------------------------------------------------
