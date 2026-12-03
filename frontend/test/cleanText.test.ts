@@ -1,7 +1,7 @@
 // Run with `pnpm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { afterSafeCheck, anywayFiles, cleanProgress, statusTone, unticksAfter, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, gitCheckText, oneLine } from "../src/lib/clean.ts";
+import { afterSafeCheck, anywayFiles, cleanProgress, statusTone, unticksAfter, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, gitCheckText, oneLine, sizesAge, withSizes } from "../src/lib/clean.ts";
 
 const item = (o: Partial<{ label: string; blocked: string; opens: boolean; ticked: boolean; to_check: boolean; path: string; doubt: boolean; ignored: string[] }> = {}) => ({
   agent: "a", path: "/s/a/loft", rel: "loft", name: "loft", kind: "clone" as const, bytes: 1, changed: "", command: "rm -rf /s/a/loft",
@@ -249,4 +249,15 @@ test("Clean's one status line counts the workspaces it measures, then the git ch
   assert.equal(cleanProgress(false, 8, { done: 0, total: 1 }), "Checking git on 1 of 1 clone");
   assert.equal(cleanProgress(false, 8, { done: 5, total: 5 }), "");
   assert.equal(cleanProgress(false, 8, null), "");
+});
+
+test("the sizes' age reads how long ago, and says when old ones are measured again", () => {
+  assert.equal(sizesAge(null), "");
+  assert.equal(sizesAge({ measured_at: null, measuring: false }), "Sizes measured just now");
+  assert.equal(sizesAge({ measured_at: new Date(Date.now() - 5 * 60e3).toISOString(), measuring: true }), "Sizes measured 5m ago · measuring again…");
+});
+
+test("new sizes change only the size and last change of the rows they match", () => {
+  const items = withSizes([item({ path: "/a", label: "kept" }), item({ path: "/b" })], [{ ...item({ path: "/a", label: "other" }), bytes: 9, changed: "new" }]);
+  assert.deepEqual(items.map((i) => [i.path, i.bytes, i.changed, i.label]), [["/a", 9, "new", "kept"], ["/b", 1, "", ""]]);
 });

@@ -8,7 +8,8 @@ import { HelpHint } from "../components/HelpHint";
 import { CleanLogView } from "../components/CleanLog";
 import { errorText } from "../lib/useAction";
 import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, buildOutputDaysError, cx, daysText, fmtBytes, idleCloneDaysError, notesWarnMbError } from "../lib/format";
-import { cleanOwner } from "../lib/clean";
+import { cleanOwner, sizesAge } from "../lib/clean";
+import { usePoll } from "../hooks/usePoll";
 import { relTime } from "../lib/time";
 import { useOffered } from "../hooks/useOffered";
 
@@ -85,6 +86,8 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
     api.cleanLog().then(setLast).catch((e) => setLastErr(errorText(e)));
     api.agentDevices().then((d) => setDevices(d.devices)).catch((e) => setDevErr(errorText(e)));
   }, []);
+  // Old sizes are measured again in the background: the new ones show once done.
+  usePoll(s?.measuring ? () => api.workspaces().then(setS).catch(() => {}) : null, 3000);
   const name = (id: string) => cleanOwner(s?.agents, id);
   const low = s?.free_bytes != null && s.free_bytes < s.low_disk_bytes;
   const errors = [buildOutputDaysError(buildDays), idleCloneDaysError(cloneDays), notesWarnMbError(notesMb)];
@@ -126,7 +129,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
           error={sErr}
         />
         <div className="flex items-center gap-3 py-2.5">
-          {!s && !sErr && <span role="status" className="text-[12.5px] text-fg-3">Measuring workspaces…</span>}
+          {!sErr && <span role="status" className="text-[12.5px] text-fg-3">{s ? sizesAge(s) : "Measuring workspaces…"}</span>}
           <Link to="/settings/clean" className="btn ml-auto shrink-0">Check space</Link>
         </div>
         <div className="space-y-4 pt-2.5">

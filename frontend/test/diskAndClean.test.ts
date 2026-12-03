@@ -100,18 +100,51 @@ test("Clean shows a skeleton table and one status line, then each clone's git re
 
   await act(async () => preview.resolve({ items: [clone(1), clone(2)] }));
   await flush();
-  assert.equal(status(), "Checking git on 1 of 2 clones");
+  assert.equal(status(), "Checking git on 1 of 2 clones · Sizes measured just now");
   const checkAll = () => [...div.querySelectorAll("button")].find((b) => b.textContent === "Check git on all")!;
   assert.equal(checkAll().disabled, true, "Check git on all waits for the first round");
   assert.doesNotMatch(div.textContent!, /Checking git…/);
   assert.equal(div.querySelector(".animate-spin"), null);
 
   await act(async () => checks.get("c1")!.resolve({ state: "safe", lines: [] }));
-  assert.equal(status(), "Checking git on 2 of 2 clones");
+  assert.equal(status(), "Checking git on 2 of 2 clones · Sizes measured just now");
   assert.match(div.textContent!, /Deletable · checked/);
   await act(async () => checks.get("c2")!.resolve({ state: "unsafe", lines: ["1 commit not pushed (main)"] }));
-  assert.equal(status(), "");
+  assert.equal(status(), "Sizes measured just now", "once git is done, the line says how old the sizes are");
   assert.equal(checkAll().disabled, false);
   assert.match(div.textContent!, /1 commit not pushed \(main\)/);
+  unmount();
+});
+
+test("Clean shows old sizes at once with their age, then the new ones in the same rows, ticks and git results kept", async () => {
+  const clone = (n: number, bytes: number) => ({ agent: "a0", path: `/s/a0/c${n}`, rel: `c${n}`, name: `c${n}`, kind: "clone", bytes, changed: "", command: "", label: "", note: "", warning: "", ticked: false, blocked: "", opens: false, doubt: false, ignored: [], to_check: true });
+  const old = new Date(Date.now() - 2 * 3600e3).toISOString();
+  let measuring = true;
+  let checked = 0;
+  api.workspaces = () => Promise.resolve({ ...sizes(1), measured_at: old, measuring });
+  api.leftRunning = () => Promise.resolve({});
+  api.cleanPreview = () => Promise.resolve(measuring ? { items: [clone(1, 5e9)], measured_at: old, measuring: true } : { items: [clone(1, 2e9)], measured_at: null, measuring: false });
+  api.cleanCheck = () => (checked++, Promise.resolve({ state: "safe", lines: [] }));
+  const { default: CleanPage } = await vite.ssrLoadModule("/src/pages/Clean.tsx");
+  const { div, unmount } = await render(h(CleanPage));
+  await flush();
+  await flush();
+  const status = () => div.querySelector("h1 + [role=status]")!.textContent;
+  assert.equal(status(), "Sizes measured 2h ago · measuring again…");
+  assert.match(div.textContent!, /5.0 GB/);
+  assert.equal(checked, 1);
+  const box = div.querySelector("input[aria-label='Select Agent 0 c1']") as HTMLInputElement;
+  await act(async () => box.click());
+  assert.equal(box.checked, true);
+
+  // The background walk ends: the next poll fills in the new size.
+  measuring = false;
+  await act(async () => void (await new Promise((r) => setTimeout(r, 3100))));
+  await flush();
+  assert.match(div.textContent!, /2.0 GB/);
+  assert.doesNotMatch(div.textContent!, /5.0 GB/);
+  assert.equal(status(), "Sizes measured just now");
+  assert.equal(checked, 1, "new sizes don't check git again");
+  assert.equal((div.querySelector("input[aria-label='Select Agent 0 c1']") as HTMLInputElement).checked, true, "the tick stays");
   unmount();
 });
