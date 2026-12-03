@@ -116,7 +116,8 @@ export function sizesAge(m: MeasuredSizes | null): string {
   return `Sizes measured ${relTime(m.measured_at ?? new Date())}${m.measuring ? " · measuring again…" : ""}`;
 }
 
-/** `items` with the sizes and last changes of `fresh`, by path: the rows, their ticks and checks stay. */
+/** `items` with the sizes and last changes of `fresh`, by path: the rows, their ticks and checks stay. Display only:
+ * the server measures each ticked item again before it removes it, whatever the table showed. */
 export function withSizes(items: CleanItem[], fresh: CleanItem[]): CleanItem[] {
   const by = new Map(fresh.map((i) => [i.path, i]));
   return items.map((i) => {

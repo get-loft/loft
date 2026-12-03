@@ -67,7 +67,7 @@ use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Local};
@@ -2240,6 +2240,17 @@ struct Measured {
 static SIZES: Mutex<Option<HashMap<PathBuf, Measured>>> = Mutex::new(None);
 /// Whether a size was measured since they were last saved.
 static UNSAVED: AtomicBool = AtomicBool::new(false);
+/// Whether the saved sizes were read ([`load_sizes`]).
+static LOADED: AtomicBool = AtomicBool::new(false);
+/// How many removals [`forget`] took out of the measured sizes.
+static REMOVALS: AtomicU64 = AtomicU64::new(0);
+/// The last removals, by their number: a walk that started before one in it doesn't keep what it measured, which may
+/// count the removed folder.
+static REMOVED: Mutex<Vec<(u64, PathBuf)>> = Mutex::new(Vec::new());
+/// How many removals [`REMOVED`] keeps.
+const REMOVED_KEPT: usize = 256;
+/// One save at a time: each writes the same temporary file.
+static SAVING: Mutex<()> = Mutex::new(());
 /// Whether sizes Settings showed old are being measured again ([`remeasure`]).
 static MEASURING: AtomicBool = AtomicBool::new(false);
 /// The measured sizes, in Loft's data folder: Settings shows them at once after a restart.
@@ -2248,17 +2259,23 @@ const SIZES_FILE: &str = "sizes.json";
 const STALE_AFTER: Duration = Duration::from_secs(5 * 60);
 /// A size measured longer ago than this isn't saved.
 const KEEP_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// How deep under a measured folder its folders' sizes are kept too: one walk of agent-local-storage measures each
-/// workspace for Disk and the clones, build folders and scratch entries Clean lists.
-const KEEP_DEPTH: usize = 5;
+/// How many levels of folders under a measured folder keep their own sizes too: one walk of agent-local-storage
+/// measures each workspace for Disk and the clones, build folders and scratch entries Clean lists
+/// (`<workspace>/<clone>/frontend/node_modules`).
+const KEEP_LEVELS: usize = 4;
 /// How many of a measured folder's entries, and of each of theirs, are walked at once.
 const WALKERS: usize = 6;
 
-/// Reads the saved sizes, unless they are already in memory.
+/// Reads the saved sizes once, keeping any measured since Loft started over them.
 fn load_sizes(dir: &Path) {
+    if LOADED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let saved = saved_sizes(dir);
     let mut s = SIZES.lock().unwrap();
-    if s.is_none() {
-        *s = Some(saved_sizes(dir));
+    let s = s.get_or_insert_default();
+    for (p, m) in saved {
+        s.entry(p).or_insert(m);
     }
 }
 
@@ -2280,10 +2297,14 @@ fn save_sizes(dir: &Path) {
         .unwrap()
         .iter()
         .flatten()
-        .filter(|(p, m)| p.to_str().is_some() && m.at.elapsed().is_ok_and(|a| a < KEEP_FOR))
+        .filter(|(p, m)| p.to_str().is_some() && age(m) < KEEP_FOR)
         .map(|(p, m)| (p.to_string_lossy().into_owned(), (secs(m.at), m.bytes, secs(m.newest))))
         .collect();
-    if let Err(e) = serde_json::to_vec(&saved).map_err(std::io::Error::other).and_then(|b| std::fs::write(dir.join(SIZES_FILE), b)) {
+    // Written whole, then renamed over the old file: a save cut short or one beside it leaves a readable file.
+    let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = dir.join(format!("{SIZES_FILE}.tmp"));
+    let written = serde_json::to_vec(&saved).map_err(std::io::Error::other).and_then(|b| std::fs::write(&tmp, b)).and_then(|()| std::fs::rename(&tmp, dir.join(SIZES_FILE)));
+    if let Err(e) = written {
         tracing::warn!("sweep: can't save the sizes: {e}");
     }
 }
@@ -2374,8 +2395,8 @@ fn remeasure(state: &AppState, mut stale: Vec<PathBuf>) {
         stale.sort();
         stale.dedup();
         for p in stale {
-            let age = SIZES.lock().unwrap().as_ref().and_then(|s| s.get(&p)).map(|m| m.at.elapsed().unwrap_or_default());
-            if age.is_none_or(|a| a >= STALE_AFTER) {
+            let old = SIZES.lock().unwrap().as_ref().and_then(|s| s.get(&p)).map(age);
+            if old.is_none_or(|a| a >= STALE_AFTER) {
                 measure_now(&p);
             }
         }
@@ -2386,7 +2407,15 @@ fn remeasure(state: &AppState, mut stale: Vec<PathBuf>) {
 /// Takes `path`, just removed, and what was in it out of the measured sizes, and the `bytes` it freed off the
 /// folders it was in: a removal doesn't walk them again.
 fn forget(path: &Path, bytes: u64) {
+    let path = &key(path);
     let mut s = SIZES.lock().unwrap();
+    let n = REMOVALS.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut removed = REMOVED.lock().unwrap();
+    removed.push((n, path.clone()));
+    if removed.len() > REMOVED_KEPT {
+        removed.remove(0);
+    }
+    drop(removed);
     let Some(s) = s.as_mut() else { return };
     s.retain(|p, _| !p.starts_with(path));
     for a in path.ancestors().skip(1) {
@@ -2406,9 +2435,10 @@ pub fn size(path: &Path) -> u64 {
 /// Disk space `path` takes and its newest file's change (its own, with no files in it), measured at most once
 /// a minute, or the last measure whatever its age inside [`shown`]. Blocking.
 fn measure(path: &Path) -> (u64, SystemTime) {
+    let path = &key(path);
     let last = SIZES.lock().unwrap().get_or_insert_default().get(path).copied();
     if let Some(m) = last {
-        let age = m.at.elapsed().unwrap_or_default();
+        let age = age(&m);
         let shown = SHOWN.with_borrow_mut(|s| {
             let Some(s) = s.as_mut() else { return false };
             s.oldest = Some(s.oldest.map_or(m.at, |o| o.min(m.at)));
@@ -2425,20 +2455,49 @@ fn measure(path: &Path) -> (u64, SystemTime) {
     measure_now(path)
 }
 
-/// Walks `path` now and keeps its measure, and its folders' down to [`KEEP_DEPTH`]. Blocking.
+/// Walks `path` now and keeps its measure, and its folders' [`KEEP_LEVELS`] down, unless something was removed
+/// meanwhile. Blocking.
 fn measure_now(path: &Path) -> (u64, SystemTime) {
-    let at = SystemTime::now();
+    let path = &key(path);
+    let (at, removals) = (SystemTime::now(), REMOVALS.load(Ordering::Relaxed));
     let mut kept = vec![];
     let (n, newest) = du_keeping(path, &mut kept);
     let t = newest.or_else(|| path.symlink_metadata().ok()?.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
+    keep(path, removals, Measured { at, bytes: n, newest: t }, kept);
+    (n, t)
+}
+
+/// Keeps a walk of `path` started when [`REMOVALS`] was `removals`: `m` for it, `kept` for its folders. Not when
+/// something in it, or around it, was removed since: the walk may have counted it.
+fn keep(path: &Path, removals: u64, m: Measured, kept: Vec<(PathBuf, u64, SystemTime)>) {
     let mut s = SIZES.lock().unwrap();
+    let removed = REMOVED.lock().unwrap();
+    // More removals than it keeps came since: any of them may be one.
+    let forgotten = removed.first().is_some_and(|(n, _)| *n > removals + 1);
+    if forgotten || removed.iter().any(|(n, p)| *n > removals && (p.starts_with(path) || path.starts_with(p))) {
+        return;
+    }
+    drop(removed);
     let s = s.get_or_insert_default();
     for (p, bytes, newest) in kept {
-        s.insert(p, Measured { at, bytes, newest });
+        s.insert(p, Measured { at: m.at, bytes, newest });
     }
-    s.insert(path.to_path_buf(), Measured { at, bytes: n, newest: t });
+    s.insert(path.to_path_buf(), m);
     UNSAVED.store(true, Ordering::Relaxed);
-    (n, t)
+}
+
+/// How long ago `m` was measured; a clock set back since makes it old, not new.
+fn age(m: &Measured) -> Duration {
+    m.at.elapsed().unwrap_or(Duration::MAX)
+}
+
+/// `path` as the measured sizes know it: its folder's real path, so `/var` and `/private/var`, or a symlinked
+/// storage folder, are one. Its last part stays as it is: a symlink is measured, not followed.
+fn key(path: &Path) -> PathBuf {
+    match (path.parent().and_then(|d| d.canonical().ok()), path.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => path.canonical().unwrap_or_else(|_| path.to_path_buf()),
+    }
 }
 
 /// Hard-linked files by (device, inode): links seen, links it has, size.
@@ -2455,10 +2514,10 @@ fn du(path: &Path) -> (u64, Option<SystemTime>) {
     du_keeping(path, &mut vec![])
 }
 
-/// [`du`], with `path`'s folders down to [`KEEP_DEPTH`] in `kept` with their own measure. Its entries, and theirs,
+/// [`du`], with `path`'s folders [`KEEP_LEVELS`] down in `kept` with their own measure. Its entries, and theirs,
 /// are walked [`WALKERS`] at a time: one workspace can hold half the files.
 fn du_keeping(path: &Path, kept: &mut Vec<(PathBuf, u64, SystemTime)>) -> (u64, Option<SystemTime>) {
-    let (n, newest, links) = du_kept(path, KEEP_DEPTH, true, kept);
+    let (n, newest, links) = du_kept(path, KEEP_LEVELS + 1, true, kept);
     (n + whole(&links), newest)
 }
 
@@ -2476,7 +2535,7 @@ fn du_kept(path: &Path, depth: usize, top: bool, kept: &mut Vec<(PathBuf, u64, S
         let (n, newest, l) = du_kept(e, depth - 1, false, &mut k);
         (n, newest, l, k)
     };
-    let parts = if depth + 1 >= KEEP_DEPTH { in_parallel(&entries, walk) } else { entries.iter().map(walk).collect() };
+    let parts = if depth >= KEEP_LEVELS { in_parallel(&entries, walk) } else { entries.iter().map(walk).collect() };
     let (mut n, mut newest) = (s.bytes, None);
     for (b, t, l, k) in parts {
         (n, newest) = (n + b, newest.max(t));
@@ -2508,7 +2567,8 @@ fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec
                 })
             })
             .collect();
-        walkers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+        // A walker that panicked panics here: a measure missing its share is never kept.
+        walkers.into_iter().flat_map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
     });
     done.sort_by_key(|(i, _)| *i);
     done.into_iter().map(|(_, r)| r).collect()
@@ -4247,7 +4307,7 @@ mod tests {
         for rel in ["a", "a/loft", "a/loft/target", "a/loft/frontend/node_modules", "a/scratch/x"] {
             assert_eq!(kept(&storage.join(rel)).map(|m| m.bytes), Some(du(&storage.join(rel)).0), "{rel}");
         }
-        assert_eq!(kept(&storage.join("a/loft/frontend/node_modules/vite")), None, "deeper than KEEP_DEPTH");
+        assert_eq!(kept(&storage.join("a/loft/frontend/node_modules/vite")), None, "deeper than KEEP_LEVELS");
         assert_eq!(kept(&storage.join("a/loft/frontend/node_modules/vite/index.js")), None, "files aren't kept");
     }
 
@@ -4341,6 +4401,103 @@ mod tests {
         assert_eq!(a_back.at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs(), a.at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs());
         assert!(!back.contains_key(&storage.join("b")));
         assert!(saved_sizes(&storage).is_empty(), "no file: none");
+    }
+
+    #[test]
+    fn a_walk_that_started_before_a_removal_isnt_kept() {
+        let storage = temp();
+        file(&storage.join("a/loft/target/x"));
+        measure_now(&storage);
+        let (before, removals) = (kept(&storage.join("a")).unwrap(), REMOVALS.load(Ordering::Relaxed));
+        // The walk counted target/; the removal lands before it keeps its measure.
+        let mut walked = vec![];
+        let (n, _) = du_keeping(&storage, &mut walked);
+        let target = kept(&storage.join("a/loft/target")).unwrap().bytes;
+        fs::remove_dir_all(storage.join("a/loft/target")).unwrap();
+        forget(&storage.join("a/loft/target"), target);
+        keep(&storage, removals, Measured { at: SystemTime::now(), bytes: n, newest: SystemTime::now() }, walked);
+        assert_eq!(kept(&storage.join("a/loft/target")), None, "the removed folder doesn't come back");
+        assert_eq!(kept(&storage.join("a")).unwrap().bytes, before.bytes - target);
+
+        // A removal somewhere else doesn't drop a walk of `b`.
+        file(&storage.join("b/x"));
+        let removals = REMOVALS.load(Ordering::Relaxed);
+        let mut walked = vec![];
+        let (n, _) = du_keeping(&storage.join("b"), &mut walked);
+        forget(&storage.join("a/loft"), 0);
+        keep(&storage.join("b"), removals, Measured { at: SystemTime::now(), bytes: n, newest: SystemTime::now() }, walked);
+        assert_eq!(kept(&storage.join("b")).map(|m| m.bytes), Some(n));
+    }
+
+    #[test]
+    fn sizes_are_saved_whole_and_a_save_beside_another_leaves_a_readable_file() {
+        let (storage, data) = (temp(), temp().join("data"));
+        fs::create_dir_all(&data).unwrap();
+        for n in 0..50 {
+            file(&storage.join(format!("w{n}/x")));
+        }
+        measure_now(&storage);
+        std::thread::scope(|t| {
+            for _ in 0..8 {
+                t.spawn(|| {
+                    UNSAVED.store(true, Ordering::Relaxed);
+                    save_sizes(&data);
+                });
+            }
+        });
+        assert!(saved_sizes(&data).contains_key(&storage.join("w49")));
+        assert!(!data.join(format!("{SIZES_FILE}.tmp")).exists(), "renamed, not left beside it");
+        // Never written in place: a reader sees the old file or the new one, whole.
+        #[cfg(unix)]
+        {
+            let inode = || fs::metadata(data.join(SIZES_FILE)).unwrap().ino();
+            let before = inode();
+            UNSAVED.store(true, Ordering::Relaxed);
+            save_sizes(&data);
+            assert_ne!(inode(), before, "a new file renamed over the old one");
+        }
+    }
+
+    #[test]
+    fn the_saved_sizes_are_read_even_when_a_size_was_measured_first() {
+        let (storage, data) = (temp(), temp().join("data"));
+        fs::create_dir_all(&data).unwrap();
+        file(&storage.join("saved/x"));
+        file(&storage.join("new/x"));
+        let m = Measured { at: SystemTime::now(), bytes: 42, newest: SystemTime::now() };
+        let saved = HashMap::from([(storage.join("saved").to_string_lossy().into_owned(), (m.at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs(), 42u64, 0u64))]);
+        fs::write(data.join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
+        // As at a restart: something measures before Settings reads the file.
+        LOADED.store(false, Ordering::Relaxed);
+        let new = size(&storage.join("new"));
+        load_sizes(&data);
+        assert_eq!(kept(&storage.join("saved")).map(|m| m.bytes), Some(42));
+        assert_eq!(kept(&storage.join("new")).map(|m| m.bytes), Some(new), "what was measured since stays");
+    }
+
+    #[test]
+    fn a_walker_that_panics_fails_the_whole_walk() {
+        let n: Vec<u32> = (0..20).collect();
+        let r = std::panic::catch_unwind(|| in_parallel(&n, |&x| if x == 13 { panic!("unreadable") } else { x }));
+        assert!(r.is_err(), "no measure without that walker's share");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_through_a_symlinked_folder_is_the_same_measure_and_a_symlink_itself_isnt_followed() {
+        let storage = temp();
+        file(&storage.join("real/a/x"));
+        std::os::unix::fs::symlink(storage.join("real"), storage.join("link")).unwrap();
+        measure_now(&storage.join("real/a"));
+        assert_eq!(key(&storage.join("link/a")), storage.join("real/a"));
+        assert!(kept(&key(&storage.join("link/a"))).is_some());
+        assert_eq!(key(&storage.join("link")), storage.join("link"), "the link itself, not its target");
+    }
+
+    #[test]
+    fn a_measure_from_the_future_is_old() {
+        let later = SystemTime::now() + Duration::from_secs(3600);
+        assert_eq!(super::age(&Measured { at: later, bytes: 0, newest: later }), Duration::MAX);
     }
 
     #[test]
