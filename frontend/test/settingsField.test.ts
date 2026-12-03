@@ -13,11 +13,12 @@ for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "KeyboardEvent", 
 let vite: ViteDevServer;
 let SettingsField: any;
 let keepPin: (pin: { id: string; top: number | null } | null, scrollTop: number) => { id: string; top: number | null } | null;
+let settingsSections: (offers: object, inOrg: boolean) => (readonly [string, string])[];
 let cardInView: (ids: string[], tops: Record<string, number | undefined>, line: number, atBottom: boolean, pinned: string | null) => string;
 before(async () => {
   vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
   ({ SettingsField } = await vite.ssrLoadModule("/src/components/SettingsField.tsx"));
-  ({ cardInView, keepPin } = await vite.ssrLoadModule("/src/lib/settingsSpy.ts"));
+  ({ cardInView, keepPin, settingsSections } = await vite.ssrLoadModule("/src/lib/settingsSpy.ts"));
 });
 after(() => vite.close());
 
@@ -85,4 +86,41 @@ test("at the bottom: a click stays, scrolling by hand picks the last card, and a
   const hash = { id: "claude-login", top: null };
   assert.deepEqual(keepPin(hash, 4431), hash);
   assert.equal(cardInView(ids, tops, 96, true, keepPin(hash, 4465)?.id ?? null), "claude-login");
+});
+
+test("the side nav lists every card in page order: Preferences after General in place of the one-toggle cards, Hand-offs in an org", () => {
+  const ids = (offers: object, org: boolean) => settingsSections(offers, org).map(([id]) => id);
+  assert.deepEqual(ids({}, false), ["general", "preferences", "backups", "workspaces", "github", "spend", "shortcuts", "push", "https", "claude-login"]);
+  assert.deepEqual(ids({ herdr: true, voice: true, mac_access: true }, true), ["general", "preferences", "backups", "handoffs", "workspaces", "github", "spend", "shortcuts", "herdr", "push", "https", "voice", "claude-login", "mac-access"]);
+});
+
+test("Toggle: the label and the hint both toggle the switch, and the (?) sits outside the label", async () => {
+  const { Toggle } = await vite.ssrLoadModule("/src/components/Toggle.tsx");
+  const host = document.body.appendChild(document.createElement("div"));
+  const seen: boolean[] = [];
+  const draw = (disabled = false) => act(() => createRoot(host).render(createElement(Toggle, { on: false, onChange: (v: boolean) => seen.push(v), label: "Quiet hours", hint: "No wake-ups at night.", help: "The long version.", disabled })));
+  draw();
+  const sw = host.querySelector("[role=switch]") as HTMLButtonElement;
+  const [label, hint] = [...host.querySelectorAll("label")];
+  assert.equal(label.htmlFor, sw.id);
+  assert.equal(hint.htmlFor, sw.id);
+  assert.equal(sw.getAttribute("aria-labelledby"), label.id, "the switch is named by the label alone");
+  assert.equal(sw.getAttribute("aria-describedby"), hint.id);
+  click(label);
+  click(hint);
+  assert.deepEqual(seen, [true, true]);
+  assert.equal(host.querySelector("label button"), null);
+  assert.equal(host.querySelector("button[aria-label='More about Quiet hours']")?.closest("label"), null);
+});
+
+test("Toggle: disabled while its value loads, a click does nothing", async () => {
+  const { Toggle } = await vite.ssrLoadModule("/src/components/Toggle.tsx");
+  const host = document.body.appendChild(document.createElement("div"));
+  const seen: boolean[] = [];
+  act(() => createRoot(host).render(createElement(Toggle, { on: false, onChange: (v: boolean) => seen.push(v), label: "Lead", disabled: true })));
+  const sw = host.querySelector("[role=switch]") as HTMLButtonElement;
+  assert.equal(sw.disabled, true);
+  click(sw);
+  click(host.querySelector("label")!);
+  assert.deepEqual(seen, []);
 });

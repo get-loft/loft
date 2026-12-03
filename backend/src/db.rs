@@ -70,6 +70,13 @@ pub struct Delivery {
     /// While stalled: the brake that held the Lead's resume back (shown in Needs you), empty when none did.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub brake: String,
+    /// Loft's own resumes of the last day after a restart (RFC 3339), for its brakes: a `restart` stall soon
+    /// after one, or past the hour's or the day's count, stays stalled for the user, so a crash loop doesn't resume forever.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_resumes: Vec<String>,
+    /// While stalled: a `restart` stall Loft resumes itself at start-up, so it's not pushed and the Lead isn't told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
     /// When Loft marked its spec PR ready, or set a plan kept in Loft to ready (RFC 3339): the Delivery done
     /// item and the planner's wake, once. Empty before.
     #[serde(default)]
@@ -202,13 +209,14 @@ pub struct Design {
 }
 
 impl Delivery {
-    /// Ticket #n of the record.
+    /// Ticket #n: on GitHub, the one in the spec's own repo (a ticket in another repo can have the same number).
     pub fn ticket(&self, n: i64) -> Option<&DeliveryTicket> {
-        self.tickets.iter().find(|t| t.number == n)
+        self.tickets.iter().find(|t| t.number == n && (self.local || t.repo.is_empty()))
     }
 
     pub fn ticket_mut(&mut self, n: i64) -> Option<&mut DeliveryTicket> {
-        self.tickets.iter_mut().find(|t| t.number == n)
+        let local = self.local;
+        self.tickets.iter_mut().find(|t| t.number == n && (local || t.repo.is_empty()))
     }
 
     /// The state its step is in: a stalled or paused one's is the state it goes back to.
@@ -225,6 +233,7 @@ impl Delivery {
         self.stalled_on.clear();
         self.stall_ask = None;
         self.brake.clear();
+        self.quiet = false;
     }
 
     /// Ticket #n's step went ahead (its call came, or it moved to another Dev): a stall goes only when no
@@ -359,6 +368,8 @@ pub struct DeliveryTicket {
     pub id: String,
     /// In a plan kept in Loft in a folder of several repos: the repo inside the project folder it changes, its
     /// subfolder (`api`). Its spec branch is made and merged there. Empty: the project folder itself.
+    /// On GitHub: the ticket's own `owner/repo` when it isn't the spec's (a sub-issue in another repo), which the
+    /// Delivery never hands out ("elsewhere"). Empty: the spec's repo.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub repo: String,
     /// Why an "elsewhere" ticket is skipped: "is labelled in-progress" or "has its own open PR #12".
@@ -2015,6 +2026,8 @@ impl Db {
                 stall_ask: None,
                 lead_resumes: vec![],
                 brake: String::new(),
+                auto_resumes: vec![],
+                quiet: false,
                 done_at: String::new(),
                 ready_retry: has(&retry),
                 tickets,

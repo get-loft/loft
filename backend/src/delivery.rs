@@ -69,6 +69,8 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
             stall_ask: None,
             lead_resumes: vec![],
             brake: String::new(),
+            auto_resumes: vec![],
+            quiet: false,
             done_at: String::new(),
             ready_retry: false,
             tickets: vec![],
@@ -402,7 +404,7 @@ fn stall_for(state: &AppState, d: &Delivery, reason: &str, resets_at: Option<Dat
     if d.state == "stalled" && crate::db::ci_stall(reason) && !crate::db::ci_stall(&d.stall_reason) {
         tracing::info!("delivery {}#{}: stalled ({reason})", d.repo, d.spec);
         let d = update(state, &d.repo, d.spec, |d| {
-            (d.stall_reason, d.stalled_at) = (reason.into(), crate::db::now());
+            (d.stall_reason, d.stalled_at, d.quiet) = (reason.into(), crate::db::now(), false);
             d.stall_resets_at = resets_at.map(|t| t.to_rfc3339()).unwrap_or_default();
             let new: Vec<i64> = tickets.iter().copied().filter(|n| !d.stalled_on.contains(n)).collect();
             d.stalled_on.extend(new);
@@ -413,14 +415,22 @@ fn stall_for(state: &AppState, d: &Delivery, reason: &str, resets_at: Option<Dat
     // Already stalled: another ticket's step joins the ones that stall it.
     if d.state == "stalled" && !tickets.is_empty() {
         let new: Vec<i64> = tickets.iter().copied().filter(|n| !d.stalled_on.contains(n)).collect();
+        let was_quiet = d.quiet;
         let d = update(state, &d.repo, d.spec, |d| {
             d.stalled_on.extend(&new);
             if ask.is_some() {
                 d.stall_ask = ask;
             }
+            // Joining a quiet restart stall: Loft won't resume it now, so it's a new Needs you item, pushed, and
+            // the Lead told even with no new ticket.
+            if d.quiet {
+                (d.quiet, d.stalled_at) = (false, crate::db::now());
+            }
         })?;
         if !new.is_empty() {
             tell_lead(state, &d, &new, who);
+        } else if was_quiet {
+            tell_lead(state, &d, &d.stalled_on, who);
         }
         return Some(d);
     }
@@ -430,15 +440,19 @@ fn stall_for(state: &AppState, d: &Delivery, reason: &str, resets_at: Option<Dat
         return None;
     }
     tracing::info!("delivery {}#{}: stalled ({reason})", d.repo, d.spec);
-    let d = update(state, &d.repo, d.spec, |d| {
-        d.resume_to = std::mem::replace(&mut d.state, "stalled".into());
-        (d.stall_reason, d.stalled_at) = (reason.into(), crate::db::now());
-        d.stall_resets_at = resets_at.map(|t| t.to_rfc3339()).unwrap_or_default();
-        d.stalled_on = tickets.clone();
-        d.stall_ask = ask;
-    })?;
+    let d = update(state, &d.repo, d.spec, |d| mark_stalled(d, reason, resets_at, tickets.clone(), ask))?;
     tell_lead(state, &d, &tickets, who);
     Some(d)
+}
+
+/// Stalls `d` for `reason`, remembering the state to go back to.
+fn mark_stalled(d: &mut Delivery, reason: &str, resets_at: Option<DateTime<Utc>>, tickets: Vec<i64>, ask: Option<crate::db::StallAsk>) {
+    d.resume_to = std::mem::replace(&mut d.state, "stalled".into());
+    (d.stall_reason, d.stalled_at) = (reason.into(), crate::db::now());
+    d.stall_resets_at = resets_at.map(|t| t.to_rfc3339()).unwrap_or_default();
+    d.stalled_on = tickets;
+    d.stall_ask = ask;
+    d.quiet = false;
 }
 
 /// A needs-action wake to the team's Lead that `d` stalled, naming the tickets and why: it can't resume it (only
@@ -475,22 +489,156 @@ pub(crate) fn stalled_item_id(d: &Delivery) -> String {
 /// At start-up, before any run: runs and their queues live only in memory, so no agent is still working on
 /// any Delivery's step. Each Delivery with a ticket being built or in review, or in its final review or
 /// fixes, stalls: its run was lost to the restart. A final review that passed and only waits on the ready
-/// retry doesn't. Its Needs you item is news, so it's pushed even though the pusher's first look takes
-/// what's already waiting as old.
-pub fn stall_lost_runs(state: &AppState) {
-    for s in ["running", "final_review", "final_fixes"] {
+/// retry doesn't. The lost run is Loft's doing, so the stall is quiet (no Needs you push, no Lead wake) and
+/// the Deliveries returned are for [`resume_after_restart`] once agents can run. So is a quiet stall the last
+/// start didn't get to resume (Loft exited first). One the brakes hold back ([`auto_resume_brake`]) stalls as
+/// any other: its Needs you item is news, so it's pushed even though the pusher's first look takes what's
+/// already waiting as old.
+pub fn stall_lost_runs(state: &AppState) -> Vec<(String, i64)> {
+    let now = Utc::now();
+    let mut quiet = vec![];
+    // The quiet stalls left by the last start first, so the ones made here aren't read again.
+    for s in ["stalled", "running", "final_review", "final_fixes"] {
         for d in state.db.deliveries_in_state(s).unwrap_or_default() {
             let lost = match s {
                 // Or the Lead's wake: it has tickets to hand out, and nothing is in flight to wake it later.
                 "running" => d.tickets.iter().any(lost_run) || waits_on_lead(state, &d),
                 // A final review that passed only waits on Loft's ready retry, which survives the restart.
                 "final_review" => !d.ready_retry,
+                "stalled" => quiet_restart(&d),
                 _ => true,
             };
-            if lost
-                && let Some(d) = stall(state, &d, "restart", d.tickets.iter().filter(|t| lost_run(t)).map(|t| t.number).collect(), None, None)
-            {
+            if !lost {
+                continue;
+            }
+            let brake = auto_resume_brake(&d, now);
+            if let Some(why) = &brake {
+                tracing::info!("delivery {}#{}: not resumed after the restart: {why}", d.repo, d.spec);
+            }
+            if s == "stalled" {
+                match brake {
+                    // Its 30 minutes to go loud ([`QUIET_RESTART_MINUTES`]) count from this start.
+                    None => {
+                        update(state, &d.repo, d.spec, |d| d.stalled_at = crate::db::now());
+                        quiet.push((d.repo, d.spec))
+                    }
+                    Some(_) => announce(state, &d.repo, d.spec),
+                }
+                continue;
+            }
+            let tickets: Vec<i64> = d.tickets.iter().filter(|t| lost_run(t)).map(|t| t.number).collect();
+            if brake.is_none() {
+                tracing::info!("delivery {}#{}: stalled (restart), resuming it once agents can run", d.repo, d.spec);
+                let quietly = |d: &mut Delivery| {
+                    mark_stalled(d, "restart", None, tickets, None);
+                    d.quiet = true;
+                };
+                if let Some(d) = update(state, &d.repo, d.spec, quietly) {
+                    quiet.push((d.repo, d.spec));
+                }
+            } else if let Some(d) = stall(state, &d, "restart", tickets, None, None) {
                 state.rt.lock().unwrap().news_at_start.insert(stalled_item_id(&d));
+            }
+        }
+    }
+    quiet
+}
+
+/// Whether `d` is still the quiet `restart` stall [`stall_lost_runs`] made: nothing joined or replaced it, and
+/// nobody resumed or paused it since.
+fn quiet_restart(d: &Delivery) -> bool {
+    d.state == "stalled" && d.quiet && d.stall_reason == "restart" && d.stall_ask.is_none()
+}
+
+/// How long a quiet restart stall may wait on GitHub (unreachable since the start) before it goes loud.
+const QUIET_RESTART_MINUTES: i64 = 30;
+
+/// Loft's automatic resumes after a restart allowed in an hour and in a day, as the Lead's defaults (ADR 0006).
+const AUTO_RESUMES_PER_HOUR: usize = 2;
+const AUTO_RESUMES_PER_DAY: usize = 6;
+
+/// Why Loft doesn't resume `d` on its own after a restart at `now`, or None when it may: it (or the Lead, for a
+/// restart) resumed it within `REPEAT_STALL_MINUTES`, so resuming loops, or its resumes of the hour or the day are used up.
+fn auto_resume_brake(d: &Delivery, now: DateTime<Utc>) -> Option<String> {
+    let age = |s: &str| DateTime::parse_from_rfc3339(s).ok().map(|t| now - t.with_timezone(&Utc));
+    let lead = d.lead_resumes.iter().filter(|r| r.reason == "restart").map(|r| r.at.as_str());
+    if d.auto_resumes.iter().map(String::as_str).chain(lead).filter_map(age).any(|a| a <= chrono::Duration::minutes(REPEAT_STALL_MINUTES)) {
+        return Some(format!("it was resumed after a restart less than {REPEAT_STALL_MINUTES} minutes ago"));
+    }
+    let ages: Vec<chrono::Duration> = d.auto_resumes.iter().filter_map(|t| age(t)).collect();
+    if ages.iter().filter(|a| **a < chrono::Duration::hours(1)).count() >= AUTO_RESUMES_PER_HOUR {
+        return Some(format!("Loft already resumed it {AUTO_RESUMES_PER_HOUR} times in the last hour"));
+    }
+    (ages.iter().filter(|a| **a < chrono::Duration::days(1)).count() >= AUTO_RESUMES_PER_DAY).then(|| format!("Loft already resumed it {AUTO_RESUMES_PER_DAY} times in the last day"))
+}
+
+/// A quiet stall Loft won't resume becomes a stall as any other: a new Needs you item, pushed, and the Lead told.
+fn announce(state: &AppState, repo: &str, spec: i64) {
+    let loud = |d: &mut Delivery| {
+        if d.state == "stalled" {
+            (d.quiet, d.stalled_at) = (false, crate::db::now());
+        }
+    };
+    let Some(d) = update(state, repo, spec, loud).filter(|d| d.state == "stalled") else { return };
+    state.rt.lock().unwrap().news_at_start.insert(stalled_item_id(&d));
+    tell_lead(state, &d, &d.stalled_on, None);
+}
+
+/// Resumes the Deliveries [`stall_lost_runs`] stalled quietly, as the user's Resume does, with a line in the
+/// spec thread. Only one still in that stall, checked under the repo's publish lock: the server and the pollers
+/// already run, so the user may have resumed or paused it, a CI stall replaced it or a question joined it. The
+/// resume is counted before it starts, so a crash during it still counts. One Loft can't resume, even in part
+/// (a second ticket's reviewer is gone), stalls as any other. One whose first look at GitHub fails (Loft started
+/// before the network was up, or a 5xx) stays quiet and uncounted, nothing woken: the Delivery poll tries it again
+/// each tick, and after [`QUIET_RESTART_MINUTES`] it's announced instead. A lasting GitHub error (a 401, a 404) is
+/// announced at once.
+pub async fn resume_after_restart(state: &AppState, stalled: Vec<(String, i64)>) {
+    for (repo, spec) in stalled {
+        let _held = state.publish_locks.of(&repo).lock_owned().await;
+        let Some(d) = state.db.get_delivery(&repo, spec).ok().flatten().filter(quiet_restart) else { continue };
+        if let Err(e) = reconcile(state, &d).await {
+            let since = DateTime::parse_from_rfc3339(&d.stalled_at).map_or(chrono::Duration::zero(), |t| Utc::now() - t.with_timezone(&Utc));
+            if crate::github::is_lasting(&e) || since >= chrono::Duration::minutes(QUIET_RESTART_MINUTES) {
+                tracing::warn!("delivery {repo}#{spec}: not resumed after the restart: {e}");
+                announce(state, &repo, spec);
+            } else {
+                tracing::warn!("delivery {repo}#{spec}: not resumed after the restart yet, the Delivery poll tries again: {e}");
+            }
+            continue;
+        }
+        // Read again: a stall may have joined (without the publish lock) while GitHub answered.
+        let Some(_) = state.db.get_delivery(&repo, spec).ok().flatten().filter(quiet_restart) else { continue };
+        let now = Utc::now();
+        let kept = |t: &&String| DateTime::parse_from_rfc3339(t).is_ok_and(|t| now - t.with_timezone(&Utc) < chrono::Duration::days(1));
+        let Some(d) = update(state, &repo, spec, |d| d.auto_resumes = d.auto_resumes.iter().filter(kept).cloned().chain([now.to_rfc3339()]).collect()) else { continue };
+        match resume_held(state, &repo, spec, d).await {
+            Ok(line) => {
+                tracing::info!("delivery {repo}#{spec}: {line}");
+                if let Some(t) = state.db.get_delivery(&repo, spec).ok().flatten().and_then(|d| delivery_task(state, &d)) {
+                    let at = now.with_timezone(&chrono::Local).format("%b %-d, %H:%M");
+                    crate::tasks::log_status(state, &t, "loft", &format!("Resumed by Loft at {at}: its run was lost when Loft restarted."));
+                }
+            }
+            Err(e) => {
+                tracing::warn!("delivery {repo}#{spec}: couldn't resume it after the restart: {e}");
+                match state.db.get_delivery(&repo, spec).ok().flatten() {
+                    // Refused, nothing resumed: the attempt doesn't count against the brakes. Announced once: a
+                    // loud stall isn't read again by the next start, so it isn't pushed again until it changes.
+                    Some(d) if d.state == "stalled" => {
+                        update(state, &repo, spec, |d| {
+                            d.auto_resumes.pop();
+                        });
+                        announce(state, &repo, spec);
+                    }
+                    // Resumed in part: the tickets still waiting on a run stall it again.
+                    Some(d) => {
+                        let tickets: Vec<i64> = d.tickets.iter().filter(|t| lost_run(t)).map(|t| t.number).collect();
+                        if let Some(d) = stall(state, &d, "restart", tickets, None, None) {
+                            state.rt.lock().unwrap().news_at_start.insert(stalled_item_id(&d));
+                        }
+                    }
+                    None => {}
+                }
             }
         }
     }
@@ -521,7 +669,7 @@ pub fn record_ticket(state: &AppState, repo: &str, spec: i64, number: i64, title
 /// blocker that is a ticket of this same Delivery counts as one of its own.
 pub fn record_ticket_waiting(state: &AppState, repo: &str, spec: i64, number: i64, title: &str, mut blocked_by: Vec<i64>, waiting_on: Vec<String>) {
     update(state, repo, spec, |d| {
-        if d.tickets.iter().any(|t| t.number == number) {
+        if d.ticket(number).is_some() {
             return;
         }
         let mut waiting = vec![];
@@ -583,8 +731,10 @@ pub(crate) fn parse_blocker(s: &str) -> Option<(&str, i64)> {
 /// that is busy it is left for [`retry`] (waiting for it could deadlock two repos on each other).
 pub async fn blocker_closed(state: &AppState, repo: &str, n: i64, held: &str) {
     let blocker = blocker_name(repo, n);
+    let is_it = |t: &DeliveryTicket| t.state != "closed" && t.repo.eq_ignore_ascii_case(repo) && t.number == n;
     for d in state.db.all_deliveries().unwrap_or_default() {
-        if !d.tickets.iter().any(|t| t.waiting_on.iter().any(|w| w.eq_ignore_ascii_case(&blocker))) {
+        let elsewhere = !d.local && d.tickets.iter().any(is_it);
+        if !elsewhere && !d.tickets.iter().any(|t| t.waiting_on.iter().any(|w| w.eq_ignore_ascii_case(&blocker))) {
             continue;
         }
         let _lock = if d.repo.eq_ignore_ascii_case(held) {
@@ -595,7 +745,23 @@ pub async fn blocker_closed(state: &AppState, repo: &str, n: i64, held: &str) {
                 Err(_) => continue,
             }
         };
-        let Some(d) = update(state, &d.repo, d.spec, |d| d.tickets.iter_mut().for_each(|t| t.waiting_on.retain(|w| !w.eq_ignore_ascii_case(&blocker)))) else { continue };
+        let Some(d) = update(state, &d.repo, d.spec, |d| {
+            for t in &mut d.tickets {
+                t.waiting_on.retain(|w| !w.eq_ignore_ascii_case(&blocker));
+                if elsewhere && is_it(t) {
+                    t.state = "closed".into();
+                }
+            }
+        }) else {
+            continue;
+        };
+        if elsewhere && d.state == "running" {
+            match crate::planning::after_tickets(state, &d).await {
+                Ok(Some(line)) => tracing::info!("delivery {}#{}: {blocker} closed.{}", d.repo, d.spec, line.trim_end()),
+                Ok(None) => {}
+                Err(e) => tracing::warn!("delivery {}#{}: {blocker} closed, but {e}", d.repo, d.spec),
+            }
+        }
         if let Some(lead) = lead_of(state, &d)
             && d.state == "running"
             && none_working(&d)
@@ -614,9 +780,11 @@ pub async fn blocker_closed(state: &AppState, repo: &str, n: i64, held: &str) {
 async fn clear_closed_blockers(state: &AppState, repo: &str) {
     let mut open: Vec<String> = vec![];
     for d in state.db.deliveries(repo, true).unwrap_or_default() {
-        for w in d.tickets.iter().filter(|t| t.state != "closed").flat_map(|t| &t.waiting_on) {
-            if !open.iter().any(|o| o.eq_ignore_ascii_case(w)) {
-                open.push(w.clone());
+        // A ticket in another repo is read like a blocker: it's done once its issue closes.
+        let elsewhere = d.tickets.iter().filter(|t| !d.local && !t.repo.is_empty() && t.state != "closed").map(|t| blocker_name(&t.repo, t.number));
+        for w in d.tickets.iter().filter(|t| t.state != "closed").flat_map(|t| t.waiting_on.iter().cloned()).chain(elsewhere) {
+            if !open.iter().any(|o| o.eq_ignore_ascii_case(&w)) {
+                open.push(w);
             }
         }
     }
@@ -657,12 +825,25 @@ async fn clear_closed_blockers(state: &AppState, repo: &str) {
     }
 }
 
-/// Stalls each running Delivery of `repo` with a ticket waiting on `blocker`, which Loft can't read any more.
+/// Stalls each running Delivery of `repo` with a ticket waiting on `blocker`, which Loft can't read any more. A
+/// ticket in another repo that is `blocker` itself says so, and stalls the Delivery once nothing else is left to
+/// build: Loft can't tell when it closes.
 fn stall_on_lost_blocker(state: &AppState, repo: &str, blocker: &str) {
     for d in state.db.deliveries(repo, true).unwrap_or_default() {
         let waiting: Vec<i64> = d.tickets.iter().filter(|t| t.state != "closed" && t.waiting_on.iter().any(|w| w.eq_ignore_ascii_case(blocker))).map(|t| t.number).collect();
         if !waiting.is_empty() {
             stall(state, &d, "blocker_gone", waiting, None, None);
+            continue;
+        }
+        let Some((r, n)) = parse_blocker(blocker) else { continue };
+        let lost = |t: &DeliveryTicket| t.state == "elsewhere" && t.number == n && t.repo.eq_ignore_ascii_case(r);
+        if d.local || !d.tickets.iter().any(lost) {
+            continue;
+        }
+        let why = format!("{} Loft can't read it now (deleted, or no access), so it can't tell when it closes: restore its access, or take it off the spec.", elsewhere_in(r, n, &d.repo));
+        let Some(d) = update(state, &d.repo, d.spec, |d| d.tickets.iter_mut().filter(|t| lost(t)).for_each(|t| t.skipped = why.clone())) else { continue };
+        if d.state == "running" && d.tickets.iter().all(|t| matches!(t.state.as_str(), "closed" | "elsewhere")) {
+            stall(state, &d, "elsewhere_gone", vec![], None, None);
         }
     }
 }
@@ -684,7 +865,7 @@ pub fn wait_loop(state: &AppState, ticket: (&str, i64), blocker: (&str, i64)) ->
         }
         seen.push((r.clone(), n));
         for d in all.iter().filter(|d| d.repo.eq_ignore_ascii_case(&r)) {
-            for t in d.tickets.iter().filter(|t| t.number == n && t.state != "closed") {
+            for t in d.ticket(n).into_iter().filter(|t| t.state != "closed") {
                 let outside = t.waiting_on.iter().filter_map(|w| parse_blocker(w)).map(|(r, n)| (r.to_lowercase(), n));
                 let inside = t.blocked_by.iter().map(|b| (r.clone(), *b));
                 for next in outside.chain(inside) {
@@ -708,7 +889,7 @@ fn open_blockers(d: &Delivery, t: &DeliveryTicket) -> Vec<String> {
 
 /// The Delivery that ticket #number on `repo` belongs to.
 pub fn of_ticket(state: &AppState, repo: &str, number: i64) -> Option<Delivery> {
-    state.db.deliveries(repo, false).ok()?.into_iter().find(|d| d.tickets.iter().any(|t| t.number == number))
+    state.db.deliveries(repo, false).ok()?.into_iter().find(|d| d.ticket(number).is_some())
 }
 
 /// Notes on its Delivery that ticket #number closed. The Delivery as it is now, if the ticket has one.
@@ -740,7 +921,7 @@ fn sweep_ended(state: &AppState, d: &Delivery, n: i64) {
 
 /// The next ticket to build: the first open one whose blockers are all closed.
 pub(crate) fn next_ticket(d: &Delivery) -> Option<&DeliveryTicket> {
-    let closed = |n: &i64| d.tickets.iter().any(|t| t.number == *n && t.state == "closed");
+    let closed = |n: &i64| d.ticket(*n).is_some_and(|t| t.state == "closed");
     d.tickets.iter().find(|t| t.state == "open" && t.waiting_on.is_empty() && t.blocked_by.iter().all(closed))
 }
 
@@ -767,7 +948,7 @@ fn waits_on_lead(state: &AppState, d: &Delivery) -> bool {
 
 /// The tickets ready to hand out: open, with every blocker closed, and nobody on them.
 pub(crate) fn ready_tickets(d: &Delivery) -> Vec<&DeliveryTicket> {
-    let closed = |n: &i64| d.tickets.iter().any(|t| t.number == *n && t.state == "closed");
+    let closed = |n: &i64| d.ticket(*n).is_some_and(|t| t.state == "closed");
     d.tickets.iter().filter(|t| t.state == "open" && t.agent.is_empty() && t.waiting_on.is_empty() && t.blocked_by.iter().all(closed)).collect()
 }
 
@@ -821,7 +1002,8 @@ fn ticket_ref(d: &Delivery, t: &DeliveryTicket) -> String {
     if d.local {
         format!("\"{}\" (Loft issue {})", t.title, t.id)
     } else {
-        format!("#{n} \"{}\" (https://github.com/{}/issues/{n})", t.title, d.repo, n = t.number)
+        let repo = if t.repo.is_empty() { &d.repo } else { &t.repo };
+        format!("{} \"{}\" (https://github.com/{repo}/issues/{n})", tag(d, t), t.title, n = t.number)
     }
 }
 
@@ -832,7 +1014,13 @@ fn ticket_arg(d: &Delivery, t: &DeliveryTicket) -> String {
 
 /// How a reply names a ticket: "#7", or its title in quotes.
 fn tag(d: &Delivery, t: &DeliveryTicket) -> String {
-    if d.local { format!("\"{}\"", t.title) } else { format!("#{}", t.number) }
+    if d.local {
+        format!("\"{}\"", t.title)
+    } else if !t.repo.is_empty() {
+        blocker_name(&t.repo, t.number)
+    } else {
+        format!("#{}", t.number)
+    }
 }
 
 /// The commit trailer naming a ticket: `Refs #7`, or `Refs <its Loft issue id>`.
@@ -934,6 +1122,7 @@ fn stall_why_fixed(reason: &str) -> &'static str {
         "restart" => "its run was lost when Loft restarted",
         "wait_gone" => "a ticket waited on an issue or agent that is gone (deleted, or Loft can no longer read it): tell its Dev what to do, then Resume",
         "blocker_gone" => "a ticket waits on an issue in another spec or repo that is gone or that Loft can no longer read: restore access to it, then Resume",
+        "elsewhere_gone" => "a ticket in another repo is gone or Loft can no longer read it, so Loft can't tell when it closes: restore access to it, or take it off the spec, then Resume",
         "ci_missing" => "its submitted commits aren't on its branch on GitHub, so Loft can't follow its CI: push them, then Resume",
         "billing" => "GitHub Actions is blocked by billing (a failed payment or the spending limit): fix it on GitHub, then Resume, and Loft re-runs the failed jobs",
         "infra" => "its CI failed twice for GitHub's infrastructure, not the code: check GitHub Actions, then Resume, and Loft re-runs the failed jobs",
@@ -1201,6 +1390,7 @@ fn lead_brief(state: &AppState, d: &Delivery, why: &str) -> String {
             let state = match t.state.as_str() {
                 "open" if !blockers.is_empty() => format!("blocked by {}", blockers.join(", ")),
                 "open" => "ready, nobody on it".to_string(),
+                "elsewhere" if !t.repo.is_empty() => t.skipped.clone(),
                 "elsewhere" => "built elsewhere".to_string(),
                 s if !t.agent.is_empty() && s != "closed" => format!("{s}, with {}", name(&t.agent)),
                 s => s.to_string(),
@@ -1248,7 +1438,7 @@ async fn assign(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     // The Delivery of any of the Lead's projects (not only its main one) that has the ticket.
     let want = number_of(&args["ticket"]).ok_or("ticket is required: the ticket's GitHub issue number or its Loft issue id")?;
     let has = |d: &Delivery| d.tickets.iter().any(|t| match &want {
-        TicketNumber::GitHub(n) => !d.local && t.number == *n,
+        TicketNumber::GitHub(n) => !d.local && t.number == *n && t.repo.is_empty(),
         TicketNumber::Loft(id) => d.local && t.id == *id,
     });
     let mut found: Vec<Delivery> = state.db.all_deliveries().map_err(|e| e.to_string())?.into_iter().filter(|d| (me.project.trim() == d.project.trim() || me.has_project(&d.project)) && has(d)).collect();
@@ -3384,6 +3574,9 @@ pub async fn ci_poller(state: AppState) {
 /// One tick of `ci_poller`.
 pub(crate) async fn follow_all(state: &AppState) {
     wake_closed_waits(state).await;
+    // The quiet restart stalls GitHub kept from resuming at start-up.
+    let quiet = state.db.deliveries_in_state("stalled").unwrap_or_default().into_iter().filter(quiet_restart).map(|d| (d.repo, d.spec)).collect();
+    resume_after_restart(state, quiet).await;
     for d in state.db.deliveries_in_state("running").unwrap_or_default() {
         if d.local || !d.tickets.iter().any(waits_for_ci) {
             continue;
@@ -3489,7 +3682,7 @@ fn not_resumable(d: &Delivery) -> String {
 /// or Loft issues done or cancelled in a plan kept in Loft) are marked closed. The Delivery as it is now,
 /// and those tickets. The caller holds the repo's publish lock.
 async fn reconcile(state: &AppState, d: &Delivery) -> Result<(Delivery, Vec<i64>), String> {
-    let open: Vec<i64> = d.tickets.iter().filter(|t| t.state != "closed").map(|t| t.number).collect();
+    let open: Vec<i64> = d.tickets.iter().filter(|t| t.state != "closed" && (d.local || t.repo.is_empty())).map(|t| t.number).collect();
     let mut closed = vec![];
     if open.is_empty() {
         return Ok((d.clone(), closed));
@@ -3509,7 +3702,9 @@ async fn reconcile(state: &AppState, d: &Delivery) -> Result<(Delivery, Vec<i64>
         }
     } else {
         let subs = crate::github::get(state, &format!("/repos/{}/issues/{}/sub_issues?per_page=100", d.repo, d.spec)).await.map_err(|e| format!("couldn't read spec #{}'s tickets on GitHub: {e}", d.spec))?;
-        closed = subs.as_array().into_iter().flatten().filter(|x| x["state"] == "closed").filter_map(|x| x["number"].as_i64()).filter(|n| open.contains(n)).collect();
+        // A sub-issue in another repo closes through the blocker poll ([`clear_closed_blockers`]).
+        let own = |x: &&Value| crate::planning::repo_of(x, &d.repo).eq_ignore_ascii_case(&d.repo);
+        closed = subs.as_array().into_iter().flatten().filter(own).filter(|x| x["state"] == "closed").filter_map(|x| x["number"].as_i64()).filter(|n| open.contains(n)).collect();
     }
     if closed.is_empty() {
         return Ok((d.clone(), closed));
@@ -3772,6 +3967,11 @@ async fn resume_needs_human(state: &AppState, d: Delivery) -> Result<String, Str
 pub async fn resume(state: &AppState, repo: &str, spec: i64) -> Result<String, String> {
     let _held = state.publish_locks.of(repo).lock_owned().await;
     let d = state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.ok_or_else(|| format!("Spec #{spec} on {repo} has no Delivery."))?;
+    resume_held(state, repo, spec, d).await
+}
+
+/// [`resume`] of `d`, read under the repo's publish lock, which the caller holds.
+async fn resume_held(state: &AppState, repo: &str, spec: i64, d: Delivery) -> Result<String, String> {
     if d.state == "stalled" && crate::db::ci_stall(&d.stall_reason) {
         return resume_ci(state, d).await;
     }
@@ -4190,9 +4390,11 @@ async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64
         if !subs.iter().any(|x| x["state"] == "open") {
             return Err(bad(format!("Spec #{spec} has no open sub-issue on GitHub, so there is no ticket to deliver.")));
         }
-        let numbers: Vec<i64> = subs.iter().filter_map(|x| x["number"].as_i64()).collect();
+        // A sub-issue keeps its own repo: one in another repo is never built here (see `elsewhere_in`).
+        let other = |x: &Value| Some(crate::planning::repo_of(x, repo)).filter(|r| !r.eq_ignore_ascii_case(repo));
+        let numbers: Vec<i64> = subs.iter().filter(|x| other(x).is_none()).filter_map(|x| x["number"].as_i64()).collect();
         let mut blockers = std::collections::HashMap::new();
-        for x in subs.iter().filter(|x| x["issue_dependencies_summary"]["blocked_by"].as_i64().or(x["issue_dependencies_summary"]["total_blocked_by"].as_i64()).unwrap_or(0) > 0) {
+        for x in subs.iter().filter(|x| other(x).is_none()).filter(|x| x["issue_dependencies_summary"]["blocked_by"].as_i64().or(x["issue_dependencies_summary"]["total_blocked_by"].as_i64()).unwrap_or(0) > 0) {
             let n = x["number"].as_i64().unwrap_or_default();
             let v = read(format!("/issues/{n}/dependencies/blocked_by?per_page=100")).await?;
             let all = v.as_array().cloned().unwrap_or_default();
@@ -4232,8 +4434,11 @@ async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64
             }
             for x in &subs {
                 let n = x["number"].as_i64().unwrap_or_default();
+                let elsewhere = other(x).unwrap_or_default();
                 let skipped = if x["state"] != "open" {
                     None
+                } else if !elsewhere.is_empty() {
+                    Some(elsewhere_in(&elsewhere, n, repo))
                 } else if x["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("in-progress"))) {
                     Some("is labelled in-progress".to_string())
                 } else {
@@ -4244,19 +4449,20 @@ async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64
                     (Some(_), _) => "elsewhere",
                     (None, _) => "open",
                 };
-                let (blocked_by, waiting_on) = blockers.remove(&n).unwrap_or_default();
+                // Read for the spec repo's tickets only: another repo's ticket with the same number has none here.
+                let (blocked_by, waiting_on) = if elsewhere.is_empty() { blockers.remove(&n).unwrap_or_default() } else { Default::default() };
                 let title = x["title"].as_str().unwrap_or_default().to_string();
                 let ui = x["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("ui")));
-                match d.ticket_mut(n) {
+                match d.tickets.iter_mut().find(|k| k.number == n && k.repo.eq_ignore_ascii_case(&elsewhere)) {
                     Some(k) => {
                         (k.title, k.blocked_by, k.waiting_on, k.state, k.skipped) = (title, blocked_by, waiting_on, state.into(), skipped.unwrap_or_default());
                         k.ui |= ui;
                     }
-                    None => d.tickets.push(DeliveryTicket { skipped: skipped.unwrap_or_default(), waiting_on, ui, ..DeliveryTicket::new(n, title, blocked_by, state) }),
+                    None => d.tickets.push(DeliveryTicket { skipped: skipped.unwrap_or_default(), waiting_on, ui, repo: elsewhere, ..DeliveryTicket::new(n, title, blocked_by, state) }),
                 }
             }
             // A ticket taken off the spec on GitHub isn't the Delivery's any more.
-            d.tickets.retain(|k| numbers.contains(&k.number));
+            d.tickets.retain(|k| subs.iter().any(|x| x["number"].as_i64() == Some(k.number) && other(x).unwrap_or_default().eq_ignore_ascii_case(&k.repo)));
         });
         if state.db.get_delivery(repo, spec)?.is_some_and(|d| d.pr.is_none()) {
             crate::planning::branch_and_pr(state, repo, spec, &title, "spec", None).await.map_err(|e| bad(format!("The Delivery didn't start: {e}.")))?;
@@ -4268,6 +4474,12 @@ async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64
     v["duplicate"] = json!(s.already);
     v["ticket"] = json!(s.ticket);
     Ok(Json(v))
+}
+
+/// Why ticket #n of `other`, a sub-issue of a spec in `repo`, is never handed out: the Delivery builds and
+/// checks its tickets in the spec's repo only. It counts as done once its issue closes.
+fn elsewhere_in(other: &str, n: i64, repo: &str) -> String {
+    format!("{} is in {other}, not the spec's repo {repo}: a Delivery builds tickets in its spec's repo only. Build it with its own PR there, or move it, then close it.", blocker_name(other, n))
 }
 
 /// Whether a PR body closes issue #n with a GitHub closing keyword: "Closes #n", "fixes: #n" and so on.
@@ -4394,7 +4606,7 @@ fn waits_on(state: &AppState, d: &Delivery) -> Vec<Value> {
     let others = state.db.all_deliveries().unwrap_or_default();
     all.iter()
         .map(|w| {
-            let of = parse_blocker(w).and_then(|(repo, n)| others.iter().find(|o| o.repo.eq_ignore_ascii_case(repo) && o.tickets.iter().any(|t| t.number == n)));
+            let of = parse_blocker(w).and_then(|(repo, n)| others.iter().find(|o| o.repo.eq_ignore_ascii_case(repo) && o.ticket(n).is_some()));
             // `issue_id`: the spec's Loft issue, to start its Delivery from here.
             let issue = of.and_then(|o| state.db.task_of_issue(&o.repo, o.spec).ok().flatten());
             json!({ "blocker": w, "delivery": of.map(|o| json!({ "repo": o.repo, "spec": o.spec, "started": o.state != "planned", "issue_id": issue.map(|t| t.id.clone()) })) })
@@ -4504,7 +4716,7 @@ pub async fn start_from_card(State(state): State<AppState>, Path((id, mid)): Pat
     }
     let s = start(&state, repo, spec, &id).await.map_err(bad)?;
     if s.ticket > 0 || s.agent.role == "lead" {
-        let title = state.db.get_delivery(repo, spec)?.and_then(|d| d.tickets.into_iter().find(|t| t.number == s.ticket)).map(|t| t.title).unwrap_or_default();
+        let title = state.db.get_delivery(repo, spec)?.and_then(|d| d.ticket(s.ticket).map(|t| t.title.clone())).unwrap_or_default();
         let started = json!({ "ticket": s.ticket, "title": title, "agent_id": s.agent.id, "agent_name": s.agent.name, "at": crate::db::now() });
         if card["started"].is_null() {
             state.db.mark_delivery_started(&id, mid, entry, &started)?;

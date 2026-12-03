@@ -1,7 +1,10 @@
 import type { GrillSession } from "./api";
 
-/** The full-screen interview of an agent's open grill, at its own URL. */
-export const interviewPath = (agentId: string) => `/agents/${agentId}/interview`;
+/** The full-screen interview of an agent's open grill: a modal over its chat, kept in the URL. */
+export const interviewPath = (agentId: string) => `/agents/${agentId}?interview=1`;
+
+/** Whether the chat's URL opens the interview modal. */
+export const interviewOpen = (search: string) => new URLSearchParams(search).get("interview") === "1";
 
 /** What the full-screen interview shows: the open round's questions, a wait for the next one, or no interview. */
 export function interviewShows(s: GrillSession | null): "round" | "waiting" | "none" {

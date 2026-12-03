@@ -433,6 +433,11 @@ mod tests {
     }
 
     #[test]
+    fn lofts_own_design_md_passes() {
+        assert_eq!(check(include_str!("../../DESIGN.md")), Ok(()));
+    }
+
+    #[test]
     fn each_mistake_is_refused_with_its_line() {
         let refused = |text: &str| check(text).unwrap_err();
         assert_eq!(refused("# Daylight\n---\nname: x\n---\n"), "line 1: the file must open with its YAML front matter, a line of exactly `---`");
