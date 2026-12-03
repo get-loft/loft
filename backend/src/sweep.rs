@@ -244,6 +244,9 @@ pub struct Log {
     #[serde(default)]
     pub title: String,
     pub running: bool,
+    /// When it finished; None while it runs, and in a log saved before this.
+    #[serde(default)]
+    pub ended_at: Option<DateTime<Local>>,
     pub lines: Vec<Line>,
     pub skipped: Vec<Skip>,
     pub freed_bytes: u64,
@@ -651,6 +654,7 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
             show(&st, &log);
         }
         log.running = false;
+        log.ended_at = Some(Local::now());
         log.title = done;
         show(&st, &log);
         save(&st, &log);
@@ -756,6 +760,7 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
             show(&log);
         }
         log.running = false;
+        log.ended_at = Some(Local::now());
         log.title = what.into();
         show(&log);
         if !what.is_empty() {
@@ -775,7 +780,7 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
 /// clean in progress.
 pub async fn record(state: &AppState, what: &'static str, lines: Vec<Line>) {
     let _one = RUNNING.lock().await;
-    let mut log = Log { at: Some(Local::now()), what: what.into(), title: what.into(), ..Default::default() };
+    let mut log = Log { at: Some(Local::now()), ended_at: Some(Local::now()), what: what.into(), title: what.into(), ..Default::default() };
     for l in lines {
         log.push(l);
     }
@@ -2936,6 +2941,7 @@ mod tests {
         assert_eq!((l.what.as_str(), l.title.as_str()), ("Clean all", "Cleaned all agents"));
         let l = run(&st, Some("Daily sweep"), None, false).await;
         assert_eq!(l.title, "Daily sweep");
+        assert!(l.ended_at.is_some_and(|e| Some(e) >= l.at), "{:?}", (l.at, l.ended_at));
         // A log saved before titles still reads.
         let old: Log = serde_json::from_str(r#"{"at":null,"what":"Clean","running":false,"lines":[],"skipped":[],"freed_bytes":0,"removed":0,"failed":0}"#).unwrap();
         assert!(old.title.is_empty());

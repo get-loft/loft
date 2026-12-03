@@ -673,6 +673,8 @@ export type CleanLog = {
   /** "Cleaning Loft Tester…" while running, then "Cleaned Loft Tester"; empty in an older log. */
   title?: string;
   running: boolean;
+  /** When it finished; missing while it runs and from older Loft versions. */
+  ended_at?: string | null;
   /** `done` is what was done when it isn't a removal, like "Shut down" a Simulator device (`rel` is its name). */
   lines: { agent: string; path: string; rel: string; bytes: number; error: string | null; command: string; done?: string }[];
   skipped: CleanSkip[];
