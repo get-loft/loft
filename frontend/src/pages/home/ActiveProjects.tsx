@@ -2,10 +2,11 @@ import { useMemo, type CSSProperties } from "react";
 import { Link } from "react-router";
 import { FolderGit2 } from "lucide-react";
 import { cx } from "../../lib/format";
+import { relTimeShort } from "../../lib/time";
 import { useRepos, reposList } from "../../hooks/lists";
 import { useGithubInfo } from "../../hooks/useGithubInfo";
 import { useNow } from "../../lib/useNow";
-import { activeProjects, ago, projectHref, type ActiveProject } from "../../lib/projectPage";
+import { activeProjects, projectHref, type ActiveProject } from "../../lib/projectPage";
 import type { DeliverySummary } from "../../lib/specViews";
 
 /** The columns every row shares: name, Deliveries, PRs, local changes, last activity, the ›. Phones drop the PRs and
@@ -80,7 +81,7 @@ function Row({ p, now, style }: { p: ActiveProject; now: number; style: CSSPrope
         <span className={cx(FACT, p.changes > 0 ? "text-warn" : "text-good")}>
           {p.changes > 0 ? `~${p.changes} modified` : "clean"}
         </span>
-        <span className="whitespace-nowrap text-right font-mono text-[11.5px] tabular-nums text-fg-3 max-sm:text-[11px]">{p.at ? ago(p.at, now) : "—"}</span>
+        <span className="whitespace-nowrap text-right font-mono text-[11.5px] tabular-nums text-fg-3 max-sm:text-[11px]">{p.at ? relTimeShort(p.at, now) : "—"}</span>
         <span aria-hidden className="-translate-x-1 text-fg-3 opacity-0 max-sm:hidden transition duration-200 group-hover:translate-x-0 group-hover:text-accent group-hover:opacity-100">›</span>
       </Link>
     </li>

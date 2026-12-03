@@ -76,17 +76,6 @@ export function initial(name: string): string {
   return (name.trim().match(/\p{L}|\p{N}/u)?.[0] ?? "?").toUpperCase();
 }
 
-/** "12m", "3h", "5d": how long ago, short, for dense rows. Times are epoch seconds. */
-export function ago(ts: number, now = Date.now()): string {
-  const s = Math.max(0, Math.round(now / 1000 - ts));
-  if (s < 60) return "now";
-  if (s < 3600) return `${Math.round(s / 60)}m`;
-  if (s < 86400) return `${Math.round(s / 3600)}h`;
-  if (s < 86400 * 30) return `${Math.round(s / 86400)}d`;
-  if (s < 86400 * 365) return `${Math.round(s / (86400 * 30))}mo`;
-  return `${Math.round(s / (86400 * 365))}y`;
-}
-
 /** "December" for `2026-12`: the month an Actions minutes panel covers. */
 export function monthOnly(month: string): string {
   const [y, m] = month.split("-").map(Number);

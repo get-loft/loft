@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { activeProjects, ago, byContributor, initial, monthOnly, projectDeliveries, projectHref, projectSettingsHref, resetDay, codeParts, shortPath } from "../src/lib/projectPage.ts";
+import { activeProjects, byContributor, initial, monthOnly, projectDeliveries, projectHref, projectSettingsHref, resetDay, codeParts, shortPath } from "../src/lib/projectPage.ts";
 import type { DeliverySummary } from "../src/lib/specViews.ts";
 import type { GithubInfo, Repo, Task } from "../src/lib/api.ts";
 
@@ -92,11 +92,8 @@ test("a contributor's commits match by login when both have one, else by name", 
   assert.ok(!byContributor({ author: "Kenji" }, { name: "Mara", login: null }));
 });
 
-test("initials, short ages and the month name", () => {
+test("initials and the month name", () => {
   assert.deepEqual([initial("rosa-lima"), initial("  émile"), initial("_x"), initial("")], ["R", "É", "X", "?"]);
-  const now = Date.UTC(2026, 11, 3, 12);
-  const s = now / 1000;
-  assert.deepEqual([ago(s - 10, now), ago(s - 40 * 60, now), ago(s - 3 * 3600, now), ago(s - 5 * 86400, now), ago(s - 60 * 86400, now)], ["now", "40m", "3h", "5d", "2mo"]);
   assert.equal(monthOnly("2026-12"), "December");
   assert.equal(monthOnly("bad"), "bad");
 });

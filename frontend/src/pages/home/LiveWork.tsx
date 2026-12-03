@@ -4,12 +4,13 @@ import { Activity } from "lucide-react";
 import { api, type Agent } from "../../lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "../../lib/events";
 import { cx } from "../../lib/format";
+import { relTimeShort } from "../../lib/time";
 import { useAgents } from "../../hooks/lists";
 import { useNow } from "../../lib/useNow";
 import { useAction } from "../../lib/useAction";
 import { loadError } from "../../lib/forYou";
 import { barSegments, firstSentence, type Segment } from "../../lib/deliveryState";
-import { progress, since, stepText, swapped, type LiveDelivery, type LiveWork as Work } from "../../lib/liveWork";
+import { progress, stepText, swapped, type LiveDelivery, type LiveWork as Work } from "../../lib/liveWork";
 import { DeliveryButtons } from "../TaskActions";
 import { DeliveryLine } from "../../components/DeliveryLine";
 import { ErrorLine } from "../../components/Callout";
@@ -172,7 +173,7 @@ function DeliveryRow({ d: from, agentById, now }: { d: LiveDelivery; agentById: 
                   {s.ticket !== null && <span className="text-fg-3">on </span>}
                   <span className="text-fg-2">{stepText(s)}</span>
                 </span>
-                <span className="ml-auto shrink-0 pl-2 font-mono text-[11px] text-fg-3 tabular-nums">{since(s.since, now)}</span>
+                <span className="ml-auto shrink-0 pl-2 font-mono text-[11px] text-fg-3 tabular-nums">{relTimeShort(s.since, now)}</span>
               </li>
             );
           })}
@@ -245,7 +246,7 @@ function Others({ work, agentById, now }: { work: Work; agentById: Map<string, A
                       <span className="min-w-0 truncate text-fg-2">{what}</span>
                     </>
                   )}
-                  <span className="ml-auto shrink-0 pl-2 font-mono text-[11px] text-fg-3 tabular-nums">{since(o.since, now)}</span>
+                  <span className="ml-auto shrink-0 pl-2 font-mono text-[11px] text-fg-3 tabular-nums">{relTimeShort(o.since, now)}</span>
                 </li>
               );
             })}

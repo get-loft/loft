@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { progress, since, stepText, swapped, type LiveDelivery } from "../src/lib/liveWork.ts";
+import { progress, stepText, swapped, type LiveDelivery } from "../src/lib/liveWork.ts";
 
 const ticket = (number: number, state: string) => ({ number, title: `T${number}`, state, skipped: "" });
 
@@ -20,17 +20,6 @@ test("a step names its ticket, or what it does without one", () => {
   assert.equal(stepText({ ticket: 604, title: "Filter chips", what: null }), "#604 Filter chips");
   assert.equal(stepText({ ticket: 604, title: null, what: null }), "#604");
   assert.equal(stepText({ ticket: null, title: null, what: "the final review" }), "the final review");
-});
-
-test("since is short and empty when unknown", () => {
-  const now = Date.parse("2026-12-03T10:00:00Z");
-  assert.equal(since("2026-12-03T09:59:30Z", now), "now");
-  assert.equal(since("2026-12-03T09:18:00Z", now), "42m");
-  assert.equal(since("2026-12-03T07:00:00Z", now), "3h");
-  assert.equal(since("2026-12-01T09:00:00Z", now), "2d");
-  assert.equal(since(null, now), "");
-  assert.equal(since("not a date", now), "");
-  assert.equal(since("2026-12-03T10:05:00Z", now), "now", "clock skew reads as now");
 });
 
 test("Pause swaps the row to Paused with nobody on it; Resume back to running", () => {

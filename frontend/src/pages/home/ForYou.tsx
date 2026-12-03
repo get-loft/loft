@@ -4,7 +4,7 @@ import { Check, Send } from "lucide-react";
 import { api } from "../../lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "../../lib/events";
 import { cx } from "../../lib/format";
-import { ago } from "../../lib/projectPage";
+import { relTimeShort } from "../../lib/time";
 import { useAction } from "../../lib/useAction";
 import { answerBody, idsChanged, type NeedsYouAction, type NeedsYouItem, type NeedsYouList, type Place } from "../../lib/needsYou";
 import { doneText, forYou, loadError, mustRead, rowActions, rowText, type Tone } from "../../lib/forYou";
@@ -199,7 +199,7 @@ function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: To
               {text.title}
             </Go>
             <div className="mt-0.5 truncate font-mono text-[11px] text-fg-3">
-              {[...text.meta, ago(Date.parse(item.created_at) / 1000)].join(" · ")}
+              {[...text.meta, relTimeShort(item.created_at)].join(" · ")}
             </div>
             {what && <Approving text={what} all={all} onClamped={setClamped} />}
           </div>

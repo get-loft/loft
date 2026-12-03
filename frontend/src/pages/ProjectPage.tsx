@@ -4,6 +4,7 @@ import { ArrowUpRight, Globe, Lock } from "lucide-react";
 import { api, type Commit, type Contributor, type GithubInfo, type GithubItem, type ProjectActions, type Repo } from "../lib/api";
 import { cx, fmtNum } from "../lib/format";
 import { errorText } from "../lib/useAction";
+import { relTimeShort } from "../lib/time";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { useRepos, useTasks } from "../hooks/lists";
 import { useGithubInfo } from "../hooks/useGithubInfo";
@@ -13,7 +14,7 @@ import { Meter } from "../components/Meter";
 import { DeliveryLine } from "../components/DeliveryLine";
 import { GithubUser } from "../components/GithubUser";
 import { StatusChips, sum } from "../components/ProjectCard";
-import { ago, byContributor, initial, monthOnly, projectDeliveries, projectHref, projectSettingsHref, resetDay, codeParts, shortPath } from "../lib/projectPage";
+import { byContributor, initial, monthOnly, projectDeliveries, projectHref, projectSettingsHref, resetDay, codeParts, shortPath } from "../lib/projectPage";
 import { percentText, usagePercent, usageTone } from "../lib/includedUsage";
 import { ProjectSettings } from "./ProjectSettings";
 
@@ -264,7 +265,7 @@ function Overview({ r, github }: { r: Repo; github: ReturnType<typeof useGithubI
                       <Person name={c.name} login={c.login} size={26} />
                     </span>
                     <span className="min-w-0 flex-1 truncate text-[13.5px] group-hover:text-accent">{c.login ?? c.name}</span>
-                    <span className="font-mono text-[11px] text-fg-3 tabular-nums" title={new Date(c.last * 1000).toLocaleString()}>{ago(c.last)}</span>
+                    <span className="font-mono text-[11px] text-fg-3 tabular-nums" title={new Date(c.last * 1000).toLocaleString()}>{relTimeShort(c.last)}</span>
                     <span className="w-10 text-right font-mono text-[11px] text-fg-2 tabular-nums">{c.commits}</span>
                   </div>
                 ))}
@@ -382,7 +383,7 @@ function GithubRow({ item: p }: { item: GithubItem }) {
         <div className="mt-0.5 flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-fg-3">
           <GithubUser login={p.author} size={14} title={p.author} />
           <span>·</span>
-          <span className="shrink-0">{ago(Date.parse(p.updated_at) / 1000)}</span>
+          <span className="shrink-0">{relTimeShort(p.updated_at)}</span>
         </div>
       </div>
     </a>
@@ -397,7 +398,7 @@ function CommitRow({ c, lit }: { c: Commit; lit: boolean | null }) {
       <div className="min-w-0 flex-1">
         <div className={cx("truncate text-[13.5px] group-hover:text-accent", lit && "text-accent")}>{c.subject}</div>
         <div className="mt-0.5 truncate font-mono text-[11px] text-fg-3">
-          {c.login ?? c.author} · {c.hash.slice(0, 7)} · {ago(c.timestamp)}
+          {c.login ?? c.author} · {c.hash.slice(0, 7)} · {relTimeShort(c.timestamp)}
         </div>
       </div>
     </div>

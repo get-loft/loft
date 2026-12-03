@@ -34,17 +34,6 @@ export function stepText(s: Pick<LiveStep, "ticket" | "title" | "what">): string
   return s.title ? `#${s.ticket} ${s.title}` : `#${s.ticket}`;
 }
 
-/** "now", "12m", "3h", "2d": how long since `at` (RFC 3339), short, for dense rows; "" when unknown. */
-export function since(at: string | null | undefined, now = Date.now()): string {
-  const t = at ? Date.parse(at) : NaN;
-  if (Number.isNaN(t)) return "";
-  const s = Math.max(0, Math.round((now - t) / 1000));
-  if (s < 60) return "now";
-  if (s < 3600) return `${Math.floor(s / 60)}m`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h`;
-  return `${Math.floor(s / 86400)}d`;
-}
-
 const PAUSED_LINE = { tone: "paused", text: "Paused: Loft sends no wakes until you resume it." };
 
 /** The row right after Pause or Resume, before the server answers: Paused, with nobody on it, or back to running. */
