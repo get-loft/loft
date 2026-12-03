@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api } from "../../lib/api";
 import { cx } from "../../lib/format";
 import { loadError } from "../../lib/forYou";
 import { comparedLabel, sparkIndex, sparkPoints, weekKpis, weekStartLabel, weekTip, type Kpi, type WeekStats } from "../../lib/weekStats";
 import { useCountUp } from "../../hooks/useCountUp";
+import { useWidth } from "../../hooks/useWidth";
 import { Tip } from "../../components/Charts";
+import { StatCharts } from "./StatCharts";
 
 const SPARK_H = 34;
 
-/** The Home's Stats tab (`/stats`): this calendar week so far against last week up to the same moment. */
+/** The Home's Stats tab (`/stats`): this calendar week so far against last week up to the same moment, then the charts.
+ *  When the numbers can't load, the KPIs' error stands for the whole tab. */
 export function Stats() {
   const [data, setData] = useState<WeekStats | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -23,6 +26,7 @@ export function Stats() {
   return (
     <div className="space-y-6">
       <WeekKpis data={data} err={err} onRetry={load} />
+      {!(err && !data) && <StatCharts data={data} />}
     </div>
   );
 }
@@ -103,19 +107,9 @@ function TileSkeleton({ last }: { last: boolean }) {
 
 /** 12 weeks in `{colors.seq-3}`, drawn left to right, this week's dot in the accent; hovering shows a week's value. */
 function Sparkline({ values, starts, fmt, delay, label }: { values: number[]; starts: string[]; fmt: (n: number) => string; delay: number; label: string }) {
-  const box = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(0);
+  const { ref: box, width } = useWidth<HTMLDivElement>();
   const [hover, setHover] = useState<number | null>(null);
   const [marker, setMarker] = useState<SVGCircleElement | null>(null);
-  useLayoutEffect(() => {
-    const el = box.current;
-    if (!el) return;
-    const measure = () => setWidth(el.clientWidth);
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
   // 3px in from each side, so the end dots aren't cut.
   const pts = sparkPoints(values, Math.max(0, width - 6), SPARK_H).map(([x, y]) => [x + 3, y] as const);
   const end = pts[pts.length - 1];

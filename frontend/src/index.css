@@ -40,6 +40,14 @@
   --color-series-user: #78a326;
   --color-series-auto: #8c7cf0;
 
+  /* three or more series (projects, agents), in this fixed order; the sixth and later fold into other */
+  --color-chart-1: #b8e05a;
+  --color-chart-2: #4da3ff;
+  --color-chart-3: #ff8a5c;
+  --color-chart-4: #2ec4a6;
+  --color-chart-5: #a78bfa;
+  --color-chart-other: #4a4d54;
+
   --animate-pulse-soft: pulse-soft 2s ease-in-out infinite;
   --animate-rise: rise 0.5s cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
   --animate-star: star 2.4s ease-in-out infinite;
@@ -106,6 +114,22 @@
   stroke-dasharray: 1;
   stroke-dashoffset: 0;
   animation: spark-draw 0.6s cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
+}
+/* A chart's bars grow from the baseline (each column sets its own delay). */
+@keyframes bar-grow {
+  from { transform: scaleY(0); }
+}
+.bar-grow {
+  transform-box: fill-box;
+  transform-origin: bottom;
+  animation: bar-grow 0.5s cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
+}
+/* A 100% share bar opens from the left, without squashing its rounded ends. */
+@keyframes open-left {
+  from { clip-path: inset(0 100% 0 0); }
+}
+.open-left {
+  animation: open-left 0.6s cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
 }
 /* A Delivery's progress bar fills from the left, segment by segment (each segment sets its own delay). */
 @keyframes seg-fill {

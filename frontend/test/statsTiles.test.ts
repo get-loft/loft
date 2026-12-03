@@ -65,3 +65,16 @@ test("some GitHub repos read: PRs and tickets say their numbers are incomplete",
   assert.deepEqual(t[2], ["Tickets closed", "19", "22 last week · incomplete: octo/gone: GitHub answered 404"]);
   assert.deepEqual(t[3], ["Agent runs", "342", "288 last week"]);
 });
+
+test("charts with no numbers say so, each on its own line (#598)", async () => {
+  stats = week(1, []);
+  const div = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(div);
+  act(() => root.render(h(Stats as any)));
+  await act(() => new Promise((r) => setTimeout(r, 50)));
+  const text = div.textContent ?? "";
+  for (const line of ["No commits this week.", "No commits in the last 9 weeks.", "No commits in the last 7 days.", "No agent runs in the last 9 weeks."]) {
+    assert.ok(text.includes(line), line);
+  }
+  act(() => root.unmount());
+});
