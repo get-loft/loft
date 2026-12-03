@@ -218,6 +218,7 @@ function MemoryRow({ agent, m }: { agent: Agent; m: Memory }) {
   const [history, setHistory] = useState<Memory[] | null>(null);
   const [showHistory, setShowHistory] = useState(false);
   const act = useAction();
+  const forget = useAction();
   const untrusted = UNTRUSTED.has(m.source);
   // A reloaded memory (a new version) has a new history.
   useEffect(() => { if (showHistory) api.memoryHistory(agent.id, m.id).then(setHistory).catch(() => setHistory([])); }, [showHistory, agent.id, m.id, m.updated_at]);
@@ -260,13 +261,13 @@ function MemoryRow({ agent, m }: { agent: Agent; m: Memory }) {
             <span>#{m.id}</span>
             <span>{relTime(m.updated_at ?? m.created_at)}</span>
             {m.tags && m.tags.split(",").map((t) => <span key={t} className="chip py-0 text-[10px]">{t.trim()}</span>)}
-            <span className={cx("ml-auto flex items-center gap-2 transition group-hover:opacity-100 focus-within:opacity-100", open || act.busy || act.error ? "opacity-100" : "opacity-0")}>
+            <span className={cx("ml-auto flex items-center gap-2 transition group-hover:opacity-100 focus-within:opacity-100", open || act.busy || act.error || forget.busy || forget.error ? "opacity-100" : "opacity-0")}>
               <Tip name={m.pinned ? "Unpin" : untrusted ? "Unverified: can't be pinned" : "Pin: always in its prompt"}>
                 <ActionButton
                   variant="bare"
                   className="hover:text-fg disabled:opacity-40"
                   icon={m.pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
-                  disabled={act.busy || (untrusted && !m.pinned)}
+                  disabled={act.busy || forget.busy || (untrusted && !m.pinned)}
                   onClick={() => act.run(() => api.editMemory(agent.id, m.id, { pinned: !m.pinned }))}
                   aria-label={m.pinned ? "Unpin" : "Pin"}
                 />
@@ -282,14 +283,15 @@ function MemoryRow({ agent, m }: { agent: Agent; m: Memory }) {
                   variant="bare"
                   className="hover:text-bad"
                   icon={<Trash2 className="size-3.5" />}
-                  pending={act.busy}
-                  onClick={() => act.run(() => api.deleteMemory(agent.id, m.id))}
-                  aria-label={act.busy ? "Working…" : "Forget"}
+                  pending={forget.busy}
+                  disabled={act.busy}
+                  onClick={() => forget.run(() => api.deleteMemory(agent.id, m.id))}
+                  aria-label={forget.busy ? "Forgetting…" : "Forget"}
                 />
               </Tip>
             </span>
           </div>
-          <ErrorLine error={act.error} className="mt-1.5 pl-5" />
+          <ErrorLine error={act.error ?? forget.error} className="mt-1.5 pl-5" />
           {showHistory && (
             <div className="mt-2 space-y-1.5 border-l border-line pl-3 ml-5">
               {!history && <div className="skeleton h-8 rounded-lg" />}
