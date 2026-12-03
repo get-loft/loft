@@ -2347,11 +2347,11 @@ fn load_sizes(dir: &Path) {
 }
 
 /// The sizes saved in `dir`; none when the file is missing or unreadable. A row measured in the future, or with a
-/// time past what `SystemTime` holds, is left out: it would pass for a measure taken in a sweep. So is one past what
-/// a date holds, with a day to spare for the local time Clean shows the newest file's change in.
+/// time past what `SystemTime` holds, is left out: it would pass for a measure taken in a sweep. So is one past
+/// the year 9999: Clean shows the newest file's change as a local date, and Windows' `SystemTime` ends in 30828.
 fn saved_sizes(dir: &Path) -> HashMap<PathBuf, Measured> {
-    let last = DateTime::<chrono::Utc>::MAX_UTC.timestamp() - 86_400;
-    let time = |secs: u64| i64::try_from(secs).is_ok_and(|s| s <= last).then(|| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+    const LAST: u64 = 253_402_300_799;
+    let time = |secs: u64| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs)).filter(|_| secs <= LAST);
     let now = SystemTime::now();
     let saved: HashMap<PathBuf, (u64, u64, u64)> = std::fs::read(dir.join(SIZES_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     saved
@@ -4685,7 +4685,7 @@ mod tests {
     fn saved_sizes_leave_out_a_row_from_the_future_or_past_what_a_time_holds() {
         let data = temp();
         let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
-        let saved = HashMap::from([("/now", (secs, 1u64, 0u64)), ("/ahead", (secs + 3600, 1, 0)), ("/huge", (u64::MAX, 1, 0)), ("/huge-newest", (secs, 1, u64::MAX)), ("/past-a-date", (secs, 1, 10u64.pow(13))), ("/last-utc-second", (secs, 1, 8_210_266_876_799))]);
+        let saved = HashMap::from([("/now", (secs, 1u64, 0u64)), ("/ahead", (secs + 3600, 1, 0)), ("/huge", (u64::MAX, 1, 0)), ("/huge-newest", (secs, 1, u64::MAX)), ("/past-a-date", (secs, 1, 10u64.pow(13))), ("/last-utc-second", (secs, 1, 8_210_266_876_799)), ("/past-windows", (secs, 1, 10u64.pow(12)))]);
         fs::write(data.join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
         let read = saved_sizes(&data);
         assert_eq!(read.keys().collect::<Vec<_>>(), [Path::new("/now")], "no panic, and only the row measured by now");
