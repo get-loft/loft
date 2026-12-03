@@ -12624,4 +12624,128 @@ pub(crate) mod tests {
         assert_eq!(grill_ui(&st, &lead, "#41", "c3").await.unwrap_err().1, refusal);
         assert!(crate::grill::active(&st, &d.id).is_none());
     }
+
+    // ---- Deliveries end with their PR (#603) ----
+
+    /// A Delivery of spec #spec on `slug` in `state`, its PR #pr, with one ticket #spec+1 built by `dev`.
+    fn on_pr(st: &AppState, slug: &str, spec: i64, state: &str, pr: Option<i64>, dev: &Agent) -> crate::db::Delivery {
+        let mut d: crate::db::Delivery = serde_json::from_value(json!({ "repo": slug, "spec": spec, "project": "ended-prs", "state": state, "created_at": "2026-12-01T10:00:00+00:00" })).unwrap();
+        d.pr = pr;
+        d.tickets = vec![crate::db::DeliveryTicket { agent: dev.id.clone(), ..crate::db::DeliveryTicket::new(spec + 1, "T", vec![], "started") }];
+        if state == "stalled" || state == "paused" {
+            d.resume_to = "running".into();
+        }
+        if state == "stalled" {
+            (d.stall_reason, d.stalled_at, d.stalled_on) = ("no_call".into(), crate::db::now(), vec![spec + 1]);
+        }
+        st.db.save_delivery(&d).unwrap();
+        d
+    }
+
+    /// Loft's card of PR #n on `slug`, as the PR poller last read it.
+    fn card(st: &AppState, slug: &str, n: i64, state: &str) {
+        let p = crate::db::PullRequest { id: uuid::Uuid::new_v4().to_string(), slug: slug.into(), number: n, state: state.into(), checked_at: Some(crate::db::now()), created_at: crate::db::now(), ..Default::default() };
+        st.db.save_pull_request(&p).unwrap();
+    }
+
+    async fn live_specs(st: &AppState) -> Vec<i64> {
+        let v = crate::delivery::live_route(axum::extract::State(st.clone())).await.unwrap().0;
+        let mut specs: Vec<i64> = v["deliveries"].as_array().unwrap().iter().map(|d| d["spec"].as_i64().unwrap()).collect();
+        specs.sort();
+        specs
+    }
+
+    /// The CI poller's tick settles every Delivery not ended whose PR its card says merged or closed, in any state: it
+    /// leaves Live work and Needs you, nobody is woken, GitHub isn't read for it, and nothing resumes it after. One with
+    /// its PR open, no PR, done and waiting on the merge, or of a plan kept in Loft stays as it is.
+    #[tokio::test]
+    async fn a_delivery_whose_pr_merged_or_closed_settles_on_the_next_tick_in_any_state() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ended-prs";
+        let lead = busy(&st, "Lofty", "ended-prs", "lead");
+        let dev = busy(&st, "Builder", "ended-prs", "dev");
+        // Stuck since before this change: merged or closed while stalled, paused, running or in the final review.
+        on_pr(&st, slug, 10, "stalled", Some(110), &dev);
+        on_pr(&st, slug, 20, "paused", Some(120), &dev);
+        on_pr(&st, slug, 30, "running", Some(130), &dev);
+        on_pr(&st, slug, 40, "final_review", Some(140), &dev);
+        on_pr(&st, slug, 50, "needs_human", Some(150), &dev);
+        let mut ready = on_pr(&st, slug, 60, "ready", Some(160), &dev);
+        ready.final_ci = "following".into();
+        st.db.save_delivery(&ready).unwrap();
+        for (n, how) in [(110, "merged"), (120, "merged"), (130, "closed"), (140, "merged"), (150, "closed"), (160, "merged")] {
+            card(&st, slug, n, how);
+        }
+        // Left as they are.
+        on_pr(&st, slug, 70, "stalled", Some(170), &dev);
+        card(&st, slug, 170, "open");
+        on_pr(&st, slug, 80, "stalled", None, &dev);
+        let mut done = on_pr(&st, slug, 90, "ready", Some(190), &dev);
+        done.done_at = crate::db::now();
+        st.db.save_delivery(&done).unwrap();
+        card(&st, slug, 190, "merged");
+        let mut local = on_pr(&st, "loft:ended-prs", 1, "stalled", Some(5), &dev);
+        local.local = true;
+        st.db.save_delivery(&local).unwrap();
+        card(&st, "loft:ended-prs", 5, "merged");
+
+        assert_eq!(live_specs(&st).await, vec![1, 10, 20, 30, 40, 50, 60, 70, 80]);
+        assert_eq!(stalled_items(&st).len(), 4);
+        let (lead_wakes, dev_wakes, asked) = (woken(&st, &lead).len(), woken(&st, &dev).len(), fake.seen("/").len());
+
+        crate::delivery::follow_all(&st).await;
+        let state_of = |spec: i64| st.db.get_delivery(slug, spec).unwrap().unwrap().state;
+        for spec in [10, 20, 30, 40, 50, 60] {
+            assert_eq!(state_of(spec), "settled", "#{spec}");
+        }
+        assert_eq!((state_of(70), state_of(80), state_of(90)), ("stalled".into(), "stalled".into(), "ready".into()));
+        assert_eq!(st.db.get_delivery("loft:ended-prs", 1).unwrap().unwrap().state, "stalled");
+        let d = st.db.get_delivery(slug, 10).unwrap().unwrap();
+        assert_eq!((d.stall_reason.as_str(), d.resume_to.as_str(), d.stalled_on.len()), ("", "", 0), "its stall goes with it");
+
+        assert_eq!(live_specs(&st).await, vec![1, 70, 80]);
+        let items = stalled_items(&st);
+        assert_eq!(items.len(), 3);
+        assert!(!items.iter().any(|i| i["id"].as_str().unwrap().starts_with(&format!("stalled:{slug}:10:"))), "{items:?}");
+        assert_eq!((woken(&st, &lead).len(), woken(&st, &dev).len()), (lead_wakes, dev_wakes), "nobody is woken");
+        assert_eq!(fake.seen("/").len(), asked, "no GitHub read of its own");
+
+        // Nothing brings it back: not a restart, nor Resume.
+        assert!(crate::delivery::stall_lost_runs(&st).iter().all(|(r, spec)| r != slug || ![10, 20, 30, 40, 50, 60].contains(spec)));
+        assert_eq!(state_of(30), "settled");
+        assert!(crate::delivery::resume(&st, slug, 10).await.is_err());
+        assert_eq!(state_of(10), "settled");
+    }
+
+    /// The card is what the PR poller reads: a PR open on the first tick keeps its Delivery; merged on GitHub and read
+    /// again, the next tick settles it. A running one whose card says merged at start-up settles there, and isn't
+    /// stalled or resumed for the restart.
+    #[tokio::test]
+    async fn a_delivery_settles_once_the_pr_poller_reads_its_pr_merged_and_a_restart_never_resumes_it() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ended-pr-read";
+        let dev = busy(&st, "Builder", "ended-prs", "dev");
+        on_pr(&st, slug, 10, "stalled", Some(110), &dev);
+        let pr = |state: &str, merged: bool| json!({ "number": 110, "state": state, "merged": merged, "merged_at": if merged { json!("2026-12-03T10:00:00Z") } else { Value::Null }, "head": { "sha": "abc" }, "base": { "ref": "main" } });
+        fake.route("GET", &format!("/repos/{slug}/pulls/110"), 200, pr("open", false));
+        let p = crate::prs::register(&st, &dev.id, slug, 110, None).await.unwrap();
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(st.db.get_delivery(slug, 10).unwrap().unwrap().state, "stalled");
+
+        fake.route("GET", &format!("/repos/{slug}/pulls/110"), 200, pr("closed", true));
+        assert_eq!(crate::prs::refresh(&st, &p.id).await.unwrap().state, "merged");
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(st.db.get_delivery(slug, 10).unwrap().unwrap().state, "settled");
+        assert!(live_specs(&st).await.is_empty());
+
+        // Start-up: its run is lost, but its PR merged meanwhile.
+        on_pr(&st, slug, 20, "running", Some(120), &dev);
+        card(&st, slug, 120, "merged");
+        assert!(crate::delivery::stall_lost_runs(&st).is_empty());
+        let d = st.db.get_delivery(slug, 20).unwrap().unwrap();
+        assert_eq!((d.state.as_str(), d.quiet), ("settled", false));
+        assert_eq!(woken(&st, &dev).len(), 0);
+    }
 }
