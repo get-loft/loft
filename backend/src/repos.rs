@@ -627,7 +627,24 @@ pub async fn activity(state: &AppState, name: &str) -> Result<Activity> {
 
     let emails: Vec<&str> = by.iter().map(|(e, _)| e.as_str()).chain(commits.iter().map(|(_, e)| e.as_str())).collect();
     let logins = logins(state, name, &emails).await;
-    let mut contributors: Vec<Contributor> = by.into_iter().map(|(e, c)| Contributor { login: logins.get(&e).cloned(), ..c }).collect();
+    // One GitHub login under several emails is one person: their commits and days add up, named (and spelled) as in their newest commit.
+    let mut contributors: Vec<Contributor> = vec![];
+    for (e, c) in by {
+        let c = Contributor { login: logins.get(&e).cloned(), ..c };
+        let same = c.login.as_ref().and_then(|l| contributors.iter_mut().find(|o| o.login.as_ref().is_some_and(|ol| ol.eq_ignore_ascii_case(l))));
+        match same {
+            Some(o) => {
+                o.commits += c.commits;
+                o.daily.iter_mut().zip(&c.daily).for_each(|(a, b)| *a += b);
+                if c.last > o.last {
+                    o.last = c.last;
+                    o.name = c.name;
+                    o.login = c.login;
+                }
+            }
+            None => contributors.push(c),
+        }
+    }
     contributors.sort_by(|a, b| b.commits.cmp(&a.commits).then(b.last.cmp(&a.last)));
     let commits = commits.into_iter().map(|(c, e)| Commit { login: logins.get(&e).cloned(), ..c }).collect();
     Ok(Activity { commits, contributors })
@@ -976,20 +993,23 @@ mod tests {
         commit("Rosa", "rosa@x.io", 10, "first");
         commit("Dev Agent", "123+dev-agent@users.noreply.github.com", 3, "agent");
         commit("Rosa Lima", "Rosa@x.io", 1, "second");
+        commit("Rosa at work", "rosa@work.io", 2, "from work");
         fake.route("GET", "/repos/octo/act/commits", 200, json!([
             { "commit": { "author": { "email": "rosa@x.io" } }, "author": { "login": "rosa-lima" } },
+            { "commit": { "author": { "email": "rosa@work.io" } }, "author": { "login": "Rosa-Lima" } },
             { "commit": { "author": { "email": "nobody@x.io" } }, "author": null },
         ]));
 
         let a = super::activity(&st, "act").await.unwrap();
         let people: Vec<(&str, Option<&str>, i64)> = a.contributors.iter().map(|c| (c.name.as_str(), c.login.as_deref(), c.commits)).collect();
-        assert_eq!(people, [("Rosa Lima", Some("rosa-lima"), 2), ("Dev Agent", Some("dev-agent"), 1)], "by email, named as in the newest commit; no one older than 30 days");
-        assert_eq!(a.contributors[0].daily.iter().sum::<i64>(), 2);
+        assert_eq!(people, [("Rosa Lima", Some("rosa-lima"), 3), ("Dev Agent", Some("dev-agent"), 1)], "by email, then by GitHub login (two emails, one person), named as in the newest commit; no one older than 30 days");
+        assert_eq!(a.contributors[0].daily.iter().sum::<i64>(), 3);
         assert_eq!(a.contributors[0].daily.len(), 182);
         assert_eq!(a.contributors[0].last, now - 86400 - 60);
-        assert_eq!(a.commits.len(), 4);
-        assert_eq!((a.commits[0].subject.as_str(), a.commits[0].login.as_deref()), ("second", Some("rosa-lima")));
-        assert_eq!(a.commits[3].login, None, "an email GitHub doesn't know has no login");
+        assert_eq!(a.commits.len(), 5);
+        let firsts: Vec<(&str, Option<&str>)> = a.commits[..2].iter().map(|c| (c.subject.as_str(), c.login.as_deref())).collect();
+        assert_eq!(firsts, [("from work", Some("Rosa-Lima")), ("second", Some("rosa-lima"))], "HEAD first, each with its email's login");
+        assert_eq!(a.commits[4].login, None, "an email GitHub doesn't know has no login");
         assert_eq!(fake.seen("/repos/octo/act/commits").len(), 1);
 
         // The logins are kept: opening the page again reads nothing on GitHub.

@@ -62,3 +62,18 @@ export function monthOnly(month: string): string {
 export function shortPath(path: string): string {
   return path.replace(/^(\/Users\/[^/]+|\/home\/[^/]+|[A-Za-z]:[\\/]Users[\\/][^\\/]+)(?=$|[\\/])/, "~");
 }
+
+/** When the Included usage resets, by day only, in the browser's time zone: "resets Dec 31 (in 28 days)". */
+export function resetDay(resetsAt: string, now: Date = new Date()): string {
+  const at = new Date(resetsAt);
+  if (Number.isNaN(at.getTime())) return "";
+  const day = (t: Date) => Math.round(Date.UTC(t.getFullYear(), t.getMonth(), t.getDate()) / 86_400_000);
+  const days = day(at) - day(now);
+  const left = days <= 0 ? "today" : days === 1 ? "tomorrow" : `in ${days} days`;
+  return `resets ${at.toLocaleDateString("en-US", { month: "short", day: "numeric" })} (${left})`;
+}
+
+/** Text with `code` spans, split so the spans can show in mono: odd parts were inside backticks. */
+export function codeParts(text: string): string[] {
+  return text.split("`");
+}

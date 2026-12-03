@@ -12,8 +12,8 @@ import { Meter } from "../components/Meter";
 import { DeliveryLine } from "../components/DeliveryLine";
 import { GithubUser } from "../components/GithubUser";
 import { StatusChips, sum } from "../components/ProjectCard";
-import { ago, byContributor, initial, monthOnly, projectDeliveries, projectHref, projectSettingsHref, shortPath } from "../lib/projectPage";
-import { percentText, resetLine, usagePercent, usageTone } from "../lib/includedUsage";
+import { ago, byContributor, initial, monthOnly, projectDeliveries, projectHref, projectSettingsHref, resetDay, codeParts, shortPath } from "../lib/projectPage";
+import { percentText, usagePercent, usageTone } from "../lib/includedUsage";
 import { ProjectSettings } from "./ProjectSettings";
 
 /** A read a panel waits on: null while loading, then its value or why it failed. */
@@ -70,7 +70,10 @@ export default function ProjectPage() {
         <header className="border-b border-line">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="min-w-0 animate-rise">
-              <div className="eyebrow min-h-[1lh] [overflow-wrap:anywhere]">{r && shortPath(r.path)}</div>
+              {/* A long path keeps its end: it's cut from the start. */}
+              <div dir="rtl" className="eyebrow min-h-[1lh] truncate text-left" title={r?.path}>
+                {r && <span dir="ltr">{shortPath(r.path)}</span>}
+              </div>
               <h1 className="mt-2 font-serif text-[34px] leading-none tracking-[-0.02em] [overflow-wrap:anywhere]">{name}</h1>
               {gh?.description && <p className="mt-2 text-[13.5px] text-fg-2">{gh.description}</p>}
             </div>
@@ -145,6 +148,12 @@ function Overview({ r, github }: { r: Repo; github: ReturnType<typeof useGithubI
   const deliveries = useRead(() => api.deliverySummaries(), "");
   const actions = useRead(() => api.projectActions(r.name), r.name);
   const [who, setWho] = useState<Contributor | null>(null);
+  // Where the heatmap doesn't fit (phones), it opens on the newest weeks.
+  const heatScroll = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = heatScroll.current;
+    if (el) el.scrollLeft = el.scrollWidth;
+  }, [r.name]);
   const reloadDeliveries = deliveries.reload;
   useServerEvents(useCallback((e: ServerEvent) => {
     if (e.type === "delivery" || e.type === "resync") reloadDeliveries();
@@ -166,7 +175,7 @@ function Overview({ r, github }: { r: Repo; github: ReturnType<typeof useGithubI
         <div className="grid items-center gap-6 lg:grid-cols-[auto_minmax(0,1fr)]">
           <div className="min-w-0">
             <div className="eyebrow mb-3">Activity · last 26 weeks</div>
-            <div className="overflow-x-auto pb-1">
+            <div ref={heatScroll} className="overflow-x-auto pb-1">
               <Heatmap daily={r.daily} cell={12} gap={3} reveal highlight={who?.daily ?? null} />
             </div>
           </div>
@@ -423,7 +432,8 @@ function ActionsPanel({ index, project, read }: { index: number; project: string
     </Link>
   );
   let body: React.ReactNode = null;
-  if (a && a.repo === null) body = <p className="text-[12.5px] text-fg-3">{a.why}</p>;
+  if (a && a.repo === null)
+    body = <p className="text-[12.5px] text-fg-3">{codeParts(a.why).map((t, n) => (n % 2 ? <span key={n} className="font-mono text-fg-2">{t}</span> : t))}</p>;
   else if (a && a.repo !== null) {
     const o = a.account;
     const pct = usagePercent(o.minutes, o.included.minutes);
@@ -444,7 +454,7 @@ function ActionsPanel({ index, project, read }: { index: number; project: string
             : a.private === false
               ? `${a.repo} is public: GitHub doesn't bill its Actions minutes.`
               : <>{project} used <span className="font-mono text-fg">{a.minutes.toLocaleString("en-US")} min</span></>}
-          {" · "}{resetLine(o.resets_at)}
+          {" · "}{resetDay(o.resets_at)}
         </p>
         {details}
       </div>

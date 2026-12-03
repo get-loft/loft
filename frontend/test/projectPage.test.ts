@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ago, byContributor, initial, monthOnly, projectDeliveries, projectHref, projectSettingsHref, shortPath } from "../src/lib/projectPage.ts";
+import { ago, byContributor, initial, monthOnly, projectDeliveries, projectHref, projectSettingsHref, resetDay, codeParts, shortPath } from "../src/lib/projectPage.ts";
 import type { DeliverySummary } from "../src/lib/specViews.ts";
 import type { Task } from "../src/lib/api.ts";
 
@@ -63,4 +63,12 @@ test("a project's folder shows the home folder as ~", () => {
   assert.equal(shortPath("/Users/me"), "~");
   assert.equal(shortPath("/srv/projects/x"), "/srv/projects/x");
   assert.equal(shortPath("/Usersmith/x"), "/Usersmith/x");
+});
+
+test("the Actions minutes reset by day, and code spans in a why", () => {
+  const now = new Date(2026, 11, 3, 13, 0);
+  assert.equal(resetDay(new Date(2026, 11, 31, 21, 0).toISOString(), now), "resets Dec 31 (in 28 days)");
+  assert.equal(resetDay(new Date(2026, 11, 4, 0, 0).toISOString(), now), "resets Dec 4 (tomorrow)");
+  assert.equal(resetDay("nope", now), "");
+  assert.deepEqual(codeParts("The project x has no `origin` remote."), ["The project x has no ", "origin", " remote."]);
 });
