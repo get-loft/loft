@@ -1264,11 +1264,15 @@ impl Db {
         } else if conn.query_row("SELECT COUNT(*) FROM pragma_table_info('run_ledger') WHERE name = 'agent_id'", [], |r| r.get::<_, i64>(0))? == 0 {
             // A ledger from before the Stats tab: each row gets the agent of its run end, and the run ends it
             // already pruned come back from the chats, so the tab's 12 weeks start full. Quiet runs have no
-            // run end saved: theirs stay without an agent, and the older ones stay out.
+            // run end saved: theirs stay without an agent, and the older ones stay out. The run ends' agents go
+            // through a keyed temp table: looking each row up in `messages` would read all of it once per row.
             conn.execute_batch(
                 "BEGIN;
                  ALTER TABLE run_ledger ADD COLUMN agent_id TEXT;
-                 UPDATE run_ledger SET agent_id = (SELECT m.agent_id FROM messages m WHERE m.kind = 'run_end' AND m.created_at = run_ledger.ended_at LIMIT 1);
+                 CREATE TEMP TABLE run_end_agents (created_at TEXT PRIMARY KEY, agent_id TEXT) WITHOUT ROWID;
+                 INSERT OR IGNORE INTO run_end_agents SELECT created_at, agent_id FROM messages WHERE kind = 'run_end' ORDER BY id;
+                 UPDATE run_ledger SET agent_id = (SELECT a.agent_id FROM run_end_agents a WHERE a.created_at = run_ledger.ended_at);
+                 DROP TABLE run_end_agents;
                  INSERT INTO run_ledger (ended_at, cost_usd, agent_id)
                      SELECT created_at, COALESCE(json_extract(meta, '$.cost_usd'), 0.0), agent_id FROM messages
                      WHERE kind = 'run_end' AND created_at < COALESCE((SELECT min(ended_at) FROM run_ledger), '') ORDER BY id;
