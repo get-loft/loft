@@ -87,7 +87,8 @@ export function Heatmap({ daily, cell = 11, gap = 3, reveal = false, highlight =
           <span className="text-fg-3"> · {dayLabel(daily.length - 1 - hover.i)}</span>
         </Tip>
       )}
-      <div className="mt-2 flex items-center gap-1.5 font-mono text-[10px] text-fg-3">
+      {/* Pinned to the left edge, so it stays in view when a narrow screen scrolls the grid to the newest weeks. */}
+      <div className="sticky left-0 mt-2 flex w-fit items-center gap-1.5 font-mono text-[10px] text-fg-3">
         less
         {SEQ.map((c) => (
           <span key={c} className="inline-block size-2.5 rounded-[2px]" style={{ background: c }} />
