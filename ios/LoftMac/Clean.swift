@@ -42,7 +42,7 @@ struct CleanSheet: View {
         }
         .padding(20)
         .frame(width: 940, height: 620)
-        .interactiveDismissDisabled(model.log?.running == true)
+        .interactiveDismissDisabled(!model.canClose)
         .task { await model.begin(start) }
         .task(id: model.loads) { await model.checkOnOpen() }
     }
@@ -241,9 +241,9 @@ struct CleanSheet: View {
         HStack {
             copyButton(log.lines.map { ($0.agent, $0.command) })
             Spacer()
-            Button(log.running ? "Cleaning…" : "Done") { dismiss() }
+            Button(model.canClose ? "Done" : "Cleaning…") { dismiss() }
                 .keyboardShortcut(.defaultAction)
-                .disabled(log.running)
+                .disabled(!model.canClose)
                 .accessibilityIdentifier("cleanDone")
         }
     }

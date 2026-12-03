@@ -42,6 +42,50 @@ final class CleanModelTests: XCTestCase {
         XCTAssertEqual(m.log?.running, false)
     }
 
+    private func sweepLog(running: Bool, removed: Int = 0) -> CleanLog {
+        CleanLog(at: Date(), what: "Daily sweep", title: running ? "Daily sweep…" : "Daily sweep", running: running, lines: [], skipped: [],
+                 freedBytes: 0, removed: removed, failed: 0, sweep: true)
+    }
+
+    /// Settings › Disk's View log on a sweep going on: the sheet follows the sweep, and Done works once it ends (#927).
+    func testViewLogFollowsARunningSweepUntilItEnds() async throws {
+        let api = FixtureAPI()
+        api.sweeping = sweepLog(running: true)
+        let m = try await model(api)
+        let following = Task { await m.begin(.log(sweepLog(running: true))) }
+        try await Task.sleep(for: .milliseconds(1500))
+        XCTAssertEqual(m.log?.running, true)
+        XCTAssertFalse(m.canClose, "Done waits while the sweep goes on")
+        api.sweeping = sweepLog(running: false, removed: 3)
+        await following.value
+        XCTAssertEqual(m.log?.running, false)
+        XCTAssertEqual(m.log?.removed, 3, "the sheet shows the sweep's end, not the copy it opened with")
+        XCTAssertTrue(m.canClose)
+        XCTAssertFalse(m.lost)
+    }
+
+    /// Loft stops answering while a running log is open: the sheet stops following it and can be closed (#927).
+    func testViewLogOnARunningLogCanBeClosedOnceLoftStopsAnswering() async throws {
+        let api = FixtureAPI()
+        let m = try await model(api)
+        api.cleanLogFails = true
+        await m.begin(.log(sweepLog(running: true)))
+        XCTAssertTrue(m.lost)
+        XCTAssertTrue(m.canClose)
+        XCTAssertEqual(m.log?.running, true, "it says what it last knew")
+    }
+
+    /// A finished log opens closable and isn't polled.
+    func testViewLogOnAFinishedLogClosesAtOnce() async throws {
+        let api = FixtureAPI()
+        let m = try await model(api)
+        api.cleanLogFails = true
+        await m.begin(.log(sweepLog(running: false, removed: 2)))
+        XCTAssertTrue(m.canClose)
+        XCTAssertFalse(m.lost, "a poll would have failed")
+        XCTAssertEqual(m.log?.removed, 2)
+    }
+
     func testTickingAndUnticking() async throws {
         let m = try await model()
         let log = try item(m, "a2", "test-run.log")

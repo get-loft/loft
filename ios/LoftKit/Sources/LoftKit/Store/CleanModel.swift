@@ -28,6 +28,10 @@ public final class CleanModel {
     public private(set) var log: CleanLog?
     public var error: APIError?
     public var copied = false
+    /// A log opened running stopped being followed: Loft stopped answering, so it can't end.
+    public private(set) var lost = false
+    /// Done works, and the sheet can be swiped away, once the log has ended or can't be followed.
+    public var canClose: Bool { log?.running != true || lost }
     /// Check results by path; nil while checking. Each clone and worktree is checked once the list shows, 4 at a time,
     /// and can be ticked only once its check says safe.
     public private(set) var checks: [String: GitCheck?] = [:]
@@ -55,8 +59,23 @@ public final class CleanModel {
 
     public func begin(_ start: Start) async {
         switch start {
-        case .log(let l): log = l
+        case .log(let l):
+            log = l
+            await follow()
         case .check: await load()
+        }
+    }
+
+    /// A log opened while its run goes on (Settings › Disk's View log): polls that run's log until it ends, or until Loft
+    /// stops answering. Ends with the sheet's task.
+    func follow() async {
+        while let l = log, l.running, !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(1))
+            if Task.isCancelled { return }
+            do { log = try await store.cleanLog(sweep: l.sweep) } catch {
+                lost = true
+                return
+            }
         }
     }
 

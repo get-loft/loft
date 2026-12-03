@@ -32,7 +32,7 @@ struct CleanSheet: View {
             .navigationBarTitleDisplayMode(.large)
             .toolbar { toolbar }
         }
-        .interactiveDismissDisabled(model.log?.running == true)
+        .interactiveDismissDisabled(!model.canClose)
         .errorAlert($model.error)
         .task { await model.begin(start) }
         .task(id: model.loads) { await model.checkOnOpen() }
@@ -43,9 +43,9 @@ struct CleanSheet: View {
 
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
-        if let log = model.log {
+        if model.log != nil {
             ToolbarItem(placement: .confirmationAction) {
-                Button("Done") { dismiss() }.disabled(log.running)
+                Button("Done") { dismiss() }.disabled(!model.canClose)
             }
         } else {
             ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
