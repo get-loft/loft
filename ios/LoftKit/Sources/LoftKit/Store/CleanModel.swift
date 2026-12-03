@@ -28,8 +28,9 @@ public final class CleanModel {
     public private(set) var log: CleanLog?
     public var error: APIError?
     public var copied = false
-    /// The last poll of a log opened running failed: the sheet says so, and keeps trying.
+    /// The last poll of a log opened running failed: the sheet says so (`lostText`), and keeps trying.
     public private(set) var lost = false
+    public static let lostText = "Loft stopped answering, so this log may not be up to date."
     /// Opened from View log: the sheet didn't start that run, so closing it stops nothing.
     public private(set) var viewing = false
     /// Done works, and the sheet can be swiped away, while viewing a log, or once a clean this sheet started has ended.
@@ -51,8 +52,10 @@ public final class CleanModel {
     public func name(_ id: String) -> String { names[id] ?? "Deleted agent \(id.prefix(8))" }
 
     public var title: String {
-        if let log { return log.title ?? (log.running ? "Cleaning…" : log.what.isEmpty ? "Clean" : log.what) }
-        return "Clean"
+        guard let log else { return "Clean" }
+        let t = log.title ?? (log.running ? "Cleaning…" : log.what.isEmpty ? "Clean" : log.what)
+        // Lost: nothing says it's still going on.
+        return lost && t.hasSuffix("…") ? String(t.dropLast()) : t
     }
 
     /// What the check of `path` found; nil while checking or not checked.

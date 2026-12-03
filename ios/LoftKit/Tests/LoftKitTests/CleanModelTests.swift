@@ -56,6 +56,7 @@ final class CleanModelTests: XCTestCase {
         let following = Task { await m.begin(.log(sweepLog(running: true))) }
         try await Task.sleep(for: .milliseconds(1500))
         XCTAssertEqual(m.log?.running, true)
+        XCTAssertEqual(m.title, "Daily sweep…")
         XCTAssertTrue(m.canClose, "closing a log it only views stops nothing")
         api.sweeping = sweepLog(running: false, removed: 3)
         await following.value
@@ -75,6 +76,7 @@ final class CleanModelTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(1500))
         XCTAssertTrue(m.lost)
         XCTAssertEqual(m.log?.running, true, "it says what it last knew")
+        XCTAssertEqual(m.title, "Daily sweep", "nothing says it's still going on")
         api.cleanLogFails = false
         api.sweeping = sweepLog(running: false, removed: 4)
         let ended = Task { try await Task.sleep(for: .seconds(5)); following.cancel() }

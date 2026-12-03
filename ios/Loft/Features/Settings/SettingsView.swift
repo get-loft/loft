@@ -379,7 +379,8 @@ struct SettingsView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { aiStatus = OnDeviceModel.status }
         }
-        .fullScreenCover(item: $cleanSheet) { start in
+        // A sheet, so it swipes away once it can close. Closing it reloads the Disk row: a sweep it showed may have ended.
+        .sheet(item: $cleanSheet, onDismiss: { Task { await loadDisk() } }) { start in
             CleanSheet(start: start, model: CleanModel(store: store, names: Dictionary(disk?.agents.map { ($0.id, $0.name) } ?? [], uniquingKeysWith: { a, _ in a }))) {
                 await loadDisk()
             }

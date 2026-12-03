@@ -230,10 +230,10 @@ struct CleanSheet: View {
     @ViewBuilder
     private func logSections(_ log: CleanLog) -> some View {
         Section {
-            Text("\(log.running && log.lines.isEmpty ? "Removing…" : "Freed \(bytes(log.freedBytes)) · \(log.removed) removed") · \(log.skipped.count) skipped\(log.failed > 0 ? " · \(log.failed) failed" : "")")
+            Text("\(log.running && !model.lost && log.lines.isEmpty ? "Removing…" : "Freed \(bytes(log.freedBytes)) · \(log.removed) removed") · \(log.skipped.count) skipped\(log.failed > 0 ? " · \(log.failed) failed" : "")")
                 .accessibilityIdentifier("cleanSummary")
             if model.lost {
-                Label("Lost touch with Loft", systemImage: "exclamationmark.triangle").foregroundStyle(Theme.attentionInk).accessibilityIdentifier("cleanLost")
+                Label(CleanModel.lostText, systemImage: "exclamationmark.triangle").foregroundStyle(Theme.attentionInk).accessibilityIdentifier("cleanLost")
             }
             if let at = log.at, !log.running {
                 Text(at.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
