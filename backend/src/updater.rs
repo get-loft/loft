@@ -477,16 +477,18 @@ async fn wait_for_idle(state: &AppState) -> bool {
 /// Once the update is built: waits for agents started by hand during the build (the new build is on disk, so
 /// Loft restarts into it even if auto-update was turned off meanwhile), then sweeps unless `retry`: a retry after a
 /// failed exec already swept before its first attempt, and sweeping again would walk every workspace and ask GitHub
-/// for tickets on each attempt for as long as exec keeps failing. Then waits for a clean the user started, and
-/// answers its lock, held until the restart, so none starts in between and is cut off midway.
-async fn before_restart(state: &AppState, retry: bool) -> tokio::sync::MutexGuard<'static, ()> {
+/// for tickets on each attempt for as long as exec keeps failing. Then waits for a clean the user started and for
+/// a sweep, and answers both locks (CLEANING first, sweep.rs's order), held until the restart, so neither starts in
+/// between and is cut off midway.
+async fn before_restart(state: &AppState, retry: bool) -> (tokio::sync::MutexGuard<'static, ()>, tokio::sync::MutexGuard<'static, ()>) {
     while running_agents(state) > 0 {
         tokio::time::sleep(IDLE_POLL).await;
     }
     if !retry {
         crate::sweep::run(state, Some("Sweep before update"), None, false).await;
     }
-    crate::sweep::CLEANING.lock().await
+    let clean = crate::sweep::CLEANING.lock().await;
+    (clean, crate::sweep::RUNNING.lock().await)
 }
 
 /// One restart attempt with the build on disk: `before_restart`, then `restart`, which only returns when exec
@@ -1225,6 +1227,26 @@ mod tests {
         assert!(!restart.is_finished(), "restarted in the middle of a clean");
         drop(cleaning);
         assert!(restart.await.unwrap(), "a clean could start before the restart");
+    }
+
+    /// A sweep that starts while the restart waits for a clean isn't cut off either, and none starts after.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_restart_waits_for_a_sweep_that_started_meanwhile() {
+        let st = crate::tasks::tests::state();
+        let cleaning = crate::sweep::CLEANING.lock().await;
+        let st2 = st.clone();
+        let restart = tokio::spawn(async move {
+            let _both = super::before_restart(&st2, true).await;
+            crate::sweep::RUNNING.try_lock().is_err() && crate::sweep::CLEANING.try_lock().is_err()
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // A daily sweep starts while it waits for the clean.
+        let sweeping = crate::sweep::RUNNING.lock().await;
+        drop(cleaning);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!restart.is_finished(), "restarted in the middle of a sweep");
+        drop(sweeping);
+        assert!(restart.await.unwrap(), "a sweep or clean could start before the restart");
     }
 
     /// Only the first attempt sweeps: retries after a failed exec restart without walking the workspaces again.
