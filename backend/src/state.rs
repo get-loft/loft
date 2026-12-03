@@ -19,6 +19,8 @@ pub enum Event {
     Message { message: serde_json::Value },
     Permission { request: serde_json::Value },
     Memory { agent_id: String },
+    /// The agent's heartbeat log changed (heartbeat.rs).
+    Heartbeat { agent_id: String },
     PullRequest { pr: serde_json::Value },
     Update { status: serde_json::Value },
     Task { task: serde_json::Value },
@@ -121,6 +123,10 @@ pub struct Subagent {
 
 #[derive(Default)]
 pub struct Runtime {
+    /// Agents whose heartbeat probes are running now (heartbeat.rs).
+    pub probing: std::collections::HashSet<String>,
+    /// agent id -> the note of the silent acknowledgement its current heartbeat run gave (`heartbeat_ok`).
+    pub heartbeat_acks: HashMap<String, String>,
     /// agent id -> kill switch for the currently running claude process
     pub running: HashMap<String, Arc<Notify>>,
     /// `repo#spec` -> when Loft last read the Actions minutes of that Delivery's branch

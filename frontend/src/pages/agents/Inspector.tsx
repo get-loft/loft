@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { canEditShared, memberLabel, refreshOrg, useOrg } from "../../lib/org";
 import {
-  Brain, ChevronRight, Code2, Copy, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, X,
+  Bot, Brain, ChevronRight, Code2, Copy, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, X,
 } from "lucide-react";
 import { api, ROLES, type Agent, type FileEntry, type Memory, type PermissionRequest } from "../../lib/api";
 import { useServerEvents, type ServerEvent } from "../../lib/events";
@@ -13,14 +13,14 @@ import { PermissionCard } from "./PermissionCard";
 import { GroupInput, ProjectsField } from "./ProjectsField";
 import { projectsOf, withTyped } from "../../lib/team";
 import { FRESH_CONTEXT } from "../../lib/newAgent";
-import { QuietHours } from "./QuietHours";
+import { AutonomyTab } from "./AutonomyTab";
 import { CommandsPanel } from "./CommandsPanel";
 import { ActionButton, DANGER } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
 import { Tip } from "../../components/HoverTip";
 import { errorText, useAction } from "../../lib/useAction";
 
-type Tab = "config" | "permissions" | "memory" | "commands" | "workspace";
+type Tab = "config" | "autonomy" | "permissions" | "memory" | "commands" | "workspace";
 
 export const MODELS = [
   { value: "sonnet", label: "Sonnet · balanced" },
@@ -60,6 +60,7 @@ export function Inspector({ agent, groups, projects, perms, onCleared }: { agent
   const pending = perms.filter((p) => p.status === "pending").length;
   const tabs: { id: Tab; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: "config", label: "Config", icon: <SlidersHorizontal className="size-3.5" /> },
+    { id: "autonomy", label: "Autonomy", icon: <Bot className="size-3.5" /> },
     { id: "permissions", label: "Access", icon: <Shield className="size-3.5" />, badge: pending },
     { id: "memory", label: "Memory", icon: <Brain className="size-3.5" /> },
     { id: "commands", label: "Commands", icon: <Terminal className="size-3.5" /> },
@@ -70,7 +71,7 @@ export function Inspector({ agent, groups, projects, perms, onCleared }: { agent
       <div className="flex gap-1 border-b border-line px-3 py-2.5">
         {tabs.map((t, i) => (
           // The last tabs' tooltips open leftwards, so they stay inside the panel.
-          <Tip key={t.id} name={t.label} left={i < 3}>
+          <Tip key={t.id} name={t.label} left={i < 4}>
             <button
               onClick={() => setTab(t.id)}
               aria-label={t.label}
@@ -89,6 +90,7 @@ export function Inspector({ agent, groups, projects, perms, onCleared }: { agent
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
         {tab === "config" && <ConfigTab key={agent.id} agent={agent} groups={groups} projects={projects} onCleared={onCleared} />}
+        {tab === "autonomy" && <AutonomyTab key={agent.id} agent={agent} />}
         {tab === "permissions" && <AccessTab agent={agent} perms={perms} />}
         {tab === "memory" && <MemoryTab agent={agent} />}
         {tab === "commands" && <CommandsPanel agent={agent} />}
@@ -122,13 +124,13 @@ export const FRESH_CONTEXT_HINT =
   "Before Delivery starts it on a new ticket, Loft clears its context like Clear context does: always, or with Above 80k (the smart zone) or a higher threshold only once its context reaches it. Long-term memory carries over, /resume brings the old session back, and review rounds of the same ticket keep their context.";
 
 
-type Draft = { group: string; projects: string[] } & Pick<Agent, "name" | "personality" | "prompt" | "model" | "effort" | "subagent_model" | "max_subagents" | "role" | "fresh_context" | "interval_minutes" | "quiet_hours" | "permission_mode">;
+type Draft = { group: string; projects: string[] } & Pick<Agent, "name" | "personality" | "prompt" | "model" | "effort" | "subagent_model" | "max_subagents" | "role" | "fresh_context" | "permission_mode">;
 
 function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; groups: string[]; projects: string[]; onCleared: () => void }) {
   const initial = useMemo<Draft>(
     () => ({
       name: agent.name, group: agent.group ?? "", projects: projectsOf(agent), personality: agent.personality, prompt: agent.prompt,
-      model: agent.model, effort: agent.effort, subagent_model: agent.subagent_model ?? "", max_subagents: agent.max_subagents ?? null, role: agent.role || "custom", fresh_context: agent.fresh_context ?? "above_80k", interval_minutes: agent.interval_minutes, quiet_hours: agent.quiet_hours ?? [], permission_mode: agent.permission_mode,
+      model: agent.model, effort: agent.effort, subagent_model: agent.subagent_model ?? "", max_subagents: agent.max_subagents ?? null, role: agent.role || "custom", fresh_context: agent.fresh_context ?? "above_80k", permission_mode: agent.permission_mode,
     }),
     [agent],
   );
@@ -154,7 +156,6 @@ function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; group
   const dirty = (Object.keys(initial) as (keyof Draft)[]).some((k) => JSON.stringify(initial[k]) !== JSON.stringify(draft[k]));
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const discard = () => (setDraft(initial), setTyped(""));
-  const customInterval = !INTERVALS.some((i) => i.value === draft.interval_minutes);
   const team = draft.group.trim();
 
   const save = () => {
@@ -269,28 +270,6 @@ function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; group
             {FRESH_CONTEXT.map((f) => <option key={f.value} value={f.value}>{f.label}</option>)}
           </select>
         </Field>
-      )}
-
-      <Field label="Autonomy" hint="How often it wakes up on its own to work on its standing instructions.">
-        <div className="flex gap-2">
-          <select
-            className="input"
-            value={customInterval ? "custom" : draft.interval_minutes}
-            onChange={(e) => set("interval_minutes", e.target.value === "custom" ? 30 : Number(e.target.value))}
-          >
-            {INTERVALS.map((i) => <option key={i.value} value={i.value}>{i.label}</option>)}
-            <option value="custom">Custom…</option>
-          </select>
-          {customInterval && (
-            <div className="relative w-32 shrink-0">
-              <input type="number" min={1} className="input pr-10" value={draft.interval_minutes} onChange={(e) => set("interval_minutes", Math.max(1, Number(e.target.value)))} />
-              <span className="absolute right-3 top-1/2 -translate-y-1/2 font-mono text-[11px] text-fg-3">min</span>
-            </div>
-          )}
-        </div>
-      </Field>
-      {draft.interval_minutes > 0 && (
-        <QuietHours value={draft.quiet_hours} onChange={(v) => set("quiet_hours", v)} interval={draft.interval_minutes} />
       )}
 
       <Field label="Permission mode">
