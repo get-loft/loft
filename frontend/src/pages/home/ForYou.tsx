@@ -133,7 +133,7 @@ function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: To
     act.run(async () => {
       const r = await api.needsYouCall(a, body);
       // A reply on an issue nobody works on stays a note there.
-      onResolved(a.kind === "answer" && "delivered_to" in r && r.delivered_to === null ? "Kept as a note on the issue: no agent is on it." : doneText(a.kind));
+      onResolved(body && "text" in body && "delivered_to" in r && r.delivered_to === null ? "Kept as a note on the issue: no agent is on it." : doneText(a.kind));
     });
   };
   const pending = (a: NeedsYouAction) => act.busy && doing === a.kind;
@@ -163,7 +163,7 @@ function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: To
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            {deny && button(deny, "Deny", false)}
+            {deny && button(deny.action, deny.label, false)}
             {main?.kind === "call" && button(main.action, main.label, true)}
             {main?.kind === "answer" && !answering && (
               <button type="button" className="btn-primary" disabled={act.busy || leaving} onClick={() => setAnswering(true)}>

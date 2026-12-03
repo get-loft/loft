@@ -59,7 +59,8 @@ test("the main button is the most decisive action an item has", () => {
   const r = rowActions(perm, HOST);
   assert.equal(r.main?.label, "Approve");
   assert.equal(r.main?.kind === "call" && r.main.action.label, "Allow once");
-  assert.equal(r.deny?.kind, "deny");
+  assert.equal(r.deny?.action.kind, "deny");
+  assert.equal(r.deny?.label, "Deny");
   assert.deepEqual(r.open, { to: "/agents/a1" });
 
   const stalled = item("s", "delivery_stalled", { actions: [call("resume", "Resume"), call("answer", "Reply"), call("dismiss", "Done")] });
@@ -69,6 +70,17 @@ test("the main button is the most decisive action an item has", () => {
   const q = item("q", "question", { actions: [call("answer", "Reply"), call("dismiss", "Done")] });
   assert.equal(rowActions(q, HOST).main?.kind, "answer");
   assert.equal(rowActions(q, HOST).main?.label, "Answer");
+
+  // Retry reopens the issue with a comment: it asks for the words first, like Answer.
+  const retry = { ...call("retry", "Reopen and send"), body: { text: "", send: true, reopen: true } };
+  const failed = item("f", "task_failed", { actions: [retry, { kind: "open", label: "Open issue", target: { screen: "task", task_id: "t1" } }, call("dismiss", "Done")] });
+  assert.deepEqual(rowActions(failed, HOST).main, { kind: "answer", action: retry, label: "Retry" });
+  // A retry with nothing to type (Back up now) sends at once.
+  const backup = item("b", "backup_failed", { actions: [call("retry", "Back up now")] });
+  assert.equal(rowActions(backup, HOST).main?.kind, "call");
+
+  const comment = item("c", "comment_approval", { actions: [call("approve", "Post"), call("deny", "Keep in Loft")] });
+  assert.equal(rowActions(comment, HOST).deny?.label, "Keep in Loft");
 });
 
 test("with nothing to send, the main button goes where the item is handled", () => {

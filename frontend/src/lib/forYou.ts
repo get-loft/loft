@@ -36,7 +36,8 @@ export type Main =
   | { kind: "answer"; action: NeedsYouAction; label: string }
   | { kind: "open"; place: Place; label: string };
 
-/** The actions that send at once, most decisive first: the first one an item has is its main button. */
+/** The actions that act on the item, most decisive first: the first one an item has is its main button. One whose
+ *  body carries a `text` (Retry: reopen the issue and send it a comment) opens the reply field instead of sending. */
 const CALLS = ["merge", "approve", "resume", "restart", "retry"];
 const LABEL: Record<string, string> = { merge: "Merge", approve: "Approve", resume: "Resume", restart: "Restart", retry: "Retry", answer: "Answer", deny: "Deny" };
 /** The toast once an action went through. */
@@ -51,15 +52,22 @@ export function loadError(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+/** The button beside Approve: Deny, or what declining does when that says more. */
+const DENY_LABEL: Record<string, string> = { comment_approval: "Keep in Loft" };
+
+/** Whether an action sends the user's words: its body has a `text` for them. */
+const takesWords = (a: NeedsYouAction) => !!a.body && typeof a.body === "object" && "text" in a.body;
+
 /** A row's buttons and where its title leads: the main action, Deny beside an approval, and the item's first place
  * (as Needs you opens it). */
-export function rowActions(i: NeedsYouItem, host: string): { main: Main | null; deny: NeedsYouAction | null; open: Place | null } {
+export function rowActions(i: NeedsYouItem, host: string): { main: Main | null; deny: { action: NeedsYouAction; label: string } | null; open: Place | null } {
   const view = itemView(i, host);
   const open = view.open[0]?.place ?? null;
   const call = CALLS.map((k) => view.calls.find((a) => a.kind === k)).find(Boolean);
-  const deny = call?.kind === "approve" ? (view.calls.find((a) => a.kind === "deny") ?? null) : null;
+  const no = call?.kind === "approve" ? view.calls.find((a) => a.kind === "deny") : undefined;
+  const deny = no ? { action: no, label: DENY_LABEL[i.type] ?? LABEL.deny } : null;
   let main: Main | null = null;
-  if (call) main = { kind: "call", action: call, label: LABEL[call.kind] };
+  if (call) main = { kind: takesWords(call) ? "answer" : "call", action: call, label: LABEL[call.kind] };
   else if (view.answer) main = { kind: "answer", action: view.answer, label: LABEL.answer };
   else if (open) {
     const group = groupOf(i.type)?.key;

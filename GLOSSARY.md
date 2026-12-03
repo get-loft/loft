@@ -21,7 +21,7 @@ One folder under the user's projects directory that is, or will become, one git 
 _Avoid_: Workspace (that is the agent's private folder), group
 
 **Home**:
-The page at Loft's root, the first one the user sees. Its Overview shows, in order, what needs the user, the work moving now (by Delivery) and the projects; its Trends tab shows this week's numbers and the charts.
+The page at Loft's root, the first one the user sees. Its Overview shows, in order, what needs the user, the work moving now (by Delivery) and the projects; its Stats tab (`/stats`) shows this week's numbers and the charts.
 _Avoid_: Dashboard, Repos page
 
 **Project page**:
