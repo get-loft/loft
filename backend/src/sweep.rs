@@ -711,12 +711,14 @@ pub async fn log(axum::extract::State(state): axum::extract::State<AppState>, ax
         let rt = state.rt.lock().unwrap();
         (rt.clean.clone(), rt.sweep.clone())
     };
+    // Going on is the lock held, not the flag: a run that panicked leaves its flag set.
+    let (cleaning, sweeping) = (CLEANING.try_lock().is_err(), RUNNING.try_lock().is_err());
     let mut l = match q.sweep {
         Some(true) => sweep,
         Some(false) => clean,
         // A run going on first: a finished clean newer than a sweep still running doesn't hide it.
-        None if clean.running => clean,
-        None if sweep.running => sweep,
+        None if clean.running && cleaning => clean,
+        None if sweep.running && sweeping => sweep,
         None if clean.at >= sweep.at => clean,
         None => sweep,
     };
@@ -728,7 +730,7 @@ pub async fn log(axum::extract::State(state): axum::extract::State<AppState>, ax
         }
     }
     // Says running, but no sweep or clean is: Loft restarted in the middle of it, or it panicked.
-    let busy = if l.sweep { RUNNING.try_lock().is_err() } else { CLEANING.try_lock().is_err() };
+    let busy = if l.sweep { sweeping } else { cleaning };
     if l.running && !busy {
         l.running = false;
         l.title = format!("{} stopped", l.what);
@@ -3133,10 +3135,18 @@ mod tests {
             let mut rt = st.rt.lock().unwrap();
             (rt.sweep, rt.clean) = (sweep, clean.clone());
         }
+        let held = RUNNING.lock().await;
         assert_eq!(log(axum::extract::State(st.clone()), Default::default()).await.0.what, "Daily sweep");
-        // With nothing running, the newer one.
-        st.rt.lock().unwrap().sweep.running = false;
-        assert_eq!(log(axum::extract::State(st.clone()), Default::default()).await.0.what, "Clean");
+        drop(held);
+        // A sweep that panicked leaves its flag set but its lock free: the newer clean shows, not "Daily sweep stopped".
+        // Other tests sweep at the same time: wait for a moment when none does.
+        let start = Instant::now();
+        let mut what = log(axum::extract::State(st.clone()), Default::default()).await.0.what;
+        while what != "Clean" && start.elapsed() < Duration::from_secs(60) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            what = log(axum::extract::State(st.clone()), Default::default()).await.0.what;
+        }
+        assert_eq!(what, "Clean");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3188,8 +3198,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_log_left_running_with_nothing_running_reads_as_stopped() {
         let st = crate::tasks::tests::state();
-        let _one = CLEANING.lock().await;
         let _sweep = RUNNING.lock().await;
+        let _one = CLEANING.lock().await;
         // Saved by a Loft that restarted mid-sweep.
         std::fs::create_dir_all(st.settings.dir()).unwrap();
         fs::write(st.settings.dir().join(LOG_FILE), r#"{"at":null,"what":"Daily sweep","title":"Daily sweep…","running":true,"lines":[],"skipped":[],"freed_bytes":0,"removed":0,"failed":0}"#).unwrap();

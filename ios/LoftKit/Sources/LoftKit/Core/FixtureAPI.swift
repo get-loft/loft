@@ -10,6 +10,8 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     private let lock = NSLock()
     private var agentList: [Agent]
     private var lastClean: CleanLog?
+    /// A daily sweep going on beside the user's clean, as Loft answers it (tests).
+    var sweeping: CleanLog?
     private var taskList: [HBTask]
     private var deliveryList: [DeliverySummary] = []
     private var msgs: [String: [ChatMessage]]
@@ -962,9 +964,12 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         return log
     }
     private var workspaceNames: [String: String] { ["a1": "Loft Dev", "a2": "Loft Reviewer", "a3": "Loft Lead"] }
-    public func cleanLog() async throws -> CleanLog {
+    public func cleanLog(sweep: Bool? = nil) async throws -> CleanLog {
         try check()
-        return locked { lastClean } ?? CleanLog(at: Date().addingTimeInterval(-5 * 3600), what: "Daily sweep", title: "Daily sweep", running: false,
+        let (clean, sweeping) = locked { (lastClean, self.sweeping) }
+        // As Loft: without a kind, a sweep going on shows over a finished clean.
+        if sweep != false, clean?.running != true, let s = sweeping { return s }
+        return clean ?? CleanLog(at: Date().addingTimeInterval(-5 * 3600), what: "Daily sweep", title: "Daily sweep", running: false,
                                                  lines: [.init(agent: "a3", path: "/Users/me/loft/agent-local-storage/a3/old/target", rel: "old/target", bytes: 2_300_000_000, error: nil,
                                                                command: "rm -rf /Users/me/loft/agent-local-storage/a3/old/target")],
                                                  skipped: [], freedBytes: 2_300_000_000, removed: 1, failed: 0)

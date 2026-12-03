@@ -146,7 +146,8 @@ public final class CleanModel {
             let poll = Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(500))
-                    if let l = try? await store.cleanLog(), l.running, !Task.isCancelled { log = l }
+                    // Its own run's log: the default answers a sweep going on once this clean has ended.
+                    if let l = try? await store.cleanLog(sweep: false), l.running, !Task.isCancelled { log = l }
                 }
             }
             defer { poll.cancel() }

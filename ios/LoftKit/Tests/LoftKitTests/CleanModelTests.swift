@@ -4,8 +4,8 @@ import XCTest
 /// The Clean screen's state, shared by the iPhone and the Mac (#860), against the fixture's workspaces.
 @MainActor
 final class CleanModelTests: XCTestCase {
-    private func model() async throws -> CleanModel {
-        let store = LoftStore(api: FixtureAPI(), cache: SnapshotStore(url: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
+    private func model(_ api: FixtureAPI = FixtureAPI()) async throws -> CleanModel {
+        let store = LoftStore(api: api, cache: SnapshotStore(url: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
         store.activate()
         for _ in 0..<50 where !(store.canWrite && store.info != nil) { try await Task.sleep(for: .milliseconds(100)) }
         XCTAssertTrue(store.canWrite)
@@ -25,6 +25,21 @@ final class CleanModelTests: XCTestCase {
         XCTAssertEqual(m.name("a2"), "Loft Reviewer")
         XCTAssertEqual(m.name("0123456789"), "Deleted agent 01234567")
         XCTAssertNil(m.error)
+    }
+
+    /// A sweep going on when the user's clean ends: the sheet keeps the clean's own log, finished, so Done works (#922).
+    func testTheSheetKeepsItsOwnCleansLogNotASweepGoingOnBesideIt() async throws {
+        let api = FixtureAPI()
+        api.sweeping = CleanLog(at: Date(), what: "Daily sweep", title: "Daily sweep…", running: true, lines: [], skipped: [], freedBytes: 0, removed: 0, failed: 0)
+        let m = try await model(api)
+        let path = try item(m, "a2", "test-run.log").path
+        let reloaded = expectation(description: "reloaded")
+        // The reload after a clean takes a moment: the poll goes on meanwhile.
+        m.clean([path]) { try? await Task.sleep(for: .seconds(2)); reloaded.fulfill() }
+        await fulfillment(of: [reloaded], timeout: 10)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(m.log?.what, "Clean all")
+        XCTAssertEqual(m.log?.running, false)
     }
 
     func testTickingAndUnticking() async throws {

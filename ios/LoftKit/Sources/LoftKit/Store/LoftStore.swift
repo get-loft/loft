@@ -1326,7 +1326,7 @@ public final class LoftStore {
     public func cleanFolders(agentId: String, rel: String) async throws -> [CleanItem] { try await requireWrite().cleanFolders(agentId: agentId, rel: rel) }
     public func cleanCheck(agentId: String, rel: String) async throws -> GitCheck { try await requireWrite().cleanCheck(agentId: agentId, rel: rel) }
     public func clean(agentId: String?, paths: [String]) async throws -> CleanLog { try await requireWrite().clean(agentId: agentId, paths: paths) }
-    public func cleanLog() async throws -> CleanLog { try await requireWrite().cleanLog() }
+    public func cleanLog(sweep: Bool? = nil) async throws -> CleanLog { try await requireWrite().cleanLog(sweep: sweep) }
     public func leftRunning() async throws -> [String: [LeftProcess]] { try await requireWrite().leftRunning() }
     public func stopLeftRunning(agentId: String) async throws { try await requireWrite().stopLeftRunning(agentId: agentId) }
     public func agentDevices() async throws -> [AgentDevice] { try await requireWrite().agentDevices() }
