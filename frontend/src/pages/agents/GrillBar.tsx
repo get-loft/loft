@@ -70,7 +70,7 @@ export function GrillBar({ session, fullScreen = false }: { session: GrillSessio
   const sendButton = session.round != null && !session.waiting && (
     <ActionButton
       variant={fullScreen ? "primary" : "secondary"}
-      className="shrink-0"
+      className={cx("shrink-0", fullScreen && "max-sm:h-11")}
       icon={<Send className="size-3" />}
       pending={busy && command === "send"}
       pendingLabel={<span className={fullScreen ? undefined : label}>Sending…</span>}

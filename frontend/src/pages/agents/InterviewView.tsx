@@ -33,9 +33,10 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
   }, [shows]);
 
   return (
-    <Dialog title={`Interview with ${agent.name}`} size="page" onClose={() => closeRef.current()} style={aboveKeyboard}>
-      {/* Header and footer opaque, no backdrop blur: a filter would trap the End confirmation's fixed overlay inside them. */}
-      <div className="sticky top-0 z-10 border-b border-line bg-ink-950">
+    <Dialog title={`Interview with ${agent.name}`} size="page" className="flex flex-col" onClose={() => closeRef.current()} style={aboveKeyboard}>
+      {/* A column, so a short round still puts the footer at the bottom of a full-screen modal (phone width).
+          Header and footer opaque, no backdrop blur: a filter would trap the End confirmation's fixed overlay inside them. */}
+      <div className="sticky top-0 z-10 shrink-0 border-b border-line bg-ink-950">
         <div className="mx-auto flex max-w-3xl items-start gap-3 px-4 py-3">
           <div className="min-w-0 flex-1">
             <h1 className="truncate text-[13px] text-fg">Interview with {agent.name}</h1>
@@ -47,7 +48,7 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
         </div>
       </div>
 
-      <div className="mx-auto max-w-3xl space-y-3 px-4 py-4">
+      <div className="mx-auto w-full max-w-3xl flex-1 space-y-3 px-4 py-4">
         {shows === "round" && session ? (
           <>
             {(session.questions ?? []).map((q, i) => (
@@ -71,7 +72,7 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
       </div>
 
       {session && shows !== "none" && (
-        <div className="sticky bottom-0 z-10 border-t border-line bg-ink-950 pb-[env(safe-area-inset-bottom)]">
+        <div className="sticky bottom-0 z-10 shrink-0 border-t border-line bg-ink-950 pb-[env(safe-area-inset-bottom)]">
           <div className="mx-auto max-w-3xl px-4 py-3">
             <GrillBar session={session} fullScreen />
           </div>
