@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link } from "react-router";
 import { RotateCw, TriangleAlert } from "lucide-react";
-import { api, type ActionsAccount, type ActionsAccounts, type AgentDevice, type AgentsSummary, type BackupStatus, type CleanLog, type GithubBudget, type WorkspaceSizes, type Settings, type SettingsView } from "../lib/api";
+import { api, type ActionsAccount, type ActionsAccounts, type AgentsSummary, type BackupStatus, type GithubBudget, type Settings, type SettingsView } from "../lib/api";
 import { ESTIMATE_COMMAND, limitLine, monthName, parseMinutes, planLabel, percentText, resetLine, usageLine, usagePercent, usageTone, type PlanName } from "../lib/includedUsage";
 import { exactDollars } from "../lib/usage";
 import { useServerEvents, type ServerEvent } from "../lib/events";
@@ -12,26 +11,24 @@ import { HttpsAccess } from "./HttpsAccess";
 import { VoiceOnThisMac } from "./VoiceOnThisMac";
 import { SettingsCard } from "../components/SettingsCard";
 import { SettingsField as Field } from "../components/SettingsField";
-import { cardInView, keepPin, type Pin } from "../lib/settingsSpy";
+import { cardInView, keepPin, settingsSections, type Pin } from "../lib/settingsSpy";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { errorText, useAction } from "../lib/useAction";
 import { FloatingBar } from "../components/FloatingBar";
 import { ConfirmDialog } from "../components/Dialog";
-import { CleanLogView } from "../components/CleanLog";
 import { Toggle } from "../components/Toggle";
 import { Meter } from "../components/Meter";
 import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
 import { LeadDeliveryOption } from "./LeadDeliveryOption";
-import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, buildOutputDaysError, cx, daysText, fmtBytes, idleCloneDaysError, notesWarnMbError } from "../lib/format";
-import { cleanOwner } from "../lib/clean";
+import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, buildOutputDaysError, cx, idleCloneDaysError, notesWarnMbError } from "../lib/format";
+import { DiskSettings } from "./DiskSettings";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
 import { comboFromEvent, fixedShortcuts, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
 import { Keys } from "../components/Shortcuts";
 import { usePoll } from "../hooks/usePoll";
 import { useMachine, useOffered } from "../hooks/useOffered";
-import type { MacOnly } from "../lib/platform";
 import { useWhisper } from "../hooks/voice";
 import { sectionTitle } from "../lib/voiceSetup";
 import { useOrg, type RiskLimit } from "../lib/org";
@@ -50,10 +47,7 @@ function Handoffs({ value, onChange }: { value: RiskLimit; onChange: (v: RiskLim
   const org = useOrg();
   if (!org.on) return null;
   return (
-    <SettingsCard title="Hand-offs from teammates">
-      <p className="text-[12.5px] leading-relaxed text-fg-2">
-        A shared agent can ask its copy in your loft to do something only your login can, like deploying with your keys. Choose how far it may go without asking you.
-      </p>
+    <SettingsCard id="handoffs" title="Hand-offs from teammates" description="How far a teammate's shared agent may go here without asking you.">
       <RiskSlider value={value} onChange={onChange} />
     </SettingsCard>
   );
@@ -324,135 +318,6 @@ function Backups({ folder, onFolder, folderErr }: { folder: string; onFolder: (v
   );
 }
 
-/** Disk: the free space, and Clean. Check space lists every agent's workspace items in one table to tick and
- * delete, and logs each removal; the last run's log, the daily sweep's included, stays here. */
-type WorkspacesProps = {
-  idleHours: number;
-  onIdleHours: (v: number) => void;
-  /** As typed, maybe not a whole number in range (NaN when empty); `savedBuildDays` is what the sweep goes by. */
-  buildDays: number;
-  savedBuildDays: number;
-  onBuildDays: (v: number) => void;
-  /** As for `buildDays`, the days until the sweep deletes an idle clone git says is safe. */
-  cloneDays: number;
-  savedCloneDays: number;
-  onCloneDays: (v: number) => void;
-  /** As for `buildDays`, the MB an agent's notes/ + scratch/ pass for a warning in Needs you. */
-  notesMb: number;
-  onNotesMb: (v: number) => void;
-};
-
-/** A whole number (of days, of MB) typed in a field, NaN when empty, its refusal under it. */
-function DaysInput({ id, days, range, error, onDays }: { id: string; days: number; range: { min: number; max: number }; error: string | null; onDays: (v: number) => void }) {
-  return (
-    <div className="space-y-1">
-      <input
-        id={id}
-        className="input w-24"
-        type="number"
-        min={range.min}
-        max={range.max}
-        step={1}
-        value={Number.isNaN(days) ? "" : days}
-        aria-invalid={!!error}
-        onChange={(e) => onDays(e.target.value.trim() === "" ? NaN : Number(e.target.value))}
-      />
-      {error && <p className="text-[12.5px] text-bad">{error}</p>}
-    </div>
-  );
-}
-
-function Workspaces({ idleHours, onIdleHours, buildDays, savedBuildDays, onBuildDays, cloneDays, savedCloneDays, onCloneDays, notesMb, onNotesMb }: WorkspacesProps) {
-  const [s, setS] = useState<WorkspaceSizes | null>(null);
-  const [devices, setDevices] = useState<AgentDevice[] | null>(null);
-  // The log on screen: live while cleaning, then the summary.
-  const [shown, setShown] = useState<CleanLog | null>(null);
-  const [last, setLast] = useState<CleanLog | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const card = useRef<HTMLDivElement>(null);
-  const load = () => Promise.all([api.workspaces().then(setS), api.cleanLog().then(setLast), api.agentDevices().then((d) => setDevices(d.devices))]);
-  useEffect(() => {
-    load().then(() => {
-      // Needs you links here when the disk is almost full.
-      if (window.location.hash === "#workspaces") setTimeout(() => card.current?.scrollIntoView({ block: "start" }));
-    }).catch((e) => setErr(errorText(e)));
-  }, []);
-  const name = (id: string) => cleanOwner(s?.agents, id);
-  const low = s?.free_bytes != null && s.free_bytes < s.low_disk_bytes;
-  return (
-    <div ref={card} id="workspaces">
-      <SettingsCard title="Disk">
-        <div className="flex flex-wrap items-center gap-3">
-          <p className={cx("min-w-0 flex-1 text-[13px]", low ? "text-warn" : "text-fg")}>
-            {!s ? " " : s.free_bytes == null ? "Free space unknown." : `${fmtBytes(s.free_bytes)} free${low ? " · disk almost full" : ""}`}
-          </p>
-          <Link to="/settings/clean" className="btn shrink-0">
-            Check space
-          </Link>
-        </div>
-        {s && (
-          <p className="text-[12.5px] text-fg-2">
-            {s.sccache.installed
-              ? `Rust build cache (sccache, shared by agents): ${fmtBytes(s.sccache.bytes)} of ${fmtBytes(s.sccache.limit_bytes)}. Off unless a project turns it on in its Project settings.`
-              : "Rust build cache: sccache isn't installed. Install it with brew install sccache, then turn it on in a project's Project settings."}
-          </p>
-        )}
-        {err && <Callout tone="bad" icon={<TriangleAlert />}>{err}</Callout>}
-        {last?.at && (
-          <p className="flex flex-wrap items-center gap-x-2 text-[12.5px] text-fg-2">
-            <span>
-              {last.title || last.what} {relTime(last.at)} · freed {fmtBytes(last.freed_bytes)} from {last.removed} item{last.removed === 1 ? "" : "s"}
-              {last.failed > 0 && <span className="text-bad"> · {last.failed} failed</span>}
-            </span>
-            <button type="button" className="text-accent hover:underline" onClick={() => setShown(last)}>
-              View log
-            </button>
-          </p>
-        )}
-        {devices && devices.length > 0 && (
-          <div className="space-y-1.5">
-            <h4 className="text-[12px] font-medium uppercase tracking-wide text-fg-3">Simulator devices</h4>
-            <ul className="space-y-1.5 text-[13px]">
-              {devices.map((d) => (
-                <li key={d.udid} className="flex items-center gap-3">
-                  <span className="min-w-0 flex-1 truncate text-fg-2" title={d.udid}>{d.agent ? d.agent.name : `Orphaned · ${d.name}`}</span>
-                  <span className={cx("shrink-0 text-[12px]", d.state === "Booted" ? "text-good" : "text-fg-3")}>{d.state === "Booted" ? "Booted" : "Shut down"}</span>
-                  <span className="w-16 shrink-0 text-right tabular-nums text-fg">{fmtBytes(d.bytes)}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-        <Field label="Idle timeout (hours)" hint="After this long with no run, Loft stops what the agent left running." help="That means processes like a dev server, and the agent's Simulator device is shut down. Devices left under an agent's old name, or of a deleted agent, are deleted. Your own devices are never touched.">
-          {(id) => (
-            <input
-              id={id}
-              className="input w-24"
-              type="number"
-              min={1}
-              value={idleHours}
-              onChange={(e) => onIdleHours(Math.max(1, Math.round(Number(e.target.value)) || 1))}
-            />
-          )}
-        </Field>
-        <Field label="Delete build output untouched for (days)" hint="The daily sweep removes build output, like target or node_modules, once no file in it has changed for this long." help={`Only folders a build tool makes again, beside the file that proves it, or outside clones holding the file their tool leaves (docs/sweep-rules.md). A working agent's folders and folders git tracks stay. ${BUILD_OUTPUT_DAYS.default} by default.`}>
-          {(id) => <DaysInput id={id} days={buildDays} range={BUILD_OUTPUT_DAYS} error={buildOutputDaysError(buildDays)} onDays={onBuildDays} />}
-        </Field>
-        <Field label="Delete clones untouched for (days)" hint="The daily sweep deletes a clone or worktree in an agent's workspace once no file in it has changed for this long and git says everything in it is pushed." help={`Git is checked again just before: anything uncommitted, unpushed, stashed or tagged only locally keeps the clone, and the log says why. A working agent's clones stay. The agent clones the project again on its next ticket. ${IDLE_CLONE_DAYS.default} by default.`}>
-          {(id) => <DaysInput id={id} days={cloneDays} range={IDLE_CLONE_DAYS} error={idleCloneDaysError(cloneDays)} onDays={onCloneDays} />}
-        </Field>
-        <Field label="Warn when an agent's notes/ + scratch/ pass (MB)" hint="Needs you says so and Clean marks that agent, until they're back under." help={`Measured when the agent's run ends and after each sweep or clean. A warning you dismissed shows again the next time they pass. Nothing is deleted for the warning: you pick what goes in Clean. ${NOTES_WARN_MB.default} by default.`}>
-          {(id) => <DaysInput id={id} days={notesMb} range={NOTES_WARN_MB} error={notesWarnMbError(notesMb)} onDays={onNotesMb} />}
-        </Field>
-        <p className="text-[12px] text-fg-3">
-          Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for {daysText(savedBuildDays)}, daily and in the workspaces of a ticket's agents when it ends, and the same in Xcode's DerivedData from agents' builds (your projects' entries stay), a clone untouched for {daysText(savedCloneDays)} once git says everything in it is pushed (its DerivedData goes with it), a ticket's scratch folder once the ticket is closed, and other scratch and test output in notes after 7 days. Notes and scratch past the warning above are never deleted for it: Needs you tells you, and Clean marks the agent.
-        </p>
-      </SettingsCard>
-      {shown && <CleanLogView log={shown} name={name} onClose={() => setShown(null)} />}
-    </div>
-  );
-}
-
 /** The All-time spend: every run Loft has counted, which the home line no longer shows. */
 function Spend() {
   const [all, setAll] = useState<AgentsSummary["all_time"] | null>(null);
@@ -460,11 +325,10 @@ function Spend() {
     api.agentsSummary().then((r) => setAll(r.all_time)).catch(() => {});
   }, []);
   return (
-    <SettingsCard id="spend" title="Spend">
+    <SettingsCard id="spend" title="Spend" description="Estimated at API list prices.">
       <p className="text-[13px] text-fg" title="Every run since Loft started counting, deleted agents and cleared chats included">
         {all ? `All time: ${all.runs.toLocaleString("en-US")} runs · est. ${exactDollars(all.cost_usd)}` : " "}
       </p>
-      <p className="text-[11.5px] text-fg-3">Estimated at API list prices.</p>
     </SettingsCard>
   );
 }
@@ -523,7 +387,7 @@ function ShortcutSettings() {
         </div>
       ))}
       <span className="block text-[11.5px] text-fg-3">
-        {hint ?? "These two work from any page, even while typing. Press Record, then the new keys; they need ⌘, Ctrl or Alt. Kept in this browser."}
+        {hint ?? "Work anywhere, even while typing. Kept in this browser."}
       </span>
       <ul className="space-y-2 border-t border-line pt-3">
         {fixedShortcuts(offers).map((f) => (
@@ -533,21 +397,9 @@ function ShortcutSettings() {
           </li>
         ))}
       </ul>
-      <span className="block text-[11.5px] text-fg-3">Fixed. They don't fire while you type in a text field.</span>
     </div>
   );
 }
-
-/** The cards, in page order: what "On this page" and "Jump to…" list. Each id is its card's (`/settings#push`). */
-const SECTIONS = [
-  ["general", "General"], ["backups", "Backups"], ["workspaces", "Disk"], ["github", "GitHub API"], ["spend", "Spend"],
-  ["updates", "Updates"], ["agents", "Agents"], ["navigation", "Navigation"], ["shortcuts", "Keyboard shortcuts"],
-  ["herdr", "Herdr UI"], ["push", "Push notifications"], ["https", "Https on the tailnet"], ["voice", "Voice on this Mac"],
-  ["claude-login", "Claude login"], ["mac-access", "Mac access"],
-] as const;
-
-/** The cards that are Mac-only features: listed only where the server offers the feature, like the cards themselves. */
-const MAC_ONLY_CARDS: Partial<Record<(typeof SECTIONS)[number][0], MacOnly>> = { navigation: "simulator", herdr: "herdr", voice: "voice", "mac-access": "mac_access" };
 
 const goTo = (id: string) => {
   document.getElementById(id)?.scrollIntoView({ block: "start" });
@@ -558,8 +410,8 @@ const goTo = (id: string) => {
  * and scroll events don't bubble: listen on the document, in the capture phase. `ready`: the cards are on the page.
  * A card clicked, or named by the URL's #hash, stays highlighted at the bottom of the page (where the last cards can't
  * reach the top) until the user scrolls by hand. */
-function useCardInView(ready: boolean) {
-  const [current, setCurrent] = useState<string>(SECTIONS[0][0]);
+function useCardInView(ready: boolean, ids: string[]) {
+  const [current, setCurrent] = useState<string>(ids[0]);
   // `top`: where the scroller was when a click pinned it; null for a #hash pin, which the page keeps scrolling to
   // while the cards above it grow, so only the user's own input drops it.
   const pinned = useRef<Pin | null>(null);
@@ -567,18 +419,18 @@ function useCardInView(ready: boolean) {
   useEffect(() => {
     if (!ready) return;
     const hash = window.location.hash.slice(1);
-    if (SECTIONS.some(([id]) => id === hash)) pinned.current = { id: hash, top: null };
+    if (ids.includes(hash)) pinned.current = { id: hash, top: null };
     const update = () => {
       const el = scroller();
       if (!el) return;
       const tops: Record<string, number> = {};
-      for (const [id] of SECTIONS) {
+      for (const id of ids) {
         const card = document.getElementById(id);
         if (card) tops[id] = card.getBoundingClientRect().top;
       }
       const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
       pinned.current = keepPin(pinned.current, el.scrollTop);
-      setCurrent(cardInView(SECTIONS.map(([id]) => id), tops, el.getBoundingClientRect().top + 96, atBottom, pinned.current?.id ?? null));
+      setCurrent(cardInView(ids, tops, el.getBoundingClientRect().top + 96, atBottom, pinned.current?.id ?? null));
     };
     const byHand = () => (pinned.current = null);
     document.addEventListener("scroll", update, { capture: true, passive: true });
@@ -588,7 +440,7 @@ function useCardInView(ready: boolean) {
       document.removeEventListener("scroll", update, { capture: true });
       for (const e of ["wheel", "touchmove", "keydown", "pointerdown"]) document.removeEventListener(e, byHand);
     };
-  }, [ready]);
+  }, [ready, ids.join()]);
   /** Call after scrolling to the card: pins it at the scroller's new position. */
   const pin = (id: string) => {
     pinned.current = { id, top: scroller()?.scrollTop ?? null };
@@ -600,10 +452,7 @@ function useCardInView(ready: boolean) {
 export default function SettingsPage() {
   const offers = useOffered();
   const mac = useMachine();
-  const sections = SECTIONS.filter(([id]) => {
-    const feature = MAC_ONLY_CARDS[id];
-    return !feature || offers[feature];
-  });
+  const sections = settingsSections(offers, useOrg().on);
   const [view, setView] = useState<SettingsView | null>(null);
   const [draft, setDraft] = useState<Settings | null>(null);
   // Write-only: undefined keeps the saved token, "" clears it.
@@ -629,7 +478,7 @@ export default function SettingsPage() {
     }, [load]),
   );
 
-  const { current: inView, pin } = useCardInView(!!view && !!draft);
+  const { current: inView, pin } = useCardInView(!!view && !!draft, sections.map(([id]) => id));
   // Windows and Linux transcribe voice on the machine, a Mac with Apple's model: the card is titled to match.
   const onThisMachine = !!useWhisper().whisper;
   const titled = sections.map(([id, title]) => [id, sectionTitle(id, title, onThisMachine)] as const);
@@ -742,7 +591,7 @@ export default function SettingsPage() {
         )}
 
         <SettingsCard id="general" title="General">
-          <Field label="Projects folder" hint="Where your git repos live. Type a path or a folder's name to see suggestions." restart>
+          <Field label="Projects folder" hint="Where your repos live." help="Type a path or a folder's name to see suggestions." restart>
             {(id) => <FolderField id={id} value={draft.projects_dir} onChange={(v) => set("projects_dir", v)} />}
           </Field>
           <Field label="Claude command" hint="What agents run.">
@@ -777,7 +626,7 @@ export default function SettingsPage() {
 
         <Handoffs value={draft.handoff_auto_approve ?? "low"} onChange={(v) => set("handoff_auto_approve", v)} />
 
-        <Workspaces
+        <DiskSettings
           idleHours={draft.idle_timeout_hours ?? 4}
           onIdleHours={(v) => set("idle_timeout_hours", v)}
           buildDays={draft.build_output_days ?? BUILD_OUTPUT_DAYS.default}
@@ -793,36 +642,40 @@ export default function SettingsPage() {
         <GithubUsage />
         <Spend />
 
-        <SettingsCard id="updates" title="Updates">
-          <Toggle
-            on={draft.auto_update}
-            onChange={(v) => set("auto_update", v)}
-            label="Update automatically"
-            hint="Checks for new commits every minute. Installs once no agent is running, then restarts."
-          />
+        <SettingsCard id="preferences" title="Preferences">
+          <div className="divide-y divide-line border-t border-line">
+            <div className="py-3">
+              <Toggle
+                on={draft.auto_update}
+                onChange={(v) => set("auto_update", v)}
+                label="Install updates automatically"
+                help="Checks for new commits every minute. Installs once no agent is running, then restarts."
+                end
+              />
+            </div>
+            <div className="py-3">
+              <Toggle
+                on={draft.messaging_rules}
+                onChange={(v) => set("messaging_rules", v)}
+                label="Messaging rules for agents"
+                help="Tells every agent to message other agents only with a finding, report, verdict or request, never thanks or waiting notes."
+                end
+              />
+            </div>
+            <LeadDeliveryOption />
+            {offers.simulator && (
+              <div className="py-3">
+                <Toggle
+                  on={draft.show_simulator}
+                  onChange={(v) => set("show_simulator", v)}
+                  label="Show Simulator"
+                  help="Adds a tab to view and control a booted iOS Simulator on this Mac."
+                  end
+                />
+              </div>
+            )}
+          </div>
         </SettingsCard>
-
-        <SettingsCard id="agents" title="Agents">
-          <Toggle
-            on={draft.messaging_rules}
-            onChange={(v) => set("messaging_rules", v)}
-            label="Messaging rules"
-            hint="Tells every agent to message other agents only with a finding, report, verdict or request, never thanks or waiting notes."
-          />
-        </SettingsCard>
-
-        {offers.simulator && (
-          <SettingsCard id="navigation" title="Navigation">
-            <Toggle
-              on={draft.show_simulator}
-              onChange={(v) => set("show_simulator", v)}
-              label="Show Simulator"
-              hint="Adds a tab to view and control a booted iOS Simulator on this Mac."
-            />
-          </SettingsCard>
-        )}
-
-        <LeadDeliveryOption />
 
         <SettingsCard id="shortcuts" title="Keyboard shortcuts">
           <ShortcutSettings />

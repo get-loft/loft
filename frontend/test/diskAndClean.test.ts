@@ -1,0 +1,114 @@
+// Settings → Disk and Clean while they load (#901), in jsdom with `api` stubbed: skeleton bars at once, each part filling in
+// as its own answer arrives, one status line on Clean instead of a spinner per row.
+import { after, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { JSDOM } from "jsdom";
+import { createServer, type ViteDevServer } from "vite";
+import { act, createElement as h, type ReactNode } from "react";
+
+const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/settings", pretendToBeVisual: true });
+Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
+for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "KeyboardEvent", "CustomEvent", "localStorage", "matchMedia"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
+Object.assign(globalThis, { EventSource: class { addEventListener() {} removeEventListener() {} close() {} }, ResizeObserver: class { observe() {} disconnect() {} } });
+// Only /api/info goes out: the server says it offers the Simulator.
+globalThis.fetch = (async () => new Response(JSON.stringify({ platform: "macos", features: ["simulator"] }), { status: 200 })) as typeof fetch;
+
+let vite: ViteDevServer;
+let api: any;
+let MemoryRouter: (p: object) => ReactNode;
+let createRoot: typeof import("react-dom/client").createRoot;
+before(async () => {
+  ({ createRoot } = await import("react-dom/client"));
+  vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
+  ({ api } = await vite.ssrLoadModule("/src/lib/api.ts"));
+  ({ MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts"));
+});
+after(() => vite.close());
+
+/** A promise and its resolve and reject, to answer a request when the test says. */
+function later<T>() {
+  let resolve!: (v: T) => void, reject!: (e: Error) => void;
+  const promise = new Promise<T>((res, rej) => ((resolve = res), (reject = rej)));
+  return { promise, resolve, reject };
+}
+const flush = () => act(async () => {});
+const sizes = (agents = 2) => ({ agents: Array.from({ length: agents }, (_, n) => ({ id: `a${n}`, name: `Agent ${n}`, bytes: 1, busy: false, processes: 0, notes_bytes: 0 })), free_bytes: 50e9, low_disk_bytes: 10e9, notes_warn_bytes: 1e9, sccache: { installed: false, bytes: 0, limit_bytes: 0 } });
+const row = (div: Element, label: string) => div.querySelector(`[data-disk-row="${label}"]`)!;
+
+async function render(el: ReactNode) {
+  const div = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(div);
+  await act(async () => root.render(h(MemoryRouter as any, {}, el)));
+  return { div, unmount: () => act(() => root.unmount()) };
+}
+
+test("Disk shows its rows with skeleton bars at once, fills each as its own answer arrives, and an error only where it failed", async () => {
+  const [ws, log, devs] = [later<object>(), later<object>(), later<object>()];
+  api.workspaces = () => ws.promise;
+  api.cleanLog = () => log.promise;
+  api.agentDevices = () => devs.promise;
+  const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
+  const { div, unmount } = await render(h(DiskSettings, { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, notesMb: 500, onNotesMb() {} }));
+  await flush();
+  for (const label of ["Free space", "Last clean", "Simulators"]) assert.ok(row(div, label).querySelector(".skeleton"), `${label} waits with a skeleton bar`);
+  assert.match(div.textContent!, /Measuring workspaces…/);
+
+  // The devices answer first: only their row fills in.
+  await act(async () => devs.resolve({ devices: [] }));
+  assert.equal(row(div, "Simulators").querySelector(".skeleton"), null);
+  assert.match(row(div, "Simulators").textContent!, /None/);
+  assert.ok(row(div, "Free space").querySelector(".skeleton"));
+
+  await act(async () => ws.resolve(sizes()));
+  assert.match(row(div, "Free space").textContent!, /50 GB free/);
+  assert.doesNotMatch(div.textContent!, /Measuring workspaces…/);
+
+  // The log fails: its row says so, the others stay.
+  await act(async () => log.reject(new Error("log unreadable")));
+  assert.match(row(div, "Last clean").querySelector("[role=alert]")!.textContent!, /log unreadable/);
+  assert.match(row(div, "Free space").textContent!, /free/);
+
+  // The sweep's numbers are folded until opened.
+  assert.equal(div.querySelectorAll("input[type=number]").length, 0);
+  const fold = [...div.querySelectorAll("button")].find((b) => b.textContent === "Automatic cleanup settings")!;
+  assert.equal(fold.getAttribute("aria-expanded"), "false");
+  await act(async () => fold.click());
+  assert.equal(div.querySelectorAll("input[type=number]").length, 4);
+  unmount();
+});
+
+test("Clean shows a skeleton table and one status line, then each clone's git result in its row, with no spinners", async () => {
+  const preview = later<object>();
+  const checks = new Map<string, ReturnType<typeof later<object>>>();
+  const clone = (n: number) => ({ agent: "a0", path: `/s/a0/c${n}`, rel: `c${n}`, name: `c${n}`, kind: "clone", bytes: 1e6, changed: "", command: "", label: "", note: "", warning: "", ticked: false, blocked: "", opens: false, doubt: false, ignored: [], to_check: true });
+  api.workspaces = () => Promise.resolve(sizes(8));
+  api.leftRunning = () => Promise.resolve({});
+  api.cleanPreview = () => preview.promise;
+  api.cleanCheck = (_: string, rel: string) => {
+    checks.set(rel, later<object>());
+    return checks.get(rel)!.promise;
+  };
+  const { default: CleanPage } = await vite.ssrLoadModule("/src/pages/Clean.tsx");
+  const { div, unmount } = await render(h(CleanPage));
+  await flush();
+  const status = () => div.querySelector("h1 + [role=status]")!.textContent;
+  assert.equal(status(), "Measuring 8 workspaces…");
+  assert.equal(div.querySelectorAll("tbody tr").length, 5);
+  assert.equal(div.querySelectorAll("tbody .skeleton").length, 20);
+  assert.equal(div.querySelector(".animate-spin"), null);
+  assert.equal((div.querySelector("select[aria-label=Agent]") as HTMLSelectElement).disabled, true);
+
+  await act(async () => preview.resolve({ items: [clone(1), clone(2)] }));
+  await flush();
+  assert.equal(status(), "Checking git on 1 of 2 clones");
+  assert.doesNotMatch(div.textContent!, /Checking git…/);
+  assert.equal(div.querySelector(".animate-spin"), null);
+
+  await act(async () => checks.get("c1")!.resolve({ state: "safe", lines: [] }));
+  assert.equal(status(), "Checking git on 2 of 2 clones");
+  assert.match(div.textContent!, /Deletable · checked/);
+  await act(async () => checks.get("c2")!.resolve({ state: "unsafe", lines: ["1 commit not pushed (main)"] }));
+  assert.equal(status(), "");
+  assert.match(div.textContent!, /1 commit not pushed \(main\)/);
+  unmount();
+});
