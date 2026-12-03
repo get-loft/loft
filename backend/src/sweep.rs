@@ -380,8 +380,10 @@ pub struct PreviewOpts {
 /// `GET /api/workspaces/clean/preview[?agent=<id>]`: what Clean on that agent, or Clean all, lists, with the sizes last
 /// measured: those of Disk's walk of agent-local-storage, measured again in the background once old.
 pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>, axum::extract::Query(q): axum::extract::Query<PreviewOpts>) -> axum::Json<Listing> {
-    // An agent is a folder name: never a path, which would have the walk below measure any folder on the disk.
-    if q.agent.as_deref().is_some_and(|id| !crate::api::is_plain_id(id)) {
+    // An agent is a folder name: never a path, which would have the walk below measure any folder on the disk. And one
+    // that exists, spelled as it is: another spelling would walk its folder again on a disk that ignores case.
+    let unknown = |id: &str| !crate::api::is_plain_id(id) || !matches!(state.db.get_agent(id), Ok(Some(_)));
+    if q.agent.as_deref().is_some_and(unknown) {
         return axum::Json(Listing::default());
     }
     let st = state.clone();
@@ -2346,9 +2348,10 @@ fn load_sizes(dir: &Path) {
 
 /// The sizes saved in `dir`; none when the file is missing or unreadable. A row measured in the future, or with a
 /// time past what `SystemTime` holds, is left out: it would pass for a measure taken in a sweep. So is one past what
-/// a date holds: Clean shows the newest file's change as one.
+/// a date holds, with a day to spare for the local time Clean shows the newest file's change in.
 fn saved_sizes(dir: &Path) -> HashMap<PathBuf, Measured> {
-    let time = |secs: u64| DateTime::<chrono::Utc>::from_timestamp(i64::try_from(secs).ok()?, 0).and(SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
+    let last = DateTime::<chrono::Utc>::MAX_UTC.timestamp() - 86_400;
+    let time = |secs: u64| i64::try_from(secs).is_ok_and(|s| s <= last).then(|| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
     let now = SystemTime::now();
     let saved: HashMap<PathBuf, (u64, u64, u64)> = std::fs::read(dir.join(SIZES_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     saved
@@ -4682,7 +4685,7 @@ mod tests {
     fn saved_sizes_leave_out_a_row_from_the_future_or_past_what_a_time_holds() {
         let data = temp();
         let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
-        let saved = HashMap::from([("/now", (secs, 1u64, 0u64)), ("/ahead", (secs + 3600, 1, 0)), ("/huge", (u64::MAX, 1, 0)), ("/huge-newest", (secs, 1, u64::MAX)), ("/past-a-date", (secs, 1, 10u64.pow(13)))]);
+        let saved = HashMap::from([("/now", (secs, 1u64, 0u64)), ("/ahead", (secs + 3600, 1, 0)), ("/huge", (u64::MAX, 1, 0)), ("/huge-newest", (secs, 1, u64::MAX)), ("/past-a-date", (secs, 1, 10u64.pow(13))), ("/last-utc-second", (secs, 1, 8_210_266_876_799))]);
         fs::write(data.join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
         let read = saved_sizes(&data);
         assert_eq!(read.keys().collect::<Vec<_>>(), [Path::new("/now")], "no panic, and only the row measured by now");
@@ -4695,6 +4698,17 @@ mod tests {
         assert!(preview_of(&st, Some("nobody-here")).await.is_empty());
         let missing = key(&st.cfg.storage_dir.join("nobody-here"));
         assert!(SIZES.lock().unwrap().as_ref().is_none_or(|s| !s.keys().any(|p| p.starts_with(&missing))), "no row for a folder that isn't there");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_of_an_agent_spelled_in_another_case_lists_and_measures_nothing() {
+        let st = crate::tasks::tests::state();
+        let (a, ws) = workspace_with_everything(&st, "Other Case");
+        let other = a.id.to_uppercase();
+        assert_ne!(other, a.id, "the id has a letter");
+        assert!(preview_of(&st, Some(&other)).await.is_empty());
+        let spelled = ws.parent().unwrap().join(&other);
+        assert!(SIZES.lock().unwrap().as_ref().is_none_or(|s| !s.keys().any(|p| p.starts_with(&spelled))), "no row under that spelling");
     }
 
     #[tokio::test(flavor = "multi_thread")]
