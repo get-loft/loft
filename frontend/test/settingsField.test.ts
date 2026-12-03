@@ -93,3 +93,34 @@ test("the side nav lists every card in page order: Preferences after General in 
   assert.deepEqual(ids({}, false), ["general", "preferences", "backups", "workspaces", "github", "spend", "shortcuts", "push", "https", "claude-login"]);
   assert.deepEqual(ids({ herdr: true, voice: true, mac_access: true }, true), ["general", "preferences", "backups", "handoffs", "workspaces", "github", "spend", "shortcuts", "herdr", "push", "https", "voice", "claude-login", "mac-access"]);
 });
+
+test("Toggle: the label and the hint both toggle the switch, and the (?) sits outside the label", async () => {
+  const { Toggle } = await vite.ssrLoadModule("/src/components/Toggle.tsx");
+  const host = document.body.appendChild(document.createElement("div"));
+  const seen: boolean[] = [];
+  const draw = (disabled = false) => act(() => createRoot(host).render(createElement(Toggle, { on: false, onChange: (v: boolean) => seen.push(v), label: "Quiet hours", hint: "No wake-ups at night.", help: "The long version.", disabled })));
+  draw();
+  const sw = host.querySelector("[role=switch]") as HTMLButtonElement;
+  const [label, hint] = [...host.querySelectorAll("label")];
+  assert.equal(label.htmlFor, sw.id);
+  assert.equal(hint.htmlFor, sw.id);
+  assert.equal(sw.getAttribute("aria-labelledby"), label.id, "the switch is named by the label alone");
+  assert.equal(sw.getAttribute("aria-describedby"), hint.id);
+  click(label);
+  click(hint);
+  assert.deepEqual(seen, [true, true]);
+  assert.equal(host.querySelector("label button"), null);
+  assert.equal(host.querySelector("button[aria-label='More about Quiet hours']")?.closest("label"), null);
+});
+
+test("Toggle: disabled while its value loads, a click does nothing", async () => {
+  const { Toggle } = await vite.ssrLoadModule("/src/components/Toggle.tsx");
+  const host = document.body.appendChild(document.createElement("div"));
+  const seen: boolean[] = [];
+  act(() => createRoot(host).render(createElement(Toggle, { on: false, onChange: (v: boolean) => seen.push(v), label: "Lead", disabled: true })));
+  const sw = host.querySelector("[role=switch]") as HTMLButtonElement;
+  assert.equal(sw.disabled, true);
+  click(sw);
+  click(host.querySelector("label")!);
+  assert.deepEqual(seen, []);
+});

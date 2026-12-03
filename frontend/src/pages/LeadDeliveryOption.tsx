@@ -53,7 +53,8 @@ export function LeadDeliveryOption() {
     <div className="space-y-3 py-3">
       <Toggle
         on={!!view?.options.enabled}
-        onChange={(v) => view && save({ enabled: v })}
+        onChange={(v) => save({ enabled: v })}
+        disabled={!view}
         label="Lead starts and resumes Deliveries"
         hint="Per project, off by default."
         help="On: the team's Lead can start a published spec's Delivery and resume one stalled for a transient reason (usage limit, API error), within the limits below. You still decide what is in Needs you, and merge."
