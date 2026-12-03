@@ -7,7 +7,7 @@ import {
   GUIDE_ID, TRY_IDEAS, createError, fixName, formView, loadProjectDraft, planners, projectPath, saveProjectDraft, shouldGrill, type NameCheck,
 } from "../lib/newProject";
 
-/** Repos' New project dialog (#448's design): a name and the idea, then Loft makes the folder and hands it to the planner:
+/** Projects' New project dialog (#448's design): a name and the idea, then Loft makes the folder and hands it to the planner:
  * Loft's own agent, which proposes a team for it, or a Lead, whose grill starts. */
 export function NewProjectDialog({ projectsDir, onClose }: { projectsDir?: string; onClose: () => void }) {
   const navigate = useNavigate();

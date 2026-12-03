@@ -551,8 +551,11 @@ pub async fn recent_commits(state: &AppState, name: &str, limit: usize) -> Resul
     Ok(read_commits(&repo_dir(state, name)?, limit).await?.into_iter().map(|(c, _)| c).collect())
 }
 
-/// The last `limit` commits on HEAD, each with its author's email.
+/// The last `limit` commits on HEAD, each with its author's email; none while HEAD is unborn (nothing committed yet).
 async fn read_commits(dir: &Path, limit: usize) -> Result<Vec<(Commit, String)>> {
+    if git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).await.is_err() {
+        return Ok(vec![]);
+    }
     let out = git(
         dir,
         &["log", &format!("-{limit}"), "--shortstat", "--format=@@%H%x1f%s%x1f%an%x1f%ct%x1f%ae"],
@@ -1017,6 +1020,18 @@ mod tests {
         assert_eq!(fake.seen("/").len(), 1);
         assert_eq!(super::noreply_login("octo@users.noreply.github.com").as_deref(), Some("octo"));
         assert_eq!(super::noreply_login("octo@example.com"), None);
+    }
+
+    #[tokio::test]
+    async fn a_repo_with_no_commits_yet_has_no_activity_and_no_error() {
+        let st = crate::mirror::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        // As New project leaves it: `git init` and nothing committed.
+        crate::mirror::tests::project(&st, "fresh", Some(""));
+        let a = super::activity(&st, "fresh").await.expect("an unborn HEAD is no commits, not an error");
+        assert!(a.commits.is_empty() && a.contributors.is_empty());
+        assert!(super::recent_commits(&st, "fresh", 30).await.unwrap().is_empty());
+        assert!(fake.seen("/").is_empty(), "nothing to look up on GitHub");
     }
 
     #[tokio::test]
