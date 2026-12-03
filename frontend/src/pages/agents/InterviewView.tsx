@@ -36,11 +36,11 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
     <Dialog title={`Interview with ${agent.name}`} size="page" onClose={() => closeRef.current()} style={aboveKeyboard}>
       {/* Header and footer opaque, no backdrop blur: a filter would trap the End confirmation's fixed overlay inside them. */}
       <div className="sticky top-0 z-10 border-b border-line bg-ink-950">
-        <div className="mx-auto flex max-w-3xl items-center gap-3 px-4 py-3">
-          <h1 className="min-w-0 flex-1 truncate text-[13px] text-fg">
-            Interview with {agent.name}
-            {session && shows !== "none" && <span className="text-fg-2"> · {session.topic}</span>}
-          </h1>
+        <div className="mx-auto flex max-w-3xl items-start gap-3 px-4 py-3">
+          <div className="min-w-0 flex-1">
+            <h1 className="truncate text-[13px] text-fg">Interview with {agent.name}</h1>
+            {session && shows !== "none" && <p className="mt-0.5 line-clamp-2 text-[13px] text-fg-2" title={session.topic}>{session.topic}</p>}
+          </div>
           <button className="btn-ghost -mr-2 size-7 shrink-0 justify-center p-0" onClick={close} aria-label="Close" title="Close (Esc)">
             <X className="size-4" />
           </button>

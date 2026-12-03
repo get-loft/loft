@@ -13,7 +13,7 @@ import { sendRound, useNoteDraft } from "./RoundNote";
 /** The round bar above the composer: which round, how much of it is answered, and Send / Pause / Resume / End (the app's buttons, same endpoint).
  * Before the first round only End: a grill still preparing can be stopped (a UI grill holds its spec's Start delivery).
  * In the chat it also opens the full-screen interview. `fullScreen`: the modal's sticky footer instead, progress on the left and
- * Pause, End interview and Send round (primary) on the right; the title and close are the modal's header. */
+ * End interview, Pause and Send round (primary, furthest from End) on the right; the title and close are the modal's header. */
 type Command = "send" | "pause" | "resume" | "end";
 
 export function GrillBar({ session, fullScreen = false }: { session: GrillSession; fullScreen?: boolean }) {
@@ -63,8 +63,10 @@ export function GrillBar({ session, fullScreen = false }: { session: GrillSessio
     </div>
   );
 
-  // Icon-only on narrow screens; in the footer Send round keeps its label, and the others drop theirs only at phone width.
+  // Icon-only on narrow screens; in the footer Send round keeps its label, and the others drop theirs only at phone
+  // width, where they become 44px touch targets.
   const label = fullScreen ? "max-sm:hidden" : "max-md:hidden";
+  const iconOnly = fullScreen ? "max-sm:size-11 max-sm:justify-center max-sm:p-0" : undefined;
   const sendButton = session.round != null && !session.waiting && (
     <ActionButton
       variant={fullScreen ? "primary" : "secondary"}
@@ -83,7 +85,7 @@ export function GrillBar({ session, fullScreen = false }: { session: GrillSessio
   const pauseButton = !preparing && (
     <ActionButton
       variant="secondary"
-      className="shrink-0"
+      className={cx("shrink-0", iconOnly)}
       icon={paused ? <Play className="size-3 fill-current" /> : <Pause className="size-3 fill-current" />}
       pending={busy && (command === "pause" || command === "resume")}
       pendingLabel={<span className={label}>{command === "resume" ? "Resuming…" : "Pausing…"}</span>}
@@ -96,7 +98,7 @@ export function GrillBar({ session, fullScreen = false }: { session: GrillSessio
     </ActionButton>
   );
   const endButton = (
-    <button className="btn shrink-0" onClick={() => setConfirming(true)} disabled={busy} aria-label="End interview" title="End interview">
+    <button className={cx("btn shrink-0", iconOnly)} onClick={() => setConfirming(true)} disabled={busy} aria-label="End interview" title="End interview">
       <Square className="size-3 fill-current" /> <span className={label}>End interview</span>
     </button>
   );
@@ -108,13 +110,12 @@ export function GrillBar({ session, fullScreen = false }: { session: GrillSessio
           <div className="min-w-0 flex-1">
             <div className="truncate font-mono text-[11px] text-fg-3">
               {paused && "Paused · "}
-              {/* At phone width the round number goes, so "Question N of M" fits beside the buttons. */}
-              {next ? <><span className="max-sm:hidden">Round {session.round} · </span>Question {next.n} of {next.total}</> : where}
+              {where}
             </div>
             {progress}
           </div>
-          {pauseButton}
           {endButton}
+          {pauseButton}
           {sendButton}
         </div>
       ) : (
