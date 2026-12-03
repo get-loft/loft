@@ -1,10 +1,12 @@
 import { useState } from "react";
 import { useNavigate } from "react-router";
 import { ArrowDownToLine, Maximize2, MessagesSquare, Pause, Play, Send, Square } from "lucide-react";
-import { api, grillError, type GrillSession } from "../../lib/api";
+import { api, grillError, type Agent, type GrillSession } from "../../lib/api";
 import { cx } from "../../lib/format";
 import { ConfirmDialog } from "../../components/Dialog";
-import { interviewPath, nextQuestion, questionAnchor } from "../../lib/interview";
+import { interviewPath, nextQuestion, questionAnchor, roundWait } from "../../lib/interview";
+import { RunIndicator, RunTimer } from "../../components/RunTimer";
+import { useNow } from "../../lib/useNow";
 import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
 import { useAction } from "../../lib/useAction";
@@ -13,10 +15,11 @@ import { sendRound, useNoteDraft } from "./RoundNote";
 /** The round bar above the composer: which round, how much of it is answered, and Send / Pause / Resume / End (the app's buttons, same endpoint).
  * Before the first round only End: a grill still preparing can be stopped (a UI grill holds its spec's Start delivery).
  * In the chat it also opens the full-screen interview. `fullScreen`: the modal's sticky footer instead, progress on the left and
- * End interview, Pause and Send round (primary, furthest from End) on the right; the title and close are the modal's header. */
+ * End interview, Pause and Send round (primary, furthest from End) on the right; the title and close are the modal's header.
+ * While the agent prepares a round, the progress gives way to the agent's live run line, or says the run stopped. */
 type Command = "send" | "pause" | "resume" | "end";
 
-export function GrillBar({ session, fullScreen = false }: { session: GrillSession; fullScreen?: boolean }) {
+export function GrillBar({ agent, session, fullScreen = false }: { agent: Agent; session: GrillSession; fullScreen?: boolean }) {
   const navigate = useNavigate();
   const [confirming, setConfirming] = useState(false);
   const commanding = useAction();
@@ -41,9 +44,13 @@ export function GrillBar({ session, fullScreen = false }: { session: GrillSessio
   const next = nextQuestion(session);
   const draft = useNoteDraft(session.session_id, session.waiting ? null : session.round);
   const noted = !!draft.text.trim() || draft.images.length > 0;
+  // Ticks only while a wait has no run, so the grace runs out into "Stopped" on its own.
+  const now = useNow(1000, !agent.running && (session.round == null || session.waiting));
+  const wait = roundWait(session, !!agent.running, now);
+  // Before its run reports in, the wait counts from the round's send (the session's last change).
+  const since = agent.running ? agent.last_run_at : session.updated_at;
   const where =
-    session.round == null ? "Preparing the first round…"
-    : session.waiting ? `Round ${session.round} sent · the agent is preparing the next one`
+    wait ? wait.text
     : (next ? `Round ${session.round} · Question ${next.n} of ${next.total}` : `Round ${session.round} · all ${total} answered`) + (noted ? " · with a note" : "");
 
   // Scrolls to the first unanswered question's card and flashes it, so a long chat never loses the round.
@@ -106,12 +113,17 @@ export function GrillBar({ session, fullScreen = false }: { session: GrillSessio
   return (
     <>
       {fullScreen ? (
-        <div className="flex items-center gap-3" role="status">
+        <div className="flex items-center gap-3">
           <div className="min-w-0 flex-1">
-            <div className="truncate font-mono text-[11px] text-fg-3">
-              {paused && "Paused · "}
-              {where}
-            </div>
+            {wait?.kind === "live" ? (
+              <RunIndicator running startedAt={since} status={wait.text} />
+            ) : (
+              <div className="truncate font-mono text-[11px] text-fg-3" role="status">
+                {paused && <span className="mr-1.5 inline-block size-1.5 rounded-full bg-warn align-middle" aria-hidden="true" />}
+                {paused && !wait && <span className="text-warn">Paused · </span>}
+                {wait?.kind === "paused" ? <span className="text-warn">{where}</span> : where}
+              </div>
+            )}
             {progress}
           </div>
           {endButton}
@@ -119,13 +131,21 @@ export function GrillBar({ session, fullScreen = false }: { session: GrillSessio
           {sendButton}
         </div>
       ) : (
-      <div className={cx("mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border px-3 py-2", paused ? "border-warn/30 bg-warn/[0.07]" : "border-accent/25 bg-accent/[0.05]")} role="status">
+      <div className={cx("mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border px-3 py-2", paused ? "border-warn/30 bg-warn/[0.07]" : "border-accent/25 bg-accent/[0.05]")}>
         <MessagesSquare className={cx("size-4 shrink-0", paused ? "text-warn" : "text-accent")} />
         <div className="min-w-0 flex-1 basis-40">
           <div className="truncate text-[13px] text-fg">
             {paused ? "Interview paused" : "Interview"} · <span className="text-fg-2">{session.topic}</span>
           </div>
-          <div className="truncate font-mono text-[11px] text-fg-3">{where}</div>
+          <div className="truncate font-mono text-[11px] text-fg-3">
+            {wait?.kind === "live" && (
+              <span aria-hidden="true">
+                <span className="inline-block text-accent motion-safe:animate-star">✻</span> <RunTimer startedAt={since} /> ·{" "}
+              </span>
+            )}
+            {/* The one live region: the text only, never the ticking timer. */}
+            <span role="status">{where}</span>
+          </div>
           {progress}
         </div>
         {/* The buttons wrap below the text when the chat is narrow, so "Question N of M" stays readable. */}
