@@ -1206,7 +1206,7 @@ mod tests {
         }
         super::before_restart(&st, false).await;
         assert!(!ws.join("loft/target").exists(), "the update restarted with its build output");
-        assert!(st.rt.lock().unwrap().clean.at.is_some());
+        assert!(st.rt.lock().unwrap().sweep.at.is_some());
     }
 
     /// Only the first attempt sweeps: retries after a failed exec restart without walking the workspaces again.
@@ -1217,9 +1217,9 @@ mod tests {
         let fail = |st: &crate::state::AppState| super::restart_with(st, false, || Err(std::io::Error::other("boom")));
         let mut sweeps = 0;
         for _ in 0..3 {
-            st.rt.lock().unwrap().clean.at = None;
+            st.rt.lock().unwrap().sweep.at = None;
             super::attempt_restart(&st, &mut retry_at, &mut backoff, fail).await;
-            sweeps += st.rt.lock().unwrap().clean.at.is_some() as usize;
+            sweeps += st.rt.lock().unwrap().sweep.at.is_some() as usize;
         }
         assert_eq!(sweeps, 1);
         assert_eq!(backoff, super::RESTART_BACKOFF * 8);

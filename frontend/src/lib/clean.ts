@@ -33,6 +33,12 @@ export function cleanLineText(l: CleanLog["lines"][number]): string {
   return l.error ? `failed ${l.path}: ${l.error}` : `Removed ${l.path} (${fmtBytes(l.bytes)})`;
 }
 
+/** The log on screen, updated by `l` only when `l` is the same kind of run: a sweep's log never replaces the user's
+ *  clean's, nor the other way round. */
+export function followLog(cur: CleanLog | null, l: CleanLog): CleanLog | null {
+  return cur && !!cur.sweep === !!l.sweep ? l : cur;
+}
+
 /** The user's own clean from Clean, not a sweep. */
 export function userClean(l: Pick<CleanLog, "what">): boolean {
   return l.what === "Clean" || l.what === "Clean all";

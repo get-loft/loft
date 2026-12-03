@@ -247,6 +247,9 @@ pub struct Log {
     /// When it finished; None while it runs, and in a log saved before this.
     #[serde(default)]
     pub ended_at: Option<DateTime<Local>>,
+    /// A sweep's, not a clean the user started: each has its own live log.
+    #[serde(default)]
+    pub sweep: bool,
     pub lines: Vec<Line>,
     pub skipped: Vec<Skip>,
     pub freed_bytes: u64,
@@ -257,6 +260,11 @@ pub struct Log {
 impl Log {
     /// Adds a removal, its path and `rel` on one line whatever the folder's name.
     fn push(&mut self, mut l: Line) {
+        // Gone anyway: a sweep and a clean running side by side both had it, and the other removed it first.
+        if l.error.is_some() && l.done.is_empty() && l.path.symlink_metadata().is_err() {
+            self.skipped.push(skip(&l.agent, &l.rel, "already removed"));
+            return;
+        }
         (l.path, l.rel) = (one_line(&l.path.to_string_lossy()).into(), one_line(&l.rel));
         if l.error.is_some() {
             self.failed += 1;
@@ -674,12 +682,9 @@ fn show(st: &AppState, log: &Log) {
     st.rt.lock().unwrap().clean = log.clone();
 }
 
-/// A sweep's log, live, unless the user's clean is running: Clean shows that one.
+/// A sweep's log, live, in its own slot: the user's clean and a sweep running side by side keep their own.
 fn show_sweep(st: &AppState, log: &Log) {
-    let mut rt = st.rt.lock().unwrap();
-    if !(rt.clean.running && matches!(rt.clean.what.as_str(), "Clean" | "Clean all")) {
-        rt.clean = log.clone();
-    }
+    st.rt.lock().unwrap().sweep = log.clone();
 }
 
 fn save(st: &AppState, log: &Log) {
@@ -690,15 +695,35 @@ fn save(st: &AppState, log: &Log) {
     let _ = std::fs::remove_file(st.cfg.storage_dir.join(".clean-log.json"));
 }
 
+#[derive(Default, Deserialize)]
+pub struct LogOpts {
+    /// `sweep=true`: the sweep's log; `false`: the user's clean's. Without: the user's clean while it runs, else the
+    /// one that started last.
+    sweep: Option<bool>,
+}
+
 /// `GET /api/workspaces/log`: the running or last run's log, kept across restarts.
-pub async fn log(axum::extract::State(state): axum::extract::State<AppState>) -> axum::Json<Log> {
-    let mut l = state.rt.lock().unwrap().clean.clone();
+pub async fn log(axum::extract::State(state): axum::extract::State<AppState>, axum::extract::Query(q): axum::extract::Query<LogOpts>) -> axum::Json<Log> {
+    let (clean, sweep) = {
+        let rt = state.rt.lock().unwrap();
+        (rt.clean.clone(), rt.sweep.clone())
+    };
+    let mut l = match q.sweep {
+        Some(true) => sweep,
+        Some(false) => clean,
+        None if clean.running || clean.at >= sweep.at => clean,
+        None => sweep,
+    };
     if l.at.is_none() {
         let file = state.settings.dir().join(LOG_FILE);
-        l = tokio::fs::read(file).await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let saved: Log = tokio::fs::read(file).await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        if q.sweep.is_none_or(|s| s == saved.sweep) {
+            l = saved;
+        }
     }
     // Says running, but no sweep or clean is: Loft restarted in the middle of it, or it panicked.
-    if l.running && RUNNING.try_lock().is_ok() && CLEANING.try_lock().is_ok() {
+    let busy = if l.sweep { RUNNING.try_lock().is_err() } else { CLEANING.try_lock().is_err() };
+    if l.running && !busy {
         l.running = false;
         l.title = format!("{} stopped", l.what);
     }
@@ -743,7 +768,7 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
         let projects = projects(&st);
         let clone_git = |id: &str, rel: &str| rt.block_on(crate::git_check::run(storage, id, rel, projects.get(id).map(Vec::as_slice).unwrap_or_default()));
         let what = what.as_str();
-        let mut log = Log { at: Some(Local::now()), what: what.into(), title: format!("{what}…"), running: true, skipped: p.skipped, ..Default::default() };
+        let mut log = Log { at: Some(Local::now()), what: what.into(), title: format!("{what}…"), running: true, sweep: true, skipped: p.skipped, ..Default::default() };
         let show = |log: &Log| {
             if !what.is_empty() {
                 show_sweep(&st, log);
@@ -2929,7 +2954,7 @@ mod tests {
         }
         assert!(!cached(&sec_ws), "swept once out of its run");
         let _one = RUNNING.lock().await;
-        let axum::Json(l) = log(axum::extract::State(st.clone())).await;
+        let axum::Json(l) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert_eq!(l.what, "Sweep at ticket end #5, #6");
         assert!(l.lines.iter().all(|line| line.agent == sec), "{l:?}");
         assert!(cached(&qa_ws), "QA still works");
@@ -2977,18 +3002,21 @@ mod tests {
         let ws = crate::agents::workspace(&st, &a.id);
         clone(&ws.join("loft"));
         age(&ws);
-        let axum::Json(empty) = log(axum::extract::State(st.clone())).await;
+        let axum::Json(empty) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert!(empty.at.is_none());
 
         run(&st, Some("Daily sweep"), None, false).await;
-        let axum::Json(l) = log(axum::extract::State(st.clone())).await;
+        let axum::Json(l) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert_eq!((l.what.as_str(), l.removed, l.running), ("Daily sweep", 5, false));
         let target = ws.canonical().unwrap().join("loft/target");
         assert!(l.lines.iter().any(|x| x.path == target && x.bytes > 0 && x.error.is_none()), "{:?}", l.lines);
 
         // A restart forgets the in-memory log; the saved one is read back.
-        st.rt.lock().unwrap().clean = Log::default();
-        let axum::Json(saved) = log(axum::extract::State(st.clone())).await;
+        {
+            let mut rt = st.rt.lock().unwrap();
+            (rt.clean, rt.sweep) = Default::default();
+        }
+        let axum::Json(saved) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert_eq!((saved.what.as_str(), saved.removed, saved.freed_bytes), ("Daily sweep", 5, l.freed_bytes));
         assert_eq!(saved.lines.len(), 5);
     }
@@ -2999,17 +3027,34 @@ mod tests {
         let (a, ws) = workspace_with_everything(&st, "Loft Tester");
         // A daily sweep in progress: it holds the lock and shows its log.
         let sweeping = RUNNING.lock().await;
-        let sweep = Log { at: Some(Local::now()), what: "Daily sweep".into(), title: "Daily sweep…".into(), running: true, ..Default::default() };
+        let sweep = Log { at: Some(Local::now()), what: "Daily sweep".into(), title: "Daily sweep…".into(), running: true, sweep: true, ..Default::default() };
         show_sweep(&st, &sweep);
         let l = tokio::time::timeout(Duration::from_secs(30), clean_paths(&st, Some(&a.id), vec![ws.join("scratch")])).await.expect("the clean waited for the sweep");
         assert_eq!((l.removed, l.running), (1, false));
         assert!(!ws.join("scratch").exists());
-        // While a clean runs, the sweep's steps don't replace its log.
-        let cleaning = Log { what: "Clean".into(), running: true, ..sweep.clone() };
-        show(&st, &cleaning);
-        show_sweep(&st, &sweep);
-        assert_eq!(st.rt.lock().unwrap().clean.what, "Clean");
+        // The sweep's next step doesn't replace the clean's log: each has its own, and the clean, newer, is the one
+        // shown by default.
+        show_sweep(&st, &Log { removed: 3, ..sweep.clone() });
+        let get = |sweep| log(axum::extract::State(st.clone()), axum::extract::Query(LogOpts { sweep }));
+        let (clean, latest, swept) = (get(Some(false)).await.0, get(None).await.0, get(Some(true)).await.0);
+        assert_eq!((clean.what.as_str(), clean.removed, clean.sweep), ("Clean", 1, false));
+        assert_eq!(latest.what, "Clean");
+        assert_eq!((swept.what.as_str(), swept.removed, swept.running), ("Daily sweep", 3, true));
         drop(sweeping);
+    }
+
+    #[test]
+    fn a_removal_the_other_run_got_to_first_is_skipped_as_already_removed_not_failed() {
+        let st = crate::tasks::tests::state();
+        let gone = st.cfg.storage_dir.join("target");
+        let mut log = Log::default();
+        log.push(Line { agent: "a".into(), path: gone.clone(), rel: "target".into(), bytes: 0, error: Some("no longer there".into()), command: String::new(), done: String::new() });
+        assert_eq!((log.failed, log.removed, log.lines.len()), (0, 0, 0));
+        assert_eq!((log.skipped[0].rel.as_str(), log.skipped[0].reason.as_str()), ("target", "already removed"));
+        // One still there that couldn't be removed is a failure.
+        std::fs::create_dir_all(&gone).unwrap();
+        log.push(Line { agent: "a".into(), path: gone, rel: "target".into(), bytes: 0, error: Some("Permission denied".into()), command: String::new(), done: String::new() });
+        assert_eq!(log.failed, 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3021,16 +3066,16 @@ mod tests {
         std::fs::create_dir_all(st.settings.dir()).unwrap();
         fs::write(st.settings.dir().join(LOG_FILE), r#"{"at":null,"what":"Daily sweep","title":"Daily sweep…","running":true,"lines":[],"skipped":[],"freed_bytes":0,"removed":0,"failed":0}"#).unwrap();
         // While a sweep is really running, it still reads as running.
-        let axum::Json(l) = log(axum::extract::State(st.clone())).await;
+        let axum::Json(l) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert!(l.running);
         drop(_sweep);
         drop(_one);
         // Other tests sweep and clean at the same time: wait for a moment when none does.
         let start = Instant::now();
-        let mut l = log(axum::extract::State(st.clone())).await.0;
+        let mut l = log(axum::extract::State(st.clone()), Default::default()).await.0;
         while l.running && start.elapsed() < Duration::from_secs(60) {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            l = log(axum::extract::State(st.clone())).await.0;
+            l = log(axum::extract::State(st.clone()), Default::default()).await.0;
         }
         assert_eq!((l.running, l.title.as_str()), (false, "Daily sweep stopped"));
     }
@@ -3045,8 +3090,11 @@ mod tests {
         let saved = st.settings.dir().join(LOG_FILE);
         assert!(saved.exists() && !saved.starts_with(&st.cfg.storage_dir));
         assert!(!st.cfg.storage_dir.join(".clean-log.json").exists());
-        st.rt.lock().unwrap().clean = Log::default();
-        let axum::Json(l) = log(axum::extract::State(st.clone())).await;
+        {
+            let mut rt = st.rt.lock().unwrap();
+            (rt.clean, rt.sweep) = Default::default();
+        }
+        let axum::Json(l) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert_eq!((l.what.as_str(), l.removed), ("Clean", 1));
     }
 
@@ -3925,9 +3973,9 @@ mod tests {
         age(&ws);
         let one = run(&st, None, Some(&a.id), false).await;
         assert!(one.removed > 0);
-        assert!(st.rt.lock().unwrap().clean.at.is_none(), "the last log is a deleted agent's");
+        assert!(st.rt.lock().unwrap().sweep.at.is_none(), "the last log is a deleted agent's");
         run(&st, Some("Daily sweep"), None, false).await;
-        assert!(st.rt.lock().unwrap().clean.at.is_some());
+        assert!(st.rt.lock().unwrap().sweep.at.is_some());
     }
 
     #[test]

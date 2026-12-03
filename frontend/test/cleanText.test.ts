@@ -1,7 +1,7 @@
 // Run with `pnpm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { afterSafeCheck, anywayFiles, cleanProgress, statusTone, unticksAfter, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, cleanNow, gitCheckText, oneLine, userClean } from "../src/lib/clean.ts";
+import { afterSafeCheck, anywayFiles, cleanProgress, statusTone, unticksAfter, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, cleanNow, followLog, gitCheckText, oneLine, userClean } from "../src/lib/clean.ts";
 
 const item = (o: Partial<{ label: string; blocked: string; opens: boolean; ticked: boolean; to_check: boolean; path: string; doubt: boolean; ignored: string[] }> = {}) => ({
   agent: "a", path: "/s/a/loft", rel: "loft", name: "loft", kind: "clone" as const, bytes: 1, changed: "", command: "rm -rf /s/a/loft",
@@ -269,4 +269,16 @@ test("a running log's run line says what it did last: the list that grew, else w
 
 test("only Clean's own runs are the user's clean, not a sweep's", () => {
   assert.deepEqual(["Clean", "Clean all", "Daily sweep", "Sweep before update"].map((what) => userClean({ what })), [true, true, false, false]);
+});
+
+test("the log on screen follows its own run: a sweep's never replaces the user's clean's, nor the other way round", () => {
+  const log = (what: string, sweep: boolean | undefined, removed: number) => ({ at: null, what, running: true, sweep, lines: [], skipped: [], freed_bytes: 0, removed, failed: 0 });
+  const sweep = log("Daily sweep", true, 1);
+  const clean = log("Clean", false, 1);
+  assert.equal(followLog(sweep, log("Daily sweep", true, 2))?.removed, 2);
+  assert.equal(followLog(sweep, clean), sweep);
+  assert.equal(followLog(clean, sweep), clean);
+  assert.equal(followLog(null, sweep), null);
+  // An older Loft sends no `sweep`: its one log is the user's clean.
+  assert.equal(followLog(log("Clean", undefined, 1), log("Clean", false, 3))?.removed, 3);
 });

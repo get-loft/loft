@@ -77,7 +77,7 @@ export default function CleanPage() {
   // daily sweep's, running alongside, before this clean's first step.
   // Six failed polls in a row (3 s): the log says it lost touch instead of spinning on.
   const [fails, setFails] = useState(0);
-  usePoll(shown?.running ? () => api.cleanLog().then((l) => { setFails(0); setShown((cur) => (cur?.running && l.running && userClean(l) ? l : cur)); }).catch(() => setFails((n) => n + 1)) : null, 500);
+  usePoll(shown?.running ? () => api.cleanLog(false).then((l) => { setFails(0); setShown((cur) => (cur?.running && l.running && userClean(l) ? l : cur)); }).catch(() => setFails((n) => n + 1)) : null, 500);
   const tick = (paths: string[], on: boolean) =>
     setTable((t) => {
       if (!t) return t;
