@@ -20,8 +20,8 @@ export function keepPin(pin: Pin | null, scrollTop: number): Pin | null {
 
 /** The Settings cards, in page order: what "On this page" and "Jump to…" list. Each id is its card's (`/settings#push`). */
 export const SECTIONS = [
-  ["general", "General"], ["backups", "Backups"], ["handoffs", "Hand-offs"], ["workspaces", "Disk"], ["github", "GitHub API"],
-  ["spend", "Spend"], ["preferences", "Preferences"], ["shortcuts", "Keyboard shortcuts"], ["herdr", "Herdr UI"],
+  ["general", "General"], ["preferences", "Preferences"], ["backups", "Backups"], ["handoffs", "Hand-offs"], ["workspaces", "Disk"],
+  ["github", "GitHub API"], ["spend", "Spend"], ["shortcuts", "Keyboard shortcuts"], ["herdr", "Herdr UI"],
   ["push", "Push notifications"], ["https", "Https on the tailnet"], ["voice", "Voice on this Mac"], ["claude-login", "Claude login"],
   ["mac-access", "Mac access"],
 ] as const;

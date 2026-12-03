@@ -622,26 +622,6 @@ export default function SettingsPage() {
           </Field>
         </SettingsCard>
 
-        <Backups folder={draft.backup_dir ?? ""} onFolder={(v) => set("backup_dir", v)} folderErr={folderErr} />
-
-        <Handoffs value={draft.handoff_auto_approve ?? "low"} onChange={(v) => set("handoff_auto_approve", v)} />
-
-        <DiskSettings
-          idleHours={draft.idle_timeout_hours ?? 4}
-          onIdleHours={(v) => set("idle_timeout_hours", v)}
-          buildDays={draft.build_output_days ?? BUILD_OUTPUT_DAYS.default}
-          savedBuildDays={view.settings.build_output_days ?? BUILD_OUTPUT_DAYS.default}
-          onBuildDays={(v) => set("build_output_days", v)}
-          cloneDays={draft.idle_clone_days ?? IDLE_CLONE_DAYS.default}
-          savedCloneDays={view.settings.idle_clone_days ?? IDLE_CLONE_DAYS.default}
-          onCloneDays={(v) => set("idle_clone_days", v)}
-          notesMb={draft.notes_warn_mb ?? NOTES_WARN_MB.default}
-          onNotesMb={(v) => set("notes_warn_mb", v)}
-        />
-
-        <GithubUsage />
-        <Spend />
-
         <SettingsCard id="preferences" title="Preferences">
           <div className="divide-y divide-line border-t border-line">
             <div className="py-3">
@@ -676,6 +656,26 @@ export default function SettingsPage() {
             )}
           </div>
         </SettingsCard>
+
+        <Backups folder={draft.backup_dir ?? ""} onFolder={(v) => set("backup_dir", v)} folderErr={folderErr} />
+
+        <Handoffs value={draft.handoff_auto_approve ?? "low"} onChange={(v) => set("handoff_auto_approve", v)} />
+
+        <DiskSettings
+          idleHours={draft.idle_timeout_hours ?? 4}
+          onIdleHours={(v) => set("idle_timeout_hours", v)}
+          buildDays={draft.build_output_days ?? BUILD_OUTPUT_DAYS.default}
+          savedBuildDays={view.settings.build_output_days ?? BUILD_OUTPUT_DAYS.default}
+          onBuildDays={(v) => set("build_output_days", v)}
+          cloneDays={draft.idle_clone_days ?? IDLE_CLONE_DAYS.default}
+          savedCloneDays={view.settings.idle_clone_days ?? IDLE_CLONE_DAYS.default}
+          onCloneDays={(v) => set("idle_clone_days", v)}
+          notesMb={draft.notes_warn_mb ?? NOTES_WARN_MB.default}
+          onNotesMb={(v) => set("notes_warn_mb", v)}
+        />
+
+        <GithubUsage />
+        <Spend />
 
         <SettingsCard id="shortcuts" title="Keyboard shortcuts">
           <ShortcutSettings />

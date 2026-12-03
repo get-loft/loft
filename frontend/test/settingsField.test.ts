@@ -88,8 +88,8 @@ test("at the bottom: a click stays, scrolling by hand picks the last card, and a
   assert.equal(cardInView(ids, tops, 96, true, keepPin(hash, 4465)?.id ?? null), "claude-login");
 });
 
-test("the side nav lists every card in page order: Preferences in place of the one-toggle cards, Hand-offs in an org", () => {
+test("the side nav lists every card in page order: Preferences after General in place of the one-toggle cards, Hand-offs in an org", () => {
   const ids = (offers: object, org: boolean) => settingsSections(offers, org).map(([id]) => id);
-  assert.deepEqual(ids({}, false), ["general", "backups", "workspaces", "github", "spend", "preferences", "shortcuts", "push", "https", "claude-login"]);
-  assert.deepEqual(ids({ herdr: true, voice: true, mac_access: true }, true), ["general", "backups", "handoffs", "workspaces", "github", "spend", "preferences", "shortcuts", "herdr", "push", "https", "voice", "claude-login", "mac-access"]);
+  assert.deepEqual(ids({}, false), ["general", "preferences", "backups", "workspaces", "github", "spend", "shortcuts", "push", "https", "claude-login"]);
+  assert.deepEqual(ids({ herdr: true, voice: true, mac_access: true }, true), ["general", "preferences", "backups", "handoffs", "workspaces", "github", "spend", "shortcuts", "herdr", "push", "https", "voice", "claude-login", "mac-access"]);
 });
