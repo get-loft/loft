@@ -2244,9 +2244,9 @@ static UNSAVED: AtomicBool = AtomicBool::new(false);
 static LOADED: AtomicBool = AtomicBool::new(false);
 /// How many removals [`forget`] took out of the measured sizes.
 static REMOVALS: AtomicU64 = AtomicU64::new(0);
-/// The last removals, by their number: a walk that started before one in it doesn't keep what it measured, which may
-/// count the removed folder.
-static REMOVED: Mutex<Vec<(u64, PathBuf)>> = Mutex::new(Vec::new());
+/// The last removals, by their number, with the bytes they freed: a walk that started before one in it doesn't keep
+/// what it measured, which may count the removed folder, and the saved sizes, read after, take them into account.
+static REMOVED: Mutex<Vec<(u64, PathBuf, u64)>> = Mutex::new(Vec::new());
 /// How many removals [`REMOVED`] keeps.
 const REMOVED_KEPT: usize = 256;
 /// One save at a time: each writes the same temporary file.
@@ -2266,13 +2266,23 @@ const KEEP_LEVELS: usize = 4;
 /// How many of a measured folder's entries, and of each of theirs, are walked at once.
 const WALKERS: usize = 6;
 
-/// Reads the saved sizes once, keeping any measured since Loft started over them.
+/// Reads the saved sizes once, keeping any measured since Loft started over them. A path gone since isn't read, and
+/// a folder that held what was removed since Loft started reads without its bytes.
 fn load_sizes(dir: &Path) {
     if LOADED.swap(true, Ordering::Relaxed) {
         return;
     }
-    let saved = saved_sizes(dir);
+    let mut saved = saved_sizes(dir);
+    saved.retain(|p, _| p.symlink_metadata().is_ok());
     let mut s = SIZES.lock().unwrap();
+    for (_, gone, bytes) in REMOVED.lock().unwrap().iter() {
+        saved.retain(|p, _| !p.starts_with(gone));
+        for a in gone.ancestors().skip(1) {
+            if let Some(m) = saved.get_mut(a) {
+                m.bytes = m.bytes.saturating_sub(*bytes);
+            }
+        }
+    }
     let s = s.get_or_insert_default();
     for (p, m) in saved {
         s.entry(p).or_insert(m);
@@ -2411,7 +2421,7 @@ fn forget(path: &Path, bytes: u64) {
     let mut s = SIZES.lock().unwrap();
     let n = REMOVALS.fetch_add(1, Ordering::Relaxed) + 1;
     let mut removed = REMOVED.lock().unwrap();
-    removed.push((n, path.clone()));
+    removed.push((n, path.clone(), bytes));
     if removed.len() > REMOVED_KEPT {
         removed.remove(0);
     }
@@ -2473,8 +2483,8 @@ fn keep(path: &Path, removals: u64, m: Measured, kept: Vec<(PathBuf, u64, System
     let mut s = SIZES.lock().unwrap();
     let removed = REMOVED.lock().unwrap();
     // More removals than it keeps came since: any of them may be one.
-    let forgotten = removed.first().is_some_and(|(n, _)| *n > removals + 1);
-    if forgotten || removed.iter().any(|(n, p)| *n > removals && (p.starts_with(path) || path.starts_with(p))) {
+    let forgotten = removed.first().is_some_and(|(n, _, _)| *n > removals + 1);
+    if forgotten || removed.iter().any(|(n, p, _)| *n > removals && (p.starts_with(path) || path.starts_with(p))) {
         return;
     }
     drop(removed);
@@ -4473,6 +4483,27 @@ mod tests {
         load_sizes(&data);
         assert_eq!(kept(&storage.join("saved")).map(|m| m.bytes), Some(42));
         assert_eq!(kept(&storage.join("new")).map(|m| m.bytes), Some(new), "what was measured since stays");
+    }
+
+    #[test]
+    fn saved_sizes_read_after_a_removal_leave_it_out() {
+        let (storage, data) = (temp(), temp().join("data"));
+        fs::create_dir_all(&data).unwrap();
+        file(&storage.join("a/target/x"));
+        file(&storage.join("a/old/x"));
+        let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        let row = |rel: &str, bytes: u64| (storage.join(rel).to_string_lossy().into_owned(), (secs, bytes, 0u64));
+        let saved = HashMap::from([row("a", 1000), row("a/target", 600), row("a/old", 300), row("a/gone", 50)]);
+        fs::write(data.join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
+        // Before Settings reads the file: a clean removes target/, and a/gone went while Loft was stopped.
+        fs::remove_dir_all(storage.join("a/target")).unwrap();
+        forget(&storage.join("a/target"), 600);
+        LOADED.store(false, Ordering::Relaxed);
+        load_sizes(&data);
+        assert_eq!(kept(&storage.join("a/target")), None, "removed: not read back");
+        assert_eq!(kept(&storage.join("a/gone")), None, "gone: not read");
+        assert_eq!(kept(&storage.join("a")).map(|m| m.bytes), Some(400), "the folder reads without what was removed");
+        assert_eq!(kept(&storage.join("a/old")).map(|m| m.bytes), Some(300));
     }
 
     #[test]
