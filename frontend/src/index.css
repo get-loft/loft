@@ -107,11 +107,39 @@
   stroke-dashoffset: 0;
   animation: spark-draw 0.6s cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
 }
+/* A Delivery's progress bar fills from the left, segment by segment (each segment sets its own delay). */
+@keyframes seg-fill {
+  from { transform: scaleX(0); }
+}
+.seg-fill {
+  transform-origin: left;
+  animation: seg-fill 0.4s cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
+}
+/* A running segment carries a slow light sweep. */
+@keyframes seg-sweep {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(250%); }
+}
+.seg-sweep {
+  position: relative;
+  overflow: hidden;
+}
+.seg-sweep::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.55), transparent);
+  animation: seg-sweep 2.6s ease-in-out infinite;
+}
 /* Under reduced motion, nothing inside animates: every element renders in its final state. */
 @media (prefers-reduced-motion: reduce) {
   .motion-calm, .motion-calm * {
     animation: none !important;
     transition: none !important;
+  }
+  .motion-calm .seg-sweep::after {
+    display: none;
   }
 }
 @keyframes shimmer {

@@ -305,8 +305,10 @@ export function useDeliveryActions(t: Task, setD: (d: IssueDelivery) => void) {
   };
 }
 
-export function DeliveryButtons({ d, a }: { d: Parameters<typeof deliveryButtons>[0]; a: ReturnType<typeof useDeliveryActions> }) {
+/** `secondary`: Resume and Reopen as secondary buttons, where the row's own action isn't the section's main one (the Home's Live work). */
+export function DeliveryButtons({ d, a, secondary = false }: { d: Parameters<typeof deliveryButtons>[0]; a: ReturnType<typeof useDeliveryActions>; secondary?: boolean }) {
   const show = deliveryButtons(d);
+  const variant = secondary ? "secondary" : "primary";
   return (
     <>
       {show.pause && (
@@ -315,12 +317,12 @@ export function DeliveryButtons({ d, a }: { d: Parameters<typeof deliveryButtons
         </ActionButton>
       )}
       {show.resume && (
-        <ActionButton icon={<Play className="size-3.5" />} pending={a.pending.resume} pendingLabel="Resuming…" disabled={a.busy} onClick={a.resume}>
+        <ActionButton variant={variant} icon={<Play className="size-3.5" />} pending={a.pending.resume} pendingLabel="Resuming…" disabled={a.busy} onClick={a.resume}>
           Resume
         </ActionButton>
       )}
       {show.reopen && (
-        <ActionButton icon={<RotateCcw className="size-3.5" />} pending={a.pending.reopen} pendingLabel="Reopening…" disabled={a.busy} onClick={a.reopen} title="Build the tickets published since; the spec PR goes back to draft">
+        <ActionButton variant={variant} icon={<RotateCcw className="size-3.5" />} pending={a.pending.reopen} pendingLabel="Reopening…" disabled={a.busy} onClick={a.reopen} title="Build the tickets published since; the spec PR goes back to draft">
           Reopen delivery
         </ActionButton>
       )}

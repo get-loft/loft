@@ -9,6 +9,7 @@ import { flockCast, flockTip, onStalled, ticketOf } from "../lib/flock";
 import type { DeliverySummary } from "../lib/specViews";
 import type { FlockAgent } from "../components/AgentFlock";
 import { ForYou } from "./home/ForYou";
+import { LiveWork } from "./home/LiveWork";
 import { Stats } from "./home/Stats";
 
 // three.js loads only with the Home.
@@ -128,6 +129,9 @@ export default function HomePage() {
             <div className="grid items-start gap-6 lg:grid-cols-2">
               <div className="min-w-0 space-y-6">
                 <ForYou />
+              </div>
+              <div className="min-w-0">
+                <LiveWork style={{ animationDelay: "70ms" }} />
               </div>
             </div>
           )}

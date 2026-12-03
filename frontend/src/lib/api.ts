@@ -1096,6 +1096,8 @@ export const api = {
   /** A standalone ticket's or a spec's Delivery: whether it started, who has it, its PR and a spec's tickets; null when it has none. */
   /** Every spec's Delivery in one read, for the Issues page's spec views. */
   deliverySummaries: () => req<import("./specViews").DeliverySummary[]>("GET", "/deliveries/summary"),
+  /** The Home's Live work: the Deliveries under way in every project, the agents running outside one, the idle ones. */
+  liveWork: () => req<import("./liveWork").LiveWork>("GET", "/deliveries/live"),
   issueDelivery: (id: string) => req<IssueDelivery | null>("GET", `/issues/${id}/delivery`),
   /** "Start delivery" on a standalone ticket or a spec: its branch, its draft PR and the team's Dev, once. */
   startIssueDelivery: (id: string) => req<IssueDelivery & { ok: boolean; duplicate: boolean; ticket: number }>("POST", `/issues/${id}/start-delivery`),

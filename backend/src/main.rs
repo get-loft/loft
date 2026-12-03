@@ -153,6 +153,7 @@ fn api_routes() -> Router<AppState> {
         .route("/agents/{id}/messages/{mid}/start-delivery", post(delivery::start_from_card))
         .route("/deliveries/state", get(delivery::state_route))
         .route("/deliveries/summary", get(delivery::summary_route))
+        .route("/deliveries/live", get(delivery::live_route))
         .route("/deliveries/merge", post(delivery::merge_route))
         .route("/deliveries/resume", post(delivery::resume_route))
         .route("/deliveries/reopen", post(delivery::reopen_route))
