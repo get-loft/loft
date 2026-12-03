@@ -1,0 +1,282 @@
+---
+version: alpha
+name: Loft
+description: >
+  A dark, quiet command center. Near-black ink surfaces, warm off-white text, one
+  spring-green accent, a serif for big moments and a mono for every number.
+colors:
+  ink-950: "#08090a"
+  ink-900: "#0d0e10"
+  ink-850: "#121316"
+  ink-800: "#17191c"
+  ink-700: "#212328"
+  ink-600: "#2c2f35"
+  line: "rgba(255, 255, 255, 0.07)"
+  line-strong: "rgba(255, 255, 255, 0.12)"
+  fg: "#eceae4"
+  fg-2: "#a9a8a3"
+  fg-3: "#85857f"
+  accent: "#c8f26d"
+  accent-dim: "#8fb04a"
+  seq-0: "#17191c"
+  seq-1: "#2e3a1c"
+  seq-2: "#4f6a26"
+  seq-3: "#86b33a"
+  seq-4: "#c8f26d"
+  good: "#7fd99a"
+  warn: "#f2c46d"
+  bad: "#f27d6d"
+  info: "#8cb8ff"
+  merged: "#b99bff"
+  series-user: "#78a326"
+  series-auto: "#8c7cf0"
+  chart-1: "#b8e05a"
+  chart-2: "#4da3ff"
+  chart-3: "#ff8a5c"
+  chart-4: "#2ec4a6"
+  chart-5: "#a78bfa"
+  chart-other: "#4a4d54"
+typography:
+  display:
+    fontFamily: Instrument Serif
+    fontSize: 52px
+    lineHeight: 1.02
+    letterSpacing: -0.02em
+  title-serif:
+    fontFamily: Instrument Serif
+    fontSize: 34px
+    lineHeight: 1
+    letterSpacing: -0.02em
+  stat:
+    fontFamily: Instrument Serif
+    fontSize: 40px
+    lineHeight: 1
+  page-title:
+    fontFamily: Geist
+    fontSize: 20px
+    fontWeight: 500
+    letterSpacing: -0.01em
+  card-title:
+    fontFamily: Geist
+    fontSize: 16px
+    fontWeight: 500
+    letterSpacing: -0.01em
+  body:
+    fontFamily: Geist
+    fontSize: 13.5px
+    lineHeight: 1.5
+  body-sm:
+    fontFamily: Geist
+    fontSize: 12.5px
+    lineHeight: 1.45
+  meta:
+    fontFamily: Geist Mono
+    fontSize: 11px
+  eyebrow:
+    fontFamily: Geist Mono
+    fontSize: 10.5px
+    letterSpacing: 0.14em
+rounded:
+  sm: 4px
+  lg: 8px
+  xl: 12px
+  2xl: 16px
+  full: 9999px
+spacing:
+  xs: 4px
+  sm: 8px
+  md: 12px
+  lg: 16px
+  xl: 20px
+  2xl: 24px
+  3xl: 32px
+  gutter: 20px
+  page-max: 1600px
+components:
+  panel:
+    backgroundColor: "{colors.ink-900}"
+    borderColor: "{colors.line}"
+    rounded: "{rounded.2xl}"
+    padding: "{spacing.xl}"
+  button-primary:
+    backgroundColor: "{colors.accent}"
+    textColor: "{colors.ink-950}"
+    typography: "{typography.body-sm}"
+    rounded: "{rounded.full}"
+    padding: 6px 14px
+  button-secondary:
+    backgroundColor: "{colors.ink-800}"
+    borderColor: "{colors.line-strong}"
+    textColor: "{colors.fg}"
+    typography: "{typography.body-sm}"
+    rounded: "{rounded.full}"
+    padding: 6px 12px
+  button-ghost:
+    backgroundColor: transparent
+    textColor: "{colors.fg-2}"
+    typography: "{typography.body-sm}"
+    rounded: "{rounded.full}"
+    padding: 6px 10px
+  chip:
+    borderColor: "{colors.line}"
+    textColor: "{colors.fg-2}"
+    typography: "{typography.meta}"
+    rounded: "{rounded.full}"
+    padding: 2px 8px
+  input:
+    backgroundColor: "{colors.ink-850}"
+    borderColor: "{colors.line-strong}"
+    textColor: "{colors.fg}"
+    typography: "{typography.body}"
+    rounded: "{rounded.xl}"
+    padding: 8px 12px
+  segmented:
+    backgroundColor: "{colors.ink-900}"
+    borderColor: "{colors.line}"
+    rounded: "{rounded.full}"
+    padding: 2px
+  segmented-active:
+    backgroundColor: "rgba(255, 255, 255, 0.10)"
+    textColor: "{colors.fg}"
+    rounded: "{rounded.full}"
+  nav-tab:
+    textColor: "{colors.fg-3}"
+    typography: "{typography.body-sm}"
+    rounded: "{rounded.full}"
+    padding: 6px 12px
+  stat-tile:
+    backgroundColor: "{colors.ink-900}"
+    typography: "{typography.stat}"
+    padding: 16px 20px
+  meter:
+    backgroundColor: "{colors.ink-700}"
+    rounded: "{rounded.full}"
+    height: 6px
+  skeleton:
+    backgroundColor: "{colors.ink-800}"
+    rounded: "{rounded.lg}"
+  tooltip:
+    backgroundColor: "{colors.ink-800}"
+    borderColor: "{colors.line-strong}"
+    typography: "{typography.meta}"
+    rounded: "{rounded.lg}"
+---
+
+# Loft
+
+## Overview
+
+Loft is the user's local developer command center: agents, projects, issues and Deliveries
+on one dark screen. The look is quiet and dense: near-black ink, warm off-white text, one
+spring-green accent used sparingly, hairline borders instead of shadows. One file covers the
+web, iOS and Mac; the native apps copy these values into their Swift themes.
+
+## Colors
+
+- Surfaces step up from `{colors.ink-950}` (page) to `{colors.ink-900}` (panels) and
+  `{colors.ink-800}` / `{colors.ink-700}` (raised controls, hover).
+- Borders are white at low alpha: `{colors.line}` by default, `{colors.line-strong}` for
+  controls and inputs.
+- Text has three levels: `{colors.fg}` for content, `{colors.fg-2}` for secondary text,
+  `{colors.fg-3}` for meta and labels.
+- `{colors.accent}` marks the one primary action, the active thing and links. Never use it
+  for status.
+- Status colours are reserved and always paired with an icon or a word:
+  `{colors.good}` done or clean, `{colors.warn}` waiting on someone, `{colors.bad}` stalled,
+  failed or blocked, `{colors.info}` informational, `{colors.merged}` merged.
+- Charts: one series uses the `seq` ramp (`{colors.seq-1}` to `{colors.seq-4}`); two series
+  use `{colors.series-user}` and `{colors.series-auto}`. Three or more (projects, agents) use
+  `{colors.chart-1}` to `{colors.chart-5}` in that fixed order, and the sixth and later fold into
+  `{colors.chart-other}`. An entity keeps its colour when a filter changes the series. These
+  are for chart marks only, never text or status.
+
+## Typography
+
+- Geist for UI text, Geist Mono for every number, time, id and path, Instrument Serif only
+  for big moments: the Home greeting (`{typography.display}`), a page's hero title
+  (`{typography.title-serif}`) and stat values (`{typography.stat}`).
+- Section labels are `{typography.eyebrow}`: mono, uppercase, wide tracking, `{colors.fg-3}`.
+- Numbers use tabular figures.
+
+## Layout
+
+- Pages sit in a centered column up to `{spacing.page-max}` wide with a `{spacing.gutter}`
+  side gutter (16px on phones). Focused pages (Needs you, settings) use 900px.
+- A 4px grid: gaps of `{spacing.sm}` inside rows, `{spacing.2xl}` between panels.
+- Grids collapse to one column on phones, keeping the reading order.
+- Stat strips are tiles separated by 1px `{colors.line}` gaps inside one rounded frame.
+
+## Elevation & Depth
+
+Flat. Depth comes from surface steps and hairline borders, not shadows. Only floating
+things (tooltips, menus, dialogs) get a shadow and a backdrop blur. The header is
+`{colors.ink-950}` at 80% with a blur. A very faint film grain sits over everything.
+The Home's top band (greeting and the panels under it) sits on a hairline grid that fades
+downward and a soft lime glow, with a hint of `{colors.info}`, in the top-right corner; panels
+there are slightly translucent with a light backdrop blur. Only the Home uses this backdrop.
+On its right half, the team's agent stickers float in a three.js scene (the agent flock): each
+sticker is a high-resolution texture on a plane at its own depth. Working agents are larger,
+with a `{colors.accent}` dot (`{colors.bad}` when Stalled). Idle agents are smaller and at 45%
+opacity. The cursor pushes them gently and they tilt slightly toward it; scrolling moves them
+with depth parallax.
+
+## Shapes
+
+Pills (`{rounded.full}`) for buttons, chips, tabs and segmented controls; `{rounded.2xl}`
+for panels and cards; `{rounded.xl}` for inputs and inner frames; `{rounded.lg}` for
+skeletons and small boxes.
+
+## Motion & Micro-interaction
+
+- Panels rise in (6px, 0.5s, ease-out) on first load.
+- Live things pulse softly (a 2s pulse on a dot), never spin.
+- Avatars are stickers: they tilt and grow a little under the cursor.
+- Loading uses `skeleton` shimmer blocks shaped like the content, not spinners.
+- Page load: skeletons, then panels rise one by one (70ms apart). Numbers in stat tiles count
+  up from 0 (0.7s, ease-out); meters and segmented progress bars fill from the left, segment
+  by segment; heatmap cells light column by column.
+- Charts: bars grow from the baseline (0.5s, ease-out, 30ms between bars); lines and
+  sparklines draw left to right (0.6s); a 100% share bar opens from the left. Switching a
+  segmented view (Days / Weeks, Runs / Cost) morphs the marks in 0.25s. Hovering a mark or a
+  legend entry dims the other series to about 40% and shows a mono `tooltip`.
+- Actions: a pending button breathes (opacity pulse) until the server answers; a resolved row
+  slides out and collapses, counts update, and a short toast confirms. A running segment of a
+  Delivery's progress bar carries a slow light sweep; a Stalled dot pulses.
+- Hover: rows get a 2.5% white fill and an accent title; avatars tilt like stickers; a tab's
+  active pill slides between tabs.
+- The agent flock drifts slowly. Its tilt follows the cursor smoothly and stays small, so the
+  stickers never distort. The sticker under the cursor holds still and grows to 108%.
+- Under `prefers-reduced-motion`, nothing animates: every element renders in its final state,
+  the flock included.
+
+## Voice & Content Strategy
+
+- English, short, plain. Sentence case for titles and buttons ("New project", "See all").
+- Use the glossary's terms: Delivery, Needs you, Project, Project page, Stalled, Waiting for CI.
+- Empty states say what is missing and what will show up there, in one or two lines.
+- Errors say what failed in plain words, then what to do.
+- Times are relative ("12m", "3h ago") in mono.
+
+## Components
+
+- `panel`: the container for every section and card.
+- `button-primary`: one per item or section, the main action. `button-secondary` for the
+  rest, `button-ghost` for low-weight actions and "See all" links.
+- `chip`: small mono facts (branch, counts, states).
+- `segmented` with `segmented-active`: switches between views (sort order, Days / Weeks).
+- `nav-tab`: the header's navigation and a page's tabs; the active one gets a white 8% fill.
+- `stat-tile`: a label (`{typography.eyebrow}`), a serif value and a mono sub-line.
+- `meter`: a thin progress bar, filled with `{colors.accent}` or a status colour.
+- `tooltip`: chart values on hover, mono.
+- `Sticker`: an agent's face (its avatar SVG with a white die-cut border, and the hat on the
+  Lead). Wherever an agent is named in a row, its sticker replaces a plain dot; clicking it
+  opens the agent.
+
+## Do's and Don'ts
+
+- Do keep one primary (accent) action per item or section.
+- Do pair every status colour with a word or an icon.
+- Do show numbers, times and ids in mono.
+- Don't use the serif for body text or buttons.
+- Don't add shadows to panels or cards.
+- Don't introduce a new colour without adding it here first.
