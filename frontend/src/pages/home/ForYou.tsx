@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Link } from "react-router";
 import { Check, Send } from "lucide-react";
 import { api } from "../../lib/api";
@@ -119,10 +119,40 @@ function Go({ place, className, title, children }: { place: Place | null; classN
   return <a href={place.href} target="_blank" rel="noreferrer" className={className} title={title}>{children}</a>;
 }
 
+/** What an approval approves, in mono under the row's title, clamped to 3 lines with Show all when it's longer. */
+function Approving({ text }: { text: string }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [all, setAll] = useState(false);
+  const [long, setLong] = useState(false);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (el && !all) setLong(el.scrollHeight > el.clientHeight + 1);
+  }, [text, all]);
+  return (
+    <div className="mt-2">
+      <div className="rounded-lg border border-line bg-white/[0.03] px-3 py-2">
+        {/* The clamp sits inside the padding, so no sliver of a fourth line shows. */}
+        <div
+          ref={box}
+          data-for-you-approves
+          className={cx("whitespace-pre-wrap font-mono text-[12px] text-fg-2 [overflow-wrap:anywhere]", all ? "max-h-72 overflow-y-auto" : "line-clamp-3")}
+        >
+          {text}
+        </div>
+      </div>
+      {(long || all) && (
+        <button type="button" className="btn-ghost mt-1 !px-0 text-[12px]" onClick={() => setAll(!all)}>
+          {all ? "Show less" : "Show all"}
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** One item: a dot in its group's colour, its title (which opens it), a mono line, and its main action. Answer opens
- *  the reply field in the row. */
+ *  the reply field in the row; an approval shows what it approves above its buttons. */
 function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: Tone; leaving: boolean; onResolved: (note: string) => void }) {
-  const { main, deny, open } = rowActions(item, window.location.hostname);
+  const { main, deny, open, what } = rowActions(item, window.location.hostname);
   const text = rowText(item);
   const act = useAction();
   const [doing, setDoing] = useState<string | null>(null);
@@ -152,8 +182,9 @@ function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: To
   return (
     <li className={cx("grid grid-rows-[1fr] border-b border-line last:border-0", leaving && "row-out")} data-for-you-item={item.type}>
       <div className="min-h-0 overflow-hidden">
-        <div className="group flex items-center gap-3 px-5 py-3 transition-colors hover:bg-white/[0.025]">
-          <span className={cx("size-2 shrink-0 rounded-full", DOT[tone])} aria-hidden />
+        {/* An approval's text sits between its title and its buttons, which then take their own line below it. */}
+        <div className={cx("group flex gap-3 px-5 py-3 transition-colors hover:bg-white/[0.025]", what ? "flex-wrap items-start" : "items-center")}>
+          <span className={cx("size-2 shrink-0 rounded-full", DOT[tone], what && "mt-1.5")} aria-hidden />
           <div className="min-w-0 flex-1">
             <Go place={open} title={text.full} className="block truncate text-[13.5px] text-fg transition-colors group-hover:text-accent">
               {text.title}
@@ -161,8 +192,9 @@ function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: To
             <div className="mt-0.5 truncate font-mono text-[11px] text-fg-3">
               {[...text.meta, ago(Date.parse(item.created_at) / 1000)].join(" · ")}
             </div>
+            {what && <Approving text={what} />}
           </div>
-          <div className="flex shrink-0 items-center gap-2">
+          <div className={cx("flex shrink-0 items-center gap-2", what && "w-full justify-end")}>
             {deny && button(deny.action, deny.label, false)}
             {main?.kind === "call" && button(main.action, main.label, true)}
             {main?.kind === "answer" && !answering && (

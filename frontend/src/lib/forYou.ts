@@ -59,8 +59,10 @@ const DENY_LABEL: Record<string, string> = { comment_approval: "Keep in Loft" };
 const takesWords = (a: NeedsYouAction) => !!a.body && typeof a.body === "object" && "text" in a.body;
 
 /** A row's buttons and where its title leads: the main action, Deny beside an approval, and the item's first place
- * (as Needs you opens it). */
-export function rowActions(i: NeedsYouItem, host: string): { main: Main | null; deny: { action: NeedsYouAction; label: string } | null; open: Place | null } {
+ * (as Needs you opens it). `what`: when the main button approves (a permission's command, the comment Loft will
+ * post, the handoff an agent will run), the item's text, which the row shows before the button: the title and the
+ * reason are the agent's own words and can say anything. */
+export function rowActions(i: NeedsYouItem, host: string): { main: Main | null; deny: { action: NeedsYouAction; label: string } | null; open: Place | null; what: string | null } {
   const view = itemView(i, host);
   const open = view.open[0]?.place ?? null;
   const call = CALLS.map((k) => view.calls.find((a) => a.kind === k)).find(Boolean);
@@ -75,7 +77,8 @@ export function rowActions(i: NeedsYouItem, host: string): { main: Main | null; 
     const place = group === "merge" ? (view.open.find((o) => "href" in o.place)?.place ?? open) : open;
     main = { kind: "open", place, label: group === "questions" ? LABEL.answer : group === "merge" ? "Open PR" : "Open" };
   }
-  return { main, deny, open };
+  const what = main?.kind === "call" && main.action.kind === "approve" && i.text.trim() ? i.text : null;
+  return { main, deny, open, what };
 }
 
 /** A row's title and its mono line (project · PR #N · why it waits); the time goes after them. */
