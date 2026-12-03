@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { useLocation, useNavigate } from "react-router";
-import { ArrowLeft, Hourglass, X } from "lucide-react";
+import { ArrowLeft, X } from "lucide-react";
 import type { Agent, GrillSession } from "../../lib/api";
-import { interviewShows } from "../../lib/interview";
+import { interviewShows, roundWait } from "../../lib/interview";
 import { Dialog } from "../../components/Dialog";
 import { GrillBar } from "./GrillBar";
 import { QuestionCard } from "./GrillRound";
@@ -13,6 +13,7 @@ import { RoundNote } from "./RoundNote";
  * width: the round bar (progress, Send round, Pause, End) and the round's question cards and Round note, the same ones
  * the chat shows, so their Drafts are shared with it. The header is the title and ✕; the round bar is a sticky footer.
  * Esc, Back or ✕ return to the chat, still mounted behind it; it closes by itself when the interview ends, like the app's.
+ * While the agent prepares a round, skeleton question cards hold the round's place and the footer shows its live run line.
  */
 export function InterviewView({ agent, session }: { agent: Agent; session: GrillSession | null }) {
   const navigate = useNavigate();
@@ -61,10 +62,22 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
             {/* After the questions, as on the chat's round; Send round in the bar above takes it along. */}
             <RoundNote key={`${session.session_id}:${session.round}`} agentId={agent.id} sessionId={session.session_id} round={session.round!} card />
           </>
-        ) : shows === "waiting" ? (
-          <div className="flex items-center gap-2 py-16 text-[15px] text-fg-3" role="status">
-            <Hourglass className="size-4" /> {session?.round == null ? "Preparing questions…" : "Next round…"}
-          </div>
+        ) : shows === "waiting" && session ? (
+          roundWait(session, !!agent.running)?.kind === "stopped" ? (
+            <p className="py-16 text-[15px] text-fg-3" role="status">
+              {agent.name} stopped before the round was ready. Ask it in the chat to carry on, or end the interview.
+            </p>
+          ) : (
+            <div className="space-y-3" aria-busy="true" aria-label="Preparing the round">
+              {[0, 1, 2].map((i) => (
+                <div key={i} className="space-y-2.5 rounded-xl border border-line bg-ink-900/70 p-3">
+                  <div className="skeleton h-4 w-3/4 rounded" />
+                  <div className="skeleton h-3 w-1/2 rounded" />
+                  <div className="skeleton h-16 rounded-lg" />
+                </div>
+              ))}
+            </div>
+          )
         ) : (
           <div className="space-y-3 py-16 text-[15px] text-fg-3">
             <p>No interview is open with {agent.name}.</p>
@@ -78,7 +91,7 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
       {session && shows !== "none" && (
         <div className="sticky bottom-0 z-10 shrink-0 border-t border-line bg-ink-950 pb-[env(safe-area-inset-bottom)]">
           <div className="mx-auto max-w-3xl px-4 py-3">
-            <GrillBar session={session} fullScreen />
+            <GrillBar agent={agent} session={session} fullScreen />
           </div>
         </div>
       )}

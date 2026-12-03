@@ -21,3 +21,16 @@ export function nextQuestion(s: GrillSession | null): { n: number; total: number
 
 /** The attribute that marks an open round's question card, so the round bar can find it. */
 export const questionAnchor = (session: string, round: number, question: string) => `${session}:${round}:${question}`;
+
+/**
+ * While the agent prepares a round (the first, or the next after one was sent): `live` while its run goes on, `paused`
+ * when the user paused the interview, `stopped` when the run ended without the round, so the wait never spins forever.
+ * Null when no round is being prepared.
+ */
+export function roundWait(s: GrillSession, running: boolean): { kind: "live" | "paused" | "stopped"; text: string } | null {
+  if (s.state === "ended" || (s.round != null && !s.waiting)) return null;
+  const next = s.round == null ? "the first round" : `round ${s.round + 1}`;
+  if (s.state === "paused") return { kind: "paused", text: `Paused · Preparing ${next}` };
+  if (!running) return { kind: "stopped", text: `Stopped before ${next}` };
+  return { kind: "live", text: `Preparing ${next}…` };
+}

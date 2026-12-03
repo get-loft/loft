@@ -1,7 +1,7 @@
 // Run with `npm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { interviewOpen, interviewPath, interviewShows, nextQuestion, questionAnchor } from "../src/lib/interview.ts";
+import { interviewOpen, interviewPath, interviewShows, nextQuestion, questionAnchor, roundWait } from "../src/lib/interview.ts";
 import type { GrillQuestion, GrillSession } from "../src/lib/api.ts";
 
 const session = (over: Partial<GrillSession>): GrillSession => ({
@@ -45,4 +45,25 @@ test("with every question answered, or no open round, there's nowhere to jump", 
 
 test("a question card's anchor names its session, round and question", () => {
   assert.equal(questionAnchor("s1", 2, "q3"), "s1:2:q3");
+});
+
+test("while a round is prepared, the wait is live as long as the agent runs", () => {
+  assert.deepEqual(roundWait(session({ state: "preparing", round: null }), true), { kind: "live", text: "Preparing the first round…" });
+  assert.deepEqual(roundWait(session({ waiting: true }), true), { kind: "live", text: "Preparing round 3…" });
+});
+
+test("a wait whose run ended without the round says so instead of spinning", () => {
+  assert.deepEqual(roundWait(session({ waiting: true }), false), { kind: "stopped", text: "Stopped before round 3" });
+  assert.deepEqual(roundWait(session({ state: "preparing", round: null }), false), { kind: "stopped", text: "Stopped before the first round" });
+});
+
+test("a paused wait reads Paused, running or not", () => {
+  assert.deepEqual(roundWait(session({ state: "paused", waiting: true }), true), { kind: "paused", text: "Paused · Preparing round 3" });
+  assert.deepEqual(roundWait(session({ state: "paused", waiting: true }), false), { kind: "paused", text: "Paused · Preparing round 3" });
+});
+
+test("an open round, or an ended interview, isn't a wait", () => {
+  assert.equal(roundWait(session({}), true), null);
+  assert.equal(roundWait(session({ state: "paused" }), false), null);
+  assert.equal(roundWait(session({ state: "ended", waiting: true }), true), null);
 });
