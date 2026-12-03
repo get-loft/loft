@@ -72,7 +72,20 @@ const lookOf = (a: FlockAgent) => `${a.dot}:${a.lead}:${a.svg}`;
  * The renderer and scene are made once per mount. A change of agents redraws only the textures whose look changed and
  * re-places the stickers; a tooltip's text is read when it shows.
  */
-export default function AgentFlock({ agents, phone, scroller, onOpen }: { agents: FlockAgent[]; phone: boolean; scroller: HTMLElement | null; onOpen: (id: string) => void }) {
+export default function AgentFlock({
+  agents,
+  phone,
+  title,
+  scroller,
+  onOpen,
+}: {
+  agents: FlockAgent[];
+  phone: boolean;
+  /** On a phone, where the title sits: its top and bottom as shares of the flock's height. */
+  title: [number, number];
+  scroller: HTMLElement | null;
+  onOpen: (id: string) => void;
+}) {
   const box = useRef<HTMLDivElement>(null);
   const tip = useRef<HTMLDivElement>(null);
   const openRef = useRef(onOpen);
@@ -81,8 +94,10 @@ export default function AgentFlock({ agents, phone, scroller, onOpen }: { agents
   agentsRef.current = agents;
   const phoneRef = useRef(phone);
   phoneRef.current = phone;
+  const titleRef = useRef(title);
+  titleRef.current = title;
   const scrollRef = useRef(0);
-  /** The mounted scene's update: matches its stickers to `agentsRef` and `phoneRef`. Null without WebGL. */
+  /** The mounted scene's update: matches its stickers to `agentsRef`, `phoneRef` and `titleRef`. Null without WebGL. */
   const sync = useRef<(() => void) | null>(null);
   const key = agents.map((a) => `${a.id}:${a.working}:${a.dot}:${a.lead}:${a.svg.length}`).join("|");
 
@@ -117,33 +132,28 @@ export default function AgentFlock({ agents, phone, scroller, onOpen }: { agents
 
     /** Half the visible height, in world units, of a plane at depth z. */
     const halfH = (z: number) => Math.tan(((FOV / 2) * Math.PI) / 180) * (CAMERA_Z - z);
-    // Each sticker's spot, from the working flags of those shown, in the agents' order.
+    // Each sticker's spot, from the stickers shown in the agents' order and the box's shape.
     const arrange = () => {
-      const working = new Map(agentsRef.current.map((a) => [a.id, a.working]));
       sprites = agentsRef.current.map((a) => byId.get(a.id)).filter((x): x is Sprite => !!x);
-      const spots = flockSpots(sprites.map((x) => working.get(x.id) ?? false), phoneRef.current);
+      layout();
+    };
+    const layout = () => {
+      const of = new Map(agentsRef.current.map((a) => [a.id, a]));
+      const fliers = sprites.map((x) => ({ working: of.get(x.id)?.working ?? false, lead: of.get(x.id)?.lead ?? false }));
+      const aspect = width / Math.max(1, height);
+      const spots = flockSpots(fliers, phoneRef.current, aspect, titleRef.current);
       sprites.forEach((x, i) => {
         const spot = spots[i];
         x.z = -DEPTH + spot.depth * DEPTH;
         x.near = spot.depth;
         // Far ones first, so the near ones draw over them.
         x.mesh.renderOrder = Math.round(spot.depth * 1000);
-        x.mesh.material.opacity = working.get(x.id) ? 1 : 0.45;
+        x.mesh.material.opacity = fliers[i].working ? 1 : 0.45;
+        const h = halfH(x.z);
+        x.x = (spot.x - 0.5) * 2 * h * aspect;
+        x.y = (0.5 - spot.y) * 2 * h;
+        x.side = spot.size * 2 * h;
       });
-      place(spots);
-    };
-    let lastSpots: ReturnType<typeof flockSpots> = [];
-    const place = (spots = lastSpots) => {
-      lastSpots = spots;
-      const aspect = width / Math.max(1, height);
-      for (const [i, s] of sprites.entries()) {
-        const spot = spots[i];
-        if (!spot) continue;
-        const h = halfH(s.z);
-        s.x = (spot.x - 0.5) * 2 * h * aspect;
-        s.y = (0.5 - spot.y) * 2 * h;
-        s.side = spot.size * 2 * h;
-      }
     };
     const resize = () => {
       width = el.clientWidth;
@@ -153,7 +163,7 @@ export default function AgentFlock({ agents, phone, scroller, onOpen }: { agents
       canvas.style.height = `${height}px`;
       camera.aspect = width / Math.max(1, height);
       camera.updateProjectionMatrix();
-      place();
+      layout();
       if (calm) draw(0);
     };
 
@@ -320,7 +330,7 @@ export default function AgentFlock({ agents, phone, scroller, onOpen }: { agents
             refresh();
           });
       }
-      // A working or phone change only moves the stickers.
+      // A working, phone or title change only moves the stickers.
       refresh();
     };
     // The first sync comes from the effect below, which runs right after this one.
@@ -344,7 +354,7 @@ export default function AgentFlock({ agents, phone, scroller, onOpen }: { agents
 
   // `key` stands for the agents' looks and states (not their tooltips): a new array with the same agents changes nothing.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => sync.current?.(), [key, phone]);
+  useEffect(() => sync.current?.(), [key, phone, title[0], title[1]]);
 
   useEffect(() => {
     scrollRef.current = scroller?.scrollTop ?? 0;
