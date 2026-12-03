@@ -1,7 +1,7 @@
 // Run with `npm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { interviewPath, interviewShows, nextQuestion, questionAnchor } from "../src/lib/interview.ts";
+import { interviewOpen, interviewPath, interviewShows, nextQuestion, questionAnchor } from "../src/lib/interview.ts";
 import type { GrillQuestion, GrillSession } from "../src/lib/api.ts";
 
 const session = (over: Partial<GrillSession>): GrillSession => ({
@@ -9,8 +9,11 @@ const session = (over: Partial<GrillSession>): GrillSession => ({
   waiting: false, questions: [{ id: "q", state: "open" } as GrillQuestion], started_at: "", updated_at: "", ...over,
 });
 
-test("the full-screen interview has its own URL under the agent", () => {
-  assert.equal(interviewPath("a1"), "/agents/a1/interview");
+test("the full-screen interview is a modal over the agent's chat, kept in its URL", () => {
+  assert.equal(interviewPath("a1"), "/agents/a1?interview=1");
+  assert.equal(interviewOpen(new URL(interviewPath("a1"), "http://x").search), true);
+  assert.equal(interviewOpen("?interview=0"), false);
+  assert.equal(interviewOpen(""), false);
 });
 
 test("it shows the open round, paused or not, and waits while the agent prepares one", () => {

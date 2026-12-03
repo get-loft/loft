@@ -41,7 +41,7 @@
   --color-series-auto: #8c7cf0;
 
   --animate-pulse-soft: pulse-soft 2s ease-in-out infinite;
-  --animate-rise: rise 0.5s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  --animate-rise: rise 0.5s cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
   --animate-star: star 2.4s ease-in-out infinite;
 }
 
