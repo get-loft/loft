@@ -15,9 +15,11 @@ export LOFT_RESTART_BY_EXIT=1
 cd "$(dirname "$0")/../backend"
 
 # Each step runs in the background so a signal reaches this script while it waits, rather than after the step ends.
-# Its pid is `$!`, set as it starts: a signal right after that still stops it.
+# Its pid is `$!`, set as it starts: a signal right after that still stops it. Unset before the first step, which
+# `set -u` would end the script on in macOS's bash 3.2, however it's spelled.
 stop() {
-  [ -z "${!:-}" ] || { kill "$!" 2>/dev/null; wait "$!"; }
+  set +u
+  [ -z "$!" ] || { kill "$!" 2>/dev/null; wait "$!"; }
   exit "$1"
 }
 trap 'stop 129' HUP
