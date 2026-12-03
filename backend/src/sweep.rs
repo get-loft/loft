@@ -573,9 +573,6 @@ pub struct Anyway {
 /// `POST /api/workspaces/clean`: removes the items the user ticked in Clean (`agent`) or Clean all, each checked
 /// again against the workspace as it is now, and answers the log.
 pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, axum::Json(b): axum::Json<CleanBody>) -> axum::Json<Log> {
-    // Not RUNNING: a sweep can take hours, and the user's clean doesn't wait for it. Each removal is checked
-    // again just before it, so the two removing side by side only ever remove what each would alone.
-    let _one = CLEANING.lock().await;
     let names: HashMap<String, String> = state.db.list_agents().unwrap_or_default().into_iter().map(|a| (a.id, a.name)).collect();
     let (what, running, done) = match &b.agent {
         Some(id) => {
@@ -587,6 +584,10 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
     let st = state.clone();
     let rt = tokio::runtime::Handle::current();
     let log = tokio::task::spawn_blocking(move || {
+        // Not RUNNING: a sweep can take hours, and the user's clean doesn't wait for it. Each removal is checked
+        // again just before it, so the two removing side by side only ever remove what each would alone. Held here,
+        // where the work runs: a client that goes away drops the request, not the clean.
+        let _one = CLEANING.blocking_lock();
         let storage = &st.cfg.storage_dir;
         let root = storage.canonical().unwrap_or_default();
         let projects = projects(&st);
@@ -669,11 +670,11 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
         show(&st, &log);
         save(&st, &log);
         measure_notes(&st);
+        *SIZES.lock().unwrap() = None;
         log
     })
     .await
     .unwrap_or_default();
-    *SIZES.lock().unwrap() = None;
     axum::Json(log)
 }
 
@@ -688,7 +689,9 @@ fn show_sweep(st: &AppState, log: &Log) {
 }
 
 fn save(st: &AppState, log: &Log) {
-    if let Err(e) = serde_json::to_vec(log).map_err(std::io::Error::other).and_then(|b| std::fs::write(st.settings.dir().join(LOG_FILE), b)) {
+    // Through a file of its own and a rename: two runs ending at once can't leave a broken log.
+    let tmp = st.settings.dir().join(format!("{LOG_FILE}.{}.tmp", if log.sweep { "sweep" } else { "clean" }));
+    if let Err(e) = serde_json::to_vec(log).map_err(std::io::Error::other).and_then(|b| std::fs::write(&tmp, b)).and_then(|()| std::fs::rename(&tmp, st.settings.dir().join(LOG_FILE))) {
         tracing::warn!("sweep: can't save the log: {e}");
     }
     // Where it was kept before, which agents can write.
@@ -732,8 +735,8 @@ pub async fn log(axum::extract::State(state): axum::extract::State<AppState>, ax
 
 /// One sweep at a time.
 static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// One clean at a time, alongside a sweep.
-static CLEANING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// One clean at a time, alongside a sweep. An update's restart waits for it (updater.rs).
+pub static CLEANING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Removes the build output untouched for Settings → Disk's days from every workspace but those of agents in a run,
 /// or just from `only`'s, and the clones and worktrees untouched for its clone days that Check finds safe; without
@@ -2188,7 +2191,11 @@ fn remove_at(dir: &OwnedFd, name: &std::ffi::CStr) -> Result<(), String> {
     if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
         let sub = open_dir(dir.as_raw_fd(), name)?;
         for n in entries(&sub)? {
-            remove_at(&sub, &n)?;
+            // Gone already: a sweep and a clean removing overlapping folders side by side.
+            match remove_at(&sub, &n) {
+                Err(_) if !there(&sub, &n) => {}
+                r => r?,
+            }
         }
     }
     let flags = if st.st_mode & libc::S_IFMT == libc::S_IFDIR { libc::AT_REMOVEDIR } else { 0 };
@@ -2197,6 +2204,14 @@ fn remove_at(dir: &OwnedFd, name: &std::ffi::CStr) -> Result<(), String> {
         return last();
     }
     Ok(())
+}
+
+/// Whether `name` is in `dir`, symlinks not followed.
+#[cfg(unix)]
+fn there(dir: &OwnedFd, name: &std::ffi::CStr) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid fd, C string and out pointer.
+    unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) == 0 }
 }
 
 /// The names in an open folder, but `.` and `..`.
@@ -3041,6 +3056,67 @@ mod tests {
         assert_eq!(latest.what, "Clean");
         assert_eq!((swept.what.as_str(), swept.removed, swept.running), ("Daily sweep", 3, true));
         drop(sweeping);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_removed_while_the_other_run_removes_a_folder_inside_it_still_goes_whole() {
+        // The sweep takes <clone>/target while Clean takes <clone>: whichever gets to a file first removes it.
+        for _ in 0..3 {
+            let st = crate::tasks::tests::state();
+            std::fs::create_dir_all(&st.cfg.storage_dir).unwrap();
+            let root = st.cfg.storage_dir.canonical().unwrap();
+            let clone = root.join("a/loft");
+            for d in 0..20 {
+                let dir = clone.join(format!("target/d{d}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                for f in 0..50 {
+                    std::fs::write(dir.join(format!("f{f}")), "x").unwrap();
+                }
+            }
+            std::fs::create_dir_all(clone.join("src")).unwrap();
+            let (r1, c1) = (root.clone(), clone.join("target"));
+            let inner = std::thread::spawn(move || remove_item(&r1, &c1));
+            let outer = remove_item(&root, &clone);
+            let inner = inner.join().unwrap();
+            assert!(!clone.exists(), "left half removed: outer {outer:?}, inner {inner:?}");
+            assert!(outer.is_ok(), "{outer:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clean_whose_request_goes_away_keeps_its_lock_and_never_reads_as_stopped() {
+        let st = crate::tasks::tests::state();
+        let (a, ws) = workspace_with_everything(&st, "Loft Tester");
+        let big = ws.join("scratch/big");
+        for d in 0..40 {
+            std::fs::create_dir_all(big.join(format!("d{d}"))).unwrap();
+            for f in 0..100 {
+                std::fs::write(big.join(format!("d{d}/f{f}")), "x").unwrap();
+            }
+        }
+        let request = tokio::spawn(clean_paths_owned(st.clone(), a.id.clone(), vec![ws.join("scratch")]));
+        let start = Instant::now();
+        while !st.rt.lock().unwrap().clean.running && start.elapsed() < Duration::from_secs(10) {
+            tokio::task::yield_now().await;
+        }
+        // The client goes away: axum drops the request's future.
+        request.abort();
+        loop {
+            let l = log(axum::extract::State(st.clone()), axum::extract::Query(LogOpts { sweep: Some(false) })).await.0;
+            assert!(!l.title.ends_with("stopped"), "{}", l.title);
+            if !l.running {
+                assert_eq!(l.title, "Cleaned Loft Tester");
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!ws.join("scratch").exists());
+    }
+
+    async fn clean_paths_owned(st: AppState, agent: String, paths: Vec<PathBuf>) -> Log {
+        clean_paths(&st, Some(&agent), paths).await
     }
 
     #[test]

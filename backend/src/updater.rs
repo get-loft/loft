@@ -323,7 +323,7 @@ pub fn rebuild(state: AppState, root: PathBuf, undo: impl FnOnce(&AppState) + Se
                 // Built: the restart waits for running agents, and the status says so.
                 let n = running_agents(&state);
                 set(&state, |s| *s = UpdateStatus { phase: Phase::Restart, running_agents: n, why: Some(VOICE_WHY.into()), since: Some(now_rfc3339()), ..restart_status(&head, n, None) });
-                before_restart(&state, false).await;
+                let _clean = before_restart(&state, false).await;
                 restart(&state);
             }
             Err(e) => {
@@ -477,20 +477,22 @@ async fn wait_for_idle(state: &AppState) -> bool {
 /// Once the update is built: waits for agents started by hand during the build (the new build is on disk, so
 /// Loft restarts into it even if auto-update was turned off meanwhile), then sweeps unless `retry`: a retry after a
 /// failed exec already swept before its first attempt, and sweeping again would walk every workspace and ask GitHub
-/// for tickets on each attempt for as long as exec keeps failing.
-async fn before_restart(state: &AppState, retry: bool) {
+/// for tickets on each attempt for as long as exec keeps failing. Then waits for a clean the user started, and
+/// answers its lock, held until the restart, so none starts in between and is cut off midway.
+async fn before_restart(state: &AppState, retry: bool) -> tokio::sync::MutexGuard<'static, ()> {
     while running_agents(state) > 0 {
         tokio::time::sleep(IDLE_POLL).await;
     }
     if !retry {
         crate::sweep::run(state, Some("Sweep before update"), None, false).await;
     }
+    crate::sweep::CLEANING.lock().await
 }
 
 /// One restart attempt with the build on disk: `before_restart`, then `restart`, which only returns when exec
 /// failed; the next attempt then waits out the backoff, which doubles.
 async fn attempt_restart(state: &AppState, retry_at: &mut Option<std::time::Instant>, backoff: &mut Duration, restart: impl FnOnce(&AppState)) {
-    before_restart(state, retry_at.is_some()).await;
+    let _clean = before_restart(state, retry_at.is_some()).await;
     restart(state);
     *retry_at = Some(std::time::Instant::now() + *backoff);
     *backoff = next_backoff(*backoff);
@@ -1204,9 +1206,25 @@ mod tests {
         for p in ["loft/Cargo.toml", "loft/target/debug/app", "loft/target", "loft/.git", "loft"] {
             crate::testdir::set_modified(&ws.join(p), then);
         }
-        super::before_restart(&st, false).await;
+        let _clean = super::before_restart(&st, false).await;
         assert!(!ws.join("loft/target").exists(), "the update restarted with its build output");
         assert!(st.rt.lock().unwrap().sweep.at.is_some());
+    }
+
+    /// The restart waits for a clean the user started, and none starts until it has happened.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_restart_waits_for_the_user_s_clean() {
+        let st = crate::tasks::tests::state();
+        let cleaning = crate::sweep::CLEANING.lock().await;
+        let st2 = st.clone();
+        let restart = tokio::spawn(async move {
+            let _clean = super::before_restart(&st2, true).await;
+            crate::sweep::CLEANING.try_lock().is_err()
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!restart.is_finished(), "restarted in the middle of a clean");
+        drop(cleaning);
+        assert!(restart.await.unwrap(), "a clean could start before the restart");
     }
 
     /// Only the first attempt sweeps: retries after a failed exec restart without walking the workspaces again.
