@@ -240,10 +240,10 @@ function Others({ work, agentById, now }: { work: Work; agentById: Map<string, A
                   </Link>
                   <span className="shrink-0 text-fg">{o.agent_name}</span>
                   {what && (
-                    <span className="min-w-0 truncate text-fg-2">
-                      <span className="text-fg-3">· </span>
-                      {what}
-                    </span>
+                    <>
+                      <span aria-hidden className="shrink-0 text-fg-3">·</span>
+                      <span className="min-w-0 truncate text-fg-2">{what}</span>
+                    </>
                   )}
                   <span className="ml-auto shrink-0 pl-2 font-mono text-[11px] text-fg-3 tabular-nums">{since(o.since, now)}</span>
                 </li>
@@ -261,7 +261,7 @@ function Others({ work, agentById, now }: { work: Work; agentById: Map<string, A
           {open && (
             <ul className="mt-2 space-y-1.5" data-live-idle>
               {idle.map((x, i) => (
-                <li key={x.id} className="animate-rise" style={{ animationDelay: `${i * 40}ms` }}>
+                <li key={x.id} className="flex animate-rise" style={{ animationDelay: `${i * 40}ms` }}>
                   <Link to={`/agents/${encodeURIComponent(x.id)}`} className="group inline-flex items-center gap-2.5 text-[13px] text-fg-2 transition-colors hover:text-fg">
                     <Sticker avatar={x.avatar} lead={x.role === "lead"} shared={!!x.shared_by} size={22} className="opacity-45 group-hover:opacity-100" />
                     {x.name}
