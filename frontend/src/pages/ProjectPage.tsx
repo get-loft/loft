@@ -136,9 +136,16 @@ function Overview({ r, github }: { r: Repo; github: ReturnType<typeof useGithubI
     const el = heatScroll.current;
     if (el) el.scrollLeft = el.scrollWidth;
   }, [r.name]);
+  // Every Delivery step sends an event and the summaries cover every project: read them once a burst settles, as the Home does.
   const reloadDeliveries = deliveries.reload;
+  const deliveriesTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (deliveriesTimer.current) clearTimeout(deliveriesTimer.current);
+  }, []);
   useServerEvents(useCallback((e: ServerEvent) => {
-    if (e.type === "delivery" || e.type === "resync") reloadDeliveries();
+    if (e.type !== "delivery" && e.type !== "resync") return;
+    if (deliveriesTimer.current) clearTimeout(deliveriesTimer.current);
+    deliveriesTimer.current = setTimeout(reloadDeliveries, 800);
   }, [reloadDeliveries]));
 
   const gh = github.gh[r.name];
