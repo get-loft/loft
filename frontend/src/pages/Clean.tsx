@@ -104,7 +104,7 @@ type Picker = { items: CleanItem[]; ticked: Set<string> };
 type Round = { done: number; total: number; all?: boolean };
 
 /** A bar where a value will appear. */
-const Bar = ({ w }: { w: string }) => <span aria-hidden className={cx("skeleton block h-3 rounded-md", w)} />;
+const Bar = ({ w }: { w: string }) => <span aria-hidden className={cx("skeleton block h-3 max-w-full rounded-md", w)} />;
 
 /** The rows' widths of the skeleton table: agent, item, size, status. */
 const SKELETON = [["w-24", "w-28", "w-14", "w-16"], ["w-20", "w-44", "w-12", "w-16"], ["w-24", "w-36", "w-14", "w-16"], ["w-16", "w-48", "w-12", "w-16"], ["w-24", "w-32", "w-14", "w-16"]];
@@ -119,13 +119,14 @@ function CleanSkeleton() {
         <label className="flex items-center gap-1.5 opacity-40"><input type="checkbox" disabled />Deletable only</label>
       </div>
       <div className="overflow-hidden rounded-xl border border-line">
-        <table className="w-full text-left text-[12.5px]">
+        <table className="w-full table-fixed text-left text-[12.5px]">
           <thead className="text-[11.5px] uppercase tracking-wide text-fg-3">
-            <tr>{["Agent", "Item", "Size", "Status"].map((h) => <th key={h} className="px-2 py-1.5 font-medium">{h}</th>)}</tr>
+            <tr>{["Agent", "Item", "Size", "Status"].map((h, k) => <th key={h} className={cx("px-2 py-1.5 font-medium", k === 0 && "hidden sm:table-cell", k === 1 && "w-1/2")}>{h}</th>)}</tr>
           </thead>
           <tbody>
             {SKELETON.map((row, n) => (
-              <tr key={n} className="border-t border-line">{row.map((w, k) => <td key={k} className="px-2 py-2.5"><Bar w={w} /></td>)}</tr>
+              // The agent column shows from sm up, as in the table itself.
+              <tr key={n} className="border-t border-line">{row.map((w, k) => <td key={k} className={cx("px-2 py-2.5", k === 0 && "hidden sm:table-cell")}><Bar w={w} /></td>)}</tr>
             ))}
           </tbody>
         </table>
