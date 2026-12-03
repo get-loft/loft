@@ -5089,7 +5089,7 @@ mod tests {
         }
         assert_eq!(kept(&outside), None, "not measured");
         assert_eq!(kept(&outside.join("secret-client-name")), None);
-        assert_eq!(kept(&st.cfg.storage_dir.canonical().unwrap().parent().unwrap()), None);
+        assert_eq!(kept(st.cfg.storage_dir.canonical().unwrap().parent().unwrap()), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]
