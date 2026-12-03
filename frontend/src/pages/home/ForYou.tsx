@@ -7,7 +7,7 @@ import { cx } from "../../lib/format";
 import { ago } from "../../lib/projectPage";
 import { useAction } from "../../lib/useAction";
 import { answerBody, idsChanged, type NeedsYouAction, type NeedsYouItem, type NeedsYouList, type Place } from "../../lib/needsYou";
-import { doneText, forYou, loadError, rowActions, rowText, type Tone } from "../../lib/forYou";
+import { doneText, forYou, loadError, mustRead, rowActions, rowText, type Tone } from "../../lib/forYou";
 import { ErrorLine } from "../../components/Callout";
 import { toast } from "../../components/FloatingBar";
 
@@ -119,29 +119,29 @@ function Go({ place, className, title, children }: { place: Place | null; classN
   return <a href={place.href} target="_blank" rel="noreferrer" className={className} title={title}>{children}</a>;
 }
 
-/** What an approval approves, in mono under the row's title, clamped to 3 lines with Show all when it's longer. */
-function Approving({ text }: { text: string }) {
+/** What an approval approves, in mono under the row's title, clamped to 3 lines with Show all when it's longer.
+ *  `clamped` reports whether part of it is hidden; opened, it shows whole (the server keeps it under 2000 characters). */
+function Approving({ text, all, onAll, onClamped }: { text: string; all: boolean; onAll: (all: boolean) => void; onClamped: (clamped: boolean) => void }) {
   const box = useRef<HTMLDivElement>(null);
-  const [all, setAll] = useState(false);
   const [long, setLong] = useState(false);
   useLayoutEffect(() => {
     const el = box.current;
-    if (el && !all) setLong(el.scrollHeight > el.clientHeight + 1);
-  }, [text, all]);
+    if (el && !all) {
+      const l = el.scrollHeight > el.clientHeight + 1;
+      setLong(l);
+      onClamped(l);
+    }
+  }, [text, all, onClamped]);
   return (
     <div className="mt-2">
       <div className="rounded-lg border border-line bg-white/[0.03] px-3 py-2">
         {/* The clamp sits inside the padding, so no sliver of a fourth line shows. */}
-        <div
-          ref={box}
-          data-for-you-approves
-          className={cx("whitespace-pre-wrap font-mono text-[12px] text-fg-2 [overflow-wrap:anywhere]", all ? "max-h-72 overflow-y-auto" : "line-clamp-3")}
-        >
+        <div ref={box} data-for-you-approves className={cx("whitespace-pre-wrap font-mono text-[12px] text-fg-2 [overflow-wrap:anywhere]", !all && "line-clamp-3")}>
           {text}
         </div>
       </div>
       {(long || all) && (
-        <button type="button" className="btn-ghost mt-1 !px-0 text-[12px]" onClick={() => setAll(!all)}>
+        <button type="button" className="btn-ghost mt-1 !px-0 text-[12px]" onClick={() => onAll(!all)}>
           {all ? "Show less" : "Show all"}
         </button>
       )}
@@ -158,6 +158,10 @@ function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: To
   const [doing, setDoing] = useState<string | null>(null);
   const [answering, setAnswering] = useState(false);
   const [answer, setAnswer] = useState("");
+  // An approval's text: whether part of it is hidden (until measured, assume so) and whether the user opened it all.
+  const [clamped, setClamped] = useState(true);
+  const [all, setAll] = useState(false);
+  const held = mustRead(what, clamped, all);
   const send = (a: NeedsYouAction, body?: Record<string, unknown>) => {
     setDoing(a.kind);
     act.run(async () => {
@@ -167,13 +171,13 @@ function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: To
     });
   };
   const pending = (a: NeedsYouAction) => act.busy && doing === a.kind;
-  const button = (a: NeedsYouAction, label: string, primary: boolean) => (
+  const button = (a: NeedsYouAction, label: string, primary: boolean, wait = false) => (
     <button
       type="button"
       className={cx(primary ? "btn-primary" : "btn", pending(a) && "animate-breathe disabled:opacity-100")}
-      disabled={act.busy || leaving}
+      disabled={act.busy || leaving || wait}
       aria-busy={pending(a)}
-      title={a.label !== label ? a.label : undefined}
+      title={wait ? "Show all and read it first" : a.label !== label ? a.label : undefined}
       onClick={() => send(a)}
     >
       {label}
@@ -192,11 +196,11 @@ function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: To
             <div className="mt-0.5 truncate font-mono text-[11px] text-fg-3">
               {[...text.meta, ago(Date.parse(item.created_at) / 1000)].join(" · ")}
             </div>
-            {what && <Approving text={what} />}
+            {what && <Approving text={what} all={all} onAll={setAll} onClamped={setClamped} />}
           </div>
           <div className={cx("flex shrink-0 items-center gap-2", what && "w-full justify-end")}>
             {deny && button(deny.action, deny.label, false)}
-            {main?.kind === "call" && button(main.action, main.label, true)}
+            {main?.kind === "call" && button(main.action, main.label, true, held)}
             {main?.kind === "answer" && !answering && (
               <button type="button" className="btn-primary" disabled={act.busy || leaving} onClick={() => setAnswering(true)}>
                 {main.label}

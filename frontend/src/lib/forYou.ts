@@ -45,6 +45,9 @@ const DONE: Record<string, string> = { merge: "Merged.", approve: "Approved.", d
 
 export const doneText = (kind: string) => DONE[kind] ?? "Done.";
 
+/** Whether an approval's main button waits: its text is clamped and the user hasn't opened it all yet. */
+export const mustRead = (what: string | null, clamped: boolean, shown: boolean) => !!what && clamped && !shown;
+
 /** Why For you couldn't load, after "Couldn't load Needs you: ". A request that never reached the server (fetch's
  *  TypeError: "Failed to fetch", "Load failed") reads as the server not answering; the server's own errors stay. */
 export function loadError(e: unknown): string {
@@ -58,10 +61,15 @@ const DENY_LABEL: Record<string, string> = { comment_approval: "Keep in Loft" };
 /** Whether an action sends the user's words: its body has a `text` for them. */
 const takesWords = (a: NeedsYouAction) => !!a.body && typeof a.body === "object" && "text" in a.body;
 
+/** Whether the server may have cut an item's text (needs_you.rs `clip` ends it with "…", after trimming the spaces
+ *  before the cut, so its length says nothing), so its end can't be read here. */
+const cut = (text: string) => text.endsWith("…");
+
 /** A row's buttons and where its title leads: the main action, Deny beside an approval, and the item's first place
  * (as Needs you opens it). `what`: when the main button approves (a permission's command, the comment Loft will
  * post, the handoff an agent will run), the item's text, which the row shows before the button: the title and the
- * reason are the agent's own words and can say anything. */
+ * reason are the agent's own words and can say anything. A text the server cut can't be read whole, so then the
+ * main button opens the item instead of approving it. */
 export function rowActions(i: NeedsYouItem, host: string): { main: Main | null; deny: { action: NeedsYouAction; label: string } | null; open: Place | null; what: string | null } {
   const view = itemView(i, host);
   const open = view.open[0]?.place ?? null;
@@ -69,7 +77,9 @@ export function rowActions(i: NeedsYouItem, host: string): { main: Main | null; 
   const no = call?.kind === "approve" ? view.calls.find((a) => a.kind === "deny") : undefined;
   const deny = no ? { action: no, label: DENY_LABEL[i.type] ?? LABEL.deny } : null;
   let main: Main | null = null;
-  if (call) main = { kind: takesWords(call) ? "answer" : "call", action: call, label: LABEL[call.kind] };
+  const approves = call?.kind === "approve" && !!i.text.trim();
+  if (approves && cut(i.text)) main = open ? { kind: "open", place: open, label: "Open" } : null;
+  else if (call) main = { kind: takesWords(call) ? "answer" : "call", action: call, label: LABEL[call.kind] };
   else if (view.answer) main = { kind: "answer", action: view.answer, label: LABEL.answer };
   else if (open) {
     const group = groupOf(i.type)?.key;
@@ -77,7 +87,7 @@ export function rowActions(i: NeedsYouItem, host: string): { main: Main | null; 
     const place = group === "merge" ? (view.open.find((o) => "href" in o.place)?.place ?? open) : open;
     main = { kind: "open", place, label: group === "questions" ? LABEL.answer : group === "merge" ? "Open PR" : "Open" };
   }
-  const what = main?.kind === "call" && main.action.kind === "approve" && i.text.trim() ? i.text : null;
+  const what = approves ? i.text : null;
   return { main, deny, open, what };
 }
 
