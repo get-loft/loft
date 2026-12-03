@@ -82,8 +82,6 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
   );
 }
 
-const PHONE = window.matchMedia("(max-width: 639px)");
-
 /**
  * At phone width, where the modal is the whole screen: while the keyboard is up, the box fits the part of the screen
  * above it (the visual viewport), so the sticky footer stays in sight. Browsers otherwise slide the keyboard over a
@@ -94,8 +92,9 @@ function useAboveKeyboard(): CSSProperties | undefined {
   useEffect(() => {
     const vv = window.visualViewport;
     if (!vv) return;
+    const phone = window.matchMedia("(max-width: 639px)");
     const fit = () =>
-      setStyle(PHONE.matches && vv.height < window.innerHeight - 1 ? { position: "absolute", left: 0, top: vv.offsetTop, height: vv.height } : undefined);
+      setStyle(phone.matches && vv.height < window.innerHeight - 1 ? { position: "absolute", left: 0, top: vv.offsetTop, height: vv.height } : undefined);
     vv.addEventListener("resize", fit);
     vv.addEventListener("scroll", fit);
     return () => {
