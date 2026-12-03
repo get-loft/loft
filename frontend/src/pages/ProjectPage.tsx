@@ -7,6 +7,7 @@ import { errorText } from "../lib/useAction";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { useRepos, useTasks } from "../hooks/lists";
 import { useGithubInfo } from "../hooks/useGithubInfo";
+import { useCountUp } from "../hooks/useCountUp";
 import { Heatmap, ShareBars } from "../components/Charts";
 import { Meter } from "../components/Meter";
 import { DeliveryLine } from "../components/DeliveryLine";
@@ -33,26 +34,6 @@ function useRead<T>(load: () => Promise<T>, key: string): Read<T> & { retry: () 
   }, [reload]);
   useEffect(retry, [retry, key]);
   return { ...state, retry, reload };
-}
-
-const reducedMotion = () => typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-
-/** `target` counted up from 0 in 0.7s (ease-out); at once under reduced motion. */
-function useCountUp(target: number | null): number | null {
-  const [shown, setShown] = useState<number | null>(target === null || reducedMotion() ? target : 0);
-  useEffect(() => {
-    if (target === null || reducedMotion()) return setShown(target);
-    const start = performance.now();
-    let id = 0;
-    const step = (t: number) => {
-      const k = Math.min(1, (t - start) / 700);
-      setShown(Math.round(target * (1 - (1 - k) ** 3)));
-      if (k < 1) id = requestAnimationFrame(step);
-    };
-    id = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(id);
-  }, [target]);
-  return shown;
 }
 
 /** `/projects/:name` and `/projects/:name/settings`: one project's Project page, its Overview and Settings tabs. */

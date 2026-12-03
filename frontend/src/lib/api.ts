@@ -1009,6 +1009,8 @@ export const api = {
   needsYouCall: (a: NeedsYouAction, body?: Record<string, unknown>) =>
     req<{ delivered_to?: unknown }>(a.method ?? "POST", (a.path ?? "").replace(/^\/api(?=\/)/, ""), body ?? a.body ?? {}),
   agentsSummary: () => req<AgentsSummary>("GET", "/agents/summary?totals=true"),
+  /** The Home's Stats tab: this calendar week and the 11 before it. */
+  weekStats: () => req<import("./weekStats").WeekStats>("GET", "/stats/weeks"),
   createAgent: (a: Partial<Agent>) => req<Agent & { notice?: string }>("POST", "/agents", a),
   reorderAgents: (ids: string[]) => req<{ ok: boolean }>("PUT", "/agents/order", { ids }),
   updateAgent: (id: string, a: Partial<Agent>) => req<Agent & { notice?: string }>("PATCH", `/agents/${id}`, a),

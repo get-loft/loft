@@ -30,6 +30,8 @@ pub struct RepoCache {
     /// Per GitHub repo: commit author emails to GitHub logins, from its recent commits on GitHub.
     logins: Mutex<HashMap<String, (Instant, HashMap<String, String>)>>,
     problems: Mutex<HashMap<String, (Instant, Option<Flag>)>>,
+    /// Per GitHub repo: its merged PRs and closed issues for the Stats tab (stats.rs).
+    pub(crate) stats: Mutex<HashMap<String, (Instant, crate::stats::GithubTimes)>>,
 }
 
 /// A repo's GitHub numbers as last read, with what's needed to ask again cheaply.

@@ -1,6 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
-import { BarChart3 } from "lucide-react";
 import { api } from "../lib/api";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
@@ -10,6 +9,7 @@ import { flockCast, flockTip, onStalled, ticketOf } from "../lib/flock";
 import type { DeliverySummary } from "../lib/specViews";
 import type { FlockAgent } from "../components/AgentFlock";
 import { ForYou } from "./home/ForYou";
+import { Stats } from "./home/Stats";
 
 // three.js loads only with the Home.
 const AgentFlock = lazy(() => import("../components/AgentFlock"));
@@ -123,7 +123,7 @@ export default function HomePage() {
 
         <div className="relative mx-auto max-w-[1600px] px-5 pb-12 max-md:px-4">
           {stats ? (
-            <StatsSoon />
+            <Stats />
           ) : (
             <div className="grid items-start gap-6 lg:grid-cols-2">
               <div className="min-w-0 space-y-6">
@@ -159,16 +159,5 @@ function Segmented({ tabs, active, className }: { tabs: { to: string; label: str
         </Link>
       ))}
     </nav>
-  );
-}
-
-/** Stats, until its numbers and charts come. */
-function StatsSoon() {
-  return (
-    <section className="panel animate-rise flex flex-col items-center gap-1.5 px-5 py-14 text-center" aria-label="Stats">
-      <BarChart3 className="mb-2 size-6 text-fg-3" aria-hidden />
-      <p className="text-[13.5px] text-fg-2">Stats are on their way.</p>
-      <p className="text-[12.5px] text-fg-3">This week's numbers, with commits, velocity, runs and cost per project and agent, show up here.</p>
-    </section>
   );
 }
