@@ -2345,9 +2345,10 @@ fn load_sizes(dir: &Path) {
 }
 
 /// The sizes saved in `dir`; none when the file is missing or unreadable. A row measured in the future, or with a
-/// time past what `SystemTime` holds, is left out: it would pass for a measure taken in a sweep.
+/// time past what `SystemTime` holds, is left out: it would pass for a measure taken in a sweep. So is one past what
+/// a date holds: Clean shows the newest file's change as one.
 fn saved_sizes(dir: &Path) -> HashMap<PathBuf, Measured> {
-    let time = |secs: u64| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs));
+    let time = |secs: u64| DateTime::<chrono::Utc>::from_timestamp(i64::try_from(secs).ok()?, 0).and(SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
     let now = SystemTime::now();
     let saved: HashMap<PathBuf, (u64, u64, u64)> = std::fs::read(dir.join(SIZES_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     saved
@@ -2534,7 +2535,10 @@ fn measure_now(path: &Path) -> (u64, SystemTime) {
     let mut kept = vec![];
     let (n, newest) = du_keeping(path, &mut kept);
     let t = newest.or_else(|| path.symlink_metadata().ok()?.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
-    keep(path, removals, Measured { at, bytes: n, newest: t }, kept);
+    // No measure kept of a path that isn't there: asking after made-up ones would only grow the sizes.
+    if path.symlink_metadata().is_ok() {
+        keep(path, removals, Measured { at, bytes: n, newest: t }, kept);
+    }
     (n, t)
 }
 
@@ -4678,10 +4682,32 @@ mod tests {
     fn saved_sizes_leave_out_a_row_from_the_future_or_past_what_a_time_holds() {
         let data = temp();
         let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
-        let saved = HashMap::from([("/now", (secs, 1u64, 0u64)), ("/ahead", (secs + 3600, 1, 0)), ("/huge", (u64::MAX, 1, 0)), ("/huge-newest", (secs, 1, u64::MAX))]);
+        let saved = HashMap::from([("/now", (secs, 1u64, 0u64)), ("/ahead", (secs + 3600, 1, 0)), ("/huge", (u64::MAX, 1, 0)), ("/huge-newest", (secs, 1, u64::MAX)), ("/past-a-date", (secs, 1, 10u64.pow(13)))]);
         fs::write(data.join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
         let read = saved_sizes(&data);
         assert_eq!(read.keys().collect::<Vec<_>>(), [Path::new("/now")], "no panic, and only the row measured by now");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_of_an_unknown_agent_keeps_no_measure_of_its_folder() {
+        let st = crate::tasks::tests::state();
+        fs::create_dir_all(&st.cfg.storage_dir).unwrap();
+        assert!(preview_of(&st, Some("nobody-here")).await.is_empty());
+        let missing = key(&st.cfg.storage_dir.join("nobody-here"));
+        assert!(SIZES.lock().unwrap().as_ref().is_none_or(|s| !s.keys().any(|p| p.starts_with(&missing))), "no row for a folder that isn't there");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_still_lists_with_a_saved_newest_change_past_what_a_date_holds() {
+        let st = crate::tasks::tests::state();
+        let (a, ws) = workspace_with_everything(&st, "Far Future");
+        let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        let row = |p: PathBuf| (p.to_string_lossy().into_owned(), (secs, 1u64, 10u64.pow(13)));
+        let saved = HashMap::from([row(ws.clone()), row(ws.join("notes")), row(ws.join("dev.log"))]);
+        fs::write(st.settings.dir().join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
+        LOADED.store(false, Ordering::Relaxed);
+        let items = preview_of(&st, Some(&a.id)).await;
+        assert!(items.iter().any(|i| i.name == "notes") && items.iter().any(|i| i.name == "dev.log"), "{items:?}");
     }
 
     #[test]
