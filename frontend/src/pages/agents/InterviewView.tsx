@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { ArrowLeft, Hourglass, X } from "lucide-react";
 import type { Agent, GrillSession } from "../../lib/api";
@@ -11,13 +11,14 @@ import { RoundNote } from "./RoundNote";
 /**
  * The open interview in a modal over the chat (`?interview=1`), sized like the issue modal and full screen at phone
  * width: the round bar (progress, Send round, Pause, End) and the round's question cards and Round note, the same ones
- * the chat shows, so their Drafts are shared with it. Esc, Back or ✕ return to the chat, still mounted behind it; it
- * closes by itself when the interview ends, like the app's.
+ * the chat shows, so their Drafts are shared with it. The header is the title and ✕; the round bar is a sticky footer.
+ * Esc, Back or ✕ return to the chat, still mounted behind it; it closes by itself when the interview ends, like the app's.
  */
 export function InterviewView({ agent, session }: { agent: Agent; session: GrillSession | null }) {
   const navigate = useNavigate();
   const { state } = useLocation();
   const shows = interviewShows(session);
+  const aboveKeyboard = useAboveKeyboard();
   // Opened from the chat's button: Back, so the chat's history entry is the one left. A direct link: drop the param.
   const fromChat = !!(state as { fromChat?: boolean } | null)?.fromChat;
   const close = () => (fromChat ? navigate(-1) : navigate(`/agents/${agent.id}`, { replace: true }));
@@ -32,20 +33,18 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
   }, [shows]);
 
   return (
-    <Dialog title={`Interview with ${agent.name}`} size="page" onClose={() => closeRef.current()}>
-      {/* Opaque, no backdrop blur: a filter here would trap the End confirmation's fixed overlay inside the header. */}
+    <Dialog title={`Interview with ${agent.name}`} size="page" onClose={() => closeRef.current()} style={aboveKeyboard}>
+      {/* Header and footer opaque, no backdrop blur: a filter would trap the End confirmation's fixed overlay inside them. */}
       <div className="sticky top-0 z-10 border-b border-line bg-ink-950">
         <div className="mx-auto flex max-w-3xl items-center gap-3 px-4 py-3">
-          <h1 className="min-w-0 flex-1 truncate text-[13px] text-fg-2">Interview with {agent.name}</h1>
+          <h1 className="min-w-0 flex-1 truncate text-[13px] text-fg">
+            Interview with {agent.name}
+            {session && shows !== "none" && <span className="text-fg-2"> · {session.topic}</span>}
+          </h1>
           <button className="btn-ghost -mr-2 size-7 shrink-0 justify-center p-0" onClick={close} aria-label="Close" title="Close (Esc)">
             <X className="size-4" />
           </button>
         </div>
-        {session && shows !== "none" && (
-          <div className="mx-auto max-w-3xl px-4">
-            <GrillBar session={session} fullScreen />
-          </div>
-        )}
       </div>
 
       <div className="mx-auto max-w-3xl space-y-3 px-4 py-4">
@@ -70,6 +69,38 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
           </div>
         )}
       </div>
+
+      {session && shows !== "none" && (
+        <div className="sticky bottom-0 z-10 border-t border-line bg-ink-950 pb-[env(safe-area-inset-bottom)]">
+          <div className="mx-auto max-w-3xl px-4 py-3">
+            <GrillBar session={session} fullScreen />
+          </div>
+        </div>
+      )}
     </Dialog>
   );
+}
+
+const PHONE = window.matchMedia("(max-width: 639px)");
+
+/**
+ * At phone width, where the modal is the whole screen: while the keyboard is up, the box fits the part of the screen
+ * above it (the visual viewport), so the sticky footer stays in sight. Browsers otherwise slide the keyboard over a
+ * fixed full-height box.
+ */
+function useAboveKeyboard(): CSSProperties | undefined {
+  const [style, setStyle] = useState<CSSProperties>();
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const fit = () =>
+      setStyle(PHONE.matches && vv.height < window.innerHeight - 1 ? { position: "absolute", left: 0, top: vv.offsetTop, height: vv.height } : undefined);
+    vv.addEventListener("resize", fit);
+    vv.addEventListener("scroll", fit);
+    return () => {
+      vv.removeEventListener("resize", fit);
+      vv.removeEventListener("scroll", fit);
+    };
+  }, []);
+  return style;
 }

@@ -12,7 +12,8 @@ import { sendRound, useNoteDraft } from "./RoundNote";
 
 /** The round bar above the composer: which round, how much of it is answered, and Send / Pause / Resume / End (the app's buttons, same endpoint).
  * Before the first round only End: a grill still preparing can be stopped (a UI grill holds its spec's Start delivery).
- * In the chat it also opens the full-screen interview; `fullScreen` is the bar in its modal. */
+ * In the chat it also opens the full-screen interview. `fullScreen`: the modal's sticky footer instead, progress on the left and
+ * Pause, End interview and Send round (primary) on the right; the title and close are the modal's header. */
 type Command = "send" | "pause" | "resume" | "end";
 
 export function GrillBar({ session, fullScreen = false }: { session: GrillSession; fullScreen?: boolean }) {
@@ -56,9 +57,67 @@ export function GrillBar({ session, fullScreen = false }: { session: GrillSessio
     card.animate([{ boxShadow: "0 0 0 2px var(--color-accent)" }, { boxShadow: "0 0 0 2px transparent" }], { duration: 1800, easing: "ease-out" });
   };
   const pct = total ? Math.round((answered / total) * 100) : 0;
+  const progress = session.round != null && !session.waiting && (
+    <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-white/[0.06]" role="progressbar" aria-valuenow={answered} aria-valuemin={0} aria-valuemax={total}>
+      <div className={cx("h-full rounded-full transition-all", paused ? "bg-warn" : "bg-accent")} style={{ width: `${pct}%` }} />
+    </div>
+  );
+
+  // Icon-only on narrow screens; in the footer Send round keeps its label, and the others drop theirs only at phone width.
+  const label = fullScreen ? "max-sm:hidden" : "max-md:hidden";
+  const sendButton = session.round != null && !session.waiting && (
+    <ActionButton
+      variant={fullScreen ? "primary" : "secondary"}
+      className="shrink-0"
+      icon={<Send className="size-3" />}
+      pending={busy && command === "send"}
+      pendingLabel={<span className={fullScreen ? undefined : label}>Sending…</span>}
+      onClick={() => send("send")}
+      disabled={busy}
+      aria-label="Send round"
+      title={noted ? "Send your answers and your note to the agent" : "Send your answers to the agent"}
+    >
+      <span className={fullScreen ? undefined : label}>Send round</span>
+    </ActionButton>
+  );
+  const pauseButton = !preparing && (
+    <ActionButton
+      variant="secondary"
+      className="shrink-0"
+      icon={paused ? <Play className="size-3 fill-current" /> : <Pause className="size-3 fill-current" />}
+      pending={busy && (command === "pause" || command === "resume")}
+      pendingLabel={<span className={label}>{command === "resume" ? "Resuming…" : "Pausing…"}</span>}
+      onClick={() => send(paused ? "resume" : "pause")}
+      disabled={busy}
+      aria-label={paused ? "Resume" : "Pause"}
+      title={paused ? "Resume" : "Pause"}
+    >
+      <span className={label}>{paused ? "Resume" : "Pause"}</span>
+    </ActionButton>
+  );
+  const endButton = (
+    <button className="btn shrink-0" onClick={() => setConfirming(true)} disabled={busy} aria-label="End interview" title="End interview">
+      <Square className="size-3 fill-current" /> <span className={label}>End interview</span>
+    </button>
+  );
 
   return (
     <>
+      {fullScreen ? (
+        <div className="flex items-center gap-3" role="status">
+          <div className="min-w-0 flex-1">
+            <div className="truncate font-mono text-[11px] text-fg-3">
+              {paused && "Paused · "}
+              {/* At phone width the round number goes, so "Question N of M" fits beside the buttons. */}
+              {next ? <><span className="max-sm:hidden">Round {session.round} · </span>Question {next.n} of {next.total}</> : where}
+            </div>
+            {progress}
+          </div>
+          {pauseButton}
+          {endButton}
+          {sendButton}
+        </div>
+      ) : (
       <div className={cx("mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border px-3 py-2", paused ? "border-warn/30 bg-warn/[0.07]" : "border-accent/25 bg-accent/[0.05]")} role="status">
         <MessagesSquare className={cx("size-4 shrink-0", paused ? "text-warn" : "text-accent")} />
         <div className="min-w-0 flex-1 basis-40">
@@ -66,11 +125,7 @@ export function GrillBar({ session, fullScreen = false }: { session: GrillSessio
             {paused ? "Interview paused" : "Interview"} · <span className="text-fg-2">{session.topic}</span>
           </div>
           <div className="truncate font-mono text-[11px] text-fg-3">{where}</div>
-          {session.round != null && !session.waiting && (
-            <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-white/[0.06]" role="progressbar" aria-valuenow={answered} aria-valuemin={0} aria-valuemax={total}>
-              <div className={cx("h-full rounded-full transition-all", paused ? "bg-warn" : "bg-accent")} style={{ width: `${pct}%` }} />
-            </div>
-          )}
+          {progress}
         </div>
         {/* The buttons wrap below the text when the chat is narrow, so "Question N of M" stays readable. */}
         <div className="ml-auto flex shrink-0 items-center gap-2">
@@ -79,47 +134,16 @@ export function GrillBar({ session, fullScreen = false }: { session: GrillSessio
             <ArrowDownToLine className="size-3" /> <span className="max-md:hidden">Jump to questions</span>
           </button>
         )}
-        {session.round != null && !session.waiting && (
-          <ActionButton
-            variant="secondary"
-            className="shrink-0"
-            icon={<Send className="size-3" />}
-            pending={busy && command === "send"}
-            pendingLabel={<span className="max-md:hidden">Sending…</span>}
-            onClick={() => send("send")}
-            disabled={busy}
-            aria-label="Send round"
-            title={noted ? "Send your answers and your note to the agent" : "Send your answers to the agent"}
-          >
-            <span className="max-md:hidden">Send round</span>
-          </ActionButton>
-        )}
-        {!preparing && (
-        <ActionButton
-          variant="secondary"
-          className="shrink-0"
-          icon={paused ? <Play className="size-3 fill-current" /> : <Pause className="size-3 fill-current" />}
-          pending={busy && (command === "pause" || command === "resume")}
-          pendingLabel={<span className="max-md:hidden">{command === "resume" ? "Resuming…" : "Pausing…"}</span>}
-          onClick={() => send(paused ? "resume" : "pause")}
-          disabled={busy}
-          aria-label={paused ? "Resume" : "Pause"}
-          title={paused ? "Resume" : "Pause"}
-        >
-          <span className="max-md:hidden">{paused ? "Resume" : "Pause"}</span>
-        </ActionButton>
-        )}
-        <button className="btn shrink-0" onClick={() => setConfirming(true)} disabled={busy} aria-label="End interview" title="End interview">
-          <Square className="size-3 fill-current" /> <span className="max-md:hidden">End interview</span>
+        {sendButton}
+        {pauseButton}
+        {endButton}
+        <button className="btn-ghost shrink-0" onClick={() => navigate(interviewPath(session.agent_id), { state: { fromChat: true } })} aria-label="Full screen" title="Answer full screen">
+          <Maximize2 className="size-3" />
         </button>
-        {!fullScreen && (
-          <button className="btn-ghost shrink-0" onClick={() => navigate(interviewPath(session.agent_id), { state: { fromChat: true } })} aria-label="Full screen" title="Answer full screen">
-            <Maximize2 className="size-3" />
-          </button>
-        )}
         </div>
       </div>
-      <ErrorLine error={commanding.error && grillError(commanding.error)} className="-mt-2 mb-2" />
+      )}
+      <ErrorLine error={commanding.error && grillError(commanding.error)} className={fullScreen ? "mt-1" : "-mt-2 mb-2"} />
 
       {confirming && (
         <ConfirmDialog
