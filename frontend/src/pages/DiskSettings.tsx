@@ -88,6 +88,8 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
   }, []);
   // Old sizes are measured again in the background: the new ones show once done.
   usePoll(s?.measuring ? () => api.workspaces().then(setS).catch(() => {}) : null, 3000);
+  // A sweep or clean that was running when the page loaded: the row and its log follow it until it ends.
+  usePoll(last?.running ? () => api.cleanLog().then((l) => { setLast(l); setShown((cur) => cur && l); }).catch(() => {}) : null, 2000);
   const name = (id: string) => cleanOwner(s?.agents, id);
   const low = s?.free_bytes != null && s.free_bytes < s.low_disk_bytes;
   const errors = [buildOutputDaysError(buildDays), idleCloneDaysError(cloneDays), notesWarnMbError(notesMb)];

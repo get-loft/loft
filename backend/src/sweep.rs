@@ -593,7 +593,9 @@ pub struct Anyway {
 /// `POST /api/workspaces/clean`: removes the items the user ticked in Clean (`agent`) or Clean all, each checked
 /// again against the workspace as it is now, and answers the log.
 pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, axum::Json(b): axum::Json<CleanBody>) -> axum::Json<Log> {
-    let _one = RUNNING.lock().await;
+    // Not RUNNING: a sweep can take hours, and the user's clean doesn't wait for it. Each removal is checked
+    // again just before it, so the two removing side by side only ever remove what each would alone.
+    let _one = CLEANING.lock().await;
     let names: HashMap<String, String> = state.db.list_agents().unwrap_or_default().into_iter().map(|a| (a.id, a.name)).collect();
     let (what, running, done) = match &b.agent {
         Some(id) => {
@@ -706,6 +708,14 @@ fn show(st: &AppState, log: &Log) {
     st.rt.lock().unwrap().clean = log.clone();
 }
 
+/// A sweep's log, live, unless the user's clean is running: Clean shows that one.
+fn show_sweep(st: &AppState, log: &Log) {
+    let mut rt = st.rt.lock().unwrap();
+    if !(rt.clean.running && matches!(rt.clean.what.as_str(), "Clean" | "Clean all")) {
+        rt.clean = log.clone();
+    }
+}
+
 fn save(st: &AppState, log: &Log) {
     if let Err(e) = serde_json::to_vec(log).map_err(std::io::Error::other).and_then(|b| std::fs::write(st.settings.dir().join(LOG_FILE), b)) {
         tracing::warn!("sweep: can't save the log: {e}");
@@ -716,17 +726,23 @@ fn save(st: &AppState, log: &Log) {
 
 /// `GET /api/workspaces/log`: the running or last run's log, kept across restarts.
 pub async fn log(axum::extract::State(state): axum::extract::State<AppState>) -> axum::Json<Log> {
-    let l = state.rt.lock().unwrap().clean.clone();
-    if l.at.is_some() {
-        return axum::Json(l);
+    let mut l = state.rt.lock().unwrap().clean.clone();
+    if l.at.is_none() {
+        let file = state.settings.dir().join(LOG_FILE);
+        l = tokio::fs::read(file).await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     }
-    let file = state.settings.dir().join(LOG_FILE);
-    let saved = tokio::fs::read(file).await.ok().and_then(|b| serde_json::from_slice(&b).ok());
-    axum::Json(saved.unwrap_or_default())
+    // Says running, but no sweep or clean is: Loft restarted in the middle of it, or it panicked.
+    if l.running && RUNNING.try_lock().is_ok() && CLEANING.try_lock().is_ok() {
+        l.running = false;
+        l.title = format!("{} stopped", l.what);
+    }
+    axum::Json(l)
 }
 
-/// One sweep or clean at a time.
+/// One sweep at a time.
 static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// One clean at a time, alongside a sweep.
+static CLEANING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Removes the build output untouched for Settings → Disk's days from every workspace but those of agents in a run,
 /// or just from `only`'s, and the clones and worktrees untouched for its clone days that Check finds safe; without
@@ -766,7 +782,7 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
         let mut log = Log { at: Some(Local::now()), what: what.into(), title: format!("{what}…"), running: true, skipped: p.skipped, ..Default::default() };
         let show = |log: &Log| {
             if !what.is_empty() {
-                show(&st, log);
+                show_sweep(&st, log);
             }
         };
         show(&log);
@@ -3258,6 +3274,48 @@ mod tests {
         let axum::Json(saved) = log(axum::extract::State(st.clone())).await;
         assert_eq!((saved.what.as_str(), saved.removed, saved.freed_bytes), ("Daily sweep", 5, l.freed_bytes));
         assert_eq!(saved.lines.len(), 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_running_sweep_doesn_t_block_the_user_s_clean_nor_hide_its_log() {
+        let st = crate::tasks::tests::state();
+        let (a, ws) = workspace_with_everything(&st, "Loft Tester");
+        // A daily sweep in progress: it holds the lock and shows its log.
+        let sweeping = RUNNING.lock().await;
+        let sweep = Log { at: Some(Local::now()), what: "Daily sweep".into(), title: "Daily sweep…".into(), running: true, ..Default::default() };
+        show_sweep(&st, &sweep);
+        let l = tokio::time::timeout(Duration::from_secs(30), clean_paths(&st, Some(&a.id), vec![ws.join("scratch")])).await.expect("the clean waited for the sweep");
+        assert_eq!((l.removed, l.running), (1, false));
+        assert!(!ws.join("scratch").exists());
+        // While a clean runs, the sweep's steps don't replace its log.
+        let cleaning = Log { what: "Clean".into(), running: true, ..sweep.clone() };
+        show(&st, &cleaning);
+        show_sweep(&st, &sweep);
+        assert_eq!(st.rt.lock().unwrap().clean.what, "Clean");
+        drop(sweeping);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_log_left_running_with_nothing_running_reads_as_stopped() {
+        let st = crate::tasks::tests::state();
+        let _one = CLEANING.lock().await;
+        let _sweep = RUNNING.lock().await;
+        // Saved by a Loft that restarted mid-sweep.
+        std::fs::create_dir_all(st.settings.dir()).unwrap();
+        fs::write(st.settings.dir().join(LOG_FILE), r#"{"at":null,"what":"Daily sweep","title":"Daily sweep…","running":true,"lines":[],"skipped":[],"freed_bytes":0,"removed":0,"failed":0}"#).unwrap();
+        // While a sweep is really running, it still reads as running.
+        let axum::Json(l) = log(axum::extract::State(st.clone())).await;
+        assert!(l.running);
+        drop(_sweep);
+        drop(_one);
+        // Other tests sweep and clean at the same time: wait for a moment when none does.
+        let start = Instant::now();
+        let mut l = log(axum::extract::State(st.clone())).await.0;
+        while l.running && start.elapsed() < Duration::from_secs(60) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            l = log(axum::extract::State(st.clone())).await.0;
+        }
+        assert_eq!((l.running, l.title.as_str()), (false, "Daily sweep stopped"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
