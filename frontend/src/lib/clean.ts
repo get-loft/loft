@@ -101,6 +101,14 @@ export function chosenRows(shown: CleanItem[], inside: Map<string, CleanItem[] |
   return shown.flatMap((i) => [i, ...(inside.get(i.path) ?? [])]).filter((i) => ticked.has(i.path));
 }
 
+/** Clean's one status line, top right: "Measuring 8 workspaces…" until the table is there (`workspaces` null while
+ * their number isn't known yet), then "Checking git on 3 of 5 clones" while git checks run, then nothing. */
+export function cleanProgress(measuring: boolean, workspaces: number | null, git: { done: number; total: number } | null): string {
+  if (measuring) return workspaces === null ? "Measuring workspaces…" : `Measuring ${workspaces} workspace${workspaces === 1 ? "" : "s"}…`;
+  if (!git || git.done >= git.total) return "";
+  return `Checking git on ${Math.min(git.done + 1, git.total)} of ${git.total} clone${git.total === 1 ? "" : "s"}`;
+}
+
 /** Runs `fn` over `xs`, at most `limit` at a time; `onDone(n)` after each finishes. `fn` must not throw. */
 export async function inBatches<T>(xs: T[], limit: number, fn: (x: T) => Promise<void>, onDone: (n: number) => void = () => {}): Promise<void> {
   let next = 0;
