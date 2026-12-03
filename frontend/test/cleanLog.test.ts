@@ -60,3 +60,24 @@ test("once it ends, the run line says how long it took", () => {
   assert.ok([...box.querySelectorAll("button")].some((b) => b.textContent === "Done"));
   m.unmount();
 });
+
+test("the running title has no ellipsis: the run line already says it's working", () => {
+  const m = mount(h(CleanLogView, { log: sweep, name, onClose: () => {} }));
+  assert.equal(document.querySelector('[role="dialog"] h3')?.textContent, "Daily sweep");
+  m.unmount();
+});
+
+test("when Loft stops answering mid-run, it says so and stops spinning, with Done", () => {
+  let closed = 0;
+  const m = mount(h(CleanLogView, { log: sweep, name, lost: true, onClose: () => closed++ }));
+  const box = document.querySelector('[role="dialog"]')!;
+  assert.equal(box.querySelector('[role="status"]')?.textContent, "Lost touch with Loft");
+  assert.equal(box.querySelector(".animate-star, .motion-safe\\:animate-star"), null);
+  assert.doesNotMatch(box.textContent ?? "", /4m 1\ds/);
+  assert.equal(box.querySelectorAll(".skeleton").length, 0);
+  const done = [...box.querySelectorAll("button")].find((b) => b.textContent === "Done")!;
+  assert.equal(done.disabled, false);
+  act(() => done.click());
+  assert.equal(closed, 1);
+  m.unmount();
+});

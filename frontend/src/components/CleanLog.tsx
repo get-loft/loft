@@ -49,23 +49,30 @@ function Skipped({ skipped, name }: { skipped: CleanSkip[]; name: (id: string) =
 /**
  * A clean's log: each removal (or its error) as it happens, with the running total, then the summary. Only a view:
  * closing it (Hide while it runs) leaves the clean going. Capped to the screen; only the list scrolls. While it runs,
- * the run line says how long and what it did last, so it never looks frozen.
+ * the run line says how long and what it did last, so it never looks frozen; `lost`: Loft stopped answering, so it
+ * says so instead.
  */
-export function CleanLogView({ log, name, onClose }: { log: CleanLog; name: (id: string) => string; onClose: () => void }) {
+export function CleanLogView({ log, name, lost = false, onClose }: { log: CleanLog; name: (id: string) => string; lost?: boolean; onClose: () => void }) {
   const now = useRef<CleanNow | null>(null);
   now.current = log.running ? cleanNow(log, now.current) : null;
+  const live = log.running && !lost;
   const took = log.at && log.ended_at ? Date.parse(log.ended_at) - Date.parse(log.at) : null;
   return (
-    <Dialog title={log.running ? "Cleaning" : "Clean log"} size="xl" onClose={onClose} className="flex !max-h-[85dvh] flex-col gap-4 !overflow-hidden p-5">
+    <Dialog title={live ? "Cleaning" : "Clean log"} size="xl" onClose={onClose} className="flex !max-h-[85dvh] flex-col gap-4 !overflow-hidden p-5">
       <div className="flex items-start gap-2">
         <div className="min-w-0 flex-1">
-          <h3 className="text-[15px] font-medium">{log.running ? log.title || "Cleaning…" : `${log.title || log.what || "Clean"} ${log.at ? relTime(log.at) : ""}`}</h3>
+          <h3 className="text-[15px] font-medium">{log.running ? (log.title || "Cleaning").replace(/…$/, "") : `${log.title || log.what || "Clean"} ${log.at ? relTime(log.at) : ""}`}</h3>
           <p className="mt-1 text-[13px] text-fg-2">
             Freed {fmtBytes(log.freed_bytes)} · {log.removed} removed · {log.skipped.length} skipped
             {log.failed > 0 && <span className="text-bad"> · {log.failed} failed</span>}
           </p>
-          {log.running ? (
+          {live ? (
             <RunIndicator running startedAt={log.at} status={now.current?.text} />
+          ) : log.running ? (
+            <p className="flex items-center gap-2 py-2 pl-1 font-mono text-[12px] text-warn">
+              <span className="text-[15px] leading-none" aria-hidden="true">✻</span>
+              <span role="status">Lost touch with Loft</span>
+            </p>
           ) : (
             took != null && <RunIndicator running={false} durationMs={took} endedAt={log.ended_at!} />
           )}
@@ -73,7 +80,7 @@ export function CleanLogView({ log, name, onClose }: { log: CleanLog; name: (id:
         <button className="btn-ghost -mr-2 -mt-1" onClick={onClose} aria-label="Close"><X className="size-4" /></button>
       </div>
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto">
-        {log.running && log.lines.length === 0 && (
+        {live && log.lines.length === 0 && (
           <div className="space-y-2" aria-hidden="true">
             {["w-3/4", "w-2/3", "w-1/2"].map((w) => <div key={w} className={`skeleton h-3.5 rounded ${w}`} />)}
           </div>
@@ -98,8 +105,8 @@ export function CleanLogView({ log, name, onClose }: { log: CleanLog; name: (id:
       <div className="flex justify-end gap-2">
         <CopyCommands items={log.lines.filter((l) => l.command)} name={name} />
         <span className="flex-1" />
-        <button className={log.running ? "btn" : "btn-primary"} onClick={onClose} title={log.running ? "The clean keeps going" : undefined}>
-          {log.running ? "Hide" : "Done"}
+        <button className={live ? "btn" : "btn-primary"} onClick={onClose} title={live ? "The clean keeps going" : undefined}>
+          {live ? "Hide" : "Done"}
         </button>
       </div>
     </Dialog>

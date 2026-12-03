@@ -60,6 +60,7 @@ export default function CleanPage() {
   };
   const confirm = async (paths: string[], anyway: CleanAnyway[] = []) => {
     if (!table) return;
+    setFails(0);
     setShown({ at: new Date().toISOString(), what: "Clean", title: "Cleaning…", running: true, lines: [], skipped: [], freed_bytes: 0, removed: 0, failed: 0 });
     try {
       const l = await api.clean(undefined, paths, anyway);
@@ -74,7 +75,9 @@ export default function CleanPage() {
   };
   // The log fills in as Loft removes each folder; an answer that lands after the clean ends is dropped, and so is a
   // daily sweep's, running alongside, before this clean's first step.
-  usePoll(shown?.running ? () => api.cleanLog().then((l) => setShown((cur) => (cur?.running && l.running && userClean(l) ? l : cur))).catch(() => {}) : null, 500);
+  // Six failed polls in a row (3 s): the log says it lost touch instead of spinning on.
+  const [fails, setFails] = useState(0);
+  usePoll(shown?.running ? () => api.cleanLog().then((l) => { setFails(0); setShown((cur) => (cur?.running && l.running && userClean(l) ? l : cur)); }).catch(() => setFails((n) => n + 1)) : null, 500);
   const tick = (paths: string[], on: boolean) =>
     setTable((t) => {
       if (!t) return t;
@@ -95,7 +98,7 @@ export default function CleanPage() {
         {!table && checking && <CleanSkeleton />}
         {table && <CleanTable onProgress={setGit} table={table} name={name} left={left} notes={{ over: notesOver(s), warn: s?.notes_warn_bytes ?? 0 }} search={search} stop={{ agent: stopping, busy: stop.busy, error: stop.error }} busy={busy} onTick={tick} onStop={stopThem} onConfirm={confirm} />}
       </div>
-      {shown && <CleanLogView log={shown} name={name} onClose={() => setShown(null)} />}
+      {shown && <CleanLogView log={shown} name={name} lost={fails >= 6} onClose={() => setShown(null)} />}
     </div>
   );
 }

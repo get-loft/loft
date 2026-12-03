@@ -586,6 +586,8 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
         let busy = busy_check(&st);
         let mut log = Log { at: Some(Local::now()), what: what.into(), title: running, running: true, ..Default::default() };
         show(&st, &log);
+        // Saved as running too: after a restart in the middle, it reads as stopped, not as the run before.
+        save(&st, &log);
         // Spec mockups, read once, if any was ticked: Clean all lists them, Clean of one agent doesn't.
         let mut leftovers: Option<Vec<crate::design::Leftover>> = None;
         let derived = derived_root(&st);
@@ -748,6 +750,10 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
             }
         };
         show(&log);
+        // Saved as running too: after a restart in the middle, it reads as stopped, not as the run before.
+        if !what.is_empty() {
+            save(&st, &log);
+        }
         let root = storage.canonical().unwrap_or_default();
         apply(&root, p.folders, &busy, &git, &clone_git, &mut log, &show);
         // After the clones: a removed clone's entries go with it.
