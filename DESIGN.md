@@ -69,9 +69,19 @@ typography:
     fontFamily: Geist
     fontSize: 12.5px
     lineHeight: 1.45
+  chat:
+    fontFamily: Geist
+    fontSize: 14px
+    lineHeight: 1.625
+  label:
+    fontFamily: Geist
+    fontSize: 13px
   meta:
     fontFamily: Geist Mono
     fontSize: 11px
+  mono:
+    fontFamily: Geist Mono
+    fontSize: 12px
   eyebrow:
     fontFamily: Geist Mono
     fontSize: 10.5px
@@ -101,20 +111,20 @@ components:
   button-primary:
     backgroundColor: "{colors.accent}"
     textColor: "{colors.ink-950}"
-    typography: "{typography.body-sm}"
+    typography: "{typography.label}"
     rounded: "{rounded.full}"
     padding: 6px 14px
   button-secondary:
     backgroundColor: "{colors.ink-800}"
     borderColor: "{colors.line-strong}"
     textColor: "{colors.fg}"
-    typography: "{typography.body-sm}"
+    typography: "{typography.label}"
     rounded: "{rounded.full}"
     padding: 6px 12px
   button-ghost:
     backgroundColor: transparent
     textColor: "{colors.fg-2}"
-    typography: "{typography.body-sm}"
+    typography: "{typography.label}"
     rounded: "{rounded.full}"
     padding: 6px 10px
   chip:
@@ -123,6 +133,9 @@ components:
     typography: "{typography.meta}"
     rounded: "{rounded.full}"
     padding: 2px 8px
+  eyebrow:
+    textColor: "{colors.fg-3}"
+    typography: "{typography.eyebrow}"
   input:
     backgroundColor: "{colors.ink-850}"
     borderColor: "{colors.line-strong}"
@@ -160,6 +173,15 @@ components:
     borderColor: "{colors.line-strong}"
     typography: "{typography.meta}"
     rounded: "{rounded.lg}"
+  run-indicator:
+    textColor: "{colors.fg-2}"
+    typography: "{typography.mono}"
+  msg-act:
+    backgroundColor: transparent
+    textColor: "{colors.fg-3}"
+    rounded: "{rounded.full}"
+    height: 28px
+    padding: 0 8px
 ---
 
 # Loft
@@ -169,18 +191,20 @@ components:
 Loft is the user's local developer command center: agents, projects, issues and Deliveries
 on one dark screen. The look is quiet and dense: near-black ink, warm off-white text, one
 spring-green accent used sparingly, hairline borders instead of shadows. One file covers the
-web, iOS and Mac; the native apps copy these values into their Swift themes.
+web, iOS and Mac; the native apps copy these values into their Swift themes, so a value changes
+here first.
 
 ## Colors
 
-- Surfaces step up from `{colors.ink-950}` (page) to `{colors.ink-900}` (panels) and
-  `{colors.ink-800}` / `{colors.ink-700}` (raised controls, hover).
+- Surfaces step up from `{colors.ink-950}` (page) to `{colors.ink-900}` (panels),
+  `{colors.ink-850}` (inputs, the composer) and `{colors.ink-800}` / `{colors.ink-700}` (buttons,
+  raised rows, hover). `{colors.ink-600}` is the scrollbar.
 - Borders are white at low alpha: `{colors.line}` by default, `{colors.line-strong}` for
   controls and inputs.
 - Text has three levels: `{colors.fg}` for content, `{colors.fg-2}` for secondary text,
   `{colors.fg-3}` for meta and labels.
-- `{colors.accent}` marks the one primary action, the active thing and links. Never use it
-  for status.
+- `{colors.accent}` is the only accent: the primary action of an item or section, the active
+  thing, links, the live dot, focus rings and selection. Never use it for status.
 - Status colours are reserved and always paired with an icon or a word:
   `{colors.good}` done or clean, `{colors.warn}` waiting on someone, `{colors.bad}` stalled,
   failed or blocked, `{colors.info}` informational, `{colors.merged}` merged.
@@ -189,12 +213,16 @@ web, iOS and Mac; the native apps copy these values into their Swift themes.
   `{colors.chart-1}` to `{colors.chart-5}` in that fixed order, and the sixth and later fold into
   `{colors.chart-other}`. An entity keeps its colour when a filter changes the series. These
   are for chart marks only, never text or status.
+- The web is dark only. The iPhone and Mac add a light appearance with the same warm greys
+  inverted; it follows the system.
 
 ## Typography
 
-- Geist for UI text, Geist Mono for every number, time, id and path, Instrument Serif only
-  for big moments: the Home greeting (`{typography.display}`), a page's hero title
-  (`{typography.title-serif}`) and stat values (`{typography.stat}`).
+- Geist for UI text, Geist Mono for every number, time, id, path and chip. Instrument Serif
+  only for display moments: the Home greeting (`{typography.display}`), page titles set in
+  serif (`{typography.title-serif}`) and the numbers in stat tiles (`{typography.stat}`, the
+  KPIs). Nowhere else.
+- Buttons are `{typography.label}` (13px); chat messages are `{typography.chat}`.
 - Section labels are `{typography.eyebrow}`: mono, uppercase, wide tracking, `{colors.fg-3}`.
 - Numbers use tabular figures.
 
@@ -203,14 +231,16 @@ web, iOS and Mac; the native apps copy these values into their Swift themes.
 - Pages sit in a centered column up to `{spacing.page-max}` wide with a `{spacing.gutter}`
   side gutter (16px on phones). Focused pages (Needs you, settings) use 900px.
 - A 4px grid: gaps of `{spacing.sm}` inside rows, `{spacing.2xl}` between panels.
-- Grids collapse to one column on phones, keeping the reading order.
+- Grids collapse to one column on phones, keeping the reading order, with no horizontal page
+  scroll. The Agents page has three columns on wide screens (agent list, chat, side panel).
 - Stat strips are tiles separated by 1px `{colors.line}` gaps inside one rounded frame.
 
 ## Elevation & Depth
 
 Flat. Depth comes from surface steps and hairline borders, not shadows. Only floating
-things (tooltips, menus, dialogs) get a shadow and a backdrop blur. The header is
-`{colors.ink-950}` at 80% with a blur. A very faint film grain sits over everything.
+things (tooltips, menus, dialogs) get a shadow and a backdrop blur; modals sit over a dimmed
+page. The header is `{colors.ink-950}` at 80% with a blur. A very faint film grain sits over
+everything.
 The Home's top band (greeting and the panels under it) sits on a hairline grid that fades
 downward and a soft lime glow, with a hint of `{colors.info}`, in the top-right corner; panels
 there are slightly translucent with a light backdrop blur. Only the Home uses this backdrop.
@@ -223,15 +253,17 @@ with depth parallax.
 ## Shapes
 
 Pills (`{rounded.full}`) for buttons, chips, tabs and segmented controls; `{rounded.2xl}`
-for panels and cards; `{rounded.xl}` for inputs and inner frames; `{rounded.lg}` for
+for panels and cards; `{rounded.xl}` for inputs, rows and inner frames; `{rounded.lg}` for
 skeletons and small boxes.
 
 ## Motion & Micro-interaction
 
 - Panels rise in (6px, 0.5s, ease-out) on first load.
-- Live things pulse softly (a 2s pulse on a dot), never spin.
+- Live things pulse softly (a 2s pulse on a dot). The one thing that turns is the
+  `run-indicator`'s ✻ while an agent works.
 - Avatars are stickers: they tilt and grow a little under the cursor.
-- Loading uses `skeleton` shimmer blocks shaped like the content, not spinners.
+- Loading uses `skeleton` blocks shaped like the content, shimmering from `{colors.ink-800}`
+  to `{colors.ink-700}`, not spinners (see "Never a frozen screen" below).
 - Page load: skeletons, then panels rise one by one (70ms apart). Numbers in stat tiles count
   up from 0 (0.7s, ease-out); meters and segmented progress bars fill from the left, segment
   by segment; heatmap cells light column by column.
@@ -251,32 +283,49 @@ skeletons and small boxes.
 
 ## Voice & Content Strategy
 
-- English, short, plain. Sentence case for titles and buttons ("New project", "See all").
-- Use the glossary's terms: Delivery, Needs you, Project, Project page, Stalled, Waiting for CI.
+- English, short, plain, present tense. Sentence case for titles and buttons ("New project",
+  "See all").
+- Use the glossary's terms (GLOSSARY.md): Delivery, Needs you, Project, Project page, Stalled,
+  Waiting for CI.
 - Empty states say what is missing and what will show up there, in one or two lines.
 - Errors say what failed in plain words, then what to do.
+- One short hint per field at most; longer explanations go behind the (?) help.
 - Times are relative ("12m", "3h ago") in mono.
 
 ## Components
 
 - `panel`: the container for every section and card.
 - `button-primary`: one per item or section, the main action. `button-secondary` for the
-  rest, `button-ghost` for low-weight actions and "See all" links.
-- `chip`: small mono facts (branch, counts, states).
+  rest, `button-ghost` for low-weight actions and "See all" links. Disabled is 40% opacity.
+- `input`: a field on `{colors.ink-850}`, with an accent-tinted border and ring on focus.
+- `chip`: small mono facts (branch, ids, counts, states).
+- `eyebrow`: the uppercase mono label above a section.
 - `segmented` with `segmented-active`: switches between views (sort order, Days / Weeks).
 - `nav-tab`: the header's navigation and a page's tabs; the active one gets a white 8% fill.
 - `stat-tile`: a label (`{typography.eyebrow}`), a serif value and a mono sub-line.
 - `meter`: a thin progress bar, filled with `{colors.accent}` or a status colour.
 - `tooltip`: chart values on hover, mono.
+- `skeleton`: a shimmering block drawn where the real value will appear.
+- `run-indicator`: the chat's live line while work runs: a turning `{colors.accent}` ✻, a
+  ticking timer and what is happening ("✻ 1m 55s · Writing…"); "✻ Done in 2m 23s" after.
+- `msg-act`: a message's actions, 28px ghost pills with a 44px hit area on touch.
 - `Sticker`: an agent's face (its avatar SVG with a white die-cut border, and the hat on the
   Lead). Wherever an agent is named in a row, its sticker replaces a plain dot; clicking it
   opens the agent.
 
 ## Do's and Don'ts
 
+- **Never a frozen screen.** Wherever the user waits (an agent thinking, a round being
+  prepared, a scan, a request), the screen shows that work is going on: a `run-indicator` when
+  an agent works, `skeleton` blocks where content will appear, each part filling in as its
+  answer arrives, and one line saying what is happening for long work instead of a spinner per
+  row. A static icon or text alone isn't enough, and a wait that stopped says so instead of
+  spinning forever.
 - Do keep one primary (accent) action per item or section.
-- Do pair every status colour with a word or an icon.
+- Do pair every status colour with an icon or a word.
 - Do show numbers, times and ids in mono.
-- Don't use the serif for body text or buttons.
-- Don't add shadows to panels or cards.
-- Don't introduce a new colour without adding it here first.
+- Don't use the serif outside the Home greeting, serif page titles and stat tile numbers.
+- Don't add shadows to panels or cards, or use gradients for depth (the Home backdrop is the
+  one exception).
+- Don't add new colours outside these tokens. Ask in a UI grill first.
+- Don't copy a value by hand into Swift without matching it here.
