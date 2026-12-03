@@ -33,9 +33,12 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
   }, [shows]);
 
   return (
-    <Dialog title={`Interview with ${agent.name}`} size="page" className="flex flex-col" onClose={() => closeRef.current()} style={aboveKeyboard}>
-      {/* A column, so a short round still puts the footer at the bottom of a full-screen modal (phone width).
-          Header and footer opaque, no backdrop blur: a filter would trap the End confirmation's fixed overlay inside them. */}
+    <Dialog title={`Interview with ${agent.name}`} size="page" id={BOX}
+      // A column, so a short round still puts the footer at the bottom. At phone width: fields at 16px, or iOS Safari zooms the page in on focus and
+      // leaves the footer cut off; scroll padding, so a field scrolled into view clears the sticky header and footer.
+      className="flex scroll-pt-28 scroll-pb-24 flex-col max-sm:[&_.input]:text-base"
+      onClose={() => closeRef.current()} style={aboveKeyboard}>
+      {/* Header and footer opaque, no backdrop blur: a filter would trap the End confirmation's fixed overlay inside them. */}
       <div className="sticky top-0 z-10 shrink-0 border-b border-line bg-ink-950">
         <div className="mx-auto flex max-w-3xl items-start gap-3 px-4 py-3">
           <div className="min-w-0 flex-1">
@@ -82,10 +85,13 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
   );
 }
 
+const BOX = "interview-modal";
+
 /**
- * At phone width, where the modal is the whole screen: while the keyboard is up, the box fits the part of the screen
- * above it (the visual viewport), so the sticky footer stays in sight. Browsers otherwise slide the keyboard over a
- * fixed full-height box.
+ * At phone width, where the modal is the whole screen: the box fits the visible part of the screen (the visual
+ * viewport), so with the keyboard up the sticky footer sits right above it. iOS Safari also scrolls the page itself to
+ * show a focused field, which moves the fixed modal up and its header off screen; the page is scrolled back, and the
+ * focused field is scrolled into view inside the box instead, clear of the header and footer.
  */
 function useAboveKeyboard(): CSSProperties | undefined {
   const [style, setStyle] = useState<CSSProperties>();
@@ -93,13 +99,27 @@ function useAboveKeyboard(): CSSProperties | undefined {
     const vv = window.visualViewport;
     if (!vv) return;
     const phone = window.matchMedia("(max-width: 639px)");
-    const fit = () =>
-      setStyle(phone.matches && vv.height < window.innerHeight - 1 ? { position: "absolute", left: 0, top: vv.offsetTop, height: vv.height } : undefined);
+    // Two frames: the box's new height is laid out by then.
+    const reveal = () =>
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          const f = document.activeElement;
+          if (phone.matches && f instanceof HTMLElement && f.closest(`#${BOX}`)) f.scrollIntoView({ block: "nearest" });
+        }),
+      );
+    const fit = () => {
+      if (phone.matches && window.scrollY) window.scrollTo(0, 0);
+      setStyle(phone.matches ? { position: "absolute", left: 0, top: vv.offsetTop, height: vv.height } : undefined);
+      reveal();
+    };
+    fit();
     vv.addEventListener("resize", fit);
     vv.addEventListener("scroll", fit);
+    document.addEventListener("focusin", reveal);
     return () => {
       vv.removeEventListener("resize", fit);
       vv.removeEventListener("scroll", fit);
+      document.removeEventListener("focusin", reveal);
     };
   }, []);
   return style;
