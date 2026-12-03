@@ -16,7 +16,7 @@ public enum WebTheme {
     /// `fg`, `fg-2`, `fg-3`: text, secondary text, labels.
     public static let fg = dynamic(light: 0x17191C, dark: 0xECEAE4)
     public static let fg2 = dynamic(light: 0x55554F, dark: 0xA9A8A3)
-    public static let fg3 = dynamic(light: 0x7A7A75, dark: 0x6E6E6B)
+    public static let fg3 = dynamic(light: 0x7A7A75, dark: 0x85857F)
     /// `line`, `line-strong`: hairline borders.
     public static let line = Color(nsColor: NSColor(name: nil) {
         isDark($0) ? NSColor(white: 1, alpha: 0.07) : NSColor(white: 0, alpha: 0.08)

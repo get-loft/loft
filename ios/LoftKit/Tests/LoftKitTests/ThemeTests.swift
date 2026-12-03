@@ -49,7 +49,7 @@ final class ThemeTests: XCTestCase {
         XCTAssertEqual(hex(WebTheme.raised, .darkAqua), "17191C")
         XCTAssertEqual(hex(WebTheme.fg, .darkAqua), "ECEAE4")
         XCTAssertEqual(hex(WebTheme.fg2, .darkAqua), "A9A8A3")
-        XCTAssertEqual(hex(WebTheme.fg3, .darkAqua), "6E6E6B")
+        XCTAssertEqual(hex(WebTheme.fg3, .darkAqua), "85857F")
     }
 
     func testLightModeInvertsTheSurfacesAndText() {

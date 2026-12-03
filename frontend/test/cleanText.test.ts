@@ -1,7 +1,7 @@
 // Run with `pnpm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { afterSafeCheck, anywayFiles, statusTone, unticksAfter, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, gitCheckText, oneLine } from "../src/lib/clean.ts";
+import { afterSafeCheck, anywayFiles, cleanProgress, statusTone, unticksAfter, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, gitCheckText, oneLine } from "../src/lib/clean.ts";
 
 const item = (o: Partial<{ label: string; blocked: string; opens: boolean; ticked: boolean; to_check: boolean; path: string; doubt: boolean; ignored: string[] }> = {}) => ({
   agent: "a", path: "/s/a/loft", rel: "loft", name: "loft", kind: "clone" as const, bytes: 1, changed: "", command: "rm -rf /s/a/loft",
@@ -239,4 +239,14 @@ test("a safe check result leaves the user's tick alone; only another result unti
   assert.equal(statusTone(clone, false, { state: "unsafe", lines: [] }), "neutral");
   assert.equal(statusTone(clone, false, { state: "safe", lines: [] }), "good");
   assert.equal(statusTone(log, false), "good");
+});
+
+test("Clean's one status line counts the workspaces it measures, then the git checks, then says nothing", () => {
+  assert.equal(cleanProgress(true, null, null), "Measuring workspaces…");
+  assert.equal(cleanProgress(true, 8, null), "Measuring 8 workspaces…");
+  assert.equal(cleanProgress(true, 1, null), "Measuring 1 workspace…");
+  assert.equal(cleanProgress(false, 8, { done: 2, total: 5 }), "Checking git on 3 of 5 clones");
+  assert.equal(cleanProgress(false, 8, { done: 0, total: 1 }), "Checking git on 1 of 1 clone");
+  assert.equal(cleanProgress(false, 8, { done: 5, total: 5 }), "");
+  assert.equal(cleanProgress(false, 8, null), "");
 });

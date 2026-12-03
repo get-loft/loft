@@ -30,6 +30,7 @@ import { VoiceSetup } from "./components/VoiceSetup";
 import { HelpMenu } from "./components/HelpMenu";
 import { Tip } from "./components/HoverTip";
 import { goKeys } from "./lib/shortcuts";
+import { interviewPath } from "./lib/interview";
 import { useOffered, useSimulatorPage } from "./hooks/useOffered";
 import { fmtClock } from "./lib/time";
 import { useNow } from "./lib/useNow";
@@ -189,6 +190,11 @@ function OldIssue() {
   return <Navigate to={`/issues?q=${encodeURIComponent(`#${number}`)}&project=${encodeURIComponent(project)}`} replace />;
 }
 
+function OldInterview() {
+  const { id = "" } = useParams();
+  return <Navigate to={interviewPath(id)} replace />;
+}
+
 function OldTask() {
   const { id } = useParams();
   return <Navigate to={oldTasksTarget(id, window.location.search)} replace />;
@@ -304,7 +310,8 @@ export default function App() {
           <Route path="/projects/:name/settings" element={<ProjectPage />} />
           <Route path="/agents" element={<AgentsPage />} />
           <Route path="/agents/:id" element={<AgentsPage />} />
-          <Route path="/agents/:id/interview" element={<AgentsPage />} />
+          {/* The interview's old page, and the apps' deep links: now a modal over the chat. */}
+          <Route path="/agents/:id/interview" element={<OldInterview />} />
           {/* The old GitHub Issues tab's links: each opens that issue, found in the list. */}
           <Route path="/issues" element={<TasksPage />} />
           <Route path="/issues/:id" element={<TasksPage />} />
