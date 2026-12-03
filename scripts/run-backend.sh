@@ -15,9 +15,9 @@ export LOFT_RESTART_BY_EXIT=1
 cd "$(dirname "$0")/../backend"
 
 # Each step runs in the background so a signal reaches this script while it waits, rather than after the step ends.
-pid=
+# Its pid is `$!`, set as it starts: a signal right after that still stops it.
 stop() {
-  [ -z "$pid" ] || { kill "$pid" 2>/dev/null; wait "$pid"; }
+  [ -z "${!:-}" ] || { kill "$!" 2>/dev/null; wait "$!"; }
   exit "$1"
 }
 trap 'stop 129' HUP
@@ -25,8 +25,7 @@ trap 'stop 130' INT
 trap 'stop 143' TERM
 
 cargo build "$@" $(voice_args) &
-pid=$!
-wait "$pid"
+wait "$!"
 code=$?
 profile=debug
 for arg in "$@"; do [ "$arg" != --release ] || profile=release; done
@@ -42,8 +41,7 @@ fi
 
 while :; do
   "$bin" &
-  pid=$!
-  wait "$pid"
+  wait "$!"
   code=$?
   [ "$code" -eq "$RESTART_CODE" ] || exit "$code"
   echo "loft: restarting" >&2

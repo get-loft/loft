@@ -990,7 +990,8 @@ mod tests {
 
     /// Starts the repo's `name` (start.sh or dev.sh) with a Loft that keeps running, sends the script (only its own
     /// process, as `kill <pid>` does) `signal` once Loft is up, and returns its exit code. Fails unless Loft, and
-    /// dev.sh's Vite, are gone by then.
+    /// dev.sh's Vite, are gone by then. Loft up means the scripts' traps are set: they set them before starting it.
+    /// The signal may still land the moment Loft starts, before the script waits on it, as a real one can.
     #[cfg(unix)]
     fn stopped(name: &str, signal: i32) -> Option<i32> {
         let dir = crate::testdir::TempDir::new("stopped");
