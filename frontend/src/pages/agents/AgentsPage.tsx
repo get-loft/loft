@@ -18,6 +18,7 @@ import { NewAgentDialog } from "./NewAgentDialog";
 import { statusOf } from "./Status";
 import { saveLastAgent, selectedAgent } from "../../lib/lastAgent";
 import { saveRecent } from "../../lib/shortcuts";
+import { interviewOpen } from "../../lib/interview";
 import { Tip } from "../../components/HoverTip";
 import { groupUnread, shouldMarkRead, showsUnreadDot } from "../../lib/unread";
 
@@ -37,8 +38,8 @@ const onVisibilityChange = (cb: () => void) => {
 export default function AgentsPage() {
   const { id: routeId } = useParams();
   const navigate = useNavigate();
-  // `/agents/:id/interview`: the open interview full screen, in place of the chat.
-  const interview = useLocation().pathname.endsWith("/interview");
+  // `?interview=1`: the open interview in a modal over the chat, which stays mounted behind it.
+  const interview = interviewOpen(useLocation().search);
   const { items: agents, failed: agentsFailed } = useAgents();
   const [messages, setMessages] = useState<Message[]>([]);
   const permList = usePermissions().items;
@@ -301,8 +302,6 @@ export default function AgentsPage() {
           <p className="p-6 text-[12.5px] text-bad">Couldn't load agents: {agentsFailed}</p>
         ) : agents && agents.length === 0 ? (
           <Empty onCreate={() => setCreating(true)} />
-        ) : selected && interview ? (
-          <InterviewView agent={selected} session={grill} />
         ) : selected ? (
           <Chat
             agent={selected}
@@ -329,6 +328,7 @@ export default function AgentsPage() {
         ) : (
           <div className="skeleton m-6 h-40 rounded-2xl" />
         )}
+        {selected && interview && <InterviewView agent={selected} session={grill} />}
       </section>
 
       {/* inspector; below xl a drawer over the chat, closed by the backdrop or Esc */}

@@ -12,7 +12,7 @@ import { sendRound, useNoteDraft } from "./RoundNote";
 
 /** The round bar above the composer: which round, how much of it is answered, and Send / Pause / Resume / End (the app's buttons, same endpoint).
  * Before the first round only End: a grill still preparing can be stopped (a UI grill holds its spec's Start delivery).
- * In the chat it also opens the full-screen interview; `fullScreen` is the bar on that page. */
+ * In the chat it also opens the full-screen interview; `fullScreen` is the bar in its modal. */
 type Command = "send" | "pause" | "resume" | "end";
 
 export function GrillBar({ session, fullScreen = false }: { session: GrillSession; fullScreen?: boolean }) {
@@ -113,7 +113,7 @@ export function GrillBar({ session, fullScreen = false }: { session: GrillSessio
           <Square className="size-3 fill-current" /> <span className="max-md:hidden">End interview</span>
         </button>
         {!fullScreen && (
-          <button className="btn-ghost shrink-0" onClick={() => navigate(interviewPath(session.agent_id))} aria-label="Full screen" title="Answer on a full page">
+          <button className="btn-ghost shrink-0" onClick={() => navigate(interviewPath(session.agent_id), { state: { fromChat: true } })} aria-label="Full screen" title="Answer full screen">
             <Maximize2 className="size-3" />
           </button>
         )}
