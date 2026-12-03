@@ -1,6 +1,8 @@
 mod actions;
 mod agents;
 mod heartbeat;
+mod memory;
+mod dream;
 mod apns;
 mod api;
 mod ask;
@@ -181,7 +183,14 @@ fn api_routes() -> Router<AppState> {
         .route("/agents/{id}/resume-session", post(api::resume_session))
         .route("/agents/{id}/avatar/redraw", post(api::redraw_avatar))
         .route("/agents/{id}/memories", get(api::list_memories).post(api::add_memory))
-        .route("/agents/{id}/memories/{mid}", delete(api::delete_memory))
+        .route("/agents/{id}/memories/ended", get(api::ended_memories))
+        .route("/agents/{id}/memories/export", get(api::export_memories))
+        .route("/agents/{id}/memories/import", post(api::import_memories))
+        .route("/agents/{id}/memories/dream", post(api::dream_now))
+        .route("/agents/{id}/memories/{mid}", delete(api::delete_memory).patch(api::edit_memory))
+        .route("/agents/{id}/memories/{mid}/history", get(api::memory_history))
+        .route("/agents/{id}/memories/{mid}/restore", post(api::restore_memory))
+        .route("/memory/status", get(api::memory_status))
         .route("/agents/{id}/files", get(api::list_files))
         .route("/agents/{id}/ls", get(api::list_dir))
         .route("/agents/{id}/find", get(api::find_files))
@@ -332,6 +341,12 @@ async fn serve() -> anyhow::Result<()> {
     let lost = delivery::stall_lost_runs(&state);
     tokio::spawn(agents::scheduler(state.clone()));
     tokio::spawn(loops::scheduler(state.clone()));
+    // Memory: the embedding model loads in the background (recall is keyword-only until then), and dreams run in
+    // agents' off hours.
+    if let Ok(home) = storage::data_home() {
+        memory::start(home.join("loft").join("models"), state.db.clone());
+    }
+    tokio::spawn(dream::scheduler(state.clone()));
     tokio::spawn(prs::poller(state.clone()));
     tokio::spawn(github_inbox::poller(state.clone()));
     tokio::spawn(prs::backfill(state.clone()));

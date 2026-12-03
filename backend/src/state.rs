@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::{Notify, broadcast, oneshot};
 
 use crate::db::Db;
@@ -123,6 +124,12 @@ pub struct Subagent {
 
 #[derive(Default)]
 pub struct Runtime {
+    /// Agents whose memory is being consolidated now (a dream, memory.rs).
+    pub dreaming: std::collections::HashSet<String>,
+    /// agent id -> the memories automatic recall attached to the run about to start, shown in its chat once it starts.
+    pub recalled_now: HashMap<String, Value>,
+    /// agent id -> the id of its run in progress, so the memories it saves name it as their source.
+    pub run_ids: HashMap<String, String>,
     /// Agents whose heartbeat probes are running now (heartbeat.rs).
     pub probing: std::collections::HashSet<String>,
     /// agent id -> the note of the silent acknowledgement its current heartbeat run gave (`heartbeat_ok`).

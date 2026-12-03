@@ -6,7 +6,7 @@ import { permCard } from "../../lib/pending";
 import { uiGrillCommand } from "../../lib/uiGrill";
 import { UiGrillRouteLine } from "./UiGrillRouteLine";
 import {
-  AlertCircle, ArrowUp, Brain, ChevronRight, Clock, Copy, FolderPlus, Hourglass, ImagePlus, Info, ListTodo, Loader2, Mic, Play, Plus, RefreshCw, RotateCcw, SendHorizontal, Square, Wrench, X,
+  AlertCircle, ArrowUp, Brain, ChevronRight, Clock, Copy, FolderPlus, Hourglass, ImagePlus, Info, ListTodo, Loader2, Mic, Play, Plus, RefreshCw, RotateCcw, SendHorizontal, Square, Wrench, X, BookOpen,
 } from "lucide-react";
 import { api, roleLabel, type Agent, type GrillSession, type Message, type PermissionRequest, type PullRequest } from "../../lib/api";
 import { cx, fmtInterval, fmtQuiet, fmtSchedule, shortToolName } from "../../lib/format";
@@ -1162,6 +1162,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
       </div>
     );
   }
+  if (m.kind === "remembered") return <Remembered m={m} />;
   if (m.kind === "thinking") return <Thinking m={m} />;
   if (m.meta?.grill?.role === "round") return <GrillRound m={m} agentId={agent.id} session={grill} />;
   if (m.role === "user" && m.meta?.from_member) return <HandoffBubble m={m} agent={agent} />;
@@ -1280,6 +1281,30 @@ function SentToAgent({ use, result, agent, agents }: { use: Message; result?: Me
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+/** The memories Loft attached to a run because they looked relevant to its message (automatic recall). */
+function Remembered({ m }: { m: Message }) {
+  const [open, setOpen] = useState(false);
+  const list: { id: number; title: string; type: string }[] = m.meta?.memories ?? [];
+  if (!list.length) return null;
+  return (
+    <div className="pl-9">
+      <button className="flex items-center gap-1.5 font-mono text-[11.5px] text-fg-3 hover:text-fg-2" aria-expanded={open} onClick={() => setOpen(!open)} title="Long-term memories Loft gave the agent with this message">
+        <BookOpen className="size-3.5" /> Remembered {list.length}
+        <ChevronRight className={cx("size-3 transition", open && "rotate-90")} />
+      </button>
+      {open && (
+        <ul className="mt-1.5 space-y-0.5 border-l border-line pl-3 text-[12.5px] leading-relaxed text-fg-3">
+          {list.map((r) => (
+            <li key={r.id} className="[overflow-wrap:anywhere]">
+              <span className="font-mono text-[10.5px]">#{r.id}</span> {r.title}{r.type ? <span className="text-fg-3/70"> · {r.type}</span> : null}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

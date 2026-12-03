@@ -116,7 +116,7 @@ export type Message = {
   agent_id: string;
   run_id: string | null;
   role: "user" | "assistant" | "system" | "tool";
-  kind: "text" | "thinking" | "tool_use" | "tool_result" | "permission" | "error" | "notice" | "run_start" | "run_end" | "clear" | "compact" | "resume";
+  kind: "text" | "thinking" | "tool_use" | "tool_result" | "permission" | "error" | "notice" | "run_start" | "run_end" | "clear" | "compact" | "resume" | "remembered";
   content: string;
   meta: Record<string, any>;
   created_at: string;
@@ -389,7 +389,45 @@ export type PushStatus = {
   devices: number;
 };
 
-export type Memory = { id: number; agent_id: string; title: string; content: string; tags: string; created_at: string };
+export const MEMORY_TYPES = ["user", "feedback", "project", "reference", "episode", "procedure"] as const;
+export type MemoryType = (typeof MEMORY_TYPES)[number];
+
+/** A long-term memory (research/always-on/06): typed, scoped, and kept with its history. */
+export type Memory = {
+  id: number;
+  agent_id: string;
+  title: string;
+  content: string;
+  tags: string;
+  created_at: string;
+  updated_at: string | null;
+  /** "" for a memory saved before types, until its agent's memory is next consolidated. */
+  type: MemoryType | "";
+  scope: "agent" | "team";
+  team: string;
+  pinned: boolean;
+  valid_from: string;
+  /** Set once it ended: forgotten, merged, contradicted, or (with `version_of`) an old version. */
+  valid_to: string | null;
+  superseded_by: number | null;
+  version_of: number | null;
+  end_reason: string;
+  /** user, agent_run, web, github, email, agent, dream, import; "" for older ones. */
+  source: string;
+  source_ref: string;
+  confidence: number | null;
+  last_used_at: string | null;
+  use_count: number;
+  stale: boolean;
+  /** Its agent's (not a teammate's, for a team memory). */
+  own?: boolean;
+  /** The teammate who saved a team memory. */
+  by?: string | null;
+  /** The chat message of the run it was learned in. */
+  source_msg?: number | null;
+};
+
+export type MemoryEdit = Partial<{ title: string; content: string; type: MemoryType; pinned: boolean; tags: string }>;
 
 export type PermissionRequest = {
   id: string;
@@ -1151,9 +1189,21 @@ export const api = {
   exportSaved: (id: number, project: string) => req<PullRequest>("POST", `/saved/${id}/export`, { project }),
   updateSaved: (id: number, title: string, tag: string, content: string) => req<SavedItem>("PUT", `/saved/${id}`, { title, tag, content }),
   deleteSaved: (id: number) => req<{ ok: boolean }>("DELETE", `/saved/${id}`),
-  memories: (id: string) => req<Memory[]>("GET", `/agents/${id}/memories`),
-  addMemory: (id: string, title: string, content = "", tags = "") => req<Memory>("POST", `/agents/${id}/memories`, { title, content, tags }),
+  /** Current memories (its own and its team's); with `q`, found by meaning and words, best first. */
+  memories: (id: string, q = "") => req<Memory[]>("GET", `/agents/${id}/memories${q ? `?${new URLSearchParams({ q })}` : ""}`),
+  addMemory: (id: string, title: string, content = "", opts: { type?: MemoryType; pinned?: boolean; scope?: "agent" | "team"; tags?: string } = {}) =>
+    req<Memory>("POST", `/agents/${id}/memories`, { title, content, ...opts }),
+  editMemory: (id: string, mid: number, e: MemoryEdit) => req<Memory>("PATCH", `/agents/${id}/memories/${mid}`, e),
+  /** Forgets it: it stays in the history, where `restoreMemory` brings it back. */
   deleteMemory: (id: string, mid: number) => req("DELETE", `/agents/${id}/memories/${mid}`),
+  restoreMemory: (id: string, mid: number) => req<Memory>("POST", `/agents/${id}/memories/${mid}/restore`),
+  /** Its old versions, and the memories merged into it or replaced by it, newest first. */
+  memoryHistory: (id: string, mid: number) => req<Memory[]>("GET", `/agents/${id}/memories/${mid}/history`),
+  /** Forgotten, merged and contradicted memories, last ended first. */
+  endedMemories: (id: string) => req<Memory[]>("GET", `/agents/${id}/memories/ended`),
+  exportMemories: (id: string) => req<{ markdown: string }>("GET", `/agents/${id}/memories/export`),
+  importMemories: (id: string, markdown: string) => req<{ imported: number }>("POST", `/agents/${id}/memories/import`, { markdown }),
+  memoryStatus: () => req<{ embeddings: "off" | "loading" | "ready" | "failed" }>("GET", `/memory/status`),
   /** Opens the workspace in VS Code; on a remote loft, via a Remote-SSH link handed to the local VS Code. */
   openEditor: async (id: string) => {
     const r = await req<{ ok: boolean; path: string; url?: string }>("POST", `/agents/${id}/open-editor`);
