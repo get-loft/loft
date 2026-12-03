@@ -112,7 +112,7 @@ fn busy(state: &AppState, agents: &[Agent]) -> Vec<String> {
     queued.sort();
     queued.dedup();
     why.extend(queued.into_iter().map(|n| format!("{n} has work queued")));
-    if rt.clean.running {
+    if rt.clean.running || rt.sweep.running {
         why.push("a clean of agents' build output is running".into());
     }
     drop(rt);

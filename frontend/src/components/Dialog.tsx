@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type HTMLAttributes, type ReactNode, type RefObject } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type HTMLAttributes, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { cx } from "../lib/format";
 import { closesOnEscape, fromField } from "../lib/dialogKeys";
 import { ActionButton } from "./ActionButton";
@@ -81,15 +82,20 @@ const SIZE = {
 };
 const PLACE = { drawer: "justify-end", page: "items-center justify-center sm:p-6" };
 
+// Inside a dialog: a dialog opened from it stays in its box, which is how useDialogKeys tells it's on top.
+const Nested = createContext(false);
+
 /**
  * A modal: the backdrop closes it, as Esc does (see useDialogKeys); role=dialog, labelled by `title`. The children lay
  * out the inside, padding included. `onClose` undefined: it can't be closed for now. `top`: it hangs from near the top,
- * so a list that grows (search results) doesn't move it.
+ * so a list that grows (search results) doesn't move it. On body, unless inside another dialog: a page's card with a
+ * backdrop blur, a filter or a transform would otherwise trap the fixed overlay inside the card.
  */
 export function Dialog({ title, onClose, size = "md", top = false, className, children, ...rest }: { title: string; onClose?: () => void; size?: keyof typeof SIZE; top?: boolean; children: ReactNode } & Omit<HTMLAttributes<HTMLDivElement>, "title">) {
   const box = useRef<HTMLDivElement>(null);
   useDialogKeys(box, onClose);
-  return (
+  const nested = useContext(Nested);
+  const dialog = (
     <div className={cx("fixed inset-0 z-50 flex", size === "drawer" || size === "page" ? PLACE[size] : top ? "items-start justify-center px-4 pt-[12vh]" : "items-center justify-center p-4")}>
       <div className="absolute inset-0 bg-black/60 backdrop-blur-[2px]" onClick={onClose} />
       <div
@@ -101,10 +107,11 @@ export function Dialog({ title, onClose, size = "md", top = false, className, ch
         {...rest}
         className={cx("relative w-full animate-rise overflow-y-auto shadow-2xl outline-none", SIZE[size], size !== "drawer" && size !== "page" && (top ? "max-h-[76vh]" : "max-h-[85vh]"), className)}
       >
-        {children}
+        <Nested.Provider value>{children}</Nested.Provider>
       </div>
     </div>
   );
+  return nested ? dialog : createPortal(dialog, document.body);
 }
 
 /** Asks before an action: Cancel or `confirmLabel`, red when `danger`. While `pending` it shows `pendingLabel` and a
