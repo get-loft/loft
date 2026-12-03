@@ -101,6 +101,8 @@ test("Clean shows a skeleton table and one status line, then each clone's git re
   await act(async () => preview.resolve({ items: [clone(1), clone(2)] }));
   await flush();
   assert.equal(status(), "Checking git on 1 of 2 clones");
+  const checkAll = () => [...div.querySelectorAll("button")].find((b) => b.textContent === "Check git on all")!;
+  assert.equal(checkAll().disabled, true, "Check git on all waits for the first round");
   assert.doesNotMatch(div.textContent!, /Checking git…/);
   assert.equal(div.querySelector(".animate-spin"), null);
 
@@ -109,6 +111,7 @@ test("Clean shows a skeleton table and one status line, then each clone's git re
   assert.match(div.textContent!, /Deletable · checked/);
   await act(async () => checks.get("c2")!.resolve({ state: "unsafe", lines: ["1 commit not pushed (main)"] }));
   assert.equal(status(), "");
+  assert.equal(checkAll().disabled, false);
   assert.match(div.textContent!, /1 commit not pushed \(main\)/);
   unmount();
 });
