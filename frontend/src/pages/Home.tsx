@@ -6,7 +6,7 @@ import { useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
 import { useAgents } from "../hooks/lists";
 import { pickGreeting } from "../lib/greetings";
-import { flockTip, onStalled, ticketOf } from "../lib/flock";
+import { flockCast, flockTip, onStalled, ticketOf } from "../lib/flock";
 import type { DeliverySummary } from "../lib/specViews";
 import type { FlockAgent } from "../components/AgentFlock";
 import { ForYou } from "./home/ForYou";
@@ -85,8 +85,8 @@ export default function HomePage() {
       } satisfies FlockAgent;
     });
     // Working agents first: they take the larger, nearer spots.
-    return [...all.filter((a) => a.working), ...all.filter((a) => !a.working)];
-  }, [agents, deliveries]);
+    return flockCast([...all.filter((a) => a.working), ...all.filter((a) => !a.working)], phone);
+  }, [agents, deliveries, phone]);
 
   return (
     <div ref={setScroller} className="h-full overflow-y-auto">

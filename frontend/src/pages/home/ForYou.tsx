@@ -5,9 +5,9 @@ import { api } from "../../lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "../../lib/events";
 import { cx } from "../../lib/format";
 import { ago } from "../../lib/projectPage";
-import { errorText, useAction } from "../../lib/useAction";
+import { useAction } from "../../lib/useAction";
 import { answerBody, idsChanged, type NeedsYouAction, type NeedsYouItem, type NeedsYouList, type Place } from "../../lib/needsYou";
-import { doneText, forYou, rowActions, rowText, type Tone } from "../../lib/forYou";
+import { doneText, forYou, loadError, rowActions, rowText, type Tone } from "../../lib/forYou";
 import { ErrorLine } from "../../components/Callout";
 import { toast } from "../../components/FloatingBar";
 
@@ -35,7 +35,7 @@ export function ForYou({ style }: { style?: CSSProperties }) {
         setErr(null);
         setGone((g) => new Set([...g].filter((id) => shown.current.includes(id))));
       })
-      .catch((e) => setErr(errorText(e)));
+      .catch((e) => setErr(loadError(e)));
   }, []);
   useEffect(load, [load]);
   // Events sent while offline are lost: reload on each (re)connect.

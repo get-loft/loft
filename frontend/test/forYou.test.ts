@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { FOR_YOU_MAX, doneText, forYou, groupOf, rowActions, rowText } from "../src/lib/forYou.ts";
+import { FOR_YOU_MAX, doneText, forYou, groupOf, loadError, rowActions, rowText } from "../src/lib/forYou.ts";
 import type { NeedsYouAction, NeedsYouItem } from "../src/lib/needsYou.ts";
 
 const HOST = "mac.tail1234.ts.net";
@@ -95,4 +95,9 @@ test("a row's title and mono line", () => {
   assert.deepEqual(rowText(item("t", "task_blocked", { title: "Run the suite", project: "loft", reason: "Blocked: which simulator?" })).meta, ["loft", "Blocked: which simulator?"]);
   assert.equal(doneText("merge"), "Merged.");
   assert.equal(doneText("weird"), "Done.");
+});
+
+test("a request that never reached the server reads as the server not answering", () => {
+  assert.equal(loadError(new TypeError("Failed to fetch")), "the server didn't answer.");
+  assert.equal(loadError(new Error("500 Internal Server Error")), "500 Internal Server Error");
 });

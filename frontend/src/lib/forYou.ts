@@ -44,6 +44,13 @@ const DONE: Record<string, string> = { merge: "Merged.", approve: "Approved.", d
 
 export const doneText = (kind: string) => DONE[kind] ?? "Done.";
 
+/** Why For you couldn't load, after "Couldn't load Needs you: ". A request that never reached the server (fetch's
+ *  TypeError: "Failed to fetch", "Load failed") reads as the server not answering; the server's own errors stay. */
+export function loadError(e: unknown): string {
+  if (e instanceof TypeError) return "the server didn't answer.";
+  return e instanceof Error ? e.message : String(e);
+}
+
 /** A row's buttons and where its title leads: the main action, Deny beside an approval, and the item's first place
  * (as Needs you opens it). */
 export function rowActions(i: NeedsYouItem, host: string): { main: Main | null; deny: NeedsYouAction | null; open: Place | null } {

@@ -11,8 +11,20 @@ function jitter(seed: number): number {
   return s - Math.floor(s);
 }
 
+/** How many stickers the flock shows: two bands of 6 on a phone, about the mockup's handful on a wide screen. */
+export const FLOCK_MAX = { phone: 12, wide: 12 };
+
+/** Who floats in the flock: every working agent, then idle ones while there's room (FLOCK_MAX), the rest left out.
+ *  Keeps the order of `agents`. */
+export function flockCast<T extends { working: boolean }>(agents: T[], phone: boolean): T[] {
+  const room = Math.max(0, (phone ? FLOCK_MAX.phone : FLOCK_MAX.wide) - agents.filter((a) => a.working).length);
+  let idle = 0;
+  return agents.filter((a) => a.working || idle++ < room);
+}
+
 /** Where each sticker floats, working agents first in `working`. On a wide screen they fill the right half on a
- *  jittered grid; on a phone they sit in two bands, above and below the title (the top and bottom fifth of the box). */
+ *  jittered grid; on a phone they sit in two bands, above and below the title (the top and bottom fifth of the box),
+ *  taking turns so the working ones split between them. */
 export function flockSpots(working: boolean[], phone: boolean): Spot[] {
   const n = working.length;
   if (n === 0) return [];
@@ -20,8 +32,8 @@ export function flockSpots(working: boolean[], phone: boolean): Spot[] {
   if (phone) {
     const top = Math.ceil(n / 2);
     return working.map((w, i) => {
-      const band = i < top ? 0 : 1;
-      const k = band ? i - top : i;
+      const band = i % 2;
+      const k = Math.floor(i / 2);
       const count = band ? n - top : top;
       // A margin on each side, so an edge sticker isn't cut off.
       const x = 0.08 + ((k + 0.5 + (jitter(i) - 0.5) * 0.5) / count) * 0.84;
