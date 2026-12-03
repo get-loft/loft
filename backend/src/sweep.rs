@@ -737,7 +737,8 @@ pub async fn log(axum::extract::State(state): axum::extract::State<AppState>, ax
 }
 
 /// One sweep at a time.
-/// When both are taken (an update's restart), CLEANING first, then RUNNING.
+/// When both are taken (an update's restart), RUNNING first, then CLEANING: the long wait, for a sweep, holds
+/// nothing, so the user's cleans go on meanwhile; nothing that holds CLEANING waits for RUNNING.
 pub static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// One clean at a time, alongside a sweep. An update's restart waits for it (updater.rs).
 pub static CLEANING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
