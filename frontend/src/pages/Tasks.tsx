@@ -130,7 +130,7 @@ export default function TasksPage() {
       openTicket={(id) => openOnBoard(id, selected.id)}
       onClose={() => openOnBoard(null)} onBack={up && tasks?.some((t) => t.id === up) ? () => openOnBoard(up) : undefined} />
   ) : openId ? (
-    <IssueWaiting loaded={!!tasks} failed={tasksFailed} />
+    <IssueWaiting loaded={!!tasks} failed={tasksFailed} onClose={() => openOnBoard(null)} />
   ) : null;
   const unread = filtered.filter((t) => NEEDS_YOU.includes(t.status)).length;
   // The stage columns: the specs, and the standalone tickets whose Delivery started (which leave the Issues column, see boardIssues).
@@ -227,7 +227,7 @@ export function IssueModal({ id: first, onClose }: { id: string; onClose: () => 
           <TaskDetail task={t} tasks={tasks ?? []} agents={agents} agentById={agentById} repos={repos} deliveries={deliveries} reloadDeliveries={loadDeliveries}
             to={(x) => `/issues/${x}`} openTicket={setId} onClose={onClose} inIssues={false} />
         ) : (
-          <IssueWaiting loaded={!!tasks} failed={tasksFailed} />
+          <IssueWaiting loaded={!!tasks} failed={tasksFailed} onClose={onClose} />
         )}
       </OpenIssue.Provider>
     </Dialog>
@@ -244,7 +244,7 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
   useEffect(() => {
     setThread(null);
     setThreadError(null);
-    api.taskComments(t.id).then(setThread, (e) => (setThreadError(`Couldn't load the thread: ${errorText(e)}`), setThread([])));
+    api.taskComments(t.id).then(setThread, (e) => (setThreadError(`Couldn't load the thread: ${errorText(e)}. Close and open the issue again to retry.`), setThread([])));
   }, [t.id]);
   // A finished issue's result was waiting in Needs you: opening it is looking at it.
   const done = t.status === "done";
@@ -393,23 +393,34 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
   );
 }
 
-/** An issue modal with no issue yet: skeleton rows shaped like one while the list loads, its error when it failed, else that it's gone. */
-function IssueWaiting({ loaded, failed }: { loaded: boolean; failed: string | null }) {
-  if (loaded) return <div className="p-10 text-center text-[13px] text-fg-3">This Loft issue no longer exists.</div>;
-  if (failed) return <div className="p-10"><ErrorLine error={`Couldn't load the issue: ${failed}`} /></div>;
-  return (
-    <div className="mx-auto max-w-[820px] space-y-6 px-6 py-6" aria-busy="true" aria-label="Loading the issue">
-      <div className="space-y-3">
-        <div className="skeleton h-8 w-3/4 rounded-md" />
-        <div className="skeleton h-4 w-1/3 rounded" />
-      </div>
-      <div className="space-y-2">
-        <div className="skeleton h-4 rounded" />
-        <div className="skeleton h-4 rounded" />
-        <div className="skeleton h-4 w-5/6 rounded" />
-        <div className="skeleton h-4 w-2/3 rounded" />
-      </div>
+/** An issue modal with no issue yet: skeleton rows shaped like one while the list loads, its error when it failed, else that it's gone.
+ * Its ✕ is TaskDetail's: on a phone the modal fills the screen, and it's the only way out. */
+function IssueWaiting({ loaded, failed, onClose }: { loaded: boolean; failed: string | null; onClose: () => void }) {
+  const close = (
+    <div className="flex px-6 pt-4">
+      <button onClick={onClose} className="btn-ghost -mr-2 ml-auto size-7 justify-center p-0" aria-label="Close" title="Close (Esc)">
+        <X className="size-4" />
+      </button>
     </div>
+  );
+  if (loaded) return <>{close}<div className="p-10 text-center text-[13px] text-fg-3">This Loft issue no longer exists.</div></>;
+  if (failed) return <>{close}<div className="p-10"><ErrorLine error={`Couldn't load the issue: ${failed}. Close and open it again to retry.`} /></div></>;
+  return (
+    <>
+      {close}
+      <div className="mx-auto max-w-[820px] space-y-6 px-6 py-6" aria-busy="true" aria-label="Loading the issue">
+        <div className="space-y-3">
+          <div className="skeleton h-8 w-3/4 rounded-md" />
+          <div className="skeleton h-4 w-1/3 rounded-md" />
+        </div>
+        <div className="space-y-2">
+          <div className="skeleton h-4 rounded-md" />
+          <div className="skeleton h-4 rounded-md" />
+          <div className="skeleton h-4 w-5/6 rounded-md" />
+          <div className="skeleton h-4 w-2/3 rounded-md" />
+        </div>
+      </div>
+    </>
   );
 }
 

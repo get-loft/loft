@@ -134,7 +134,7 @@ const GROUPS = [
 
 const SWITCHER = "Search";
 
-function Switcher({ onClose }: { onClose: () => void }) {
+export function Switcher({ onClose }: { onClose: () => void }) {
   const navigate = useNavigate();
   const { items: agents, failed } = useAgents();
   const { items: tasks, failed: tasksFailed } = useTasks();
@@ -207,11 +207,11 @@ function Switcher({ onClose }: { onClose: () => void }) {
         {failed && <p className="px-3 py-4 text-[12.5px] text-fg-3">Couldn't load agents.</p>}
         {!agents && !failed && (
           <div className="space-y-1.5 p-1" aria-busy="true" aria-label="Loading agents">
-            {[0, 1, 2].map((i) => <div key={i} className="skeleton h-9 rounded-lg" />)}
+            {[0, 1, 2].map((i) => <div key={i} className="skeleton h-9 rounded-md" />)}
           </div>
         )}
         {typed && failedNote && <p className="px-3 py-2 text-[12px] text-fg-3">Couldn't load {failedNote}.</p>}
-        {agents && shown.length === 0 && <p className="px-3 py-4 text-[12.5px] text-fg-3">{!typed ? "No agents yet." : loading ? <span className="inline-flex items-center gap-2"><Loader2 className="size-3.5 animate-spin" /> Searching…</span> : "Nothing matches."}</p>}
+        {agents && shown.length === 0 && <p className="px-3 py-4 text-[12.5px] text-fg-3">{!typed ? "No agents yet." : loading ? <span className="inline-flex items-center gap-2"><Loader2 className="size-3.5 animate-spin" aria-hidden /> Searching…</span> : "Nothing matches."}</p>}
         {GROUPS.map((g) => {
           const hits = shown.flatMap((h, i) => (h.kind === g.kind ? [{ h, i }] : []));
           if (!hits.length) return null;

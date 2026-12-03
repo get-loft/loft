@@ -451,13 +451,13 @@ function RepoCard({ repo: r, gh, index, onOpen }: { repo: Repo; gh?: GithubInfo;
   );
 }
 
-function RepoDrawer({ repo: r, gh, onClose }: { repo: Repo; gh?: GithubInfo; onClose: () => void }) {
+export function RepoDrawer({ repo: r, gh, onClose }: { repo: Repo; gh?: GithubInfo; onClose: () => void }) {
   const [commits, setCommits] = useState<Commit[] | null>(null);
   const [commitsError, setCommitsError] = useState<string | null>(null);
   useEffect(() => {
     setCommits(null);
     setCommitsError(null);
-    api.commits(r.name).then(setCommits, (e) => (setCommitsError(`Couldn't load the commits: ${errorText(e)}`), setCommits([])));
+    api.commits(r.name).then(setCommits, (e) => (setCommitsError(`Couldn't load the commits: ${errorText(e)}. Close and open the project again to retry.`), setCommits([])));
   }, [r.name]);
 
   return (

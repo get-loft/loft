@@ -114,7 +114,7 @@ function RolePanel({ form, current, team, solo, error, onClose, onPick }: { form
         {section("Team", team, 0)}
         {team.length === 0 && !error && (
           <div className="space-y-2 px-4 pb-3" aria-busy="true" aria-label="Loading the team's templates">
-            {[0, 1, 2].map((i) => <div key={i} className="skeleton h-10 rounded-lg" />)}
+            {[0, 1, 2].map((i) => <div key={i} className="skeleton h-[52px] rounded-md" />)}
           </div>
         )}
         <div className="border-t border-line" />

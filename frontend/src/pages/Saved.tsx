@@ -233,7 +233,7 @@ function EditForm({ item, onSaved, onCancel }: { item: SavedItem; onSaved: (i: S
 }
 
 /** Export to docs: pick a project; Loft opens a pull request on its repo adding `docs/<slug>.md`. */
-function ExportDialog({ id, onDone, onClose }: { id: number; onDone: (pr: PullRequest) => void; onClose: () => void }) {
+export function ExportDialog({ id, onDone, onClose }: { id: number; onDone: (pr: PullRequest) => void; onClose: () => void }) {
   const [repos, setRepos] = useState<Repo[] | null>(null);
   const [project, setProject] = useState("");
   const load = useAction();

@@ -113,7 +113,7 @@ function CommandsDialog({ onClose }: { onClose: () => void }) {
     if (!id) return;
     let stale = false;
     setError(null);
-    api.commands(id).then((l) => !stale && setList(l), (e) => !stale && setError(`Couldn't load the commands: ${errorText(e)}`));
+    api.commands(id).then((l) => !stale && setList(l), (e) => !stale && setError(`Couldn't load the commands: ${errorText(e)}. Close and open them again to retry.`));
     return () => { stale = true; };
   }, [id]);
   return (

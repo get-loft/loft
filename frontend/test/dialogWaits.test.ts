@@ -21,8 +21,16 @@ const fail = (status: number, error: string) => new Response(JSON.stringify({ er
 let issues: Promise<Response> | Response = new Response("[]");
 let comments: Response = fail(500, "comments are down");
 let commands: Response = fail(500, "commands are down");
+// The other lists, for the tests that hold or fail them.
+let agents: Promise<Response> | Response | null = null;
+let repos: Promise<Response> | Response = new Response("[]");
+let commits: Promise<Response> | Response = new Response("[]");
+const give = (r: Promise<Response> | Response) => (r instanceof Response ? r.clone() : r);
 globalThis.fetch = (async (url: string) => {
   if (url.endsWith("/api/issues")) return issues;
+  if (agents && url.endsWith("/api/agents")) return give(agents);
+  if (url.endsWith("/api/repos")) return give(repos);
+  if (url.endsWith("/commits")) return give(commits);
   if (url.includes("/comments")) return comments.clone();
   if (url.endsWith("/agents/a1/commands")) return commands.clone();
   if (url.endsWith("/api/agents")) return new Response(JSON.stringify([{ id: "a1", name: "Dev", project: "loft", team: "" }]));
@@ -45,6 +53,18 @@ before(async () => {
   ({ MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts"));
 });
 after(() => vite.close());
+
+/** The app's modules loaded afresh, so its shared lists (agents, issues) start empty again. */
+async function fresh(path: string) {
+  vite.moduleGraph.invalidateAll();
+  return vite.ssrLoadModule(path);
+}
+/** A request the test answers itself: `answer` settles it. */
+function held() {
+  let answer!: (r: Response) => void;
+  const p = new Promise<Response>((r) => (answer = r));
+  return { p, answer: (r: Response) => act(async () => answer(r)) };
+}
 
 const settle = () => act(() => new Promise((r) => setTimeout(r, 50)));
 function render(node: ReactNode) {
@@ -75,6 +95,104 @@ test("the issue modal shows skeleton rows while the issues load, the error when 
   assert.match(dialog().textContent!, /Dialogs show work/);
   assert.match(dialog().textContent!, /Couldn't load the thread: comments are down/);
   assert.doesNotMatch(dialog().textContent!, /Nothing yet/);
+  document.body.innerHTML = "";
+});
+
+test("the issue modal can be closed while it loads and when it failed: on a phone it fills the screen", async () => {
+  const { IssueModal } = await fresh("/src/pages/Tasks.tsx");
+  const req = held();
+  issues = req.p;
+  let closed = 0;
+  render(h(IssueModal as any, { id: "t1", onClose: () => closed++ }));
+  await settle();
+  assert.ok(dialog().querySelector(".skeleton"));
+  click(dialog().querySelector('button[aria-label="Close"]')!);
+  assert.equal(closed, 1);
+
+  await req.answer(fail(500, "the server is down"));
+  await settle();
+  assert.match(dialog().textContent!, /Couldn't load the issue: the server is down\. Close and open it again to retry\./);
+  click(dialog().querySelector('button[aria-label="Close"]')!);
+  assert.equal(closed, 2);
+  document.body.innerHTML = "";
+});
+
+test("the switcher shows skeleton rows while the agents load, the error when they fail", async () => {
+  const { Switcher } = await fresh("/src/components/Shortcuts.tsx");
+  const req = held();
+  agents = req.p;
+  render(h(Switcher as any, { onClose: () => {} }));
+  const div = document.body;
+  await settle();
+  assert.equal(div.querySelectorAll('[aria-label="Loading agents"] .skeleton').length, 3);
+  await req.answer(fail(500, "agents are down"));
+  await settle();
+  assert.equal(div.querySelectorAll(".skeleton").length, 0);
+  assert.match(div.textContent!, /Couldn't load agents\./);
+  agents = null;
+  document.body.innerHTML = "";
+});
+
+test("Attach an issue shows skeleton rows while the issues load, the error when they fail", async () => {
+  const { TaskPicker } = await fresh("/src/pages/agents/TaskPicker.tsx");
+  const req = held();
+  issues = req.p;
+  const div = render(h(TaskPicker as any, { agents: [], onPick: () => {}, onClose: () => {} }));
+  await settle();
+  assert.equal(div.querySelectorAll('[aria-label="Loading issues"] .skeleton').length, 3);
+  await req.answer(fail(500, "issues are down"));
+  await settle();
+  assert.equal(div.querySelectorAll(".skeleton").length, 0);
+  assert.match(div.textContent!, /Couldn't load issues: issues are down/);
+  document.body.innerHTML = "";
+});
+
+test("the role picker shows skeleton rows while the team's templates load, the error when they fail", async () => {
+  const { RoleField } = await fresh("/src/pages/agents/RolePicker.tsx");
+  const lib = await vite.ssrLoadModule("/src/lib/newAgent.ts");
+  dom.window.Element.prototype.scrollIntoView = () => {};
+  const props = { form: lib.EMPTY_FORM, current: lib.BLANK_CUSTOM, team: [], solo: [lib.BLANK_CUSTOM], onPick: () => {} };
+  const div = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(div);
+  act(() => root.render(h(RoleField as any, { ...props, error: null })));
+  click(document.querySelector('button[aria-haspopup="dialog"]')!);
+  assert.equal(dialog().querySelectorAll(`[aria-label="Loading the team's templates"] .skeleton`).length, 3);
+  act(() => root.render(h(RoleField as any, { ...props, error: "Couldn't load the templates: offline" })));
+  assert.equal(dialog().querySelectorAll(".skeleton").length, 0);
+  assert.match(dialog().textContent!, /Couldn't load the templates: offline/);
+  act(() => root.unmount());
+  document.body.innerHTML = "";
+});
+
+test("Export to docs shows a skeleton for the project select while the projects load, the error when they fail", async () => {
+  const { ExportDialog } = await fresh("/src/pages/Saved.tsx");
+  const req = held();
+  repos = req.p;
+  render(h(ExportDialog as any, { id: 1, onDone: () => {}, onClose: () => {} }));
+  await settle();
+  assert.ok(dialog().querySelector('.skeleton[aria-label="Loading projects"]'));
+  assert.equal(dialog().querySelector('select[aria-label="Project"]'), null);
+  await req.answer(fail(500, "repos are down"));
+  await settle();
+  assert.equal(dialog().querySelectorAll(".skeleton").length, 0);
+  assert.match(dialog().textContent!, /repos are down/);
+  repos = new Response("[]");
+  document.body.innerHTML = "";
+});
+
+test("a project's drawer shows a skeleton while its commits load, the error when they fail", async () => {
+  const { RepoDrawer } = await fresh("/src/pages/Repos.tsx");
+  const req = held();
+  commits = req.p;
+  const repo = { name: "loft", path: "/dev/loft", branch: "main", remote: null, github: null, ahead: 0, behind: 0, staged: 0, modified: 0, untracked: 0, stashes: 0, branches: 1, total_commits: 0, last_commit: null, daily: [], languages: [], contributors: [], sites: [], error: null };
+  render(h(RepoDrawer as any, { repo, onClose: () => {} }));
+  await settle();
+  assert.ok(dialog().querySelector(".skeleton"));
+  await req.answer(fail(500, "git is down"));
+  await settle();
+  assert.equal(dialog().querySelectorAll(".skeleton").length, 0);
+  assert.match(dialog().textContent!, /Couldn't load the commits: git is down/);
+  commits = new Response("[]");
   document.body.innerHTML = "";
 });
 

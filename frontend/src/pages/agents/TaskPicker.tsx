@@ -66,7 +66,7 @@ export function TaskPicker({ agents, onPick, onClose }: { agents: Agent[]; onPic
             {[0, 1, 2].map((i) => <div key={i} className="skeleton h-6 rounded-md" />)}
           </div>
         )}
-        {all === null && failed && <ErrorLine error={`Couldn't load issues: ${failed}`} className="px-3 py-2" />}
+        {all === null && failed && <ErrorLine error={`Couldn't load issues: ${failed}. Close and open the picker again to retry.`} className="px-3 py-2" />}
         {all !== null && list.length === 0 && <div className="px-3 py-2 text-[12.5px] text-fg-3">No issue matches.</div>}
         {list.map((t, i) => (
           <IssueRow
