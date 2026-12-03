@@ -95,10 +95,11 @@ export default function CleanPage() {
   return (
     <div className="flex h-full flex-col">
       <div className="mx-auto flex min-h-0 w-full max-w-[1400px] flex-1 flex-col gap-3 px-4 py-5 sm:px-5">
-        <div className="flex items-center gap-3">
+        {/* On a phone the status line wraps under the title instead of being cut off. */}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <Link to="/settings#workspaces" className="btn-ghost shrink-0 text-[12.5px]">← Settings</Link>
           <h1 className="text-[20px] font-medium tracking-tight">Clean</h1>
-          <span role="status" className="ml-auto min-w-0 truncate text-[12.5px] text-fg-3">{[cleanProgress(checking, s ? s.agents.length : null, git), sizesAge(sizes)].filter(Boolean).join(" · ")}</span>
+          <span role="status" className="min-w-0 text-[12.5px] text-fg-3 max-sm:basis-full sm:ml-auto sm:truncate">{[cleanProgress(checking, s ? s.agents.length : null, git), sizesAge(sizes)].filter(Boolean).join(" · ")}</span>
         </div>
         {err && <Callout tone="bad" icon={<TriangleAlert />}>{err}</Callout>}
         {!table && checking && <CleanSkeleton />}
