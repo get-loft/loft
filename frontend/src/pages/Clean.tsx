@@ -31,6 +31,8 @@ export default function CleanPage() {
   const search = useLocation().search;
   const checkSpace = async () => {
     setChecking(true);
+    // The old table's round may still run: the status line blanks only until the new items arrive and their round
+    // reports through onProgress.
     setGit(null);
     setErr(null);
     try {
@@ -215,7 +217,6 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
     setRound(null);
   };
   const holding = round?.all === true;
-  // One round at a time: Check git on all waits for the first round, so the status line counts one.
   // Changing a filter drops the ticks on rows it hides.
   const changeFilter = (f: CleanFilter) => {
     setFilter(f);
@@ -373,6 +374,7 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
             <input ref={allBox} type="checkbox" aria-label="Select all shown" checked={all} disabled={busy || pickable.length === 0} onChange={(e) => onTick(pickable.map((i) => i.path), e.target.checked)} />
             Select all
           </label>
+          {/* One round at a time: Check git on all waits for the first round, so the status line counts one. */}
           <button type="button" className="btn px-2.5 py-1 text-[12px]" disabled={busy || round !== null || !shown.some((i) => canCheck(i, 0) && !cleanState(i, 0).locked)} onClick={checkAll}>
             Check git on all
           </button>

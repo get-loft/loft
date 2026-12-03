@@ -119,13 +119,12 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
             )}
           </Row>
         )}
-        {s && (
-          <Row
-            label="Rust build cache"
-            help="sccache, shared by agents. Off unless a project turns it on in its Project settings. Install it with brew install sccache."
-            value={s.sccache.installed ? `${fmtBytes(s.sccache.bytes)} of ${fmtBytes(s.sccache.limit_bytes)}` : "Not installed"}
-          />
-        )}
+        <Row
+          label="Rust build cache"
+          help="sccache, shared by agents. Off unless a project turns it on in its Project settings. Install it with brew install sccache."
+          value={s && (s.sccache.installed ? `${fmtBytes(s.sccache.bytes)} of ${fmtBytes(s.sccache.limit_bytes)}` : "Not installed")}
+          error={sErr}
+        />
         <div className="flex items-center gap-3 py-2.5">
           {!s && !sErr && <span role="status" className="text-[12.5px] text-fg-3">Measuring workspaces…</span>}
           <Link to="/settings/clean" className="btn ml-auto shrink-0">Check space</Link>
