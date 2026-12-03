@@ -34,6 +34,32 @@ export function cleanLineText(l: CleanLog["lines"][number]): string {
   return l.error ? `failed ${l.path}: ${l.error}` : `Removed ${l.path} (${fmtBytes(l.bytes)})`;
 }
 
+/** The log on screen, updated by `l` only when `l` is the same kind of run: a sweep's log never replaces the user's
+ *  clean's, nor the other way round. */
+export function followLog(cur: CleanLog | null, l: CleanLog): CleanLog | null {
+  return cur && !!cur.sweep === !!l.sweep ? l : cur;
+}
+
+/** The user's own clean from Clean, not a sweep. */
+export function userClean(l: Pick<CleanLog, "what">): boolean {
+  return l.what === "Clean" || l.what === "Clean all";
+}
+
+/** What a running clean or sweep did last, and the counts it was read at. */
+export type CleanNow = { lines: number; skipped: number; text: string };
+
+/** The running log's latest step, for its run line: whichever list grew since `prev`, else what `prev` said. The
+ *  first read takes the last removal: a sweep starts with its plan's skips all at once. */
+export function cleanNow(log: Pick<CleanLog, "lines" | "skipped">, prev: CleanNow | null): CleanNow {
+  const at = { lines: log.lines.length, skipped: log.skipped.length };
+  const line = log.lines.at(-1);
+  const skip = log.skipped.at(-1);
+  let text = prev?.text ?? "";
+  if (prev && at.skipped > prev.skipped && skip) text = `Skipped ${oneLine(skip.rel || skip.agent)}`;
+  if ((!prev || at.lines > prev.lines) && line) text = cleanLineText(line);
+  return { ...at, text: text || "Checking…" };
+}
+
 /** Clean's table: what the Status column says about an item ("Working", "Kept: main clone of loft", "Deletable"),
  * and whether it is locked (can't be ticked). */
 export function cleanStatus(i: CleanItem, depth: number): { text: string; locked: boolean } {

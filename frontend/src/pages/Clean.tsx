@@ -4,7 +4,7 @@ import { ArrowDown, ArrowUp, ChevronRight, TriangleAlert } from "lucide-react";
 import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type MeasuredSizes, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
 import { cx, fmtBytes } from "../lib/format";
-import { afterSafeCheck, anywayFiles, cleanProgress, sizesAge, withSizes, statusTone, unticksAfter, canCheck, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
+import { afterSafeCheck, userClean, anywayFiles, cleanProgress, sizesAge, withSizes, statusTone, unticksAfter, canCheck, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
@@ -63,7 +63,8 @@ export default function CleanPage() {
   };
   const confirm = async (paths: string[], anyway: CleanAnyway[] = []) => {
     if (!table) return;
-    setShown({ at: null, what: "", title: "Cleaning…", running: true, lines: [], skipped: [], freed_bytes: 0, removed: 0, failed: 0 });
+    setFails(0);
+    setShown({ at: new Date().toISOString(), what: "Clean", title: "Cleaning…", running: true, lines: [], skipped: [], freed_bytes: 0, removed: 0, failed: 0 });
     try {
       const l = await api.clean(undefined, paths, anyway);
       setShown(l);
@@ -82,8 +83,11 @@ export default function CleanPage() {
     setTable((t) => t && { ...t, items: withSizes(t.items, items) });
     setSizes(m);
   }).catch(() => {}) : null, 3000);
-  // The log fills in as Loft removes each folder; an answer that lands after the clean ends is dropped.
-  usePoll(shown?.running ? () => api.cleanLog().then((l) => setShown((cur) => (cur?.running && l.running ? l : cur))).catch(() => {}) : null, 500);
+  // The log fills in as Loft removes each folder; an answer that lands after the clean ends is dropped, and so is a
+  // daily sweep's, running alongside, before this clean's first step.
+  // Six failed polls in a row (3 s): the log says it lost touch instead of spinning on.
+  const [fails, setFails] = useState(0);
+  usePoll(shown?.running ? () => api.cleanLog(false).then((l) => { setFails(0); setShown((cur) => (cur?.running && l.running && userClean(l) ? l : cur)); }).catch(() => setFails((n) => n + 1)) : null, 500);
   const tick = (paths: string[], on: boolean) =>
     setTable((t) => {
       if (!t) return t;
@@ -105,7 +109,7 @@ export default function CleanPage() {
         {!table && checking && <CleanSkeleton />}
         {table && <CleanTable onProgress={setGit} table={table} name={name} left={left} notes={{ over: notesOver(s), warn: s?.notes_warn_bytes ?? 0 }} search={search} stop={{ agent: stopping, busy: stop.busy, error: stop.error }} busy={busy} onTick={tick} onStop={stopThem} onConfirm={confirm} />}
       </div>
-      {shown && <CleanLogView log={shown} name={name} onClose={() => setShown(null)} />}
+      {shown && <CleanLogView log={shown} name={name} lost={fails >= 6} onClose={() => setShown(null)} />}
     </div>
   );
 }
