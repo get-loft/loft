@@ -609,10 +609,14 @@ fn system_prompt_on(state: &AppState, a: &Agent, os: &str) -> String {
                 schedule::describe(&a.quiet_hours)
             );
         }
+        if a.heartbeat.probes.iter().any(|p| p.enabled) {
+            s += " Before each wake-up Loft runs your heartbeat probes: you're woken only when one's output changed, and the prompt shows what changed.";
+        }
         s
     } else {
         "You only run when the user messages you.".to_string()
     };
+    let schedule = format!("{schedule} To be woken at a time of your choosing (\"check CI again in 2 hours\"), call `mcp__loft__schedule_wake`; to be woken only when something changes (a PR's CI, new issues), add a probe with `mcp__loft__add_probe`; on a wake-up with nothing to do, call `mcp__loft__heartbeat_ok` so the user isn't notified.");
     let subagents = match a.max_subagents {
         Some(0) => "Subagents are turned off for you. Do the work yourself.".to_string(),
         cap => {
@@ -1064,6 +1068,11 @@ fn with_fyis(fyis: &[(i64, String)], prompt: &str) -> String {
     parts.join("\n\n")
 }
 
+/// A heartbeat wake (heartbeat.rs): a "schedule" run with Loft's prompt, which the user sees no message for.
+pub fn heartbeat_wake(state: &AppState, agent_id: &str, prompt: String) {
+    start(state, agent_id, Some(prompt), "schedule", true);
+}
+
 /// `for_user`: the run answers the user (their message or a schedule), so its reply leaves an Unread reply.
 fn start(state: &AppState, agent_id: &str, text: Option<String>, trigger: &'static str, for_user: bool) {
     start_with(state, agent_id, text, trigger, for_user, false, None, None, false);
@@ -1076,12 +1085,7 @@ fn start(state: &AppState, agent_id: &str, text: Option<String>, trigger: &'stat
 /// a session of its own (`redraw_avatar`).
 #[allow(clippy::too_many_arguments)]
 fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &'static str, for_user: bool, fresh: bool, delivery: Option<crate::delivery::Wake>, msg: Option<i64>, throwaway: bool) {
-    let prompt = text.unwrap_or_else(|| {
-        format!(
-            "[Autonomous check-in — {}] This is a scheduled wake-up, not a message from the user. Review your standing instructions and memory, then do whatever is most useful right now. If there is nothing worth doing, say so in one line.",
-            Utc::now().format("%Y-%m-%d %H:%M UTC")
-        )
-    });
+    let prompt = text.unwrap_or_else(crate::heartbeat::check_in_prompt);
     let kill = {
         let mut rt = state.rt.lock().unwrap();
         if fresh {
@@ -1587,7 +1591,7 @@ fn tool_summary(name: &str, input: &Value) -> String {
         "WebSearch" => format!("Searching the web: {}", s("query")),
         "Task" | "Agent" => format!("Delegating: {}", s("description")),
         "TodoWrite" => "Updating plan".into(),
-        n if n.starts_with("mcp__loft__") => match &n[15..] {
+        n if n.starts_with("mcp__loft__") => match &n["mcp__loft__".len()..] {
             "remember" => "Saving a memory".into(),
             "recall" => "Searching memory".into(),
             "update" => "Updating a memory".into(),
@@ -1605,6 +1609,12 @@ fn tool_summary(name: &str, input: &Value) -> String {
             "list_agent_templates" => "Reading the agent templates".into(),
             "create_agent" => format!("Creating {}", if s("name").is_empty() { s("template") } else { s("name") }),
             "set_schedule" => "Changing its schedule".into(),
+            "schedule_wake" => format!("Setting a wake: {}", s("reason")),
+            "list_wakes" => "Looking at its wakes".into(),
+            "cancel_wake" => "Cancelling a wake".into(),
+            "add_probe" => format!("Adding a probe: {}", s("name")),
+            "remove_probe" => "Removing a probe".into(),
+            "heartbeat_ok" => if s("note").is_empty() { "Nothing to do".into() } else { format!("Nothing to do: {}", s("note")) },
             "set_group" => format!("Moving agents to {}", s("group")),
             "comment_issue" | "comment_task" => "Commenting on a Loft issue".into(),
             "get_issue" | "get_task" => "Reading a Loft issue".into(),
@@ -2676,7 +2686,12 @@ async fn run_process(
     }
     let (st, text) = if !killed && !braked && !got_result { ("error", "Last run failed") } else { ("idle", "") };
     set_status(state, agent_id, st, text);
-    if for_user && !quiet && (!last_text.is_empty() || run_error.is_some()) {
+    // A heartbeat that found nothing to do ends quietly: no Unread reply, so no push.
+    let acked = trigger == "schedule" && !killed && crate::heartbeat::run_ended(state, agent_id, &last_text, run_error.as_deref());
+    if acked {
+        run_msg(quiet, state, agent_id, rid, "system", "notice", "Heartbeat: nothing needed attention. You weren't notified.", json!({ "heartbeat_ok": true }));
+    }
+    if for_user && !quiet && !acked && (!last_text.is_empty() || run_error.is_some()) {
         mark_replied(state, agent_id);
     }
     if !mirrors.is_empty() && !killed {
@@ -2699,6 +2714,7 @@ pub async fn scheduler(state: AppState) {
         }
         let Ok(agents) = state.db.list_agents() else { continue };
         let now = Utc::now();
+        crate::heartbeat::tick_wakes(&state, now);
         for a in agents {
             if a.interval_minutes <= 0 {
                 if a.next_run_at.is_some() {
@@ -2734,7 +2750,7 @@ pub async fn scheduler(state: AppState) {
                         emit_agent(&state, &a);
                     }
                     if !is_running(&state, &a.id) {
-                        enqueue(&state, &a.id, None, "schedule");
+                        crate::heartbeat::check(&state, a);
                     }
                 }
                 _ => {}
@@ -2772,6 +2788,14 @@ pub(crate) mod tests {
             let e = with_answers(&input, Some(json!({ "x": "y" }))).unwrap_err().to_string();
             assert!(e.contains("no questions to answer"), "{input}: {e}");
         }
+    }
+
+    #[test]
+    fn loft_tools_are_summed_up_by_their_whole_name() {
+        assert_eq!(tool_summary("mcp__loft__remember", &json!({})), "Saving a memory");
+        assert_eq!(tool_summary("mcp__loft__heartbeat_ok", &json!({ "note": "CI green" })), "Nothing to do: CI green");
+        assert_eq!(tool_summary("mcp__loft__schedule_wake", &json!({ "reason": "re-check CI" })), "Setting a wake: re-check CI");
+        assert_eq!(tool_summary("mcp__loft__some_new_tool", &json!({})), "some new tool");
     }
 
     #[test]

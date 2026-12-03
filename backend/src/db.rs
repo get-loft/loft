@@ -428,6 +428,18 @@ pub struct Agent {
     /// `/schedule`: prompts Loft sends once, or at each due time of a repeat.
     #[serde(default)]
     pub schedules: Vec<crate::schedules::Schedule>,
+    /// The smart heartbeat's probes and instructions (heartbeat.rs).
+    #[serde(default)]
+    pub heartbeat: crate::heartbeat::Heartbeat,
+    /// Wakes the agent set itself with `schedule_wake`, soonest first.
+    #[serde(default)]
+    pub wakes: Vec<crate::heartbeat::Wake>,
+    /// Heartbeat runs in a row that ended in a silent acknowledgement.
+    #[serde(default)]
+    pub acks_in_row: u32,
+    /// When a heartbeat run last did something (didn't end in a silent acknowledgement).
+    #[serde(default)]
+    pub last_acted_at: Option<String>,
     pub allowed_tools: Vec<String>,
     pub disallowed_tools: Vec<String>,
     /// Map of MCP server name -> Claude Code MCP server config.
@@ -1006,6 +1018,16 @@ CREATE TABLE IF NOT EXISTS saved_items (
     updated_at TEXT,
     export_pr TEXT
 );
+-- The smart heartbeat's log (heartbeat.rs): every check, whether it woke the model or not.
+CREATE TABLE IF NOT EXISTS heartbeats (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    at TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS heartbeats_agent ON heartbeats (agent_id, id);
 "#;
 
 /// Run ends saved before #164 hold Claude Code's running total for the session, not the run's own cost.
@@ -1370,6 +1392,35 @@ impl Db {
         Ok(())
     }
 
+    /// Logs a heartbeat check; keeps the agent's latest 300. Returns its id.
+    pub fn add_beat(&self, agent_id: &str, outcome: &str, reason: &str, detail: &str) -> Result<i64> {
+        let c = self.0.lock().unwrap();
+        c.execute("INSERT INTO heartbeats (agent_id, at, outcome, reason, detail) VALUES (?1, ?2, ?3, ?4, ?5)", params![agent_id, now(), outcome, reason, detail])?;
+        let id = c.last_insert_rowid();
+        c.execute("DELETE FROM heartbeats WHERE agent_id = ?1 AND id <= ?2 - 300", params![agent_id, id])?;
+        Ok(id)
+    }
+
+    /// Ends the agent's latest heartbeat that woke the model with how its run went. False when none is open.
+    pub fn end_beat(&self, agent_id: &str, outcome: &str, detail: &str) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        let n = c.execute(
+            "UPDATE heartbeats SET outcome = ?2, detail = CASE WHEN ?3 = '' THEN detail ELSE ?3 END WHERE id = (SELECT MAX(id) FROM heartbeats WHERE agent_id = ?1 AND outcome = 'woke')",
+            params![agent_id, outcome, detail],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// The agent's latest heartbeat checks, newest first.
+    pub fn list_beats(&self, agent_id: &str, limit: usize) -> Result<Vec<crate::heartbeat::Beat>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT id, at, outcome, reason, detail FROM heartbeats WHERE agent_id = ?1 ORDER BY id DESC LIMIT ?2")?;
+        let rows = st.query_map(params![agent_id, limit as i64], |r| {
+            Ok(crate::heartbeat::Beat { id: r.get(0)?, at: r.get(1)?, outcome: r.get(2)?, reason: r.get(3)?, detail: r.get(4)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Remove and return the agent's pending FYIs, oldest first, as (id, prompt).
     pub fn take_pending_fyis(&self, agent_id: &str) -> Result<Vec<(i64, String)>> {
         let mut c = self.0.lock().unwrap();
@@ -1421,6 +1472,7 @@ impl Db {
         c.execute("DELETE FROM pull_requests WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM pending_fyis WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM port_ranges WHERE agent_id = ?1", [id])?;
+        c.execute("DELETE FROM heartbeats WHERE agent_id = ?1", [id])?;
         // Its device's row stays until the device is gone, so Loft knows it for an orphan (simulator::tidy).
         Ok(())
     }

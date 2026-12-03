@@ -30,6 +30,14 @@ export type Agent = {
   loop?: { prompt: string; interval_minutes: number; next_at: string } | null;
   /** `/schedule`: prompts Loft sends once, or at each due time of a repeat. */
   schedules?: { id: string; prompt: string; every: string | null; time: string | null; next_at: string }[];
+  /** The smart heartbeat: probes Loft runs with no model, and what to do when one changed. Missing from older servers. */
+  heartbeat?: Heartbeat;
+  /** Wakes the agent set itself with `schedule_wake`, soonest first. */
+  wakes?: AgentWake[];
+  /** Heartbeat runs in a row that ended in a silent acknowledgement. */
+  acks_in_row?: number;
+  /** When a heartbeat run last did something. */
+  last_acted_at?: string | null;
   allowed_tools: string[];
   disallowed_tools: string[];
   mcp_servers: Record<string, unknown>;
@@ -78,6 +86,14 @@ export type Agent = {
   /** Agent messages in its chat (their ids) waiting for its current run to end. */
   queued_messages?: number[];
 };
+
+export type ProbeRun = { fingerprint: string; output: string; exit_code: number | null; checked_at: string; changed_at: string; error?: string | null };
+/** A probe the agent added (only it adds or removes them); the user can turn it off. */
+export type Probe = { id: string; name: string; command: string; why?: string; enabled: boolean; created_at?: string; last?: ProbeRun | null };
+export type Heartbeat = { probes: Probe[] };
+export type AgentWake = { id: string; at: string; reason: string; created_at: string; enabled?: boolean; watch?: string | null; watch_output?: string | null; watch_checked_at?: string | null };
+/** One line of the heartbeat log. `skipped` cost no model call. */
+export type Beat = { id: number; at: string; outcome: "skipped" | "woke" | "ack" | "acted" | "error" | string; reason: string; detail: string };
 
 /** The roles an agent can have, as stored in `Agent.role`, with what each does. */
 export const ROLES: { value: string; label: string; hint: string }[] = [
@@ -1095,6 +1111,10 @@ export const api = {
   resetSession: (id: string) => req<Agent>("POST", `/agents/${id}/reset-session`),
   loopStart: (id: string, interval: string, prompt: string) => req<{ ok: boolean }>("POST", `/agents/${id}/loop`, { interval, prompt }),
   scheduleAdd: (id: string, text: string) => req<{ ok: boolean }>("POST", `/agents/${id}/schedules`, { text }),
+  heartbeats: (id: string) => req<{ beats: Beat[] }>("GET", `/agents/${id}/heartbeats`),
+  heartbeatCheck: (id: string) => req<{ changed: string[]; failed: string[] }>("POST", `/agents/${id}/heartbeat/check`),
+  wakeToggle: (id: string, wid: string, enabled: boolean) => req<{ ok: boolean }>("POST", `/agents/${id}/wakes/${wid}`, { enabled }),
+  probeToggle: (id: string, pid: string, enabled: boolean) => req<{ ok: boolean }>("POST", `/agents/${id}/probes/${pid}`, { enabled }),
   scheduleCancel: (id: string, sid: string) => req<{ ok: boolean }>("DELETE", `/agents/${id}/schedules/${sid}`),
   agentCommand: (id: string, name: string, arg: string) => req<{ text: string }>("POST", `/agents/${id}/command`, { name, arg }),
   loopStop: (id: string) => req<{ ok: boolean }>("DELETE", `/agents/${id}/loop`),

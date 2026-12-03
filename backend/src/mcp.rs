@@ -66,6 +66,7 @@ pub(crate) fn tools(state: &AppState) -> Value {
     all.as_array_mut().unwrap().extend(crate::delivery::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::greenfield::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::project_settings::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::heartbeat::mcp_tools());
     // The Simulator is the Mac's: off it the tool isn't offered (and is refused).
     if !crate::api::ON_MAC {
         all.as_array_mut().unwrap().retain(|t| t["name"] != "simulator_device");
@@ -254,7 +255,10 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
                 None => match crate::delivery::mcp_call(state, &me, name, &args).await {
                     None => match crate::greenfield::mcp_call(state, &me, name, &args).await {
                         None => match crate::project_settings::mcp_call(state, &me, name, &args).await {
-                            None => crate::design::mcp_call(state, &me, name, &args).await,
+                            None => match crate::design::mcp_call(state, &me, name, &args).await {
+                                None => crate::heartbeat::mcp_call(state, &me, name, &args).await,
+                                r => r,
+                            },
                             r => r,
                         },
                         r => r,
