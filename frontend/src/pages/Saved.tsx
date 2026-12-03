@@ -259,11 +259,15 @@ function ExportDialog({ id, onDone, onClose }: { id: number; onDone: (pr: PullRe
         <p className="text-[12.5px] text-fg-3">Loft opens a pull request on the project's repo adding this item as a page in its <code>docs/</code> folder, or updating it if it's there.</p>
         <label className="flex flex-col gap-1 text-[12px] text-fg-3">
           Project
-          <select className="input" value={project} onChange={(e) => (setProject(e.target.value), send.setError(null))} aria-label="Project" disabled={!repos?.length}>
-            {repos?.map((r) => (
-              <option key={r.name} value={r.name}>{r.github ? `${r.name} (${r.github})` : `${r.name} (no GitHub repo)`}</option>
-            ))}
-          </select>
+          {load.busy ? (
+            <div className="skeleton h-9 rounded-md" aria-busy="true" aria-label="Loading projects" />
+          ) : (
+            <select className="input" value={project} onChange={(e) => (setProject(e.target.value), send.setError(null))} aria-label="Project" disabled={!repos?.length}>
+              {repos?.map((r) => (
+                <option key={r.name} value={r.name}>{r.github ? `${r.name} (${r.github})` : `${r.name} (no GitHub repo)`}</option>
+              ))}
+            </select>
+          )}
         </label>
         {repos && !repos.length && <p className="text-[12.5px] text-fg-3">No projects yet.</p>}
         {chosen && !chosen.github && (
