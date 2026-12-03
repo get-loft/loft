@@ -20,6 +20,10 @@ _Avoid_: Squad, crew
 One folder under the user's projects directory that is, or will become, one git repo: its `origin` is the project's repo, and Loft can create the repo for a project that has none. A folder holding several repos is allowed on an agent, but issues and Deliveries need one repo, so Loft only hints at it.
 _Avoid_: Workspace (that is the agent's private folder), group
 
+**Home**:
+The page at Loft's root, the first one the user sees. Its Overview shows, in order, what needs the user, the work moving now (by Delivery) and the projects; its Trends tab shows this week's numbers and the charts.
+_Avoid_: Dashboard, Repos page
+
 **Project settings**:
 The settings one project keeps in Loft, on its own page opened from the repo panel: CI mode, per-ticket reviewers, rounds of changes, base branch, the team's default model and effort, GitHub publishing, merge method, CI grace, sccache and DESIGN.md. Each starts at Loft's default; the user changes it by hand, or the project's Lead does after the user says yes, and the page shows who changed it and when. The project's Designer changes only DESIGN.md, and only to off, when the user says no to the file. Some settings only the user widens (GitHub publishing, sccache, DESIGN.md back on).
 _Avoid_: Repo config, project preferences
