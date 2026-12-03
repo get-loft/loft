@@ -21,7 +21,7 @@ const SEGMENT: Record<Segment, string> = { done: "bg-good", active: "bg-accent",
 /** Live work: each Delivery under way in every project (Stalled first, then Waiting for CI and Paused, then running),
  *  who is on which ticket and since when; below, the agents running outside a Delivery and the idle ones, folded.
  *  Read again (debounced) on a Delivery event, when an agent starts or ends a run, and on each (re)connect. */
-export function LiveWork({ style }: { style?: CSSProperties }) {
+export function LiveWork({ className, style }: { className?: string; style?: CSSProperties }) {
   const live = useLiveConnection();
   const agents = useAgents().items;
   const [work, setWork] = useState<Work | null>(null);
@@ -66,7 +66,7 @@ export function LiveWork({ style }: { style?: CSSProperties }) {
   const now = useNow(30_000);
   const count = work?.deliveries.length ?? 0;
   return (
-    <section className="panel animate-rise overflow-hidden" style={style} aria-label="Live work">
+    <section className={cx("panel animate-rise overflow-hidden", className)} style={style} aria-label="Live work">
       <div className="flex items-center justify-between gap-3 border-b border-line px-5 py-3.5">
         <h2 className="text-[16px] font-medium tracking-[-0.01em]">Live work</h2>
         {work && count > 0 && (

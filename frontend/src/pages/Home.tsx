@@ -10,6 +10,7 @@ import type { DeliverySummary } from "../lib/specViews";
 import type { FlockAgent } from "../components/AgentFlock";
 import { ForYou } from "./home/ForYou";
 import { LiveWork } from "./home/LiveWork";
+import { ActiveProjects } from "./home/ActiveProjects";
 import { Stats } from "./home/Stats";
 
 // three.js loads only with the Home.
@@ -34,12 +35,13 @@ function eyebrowText(now: Date, working: number) {
   return `${day} · ${working} agent${working === 1 ? "" : "s"} working`;
 }
 
-/** The Deliveries, for the flock's tooltips and Stalled dots: loaded once, then again (debounced) on a Delivery event. */
+/** The Deliveries, for the flock's tooltips and Stalled dots and Active projects: null until first read (none when that
+ *  fails), then read again (debounced) on a Delivery event. */
 function useDeliveries() {
-  const [all, setAll] = useState<DeliverySummary[]>([]);
+  const [all, setAll] = useState<DeliverySummary[] | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const load = useCallback(() => {
-    api.deliverySummaries().then(setAll).catch(() => {});
+    api.deliverySummaries().then(setAll).catch(() => setAll((a) => a ?? []));
   }, []);
   useEffect(() => {
     load();
@@ -81,8 +83,8 @@ export default function HomePage() {
         svg: a.avatar.svg,
         lead: a.role === "lead",
         working: busy,
-        dot: busy ? (onStalled(a.id, deliveries) ? "bad" : "accent") : null,
-        tip: flockTip(a.name, busy, ticketOf(a.id, deliveries)),
+        dot: busy ? (onStalled(a.id, deliveries ?? []) ? "bad" : "accent") : null,
+        tip: flockTip(a.name, busy, ticketOf(a.id, deliveries ?? [])),
       } satisfies FlockAgent;
     });
     // Working agents first: they take the larger, nearer spots.
@@ -126,13 +128,12 @@ export default function HomePage() {
           {stats ? (
             <Stats />
           ) : (
-            <div className="grid items-start gap-6 lg:grid-cols-2">
-              <div className="min-w-0 space-y-6">
-                <ForYou />
-              </div>
-              <div className="min-w-0">
-                <LiveWork style={{ animationDelay: "70ms" }} />
-              </div>
+            // For you over Active projects on the left, Live work on the right; phones stack For you, Live work, Active
+            // projects. The second row takes Live work's extra height, so Active projects sits right under For you.
+            <div className="grid items-start gap-6 lg:grid-cols-2 lg:grid-rows-[auto_1fr]">
+              <ForYou className="min-w-0" />
+              <LiveWork className="min-w-0 lg:col-start-2 lg:row-span-2 lg:row-start-1" style={{ animationDelay: "70ms" }} />
+              <ActiveProjects className="min-w-0 lg:col-start-1" deliveries={deliveries} style={{ animationDelay: "140ms" }} />
             </div>
           )}
         </div>

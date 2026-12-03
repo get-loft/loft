@@ -18,7 +18,7 @@ const OUT_MS = 320;
 
 /** For you: the most urgent Needs you items in four groups, each with its main action, kept live. A resolved row
  *  slides out, and the list reloads to bring the next one up. */
-export function ForYou({ style }: { style?: CSSProperties }) {
+export function ForYou({ className, style }: { className?: string; style?: CSSProperties }) {
   const live = useLiveConnection();
   const [list, setList] = useState<NeedsYouList | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -67,7 +67,7 @@ export function ForYou({ style }: { style?: CSSProperties }) {
   const groups = list ? forYou(list.items, undefined, gone) : [];
   const total = list ? list.items.filter((i) => !gone.has(i.id)).length : 0;
   return (
-    <section className="panel animate-rise overflow-hidden" style={style} aria-label="For you">
+    <section className={cx("panel animate-rise overflow-hidden", className)} style={style} aria-label="For you">
       <div className="flex items-center justify-between gap-3 border-b border-line px-5 py-3.5">
         <h2 className="text-[16px] font-medium tracking-[-0.01em]">For you</h2>
         {total > 0 && (

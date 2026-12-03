@@ -1,6 +1,6 @@
 // The Projects list and a project's Project page: their links, and what the Overview tab shows from the shared reads.
 // No runtime imports of other lib files: `node --test` loads this file on its own.
-import type { Commit, Contributor, Task } from "./api";
+import type { Commit, Contributor, GithubInfo, Repo, Task } from "./api";
 import type { DeliverySummary } from "./specViews";
 
 /** A Project page's Overview tab. */
@@ -15,10 +15,8 @@ export type ProjectDelivery = { d: DeliverySummary; title: string; ref: string; 
 /** The project's Deliveries under way: started and not yet merged or settled, by its GitHub repo (`owner/repo`, any case)
  *  or, for a plan kept in Loft, by project. Titles come from the mirrored issues. */
 export function projectDeliveries(all: DeliverySummary[], project: { name: string; github: string | null }, tasks: Task[]): ProjectDelivery[] {
-  const slug = project.github?.toLowerCase();
   return all
-    .filter((d) => d.started && d.state !== "merged" && d.state !== "settled")
-    .filter((d) => (d.local ? d.repo === `loft:${project.name}` : !!slug && d.repo.toLowerCase() === slug))
+    .filter((d) => underWayIn(d, project))
     .map((d) => {
       const issue = d.local
         ? tasks.find((t) => t.id === d.spec_id)
@@ -27,6 +25,44 @@ export function projectDeliveries(all: DeliverySummary[], project: { name: strin
       const done = d.tickets.filter((t) => t.state === "closed").length;
       return { d, title: issue?.title ?? `${kind === "spec" ? "Spec" : "Ticket"} #${d.spec}`, ref: `${kind} #${d.spec}`, issueId: issue?.id ?? null, done, total: d.tickets.length };
     });
+}
+
+/** Whether Delivery `d` is under way (started, not yet merged or settled) in `project`. */
+function underWayIn(d: DeliverySummary, project: { name: string; github: string | null }): boolean {
+  if (!d.started || d.state === "merged" || d.state === "settled") return false;
+  return d.local ? d.repo === `loft:${project.name}` : !!project.github && d.repo.toLowerCase() === project.github.toLowerCase();
+}
+
+/** A row of the Home's Active projects: its Deliveries under way, open PRs (null when GitHub couldn't be read for it),
+ *  local changes (staged, modified and untracked files) and last activity (epoch seconds; null when it has none). */
+export type ActiveProject = { name: string; deliveries: number; prs: number | null; changes: number; at: number | null };
+
+/** How far back a commit makes a project active. */
+const ACTIVE_DAYS = 7;
+
+/** The Home's Active projects: those with a Delivery under way, an open PR, local changes or a commit in the last 7
+ *  days, the most recent activity (the last commit or the last update of an open PR) first, at most `max`. */
+export function activeProjects(repos: Repo[], gh: Record<string, GithubInfo>, deliveries: DeliverySummary[], now = Date.now(), max = 6): ActiveProject[] {
+  const since = now / 1000 - ACTIVE_DAYS * 86400;
+  return repos
+    .map((r) => {
+      const info = gh[r.name];
+      const pulls = info && !info.error ? info.pulls : null;
+      const prAt = Math.max(0, ...(pulls ?? []).map((p) => Date.parse(p.updated_at) / 1000).filter((t) => !Number.isNaN(t)));
+      const at = Math.max(r.last_commit?.timestamp ?? 0, prAt) || null;
+      return {
+        name: r.name,
+        deliveries: deliveries.filter((d) => underWayIn(d, r)).length,
+        prs: pulls ? pulls.length : null,
+        changes: r.staged + r.modified + r.untracked,
+        at,
+        recent: (r.last_commit?.timestamp ?? 0) >= since,
+      };
+    })
+    .filter((p) => p.deliveries > 0 || (p.prs ?? 0) > 0 || p.changes > 0 || p.recent)
+    .sort((a, b) => (b.at ?? 0) - (a.at ?? 0) || a.name.localeCompare(b.name))
+    .slice(0, max)
+    .map(({ recent: _, ...p }) => p);
 }
 
 /** Whether `c` is one of `who`'s commits: by GitHub login when both have one, else by the author's name. */

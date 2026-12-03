@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ago, byContributor, initial, monthOnly, projectDeliveries, projectHref, projectSettingsHref, resetDay, codeParts, shortPath } from "../src/lib/projectPage.ts";
+import { activeProjects, ago, byContributor, initial, monthOnly, projectDeliveries, projectHref, projectSettingsHref, resetDay, codeParts, shortPath } from "../src/lib/projectPage.ts";
 import type { DeliverySummary } from "../src/lib/specViews.ts";
-import type { Task } from "../src/lib/api.ts";
+import type { GithubInfo, Repo, Task } from "../src/lib/api.ts";
 
 const delivery = (d: Partial<DeliverySummary>): DeliverySummary =>
   ({ state: "running", started: true, agent_id: null, agent_name: null, pr: null, repo: "octo/harbor", spec: 205, spec_id: "", local: false, tickets: [], ...d }) as DeliverySummary;
@@ -38,6 +38,47 @@ test("a project's Deliveries are its started ones, by GitHub repo in any case or
     ],
   );
   assert.deepEqual(projectDeliveries(all, { name: "solo", github: null }, tasks), [], "a project off GitHub matches no GitHub Delivery");
+});
+
+test("Active projects: only those with a Delivery under way, an open PR, local changes or a commit in 7 days, latest first, at most 6", () => {
+  const now = Date.UTC(2026, 11, 3, 12);
+  const s = now / 1000;
+  const day = 86400;
+  const repo = (name: string, r: Partial<Repo> = {}, lastAt: number | null = s - 30 * day) =>
+    ({ name, github: null, staged: 0, modified: 0, untracked: 0, last_commit: lastAt === null ? null : { timestamp: lastAt }, ...r }) as Repo;
+  const pr = (updated: number) => ({ updated_at: new Date(updated * 1000).toISOString() });
+  const gh = (pulls: { updated_at: string }[], error: string | null = null) => ({ pulls, error }) as GithubInfo;
+  const repos = [
+    repo("quiet"),
+    repo("recent", {}, s - 2 * day),
+    repo("old-commit", {}, s - 8 * day),
+    repo("dirty", { modified: 3, untracked: 1 }, s - 40 * day),
+    repo("pr-only", { github: "octo/pr-only" }, s - 60 * day),
+    repo("delivery", { github: "Octo/Delivery" }, s - 50 * day),
+    repo("local-plan", {}, null),
+    repo("settled", { github: "octo/settled" }),
+    repo("gh-failed", { github: "octo/gh-failed", staged: 1 }, s - 45 * day),
+  ];
+  const ghInfo = { "pr-only": gh([pr(s - 3600), pr(s - 9 * day)]), settled: gh([]), "gh-failed": gh([pr(s)], "rate limited") };
+  const deliveries = [
+    delivery({ repo: "octo/delivery" }),
+    delivery({ repo: "octo/delivery", spec: 2 }),
+    delivery({ repo: "loft:local-plan", local: true }),
+    delivery({ repo: "octo/settled", state: "settled" }),
+    delivery({ repo: "octo/settled", spec: 3, state: "planned", started: false }),
+  ];
+  const got = activeProjects(repos, ghInfo, deliveries, now);
+  assert.deepEqual(
+    got.map((p) => p.name),
+    ["pr-only", "recent", "dirty", "gh-failed", "delivery", "local-plan"],
+  );
+  assert.deepEqual(got[0], { name: "pr-only", deliveries: 0, prs: 2, changes: 0, at: s - 3600 }, "an open PR's update counts as activity");
+  assert.deepEqual(got.find((p) => p.name === "dirty"), { name: "dirty", deliveries: 0, prs: null, changes: 4, at: s - 40 * day });
+  assert.equal(got.find((p) => p.name === "gh-failed")?.prs, null, "GitHub couldn't be read: PRs unknown, not 0");
+  assert.equal(got.find((p) => p.name === "delivery")?.deliveries, 2, "Deliveries match the GitHub repo in any case");
+  assert.deepEqual(got.at(-1), { name: "local-plan", deliveries: 1, prs: null, changes: 0, at: null }, "no activity sorts last");
+  assert.equal(activeProjects([...repos, repo("eighth", {}, s - 1)], ghInfo, deliveries, now).length, 6, "at most 6");
+  assert.deepEqual(activeProjects([repo("quiet"), repo("old-commit", {}, s - 8 * day)], {}, [], now), [], "none active");
 });
 
 test("a contributor's commits match by login when both have one, else by name", () => {
