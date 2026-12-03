@@ -516,7 +516,9 @@ pub async fn handle(State(state): State<AppState>, Path(agent_id): Path<String>,
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            crate::github::as_source("agent", call_tool(&state, &agent_id, name, args)).await
+            // Boxed: every module's tools are awaited inside `call_tool`, so its future is large, and held inline it
+            // made every request's stack that much deeper (a debug build's test thread overflowed its 2 MB).
+            crate::github::as_source("agent", Box::pin(call_tool(&state, &agent_id, name, args))).await
         }
         "resources/list" => json!({ "resources": [] }),
         "prompts/list" => json!({ "prompts": [] }),
