@@ -1,0 +1,98 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { FOR_YOU_MAX, doneText, forYou, groupOf, rowActions, rowText } from "../src/lib/forYou.ts";
+import type { NeedsYouAction, NeedsYouItem } from "../src/lib/needsYou.ts";
+
+const HOST = "mac.tail1234.ts.net";
+
+const item = (id: string, type: string, over: Partial<NeedsYouItem> = {}): NeedsYouItem => ({
+  id, type, urgency: 2, agent: null, task_id: null, title: id, reason: "R", text: "", created_at: "2026-12-03T10:00:00Z",
+  age_seconds: 0, links: [], actions: [], project: null, ...over,
+});
+const call = (kind: string, label = kind): NeedsYouAction => ({ kind, label, method: "POST", path: `/api/${kind}`, body: {} });
+const ids = (gs: ReturnType<typeof forYou>) => gs.map((g) => [g.key, g.items.map((i) => i.id)]);
+
+test("every type the spec names has its group", () => {
+  for (const t of ["pr_ready", "delivery_done"]) assert.equal(groupOf(t)?.label, "Ready to merge");
+  for (const t of ["permission", "task_approval"]) assert.equal(groupOf(t)?.label, "Needs a read");
+  for (const t of ["task_blocked", "delivery_stalled", "stuck", "task_failed"]) assert.equal(groupOf(t)?.label, "Blocked");
+  for (const t of ["question", "grill_round"]) assert.equal(groupOf(t)?.label, "Questions");
+  for (const t of ["task_done", "pr_review", "backup_failed", "push_off", "something_new"]) assert.equal(groupOf(t), null);
+});
+
+test("For you keeps the first five grouped items in the list's order, groups in a fixed order", () => {
+  const list = [
+    item("perm", "permission"),
+    item("q1", "question"),
+    item("done", "task_done"),
+    item("stall", "delivery_stalled"),
+    item("pr", "pr_ready"),
+    item("q2", "grill_round"),
+    item("pr2", "pr_ready"),
+    item("fail", "task_failed"),
+  ];
+  assert.equal(FOR_YOU_MAX, 5);
+  assert.deepEqual(ids(forYou(list)), [
+    ["merge", ["pr"]],
+    ["read", ["perm"]],
+    ["blocked", ["stall"]],
+    ["questions", ["q1", "q2"]],
+  ]);
+});
+
+test("empty groups drop out, and nothing grouped gives no groups", () => {
+  assert.deepEqual(ids(forYou([item("a", "question"), item("b", "question")])), [["questions", ["a", "b"]]]);
+  assert.deepEqual(forYou([item("d", "task_done")]), []);
+  assert.deepEqual(forYou([]), []);
+});
+
+test("an item resolved here leaves at once and the next one moves up", () => {
+  const list = ["a", "b", "c", "d", "e", "f"].map((id) => item(id, "stuck"));
+  assert.deepEqual(ids(forYou(list, 5, new Set(["b"]))), [["blocked", ["a", "c", "d", "e", "f"]]]);
+});
+
+test("the main button is the most decisive action an item has", () => {
+  const pr = item("pr", "pr_ready", { actions: [call("merge", "Merge"), { kind: "open", label: "Open pull request", target: { url: "https://github.com/o/r/pull/7" } }, call("dismiss", "Done")] });
+  assert.deepEqual(rowActions(pr, HOST).main, { kind: "call", action: pr.actions[0], label: "Merge" });
+
+  const perm = item("p", "permission", { actions: [call("approve", "Allow once"), call("approve_always", "Always allow"), call("deny", "Deny"), { kind: "open", label: "Open chat", target: { screen: "chat", agent_id: "a1" } }] });
+  const r = rowActions(perm, HOST);
+  assert.equal(r.main?.label, "Approve");
+  assert.equal(r.main?.kind === "call" && r.main.action.label, "Allow once");
+  assert.equal(r.deny?.kind, "deny");
+  assert.deepEqual(r.open, { to: "/agents/a1" });
+
+  const stalled = item("s", "delivery_stalled", { actions: [call("resume", "Resume"), call("answer", "Reply"), call("dismiss", "Done")] });
+  assert.equal(rowActions(stalled, HOST).main?.label, "Resume");
+  assert.equal(rowActions(stalled, HOST).deny, null);
+
+  const q = item("q", "question", { actions: [call("answer", "Reply"), call("dismiss", "Done")] });
+  assert.equal(rowActions(q, HOST).main?.kind, "answer");
+  assert.equal(rowActions(q, HOST).main?.label, "Answer");
+});
+
+test("with nothing to send, the main button goes where the item is handled", () => {
+  const grill = item("g", "grill_round", { actions: [{ kind: "open", label: "Open chat", target: { screen: "chat", agent_id: "lead" } }] });
+  assert.deepEqual(rowActions(grill, HOST).main, { kind: "open", place: { to: "/agents/lead" }, label: "Answer" });
+
+  const done = item("d", "delivery_done", {
+    links: [{ label: "Issue", path: "/issues/spec" }],
+    actions: [{ kind: "open", label: "Open issue", target: { screen: "task", task_id: "spec" } }, { kind: "open", label: "Open PR", target: { url: "https://github.com/o/r/pull/9" } }],
+  });
+  const r = rowActions(done, HOST);
+  assert.deepEqual(r.main, { kind: "open", place: { href: "https://github.com/o/r/pull/9" }, label: "Open PR" });
+  assert.deepEqual(r.open, { to: "/issues/spec" });
+
+  assert.equal(rowActions(item("x", "stuck"), HOST).main, null);
+});
+
+test("a row's title and mono line", () => {
+  assert.deepEqual(rowText(item("pr", "pr_ready", { title: "o/harbor#212: Voice notes", project: "harbor", reason: "Ready to merge, checks passed.", pr: { number: 212, title: "Voice notes" } })), {
+    title: "Voice notes",
+    full: "o/harbor#212: Voice notes",
+    meta: ["harbor", "PR #212", "Ready to merge, checks passed"],
+  });
+  assert.deepEqual(rowText(item("t", "task_blocked", { title: "Run the suite", project: "loft", reason: "Blocked: which simulator?" })).meta, ["loft", "Blocked: which simulator?"]);
+  assert.equal(doneText("merge"), "Merged.");
+  assert.equal(doneText("weird"), "Done.");
+});

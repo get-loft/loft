@@ -298,6 +298,7 @@ export default function App() {
       <main className="min-h-0 flex-1">
         <Routes>
           <Route path="/" element={<HomePage />} />
+          <Route path="/stats" element={<HomePage />} />
           <Route path="/projects" element={<ProjectsPage />} />
           <Route path="/projects/:name" element={<ProjectPage />} />
           <Route path="/projects/:name/settings" element={<ProjectPage />} />

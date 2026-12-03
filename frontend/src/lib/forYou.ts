@@ -1,0 +1,73 @@
+/** For you, at the top of the Home's Overview: the most urgent Needs you items, in its order, sorted into four groups,
+ * each item with one main action taken from its Needs you actions. */
+import { itemView, shortTitle, type NeedsYouAction, type NeedsYouItem, type Place } from "./needsYou.ts";
+
+export type Tone = "good" | "warn" | "bad" | "info";
+
+/** The groups, in the order they show, and the Needs you item types each takes. Other types stay on Needs you. */
+export const GROUPS: { key: string; label: string; tone: Tone; types: string[] }[] = [
+  { key: "merge", label: "Ready to merge", tone: "good", types: ["pr_ready", "delivery_done", "delivery_merge"] },
+  { key: "read", label: "Needs a read", tone: "warn", types: ["permission", "task_approval", "comment_approval", "mac_access", "handoff"] },
+  { key: "blocked", label: "Blocked", tone: "bad", types: ["task_blocked", "delivery_stalled", "stuck", "task_failed"] },
+  { key: "questions", label: "Questions", tone: "info", types: ["question", "grill_round"] },
+];
+
+/** How many items For you shows at most. */
+export const FOR_YOU_MAX = 5;
+
+export type ForYouGroup = (typeof GROUPS)[number] & { items: NeedsYouItem[] };
+
+/** The group an item type belongs to, or null when For you leaves it out. */
+export function groupOf(type: string): (typeof GROUPS)[number] | null {
+  return GROUPS.find((g) => g.types.includes(type)) ?? null;
+}
+
+/** What For you shows: the first `max` items of the Needs you list (most urgent first) that fall in a group, each group
+ * keeping the list's order, groups in `GROUPS` order, and empty groups left out. `gone` are ids already resolved here,
+ * left out while the list reloads. */
+export function forYou(items: NeedsYouItem[], max = FOR_YOU_MAX, gone: ReadonlySet<string> = new Set()): ForYouGroup[] {
+  const picked = items.filter((i) => !gone.has(i.id) && groupOf(i.type)).slice(0, max);
+  return GROUPS.map((g) => ({ ...g, items: picked.filter((i) => g.types.includes(i.type)) })).filter((g) => g.items.length > 0);
+}
+
+/** An item's main button: a request to send, the reply field to open, or a place to go. */
+export type Main =
+  | { kind: "call"; action: NeedsYouAction; label: string }
+  | { kind: "answer"; action: NeedsYouAction; label: string }
+  | { kind: "open"; place: Place; label: string };
+
+/** The actions that send at once, most decisive first: the first one an item has is its main button. */
+const CALLS = ["merge", "approve", "resume", "restart", "retry"];
+const LABEL: Record<string, string> = { merge: "Merge", approve: "Approve", resume: "Resume", restart: "Restart", retry: "Retry", answer: "Answer", deny: "Deny" };
+/** The toast once an action went through. */
+const DONE: Record<string, string> = { merge: "Merged.", approve: "Approved.", deny: "Denied.", resume: "Resumed.", restart: "Restarted.", retry: "Sent again.", answer: "Sent." };
+
+export const doneText = (kind: string) => DONE[kind] ?? "Done.";
+
+/** A row's buttons and where its title leads: the main action, Deny beside an approval, and the item's first place
+ * (as Needs you opens it). */
+export function rowActions(i: NeedsYouItem, host: string): { main: Main | null; deny: NeedsYouAction | null; open: Place | null } {
+  const view = itemView(i, host);
+  const open = view.open[0]?.place ?? null;
+  const call = CALLS.map((k) => view.calls.find((a) => a.kind === k)).find(Boolean);
+  const deny = call?.kind === "approve" ? (view.calls.find((a) => a.kind === "deny") ?? null) : null;
+  let main: Main | null = null;
+  if (call) main = { kind: "call", action: call, label: LABEL[call.kind] };
+  else if (view.answer) main = { kind: "answer", action: view.answer, label: LABEL.answer };
+  else if (open) {
+    const group = groupOf(i.type)?.key;
+    // A PR goes to GitHub when the item offers it; a question with no reply field (an interview round) opens where it's answered.
+    const place = group === "merge" ? (view.open.find((o) => "href" in o.place)?.place ?? open) : open;
+    main = { kind: "open", place, label: group === "questions" ? LABEL.answer : group === "merge" ? "Open PR" : "Open" };
+  }
+  return { main, deny, open };
+}
+
+/** A row's title and its mono line (project · PR #N · why it waits); the time goes after them. */
+export function rowText(i: NeedsYouItem): { title: string; full: string; meta: string[] } {
+  const why = i.reason.replace(/\.$/, "");
+  const parts = (...p: (string | null)[]) => p.filter((s): s is string => !!s);
+  if (i.pr) return { title: i.pr.title, full: i.title, meta: parts(i.project, `PR #${i.pr.number}`, why) };
+  const t = shortTitle(i.title, i.project);
+  return { title: t.text, full: t.full, meta: parts(t.project, why) };
+}
