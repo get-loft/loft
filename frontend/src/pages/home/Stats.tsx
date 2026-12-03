@@ -57,13 +57,35 @@ function WeekKpis({ data, err, onRetry }: { data: WeekStats | null; err: string 
 const LAST = "max-[999.98px]:col-span-2";
 
 function KpiTile({ kpi, index, starts, last }: { kpi: Kpi; index: number; starts: string[]; last: boolean }) {
-  const shown = useCountUp(kpi.value, kpi.key !== "cost");
+  const missing = kpi.gap?.kind === "missing";
+  const shown = useCountUp(missing ? null : kpi.value, kpi.key !== "cost");
+  const why = kpi.gap?.errors.join("\n");
   return (
     <div className={cx("min-w-0 bg-ink-900 px-5 py-4", last && LAST)}>
       <div className="eyebrow">{kpi.label}</div>
-      <div className="mt-2 font-serif text-[40px] leading-none tabular-nums max-[600px]:text-[32px]">{kpi.fmt(shown ?? 0)}</div>
-      <div className="mt-1.5 font-mono text-[11px] text-fg-3">{kpi.fmt(kpi.previous)} last week</div>
-      <Sparkline values={kpi.weeks} starts={starts} fmt={kpi.fmt} delay={200 + index * 70} label={kpi.label} />
+      {missing ? (
+        <>
+          <div className="mt-2 font-serif text-[40px] leading-none text-fg-3 max-[600px]:text-[32px]" aria-label="Not known">—</div>
+          <div className="mt-1.5 font-mono text-[11px] text-warn/85">Couldn't read GitHub</div>
+          {/* Where the sparkline goes: why, in two lines at most. */}
+          <p className="mt-2.5 line-clamp-2 break-words font-mono text-[11px] leading-[17px] text-fg-3" style={{ height: SPARK_H }} title={why}>
+            {kpi.gap!.errors[0]}
+          </p>
+        </>
+      ) : (
+        <>
+          <div className="mt-2 font-serif text-[40px] leading-none tabular-nums max-[600px]:text-[32px]">{kpi.fmt(shown ?? 0)}</div>
+          <div className="mt-1.5 font-mono text-[11px] text-fg-3">
+            {kpi.fmt(kpi.previous)} last week
+            {kpi.gap && (
+              <span className="text-warn/85" title={why}>
+                {" "}· incomplete<span className="sr-only">: {why}</span>
+              </span>
+            )}
+          </div>
+          <Sparkline values={kpi.weeks} starts={starts} fmt={kpi.fmt} delay={200 + index * 70} label={kpi.label} />
+        </>
+      )}
     </div>
   );
 }

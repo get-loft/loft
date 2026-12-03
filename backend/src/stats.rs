@@ -82,6 +82,8 @@ pub struct Weeks {
     /// The agents in `runs.by` and `cost_usd.by`.
     pub agents: Vec<AgentName>,
     pub daily: Daily,
+    /// The GitHub repos PRs and tickets are read from, each counted once.
+    pub github_repos: usize,
     /// GitHub repos whose PRs or issues couldn't be read: "owner/repo: why". Their numbers are missing.
     pub github_errors: Vec<String>,
 }
@@ -252,6 +254,7 @@ pub async fn weeks(state: &AppState, now: DateTime<Local>) -> Result<Weeks> {
         cost_usd,
         agents,
         daily: Daily { days: days.iter().map(|d| d.format("%Y-%m-%d").to_string()).collect(), by: daily },
+        github_repos: on_github.len(),
         github_errors,
     })
 }
@@ -387,6 +390,7 @@ mod tests {
         let names: Vec<(&str, Option<&str>)> = w.agents.iter().map(|x| (x.id.as_str(), x.name.as_deref())).collect();
         assert!(names.contains(&(a, Some("alpha-dev"))) && names.contains(&(b, Some("beta-dev"))));
         assert!(w.github_errors.is_empty());
+        assert_eq!(w.github_repos, 1);
 
         // GitHub is read once in a while, not on every visit.
         let reads = fake.seen("/repos/octo/alpha").len();
@@ -405,7 +409,7 @@ mod tests {
         fake.route("GET", "/repos/octo/gone/pulls", 404, json!({ "message": "Not Found" }));
         let w = weeks(&st, now).await.unwrap();
         assert_eq!(w.commits.weeks[WEEKS - 1], 1);
-        assert_eq!(w.github_errors.len(), 1);
+        assert_eq!((w.github_errors.len(), w.github_repos), (1, 1));
         assert!(w.github_errors[0].starts_with("octo/gone: "), "{:?}", w.github_errors);
         assert!(w.prs_merged.weeks.iter().all(|n| *n == 0));
     }

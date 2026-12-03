@@ -20,9 +20,22 @@ export type WeekStats = {
   agents: { id: string; name: string | null }[];
   /** Commits per local day, oldest first (the last is today), by project. */
   daily: { days: string[]; by: Record<string, number[]> };
+  /** The GitHub repos PRs and tickets are read from. */
+  github_repos: number;
   /** "owner/repo: why" for each GitHub repo whose PRs or issues couldn't be read. */
   github_errors: string[];
 };
+
+/** PRs and tickets GitHub couldn't give: `missing` when no repo could be read, `partial` when some couldn't; `errors`
+ *  says which and why. */
+export type Gap = { kind: "missing" | "partial"; errors: string[] };
+
+/** What GitHub left out of this week's PRs and tickets, if anything. */
+export function githubGap(s: Pick<WeekStats, "github_repos" | "github_errors">): Gap | null {
+  const errors = s.github_errors ?? [];
+  if (errors.length === 0) return null;
+  return { kind: errors.length >= (s.github_repos ?? 0) ? "missing" : "partial", errors };
+}
 
 /** The Monday 00:00 (local time) that starts the week `d` is in. */
 export function weekStart(d: Date): Date {
@@ -68,22 +81,24 @@ export function fmtCount(n: number): string {
   return Math.round(n).toLocaleString("en-US");
 }
 
-export type Kpi = { key: string; label: string; value: number; previous: number; weeks: number[]; fmt: (n: number) => string };
+export type Kpi = { key: string; label: string; value: number; previous: number; weeks: number[]; fmt: (n: number) => string; gap: Gap | null };
 
 /** The five "This week so far" tiles, in order. */
 export function weekKpis(s: WeekStats): Kpi[] {
-  const tile = (key: string, label: string, series: WeekSeries, fmt = fmtCount): Kpi => ({
+  const tile = (key: string, label: string, series: WeekSeries, fmt = fmtCount, gap: Gap | null = null): Kpi => ({
     key,
     label,
     value: series.weeks[series.weeks.length - 1] ?? 0,
     previous: series.previous,
     weeks: series.weeks,
     fmt,
+    gap,
   });
+  const gap = githubGap(s);
   return [
     tile("commits", "Commits", s.commits),
-    tile("prs", "PRs merged", s.prs_merged),
-    tile("tickets", "Tickets closed", s.tickets_closed),
+    tile("prs", "PRs merged", s.prs_merged, fmtCount, gap),
+    tile("tickets", "Tickets closed", s.tickets_closed, fmtCount, gap),
     tile("runs", "Agent runs", s.runs),
     tile("cost", "Estimated cost", s.cost_usd, fmtCost),
   ];

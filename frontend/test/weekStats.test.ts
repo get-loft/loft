@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { comparedLabel, fmtCost, lastWeekSameMoment, sparkIndex, sparkPoints, weekKpis, weekStart, weekStartLabel, weekTip, type WeekStats } from "../src/lib/weekStats.ts";
+import { countUpAt } from "../src/hooks/useCountUp.ts";
+import { comparedLabel, fmtCost, githubGap, lastWeekSameMoment, sparkIndex, sparkPoints, weekKpis, weekStart, weekStartLabel, weekTip, type WeekStats } from "../src/lib/weekStats.ts";
 
 const local = (y: number, m: number, d: number, h = 0, min = 0) => new Date(y, m - 1, d, h, min);
 
@@ -38,7 +39,7 @@ test("the strip's labels", () => {
 test("five KPIs: this week's value, last week up to now, 12 weeks", () => {
   const series = (last: number, previous: number) => ({ weeks: [...Array(11).fill(1), last], previous, by: {} });
   const s: WeekStats = {
-    now: "", weeks: [], previous_until: "", agents: [], daily: { days: [], by: {} }, github_errors: [],
+    now: "", weeks: [], previous_until: "", agents: [], daily: { days: [], by: {} }, github_repos: 1, github_errors: [],
     commits: series(128, 97), prs_merged: series(14, 11), tickets_closed: series(19, 22), runs: series(342, 288), cost_usd: series(61.2, 48),
   };
   const k = weekKpis(s);
@@ -47,6 +48,26 @@ test("five KPIs: this week's value, last week up to now, 12 weeks", () => {
   assert.ok(k.every((t) => t.weeks.length === 12));
   assert.equal(k[4].fmt(k[4].previous), "$48");
   assert.equal(k[3].fmt(1204), "1,204");
+  assert.ok(k.every((t) => t.gap === null));
+  const failed = weekKpis({ ...s, github_errors: ["octo/app: GitHub answered 403"] });
+  assert.deepEqual(failed.map((t) => t.gap?.kind ?? null), [null, "missing", "missing", null, null], "only PRs and tickets come from GitHub");
+});
+
+test("what GitHub left out: everything, part, or nothing", () => {
+  assert.equal(githubGap({ github_repos: 2, github_errors: [] }), null);
+  assert.equal(githubGap({ github_repos: 0, github_errors: [] }), null, "no repo on GitHub: nothing is missing");
+  assert.deepEqual(githubGap({ github_repos: 2, github_errors: ["a/b: 503", "a/c: 503"] }), { kind: "missing", errors: ["a/b: 503", "a/c: 503"] });
+  assert.deepEqual(githubGap({ github_repos: 3, github_errors: ["a/b: 403"] }), { kind: "partial", errors: ["a/b: 403"] });
+});
+
+test("the count-up never goes below 0 or past its target", () => {
+  assert.equal(countUpAt(900, -4), 0, "a first frame stamped before the start");
+  assert.equal(countUpAt(0.3, -4, false), 0);
+  assert.equal(countUpAt(900, 0), 0);
+  assert.equal(countUpAt(900, 350), 788);
+  assert.equal(countUpAt(900, 700), 900);
+  assert.equal(countUpAt(900, 900), 900);
+  assert.equal(countUpAt(61.2, 10_000, false), 61.2);
 });
 
 test("sparkline points fill the box; a flat line sits at the bottom", () => {
