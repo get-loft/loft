@@ -120,12 +120,26 @@ function Go({ place, className, title, children }: { place: Place | null; classN
 }
 
 /** What an approval approves, in mono under the row's title, clamped to 3 lines until `all`. `onClamped` reports
- *  whether part of it is hidden; opened, it shows whole (the server keeps it under 2000 characters). */
+ *  whether part of it is hidden, measured again whenever the box changes size (a resize, a rotation, a zoom) or the
+ *  fonts load, so a narrower box can't hide lines from a ready Approve; opened, it shows whole (the server keeps it
+ *  under 2000 characters). */
 function Approving({ text, all, onClamped }: { text: string; all: boolean; onClamped: (clamped: boolean) => void }) {
   const box = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const el = box.current;
-    if (el && !all) onClamped(el.scrollHeight > el.clientHeight + 1);
+    if (!el || all) return;
+    let live = true;
+    const measure = () => {
+      if (live) onClamped(el.scrollHeight > el.clientHeight + 1);
+    };
+    measure();
+    const seen = new ResizeObserver(measure);
+    seen.observe(el);
+    document.fonts?.ready.then(measure);
+    return () => {
+      live = false;
+      seen.disconnect();
+    };
   }, [text, all, onClamped]);
   return (
     <div className="mt-2 rounded-xl border border-line bg-white/[0.03] px-3 py-2">
