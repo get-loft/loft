@@ -493,10 +493,14 @@ pub(crate) fn stalled_item_id(d: &Delivery) -> String {
 /// the Deliveries returned are for [`resume_after_restart`] once agents can run. So is a quiet stall the last
 /// start didn't get to resume (Loft exited first). One the brakes hold back ([`auto_resume_brake`]) stalls as
 /// any other: its Needs you item is news, so it's pushed even though the pusher's first look takes what's
-/// already waiting as old.
+/// already waiting as old. One whose PR merged or closed meanwhile, by its card, settles instead.
 pub fn stall_lost_runs(state: &AppState) -> Vec<(String, i64)> {
     let now = Utc::now();
     let mut quiet = vec![];
+    let prs = state.db.list_pull_requests(None).unwrap_or_default();
+    for d in ENDS_WITH_PR.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()) {
+        settle_if_pr_ended(state, &d, &prs);
+    }
     // The quiet stalls left by the last start first, so the ones made here aren't read again.
     for s in ["stalled", "running", "final_review", "final_fixes"] {
         for d in state.db.deliveries_in_state(s).unwrap_or_default() {
@@ -596,6 +600,10 @@ pub async fn resume_after_restart(state: &AppState, stalled: Vec<(String, i64)>)
     for (repo, spec) in stalled {
         let _held = state.publish_locks.of(&repo).lock_owned().await;
         let Some(d) = state.db.get_delivery(&repo, spec).ok().flatten().filter(quiet_restart) else { continue };
+        // Its PR merged or closed while Loft was down, by its card read since the start: nothing to resume.
+        if settle_if_pr_ended(state, &d, &state.db.list_pull_requests(None).unwrap_or_default()) {
+            continue;
+        }
         if let Err(e) = reconcile(state, &d).await {
             let since = DateTime::parse_from_rfc3339(&d.stalled_at).map_or(chrono::Duration::zero(), |t| Utc::now() - t.with_timezone(&Utc));
             if crate::github::is_lasting(&e) || since >= chrono::Duration::minutes(QUIET_RESTART_MINUTES) {
@@ -3433,6 +3441,56 @@ pub(crate) fn follows_ready_ci(d: &Delivery) -> bool {
     d.state == "ready" && d.final_ci == "following" && !d.local && d.pr.is_some()
 }
 
+/// The states of a Delivery on GitHub that end when its PR merges or closes: every one past planned and not ended,
+/// a ready one only while Loft follows its CI (a done one waits on the user's merge, its Needs you item gone then).
+const ENDS_WITH_PR: [&str; 7] = ["running", "stalled", "paused", "final_review", "final_fixes", "needs_human", "ready"];
+
+/// "merged" or "closed" when Loft's card of `d`'s PR says it merged or closed, by what the PR poller last read:
+/// no GitHub read of its own. None with no PR, a plan kept in Loft, a PR still open, or one GitHub no longer has.
+/// Of several cards of one PR (one per agent), a merged one, else the one read last.
+fn pr_ended<'a>(prs: &'a [crate::db::PullRequest], d: &Delivery) -> Option<&'a str> {
+    let n = d.pr.filter(|_| !d.local)?;
+    let p = prs.iter().filter(|p| p.slug.eq_ignore_ascii_case(&d.repo) && p.number == n && !p.gone).max_by_key(|p| (p.state == "merged", p.checked_at.clone()))?;
+    matches!(p.state.as_str(), "merged" | "closed").then_some(p.state.as_str())
+}
+
+/// Settles `d` when its PR merged or closed ([`pr_ended`]), in whatever state it was: stalled, paused, running or in its
+/// final review, it would stay so for ever, in Live work and Needs you. Its stall goes with it, so nothing resumes it
+/// (not the user, the Lead, nor Loft after a restart), and nobody is woken: as Pause does, the runs still working on
+/// its steps are stopped and its Delivery wakes still queued are dropped. The caller holds the repo's publish lock,
+/// or runs at start-up before anything else. Whether it settled.
+fn settle_if_pr_ended(state: &AppState, d: &Delivery, prs: &[crate::db::PullRequest]) -> bool {
+    if !ENDS_WITH_PR.contains(&d.state.as_str()) || (d.state == "ready" && !follows_ready_ci(d)) {
+        return false;
+    }
+    let Some(how) = pr_ended(prs, d) else { return false };
+    let was = d.state.clone();
+    let settled = update(state, &d.repo, d.spec, |d| {
+        d.state = "settled".into();
+        (d.final_ci, d.final_ci_since, d.final_ci_fix) = (String::new(), String::new(), String::new());
+        (d.resume_to, d.stall_reason, d.stalled_at, d.stall_resets_at) = (String::new(), String::new(), String::new(), String::new());
+        (d.stalled_on, d.stall_ask, d.quiet) = (vec![], None, false);
+    });
+    let Some(settled) = settled else { return false };
+    tracing::info!("delivery {}#{}: settled ({was}): {} #{} {how}", d.repo, d.spec, pr_name(d), d.pr.unwrap_or_default());
+    // Settled first: the stopped runs' ends then find nothing to stall.
+    let (stopped, _) = drop_wakes(state, &settled);
+    stop_runs(state, &stopped, &format!("Run stopped: its Delivery's PR {how}."));
+    true
+}
+
+/// Settles every Delivery whose PR merged or closed ([`settle_if_pr_ended`]), each under its repo's publish lock.
+async fn settle_ended_prs(state: &AppState) {
+    let Ok(prs) = state.db.list_pull_requests(None) else { return };
+    let due: Vec<Delivery> = ENDS_WITH_PR.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()).filter(|d| pr_ended(&prs, d).is_some()).collect();
+    for d in due {
+        let _held = state.publish_locks.of(&d.repo).lock_owned().await;
+        // Read again under the lock: a submit or a review may have changed it.
+        let Some(d) = state.db.get_delivery(&d.repo, d.spec).ok().flatten() else { continue };
+        settle_if_pr_ended(state, &d, &prs);
+    }
+}
+
 /// Follows the CI of `d`'s ready PR, on its head commit on GitHub, once that includes the Dev's last CI fix. Green,
 /// or no CI at all, and the Delivery is done: the user is told the PR can be merged. Red is a final round for the
 /// Dev with the failure's log, like the final Code Review's. A PR merged or closed meanwhile leaves nothing to follow: the Delivery is settled. The caller holds the repo's publish lock. The lines for the reply, empty when
@@ -3573,6 +3631,8 @@ pub async fn ci_poller(state: AppState) {
 
 /// One tick of `ci_poller`.
 pub(crate) async fn follow_all(state: &AppState) {
+    // First: what ended with its PR has no wait, stall or CI left to follow.
+    settle_ended_prs(state).await;
     wake_closed_waits(state).await;
     // The quiet restart stalls GitHub kept from resuming at start-up.
     let quiet = state.db.deliveries_in_state("stalled").unwrap_or_default().into_iter().filter(quiet_restart).map(|d| (d.repo, d.spec)).collect();
@@ -4200,12 +4260,7 @@ pub async fn pause(state: &AppState, repo: &str, spec: i64) -> Result<String, St
     let d = update(state, repo, spec, |d| d.resume_to = std::mem::replace(&mut d.state, "paused".into())).ok_or("Nothing was paused: the Delivery record couldn't be saved.")?;
     tracing::info!("delivery {repo}#{spec}: paused");
     let (stopped, dropped) = drop_wakes(state, &d);
-    for id in &stopped {
-        for p in state.db.list_permissions(Some(id)).unwrap_or_default().into_iter().filter(|p| p.status == "pending") {
-            let _ = crate::agents::decide(state, &p.id, "deny", None, Some("Run stopped: the user paused its Delivery.".into()), None);
-        }
-        crate::agents::stop(state, id);
-    }
+    stop_runs(state, &stopped, "Run stopped: the user paused its Delivery.");
     let names = |ids: &[String]| ids.iter().map(|id| state.db.get_agent(id).ok().flatten().map_or_else(|| id.clone(), |a| a.name)).collect::<Vec<_>>().join(" and ");
     let mut line = format!("Paused {}.", subject(&d));
     if !stopped.is_empty() {
@@ -4217,7 +4272,17 @@ pub async fn pause(state: &AppState, repo: &str, spec: i64) -> Result<String, St
     Ok(format!("{line} Loft sends no more wakes until you resume it."))
 }
 
-/// Pause's hold on the agents' runs: forgets the steps of `d` that runs are working on, and drops its wakes
+/// Stops the runs of `agents` the way the agent's Stop does, denying their pending permissions with `why`.
+fn stop_runs(state: &AppState, agents: &[String], why: &str) {
+    for id in agents {
+        for p in state.db.list_permissions(Some(id)).unwrap_or_default().into_iter().filter(|p| p.status == "pending") {
+            let _ = crate::agents::decide(state, &p.id, "deny", None, Some(why.into()), None);
+        }
+        crate::agents::stop(state, id);
+    }
+}
+
+/// Pause's hold on the agents' runs, a settled Delivery's too: forgets the steps of `d` that runs are working on, and drops its wakes
 /// still queued (their prompts too). The agents whose run to stop, and those whose queued wake was dropped.
 fn drop_wakes(state: &AppState, d: &Delivery) -> (Vec<String>, Vec<String>) {
     let of_d = |w: &Wake| w.repo == d.repo && w.spec == d.spec;
@@ -4562,6 +4627,7 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
         "can_reopen": can_reopen(state, d),
         "needs_human": d.state == "needs_human" || d.tickets.iter().any(|t| t.state == "needs_human"),
         "started": d.state != "planned",
+        "under_way": under_way(d),
         "agent_id": dev.as_ref().map(|a| a.id.clone()),
         "agent_name": dev.as_ref().map(|a| a.name.clone()),
         "pr": d.pr,
@@ -4586,8 +4652,7 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
     if !d.standalone {
         v["spec"] = json!(true);
         v["current"] = json!(current.map(|t| json!({ "number": t.number, "title": t.title })));
-        let agent = |t: &DeliveryTicket| state.db.get_agent(builder_id(d, t)).ok().flatten().filter(|_| matches!(t.state.as_str(), "started" | "review" | "changes" | "closing") && !waiting_for_ci(t));
-        v["tickets"] = json!(d.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "state": t.state, "skipped": t.skipped, "waiting_on": t.waiting_on, "agent_id": agent(t).map(|a| a.id), "agent_name": agent(t).map(|a| a.name), "waiting": (t.state == "started" && !t.wait_for.is_empty()).then(|| waiting_text(state, d, t)), "waiting_for_ci": waiting_for_ci(t), "ci_since": ci_since(t) })).collect::<Vec<_>>());
+        v["tickets"] = tickets_json(state, d);
         v["waits_on"] = json!(waits_on(state, d));
         // Ready tickets nobody has yet, while the Lead hands them out.
         let waiting: Vec<i64> = if d.state == "running" && lead_of(state, d).is_some() { ready_tickets(d).iter().map(|t| t.number).collect() } else { vec![] };
@@ -4596,6 +4661,13 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
         v["waiting_on_you"] = json!(d.tickets.iter().filter(|t| t.state == "needs_human").map(|t| t.number).collect::<Vec<_>>());
     }
     v
+}
+
+/// A Delivery's tickets as its card shows them: state, blockers, the agent at work on one in play (none while only
+/// its CI is left), what a waiting one waits on, and since when one waits for CI.
+fn tickets_json(state: &AppState, d: &Delivery) -> Value {
+    let agent = |t: &DeliveryTicket| state.db.get_agent(builder_id(d, t)).ok().flatten().filter(|_| matches!(t.state.as_str(), "started" | "review" | "changes" | "closing") && !waiting_for_ci(t));
+    json!(d.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "state": t.state, "skipped": t.skipped, "waiting_on": t.waiting_on, "agent_id": agent(t).map(|a| a.id), "agent_name": agent(t).map(|a| a.name), "waiting": (t.state == "started" && !t.wait_for.is_empty()).then(|| waiting_text(state, d, t)), "waiting_for_ci": waiting_for_ci(t), "ci_since": ci_since(t) })).collect::<Vec<_>>())
 }
 
 /// The open blockers outside `d`'s spec that its tickets wait on, each with the Delivery it belongs to
@@ -4660,6 +4732,104 @@ pub async fn summary_route(State(state): State<AppState>) -> ApiResult<Value> {
         })
         .collect();
     Ok(Json(json!(out)))
+}
+
+/// Whether `d` is under way, for the Home's Live work, Active projects and the Project page: started and not done. A ready PR whose CI Loft still follows
+/// (it must be green before the Delivery is done) counts.
+fn under_way(d: &Delivery) -> bool {
+    match d.state.as_str() {
+        "planned" | "settled" | "merged" => false,
+        "ready" => follows_ready_ci(d),
+        _ => true,
+    }
+}
+
+/// Live work's order, by the state line's tone: Stalled first, then Waiting for CI and Paused, then the rest.
+fn live_rank(v: &Value) -> u8 {
+    match v["state_line"]["tone"].as_str() {
+        Some("stalled") => 0,
+        Some("ci" | "paused") => 1,
+        _ => 2,
+    }
+}
+
+/// What a step's agent does, when it isn't on a ticket.
+fn step_what(step: &Step) -> Option<&'static str> {
+    match step {
+        Step::Assign => Some("handing out tickets"),
+        Step::FinalReview { .. } => Some("the final review"),
+        Step::FinalFixes { .. } => Some("the final fixes"),
+        Step::Build { .. } | Step::Review { .. } => None,
+    }
+}
+
+/// `GET /api/deliveries/live`: the Home's Live work. `deliveries`: each Delivery under way in every project, what its
+/// card shows (`delivery_json`, a standalone ticket's one ticket included) plus its `title`, its spec's Loft issue
+/// (`issue_id`, which Pause and Resume take), its `project`, and `steps`: each agent whose run is on one of its steps
+/// now, with the ticket (or what it does without one) and `since` when that run started. A Stalled one with no run on
+/// it names the Dev of each ticket it stalled on, since it stalled. Ordered Stalled, then Waiting for CI and Paused,
+/// then the rest, oldest first in each. `outside`: the agents running with no Delivery step, with their status line;
+/// `idle`: the ids of the agents not running.
+pub async fn live_route(State(state): State<AppState>) -> ApiResult<Value> {
+    let agents = state.db.list_agents()?;
+    let (running, steps): (std::collections::HashSet<String>, std::collections::HashMap<String, Vec<Wake>>) = {
+        let rt = state.rt.lock().unwrap();
+        (rt.running.keys().cloned().collect(), rt.delivery_running.iter().filter(|(id, w)| rt.running.contains_key(*id) && !w.is_empty()).map(|(id, w)| (id.clone(), w.clone())).collect())
+    };
+    let named = |id: &str| agents.iter().find(|a| a.id == id);
+    let mut ds: Vec<Delivery> = state.db.all_deliveries()?.into_iter().filter(under_way).collect();
+    ds.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    let mut out: Vec<Value> = ds
+        .iter()
+        .map(|d| {
+            let mut v = delivery_json(&state, d);
+            if d.standalone {
+                v["tickets"] = tickets_json(&state, d);
+            }
+            let issue = if d.local { state.db.get_task(&d.spec_id).ok().flatten() } else { state.db.task_of_issue(&d.repo, d.spec).ok().flatten() };
+            let title = issue.as_ref().map(|t| t.title.clone()).filter(|t| !t.is_empty()).or_else(|| Some(d.title.clone()).filter(|t| !t.is_empty())).or_else(|| d.standalone.then(|| d.tickets.first().map(|t| t.title.clone())).flatten()).unwrap_or_else(|| format!("#{}", d.spec));
+            let project = if d.project.is_empty() { d.repo.rsplit('/').next().unwrap_or(&d.repo).to_string() } else { d.project.clone() };
+            let mut on: Vec<Value> = vec![];
+            for a in agents.iter().filter(|a| running.contains(&a.id)) {
+                for w in steps.get(&a.id).into_iter().flatten().filter(|w| w.repo == d.repo && w.spec == d.spec) {
+                    let ticket = match &w.step {
+                        Step::Build { ticket, .. } | Step::Review { ticket, .. } => Some(*ticket),
+                        _ => None,
+                    };
+                    if on.iter().any(|s| s["agent_id"] == json!(a.id) && s["ticket"] == json!(ticket)) {
+                        continue;
+                    }
+                    on.push(json!({ "agent_id": a.id, "agent_name": a.name, "ticket": ticket, "title": ticket.and_then(|n| d.ticket(n)).map(|t| t.title.as_str()), "what": step_what(&w.step), "since": a.last_run_at }));
+                }
+            }
+            // Stalled with nobody at work: who it stalled on, and since when.
+            if on.is_empty() && d.state == "stalled" {
+                for t in d.stalled_on.iter().filter_map(|n| d.ticket(*n)).filter(|t| matches!(t.state.as_str(), "started" | "changes")) {
+                    if let Some(a) = named(builder_id(d, t)) {
+                        on.push(json!({ "agent_id": a.id, "agent_name": a.name, "ticket": t.number, "title": t.title, "what": null, "since": (!d.stalled_at.is_empty()).then_some(d.stalled_at.as_str()) }));
+                    }
+                }
+            }
+            v["repo"] = json!(d.repo);
+            v["spec"] = json!(d.spec);
+            v["standalone"] = json!(d.standalone);
+            v["title"] = json!(title);
+            v["issue_id"] = json!(issue.map(|t| t.id));
+            v["project"] = json!(project);
+            v["created_at"] = json!(d.created_at);
+            v["steps"] = json!(on);
+            v
+        })
+        .collect();
+    // Stable: oldest first within each group.
+    out.sort_by_key(live_rank);
+    let outside: Vec<Value> = agents
+        .iter()
+        .filter(|a| running.contains(&a.id) && !steps.contains_key(&a.id))
+        .map(|a| json!({ "agent_id": a.id, "agent_name": a.name, "what": a.status_text, "since": a.last_run_at }))
+        .collect();
+    let idle: Vec<&str> = agents.iter().filter(|a| !running.contains(&a.id)).map(|a| a.id.as_str()).collect();
+    Ok(Json(json!({ "deliveries": out, "outside": outside, "idle": idle })))
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -5474,6 +5644,83 @@ mod tests {
         assert_eq!((v[0]["tickets"].clone(), v[3]["tickets"].clone()), (serde_json::json!([]), serde_json::json!([])));
         assert_eq!((v[3]["spec_id"].clone(), v[3]["local"].clone()), (serde_json::json!("t1"), serde_json::json!(true)));
         assert_eq!(v[3]["agent_name"], "Dev");
+    }
+
+    /// Live work lists the Deliveries under way in every project, Stalled first, then Waiting for CI and Paused, then
+    /// running, oldest first in each; each with its title, its issue, and who is on which step since when. Agents
+    /// running with no Delivery step are outside; the rest are idle.
+    #[tokio::test]
+    async fn live_lists_deliveries_under_way_by_state_with_their_steps() {
+        let st = crate::planning::tests::state();
+        let (dev, quiet_dev, scout, idle) = (crate::tasks::tests::agent(&st, "Dev"), crate::tasks::tests::agent(&st, "Dev 2"), crate::tasks::tests::agent(&st, "Scout"), crate::tasks::tests::agent(&st, "Idle"));
+        st.db.update_agent(&dev.id, |a| a.last_run_at = Some("2026-12-03T09:00:00+00:00".into())).unwrap();
+        st.db.update_agent(&scout.id, |a| (a.status_text, a.last_run_at) = ("Weekly dependency check".into(), Some("2026-12-03T09:30:00+00:00".into()))).unwrap();
+        let make = |spec: i64, state: &str, created: &str, tickets: Vec<DeliveryTicket>| {
+            let mut d: Delivery = serde_json::from_value(serde_json::json!({ "repo": "o/r", "spec": spec, "project": "web", "state": state, "created_at": created })).unwrap();
+            d.tickets = tickets;
+            d
+        };
+        let on_ci = |n: i64| {
+            let mut t = ticket(n, "", "review");
+            t.verdicts = [("qa".to_string(), "pass".to_string()), ("ci".to_string(), "pending".to_string())].into_iter().collect();
+            t.ci_since = "2026-12-03T08:00:00+00:00".into();
+            t
+        };
+        let running = make(1, "running", "2026-12-01T10:00:00+00:00", vec![ticket(2, "", "closed"), DeliveryTicket { agent: dev.id.clone(), ..ticket(3, "", "started") }, ticket(4, "", "open")]);
+        let mut standalone = make(30, "running", "2026-11-30T10:00:00+00:00", vec![ticket(30, "", "review")]);
+        standalone.standalone = true;
+        let mut stalled = make(20, "stalled", "2026-12-02T10:00:00+00:00", vec![DeliveryTicket { agent: quiet_dev.id.clone(), ..ticket(21, "", "started") }]);
+        (stalled.resume_to, stalled.stall_reason, stalled.stalled_at, stalled.stalled_on) = ("running".into(), "no_call".into(), "2026-12-03T08:18:00+00:00".into(), vec![21]);
+        let mut paused = make(40, "paused", "2026-11-29T10:00:00+00:00", vec![ticket(41, "", "closed"), ticket(42, "", "open")]);
+        paused.resume_to = "running".into();
+        let ci = make(50, "running", "2026-12-02T12:00:00+00:00", vec![on_ci(51), ticket(52, "", "open")]);
+        let mut ready_ci = make(60, "ready", "2026-11-28T10:00:00+00:00", vec![ticket(61, "", "closed")]);
+        (ready_ci.final_ci, ready_ci.pr) = ("following".into(), Some(7));
+        let mut done = make(70, "ready", "2026-11-27T10:00:00+00:00", vec![ticket(71, "", "closed")]);
+        done.pr = Some(8);
+        let planned = make(80, "planned", "2026-11-26T10:00:00+00:00", vec![ticket(81, "", "open")]);
+        let merged = make(90, "merged", "2026-11-25T10:00:00+00:00", vec![ticket(91, "", "closed")]);
+        for d in [&running, &standalone, &stalled, &paused, &ci, &ready_ci, &done, &planned, &merged] {
+            st.db.save_delivery(d).unwrap();
+        }
+        let (mut spec, _) = crate::tasks::create(&st, &serde_json::json!({ "title": "Search filters" }), "user").unwrap();
+        spec.github = Some(crate::db::GithubLink { repo: "o/r".into(), number: 1, state: "open".into(), ..Default::default() });
+        st.db.save_task(&spec).unwrap();
+        {
+            let mut rt = st.rt.lock().unwrap();
+            for a in [&dev, &scout] {
+                rt.running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+            }
+            rt.delivery_running.insert(dev.id.clone(), vec![Wake { repo: "o/r".into(), spec: 1, step: Step::Build { ticket: 3, round: 0 } }]);
+        }
+
+        let v = live_route(State(st.clone())).await.unwrap().0;
+        let ds = v["deliveries"].as_array().unwrap();
+        let order: Vec<(i64, &str)> = ds.iter().map(|d| (d["spec"].as_i64().unwrap(), d["state_line"]["tone"].as_str().unwrap())).collect();
+        assert_eq!(order, vec![(20, "stalled"), (60, "ci"), (40, "paused"), (50, "ci"), (30, "running"), (1, "running")], "planned, done and merged ones aren't under way");
+        // The summaries Active projects and the Project page count by carry the same flag.
+        let flags: Vec<bool> = [&running, &ready_ci, &done, &planned, &merged].iter().map(|d| delivery_json(&st, d)["under_way"].as_bool().unwrap()).collect();
+        assert_eq!(flags, vec![true, true, false, false, false]);
+
+        let run = &ds[5];
+        assert_eq!((run["title"].as_str(), run["issue_id"].as_str(), run["project"].as_str()), (Some("Search filters"), Some(spec.id.as_str()), Some("web")));
+        assert_eq!(run["tickets"].as_array().unwrap().iter().map(|t| t["state"].as_str().unwrap()).collect::<Vec<_>>(), vec!["closed", "started", "open"]);
+        assert_eq!(run["steps"], serde_json::json!([{ "agent_id": dev.id, "agent_name": "Dev", "ticket": 3, "title": "T3", "what": null, "since": "2026-12-03T09:00:00+00:00" }]));
+        assert_eq!(run["can_pause"], true);
+        // Stalled with nobody running: the Dev it stalled on, since it stalled.
+        assert_eq!(ds[0]["steps"], serde_json::json!([{ "agent_id": quiet_dev.id, "agent_name": "Dev 2", "ticket": 21, "title": "T21", "what": null, "since": "2026-12-03T08:18:00+00:00" }]));
+        assert_eq!((ds[0]["can_resume"].clone(), ds[0]["title"].clone(), ds[0]["issue_id"].clone()), (serde_json::json!(true), serde_json::json!("#20"), Value::Null));
+        assert_eq!((ds[2]["steps"].clone(), ds[2]["can_resume"].clone()), (serde_json::json!([]), serde_json::json!(true)), "paused: nobody on it");
+        assert_eq!(ds[3]["ci_since"], "2026-12-03T08:00:00+00:00");
+        // A standalone ticket's Delivery shows its one ticket, named after it.
+        assert_eq!((ds[4]["title"].as_str(), ds[4]["tickets"].as_array().map(Vec::len)), (Some("T30"), Some(1)));
+
+        assert_eq!(v["outside"], serde_json::json!([{ "agent_id": scout.id, "agent_name": "Scout", "what": "Weekly dependency check", "since": "2026-12-03T09:30:00+00:00" }]));
+        let mut idle_ids: Vec<&str> = v["idle"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+        idle_ids.sort();
+        let mut want = vec![quiet_dev.id.as_str(), idle.id.as_str()];
+        want.sort();
+        assert_eq!(idle_ids, want);
     }
 
     /// The card's state line comes from the server, for every state and stall reason: none before it started.

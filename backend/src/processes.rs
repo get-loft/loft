@@ -402,11 +402,21 @@ pub async fn stop_left_running(State(state): State<AppState>, UrlPath(id): UrlPa
 // ---- the process table ------------------------------------------------
 
 /// `pid` and the processes it runs under, up to launchd.
-fn ancestors(procs: &[Proc], mut pid: i32) -> HashSet<i32> {
-    let parents: HashMap<i32, i32> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
+fn ancestors(procs: &[Proc], pid: i32) -> HashSet<i32> {
+    lineage(&procs.iter().map(|p| (p.pid, (p.ppid, p.age_secs))).collect(), pid)
+}
+
+/// [`ancestors`] from each process's parent and age. A parent younger than its child is not its parent: Windows keeps
+/// the PID of a parent that exited, and soon gives that PID to a new process. A second or two of slack, as ages read
+/// at different moments.
+fn lineage(table: &HashMap<i32, (i32, u64)>, mut pid: i32) -> HashSet<i32> {
     let mut seen = HashSet::new();
     while pid > 1 && seen.insert(pid) {
-        pid = parents.get(&pid).copied().unwrap_or(0);
+        let Some(&(ppid, age)) = table.get(&pid) else { break };
+        if table.get(&ppid).is_some_and(|&(_, parent_age)| parent_age + 2 < age) {
+            break;
+        }
+        pid = ppid;
     }
     seen
 }
@@ -697,6 +707,16 @@ fn unchanged(pids: &[i32], before: &Started, after: &Started) -> (Vec<i32>, Vec<
 #[cfg(test)]
 mod started_tests {
     use super::*;
+
+    #[test]
+    fn a_parent_younger_than_its_child_is_a_reused_pid_not_an_ancestor() {
+        // 30 runs under 20 (its shell) and 10; 20's parent 5 exited and its PID went to a server started since.
+        let table = HashMap::from([(30, (20, 600)), (20, (5, 650)), (5, (10, 0)), (10, (1, 900))]);
+        assert_eq!(lineage(&table, 30), HashSet::from([30, 20]));
+        // A parent read a second younger than its child, which it started at once, is still its parent.
+        let table = HashMap::from([(30, (20, 5)), (20, (10, 4)), (10, (1, 900))]);
+        assert_eq!(lineage(&table, 30), HashSet::from([30, 20, 10]));
+    }
 
     #[test]
     fn a_pid_handed_to_another_process_while_the_user_was_asked_is_not_stopped() {

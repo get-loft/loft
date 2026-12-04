@@ -866,8 +866,9 @@ enum ChatItem: Identifiable, Hashable {
                 continue
             case "tool_use":
                 tools.append(m)
-            case "tool_result", "thinking", "run_start", "run_end", "permission":
-                // Results belong to their tool call; approvals show as live cards; run markers aren't content.
+            case "tool_result", "thinking", "run_start", "run_end", "permission", "remembered":
+                // Results belong to their tool call; approvals show as live cards; run markers and the memories
+                // attached to a run aren't content.
                 continue
             case "clear":
                 flush()

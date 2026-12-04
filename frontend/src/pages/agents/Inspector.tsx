@@ -1,26 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { canEditShared, memberLabel, refreshOrg, useOrg } from "../../lib/org";
 import {
-  Brain, ChevronRight, Code2, Copy, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, X,
+  Bot, Brain, Code2, Copy, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, X,
 } from "lucide-react";
-import { api, ROLES, type Agent, type FileEntry, type Memory, type PermissionRequest } from "../../lib/api";
-import { useServerEvents, type ServerEvent } from "../../lib/events";
+import { api, ROLES, type Agent, type FileEntry, type PermissionRequest } from "../../lib/api";
 import { pendingClick, redrawBusy, redrawClick, type RedrawClick } from "../../lib/redraw";
 import { cx, fmtBytes } from "../../lib/format";
-import { relTime } from "../../lib/time";
 import { Sticker } from "../../components/Sticker";
 import { PermissionCard } from "./PermissionCard";
 import { GroupInput, ProjectsField } from "./ProjectsField";
 import { projectsOf, withTyped } from "../../lib/team";
 import { FRESH_CONTEXT } from "../../lib/newAgent";
-import { QuietHours } from "./QuietHours";
+import { AutonomyTab } from "./AutonomyTab";
+import { MemoryTab } from "./MemoryTab";
 import { CommandsPanel } from "./CommandsPanel";
 import { ActionButton, DANGER } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
 import { Tip } from "../../components/HoverTip";
 import { errorText, useAction } from "../../lib/useAction";
 
-type Tab = "config" | "permissions" | "memory" | "commands" | "workspace";
+type Tab = "config" | "autonomy" | "permissions" | "memory" | "commands" | "workspace";
 
 export const MODELS = [
   { value: "sonnet", label: "Sonnet · balanced" },
@@ -60,6 +59,7 @@ export function Inspector({ agent, groups, projects, perms, onCleared }: { agent
   const pending = perms.filter((p) => p.status === "pending").length;
   const tabs: { id: Tab; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: "config", label: "Config", icon: <SlidersHorizontal className="size-3.5" /> },
+    { id: "autonomy", label: "Autonomy", icon: <Bot className="size-3.5" /> },
     { id: "permissions", label: "Access", icon: <Shield className="size-3.5" />, badge: pending },
     { id: "memory", label: "Memory", icon: <Brain className="size-3.5" /> },
     { id: "commands", label: "Commands", icon: <Terminal className="size-3.5" /> },
@@ -70,7 +70,7 @@ export function Inspector({ agent, groups, projects, perms, onCleared }: { agent
       <div className="flex gap-1 border-b border-line px-3 py-2.5">
         {tabs.map((t, i) => (
           // The last tabs' tooltips open leftwards, so they stay inside the panel.
-          <Tip key={t.id} name={t.label} left={i < 3}>
+          <Tip key={t.id} name={t.label} left={i < 4}>
             <button
               onClick={() => setTab(t.id)}
               aria-label={t.label}
@@ -89,8 +89,9 @@ export function Inspector({ agent, groups, projects, perms, onCleared }: { agent
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
         {tab === "config" && <ConfigTab key={agent.id} agent={agent} groups={groups} projects={projects} onCleared={onCleared} />}
+        {tab === "autonomy" && <AutonomyTab key={agent.id} agent={agent} />}
         {tab === "permissions" && <AccessTab agent={agent} perms={perms} />}
-        {tab === "memory" && <MemoryTab agent={agent} />}
+        {tab === "memory" && <MemoryTab key={agent.id} agent={agent} />}
         {tab === "commands" && <CommandsPanel agent={agent} />}
         {tab === "workspace" && <FilesTab agent={agent} />}
       </div>
@@ -122,13 +123,13 @@ export const FRESH_CONTEXT_HINT =
   "Before Delivery starts it on a new ticket, Loft clears its context like Clear context does: always, or with Above 80k (the smart zone) or a higher threshold only once its context reaches it. Long-term memory carries over, /resume brings the old session back, and review rounds of the same ticket keep their context.";
 
 
-type Draft = { group: string; projects: string[] } & Pick<Agent, "name" | "personality" | "prompt" | "model" | "effort" | "subagent_model" | "max_subagents" | "role" | "fresh_context" | "interval_minutes" | "quiet_hours" | "permission_mode">;
+type Draft = { group: string; projects: string[] } & Pick<Agent, "name" | "personality" | "prompt" | "model" | "effort" | "subagent_model" | "max_subagents" | "role" | "fresh_context" | "permission_mode">;
 
 function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; groups: string[]; projects: string[]; onCleared: () => void }) {
   const initial = useMemo<Draft>(
     () => ({
       name: agent.name, group: agent.group ?? "", projects: projectsOf(agent), personality: agent.personality, prompt: agent.prompt,
-      model: agent.model, effort: agent.effort, subagent_model: agent.subagent_model ?? "", max_subagents: agent.max_subagents ?? null, role: agent.role || "custom", fresh_context: agent.fresh_context ?? "above_80k", interval_minutes: agent.interval_minutes, quiet_hours: agent.quiet_hours ?? [], permission_mode: agent.permission_mode,
+      model: agent.model, effort: agent.effort, subagent_model: agent.subagent_model ?? "", max_subagents: agent.max_subagents ?? null, role: agent.role || "custom", fresh_context: agent.fresh_context ?? "above_80k", permission_mode: agent.permission_mode,
     }),
     [agent],
   );
@@ -154,7 +155,6 @@ function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; group
   const dirty = (Object.keys(initial) as (keyof Draft)[]).some((k) => JSON.stringify(initial[k]) !== JSON.stringify(draft[k]));
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const discard = () => (setDraft(initial), setTyped(""));
-  const customInterval = !INTERVALS.some((i) => i.value === draft.interval_minutes);
   const team = draft.group.trim();
 
   const save = () => {
@@ -269,28 +269,6 @@ function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; group
             {FRESH_CONTEXT.map((f) => <option key={f.value} value={f.value}>{f.label}</option>)}
           </select>
         </Field>
-      )}
-
-      <Field label="Autonomy" hint="How often it wakes up on its own to work on its standing instructions.">
-        <div className="flex gap-2">
-          <select
-            className="input"
-            value={customInterval ? "custom" : draft.interval_minutes}
-            onChange={(e) => set("interval_minutes", e.target.value === "custom" ? 30 : Number(e.target.value))}
-          >
-            {INTERVALS.map((i) => <option key={i.value} value={i.value}>{i.label}</option>)}
-            <option value="custom">Custom…</option>
-          </select>
-          {customInterval && (
-            <div className="relative w-32 shrink-0">
-              <input type="number" min={1} className="input pr-10" value={draft.interval_minutes} onChange={(e) => set("interval_minutes", Math.max(1, Number(e.target.value)))} />
-              <span className="absolute right-3 top-1/2 -translate-y-1/2 font-mono text-[11px] text-fg-3">min</span>
-            </div>
-          )}
-        </div>
-      </Field>
-      {draft.interval_minutes > 0 && (
-        <QuietHours value={draft.quiet_hours} onChange={(v) => set("quiet_hours", v)} interval={draft.interval_minutes} />
       )}
 
       <Field label="Permission mode">
@@ -571,70 +549,6 @@ function ShareCard({ agent }: { agent: Agent }) {
       </div>
       {shared && mayChange && <p className="text-[11.5px] text-fg-3">Stopping takes it away from everyone else; you keep it, with its memories.</p>}
       <ErrorLine error={act.error} />
-    </div>
-  );
-}
-
-export function MemoryTab({ agent }: { agent: Agent }) {
-  const [mems, setMems] = useState<Memory[] | null>(null);
-  const [title, setTitle] = useState("");
-  const [body, setBody] = useState("");
-  const add = useAction();
-  const forget = useAction();
-  // The memory being forgotten, so its row shows the spinner and the error.
-  const [forgetting, setForgetting] = useState<number | null>(null);
-  const [open, setOpen] = useState<Set<number>>(new Set());
-  const [q, setQ] = useState("");
-  const load = useCallback(() => { api.memories(agent.id).then(setMems); }, [agent.id]);
-  useEffect(load, [load]);
-  useServerEvents(useCallback((e: ServerEvent) => { if (e.type === "memory" && e.agent_id === agent.id) load(); }, [agent.id, load]));
-  const visible = (mems ?? []).filter((m) => !q || (m.title + m.content + m.tags).toLowerCase().includes(q.toLowerCase())).reverse();
-  return (
-    <div className="space-y-4 p-5">
-      <p className="text-[12.5px] leading-relaxed text-fg-2">
-        {agent.shared_by ? <>Long-term memory is shared: everyone in your org who uses {agent.name} reads and writes these. Never save a key or password here. </> : <>Long-term memory is private to {agent.name}. </>}It survives new sessions and is loaded when a session starts, so what you add or delete here reaches the agent's prompt from its next session. The agent writes here with its <code className="font-mono text-[11.5px]">remember</code> tool.
-      </p>
-      <form className="space-y-2" onSubmit={(e) => { e.preventDefault(); if (title.trim()) add.run(async () => { await api.addMemory(agent.id, title, body); setTitle(""); setBody(""); }); }}>
-        <div className="flex gap-2">
-          <input className="input" placeholder="Teach it something: a one-line title" value={title} onChange={(e) => setTitle(e.target.value)} />
-          <ActionButton variant="secondary" className="shrink-0" type="submit" icon={<Plus className="size-3.5" />} pending={add.busy} disabled={!title.trim()} aria-label={add.busy ? "Adding memory…" : "Add memory"} />
-        </div>
-        <ErrorLine error={add.error} />
-        {title.trim() && <textarea className="input min-h-[64px] resize-y" placeholder="Details (optional): the agent reads them with recall" value={body} onChange={(e) => setBody(e.target.value)} />}
-      </form>
-      {(mems?.length ?? 0) > 6 && <input className="input py-1.5" placeholder="Search memories" value={q} onChange={(e) => setQ(e.target.value)} />}
-      {!mems && <div className="skeleton h-24 rounded-xl" />}
-      {mems?.length === 0 && <div className="py-6 text-center text-[12.5px] text-fg-3">Nothing remembered yet.</div>}
-      <ul className="space-y-2">
-        {visible.map((m) => (
-          <li key={m.id} className="group rounded-xl border border-line bg-ink-850/60 px-3 py-2.5">
-            <button
-              className="flex w-full items-start gap-1.5 text-left text-[13px] leading-snug"
-              aria-expanded={open.has(m.id)}
-              onClick={() => setOpen((o) => { const n = new Set(o); if (!n.delete(m.id)) n.add(m.id); return n; })}
-            >
-              <ChevronRight className={cx("mt-0.5 size-3.5 shrink-0 text-fg-3 transition", open.has(m.id) && "rotate-90")} />
-              <span className="min-w-0 break-words">{m.title}</span>
-            </button>
-            {open.has(m.id) && <div className="mt-1.5 whitespace-pre-wrap break-words pl-5 text-[12.5px] leading-relaxed text-fg-2">{m.content}</div>}
-            <div className="mt-1.5 flex flex-wrap items-center gap-2 pl-5 font-mono text-[10.5px] text-fg-3">
-              <span>#{m.id}</span>
-              <span>{relTime(m.created_at)}</span>
-              {m.tags && m.tags.split(",").map((t) => <span key={t} className="chip py-0 text-[10px]">{t.trim()}</span>)}
-              <ActionButton
-                variant="bare"
-                className={cx("ml-auto transition hover:text-bad group-hover:opacity-100", forgetting === m.id && (forget.busy || forget.error) ? "opacity-100" : "opacity-0")}
-                icon={<Trash2 className="size-3.5" />}
-                pending={forget.busy && forgetting === m.id}
-                disabled={forget.busy}
-                onClick={() => { setForgetting(m.id); forget.run(() => api.deleteMemory(agent.id, m.id)); }}
-                aria-label={forget.busy && forgetting === m.id ? "Forgetting…" : "Forget"}
-              />
-            </div>
-            {forgetting === m.id && <ErrorLine error={forget.error} className="mt-1.5 pl-5" />}
-          </li>
-        ))}
-      </ul>
     </div>
   );
 }

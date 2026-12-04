@@ -30,6 +30,14 @@ export type Agent = {
   loop?: { prompt: string; interval_minutes: number; next_at: string } | null;
   /** `/schedule`: prompts Loft sends once, or at each due time of a repeat. */
   schedules?: { id: string; prompt: string; every: string | null; time: string | null; next_at: string }[];
+  /** The smart heartbeat: probes Loft runs with no model, and what to do when one changed. Missing from older servers. */
+  heartbeat?: Heartbeat;
+  /** Wakes the agent set itself with `schedule_wake`, soonest first. */
+  wakes?: AgentWake[];
+  /** Heartbeat runs in a row that ended in a silent acknowledgement. */
+  acks_in_row?: number;
+  /** When a heartbeat run last did something. */
+  last_acted_at?: string | null;
   allowed_tools: string[];
   disallowed_tools: string[];
   mcp_servers: Record<string, unknown>;
@@ -79,6 +87,14 @@ export type Agent = {
   queued_messages?: number[];
 };
 
+export type ProbeRun = { fingerprint: string; output: string; exit_code: number | null; checked_at: string; changed_at: string; error?: string | null };
+/** A probe the agent added (only it adds or removes them); the user can turn it off. */
+export type Probe = { id: string; name: string; command: string; why?: string; enabled: boolean; created_at?: string; last?: ProbeRun | null };
+export type Heartbeat = { probes: Probe[] };
+export type AgentWake = { id: string; at: string; reason: string; created_at: string; enabled?: boolean; watch?: string | null; watch_output?: string | null; watch_checked_at?: string | null };
+/** One line of the heartbeat log. `skipped` cost no model call. */
+export type Beat = { id: number; at: string; outcome: "skipped" | "woke" | "ack" | "acted" | "error" | string; reason: string; detail: string };
+
 /** The roles an agent can have, as stored in `Agent.role`, with what each does. */
 export const ROLES: { value: string; label: string; hint: string }[] = [
   { value: "lead", label: "Lead", hint: "plans with you" },
@@ -100,7 +116,7 @@ export type Message = {
   agent_id: string;
   run_id: string | null;
   role: "user" | "assistant" | "system" | "tool";
-  kind: "text" | "thinking" | "tool_use" | "tool_result" | "permission" | "error" | "notice" | "run_start" | "run_end" | "clear" | "compact" | "resume";
+  kind: "text" | "thinking" | "tool_use" | "tool_result" | "permission" | "error" | "notice" | "run_start" | "run_end" | "clear" | "compact" | "resume" | "remembered";
   content: string;
   meta: Record<string, any>;
   created_at: string;
@@ -145,6 +161,8 @@ export type IssueDelivery = {
   /** A ticket, or the final review, waits for the user after too many changes rounds. */
   needs_human?: boolean;
   started: boolean;
+  /** Started and not done: a ready PR counts only while Loft still follows its CI. The Home's Live work and Active projects and the Project page count these. */
+  under_way: boolean;
   /** A Loft issue whose project can't hold its Delivery (no git repo of its own): why, instead of a Start button. */
   cannot_start?: string;
   /** The spec's UI grill is running on this Designer: Start delivery waits until it ends or is stopped. Only before it started; an older server doesn't send it. */
@@ -297,7 +315,7 @@ export type GrillSession = {
   questions: GrillQuestion[] | null;
   started_at: string;
   updated_at: string;
-  /** The new Project this grill was started for from Repos, for the chat's project strip. */
+  /** The new Project this grill was started for from Projects, for the chat's project strip. */
   project?: { name: string; path: string } | null;
 };
 
@@ -373,7 +391,45 @@ export type PushStatus = {
   devices: number;
 };
 
-export type Memory = { id: number; agent_id: string; title: string; content: string; tags: string; created_at: string };
+export const MEMORY_TYPES = ["user", "feedback", "project", "reference", "episode", "procedure"] as const;
+export type MemoryType = (typeof MEMORY_TYPES)[number];
+
+/** A long-term memory (research/always-on/06): typed, scoped, and kept with its history. */
+export type Memory = {
+  id: number;
+  agent_id: string;
+  title: string;
+  content: string;
+  tags: string;
+  created_at: string;
+  updated_at: string | null;
+  /** "" for a memory saved before types, until its agent's memory is next consolidated. */
+  type: MemoryType | "";
+  scope: "agent" | "team";
+  team: string;
+  pinned: boolean;
+  valid_from: string;
+  /** Set once it ended: forgotten, merged, contradicted, or (with `version_of`) an old version. */
+  valid_to: string | null;
+  superseded_by: number | null;
+  version_of: number | null;
+  end_reason: string;
+  /** user, agent_run, web, github, email, agent, dream, import; "" for older ones. */
+  source: string;
+  source_ref: string;
+  confidence: number | null;
+  last_used_at: string | null;
+  use_count: number;
+  stale: boolean;
+  /** Its agent's (not a teammate's, for a team memory). */
+  own?: boolean;
+  /** The teammate who saved a team memory. */
+  by?: string | null;
+  /** The chat message of the run it was learned in. */
+  source_msg?: number | null;
+};
+
+export type MemoryEdit = Partial<{ title: string; content: string; type: MemoryType; pinned: boolean; tags: string }>;
 
 export type PermissionRequest = {
   id: string;
@@ -396,6 +452,20 @@ export type Commit = {
   timestamp: number;
   insertions: number | null;
   deletions: number | null;
+  /** The author's GitHub login, when Loft could tell it; only `activity` sends it. */
+  login?: string;
+};
+
+/** One author of a project's commits in the last 30 days. */
+export type Contributor = {
+  name: string;
+  login: string | null;
+  /** commits in the last 30 days */
+  commits: number;
+  /** their newest commit, epoch seconds */
+  last: number;
+  /** their commits per day for the last 182 days, oldest first, like `Repo.daily` */
+  daily: number[];
 };
 
 export type LeadDeliveryOptions = { enabled: boolean; resumes_per_hour: number; resumes_per_day: number; running_deliveries: number };
@@ -960,7 +1030,8 @@ export const api = {
   createProject: (b: { name: string; idea: string; lead_id: string }) =>
     req<{ ok: boolean; project: { name: string; path: string }; agent_id: string; session_id: string | null }>("POST", "/projects", b),
   github: (refresh = false) => req<Record<string, GithubInfo>>("GET", `/repos/github${refresh ? "?refresh=true" : ""}`),
-  commits: (name: string) => req<Commit[]>("GET", `/repos/${encodeURIComponent(name)}/commits`),
+  /** A Project page's last 30 commits and the contributors of the last 30 days, most commits first. */
+  activity: (name: string) => req<{ commits: Commit[]; contributors: Contributor[] }>("GET", `/repos/${encodeURIComponent(name)}/activity`),
   /** Folders for what's typed in Settings → Projects folder: the typed parent's, then the ones found by name in home. */
   suggestFolders: (q: string) => req<FolderSuggestion[]>("GET", `/folders/suggest?q=${encodeURIComponent(q)}`),
   /** The Agent templates, their instructions filled in for `project` ("" before one is picked). */
@@ -987,6 +1058,8 @@ export const api = {
   needsYouCall: (a: NeedsYouAction, body?: Record<string, unknown>) =>
     req<{ delivered_to?: unknown }>(a.method ?? "POST", (a.path ?? "").replace(/^\/api(?=\/)/, ""), body ?? a.body ?? {}),
   agentsSummary: () => req<AgentsSummary>("GET", "/agents/summary?totals=true"),
+  /** The Home's Stats tab: this calendar week and the 11 before it. */
+  weekStats: () => req<import("./weekStats").WeekStats>("GET", "/stats/weeks"),
   createAgent: (a: Partial<Agent>) => req<Agent & { notice?: string }>("POST", "/agents", a),
   reorderAgents: (ids: string[]) => req<{ ok: boolean }>("PUT", "/agents/order", { ids }),
   updateAgent: (id: string, a: Partial<Agent>) => req<Agent & { notice?: string }>("PATCH", `/agents/${id}`, a),
@@ -1072,6 +1145,8 @@ export const api = {
   /** A standalone ticket's or a spec's Delivery: whether it started, who has it, its PR and a spec's tickets; null when it has none. */
   /** Every spec's Delivery in one read, for the Issues page's spec views. */
   deliverySummaries: () => req<import("./specViews").DeliverySummary[]>("GET", "/deliveries/summary"),
+  /** The Home's Live work: the Deliveries under way in every project, the agents running outside one, the idle ones. */
+  liveWork: () => req<import("./liveWork").LiveWork>("GET", "/deliveries/live"),
   issueDelivery: (id: string) => req<IssueDelivery | null>("GET", `/issues/${id}/delivery`),
   /** "Start delivery" on a standalone ticket or a spec: its branch, its draft PR and the team's Dev, once. */
   startIssueDelivery: (id: string) => req<IssueDelivery & { ok: boolean; duplicate: boolean; ticket: number }>("POST", `/issues/${id}/start-delivery`),
@@ -1104,6 +1179,10 @@ export const api = {
   resetSession: (id: string) => req<Agent>("POST", `/agents/${id}/reset-session`),
   loopStart: (id: string, interval: string, prompt: string) => req<{ ok: boolean }>("POST", `/agents/${id}/loop`, { interval, prompt }),
   scheduleAdd: (id: string, text: string) => req<{ ok: boolean }>("POST", `/agents/${id}/schedules`, { text }),
+  heartbeats: (id: string) => req<{ beats: Beat[] }>("GET", `/agents/${id}/heartbeats`),
+  heartbeatCheck: (id: string) => req<{ changed: string[]; failed: string[] }>("POST", `/agents/${id}/heartbeat/check`),
+  wakeToggle: (id: string, wid: string, enabled: boolean) => req<{ ok: boolean }>("POST", `/agents/${id}/wakes/${wid}`, { enabled }),
+  probeToggle: (id: string, pid: string, enabled: boolean) => req<{ ok: boolean }>("POST", `/agents/${id}/probes/${pid}`, { enabled }),
   scheduleCancel: (id: string, sid: string) => req<{ ok: boolean }>("DELETE", `/agents/${id}/schedules/${sid}`),
   agentCommand: (id: string, name: string, arg: string) => req<{ text: string }>("POST", `/agents/${id}/command`, { name, arg }),
   loopStop: (id: string) => req<{ ok: boolean }>("DELETE", `/agents/${id}/loop`),
@@ -1121,9 +1200,21 @@ export const api = {
   exportSaved: (id: number, project: string) => req<PullRequest>("POST", `/saved/${id}/export`, { project }),
   updateSaved: (id: number, title: string, tag: string, content: string) => req<SavedItem>("PUT", `/saved/${id}`, { title, tag, content }),
   deleteSaved: (id: number) => req<{ ok: boolean }>("DELETE", `/saved/${id}`),
-  memories: (id: string) => req<Memory[]>("GET", `/agents/${id}/memories`),
-  addMemory: (id: string, title: string, content = "", tags = "") => req<Memory>("POST", `/agents/${id}/memories`, { title, content, tags }),
+  /** Current memories (its own and its team's); with `q`, found by meaning and words, best first. */
+  memories: (id: string, q = "") => req<Memory[]>("GET", `/agents/${id}/memories${q ? `?${new URLSearchParams({ q })}` : ""}`),
+  addMemory: (id: string, title: string, content = "", opts: { type?: MemoryType; pinned?: boolean; scope?: "agent" | "team"; tags?: string } = {}) =>
+    req<Memory>("POST", `/agents/${id}/memories`, { title, content, ...opts }),
+  editMemory: (id: string, mid: number, e: MemoryEdit) => req<Memory>("PATCH", `/agents/${id}/memories/${mid}`, e),
+  /** Forgets it: it stays in the history, where `restoreMemory` brings it back. */
   deleteMemory: (id: string, mid: number) => req("DELETE", `/agents/${id}/memories/${mid}`),
+  restoreMemory: (id: string, mid: number) => req<Memory>("POST", `/agents/${id}/memories/${mid}/restore`),
+  /** Its old versions, and the memories merged into it or replaced by it, newest first. */
+  memoryHistory: (id: string, mid: number) => req<Memory[]>("GET", `/agents/${id}/memories/${mid}/history`),
+  /** Forgotten, merged and contradicted memories, last ended first. */
+  endedMemories: (id: string) => req<Memory[]>("GET", `/agents/${id}/memories/ended`),
+  exportMemories: (id: string) => req<{ markdown: string }>("GET", `/agents/${id}/memories/export`),
+  importMemories: (id: string, markdown: string) => req<{ imported: number }>("POST", `/agents/${id}/memories/import`, { markdown }),
+  memoryStatus: () => req<{ embeddings: "off" | "loading" | "ready" | "failed" }>("GET", `/memory/status`),
   /** Opens the workspace in VS Code; on a remote loft, via a Remote-SSH link handed to the local VS Code. */
   openEditor: async (id: string) => {
     const r = await req<{ ok: boolean; path: string; url?: string }>("POST", `/agents/${id}/open-editor`);
