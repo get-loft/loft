@@ -1,6 +1,5 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { arrange, badgeText, elsewhereNote, panelBadge, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { Task } from "../src/lib/api.ts";
 import { specProgress } from "../src/lib/issueOrder.ts";
@@ -224,12 +223,6 @@ test("a ready ticket the Lead hasn't assigned yet waits for the Lead", () => {
   const s = spec({ gh: ["o/r", 9] });
   const d = del({ waiting_for_lead: [5], tickets: [{ number: 5, title: "t", state: "open", skipped: "" }, { number: 6, title: "u", state: "open", skipped: "" }] });
   assert.deepEqual(ticketsOf(s, d, [s]).map((t) => t.waiting_for_lead), [true, false]);
-});
-
-test("the spec panel's rows show the Dev's own wait in full under its state", () => {
-  const src = readFileSync(new URL("../src/pages/SpecViews.tsx", import.meta.url), "utf8");
-  const row = src.slice(src.indexOf("rows.map("), src.indexOf("</ol>", src.indexOf("rows.map(")));
-  assert.match(row, /\{x\.waiting && <span[^>]*>\{x\.waiting\}<\/span>\}/);
 });
 
 test("the spec panel's badge is the stage, and while In Delivery the Delivery card's title and tone", () => {

@@ -156,7 +156,9 @@ struct ChatView: View {
                         ChatItemView(item: item, agent: agent, currentQuestionId: currentQuestion?.id, command: grillCommand, clearWith: clearWith,
                                      reply: store.info?.supports(.reply) == true ? { replyingTo = MessageQuote(of: $0, agentName: agent.name) } : nil,
                                      copyToBox: { draft = QueueMark.copiedToBox(draft, $0) },
-                                     jump: { _ = reveal($0, proxy) })
+                                     jump: { _ = reveal($0, proxy) },
+                                     questionState: { ChatQuestion.state(of: $0, in: store.conversation(agentId), pending: store.pending(for: agentId)) },
+                                     answer: { label in Task { await store.send(label, to: agentId) } })
                             .id(item.id)
                     }
                     ForEach(store.pending(for: agentId)) { p in
@@ -219,7 +221,7 @@ struct ChatView: View {
         .safeAreaInset(edge: .top) {
             VStack(spacing: 6) {
                 if let loadError, items.isEmpty {
-                    Label(loadError.title, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(Theme.failure)
+                    Label(loadError.title, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(Theme.failureInk)
                 }
                 StaleBanner()
             }
@@ -516,11 +518,12 @@ extension ChatView {
     fileprivate var grill: GrillSession? { store.openGrill(for: agentId) }
 
     /// The agent's latest message, when it's the last word in the chat and ends on a question (not during an
-    /// interview, which has its own choices, nor while a message of yours is on its way).
+    /// interview, which has its own choices, nor for an `ask_user` question, which has its buttons, nor while a
+    /// message of yours is on its way).
     private var askingMessage: ChatMessage? {
         guard grill == nil, store.pending(for: agentId).isEmpty,
               let m = store.conversation(agentId).last(where: { $0.kind == "text" || $0.role == "user" }),
-              m.role == "assistant", m.kind == "text", ChatReplies.asksSomething(m.displayContent) else { return nil }
+              ChatReplies.wanted(for: m) else { return nil }
         return m
     }
 
@@ -803,9 +806,20 @@ extension ChatView {
     /// A command typed or picked from the "/" menu, sent: the composer is emptied once it ran, kept if it failed.
     /// `text` is what was sent: the composer has already emptied itself by then.
     fileprivate func runCommand(_ action: CommandQuery.Action, text: String) {
+        // `/grill-ui` sent alone waits for its topic: the composer keeps it and its line says what to add.
+        if case .grillUI(let topic) = action, topic.isEmpty { return draft = "/grill-ui " }
         draft = ""
         if action == .resume { return resuming = true }
         Task {
+            // `/grill-ui`: the line it adds says where the UI grill went; refused while the Designer is in another
+            // grill, the text stays.
+            if case .grillUI(let topic) = action {
+                do { if try await store.startUIGrill(agentId: agentId, topic: topic) { draft = text } } catch {
+                    draft = text
+                    actionError = APIError.from(error)
+                }
+                return
+            }
             do { try await store.run(action, agentId: agentId) } catch {
                 draft = text
                 actionError = APIError.from(error)
@@ -852,8 +866,9 @@ enum ChatItem: Identifiable, Hashable {
                 continue
             case "tool_use":
                 tools.append(m)
-            case "tool_result", "thinking", "run_start", "run_end", "permission":
-                // Results belong to their tool call; approvals show as live cards; run markers aren't content.
+            case "tool_result", "thinking", "run_start", "run_end", "permission", "remembered":
+                // Results belong to their tool call; approvals show as live cards; run markers and the memories
+                // attached to a run aren't content.
                 continue
             case "clear":
                 flush()
@@ -896,6 +911,9 @@ private struct ChatItemView: View {
     /// Copy to box on a cancelled message: its text goes into the message box, after any draft.
     var copyToBox: (ChatMessage) -> Void = { _ in }
     var jump: (Int64) -> Void = { _ in }
+    /// An `ask_user` question's state in the chat, and the reply a tap on one of its answers sends (spec #803).
+    var questionState: (ChatMessage) -> (answered: Bool, chosen: String?) = { _ in (false, nil) }
+    var answer: (String) -> Void = { _ in }
 
     var body: some View {
         switch item {
@@ -910,6 +928,14 @@ private struct ChatItemView: View {
                     .foregroundStyle(Theme.accent)
                 MessageBubble(message: m, agent: agent)
                 if let card = m.grill?.endCard { EndCardView(message: m, card: card, clearWith: clearWith) }
+            }
+        case .message(let m) where m.question != nil:
+            VStack(alignment: .leading, spacing: 6) {
+                MessageBubble(message: m, agent: agent, reply: reply, copyToBox: copyToBox, jump: jump)
+                if let q = m.question {
+                    let s = questionState(m)
+                    QuestionButtons(question: q, answered: s.answered, chosen: s.chosen, answer: answer)
+                }
             }
         case .message(let m): MessageBubble(message: m, agent: agent, reply: m.isQuotable && !m.isCancelled ? reply : nil, copyToBox: copyToBox, jump: jump)
         case .tools(_, let calls): ToolGroup(calls: calls)
@@ -926,6 +952,7 @@ private struct ChatItemView: View {
 
 private struct MessageBubble: View {
     @Environment(LoftStore.self) private var store
+    @Environment(Router.self) private var router
     @Environment(Speaker.self) private var speaker
     let message: ChatMessage
     let agent: Agent
@@ -1027,13 +1054,15 @@ private struct MessageBubble: View {
             } icon: {
                 Image(systemName: "exclamationmark.triangle.fill")
             }
-            .foregroundStyle(Theme.failure)
+            .foregroundStyle(Theme.failureInk)
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Theme.failure.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
         case "notice":
             if let id = message.meta?["plan_task_id"]?.stringValue, store.info?.supports(.plans) == true {
                 PlanCard(taskId: id, fallback: message.content)
+            } else if let route = message.uiGrillRoute {
+                UIGrillRouteLine(message: message, route: route)
             } else {
                 Text(message.content).font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity)
             }
@@ -1118,7 +1147,14 @@ private struct MessageBubble: View {
                                 }
                             }
                             .sheet(isPresented: $saving) { SaveMessageSheet(message: message) { savedAs = $0.title } }
+                            // A Loft issue link opens the issue here, not in the browser (#798).
+                            .environment(\.openURL, OpenURLAction { url in
+                                guard let id = IssueLink.id(from: url, loftHost: store.api?.baseURL.host()) else { return .systemAction }
+                                router.push(TaskRoute(id: id))
+                                return .handled
+                            })
                     }
+                    ForEach(IssueLink.ids(in: message.content, loftHost: store.api?.baseURL.host()).compactMap { store.task($0) }) { IssueCard(task: $0) }
                     // One row: yours (right) the queue status, then the time; the others' (left) the time, then the status.
                     // On a narrow phone it wraps, with the status above and the time and actions on the last line (#666).
                     ViewThatFits(in: .horizontal) {
@@ -1137,7 +1173,7 @@ private struct MessageBubble: View {
                     if let cancelError {
                         Text(cancelError).font(.caption2)
                             // Still queued for the next run isn't an error: the queued mark's colour, not red.
-                            .foregroundStyle(cancelError == QueueMark.noInputText ? Theme.attentionInk : Theme.failure).accessibilityIdentifier("cancelError")
+                            .foregroundStyle(cancelError == QueueMark.noInputText ? Theme.attentionInk : Theme.failureInk).accessibilityIdentifier("cancelError")
                     }
                     if let savedAs {
                         Label("Saved “\(savedAs)”", systemImage: "bookmark.fill")
@@ -1264,7 +1300,7 @@ private struct UnreadAloudNote: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(Theme.attention)
+            .foregroundStyle(Theme.attentionInk)
             .accessibilityLabel("Couldn't read aloud. Retry")
             .accessibilityIdentifier("retryReadAloud")
         }
@@ -1480,7 +1516,7 @@ private struct PendingBubble: View {
                 if let failure = message.failure {
                     Label("Not sent: \(failure)", systemImage: "exclamationmark.circle")
                         .font(.caption)
-                        .foregroundStyle(Theme.failure)
+                        .foregroundStyle(Theme.failureInk)
                         .multilineTextAlignment(.trailing)
                     // Real buttons with a 44pt hit area; they were bare caption links about 14pt tall.
                     HStack(spacing: 8) {

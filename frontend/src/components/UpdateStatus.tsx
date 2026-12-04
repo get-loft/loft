@@ -2,11 +2,13 @@ import { useCallback, useEffect, useState } from "react";
 import { api, type UpdateStatus as Status } from "../lib/api";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
-import { restartDisabled } from "../lib/restartButton";
+import { Link } from "react-router";
+import { restartDisabled, restartHeld } from "../lib/restartButton";
 import { usePoll } from "../hooks/usePoll";
 import { useAction } from "../lib/useAction";
 import { ActionButton } from "./ActionButton";
 import { ErrorLine } from "./Callout";
+import { RunTimer } from "./RunTimer";
 
 /** Navbar light for auto-update (LOFT_AUTO_UPDATE); hidden when it's off. */
 export function UpdateStatus({ live }: { live: boolean }) {
@@ -44,6 +46,19 @@ export function UpdateStatus({ live }: { live: boolean }) {
   const view = views[s.phase];
   if (!view) return null;
   const [dot, label, title] = view;
+
+  // Sweeping or waiting for a sweep or clean, with the build on disk: the run indicator and a link to that run's log.
+  const held = restartHeld(s);
+  if (held) {
+    return (
+      <span className="flex items-center gap-1.5 font-mono text-[11px] text-fg-3" title={held.text}>
+        <span className="text-[13px] leading-none text-accent motion-safe:animate-star" aria-hidden="true">✻</span>
+        <RunTimer startedAt={held.since} />
+        <span role="status">{held.text}</span>
+        <Link to={held.log} className="text-accent hover:underline">log</Link>
+      </span>
+    );
+  }
 
   const restart = () => ask.run(async () => {
     await api.restart();

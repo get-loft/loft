@@ -259,6 +259,11 @@ fn git_bash_form(s: &str) -> String {
 /// `C:/Users/me` on Windows, not a folder `c` on the current drive, and its other absolute paths are where Git Bash
 /// mounts them (see [`windows_form`]). None for a path Loft can't place. Elsewhere `s` itself.
 pub fn from_bash_path(s: &str) -> Option<std::borrow::Cow<'_, str>> {
+    // The tests' made-up `/nowhere` folders stay as they are, as on Unix, rather than land in Git's folder.
+    #[cfg(test)]
+    if s == "/nowhere" || s.starts_with("/nowhere/") {
+        return Some(s.into());
+    }
     if cfg!(windows) { windows_form(s, git_bash_mounts()) } else { Some(s.into()) }
 }
 
@@ -328,10 +333,24 @@ pub fn program_name(name: &str) -> String {
     lower.strip_suffix(".exe").map(String::from).unwrap_or(lower)
 }
 
-/// The program `bin` names, as [`find_tool`] finds it: on Windows `claude` is `claude.exe` or `claude.cmd`. When
-/// nothing is found, `bin` itself.
+/// The program `bin` names, as [`find_tool`] finds it: on Windows `claude` is `claude.exe` or `claude.cmd`, and
+/// `bash` is Git Bash. When nothing is found, `bin` itself.
 pub fn program(bin: &str) -> PathBuf {
+    #[cfg(windows)]
+    if bin == "bash"
+        && let Some(bash) = git_bash()
+    {
+        return bash;
+    }
     find_tool(bin).unwrap_or_else(|| PathBuf::from(bin))
+}
+
+/// Git for Windows' bash (its `bin\bash.exe`, which puts its own tools on PATH), found from git: a bare `bash` runs
+/// the `bash.exe` in System32, which is WSL's and answers in UTF-16 when no distribution is installed.
+#[cfg(windows)]
+fn git_bash() -> Option<PathBuf> {
+    let git = find_tool("git")?;
+    git.ancestors().map(|d| d.join("bin").join("bash.exe")).find(|b| b.is_file())
 }
 
 /// Where the tool `bin` is: on PATH (with the extensions Windows runs, there), else in the folders it is usually

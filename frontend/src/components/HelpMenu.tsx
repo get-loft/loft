@@ -10,6 +10,8 @@ import { formatCombo, loadCombos, openShortcut } from "../lib/shortcuts";
 import { openTalk } from "../lib/talk";
 import { useOffered } from "../hooks/useOffered";
 import { Dialog } from "./Dialog";
+import { ErrorLine } from "./Callout";
+import { errorText } from "../lib/useAction";
 import { Tip } from "./HoverTip";
 
 const REPO = "https://github.com/get-loft/loft";
@@ -106,10 +108,12 @@ function CommandsDialog({ onClose }: { onClose: () => void }) {
   const id = /^\/agents\/([^/]+)/.exec(pathname)?.[1] ?? agents?.[0]?.id;
   const name = agents?.find((a) => a.id === id)?.name;
   const [list, setList] = useState<AgentCommand[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     if (!id) return;
     let stale = false;
-    api.commands(id).then((l) => !stale && setList(l)).catch(() => !stale && setList([]));
+    setError(null);
+    api.commands(id).then((l) => !stale && setList(l), (e) => !stale && setError(`Couldn't load the commands: ${errorText(e)}. Close and open them again to retry.`));
     return () => { stale = true; };
   }, [id]);
   return (
@@ -118,6 +122,8 @@ function CommandsDialog({ onClose }: { onClose: () => void }) {
       <p className="mb-3 text-[12.5px] text-fg-3">Type <kbd className="font-mono text-fg-2">/</kbd> in a chat's message box to pick one.{name && ` These are ${name}'s.`}</p>
       {!id ? (
         <p className="text-[13px] text-fg-2">Create an agent to see its commands.</p>
+      ) : error ? (
+        <ErrorLine error={error} />
       ) : !list ? (
         <div className="skeleton h-24 rounded-lg" />
       ) : (

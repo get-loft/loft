@@ -111,7 +111,7 @@ test("g then a letter opens a page; / focuses the chat box and ? opens the sheet
   assert.deepEqual(at(key("KeyG")), { type: "g" });
   assert.deepEqual(at(key("KeyA"), true), { type: "go", path: "/agents" });
   assert.deepEqual(at(key("KeyI"), true), { type: "go", path: "/issues" });
-  assert.deepEqual(at(key("KeyR"), true), { type: "go", path: "/repos" });
+  assert.deepEqual(at(key("KeyR"), true), { type: "go", path: "/projects" });
   assert.deepEqual(at(key("KeyS"), true), { type: "go", path: "/settings" });
   assert.deepEqual(at(key("KeyM"), true), { type: "go", path: "/simulator" });
   assert.equal(at(key("KeyX"), true), null, "another letter cancels");

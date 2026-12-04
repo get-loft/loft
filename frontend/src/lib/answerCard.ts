@@ -62,7 +62,7 @@ export function yesNo(q: string): boolean {
   return !!first && !OPEN_WORDS.has(first) && !normalize(sentence).startsWith("o que") && !normalize(sentence).startsWith("por que");
 }
 
-type Msg = { id: number; role: string; kind: string; content: string };
+type Msg = { id: number; role: string; kind: string; content: string; meta?: Record<string, any> | null };
 
 export type AnswerCard<M extends Msg = Msg> = { message: M; question: string; answers: string[] };
 
@@ -70,11 +70,12 @@ export type AnswerCard<M extends Msg = Msg> = { message: M; question: string; an
 const MAX_OPTIONS = 6;
 
 /** The card for the agent's latest chat message when it asks something; null while a permission, an AskUserQuestion
- * or a grill waits on the user (they have their own cards), or when the user had the last word. */
+ * or a grill waits on the user (they have their own cards), when the user had the last word, or for an `ask_user`
+ * question: its buttons are under it. */
 export function answerCard<M extends Msg>(messages: M[], waitingOnYou: boolean): AnswerCard<M> | null {
   if (waitingOnYou) return null;
   const m = messages.findLast((x) => x.kind === "text" || x.role === "user");
-  if (!m || m.role !== "assistant" || m.kind !== "text" || !asksSomething(m.content)) return null;
+  if (!m || m.role !== "assistant" || m.kind !== "text" || m.meta?.question || !asksSomething(m.content)) return null;
   const q = question(m.content);
   const options = listedOptions(m.content);
   const answers = offersAChoice(q) ? (options.length >= 2 && options.length <= MAX_OPTIONS ? options : []) : yesNo(q) ? ["Yes", "No"] : [];

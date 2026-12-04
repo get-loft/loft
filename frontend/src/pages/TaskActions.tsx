@@ -9,8 +9,10 @@ import { useAutoGrow } from "../lib/autoGrow";
 import { atQuery, insertMention, mentionedIn, mentionGroups } from "../lib/mentionPicker";
 import { issuePickerOrder, outsideWarning, projectChoices, projectsOf } from "../lib/team";
 import { MentionMenu } from "../components/MentionMenu";
+import { AgentPicker } from "../components/AgentPicker";
 import { ActionButton } from "../components/ActionButton";
-import { Toggle, WorkflowLine } from "../components/WorkflowWarnings";
+import { useCopied } from "../lib/useCopied";
+import { Disclosure, WorkflowLine } from "../components/WorkflowWarnings";
 import { Callout, ErrorLine, ResultLine } from "../components/Callout";
 import { actionsMinutes, ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, type DeliveryTone } from "../lib/deliveryState";
 import { Sticker } from "../components/Sticker";
@@ -19,6 +21,7 @@ import { useServerEvents, type ServerEvent } from "../lib/events";
 import { latestOnly } from "../lib/latest";
 import { startDeliveryLabel } from "../lib/startDelivery";
 import { useAction } from "../lib/useAction";
+import { uiGrillHold } from "../lib/uiGrill";
 
 const ACTIVE = ["in_progress", "blocked", "waiting_approval"];
 const FINISHED = ["done", "failed", "cancelled"];
@@ -243,7 +246,7 @@ export function SaidLine({ said }: { said: string | null }) {
     <div role="status" className="flex flex-wrap items-baseline gap-1.5 text-[12.5px] text-fg-2">
       <Check className="size-3 shrink-0 self-center text-good" />
       <span>{head}</span>
-      {rest && <Toggle open={open} onToggle={() => setOpen(!open)} controls={id}>More</Toggle>}
+      {rest && <Disclosure open={open} onToggle={() => setOpen(!open)} controls={id}>More</Disclosure>}
       {rest && <span id={id} hidden={!open} className="basis-full pl-[18px] text-[12px] text-fg-3 [overflow-wrap:anywhere]">{rest}</span>}
     </div>
   );
@@ -302,8 +305,10 @@ export function useDeliveryActions(t: Task, setD: (d: IssueDelivery) => void) {
   };
 }
 
-export function DeliveryButtons({ d, a }: { d: Parameters<typeof deliveryButtons>[0]; a: ReturnType<typeof useDeliveryActions> }) {
+/** `secondary`: Resume and Reopen as secondary buttons, where the row's own action isn't the section's main one (the Home's Live work). */
+export function DeliveryButtons({ d, a, secondary = false }: { d: Parameters<typeof deliveryButtons>[0]; a: ReturnType<typeof useDeliveryActions>; secondary?: boolean }) {
   const show = deliveryButtons(d);
+  const variant = secondary ? "secondary" : "primary";
   return (
     <>
       {show.pause && (
@@ -312,12 +317,12 @@ export function DeliveryButtons({ d, a }: { d: Parameters<typeof deliveryButtons
         </ActionButton>
       )}
       {show.resume && (
-        <ActionButton icon={<Play className="size-3.5" />} pending={a.pending.resume} pendingLabel="Resuming…" disabled={a.busy} onClick={a.resume}>
+        <ActionButton variant={variant} icon={<Play className="size-3.5" />} pending={a.pending.resume} pendingLabel="Resuming…" disabled={a.busy} onClick={a.resume}>
           Resume
         </ActionButton>
       )}
       {show.reopen && (
-        <ActionButton icon={<RotateCcw className="size-3.5" />} pending={a.pending.reopen} pendingLabel="Reopening…" disabled={a.busy} onClick={a.reopen} title="Build the tickets published since; the spec PR goes back to draft">
+        <ActionButton variant={variant} icon={<RotateCcw className="size-3.5" />} pending={a.pending.reopen} pendingLabel="Reopening…" disabled={a.busy} onClick={a.reopen} title="Build the tickets published since; the spec PR goes back to draft">
           Reopen delivery
         </ActionButton>
       )}
@@ -353,6 +358,8 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
       </StartedCard>
     );
   }
+  // Its UI grill (`/grill-ui #N`) still running: Start delivery waits for it.
+  const hold = uiGrillHold(d);
   return (
     <section className="rounded-2xl border border-accent/25 bg-accent/[0.05] p-4">
       <div className="flex flex-wrap items-center gap-3">
@@ -365,11 +372,16 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
           </div>
         </div>
         {!d?.cannot_start && (
-          <ActionButton icon={<Play className="size-3.5" />} pending={start.busy} pendingLabel={startDeliveryLabel(true)} onClick={() => start.run(async () => setD(await api.startIssueDelivery(t.id)))}>
+          <ActionButton icon={<Play className="size-3.5" />} pending={start.busy} pendingLabel={startDeliveryLabel(true)} disabled={!!hold} title={hold?.title} onClick={() => start.run(async () => setD(await api.startIssueDelivery(t.id)))}>
             {startDeliveryLabel(false)}
           </ActionButton>
         )}
       </div>
+      {hold && (
+        <Link to={`/agents/${hold.agent_id}`} title={hold.title} className="mt-2 inline-block text-[12.5px] text-accent hover:underline" data-ui-grill-hold>
+          {hold.label}
+        </Link>
+      )}
       <ErrorLine error={start.error} className="mt-2" />
     </section>
   );
@@ -428,7 +440,7 @@ export function TaskActions({ task: t, agents, projects = [], edit = 0 }: { task
   const busy = all.some((a) => a.busy);
   const [copyError, setCopyError] = useState<string | null>(null);
   const error = copyError ?? all.map((a) => a.error).find(Boolean) ?? null;
-  const [copied, setCopied] = useState(false);
+  const [copied, copy] = useCopied();
   const active = ACTIVE.includes(t.status);
   const spec = isSpec(t);
   const finished = FINISHED.includes(t.status);
@@ -447,9 +459,7 @@ export function TaskActions({ task: t, agents, projects = [], edit = 0 }: { task
 
   const copyLink = async () => {
     try {
-      await navigator.clipboard.writeText(`${window.location.origin}/issues/${t.id}`);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      await copy(`${window.location.origin}/issues/${t.id}`);
     } catch {
       setCopyError("Couldn't copy the link.");
     }
@@ -737,10 +747,7 @@ export function CommentBox({ task: t, agent: onIt, agents }: { task: Task; agent
         />
         <div className="flex flex-wrap items-center gap-3">
           {!onIt && (
-            <select value={picked} onChange={(e) => setPicked(e.target.value)} className="chip bg-ink-850 text-[11px]" aria-label="Agent to send it to">
-              <option value="">Nobody: keep it as a note</option>
-              {issuePickerOrder(agents, t.project).map((a) => <option key={a.id} value={a.id}>Send to {a.name}</option>)}
-            </select>
+            <AgentPicker agents={agents} project={t.project} value={agent} onChange={(a) => setPicked(a?.id ?? "")} />
           )}
           {onIt && (
             <label className="flex items-center gap-1.5 font-mono text-[11px] text-fg-2">

@@ -18,6 +18,7 @@ import { NewAgentDialog } from "./NewAgentDialog";
 import { statusOf } from "./Status";
 import { saveLastAgent, selectedAgent } from "../../lib/lastAgent";
 import { saveRecent } from "../../lib/shortcuts";
+import { interviewOpen } from "../../lib/interview";
 import { Tip } from "../../components/HoverTip";
 import { groupUnread, shouldMarkRead, showsUnreadDot } from "../../lib/unread";
 
@@ -37,8 +38,8 @@ const onVisibilityChange = (cb: () => void) => {
 export default function AgentsPage() {
   const { id: routeId } = useParams();
   const navigate = useNavigate();
-  // `/agents/:id/interview`: the open interview full screen, in place of the chat.
-  const interview = useLocation().pathname.endsWith("/interview");
+  // `?interview=1`: the open interview in a modal over the chat, which stays mounted behind it.
+  const interview = interviewOpen(useLocation().search);
   const { items: agents, failed: agentsFailed } = useAgents();
   const [messages, setMessages] = useState<Message[]>([]);
   const permList = usePermissions().items;
@@ -301,8 +302,6 @@ export default function AgentsPage() {
           <p className="p-6 text-[12.5px] text-bad">Couldn't load agents: {agentsFailed}</p>
         ) : agents && agents.length === 0 ? (
           <Empty onCreate={() => setCreating(true)} />
-        ) : selected && interview ? (
-          <InterviewView agent={selected} session={grill} />
         ) : selected ? (
           <Chat
             agent={selected}
@@ -313,22 +312,31 @@ export default function AgentsPage() {
             prs={prs}
             grill={grill}
             headerActions={
-              <Tip name={inspectorOpen ? "Hide agent settings" : "Show agent settings"}>
-                <button
-                  className="btn-ghost"
-                  onClick={toggleInspector}
-                  aria-expanded={inspectorOpen}
-                  aria-controls="inspector"
-                  aria-label={inspectorOpen ? "Hide agent settings" : "Show agent settings"}
-                >
-                  {inspectorOpen ? <PanelRightClose className="size-3.5" /> : <PanelRightOpen className="size-3.5" />}
-                </button>
-              </Tip>
+              <>
+                {/* A phone has no roster, and with it no New agent: it lives here instead. */}
+                <Tip name="New agent" className="md:hidden">
+                  <button className="btn-primary hit-44 size-8 justify-center p-0" onClick={() => setCreating(true)} aria-label="New agent">
+                    <Plus className="size-4" />
+                  </button>
+                </Tip>
+                <Tip name={inspectorOpen ? "Hide agent settings" : "Show agent settings"}>
+                  <button
+                    className="btn-ghost hit-44"
+                    onClick={toggleInspector}
+                    aria-expanded={inspectorOpen}
+                    aria-controls="inspector"
+                    aria-label={inspectorOpen ? "Hide agent settings" : "Show agent settings"}
+                  >
+                    {inspectorOpen ? <PanelRightClose className="size-3.5" /> : <PanelRightOpen className="size-3.5" />}
+                  </button>
+                </Tip>
+              </>
             }
           />
         ) : (
           <div className="skeleton m-6 h-40 rounded-2xl" />
         )}
+        {selected && interview && <InterviewView agent={selected} session={grill} />}
       </section>
 
       {/* inspector; below xl a drawer over the chat, closed by the backdrop or Esc */}
