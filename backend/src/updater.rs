@@ -1041,11 +1041,23 @@ mod tests {
     /// process, as `kill <pid>` does) `signal` once Loft is up, and returns its exit code. Fails unless Loft, and
     /// dev.sh's Vite, are gone by then. Loft up means the scripts' traps are set: they set them before starting it.
     /// The signal may still land the moment Loft starts, before the script waits on it, as a real one can.
+    /// The script starts with SIGINT and SIGTERM at their defaults, as from a terminal: a test run started as a
+    /// background job (`cargo test &`) ignores SIGINT, and bash can't trap a signal it started out ignoring.
     #[cfg(unix)]
     fn stopped(name: &str, signal: i32) -> Option<i32> {
+        use std::os::unix::process::CommandExt;
         let dir = crate::testdir::TempDir::new("stopped");
         let path = fakes(&dir, 0, &format!("echo $$ > '{}/loft-pid'\nexec sleep 30", dir.display()));
-        let mut child = script(&dir, &path, name, &[]).spawn().unwrap();
+        let mut cmd = script(&dir, &path, name, &[]);
+        // Only async-signal-safe calls between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
         let pid = |file: &str| read(dir.join(file)).trim().parse::<i32>().unwrap_or(0);
         let started = soon(|| pid("loft-pid") > 0 && (name != "dev.sh" || pid("vite") > 0));
         unsafe { libc::kill(child.id() as i32, signal) };
