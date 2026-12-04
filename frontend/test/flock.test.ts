@@ -1,6 +1,24 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { apart, FLOCK_MAX, flockCast, flockSize, flockSpots, flockTip, onStalled, ticketOf, type Spot } from "../src/lib/flock.ts";
+import {
+  apart,
+  atRest,
+  BOUNCE,
+  FLOCK_MAX,
+  flockCast,
+  flockSize,
+  flockSpots,
+  flockTip,
+  kick,
+  onStalled,
+  scrollSpeed,
+  scrollTilt,
+  settle,
+  swayRoll,
+  ticketOf,
+  type Bounce,
+  type Spot,
+} from "../src/lib/flock.ts";
 
 const ticket = (number: number, state: string, agent_id: string | null) => ({ number, title: `T${number}`, state, skipped: "", agent_id });
 
@@ -125,4 +143,84 @@ test("an agent on a Stalled Delivery is marked", () => {
   assert.equal(onStalled("lead", ds), true);
   assert.equal(onStalled("qa", ds), false);
   assert.equal(onStalled("dev", [{ ...ds[0], state: "running" }]), false);
+});
+
+/** Runs a bounce for `seconds` at 60 frames a second in a box `height` pixels tall; returns its largest |y| on the way. */
+const run = (b: Bounce, seconds: number, height = 320) => {
+  let most = 0;
+  for (let i = 0; i < seconds * 60; i++) {
+    settle(b, 1 / 60, height);
+    most = Math.max(most, Math.abs(b.y));
+  }
+  return most;
+};
+
+test("a scroll step kicks the stickers along with the page, the near ones more, and they settle back", () => {
+  const near = atRest();
+  const far = atRest();
+  // One wheel notch.
+  kick(near, 100, 1, 0.7);
+  kick(far, 100, 0, 0.7);
+  assert.ok(near.vy > 0 && far.vy > 0, "scrolling down moves them up, with the content");
+  assert.ok(near.vy > far.vy * 2);
+  const nearMost = run(near, 0.5);
+  const farMost = run(far, 0.5);
+  assert.ok(nearMost > 20, `a near sticker moves visibly (${nearMost.toFixed(1)} px)`);
+  assert.ok(nearMost > farMost);
+  run(near, 4);
+  run(far, 4);
+  for (const b of [near, far]) assert.ok(Math.abs(b.x) < 0.5 && Math.abs(b.y) < 0.5 && Math.abs(b.vy) < 0.1, "back on its spot");
+  // Scrolling up kicks them down.
+  const up = atRest();
+  kick(up, -40, 1, 0.7);
+  assert.ok(up.vy < 0);
+});
+
+test("each sticker sways sideways its own way", () => {
+  const a = atRest();
+  const b = atRest();
+  kick(a, 40, 1, 0.5);
+  kick(b, 40, 1, 4);
+  assert.ok(a.vx > 0 && b.vx < 0);
+});
+
+test("a fast or long scroll keeps the stickers near and they all settle", () => {
+  for (const near of [0, 0.5, 1]) {
+    const b = atRest();
+    let most = 0;
+    // Two seconds of flicks of 400 px a frame, then a jump of 5000.
+    for (let i = 0; i < 120; i++) {
+      kick(b, 400, near, 1.3);
+      settle(b, 1 / 60, 320);
+      most = Math.max(most, Math.abs(b.x), Math.abs(b.y));
+    }
+    kick(b, 5000, near, 1.3);
+    most = Math.max(most, run(b, 0.5));
+    assert.ok(most <= BOUNCE.reach * 320 + 1e-9, `strays at most a quarter of the box (${most.toFixed(1)} px)`);
+    run(b, 5);
+    assert.ok(Math.abs(b.y) < 0.5 && Math.abs(b.x) < 0.5, "settles back");
+  }
+});
+
+test("the sway and the scroll tilt stay small", () => {
+  const b = atRest();
+  for (let i = 0; i < 60; i++) kick(b, 1000, 1, 1.5);
+  assert.ok(Math.abs(swayRoll(b)) <= BOUNCE.roll);
+  assert.equal(Math.abs(scrollTilt(1e6)), BOUNCE.tilt);
+  assert.ok(scrollTilt(50) < 0 && scrollTilt(-50) > 0);
+  assert.ok(swayRoll(atRest()) === 0);
+  // The scroll's speed fades once it stops.
+  let speed = 300;
+  for (let i = 0; i < 120; i++) speed = scrollSpeed(speed, 1 / 60);
+  assert.ok(Math.abs(scrollTilt(speed)) < 0.001);
+});
+
+test("a slow frame bounces like the frames it stands for", () => {
+  const one = atRest();
+  const three = atRest();
+  kick(one, 60, 1, 0);
+  kick(three, 60, 1, 0);
+  for (let i = 0; i < 30; i++) settle(one, 1 / 60, 320);
+  for (let i = 0; i < 10; i++) settle(three, 3 / 60, 320);
+  assert.ok(Math.abs(one.y - three.y) < 3, `${one.y.toFixed(2)} vs ${three.y.toFixed(2)}`);
 });

@@ -161,6 +161,64 @@ export function flockSpots(fliers: Flier[], phone: boolean, aspect: number, titl
   });
 }
 
+/** A sticker's bounce away from its spot as the page scrolls, in pixels of the box with y up (as in the scene), and its
+ *  velocity in pixels per 1/60 s. */
+export type Bounce = { x: number; y: number; vx: number; vy: number };
+
+/** The scroll reaction, as in the approved mockup (per 1/60 s): each scrolled pixel kicks a near sticker up by 0.06 px
+ *  per frame and sways it sideways by up to 0.02; a spring of 0.012 pulls it back and 10% of its speed goes each frame.
+ *  The rest are limits, so a fast or long scroll neither throws a sticker far nor distorts it. */
+export const BOUNCE = {
+  kick: 0.06,
+  sway: 0.02,
+  spring: 0.012,
+  damping: 0.9,
+  /** The largest scroll step that counts, in pixels: a jump (a tab switch, a resize) kicks like a quick flick. */
+  step: 120,
+  /** The farthest a sticker strays, as a share of the box's height, and its top speed. */
+  reach: 0.25,
+  speed: 30,
+  /** The sway's and the scroll tilt's largest angles, in radians. */
+  roll: 0.15,
+  tilt: 0.2,
+};
+
+export const atRest = (): Bounce => ({ x: 0, y: 0, vx: 0, vy: 0 });
+
+const clampTo = (v: number, max: number) => Math.max(-max, Math.min(max, v));
+
+/** A scroll step's kick: up when the page scrolls down (with the content), stronger the nearer the sticker (`near`, 0
+ *  far to 1 near), with a sideways sway of its own (`phase`). */
+export function kick(b: Bounce, delta: number, near: number, phase: number): void {
+  const d = clampTo(delta, BOUNCE.step);
+  b.vy = clampTo(b.vy + d * BOUNCE.kick * (0.25 + 0.75 * near), BOUNCE.speed);
+  b.vx = clampTo(b.vx + Math.sin(phase) * d * BOUNCE.sway, BOUNCE.speed);
+}
+
+/** The bounce `dt` seconds later: the spring pulls it back to its spot, and it never strays past `BOUNCE.reach` of the
+ *  box's `height`. */
+export function settle(b: Bounce, dt: number, height: number): void {
+  const f = Math.min(3, Math.max(0, dt * 60));
+  const keep = BOUNCE.damping ** f;
+  const reach = BOUNCE.reach * height;
+  b.vx = (b.vx - b.x * BOUNCE.spring * f) * keep;
+  b.vy = (b.vy - b.y * BOUNCE.spring * f) * keep;
+  b.x = clampTo(b.x + b.vx * f, reach);
+  b.y = clampTo(b.y + b.vy * f, reach);
+  // At the limit, the speed that pushes it further is gone.
+  if (Math.abs(b.x) === reach && b.x * b.vx > 0) b.vx = 0;
+  if (Math.abs(b.y) === reach && b.y * b.vy > 0) b.vy = 0;
+}
+
+/** The sway's roll for a sticker's sideways speed, in radians, within `BOUNCE.roll`. */
+export const swayRoll = (b: Bounce) => -clampTo(b.vx * 0.02, BOUNCE.roll);
+
+/** The page's scroll speed, as the flock feels it: each step adds its pixels, and 10% goes each 1/60 s. */
+export const scrollSpeed = (speed: number, dt: number) => speed * BOUNCE.damping ** Math.min(3, Math.max(0, dt * 60));
+
+/** The forward tilt for the page's scroll speed, in radians, within `BOUNCE.tilt`. */
+export const scrollTilt = (speed: number) => -clampTo(speed * 0.003, BOUNCE.tilt);
+
 /** What the flock needs of each Delivery: whether it's Stalled, and which agent is on which ticket. */
 type Work = Pick<DeliverySummary, "state" | "agent_id" | "tickets">;
 

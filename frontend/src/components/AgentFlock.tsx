@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { stickerSvg } from "./Sticker";
-import { flockSpots } from "../lib/flock";
+import { atRest, flockSpots, kick, scrollSpeed, scrollTilt, settle, swayRoll, type Bounce } from "../lib/flock";
 
 /** One sticker of the flock. `dot`: the working dot's colour token (`accent`, or `bad` when Stalled); none when idle. */
 export type FlockAgent = { id: string; svg: string; lead: boolean; working: boolean; dot: "accent" | "bad" | null; tip: string };
@@ -58,6 +58,9 @@ type Sprite = {
   push: THREE.Vector2;
   tilt: THREE.Vector2;
   scale: number;
+  /** Its bounce away from its spot as the page scrolls, and its forward tilt for the scroll's speed. */
+  bounce: Bounce;
+  lean: number;
 };
 
 /** What changes an agent's texture: its art, its dot and the lead's ring. */
@@ -66,8 +69,8 @@ const lookOf = (a: FlockAgent) => `${a.dot}:${a.lead}:${a.svg}`;
 /**
  * The Home's agent flock: each agent's sticker on a plane at its own depth in a three.js scene. Stickers drift; the
  * cursor pushes them gently and they tilt toward it; the one under the cursor holds still, grows to 108% and shows its
- * tooltip; a click opens its chat. Scrolling `scroller` moves them with depth parallax. Under reduced motion nothing
- * moves. Without WebGL it draws nothing.
+ * tooltip; a click opens its chat. Scrolling `scroller` kicks each one along (the near ones more), swaying and tilting
+ * it, and a spring settles it back on its spot. Under reduced motion nothing moves. Without WebGL it draws nothing.
  *
  * The renderer and scene are made once per mount. A change of agents redraws only the textures whose look changed and
  * re-places the stickers; a tooltip's text is read when it shows.
@@ -96,7 +99,8 @@ export default function AgentFlock({
   phoneRef.current = phone;
   const titleRef = useRef(title);
   titleRef.current = title;
-  const scrollRef = useRef(0);
+  /** The mounted scene's reaction to a scroll step of `delta` pixels (down positive). Null without WebGL. */
+  const kickRef = useRef<((delta: number) => void) | null>(null);
   /** The mounted scene's update: matches its stickers to `agentsRef`, `phoneRef` and `titleRef`. Null without WebGL. */
   const sync = useRef<(() => void) | null>(null);
   const key = agents.map((a) => `${a.id}:${a.working}:${a.dot}:${a.lead}:${a.svg.length}`).join("|");
@@ -210,19 +214,28 @@ export default function AgentFlock({
     canvas.addEventListener("pointerleave", onLeave);
     canvas.addEventListener("click", onClick);
 
+    // The page's scroll speed, for the stickers' forward tilt.
+    let speed = 0;
     const ease = (from: number, to: number, k: number) => from + (to - from) * k;
     let last = performance.now();
     const draw = (now: number) => {
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
-      const scroll = scrollRef.current;
+      speed = scrollSpeed(speed, dt);
       for (const s of sprites) {
         const m = s.mesh;
-        if (!calm && s !== hovered) s.t += dt;
+        // The one under the cursor holds still: its clock and its bounce stop.
+        if (!calm && s !== hovered) {
+          s.t += dt;
+          settle(s.bounce, dt, height);
+          s.lean = scrollTilt(speed);
+        }
         const driftX = calm ? 0 : Math.sin(s.t * 0.35 + s.phase) * 0.12 * s.side;
         const driftY = calm ? 0 : Math.cos(s.t * 0.28 + s.phase * 1.3) * 0.1 * s.side;
-        // Nearer stickers move more as the page scrolls: world units per pixel at their depth, scaled by nearness.
-        const parallax = calm ? 0 : (scroll * (2 * halfH(s.z)) / Math.max(1, height)) * (0.15 + 0.35 * s.near);
+        // The bounce is in the box's pixels: world units per pixel at the sticker's depth.
+        const perPx = (2 * halfH(s.z)) / Math.max(1, height);
+        const bounceX = calm ? 0 : s.bounce.x * perPx;
+        const bounceY = calm ? 0 : s.bounce.y * perPx;
         let pushX = 0;
         let pushY = 0;
         let tiltX = 0;
@@ -231,8 +244,8 @@ export default function AgentFlock({
           const h = halfH(s.z);
           const cx = pointer.x * h * camera.aspect;
           const cy = pointer.y * h;
-          const dx = s.x + driftX - cx;
-          const dy = s.y + driftY + parallax - cy;
+          const dx = s.x + driftX + bounceX - cx;
+          const dy = s.y + driftY + bounceY - cy;
           const d = Math.hypot(dx, dy);
           const reach = s.side * 1.8;
           if (s !== hovered && d < reach && d > 0) {
@@ -248,8 +261,11 @@ export default function AgentFlock({
         s.push.set(ease(s.push.x, pushX, 0.08), ease(s.push.y, pushY, 0.08));
         s.tilt.set(ease(s.tilt.x, tiltX, 0.08), ease(s.tilt.y, tiltY, 0.08));
         s.scale = calm ? 1 : ease(s.scale, s === hovered ? 1.08 : 1, 0.15);
-        m.position.set(s.x + driftX + s.push.x, s.y + driftY + parallax + s.push.y, s.z);
-        m.rotation.set(s.tilt.x, s.tilt.y, calm ? 0 : Math.sin(s.t * 0.25 + s.phase) * 0.05);
+        m.position.set(s.x + driftX + bounceX + s.push.x, s.y + driftY + bounceY + s.push.y, s.z);
+        // The scroll's tilt and sway add to the cursor's, still small enough that the sticker never distorts.
+        const lean = calm ? 0 : s.lean;
+        const roll = calm ? 0 : Math.sin(s.t * 0.25 + s.phase) * 0.05 + swayRoll(s.bounce);
+        m.rotation.set(Math.max(-0.3, Math.min(0.3, s.tilt.x + lean)), s.tilt.y, roll);
         m.scale.setScalar(s.side * s.scale);
       }
       renderer.render(scene, camera);
@@ -274,6 +290,13 @@ export default function AgentFlock({
       arrange();
       if (calm) draw(performance.now());
       else wake();
+    };
+    // A scroll step kicks the stickers (not the one under the cursor) and wakes the loop; off screen it's ignored.
+    kickRef.current = (delta) => {
+      if (calm || !visible || document.hidden) return;
+      speed += delta;
+      for (const s of sprites) if (s !== hovered) kick(s.bounce, delta, s.near, s.phase);
+      wake();
     };
     const seen = new IntersectionObserver(([e]) => {
       visible = e.isIntersecting;
@@ -325,7 +348,7 @@ export default function AgentFlock({
               const material = new THREE.MeshBasicMaterial({ map: t, transparent: true, opacity: a.working ? 1 : 0.45, depthWrite: false });
               const mesh = new THREE.Mesh(geometry, material);
               scene.add(mesh);
-              byId.set(a.id, { id: a.id, look, mesh, x: 0, y: 0, z: 0, side: 1, near: 0, phase: made++ * 1.7, t: 0, push: new THREE.Vector2(), tilt: new THREE.Vector2(), scale: 1 });
+              byId.set(a.id, { id: a.id, look, mesh, x: 0, y: 0, z: 0, side: 1, near: 0, phase: made++ * 1.7, t: 0, push: new THREE.Vector2(), tilt: new THREE.Vector2(), scale: 1, bounce: atRest(), lean: 0 });
             }
             refresh();
           });
@@ -339,6 +362,7 @@ export default function AgentFlock({
     return () => {
       disposed = true;
       sync.current = null;
+      kickRef.current = null;
       cancelAnimationFrame(frame);
       seen.disconnect();
       sized.disconnect();
@@ -357,10 +381,12 @@ export default function AgentFlock({
   useEffect(() => sync.current?.(), [key, phone, title[0], title[1]]);
 
   useEffect(() => {
-    scrollRef.current = scroller?.scrollTop ?? 0;
     if (!scroller) return;
+    let top = scroller.scrollTop;
     const onScroll = () => {
-      scrollRef.current = scroller.scrollTop;
+      const delta = scroller.scrollTop - top;
+      top = scroller.scrollTop;
+      kickRef.current?.(delta);
     };
     scroller.addEventListener("scroll", onScroll, { passive: true });
     return () => scroller.removeEventListener("scroll", onScroll);
