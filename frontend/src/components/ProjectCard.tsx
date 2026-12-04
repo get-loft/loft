@@ -39,7 +39,7 @@ export function ProjectCard({ repo: r, gh, index }: { repo: Repo; gh?: GithubInf
   return (
     <Link
       to={projectHref(r.name)}
-      className="panel group flex animate-rise flex-col p-5 text-left transition hover:border-white/15 hover:bg-ink-850"
+      className="panel group flex animate-rise flex-col p-5 text-left transition hover:border-white/15 hover:bg-ink-800"
       style={{ animationDelay: `${Math.min(index, 12) * 35}ms` }}
     >
       <div className="flex items-start justify-between gap-3">

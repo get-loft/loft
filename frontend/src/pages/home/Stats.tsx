@@ -68,7 +68,7 @@ function KpiTile({ kpi, index, starts, last }: { kpi: Kpi; index: number; starts
   const shown = useCountUp(missing ? null : kpi.value, kpi.key !== "cost");
   const why = kpi.gap?.errors.join("\n");
   return (
-    <div className={cx("min-w-0 bg-ink-900 px-5 py-4", last && LAST)}>
+    <div className={cx("min-w-0 bg-ink-850 px-5 py-4", last && LAST)}>
       <div className="eyebrow">{kpi.label}</div>
       {missing ? (
         <>
@@ -99,7 +99,7 @@ function KpiTile({ kpi, index, starts, last }: { kpi: Kpi; index: number; starts
 
 function TileSkeleton({ last }: { last: boolean }) {
   return (
-    <div className={cx("bg-ink-900 px-5 py-4", last && LAST)}>
+    <div className={cx("bg-ink-850 px-5 py-4", last && LAST)}>
       <div className="skeleton h-3 w-20 rounded-lg" />
       <div className="skeleton mt-2 h-10 w-16 rounded-lg" />
       <div className="skeleton mt-1.5 h-3 w-24 rounded-lg" />

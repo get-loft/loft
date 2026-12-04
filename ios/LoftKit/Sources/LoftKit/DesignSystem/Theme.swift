@@ -14,12 +14,13 @@ public enum Theme {
     /// Text and icons on an accent fill: near-black on the lime, white on the deeper green.
     public static let onAccent = dynamic(light: .white, dark: PlatformColor(red: 0.03, green: 0.04, blue: 0.04, alpha: 1))
     #if os(macOS)
-    /// The Mac app takes the web's state colours (`good`, `warn`, `bad`); the iPhone keeps its own.
+    /// The Mac app takes the web's state colours (`good`, `warn`, `bad`); the iPhone keeps its own amber and red,
+    /// and shares the web's mint `good`, so it never reads as the lime accent.
     public static let working = WebTheme.good
     public static let attention = WebTheme.warn
     public static let failure = WebTheme.bad
     #else
-    public static let working = Color(red: 0.30, green: 0.82, blue: 0.52)
+    public static let working = Color(red: 0x5F / 255, green: 0xD4 / 255, blue: 0xB8 / 255)
     public static let attention = Color(red: 1.00, green: 0.72, blue: 0.25)
     public static let failure = Color(red: 1.00, green: 0.42, blue: 0.40)
     #endif

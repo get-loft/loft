@@ -23,7 +23,7 @@ colors:
   seq-2: "#4f6a26"
   seq-3: "#86b33a"
   seq-4: "#c8f26d"
-  good: "#7fd99a"
+  good: "#5fd4b8"
   warn: "#f2c46d"
   bad: "#f27d6d"
   info: "#8cb8ff"
@@ -104,7 +104,7 @@ spacing:
   page-max: 1600px
 components:
   panel:
-    backgroundColor: "{colors.ink-900}"
+    backgroundColor: "{colors.ink-850}"
     borderColor: "{colors.line}"
     rounded: "{rounded.2xl}"
     padding: "{spacing.xl}"
@@ -158,7 +158,7 @@ components:
     rounded: "{rounded.full}"
     padding: 6px 12px
   stat-tile:
-    backgroundColor: "{colors.ink-900}"
+    backgroundColor: "{colors.ink-850}"
     typography: "{typography.stat}"
     padding: 16px 20px
   meter:
@@ -196,9 +196,11 @@ here first.
 
 ## Colors
 
-- Surfaces step up from `{colors.ink-950}` (page) to `{colors.ink-900}` (panels),
-  `{colors.ink-850}` (inputs, the composer) and `{colors.ink-800}` / `{colors.ink-700}` (buttons,
-  raised rows, hover). `{colors.ink-600}` is the scrollbar.
+- Surfaces step up from `{colors.ink-950}` (page) to `{colors.ink-850}` (panels, cards, stat
+  tiles, inputs, the composer) and `{colors.ink-800}` / `{colors.ink-700}` (buttons, raised rows,
+  hover: a card on a panel surface hovers to `{colors.ink-800}`). `{colors.ink-900}` is the
+  recessed track of segmented controls inside panels. Inputs on a panel stand out by their
+  `{colors.line-strong}` border. `{colors.ink-600}` is the scrollbar.
 - Borders are white at low alpha: `{colors.line}` by default, `{colors.line-strong}` for
   controls and inputs.
 - Text has three levels: `{colors.fg}` for content, `{colors.fg-2}` for secondary text,
@@ -208,6 +210,9 @@ here first.
 - Status colours are reserved and always paired with an icon or a word:
   `{colors.good}` done or clean, `{colors.warn}` waiting on someone, `{colors.bad}` stalled,
   failed or blocked, `{colors.info}` informational, `{colors.merged}` merged.
+- Status green (`{colors.good}`) is a cool mint so it never reads as the lime accent.
+- Project cards' 26-week sparklines use `{colors.seq-2}`, with the current week in
+  `{colors.seq-3}`.
 - Charts: one series uses the `seq` ramp (`{colors.seq-1}` to `{colors.seq-4}`); two series
   use `{colors.series-user}` and `{colors.series-auto}`. Three or more (projects, agents) use
   `{colors.chart-1}` to `{colors.chart-5}` in that fixed order, and the sixth and later fold into
@@ -245,9 +250,10 @@ The Home's top band (greeting and the panels under it) sits on a hairline grid t
 downward and a soft lime glow, with a hint of `{colors.info}`, in the top-right corner; panels
 there are slightly translucent with a light backdrop blur. Only the Home uses this backdrop.
 On its right half, the team's agent stickers float in a three.js scene (the agent flock): each
-sticker is a high-resolution texture on a plane at its own depth. Working agents are larger,
-with a `{colors.accent}` dot (`{colors.bad}` when Stalled). Idle agents are smaller and at 45%
-opacity. The cursor pushes them gently and they tilt slightly toward it; scrolling the page
+sticker is a high-resolution texture on a plane at its own depth. The flock fills the space the title leaves
+free, inset about 10% toward its centre (same layout, same sticker sizes). Working agents are
+larger, with a `{colors.accent}` dot (`{colors.bad}` when Stalled). Idle agents are smaller, in
+their own colours, at 35% opacity. The cursor pushes them gently and they tilt slightly toward it; scrolling the page
 kicks them along, the nearer ones more, swaying and tilting, and they spring back to their
 places.
 
@@ -277,6 +283,8 @@ skeletons and small boxes.
   Delivery's progress bar carries a slow light sweep; a Stalled dot pulses.
 - Hover: rows get a 2.5% white fill and an accent title; avatars tilt like stickers; a tab's
   active pill slides between tabs.
+- The Home's two glows (lime and the hint of `{colors.info}`) drift slowly on a ~60s loop,
+  moving and scaling a little with CSS transforms, at the same intensity.
 - The agent flock drifts slowly. Its tilt follows the cursor smoothly and stays small, so the
   stickers never distort. The sticker under the cursor holds still and grows to 108%.
 - Scrolling kicks the flock along with a spring: the scroll's tilt and sway stay small, a fast
