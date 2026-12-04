@@ -247,8 +247,9 @@ there are slightly translucent with a light backdrop blur. Only the Home uses th
 On its right half, the team's agent stickers float in a three.js scene (the agent flock): each
 sticker is a high-resolution texture on a plane at its own depth. Working agents are larger,
 with a `{colors.accent}` dot (`{colors.bad}` when Stalled). Idle agents are smaller and at 45%
-opacity. The cursor pushes them gently and they tilt slightly toward it; scrolling moves them
-with depth parallax.
+opacity. The cursor pushes them gently and they tilt slightly toward it; scrolling the page
+kicks them along, the nearer ones more, swaying and tilting, and they spring back to their
+places.
 
 ## Shapes
 
@@ -278,6 +279,9 @@ skeletons and small boxes.
   active pill slides between tabs.
 - The agent flock drifts slowly. Its tilt follows the cursor smoothly and stays small, so the
   stickers never distort. The sticker under the cursor holds still and grows to 108%.
+- Scrolling kicks the flock along with a spring: the scroll's tilt and sway stay small, a fast
+  or long scroll never throws a sticker away, and the stickers settle back on their spots
+  once the scroll stops.
 - Under `prefers-reduced-motion`, nothing animates: every element renders in its final state,
   the flock included.
 
