@@ -11,3 +11,8 @@ export function heldRestart(what: NonNullable<UpdateStatus["before_restart"]>["w
   const text = { sweeping: "Sweeping workspaces before the restart", sweep: "Waiting for a sweep before the restart", clean: "Waiting for a clean before the restart" }[what];
   return { text, log: `/settings?log=${what === "clean" ? "clean" : "sweep"}#workspaces` };
 }
+
+/** The wait to show in the navbar, in any phase: after a normal update it is still `updating` while the restart waits. */
+export function restartHeld(s: Pick<UpdateStatus, "before_restart">): { text: string; log: string; since: string } | null {
+  return s.before_restart ? { ...heldRestart(s.before_restart.what), since: s.before_restart.since } : null;
+}

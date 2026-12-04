@@ -3,7 +3,7 @@ import { api, type UpdateStatus as Status } from "../lib/api";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
 import { Link } from "react-router";
-import { heldRestart, restartDisabled } from "../lib/restartButton";
+import { restartDisabled, restartHeld } from "../lib/restartButton";
 import { usePoll } from "../hooks/usePoll";
 import { useAction } from "../lib/useAction";
 import { ActionButton } from "./ActionButton";
@@ -48,12 +48,12 @@ export function UpdateStatus({ live }: { live: boolean }) {
   const [dot, label, title] = view;
 
   // Sweeping or waiting for a sweep or clean, with the build on disk: the run indicator and a link to that run's log.
-  if (s.phase === "restart" && s.before_restart) {
-    const held = heldRestart(s.before_restart.what);
+  const held = restartHeld(s);
+  if (held) {
     return (
       <span className="flex items-center gap-1.5 font-mono text-[11px] text-fg-3" title={held.text}>
         <span className="text-[13px] leading-none text-accent motion-safe:animate-star" aria-hidden="true">✻</span>
-        <RunTimer startedAt={s.before_restart.since} />
+        <RunTimer startedAt={held.since} />
         <span role="status">{held.text}</span>
         <Link to={held.log} className="text-accent hover:underline">log</Link>
       </span>
