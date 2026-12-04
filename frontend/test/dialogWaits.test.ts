@@ -188,3 +188,26 @@ test("Chat commands says when the commands didn't load, instead of an empty list
   assert.equal(dialog().querySelectorAll(".skeleton").length, 0);
   document.body.innerHTML = "";
 });
+
+test("the Issues page shows skeleton cards while the issues load, the error with Try again when they fail (#928)", async () => {
+  const { default: TasksPage } = await fresh("/src/pages/Tasks.tsx");
+  const req = held();
+  issues = req.p;
+  const div = render(h(TasksPage as any));
+  await settle();
+  const busy = div.querySelector('[aria-busy="true"][aria-label="Loading the issues"]');
+  assert.ok(busy, "a busy board");
+  assert.ok(busy!.querySelectorAll(".skeleton").length > 5, "skeleton cards");
+  assert.doesNotMatch(div.textContent!, /Loading…/);
+  await req.answer(fail(500, "issues are down"));
+  await settle();
+  assert.equal(div.querySelectorAll('[aria-label="Loading the issues"]').length, 0);
+  assert.match(div.textContent!, /Couldn't load the issues: issues are down/);
+  issues = new Response(JSON.stringify([TASK]));
+  await click([...div.querySelectorAll("button")].find((b) => b.textContent === "Try again")!);
+  await settle();
+  assert.doesNotMatch(div.textContent!, /Couldn't load the issues/);
+  assert.match(div.textContent!, /Dialogs show work/);
+  issues = new Response("[]");
+  document.body.innerHTML = "";
+});

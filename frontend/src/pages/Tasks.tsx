@@ -6,7 +6,7 @@ import { ArrowLeft, ChevronRight, CircleCheck, CircleDot, ExternalLink, MessageS
 import { api, type MirrorSync, type Agent, type Task, type TaskComment } from "../lib/api";
 import { parseFilters, resolveFrom, withFilters, type IssueFilters } from "../lib/issueFilters";
 import { useServerEvents, type ServerEvent } from "../lib/events";
-import { useAgents, useRepos, useTasks } from "../hooks/lists";
+import { tasksList, useAgents, useRepos, useTasks } from "../hooks/lists";
 import { linkMentions, MENTION_TITLE } from "../lib/mentionPicker";
 import { cx } from "../lib/format";
 import { fmtDate, fmtDateTime, relTime } from "../lib/time";
@@ -196,7 +196,7 @@ export default function TasksPage() {
     <div className="flex h-full flex-col overflow-hidden">
       {header}
       <div className="min-h-0 flex-1 overflow-hidden">
-        {tasks === null ? <div className="p-6 font-mono text-[12px] text-fg-3">Loading…</div> : (
+        {tasks === null ? <BoardWaiting failed={tasksFailed} /> : (
           <BoardPage kept={kept} issues={issues} tasks={tasks} deliveries={deliveries} loaded={deliveriesLoaded} agentById={agentById} params={params} setParams={(n) => setParams(n)} openSpec={(id) => openOnBoard(id)} openTicket={(id) => openOnBoard(id)} />
         )}
       </div>
@@ -389,6 +389,32 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
           <CommentBox task={t} agent={agent} agents={agents} />
         </div>
       </section>
+    </div>
+  );
+}
+
+/** The board with no issues yet: columns of skeleton cards shaped like the board's while the list loads, its error with Try again when it failed. */
+function BoardWaiting({ failed }: { failed: string | null }) {
+  if (failed)
+    return (
+      <div className="flex flex-wrap items-center gap-3 px-4 py-4">
+        <ErrorLine error={`Couldn't load the issues: ${failed}`} className="min-w-0 flex-1" />
+        <button type="button" className="btn text-[12.5px]" onClick={() => tasksList.reload()}>Try again</button>
+      </div>
+    );
+  return (
+    <div className="grid h-full grid-cols-5 gap-3 overflow-hidden px-4 pb-4 pt-3 max-xl:grid-cols-2 max-md:flex max-md:flex-col" aria-busy="true" aria-label="Loading the issues">
+      {[3, 2, 2, 1, 2].map((cards, col) => (
+        <section key={col} className={cx("flex min-w-[240px] flex-col gap-2 rounded-2xl border border-line bg-ink-900/60 p-2", col > 1 && "max-xl:hidden")}>
+          <div className="skeleton mx-1 my-1 h-3 w-20 rounded" />
+          {Array.from({ length: cards }, (_, n) => (
+            <div key={n} className="panel space-y-2 p-3">
+              <div className="skeleton h-4 w-5/6 rounded-md" />
+              <div className="skeleton h-3 w-1/2 rounded-md" />
+            </div>
+          ))}
+        </section>
+      ))}
     </div>
   );
 }
