@@ -87,6 +87,21 @@ test("Recent commits shows a skeleton while the commits load, then the commits",
   assert.match(div.textContent ?? "", /Ship the waveform/);
 });
 
+test("the whole page is a busy skeleton until the projects are read, then the Overview", async () => {
+  // Fresh modules: the projects list is read once and kept, and the tests before this one already read it.
+  vite.moduleGraph.invalidateAll();
+  let answer!: (v: unknown) => void;
+  const div = await render("/projects/harbor", (api) => {
+    api.repos = () => new Promise((r) => (answer = r));
+    api.activity = () => new Promise(() => {});
+  });
+  assert.ok(div.querySelector('[aria-busy="true"][aria-label="Loading the project"] .skeleton'), "a busy skeleton while the projects are read");
+  await act(async () => answer([repo]));
+  await act(async () => new Promise((r) => setTimeout(r, 20)));
+  assert.equal(div.querySelectorAll('[aria-label="Loading the project"]').length, 0, "gone once they're read");
+  assert.match(div.textContent ?? "", /Recent commits/);
+});
+
 test("the Settings tab shows the Project settings under the same header", async () => {
   const div = await render("/projects/harbor/settings", (api) => {
     api.projectSettings = () => Promise.resolve({ project: "harbor", settings: [] });

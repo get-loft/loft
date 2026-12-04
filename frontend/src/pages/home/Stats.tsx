@@ -46,7 +46,11 @@ function WeekKpis({ data, err, onRetry }: { data: WeekStats | null; err: string 
           <button type="button" className="btn" onClick={onRetry}>Try again</button>
         </div>
       ) : (
-        <div className="grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-line bg-line min-[1000px]:grid-cols-5">
+        <div
+          className="grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-line bg-line min-[1000px]:grid-cols-5"
+          aria-busy={kpis ? undefined : "true"}
+          aria-label={kpis ? undefined : "Loading this week's numbers"}
+        >
           {kpis
             ? kpis.map((k, i) => <KpiTile key={k.key} kpi={k} index={i} starts={data!.weeks} last={i === kpis.length - 1} />)
             : [0, 1, 2, 3, 4].map((i) => <TileSkeleton key={i} last={i === 4} />)}
@@ -95,7 +99,7 @@ function KpiTile({ kpi, index, starts, last }: { kpi: Kpi; index: number; starts
 
 function TileSkeleton({ last }: { last: boolean }) {
   return (
-    <div className={cx("bg-ink-900 px-5 py-4", last && LAST)} aria-label="Loading">
+    <div className={cx("bg-ink-900 px-5 py-4", last && LAST)}>
       <div className="skeleton h-3 w-20 rounded-lg" />
       <div className="skeleton mt-2 h-10 w-16 rounded-lg" />
       <div className="skeleton mt-1.5 h-3 w-24 rounded-lg" />

@@ -114,7 +114,7 @@ function PageTabs({ tabs, active }: { tabs: { to: string; label: string }[]; act
 
 function OverviewSkeleton() {
   return (
-    <div className="space-y-6" aria-label="Loading">
+    <div className="space-y-6" aria-busy="true" aria-label="Loading the project">
       <div className="skeleton h-[200px] rounded-2xl" />
       <div className="grid gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         <div className="space-y-6">{[120, 140, 260].map((h) => <div key={h} className="skeleton rounded-2xl" style={{ height: h }} />)}</div>
