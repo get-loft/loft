@@ -102,7 +102,10 @@ Loft. Once `n` is closed or merged:
   commits), or when `#n` is open, or can't be read, in any other project of the agent (the folder may be that ticket's).
 
 A bare repo (`seed.git`) counts as a repo: the git check can't clear its branches, so it locks the folder, and its
-worktrees count as above. Clean's row for a locked folder says which of these the sweep will do.
+worktrees count as above. So does any folder with `HEAD`, `objects` and `refs`, symlinked or not, with or without a
+`config`: a wrong guess only locks it. A git folder whose config doesn't say `bare = true` serves a work tree
+somewhere (`git init --separate-git-dir`): unless its `core.worktree` is inside the folder, that counts as a worktree
+outside. Clean's row for a locked folder says which of these the sweep will do.
 
 While `n` is open, or GitHub can't say, nothing changes: a `scratch/<n>` with repos in it goes only when the git
 check finds nothing to lose. A working agent's folder is never touched. Just before removing it, the sweep reads
