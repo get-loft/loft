@@ -68,7 +68,7 @@ test("an invalid name shows only after blur or submit, and blocks Create", () =>
 });
 
 test("a taken name shows at once and blocks Create", () => {
-  const msg = "~/projects/loft already exists. Pick another name, or open it from Repos.";
+  const msg = "~/projects/loft already exists. Pick another name, or open it from Projects.";
   const v = formView({ ...base, name: "Loft", check: { name: "loft", path: "~/projects/loft", problem: { kind: "taken", message: msg } } });
   assert.equal(v.taken, msg);
   assert.equal(v.canCreate, false);
@@ -86,7 +86,7 @@ test("no Lead, or creating, blocks Create", () => {
 
 test("the error says what failed, that nothing was created, and what to do", () => {
   assert.equal(
-    createError("~/projects/x", "~/projects/x already exists. Pick another name, or open it from Repos."),
+    createError("~/projects/x", "~/projects/x already exists. Pick another name, or open it from Projects."),
     "Couldn't create ~/projects/x: ~/projects/x already exists. Nothing was created. Pick another name.",
   );
   assert.equal(createError("~/projects/x", "Failed to fetch"), "Couldn't create ~/projects/x: failed to fetch. Nothing was created. Check that Loft is running, then try again.");

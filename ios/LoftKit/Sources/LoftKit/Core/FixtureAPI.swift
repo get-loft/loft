@@ -1070,7 +1070,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         if scripted {
             for n in list.items.indices {
                 switch list.items[n].id {
-                case "permission:p1": list.items[n].text = "Push the fix\n$ git push origin fix/login-timeout"
+                case "permission:p1": list.items[n].text = "$ git push origin fix/login-timeout\nPush the fix"
                 case "task:dbc521e2-042c-4485-a15d-956c162919ed:failed":
                     list.items[n].reason = "Failed: the iOS build needs Xcode 27"
                     list.items[n].text = "The build Mac has Xcode 26. Install Xcode 27 and run it again."

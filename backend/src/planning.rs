@@ -3572,8 +3572,9 @@ pub(crate) mod tests {
         let numbers: Vec<i64> = (0..tickets.len() as i64).map(|i| 41 + i).collect();
         tickets_repo(fake, &slug, 40, &[&[40][..], &numbers].concat());
         setup(fake, &slug);
-        // The mirror's catch-up after publishing finds the spec PR still a draft.
-        fake.route("GET", &format!("/repos/{slug}/pulls/500"), 200, json!({ "number": 500, "node_id": "PR_500", "state": "open", "draft": true }));
+        // The mirror's catch-up after publishing finds the spec PR still a draft. Its mergeability is known, so
+        // tracking it starts no background re-read that could take a reply a test queued for later.
+        fake.route("GET", &format!("/repos/{slug}/pulls/500"), 200, json!({ "number": 500, "node_id": "PR_500", "state": "open", "draft": true, "mergeable": true }));
         for n in &numbers {
             fake.route("POST", &format!("/repos/{slug}/issues/{n}/labels"), 200, json!([{ "name": "in-progress" }]));
         }
@@ -6013,7 +6014,7 @@ pub(crate) mod tests {
         fake.route("PATCH", &format!("/repos/{slug}/issues/42"), 200, gh_ticket(&slug, 42, "closed", "## What to build\n\nAPI."));
         fake.route("POST", "/graphql", 200, json!({ "data": { "markPullRequestReadyForReview": { "pullRequest": { "isDraft": false } } } }));
         // Its head is the branch's: once the spec PR is ready, Loft follows its CI there (none in these tests).
-        fake.route("GET", &format!("/repos/{slug}/pulls/500"), 200, json!({ "number": 500, "node_id": "PR_500", "state": "open", "draft": true, "head": { "sha": CI_HEAD } }));
+        fake.route("GET", &format!("/repos/{slug}/pulls/500"), 200, json!({ "number": 500, "node_id": "PR_500", "state": "open", "draft": true, "mergeable": true, "head": { "sha": CI_HEAD } }));
         out
     }
 
@@ -6525,7 +6526,7 @@ pub(crate) mod tests {
         assert_eq!(woken(&st, &dev).len(), 1);
         // After a reload the page asks Loft, which says who has it.
         let shown = crate::delivery::issue_delivery(State(st.clone()), Path(t.id.clone())).await.unwrap().0;
-        assert_eq!(shown, json!({ "state": "running", "stall_reason": null, "stall_resets_at": null, "billing_url": null, "state_line": { "tone": "running", "text": "Running." }, "can_pause": true, "can_resume": false, "can_reopen": false, "needs_human": false, "started": true, "agent_id": dev.id, "agent_name": "Builder", "pr": 500, "checks_url": "https://github.com/octo/solo-issue/pull/500/checks", "ci_since": null, "actions_minutes": 0, "actions_weighted": 0, "draft_again": null, "no_ci": [], "behind": null }));
+        assert_eq!(shown, json!({ "state": "running", "stall_reason": null, "stall_resets_at": null, "billing_url": null, "state_line": { "tone": "running", "text": "Running." }, "can_pause": true, "can_resume": false, "can_reopen": false, "needs_human": false, "started": true, "under_way": true, "agent_id": dev.id, "agent_name": "Builder", "pr": 500, "checks_url": "https://github.com/octo/solo-issue/pull/500/checks", "ci_since": null, "actions_minutes": 0, "actions_weighted": 0, "draft_again": null, "no_ci": [], "behind": null }));
 
         // A spec's ticket starts from the spec's card; an issue that isn't a ticket has no Delivery.
         delivery_40(&st, slug);

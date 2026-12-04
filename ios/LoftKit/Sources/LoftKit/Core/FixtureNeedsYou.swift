@@ -58,7 +58,7 @@ public enum FixtureNeedsYou {
    "links": [],
    "reason": "Waiting for your approval.",
    "task_id": null,
-   "text": "Push the fix\n$ git push https://x:[redacted]@github.com/o/r",
+   "text": "$ git push https://x:[redacted]@github.com/o/r\nPush the fix",
    "title": "Backend Agent wants to use Bash",
    "type": "permission",
    "urgency": 3

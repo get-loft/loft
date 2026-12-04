@@ -24,13 +24,11 @@ let commands: Response = fail(500, "commands are down");
 // The other lists, for the tests that hold or fail them.
 let agents: Promise<Response> | Response | null = null;
 let repos: Promise<Response> | Response = new Response("[]");
-let commits: Promise<Response> | Response = new Response("[]");
 const give = (r: Promise<Response> | Response) => (r instanceof Response ? r.clone() : r);
 globalThis.fetch = (async (url: string) => {
   if (url.endsWith("/api/issues")) return issues;
   if (agents && url.endsWith("/api/agents")) return give(agents);
   if (url.endsWith("/api/repos")) return give(repos);
-  if (url.endsWith("/commits")) return give(commits);
   if (url.includes("/comments")) return comments.clone();
   if (url.endsWith("/agents/a1/commands")) return commands.clone();
   if (url.endsWith("/api/agents")) return new Response(JSON.stringify([{ id: "a1", name: "Dev", project: "loft", team: "" }]));
@@ -177,22 +175,6 @@ test("Export to docs shows a skeleton for the project select while the projects 
   assert.equal(dialog().querySelectorAll(".skeleton").length, 0);
   assert.match(dialog().textContent!, /repos are down/);
   repos = new Response("[]");
-  document.body.innerHTML = "";
-});
-
-test("a project's drawer shows a skeleton while its commits load, the error when they fail", async () => {
-  const { RepoDrawer } = await fresh("/src/pages/Repos.tsx");
-  const req = held();
-  commits = req.p;
-  const repo = { name: "loft", path: "/dev/loft", branch: "main", remote: null, github: null, ahead: 0, behind: 0, staged: 0, modified: 0, untracked: 0, stashes: 0, branches: 1, total_commits: 0, last_commit: null, daily: [], languages: [], contributors: [], sites: [], error: null };
-  render(h(RepoDrawer as any, { repo, onClose: () => {} }));
-  await settle();
-  assert.ok(dialog().querySelector(".skeleton"));
-  await req.answer(fail(500, "git is down"));
-  await settle();
-  assert.equal(dialog().querySelectorAll(".skeleton").length, 0);
-  assert.match(dialog().textContent!, /Couldn't load the commits: git is down/);
-  commits = new Response("[]");
   document.body.innerHTML = "";
 });
 

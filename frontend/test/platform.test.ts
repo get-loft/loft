@@ -76,7 +76,7 @@ test("g m goes to the Simulator only where the server offers it", () => {
   const off = offered(linux, OTHER_BUILD).simulator;
   assert.deepEqual(shortcutAction(key("m"), { combos, typing: false, afterG: true, simulator: on }), { type: "go", path: "/simulator" });
   assert.equal(shortcutAction(key("m"), { combos, typing: false, afterG: true, simulator: off }), null);
-  assert.deepEqual(shortcutAction(key("r"), { combos, typing: false, afterG: true, simulator: off }), { type: "go", path: "/repos" });
+  assert.deepEqual(shortcutAction(key("r"), { combos, typing: false, afterG: true, simulator: off }), { type: "go", path: "/projects" });
 });
 
 test("the shortcut list names the Simulator only where it's offered", () => {

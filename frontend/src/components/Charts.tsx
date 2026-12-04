@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { tipPosition } from "../lib/tipPosition";
 import { Meter } from "./Meter";
 import { dayLabel, fmtMonth } from "../lib/time";
+import { cx } from "../lib/format";
 
 const SEQ = ["var(--color-seq-0)", "var(--color-seq-1)", "var(--color-seq-2)", "var(--color-seq-3)", "var(--color-seq-4)"];
 
@@ -12,8 +13,9 @@ function level(v: number, max: number) {
   return r > 0.66 ? 4 : r > 0.33 ? 3 : r > 0.12 ? 2 : 1;
 }
 
-/** GitHub-style contribution grid. `daily` is oldest-first, ending today. */
-export function Heatmap({ daily, cell = 11, gap = 3 }: { daily: number[]; cell?: number; gap?: number }) {
+/** GitHub-style contribution grid. `daily` is oldest-first, ending today. `reveal` lights the cells column by column;
+ *  `highlight` (a series like `daily`, e.g. one person's) lights only its days. */
+export function Heatmap({ daily, cell = 11, gap = 3, reveal = false, highlight = null }: { daily: number[]; cell?: number; gap?: number; reveal?: boolean; highlight?: number[] | null }) {
   const [hover, setHover] = useState<{ i: number; el: Element } | null>(null);
   const { cols, max, lead } = useMemo(() => {
     // Align so the last column ends on today's weekday.
@@ -57,15 +59,18 @@ export function Heatmap({ daily, cell = 11, gap = 3 }: { daily: number[]; cell?:
             col.map((v, ri) => {
               if (v < 0) return null;
               const i = ci * 7 + ri - lead;
+              const shown = highlight ? (highlight[i] ?? 0) : v;
               return (
                 <rect
                   key={`${ci}-${ri}`}
+                  className={cx("transition-[fill] duration-200", reveal && "heat-cell")}
+                  style={reveal ? { animationDelay: `${ci * 22}ms` } : undefined}
                   x={ci * (cell + gap)}
                   y={ri * (cell + gap)}
                   width={cell}
                   height={cell}
                   rx={2.5}
-                  fill={SEQ[level(v, max)]}
+                  fill={SEQ[level(shown, max)]}
                   stroke={hover?.i === i ? "var(--color-fg)" : "none"}
                   strokeWidth={1}
                   onMouseEnter={(e) => setHover({ i, el: e.currentTarget })}
@@ -82,7 +87,8 @@ export function Heatmap({ daily, cell = 11, gap = 3 }: { daily: number[]; cell?:
           <span className="text-fg-3"> · {dayLabel(daily.length - 1 - hover.i)}</span>
         </Tip>
       )}
-      <div className="mt-2 flex items-center gap-1.5 font-mono text-[10px] text-fg-3">
+      {/* Pinned to the left edge, so it stays in view when a narrow screen scrolls the grid to the newest weeks. */}
+      <div className="sticky left-0 mt-2 flex w-fit items-center gap-1.5 font-mono text-[10px] text-fg-3">
         less
         {SEQ.map((c) => (
           <span key={c} className="inline-block size-2.5 rounded-[2px]" style={{ background: c }} />
@@ -186,14 +192,14 @@ export function WeeklyBars({
 }
 
 /** Horizontal share bars — single hue; label text stays in ink tokens. */
-export function ShareBars({ items, unit = "files" }: { items: [string, number][]; unit?: string }) {
+export function ShareBars({ items, unit = "files", grow = false }: { items: [string, number][]; unit?: string; grow?: boolean }) {
   const total = items.reduce((a, [, n]) => a + n, 0) || 1;
   return (
     <div className="space-y-1.5">
       {items.map(([label, n]) => (
         <div key={label} className="group grid grid-cols-[88px_1fr_40px] items-center gap-2 text-[12px]" title={`${n} ${unit}`}>
           <span className="truncate text-fg-2">{label}</span>
-          <Meter pct={(n / total) * 100} tone="bg-accent/80 transition-all group-hover:bg-accent" />
+          <Meter pct={(n / total) * 100} tone="bg-accent/80 transition-all group-hover:bg-accent" grow={grow} />
           <span className="text-right font-mono text-[11px] text-fg-3">{Math.round((n / total) * 100)}%</span>
         </div>
       ))}
