@@ -919,7 +919,7 @@ fn config_value(v: &str) -> String {
 
 /// A git file's text; None when it isn't there, an error past [`MAX_FILE`] or when it isn't a regular file
 /// (opening a FIFO would block).
-fn read_small(f: &Path) -> std::io::Result<Option<String>> {
+pub(crate) fn read_small(f: &Path) -> std::io::Result<Option<String>> {
     use std::io::Read;
     match f.symlink_metadata() {
         Ok(m) if m.is_file() => {}
@@ -949,7 +949,7 @@ fn has_stash(common: &Path, packed: &str) -> bool {
 fn has_worktrees(common: &Path) -> bool {
     std::fs::read_dir(common.join("worktrees")).into_iter().flatten().flatten().any(|e| {
         // A worktree whose folder is gone is stale: git prunes it.
-        std::fs::read_to_string(e.path().join("gitdir")).map_or(true, |g| Path::new(g.trim()).exists())
+        read_small(&e.path().join("gitdir")).ok().flatten().is_none_or(|g| Path::new(g.trim()).exists())
     })
 }
 
