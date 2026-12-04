@@ -1272,10 +1272,14 @@ fn work_tree_outside(dir: &Path, entry: &Path, bare_looking: bool) -> bool {
         Err(_) => return true,
     };
     let (mut core, mut bare, mut tree) = (false, false, None);
-    for l in text.lines().map(str::trim) {
-        if l.starts_with('[') {
-            core = l.trim_matches(['[', ']']).trim().eq_ignore_ascii_case("core");
-        } else if let Some((k, v)) = l.split_once('=').filter(|_| core) {
+    for mut l in text.lines().map(str::trim) {
+        // A key may follow its section on the same line: `[core] worktree = x`.
+        if let Some(rest) = l.strip_prefix('[') {
+            let (section, after) = rest.split_once(']').unwrap_or((rest, ""));
+            core = section.trim().eq_ignore_ascii_case("core");
+            l = after.trim();
+        }
+        if let Some((k, v)) = l.split_once('=').filter(|_| core) {
             let v = v.trim().trim_matches('"');
             match k.trim().to_ascii_lowercase().as_str() {
                 "bare" => bare = matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"),
@@ -4846,6 +4850,13 @@ mod tests {
         let p = plan_now(&storage);
         assert!(p.folders.is_empty() && reason(&p).ends_with(" · a repo in it has a worktree outside"), "{:?}", p.skipped);
         git(&local, &["config", "--unset", "core.worktree"]);
+        // The same with the key on its section's line, as git reads it too.
+        let config = fs::read_to_string(local.join(".git/config")).unwrap();
+        fs::write(local.join(".git/config"), format!("{config}[core] worktree = {}\n", ws.join("tree-336").display())).unwrap();
+        let top = crate::sys::command("git").arg("-C").arg(&local).args(["rev-parse", "--show-toplevel"]).output().unwrap().stdout;
+        assert_eq!(String::from_utf8_lossy(&top).trim(), ws.join("tree-336").canonical().unwrap().to_str().unwrap(), "git reads it so");
+        assert!(worktree_outside(&s));
+        fs::write(local.join(".git/config"), config).unwrap();
         // A FIFO for a worktree's gitdir, then for the config: read as outside, without hanging.
         git(&local, &["worktree", "add", "-q", "-b", "inside", s.join("wt").to_str().unwrap()]);
         assert_eq!(planned(&plan_now(&storage)), ["scratch/336"]);
