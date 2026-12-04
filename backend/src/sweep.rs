@@ -5415,9 +5415,12 @@ mod tests {
         let _ = crate::api::delete_agent(axum::extract::State(st.clone()), axum::extract::Path(a.id.clone()), opts).await.ok().unwrap();
 
         // The sweep is the task it spawned: waits for it to end, however long it queues behind other tests' sweeps.
-        while tokio::runtime::Handle::current().metrics().num_alive_tasks() > 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let ended = async {
+            while tokio::runtime::Handle::current().metrics().num_alive_tasks() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), ended).await.expect("the sweep task never ended");
         assert!(!ws.join("loft/target").exists(), "the kept workspace's build output stays");
         assert!(ws.join("loft/src/main.rs").exists());
     }
