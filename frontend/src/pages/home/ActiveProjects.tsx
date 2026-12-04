@@ -37,7 +37,7 @@ export function ActiveProjects({ deliveries, className, style }: { deliveries: D
         )}
       </div>
       {!ready && !failed && (
-        <div className="space-y-3 p-5" aria-busy="true" aria-label="Loading active projects">
+        <div className="space-y-3 p-5" aria-busy="true" aria-label="Loading Active projects">
           {[0, 1, 2, 3].map((i) => <div key={i} className="skeleton h-8 rounded-lg" />)}
         </div>
       )}

@@ -77,7 +77,7 @@ export function LiveWork({ className, style }: { className?: string; style?: CSS
         )}
       </div>
       {!work && !err && (
-        <div className="space-y-3 p-5" aria-busy="true" aria-label="Loading live work">
+        <div className="space-y-3 p-5" aria-busy="true" aria-label="Loading Live work">
           {[0, 1, 2].map((i) => (
             <div key={i} className="space-y-2.5">
               <div className="skeleton h-4 w-1/3 rounded-lg" />

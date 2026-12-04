@@ -36,10 +36,10 @@ const busy = (div: Element) => [...div.querySelectorAll('[aria-busy="true"]')].f
 
 const PANELS: [string, string, object, string[]][] = [
   ["/src/pages/home/ForYou.tsx", "ForYou", {}, ["Loading For you"]],
-  ["/src/pages/home/LiveWork.tsx", "LiveWork", {}, ["Loading live work"]],
-  ["/src/pages/home/ActiveProjects.tsx", "ActiveProjects", { deliveries: null }, ["Loading active projects"]],
+  ["/src/pages/home/LiveWork.tsx", "LiveWork", {}, ["Loading Live work"]],
+  ["/src/pages/home/ActiveProjects.tsx", "ActiveProjects", { deliveries: null }, ["Loading Active projects"]],
   // The Stats tab: the week's tiles, then its charts.
-  ["/src/pages/home/Stats.tsx", "Stats", {}, ["Loading this week's numbers", "Loading what the team worked on", "Loading commits per week", "Loading velocity", "Loading runs and cost by agent"]],
+  ["/src/pages/home/Stats.tsx", "Stats", {}, ["Loading this week's numbers", "Loading What the team worked on", "Loading Commits per week", "Loading Velocity", "Loading Runs and cost by agent"]],
 ];
 for (const [file, name, props, labels] of PANELS) {
   test(`${name} says what is loading`, async () => {

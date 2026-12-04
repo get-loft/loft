@@ -395,7 +395,7 @@ function Lines({ chart, height, hl, empty, label }: { chart: Chart; height: numb
 /** Loading: `skeleton` blocks shaped like the four charts. */
 function ChartSkeletons() {
   const block = (title: string, height: number, delay: number) => (
-    <div className="panel px-5 py-[18px]" aria-busy="true" aria-label={`Loading ${title.toLowerCase()}`} style={{ animationDelay: `${delay}ms` }}>
+    <div className="panel px-5 py-[18px]" aria-busy="true" aria-label={`Loading ${title}`} style={{ animationDelay: `${delay}ms` }}>
       <div className="text-[16px] font-medium tracking-[-0.01em] text-fg-3">{title}</div>
       <div className="skeleton mt-3.5 rounded-lg" style={{ height }} />
     </div>
