@@ -296,7 +296,7 @@ private struct SummaryGrid: View {
                 Text(store.hasLoaded ? "\(n)" : "–")
                     .font(.system(.title, design: .rounded).weight(.semibold))
                     .contentTransition(.numericText())
-                    .foregroundStyle(n > 0 ? (s == .working ? Theme.workingInk : s.color) : .secondary)
+                    .foregroundStyle(n > 0 ? ink(s) : .secondary)
                 Text(s.shortLabel)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -309,6 +309,16 @@ private struct SummaryGrid: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(store.hasLoaded ? "\(n) \(s.label)" : "\(s.label), not loaded yet")
         .animation(.default, value: n)
+    }
+
+    /// The count's colour: the state's ink, darker than its dot in light mode so the number reads on white.
+    private func ink(_ s: AgentState) -> Color {
+        switch s {
+        case .working: Theme.workingInk
+        case .waitingApproval: Theme.attentionInk
+        case .failed: Theme.failureInk
+        case .idle, .unknown: s.color
+        }
     }
 }
 
