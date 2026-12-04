@@ -148,3 +148,64 @@ test("Clean shows old sizes at once with their age, then the new ones in the sam
   assert.equal((div.querySelector("input[aria-label='Select Agent 0 c1']") as HTMLInputElement).checked, true, "the tick stays");
   unmount();
 });
+
+test("The inspector's Clean workspace button opens Clean filtered to that agent", async () => {
+  api.workspaceSize = async () => ({ bytes: 21e9 });
+  const { WorkspaceSize } = await vite.ssrLoadModule("/src/pages/agents/Inspector.tsx");
+  const { div, unmount } = await render(h(WorkspaceSize, { id: "agent 1" }));
+  await flush();
+  assert.match(div.textContent!, /Workspace 21 GB/);
+  const link = [...div.querySelectorAll("a")].find((a) => a.textContent === "Clean workspace")!;
+  assert.equal(link.getAttribute("href"), "/settings/clean?agent=agent%201");
+  unmount();
+});
+
+const sweepLog = { at: new Date().toISOString(), what: "Sweep before update", title: "Sweep before update…", running: true, ended_at: null, sweep: true, lines: [], skipped: [], freed_bytes: 0, removed: 0, failed: 0 };
+
+test("while a restart sweeps, the navbar says so with the run indicator and links to the sweep's log; no Restart button", async () => {
+  const since = new Date(Date.now() - 65_000).toISOString();
+  api.update = async () => ({ phase: "restart", current: "abc", latest: null, running_agents: 0, error: null, why: null, before_restart: { what: "sweeping", since } });
+  const { UpdateStatus } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
+  const { div, unmount } = await render(h(UpdateStatus, { live: true }));
+  await flush();
+  assert.match(div.textContent!, /1m 5s/);
+  assert.equal(div.querySelector("[role=status]")!.textContent, "Sweeping workspaces before the restart");
+  assert.ok(div.querySelector(".motion-safe\\:animate-star"), "the run indicator's star turns");
+  assert.equal(div.querySelector("a")!.getAttribute("href"), "/settings?log=sweep#workspaces");
+  assert.equal([...div.querySelectorAll("button")].find((b) => b.textContent === "Restart"), undefined);
+  unmount();
+});
+
+test("Settings → Disk opens the run's live log from ?log=, on load and from a link while it's already open", async () => {
+  const asked: unknown[] = [];
+  api.workspaces = async () => sizes();
+  api.cleanLog = async (sweep?: boolean) => (asked.push(sweep), sweepLog);
+  api.agentDevices = async () => ({ devices: [] });
+  const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
+  const { Link } = await vite.ssrLoadModule("/test/withRouter.ts");
+  const props = { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, notesMb: 500, onNotesMb() {} };
+  const heading = () => document.querySelector("[role=dialog] h3, dialog h3")?.textContent;
+  const mount = async (at: string) => {
+    const div = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(div);
+    await act(async () => root.render(h(MemoryRouter as any, { initialEntries: [at] }, h(Link, { to: "/settings?log=sweep" }, "log"), h(DiskSettings, props))));
+    await flush();
+    return { div, unmount: () => act(() => root.unmount()) };
+  };
+
+  // Opened with it.
+  let page = await mount("/settings?log=sweep");
+  assert.ok(asked.includes(true), "asked for the sweep's log");
+  assert.equal(heading(), "Sweep before update");
+  page.unmount();
+
+  // Already on Settings: the link opens it too.
+  asked.length = 0;
+  page = await mount("/settings");
+  assert.equal(heading(), undefined);
+  await act(async () => (page.div.querySelector("a[href='/settings?log=sweep']") as HTMLElement).click());
+  await flush();
+  assert.ok(asked.includes(true), "the link asked for the sweep's log");
+  assert.equal(heading(), "Sweep before update");
+  page.unmount();
+});

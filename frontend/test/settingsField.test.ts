@@ -45,14 +45,28 @@ test("the (?) opens its popover, linked by aria-controls, and Esc and a tap else
   const b = host.querySelector("button")!;
   assert.equal(b.getAttribute("aria-expanded"), "false");
   click(b);
-  const pop = host.querySelector(`[id="${b.getAttribute("aria-controls")}"]`);
+  const id = b.getAttribute("aria-controls")!;
+  const pop = document.getElementById(id);
   assert.equal(pop?.textContent, "The long version.");
   assert.equal(b.getAttribute("aria-expanded"), "true");
   act(() => void document.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
-  assert.equal(host.querySelector("[id]:not(input)"), null);
+  assert.equal(document.getElementById(id), null);
   click(b);
   act(() => void document.body.dispatchEvent(new dom.window.MouseEvent("pointerdown", { bubbles: true })));
   assert.equal(b.getAttribute("aria-expanded"), "false");
+});
+
+test("the popover is drawn on the body, above the cards, and a tap on it keeps it open", () => {
+  const host = render();
+  const b = host.querySelector("button")!;
+  click(b);
+  const pop = document.getElementById(b.getAttribute("aria-controls")!)!;
+  assert.equal(pop.parentElement, document.body, "not inside the card, so a later card can't cover it");
+  assert.equal(host.contains(pop), false);
+  assert.match(pop.className, /\bfixed\b/);
+  act(() => void pop.dispatchEvent(new dom.window.MouseEvent("pointerdown", { bubbles: true })));
+  assert.equal(b.getAttribute("aria-expanded"), "true");
+  click(b);
 });
 
 test("the popover closes when focus leaves it", () => {
@@ -61,6 +75,49 @@ test("the popover closes when focus leaves it", () => {
   click(b);
   act(() => void b.dispatchEvent(new dom.window.FocusEvent("focusout", { bubbles: true, relatedTarget: host.querySelector("input") })));
   assert.equal(b.getAttribute("aria-expanded"), "false");
+});
+
+test("a press on the popover's text keeps it open; focus leaving the popover closes it", () => {
+  const host = render();
+  const b = host.querySelector("button")!;
+  click(b);
+  const pop = document.getElementById(b.getAttribute("aria-controls")!)!;
+  // A press on the text moves focus from the (?) to the popover.
+  act(() => void b.dispatchEvent(new dom.window.FocusEvent("focusout", { bubbles: true, relatedTarget: pop })));
+  assert.equal(b.getAttribute("aria-expanded"), "true");
+  act(() => void pop.dispatchEvent(new dom.window.FocusEvent("focusout", { bubbles: true, relatedTarget: host.querySelector("input") })));
+  assert.equal(b.getAttribute("aria-expanded"), "false");
+});
+
+test("while open, the (?) is described by its popover", () => {
+  const host = render();
+  const b = host.querySelector("button")!;
+  assert.equal(b.getAttribute("aria-describedby"), null);
+  click(b);
+  const id = b.getAttribute("aria-describedby");
+  assert.equal(document.getElementById(id!)?.textContent, "The long version.");
+  click(b);
+  assert.equal(b.getAttribute("aria-describedby"), null);
+});
+
+test("the popover closes once its (?) scrolls off screen, and stays while the (?) is on screen", () => {
+  const host = render();
+  const b = host.querySelector("button")!;
+  const at = (top: number) => (b.getBoundingClientRect = () => ({ top, bottom: top + 20, left: 100, right: 120, width: 20, height: 20, x: 100, y: top, toJSON() {} }) as DOMRect);
+  at(300);
+  click(b);
+  const scroll = () => act(() => void document.dispatchEvent(new dom.window.Event("scroll")));
+  at(-10);
+  scroll();
+  assert.equal(b.getAttribute("aria-expanded"), "true", "partly on screen: still open");
+  at(-30);
+  scroll();
+  assert.equal(b.getAttribute("aria-expanded"), "false", "above the top: closed");
+  at(300);
+  click(b);
+  at(window.innerHeight + 5);
+  scroll();
+  assert.equal(b.getAttribute("aria-expanded"), "false", "below the bottom: closed");
 });
 
 test("On this page highlights the last card passed, the last one at the bottom, or the one just clicked", () => {

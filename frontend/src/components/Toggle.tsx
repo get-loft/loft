@@ -13,7 +13,7 @@ export function Toggle({ on, onChange, label, hint, help, end, disabled }: { on:
     </button>
   );
   return (
-    <div className="relative flex w-full items-start gap-3">
+    <div className="flex w-full items-start gap-3">
       {!end && button}
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">

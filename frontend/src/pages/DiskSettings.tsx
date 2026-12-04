@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Link } from "react-router";
+import { Link, useLocation } from "react-router";
 import { ChevronRight, TriangleAlert } from "lucide-react";
 import { api, type AgentDevice, type CleanLog, type WorkspaceSizes } from "../lib/api";
 import { SettingsCard } from "../components/SettingsCard";
@@ -54,7 +54,7 @@ function DaysInput({ id, days, range, error, onDays }: { id: string; days: numbe
 function Row({ label, help, value, error, children }: { label: string; help?: string; value: ReactNode; error?: string | null; children?: ReactNode }) {
   return (
     <div className="py-2.5" data-disk-row={label}>
-      <div className="relative flex items-center gap-3 text-[13px]">
+      <div className="flex items-center gap-3 text-[13px]">
         <span className="text-fg">{label}</span>
         {help && <HelpHint label={label}>{help}</HelpHint>}
         <span className="ml-auto min-w-0 text-right text-fg-2">
@@ -86,6 +86,13 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
     api.cleanLog().then(setLast).catch((e) => setLastErr(errorText(e)));
     api.agentDevices().then((d) => setDevices(d.devices)).catch((e) => setDevErr(errorText(e)));
   }, []);
+  // `?log=sweep` or `?log=clean` (the update status's link while a restart waits for one): that run's log, live. On
+  // each visit to the link, also when Settings is already open.
+  const location = useLocation();
+  useEffect(() => {
+    const log = new URLSearchParams(location.search).get("log");
+    if (log === "sweep" || log === "clean") api.cleanLog(log === "sweep").then((l) => { setFails(0); setShown(l); }).catch(() => {});
+  }, [location.key]); // eslint-disable-line react-hooks/exhaustive-deps
   // Old sizes are measured again in the background: the new ones show once done.
   usePoll(s?.measuring ? () => api.workspaces().then(setS).catch(() => {}) : null, 3000);
   // A sweep or clean that was running when the page loaded: the row and its log follow it until it ends.
@@ -139,13 +146,13 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
           <Link to="/settings/clean" className="btn ml-auto shrink-0">Check space</Link>
         </div>
         <div className="space-y-4 pt-2.5">
-          <div className="relative flex items-center gap-2">
+          <div className="flex items-center gap-2">
             <button type="button" aria-expanded={unfolded} className="inline-flex items-center gap-1 text-[13px] text-fg-2 hover:text-fg" onClick={() => setOpen(!unfolded)}>
               <ChevronRight className={cx("size-3.5 transition-transform", unfolded && "rotate-90")} />
               Automatic cleanup settings
             </button>
             <HelpHint label="Automatic cleanup">
-              Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for {daysText(savedBuildDays)}, daily and in the workspaces of a ticket's agents when it ends, and the same in Xcode's DerivedData from agents' builds (your projects' entries stay), a clone untouched for {daysText(savedCloneDays)} once git says everything in it is pushed (its DerivedData goes with it), a ticket's scratch folder once the ticket is closed, and other scratch and test output in notes after 7 days. Notes and scratch past the warning are never deleted for it: Needs you tells you, and Clean marks the agent.
+              Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for {daysText(savedBuildDays)}, daily and in the workspaces of a ticket's agents when it ends, and the same in Xcode's DerivedData from agents' builds (your projects' entries stay), a clone untouched for {daysText(savedCloneDays)} once git says everything in it is pushed (its DerivedData goes with it), a ticket's scratch folder once the ticket is closed (one whose clones git doesn't clear once untouched for {daysText(savedCloneDays)}), and other scratch and test output in notes after 7 days. Notes and scratch past the warning are never deleted for it: Needs you tells you, and Clean marks the agent.
             </HelpHint>
           </div>
           {unfolded && (
@@ -158,7 +165,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
               <Field label="Delete build output untouched for (days)" hint="The daily sweep removes it, like target or node_modules." help={`Only folders a build tool makes again, beside the file that proves it, or outside clones holding the file their tool leaves (docs/sweep-rules.md). A working agent's folders and folders git tracks stay. ${BUILD_OUTPUT_DAYS.default} by default.`}>
                 {(id) => <DaysInput id={id} days={buildDays} range={BUILD_OUTPUT_DAYS} error={errors[0]} onDays={onBuildDays} />}
               </Field>
-              <Field label="Delete clones untouched for (days)" hint="Once git says everything in the clone is pushed." help={`The daily sweep deletes a clone or worktree in an agent's workspace. Git is checked again just before: anything uncommitted, unpushed, stashed or tagged only locally keeps the clone, and the log says why. A working agent's clones stay. The agent clones the project again on its next ticket. ${IDLE_CLONE_DAYS.default} by default.`}>
+              <Field label="Delete clones untouched for (days)" hint="Once git says everything in the clone is pushed." help={`The daily sweep deletes a clone or worktree in an agent's workspace. Git is checked again just before: anything uncommitted, unpushed, stashed or tagged only locally keeps the clone, and the log says why. A working agent's clones stay. The agent clones the project again on its next ticket. A closed ticket's scratch folder whose clones git doesn't clear goes after these days too, with no git check: scratch is throwaway. ${IDLE_CLONE_DAYS.default} by default.`}>
                 {(id) => <DaysInput id={id} days={cloneDays} range={IDLE_CLONE_DAYS} error={errors[1]} onDays={onCloneDays} />}
               </Field>
               <Field label="Warn when an agent's notes/ + scratch/ pass (MB)" hint="Needs you says so, and Clean marks the agent." help={`Measured when the agent's run ends and after each sweep or clean. A warning you dismissed shows again the next time they pass. Nothing is deleted for the warning: you pick what goes in Clean. ${NOTES_WARN_MB.default} by default.`}>
