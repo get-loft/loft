@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Link } from "react-router";
+import { Link, useLocation } from "react-router";
 import { ChevronRight, TriangleAlert } from "lucide-react";
 import { api, type AgentDevice, type CleanLog, type WorkspaceSizes } from "../lib/api";
 import { SettingsCard } from "../components/SettingsCard";
@@ -86,6 +86,13 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
     api.cleanLog().then(setLast).catch((e) => setLastErr(errorText(e)));
     api.agentDevices().then((d) => setDevices(d.devices)).catch((e) => setDevErr(errorText(e)));
   }, []);
+  // `?log=sweep` or `?log=clean` (the update status's link while a restart waits for one): that run's log, live. On
+  // each visit to the link, also when Settings is already open.
+  const location = useLocation();
+  useEffect(() => {
+    const log = new URLSearchParams(location.search).get("log");
+    if (log === "sweep" || log === "clean") api.cleanLog(log === "sweep").then((l) => { setFails(0); setShown(l); }).catch(() => {});
+  }, [location.key]); // eslint-disable-line react-hooks/exhaustive-deps
   // Old sizes are measured again in the background: the new ones show once done.
   usePoll(s?.measuring ? () => api.workspaces().then(setS).catch(() => {}) : null, 3000);
   // A sweep or clean that was running when the page loaded: the row and its log follow it until it ends.
