@@ -32,7 +32,7 @@ struct CleanSheet: View {
             .navigationBarTitleDisplayMode(.large)
             .toolbar { toolbar }
         }
-        .interactiveDismissDisabled(model.log?.running == true)
+        .interactiveDismissDisabled(!model.canClose)
         .errorAlert($model.error)
         .task { await model.begin(start) }
         .task(id: model.loads) { await model.checkOnOpen() }
@@ -43,9 +43,9 @@ struct CleanSheet: View {
 
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
-        if let log = model.log {
+        if model.log != nil {
             ToolbarItem(placement: .confirmationAction) {
-                Button("Done") { dismiss() }.disabled(log.running)
+                Button("Done") { dismiss() }.disabled(!model.canClose)
             }
         } else {
             ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
@@ -230,8 +230,11 @@ struct CleanSheet: View {
     @ViewBuilder
     private func logSections(_ log: CleanLog) -> some View {
         Section {
-            Text("\(log.running && log.lines.isEmpty ? "Removing…" : "Freed \(bytes(log.freedBytes)) · \(log.removed) removed") · \(log.skipped.count) skipped\(log.failed > 0 ? " · \(log.failed) failed" : "")")
+            Text("\(log.running && !model.lost && log.lines.isEmpty ? "Removing…" : "Freed \(bytes(log.freedBytes)) · \(log.removed) removed") · \(log.skipped.count) skipped\(log.failed > 0 ? " · \(log.failed) failed" : "")")
                 .accessibilityIdentifier("cleanSummary")
+            if model.lost {
+                Label(CleanModel.lostText, systemImage: "exclamationmark.triangle").foregroundStyle(Theme.attentionInk).accessibilityIdentifier("cleanLost")
+            }
             if let at = log.at, !log.running {
                 Text(at.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
             }

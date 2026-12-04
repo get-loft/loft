@@ -757,10 +757,15 @@ pub async fn log(axum::extract::State(state): axum::extract::State<AppState>, ax
         let rt = state.rt.lock().unwrap();
         (rt.clean.clone(), rt.sweep.clone())
     };
+    // Going on is the lock held, not the flag: a run that panicked leaves its flag set.
+    let (cleaning, sweeping) = (CLEANING.try_lock().is_err(), RUNNING.try_lock().is_err());
     let mut l = match q.sweep {
         Some(true) => sweep,
         Some(false) => clean,
-        None if clean.running || clean.at >= sweep.at => clean,
+        // A run going on first: a finished clean newer than a sweep still running doesn't hide it.
+        None if clean.running && cleaning => clean,
+        None if sweep.running && sweeping => sweep,
+        None if clean.at >= sweep.at => clean,
         None => sweep,
     };
     if l.at.is_none() {
@@ -771,7 +776,7 @@ pub async fn log(axum::extract::State(state): axum::extract::State<AppState>, ax
         }
     }
     // Says running, but no sweep or clean is: Loft restarted in the middle of it, or it panicked.
-    let busy = if l.sweep { RUNNING.try_lock().is_err() } else { CLEANING.try_lock().is_err() };
+    let busy = if l.sweep { sweeping } else { cleaning };
     if l.running && !busy {
         l.running = false;
         l.title = format!("{} stopped", l.what);
@@ -780,7 +785,9 @@ pub async fn log(axum::extract::State(state): axum::extract::State<AppState>, ax
 }
 
 /// One sweep at a time.
-static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// When both are taken (an update's restart), RUNNING first, then CLEANING: the long wait, for a sweep, holds
+/// nothing, so the user's cleans go on meanwhile; nothing that holds CLEANING waits for RUNNING.
+pub static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// One clean at a time, alongside a sweep. An update's restart waits for it (updater.rs).
 pub static CLEANING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -858,10 +865,10 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
     log
 }
 
-/// Saves `lines` as a run of its own (`what`, like "Simulator cleanup"), the log Settings shows, after any sweep or
-/// clean in progress.
+/// Saves `lines` as a run of its own (`what`, like "Simulator cleanup"), the log Settings shows, after any clean in
+/// progress: it goes in the clean's slot and file, so it waits for that clean's lock, not a sweep's.
 pub async fn record(state: &AppState, what: &'static str, lines: Vec<Line>) {
-    let _one = RUNNING.lock().await;
+    let _one = CLEANING.lock().await;
     let mut log = Log { at: Some(Local::now()), ended_at: Some(Local::now()), what: what.into(), title: what.into(), ..Default::default() };
     for l in lines {
         log.push(l);
@@ -3429,13 +3436,13 @@ mod tests {
         let l = tokio::time::timeout(Duration::from_secs(30), clean_paths(&st, Some(&a.id), vec![ws.join("scratch")])).await.expect("the clean waited for the sweep");
         assert_eq!((l.removed, l.running), (1, false));
         assert!(!ws.join("scratch").exists());
-        // The sweep's next step doesn't replace the clean's log: each has its own, and the clean, newer, is the one
-        // shown by default.
+        // The sweep's next step doesn't replace the clean's log: each has its own. By default it's the sweep, still
+        // running, not the finished clean.
         show_sweep(&st, &Log { removed: 3, ..sweep.clone() });
         let get = |sweep| log(axum::extract::State(st.clone()), axum::extract::Query(LogOpts { sweep }));
         let (clean, latest, swept) = (get(Some(false)).await.0, get(None).await.0, get(Some(true)).await.0);
         assert_eq!((clean.what.as_str(), clean.removed, clean.sweep), ("Clean", 1, false));
-        assert_eq!(latest.what, "Clean");
+        assert_eq!(latest.what, "Daily sweep");
         assert_eq!((swept.what.as_str(), swept.removed, swept.running), ("Daily sweep", 3, true));
         drop(sweeping);
     }
@@ -3501,6 +3508,49 @@ mod tests {
         clean_paths(&st, Some(&agent), paths).await
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_kind_the_log_is_the_run_going_on_even_beside_a_newer_finished_clean() {
+        let st = crate::tasks::tests::state();
+        let sweep = Log { at: Some(Local::now() - chrono::Duration::minutes(5)), what: "Daily sweep".into(), running: true, sweep: true, ..Default::default() };
+        let clean = Log { at: Some(Local::now()), ended_at: Some(Local::now()), what: "Clean".into(), ..Default::default() };
+        {
+            let mut rt = st.rt.lock().unwrap();
+            (rt.sweep, rt.clean) = (sweep, clean.clone());
+        }
+        let held = RUNNING.lock().await;
+        assert_eq!(log(axum::extract::State(st.clone()), Default::default()).await.0.what, "Daily sweep");
+        drop(held);
+        // A sweep that panicked leaves its flag set but its lock free: the newer clean shows, not "Daily sweep stopped".
+        // Other tests sweep at the same time: wait for a moment when none does.
+        let start = Instant::now();
+        let mut what = log(axum::extract::State(st.clone()), Default::default()).await.0.what;
+        while what != "Clean" && start.elapsed() < Duration::from_secs(60) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            what = log(axum::extract::State(st.clone()), Default::default()).await.0.what;
+        }
+        assert_eq!(what, "Clean");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recorded_run_waits_for_the_user_s_clean_not_for_a_sweep() {
+        let st = crate::tasks::tests::state();
+        let cleaning = Log { at: Some(Local::now()), what: "Clean".into(), title: "Cleaning all agents…".into(), running: true, ..Default::default() };
+        st.rt.lock().unwrap().clean = cleaning;
+        let held = CLEANING.lock().await;
+        let st2 = st.clone();
+        let rec = tokio::spawn(async move { record(&st2, "Simulator cleanup", vec![]).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!rec.is_finished(), "replaced the log of a clean in progress");
+        assert_eq!(st.rt.lock().unwrap().clean.what, "Clean");
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(30), rec).await.unwrap().unwrap();
+        assert_eq!(st.rt.lock().unwrap().clean.what, "Simulator cleanup");
+        // A sweep going on doesn't hold it up.
+        let sweeping = RUNNING.lock().await;
+        tokio::time::timeout(Duration::from_secs(30), record(&st, "Idle processes", vec![])).await.expect("waited for the sweep");
+        drop(sweeping);
+    }
+
     #[test]
     fn a_removal_the_other_run_got_to_first_is_skipped_as_already_removed_not_failed() {
         let st = crate::tasks::tests::state();
@@ -3530,8 +3580,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_log_left_running_with_nothing_running_reads_as_stopped() {
         let st = crate::tasks::tests::state();
-        let _one = CLEANING.lock().await;
         let _sweep = RUNNING.lock().await;
+        let _one = CLEANING.lock().await;
         // Saved by a Loft that restarted mid-sweep.
         std::fs::create_dir_all(st.settings.dir()).unwrap();
         fs::write(st.settings.dir().join(LOG_FILE), r#"{"at":null,"what":"Daily sweep","title":"Daily sweep…","running":true,"lines":[],"skipped":[],"freed_bytes":0,"removed":0,"failed":0}"#).unwrap();

@@ -111,8 +111,9 @@ public protocol LoftAPI: Sendable {
     /// Clean's read-only git check of one of the agent's clones or worktrees; only on the user's tap.
     func cleanCheck(agentId: String, rel: String) async throws -> GitCheck
     func clean(agentId: String?, paths: [String]) async throws -> CleanLog
-    /// The running or last clean's log, the daily sweep's included.
-    func cleanLog() async throws -> CleanLog
+    /// The running or last clean's log, the daily sweep's included. `sweep: false`: only the user's clean's, as its sheet
+    /// follows its own run; `true`: only the sweep's; nil: a run going on first, else the newer one.
+    func cleanLog(sweep: Bool?) async throws -> CleanLog
     /// What each idle agent left running, by agent id; Stop them stops one agent's.
     func leftRunning() async throws -> [String: [LeftProcess]]
     func stopLeftRunning(agentId: String) async throws
@@ -482,7 +483,9 @@ public struct LiveLoftAPI: LoftAPI {
         let body: JSONValue = .object(["agent": agentId.map { .string($0) } ?? .null, "paths": .array(paths.map { .string($0) })])
         return try decode(CleanLog.self, try await send("POST", "/workspaces/clean", body: body, timeout: 600))
     }
-    public func cleanLog() async throws -> CleanLog { try await get("/workspaces/log") }
+    public func cleanLog(sweep: Bool? = nil) async throws -> CleanLog {
+        try await get("/workspaces/log", query: sweep.map { [URLQueryItem(name: "sweep", value: String($0))] } ?? [])
+    }
     public func leftRunning() async throws -> [String: [LeftProcess]] { try await get("/workspaces/processes") }
     public func stopLeftRunning(agentId: String) async throws { _ = try await send("POST", "/workspaces/\(agentId)/stop-processes", body: .object([:]), timeout: 30) }
     public func agentDevices() async throws -> [AgentDevice] {
@@ -652,7 +655,7 @@ extension LoftAPI {
     public func cleanFolders(agentId: String, rel: String) async throws -> [CleanItem] { throw APIError.unsupported("Disk usage") }
     public func cleanCheck(agentId: String, rel: String) async throws -> GitCheck { throw APIError.unsupported("Disk usage") }
     public func clean(agentId: String?, paths: [String]) async throws -> CleanLog { throw APIError.unsupported("Disk usage") }
-    public func cleanLog() async throws -> CleanLog { throw APIError.unsupported("Disk usage") }
+    public func cleanLog(sweep: Bool? = nil) async throws -> CleanLog { throw APIError.unsupported("Disk usage") }
     public func leftRunning() async throws -> [String: [LeftProcess]] { throw APIError.unsupported("Disk usage") }
     public func stopLeftRunning(agentId: String) async throws { throw APIError.unsupported("Disk usage") }
     public func agentDevices() async throws -> [AgentDevice] { throw APIError.unsupported("Disk usage") }
