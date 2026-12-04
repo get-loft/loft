@@ -6,7 +6,7 @@ import { ArrowLeft, ChevronRight, CircleCheck, CircleDot, ExternalLink, MessageS
 import { api, type MirrorSync, type Agent, type Task, type TaskComment } from "../lib/api";
 import { parseFilters, resolveFrom, withFilters, type IssueFilters } from "../lib/issueFilters";
 import { useServerEvents, type ServerEvent } from "../lib/events";
-import { useAgents, useRepos, useTasks } from "../hooks/lists";
+import { tasksList, useAgents, useRepos, useTasks } from "../hooks/lists";
 import { linkMentions, MENTION_TITLE } from "../lib/mentionPicker";
 import { cx } from "../lib/format";
 import { fmtDate, fmtDateTime, relTime } from "../lib/time";
@@ -22,7 +22,7 @@ import { BoardPage, boardSpecs } from "./SpecBoard";
 import { Dialog } from "../components/Dialog";
 import { ActionButton } from "../components/ActionButton";
 import { ErrorLine } from "../components/Callout";
-import { useAction } from "../lib/useAction";
+import { errorText, useAction } from "../lib/useAction";
 import { TaskStatus } from "../components/TaskStatus";
 import { taskStatus, toneText } from "../lib/taskStatus";
 import { boardIssues, NEEDS_YOU, parseBoard, standaloneOnStages, withOpen, type DeliverySummary } from "../lib/specViews";
@@ -42,7 +42,7 @@ function LabelChip({ name }: { name: string }) {
 export default function TasksPage() {
   const { id: routeId } = useParams();
   const navigate = useNavigate();
-  const tasks = useTasks().items;
+  const { items: tasks, failed: tasksFailed } = useTasks();
   const { items: agentList, failed: agentsFailed } = useAgents();
   const agents = useMemo(() => agentList ?? [], [agentList]);
   // Which projects have a GitHub repo: only their Loft issues can be published there.
@@ -129,8 +129,8 @@ export default function TasksPage() {
     <TaskDetail task={selected} tasks={tasks ?? []} agents={agents} agentById={agentById} repos={repos} deliveries={deliveries} reloadDeliveries={loadDeliveries} to={to}
       openTicket={(id) => openOnBoard(id, selected.id)}
       onClose={() => openOnBoard(null)} onBack={up && tasks?.some((t) => t.id === up) ? () => openOnBoard(up) : undefined} />
-  ) : openId && tasks ? (
-    <div className="p-10 text-center text-[13px] text-fg-3">This Loft issue no longer exists.</div>
+  ) : openId ? (
+    <IssueWaiting loaded={!!tasks} failed={tasksFailed} onClose={() => openOnBoard(null)} />
   ) : null;
   const unread = filtered.filter((t) => NEEDS_YOU.includes(t.status)).length;
   // The stage columns: the specs, and the standalone tickets whose Delivery started (which leave the Issues column, see boardIssues).
@@ -145,10 +145,15 @@ export default function TasksPage() {
       <div className="flex items-center justify-between gap-3">
         <div>
           <div className="eyebrow">Loft issues</div>
-          <div className="mt-1 font-mono text-[11px] text-fg-3">
-            {unread > 0 && <span className="text-warn">{unread} need you · </span>}
-            {(tasks ?? []).filter((t) => !["done", "cancelled"].includes(t.status)).length} open
-          </div>
+          {/* No count until the issues load: a skeleton bar while they do, nothing when they failed. */}
+          {tasks ? (
+            <div className="mt-1 font-mono text-[11px] text-fg-3">
+              {unread > 0 && <span className="text-warn">{unread} need you · </span>}
+              {tasks.filter((t) => !["done", "cancelled"].includes(t.status)).length} open
+            </div>
+          ) : (
+            !tasksFailed && <div className="skeleton mt-1.5 h-3 w-16 rounded-md" aria-label="Loading the count" />
+          )}
         </div>
         <div className="flex items-center gap-2">
           <button className="btn-ghost size-8 justify-center p-0" onClick={sync} aria-label="Refresh from GitHub" title="Refresh from GitHub">
@@ -196,7 +201,7 @@ export default function TasksPage() {
     <div className="flex h-full flex-col overflow-hidden">
       {header}
       <div className="min-h-0 flex-1 overflow-hidden">
-        {tasks === null ? <div className="p-6 font-mono text-[12px] text-fg-3">Loading…</div> : (
+        {tasks === null ? <BoardWaiting failed={tasksFailed} /> : (
           <BoardPage kept={kept} issues={issues} tasks={tasks} deliveries={deliveries} loaded={deliveriesLoaded} agentById={agentById} params={params} setParams={(n) => setParams(n)} openSpec={(id) => openOnBoard(id)} openTicket={(id) => openOnBoard(id)} />
         )}
       </div>
@@ -211,7 +216,7 @@ export default function TasksPage() {
 export function IssueModal({ id: first, onClose }: { id: string; onClose: () => void }) {
   const [id, setId] = useState(first);
   useEffect(() => setId(first), [first]);
-  const tasks = useTasks().items;
+  const { items: tasks, failed: tasksFailed } = useTasks();
   const agents = useAgents().items ?? [];
   const agentById = new Map(agents.map((a) => [a.id, a]));
   const repoList = useRepos().items;
@@ -227,7 +232,7 @@ export function IssueModal({ id: first, onClose }: { id: string; onClose: () => 
           <TaskDetail task={t} tasks={tasks ?? []} agents={agents} agentById={agentById} repos={repos} deliveries={deliveries} reloadDeliveries={loadDeliveries}
             to={(x) => `/issues/${x}`} openTicket={setId} onClose={onClose} inIssues={false} />
         ) : (
-          <div className="p-10 text-center text-[13px] text-fg-3">{tasks ? "This Loft issue no longer exists." : "Loading…"}</div>
+          <IssueWaiting loaded={!!tasks} failed={tasksFailed} onClose={onClose} />
         )}
       </OpenIssue.Provider>
     </Dialog>
@@ -237,12 +242,14 @@ export function IssueModal({ id: first, onClose }: { id: string; onClose: () => 
 /** An issue's page. In the board it's the modal over it: `onClose` is its ✕, `onBack` the arrow to the spec it was opened from. `to` is where a link to another issue goes. Over another page (`inIssues` false) the header links to the Issues page. */
 function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, reloadDeliveries, to, openTicket, onClose, onBack, inIssues = true }: { task: Task; tasks: Task[]; agents: Agent[]; agentById: Map<string, Agent>; repos: Record<string, string>; deliveries: DeliverySummary[]; reloadDeliveries: () => void; to: (id: string) => To; openTicket: (id: string) => void; onClose?: () => void; onBack?: () => void; inIssues?: boolean }) {
   const [thread, setThread] = useState<TaskComment[] | null>(null);
+  const [threadError, setThreadError] = useState<string | null>(null);
   const [editAsked, setEditAsked] = useState(0);
   // Links keep the list's filters (they're in the URL).
   const { search } = useLocation();
   useEffect(() => {
     setThread(null);
-    api.taskComments(t.id).then(setThread).catch(() => setThread([]));
+    setThreadError(null);
+    api.taskComments(t.id).then(setThread, (e) => (setThreadError(`Couldn't load the thread: ${errorText(e)}. Close and open the issue again to retry.`), setThread([])));
   }, [t.id]);
   // A finished issue's result was waiting in Needs you: opening it is looking at it.
   const done = t.status === "done";
@@ -370,10 +377,14 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
 
       <section>
         <div className="eyebrow mb-3">Thread</div>
+        <ErrorLine error={threadError} className="mb-3" />
         {thread === null ? (
-          <div className="font-mono text-[12px] text-fg-3">Loading…</div>
+          <div className="space-y-2" aria-busy="true" aria-label="Loading the thread">
+            <div className="skeleton h-14 rounded-xl" />
+            <div className="skeleton h-14 rounded-xl" />
+          </div>
         ) : thread.length === 0 ? (
-          <div className="text-[13px] text-fg-3">Nothing yet. Comments, progress notes and status changes show up here.</div>
+          !threadError && <div className="text-[13px] text-fg-3">Nothing yet. Comments, progress notes and status changes show up here.</div>
         ) : (
           <ol className="space-y-3">
             {thread.map((c) => <ThreadEntry key={c.id} c={c} agent={c.author === "user" ? undefined : agentById.get(c.author)} agents={agents} />)}
@@ -384,6 +395,63 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
         </div>
       </section>
     </div>
+  );
+}
+
+/** The board with no issues yet: columns of skeleton cards shaped like the board's while the list loads, its error with Try again when it failed. */
+function BoardWaiting({ failed }: { failed: string | null }) {
+  if (failed)
+    return (
+      <div className="flex flex-wrap items-center gap-3 px-4 py-4">
+        <ErrorLine error={`Couldn't load the issues: ${failed}`} className="min-w-0 flex-1" />
+        <button type="button" className="btn text-[12.5px]" onClick={() => tasksList.reload()}>Try again</button>
+      </div>
+    );
+  return (
+    <div className="grid h-full grid-cols-5 gap-3 overflow-hidden px-4 pb-4 pt-3 max-xl:grid-cols-2 max-md:flex max-md:flex-col" aria-busy="true" aria-label="Loading the issues">
+      {[3, 2, 2, 1, 2].map((cards, col) => (
+        <section key={col} className={cx("flex min-w-[240px] flex-col gap-2 rounded-2xl border border-line bg-ink-900/60 p-2", col > 1 && "max-xl:hidden")}>
+          <div className="skeleton mx-1 my-1 h-3 w-20 rounded-md" />
+          {Array.from({ length: cards }, (_, n) => (
+            <div key={n} className="panel space-y-2 p-3">
+              <div className="skeleton h-4 w-5/6 rounded-md" />
+              <div className="skeleton h-3 w-1/2 rounded-md" />
+            </div>
+          ))}
+        </section>
+      ))}
+    </div>
+  );
+}
+
+/** An issue modal with no issue yet: skeleton rows shaped like one while the list loads, its error when it failed, else that it's gone.
+ * Its ✕ is TaskDetail's: on a phone the modal fills the screen, and it's the only way out. */
+function IssueWaiting({ loaded, failed, onClose }: { loaded: boolean; failed: string | null; onClose: () => void }) {
+  const close = (
+    <div className="flex px-6 pt-4">
+      <button onClick={onClose} className="btn-ghost -mr-2 ml-auto size-7 justify-center p-0" aria-label="Close" title="Close (Esc)">
+        <X className="size-4" />
+      </button>
+    </div>
+  );
+  if (loaded) return <>{close}<div className="p-10 text-center text-[13px] text-fg-3">This Loft issue no longer exists.</div></>;
+  if (failed) return <>{close}<div className="p-10"><ErrorLine error={`Couldn't load the issue: ${failed}. Close and open it again to retry.`} /></div></>;
+  return (
+    <>
+      {close}
+      <div className="mx-auto max-w-[820px] space-y-6 px-6 py-6" aria-busy="true" aria-label="Loading the issue">
+        <div className="space-y-3">
+          <div className="skeleton h-8 w-3/4 rounded-md" />
+          <div className="skeleton h-4 w-1/3 rounded-md" />
+        </div>
+        <div className="space-y-2">
+          <div className="skeleton h-4 rounded-md" />
+          <div className="skeleton h-4 rounded-md" />
+          <div className="skeleton h-4 w-5/6 rounded-md" />
+          <div className="skeleton h-4 w-2/3 rounded-md" />
+        </div>
+      </div>
+    </>
   );
 }
 

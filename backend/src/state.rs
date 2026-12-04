@@ -199,6 +199,8 @@ pub struct Runtime {
     pub backup: crate::backup::Status,
     /// The running or last clean of agents' build output: its log (sweep.rs)
     pub clean: crate::sweep::Log,
+    /// The running or last sweep's log, apart from the user's clean so neither replaces the other (sweep.rs)
+    pub sweep: crate::sweep::Log,
     /// agent id -> its permission asks still waiting on the user, and its status text from before the first
     /// (agents::ask_permission_for), so overlapping asks restore it once the last is answered
     pub asks: HashMap<String, (usize, String)>,

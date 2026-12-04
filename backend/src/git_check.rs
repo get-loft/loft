@@ -133,11 +133,21 @@ impl GitDirs {
 }
 
 pub async fn run(storage: &Path, agent: &str, rel: &str, projects: &[String]) -> GitCheck {
+    checked(storage, agent, rel, projects, false).await
+}
+
+/// [`run`] for the daily sweep, which only needs to know whether the clone is safe: a stash, linked worktrees or
+/// uncommitted changes keep it whatever its remotes say, so it stops there, before `ls-remote` and GitHub.
+pub async fn for_sweep(storage: &Path, agent: &str, rel: &str, projects: &[String]) -> GitCheck {
+    checked(storage, agent, rel, projects, true).await
+}
+
+async fn checked(storage: &Path, agent: &str, rel: &str, projects: &[String], quick: bool) -> GitCheck {
     let (ws, repo) = match place(storage, agent, rel) {
         Ok(p) => p,
         Err(why) => return unknown(why),
     };
-    let mut c = check_repo(&ws, storage, &repo).await;
+    let mut c = check_repo(&ws, storage, &repo, quick).await;
     if c.state == "safe" && crate::sweep::main_clones(&ws, projects).contains_key(rel) {
         c.lines.push("the agent clones it again on its next ticket".into());
     }
@@ -170,7 +180,7 @@ async fn repos_check(storage: &Path, entry: &Path, name: &str, shown: &str) -> G
     let Some(repos) = repos_in(&entry) else { return unknown("too many git repos in it") };
     let (mut state, mut lines) = ("safe", vec![]);
     for repo in &repos {
-        let c = check_repo(&entry, storage, repo).await;
+        let c = check_repo(&entry, storage, repo, false).await;
         if c.state == "safe" {
             continue;
         }
@@ -206,8 +216,9 @@ fn repos_in(dir: &Path) -> Option<Vec<PathBuf>> {
 }
 
 /// The repo's check, its git folders all inside `within` (the workspace, or a `scratch/` entry). A remote anywhere in
-/// agent storage `storage` doesn't count: the same pass may remove its folder, and the agents can delete it.
-async fn check_repo(within: &Path, storage: &Path, repo: &Path) -> GitCheck {
+/// agent storage `storage` doesn't count: the same pass may remove its folder, and the agents can delete it. `quick`
+/// returns as soon as a local reason keeps it (see [`for_sweep`]).
+async fn check_repo(within: &Path, storage: &Path, repo: &Path, quick: bool) -> GitCheck {
     let Ok(goes) = storage.canonical() else { return unknown("can't find agent storage") };
     let goes = goes.as_path();
     let dirs = match plain_config(within, repo) {
@@ -223,6 +234,22 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path) -> GitCheck {
     let Some(staged) = git(repo, &dirs, &["ls-files", "-s", "-z"]).await else { return unknown("git failed") };
     if staged.split('\0').any(|e| e.starts_with("160000 ")) {
         return unknown("has submodules: their work isn't checked");
+    }
+    if quick {
+        let mut lines = vec![];
+        if has_stash(&dirs.common, &packed) {
+            lines.push("Stashed changes".to_string());
+        }
+        if dirs.dir == dirs.common && has_worktrees(&dirs.common) {
+            lines.push("Has worktrees: delete them first".into());
+        }
+        let changed = status.lines().filter(|l| !l.is_empty()).count();
+        if changed > 0 {
+            lines.push(format!("Uncommitted changes ({changed} file{})", if changed == 1 { "" } else { "s" }));
+        }
+        if !lines.is_empty() {
+            return GitCheck { state: "unsafe", lines, ignored: vec![] };
+        }
     }
     let mut refs: Vec<(String, String)> = branches.into_iter().map(|b| (format!("refs/heads/{b}"), b)).collect();
     // A detached HEAD's commits are on no branch.
@@ -1062,6 +1089,21 @@ mod tests {
         // Its project names the clone's repo (`origin`), so it is the agent's main clone.
         let c = run(&storage, "a", "loft", &["origin".into()]).await;
         assert_eq!(c.lines, ["Clean, all pushed: safe to delete", "the agent clones it again on its next ticket"]);
+    }
+
+    #[tokio::test]
+    async fn the_sweep_s_check_stops_at_a_local_reason_to_keep_the_clone() {
+        let (storage, loft) = setup();
+        assert_eq!(for_sweep(&storage, "a", "loft", &[]).await, run(&storage, "a", "loft", &[]).await, "a safe clone gets the whole check");
+        commit(&loft, "b.txt");
+        fs::write(loft.join("a.txt"), "x").unwrap();
+        sh(&loft, &["stash", "-q"]);
+        sh(&loft, &["worktree", "add", "-q", "--detach", "../wt"]);
+        fs::write(loft.join("c.txt"), "c").unwrap();
+        assert_eq!(run(&storage, "a", "loft", &[]).await.lines[0], "1 commit not pushed (main)");
+        let local = vec!["Stashed changes".into(), "Has worktrees: delete them first".into(), "Uncommitted changes (1 file)".into()];
+        // Not asked about main: its remote is never reached.
+        assert_eq!(for_sweep(&storage, "a", "loft", &[]).await, GitCheck { state: "unsafe", lines: local, ignored: vec![] });
     }
 
     #[tokio::test]

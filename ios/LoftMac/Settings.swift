@@ -354,7 +354,8 @@ private struct DiskSettings: View {
                 .font(.caption).foregroundStyle(.secondary)
         }
         .task { await load() }
-        .sheet(item: $sheet) { start in
+        // Closing it reloads the Disk row: a sweep it showed may have ended.
+        .sheet(item: $sheet, onDismiss: { Task { await load() } }) { start in
             CleanSheet(start: start, model: CleanModel(store: store, names: Dictionary(sizes?.agents.map { ($0.id, $0.name) } ?? [], uniquingKeysWith: { a, _ in a }))) { await load() }
         }
     }

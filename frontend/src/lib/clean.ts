@@ -1,5 +1,6 @@
-import type { CleanItem, CleanLog, GitCheck, WorkspaceSizes } from "./api";
+import type { CleanItem, CleanLog, GitCheck, MeasuredSizes, WorkspaceSizes } from "./api";
 import { fmtBytes } from "./format.ts";
+import { relTime } from "./time.ts";
 
 /** Clean: a main clone itself (labelled, opens, at the top) can't be ticked, nor can a blocked item; folders inside one can. */
 export function canTick(i: CleanItem, depth: number): boolean {
@@ -31,6 +32,32 @@ export function unlockToCheck(items: CleanItem[]): CleanItem[] {
 export function cleanLineText(l: CleanLog["lines"][number]): string {
   if (l.done) return l.error ? `failed: ${l.done} ${l.rel}: ${l.error}` : `${l.done} ${l.rel}${l.bytes ? ` (${fmtBytes(l.bytes)})` : ""}`;
   return l.error ? `failed ${l.path}: ${l.error}` : `Removed ${l.path} (${fmtBytes(l.bytes)})`;
+}
+
+/** The log on screen, updated by `l` only when `l` is the same kind of run: a sweep's log never replaces the user's
+ *  clean's, nor the other way round. */
+export function followLog(cur: CleanLog | null, l: CleanLog): CleanLog | null {
+  return cur && !!cur.sweep === !!l.sweep ? l : cur;
+}
+
+/** The user's own clean from Clean, not a sweep. */
+export function userClean(l: Pick<CleanLog, "what">): boolean {
+  return l.what === "Clean" || l.what === "Clean all";
+}
+
+/** What a running clean or sweep did last, and the counts it was read at. */
+export type CleanNow = { lines: number; skipped: number; text: string };
+
+/** The running log's latest step, for its run line: whichever list grew since `prev`, else what `prev` said. The
+ *  first read takes the last removal: a sweep starts with its plan's skips all at once. */
+export function cleanNow(log: Pick<CleanLog, "lines" | "skipped">, prev: CleanNow | null): CleanNow {
+  const at = { lines: log.lines.length, skipped: log.skipped.length };
+  const line = log.lines.at(-1);
+  const skip = log.skipped.at(-1);
+  let text = prev?.text ?? "";
+  if (prev && at.skipped > prev.skipped && skip) text = `Skipped ${oneLine(skip.rel || skip.agent)}`;
+  if ((!prev || at.lines > prev.lines) && line) text = cleanLineText(line);
+  return { ...at, text: text || "Checking…" };
 }
 
 /** Clean's table: what the Status column says about an item ("Working", "Kept: main clone of loft", "Deletable"),
@@ -107,6 +134,22 @@ export function cleanProgress(measuring: boolean, workspaces: number | null, git
   if (measuring) return workspaces === null ? "Measuring workspaces…" : `Measuring ${workspaces} workspace${workspaces === 1 ? "" : "s"}…`;
   if (!git || git.done >= git.total) return "";
   return `Checking git on ${Math.min(git.done + 1, git.total)} of ${git.total} clone${git.total === 1 ? "" : "s"}`;
+}
+
+/** How old the sizes shown are, e.g. "Sizes measured 5m ago · measuring again…". */
+export function sizesAge(m: MeasuredSizes | null): string {
+  if (!m) return "";
+  return `Sizes measured ${relTime(m.measured_at ?? new Date())}${m.measuring ? " · measuring again…" : ""}`;
+}
+
+/** `items` with the sizes and last changes of `fresh`, by path: the rows, their ticks and checks stay. Display only:
+ * the server measures each ticked item again before it removes it, whatever the table showed. */
+export function withSizes(items: CleanItem[], fresh: CleanItem[]): CleanItem[] {
+  const by = new Map(fresh.map((i) => [i.path, i]));
+  return items.map((i) => {
+    const f = by.get(i.path);
+    return f ? { ...i, bytes: f.bytes, changed: f.changed } : i;
+  });
 }
 
 /** Runs `fn` over `xs`, at most `limit` at a time; `onDone(n)` after each finishes. `fn` must not throw. */

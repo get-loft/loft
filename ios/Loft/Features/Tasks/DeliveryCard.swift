@@ -115,7 +115,7 @@ struct DeliveryCardSection: View {
         case .stalled: Theme.failureInk
         case .paused: .secondary
         case .needsYou: Theme.attentionInk
-        case .done: Theme.working
+        case .done: Theme.workingInk
         }
     }
 

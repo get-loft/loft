@@ -949,7 +949,7 @@ mod tests {
         assert!(untracked.alive(), "a process Loft didn't track for the agent stays");
 
         crate::sweep::record(&st, "Idle processes", lines).await;
-        let Json(log) = crate::sweep::log(State(st.clone())).await;
+        let Json(log) = crate::sweep::log(State(st.clone()), Default::default()).await;
         assert_eq!((log.what.as_str(), log.removed, log.lines[0].done.as_str()), ("Idle processes", 1, "Stopped process"));
     }
 
@@ -990,7 +990,7 @@ mod tests {
         assert_eq!((lines[0].agent.as_str(), lines[0].command.clone()), (a.id.as_str(), format!("kill {}", daemon.pid())));
         until("the daemon stops", 5, || !daemon.alive()).await;
         crate::sweep::record(&st, "Idle processes", lines).await;
-        let Json(log) = crate::sweep::log(State(st.clone())).await;
+        let Json(log) = crate::sweep::log(State(st.clone()), Default::default()).await;
         assert_eq!((log.what.as_str(), log.removed), ("Idle processes", 1));
         assert!(outside.alive(), "a process outside every workspace isn't an agent's");
         assert!(borrowed.alive(), "the other agent isn't idle");
@@ -1272,7 +1272,7 @@ mod tests {
         assert_eq!(done, json!({ "stopped": 1 }));
         until("the server stops", 5, || !server.alive()).await;
         assert!(helper.alive(), "Xcode's helper stays");
-        let axum::Json(log) = crate::sweep::log(State(st.clone())).await;
+        let axum::Json(log) = crate::sweep::log(State(st.clone()), Default::default()).await;
         assert_eq!((log.what.as_str(), log.removed), ("Stopped processes", 1));
         assert!(row(&sizes().await)["processes"] == json!(0));
     }

@@ -137,7 +137,7 @@ fn busy(state: &AppState, agents: &[Agent]) -> Vec<String> {
     let mut dreaming: Vec<String> = rt.dreaming.iter().map(|id| name(id)).collect();
     dreaming.sort();
     why.extend(dreaming.into_iter().map(|n| format!("{n}'s memory is being tidied")));
-    if rt.clean.running {
+    if rt.clean.running || rt.sweep.running {
         why.push("a clean of agents' build output is running".into());
     }
     drop(rt);

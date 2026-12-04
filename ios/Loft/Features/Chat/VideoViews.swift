@@ -229,7 +229,7 @@ struct VideoChip: View {
                 case .ready:
                     Text("Ready to send").font(.caption).foregroundStyle(.secondary)
                 case .failed(let why):
-                    Text(why).font(.caption).foregroundStyle(Theme.failure)
+                    Text(why).font(.caption).foregroundStyle(Theme.failureInk)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

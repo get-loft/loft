@@ -42,7 +42,7 @@ struct CleanSheet: View {
         }
         .padding(20)
         .frame(width: 940, height: 620)
-        .interactiveDismissDisabled(model.log?.running == true)
+        .interactiveDismissDisabled(!model.canClose)
         .task { await model.begin(start) }
         .task(id: model.loads) { await model.checkOnOpen() }
     }
@@ -210,8 +210,11 @@ struct CleanSheet: View {
     // MARK: - The log
 
     @ViewBuilder private func logView(_ log: CleanLog) -> some View {
-        Text("\(log.running && log.lines.isEmpty ? "Removing…" : "Freed \(bytesText(log.freedBytes)) · \(log.removed) removed") · \(log.skipped.count) skipped\(log.failed > 0 ? " · \(log.failed) failed" : "")")
+        Text("\(log.running && !model.lost && log.lines.isEmpty ? "Removing…" : "Freed \(bytesText(log.freedBytes)) · \(log.removed) removed") · \(log.skipped.count) skipped\(log.failed > 0 ? " · \(log.failed) failed" : "")")
             .accessibilityIdentifier("cleanLogSummary")
+        if model.lost {
+            Label(CleanModel.lostText, systemImage: "exclamationmark.triangle").foregroundStyle(Theme.attentionInk).accessibilityIdentifier("cleanLost")
+        }
         List {
             ForEach(groupedByAgent(log.lines, \.agent), id: \.agent) { group in
                 Section(name(group.agent)) {
@@ -241,9 +244,9 @@ struct CleanSheet: View {
         HStack {
             copyButton(log.lines.map { ($0.agent, $0.command) })
             Spacer()
-            Button(log.running ? "Cleaning…" : "Done") { dismiss() }
+            Button(model.canClose ? "Done" : "Cleaning…") { dismiss() }
                 .keyboardShortcut(.defaultAction)
-                .disabled(log.running)
+                .disabled(!model.canClose)
                 .accessibilityIdentifier("cleanDone")
         }
     }

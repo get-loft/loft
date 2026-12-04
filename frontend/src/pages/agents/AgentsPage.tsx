@@ -312,17 +312,25 @@ export default function AgentsPage() {
             prs={prs}
             grill={grill}
             headerActions={
-              <Tip name={inspectorOpen ? "Hide agent settings" : "Show agent settings"}>
-                <button
-                  className="btn-ghost"
-                  onClick={toggleInspector}
-                  aria-expanded={inspectorOpen}
-                  aria-controls="inspector"
-                  aria-label={inspectorOpen ? "Hide agent settings" : "Show agent settings"}
-                >
-                  {inspectorOpen ? <PanelRightClose className="size-3.5" /> : <PanelRightOpen className="size-3.5" />}
-                </button>
-              </Tip>
+              <>
+                {/* A phone has no roster, and with it no New agent: it lives here instead. */}
+                <Tip name="New agent" className="md:hidden">
+                  <button className="btn-primary hit-44 size-8 justify-center p-0" onClick={() => setCreating(true)} aria-label="New agent">
+                    <Plus className="size-4" />
+                  </button>
+                </Tip>
+                <Tip name={inspectorOpen ? "Hide agent settings" : "Show agent settings"}>
+                  <button
+                    className="btn-ghost hit-44"
+                    onClick={toggleInspector}
+                    aria-expanded={inspectorOpen}
+                    aria-controls="inspector"
+                    aria-label={inspectorOpen ? "Hide agent settings" : "Show agent settings"}
+                  >
+                    {inspectorOpen ? <PanelRightClose className="size-3.5" /> : <PanelRightOpen className="size-3.5" />}
+                  </button>
+                </Tip>
+              </>
             }
           />
         ) : (

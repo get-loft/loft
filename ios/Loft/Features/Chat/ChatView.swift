@@ -221,7 +221,7 @@ struct ChatView: View {
         .safeAreaInset(edge: .top) {
             VStack(spacing: 6) {
                 if let loadError, items.isEmpty {
-                    Label(loadError.title, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(Theme.failure)
+                    Label(loadError.title, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(Theme.failureInk)
                 }
                 StaleBanner()
             }
@@ -1054,7 +1054,7 @@ private struct MessageBubble: View {
             } icon: {
                 Image(systemName: "exclamationmark.triangle.fill")
             }
-            .foregroundStyle(Theme.failure)
+            .foregroundStyle(Theme.failureInk)
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Theme.failure.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
@@ -1173,7 +1173,7 @@ private struct MessageBubble: View {
                     if let cancelError {
                         Text(cancelError).font(.caption2)
                             // Still queued for the next run isn't an error: the queued mark's colour, not red.
-                            .foregroundStyle(cancelError == QueueMark.noInputText ? Theme.attentionInk : Theme.failure).accessibilityIdentifier("cancelError")
+                            .foregroundStyle(cancelError == QueueMark.noInputText ? Theme.attentionInk : Theme.failureInk).accessibilityIdentifier("cancelError")
                     }
                     if let savedAs {
                         Label("Saved “\(savedAs)”", systemImage: "bookmark.fill")
@@ -1300,7 +1300,7 @@ private struct UnreadAloudNote: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(Theme.attention)
+            .foregroundStyle(Theme.attentionInk)
             .accessibilityLabel("Couldn't read aloud. Retry")
             .accessibilityIdentifier("retryReadAloud")
         }
@@ -1516,7 +1516,7 @@ private struct PendingBubble: View {
                 if let failure = message.failure {
                     Label("Not sent: \(failure)", systemImage: "exclamationmark.circle")
                         .font(.caption)
-                        .foregroundStyle(Theme.failure)
+                        .foregroundStyle(Theme.failureInk)
                         .multilineTextAlignment(.trailing)
                     // Real buttons with a 44pt hit area; they were bare caption links about 14pt tall.
                     HStack(spacing: 8) {

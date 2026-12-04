@@ -699,7 +699,11 @@ export type WorkspaceSizes = {
   notes_warn_bytes: number;
   /** The shared Rust build cache: whether sccache is installed, what its cache takes, and its cap. */
   sccache: { installed: boolean; bytes: number; limit_bytes: number };
-};
+} & MeasuredSizes;
+
+/** The sizes are the last measured: when the oldest shown was (null: just now), and whether old ones are being
+ * measured again (asked again once done, they show the new ones). */
+export type MeasuredSizes = { measured_at: string | null; measuring: boolean };
 /** A process an idle agent left running, listed in Clean; `age_secs` is how long ago it started. */
 export type LeftProcess = { pid: number; command: string; age_secs: number };
 /** What a clean leaves, and why; `rel` is inside the agent's workspace, empty for all of it. */
@@ -743,6 +747,10 @@ export type CleanLog = {
   /** "Cleaning Loft Tester…" while running, then "Cleaned Loft Tester"; empty in an older log. */
   title?: string;
   running: boolean;
+  /** A sweep's, not the user's clean: each has its own live log. Missing from older Loft versions. */
+  sweep?: boolean;
+  /** When it finished; missing while it runs and from older Loft versions. */
+  ended_at?: string | null;
   /** `done` is what was done when it isn't a removal, like "Shut down" a Simulator device (`rel` is its name). */
   lines: { agent: string; path: string; rel: string; bytes: number; error: string | null; command: string; done?: string }[];
   skipped: CleanSkip[];
@@ -995,7 +1003,7 @@ export const api = {
   backups: () => req<BackupStatus>("GET", "/backups"),
   workspaces: () => req<WorkspaceSizes>("GET", "/workspaces"),
   /** What Clean on one agent, or Clean all, lists: each workspace's top-level items. */
-  cleanPreview: (agent?: string) => req<{ items: CleanItem[] }>("GET", agent ? `/workspaces/clean/preview?defer=1&agent=${encodeURIComponent(agent)}` : "/workspaces/clean/preview?defer=1"),
+  cleanPreview: (agent?: string) => req<{ items: CleanItem[] } & MeasuredSizes>("GET", agent ? `/workspaces/clean/preview?defer=1&agent=${encodeURIComponent(agent)}` : "/workspaces/clean/preview?defer=1"),
   /** The folders in `rel` inside one of the agent's main clones. */
   cleanFolders: (agent: string, rel: string) => req<{ items: CleanItem[] }>("GET", `/workspaces/clean/folders?agent=${encodeURIComponent(agent)}&rel=${encodeURIComponent(rel)}`),
   /** Runs Clean's read-only git check in one of the agent's clones or worktrees; only on the user's click. */
@@ -1003,7 +1011,8 @@ export const api = {
   /** Removes the previewed folders the user kept ticked. */
   clean: (agent: string | undefined, paths: string[], anyway: CleanAnyway[] = []) => req<CleanLog>("POST", "/workspaces/clean", { agent, paths, anyway }),
   /** The running or last clean's log, the daily sweep's included. */
-  cleanLog: () => req<CleanLog>("GET", "/workspaces/log"),
+  /** `sweep`: that kind's own log, a sweep's or the user's clean's; without, the user's running clean, else the latest. */
+  cleanLog: (sweep?: boolean) => req<CleanLog>("GET", sweep === undefined ? "/workspaces/log" : `/workspaces/log?sweep=${sweep}`),
   /** What each idle agent left running, by agent id. */
   leftRunning: () => req<Record<string, LeftProcess[]>>("GET", "/workspaces/processes"),
   /** Stops what an agent not in a run left running (409 when it is in one). */

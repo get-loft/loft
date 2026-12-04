@@ -67,7 +67,8 @@ use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
@@ -154,7 +155,25 @@ pub struct Folder {
     /// When not empty, only these files in it go (and what each frees), not the folder.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<(PathBuf, u64)>,
+    /// What [`apply`] reads again just before it removes the folder.
+    #[serde(skip)]
+    pub again: Again,
 }
+
+/// The rules a folder was planned by that [`apply`] checks again just before removing it, as planning did: the plan
+/// is minutes old by then, and an agent may have written in it or a ticket reopened meanwhile.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Again {
+    /// It goes only when its newest change, read now by this, is that old.
+    /// The walk fails on anything it can't read: the folder then stays.
+    pub idle: Option<(Duration, ChangedNow)>,
+    /// A `scratch/<n>` entry: it stays while ticket `n` is open, goes a day after it closed, and 7 days after its
+    /// last change when GitHub can't say.
+    pub ticket: Option<u64>,
+}
+
+/// A walk, now, of when a folder last changed.
+type ChangedNow = fn(&Path) -> std::io::Result<SystemTime>;
 
 /// What a run leaves, and why.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -216,6 +235,10 @@ pub struct Item {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Listing {
     pub items: Vec<Item>,
+    /// When the oldest size shown was measured (Clean's preview).
+    pub measured_at: Option<DateTime<Local>>,
+    /// Old sizes are being measured again: the preview asked again then shows the new ones.
+    pub measuring: bool,
 }
 
 /// One removal: the folder and what it freed, or why it failed.
@@ -244,6 +267,12 @@ pub struct Log {
     #[serde(default)]
     pub title: String,
     pub running: bool,
+    /// When it finished; None while it runs, and in a log saved before this.
+    #[serde(default)]
+    pub ended_at: Option<DateTime<Local>>,
+    /// A sweep's, not a clean the user started: each has its own live log.
+    #[serde(default)]
+    pub sweep: bool,
     pub lines: Vec<Line>,
     pub skipped: Vec<Skip>,
     pub freed_bytes: u64,
@@ -254,6 +283,11 @@ pub struct Log {
 impl Log {
     /// Adds a removal, its path and `rel` on one line whatever the folder's name.
     fn push(&mut self, mut l: Line) {
+        // Gone anyway: a sweep and a clean running side by side both had it, and the other removed it first.
+        if l.error.is_some() && l.done.is_empty() && l.path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            self.skipped.push(skip(&l.agent, &l.rel, "already removed"));
+            return;
+        }
         (l.path, l.rel) = (one_line(&l.path.to_string_lossy()).into(), one_line(&l.rel));
         if l.error.is_some() {
             self.failed += 1;
@@ -300,7 +334,9 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 
 /// `GET /api/workspaces`: every agent's workspace size, whether it is busy (in a run, so Clean can't remove its
 /// items), how many processes it left running and what its `notes/` + `scratch/` take as last measured, the disk's
-/// free space, and the size past which `notes/` + `scratch/` gets a warning.
+/// free space, and the size past which `notes/` + `scratch/` gets a warning. The sizes are the last measured
+/// (`measured_at`, the oldest's time): one walk of agent-local-storage the first time, then again in the background
+/// once old (`measuring`).
 pub async fn sizes(axum::extract::State(state): axum::extract::State<AppState>) -> crate::api::ApiResult<serde_json::Value> {
     let agents = state.db.list_agents()?;
     let storage = state.cfg.storage_dir.clone();
@@ -309,26 +345,35 @@ pub async fn sizes(axum::extract::State(state): axum::extract::State<AppState>) 
         (rt.running.keys().cloned().collect(), rt.notes_bytes.clone())
     };
     let notes_warn = notes_warn(&state.settings.get());
-    let dirs: Vec<(String, String, PathBuf)> = agents.iter().map(|a| (a.id.clone(), a.name.clone(), crate::agents::workspace(&state, &a.id))).collect();
-    let (rows, free) = tokio::task::spawn_blocking(move || {
-        let ids: Vec<String> = dirs.iter().map(|(id, _, _)| id.clone()).collect();
+    let dirs: Vec<(String, String)> = agents.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
+    let (dir, cache) = (state.settings.dir().to_path_buf(), crate::sccache::cache_dir(state.settings.dir()));
+    let ((rows, free, sccache), shown) = tokio::task::spawn_blocking(move || {
+        load_sizes(&dir);
+        let ids: Vec<String> = dirs.iter().map(|(id, _)| id.clone()).collect();
         let live = crate::processes::live_processes(&storage, &ids);
-        let rows: Vec<_> = dirs
-            .into_iter()
-            .map(|(id, name, d)| {
-                let busy = running.contains(&id);
-                let left = if busy { 0 } else { live.get(&id).map_or(0, Vec::len) };
-                let notes = notes.get(&id).copied().unwrap_or(0);
-                serde_json::json!({ "id": id, "name": name, "bytes": size(&d), "busy": busy, "processes": left, "notes_bytes": notes })
-            })
-            .collect();
-        (rows, free_bytes(&storage))
+        let root = storage.canonical().unwrap_or_else(|_| storage.clone());
+        let r = shown(|| {
+            measure_settings(&root);
+            let rows: Vec<_> = dirs
+                .into_iter()
+                .map(|(id, name)| {
+                    let busy = running.contains(&id);
+                    let left = if busy { 0 } else { live.get(&id).map_or(0, Vec::len) };
+                    let notes = notes.get(&id).copied().unwrap_or(0);
+                    serde_json::json!({ "id": id, "name": name, "bytes": size(&root.join(&id)), "busy": busy, "processes": left, "notes_bytes": notes })
+                })
+                .collect();
+            let sccache = serde_json::json!({ "installed": crate::sccache::installed().is_some(), "bytes": size(&cache), "limit_bytes": crate::sccache::LIMIT_BYTES });
+            (rows, free_bytes(&storage), sccache)
+        });
+        save_sizes(&dir);
+        r
     })
     .await
-    .unwrap_or_default();
-    let cache = crate::sccache::cache_dir(state.settings.dir());
-    let sccache = tokio::task::spawn_blocking(move || serde_json::json!({ "installed": crate::sccache::installed().is_some(), "bytes": size(&cache), "limit_bytes": crate::sccache::LIMIT_BYTES })).await.unwrap_or_default();
-    Ok(axum::Json(serde_json::json!({ "agents": rows, "free_bytes": free, "low_disk_bytes": LOW_DISK, "notes_warn_bytes": notes_warn, "sccache": sccache })))
+    .map_err(|e| crate::api::ApiError(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    remeasure(&state, shown.stale);
+    let measured_at = shown.oldest.map(DateTime::<Local>::from);
+    Ok(axum::Json(serde_json::json!({ "agents": rows, "free_bytes": free, "low_disk_bytes": LOW_DISK, "notes_warn_bytes": notes_warn, "sccache": sccache, "measured_at": measured_at, "measuring": MEASURING.load(Ordering::Relaxed) })))
 }
 
 /// Each agent's projects by id, main first.
@@ -350,27 +395,48 @@ pub struct PreviewOpts {
     defer: Option<String>,
 }
 
-/// `GET /api/workspaces/clean/preview[?agent=<id>]`: what Clean on that agent, or Clean all, lists.
+/// `GET /api/workspaces/clean/preview[?agent=<id>]`: what Clean on that agent, or Clean all, lists, with the sizes last
+/// measured: those of Disk's walk of agent-local-storage, measured again in the background once old.
 pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>, axum::extract::Query(q): axum::extract::Query<PreviewOpts>) -> axum::Json<Listing> {
+    // An agent is a folder name: never a path, which would have the walk below measure any folder on the disk. And one
+    // that exists, spelled as it is: another spelling would walk its folder again on a disk that ignores case.
+    let unknown = |id: &str| !crate::api::is_plain_id(id) || !matches!(state.db.get_agent(id), Ok(Some(_)));
+    if q.agent.as_deref().is_some_and(unknown) {
+        return axum::Json(Listing::default());
+    }
     let st = state.clone();
     let defer = q.defer.as_deref() == Some("1");
     let all = q.agent.is_none();
     let agent = q.agent.clone();
-    let items = tokio::task::spawn_blocking(move || {
+    let (items, mut seen) = tokio::task::spawn_blocking(move || {
+        load_sizes(st.settings.dir());
         let projects = projects(&st);
         let of = |id: &str| projects.get(id).cloned().unwrap_or_default();
-        listing(&st.cfg.storage_dir, q.agent.as_deref(), &of, &busy_check(&st))
+        shown(|| {
+            // One walk measures every item listed, in parallel.
+            if let Ok(root) = st.cfg.storage_dir.canonical() {
+                measure_settings(&q.agent.as_deref().map_or(root.clone(), |id| root.join(id)));
+            }
+            listing(&st.cfg.storage_dir, q.agent.as_deref(), &of, &busy_check(&st))
+        })
     })
     .await
     .unwrap_or_default();
     let mut items = ticketed(&state, git_checked(&state, items, defer).await).await;
     let (st, only) = (state.clone(), agent);
-    items.extend(tokio::task::spawn_blocking(move || derived_root(&st).map(|dir| derived_items(&dir, &st.cfg.storage_dir, only.as_deref(), &busy_check(&st))).unwrap_or_default()).await.unwrap_or_default());
+    let (derived, s) = tokio::task::spawn_blocking(move || shown(|| derived_root(&st).map(|dir| derived_items(&dir, &st.cfg.storage_dir, only.as_deref(), &busy_check(&st))).unwrap_or_default())).await.unwrap_or_default();
+    items.extend(derived);
+    seen.add(s);
     if all {
         let leftovers = crate::design::leftovers(&state).await;
-        items.extend(tokio::task::spawn_blocking(move || leftovers.into_iter().map(mockups_item).collect::<Vec<_>>()).await.unwrap_or_default());
+        let (mockups, s) = tokio::task::spawn_blocking(move || shown(|| leftovers.into_iter().map(mockups_item).collect::<Vec<_>>())).await.unwrap_or_default();
+        items.extend(mockups);
+        seen.add(s);
     }
-    axum::Json(Listing { items })
+    let dir = state.settings.dir().to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || save_sizes(&dir)).await;
+    remeasure(&state, seen.stale);
+    axum::Json(Listing { items, measured_at: seen.oldest.map(DateTime::<Local>::from), measuring: MEASURING.load(Ordering::Relaxed) })
 }
 
 /// Xcode's DerivedData folder, when the Sweep and Clean may remove its entries ([`crate::derived_data::root`]): away
@@ -479,6 +545,19 @@ fn clean_mockups(st: &AppState, path: PathBuf, leftovers: &[crate::design::Lefto
     }
 }
 
+/// Removes the spec mockups folders `planned` found left over at the sweep's start, into `log`, showing it after
+/// each; `now` reads them again first, once, as a spec may have reopened since.
+fn sweep_mockups(st: &AppState, planned: &[crate::design::Leftover], now: impl FnOnce() -> Vec<crate::design::Leftover>, log: &mut Log, show: &dyn Fn(&Log)) {
+    let now = if planned.iter().any(|l| l.kept.is_none()) { now() } else { vec![] };
+    for l in planned {
+        match &l.kept {
+            Some(why) => log.skipped.push(skip("", &format!("spec-mockups/{}", l.name), why)),
+            None => clean_mockups(st, l.path.clone(), &now, log),
+        }
+        show(log);
+    }
+}
+
 /// `items` with the git check run on each clone and worktree of an agent that isn't working, and on each `scratch/`
 /// entry that holds git repos: a safe one can be ticked, any other is locked with what the check found. With `defer`,
 /// a clone or worktree isn't checked here, as there may be dozens and a check takes seconds: it comes back locked
@@ -540,7 +619,7 @@ pub async fn folders(axum::extract::State(state): axum::extract::State<AppState>
     })
     .await
     .unwrap_or_else(|_| Err("can't list it".into()));
-    r.map(|items| axum::Json(Listing { items })).map_err(|e| crate::api::ApiError(axum::http::StatusCode::BAD_REQUEST, e))
+    r.map(|items| axum::Json(Listing { items, ..Default::default() })).map_err(|e| crate::api::ApiError(axum::http::StatusCode::BAD_REQUEST, e))
 }
 
 #[derive(Deserialize)]
@@ -562,7 +641,6 @@ pub struct Anyway {
 /// `POST /api/workspaces/clean`: removes the items the user ticked in Clean (`agent`) or Clean all, each checked
 /// again against the workspace as it is now, and answers the log.
 pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, axum::Json(b): axum::Json<CleanBody>) -> axum::Json<Log> {
-    let _one = RUNNING.lock().await;
     let names: HashMap<String, String> = state.db.list_agents().unwrap_or_default().into_iter().map(|a| (a.id, a.name)).collect();
     let (what, running, done) = match &b.agent {
         Some(id) => {
@@ -574,6 +652,11 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
     let st = state.clone();
     let rt = tokio::runtime::Handle::current();
     let log = tokio::task::spawn_blocking(move || {
+        load_sizes(st.settings.dir());
+        // Not RUNNING: a sweep can take hours, and the user's clean doesn't wait for it. Each removal is checked
+        // again just before it, so the two removing side by side only ever remove what each would alone. Held here,
+        // where the work runs: a client that goes away drops the request, not the clean.
+        let _one = CLEANING.blocking_lock();
         let storage = &st.cfg.storage_dir;
         let root = storage.canonical().unwrap_or_default();
         let projects = projects(&st);
@@ -581,6 +664,8 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
         let busy = busy_check(&st);
         let mut log = Log { at: Some(Local::now()), what: what.into(), title: running, running: true, ..Default::default() };
         show(&st, &log);
+        // Saved as running too: after a restart in the middle, it reads as stopped, not as the run before.
+        save(&st, &log);
         // Spec mockups, read once, if any was ticked: Clean all lists them, Clean of one agent doesn't.
         let mut leftovers: Option<Vec<crate::design::Leftover>> = None;
         let derived = derived_root(&st);
@@ -649,16 +734,25 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
             show(&st, &log);
         }
         log.running = false;
+        log.ended_at = Some(Local::now());
         log.title = done;
         show(&st, &log);
         save(&st, &log);
         measure_notes(&st);
+        forget_removed(&st, &log);
         log
     })
     .await
     .unwrap_or_default();
-    *SIZES.lock().unwrap() = None;
     axum::Json(log)
+}
+
+/// Takes what `log` removed out of the measured sizes, and saves them. Blocking.
+fn forget_removed(state: &AppState, log: &Log) {
+    for l in log.lines.iter().filter(|l| l.error.is_none()) {
+        forget(&l.path, l.bytes);
+    }
+    save_sizes(state.settings.dir());
 }
 
 /// The log Settings shows, live.
@@ -666,27 +760,67 @@ fn show(st: &AppState, log: &Log) {
     st.rt.lock().unwrap().clean = log.clone();
 }
 
+/// A sweep's log, live, in its own slot: the user's clean and a sweep running side by side keep their own.
+fn show_sweep(st: &AppState, log: &Log) {
+    st.rt.lock().unwrap().sweep = log.clone();
+}
+
 fn save(st: &AppState, log: &Log) {
-    if let Err(e) = serde_json::to_vec(log).map_err(std::io::Error::other).and_then(|b| std::fs::write(st.settings.dir().join(LOG_FILE), b)) {
+    // Through a file of its own and a rename: two runs ending at once can't leave a broken log.
+    let tmp = st.settings.dir().join(format!("{LOG_FILE}.{}.tmp", if log.sweep { "sweep" } else { "clean" }));
+    if let Err(e) = serde_json::to_vec(log).map_err(std::io::Error::other).and_then(|b| std::fs::write(&tmp, b)).and_then(|()| std::fs::rename(&tmp, st.settings.dir().join(LOG_FILE))) {
         tracing::warn!("sweep: can't save the log: {e}");
     }
     // Where it was kept before, which agents can write.
     let _ = std::fs::remove_file(st.cfg.storage_dir.join(".clean-log.json"));
 }
 
-/// `GET /api/workspaces/log`: the running or last run's log, kept across restarts.
-pub async fn log(axum::extract::State(state): axum::extract::State<AppState>) -> axum::Json<Log> {
-    let l = state.rt.lock().unwrap().clean.clone();
-    if l.at.is_some() {
-        return axum::Json(l);
-    }
-    let file = state.settings.dir().join(LOG_FILE);
-    let saved = tokio::fs::read(file).await.ok().and_then(|b| serde_json::from_slice(&b).ok());
-    axum::Json(saved.unwrap_or_default())
+#[derive(Default, Deserialize)]
+pub struct LogOpts {
+    /// `sweep=true`: the sweep's log; `false`: the user's clean's. Without: the user's clean while it runs, else the
+    /// one that started last.
+    sweep: Option<bool>,
 }
 
-/// One sweep or clean at a time.
-static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// `GET /api/workspaces/log`: the running or last run's log, kept across restarts.
+pub async fn log(axum::extract::State(state): axum::extract::State<AppState>, axum::extract::Query(q): axum::extract::Query<LogOpts>) -> axum::Json<Log> {
+    let (clean, sweep) = {
+        let rt = state.rt.lock().unwrap();
+        (rt.clean.clone(), rt.sweep.clone())
+    };
+    // Going on is the lock held, not the flag: a run that panicked leaves its flag set.
+    let (cleaning, sweeping) = (CLEANING.try_lock().is_err(), RUNNING.try_lock().is_err());
+    let mut l = match q.sweep {
+        Some(true) => sweep,
+        Some(false) => clean,
+        // A run going on first: a finished clean newer than a sweep still running doesn't hide it.
+        None if clean.running && cleaning => clean,
+        None if sweep.running && sweeping => sweep,
+        None if clean.at >= sweep.at => clean,
+        None => sweep,
+    };
+    if l.at.is_none() {
+        let file = state.settings.dir().join(LOG_FILE);
+        let saved: Log = tokio::fs::read(file).await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        if q.sweep.is_none_or(|s| s == saved.sweep) {
+            l = saved;
+        }
+    }
+    // Says running, but no sweep or clean is: Loft restarted in the middle of it, or it panicked.
+    let busy = if l.sweep { sweeping } else { cleaning };
+    if l.running && !busy {
+        l.running = false;
+        l.title = format!("{} stopped", l.what);
+    }
+    axum::Json(l)
+}
+
+/// One sweep at a time.
+/// When both are taken (an update's restart), RUNNING first, then CLEANING: the long wait, for a sweep, holds
+/// nothing, so the user's cleans go on meanwhile; nothing that holds CLEANING waits for RUNNING.
+pub static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// One clean at a time, alongside a sweep. An update's restart waits for it (updater.rs).
+pub static CLEANING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Removes the build output untouched for Settings → Disk's days from every workspace but those of agents in a run,
 /// or just from `only`'s, and the clones and worktrees untouched for its clone days that Check finds safe; without
@@ -705,6 +839,8 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
     let (st, only, what) = (state.clone(), only.map(str::to_string), what.unwrap_or_default().to_string());
     let rt = tokio::runtime::Handle::current();
     let log = tokio::task::spawn_blocking(move || {
+        load_sizes(st.settings.dir());
+        let _anew = Anew::start();
         let storage = &st.cfg.storage_dir;
         // Asked again before each removal, so a run that starts mid-sweep keeps its build output.
         let busy = busy_check(&st);
@@ -719,47 +855,46 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
         plan_scratch(storage, only.as_deref(), &busy, SystemTime::now(), &tickets, &git, &mut p);
         plan_clones(storage, only.as_deref(), &busy, SystemTime::now(), clone_idle, &mut p);
         let projects = projects(&st);
-        let clone_git = |id: &str, rel: &str| rt.block_on(crate::git_check::run(storage, id, rel, projects.get(id).map(Vec::as_slice).unwrap_or_default()));
+        let clone_git = |id: &str, rel: &str| rt.block_on(crate::git_check::for_sweep(storage, id, rel, projects.get(id).map(Vec::as_slice).unwrap_or_default()));
         let what = what.as_str();
-        let mut log = Log { at: Some(Local::now()), what: what.into(), title: format!("{what}…"), running: true, skipped: p.skipped, ..Default::default() };
+        let mut log = Log { at: Some(Local::now()), what: what.into(), title: format!("{what}…"), running: true, sweep: true, skipped: p.skipped, ..Default::default() };
         let show = |log: &Log| {
             if !what.is_empty() {
-                show(&st, log);
+                show_sweep(&st, log);
             }
         };
         show(&log);
+        // Saved as running too: after a restart in the middle, it reads as stopped, not as the run before.
+        if !what.is_empty() {
+            save(&st, &log);
+        }
         let root = storage.canonical().unwrap_or_default();
-        apply(&root, p.folders, &busy, &git, &clone_git, &mut log, &show);
+        apply(&root, p.folders, &busy, SystemTime::now(), &tickets, &git, &clone_git, &mut log, &show);
         // After the clones: a removed clone's entries go with it.
         sweep_derived(derived_root(&st).as_deref(), storage, only.as_deref(), &busy, SystemTime::now(), idle, &mut log, &show);
-        for l in &leftovers {
-            match &l.kept {
-                Some(why) => log.skipped.push(skip("", &format!("spec-mockups/{}", l.name), why)),
-                None => clean_mockups(&st, l.path.clone(), &leftovers, &mut log),
-            }
-            show(&log);
-        }
+        sweep_mockups(&st, &leftovers, || rt.block_on(crate::design::leftovers(&st)), &mut log, &show);
         log.running = false;
+        log.ended_at = Some(Local::now());
         log.title = what.into();
         show(&log);
         if !what.is_empty() {
             save(&st, &log);
         }
         measure_notes(&st);
+        forget_removed(&st, &log);
         log
     })
     .await
     .unwrap_or_default();
     tracing::info!("sweep freed {} bytes in {} folders, {} failed", log.freed_bytes, log.removed, log.failed);
-    *SIZES.lock().unwrap() = None;
     log
 }
 
-/// Saves `lines` as a run of its own (`what`, like "Simulator cleanup"), the log Settings shows, after any sweep or
-/// clean in progress.
+/// Saves `lines` as a run of its own (`what`, like "Simulator cleanup"), the log Settings shows, after any clean in
+/// progress: it goes in the clean's slot and file, so it waits for that clean's lock, not a sweep's.
 pub async fn record(state: &AppState, what: &'static str, lines: Vec<Line>) {
-    let _one = RUNNING.lock().await;
-    let mut log = Log { at: Some(Local::now()), what: what.into(), title: what.into(), ..Default::default() };
+    let _one = CLEANING.lock().await;
+    let mut log = Log { at: Some(Local::now()), ended_at: Some(Local::now()), what: what.into(), title: what.into(), ..Default::default() };
     for l in lines {
         log.push(l);
     }
@@ -1067,15 +1202,53 @@ fn holds_git(path: &Path) -> bool {
 /// When `path` last changed: its newest file's mtime or ctime, whichever is later. A copy that kept old mtimes
 /// (`cp -p`, `tar x`) still has a ctime of the day it arrived.
 fn changed_of(path: &Path) -> SystemTime {
-    fn ctime(path: &Path) -> SystemTime {
-        let Ok(m) = path.symlink_metadata() else { return SystemTime::UNIX_EPOCH };
-        let own = crate::sys::ctime(&m);
-        if !m.is_dir() {
-            return own;
-        }
-        std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| ctime(&e.path())).fold(own, SystemTime::max)
-    }
     measure(path).1.max(ctime(path))
+}
+
+/// [`changed_of`], walked now: [`measure`] answers what the sweep measured when it planned.
+fn changed_now(path: &Path) -> std::io::Result<SystemTime> {
+    newest_read(path, true)
+}
+
+/// `path`'s newest file's change (its own, with no files in it), walked now.
+fn newest_now(path: &Path) -> std::io::Result<SystemTime> {
+    newest_read(path, false)
+}
+
+/// The newest mtime of `path`'s files (its own, with no files in it), and with `ctimes` the newest ctime of anything
+/// in it too, symlinks not followed. Unlike [`du`], an entry it can't read, or that went while it looked, is an
+/// error: it is the last look before a removal. Its entries are walked [`WALKERS`] at a time.
+fn newest_read(path: &Path, ctimes: bool) -> std::io::Result<SystemTime> {
+    fn walk(path: &Path, ctimes: bool) -> std::io::Result<Option<SystemTime>> {
+        let m = path.symlink_metadata()?;
+        let own = ctimes.then(|| crate::sys::ctime(&m));
+        if !m.is_dir() {
+            return Ok(own.max(Some(m.modified()?)));
+        }
+        std::fs::read_dir(path)?.try_fold(own, |t, e| Ok(t.max(walk(&e?.path(), ctimes)?)))
+    }
+    let m = path.symlink_metadata()?;
+    if !m.is_dir() {
+        return Ok(walk(path, ctimes)?.unwrap_or(SystemTime::UNIX_EPOCH));
+    }
+    let entries: Vec<PathBuf> = std::fs::read_dir(path)?.map(|e| e.map(|e| e.path())).collect::<std::io::Result<_>>()?;
+    let newest = in_parallel(&entries, |e| walk(e, ctimes)).into_iter().try_fold(None, |t, n| n.map(|n| t.max(n)))?;
+    // The folder's own ctime is never older than its mtime.
+    match newest {
+        _ if ctimes => Ok(newest.max(Some(crate::sys::ctime(&m))).unwrap_or(SystemTime::UNIX_EPOCH)),
+        Some(t) => Ok(t),
+        None => m.modified(),
+    }
+}
+
+/// The newest ctime in `path`.
+fn ctime(path: &Path) -> SystemTime {
+    let Ok(m) = path.symlink_metadata() else { return SystemTime::UNIX_EPOCH };
+    let own = crate::sys::ctime(&m);
+    if !m.is_dir() {
+        return own;
+    }
+    std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| ctime(&e.path())).fold(own, SystemTime::max)
 }
 
 /// The test output in a workspace's `notes/`, at most four folders down; a match isn't opened.
@@ -1111,7 +1284,7 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
         let ws = e.path();
         let rel = |path: &Path| crate::sys::forward_slashes(path.strip_prefix(&ws).unwrap_or(path));
         // A scratch entry with repos in it is planned only when the git check finds nothing to lose.
-        let go = |path: PathBuf, changed: SystemTime, p: &mut Plan| {
+        let go = |path: PathBuf, changed: SystemTime, again: Again, p: &mut Plan| {
             // A scratch entry that is build output by its signature is already planned.
             if p.folders.iter().any(|f| f.path == path) {
                 return;
@@ -1121,14 +1294,14 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
                 None => {
                     // Its build output found by signature goes with it: one line, its bytes counted once.
                     p.folders.retain(|f| !f.path.starts_with(&path));
-                    folder(&root, &id, &rel(&path), path, changed, p);
+                    folder(&root, &id, &rel(&path), path, changed, again, p);
                 }
             }
         };
-        let old = |path: PathBuf, p: &mut Plan| {
+        let old = |path: PathBuf, ticket: Option<u64>, p: &mut Plan| {
             let changed = changed_of(&path);
             if now.duration_since(changed).unwrap_or_default() >= TEST_IDLE {
-                go(path, changed, p);
+                go(path, changed, Again { idle: Some((TEST_IDLE, changed_now)), ticket }, p);
             } else {
                 p.skipped.push(skip(&id, &rel(&path), "younger than 7 days"));
             }
@@ -1142,19 +1315,20 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
             match ticket_number(&name).map(|n| (n, ticket(&id, n))) {
                 Some((n, Ticket::Open)) => p.skipped.push(skip(&id, &rel(&path), &format!("#{n} is open"))),
                 // A day unchanged too: the number may belong to another project's ticket.
-                Some((_, t)) if t.done() => {
+                Some((n, t)) if t.done() => {
                     let changed = changed_of(&path);
                     if now.duration_since(changed).unwrap_or_default() >= Duration::from_secs(24 * 60 * 60) {
-                        go(path, changed, p);
+                        go(path, changed, Again { idle: Some((Duration::from_secs(24 * 60 * 60), changed_now)), ticket: Some(n) }, p);
                     } else {
                         p.skipped.push(skip(&id, &rel(&path), "younger than 1 day"));
                     }
                 }
-                _ => old(path, p),
+                Some((n, _)) => old(path, Some(n), p),
+                None => old(path, None, p),
             }
         }
         for path in test_output_in(&ws.join("notes")) {
-            old(path, p);
+            old(path, None, p);
         }
     }
 }
@@ -1185,7 +1359,7 @@ fn plan_clones(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, 
         }
         found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         for (_, name, dir, changed) in found {
-            folder(&root, &id, &name, dir, changed, p);
+            folder(&root, &id, &name, dir, changed, Again { idle: Some((idle, newest_now)), ticket: None }, p);
         }
     }
 }
@@ -1457,7 +1631,7 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
     for b in signed_in(ws, &mut links) {
         let (_, changed) = measure(&b);
         if now.duration_since(changed).unwrap_or_default() >= idle {
-            folder(root, id, &rel(&b), b, changed, p);
+            folder(root, id, &rel(&b), b, changed, Again { idle: Some((idle, newest_now)), ticket: None }, p);
         } else {
             p.skipped.push(skip(id, &rel(&b), &format!("younger than {}", days(idle))));
         }
@@ -1466,12 +1640,12 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
     for b in builds {
         let (_, changed) = measure(&b);
         if now.duration_since(changed).unwrap_or_default() >= idle {
-            folder(root, id, &rel(&b), b, changed, p);
+            folder(root, id, &rel(&b), b, changed, Again { idle: Some((idle, newest_now)), ticket: None }, p);
             continue;
         }
         let caches = if cache { caches_in(&b) } else { vec![] };
         if caches.contains(&b) {
-            folder(root, id, &rel(&b), b, changed, p);
+            folder(root, id, &rel(&b), b, changed, Again::default(), p);
             continue;
         }
         p.skipped.push(skip(id, &rel(&b), &format!("younger than {}", days(idle))));
@@ -1484,7 +1658,7 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
                 total = total.saturating_sub(cached);
                 for d in caches {
                     let (_, changed) = measure(&d);
-                    folder(root, id, &rel(&d), d, changed, p);
+                    folder(root, id, &rel(&d), d, changed, Again::default(), p);
                 }
             }
             if total > deps_cap() {
@@ -1498,7 +1672,7 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
                 for (name, dir) in subdirs(&profile) {
                     if ["deps", "incremental", "build"].contains(&name.as_str()) {
                         let (_, changed) = measure(&dir);
-                        folder(root, id, &rel(&dir), dir, changed, p);
+                        folder(root, id, &rel(&dir), dir, changed, Again::default(), p);
                     }
                 }
             }
@@ -1507,21 +1681,21 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
         for c in caches {
             if !p.folders.iter().any(|f| c.starts_with(&f.path)) {
                 let (_, changed) = measure(&c);
-                folder(root, id, &rel(&c), c, changed, p);
+                folder(root, id, &rel(&c), c, changed, Again::default(), p);
             }
         }
     }
 }
 
 /// Adds `path` to the plan when it is a real directory inside `root`.
-fn folder(root: &Path, id: &str, rel: &str, path: PathBuf, changed: SystemTime, p: &mut Plan) {
+fn folder(root: &Path, id: &str, rel: &str, path: PathBuf, changed: SystemTime, again: Again, p: &mut Plan) {
     if !path.canonical().is_ok_and(|c| crate::sys::within(&c, root)) {
         p.skipped.push(skip(id, rel, "outside agent-local-storage"));
         return;
     }
     let bytes = size(&path);
     let command = rm_command(&path);
-    p.folders.push(Folder { agent: id.into(), path, rel: rel.into(), bytes, changed: changed.into(), command, files: vec![] });
+    p.folders.push(Folder { agent: id.into(), path, rel: rel.into(), bytes, changed: changed.into(), command, files: vec![], again });
 }
 
 /// Plans the removal of `shared`'s `*/deps` files no build wrote for `DEPS_OLD`, oldest first, until the
@@ -1550,7 +1724,7 @@ fn trim_deps(root: &Path, id: &str, shared: &Path, mut total: u64, now: SystemTi
         let f = match by_dir.iter_mut().find(|f| f.path == deps) {
             Some(f) => f,
             None => {
-                by_dir.push(Folder { agent: id.into(), rel: rel(&deps), path: deps, bytes: 0, changed: t.into(), command: String::new(), files: vec![] });
+                by_dir.push(Folder { agent: id.into(), rel: rel(&deps), path: deps, bytes: 0, changed: t.into(), command: String::new(), files: vec![], again: Again::default() });
                 by_dir.last_mut().unwrap()
             }
         };
@@ -1590,18 +1764,41 @@ fn quoted(path: &Path) -> String {
 /// Removes the folders (or only their planned files) into `log`, showing it after each; an agent that started
 /// working keeps its, a `scratch/` entry with git repos in it goes only when `git` (agent, entry), asked just
 /// before, still finds nothing to lose, and a clone or worktree only when `clone_git` (agent, its name), Check asked
-/// just before, says it is safe.
-fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, clone_git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, log: &mut Log, show: &dyn Fn(&Log)) {
-    for f in folders {
+/// just before, says it is safe. Clones are checked [`crate::git_check::CHECKS_AT_ONCE`] at a time, worktrees apart
+/// from base clones: a base clone is checked only once the worktrees planned before it are gone. A folder's age and
+/// ticket are read again before it goes ([`kept_now`]), as of `now` and by `ticket`: after its git check, and before
+/// `busy` is asked a last time.
+#[allow(clippy::too_many_arguments)]
+fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, now: SystemTime, ticket: &dyn Fn(&str, u64) -> Ticket, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, clone_git: &(dyn Fn(&str, &str) -> crate::git_check::GitCheck + Sync), log: &mut Log, show: &dyn Fn(&Log)) {
+    let base = |f: &Folder| f.path.join(".git").symlink_metadata().is_ok_and(|m| m.is_dir());
+    let mut checks: HashMap<PathBuf, crate::git_check::GitCheck> = HashMap::new();
+    // A clone whose check gave no answer (it panicked) stays, saying so.
+    let not_checked = || crate::git_check::GitCheck { state: "unknown", lines: vec!["not checked".into()], ignored: vec![] };
+    for (n, f) in folders.iter().enumerate() {
+        let f = f.clone();
         let (error, bytes, done) = if !f.files.is_empty() {
             let (e, b) = trim(root, &f, busy);
             (e, b, "Trimmed old build files in".into())
         } else if busy(&f.agent) {
             (Some("agent started working".into()), 0, String::new())
         } else if is_clone(&f) {
-            let c = clone_git(&f.agent, &f.rel);
+            if !checks.contains_key(&f.path) {
+                // A batch stops at an agent that is working: one that ends later would get a check of its own while
+                // the clones behind it waited on answers from before then.
+                checks.clear();
+                let batch: Vec<&Folder> = folders[n..].iter().take_while(|g| is_clone(g) && base(g) == base(&f) && !busy(&g.agent)).take(crate::git_check::CHECKS_AT_ONCE).collect();
+                let found: Vec<_> = std::thread::scope(|s| batch.iter().map(|g| s.spawn(|| clone_git(&g.agent, &g.rel))).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap_or_else(|_| not_checked())).collect());
+                checks.extend(batch.iter().map(|g| g.path.clone()).zip(found));
+            }
+            let c = checks.remove(&f.path).unwrap_or_else(not_checked);
             if c.state != "safe" {
                 log.skipped.push(skip(&f.agent, &f.rel, &format!("kept: {}", c.lines.join(" · "))));
+                show(log);
+                continue;
+            }
+            // After its git check, which takes seconds: a write meanwhile keeps it.
+            if let Some(why) = kept_now(&f, now, ticket) {
+                log.skipped.push(skip(&f.agent, &f.rel, &why));
                 show(log);
                 continue;
             }
@@ -1613,16 +1810,38 @@ fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, git: &d
                 let (e, b) = removed(remove(root, &f.path), &f.path, bytes);
                 (e, b, String::new())
             }
-        } else if let Some(why) = scratch_kept(&f.agent, &f.path, git) {
+        } else if let Some(why) = scratch_kept(&f.agent, &f.path, git).or_else(|| kept_now(&f, now, ticket)) {
             log.skipped.push(skip(&f.agent, &f.rel, &why));
             show(log);
             continue;
+        } else if busy(&f.agent) {
+            // Asked again: the re-check may have waited on GitHub.
+            (Some("agent started working".into()), 0, String::new())
         } else {
             let (e, b) = removed(remove(root, &f.path), &f.path, f.bytes);
             (e, b, String::new())
         };
         log.push(Line { agent: f.agent, path: f.path, rel: f.rel, bytes, error, command: f.command, done });
         show(log);
+    }
+}
+
+/// Why planned folder `f` stays after all, its age (as of `now`) and its ticket read again as planning read them;
+/// None when it still goes.
+fn kept_now(f: &Folder, now: SystemTime, ticket: &dyn Fn(&str, u64) -> Ticket) -> Option<String> {
+    let mut idle = f.again.idle;
+    if let Some(n) = f.again.ticket {
+        let limit = match ticket(&f.agent, n) {
+            Ticket::Open => return Some(format!("#{n} is open")),
+            t if t.done() => Duration::from_secs(24 * 60 * 60),
+            _ => TEST_IDLE,
+        };
+        idle = idle.map(|(_, changed)| (limit, changed));
+    }
+    let (idle, changed) = idle?;
+    match changed(&f.path) {
+        Ok(t) => (now.duration_since(t).unwrap_or_default() < idle).then(|| format!("younger than {}", days(idle))),
+        Err(e) => Some(format!("couldn't read it: {e}")),
     }
 }
 
@@ -2136,7 +2355,11 @@ fn remove_at(dir: &OwnedFd, name: &std::ffi::CStr) -> Result<(), String> {
     if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
         let sub = open_dir(dir.as_raw_fd(), name)?;
         for n in entries(&sub)? {
-            remove_at(&sub, &n)?;
+            // Gone already: a sweep and a clean removing overlapping folders side by side.
+            match remove_at(&sub, &n) {
+                Err(_) if !there(&sub, &n) => {}
+                r => r?,
+            }
         }
     }
     let flags = if st.st_mode & libc::S_IFMT == libc::S_IFDIR { libc::AT_REMOVEDIR } else { 0 };
@@ -2145,6 +2368,14 @@ fn remove_at(dir: &OwnedFd, name: &std::ffi::CStr) -> Result<(), String> {
         return last();
     }
     Ok(())
+}
+
+/// Whether `name` is in `dir`, symlinks not followed.
+#[cfg(unix)]
+fn there(dir: &OwnedFd, name: &std::ffi::CStr) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid fd, C string and out pointer.
+    unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) == 0 }
 }
 
 /// The names in an open folder, but `.` and `..`.
@@ -2172,9 +2403,218 @@ fn entries(dir: &OwnedFd) -> Result<Vec<std::ffi::CString>, String> {
 }
 
 /// A measure of a path: when it was taken, how big, and the newest file's change.
-type Measured = (Instant, u64, SystemTime);
-/// Measured sizes, by path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Measured {
+    at: SystemTime,
+    bytes: u64,
+    newest: SystemTime,
+}
+/// Measured sizes, by path, kept across restarts in [`SIZES_FILE`] ([`load_sizes`], [`save_sizes`]).
 static SIZES: Mutex<Option<HashMap<PathBuf, Measured>>> = Mutex::new(None);
+/// Whether a size was measured since they were last saved.
+static UNSAVED: AtomicBool = AtomicBool::new(false);
+/// Whether the saved sizes were read ([`load_sizes`]).
+static LOADED: AtomicBool = AtomicBool::new(false);
+/// How many removals [`forget`] took out of the measured sizes.
+static REMOVALS: AtomicU64 = AtomicU64::new(0);
+/// The last removals, by their number, with the bytes they freed: a walk that started before one in it doesn't keep
+/// what it measured, which may count the removed folder, and the saved sizes, read after, take them into account.
+static REMOVED: Mutex<Vec<(u64, PathBuf, u64)>> = Mutex::new(Vec::new());
+/// How many removals [`REMOVED`] keeps.
+const REMOVED_KEPT: usize = 256;
+/// One save at a time: each writes the same temporary file.
+static SAVING: Mutex<()> = Mutex::new(());
+/// Whether sizes Settings showed old are being measured again ([`remeasure`]).
+static MEASURING: AtomicBool = AtomicBool::new(false);
+/// The measured sizes, in Loft's data folder: Settings shows them at once after a restart.
+const SIZES_FILE: &str = "sizes.json";
+/// Past this age, a size Settings showed is measured again in the background.
+const STALE_AFTER: Duration = Duration::from_secs(5 * 60);
+/// A size measured longer ago than this isn't saved.
+const KEEP_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// How many levels of folders under a measured folder keep their own sizes too: one walk of agent-local-storage
+/// measures each workspace for Disk and the clones, build folders and scratch entries Clean lists
+/// (`<workspace>/<clone>/frontend/node_modules`).
+const KEEP_LEVELS: usize = 4;
+/// How many of a measured folder's entries, and of each of theirs, are walked at once.
+const WALKERS: usize = 6;
+
+/// Reads the saved sizes once, keeping any measured since Loft started over them. A path gone since isn't read, and
+/// a folder that held what was removed since Loft started reads without its bytes.
+fn load_sizes(dir: &Path) {
+    if LOADED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let mut saved = saved_sizes(dir);
+    saved.retain(|p, _| p.symlink_metadata().is_ok());
+    let mut s = SIZES.lock().unwrap();
+    for (_, gone, bytes) in REMOVED.lock().unwrap().iter() {
+        saved.retain(|p, _| !p.starts_with(gone));
+        for a in gone.ancestors().skip(1) {
+            if let Some(m) = saved.get_mut(a) {
+                m.bytes = m.bytes.saturating_sub(*bytes);
+            }
+        }
+    }
+    let s = s.get_or_insert_default();
+    for (p, m) in saved {
+        s.entry(p).or_insert(m);
+    }
+}
+
+/// The sizes saved in `dir`; none when the file is missing or unreadable. A row measured in the future, or with a
+/// time past what `SystemTime` holds, is left out: it would pass for a measure taken in a sweep. So is one past
+/// the year 9999: Clean shows the newest file's change as a local date, and Windows' `SystemTime` ends in 30828.
+fn saved_sizes(dir: &Path) -> HashMap<PathBuf, Measured> {
+    const LAST: u64 = 253_402_300_799;
+    let time = |secs: u64| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs)).filter(|_| secs <= LAST);
+    let now = SystemTime::now();
+    let saved: HashMap<PathBuf, (u64, u64, u64)> = std::fs::read(dir.join(SIZES_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    saved
+        .into_iter()
+        .filter_map(|(p, (at, bytes, newest))| Some((p, Measured { at: time(at).filter(|&t| t <= now)?, bytes, newest: time(newest)? })))
+        .collect()
+}
+
+/// Saves the sizes measured in the last week, when any was measured since the last save.
+fn save_sizes(dir: &Path) {
+    if !UNSAVED.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let secs = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let saved: HashMap<String, (u64, u64, u64)> = SIZES
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .filter(|(p, m)| p.to_str().is_some() && age(m) < KEEP_FOR)
+        .map(|(p, m)| (p.to_string_lossy().into_owned(), (secs(m.at), m.bytes, secs(m.newest))))
+        .collect();
+    // Written whole, then renamed over the old file: a save cut short or one beside it leaves a readable file.
+    let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = dir.join(format!("{SIZES_FILE}.tmp"));
+    let written = serde_json::to_vec(&saved).map_err(std::io::Error::other).and_then(|b| std::fs::write(&tmp, b)).and_then(|()| std::fs::rename(&tmp, dir.join(SIZES_FILE)));
+    if let Err(e) = written {
+        tracing::warn!("sweep: can't save the sizes: {e}");
+    }
+}
+
+/// What a page showed from the measured sizes: when the oldest it used was measured, and those to measure again.
+#[derive(Default)]
+struct Shown {
+    oldest: Option<SystemTime>,
+    stale: Vec<PathBuf>,
+}
+
+impl Shown {
+    fn add(&mut self, other: Shown) {
+        self.oldest = self.oldest.into_iter().chain(other.oldest).min();
+        self.stale.extend(other.stale);
+    }
+}
+
+thread_local! {
+    /// Set while [`shown`] runs on this thread.
+    static SHOWN: std::cell::RefCell<Option<Shown>> = const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    /// When the [`Anew`] on this thread started.
+    static ANEW: std::cell::Cell<Option<SystemTime>> = const { std::cell::Cell::new(None) };
+}
+
+/// While it lives, each size on its thread is measured anew, once: a sweep never goes by a measure taken before it
+/// started, which can miss a file written since.
+struct Anew;
+
+impl Anew {
+    fn start() -> Anew {
+        ANEW.set(Some(SystemTime::now()));
+        Anew
+    }
+}
+
+impl Drop for Anew {
+    fn drop(&mut self) {
+        ANEW.set(None);
+    }
+}
+
+/// Runs `f` with each size it asks for answered at once with the last measure, whatever its age, and says which
+/// were old. Only what was never measured is walked. Blocking.
+fn shown<T>(f: impl FnOnce() -> T) -> (T, Shown) {
+    /// Ends the mode even if `f` panics: a sweep on this thread later must measure.
+    struct End;
+    impl Drop for End {
+        fn drop(&mut self) {
+            SHOWN.set(None);
+        }
+    }
+    let _end = End;
+    SHOWN.set(Some(Shown::default()));
+    let t = f();
+    (t, SHOWN.take().unwrap_or_default())
+}
+
+/// Settings' walks, one at a time: Clean asks for Disk's sizes and its listing at once, and the second then uses the
+/// first's walk instead of walking too.
+static WALK: Mutex<()> = Mutex::new(());
+
+/// [`measure`] of a folder Settings shows the sizes in, waiting for any other such walk first. Blocking.
+fn measure_settings(path: &Path) {
+    let _one = WALK.lock().unwrap_or_else(|e| e.into_inner());
+    measure(path);
+}
+
+/// Measures `stale` again in the background, a folder before what's in it (its walk measures them too), then saves
+/// the sizes. One at a time: Settings reads [`MEASURING`] until it's done.
+fn remeasure(state: &AppState, mut stale: Vec<PathBuf>) {
+    if stale.is_empty() || MEASURING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let dir = state.settings.dir().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        /// Clears [`MEASURING`] even if a walk panics.
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                MEASURING.store(false, Ordering::Relaxed);
+            }
+        }
+        let _done = Done;
+        stale.sort();
+        stale.dedup();
+        for p in stale {
+            let old = SIZES.lock().unwrap().as_ref().and_then(|s| s.get(&p)).map(age);
+            if old.is_none_or(|a| a >= STALE_AFTER) {
+                measure_now(&p);
+            }
+        }
+        save_sizes(&dir);
+    });
+}
+
+/// Takes `path`, just removed, and what was in it out of the measured sizes, and the `bytes` it freed off the
+/// folders it was in: a removal doesn't walk them again.
+fn forget(path: &Path, bytes: u64) {
+    let path = &key(path);
+    let mut s = SIZES.lock().unwrap();
+    let n = REMOVALS.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut removed = REMOVED.lock().unwrap();
+    removed.push((n, path.clone(), bytes));
+    if removed.len() > REMOVED_KEPT {
+        removed.remove(0);
+    }
+    drop(removed);
+    let Some(s) = s.as_mut() else { return };
+    s.retain(|p, _| !p.starts_with(path));
+    for a in path.ancestors().skip(1) {
+        if let Some(m) = s.get_mut(a) {
+            m.bytes = m.bytes.saturating_sub(bytes);
+        }
+    }
+    UNSAVED.store(true, Ordering::Relaxed);
+}
 
 /// Disk space removing `path` gives back, as `du` measures it (the same measure as a sweep's freed bytes),
 /// measured at most once a minute; 0 when it doesn't exist. Blocking.
@@ -2183,30 +2623,154 @@ pub fn size(path: &Path) -> u64 {
 }
 
 /// Disk space `path` takes and its newest file's change (its own, with no files in it), measured at most once
-/// a minute. Blocking.
+/// a minute, or the last measure whatever its age inside [`shown`]. Blocking.
 fn measure(path: &Path) -> (u64, SystemTime) {
-    if let Some(&(at, n, t)) = SIZES.lock().unwrap().get_or_insert_default().get(path)
-        && at.elapsed() < SIZE_FOR
-    {
-        return (n, t);
+    let path = &key(path);
+    let last = SIZES.lock().unwrap().get_or_insert_default().get(path).copied();
+    if let Some(m) = last {
+        let age = age(&m);
+        let shown = SHOWN.with_borrow_mut(|s| {
+            let Some(s) = s.as_mut() else { return false };
+            s.oldest = Some(s.oldest.map_or(m.at, |o| o.min(m.at)));
+            if age >= STALE_AFTER {
+                s.stale.push(path.to_path_buf());
+            }
+            true
+        });
+        // In a sweep, only a measure taken since it started, and not after now: a clock set back makes it old.
+        let fresh = ANEW.get().map_or(age < SIZE_FOR, |since| m.at >= since && m.at <= SystemTime::now());
+        if shown || fresh {
+            return (m.bytes, m.newest);
+        }
     }
-    let (n, newest) = du(path);
+    measure_now(path)
+}
+
+/// Walks `path` now and keeps its measure, and its folders' [`KEEP_LEVELS`] down, unless something was removed
+/// meanwhile. Blocking.
+fn measure_now(path: &Path) -> (u64, SystemTime) {
+    let path = &key(path);
+    let (at, removals) = (SystemTime::now(), REMOVALS.load(Ordering::Relaxed));
+    let mut kept = vec![];
+    let (n, newest) = du_keeping(path, &mut kept);
     let t = newest.or_else(|| path.symlink_metadata().ok()?.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
-    SIZES.lock().unwrap().get_or_insert_default().insert(path.to_path_buf(), (Instant::now(), n, t));
+    // No measure kept of a path that isn't there: asking after made-up ones would only grow the sizes.
+    if path.symlink_metadata().is_ok() {
+        keep(path, removals, Measured { at, bytes: n, newest: t }, kept);
+    }
     (n, t)
+}
+
+/// Keeps a walk of `path` started when [`REMOVALS`] was `removals`: `m` for it, `kept` for its folders. Not when
+/// something in it, or around it, was removed since: the walk may have counted it.
+fn keep(path: &Path, removals: u64, m: Measured, kept: Vec<(PathBuf, u64, SystemTime)>) {
+    let mut s = SIZES.lock().unwrap();
+    let removed = REMOVED.lock().unwrap();
+    // More removals than it keeps came since: any of them may be one.
+    let forgotten = removed.first().is_some_and(|(n, _, _)| *n > removals + 1);
+    if forgotten || removed.iter().any(|(n, p, _)| *n > removals && (p.starts_with(path) || path.starts_with(p))) {
+        return;
+    }
+    drop(removed);
+    let s = s.get_or_insert_default();
+    for (p, bytes, newest) in kept {
+        s.insert(p, Measured { at: m.at, bytes, newest });
+    }
+    s.insert(path.to_path_buf(), m);
+    UNSAVED.store(true, Ordering::Relaxed);
+}
+
+/// How long ago `m` was measured; a clock set back since makes it old, not new.
+fn age(m: &Measured) -> Duration {
+    m.at.elapsed().unwrap_or(Duration::MAX)
+}
+
+/// `path` as the measured sizes know it: its folder's real path, so `/var` and `/private/var`, or a symlinked
+/// storage folder, are one. Its last part stays as it is: a symlink is measured, not followed.
+fn key(path: &Path) -> PathBuf {
+    match (path.parent().and_then(|d| d.canonical().ok()), path.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => path.canonical().unwrap_or_else(|_| path.to_path_buf()),
+    }
+}
+
+/// Hard-linked files by (device, inode): links seen, links it has, size.
+type Links = HashMap<(u64, u64), (u64, u64, u64)>;
+
+/// The size of the files in `links` whose every link was seen.
+fn whole(links: &Links) -> u64 {
+    links.values().filter(|&&(seen, nlink, _)| seen >= nlink).map(|&(_, _, b)| b).sum()
 }
 
 /// Disk space removing `path` gives back and its newest file's change, symlinks not followed. A file with hard
 /// links (cargo links its outputs) counts once, and only when all its links are inside `path`.
 fn du(path: &Path) -> (u64, Option<SystemTime>) {
-    let mut links = HashMap::new();
-    let (n, newest) = du_in(path, &mut links);
-    (n + links.into_values().filter(|&(seen, nlink, _)| seen >= nlink).map(|(_, _, b)| b).sum::<u64>(), newest)
+    du_keeping(path, &mut vec![])
+}
+
+/// [`du`], with `path`'s folders [`KEEP_LEVELS`] down in `kept` with their own measure. Its entries, and theirs,
+/// are walked [`WALKERS`] at a time: one workspace can hold half the files.
+fn du_keeping(path: &Path, kept: &mut Vec<(PathBuf, u64, SystemTime)>) -> (u64, Option<SystemTime>) {
+    let (n, newest, links) = du_kept(path, KEEP_LEVELS + 1, true, kept);
+    (n + whole(&links), newest)
+}
+
+/// `du` of `path` but its hard-linked files, which it answers apart; each folder under it down to `depth` goes in
+/// `kept`, and `path` too unless it's the `top` one.
+fn du_kept(path: &Path, depth: usize, top: bool, kept: &mut Vec<(PathBuf, u64, SystemTime)>) -> (u64, Option<SystemTime>, Links) {
+    let mut links = Links::new();
+    let Some(s) = crate::sys::stat(path).ok().filter(|s| depth > 0 && s.dir) else {
+        let (n, newest) = du_in(path, &mut links);
+        return (n, newest, links);
+    };
+    let entries: Vec<PathBuf> = std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    let walk = |e: &PathBuf| {
+        let mut k = vec![];
+        let (n, newest, l) = du_kept(e, depth - 1, false, &mut k);
+        (n, newest, l, k)
+    };
+    let parts = if depth >= KEEP_LEVELS { in_parallel(&entries, walk) } else { entries.iter().map(walk).collect() };
+    let (mut n, mut newest) = (s.bytes, None);
+    for (b, t, l, k) in parts {
+        (n, newest) = (n + b, newest.max(t));
+        kept.extend(k);
+        for (id, (seen, nlink, bytes)) in l {
+            links.entry(id).or_insert((0, nlink, bytes)).0 += seen;
+        }
+    }
+    if !top {
+        kept.push((path.to_path_buf(), n + whole(&links), newest.or(s.modified).unwrap_or(SystemTime::UNIX_EPOCH)));
+    }
+    (n, newest, links)
+}
+
+/// `f` of each of `items`, in their order, [`WALKERS`] at a time.
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut done: Vec<(usize, R)> = std::thread::scope(|s| {
+        let walkers: Vec<_> = (0..WALKERS.min(items.len()))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut out = vec![];
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        out.push((i, f(item)));
+                    }
+                    out
+                })
+            })
+            .collect();
+        // A walker that panicked panics here: a measure missing its share is never kept.
+        walkers.into_iter().flat_map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r).collect()
 }
 
 /// `du` of `path`, leaving each file with hard links in `links` by (device, inode): links seen, links it has, size.
 /// Each entry is looked at once, which on Windows is one open of it.
-fn du_in(path: &Path, links: &mut HashMap<(u64, u64), (u64, u64, u64)>) -> (u64, Option<SystemTime>) {
+fn du_in(path: &Path, links: &mut Links) -> (u64, Option<SystemTime>) {
     let Ok(s) = crate::sys::stat(path) else { return (0, None) };
     if !s.dir {
         if let (nlink @ 2.., Some(id)) = (s.links, s.id) {
@@ -2227,6 +2791,7 @@ fn du_in(path: &Path, links: &mut HashMap<(u64, u64), (u64, u64, u64)>) -> (u64,
 mod tests {
     use super::*;
     use std::fs;
+    use std::time::Instant;
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
@@ -2293,17 +2858,22 @@ mod tests {
 
     /// `sweep`, with all the Build cache of the agents `cache` names going, as at the end of a ticket for reviewers.
     fn sweep_with(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration, cache: &dyn Fn(&str) -> bool) -> Log {
-        *SIZES.lock().unwrap() = None;
+        let _anew = Anew::start();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let p = untracked(rt.handle(), plan(storage, only, busy, now, idle, cache));
         let mut log = Log { skipped: p.skipped, ..Default::default() };
-        apply(&storage.canonical().unwrap(), p.folders, busy, &no_git, &no_clone, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, busy, now, &no_ticket, &no_git, &no_clone, &mut log, &|_| {});
         log
     }
 
     /// Check, for a sweep that plans no whole clone.
     fn no_clone(id: &str, rel: &str) -> crate::git_check::GitCheck {
         unreachable!("no check of the clone {id}/{rel}")
+    }
+
+    /// A ticket's state, for a sweep with no `scratch/<n>` entry.
+    fn no_ticket(id: &str, n: u64) -> Ticket {
+        unreachable!("no ticket asked about for {id}/scratch/{n}")
     }
 
     /// The git check for a sweep with no `scratch/` entry holding repos.
@@ -2902,7 +3472,7 @@ mod tests {
         }
         assert!(!cached(&sec_ws), "swept once out of its run");
         let _one = RUNNING.lock().await;
-        let axum::Json(l) = log(axum::extract::State(st.clone())).await;
+        let axum::Json(l) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert_eq!(l.what, "Sweep at ticket end #5, #6");
         assert!(l.lines.iter().all(|line| line.agent == sec), "{l:?}");
         assert!(cached(&qa_ws), "QA still works");
@@ -2920,6 +3490,7 @@ mod tests {
         assert_eq!((l.what.as_str(), l.title.as_str()), ("Clean all", "Cleaned all agents"));
         let l = run(&st, Some("Daily sweep"), None, false).await;
         assert_eq!(l.title, "Daily sweep");
+        assert!(l.ended_at.is_some_and(|e| Some(e) >= l.at), "{:?}", (l.at, l.ended_at));
         // A log saved before titles still reads.
         let old: Log = serde_json::from_str(r#"{"at":null,"what":"Clean","running":false,"lines":[],"skipped":[],"freed_bytes":0,"removed":0,"failed":0}"#).unwrap();
         assert!(old.title.is_empty());
@@ -2949,20 +3520,198 @@ mod tests {
         let ws = crate::agents::workspace(&st, &a.id);
         clone(&ws.join("loft"));
         age(&ws);
-        let axum::Json(empty) = log(axum::extract::State(st.clone())).await;
+        let axum::Json(empty) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert!(empty.at.is_none());
 
         run(&st, Some("Daily sweep"), None, false).await;
-        let axum::Json(l) = log(axum::extract::State(st.clone())).await;
+        let axum::Json(l) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert_eq!((l.what.as_str(), l.removed, l.running), ("Daily sweep", 5, false));
         let target = ws.canonical().unwrap().join("loft/target");
         assert!(l.lines.iter().any(|x| x.path == target && x.bytes > 0 && x.error.is_none()), "{:?}", l.lines);
 
         // A restart forgets the in-memory log; the saved one is read back.
-        st.rt.lock().unwrap().clean = Log::default();
-        let axum::Json(saved) = log(axum::extract::State(st.clone())).await;
+        {
+            let mut rt = st.rt.lock().unwrap();
+            (rt.clean, rt.sweep) = Default::default();
+        }
+        let axum::Json(saved) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert_eq!((saved.what.as_str(), saved.removed, saved.freed_bytes), ("Daily sweep", 5, l.freed_bytes));
         assert_eq!(saved.lines.len(), 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_running_sweep_doesn_t_block_the_user_s_clean_nor_hide_its_log() {
+        let st = crate::tasks::tests::state();
+        let (a, ws) = workspace_with_everything(&st, "Loft Tester");
+        // A daily sweep in progress: it holds the lock and shows its log.
+        let sweeping = RUNNING.lock().await;
+        let sweep = Log { at: Some(Local::now()), what: "Daily sweep".into(), title: "Daily sweep…".into(), running: true, sweep: true, ..Default::default() };
+        show_sweep(&st, &sweep);
+        let l = tokio::time::timeout(Duration::from_secs(30), clean_paths(&st, Some(&a.id), vec![ws.join("scratch")])).await.expect("the clean waited for the sweep");
+        assert_eq!((l.removed, l.running), (1, false));
+        assert!(!ws.join("scratch").exists());
+        // The sweep's next step doesn't replace the clean's log: each has its own. By default it's the sweep, still
+        // running, not the finished clean.
+        show_sweep(&st, &Log { removed: 3, ..sweep.clone() });
+        let get = |sweep| log(axum::extract::State(st.clone()), axum::extract::Query(LogOpts { sweep }));
+        let (clean, latest, swept) = (get(Some(false)).await.0, get(None).await.0, get(Some(true)).await.0);
+        assert_eq!((clean.what.as_str(), clean.removed, clean.sweep), ("Clean", 1, false));
+        assert_eq!(latest.what, "Daily sweep");
+        assert_eq!((swept.what.as_str(), swept.removed, swept.running), ("Daily sweep", 3, true));
+        drop(sweeping);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_removed_while_the_other_run_removes_a_folder_inside_it_still_goes_whole() {
+        // The sweep takes <clone>/target while Clean takes <clone>: whichever gets to a file first removes it.
+        for _ in 0..3 {
+            let st = crate::tasks::tests::state();
+            std::fs::create_dir_all(&st.cfg.storage_dir).unwrap();
+            let root = st.cfg.storage_dir.canonical().unwrap();
+            let clone = root.join("a/loft");
+            for d in 0..20 {
+                let dir = clone.join(format!("target/d{d}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                for f in 0..50 {
+                    std::fs::write(dir.join(format!("f{f}")), "x").unwrap();
+                }
+            }
+            std::fs::create_dir_all(clone.join("src")).unwrap();
+            let (r1, c1) = (root.clone(), clone.join("target"));
+            let inner = std::thread::spawn(move || remove_item(&r1, &c1));
+            let outer = remove_item(&root, &clone);
+            let inner = inner.join().unwrap();
+            assert!(!clone.exists(), "left half removed: outer {outer:?}, inner {inner:?}");
+            assert!(outer.is_ok(), "{outer:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clean_whose_request_goes_away_keeps_its_lock_and_never_reads_as_stopped() {
+        let st = crate::tasks::tests::state();
+        let (a, ws) = workspace_with_everything(&st, "Loft Tester");
+        let big = ws.join("scratch/big");
+        for d in 0..40 {
+            std::fs::create_dir_all(big.join(format!("d{d}"))).unwrap();
+            for f in 0..100 {
+                std::fs::write(big.join(format!("d{d}/f{f}")), "x").unwrap();
+            }
+        }
+        let request = tokio::spawn(clean_paths_owned(st.clone(), a.id.clone(), vec![ws.join("scratch")]));
+        let start = Instant::now();
+        while !st.rt.lock().unwrap().clean.running && start.elapsed() < Duration::from_secs(10) {
+            tokio::task::yield_now().await;
+        }
+        // The client goes away: axum drops the request's future.
+        request.abort();
+        loop {
+            let l = log(axum::extract::State(st.clone()), axum::extract::Query(LogOpts { sweep: Some(false) })).await.0;
+            assert!(!l.title.ends_with("stopped"), "{}", l.title);
+            if !l.running {
+                assert_eq!(l.title, "Cleaned Loft Tester");
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!ws.join("scratch").exists());
+    }
+
+    async fn clean_paths_owned(st: AppState, agent: String, paths: Vec<PathBuf>) -> Log {
+        clean_paths(&st, Some(&agent), paths).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_kind_the_log_is_the_run_going_on_even_beside_a_newer_finished_clean() {
+        let st = crate::tasks::tests::state();
+        let sweep = Log { at: Some(Local::now() - chrono::Duration::minutes(5)), what: "Daily sweep".into(), running: true, sweep: true, ..Default::default() };
+        let clean = Log { at: Some(Local::now()), ended_at: Some(Local::now()), what: "Clean".into(), ..Default::default() };
+        {
+            let mut rt = st.rt.lock().unwrap();
+            (rt.sweep, rt.clean) = (sweep, clean.clone());
+        }
+        let held = RUNNING.lock().await;
+        assert_eq!(log(axum::extract::State(st.clone()), Default::default()).await.0.what, "Daily sweep");
+        drop(held);
+        // A sweep that panicked leaves its flag set but its lock free: the newer clean shows, not "Daily sweep stopped".
+        // Other tests sweep at the same time: wait for a moment when none does.
+        let start = Instant::now();
+        let mut what = log(axum::extract::State(st.clone()), Default::default()).await.0.what;
+        while what != "Clean" && start.elapsed() < Duration::from_secs(60) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            what = log(axum::extract::State(st.clone()), Default::default()).await.0.what;
+        }
+        assert_eq!(what, "Clean");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recorded_run_waits_for_the_user_s_clean_not_for_a_sweep() {
+        let st = crate::tasks::tests::state();
+        let cleaning = Log { at: Some(Local::now()), what: "Clean".into(), title: "Cleaning all agents…".into(), running: true, ..Default::default() };
+        st.rt.lock().unwrap().clean = cleaning;
+        let held = CLEANING.lock().await;
+        let st2 = st.clone();
+        let rec = tokio::spawn(async move { record(&st2, "Simulator cleanup", vec![]).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!rec.is_finished(), "replaced the log of a clean in progress");
+        assert_eq!(st.rt.lock().unwrap().clean.what, "Clean");
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(30), rec).await.unwrap().unwrap();
+        assert_eq!(st.rt.lock().unwrap().clean.what, "Simulator cleanup");
+        // A sweep going on doesn't hold it up.
+        let sweeping = RUNNING.lock().await;
+        tokio::time::timeout(Duration::from_secs(30), record(&st, "Idle processes", vec![])).await.expect("waited for the sweep");
+        drop(sweeping);
+    }
+
+    #[test]
+    fn a_removal_the_other_run_got_to_first_is_skipped_as_already_removed_not_failed() {
+        let st = crate::tasks::tests::state();
+        let gone = st.cfg.storage_dir.join("target");
+        let mut log = Log::default();
+        log.push(Line { agent: "a".into(), path: gone.clone(), rel: "target".into(), bytes: 0, error: Some("no longer there".into()), command: String::new(), done: String::new() });
+        assert_eq!((log.failed, log.removed, log.lines.len()), (0, 0, 0));
+        assert_eq!((log.skipped[0].rel.as_str(), log.skipped[0].reason.as_str()), ("target", "already removed"));
+        // One Loft can't even look at (a parent it may not read) isn't known to be gone: a failure.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = st.cfg.storage_dir.join("locked");
+            std::fs::create_dir_all(locked.join("target")).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            log.push(Line { agent: "a".into(), path: locked.join("target"), rel: "locked/target".into(), bytes: 0, error: Some("Permission denied".into()), command: String::new(), done: String::new() });
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!((log.failed, log.skipped.len()), (1, 1), "{:?}", log.skipped);
+            log = Log { skipped: log.skipped, ..Default::default() };
+        }
+        // One still there that couldn't be removed is a failure.
+        std::fs::create_dir_all(&gone).unwrap();
+        log.push(Line { agent: "a".into(), path: gone, rel: "target".into(), bytes: 0, error: Some("Permission denied".into()), command: String::new(), done: String::new() });
+        assert_eq!(log.failed, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_log_left_running_with_nothing_running_reads_as_stopped() {
+        let st = crate::tasks::tests::state();
+        let _sweep = RUNNING.lock().await;
+        let _one = CLEANING.lock().await;
+        // Saved by a Loft that restarted mid-sweep.
+        std::fs::create_dir_all(st.settings.dir()).unwrap();
+        fs::write(st.settings.dir().join(LOG_FILE), r#"{"at":null,"what":"Daily sweep","title":"Daily sweep…","running":true,"lines":[],"skipped":[],"freed_bytes":0,"removed":0,"failed":0}"#).unwrap();
+        // While a sweep is really running, it still reads as running.
+        let axum::Json(l) = log(axum::extract::State(st.clone()), Default::default()).await;
+        assert!(l.running);
+        drop(_sweep);
+        drop(_one);
+        // Other tests sweep and clean at the same time: wait for a moment when none does.
+        let start = Instant::now();
+        let mut l = log(axum::extract::State(st.clone()), Default::default()).await.0;
+        while l.running && start.elapsed() < Duration::from_secs(60) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            l = log(axum::extract::State(st.clone()), Default::default()).await.0;
+        }
+        assert_eq!((l.running, l.title.as_str()), (false, "Daily sweep stopped"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2975,8 +3724,11 @@ mod tests {
         let saved = st.settings.dir().join(LOG_FILE);
         assert!(saved.exists() && !saved.starts_with(&st.cfg.storage_dir));
         assert!(!st.cfg.storage_dir.join(".clean-log.json").exists());
-        st.rt.lock().unwrap().clean = Log::default();
-        let axum::Json(l) = log(axum::extract::State(st.clone())).await;
+        {
+            let mut rt = st.rt.lock().unwrap();
+            (rt.clean, rt.sweep) = Default::default();
+        }
+        let axum::Json(l) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert_eq!((l.what.as_str(), l.removed), ("Clean", 1));
     }
 
@@ -3188,7 +3940,7 @@ mod tests {
 
     /// The trim `plan` makes for `a`'s `.cargo-build`, with a cap two files under its size.
     fn deps_plan(storage: &Path) -> Plan {
-        *SIZES.lock().unwrap() = None;
+        let _anew = Anew::start();
         let (total, _) = du(&storage.join("a/.cargo-build"));
         FAKE_DEPS_CAP.with(|c| c.set(Some(total - 100_000)));
         let p = plan(storage, Some("a"), &|_| false, SystemTime::now(), IDLE, &|_| false);
@@ -3235,7 +3987,7 @@ mod tests {
         let p = deps_plan(&storage);
         fs::remove_file(deps.join("a.o")).unwrap();
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders.clone(), &|_| false, &no_git, &no_clone, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders.clone(), &|_| false, SystemTime::now(), &no_ticket, &no_git, &no_clone, &mut log, &|_| {});
         assert_eq!((log.removed, log.failed, log.lines[0].bytes > 0), (1, 0, true), "{:?}", log.lines);
 
         let deps = deps_by_age(&storage.join("a"));
@@ -3247,7 +3999,7 @@ mod tests {
             asked.get() > 1
         };
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &busy, &no_git, &no_clone, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &busy, SystemTime::now(), &no_ticket, &no_git, &no_clone, &mut log, &|_| {});
         assert!(!deps.join("a.o").exists() && deps.join("b.o").exists());
         assert_eq!(log.lines[0].error.as_deref(), Some("agent started working"));
         assert_eq!(log.freed_bytes, fs::metadata(deps.join("b.o")).unwrap().blocks() * 512, "the first file's freed bytes count");
@@ -3397,16 +4149,108 @@ mod tests {
         // Past TEST_IDLE: the entry goes, and its signed cache is past the build output days too.
         let now = SystemTime::now() + TEST_IDLE + Duration::from_secs(60);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-        *SIZES.lock().unwrap() = None;
+        let _anew = Anew::start();
         let mut p = untracked(rt.handle(), plan(&storage, None, &|_| false, now, IDLE, &|_| false));
         assert_eq!(p.folders.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["scratch/debug-py/py/.pytest_cache"]);
         plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Unknown, &no_git, &mut p);
         assert_eq!(p.folders.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["scratch/debug-py"], "the entry takes its cache");
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &|_| false, &no_git, &no_clone, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, now, &|_, _| Ticket::Unknown, &no_git, &no_clone, &mut log, &|_| {});
         assert_eq!((log.lines.len(), log.removed, log.failed), (1, 1, 0), "{:?}", log.lines);
         assert_eq!(log.freed_bytes, bytes);
         assert!(!ws.join("scratch/debug-py").exists());
+    }
+
+    #[test]
+    fn a_folder_written_in_after_the_plan_is_kept_as_younger() {
+        let storage = temp();
+        let ws = storage.join("a");
+        clone(&ws.join("loft"));
+        age_by(&ws, Duration::from_secs(4 * 24 * 60 * 60));
+        let p = plan(&storage, None, &|_| false, SystemTime::now(), IDLE, &|_| false);
+        assert!(p.folders.iter().any(|f| f.rel == "loft/target"), "{:?}", p.skipped);
+        // An agent builds while the sweep is still on other folders.
+        file(&ws.join("loft/target/fresh.o"));
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_git, &no_clone, &mut log, &|_| {});
+        assert!(log.skipped.contains(&skip("a", "loft/target", "younger than 3 days")), "{:?}", log.skipped);
+        assert!(ws.join("loft/target/fresh.o").exists());
+    }
+
+    #[test]
+    fn a_clone_written_in_during_its_git_check_is_kept_as_younger() {
+        let storage = temp().join("storage");
+        let ws = storage.join("a");
+        file(&ws.join("c1/.git/HEAD"));
+        age_by(&ws, WEEK_AND_A_DAY);
+        let mut p = Plan::default();
+        plan_clones(&storage, None, &|_| false, SystemTime::now(), Duration::from_secs(7 * 24 * 60 * 60), &mut p);
+        let check = |_: &str, _: &str| {
+            file(&ws.join("c1/fresh.txt"));
+            crate::git_check::GitCheck { state: "safe", lines: vec![], ignored: vec![] }
+        };
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_git, &check, &mut log, &|_| {});
+        assert_eq!(log.skipped, [skip("a", "c1", "younger than 7 days")]);
+        assert!(ws.join("c1/fresh.txt").exists());
+    }
+
+    #[test]
+    fn a_scratch_entry_whose_agent_starts_working_during_its_ticket_lookup_is_kept() {
+        let storage = temp();
+        let ws = storage.join("a");
+        file(&ws.join("scratch/412/run.log"));
+        let now = SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60);
+        let mut p = Plan::default();
+        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Merged, &no_git, &mut p);
+        let started = std::cell::Cell::new(false);
+        let ticket = |_: &str, _: u64| {
+            started.set(true);
+            Ticket::Merged
+        };
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders, &|_| started.get(), now, &ticket, &no_git, &no_clone, &mut log, &|_| {});
+        assert_eq!(log.lines[0].error.as_deref(), Some("agent started working"));
+        assert!(ws.join("scratch/412/run.log").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_the_re_check_can_t_read_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let storage = temp();
+        let ws = storage.join("a");
+        clone(&ws.join("loft"));
+        file(&ws.join("loft/target/debug/old.o"));
+        age_by(&ws, Duration::from_secs(4 * 24 * 60 * 60));
+        let p = plan(&storage, None, &|_| false, SystemTime::now(), IDLE, &|_| false);
+        assert!(p.folders.iter().any(|f| f.rel == "loft/target"), "{:?}", p.skipped);
+        let debug = ws.join("loft/target/debug");
+        fs::set_permissions(&debug, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_git, &no_clone, &mut log, &|_| {});
+        fs::set_permissions(&debug, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(log.skipped.iter().any(|s| s.rel == "loft/target" && s.reason.starts_with("couldn't read it")), "{:?}", log.skipped);
+        assert!(debug.join("old.o").exists());
+    }
+
+    #[test]
+    fn a_scratch_entry_whose_ticket_reopened_after_the_plan_is_kept() {
+        let storage = temp();
+        let ws = storage.join("a");
+        file(&ws.join("scratch/412/run.log"));
+        let now = SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60);
+        let mut p = Plan::default();
+        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Merged, &no_git, &mut p);
+        assert_eq!(planned(&p), ["scratch/412"]);
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders.clone(), &|_| false, now, &|_, _| Ticket::Open, &no_git, &no_clone, &mut log, &|_| {});
+        assert_eq!(log.skipped, [skip("a", "scratch/412", "#412 is open")]);
+        assert!(ws.join("scratch/412/run.log").exists());
+        // Still closed: it goes as planned.
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, now, &|_, _| Ticket::Merged, &no_git, &no_clone, &mut log, &|_| {});
+        assert_eq!(removed_rels(&log), ["scratch/412"]);
     }
 
     #[cfg(unix)]
@@ -3692,7 +4536,7 @@ mod tests {
         }
         commit_in(&demo, "a.txt");
         let mut log = Log::default();
-        apply(&st.cfg.storage_dir.canonical().unwrap(), p.folders, &|_| false, &git_check, &no_clone, &mut log, &|_| {});
+        apply(&st.cfg.storage_dir.canonical().unwrap(), p.folders, &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &ticket_of, &git_check, &no_clone, &mut log, &|_| {});
         assert_eq!(log.skipped, [skip(&a.id, "scratch/412", "kept: projects/demo: Can't check: remote origin can't be reached")]);
         assert_eq!(removed_rels(&log), ["scratch/deep", "scratch/no-remote", "scratch/plain", "scratch/pushed"]);
         assert!(demo.join("a.txt").exists());
@@ -3855,9 +4699,9 @@ mod tests {
         age(&ws);
         let one = run(&st, None, Some(&a.id), false).await;
         assert!(one.removed > 0);
-        assert!(st.rt.lock().unwrap().clean.at.is_none(), "the last log is a deleted agent's");
+        assert!(st.rt.lock().unwrap().sweep.at.is_none(), "the last log is a deleted agent's");
         run(&st, Some("Daily sweep"), None, false).await;
-        assert!(st.rt.lock().unwrap().clean.at.is_some());
+        assert!(st.rt.lock().unwrap().sweep.at.is_some());
     }
 
     #[test]
@@ -3871,6 +4715,301 @@ mod tests {
         // NTFS keeps a file this small in its file table, with no cluster of its own.
         #[cfg(unix)]
         assert!(before >= 4096, "a 1-byte file takes a block: {before}");
+    }
+
+    fn kept(path: &Path) -> Option<Measured> {
+        SIZES.lock().unwrap().as_ref()?.get(path).copied()
+    }
+
+    /// Makes `path`'s measure, and its folders', `age` old.
+    fn make_old(path: &Path, age: Duration) {
+        for m in SIZES.lock().unwrap().iter_mut().flatten().filter(|(p, _)| p.starts_with(path)).map(|(_, m)| m) {
+            m.at = SystemTime::now() - age;
+        }
+    }
+
+    #[test]
+    fn one_walk_of_a_folder_keeps_its_folders_measures_as_their_own_walks_would() {
+        let storage = temp();
+        clone(&storage.join("a/loft"));
+        file(&storage.join("a/scratch/x/y"));
+        let (total, _) = measure_now(&storage);
+        assert_eq!(total, du(&storage).0);
+        for rel in ["a", "a/loft", "a/loft/target", "a/loft/frontend/node_modules", "a/scratch/x"] {
+            assert_eq!(kept(&storage.join(rel)).map(|m| m.bytes), Some(du(&storage.join(rel)).0), "{rel}");
+        }
+        assert_eq!(kept(&storage.join("a/loft/frontend/node_modules/vite")), None, "deeper than KEEP_LEVELS");
+        assert_eq!(kept(&storage.join("a/loft/frontend/node_modules/vite/index.js")), None, "files aren't kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_kept_from_a_walk_counts_a_hard_link_only_when_all_its_links_are_in_it() {
+        let storage = temp();
+        file(&storage.join("a/deps/x"));
+        fs::create_dir_all(storage.join("a/bin")).unwrap();
+        fs::hard_link(storage.join("a/deps/x"), storage.join("a/bin/x")).unwrap();
+        measure_now(&storage);
+        assert_eq!(kept(&storage.join("a/deps")).unwrap().bytes, du(&storage.join("a/deps")).0);
+        assert_eq!(kept(&storage.join("a")).unwrap().bytes, du(&storage.join("a")).0);
+        assert!(kept(&storage.join("a")).unwrap().bytes > kept(&storage.join("a/deps")).unwrap().bytes + kept(&storage.join("a/bin")).unwrap().bytes, "both links inside a: counted there only");
+    }
+
+    #[test]
+    fn settings_shows_the_last_measure_whatever_its_age_and_only_old_ones_are_measured_again() {
+        let storage = temp();
+        file(&storage.join("a/x"));
+        measure_now(&storage);
+        let before = kept(&storage.join("a")).unwrap();
+        file(&storage.join("a/more/y"));
+
+        // Just measured: shown as is, nothing to measure again.
+        let (n, seen) = shown(|| size(&storage.join("a")));
+        assert_eq!((n, seen.oldest, seen.stale.len()), (before.bytes, Some(before.at), 0));
+
+        // An hour old: still shown at once, and listed to measure again.
+        make_old(&storage, Duration::from_secs(3600));
+        let (n, seen) = shown(|| size(&storage.join("a")));
+        assert_eq!(n, before.bytes);
+        assert_eq!(seen.stale, [storage.join("a")]);
+        assert!(seen.oldest.unwrap().elapsed().unwrap() >= Duration::from_secs(3600));
+
+        // Outside Settings (a sweep, a removal) an old measure is never used.
+        assert!(size(&storage.join("a")) > before.bytes);
+        assert!(kept(&storage.join("a")).unwrap().at.elapsed().unwrap() < SIZE_FOR);
+    }
+
+    #[test]
+    fn a_sweep_measures_anew_what_was_measured_before_it_started() {
+        let storage = temp();
+        file(&storage.join("a/x"));
+        let before = measure_now(&storage).0;
+        file(&storage.join("a/more/y"));
+        assert_eq!(size(&storage.join("a")), kept(&storage.join("a")).unwrap().bytes, "outside a sweep, a minute's reuse");
+        let _anew = Anew::start();
+        assert!(size(&storage) > before, "in a sweep, measured again");
+        assert_eq!(size(&storage), kept(&storage).unwrap().bytes);
+    }
+
+    #[test]
+    fn a_sweep_measures_anew_what_was_measured_in_the_future() {
+        let storage = temp();
+        file(&storage.join("a/x"));
+        let _anew = Anew::start();
+        let ahead = Measured { at: SystemTime::now() + Duration::from_secs(3600), bytes: 1, newest: SystemTime::UNIX_EPOCH };
+        SIZES.lock().unwrap().get_or_insert_default().insert(key(&storage.join("a")), ahead);
+        assert_eq!(size(&storage.join("a")), du(&storage.join("a")).0, "a clock set back, or a crafted file: walked again");
+    }
+
+    #[test]
+    fn shown_ends_when_its_work_panics() {
+        let _ = std::panic::catch_unwind(|| shown(|| panic!("walk failed")));
+        assert!(SHOWN.with_borrow(Option::is_none), "a sweep on this thread measures again");
+    }
+
+    #[test]
+    fn a_removal_takes_its_bytes_off_the_folders_it_was_in_without_walking_them() {
+        let storage = temp();
+        clone(&storage.join("a/loft"));
+        measure_now(&storage);
+        let (ws, target) = (kept(&storage.join("a")).unwrap(), kept(&storage.join("a/loft/target")).unwrap());
+        fs::remove_dir_all(storage.join("a/loft/target")).unwrap();
+        forget(&storage.join("a/loft/target"), target.bytes);
+        assert_eq!(kept(&storage.join("a/loft/target")), None);
+        assert_eq!(kept(&storage.join("a/loft/target/debug")), None, "what was in it goes too");
+        let after = kept(&storage.join("a")).unwrap();
+        assert_eq!((after.bytes, after.at), (ws.bytes - target.bytes, ws.at), "the same measure, less what went");
+        assert_eq!(after.bytes, du(&storage.join("a")).0);
+    }
+
+    #[test]
+    fn sizes_last_across_a_restart_and_a_week_old_one_isnt_saved() {
+        let (storage, data) = (temp(), temp().join("data"));
+        fs::create_dir_all(&data).unwrap();
+        file(&storage.join("a/x"));
+        file(&storage.join("b/x"));
+        measure_now(&storage.join("a"));
+        measure_now(&storage.join("b"));
+        let a = kept(&storage.join("a")).unwrap();
+        make_old(&storage.join("b"), KEEP_FOR);
+        UNSAVED.store(true, Ordering::Relaxed);
+        save_sizes(&data);
+
+        // What a restart reads back.
+        let back = saved_sizes(&data);
+        let a_back = back[&storage.join("a")];
+        assert_eq!(a_back.bytes, a.bytes);
+        assert_eq!(a_back.at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs(), a.at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs());
+        assert!(!back.contains_key(&storage.join("b")));
+        assert!(saved_sizes(&storage).is_empty(), "no file: none");
+    }
+
+    #[test]
+    fn a_walk_that_started_before_a_removal_isnt_kept() {
+        let storage = temp();
+        file(&storage.join("a/loft/target/x"));
+        measure_now(&storage);
+        let (before, removals) = (kept(&storage.join("a")).unwrap(), REMOVALS.load(Ordering::Relaxed));
+        // The walk counted target/; the removal lands before it keeps its measure.
+        let mut walked = vec![];
+        let (n, _) = du_keeping(&storage, &mut walked);
+        let target = kept(&storage.join("a/loft/target")).unwrap().bytes;
+        fs::remove_dir_all(storage.join("a/loft/target")).unwrap();
+        forget(&storage.join("a/loft/target"), target);
+        keep(&storage, removals, Measured { at: SystemTime::now(), bytes: n, newest: SystemTime::now() }, walked);
+        assert_eq!(kept(&storage.join("a/loft/target")), None, "the removed folder doesn't come back");
+        assert_eq!(kept(&storage.join("a")).unwrap().bytes, before.bytes - target);
+
+        // A removal somewhere else doesn't drop a walk of `b`.
+        file(&storage.join("b/x"));
+        let removals = REMOVALS.load(Ordering::Relaxed);
+        let mut walked = vec![];
+        let (n, _) = du_keeping(&storage.join("b"), &mut walked);
+        forget(&storage.join("a/loft"), 0);
+        keep(&storage.join("b"), removals, Measured { at: SystemTime::now(), bytes: n, newest: SystemTime::now() }, walked);
+        assert_eq!(kept(&storage.join("b")).map(|m| m.bytes), Some(n));
+    }
+
+    #[test]
+    fn sizes_are_saved_whole_and_a_save_beside_another_leaves_a_readable_file() {
+        let (storage, data) = (temp(), temp().join("data"));
+        fs::create_dir_all(&data).unwrap();
+        for n in 0..50 {
+            file(&storage.join(format!("w{n}/x")));
+        }
+        measure_now(&storage);
+        std::thread::scope(|t| {
+            for _ in 0..8 {
+                t.spawn(|| {
+                    UNSAVED.store(true, Ordering::Relaxed);
+                    save_sizes(&data);
+                });
+            }
+        });
+        assert!(saved_sizes(&data).contains_key(&storage.join("w49")));
+        assert!(!data.join(format!("{SIZES_FILE}.tmp")).exists(), "renamed, not left beside it");
+        // Never written in place: a reader sees the old file or the new one, whole.
+        #[cfg(unix)]
+        {
+            let inode = || fs::metadata(data.join(SIZES_FILE)).unwrap().ino();
+            let before = inode();
+            UNSAVED.store(true, Ordering::Relaxed);
+            save_sizes(&data);
+            assert_ne!(inode(), before, "a new file renamed over the old one");
+        }
+    }
+
+    #[test]
+    fn the_saved_sizes_are_read_even_when_a_size_was_measured_first() {
+        let (storage, data) = (temp(), temp().join("data"));
+        fs::create_dir_all(&data).unwrap();
+        file(&storage.join("saved/x"));
+        file(&storage.join("new/x"));
+        let m = Measured { at: SystemTime::now(), bytes: 42, newest: SystemTime::now() };
+        let saved = HashMap::from([(storage.join("saved").to_string_lossy().into_owned(), (m.at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs(), 42u64, 0u64))]);
+        fs::write(data.join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
+        // As at a restart: something measures before Settings reads the file.
+        LOADED.store(false, Ordering::Relaxed);
+        let new = size(&storage.join("new"));
+        load_sizes(&data);
+        assert_eq!(kept(&storage.join("saved")).map(|m| m.bytes), Some(42));
+        assert_eq!(kept(&storage.join("new")).map(|m| m.bytes), Some(new), "what was measured since stays");
+    }
+
+    #[test]
+    fn saved_sizes_read_after_a_removal_leave_it_out() {
+        let (storage, data) = (temp(), temp().join("data"));
+        fs::create_dir_all(&data).unwrap();
+        file(&storage.join("a/target/x"));
+        file(&storage.join("a/old/x"));
+        let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        let row = |rel: &str, bytes: u64| (storage.join(rel).to_string_lossy().into_owned(), (secs, bytes, 0u64));
+        let saved = HashMap::from([row("a", 1000), row("a/target", 600), row("a/old", 300), row("a/gone", 50)]);
+        fs::write(data.join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
+        // Before Settings reads the file: a clean removes target/, and a/gone went while Loft was stopped.
+        fs::remove_dir_all(storage.join("a/target")).unwrap();
+        forget(&storage.join("a/target"), 600);
+        LOADED.store(false, Ordering::Relaxed);
+        load_sizes(&data);
+        assert_eq!(kept(&storage.join("a/target")), None, "removed: not read back");
+        assert_eq!(kept(&storage.join("a/gone")), None, "gone: not read");
+        assert_eq!(kept(&storage.join("a")).map(|m| m.bytes), Some(400), "the folder reads without what was removed");
+        assert_eq!(kept(&storage.join("a/old")).map(|m| m.bytes), Some(300));
+    }
+
+    #[test]
+    fn saved_sizes_leave_out_a_row_from_the_future_or_past_what_a_time_holds() {
+        let data = temp();
+        let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        let saved = HashMap::from([("/now", (secs, 1u64, 0u64)), ("/ahead", (secs + 3600, 1, 0)), ("/huge", (u64::MAX, 1, 0)), ("/huge-newest", (secs, 1, u64::MAX)), ("/past-a-date", (secs, 1, 10u64.pow(13))), ("/last-utc-second", (secs, 1, 8_210_266_876_799)), ("/past-windows", (secs, 1, 10u64.pow(12)))]);
+        fs::write(data.join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
+        let read = saved_sizes(&data);
+        assert_eq!(read.keys().collect::<Vec<_>>(), [Path::new("/now")], "no panic, and only the row measured by now");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_of_an_unknown_agent_keeps_no_measure_of_its_folder() {
+        let st = crate::tasks::tests::state();
+        fs::create_dir_all(&st.cfg.storage_dir).unwrap();
+        assert!(preview_of(&st, Some("nobody-here")).await.is_empty());
+        let missing = key(&st.cfg.storage_dir.join("nobody-here"));
+        assert!(SIZES.lock().unwrap().as_ref().is_none_or(|s| !s.keys().any(|p| p.starts_with(&missing))), "no row for a folder that isn't there");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_of_an_agent_spelled_in_another_case_lists_and_measures_nothing() {
+        let st = crate::tasks::tests::state();
+        let (a, ws) = workspace_with_everything(&st, "Other Case");
+        let other = a.id.to_uppercase();
+        assert_ne!(other, a.id, "the id has a letter");
+        assert!(preview_of(&st, Some(&other)).await.is_empty());
+        let spelled = ws.parent().unwrap().join(&other);
+        assert!(SIZES.lock().unwrap().as_ref().is_none_or(|s| !s.keys().any(|p| p.starts_with(&spelled))), "no row under that spelling");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_still_lists_with_a_saved_newest_change_past_what_a_date_holds() {
+        let st = crate::tasks::tests::state();
+        let (a, ws) = workspace_with_everything(&st, "Far Future");
+        let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        let row = |p: PathBuf| (p.to_string_lossy().into_owned(), (secs, 1u64, 10u64.pow(13)));
+        let saved = HashMap::from([row(ws.clone()), row(ws.join("notes")), row(ws.join("dev.log"))]);
+        fs::write(st.settings.dir().join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
+        LOADED.store(false, Ordering::Relaxed);
+        let items = preview_of(&st, Some(&a.id)).await;
+        assert!(items.iter().any(|i| i.name == "notes") && items.iter().any(|i| i.name == "dev.log"), "{items:?}");
+    }
+
+    #[test]
+    fn a_walker_that_panics_fails_the_whole_walk() {
+        let n: Vec<u32> = (0..20).collect();
+        let r = std::panic::catch_unwind(|| in_parallel(&n, |&x| if x == 13 { panic!("unreadable") } else { x }));
+        assert!(r.is_err(), "no measure without that walker's share");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_through_a_symlinked_folder_is_the_same_measure_and_a_symlink_itself_isnt_followed() {
+        let storage = temp();
+        file(&storage.join("real/a/x"));
+        std::os::unix::fs::symlink(storage.join("real"), storage.join("link")).unwrap();
+        measure_now(&storage.join("real/a"));
+        assert_eq!(key(&storage.join("link/a")), storage.join("real/a"));
+        assert!(kept(&key(&storage.join("link/a"))).is_some());
+        assert_eq!(key(&storage.join("link")), storage.join("link"), "the link itself, not its target");
+    }
+
+    #[test]
+    fn a_measure_from_the_future_is_old() {
+        let later = SystemTime::now() + Duration::from_secs(3600);
+        assert_eq!(super::age(&Measured { at: later, bytes: 0, newest: later }), Duration::MAX);
+    }
+
+    #[test]
+    fn in_parallel_answers_in_order() {
+        let n: Vec<u32> = (0..100).collect();
+        assert_eq!(in_parallel(&n, |x| x * 2), n.iter().map(|x| x * 2).collect::<Vec<_>>());
+        assert!(in_parallel(&[] as &[u32], |x| *x).is_empty());
     }
 
     #[test]
@@ -4071,6 +5210,77 @@ mod tests {
         assert!(ws.join("notes/report.md").exists());
     }
 
+    #[test]
+    fn clones_are_checked_a_few_at_a_time_and_a_base_clone_after_its_worktrees_go() {
+        let storage = temp().join("storage");
+        let ws = storage.join("a");
+        let worktrees = ["w1", "w2", "w3", "w4", "w5"];
+        for n in worktrees {
+            file(&ws.join(n).join("x.txt"));
+            fs::write(ws.join(n).join(".git"), "gitdir: ../base/.git/worktrees/x").unwrap();
+        }
+        file(&ws.join("base/.git/HEAD"));
+        age_by(&ws, WEEK_AND_A_DAY);
+        let mut p = Plan::default();
+        plan_clones(&storage, None, &|_| false, SystemTime::now(), Duration::from_secs(7 * 24 * 60 * 60), &mut p);
+        let (now, most) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+        let check = |_: &str, rel: &str| {
+            most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(100));
+            now.fetch_sub(1, Ordering::SeqCst);
+            // As Check says: a base clone with worktrees isn't safe.
+            let safe = rel != "base" || worktrees.iter().all(|w| !ws.join(w).exists());
+            crate::git_check::GitCheck { state: if safe { "safe" } else { "unsafe" }, lines: vec![], ignored: vec![] }
+        };
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_git, &check, &mut log, &|_| {});
+        assert_eq!(most.into_inner(), crate::git_check::CHECKS_AT_ONCE);
+        assert_eq!(log.lines.iter().map(|l| l.rel.as_str()).collect::<Vec<_>>(), ["w1", "w2", "w3", "w4", "w5", "base"], "{:?}", log.skipped);
+    }
+
+    #[test]
+    fn a_clone_is_not_removed_on_a_check_made_before_a_working_agent_s_clones() {
+        let storage = temp().join("storage");
+        for c in ["p/c1", "q/c1", "q/c2", "q/c3", "q/c4", "r/c1"] {
+            file(&storage.join(c).join(".git/HEAD"));
+        }
+        age_by(&storage, WEEK_AND_A_DAY);
+        let mut p = Plan::default();
+        for id in ["p", "q", "r"] {
+            plan_clones(&storage, Some(id), &|_| false, SystemTime::now(), Duration::from_secs(7 * 24 * 60 * 60), &mut p);
+        }
+        let commit = storage.join("r/c1/new-commit");
+        // q works until p's clone is gone; r commits while q's clones are checked.
+        let busy = |id: &str| id == "q" && storage.join("p/c1").exists();
+        let check = |id: &str, _: &str| {
+            if id == "q" {
+                file(&commit);
+                // Old enough that only the check can keep it, not its age.
+                age_by(&storage.join("r/c1"), WEEK_AND_A_DAY);
+            }
+            let safe = id != "r" || !commit.exists();
+            crate::git_check::GitCheck { state: if safe { "safe" } else { "unsafe" }, lines: vec![], ignored: vec![] }
+        };
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders, &busy, SystemTime::now(), &no_ticket, &no_git, &check, &mut log, &|_| {});
+        assert!(commit.exists(), "{:?}", log.lines);
+        assert_eq!(log.skipped, [skip("r", "c1", "kept: ")]);
+    }
+
+    #[test]
+    fn a_clone_whose_check_gives_no_answer_is_kept_as_not_checked() {
+        let storage = temp().join("storage");
+        file(&storage.join("a/c1/.git/HEAD"));
+        age_by(&storage, WEEK_AND_A_DAY);
+        let mut p = Plan::default();
+        plan_clones(&storage, None, &|_| false, SystemTime::now(), Duration::from_secs(7 * 24 * 60 * 60), &mut p);
+        let check = |_: &str, _: &str| -> crate::git_check::GitCheck { panic!("the check failed") };
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_git, &check, &mut log, &|_| {});
+        assert_eq!(log.skipped, [skip("a", "c1", "kept: not checked")]);
+        assert!(storage.join("a/c1").exists());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_idle_clone_with_work_to_lose_stays_with_check_s_reason() {
         let st = crate::tasks::tests::state();
@@ -4233,6 +5443,20 @@ mod tests {
         assert_eq!((l.removed, l.skipped.len()), (0, 1), "{l:?}");
         assert_eq!(l.skipped[0].reason, "kept: 1 commit not pushed (main)");
         assert!(loft.join("new.txt").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preview_for_an_agent_that_is_a_path_walks_nothing() {
+        let st = crate::tasks::tests::state();
+        pushed_workspace(&st);
+        let outside = temp();
+        file(&outside.join("secret-client-name/x"));
+        for agent in [outside.to_str().unwrap(), "..", "a/../.."] {
+            assert!(preview_of(&st, Some(agent)).await.is_empty(), "{agent}");
+        }
+        assert_eq!(kept(&outside), None, "not measured");
+        assert_eq!(kept(&outside.join("secret-client-name")), None);
+        assert_eq!(kept(st.cfg.storage_dir.canonical().unwrap().parent().unwrap()), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4509,6 +5733,37 @@ mod tests {
         assert!(dirs[0].exists());
         run(&st, None, None, false).await;
         assert!(!dirs[0].exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spec_mockups_whose_spec_reopened_during_the_sweep_are_kept() {
+        let st = crate::planning::tests::state();
+        let local = crate::delivery::local_repo("web");
+        let plan = |status: &str| crate::db::Task { id: "plan-1".into(), title: "Plan 1".into(), status: status.into(), kind: "work".into(), ..Default::default() };
+        st.db.save_task(&plan("done")).unwrap();
+        crate::delivery::record_spec(&st, &local, 1, "web", "", "spec/1-x");
+        crate::delivery::update(&st, &local, 1, |d| (d.local, d.spec_id, d.title, d.state) = (true, "plan-1".into(), "Plan 1".into(), "running".into())).unwrap();
+        let dir = mockups_of(&st, &local, 1);
+        let planned = crate::design::leftovers(&st).await;
+        assert!(planned.iter().any(|l| l.path == dir && l.kept.is_none()), "{planned:?}");
+        let log = tokio::task::spawn_blocking({
+            let st = st.clone();
+            move || {
+                let rt = tokio::runtime::Handle::current();
+                let mut log = Log::default();
+                // The plan reopens while the sweep is on the workspaces.
+                let now = || {
+                    st.db.save_task(&plan("in_progress")).unwrap();
+                    rt.block_on(crate::design::leftovers(&st))
+                };
+                sweep_mockups(&st, &planned, now, &mut log, &|_| {});
+                log
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(log.skipped.iter().map(|s| s.reason.as_str()).collect::<Vec<_>>(), ["kept: spec \"Plan 1\" in progress"]);
+        assert!(dir.exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]

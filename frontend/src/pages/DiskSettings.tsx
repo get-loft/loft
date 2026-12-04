@@ -8,7 +8,8 @@ import { HelpHint } from "../components/HelpHint";
 import { CleanLogView } from "../components/CleanLog";
 import { errorText } from "../lib/useAction";
 import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, buildOutputDaysError, cx, daysText, fmtBytes, idleCloneDaysError, notesWarnMbError } from "../lib/format";
-import { cleanOwner } from "../lib/clean";
+import { cleanOwner, followLog, sizesAge } from "../lib/clean";
+import { usePoll } from "../hooks/usePoll";
 import { relTime } from "../lib/time";
 import { useOffered } from "../hooks/useOffered";
 
@@ -85,6 +86,14 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
     api.cleanLog().then(setLast).catch((e) => setLastErr(errorText(e)));
     api.agentDevices().then((d) => setDevices(d.devices)).catch((e) => setDevErr(errorText(e)));
   }, []);
+  // Old sizes are measured again in the background: the new ones show once done.
+  usePoll(s?.measuring ? () => api.workspaces().then(setS).catch(() => {}) : null, 3000);
+  // A sweep or clean that was running when the page loaded: the row and its log follow it until it ends.
+  usePoll(last?.running ? () => api.cleanLog().then(setLast).catch(() => {}) : null, 2000);
+  // The log on screen follows its own run, a sweep or the user's clean, never the other one. Three failed polls in a
+  // row: it says it lost touch instead of spinning on.
+  const [fails, setFails] = useState(0);
+  usePoll(shown?.running ? () => api.cleanLog(!!shown.sweep).then((l) => { setFails(0); setShown((cur) => followLog(cur, l)); }).catch(() => setFails((n) => n + 1)) : null, 2000);
   const name = (id: string) => cleanOwner(s?.agents, id);
   const low = s?.free_bytes != null && s.free_bytes < s.low_disk_bytes;
   const errors = [buildOutputDaysError(buildDays), idleCloneDaysError(cloneDays), notesWarnMbError(notesMb)];
@@ -95,7 +104,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
     <>
       {relTime(last.at)} · freed {fmtBytes(last.freed_bytes)}
       {last.failed > 0 && <span className="text-bad"> · {last.failed} failed</span>}
-      <button type="button" className="ml-2 text-accent hover:underline" onClick={() => setShown(last)}>View log</button>
+      <button type="button" className="ml-2 text-accent hover:underline" onClick={() => { setFails(0); setShown(last); }}>View log</button>
     </>
   ) : "Never");
   const simulators = devices && (devices.length === 0 ? "None" : `${devices.length} device${devices.length === 1 ? "" : "s"} · ${fmtBytes(devices.reduce((n, d) => n + d.bytes, 0))}`);
@@ -126,7 +135,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
           error={sErr}
         />
         <div className="flex items-center gap-3 py-2.5">
-          {!s && !sErr && <span role="status" className="text-[12.5px] text-fg-3">Measuring workspaces…</span>}
+          {!sErr && <span role="status" className="text-[12.5px] text-fg-3">{s ? sizesAge(s) : "Measuring workspaces…"}</span>}
           <Link to="/settings/clean" className="btn ml-auto shrink-0">Check space</Link>
         </div>
         <div className="space-y-4 pt-2.5">
@@ -159,7 +168,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
           )}
         </div>
       </div>
-      {shown && <CleanLogView log={shown} name={name} onClose={() => setShown(null)} />}
+      {shown && <CleanLogView log={shown} name={name} lost={fails >= 3} onClose={() => setShown(null)} />}
     </SettingsCard>
   );
 }

@@ -76,7 +76,7 @@ export function ForYou({ className, style }: { className?: string; style?: CSSPr
         )}
       </div>
       {!list && !err && (
-        <div className="space-y-3 p-5" aria-label="Loading">
+        <div className="space-y-3 p-5" aria-busy="true" aria-label="Loading For you">
           {[0, 1, 2].map((i) => <div key={i} className="skeleton h-14 rounded-lg" />)}
         </div>
       )}

@@ -175,6 +175,8 @@ public struct CleanLog: Codable, Hashable {
     /// "Cleaning Loft Tester…" while running, then "Cleaned Loft Tester"; nil from an older Mac.
     public var title: String?
     public var running: Bool
+    /// A sweep's log, not a clean's: each has its own, asked for with `cleanLog(sweep:)`. Nil from an older Loft.
+    public var sweep: Bool?
     public var lines: [Line]
     public var skipped: [CleanSkip]
     public var freedBytes: Int64
@@ -182,7 +184,8 @@ public struct CleanLog: Codable, Hashable {
     public var failed: Int
 
     public init(at: Date?, what: String, title: String?, running: Bool, lines: [Line], skipped: [CleanSkip], freedBytes: Int64,
-                removed: Int, failed: Int) {
+                removed: Int, failed: Int, sweep: Bool? = nil) {
+        self.sweep = sweep
         self.at = at
         self.what = what
         self.title = title

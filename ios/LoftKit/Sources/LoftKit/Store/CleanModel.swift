@@ -28,6 +28,13 @@ public final class CleanModel {
     public private(set) var log: CleanLog?
     public var error: APIError?
     public var copied = false
+    /// The last poll of a log opened running failed: the sheet says so (`lostText`), and keeps trying.
+    public private(set) var lost = false
+    public static let lostText = "Loft stopped answering, so this log may not be up to date."
+    /// Opened from View log: the sheet didn't start that run, so closing it stops nothing.
+    public private(set) var viewing = false
+    /// Done works, and the sheet can be swiped away, while viewing a log, or once a clean this sheet started has ended.
+    public var canClose: Bool { viewing || log?.running != true }
     /// Check results by path; nil while checking. Each clone and worktree is checked once the list shows, 4 at a time,
     /// and can be ticked only once its check says safe.
     public private(set) var checks: [String: GitCheck?] = [:]
@@ -45,8 +52,10 @@ public final class CleanModel {
     public func name(_ id: String) -> String { names[id] ?? "Deleted agent \(id.prefix(8))" }
 
     public var title: String {
-        if let log { return log.title ?? (log.running ? "Cleaning…" : log.what.isEmpty ? "Clean" : log.what) }
-        return "Clean"
+        guard let log else { return "Clean" }
+        let t = log.title ?? (log.running ? "Cleaning…" : log.what.isEmpty ? "Clean" : log.what)
+        // Lost: nothing says it's still going on.
+        return lost && t.hasSuffix("…") ? String(t.dropLast()) : t
     }
 
     /// What the check of `path` found; nil while checking or not checked.
@@ -55,8 +64,24 @@ public final class CleanModel {
 
     public func begin(_ start: Start) async {
         switch start {
-        case .log(let l): log = l
+        case .log(let l):
+            log = l
+            viewing = true
+            await follow()
         case .check: await load()
+        }
+    }
+
+    /// A log opened while its run goes on (Settings › Disk's View log): polls that run's log until it ends. A failed poll
+    /// sets `lost` until one answers again. Ends with the sheet's task.
+    func follow() async {
+        while let l = log, l.running, !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(1))
+            if Task.isCancelled { return }
+            do {
+                log = try await store.cleanLog(sweep: l.sweep)
+                lost = false
+            } catch { lost = true }
         }
     }
 
@@ -146,7 +171,8 @@ public final class CleanModel {
             let poll = Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(500))
-                    if let l = try? await store.cleanLog(), l.running, !Task.isCancelled { log = l }
+                    // Its own run's log: the default answers a sweep going on once this clean has ended.
+                    if let l = try? await store.cleanLog(sweep: false), l.running, !Task.isCancelled { log = l }
                 }
             }
             defer { poll.cancel() }
