@@ -25,7 +25,7 @@ struct StatusBadge: View {
         }
         .font(compact ? .caption2.weight(.semibold) : .caption.weight(.semibold))
         .fixedSize()
-        .foregroundStyle(color)
+        .foregroundStyle(Theme.ink(color))
         .padding(.horizontal, compact ? 6 : 8)
         .padding(.vertical, compact ? 2 : 4)
         .background(color.opacity(0.14), in: Capsule())

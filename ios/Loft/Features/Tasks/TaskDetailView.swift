@@ -283,7 +283,7 @@ struct TaskDetailView: View {
             }
         }
         if t.state.isActive {
-            Button(role: .destructive) { confirmCancel = true } label: { Label("Cancel issue", systemImage: "xmark.circle").foregroundStyle(Theme.failure) }
+            Button(role: .destructive) { confirmCancel = true } label: { Label("Cancel issue", systemImage: "xmark.circle").foregroundStyle(Theme.failureInk) }
                 .disabled(!writable)
                 .confirmationDialog("Cancel this issue?", isPresented: $confirmCancel, titleVisibility: .visible) {
                     Button("Cancel issue", role: .destructive) { act { try await store.cancelTask(t.id, stopRun: false) } }

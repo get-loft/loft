@@ -114,4 +114,12 @@ final class ThemeTests: XCTestCase {
         XCTAssertEqual(hex(Theme.attentionInk, .darkAqua), hex(Theme.attention, .darkAqua))
         XCTAssertEqual(hex(Theme.failureInk, .darkAqua), hex(Theme.failure, .darkAqua))
     }
+
+    func testInkMapsEachStateColourToItsInk() {
+        XCTAssertEqual(Theme.ink(AgentState.working.color), Theme.workingInk)
+        XCTAssertEqual(Theme.ink(AgentState.waitingApproval.color), Theme.attentionInk)
+        XCTAssertEqual(Theme.ink(AgentState.failed.color), Theme.failureInk)
+        XCTAssertEqual(Theme.ink(Theme.accent), Theme.accent)
+        XCTAssertEqual(Theme.ink(Theme.neutral), Theme.neutral)
+    }
 }

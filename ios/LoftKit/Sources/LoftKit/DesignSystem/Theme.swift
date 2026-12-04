@@ -40,6 +40,16 @@ public enum Theme {
     #endif
     public static let neutral = Color.secondary
 
+    /// The colour for text in `color`: its ink for the three state colours, the colour itself otherwise.
+    public static func ink(_ color: Color) -> Color {
+        switch color {
+        case working: workingInk
+        case attention: attentionInk
+        case failure: failureInk
+        default: color
+        }
+    }
+
     #if os(iOS)
     typealias PlatformColor = UIColor
     #else
