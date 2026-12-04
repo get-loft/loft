@@ -131,11 +131,11 @@ export default function HomePage() {
   return (
     <div ref={setScroller} className="h-full overflow-y-auto">
       <div className="motion-calm relative">
-        {/* The Home's backdrop: a hairline grid fading downward, a lime glow with a touch of info at the top right. */}
+        {/* The Home's backdrop: a hairline grid fading downward, a lime glow with a touch of info at the top right, both drifting slowly. */}
         <div aria-hidden className="pointer-events-none absolute inset-x-0 top-0 h-[900px] overflow-hidden">
           <div className="hairline-grid absolute inset-0 [mask-image:linear-gradient(to_bottom,black,transparent)]" />
-          <div className="absolute -top-40 right-[-10%] h-[420px] w-[620px] rounded-full bg-[radial-gradient(closest-side,rgb(200_242_109/0.13),transparent)] blur-2xl" />
-          <div className="absolute -top-20 right-[25%] h-[300px] w-[400px] rounded-full bg-[radial-gradient(closest-side,rgb(140_184_255/0.07),transparent)] blur-2xl" />
+          <div className="glow-drift-lime absolute -top-40 right-[-10%] h-[420px] w-[620px] rounded-full bg-[radial-gradient(closest-side,rgb(200_242_109/0.13),transparent)] blur-2xl" />
+          <div className="glow-drift-info absolute -top-20 right-[25%] h-[300px] w-[400px] rounded-full bg-[radial-gradient(closest-side,rgb(140_184_255/0.07),transparent)] blur-2xl" />
         </div>
 
         <section ref={hero} className="relative mx-auto max-w-[1600px] px-5 max-md:px-4">

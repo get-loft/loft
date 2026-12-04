@@ -36,8 +36,8 @@ final class ThemeTests: XCTestCase {
         XCTAssertEqual(AgentState.waitingApproval.color, Theme.attention)
         XCTAssertEqual(AgentState.failed.color, Theme.failure)
         XCTAssertEqual(AgentState.idle.color, Theme.neutral)
-        // The Mac takes the web's good, warn and bad (the iPhone keeps 4CD185, FFB840, FF6B66).
-        XCTAssertEqual(hex(Theme.working, .aqua), "7FD99A")
+        // The Mac takes the web's good, warn and bad (the iPhone shares the mint good, keeps FFB840 and FF6B66).
+        XCTAssertEqual(hex(Theme.working, .aqua), "5FD4B8")
         XCTAssertEqual(hex(Theme.attention, .aqua), "F2C46D")
         XCTAssertEqual(hex(Theme.failure, .aqua), "F27D6D")
     }
