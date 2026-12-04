@@ -824,7 +824,7 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
         plan_scratch(storage, only.as_deref(), &busy, SystemTime::now(), &tickets, &git, &mut p);
         plan_clones(storage, only.as_deref(), &busy, SystemTime::now(), clone_idle, &mut p);
         let projects = projects(&st);
-        let clone_git = |id: &str, rel: &str| rt.block_on(crate::git_check::run(storage, id, rel, projects.get(id).map(Vec::as_slice).unwrap_or_default()));
+        let clone_git = |id: &str, rel: &str| rt.block_on(crate::git_check::for_sweep(storage, id, rel, projects.get(id).map(Vec::as_slice).unwrap_or_default()));
         let what = what.as_str();
         let mut log = Log { at: Some(Local::now()), what: what.into(), title: format!("{what}…"), running: true, sweep: true, skipped: p.skipped, ..Default::default() };
         let show = |log: &Log| {
@@ -1700,16 +1700,25 @@ fn quoted(path: &Path) -> String {
 /// Removes the folders (or only their planned files) into `log`, showing it after each; an agent that started
 /// working keeps its, a `scratch/` entry with git repos in it goes only when `git` (agent, entry), asked just
 /// before, still finds nothing to lose, and a clone or worktree only when `clone_git` (agent, its name), Check asked
-/// just before, says it is safe.
-fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, clone_git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, log: &mut Log, show: &dyn Fn(&Log)) {
-    for f in folders {
+/// just before, says it is safe. Clones are checked [`crate::git_check::CHECKS_AT_ONCE`] at a time, worktrees apart
+/// from base clones: a base clone is checked only once the worktrees planned before it are gone.
+fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, clone_git: &(dyn Fn(&str, &str) -> crate::git_check::GitCheck + Sync), log: &mut Log, show: &dyn Fn(&Log)) {
+    let base = |f: &Folder| f.path.join(".git").symlink_metadata().is_ok_and(|m| m.is_dir());
+    let mut checks: HashMap<PathBuf, crate::git_check::GitCheck> = HashMap::new();
+    for (n, f) in folders.iter().enumerate() {
+        let f = f.clone();
         let (error, bytes, done) = if !f.files.is_empty() {
             let (e, b) = trim(root, &f, busy);
             (e, b, "Trimmed old build files in".into())
         } else if busy(&f.agent) {
             (Some("agent started working".into()), 0, String::new())
         } else if is_clone(&f) {
-            let c = clone_git(&f.agent, &f.rel);
+            if !checks.contains_key(&f.path) {
+                let batch: Vec<&Folder> = folders[n..].iter().take_while(|g| is_clone(g) && base(g) == base(&f)).filter(|g| !busy(&g.agent)).take(crate::git_check::CHECKS_AT_ONCE).collect();
+                let found: Vec<_> = std::thread::scope(|s| batch.iter().map(|g| s.spawn(|| clone_git(&g.agent, &g.rel))).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap_or_default()).collect());
+                checks.extend(batch.iter().map(|g| g.path.clone()).zip(found));
+            }
+            let c = checks.remove(&f.path).unwrap_or_default();
             if c.state != "safe" {
                 log.skipped.push(skip(&f.agent, &f.rel, &format!("kept: {}", c.lines.join(" · "))));
                 show(log);
@@ -5002,6 +5011,34 @@ mod tests {
         assert!(l.lines.iter().all(|x| x.bytes > 0 && x.command.starts_with("rm -rf ")), "{:?}", l.lines);
         assert!(!loft.exists() && !ws.join("wt").exists());
         assert!(ws.join("notes/report.md").exists());
+    }
+
+    #[test]
+    fn clones_are_checked_a_few_at_a_time_and_a_base_clone_after_its_worktrees_go() {
+        let storage = temp().join("storage");
+        let ws = storage.join("a");
+        let worktrees = ["w1", "w2", "w3", "w4", "w5"];
+        for n in worktrees {
+            file(&ws.join(n).join("x.txt"));
+            fs::write(ws.join(n).join(".git"), "gitdir: ../base/.git/worktrees/x").unwrap();
+        }
+        file(&ws.join("base/.git/HEAD"));
+        age_by(&ws, WEEK_AND_A_DAY);
+        let mut p = Plan::default();
+        plan_clones(&storage, None, &|_| false, SystemTime::now(), Duration::from_secs(7 * 24 * 60 * 60), &mut p);
+        let (now, most) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+        let check = |_: &str, rel: &str| {
+            most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(100));
+            now.fetch_sub(1, Ordering::SeqCst);
+            // As Check says: a base clone with worktrees isn't safe.
+            let safe = rel != "base" || worktrees.iter().all(|w| !ws.join(w).exists());
+            crate::git_check::GitCheck { state: if safe { "safe" } else { "unsafe" }, lines: vec![], ignored: vec![] }
+        };
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, &no_git, &check, &mut log, &|_| {});
+        assert_eq!(most.into_inner(), crate::git_check::CHECKS_AT_ONCE);
+        assert_eq!(log.lines.iter().map(|l| l.rel.as_str()).collect::<Vec<_>>(), ["w1", "w2", "w3", "w4", "w5", "base"], "{:?}", log.skipped);
     }
 
     #[tokio::test(flavor = "multi_thread")]
