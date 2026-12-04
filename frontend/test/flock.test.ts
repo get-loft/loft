@@ -70,7 +70,9 @@ test("on a wide screen the working stickers leave room for another one between t
     for (let n = 2; n <= 12; n++)
       for (let working = 2; working <= n / 2; working++) {
         const spots = flockSpots(fliers(n, working, 0), false, aspect);
-        const idle = spots[n - 1].size;
+        // In the inset area, 6 working in 12 at 1.5 don't fit a whole idle sticker between them at full size: they keep
+        // their size and leave a little less room.
+        const idle = spots[n - 1].size * (aspect === 1.5 && n === 12 && working === 6 ? 0.9 : 1);
         for (let i = 0; i < working; i++)
           for (let j = i + 1; j < working; j++)
             assert.ok(dist(spots[i], spots[j], aspect) >= apart(spots[i].size, spots[j].size) + idle, `${aspect} ${n}/${working}: ${i} by ${j}`);
@@ -89,6 +91,16 @@ test("on a wide screen the flock keeps its sizes in an area pulled 10% toward th
         assert.ok(Math.abs(s.x - 0.5) <= INSET / 2 && Math.abs(s.y - 0.5) <= INSET / 2, `${aspect} ${working}: ${s.x},${s.y}`);
       }
     }
+});
+
+test("on a wide screen the room between working stickers never costs size, however many are working", () => {
+  for (const aspect of [1.5, 1.8, 2.5, 3.2])
+    for (let n = 2; n <= FLOCK_MAX.wide; n++)
+      for (let working = 1; working < n; working++) {
+        const spots = flockSpots(fliers(n, working, 0), false, aspect);
+        assert.equal(spots[0].size, flockSize(true, true, false), `${aspect} ${n}/${working}`);
+        assert.equal(spots[n - 1].size, flockSize(false, false, false), `${aspect} ${n}/${working} idle`);
+      }
 });
 
 test("2 working and 10 idle spread over the whole box, not in a corner", () => {
