@@ -347,7 +347,7 @@ function Empty({ children }: { children: React.ReactNode }) {
 function StatTile({ label, value, none = false }: { label: string; value: number | null; none?: boolean }) {
   const shown = useCountUp(value);
   return (
-    <div className="bg-ink-900 px-5 py-4">
+    <div className="bg-ink-850 px-5 py-4">
       <div className="eyebrow">{label}</div>
       {value === null && !none ? (
         <div className="skeleton mt-2 h-9 w-14" />
