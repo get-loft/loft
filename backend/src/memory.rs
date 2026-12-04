@@ -100,6 +100,29 @@ pub fn model_state() -> ModelState {
     *MODEL_STATE.lock().unwrap()
 }
 
+/// Memories embedded per model call (and per re-index step). Small: a batch of 512-token texts is the bulk of what
+/// the model holds in memory while it runs.
+const EMBED_BATCH: usize = 8;
+
+/// The model's threads: it's background work, so it never takes every core.
+#[cfg_attr(not(embedding_engine), allow(dead_code))]
+fn model_threads(cores: usize) -> usize {
+    cores.saturating_sub(1).clamp(1, 2)
+}
+
+/// How the model is made: on the CPU only, on every platform. fastembed's default lets ONNX Runtime pick an
+/// execution provider itself, which on a Mac is CoreML, and that grew the backend to tens of GB during a re-index.
+#[cfg(embedding_engine)]
+fn model_options(dir: std::path::PathBuf) -> fastembed::TextInitOptions {
+    use fastembed::{AutoDevicePolicy, EmbeddingModel, TextInitOptions};
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    TextInitOptions::new(EmbeddingModel::BGESmallENV15)
+        .with_cache_dir(dir)
+        .with_show_download_progress(false)
+        .with_auto_device(AutoDevicePolicy::PreferCPU)
+        .with_intra_threads(model_threads(cores))
+}
+
 /// bge wants this before a query (not before the passages it is compared with).
 const QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
 
@@ -113,14 +136,13 @@ pub fn start(dir: std::path::PathBuf, db: Db) {
     std::thread::spawn(move || {
         #[cfg(embedding_engine)]
         {
-            use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
+            use fastembed::TextEmbedding;
             let _ = std::fs::create_dir_all(&dir);
             // A download can stall or fail (it's about 130 MB): try again later, a few times, before giving up.
             for (attempt, wait_min) in [0u64, 2, 10, 30, 60].into_iter().enumerate() {
                 std::thread::sleep(std::time::Duration::from_secs(wait_min * 60));
                 *MODEL_STATE.lock().unwrap() = ModelState::Loading;
-                let opts = TextInitOptions::new(EmbeddingModel::BGESmallENV15).with_cache_dir(dir.clone()).with_show_download_progress(false);
-                match TextEmbedding::try_new(opts) {
+                match TextEmbedding::try_new(model_options(dir.clone())) {
                     Ok(m) => {
                         *MODEL.lock().unwrap() = Some(m);
                         *MODEL_STATE.lock().unwrap() = ModelState::Ready;
@@ -149,7 +171,7 @@ fn embed(texts: &[String], query: bool) -> Option<Vec<Vec<f32>>> {
     {
         let input: Vec<String> = texts.iter().map(|t| if query { format!("{QUERY_PREFIX}{t}") } else { t.clone() }).collect();
         let mut m = MODEL.lock().unwrap();
-        return m.as_mut()?.embed(input, Some(32)).map_err(|e| tracing::warn!("memory: embedding failed: {e}")).ok();
+        return m.as_mut()?.embed(input, Some(EMBED_BATCH)).map_err(|e| tracing::warn!("memory: embedding failed: {e}")).ok();
     }
     #[cfg(not(embedding_engine))]
     {
@@ -185,7 +207,7 @@ pub fn reindex(db: &Db) {
             (h != hash).then_some((id, text, h))
         })
         .collect();
-    for chunk in todo.chunks(32) {
+    for chunk in todo.chunks(EMBED_BATCH) {
         let texts: Vec<String> = chunk.iter().map(|(_, t, _)| t.clone()).collect();
         let Some(vs) = embed(&texts, false) else { return };
         for ((id, _, h), v) in chunk.iter().zip(vs) {
@@ -791,6 +813,21 @@ mod tests {
 
     fn add(db: &Db, agent: &str, title: &str, content: &str, kind: &str) -> Memory {
         db.add_memory_with(&Memory { agent_id: agent.into(), title: title.into(), content: content.into(), kind: kind.into(), ..Default::default() }).unwrap()
+    }
+
+    #[cfg(embedding_engine)]
+    #[test]
+    fn the_model_runs_on_the_cpu_with_few_threads() {
+        let opts = model_options("/nowhere".into());
+        assert_eq!(opts.auto_device, Some(fastembed::AutoDevicePolicy::PreferCPU), "ONNX Runtime registers no provider itself (no CoreML on a Mac)");
+        assert!(opts.execution_providers.is_empty(), "nor do we");
+        assert_eq!(opts.intra_threads, Some(model_threads(std::thread::available_parallelism().map_or(1, |n| n.get()))));
+    }
+
+    #[test]
+    fn the_model_leaves_cores_free_and_embeds_in_small_batches() {
+        assert_eq!([1, 2, 3, 8, 16].map(model_threads), [1, 1, 2, 2, 2]);
+        assert!(EMBED_BATCH < 32);
     }
 
     #[test]
