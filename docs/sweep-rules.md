@@ -101,6 +101,9 @@ Loft. Once `n` is closed or merged:
   git check when a repo in it has a worktree outside the folder (removing it would cut that worktree off from its
   commits), or when `#n` is open, or can't be read, in any other project of the agent (the folder may be that ticket's).
 
+A bare repo (`seed.git`) counts as a repo: the git check can't clear its branches, so it locks the folder, and its
+worktrees count as above. Clean's row for a locked folder says which of these the sweep will do.
+
 While `n` is open, or GitHub can't say, nothing changes: a `scratch/<n>` with repos in it goes only when the git
 check finds nothing to lose. A working agent's folder is never touched. Just before removing it, the sweep reads
 `#n` again (reopened: kept; GitHub can't say: kept as "couldn't confirm #n is closed"), its age, and whether the

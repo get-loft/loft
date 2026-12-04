@@ -180,7 +180,8 @@ async fn repos_check(storage: &Path, entry: &Path, name: &str, shown: &str) -> G
     let Some(repos) = repos_in(&entry) else { return unknown("too many git repos in it") };
     let (mut state, mut lines) = ("safe", vec![]);
     for repo in &repos {
-        let c = check_repo(&entry, storage, repo, false).await;
+        // Its branches have no work tree to compare: it stays unless the user deletes it, or the sweep's clone days.
+        let c = if is_bare(repo) { unknown("a bare repo: its branches aren't checked") } else { check_repo(&entry, storage, repo, false).await };
         if c.state == "safe" {
             continue;
         }
@@ -198,16 +199,28 @@ async fn repos_check(storage: &Path, entry: &Path, name: &str, shown: &str) -> G
     GitCheck { state, lines, ignored: vec![] }
 }
 
+/// Whether `dir` is a bare repo (`seed.git`): its own git folder, with `HEAD`, `config`, `objects` and `refs`.
+pub fn is_bare(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|n| n != ".git")
+        && dir.join(".git").symlink_metadata().is_err()
+        && ["HEAD", "config"].iter().all(|f| dir.join(f).symlink_metadata().is_ok_and(|m| m.is_file()))
+        && ["objects", "refs"].iter().all(|d| dir.join(d).symlink_metadata().is_ok_and(|m| m.is_dir()))
+}
+
 /// The repos in `dir`, itself included: each folder in it, at any depth, with a `.git` of any kind (a `.git` folder
-/// of its own included). Symlinks aren't followed, nor `.git` folders, which hold no repo of their own. None past
-/// [`MAX_REPOS`].
+/// of its own included), and each bare repo. Symlinks aren't followed, nor `.git` folders or bare repos, which hold no
+/// repo of their own. None past [`MAX_REPOS`].
 fn repos_in(dir: &Path) -> Option<Vec<PathBuf>> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> bool {
-        if dir.join(".git").symlink_metadata().is_ok() {
+        let bare = is_bare(dir);
+        if bare || dir.join(".git").symlink_metadata().is_ok() {
             out.push(dir.to_path_buf());
             if out.len() > MAX_REPOS {
                 return false;
             }
+        }
+        if bare {
+            return true;
         }
         std::fs::read_dir(dir).into_iter().flatten().flatten().all(|e| e.file_name() == ".git" || !e.file_type().is_ok_and(|t| t.is_dir()) || walk(&e.path(), out))
     }
