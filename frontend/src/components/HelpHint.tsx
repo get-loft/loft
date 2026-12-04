@@ -5,7 +5,8 @@ import { tipPosition } from "../lib/tipPosition";
 
 /** A (?) button that opens a popover with the long version of a hint. The popover is drawn on `document.body`, so no
  * card below covers it: under the button, above it when there's no room below, kept on screen. Closed by a tap
- * elsewhere, Esc or Tab away. */
+ * elsewhere, Esc, Tab away or its button scrolling off screen. While open, the button is described by it, so a screen
+ * reader reads it right after the (?), not where it sits at the end of the page. */
 export function HelpHint({ label, children }: { label: string; children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLSpanElement>(null);
@@ -17,8 +18,10 @@ export function HelpHint({ label, children }: { label: string; children: ReactNo
     if (!open) return;
     const place = () => {
       if (!button.current || !pop.current) return;
+      const b = button.current.getBoundingClientRect();
+      if (b.bottom < 0 || b.top > window.innerHeight) return setOpen(false);
       const size = { width: pop.current.offsetWidth, height: pop.current.offsetHeight };
-      setPos(tipPosition(button.current.getBoundingClientRect(), size, { width: window.innerWidth, height: window.innerHeight }, 8, 8, true));
+      setPos(tipPosition(b, size, { width: window.innerWidth, height: window.innerHeight }, 8, 8, true));
     };
     place();
     window.addEventListener("scroll", place, true);
@@ -48,6 +51,7 @@ export function HelpHint({ label, children }: { label: string; children: ReactNo
         aria-label={`More about ${label}`}
         aria-expanded={open}
         aria-controls={open ? popover : undefined}
+        aria-describedby={open ? popover : undefined}
         className="-m-1.5 rounded-full p-1.5 text-fg-3 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
         onClick={() => setOpen((o) => !o)}
       >
