@@ -1705,6 +1705,8 @@ fn quoted(path: &Path) -> String {
 fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, clone_git: &(dyn Fn(&str, &str) -> crate::git_check::GitCheck + Sync), log: &mut Log, show: &dyn Fn(&Log)) {
     let base = |f: &Folder| f.path.join(".git").symlink_metadata().is_ok_and(|m| m.is_dir());
     let mut checks: HashMap<PathBuf, crate::git_check::GitCheck> = HashMap::new();
+    // A clone whose check gave no answer (it panicked) stays, saying so.
+    let not_checked = || crate::git_check::GitCheck { state: "unknown", lines: vec!["not checked".into()], ignored: vec![] };
     for (n, f) in folders.iter().enumerate() {
         let f = f.clone();
         let (error, bytes, done) = if !f.files.is_empty() {
@@ -1718,10 +1720,10 @@ fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, git: &d
                 // the clones behind it waited on answers from before then.
                 checks.clear();
                 let batch: Vec<&Folder> = folders[n..].iter().take_while(|g| is_clone(g) && base(g) == base(&f) && !busy(&g.agent)).take(crate::git_check::CHECKS_AT_ONCE).collect();
-                let found: Vec<_> = std::thread::scope(|s| batch.iter().map(|g| s.spawn(|| clone_git(&g.agent, &g.rel))).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap_or_default()).collect());
+                let found: Vec<_> = std::thread::scope(|s| batch.iter().map(|g| s.spawn(|| clone_git(&g.agent, &g.rel))).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap_or_else(|_| not_checked())).collect());
                 checks.extend(batch.iter().map(|g| g.path.clone()).zip(found));
             }
-            let c = checks.remove(&f.path).unwrap_or_default();
+            let c = checks.remove(&f.path).unwrap_or_else(not_checked);
             if c.state != "safe" {
                 log.skipped.push(skip(&f.agent, &f.rel, &format!("kept: {}", c.lines.join(" · "))));
                 show(log);
@@ -5069,6 +5071,20 @@ mod tests {
         apply(&storage.canonical().unwrap(), p.folders, &busy, &no_git, &check, &mut log, &|_| {});
         assert!(commit.exists(), "{:?}", log.lines);
         assert_eq!(log.skipped, [skip("r", "c1", "kept: ")]);
+    }
+
+    #[test]
+    fn a_clone_whose_check_gives_no_answer_is_kept_as_not_checked() {
+        let storage = temp().join("storage");
+        file(&storage.join("a/c1/.git/HEAD"));
+        age_by(&storage, WEEK_AND_A_DAY);
+        let mut p = Plan::default();
+        plan_clones(&storage, None, &|_| false, SystemTime::now(), Duration::from_secs(7 * 24 * 60 * 60), &mut p);
+        let check = |_: &str, _: &str| -> crate::git_check::GitCheck { panic!("the check failed") };
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, &no_git, &check, &mut log, &|_| {});
+        assert_eq!(log.skipped, [skip("a", "c1", "kept: not checked")]);
+        assert!(storage.join("a/c1").exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]
