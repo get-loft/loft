@@ -12,6 +12,8 @@ const FOV = 30;
 const CAMERA_Z = 10;
 /** How deep the flock goes: the farthest sticker sits this far behind the nearest. */
 const DEPTH = 4;
+/** An idle sticker's opacity: still in its own colours, behind the working ones at full strength. */
+const IDLE = 0.35;
 
 const token = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(`--color-${name}`).trim();
 
@@ -152,7 +154,7 @@ export default function AgentFlock({
         x.near = spot.depth;
         // Far ones first, so the near ones draw over them.
         x.mesh.renderOrder = Math.round(spot.depth * 1000);
-        x.mesh.material.opacity = fliers[i].working ? 1 : 0.45;
+        x.mesh.material.opacity = fliers[i].working ? 1 : IDLE;
         const h = halfH(x.z);
         x.x = (spot.x - 0.5) * 2 * h * aspect;
         x.y = (0.5 - spot.y) * 2 * h;
@@ -345,7 +347,7 @@ export default function AgentFlock({
               x.mesh.material.needsUpdate = true;
               x.look = look;
             } else {
-              const material = new THREE.MeshBasicMaterial({ map: t, transparent: true, opacity: a.working ? 1 : 0.45, depthWrite: false });
+              const material = new THREE.MeshBasicMaterial({ map: t, transparent: true, opacity: a.working ? 1 : IDLE, depthWrite: false });
               const mesh = new THREE.Mesh(geometry, material);
               scene.add(mesh);
               byId.set(a.id, { id: a.id, look, mesh, x: 0, y: 0, z: 0, side: 1, near: 0, phase: made++ * 1.7, t: 0, push: new THREE.Vector2(), tilt: new THREE.Vector2(), scale: 1, bounce: atRest(), lean: 0 });

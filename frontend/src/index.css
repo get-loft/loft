@@ -30,7 +30,7 @@
   --color-seq-4: #c8f26d;
 
   /* status — reserved, always paired with icon/label */
-  --color-good: #7fd99a;
+  --color-good: #5fd4b8;
   --color-warn: #f2c46d;
   --color-bad: #f27d6d;
   --color-info: #8cb8ff;
@@ -156,6 +156,25 @@
   background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.55), transparent);
   animation: seg-sweep 2.6s ease-in-out infinite;
 }
+/* The Home's two glows drift on a ~60s loop: position and a little scale, never intensity. Each takes its own path. */
+@keyframes glow-drift-lime {
+  0%, 100% { transform: translate(0, 0) scale(1); }
+  33% { transform: translate(-100px, 40px) scale(1.08); }
+  66% { transform: translate(-40px, 90px) scale(0.95); }
+}
+@keyframes glow-drift-info {
+  0%, 100% { transform: translate(0, 0) scale(1); }
+  33% { transform: translate(90px, 50px) scale(0.95); }
+  66% { transform: translate(30px, -20px) scale(1.08); }
+}
+.glow-drift-lime {
+  animation: glow-drift-lime 60s ease-in-out infinite;
+  will-change: transform;
+}
+.glow-drift-info {
+  animation: glow-drift-info 60s ease-in-out infinite;
+  will-change: transform;
+}
 /* Under reduced motion, nothing inside animates: every element renders in its final state. */
 @media (prefers-reduced-motion: reduce) {
   .motion-calm, .motion-calm * {
@@ -213,7 +232,7 @@ body::after {
     @apply font-mono text-[10.5px] uppercase tracking-[0.14em] text-fg-3;
   }
   .panel {
-    @apply rounded-2xl border border-line bg-ink-900/70 backdrop-blur-sm;
+    @apply rounded-2xl border border-line bg-ink-850/70 backdrop-blur-sm;
   }
   .hairline-grid {
     background-image:

@@ -25,7 +25,7 @@ public enum WebTheme {
         isDark($0) ? NSColor(white: 1, alpha: 0.12) : NSColor(white: 0, alpha: 0.14)
     })
     /// `good`, `warn`, `bad`, `info`: states, always next to an icon or a label.
-    public static let good = Color(hex: 0x7FD99A)
+    public static let good = Color(hex: 0x5FD4B8)
     public static let warn = Color(hex: 0xF2C46D)
     public static let bad = Color(hex: 0xF27D6D)
     public static let info = Color(hex: 0x8CB8FF)
