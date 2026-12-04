@@ -5,7 +5,8 @@ import { tipPosition } from "../lib/tipPosition";
 
 /** A (?) button that opens a popover with the long version of a hint. The popover is drawn on `document.body`, so no
  * card below covers it: under the button, above it when there's no room below, kept on screen. Closed by a tap
- * elsewhere, Esc or Tab away. */
+ * elsewhere, Esc, Tab away or its button scrolling off screen. While open, the button is described by it, so a screen
+ * reader reads it right after the (?), not where it sits at the end of the page. */
 export function HelpHint({ label, children }: { label: string; children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLSpanElement>(null);
@@ -17,8 +18,10 @@ export function HelpHint({ label, children }: { label: string; children: ReactNo
     if (!open) return;
     const place = () => {
       if (!button.current || !pop.current) return;
+      const b = button.current.getBoundingClientRect();
+      if (b.bottom < 0 || b.top > window.innerHeight) return setOpen(false);
       const size = { width: pop.current.offsetWidth, height: pop.current.offsetHeight };
-      setPos(tipPosition(button.current.getBoundingClientRect(), size, { width: window.innerWidth, height: window.innerHeight }, 8, 8, true));
+      setPos(tipPosition(b, size, { width: window.innerWidth, height: window.innerHeight }, 8, 8, true));
     };
     place();
     window.addEventListener("scroll", place, true);
@@ -40,13 +43,15 @@ export function HelpHint({ label, children }: { label: string; children: ReactNo
     };
   }, [open]);
   return (
-    <span ref={root} onBlur={(e) => !root.current?.contains(e.relatedTarget as Node | null) && setOpen(false)}>
+    // The popover is outside this span (portalled) but still a React child, so its focusout comes here too.
+    <span ref={root} onBlur={(e) => ![root.current, pop.current].some((el) => el?.contains(e.relatedTarget as Node | null)) && setOpen(false)}>
       <button
         ref={button}
         type="button"
         aria-label={`More about ${label}`}
         aria-expanded={open}
         aria-controls={open ? popover : undefined}
+        aria-describedby={open ? popover : undefined}
         className="-m-1.5 rounded-full p-1.5 text-fg-3 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
         onClick={() => setOpen((o) => !o)}
       >
@@ -56,7 +61,9 @@ export function HelpHint({ label, children }: { label: string; children: ReactNo
         <span
           ref={pop}
           id={popover}
-          className="fixed z-[100] w-max max-w-[min(24rem,calc(100vw-16px))] rounded-xl border border-line-strong bg-ink-850 px-3 py-2 text-[12px] font-normal normal-case leading-relaxed tracking-normal text-fg-2 shadow-xl"
+          // Focusable, so a press on its text moves focus into it rather than to the body, which would close it.
+          tabIndex={-1}
+          className="fixed z-[100] w-max outline-none max-w-[min(24rem,calc(100vw-16px))] rounded-xl border border-line-strong bg-ink-850 px-3 py-2 text-[12px] font-normal normal-case leading-relaxed tracking-normal text-fg-2 shadow-xl"
           style={pos ?? { left: 0, top: 0, visibility: "hidden" }}
         >
           {children}
