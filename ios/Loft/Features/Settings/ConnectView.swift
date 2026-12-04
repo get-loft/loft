@@ -45,7 +45,7 @@ struct ConnectView: View {
                 Section {
                     Label("Plain http isn't allowed except for a development server on this device's network. Use the https address from `tailscale serve`.", systemImage: "lock.slash")
                         .font(.footnote)
-                        .foregroundStyle(Theme.attention)
+                        .foregroundStyle(Theme.attentionInk)
                 }
             }
             Section {
@@ -71,7 +71,7 @@ struct ConnectView: View {
                     }
                 case .failure(let e):
                     VStack(alignment: .leading, spacing: 4) {
-                        Label(e.title, systemImage: "xmark.octagon.fill").foregroundStyle(Theme.failure)
+                        Label(e.title, systemImage: "xmark.octagon.fill").foregroundStyle(Theme.failureInk)
                         Text(e.suggestion).font(.footnote).foregroundStyle(.secondary)
                     }
                 case nil:

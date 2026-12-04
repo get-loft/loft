@@ -51,7 +51,8 @@ struct TaskDetailView: View {
                         StatusBadge(t.state)
                         if t.priorityLevel != .normal {
                             StatusBadge(text: t.priorityLevel.label, symbol: t.priorityLevel.symbol ?? "arrow.down",
-                                        color: t.priorityLevel.rank <= 1 ? Theme.failure : .secondary)
+                                        color: t.priorityLevel.rank <= 1 ? Theme.failure : .secondary,
+                                        ink: t.priorityLevel.rank <= 1 ? Theme.failureInk : nil)
                         }
                         if t.isPersonalTodo && t.agentId == nil {
                             StatusBadge(text: "Personal", symbol: "person", color: .secondary)

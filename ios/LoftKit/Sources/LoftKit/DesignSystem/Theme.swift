@@ -40,16 +40,6 @@ public enum Theme {
     #endif
     public static let neutral = Color.secondary
 
-    /// The colour for text in `color`: its ink for the three state colours, the colour itself otherwise.
-    public static func ink(_ color: Color) -> Color {
-        switch color {
-        case working: workingInk
-        case attention: attentionInk
-        case failure: failureInk
-        default: color
-        }
-    }
-
     #if os(iOS)
     typealias PlatformColor = UIColor
     #else
@@ -78,6 +68,16 @@ extension AgentState {
         case .idle, .unknown: Theme.neutral
         }
     }
+
+    /// Text in the state's colour: darker in light mode, so it reads on white.
+    public var ink: Color {
+        switch self {
+        case .working: Theme.workingInk
+        case .waitingApproval: Theme.attentionInk
+        case .failed: Theme.failureInk
+        case .idle, .unknown: Theme.neutral
+        }
+    }
 }
 
 extension TaskState {
@@ -86,6 +86,17 @@ extension TaskState {
         case .inProgress: Theme.working
         case .blocked, .waitingApproval: Theme.attention
         case .failed: Theme.failure
+        case .done: Theme.accent
+        case .inbox, .ready, .cancelled, .unknown: Theme.neutral
+        }
+    }
+
+    /// Text in the state's colour: darker in light mode, so it reads on white.
+    public var ink: Color {
+        switch self {
+        case .inProgress: Theme.workingInk
+        case .blocked, .waitingApproval: Theme.attentionInk
+        case .failed: Theme.failureInk
         case .done: Theme.accent
         case .inbox, .ready, .cancelled, .unknown: Theme.neutral
         }

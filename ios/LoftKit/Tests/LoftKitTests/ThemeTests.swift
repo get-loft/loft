@@ -115,11 +115,16 @@ final class ThemeTests: XCTestCase {
         XCTAssertEqual(hex(Theme.failureInk, .darkAqua), hex(Theme.failure, .darkAqua))
     }
 
-    func testInkMapsEachStateColourToItsInk() {
-        XCTAssertEqual(Theme.ink(AgentState.working.color), Theme.workingInk)
-        XCTAssertEqual(Theme.ink(AgentState.waitingApproval.color), Theme.attentionInk)
-        XCTAssertEqual(Theme.ink(AgentState.failed.color), Theme.failureInk)
-        XCTAssertEqual(Theme.ink(Theme.accent), Theme.accent)
-        XCTAssertEqual(Theme.ink(Theme.neutral), Theme.neutral)
+    /// By resolved value, not Color equality, which a dynamic colour may not keep.
+    func testEachStateTakesItsInkForText() {
+        let inks = [(AgentState.working.ink, "1A7563"), (AgentState.waitingApproval.ink, "995C00"), (AgentState.failed.ink, "C22E29"),
+                    (TaskState.inProgress.ink, "1A7563"), (TaskState.blocked.ink, "995C00"), (TaskState.waitingApproval.ink, "995C00"),
+                    (TaskState.failed.ink, "C22E29"), (TaskState.done.ink, "4F6A26")]
+        for (ink, light) in inks {
+            XCTAssertEqual(hex(ink, .aqua), light)
+            XCTAssertGreaterThanOrEqual(contrastOnWhite(ink), 4.5)
+        }
+        XCTAssertEqual(hex(AgentState.working.ink, .darkAqua), hex(AgentState.working.color, .darkAqua))
+        XCTAssertEqual(hex(AgentState.failed.ink, .darkAqua), hex(AgentState.failed.color, .darkAqua))
     }
 }
