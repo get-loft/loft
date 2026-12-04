@@ -41,6 +41,10 @@ export function apart(a: number, b: number): number {
  *  cursor never cuts it off. */
 const EDGE = 0.08;
 
+/** On a wide screen the flock keeps to the middle of its box, every place pulled 10% toward the centre: the same
+ *  layout and sticker sizes in an area about 10% smaller. */
+export const INSET = 0.9;
+
 /** Where the title sits on a phone, as a share of the box's height, until the Home measures it. */
 export const PHONE_TITLE: [number, number] = [0.32, 0.71];
 
@@ -62,12 +66,16 @@ const CANDIDATES = Array.from({ length: 400 }, (_, i) => [halton(i + 1, 2), halt
 type Placed = { x: number; y: number; s: number; working: boolean };
 
 /** Wide screen: each sticker, working ones and larger ones first, takes the free place farthest from the others (the
- *  working ones farthest from the other working ones), never closer than `apart`. Null when one doesn't fit; with
+ *  working ones farthest from the other working ones, with room for an idle one between them), never closer than
+ *  `apart`. Places are pulled toward the centre by `INSET` before they're measured. Null when one doesn't fit; with
  *  `squeeze` it then takes the least crowded place instead. */
 function scatter(fliers: Flier[], sizes: number[], aspect: number, squeeze: boolean): Placed[] | null {
   const order = fliers.map((_, i) => i).sort((a, b) => Number(fliers[b].working) - Number(fliers[a].working) || sizes[b] - sizes[a]);
   const out: Placed[] = new Array(fliers.length);
   const placed: Placed[] = [];
+  // Two working stickers keep room for an idle one between them.
+  const idle = sizes.filter((_, i) => !fliers[i].working);
+  const gap = idle.length ? Math.min(...idle) : 0;
   for (const i of order) {
     const s = sizes[i];
     const w = fliers[i].working;
@@ -75,14 +83,17 @@ function scatter(fliers: Flier[], sizes: number[], aspect: number, squeeze: bool
     let best: Placed | null = null;
     let bestScore = -Infinity;
     for (const [u, v] of CANDIDATES) {
-      const x = m + u * Math.max(0, aspect - 2 * m);
-      const y = m + v * Math.max(0, 1 - 2 * m);
+      const x = aspect / 2 + (m + u * Math.max(0, aspect - 2 * m) - aspect / 2) * INSET;
+      const y = 0.5 + (m + v * Math.max(0, 1 - 2 * m) - 0.5) * INSET;
       let room = Infinity;
       let spread = Infinity;
       for (const p of placed) {
         const d = Math.hypot(x - p.x, y - p.y);
         room = Math.min(room, d - apart(s, p.s));
-        if (w && p.working) spread = Math.min(spread, d);
+        if (w && p.working) {
+          spread = Math.min(spread, d);
+          room = Math.min(room, d - apart(s, p.s) - gap);
+        }
       }
       if (room < 0 && !squeeze) continue;
       // The first one sits a little left of and above the middle; the others spread out from it.

@@ -369,7 +369,7 @@ function Lines({ chart, height, hl, empty, label }: { chart: Chart; height: numb
             />
           ))}
           {at !== null &&
-            chart.series.map((s, j) => <circle key={s.key} cx={X(at)} cy={Y(values[at][j])} r={4} fill={s.color} stroke="var(--color-ink-900)" strokeWidth={2} />)}
+            chart.series.map((s, j) => <circle key={s.key} cx={X(at)} cy={Y(values[at][j])} r={4} fill={s.color} stroke="var(--color-ink-850)" strokeWidth={2} />)}
           {chart.points.map((p, i) =>
             showLabel(i, n, width, 480) ? (
               <text key={i} x={X(i)} y={height - 4} textAnchor={i === 0 ? "start" : i === n - 1 ? "end" : "middle"} fontSize={10} className="fill-fg-3 font-mono">

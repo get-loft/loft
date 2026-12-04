@@ -38,7 +38,7 @@ async function tiles() {
   const root = createRoot(div);
   act(() => root.render(h(Stats as any)));
   await act(() => new Promise((r) => setTimeout(r, 50)));
-  const out = [...div.querySelectorAll(".bg-ink-900")].map((t) => [...t.children].slice(0, 3).map((c) => c.textContent));
+  const out = [...div.querySelectorAll(".bg-ink-850")].map((t) => [...t.children].slice(0, 3).map((c) => c.textContent));
   act(() => root.unmount());
   return out;
 }

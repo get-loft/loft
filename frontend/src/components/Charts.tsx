@@ -133,7 +133,7 @@ export function Tip({ anchor, children }: { anchor: Element; children: React.Rea
   );
 }
 
-/** Weekly commit bars from a daily series (oldest-first). */
+/** Weekly commit bars from a daily series (oldest-first): `seq-2`, the current week in `seq-3`. */
 export function WeeklyBars({
   daily,
   height = 44,
@@ -173,8 +173,8 @@ export function WeeklyBars({
                   width={bw * 0.64}
                   height={h}
                   rx={0.6}
-                  fill={hover?.i === i ? "var(--color-fg)" : "var(--color-accent)"}
-                  opacity={hover === null || hover.i === i ? 0.9 : 0.45}
+                  fill={hover?.i === i ? "var(--color-fg)" : i === weeks - 1 ? "var(--color-seq-3)" : "var(--color-seq-2)"}
+                  opacity={hover === null || hover.i === i ? 1 : 0.45}
                 />
               )}
             </g>
