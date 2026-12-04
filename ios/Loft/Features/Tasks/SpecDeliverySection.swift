@@ -27,7 +27,7 @@ struct SpecDeliverySection: View {
                     if !underCard || d.pr != nil {
                         HStack {
                             if !underCard {
-                                Text(SpecViews.badge(d)).font(.subheadline.weight(.semibold)).foregroundStyle(stage == .ready ? Theme.attention : Theme.accent)
+                                Text(SpecViews.badge(d)).font(.subheadline.weight(.semibold)).foregroundStyle(stage == .ready ? Theme.attentionInk : Theme.accent)
                                     .accessibilityIdentifier("deliveryState")
                             }
                             Spacer()
@@ -74,7 +74,7 @@ struct SpecDeliverySection: View {
                         .accessibilityIdentifier("mergeDelivery")
                     }
                     if let merged { Label(merged, systemImage: "checkmark.circle").font(.footnote).foregroundStyle(Theme.workingInk).accessibilityIdentifier("deliveryResult") }
-                    if let error { Text(error).font(.footnote).foregroundStyle(Theme.failure) }
+                    if let error { Text(error).font(.footnote).foregroundStyle(Theme.failureInk) }
                 }
             }
             if !tickets.isEmpty {
@@ -140,10 +140,10 @@ private struct TicketRow: View {
     }
 
     private var tone: Color {
-        if ticket.state == "open" && !ticket.waitingOn.isEmpty { return Theme.attention }
+        if ticket.state == "open" && !ticket.waitingOn.isEmpty { return Theme.attentionInk }
         return switch ticket.state {
         case "closed": Theme.workingInk
-        case "needs_human": Theme.attention
+        case "needs_human": Theme.attentionInk
         case "started", "review", "closing": Theme.accent
         default: .secondary
         }

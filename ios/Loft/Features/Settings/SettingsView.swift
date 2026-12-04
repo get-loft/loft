@@ -172,7 +172,7 @@ struct SettingsView: View {
                             LabeledContent("Last test push", value: t.formatted(date: .omitted, time: .shortened))
                         }
                     }
-                    if let e = push.lastError { Text(e).font(.footnote).foregroundStyle(Theme.failure) }
+                    if let e = push.lastError { Text(e).font(.footnote).foregroundStyle(Theme.failureInk) }
                 }
                 Toggle("Approval requests", isOn: $notifyApprovals)
                 Toggle("Issue done, failed or blocked", isOn: $notifyTaskOutcomes)
@@ -425,7 +425,7 @@ struct SettingsView: View {
         Section {
             LabeledContent("Free") {
                 Text(d.freeBytes.map(bytesText) ?? "Unknown")
-                    .foregroundStyle(d.isLow ? Theme.failure : .primary)
+                    .foregroundStyle(d.isLow ? Theme.failureInk : .primary)
             }
             .accessibilityIdentifier("diskFree")
             ForEach(d.agents.sorted { $0.bytes > $1.bytes }) { r in
@@ -514,7 +514,7 @@ struct SettingsView: View {
             if let e = b.error {
                 Label("Failed \(e.at.formatted(.relative(presentation: .named))): \(e.message)", systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote)
-                    .foregroundStyle(Theme.failure)
+                    .foregroundStyle(Theme.failureInk)
                     .accessibilityIdentifier("backupError")
             }
             Picker("Back up to", selection: Binding(get: { folder }, set: { new in

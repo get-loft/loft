@@ -27,8 +27,8 @@ public enum Theme {
     /// Text in `working`: the same mint in dark mode, a deeper teal in light mode, where the mint reads faintly on white
     /// (5.6:1 instead of 1.8:1). Dots, icons and chip fills keep `working`.
     public static let workingInk = dynamic(light: rgb(0x1A, 0x75, 0x63), dark: rgb(0x5F, 0xD4, 0xB8))
-    /// Text in those colours on a pale tint of themselves (risk labels): the same in dark mode, darker in light
-    /// mode, where the bright amber and red read faintly on white (about 5:1 instead of 1.6:1 and 2.5:1).
+    /// Text in `attention` and `failure`: the bright colour in dark mode, darker in light mode, where the bright amber
+    /// and red read faintly on white (about 5:1 instead of 1.6:1 and 2.5:1). Dots, icons and fills keep the bright ones.
     #if os(macOS)
     public static let attentionInk = dynamic(light: PlatformColor(red: 0.60, green: 0.36, blue: 0.00, alpha: 1), dark: rgb(0xF2, 0xC4, 0x6D))
     public static let failureInk = dynamic(light: PlatformColor(red: 0.76, green: 0.18, blue: 0.16, alpha: 1), dark: rgb(0xF2, 0x7D, 0x6D))

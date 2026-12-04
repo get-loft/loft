@@ -211,6 +211,8 @@ here first.
   `{colors.good}` done or clean, `{colors.warn}` waiting on someone, `{colors.bad}` stalled,
   failed or blocked, `{colors.info}` informational, `{colors.merged}` merged.
 - Status green (`{colors.good}`) is a cool mint so it never reads as the lime accent.
+- In light mode (iPhone and Mac), text in `{colors.good}`, `{colors.warn}` or `{colors.bad}` uses
+  its darker ink, so it reads on white; dots, icons and fills stay bright.
 - Project cards' 26-week sparklines use `{colors.seq-2}`, with the current week in
   `{colors.seq-3}`.
 - Charts: one series uses the `seq` ramp (`{colors.seq-1}` to `{colors.seq-4}`); two series

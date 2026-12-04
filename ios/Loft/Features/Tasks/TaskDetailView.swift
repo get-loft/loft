@@ -133,7 +133,7 @@ struct TaskDetailView: View {
                 Section(t.state == .failed ? "Failed" : "Blocked") {
                     Label(t.error.isEmpty ? "No reason given." : t.error, systemImage: "exclamationmark.triangle.fill")
                         .font(.subheadline)
-                        .foregroundStyle(t.state == .failed ? Theme.failure : Theme.attention)
+                        .foregroundStyle(t.state == .failed ? Theme.failureInk : Theme.attentionInk)
                     if !SpecViews.isSpec(t) {
                         Button { pickAgent = true } label: { Label("Send to…", systemImage: "person.badge.plus") }
                             .disabled(!store.canWrite || busy)
@@ -144,7 +144,7 @@ struct TaskDetailView: View {
                 Section("Problem") {
                     Label(t.error, systemImage: "exclamationmark.triangle.fill")
                         .font(.subheadline)
-                        .foregroundStyle(Theme.attention)
+                        .foregroundStyle(Theme.attentionInk)
                 }
             }
 

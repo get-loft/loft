@@ -117,14 +117,14 @@ struct ComposerView: View {
             if let message = speech.state.message {
                 Label(message, systemImage: speech.state.isRecording ? "waveform" : "mic.slash")
                     .font(.caption)
-                    .foregroundStyle(speech.state.isRecording ? Theme.failure : .secondary)
+                    .foregroundStyle(speech.state.isRecording ? Theme.failureInk : .secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityIdentifier("speechStatus")
             }
             if !store.canWrite {
                 Text("Offline. Messages can be sent once you reconnect.")
                     .font(.caption)
-                    .foregroundStyle(Theme.attention)
+                    .foregroundStyle(Theme.attentionInk)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             let photos = attachments.wrappedValue.filter { !$0.isVideo }
@@ -134,7 +134,7 @@ struct ComposerView: View {
                 }
                 .accessibilityIdentifier("draftPhotos")
                 if let why = photosRefusal {
-                    Text(why).font(.caption).foregroundStyle(Theme.failure).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(why).font(.caption).foregroundStyle(Theme.failureInk).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             if let v = attachments.wrappedValue.first(where: \.isVideo) {
