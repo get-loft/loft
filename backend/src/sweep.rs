@@ -1243,6 +1243,9 @@ fn worktree_outside(entry: &Path) -> bool {
     let Ok(entry) = entry.canonical() else { return true };
     fn walk(dir: &Path, entry: &Path) -> bool {
         let bare = crate::git_check::is_bare(dir);
+        if bare && work_tree_outside(dir, entry) {
+            return true;
+        }
         let git = if bare { dir.to_path_buf() } else { dir.join(".git") };
         if real_dir(&git) {
             for wt in std::fs::read_dir(git.join("worktrees")).into_iter().flatten() {
@@ -1256,6 +1259,30 @@ fn worktree_outside(entry: &Path) -> bool {
         !bare && std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.file_name() != ".git" && real_dir(&e.path()) && walk(&e.path(), entry))
     }
     walk(&entry, &entry)
+}
+
+/// Whether git folder `dir`, one with no `.git` of its own, serves a work tree that isn't inside `entry`: its
+/// `core.worktree` is outside, or it isn't `bare = true` and names none. A separate git dir (`git init
+/// --separate-git-dir`) is named only by its work tree's `.git` file, which may be anywhere: it counts as outside.
+fn work_tree_outside(dir: &Path, entry: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join("config")) else { return true };
+    let (mut core, mut bare, mut tree) = (false, false, None);
+    for l in text.lines().map(str::trim) {
+        if l.starts_with('[') {
+            core = l.trim_matches(['[', ']']).trim().eq_ignore_ascii_case("core");
+        } else if let Some((k, v)) = l.split_once('=').filter(|_| core) {
+            let v = v.trim().trim_matches('"');
+            match k.trim().to_ascii_lowercase().as_str() {
+                "bare" => bare = matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"),
+                "worktree" => tree = Some(v.to_string()),
+                _ => {}
+            }
+        }
+    }
+    match tree {
+        Some(t) => !dir.join(t).canonical().is_ok_and(|t| t.starts_with(entry)),
+        None => !bare,
+    }
 }
 
 /// When `path` last changed: its newest file's mtime or ctime, whichever is later. A copy that kept old mtimes
@@ -2519,12 +2546,17 @@ const KEEP_LEVELS: usize = 4;
 /// How many of a measured folder's entries, and of each of theirs, are walked at once.
 const WALKERS: usize = 6;
 
-/// Reads the saved sizes once, keeping any measured since Loft started over them. A path gone since isn't read, and
-/// a folder that held what was removed since Loft started reads without its bytes.
+/// Reads the saved sizes once ([`read_sizes`]).
 fn load_sizes(dir: &Path) {
     if LOADED.swap(true, Ordering::Relaxed) {
         return;
     }
+    read_sizes(dir);
+}
+
+/// Reads the sizes saved in `dir`, keeping any measured since Loft started over them. A path gone since isn't read,
+/// and a folder that held what was removed since Loft started reads without its bytes.
+fn read_sizes(dir: &Path) {
     let mut saved = saved_sizes(dir);
     saved.retain(|p, _| p.symlink_metadata().is_ok());
     let mut s = SIZES.lock().unwrap();
@@ -4728,6 +4760,55 @@ mod tests {
         assert!(p.folders.is_empty() && reason(&p).ends_with(" · a repo in it has a worktree outside"), "{}", reason(&p));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_ticket_s_scratch_keeps_a_bare_repo_with_symlinks_or_no_config_and_a_separate_git_dir_whose_tree_is_outside() {
+        let storage = temp();
+        let ws = storage.join("a");
+        let check = git_of(&storage);
+        let at = |now: SystemTime| {
+            let mut p = Plan::default();
+            plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Closed, &no_elsewhere, &check, &mut p);
+            p
+        };
+        let move_out = |seed: &Path, f: &str, n: u64| {
+            let to = ws.join(format!("shared-{n}-{f}"));
+            fs::rename(seed.join(f), &to).unwrap();
+            std::os::unix::fs::symlink(&to, seed.join(f)).unwrap();
+        };
+        // Shared objects, a symlinked HEAD or refs, and no config: each still a bare repo.
+        move_out(&bare_scratch(&ws, 331), "objects", 331);
+        move_out(&bare_scratch(&ws, 332), "HEAD", 332);
+        move_out(&bare_scratch(&ws, 333), "refs", 333);
+        fs::remove_file(bare_scratch(&ws, 334).join("config")).unwrap();
+        // A git dir in scratch whose work tree, with a commit of its own, is outside.
+        let tree = ws.join("tree-335");
+        fs::create_dir_all(ws.join("scratch/335")).unwrap();
+        git(&ws, &["init", "-q", "--separate-git-dir", ws.join("scratch/335/gd").to_str().unwrap(), tree.to_str().unwrap()]);
+        for kv in [["user.name", "T"], ["user.email", "t@example.com"]] {
+            git(&tree, &["config", kv[0], kv[1]]);
+        }
+        commit_in(&tree, "a.txt");
+        let reason = |p: &Plan, n: u64| p.skipped.iter().find(|k| k.rel == format!("scratch/{n}")).map(|k| k.reason.clone()).unwrap_or_default();
+        // Two days on: none goes on the 1-day rule; each is a repo the git check can't clear.
+        let p = at(SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60));
+        assert!(p.folders.is_empty(), "{:?}", p.folders);
+        for n in 331..=335 {
+            assert!(reason(&p, n).starts_with("kept: ") && reason(&p, n).contains("Can't check: a bare repo"), "{n}: {}", reason(&p, n));
+        }
+        // The clone days on: the shared-objects, HEAD and refs ones go; the one with no config and the separate git dir
+        // stay, their work tree maybe outside.
+        let p = at(SystemTime::now() + WEEK_AND_A_DAY);
+        assert_eq!(planned(&p), ["scratch/331", "scratch/332", "scratch/333"], "{:?}", p.skipped);
+        for n in [334, 335] {
+            assert!(reason(&p, n).ends_with(" · a repo in it has a worktree outside"), "{n}: {}", reason(&p, n));
+        }
+        // A git dir whose core.worktree is inside the entry is no worktree outside.
+        let gd = ws.join("scratch/335/gd");
+        git(&gd, &["config", "core.worktree", ws.join("scratch/335").to_str().unwrap()]);
+        assert!(!worktree_outside(&ws.join("scratch/335")));
+    }
+
     #[test]
     fn a_closed_ticket_s_scratch_goes_with_its_clones_after_the_clone_days_and_its_build_output_after_the_build_days() {
         let storage = temp();
@@ -5193,9 +5274,8 @@ mod tests {
         let saved = HashMap::from([(storage.join("saved").to_string_lossy().into_owned(), (m.at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs(), 42u64, 0u64))]);
         fs::write(data.join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
         // As at a restart: something measures before Settings reads the file.
-        LOADED.store(false, Ordering::Relaxed);
         let new = size(&storage.join("new"));
-        load_sizes(&data);
+        read_sizes(&data);
         assert_eq!(kept(&storage.join("saved")).map(|m| m.bytes), Some(42));
         assert_eq!(kept(&storage.join("new")).map(|m| m.bytes), Some(new), "what was measured since stays");
     }
@@ -5213,8 +5293,7 @@ mod tests {
         // Before Settings reads the file: a clean removes target/, and a/gone went while Loft was stopped.
         fs::remove_dir_all(storage.join("a/target")).unwrap();
         forget(&storage.join("a/target"), 600);
-        LOADED.store(false, Ordering::Relaxed);
-        load_sizes(&data);
+        read_sizes(&data);
         assert_eq!(kept(&storage.join("a/target")), None, "removed: not read back");
         assert_eq!(kept(&storage.join("a/gone")), None, "gone: not read");
         assert_eq!(kept(&storage.join("a")).map(|m| m.bytes), Some(400), "the folder reads without what was removed");
@@ -5259,7 +5338,7 @@ mod tests {
         let row = |p: PathBuf| (p.to_string_lossy().into_owned(), (secs, 1u64, 10u64.pow(13)));
         let saved = HashMap::from([row(ws.clone()), row(ws.join("notes")), row(ws.join("dev.log"))]);
         fs::write(st.settings.dir().join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
-        LOADED.store(false, Ordering::Relaxed);
+        read_sizes(st.settings.dir());
         let items = preview_of(&st, Some(&a.id)).await;
         assert!(items.iter().any(|i| i.name == "notes") && items.iter().any(|i| i.name == "dev.log"), "{items:?}");
     }
@@ -5414,12 +5493,13 @@ mod tests {
         let opts = axum::extract::Query::try_from_uri(&uri).unwrap();
         let _ = crate::api::delete_agent(axum::extract::State(st.clone()), axum::extract::Path(a.id.clone()), opts).await.ok().unwrap();
 
-        for _ in 0..50 {
-            if !ws.join("loft/target").exists() {
-                break;
+        // The sweep is the task it spawned: waits for it to end, however long it queues behind other tests' sweeps.
+        let ended = async {
+            while tokio::runtime::Handle::current().metrics().num_alive_tasks() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        };
+        tokio::time::timeout(Duration::from_secs(60), ended).await.expect("the sweep task never ended");
         assert!(!ws.join("loft/target").exists(), "the kept workspace's build output stays");
         assert!(ws.join("loft/src/main.rs").exists());
     }
