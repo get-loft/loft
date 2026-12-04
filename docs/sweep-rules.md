@@ -91,11 +91,13 @@ A new tool's signature is one more row in `SIGNED`; add its case to
 ## A closed ticket's scratch folder
 
 An agent's `scratch/<n>/` is throwaway output for ticket `n`, and it sometimes holds clones: benchmarks, a throwaway
-Loft. Once `n` is closed or merged, the folder follows the sweep's own settings, with no git check:
+Loft. Once `n` is closed or merged:
 
 - build output in it goes after "Delete build output untouched for", by `SIGNED` above, as anywhere else;
-- the whole folder, clones included, goes once untouched for "Delete clones untouched for". A clone on a detached
-  HEAD, with commits not pushed, or whose origin is another clone in the workspace doesn't keep it.
+- the whole folder goes after a day untouched when the git check finds nothing to lose in its clones, as any closed
+  ticket's folder;
+- otherwise it goes once untouched for "Delete clones untouched for", with no git check: a clone on a detached HEAD,
+  with commits not pushed, or whose origin is another clone in the workspace doesn't keep it past that.
 
 While `n` is open, or GitHub can't say, nothing changes: a `scratch/<n>` with repos in it goes only when the git
 check finds nothing to lose. A working agent's folder is never touched. Just before removing it, the sweep reads
