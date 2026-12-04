@@ -1372,6 +1372,21 @@ mod tests {
         assert_eq!(held(&st), None);
     }
 
+    /// After a normal update the phase is still `updating` when the restart waits: the status says what it waits for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_normal_update_s_restart_wait_shows_while_updating() {
+        let _one = RESTARTS.lock().await;
+        let st = crate::tasks::tests::state();
+        assert!(super::claim(&st, false).is_some());
+        let cleaning = crate::sweep::CLEANING.lock().await;
+        let st2 = st.clone();
+        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true).await) });
+        assert!(holds(&st, super::HeldBy::Clean).await);
+        assert_eq!(st.update.lock().unwrap().phase, super::Phase::Updating);
+        drop(cleaning);
+        restart.await.unwrap();
+    }
+
     fn sweep_log(what: &str, ended_hours_ago: Option<i64>, running: bool) -> crate::sweep::Log {
         let ended_at = ended_hours_ago.map(|h| chrono::Local::now() - chrono::Duration::hours(h));
         crate::sweep::Log { what: what.into(), at: ended_at, ended_at, running, sweep: true, ..Default::default() }
