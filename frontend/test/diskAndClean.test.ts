@@ -148,3 +148,14 @@ test("Clean shows old sizes at once with their age, then the new ones in the sam
   assert.equal((div.querySelector("input[aria-label='Select Agent 0 c1']") as HTMLInputElement).checked, true, "the tick stays");
   unmount();
 });
+
+test("The inspector's Clean workspace button opens Clean filtered to that agent", async () => {
+  api.workspaceSize = async () => ({ bytes: 21e9 });
+  const { WorkspaceSize } = await vite.ssrLoadModule("/src/pages/agents/Inspector.tsx");
+  const { div, unmount } = await render(h(WorkspaceSize, { id: "agent 1" }));
+  await flush();
+  assert.match(div.textContent!, /Workspace 21 GB/);
+  const link = [...div.querySelectorAll("a")].find((a) => a.textContent === "Clean workspace")!;
+  assert.equal(link.getAttribute("href"), "/settings/clean?agent=agent%201");
+  unmount();
+});

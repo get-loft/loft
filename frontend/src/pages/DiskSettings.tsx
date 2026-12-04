@@ -54,7 +54,7 @@ function DaysInput({ id, days, range, error, onDays }: { id: string; days: numbe
 function Row({ label, help, value, error, children }: { label: string; help?: string; value: ReactNode; error?: string | null; children?: ReactNode }) {
   return (
     <div className="py-2.5" data-disk-row={label}>
-      <div className="relative flex items-center gap-3 text-[13px]">
+      <div className="flex items-center gap-3 text-[13px]">
         <span className="text-fg">{label}</span>
         {help && <HelpHint label={label}>{help}</HelpHint>}
         <span className="ml-auto min-w-0 text-right text-fg-2">
@@ -139,7 +139,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
           <Link to="/settings/clean" className="btn ml-auto shrink-0">Check space</Link>
         </div>
         <div className="space-y-4 pt-2.5">
-          <div className="relative flex items-center gap-2">
+          <div className="flex items-center gap-2">
             <button type="button" aria-expanded={unfolded} className="inline-flex items-center gap-1 text-[13px] text-fg-2 hover:text-fg" onClick={() => setOpen(!unfolded)}>
               <ChevronRight className={cx("size-3.5 transition-transform", unfolded && "rotate-90")} />
               Automatic cleanup settings
