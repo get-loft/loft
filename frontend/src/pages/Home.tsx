@@ -1,11 +1,11 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { api } from "../lib/api";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
 import { useAgents } from "../hooks/lists";
 import { pickGreeting } from "../lib/greetings";
-import { flockCast, flockTip, onStalled, ticketOf } from "../lib/flock";
+import { flockCast, flockTip, onStalled, PHONE_TITLE, ticketOf } from "../lib/flock";
 import type { DeliverySummary } from "../lib/specViews";
 import type { FlockAgent } from "../components/AgentFlock";
 import { ForYou } from "./home/ForYou";
@@ -27,6 +27,41 @@ function usePhone() {
     },
     () => window.matchMedia(PHONE).matches,
   );
+}
+
+/** The space between the title's text and the flock on a wide screen: `{spacing.3xl}`. */
+const TITLE_GAP = 32;
+
+/** Where the title's text (its `data-title` parts) sits in `section`: how far its right edge is from the section's left,
+ *  in pixels, and its top and bottom as shares of the section's height. Read again whenever a part or the section
+ *  changes size, and once the fonts load; null until first read. */
+function useTitleRoom(section: RefObject<HTMLElement | null>, phone: boolean) {
+  const [room, setRoom] = useState<{ right: number; band: [number, number] } | null>(null);
+  useLayoutEffect(() => {
+    const el = section.current;
+    if (!el) return;
+    const parts = [...el.querySelectorAll<HTMLElement>("[data-title]")];
+    const measure = () => {
+      const box = el.getBoundingClientRect();
+      const rects = parts.map((p) => p.getBoundingClientRect());
+      if (!rects.length || !box.height) return;
+      const right = Math.round(Math.max(...rects.map((r) => r.right)) - box.left);
+      const round = (v: number) => Math.round(v * 1000) / 1000;
+      const band: [number, number] = [round((Math.min(...rects.map((r) => r.top)) - box.top) / box.height), round((Math.max(...rects.map((r) => r.bottom)) - box.top) / box.height)];
+      setRoom((r) => (r && r.right === right && r.band[0] === band[0] && r.band[1] === band[1] ? r : { right, band }));
+    };
+    const sized = new ResizeObserver(measure);
+    sized.observe(el);
+    for (const p of parts) sized.observe(p);
+    let live = true;
+    document.fonts?.ready.then(() => live && measure());
+    measure();
+    return () => {
+      live = false;
+      sized.disconnect();
+    };
+  }, [section, phone]);
+  return room;
 }
 
 /** "Thursday, Dec 3 · 6 agents working". */
@@ -73,6 +108,8 @@ export default function HomePage() {
   const deliveries = useDeliveries();
   const [greeting] = useState(pickGreeting);
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
+  const hero = useRef<HTMLElement>(null);
+  const title = useTitleRoom(hero, phone);
 
   const working = (agents ?? []).filter((a) => a.running).length;
   const flock = useMemo<FlockAgent[]>(() => {
@@ -101,17 +138,33 @@ export default function HomePage() {
           <div className="absolute -top-20 right-[25%] h-[300px] w-[400px] rounded-full bg-[radial-gradient(closest-side,rgb(140_184_255/0.07),transparent)] blur-2xl" />
         </div>
 
-        <section className="relative mx-auto max-w-[1600px] px-5 max-md:px-4">
-          <div className={cx("absolute", phone ? "inset-0" : "inset-y-0 right-0 w-1/2")}>
+        <section ref={hero} className="relative mx-auto max-w-[1600px] px-5 max-md:px-4">
+          {/* On a wide screen the flock takes the space the title's text leaves free (the right half until it's measured). */}
+          <div className={cx("absolute", phone ? "inset-0" : "inset-y-0 right-0")} style={phone ? undefined : { left: title ? title.right + TITLE_GAP : "50%" }}>
             <Suspense fallback={null}>
-              <AgentFlock agents={flock} phone={phone} scroller={scroller} onOpen={(id) => navigate(`/agents/${encodeURIComponent(id)}`)} />
+              <AgentFlock
+                agents={flock}
+                phone={phone}
+                title={title?.band ?? PHONE_TITLE}
+                scroller={scroller}
+                onOpen={(id) => navigate(`/agents/${encodeURIComponent(id)}`)}
+              />
             </Suspense>
           </div>
           <div className={cx("relative z-10 animate-rise", phone ? "flex flex-col items-center pb-36 pt-40 text-center" : "max-w-[50%] pb-14 pt-24")}>
-            <div className="eyebrow mb-4">{eyebrowText(new Date(), working)}</div>
+            <div className="eyebrow mb-4">
+              <span data-title className="inline-block">
+                {eyebrowText(new Date(), working)}
+              </span>
+            </div>
             <h1 className="text-balance font-serif text-[52px] leading-[1.02] tracking-[-0.02em] text-fg max-[700px]:text-[36px]">
               {/* each half stays whole, so lines only break between them */}
-              <span className="inline-block">{greeting[0]}</span> <em className="inline-block text-accent">{greeting[1]}</em>
+              <span data-title className="inline-block">
+                {greeting[0]}
+              </span>{" "}
+              <em data-title className="inline-block text-accent">
+                {greeting[1]}
+              </em>
             </h1>
             <Segmented
               className="mt-8"
@@ -142,7 +195,7 @@ export default function HomePage() {
   );
 }
 
-/** A `segmented` switch of links: the active pill slides between them. */
+/** A `segmented` switch of links: the active pill slides between them. Part of the title, so the flock keeps clear. */
 function Segmented({ tabs, active, className }: { tabs: { to: string; label: string }[]; active: number; className?: string }) {
   const nav = useRef<HTMLElement>(null);
   const [pill, setPill] = useState<{ left: number; width: number } | null>(null);
@@ -151,7 +204,7 @@ function Segmented({ tabs, active, className }: { tabs: { to: string; label: str
     if (a) setPill({ left: a.offsetLeft, width: a.offsetWidth });
   }, [active]);
   return (
-    <nav ref={nav} aria-label="Home" className={cx("relative inline-flex items-center rounded-full border border-line bg-ink-900 p-0.5", className)}>
+    <nav ref={nav} data-title aria-label="Home" className={cx("relative inline-flex items-center rounded-full border border-line bg-ink-900 p-0.5", className)}>
       <span aria-hidden className={cx("absolute inset-y-0.5 rounded-full bg-white/10 transition-[left,width] duration-300 ease-out", !pill && "hidden")} style={pill ?? undefined} />
       {tabs.map((t, i) => (
         <Link

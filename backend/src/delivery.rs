@@ -493,10 +493,14 @@ pub(crate) fn stalled_item_id(d: &Delivery) -> String {
 /// the Deliveries returned are for [`resume_after_restart`] once agents can run. So is a quiet stall the last
 /// start didn't get to resume (Loft exited first). One the brakes hold back ([`auto_resume_brake`]) stalls as
 /// any other: its Needs you item is news, so it's pushed even though the pusher's first look takes what's
-/// already waiting as old.
+/// already waiting as old. One whose PR merged or closed meanwhile, by its card, settles instead.
 pub fn stall_lost_runs(state: &AppState) -> Vec<(String, i64)> {
     let now = Utc::now();
     let mut quiet = vec![];
+    let prs = state.db.list_pull_requests(None).unwrap_or_default();
+    for d in ENDS_WITH_PR.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()) {
+        settle_if_pr_ended(state, &d, &prs);
+    }
     // The quiet stalls left by the last start first, so the ones made here aren't read again.
     for s in ["stalled", "running", "final_review", "final_fixes"] {
         for d in state.db.deliveries_in_state(s).unwrap_or_default() {
@@ -596,6 +600,10 @@ pub async fn resume_after_restart(state: &AppState, stalled: Vec<(String, i64)>)
     for (repo, spec) in stalled {
         let _held = state.publish_locks.of(&repo).lock_owned().await;
         let Some(d) = state.db.get_delivery(&repo, spec).ok().flatten().filter(quiet_restart) else { continue };
+        // Its PR merged or closed while Loft was down, by its card read since the start: nothing to resume.
+        if settle_if_pr_ended(state, &d, &state.db.list_pull_requests(None).unwrap_or_default()) {
+            continue;
+        }
         if let Err(e) = reconcile(state, &d).await {
             let since = DateTime::parse_from_rfc3339(&d.stalled_at).map_or(chrono::Duration::zero(), |t| Utc::now() - t.with_timezone(&Utc));
             if crate::github::is_lasting(&e) || since >= chrono::Duration::minutes(QUIET_RESTART_MINUTES) {
@@ -3433,6 +3441,56 @@ pub(crate) fn follows_ready_ci(d: &Delivery) -> bool {
     d.state == "ready" && d.final_ci == "following" && !d.local && d.pr.is_some()
 }
 
+/// The states of a Delivery on GitHub that end when its PR merges or closes: every one past planned and not ended,
+/// a ready one only while Loft follows its CI (a done one waits on the user's merge, its Needs you item gone then).
+const ENDS_WITH_PR: [&str; 7] = ["running", "stalled", "paused", "final_review", "final_fixes", "needs_human", "ready"];
+
+/// "merged" or "closed" when Loft's card of `d`'s PR says it merged or closed, by what the PR poller last read:
+/// no GitHub read of its own. None with no PR, a plan kept in Loft, a PR still open, or one GitHub no longer has.
+/// Of several cards of one PR (one per agent), a merged one, else the one read last.
+fn pr_ended<'a>(prs: &'a [crate::db::PullRequest], d: &Delivery) -> Option<&'a str> {
+    let n = d.pr.filter(|_| !d.local)?;
+    let p = prs.iter().filter(|p| p.slug.eq_ignore_ascii_case(&d.repo) && p.number == n && !p.gone).max_by_key(|p| (p.state == "merged", p.checked_at.clone()))?;
+    matches!(p.state.as_str(), "merged" | "closed").then_some(p.state.as_str())
+}
+
+/// Settles `d` when its PR merged or closed ([`pr_ended`]), in whatever state it was: stalled, paused, running or in its
+/// final review, it would stay so for ever, in Live work and Needs you. Its stall goes with it, so nothing resumes it
+/// (not the user, the Lead, nor Loft after a restart), and nobody is woken: as Pause does, the runs still working on
+/// its steps are stopped and its Delivery wakes still queued are dropped. The caller holds the repo's publish lock,
+/// or runs at start-up before anything else. Whether it settled.
+fn settle_if_pr_ended(state: &AppState, d: &Delivery, prs: &[crate::db::PullRequest]) -> bool {
+    if !ENDS_WITH_PR.contains(&d.state.as_str()) || (d.state == "ready" && !follows_ready_ci(d)) {
+        return false;
+    }
+    let Some(how) = pr_ended(prs, d) else { return false };
+    let was = d.state.clone();
+    let settled = update(state, &d.repo, d.spec, |d| {
+        d.state = "settled".into();
+        (d.final_ci, d.final_ci_since, d.final_ci_fix) = (String::new(), String::new(), String::new());
+        (d.resume_to, d.stall_reason, d.stalled_at, d.stall_resets_at) = (String::new(), String::new(), String::new(), String::new());
+        (d.stalled_on, d.stall_ask, d.quiet) = (vec![], None, false);
+    });
+    let Some(settled) = settled else { return false };
+    tracing::info!("delivery {}#{}: settled ({was}): {} #{} {how}", d.repo, d.spec, pr_name(d), d.pr.unwrap_or_default());
+    // Settled first: the stopped runs' ends then find nothing to stall.
+    let (stopped, _) = drop_wakes(state, &settled);
+    stop_runs(state, &stopped, &format!("Run stopped: its Delivery's PR {how}."));
+    true
+}
+
+/// Settles every Delivery whose PR merged or closed ([`settle_if_pr_ended`]), each under its repo's publish lock.
+async fn settle_ended_prs(state: &AppState) {
+    let Ok(prs) = state.db.list_pull_requests(None) else { return };
+    let due: Vec<Delivery> = ENDS_WITH_PR.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()).filter(|d| pr_ended(&prs, d).is_some()).collect();
+    for d in due {
+        let _held = state.publish_locks.of(&d.repo).lock_owned().await;
+        // Read again under the lock: a submit or a review may have changed it.
+        let Some(d) = state.db.get_delivery(&d.repo, d.spec).ok().flatten() else { continue };
+        settle_if_pr_ended(state, &d, &prs);
+    }
+}
+
 /// Follows the CI of `d`'s ready PR, on its head commit on GitHub, once that includes the Dev's last CI fix. Green,
 /// or no CI at all, and the Delivery is done: the user is told the PR can be merged. Red is a final round for the
 /// Dev with the failure's log, like the final Code Review's. A PR merged or closed meanwhile leaves nothing to follow: the Delivery is settled. The caller holds the repo's publish lock. The lines for the reply, empty when
@@ -3573,6 +3631,8 @@ pub async fn ci_poller(state: AppState) {
 
 /// One tick of `ci_poller`.
 pub(crate) async fn follow_all(state: &AppState) {
+    // First: what ended with its PR has no wait, stall or CI left to follow.
+    settle_ended_prs(state).await;
     wake_closed_waits(state).await;
     // The quiet restart stalls GitHub kept from resuming at start-up.
     let quiet = state.db.deliveries_in_state("stalled").unwrap_or_default().into_iter().filter(quiet_restart).map(|d| (d.repo, d.spec)).collect();
@@ -4200,12 +4260,7 @@ pub async fn pause(state: &AppState, repo: &str, spec: i64) -> Result<String, St
     let d = update(state, repo, spec, |d| d.resume_to = std::mem::replace(&mut d.state, "paused".into())).ok_or("Nothing was paused: the Delivery record couldn't be saved.")?;
     tracing::info!("delivery {repo}#{spec}: paused");
     let (stopped, dropped) = drop_wakes(state, &d);
-    for id in &stopped {
-        for p in state.db.list_permissions(Some(id)).unwrap_or_default().into_iter().filter(|p| p.status == "pending") {
-            let _ = crate::agents::decide(state, &p.id, "deny", None, Some("Run stopped: the user paused its Delivery.".into()), None);
-        }
-        crate::agents::stop(state, id);
-    }
+    stop_runs(state, &stopped, "Run stopped: the user paused its Delivery.");
     let names = |ids: &[String]| ids.iter().map(|id| state.db.get_agent(id).ok().flatten().map_or_else(|| id.clone(), |a| a.name)).collect::<Vec<_>>().join(" and ");
     let mut line = format!("Paused {}.", subject(&d));
     if !stopped.is_empty() {
@@ -4217,7 +4272,17 @@ pub async fn pause(state: &AppState, repo: &str, spec: i64) -> Result<String, St
     Ok(format!("{line} Loft sends no more wakes until you resume it."))
 }
 
-/// Pause's hold on the agents' runs: forgets the steps of `d` that runs are working on, and drops its wakes
+/// Stops the runs of `agents` the way the agent's Stop does, denying their pending permissions with `why`.
+fn stop_runs(state: &AppState, agents: &[String], why: &str) {
+    for id in agents {
+        for p in state.db.list_permissions(Some(id)).unwrap_or_default().into_iter().filter(|p| p.status == "pending") {
+            let _ = crate::agents::decide(state, &p.id, "deny", None, Some(why.into()), None);
+        }
+        crate::agents::stop(state, id);
+    }
+}
+
+/// Pause's hold on the agents' runs, a settled Delivery's too: forgets the steps of `d` that runs are working on, and drops its wakes
 /// still queued (their prompts too). The agents whose run to stop, and those whose queued wake was dropped.
 fn drop_wakes(state: &AppState, d: &Delivery) -> (Vec<String>, Vec<String>) {
     let of_d = |w: &Wake| w.repo == d.repo && w.spec == d.spec;
