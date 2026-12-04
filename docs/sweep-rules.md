@@ -97,7 +97,9 @@ Loft. Once `n` is closed or merged:
 - the whole folder goes after a day untouched when the git check finds nothing to lose in its clones, as any closed
   ticket's folder;
 - otherwise it goes once untouched for "Delete clones untouched for", with no git check: a clone on a detached HEAD,
-  with commits not pushed, or whose origin is another clone in the workspace doesn't keep it past that.
+  with commits not pushed, or whose origin is another clone in the workspace doesn't keep it past that. It keeps the
+  git check when a repo in it has a worktree outside the folder (removing it would cut that worktree off from its
+  commits), or when `#n` is open, or can't be read, in any other project of the agent (the folder may be that ticket's).
 
 While `n` is open, or GitHub can't say, nothing changes: a `scratch/<n>` with repos in it goes only when the git
 check finds nothing to lose. A working agent's folder is never touched. Just before removing it, the sweep reads
