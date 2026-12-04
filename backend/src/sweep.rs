@@ -2519,12 +2519,17 @@ const KEEP_LEVELS: usize = 4;
 /// How many of a measured folder's entries, and of each of theirs, are walked at once.
 const WALKERS: usize = 6;
 
-/// Reads the saved sizes once, keeping any measured since Loft started over them. A path gone since isn't read, and
-/// a folder that held what was removed since Loft started reads without its bytes.
+/// Reads the saved sizes once ([`read_sizes`]).
 fn load_sizes(dir: &Path) {
     if LOADED.swap(true, Ordering::Relaxed) {
         return;
     }
+    read_sizes(dir);
+}
+
+/// Reads the sizes saved in `dir`, keeping any measured since Loft started over them. A path gone since isn't read,
+/// and a folder that held what was removed since Loft started reads without its bytes.
+fn read_sizes(dir: &Path) {
     let mut saved = saved_sizes(dir);
     saved.retain(|p, _| p.symlink_metadata().is_ok());
     let mut s = SIZES.lock().unwrap();
@@ -5193,9 +5198,8 @@ mod tests {
         let saved = HashMap::from([(storage.join("saved").to_string_lossy().into_owned(), (m.at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs(), 42u64, 0u64))]);
         fs::write(data.join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
         // As at a restart: something measures before Settings reads the file.
-        LOADED.store(false, Ordering::Relaxed);
         let new = size(&storage.join("new"));
-        load_sizes(&data);
+        read_sizes(&data);
         assert_eq!(kept(&storage.join("saved")).map(|m| m.bytes), Some(42));
         assert_eq!(kept(&storage.join("new")).map(|m| m.bytes), Some(new), "what was measured since stays");
     }
@@ -5213,8 +5217,7 @@ mod tests {
         // Before Settings reads the file: a clean removes target/, and a/gone went while Loft was stopped.
         fs::remove_dir_all(storage.join("a/target")).unwrap();
         forget(&storage.join("a/target"), 600);
-        LOADED.store(false, Ordering::Relaxed);
-        load_sizes(&data);
+        read_sizes(&data);
         assert_eq!(kept(&storage.join("a/target")), None, "removed: not read back");
         assert_eq!(kept(&storage.join("a/gone")), None, "gone: not read");
         assert_eq!(kept(&storage.join("a")).map(|m| m.bytes), Some(400), "the folder reads without what was removed");
@@ -5259,7 +5262,7 @@ mod tests {
         let row = |p: PathBuf| (p.to_string_lossy().into_owned(), (secs, 1u64, 10u64.pow(13)));
         let saved = HashMap::from([row(ws.clone()), row(ws.join("notes")), row(ws.join("dev.log"))]);
         fs::write(st.settings.dir().join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
-        LOADED.store(false, Ordering::Relaxed);
+        read_sizes(st.settings.dir());
         let items = preview_of(&st, Some(&a.id)).await;
         assert!(items.iter().any(|i| i.name == "notes") && items.iter().any(|i| i.name == "dev.log"), "{items:?}");
     }
