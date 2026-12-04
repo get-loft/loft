@@ -1,10 +1,10 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import { Link, useLocation } from "react-router";
 import { ArrowDown, ArrowUp, ChevronRight, TriangleAlert } from "lucide-react";
-import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type WorkspaceSizes } from "../lib/api";
+import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type MeasuredSizes, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
 import { cx, fmtBytes } from "../lib/format";
-import { afterSafeCheck, userClean, anywayFiles, cleanProgress, statusTone, unticksAfter, canCheck, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
+import { afterSafeCheck, userClean, anywayFiles, cleanProgress, sizesAge, withSizes, statusTone, unticksAfter, canCheck, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
@@ -26,6 +26,8 @@ export default function CleanPage() {
   const [checking, setChecking] = useState(true);
   // The git checks running on the table's clones, for the status line.
   const [git, setGit] = useState<Round | null>(null);
+  // How old the table's sizes are, and whether old ones are being measured again.
+  const [sizes, setSizes] = useState<MeasuredSizes | null>(null);
   const name = (id: string) => cleanOwner(s?.agents, id);
   // Needs you links here with `?agent=<id>` for an agent whose notes/ + scratch/ passed the warning.
   const search = useLocation().search;
@@ -37,10 +39,11 @@ export default function CleanPage() {
     setErr(null);
     try {
       // The sizes come first: the status line counts the workspaces while the preview measures them.
-      const [{ items }, l] = await Promise.all([api.cleanPreview(), api.leftRunning(), api.workspaces().then(setS)]);
+      const [{ items, ...m }, l] = await Promise.all([api.cleanPreview(), api.leftRunning(), api.workspaces().then(setS)]);
       setLeft(l);
+      setSizes(m);
       const open = unlockToCheck(items);
-      setTable({ items: open, ticked: initialTicks(open) });
+      setTable({ items: open, ticked: initialTicks(open), listed: Date.now() });
     } catch (e) {
       setErr(errorText(e));
     } finally {
@@ -73,6 +76,13 @@ export default function CleanPage() {
       setErr(errorText(e));
     }
   };
+  // Old sizes are measured again in the background: once done, the rows show the new ones, ticks and checks kept.
+  usePoll(sizes?.measuring && table ? () => api.workspaces().then(async (w) => {
+    if (w.measuring) return;
+    const { items, ...m } = await api.cleanPreview();
+    setTable((t) => t && { ...t, items: withSizes(t.items, items) });
+    setSizes(m);
+  }).catch(() => {}) : null, 3000);
   // The log fills in as Loft removes each folder; an answer that lands after the clean ends is dropped, and so is a
   // daily sweep's, running alongside, before this clean's first step.
   // Six failed polls in a row (3 s): the log says it lost touch instead of spinning on.
@@ -89,10 +99,11 @@ export default function CleanPage() {
   return (
     <div className="flex h-full flex-col">
       <div className="mx-auto flex min-h-0 w-full max-w-[1400px] flex-1 flex-col gap-3 px-4 py-5 sm:px-5">
-        <div className="flex items-center gap-3">
+        {/* On a phone the status line wraps under the title instead of being cut off. */}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <Link to="/settings#workspaces" className="btn-ghost shrink-0 text-[12.5px]">← Settings</Link>
           <h1 className="text-[20px] font-medium tracking-tight">Clean</h1>
-          <span role="status" className="ml-auto min-w-0 truncate text-[12.5px] text-fg-3">{cleanProgress(checking, s ? s.agents.length : null, git)}</span>
+          <span role="status" className="min-w-0 text-[12.5px] text-fg-3 max-sm:basis-full sm:ml-auto sm:truncate">{[cleanProgress(checking, s ? s.agents.length : null, git), sizesAge(sizes)].filter(Boolean).join(" · ")}</span>
         </div>
         {err && <Callout tone="bad" icon={<TriangleAlert />}>{err}</Callout>}
         {!table && checking && <CleanSkeleton />}
@@ -103,8 +114,8 @@ export default function CleanPage() {
   );
 }
 
-/** The Clean table: the items listed and the paths ticked. */
-type Picker = { items: CleanItem[]; ticked: Set<string> };
+/** The Clean table: the items listed, the paths ticked, and when they were listed (new sizes keep it). */
+type Picker = { items: CleanItem[]; ticked: Set<string>; listed: number };
 
 /** A round of git checks: how many are done of how many, and whether it's Check git on all (which holds the filters). */
 type Round = { done: number; total: number; all?: boolean };
@@ -205,7 +216,7 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
     if (unticksAfter(c)) onTick([i.path], false);
   };
   // The table comes first, without any git: each clone's Status then shows its result when it arrives, and the page's
-  // status line counts them.
+  // status line counts them. A new listing starts the round; new sizes for the same rows don't.
   useEffect(() => {
     let live = true;
     const todo = items.filter((i) => canCheck(i, 0) && !cleanState(i, 0).locked);
@@ -213,7 +224,7 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
     setRound(todo.length ? { done: 0, total: todo.length } : null);
     inBatches(todo, 4, async (i) => { if (live) await check(i); }, (done) => live && setRound(done < todo.length ? { done, total: todo.length } : null));
     return () => { live = false; };
-  }, [items]);
+  }, [table.listed]);
   const checkAll = async () => {
     const todo = shown.filter((i) => canCheck(i, 0) && !cleanState(i, 0).locked && checks.get(i.path)?.state !== "safe");
     setRound({ done: 0, total: todo.length, all: true });

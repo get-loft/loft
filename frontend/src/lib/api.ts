@@ -629,7 +629,11 @@ export type WorkspaceSizes = {
   notes_warn_bytes: number;
   /** The shared Rust build cache: whether sccache is installed, what its cache takes, and its cap. */
   sccache: { installed: boolean; bytes: number; limit_bytes: number };
-};
+} & MeasuredSizes;
+
+/** The sizes are the last measured: when the oldest shown was (null: just now), and whether old ones are being
+ * measured again (asked again once done, they show the new ones). */
+export type MeasuredSizes = { measured_at: string | null; measuring: boolean };
 /** A process an idle agent left running, listed in Clean; `age_secs` is how long ago it started. */
 export type LeftProcess = { pid: number; command: string; age_secs: number };
 /** What a clean leaves, and why; `rel` is inside the agent's workspace, empty for all of it. */
@@ -929,7 +933,7 @@ export const api = {
   backups: () => req<BackupStatus>("GET", "/backups"),
   workspaces: () => req<WorkspaceSizes>("GET", "/workspaces"),
   /** What Clean on one agent, or Clean all, lists: each workspace's top-level items. */
-  cleanPreview: (agent?: string) => req<{ items: CleanItem[] }>("GET", agent ? `/workspaces/clean/preview?defer=1&agent=${encodeURIComponent(agent)}` : "/workspaces/clean/preview?defer=1"),
+  cleanPreview: (agent?: string) => req<{ items: CleanItem[] } & MeasuredSizes>("GET", agent ? `/workspaces/clean/preview?defer=1&agent=${encodeURIComponent(agent)}` : "/workspaces/clean/preview?defer=1"),
   /** The folders in `rel` inside one of the agent's main clones. */
   cleanFolders: (agent: string, rel: string) => req<{ items: CleanItem[] }>("GET", `/workspaces/clean/folders?agent=${encodeURIComponent(agent)}&rel=${encodeURIComponent(rel)}`),
   /** Runs Clean's read-only git check in one of the agent's clones or worktrees; only on the user's click. */

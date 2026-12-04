@@ -67,7 +67,8 @@ use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
@@ -216,6 +217,10 @@ pub struct Item {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Listing {
     pub items: Vec<Item>,
+    /// When the oldest size shown was measured (Clean's preview).
+    pub measured_at: Option<DateTime<Local>>,
+    /// Old sizes are being measured again: the preview asked again then shows the new ones.
+    pub measuring: bool,
 }
 
 /// One removal: the folder and what it freed, or why it failed.
@@ -311,7 +316,9 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 
 /// `GET /api/workspaces`: every agent's workspace size, whether it is busy (in a run, so Clean can't remove its
 /// items), how many processes it left running and what its `notes/` + `scratch/` take as last measured, the disk's
-/// free space, and the size past which `notes/` + `scratch/` gets a warning.
+/// free space, and the size past which `notes/` + `scratch/` gets a warning. The sizes are the last measured
+/// (`measured_at`, the oldest's time): one walk of agent-local-storage the first time, then again in the background
+/// once old (`measuring`).
 pub async fn sizes(axum::extract::State(state): axum::extract::State<AppState>) -> crate::api::ApiResult<serde_json::Value> {
     let agents = state.db.list_agents()?;
     let storage = state.cfg.storage_dir.clone();
@@ -320,26 +327,35 @@ pub async fn sizes(axum::extract::State(state): axum::extract::State<AppState>) 
         (rt.running.keys().cloned().collect(), rt.notes_bytes.clone())
     };
     let notes_warn = notes_warn(&state.settings.get());
-    let dirs: Vec<(String, String, PathBuf)> = agents.iter().map(|a| (a.id.clone(), a.name.clone(), crate::agents::workspace(&state, &a.id))).collect();
-    let (rows, free) = tokio::task::spawn_blocking(move || {
-        let ids: Vec<String> = dirs.iter().map(|(id, _, _)| id.clone()).collect();
+    let dirs: Vec<(String, String)> = agents.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
+    let (dir, cache) = (state.settings.dir().to_path_buf(), crate::sccache::cache_dir(state.settings.dir()));
+    let ((rows, free, sccache), shown) = tokio::task::spawn_blocking(move || {
+        load_sizes(&dir);
+        let ids: Vec<String> = dirs.iter().map(|(id, _)| id.clone()).collect();
         let live = crate::processes::live_processes(&storage, &ids);
-        let rows: Vec<_> = dirs
-            .into_iter()
-            .map(|(id, name, d)| {
-                let busy = running.contains(&id);
-                let left = if busy { 0 } else { live.get(&id).map_or(0, Vec::len) };
-                let notes = notes.get(&id).copied().unwrap_or(0);
-                serde_json::json!({ "id": id, "name": name, "bytes": size(&d), "busy": busy, "processes": left, "notes_bytes": notes })
-            })
-            .collect();
-        (rows, free_bytes(&storage))
+        let root = storage.canonical().unwrap_or_else(|_| storage.clone());
+        let r = shown(|| {
+            measure_settings(&root);
+            let rows: Vec<_> = dirs
+                .into_iter()
+                .map(|(id, name)| {
+                    let busy = running.contains(&id);
+                    let left = if busy { 0 } else { live.get(&id).map_or(0, Vec::len) };
+                    let notes = notes.get(&id).copied().unwrap_or(0);
+                    serde_json::json!({ "id": id, "name": name, "bytes": size(&root.join(&id)), "busy": busy, "processes": left, "notes_bytes": notes })
+                })
+                .collect();
+            let sccache = serde_json::json!({ "installed": crate::sccache::installed().is_some(), "bytes": size(&cache), "limit_bytes": crate::sccache::LIMIT_BYTES });
+            (rows, free_bytes(&storage), sccache)
+        });
+        save_sizes(&dir);
+        r
     })
     .await
-    .unwrap_or_default();
-    let cache = crate::sccache::cache_dir(state.settings.dir());
-    let sccache = tokio::task::spawn_blocking(move || serde_json::json!({ "installed": crate::sccache::installed().is_some(), "bytes": size(&cache), "limit_bytes": crate::sccache::LIMIT_BYTES })).await.unwrap_or_default();
-    Ok(axum::Json(serde_json::json!({ "agents": rows, "free_bytes": free, "low_disk_bytes": LOW_DISK, "notes_warn_bytes": notes_warn, "sccache": sccache })))
+    .map_err(|e| crate::api::ApiError(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    remeasure(&state, shown.stale);
+    let measured_at = shown.oldest.map(DateTime::<Local>::from);
+    Ok(axum::Json(serde_json::json!({ "agents": rows, "free_bytes": free, "low_disk_bytes": LOW_DISK, "notes_warn_bytes": notes_warn, "sccache": sccache, "measured_at": measured_at, "measuring": MEASURING.load(Ordering::Relaxed) })))
 }
 
 /// Each agent's projects by id, main first.
@@ -361,27 +377,48 @@ pub struct PreviewOpts {
     defer: Option<String>,
 }
 
-/// `GET /api/workspaces/clean/preview[?agent=<id>]`: what Clean on that agent, or Clean all, lists.
+/// `GET /api/workspaces/clean/preview[?agent=<id>]`: what Clean on that agent, or Clean all, lists, with the sizes last
+/// measured: those of Disk's walk of agent-local-storage, measured again in the background once old.
 pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>, axum::extract::Query(q): axum::extract::Query<PreviewOpts>) -> axum::Json<Listing> {
+    // An agent is a folder name: never a path, which would have the walk below measure any folder on the disk. And one
+    // that exists, spelled as it is: another spelling would walk its folder again on a disk that ignores case.
+    let unknown = |id: &str| !crate::api::is_plain_id(id) || !matches!(state.db.get_agent(id), Ok(Some(_)));
+    if q.agent.as_deref().is_some_and(unknown) {
+        return axum::Json(Listing::default());
+    }
     let st = state.clone();
     let defer = q.defer.as_deref() == Some("1");
     let all = q.agent.is_none();
     let agent = q.agent.clone();
-    let items = tokio::task::spawn_blocking(move || {
+    let (items, mut seen) = tokio::task::spawn_blocking(move || {
+        load_sizes(st.settings.dir());
         let projects = projects(&st);
         let of = |id: &str| projects.get(id).cloned().unwrap_or_default();
-        listing(&st.cfg.storage_dir, q.agent.as_deref(), &of, &busy_check(&st))
+        shown(|| {
+            // One walk measures every item listed, in parallel.
+            if let Ok(root) = st.cfg.storage_dir.canonical() {
+                measure_settings(&q.agent.as_deref().map_or(root.clone(), |id| root.join(id)));
+            }
+            listing(&st.cfg.storage_dir, q.agent.as_deref(), &of, &busy_check(&st))
+        })
     })
     .await
     .unwrap_or_default();
     let mut items = ticketed(&state, git_checked(&state, items, defer).await).await;
     let (st, only) = (state.clone(), agent);
-    items.extend(tokio::task::spawn_blocking(move || derived_root(&st).map(|dir| derived_items(&dir, &st.cfg.storage_dir, only.as_deref(), &busy_check(&st))).unwrap_or_default()).await.unwrap_or_default());
+    let (derived, s) = tokio::task::spawn_blocking(move || shown(|| derived_root(&st).map(|dir| derived_items(&dir, &st.cfg.storage_dir, only.as_deref(), &busy_check(&st))).unwrap_or_default())).await.unwrap_or_default();
+    items.extend(derived);
+    seen.add(s);
     if all {
         let leftovers = crate::design::leftovers(&state).await;
-        items.extend(tokio::task::spawn_blocking(move || leftovers.into_iter().map(mockups_item).collect::<Vec<_>>()).await.unwrap_or_default());
+        let (mockups, s) = tokio::task::spawn_blocking(move || shown(|| leftovers.into_iter().map(mockups_item).collect::<Vec<_>>())).await.unwrap_or_default();
+        items.extend(mockups);
+        seen.add(s);
     }
-    axum::Json(Listing { items })
+    let dir = state.settings.dir().to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || save_sizes(&dir)).await;
+    remeasure(&state, seen.stale);
+    axum::Json(Listing { items, measured_at: seen.oldest.map(DateTime::<Local>::from), measuring: MEASURING.load(Ordering::Relaxed) })
 }
 
 /// Xcode's DerivedData folder, when the Sweep and Clean may remove its entries ([`crate::derived_data::root`]): away
@@ -551,7 +588,7 @@ pub async fn folders(axum::extract::State(state): axum::extract::State<AppState>
     })
     .await
     .unwrap_or_else(|_| Err("can't list it".into()));
-    r.map(|items| axum::Json(Listing { items })).map_err(|e| crate::api::ApiError(axum::http::StatusCode::BAD_REQUEST, e))
+    r.map(|items| axum::Json(Listing { items, ..Default::default() })).map_err(|e| crate::api::ApiError(axum::http::StatusCode::BAD_REQUEST, e))
 }
 
 #[derive(Deserialize)]
@@ -584,6 +621,7 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
     let st = state.clone();
     let rt = tokio::runtime::Handle::current();
     let log = tokio::task::spawn_blocking(move || {
+        load_sizes(st.settings.dir());
         // Not RUNNING: a sweep can take hours, and the user's clean doesn't wait for it. Each removal is checked
         // again just before it, so the two removing side by side only ever remove what each would alone. Held here,
         // where the work runs: a client that goes away drops the request, not the clean.
@@ -670,12 +708,20 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
         show(&st, &log);
         save(&st, &log);
         measure_notes(&st);
-        *SIZES.lock().unwrap() = None;
+        forget_removed(&st, &log);
         log
     })
     .await
     .unwrap_or_default();
     axum::Json(log)
+}
+
+/// Takes what `log` removed out of the measured sizes, and saves them. Blocking.
+fn forget_removed(state: &AppState, log: &Log) {
+    for l in log.lines.iter().filter(|l| l.error.is_none()) {
+        forget(&l.path, l.bytes);
+    }
+    save_sizes(state.settings.dir());
 }
 
 /// The log Settings shows, live.
@@ -755,6 +801,8 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
     let (st, only, what) = (state.clone(), only.map(str::to_string), what.unwrap_or_default().to_string());
     let rt = tokio::runtime::Handle::current();
     let log = tokio::task::spawn_blocking(move || {
+        load_sizes(st.settings.dir());
+        let _anew = Anew::start();
         let storage = &st.cfg.storage_dir;
         // Asked again before each removal, so a run that starts mid-sweep keeps its build output.
         let busy = busy_check(&st);
@@ -801,12 +849,12 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
             save(&st, &log);
         }
         measure_notes(&st);
+        forget_removed(&st, &log);
         log
     })
     .await
     .unwrap_or_default();
     tracing::info!("sweep freed {} bytes in {} folders, {} failed", log.freed_bytes, log.removed, log.failed);
-    *SIZES.lock().unwrap() = None;
     log
 }
 
@@ -2239,9 +2287,218 @@ fn entries(dir: &OwnedFd) -> Result<Vec<std::ffi::CString>, String> {
 }
 
 /// A measure of a path: when it was taken, how big, and the newest file's change.
-type Measured = (Instant, u64, SystemTime);
-/// Measured sizes, by path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Measured {
+    at: SystemTime,
+    bytes: u64,
+    newest: SystemTime,
+}
+/// Measured sizes, by path, kept across restarts in [`SIZES_FILE`] ([`load_sizes`], [`save_sizes`]).
 static SIZES: Mutex<Option<HashMap<PathBuf, Measured>>> = Mutex::new(None);
+/// Whether a size was measured since they were last saved.
+static UNSAVED: AtomicBool = AtomicBool::new(false);
+/// Whether the saved sizes were read ([`load_sizes`]).
+static LOADED: AtomicBool = AtomicBool::new(false);
+/// How many removals [`forget`] took out of the measured sizes.
+static REMOVALS: AtomicU64 = AtomicU64::new(0);
+/// The last removals, by their number, with the bytes they freed: a walk that started before one in it doesn't keep
+/// what it measured, which may count the removed folder, and the saved sizes, read after, take them into account.
+static REMOVED: Mutex<Vec<(u64, PathBuf, u64)>> = Mutex::new(Vec::new());
+/// How many removals [`REMOVED`] keeps.
+const REMOVED_KEPT: usize = 256;
+/// One save at a time: each writes the same temporary file.
+static SAVING: Mutex<()> = Mutex::new(());
+/// Whether sizes Settings showed old are being measured again ([`remeasure`]).
+static MEASURING: AtomicBool = AtomicBool::new(false);
+/// The measured sizes, in Loft's data folder: Settings shows them at once after a restart.
+const SIZES_FILE: &str = "sizes.json";
+/// Past this age, a size Settings showed is measured again in the background.
+const STALE_AFTER: Duration = Duration::from_secs(5 * 60);
+/// A size measured longer ago than this isn't saved.
+const KEEP_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// How many levels of folders under a measured folder keep their own sizes too: one walk of agent-local-storage
+/// measures each workspace for Disk and the clones, build folders and scratch entries Clean lists
+/// (`<workspace>/<clone>/frontend/node_modules`).
+const KEEP_LEVELS: usize = 4;
+/// How many of a measured folder's entries, and of each of theirs, are walked at once.
+const WALKERS: usize = 6;
+
+/// Reads the saved sizes once, keeping any measured since Loft started over them. A path gone since isn't read, and
+/// a folder that held what was removed since Loft started reads without its bytes.
+fn load_sizes(dir: &Path) {
+    if LOADED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let mut saved = saved_sizes(dir);
+    saved.retain(|p, _| p.symlink_metadata().is_ok());
+    let mut s = SIZES.lock().unwrap();
+    for (_, gone, bytes) in REMOVED.lock().unwrap().iter() {
+        saved.retain(|p, _| !p.starts_with(gone));
+        for a in gone.ancestors().skip(1) {
+            if let Some(m) = saved.get_mut(a) {
+                m.bytes = m.bytes.saturating_sub(*bytes);
+            }
+        }
+    }
+    let s = s.get_or_insert_default();
+    for (p, m) in saved {
+        s.entry(p).or_insert(m);
+    }
+}
+
+/// The sizes saved in `dir`; none when the file is missing or unreadable. A row measured in the future, or with a
+/// time past what `SystemTime` holds, is left out: it would pass for a measure taken in a sweep. So is one past
+/// the year 9999: Clean shows the newest file's change as a local date, and Windows' `SystemTime` ends in 30828.
+fn saved_sizes(dir: &Path) -> HashMap<PathBuf, Measured> {
+    const LAST: u64 = 253_402_300_799;
+    let time = |secs: u64| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs)).filter(|_| secs <= LAST);
+    let now = SystemTime::now();
+    let saved: HashMap<PathBuf, (u64, u64, u64)> = std::fs::read(dir.join(SIZES_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    saved
+        .into_iter()
+        .filter_map(|(p, (at, bytes, newest))| Some((p, Measured { at: time(at).filter(|&t| t <= now)?, bytes, newest: time(newest)? })))
+        .collect()
+}
+
+/// Saves the sizes measured in the last week, when any was measured since the last save.
+fn save_sizes(dir: &Path) {
+    if !UNSAVED.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let secs = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let saved: HashMap<String, (u64, u64, u64)> = SIZES
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .filter(|(p, m)| p.to_str().is_some() && age(m) < KEEP_FOR)
+        .map(|(p, m)| (p.to_string_lossy().into_owned(), (secs(m.at), m.bytes, secs(m.newest))))
+        .collect();
+    // Written whole, then renamed over the old file: a save cut short or one beside it leaves a readable file.
+    let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = dir.join(format!("{SIZES_FILE}.tmp"));
+    let written = serde_json::to_vec(&saved).map_err(std::io::Error::other).and_then(|b| std::fs::write(&tmp, b)).and_then(|()| std::fs::rename(&tmp, dir.join(SIZES_FILE)));
+    if let Err(e) = written {
+        tracing::warn!("sweep: can't save the sizes: {e}");
+    }
+}
+
+/// What a page showed from the measured sizes: when the oldest it used was measured, and those to measure again.
+#[derive(Default)]
+struct Shown {
+    oldest: Option<SystemTime>,
+    stale: Vec<PathBuf>,
+}
+
+impl Shown {
+    fn add(&mut self, other: Shown) {
+        self.oldest = self.oldest.into_iter().chain(other.oldest).min();
+        self.stale.extend(other.stale);
+    }
+}
+
+thread_local! {
+    /// Set while [`shown`] runs on this thread.
+    static SHOWN: std::cell::RefCell<Option<Shown>> = const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    /// When the [`Anew`] on this thread started.
+    static ANEW: std::cell::Cell<Option<SystemTime>> = const { std::cell::Cell::new(None) };
+}
+
+/// While it lives, each size on its thread is measured anew, once: a sweep never goes by a measure taken before it
+/// started, which can miss a file written since.
+struct Anew;
+
+impl Anew {
+    fn start() -> Anew {
+        ANEW.set(Some(SystemTime::now()));
+        Anew
+    }
+}
+
+impl Drop for Anew {
+    fn drop(&mut self) {
+        ANEW.set(None);
+    }
+}
+
+/// Runs `f` with each size it asks for answered at once with the last measure, whatever its age, and says which
+/// were old. Only what was never measured is walked. Blocking.
+fn shown<T>(f: impl FnOnce() -> T) -> (T, Shown) {
+    /// Ends the mode even if `f` panics: a sweep on this thread later must measure.
+    struct End;
+    impl Drop for End {
+        fn drop(&mut self) {
+            SHOWN.set(None);
+        }
+    }
+    let _end = End;
+    SHOWN.set(Some(Shown::default()));
+    let t = f();
+    (t, SHOWN.take().unwrap_or_default())
+}
+
+/// Settings' walks, one at a time: Clean asks for Disk's sizes and its listing at once, and the second then uses the
+/// first's walk instead of walking too.
+static WALK: Mutex<()> = Mutex::new(());
+
+/// [`measure`] of a folder Settings shows the sizes in, waiting for any other such walk first. Blocking.
+fn measure_settings(path: &Path) {
+    let _one = WALK.lock().unwrap_or_else(|e| e.into_inner());
+    measure(path);
+}
+
+/// Measures `stale` again in the background, a folder before what's in it (its walk measures them too), then saves
+/// the sizes. One at a time: Settings reads [`MEASURING`] until it's done.
+fn remeasure(state: &AppState, mut stale: Vec<PathBuf>) {
+    if stale.is_empty() || MEASURING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let dir = state.settings.dir().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        /// Clears [`MEASURING`] even if a walk panics.
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                MEASURING.store(false, Ordering::Relaxed);
+            }
+        }
+        let _done = Done;
+        stale.sort();
+        stale.dedup();
+        for p in stale {
+            let old = SIZES.lock().unwrap().as_ref().and_then(|s| s.get(&p)).map(age);
+            if old.is_none_or(|a| a >= STALE_AFTER) {
+                measure_now(&p);
+            }
+        }
+        save_sizes(&dir);
+    });
+}
+
+/// Takes `path`, just removed, and what was in it out of the measured sizes, and the `bytes` it freed off the
+/// folders it was in: a removal doesn't walk them again.
+fn forget(path: &Path, bytes: u64) {
+    let path = &key(path);
+    let mut s = SIZES.lock().unwrap();
+    let n = REMOVALS.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut removed = REMOVED.lock().unwrap();
+    removed.push((n, path.clone(), bytes));
+    if removed.len() > REMOVED_KEPT {
+        removed.remove(0);
+    }
+    drop(removed);
+    let Some(s) = s.as_mut() else { return };
+    s.retain(|p, _| !p.starts_with(path));
+    for a in path.ancestors().skip(1) {
+        if let Some(m) = s.get_mut(a) {
+            m.bytes = m.bytes.saturating_sub(bytes);
+        }
+    }
+    UNSAVED.store(true, Ordering::Relaxed);
+}
 
 /// Disk space removing `path` gives back, as `du` measures it (the same measure as a sweep's freed bytes),
 /// measured at most once a minute; 0 when it doesn't exist. Blocking.
@@ -2250,30 +2507,154 @@ pub fn size(path: &Path) -> u64 {
 }
 
 /// Disk space `path` takes and its newest file's change (its own, with no files in it), measured at most once
-/// a minute. Blocking.
+/// a minute, or the last measure whatever its age inside [`shown`]. Blocking.
 fn measure(path: &Path) -> (u64, SystemTime) {
-    if let Some(&(at, n, t)) = SIZES.lock().unwrap().get_or_insert_default().get(path)
-        && at.elapsed() < SIZE_FOR
-    {
-        return (n, t);
+    let path = &key(path);
+    let last = SIZES.lock().unwrap().get_or_insert_default().get(path).copied();
+    if let Some(m) = last {
+        let age = age(&m);
+        let shown = SHOWN.with_borrow_mut(|s| {
+            let Some(s) = s.as_mut() else { return false };
+            s.oldest = Some(s.oldest.map_or(m.at, |o| o.min(m.at)));
+            if age >= STALE_AFTER {
+                s.stale.push(path.to_path_buf());
+            }
+            true
+        });
+        // In a sweep, only a measure taken since it started, and not after now: a clock set back makes it old.
+        let fresh = ANEW.get().map_or(age < SIZE_FOR, |since| m.at >= since && m.at <= SystemTime::now());
+        if shown || fresh {
+            return (m.bytes, m.newest);
+        }
     }
-    let (n, newest) = du(path);
+    measure_now(path)
+}
+
+/// Walks `path` now and keeps its measure, and its folders' [`KEEP_LEVELS`] down, unless something was removed
+/// meanwhile. Blocking.
+fn measure_now(path: &Path) -> (u64, SystemTime) {
+    let path = &key(path);
+    let (at, removals) = (SystemTime::now(), REMOVALS.load(Ordering::Relaxed));
+    let mut kept = vec![];
+    let (n, newest) = du_keeping(path, &mut kept);
     let t = newest.or_else(|| path.symlink_metadata().ok()?.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
-    SIZES.lock().unwrap().get_or_insert_default().insert(path.to_path_buf(), (Instant::now(), n, t));
+    // No measure kept of a path that isn't there: asking after made-up ones would only grow the sizes.
+    if path.symlink_metadata().is_ok() {
+        keep(path, removals, Measured { at, bytes: n, newest: t }, kept);
+    }
     (n, t)
+}
+
+/// Keeps a walk of `path` started when [`REMOVALS`] was `removals`: `m` for it, `kept` for its folders. Not when
+/// something in it, or around it, was removed since: the walk may have counted it.
+fn keep(path: &Path, removals: u64, m: Measured, kept: Vec<(PathBuf, u64, SystemTime)>) {
+    let mut s = SIZES.lock().unwrap();
+    let removed = REMOVED.lock().unwrap();
+    // More removals than it keeps came since: any of them may be one.
+    let forgotten = removed.first().is_some_and(|(n, _, _)| *n > removals + 1);
+    if forgotten || removed.iter().any(|(n, p, _)| *n > removals && (p.starts_with(path) || path.starts_with(p))) {
+        return;
+    }
+    drop(removed);
+    let s = s.get_or_insert_default();
+    for (p, bytes, newest) in kept {
+        s.insert(p, Measured { at: m.at, bytes, newest });
+    }
+    s.insert(path.to_path_buf(), m);
+    UNSAVED.store(true, Ordering::Relaxed);
+}
+
+/// How long ago `m` was measured; a clock set back since makes it old, not new.
+fn age(m: &Measured) -> Duration {
+    m.at.elapsed().unwrap_or(Duration::MAX)
+}
+
+/// `path` as the measured sizes know it: its folder's real path, so `/var` and `/private/var`, or a symlinked
+/// storage folder, are one. Its last part stays as it is: a symlink is measured, not followed.
+fn key(path: &Path) -> PathBuf {
+    match (path.parent().and_then(|d| d.canonical().ok()), path.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => path.canonical().unwrap_or_else(|_| path.to_path_buf()),
+    }
+}
+
+/// Hard-linked files by (device, inode): links seen, links it has, size.
+type Links = HashMap<(u64, u64), (u64, u64, u64)>;
+
+/// The size of the files in `links` whose every link was seen.
+fn whole(links: &Links) -> u64 {
+    links.values().filter(|&&(seen, nlink, _)| seen >= nlink).map(|&(_, _, b)| b).sum()
 }
 
 /// Disk space removing `path` gives back and its newest file's change, symlinks not followed. A file with hard
 /// links (cargo links its outputs) counts once, and only when all its links are inside `path`.
 fn du(path: &Path) -> (u64, Option<SystemTime>) {
-    let mut links = HashMap::new();
-    let (n, newest) = du_in(path, &mut links);
-    (n + links.into_values().filter(|&(seen, nlink, _)| seen >= nlink).map(|(_, _, b)| b).sum::<u64>(), newest)
+    du_keeping(path, &mut vec![])
+}
+
+/// [`du`], with `path`'s folders [`KEEP_LEVELS`] down in `kept` with their own measure. Its entries, and theirs,
+/// are walked [`WALKERS`] at a time: one workspace can hold half the files.
+fn du_keeping(path: &Path, kept: &mut Vec<(PathBuf, u64, SystemTime)>) -> (u64, Option<SystemTime>) {
+    let (n, newest, links) = du_kept(path, KEEP_LEVELS + 1, true, kept);
+    (n + whole(&links), newest)
+}
+
+/// `du` of `path` but its hard-linked files, which it answers apart; each folder under it down to `depth` goes in
+/// `kept`, and `path` too unless it's the `top` one.
+fn du_kept(path: &Path, depth: usize, top: bool, kept: &mut Vec<(PathBuf, u64, SystemTime)>) -> (u64, Option<SystemTime>, Links) {
+    let mut links = Links::new();
+    let Some(s) = crate::sys::stat(path).ok().filter(|s| depth > 0 && s.dir) else {
+        let (n, newest) = du_in(path, &mut links);
+        return (n, newest, links);
+    };
+    let entries: Vec<PathBuf> = std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    let walk = |e: &PathBuf| {
+        let mut k = vec![];
+        let (n, newest, l) = du_kept(e, depth - 1, false, &mut k);
+        (n, newest, l, k)
+    };
+    let parts = if depth >= KEEP_LEVELS { in_parallel(&entries, walk) } else { entries.iter().map(walk).collect() };
+    let (mut n, mut newest) = (s.bytes, None);
+    for (b, t, l, k) in parts {
+        (n, newest) = (n + b, newest.max(t));
+        kept.extend(k);
+        for (id, (seen, nlink, bytes)) in l {
+            links.entry(id).or_insert((0, nlink, bytes)).0 += seen;
+        }
+    }
+    if !top {
+        kept.push((path.to_path_buf(), n + whole(&links), newest.or(s.modified).unwrap_or(SystemTime::UNIX_EPOCH)));
+    }
+    (n, newest, links)
+}
+
+/// `f` of each of `items`, in their order, [`WALKERS`] at a time.
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut done: Vec<(usize, R)> = std::thread::scope(|s| {
+        let walkers: Vec<_> = (0..WALKERS.min(items.len()))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut out = vec![];
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        out.push((i, f(item)));
+                    }
+                    out
+                })
+            })
+            .collect();
+        // A walker that panicked panics here: a measure missing its share is never kept.
+        walkers.into_iter().flat_map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r).collect()
 }
 
 /// `du` of `path`, leaving each file with hard links in `links` by (device, inode): links seen, links it has, size.
 /// Each entry is looked at once, which on Windows is one open of it.
-fn du_in(path: &Path, links: &mut HashMap<(u64, u64), (u64, u64, u64)>) -> (u64, Option<SystemTime>) {
+fn du_in(path: &Path, links: &mut Links) -> (u64, Option<SystemTime>) {
     let Ok(s) = crate::sys::stat(path) else { return (0, None) };
     if !s.dir {
         if let (nlink @ 2.., Some(id)) = (s.links, s.id) {
@@ -2294,6 +2675,7 @@ fn du_in(path: &Path, links: &mut HashMap<(u64, u64), (u64, u64, u64)>) -> (u64,
 mod tests {
     use super::*;
     use std::fs;
+    use std::time::Instant;
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
@@ -2360,7 +2742,7 @@ mod tests {
 
     /// `sweep`, with all the Build cache of the agents `cache` names going, as at the end of a ticket for reviewers.
     fn sweep_with(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration, cache: &dyn Fn(&str) -> bool) -> Log {
-        *SIZES.lock().unwrap() = None;
+        let _anew = Anew::start();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let p = untracked(rt.handle(), plan(storage, only, busy, now, idle, cache));
         let mut log = Log { skipped: p.skipped, ..Default::default() };
@@ -3394,7 +3776,7 @@ mod tests {
 
     /// The trim `plan` makes for `a`'s `.cargo-build`, with a cap two files under its size.
     fn deps_plan(storage: &Path) -> Plan {
-        *SIZES.lock().unwrap() = None;
+        let _anew = Anew::start();
         let (total, _) = du(&storage.join("a/.cargo-build"));
         FAKE_DEPS_CAP.with(|c| c.set(Some(total - 100_000)));
         let p = plan(storage, Some("a"), &|_| false, SystemTime::now(), IDLE, &|_| false);
@@ -3603,7 +3985,7 @@ mod tests {
         // Past TEST_IDLE: the entry goes, and its signed cache is past the build output days too.
         let now = SystemTime::now() + TEST_IDLE + Duration::from_secs(60);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-        *SIZES.lock().unwrap() = None;
+        let _anew = Anew::start();
         let mut p = untracked(rt.handle(), plan(&storage, None, &|_| false, now, IDLE, &|_| false));
         assert_eq!(p.folders.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["scratch/debug-py/py/.pytest_cache"]);
         plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Unknown, &no_git, &mut p);
@@ -4079,6 +4461,301 @@ mod tests {
         assert!(before >= 4096, "a 1-byte file takes a block: {before}");
     }
 
+    fn kept(path: &Path) -> Option<Measured> {
+        SIZES.lock().unwrap().as_ref()?.get(path).copied()
+    }
+
+    /// Makes `path`'s measure, and its folders', `age` old.
+    fn make_old(path: &Path, age: Duration) {
+        for m in SIZES.lock().unwrap().iter_mut().flatten().filter(|(p, _)| p.starts_with(path)).map(|(_, m)| m) {
+            m.at = SystemTime::now() - age;
+        }
+    }
+
+    #[test]
+    fn one_walk_of_a_folder_keeps_its_folders_measures_as_their_own_walks_would() {
+        let storage = temp();
+        clone(&storage.join("a/loft"));
+        file(&storage.join("a/scratch/x/y"));
+        let (total, _) = measure_now(&storage);
+        assert_eq!(total, du(&storage).0);
+        for rel in ["a", "a/loft", "a/loft/target", "a/loft/frontend/node_modules", "a/scratch/x"] {
+            assert_eq!(kept(&storage.join(rel)).map(|m| m.bytes), Some(du(&storage.join(rel)).0), "{rel}");
+        }
+        assert_eq!(kept(&storage.join("a/loft/frontend/node_modules/vite")), None, "deeper than KEEP_LEVELS");
+        assert_eq!(kept(&storage.join("a/loft/frontend/node_modules/vite/index.js")), None, "files aren't kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_kept_from_a_walk_counts_a_hard_link_only_when_all_its_links_are_in_it() {
+        let storage = temp();
+        file(&storage.join("a/deps/x"));
+        fs::create_dir_all(storage.join("a/bin")).unwrap();
+        fs::hard_link(storage.join("a/deps/x"), storage.join("a/bin/x")).unwrap();
+        measure_now(&storage);
+        assert_eq!(kept(&storage.join("a/deps")).unwrap().bytes, du(&storage.join("a/deps")).0);
+        assert_eq!(kept(&storage.join("a")).unwrap().bytes, du(&storage.join("a")).0);
+        assert!(kept(&storage.join("a")).unwrap().bytes > kept(&storage.join("a/deps")).unwrap().bytes + kept(&storage.join("a/bin")).unwrap().bytes, "both links inside a: counted there only");
+    }
+
+    #[test]
+    fn settings_shows_the_last_measure_whatever_its_age_and_only_old_ones_are_measured_again() {
+        let storage = temp();
+        file(&storage.join("a/x"));
+        measure_now(&storage);
+        let before = kept(&storage.join("a")).unwrap();
+        file(&storage.join("a/more/y"));
+
+        // Just measured: shown as is, nothing to measure again.
+        let (n, seen) = shown(|| size(&storage.join("a")));
+        assert_eq!((n, seen.oldest, seen.stale.len()), (before.bytes, Some(before.at), 0));
+
+        // An hour old: still shown at once, and listed to measure again.
+        make_old(&storage, Duration::from_secs(3600));
+        let (n, seen) = shown(|| size(&storage.join("a")));
+        assert_eq!(n, before.bytes);
+        assert_eq!(seen.stale, [storage.join("a")]);
+        assert!(seen.oldest.unwrap().elapsed().unwrap() >= Duration::from_secs(3600));
+
+        // Outside Settings (a sweep, a removal) an old measure is never used.
+        assert!(size(&storage.join("a")) > before.bytes);
+        assert!(kept(&storage.join("a")).unwrap().at.elapsed().unwrap() < SIZE_FOR);
+    }
+
+    #[test]
+    fn a_sweep_measures_anew_what_was_measured_before_it_started() {
+        let storage = temp();
+        file(&storage.join("a/x"));
+        let before = measure_now(&storage).0;
+        file(&storage.join("a/more/y"));
+        assert_eq!(size(&storage.join("a")), kept(&storage.join("a")).unwrap().bytes, "outside a sweep, a minute's reuse");
+        let _anew = Anew::start();
+        assert!(size(&storage) > before, "in a sweep, measured again");
+        assert_eq!(size(&storage), kept(&storage).unwrap().bytes);
+    }
+
+    #[test]
+    fn a_sweep_measures_anew_what_was_measured_in_the_future() {
+        let storage = temp();
+        file(&storage.join("a/x"));
+        let _anew = Anew::start();
+        let ahead = Measured { at: SystemTime::now() + Duration::from_secs(3600), bytes: 1, newest: SystemTime::UNIX_EPOCH };
+        SIZES.lock().unwrap().get_or_insert_default().insert(key(&storage.join("a")), ahead);
+        assert_eq!(size(&storage.join("a")), du(&storage.join("a")).0, "a clock set back, or a crafted file: walked again");
+    }
+
+    #[test]
+    fn shown_ends_when_its_work_panics() {
+        let _ = std::panic::catch_unwind(|| shown(|| panic!("walk failed")));
+        assert!(SHOWN.with_borrow(Option::is_none), "a sweep on this thread measures again");
+    }
+
+    #[test]
+    fn a_removal_takes_its_bytes_off_the_folders_it_was_in_without_walking_them() {
+        let storage = temp();
+        clone(&storage.join("a/loft"));
+        measure_now(&storage);
+        let (ws, target) = (kept(&storage.join("a")).unwrap(), kept(&storage.join("a/loft/target")).unwrap());
+        fs::remove_dir_all(storage.join("a/loft/target")).unwrap();
+        forget(&storage.join("a/loft/target"), target.bytes);
+        assert_eq!(kept(&storage.join("a/loft/target")), None);
+        assert_eq!(kept(&storage.join("a/loft/target/debug")), None, "what was in it goes too");
+        let after = kept(&storage.join("a")).unwrap();
+        assert_eq!((after.bytes, after.at), (ws.bytes - target.bytes, ws.at), "the same measure, less what went");
+        assert_eq!(after.bytes, du(&storage.join("a")).0);
+    }
+
+    #[test]
+    fn sizes_last_across_a_restart_and_a_week_old_one_isnt_saved() {
+        let (storage, data) = (temp(), temp().join("data"));
+        fs::create_dir_all(&data).unwrap();
+        file(&storage.join("a/x"));
+        file(&storage.join("b/x"));
+        measure_now(&storage.join("a"));
+        measure_now(&storage.join("b"));
+        let a = kept(&storage.join("a")).unwrap();
+        make_old(&storage.join("b"), KEEP_FOR);
+        UNSAVED.store(true, Ordering::Relaxed);
+        save_sizes(&data);
+
+        // What a restart reads back.
+        let back = saved_sizes(&data);
+        let a_back = back[&storage.join("a")];
+        assert_eq!(a_back.bytes, a.bytes);
+        assert_eq!(a_back.at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs(), a.at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs());
+        assert!(!back.contains_key(&storage.join("b")));
+        assert!(saved_sizes(&storage).is_empty(), "no file: none");
+    }
+
+    #[test]
+    fn a_walk_that_started_before_a_removal_isnt_kept() {
+        let storage = temp();
+        file(&storage.join("a/loft/target/x"));
+        measure_now(&storage);
+        let (before, removals) = (kept(&storage.join("a")).unwrap(), REMOVALS.load(Ordering::Relaxed));
+        // The walk counted target/; the removal lands before it keeps its measure.
+        let mut walked = vec![];
+        let (n, _) = du_keeping(&storage, &mut walked);
+        let target = kept(&storage.join("a/loft/target")).unwrap().bytes;
+        fs::remove_dir_all(storage.join("a/loft/target")).unwrap();
+        forget(&storage.join("a/loft/target"), target);
+        keep(&storage, removals, Measured { at: SystemTime::now(), bytes: n, newest: SystemTime::now() }, walked);
+        assert_eq!(kept(&storage.join("a/loft/target")), None, "the removed folder doesn't come back");
+        assert_eq!(kept(&storage.join("a")).unwrap().bytes, before.bytes - target);
+
+        // A removal somewhere else doesn't drop a walk of `b`.
+        file(&storage.join("b/x"));
+        let removals = REMOVALS.load(Ordering::Relaxed);
+        let mut walked = vec![];
+        let (n, _) = du_keeping(&storage.join("b"), &mut walked);
+        forget(&storage.join("a/loft"), 0);
+        keep(&storage.join("b"), removals, Measured { at: SystemTime::now(), bytes: n, newest: SystemTime::now() }, walked);
+        assert_eq!(kept(&storage.join("b")).map(|m| m.bytes), Some(n));
+    }
+
+    #[test]
+    fn sizes_are_saved_whole_and_a_save_beside_another_leaves_a_readable_file() {
+        let (storage, data) = (temp(), temp().join("data"));
+        fs::create_dir_all(&data).unwrap();
+        for n in 0..50 {
+            file(&storage.join(format!("w{n}/x")));
+        }
+        measure_now(&storage);
+        std::thread::scope(|t| {
+            for _ in 0..8 {
+                t.spawn(|| {
+                    UNSAVED.store(true, Ordering::Relaxed);
+                    save_sizes(&data);
+                });
+            }
+        });
+        assert!(saved_sizes(&data).contains_key(&storage.join("w49")));
+        assert!(!data.join(format!("{SIZES_FILE}.tmp")).exists(), "renamed, not left beside it");
+        // Never written in place: a reader sees the old file or the new one, whole.
+        #[cfg(unix)]
+        {
+            let inode = || fs::metadata(data.join(SIZES_FILE)).unwrap().ino();
+            let before = inode();
+            UNSAVED.store(true, Ordering::Relaxed);
+            save_sizes(&data);
+            assert_ne!(inode(), before, "a new file renamed over the old one");
+        }
+    }
+
+    #[test]
+    fn the_saved_sizes_are_read_even_when_a_size_was_measured_first() {
+        let (storage, data) = (temp(), temp().join("data"));
+        fs::create_dir_all(&data).unwrap();
+        file(&storage.join("saved/x"));
+        file(&storage.join("new/x"));
+        let m = Measured { at: SystemTime::now(), bytes: 42, newest: SystemTime::now() };
+        let saved = HashMap::from([(storage.join("saved").to_string_lossy().into_owned(), (m.at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs(), 42u64, 0u64))]);
+        fs::write(data.join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
+        // As at a restart: something measures before Settings reads the file.
+        LOADED.store(false, Ordering::Relaxed);
+        let new = size(&storage.join("new"));
+        load_sizes(&data);
+        assert_eq!(kept(&storage.join("saved")).map(|m| m.bytes), Some(42));
+        assert_eq!(kept(&storage.join("new")).map(|m| m.bytes), Some(new), "what was measured since stays");
+    }
+
+    #[test]
+    fn saved_sizes_read_after_a_removal_leave_it_out() {
+        let (storage, data) = (temp(), temp().join("data"));
+        fs::create_dir_all(&data).unwrap();
+        file(&storage.join("a/target/x"));
+        file(&storage.join("a/old/x"));
+        let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        let row = |rel: &str, bytes: u64| (storage.join(rel).to_string_lossy().into_owned(), (secs, bytes, 0u64));
+        let saved = HashMap::from([row("a", 1000), row("a/target", 600), row("a/old", 300), row("a/gone", 50)]);
+        fs::write(data.join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
+        // Before Settings reads the file: a clean removes target/, and a/gone went while Loft was stopped.
+        fs::remove_dir_all(storage.join("a/target")).unwrap();
+        forget(&storage.join("a/target"), 600);
+        LOADED.store(false, Ordering::Relaxed);
+        load_sizes(&data);
+        assert_eq!(kept(&storage.join("a/target")), None, "removed: not read back");
+        assert_eq!(kept(&storage.join("a/gone")), None, "gone: not read");
+        assert_eq!(kept(&storage.join("a")).map(|m| m.bytes), Some(400), "the folder reads without what was removed");
+        assert_eq!(kept(&storage.join("a/old")).map(|m| m.bytes), Some(300));
+    }
+
+    #[test]
+    fn saved_sizes_leave_out_a_row_from_the_future_or_past_what_a_time_holds() {
+        let data = temp();
+        let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        let saved = HashMap::from([("/now", (secs, 1u64, 0u64)), ("/ahead", (secs + 3600, 1, 0)), ("/huge", (u64::MAX, 1, 0)), ("/huge-newest", (secs, 1, u64::MAX)), ("/past-a-date", (secs, 1, 10u64.pow(13))), ("/last-utc-second", (secs, 1, 8_210_266_876_799)), ("/past-windows", (secs, 1, 10u64.pow(12)))]);
+        fs::write(data.join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
+        let read = saved_sizes(&data);
+        assert_eq!(read.keys().collect::<Vec<_>>(), [Path::new("/now")], "no panic, and only the row measured by now");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_of_an_unknown_agent_keeps_no_measure_of_its_folder() {
+        let st = crate::tasks::tests::state();
+        fs::create_dir_all(&st.cfg.storage_dir).unwrap();
+        assert!(preview_of(&st, Some("nobody-here")).await.is_empty());
+        let missing = key(&st.cfg.storage_dir.join("nobody-here"));
+        assert!(SIZES.lock().unwrap().as_ref().is_none_or(|s| !s.keys().any(|p| p.starts_with(&missing))), "no row for a folder that isn't there");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_of_an_agent_spelled_in_another_case_lists_and_measures_nothing() {
+        let st = crate::tasks::tests::state();
+        let (a, ws) = workspace_with_everything(&st, "Other Case");
+        let other = a.id.to_uppercase();
+        assert_ne!(other, a.id, "the id has a letter");
+        assert!(preview_of(&st, Some(&other)).await.is_empty());
+        let spelled = ws.parent().unwrap().join(&other);
+        assert!(SIZES.lock().unwrap().as_ref().is_none_or(|s| !s.keys().any(|p| p.starts_with(&spelled))), "no row under that spelling");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_still_lists_with_a_saved_newest_change_past_what_a_date_holds() {
+        let st = crate::tasks::tests::state();
+        let (a, ws) = workspace_with_everything(&st, "Far Future");
+        let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        let row = |p: PathBuf| (p.to_string_lossy().into_owned(), (secs, 1u64, 10u64.pow(13)));
+        let saved = HashMap::from([row(ws.clone()), row(ws.join("notes")), row(ws.join("dev.log"))]);
+        fs::write(st.settings.dir().join(SIZES_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
+        LOADED.store(false, Ordering::Relaxed);
+        let items = preview_of(&st, Some(&a.id)).await;
+        assert!(items.iter().any(|i| i.name == "notes") && items.iter().any(|i| i.name == "dev.log"), "{items:?}");
+    }
+
+    #[test]
+    fn a_walker_that_panics_fails_the_whole_walk() {
+        let n: Vec<u32> = (0..20).collect();
+        let r = std::panic::catch_unwind(|| in_parallel(&n, |&x| if x == 13 { panic!("unreadable") } else { x }));
+        assert!(r.is_err(), "no measure without that walker's share");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_through_a_symlinked_folder_is_the_same_measure_and_a_symlink_itself_isnt_followed() {
+        let storage = temp();
+        file(&storage.join("real/a/x"));
+        std::os::unix::fs::symlink(storage.join("real"), storage.join("link")).unwrap();
+        measure_now(&storage.join("real/a"));
+        assert_eq!(key(&storage.join("link/a")), storage.join("real/a"));
+        assert!(kept(&key(&storage.join("link/a"))).is_some());
+        assert_eq!(key(&storage.join("link")), storage.join("link"), "the link itself, not its target");
+    }
+
+    #[test]
+    fn a_measure_from_the_future_is_old() {
+        let later = SystemTime::now() + Duration::from_secs(3600);
+        assert_eq!(super::age(&Measured { at: later, bytes: 0, newest: later }), Duration::MAX);
+    }
+
+    #[test]
+    fn in_parallel_answers_in_order() {
+        let n: Vec<u32> = (0..100).collect();
+        assert_eq!(in_parallel(&n, |x| x * 2), n.iter().map(|x| x * 2).collect::<Vec<_>>());
+        assert!(in_parallel(&[] as &[u32], |x| *x).is_empty());
+    }
+
     #[test]
     fn with_cargo_build_a_fresh_clone_s_duplicate_cargo_output_goes_and_its_binary_stays() {
         let storage = temp();
@@ -4439,6 +5116,20 @@ mod tests {
         assert_eq!((l.removed, l.skipped.len()), (0, 1), "{l:?}");
         assert_eq!(l.skipped[0].reason, "kept: 1 commit not pushed (main)");
         assert!(loft.join("new.txt").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preview_for_an_agent_that_is_a_path_walks_nothing() {
+        let st = crate::tasks::tests::state();
+        pushed_workspace(&st);
+        let outside = temp();
+        file(&outside.join("secret-client-name/x"));
+        for agent in [outside.to_str().unwrap(), "..", "a/../.."] {
+            assert!(preview_of(&st, Some(agent)).await.is_empty(), "{agent}");
+        }
+        assert_eq!(kept(&outside), None, "not measured");
+        assert_eq!(kept(&outside.join("secret-client-name")), None);
+        assert_eq!(kept(st.cfg.storage_dir.canonical().unwrap().parent().unwrap()), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

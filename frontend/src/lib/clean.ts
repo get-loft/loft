@@ -1,5 +1,6 @@
-import type { CleanItem, CleanLog, GitCheck, WorkspaceSizes } from "./api";
+import type { CleanItem, CleanLog, GitCheck, MeasuredSizes, WorkspaceSizes } from "./api";
 import { fmtBytes } from "./format.ts";
+import { relTime } from "./time.ts";
 
 /** Clean: a main clone itself (labelled, opens, at the top) can't be ticked, nor can a blocked item; folders inside one can. */
 export function canTick(i: CleanItem, depth: number): boolean {
@@ -133,6 +134,22 @@ export function cleanProgress(measuring: boolean, workspaces: number | null, git
   if (measuring) return workspaces === null ? "Measuring workspaces…" : `Measuring ${workspaces} workspace${workspaces === 1 ? "" : "s"}…`;
   if (!git || git.done >= git.total) return "";
   return `Checking git on ${Math.min(git.done + 1, git.total)} of ${git.total} clone${git.total === 1 ? "" : "s"}`;
+}
+
+/** How old the sizes shown are, e.g. "Sizes measured 5m ago · measuring again…". */
+export function sizesAge(m: MeasuredSizes | null): string {
+  if (!m) return "";
+  return `Sizes measured ${relTime(m.measured_at ?? new Date())}${m.measuring ? " · measuring again…" : ""}`;
+}
+
+/** `items` with the sizes and last changes of `fresh`, by path: the rows, their ticks and checks stay. Display only:
+ * the server measures each ticked item again before it removes it, whatever the table showed. */
+export function withSizes(items: CleanItem[], fresh: CleanItem[]): CleanItem[] {
+  const by = new Map(fresh.map((i) => [i.path, i]));
+  return items.map((i) => {
+    const f = by.get(i.path);
+    return f ? { ...i, bytes: f.bytes, changed: f.changed } : i;
+  });
 }
 
 /** Runs `fn` over `xs`, at most `limit` at a time; `onDone(n)` after each finishes. `fn` must not throw. */
