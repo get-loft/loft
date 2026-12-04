@@ -180,7 +180,7 @@ function Overview({ r, github }: { r: Repo; github: ReturnType<typeof useGithubI
       <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         <div className="space-y-6">
           <Panel index={next()} title="Deliveries">
-            <Body loading={!mine && !deliveries.failed} failed={deliveries.failed && `Couldn't read the Deliveries: ${deliveries.failed}`} onRetry={deliveries.retry} empty={mine?.length === 0 && "No Delivery is running."}>
+            <Body busy="Loading the Deliveries" loading={!mine && !deliveries.failed} failed={deliveries.failed && `Couldn't read the Deliveries: ${deliveries.failed}`} onRetry={deliveries.retry} empty={mine?.length === 0 && "No Delivery is running."}>
               {mine?.map((p) => {
                 const row = (
                   <>
@@ -207,7 +207,7 @@ function Overview({ r, github }: { r: Repo; github: ReturnType<typeof useGithubI
             {!r.github ? (
               <Empty>This project isn't on GitHub.</Empty>
             ) : (
-              <Body loading={!gh && !ghFailed} failed={ghFailed && `Couldn't read GitHub: ${ghFailed}`} onRetry={retryGithub} empty={gh?.pulls.length === 0 && "No open pull requests."}>
+              <Body busy="Loading the pull requests" loading={!gh && !ghFailed} failed={ghFailed && `Couldn't read GitHub: ${ghFailed}`} onRetry={retryGithub} empty={gh?.pulls.length === 0 && "No open pull requests."}>
                 {gh?.pulls.map((p) => <GithubRow key={p.number} item={p} />)}
               </Body>
             )}
@@ -220,7 +220,7 @@ function Overview({ r, github }: { r: Repo; github: ReturnType<typeof useGithubI
           )}
 
           <Panel index={next()} title="Recent commits">
-            <Body loading={!activity.value && !activity.failed} failed={activity.failed && `Couldn't read the commits: ${activity.failed}`} onRetry={activity.retry} empty={activity.value?.commits.length === 0 && "No commits yet."}>
+            <Body busy="Loading the commits" loading={!activity.value && !activity.failed} failed={activity.failed && `Couldn't read the commits: ${activity.failed}`} onRetry={activity.retry} empty={activity.value?.commits.length === 0 && "No commits yet."}>
               {activity.value?.commits.slice(0, 10).map((c) => <CommitRow key={c.hash} c={c} lit={who ? byContributor(c, who) : null} />)}
             </Body>
           </Panel>
@@ -260,7 +260,7 @@ function Overview({ r, github }: { r: Repo; github: ReturnType<typeof useGithubI
             eyebrow="Contributors · 30d"
             aside={activity.value && activity.value.contributors.length > 0 && <span className="font-mono text-[10.5px] text-fg-3">last · commits</span>}
           >
-            <Body loading={!activity.value && !activity.failed} failed={activity.failed && `Couldn't read the contributors: ${activity.failed}`} onRetry={activity.retry} empty={activity.value?.contributors.length === 0 && "No commits in the last 30 days."}>
+            <Body busy="Loading the contributors" loading={!activity.value && !activity.failed} failed={activity.failed && `Couldn't read the contributors: ${activity.failed}`} onRetry={activity.retry} empty={activity.value?.contributors.length === 0 && "No commits in the last 30 days."}>
               <div onMouseLeave={() => setWho(null)}>
                 {activity.value?.contributors.map((c, n) => (
                   <div
@@ -320,8 +320,8 @@ function Panel({ index, title, count, eyebrow, aside, className, children }: {
   );
 }
 
-/** A panel's rows, or its skeleton while loading, its error with Try again, or its empty line. */
-function Body({ loading, failed, onRetry, empty, children }: { loading: boolean; failed: string | null | false; onRetry: () => void; empty: string | false | undefined; children: React.ReactNode }) {
+/** A panel's rows, or its skeleton while loading (`busy` names it to a screen reader), its error with Try again, or its empty line. */
+function Body({ busy, loading, failed, onRetry, empty, children }: { busy: string; loading: boolean; failed: string | null | false; onRetry: () => void; empty: string | false | undefined; children: React.ReactNode }) {
   if (failed)
     return (
       <div className="flex flex-wrap items-center gap-3 px-5 py-4">
@@ -331,7 +331,7 @@ function Body({ loading, failed, onRetry, empty, children }: { loading: boolean;
     );
   if (loading)
     return (
-      <div className="space-y-2 px-5 py-4" aria-label="Loading">
+      <div className="space-y-2 px-5 py-4" aria-busy="true" aria-label={busy}>
         {[0, 1, 2].map((n) => <div key={n} className="skeleton h-9 rounded-lg" />)}
       </div>
     );
@@ -452,7 +452,7 @@ function ActionsPanel({ index, project, read }: { index: number; project: string
   return (
     <Panel index={index} eyebrow={`Actions minutes${a && a.repo !== null ? ` · ${monthOnly(a.month)}` : ""}`} className="pb-5">
       {read.failed || !a ? (
-        <Body loading={!a && !read.failed} failed={read.failed && `Couldn't read the Actions minutes: ${read.failed}`} onRetry={read.retry} empty={false}>{null}</Body>
+        <Body busy="Loading the Actions minutes" loading={!a && !read.failed} failed={read.failed && `Couldn't read the Actions minutes: ${read.failed}`} onRetry={read.retry} empty={false}>{null}</Body>
       ) : (
         <div className="px-5">{body}</div>
       )}
