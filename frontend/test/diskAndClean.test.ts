@@ -176,18 +176,36 @@ test("while a restart sweeps, the navbar says so with the run indicator and link
   unmount();
 });
 
-test("Settings → Disk opened with ?log=sweep shows the sweep's live log", async () => {
-  dom.reconfigure({ url: "http://localhost/settings?log=sweep" });
+test("Settings → Disk opens the run's live log from ?log=, on load and from a link while it's already open", async () => {
   const asked: unknown[] = [];
   api.workspaces = async () => sizes();
   api.cleanLog = async (sweep?: boolean) => (asked.push(sweep), sweepLog);
   api.agentDevices = async () => ({ devices: [] });
   const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
-  const { div, unmount } = await render(h(DiskSettings, { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, notesMb: 500, onNotesMb() {} }));
-  await flush();
-  dom.reconfigure({ url: "http://localhost/settings" });
+  const { Link } = await vite.ssrLoadModule("/test/withRouter.ts");
+  const props = { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, notesMb: 500, onNotesMb() {} };
+  const heading = () => document.querySelector("[role=dialog] h3, dialog h3")?.textContent;
+  const mount = async (at: string) => {
+    const div = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(div);
+    await act(async () => root.render(h(MemoryRouter as any, { initialEntries: [at] }, h(Link, { to: "/settings?log=sweep" }, "log"), h(DiskSettings, props))));
+    await flush();
+    return { div, unmount: () => act(() => root.unmount()) };
+  };
+
+  // Opened with it.
+  let page = await mount("/settings?log=sweep");
   assert.ok(asked.includes(true), "asked for the sweep's log");
-  // The log opens in a dialog on the page, live.
-  assert.equal(document.querySelector("dialog h3, [role=dialog] h3")?.textContent, "Sweep before update");
-  unmount();
+  assert.equal(heading(), "Sweep before update");
+  page.unmount();
+
+  // Already on Settings: the link opens it too.
+  asked.length = 0;
+  page = await mount("/settings");
+  assert.equal(heading(), undefined);
+  await act(async () => (page.div.querySelector("a[href='/settings?log=sweep']") as HTMLElement).click());
+  await flush();
+  assert.ok(asked.includes(true), "the link asked for the sweep's log");
+  assert.equal(heading(), "Sweep before update");
+  page.unmount();
 });
