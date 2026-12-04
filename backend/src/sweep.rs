@@ -859,12 +859,7 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
         let projects = projects(&st);
         // #n open, or not known to be shut, in any other project of the agent. Asked only for a folder about to skip
         // its git check.
-        let open_elsewhere = |id: &str, n: u64| {
-            projects.get(id).into_iter().flatten().skip(1).any(|project| match rt.block_on(crate::repos::github_repo(&st, project)) {
-                Ok(repo) => !matches!(rt.block_on(ticket(&st, &repo, n)), Ticket::Closed | Ticket::Merged | Ticket::Unknown),
-                Err(_) => true,
-            })
-        };
+        let open_elsewhere = |id: &str, n: u64| rt.block_on(open_elsewhere(&st, id, n));
         plan_scratch(storage, only.as_deref(), &busy, SystemTime::now(), clone_idle, &tickets, &open_elsewhere, &git, &mut p);
         plan_clones(storage, only.as_deref(), &busy, SystemTime::now(), clone_idle, &mut p);
         let clone_git = |id: &str, rel: &str| rt.block_on(crate::git_check::for_sweep(storage, id, rel, projects.get(id).map(Vec::as_slice).unwrap_or_default()));
@@ -1153,6 +1148,21 @@ async fn ticket(state: &AppState, repo: &str, n: u64) -> Ticket {
     }
 }
 
+/// Whether `#n` is open, or not known to be shut, in any project of `agent` but its main one. Asked only for a closed
+/// ticket's `scratch/<n>` about to skip its git check.
+async fn open_elsewhere(state: &AppState, agent: &str, n: u64) -> bool {
+    for project in projects(state).remove(agent).unwrap_or_default().iter().skip(1) {
+        let open = match crate::repos::github_repo(state, project).await {
+            Ok(repo) => !matches!(ticket(state, &repo, n).await, Ticket::Closed | Ticket::Merged | Ticket::Unknown),
+            Err(_) => true,
+        };
+        if open {
+            return true;
+        }
+    }
+    false
+}
+
 /// The GitHub repo of an agent's main project.
 async fn main_repo(state: &AppState, agent: &str) -> Option<String> {
     let project = projects(state).remove(agent)?.into_iter().next()?;
@@ -1161,7 +1171,7 @@ async fn main_repo(state: &AppState, agent: &str) -> Option<String> {
 
 /// `items` with each `scratch/<n>` row saying what GitHub says about `#n`: ticked once it is closed or merged, or
 /// when GitHub doesn't know the number (it goes after 7 days), unticked while it is open. One its git check locked
-/// stays locked, saying when the sweep takes it once `#n` is closed.
+/// stays locked, saying what the sweep will do with it once `#n` is closed: the same checks as [`plan_scratch`].
 async fn ticketed(state: &AppState, mut items: Vec<Item>) -> Vec<Item> {
     let mut repos: HashMap<String, Option<String>> = HashMap::new();
     for i in items.iter_mut() {
@@ -1179,7 +1189,15 @@ async fn ticketed(state: &AppState, mut items: Vec<Item>) -> Vec<Item> {
         };
         if !i.blocked.is_empty() {
             if t.done() {
-                i.blocked = format!("{} · #{n} closed: the daily sweep removes it once untouched for {}", i.blocked, days(clone_idle(&state.settings.get())));
+                let path = i.path.clone();
+                let why = if tokio::task::spawn_blocking(move || worktree_outside(&path)).await.unwrap_or(true) {
+                    "a repo in it has a worktree outside: the sweep keeps it".to_string()
+                } else if open_elsewhere(state, &i.agent, n).await {
+                    format!("#{n} may be open in another project: the sweep keeps it")
+                } else {
+                    format!("#{n} closed: the daily sweep removes it once untouched for {}", days(clone_idle(&state.settings.get())))
+                };
+                i.blocked = format!("{} · {why}", i.blocked);
             }
             continue;
         }
@@ -1213,7 +1231,7 @@ fn is_test_output(path: &Path) -> bool {
 /// Whether `path` is or holds, at any depth, a `.git`: a clone, which only Clean's git check may clear. Symlinks
 /// aren't followed.
 fn holds_git(path: &Path) -> bool {
-    if path.file_name().is_some_and(|n| n == ".git") || path.join(".git").symlink_metadata().is_ok() {
+    if path.file_name().is_some_and(|n| n == ".git") || path.join(".git").symlink_metadata().is_ok() || crate::git_check::is_bare(path) {
         return true;
     }
     std::fs::read_dir(path).into_iter().flatten().flatten().any(|e| e.file_type().is_ok_and(|t| t.is_dir()) && holds_git(&e.path()))
@@ -1224,7 +1242,8 @@ fn holds_git(path: &Path) -> bool {
 fn worktree_outside(entry: &Path) -> bool {
     let Ok(entry) = entry.canonical() else { return true };
     fn walk(dir: &Path, entry: &Path) -> bool {
-        let git = dir.join(".git");
+        let bare = crate::git_check::is_bare(dir);
+        let git = if bare { dir.to_path_buf() } else { dir.join(".git") };
         if real_dir(&git) {
             for wt in std::fs::read_dir(git.join("worktrees")).into_iter().flatten() {
                 let Ok(wt) = wt else { return true };
@@ -1234,7 +1253,7 @@ fn worktree_outside(entry: &Path) -> bool {
                 }
             }
         }
-        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.file_name() != ".git" && real_dir(&e.path()) && walk(&e.path(), entry))
+        !bare && std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.file_name() != ".git" && real_dir(&e.path()) && walk(&e.path(), entry))
     }
     walk(&entry, &entry)
 }
@@ -4517,7 +4536,7 @@ mod tests {
         std::os::unix::fs::symlink(s.join("linked/real/.git"), s.join("linked/repo/.git")).unwrap();
         let kept = vec![
             ("dirty", "projects/demo: Uncommitted changes (1 file)".to_string()),
-            ("inside", "repo: 1 commit not pushed (main) · repo: Remote origin is inside agent storage: it can go too".into()),
+            ("inside", "repo: 1 commit not pushed (main) · repo: Remote origin is inside agent storage: it can go too · origin.git: Can't check: a bare repo: its branches aren't checked".into()),
             ("local", "repo: 1 commit not pushed (main)".into()),
             ("stashed", "repo: Stashed changes".into()),
             ("self", "self: 1 commit not pushed (main)".into()),
@@ -4646,6 +4665,67 @@ mod tests {
         assert!(!closed.ticked && closed.blocked.ends_with(" · #414 closed: the daily sweep removes it once untouched for 7 days"), "{:?}", closed.blocked);
         let open = row("scratch/413");
         assert!(!open.ticked && !open.blocked.contains("daily sweep"), "{:?}", open.blocked);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_says_when_the_sweep_keeps_a_closed_ticket_s_locked_scratch() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, fake) = scratch_agent(&st, "Keeper");
+        // A second project, where #414 is open.
+        let hosted = st.settings.boot().projects_dir.join("hosted");
+        fs::create_dir_all(&hosted).unwrap();
+        git(&hosted, &["init", "-q"]);
+        git(&hosted, &["remote", "add", "origin", "git@github.com:octo/hosted.git"]);
+        fake.route("GET", "/repos/octo/hosted/issues/412", 404, serde_json::json!({ "message": "Not Found" }));
+        fake.route("GET", "/repos/octo/hosted/issues/414", 200, serde_json::json!({ "state": "open" }));
+        st.db.update_agent(&a.id, |a| a.projects = vec!["loft".into(), "hosted".into()]).unwrap();
+        for n in [412, 414] {
+            benchmark_scratch(&ws, n);
+        }
+        let outside = ws.join("wt-out");
+        git(&ws.join("scratch/412/local"), &["worktree", "add", "-q", "-b", "feature", outside.to_str().unwrap()]);
+        let items = preview_of(&st, Some(&a.id)).await;
+        let row = |rel: &str| items.iter().find(|i| i.rel == rel).unwrap().blocked.clone();
+        assert!(row("scratch/412").ends_with(" · a repo in it has a worktree outside: the sweep keeps it"), "{}", row("scratch/412"));
+        assert!(row("scratch/414").ends_with(" · #414 may be open in another project: the sweep keeps it"), "{}", row("scratch/414"));
+    }
+
+    /// `scratch/<n>/seed.git`, a bare repo with a commit not on any remote.
+    fn bare_scratch(ws: &Path, n: u64) -> PathBuf {
+        let seed = ws.join(format!("scratch/{n}/seed.git"));
+        git(&seed, &["init", "-q", "--bare", "-b", "main"]);
+        let from = ws.join(format!("pra-{n}"));
+        git(&from, &["init", "-q", "-b", "main"]);
+        for kv in [["user.name", "T"], ["user.email", "t@example.com"]] {
+            git(&from, &["config", kv[0], kv[1]]);
+        }
+        commit_in(&from, "a.txt");
+        git(&from, &["push", "-q", seed.to_str().unwrap(), "main"]);
+        seed
+    }
+
+    #[test]
+    fn a_closed_ticket_s_scratch_with_a_bare_repo_gets_the_git_check_and_its_outside_worktrees_keep_it() {
+        let storage = temp();
+        let ws = storage.join("a");
+        let seed = bare_scratch(&ws, 330);
+        let check = git_of(&storage);
+        let at = |now: SystemTime| {
+            let mut p = Plan::default();
+            plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Closed, &no_elsewhere, &check, &mut p);
+            p
+        };
+        let reason = |p: &Plan| p.skipped.iter().find(|k| k.rel == "scratch/330").map(|k| k.reason.clone()).unwrap_or_default();
+        // Two days on: not on the 1-day rule, as for a clone its git check locks.
+        let p = at(SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60));
+        assert!(p.folders.is_empty(), "{:?}", p.folders);
+        assert!(reason(&p).starts_with("kept: seed.git: Can't check: a bare repo") && reason(&p).ends_with(" · #330 closed: goes when untouched for 7 days"), "{}", reason(&p));
+        // The clone days on: it goes.
+        assert_eq!(planned(&at(SystemTime::now() + WEEK_AND_A_DAY)), ["scratch/330"]);
+        // A worktree of it outside the folder keeps it.
+        git(&seed, &["worktree", "add", "-q", "-b", "feature", ws.join("wt-out").to_str().unwrap()]);
+        let p = at(SystemTime::now() + WEEK_AND_A_DAY);
+        assert!(p.folders.is_empty() && reason(&p).ends_with(" · a repo in it has a worktree outside"), "{}", reason(&p));
     }
 
     #[test]
