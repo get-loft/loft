@@ -1251,7 +1251,7 @@ fn worktree_outside(entry: &Path) -> bool {
             for wt in std::fs::read_dir(git.join("worktrees")).into_iter().flatten() {
                 let Ok(wt) = wt else { return true };
                 let Ok(Some(to)) = crate::git_check::read_small(&wt.path().join("gitdir")) else { return true };
-                if !wt.path().join(to.trim()).canonical().is_ok_and(|t| t.starts_with(entry)) {
+                if !wt.path().join(to.trim()).canonical().is_ok_and(|t| t.starts_with(entry)) || worktree_config_outside(&wt.path(), entry) {
                     return true;
                 }
             }
@@ -1266,11 +1266,33 @@ fn worktree_outside(entry: &Path) -> bool {
 /// --separate-git-dir`) is named only by its work tree's `.git` file, which may be anywhere: it counts as outside.
 /// A `.git` folder naming none serves its own folder. A config it can't read (a FIFO, too big) counts as outside.
 fn work_tree_outside(dir: &Path, entry: &Path, bare_looking: bool) -> bool {
+    if worktree_config_outside(dir, entry) {
+        return true;
+    }
     let text = match crate::git_check::read_small(&dir.join("config")) {
         Ok(Some(text)) => text,
         Ok(None) => return bare_looking,
         Err(_) => return true,
     };
+    match core_of(&text) {
+        (_, Some(t)) => !dir.join(t).canonical().is_ok_and(|t| t.starts_with(entry)),
+        (bare, None) => bare_looking && !bare,
+    }
+}
+
+/// Whether git folder `dir` (a repo's, or a linked worktree's under `worktrees/`) sets in its `config.worktree`, git's
+/// config per worktree (`extensions.worktreeConfig`), a `core.worktree` that isn't inside `entry`. One it can't read
+/// counts as outside.
+fn worktree_config_outside(dir: &Path, entry: &Path) -> bool {
+    match crate::git_check::read_small(&dir.join("config.worktree")) {
+        Ok(None) => false,
+        Ok(Some(text)) => core_of(&text).1.is_some_and(|t| !dir.join(t).canonical().is_ok_and(|t| t.starts_with(entry))),
+        Err(_) => true,
+    }
+}
+
+/// A git config's `core.bare` and `core.worktree`, as far as a plain read finds them (includes aren't followed).
+fn core_of(text: &str) -> (bool, Option<String>) {
     let (mut core, mut bare, mut tree) = (false, false, None);
     for mut l in text.lines().map(str::trim) {
         // A key may follow its section on the same line: `[core] worktree = x`.
@@ -1288,10 +1310,7 @@ fn work_tree_outside(dir: &Path, entry: &Path, bare_looking: bool) -> bool {
             }
         }
     }
-    match tree {
-        Some(t) => !dir.join(t).canonical().is_ok_and(|t| t.starts_with(entry)),
-        None => bare_looking && !bare,
-    }
+    (bare, tree)
 }
 
 /// When `path` last changed: its newest file's mtime or ctime, whichever is later. A copy that kept old mtimes
@@ -1565,7 +1584,7 @@ pub(crate) fn main_clones(ws: &Path, projects: &[String]) -> HashMap<String, Str
     let last = |p: &str| p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default().to_string();
     let mut found: Vec<(String, String)> = vec![];
     for (name, dir) in subdirs(ws) {
-        let Ok(config) = std::fs::read_to_string(dir.join(".git/config")) else { continue };
+        let Ok(Some(config)) = crate::git_check::read_small(&dir.join(".git/config")) else { continue };
         let urls = config.lines().filter_map(|l| l.trim().strip_prefix("url")?.trim().strip_prefix('=').map(str::trim));
         let repos: Vec<String> = urls.map(|u| last(u.trim_end_matches(['/', '\\']).trim_end_matches(".git")).rsplit(':').next().unwrap_or_default().to_string()).collect();
         if let Some(p) = projects.iter().find(|p| repos.contains(&last(p))) {
@@ -4866,6 +4885,65 @@ mod tests {
             let p = plan_now(&storage);
             assert!(p.folders.is_empty() && reason(&p).ends_with(" · a repo in it has a worktree outside"), "{f}: {:?}", p.skipped);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_ticket_s_scratch_keeps_a_clone_whose_config_worktree_sets_its_work_tree_outside() {
+        let storage = temp();
+        let ws = storage.join("a");
+        let s = benchmark_scratch(&ws, 337);
+        let local = s.join("local");
+        let (now, check) = (SystemTime::now() + WEEK_AND_A_DAY, git_of(&storage));
+        let at = || {
+            let mut p = Plan::default();
+            plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Closed, &no_elsewhere, &check, &mut p);
+            p
+        };
+        let reason = |p: &Plan| p.skipped.iter().find(|k| k.rel == "scratch/337").map(|k| k.reason.clone()).unwrap_or_default();
+        let kept = |p: &Plan| p.folders.is_empty() && reason(p).ends_with(" · a repo in it has a worktree outside");
+        let tree = ws.join("tree-337");
+        fs::create_dir_all(&tree).unwrap();
+        // Per-worktree config on, with a linked worktree inside the entry: it goes after the clone days, as before.
+        git(&local, &["config", "extensions.worktreeConfig", "true"]);
+        git(&local, &["worktree", "add", "-q", "-b", "inside", s.join("wt").to_str().unwrap()]);
+        git(&s.join("wt"), &["config", "--worktree", "core.sparseCheckout", "false"]);
+        assert_eq!(planned(&at()), ["scratch/337"]);
+        // The linked worktree's config.worktree sets a work tree outside: kept.
+        git(&s.join("wt"), &["config", "--worktree", "core.worktree", tree.to_str().unwrap()]);
+        assert!(local.join(".git/worktrees/wt/config.worktree").exists());
+        let p = at();
+        assert!(kept(&p), "{:?}", p.skipped);
+        git(&s.join("wt"), &["config", "--worktree", "--unset", "core.worktree"]);
+        assert_eq!(planned(&at()), ["scratch/337"]);
+        // The clone's own config.worktree does: kept.
+        git(&local, &["config", "--worktree", "core.worktree", tree.to_str().unwrap()]);
+        assert!(local.join(".git/config.worktree").exists() && !fs::read_to_string(local.join(".git/config")).unwrap().contains("tree-337"));
+        let p = at();
+        assert!(kept(&p), "{:?}", p.skipped);
+        // A FIFO for it: read as outside, without hanging.
+        fs::remove_file(local.join(".git/config.worktree")).unwrap();
+        assert!(crate::sys::command("mkfifo").arg(local.join(".git/config.worktree")).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let entry = s.clone();
+        std::thread::spawn(move || tx.send(worktree_outside(&entry)));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(30)), Ok(true), "the sweep stalled");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_for_a_top_level_clone_s_config_stalls_neither_clean_nor_the_sweep() {
+        let storage = temp();
+        let ws = storage.join("a");
+        git(&ws.join("loft"), &["init", "-q"]);
+        git(&ws.join("loft"), &["remote", "add", "origin", "https://github.com/o/loft.git"]);
+        assert_eq!(main_clones(&ws, &["o/loft".into()]).get("loft").map(String::as_str), Some("o/loft"));
+        fs::remove_file(ws.join("loft/.git/config")).unwrap();
+        assert!(crate::sys::command("mkfifo").arg(ws.join("loft/.git/config")).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(listing(&storage, None, &|_| vec!["o/loft".into()], &|_| false).len()));
+        assert!(rx.recv_timeout(Duration::from_secs(30)).is_ok(), "Clean's list stalled");
+        assert!(main_clones(&ws, &["o/loft".into()]).is_empty());
     }
 
     #[test]
