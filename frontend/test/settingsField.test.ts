@@ -77,6 +77,18 @@ test("the popover closes when focus leaves it", () => {
   assert.equal(b.getAttribute("aria-expanded"), "false");
 });
 
+test("a press on the popover's text keeps it open; focus leaving the popover closes it", () => {
+  const host = render();
+  const b = host.querySelector("button")!;
+  click(b);
+  const pop = document.getElementById(b.getAttribute("aria-controls")!)!;
+  // A press on the text moves focus from the (?) to the popover.
+  act(() => void b.dispatchEvent(new dom.window.FocusEvent("focusout", { bubbles: true, relatedTarget: pop })));
+  assert.equal(b.getAttribute("aria-expanded"), "true");
+  act(() => void pop.dispatchEvent(new dom.window.FocusEvent("focusout", { bubbles: true, relatedTarget: host.querySelector("input") })));
+  assert.equal(b.getAttribute("aria-expanded"), "false");
+});
+
 test("On this page highlights the last card passed, the last one at the bottom, or the one just clicked", () => {
   const ids = ["general", "backups", "push", "claude"];
   const tops = { general: -900, backups: -300, push: 400, claude: 900 };

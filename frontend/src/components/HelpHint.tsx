@@ -40,7 +40,8 @@ export function HelpHint({ label, children }: { label: string; children: ReactNo
     };
   }, [open]);
   return (
-    <span ref={root} onBlur={(e) => !root.current?.contains(e.relatedTarget as Node | null) && setOpen(false)}>
+    // The popover is outside this span (portalled) but still a React child, so its focusout comes here too.
+    <span ref={root} onBlur={(e) => ![root.current, pop.current].some((el) => el?.contains(e.relatedTarget as Node | null)) && setOpen(false)}>
       <button
         ref={button}
         type="button"
@@ -56,7 +57,9 @@ export function HelpHint({ label, children }: { label: string; children: ReactNo
         <span
           ref={pop}
           id={popover}
-          className="fixed z-[100] w-max max-w-[min(24rem,calc(100vw-16px))] rounded-xl border border-line-strong bg-ink-850 px-3 py-2 text-[12px] font-normal normal-case leading-relaxed tracking-normal text-fg-2 shadow-xl"
+          // Focusable, so a press on its text moves focus into it rather than to the body, which would close it.
+          tabIndex={-1}
+          className="fixed z-[100] w-max outline-none max-w-[min(24rem,calc(100vw-16px))] rounded-xl border border-line-strong bg-ink-850 px-3 py-2 text-[12px] font-normal normal-case leading-relaxed tracking-normal text-fg-2 shadow-xl"
           style={pos ?? { left: 0, top: 0, visibility: "hidden" }}
         >
           {children}
