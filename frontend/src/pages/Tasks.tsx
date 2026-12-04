@@ -145,10 +145,15 @@ export default function TasksPage() {
       <div className="flex items-center justify-between gap-3">
         <div>
           <div className="eyebrow">Loft issues</div>
-          <div className="mt-1 font-mono text-[11px] text-fg-3">
-            {unread > 0 && <span className="text-warn">{unread} need you · </span>}
-            {(tasks ?? []).filter((t) => !["done", "cancelled"].includes(t.status)).length} open
-          </div>
+          {/* No count until the issues load: a skeleton bar while they do, nothing when they failed. */}
+          {tasks ? (
+            <div className="mt-1 font-mono text-[11px] text-fg-3">
+              {unread > 0 && <span className="text-warn">{unread} need you · </span>}
+              {tasks.filter((t) => !["done", "cancelled"].includes(t.status)).length} open
+            </div>
+          ) : (
+            !tasksFailed && <div className="skeleton mt-1.5 h-3 w-16 rounded-md" aria-label="Loading the count" />
+          )}
         </div>
         <div className="flex items-center gap-2">
           <button className="btn-ghost size-8 justify-center p-0" onClick={sync} aria-label="Refresh from GitHub" title="Refresh from GitHub">
@@ -406,7 +411,7 @@ function BoardWaiting({ failed }: { failed: string | null }) {
     <div className="grid h-full grid-cols-5 gap-3 overflow-hidden px-4 pb-4 pt-3 max-xl:grid-cols-2 max-md:flex max-md:flex-col" aria-busy="true" aria-label="Loading the issues">
       {[3, 2, 2, 1, 2].map((cards, col) => (
         <section key={col} className={cx("flex min-w-[240px] flex-col gap-2 rounded-2xl border border-line bg-ink-900/60 p-2", col > 1 && "max-xl:hidden")}>
-          <div className="skeleton mx-1 my-1 h-3 w-20 rounded" />
+          <div className="skeleton mx-1 my-1 h-3 w-20 rounded-md" />
           {Array.from({ length: cards }, (_, n) => (
             <div key={n} className="panel space-y-2 p-3">
               <div className="skeleton h-4 w-5/6 rounded-md" />

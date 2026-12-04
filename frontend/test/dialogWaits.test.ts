@@ -199,8 +199,12 @@ test("the Issues page shows skeleton cards while the issues load, the error with
   assert.ok(busy, "a busy board");
   assert.ok(busy!.querySelectorAll(".skeleton").length > 5, "skeleton cards");
   assert.doesNotMatch(div.textContent!, /Loading…/);
+  assert.doesNotMatch(div.textContent!, /\d+ open/, "no count while loading");
+  assert.ok(div.querySelector('.skeleton[aria-label="Loading the count"]'), "a skeleton bar for the count");
   await req.answer(fail(500, "issues are down"));
   await settle();
+  assert.doesNotMatch(div.textContent!, /\d+ open/, "no count after a failed load");
+  assert.equal(div.querySelectorAll('[aria-label="Loading the count"]').length, 0);
   assert.equal(div.querySelectorAll('[aria-label="Loading the issues"]').length, 0);
   assert.match(div.textContent!, /Couldn't load the issues: issues are down/);
   issues = new Response(JSON.stringify([TASK]));
@@ -208,6 +212,7 @@ test("the Issues page shows skeleton cards while the issues load, the error with
   await settle();
   assert.doesNotMatch(div.textContent!, /Couldn't load the issues/);
   assert.match(div.textContent!, /Dialogs show work/);
+  assert.match(div.textContent!, /1 open/);
   issues = new Response("[]");
   document.body.innerHTML = "";
 });
