@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router";
 import { canEditShared, memberLabel, refreshOrg, useOrg } from "../../lib/org";
 import {
   Bot, Brain, Code2, Copy, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, X,
@@ -307,14 +308,19 @@ function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; group
   );
 }
 
-/** How much disk the agent's workspace takes. */
-function WorkspaceSize({ id }: { id: string }) {
+/** How much disk the agent's workspace takes, and a link to Clean showing only its items. */
+export function WorkspaceSize({ id }: { id: string }) {
   const [bytes, setBytes] = useState<number | null>(null);
   useEffect(() => {
     setBytes(null);
     api.workspaceSize(id).then((r) => setBytes(r.bytes)).catch(() => {});
   }, [id]);
-  return <div className="text-[12.5px] text-fg-3">Workspace {bytes === null ? "…" : fmtBytes(bytes)}</div>;
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+      <span className="text-[12.5px] text-fg-3">Workspace {bytes === null ? "…" : fmtBytes(bytes)}</span>
+      <Link to={`/settings/clean?agent=${encodeURIComponent(id)}`} className="btn shrink-0 text-[12.5px]">Clean workspace</Link>
+    </div>
+  );
 }
 
 export function DangerZone({ agent, onCleared }: { agent: Agent; onCleared: () => void }) {
