@@ -199,12 +199,11 @@ async fn repos_check(storage: &Path, entry: &Path, name: &str, shown: &str) -> G
     GitCheck { state, lines, ignored: vec![] }
 }
 
-/// Whether `dir` is a bare repo (`seed.git`): its own git folder, with `HEAD`, `config`, `objects` and `refs`.
+/// Whether `dir` is a bare repo (`seed.git`), or a git folder kept apart from its work tree: its own git folder, with
+/// `HEAD`, `objects` and `refs` of any kind (symlinks too: shared objects) and maybe no `config`, as git reads it.
+/// Taking a folder wrongly for one only locks it.
 pub fn is_bare(dir: &Path) -> bool {
-    dir.file_name().is_some_and(|n| n != ".git")
-        && dir.join(".git").symlink_metadata().is_err()
-        && ["HEAD", "config"].iter().all(|f| dir.join(f).symlink_metadata().is_ok_and(|m| m.is_file()))
-        && ["objects", "refs"].iter().all(|d| dir.join(d).symlink_metadata().is_ok_and(|m| m.is_dir()))
+    dir.file_name().is_some_and(|n| n != ".git") && dir.join(".git").symlink_metadata().is_err() && ["HEAD", "objects", "refs"].iter().all(|f| dir.join(f).symlink_metadata().is_ok())
 }
 
 /// The repos in `dir`, itself included: each folder in it, at any depth, with a `.git` of any kind (a `.git` folder
