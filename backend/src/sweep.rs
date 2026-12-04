@@ -29,8 +29,9 @@
 //! Agents keep debug and test output in `scratch/<ticket>/` and reports in `notes/`. The sweep removes
 //! `scratch/<n>/` once issue or PR `<n>` of the agent's main project is closed or merged and the folder has been
 //! unchanged for a day; a `scratch/` entry with no number, one for a number GitHub doesn't know, and any when
-//! GitHub can't be reached, goes after `TEST_IDLE` unchanged. A `scratch/` entry that is or holds git repos, at any
-//! depth, gets the git check on each ([`crate::git_check::scratch`]) in Clean's listing, in the sweep's plan and
+//! GitHub can't be reached, goes after `TEST_IDLE` unchanged. A closed ticket's `scratch/<n>/` whose git check locks
+//! it goes on the clone days ([`clone_idle`]) with no git check: it is throwaway output (docs/sweep-rules.md). A
+//! `scratch/` entry that is or holds git repos, at any depth, gets the git check on each ([`crate::git_check::scratch`]) in Clean's listing, in the sweep's plan and
 //! again just before either removes it: it goes only when none has anything uncommitted, unpushed or stashed (a
 //! `git init` with no commit has nothing), and otherwise stays locked with the repo and what it holds. Test output
 //! stray in `notes/` (`.xcresult`, `.logarchive`, `.ips`, `*.log`, `*.txt` over 10 MB) goes after `TEST_IDLE` too;
@@ -170,6 +171,9 @@ pub struct Again {
     /// A `scratch/<n>` entry: it stays while ticket `n` is open, goes a day after it closed, and 7 days after its
     /// last change when GitHub can't say.
     pub ticket: Option<u64>,
+    /// A closed ticket's `scratch/<n>` with git repos in it: it goes after the clone days, with no git check, and
+    /// only while the ticket is still closed.
+    pub closed_clones: Option<Duration>,
 }
 
 /// A walk, now, of when a folder last changed.
@@ -852,9 +856,17 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
             let repo = repos.borrow_mut().entry(id.to_string()).or_insert_with(|| rt.block_on(main_repo(&st, id))).clone();
             repo.map_or(Ticket::Unknown, |r| rt.block_on(ticket(&st, &r, n)))
         };
-        plan_scratch(storage, only.as_deref(), &busy, SystemTime::now(), &tickets, &git, &mut p);
-        plan_clones(storage, only.as_deref(), &busy, SystemTime::now(), clone_idle, &mut p);
         let projects = projects(&st);
+        // #n open, or not known to be shut, in any other project of the agent. Asked only for a folder about to skip
+        // its git check.
+        let open_elsewhere = |id: &str, n: u64| {
+            projects.get(id).into_iter().flatten().skip(1).any(|project| match rt.block_on(crate::repos::github_repo(&st, project)) {
+                Ok(repo) => !matches!(rt.block_on(ticket(&st, &repo, n)), Ticket::Closed | Ticket::Merged | Ticket::Unknown),
+                Err(_) => true,
+            })
+        };
+        plan_scratch(storage, only.as_deref(), &busy, SystemTime::now(), clone_idle, &tickets, &open_elsewhere, &git, &mut p);
+        plan_clones(storage, only.as_deref(), &busy, SystemTime::now(), clone_idle, &mut p);
         let clone_git = |id: &str, rel: &str| rt.block_on(crate::git_check::for_sweep(storage, id, rel, projects.get(id).map(Vec::as_slice).unwrap_or_default()));
         let what = what.as_str();
         let mut log = Log { at: Some(Local::now()), what: what.into(), title: format!("{what}…"), running: true, sweep: true, skipped: p.skipped, ..Default::default() };
@@ -1148,12 +1160,14 @@ async fn main_repo(state: &AppState, agent: &str) -> Option<String> {
 }
 
 /// `items` with each `scratch/<n>` row saying what GitHub says about `#n`: ticked once it is closed or merged, or
-/// when GitHub doesn't know the number (it goes after 7 days), unticked while it is open.
+/// when GitHub doesn't know the number (it goes after 7 days), unticked while it is open. One its git check locked
+/// stays locked, saying when the sweep takes it once `#n` is closed.
 async fn ticketed(state: &AppState, mut items: Vec<Item>) -> Vec<Item> {
     let mut repos: HashMap<String, Option<String>> = HashMap::new();
     for i in items.iter_mut() {
         let Some(n) = i.rel.strip_prefix("scratch/").and_then(ticket_number) else { continue };
-        if !i.blocked.is_empty() {
+        // One locked by its git check is looked up too: the sweep takes it on the clone days once #n is closed.
+        if !i.blocked.is_empty() && !i.holds_repos {
             continue;
         }
         if !repos.contains_key(&i.agent) {
@@ -1163,6 +1177,12 @@ async fn ticketed(state: &AppState, mut items: Vec<Item>) -> Vec<Item> {
             Some(repo) => ticket(state, repo, n).await,
             None => Ticket::Unknown,
         };
+        if !i.blocked.is_empty() {
+            if t.done() {
+                i.blocked = format!("{} · #{n} closed: the daily sweep removes it once untouched for {}", i.blocked, days(clone_idle(&state.settings.get())));
+            }
+            continue;
+        }
         (i.label, i.ticked) = match t {
             Ticket::Open => (format!("#{n} open"), false),
             Ticket::Closed => (format!("#{n} closed"), true),
@@ -1197,6 +1217,26 @@ fn holds_git(path: &Path) -> bool {
         return true;
     }
     std::fs::read_dir(path).into_iter().flatten().flatten().any(|e| e.file_type().is_ok_and(|t| t.is_dir()) && holds_git(&e.path()))
+}
+
+/// Whether a repo in `entry` has a worktree that isn't inside `entry`, or one it can't place: removing the entry
+/// would cut that worktree off from its commits.
+fn worktree_outside(entry: &Path) -> bool {
+    let Ok(entry) = entry.canonical() else { return true };
+    fn walk(dir: &Path, entry: &Path) -> bool {
+        let git = dir.join(".git");
+        if real_dir(&git) {
+            for wt in std::fs::read_dir(git.join("worktrees")).into_iter().flatten() {
+                let Ok(wt) = wt else { return true };
+                let Ok(to) = std::fs::read_to_string(wt.path().join("gitdir")) else { return true };
+                if !wt.path().join(to.trim()).canonical().is_ok_and(|t| t.starts_with(entry)) {
+                    return true;
+                }
+            }
+        }
+        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.file_name() != ".git" && real_dir(&e.path()) && walk(&e.path(), entry))
+    }
+    walk(&entry, &entry)
 }
 
 /// When `path` last changed: its newest file's mtime or ctime, whichever is later. A copy that kept old mtimes
@@ -1274,7 +1314,8 @@ fn test_output_in(notes: &Path) -> Vec<PathBuf> {
 /// `n` is closed or merged, other `scratch/` entries (and `scratch/<n>` of an unknown `n`) and test output in
 /// `notes/` once unchanged for `TEST_IDLE`; a `scratch/` entry with git repos in it only when `git` (agent, entry)
 /// says it is safe. Workspaces of agents `busy` names are skipped.
-fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, ticket: &dyn Fn(&str, u64) -> Ticket, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, p: &mut Plan) {
+#[allow(clippy::too_many_arguments)]
+fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, clone_idle: Duration, ticket: &dyn Fn(&str, u64) -> Ticket, open_elsewhere: &dyn Fn(&str, u64) -> bool, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, p: &mut Plan) {
     let Ok(root) = storage.canonical() else { return };
     for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
         let id = e.file_name().to_string_lossy().to_string();
@@ -1301,7 +1342,7 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
         let old = |path: PathBuf, ticket: Option<u64>, p: &mut Plan| {
             let changed = changed_of(&path);
             if now.duration_since(changed).unwrap_or_default() >= TEST_IDLE {
-                go(path, changed, Again { idle: Some((TEST_IDLE, changed_now)), ticket }, p);
+                go(path, changed, Again { idle: Some((TEST_IDLE, changed_now)), ticket, closed_clones: None }, p);
             } else {
                 p.skipped.push(skip(&id, &rel(&path), "younger than 7 days"));
             }
@@ -1317,10 +1358,28 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
                 // A day unchanged too: the number may belong to another project's ticket.
                 Some((n, t)) if t.done() => {
                     let changed = changed_of(&path);
-                    if now.duration_since(changed).unwrap_or_default() >= Duration::from_secs(24 * 60 * 60) {
-                        go(path, changed, Again { idle: Some((Duration::from_secs(24 * 60 * 60), changed_now)), ticket: Some(n) }, p);
-                    } else {
+                    let age = now.duration_since(changed).unwrap_or_default();
+                    if age < Duration::from_secs(24 * 60 * 60) {
                         p.skipped.push(skip(&id, &rel(&path), "younger than 1 day"));
+                    } else if p.folders.iter().any(|f| f.path == path) {
+                        // Build output by its signature: already planned.
+                    } else if let Some(why) = scratch_kept(&id, &path, git) {
+                        // Its git check locks it, but its clones are throwaway once #n closed: they go after the clone
+                        // days, pushed or not. Not when a worktree outside would lose its commits, or #n may be another
+                        // project's open ticket.
+                        if worktree_outside(&path) {
+                            p.skipped.push(skip(&id, &rel(&path), &format!("{why} · a repo in it has a worktree outside")));
+                        } else if age < clone_idle {
+                            p.skipped.push(skip(&id, &rel(&path), &format!("{why} · #{n} closed: goes when untouched for {}", days(clone_idle))));
+                        } else if open_elsewhere(&id, n) {
+                            p.skipped.push(skip(&id, &rel(&path), &format!("{why} · #{n} may be open in another project")));
+                        } else {
+                            p.folders.retain(|f| !f.path.starts_with(&path));
+                            folder(&root, &id, &rel(&path), path, changed, Again { idle: Some((clone_idle, changed_now)), ticket: Some(n), closed_clones: Some(clone_idle) }, p);
+                        }
+                    } else {
+                        p.folders.retain(|f| !f.path.starts_with(&path));
+                        folder(&root, &id, &rel(&path), path, changed, Again { idle: Some((Duration::from_secs(24 * 60 * 60), changed_now)), ticket: Some(n), closed_clones: None }, p);
                     }
                 }
                 Some((n, _)) => old(path, Some(n), p),
@@ -1359,7 +1418,7 @@ fn plan_clones(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, 
         }
         found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         for (_, name, dir, changed) in found {
-            folder(&root, &id, &name, dir, changed, Again { idle: Some((idle, newest_now)), ticket: None }, p);
+            folder(&root, &id, &name, dir, changed, Again { idle: Some((idle, newest_now)), ticket: None, closed_clones: None }, p);
         }
     }
 }
@@ -1631,7 +1690,7 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
     for b in signed_in(ws, &mut links) {
         let (_, changed) = measure(&b);
         if now.duration_since(changed).unwrap_or_default() >= idle {
-            folder(root, id, &rel(&b), b, changed, Again { idle: Some((idle, newest_now)), ticket: None }, p);
+            folder(root, id, &rel(&b), b, changed, Again { idle: Some((idle, newest_now)), ticket: None, closed_clones: None }, p);
         } else {
             p.skipped.push(skip(id, &rel(&b), &format!("younger than {}", days(idle))));
         }
@@ -1640,7 +1699,7 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
     for b in builds {
         let (_, changed) = measure(&b);
         if now.duration_since(changed).unwrap_or_default() >= idle {
-            folder(root, id, &rel(&b), b, changed, Again { idle: Some((idle, newest_now)), ticket: None }, p);
+            folder(root, id, &rel(&b), b, changed, Again { idle: Some((idle, newest_now)), ticket: None, closed_clones: None }, p);
             continue;
         }
         let caches = if cache { caches_in(&b) } else { vec![] };
@@ -1810,7 +1869,7 @@ fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, now: Sy
                 let (e, b) = removed(remove(root, &f.path), &f.path, bytes);
                 (e, b, String::new())
             }
-        } else if let Some(why) = scratch_kept(&f.agent, &f.path, git).or_else(|| kept_now(&f, now, ticket)) {
+        } else if let Some(why) = f.again.closed_clones.is_none().then(|| scratch_kept(&f.agent, &f.path, git)).flatten().or_else(|| kept_now(&f, now, ticket)) {
             log.skipped.push(skip(&f.agent, &f.rel, &why));
             show(log);
             continue;
@@ -1833,7 +1892,9 @@ fn kept_now(f: &Folder, now: SystemTime, ticket: &dyn Fn(&str, u64) -> Ticket) -
     if let Some(n) = f.again.ticket {
         let limit = match ticket(&f.agent, n) {
             Ticket::Open => return Some(format!("#{n} is open")),
-            t if t.done() => Duration::from_secs(24 * 60 * 60),
+            t if t.done() => f.again.closed_clones.unwrap_or(Duration::from_secs(24 * 60 * 60)),
+            // Its clones go unchecked only on a closed ticket.
+            _ if f.again.closed_clones.is_some() => return Some(format!("couldn't confirm #{n} is closed")),
             _ => TEST_IDLE,
         };
         idle = idle.map(|(_, changed)| (limit, changed));
@@ -2877,6 +2938,10 @@ mod tests {
     }
 
     /// The git check for a sweep with no `scratch/` entry holding repos.
+    fn no_elsewhere(_: &str, _: u64) -> bool {
+        false
+    }
+
     fn no_git(id: &str, entry: &str) -> crate::git_check::GitCheck {
         unreachable!("no git check for {id}/scratch/{entry}")
     }
@@ -4152,7 +4217,7 @@ mod tests {
         let _anew = Anew::start();
         let mut p = untracked(rt.handle(), plan(&storage, None, &|_| false, now, IDLE, &|_| false));
         assert_eq!(p.folders.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["scratch/debug-py/py/.pytest_cache"]);
-        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Unknown, &no_git, &mut p);
+        plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Unknown, &no_elsewhere, &no_git, &mut p);
         assert_eq!(p.folders.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["scratch/debug-py"], "the entry takes its cache");
         let mut log = Log::default();
         apply(&storage.canonical().unwrap(), p.folders, &|_| false, now, &|_, _| Ticket::Unknown, &no_git, &no_clone, &mut log, &|_| {});
@@ -4202,7 +4267,7 @@ mod tests {
         file(&ws.join("scratch/412/run.log"));
         let now = SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60);
         let mut p = Plan::default();
-        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Merged, &no_git, &mut p);
+        plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Merged, &no_elsewhere, &no_git, &mut p);
         let started = std::cell::Cell::new(false);
         let ticket = |_: &str, _: u64| {
             started.set(true);
@@ -4241,7 +4306,7 @@ mod tests {
         file(&ws.join("scratch/412/run.log"));
         let now = SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60);
         let mut p = Plan::default();
-        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Merged, &no_git, &mut p);
+        plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Merged, &no_elsewhere, &no_git, &mut p);
         assert_eq!(planned(&p), ["scratch/412"]);
         let mut log = Log::default();
         apply(&storage.canonical().unwrap(), p.folders.clone(), &|_| false, now, &|_, _| Ticket::Open, &no_git, &no_clone, &mut log, &|_| {});
@@ -4334,13 +4399,13 @@ mod tests {
         // moving `now` on, not their mtime.
         let mut p = Plan::default();
         let later = SystemTime::now() + Duration::from_secs(2 * 24 * 3600);
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, later, &ticket_of, &git_of(&st.cfg.storage_dir), &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, later, WEEK, &ticket_of, &no_elsewhere, &git_of(&st.cfg.storage_dir), &mut p);
         assert_eq!(planned(&p), ["scratch/412", "scratch/414"]);
 
         // A week unchanged: all but the open ticket's.
         let mut p = Plan::default();
         let week = SystemTime::now() + Duration::from_secs(8 * 24 * 3600);
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, week, &ticket_of, &git_of(&st.cfg.storage_dir), &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, week, WEEK, &ticket_of, &no_elsewhere, &git_of(&st.cfg.storage_dir), &mut p);
         assert_eq!(planned(&p), ["scratch/412", "scratch/414", "scratch/415", "scratch/999", "scratch/foo", "scratch/loose.txt"]);
     }
 
@@ -4374,12 +4439,12 @@ mod tests {
         file(&ws.join("notes/new.log"));
 
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &ticket_of, &git_of(&st.cfg.storage_dir), &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), WEEK, &ticket_of, &no_elsewhere, &git_of(&st.cfg.storage_dir), &mut p);
         let mut want: Vec<String> = ["a.xcresult", "big.txt", "dev.log", "logs.logarchive", "new.log", "qa/crash.ips", "runs/1/maestro.log"].iter().map(|f| format!("notes/{f}")).collect();
         want.sort();
         assert_eq!(planned(&p), want);
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), &ticket_of, &git_of(&st.cfg.storage_dir), &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), WEEK, &ticket_of, &no_elsewhere, &git_of(&st.cfg.storage_dir), &mut p);
         assert!(p.folders.is_empty(), "young test output stays: {:?}", p.folders);
         // Run for real: nothing is removed, and no report is ever.
         run(&st, None, None, false).await;
@@ -4513,14 +4578,14 @@ mod tests {
         let git_check = git_of(&st.cfg.storage_dir);
         let plan_at = |now: SystemTime| {
             let mut p = Plan::default();
-            plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, now, &ticket_of, &git_check, &mut p);
+            plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, now, WEEK, &ticket_of, &no_elsewhere, &git_check, &mut p);
             p
         };
         // Fresh: #412 is merged, but a day unchanged has to pass.
         let p = plan_at(SystemTime::now());
         assert!(p.folders.is_empty(), "{:?}", p.folders);
         assert!(p.skipped.contains(&skip(&a.id, "scratch/412", "younger than 1 day")));
-        // Two days on: #412 goes.
+        // Two days on: #412 goes, its repo having nothing to lose.
         assert_eq!(planned(&plan_at(SystemTime::now() + Duration::from_secs(2 * 24 * 3600))), ["scratch/412"]);
         // A week on: every one with nothing to lose, at any depth; the rest are kept with the repo and reason.
         let p = plan_at(SystemTime::now() + Duration::from_secs(8 * 24 * 3600));
@@ -4545,6 +4610,145 @@ mod tests {
         }
     }
 
+    /// `scratch/<n>` as #326 left it: a clone on a detached HEAD with untracked build output, one whose origin is a
+    /// clone in the same workspace with a commit not pushed, and a Cargo `target` 4 days old.
+    fn benchmark_scratch(ws: &Path, n: u64) -> PathBuf {
+        let s = ws.join(format!("scratch/{n}"));
+        let config = |dir: &Path| {
+            for kv in [["user.name", "T"], ["user.email", "t@example.com"]] {
+                git(dir, &["config", kv[0], kv[1]]);
+            }
+        };
+        let base = ws.join(format!("pra-{n}"));
+        git(&base, &["init", "-q", "-b", "main"]);
+        config(&base);
+        commit_in(&base, "a.txt");
+        git(&s, &["clone", "-q", base.to_str().unwrap(), "local"]);
+        config(&s.join("local"));
+        commit_in(&s.join("local"), "b.txt");
+        git(&s.join("local"), &["checkout", "-q", "--detach"]);
+        file(&s.join("local/.cargo-build/out.o"));
+        file(&s.join("bench/target/debug/x.o"));
+        fs::write(s.join("bench/target/CACHEDIR.TAG"), TAG).unwrap();
+        s
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_says_when_the_sweep_takes_a_closed_ticket_s_scratch_its_git_check_locks() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, _fake) = scratch_agent(&st, "Bench");
+        for n in [413, 414] {
+            benchmark_scratch(&ws, n);
+        }
+        let items = preview_of(&st, Some(&a.id)).await;
+        let row = |rel: &str| items.iter().find(|i| i.rel == rel).unwrap();
+        let closed = row("scratch/414");
+        assert!(!closed.ticked && closed.blocked.ends_with(" · #414 closed: the daily sweep removes it once untouched for 7 days"), "{:?}", closed.blocked);
+        let open = row("scratch/413");
+        assert!(!open.ticked && !open.blocked.contains("daily sweep"), "{:?}", open.blocked);
+    }
+
+    #[test]
+    fn a_closed_ticket_s_scratch_goes_with_its_clones_after_the_clone_days_and_its_build_output_after_the_build_days() {
+        let storage = temp();
+        let ws = storage.join("a");
+        let s = benchmark_scratch(&ws, 326);
+        age_by(&ws, Duration::from_secs(4 * 24 * 60 * 60));
+        let git = git_of(&storage);
+        let closed = |_: &str, _: u64| Ticket::Closed;
+        let plan_at = |now: SystemTime, clone_days: u64| {
+            let mut p = plan(&storage, None, &|_| false, now, IDLE, &|_| false);
+            plan_scratch(&storage, None, &|_| false, now, Duration::from_secs(clone_days * 24 * 60 * 60), &closed, &no_elsewhere, &git, &mut p);
+            p
+        };
+        // 4 days untouched by mtime, 2 by ctime: its build output goes on the 3 build days; the folder, its git check
+        // locking it, waits for the 7 clone days.
+        let p = plan_at(SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60), 7);
+        assert_eq!(planned(&p), ["scratch/326/bench/target", "scratch/326/local/.cargo-build"], "{:?}", p.skipped);
+        let kept = p.skipped.iter().find(|k| k.rel == "scratch/326").unwrap();
+        assert!(kept.reason.starts_with("kept: ") && kept.reason.ends_with(" · #326 closed: goes when untouched for 7 days"), "{:?}", kept.reason);
+        // 8 days on (ctimes are today's): all of it, its build output in the same line, though no repo in it is pushed.
+        let later = SystemTime::now() + WEEK_AND_A_DAY;
+        assert_eq!(planned(&plan_at(later, 7)), ["scratch/326"]);
+        // With 14 clone days it still waits.
+        assert_eq!(planned(&plan_at(later, 14)), ["scratch/326/bench/target", "scratch/326/local/.cargo-build"]);
+
+        let p = plan_at(later, 7);
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, later, &closed, &no_git, &no_clone, &mut log, &|_| {});
+        assert_eq!(removed_rels(&log), ["scratch/326"], "{:?}", log.skipped);
+        assert!(!s.exists() && ws.join("pra-326/a.txt").exists());
+    }
+
+    #[test]
+    fn a_closed_ticket_s_scratch_keeps_its_git_check_when_a_worktree_is_outside_it_or_n_may_be_open_elsewhere() {
+        let storage = temp();
+        let ws = storage.join("a");
+        let s = benchmark_scratch(&ws, 326);
+        let (now, check) = (SystemTime::now() + WEEK_AND_A_DAY, git_of(&storage));
+        let asked = std::cell::RefCell::new(vec![]);
+        let at = |elsewhere: bool| {
+            let mut p = Plan::default();
+            let open_elsewhere = |id: &str, n: u64| {
+                asked.borrow_mut().push((id.to_string(), n));
+                elsewhere
+            };
+            plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Closed, &open_elsewhere, &check, &mut p);
+            p
+        };
+        let reason = |p: &Plan| p.skipped.iter().find(|k| k.rel == "scratch/326").map(|k| k.reason.clone()).unwrap_or_default();
+        // A worktree of its clone inside the entry goes with it.
+        git(&s.join("local"), &["worktree", "add", "-q", "-b", "inside", s.join("wt").to_str().unwrap()]);
+        assert_eq!(planned(&at(false)), ["scratch/326"]);
+        assert_eq!(*asked.borrow(), [("a".to_string(), 326)]);
+        // #326 may be another project's open ticket: the git check stands.
+        let p = at(true);
+        assert!(p.folders.is_empty() && reason(&p).starts_with("kept: ") && reason(&p).ends_with(" · #326 may be open in another project"), "{:?}", p.skipped);
+        // A worktree outside the entry with a commit of its own: kept, whatever GitHub says.
+        let outside = ws.join("wt-out");
+        git(&s.join("local"), &["worktree", "add", "-q", "-b", "feature", outside.to_str().unwrap()]);
+        commit_in(&outside, "c.txt");
+        let p = at(false);
+        assert!(p.folders.is_empty() && reason(&p).ends_with(" · a repo in it has a worktree outside"), "{:?}", p.skipped);
+        assert!(worktree_outside(&s) && !worktree_outside(&ws.join("pra-326")));
+    }
+
+    #[test]
+    fn a_closed_ticket_s_scratch_with_clones_stays_while_it_is_open_or_its_agent_works_or_it_reopens() {
+        let storage = temp();
+        let ws = storage.join("a");
+        let s = benchmark_scratch(&ws, 326);
+        // A week and a day on: ctimes are today's.
+        let (now, git) = (SystemTime::now() + WEEK_AND_A_DAY, git_of(&storage));
+        let at = |busy: &dyn Fn(&str) -> bool, t: Ticket| {
+            let mut p = Plan::default();
+            plan_scratch(&storage, None, busy, now, WEEK, &|_, _| t, &no_elsewhere, &git, &mut p);
+            p
+        };
+        // Open: kept, and its build output is left to the build rule.
+        assert!(at(&|_| false, Ticket::Open).skipped.contains(&skip("a", "scratch/326", "#326 is open")));
+        // A working agent's: not looked at.
+        let p = at(&|_| true, Ticket::Closed);
+        assert!(p.folders.is_empty() && p.skipped.is_empty(), "{:?}", p.skipped);
+        // GitHub can't say: the git check decides, as before, and this one has work it can't confirm.
+        let p = at(&|_| false, Ticket::Unreachable);
+        assert!(p.folders.is_empty() && p.skipped.iter().any(|k| k.rel == "scratch/326" && k.reason.starts_with("kept: ")), "{:?}", p.skipped);
+
+        // Closed when planned, then reopened, or not known, when removed: kept.
+        let p = at(&|_| false, Ticket::Closed);
+        assert_eq!(planned(&p), ["scratch/326"]);
+        for (t, why) in [(Ticket::Open, "#326 is open"), (Ticket::Unreachable, "couldn't confirm #326 is closed")] {
+            let mut log = Log::default();
+            apply(&storage.canonical().unwrap(), p.folders.clone(), &|_| false, now, &|_, _| t, &no_git, &no_clone, &mut log, &|_| {});
+            assert_eq!(log.skipped, [skip("a", "scratch/326", why)]);
+        }
+        // Its agent starts working before the removal: kept.
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders, &|_| true, now, &|_, _| Ticket::Closed, &no_git, &no_clone, &mut log, &|_| {});
+        assert_eq!(log.lines[0].error.as_deref(), Some("agent started working"));
+        assert!(s.join("local/b.txt").exists());
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_symlinked_scratch_is_not_read_and_copied_old_files_are_not_old() {
@@ -4554,7 +4758,7 @@ mod tests {
         file(&elsewhere.join("412/out.log"));
         std::os::unix::fs::symlink(&elsewhere, ws.join("scratch")).unwrap();
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(30 * 24 * 3600), &ticket_of, &git_of(&st.cfg.storage_dir), &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(30 * 24 * 3600), WEEK, &ticket_of, &no_elsewhere, &git_of(&st.cfg.storage_dir), &mut p);
         assert!(p.folders.is_empty() && p.skipped.is_empty(), "{:?}", p.folders);
         let items = preview_of(&st, Some(&a.id)).await;
         assert!(!items.iter().any(|i| i.rel.starts_with("scratch/")), "{:?}", items.iter().map(|i| &i.rel).collect::<Vec<_>>());
@@ -4564,7 +4768,7 @@ mod tests {
         file(&ws.join("scratch/misc/out.log"));
         age_by(&ws.join("scratch/misc"), Duration::from_secs(8 * 24 * 3600));
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), &ticket_of, &git_of(&st.cfg.storage_dir), &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), WEEK, &ticket_of, &no_elsewhere, &git_of(&st.cfg.storage_dir), &mut p);
         assert!(p.folders.is_empty(), "{:?}", p.folders);
     }
 
@@ -4589,9 +4793,9 @@ mod tests {
         file(&ws.join("notes/old.log"));
         age_by(&ws.join("notes"), Duration::from_secs(8 * 24 * 3600));
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, None, &|id| id == a.id, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &|_, _| Ticket::Merged, &git_of(&st.cfg.storage_dir), &mut p);
+        plan_scratch(&st.cfg.storage_dir, None, &|id| id == a.id, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), WEEK, &|_, _| Ticket::Merged, &no_elsewhere, &git_of(&st.cfg.storage_dir), &mut p);
         assert!(p.folders.is_empty());
-        plan_scratch(&st.cfg.storage_dir, None, &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &|_, _| Ticket::Merged, &git_of(&st.cfg.storage_dir), &mut p);
+        plan_scratch(&st.cfg.storage_dir, None, &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), WEEK, &|_, _| Ticket::Merged, &no_elsewhere, &git_of(&st.cfg.storage_dir), &mut p);
         assert_eq!(p.folders.len(), 2);
     }
 
@@ -5178,6 +5382,8 @@ mod tests {
         git(dir, &["commit", "-q", "-m", f]);
     }
 
+    /// The clone days with nothing saved.
+    const WEEK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
     const WEEK_AND_A_DAY: Duration = Duration::from_secs(8 * 24 * 60 * 60);
 
     // The GitHub remote is a local folder named like its url (`/…/github.com/octo/r.git`): a Unix path.
