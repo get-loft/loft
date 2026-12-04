@@ -8,7 +8,7 @@ import { api, type Commit, type GithubInfo, type GithubItem, type Repo, type Sit
 import { cx, fmtNum } from "../lib/format";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
-import { useAction } from "../lib/useAction";
+import { errorText, useAction } from "../lib/useAction";
 import { relTime } from "../lib/time";
 import { reposList, useRepos } from "../hooks/lists";
 import { reloadInfo, useInfo } from "../hooks/useOffered";
@@ -451,11 +451,13 @@ function RepoCard({ repo: r, gh, index, onOpen }: { repo: Repo; gh?: GithubInfo;
   );
 }
 
-function RepoDrawer({ repo: r, gh, onClose }: { repo: Repo; gh?: GithubInfo; onClose: () => void }) {
+export function RepoDrawer({ repo: r, gh, onClose }: { repo: Repo; gh?: GithubInfo; onClose: () => void }) {
   const [commits, setCommits] = useState<Commit[] | null>(null);
+  const [commitsError, setCommitsError] = useState<string | null>(null);
   useEffect(() => {
     setCommits(null);
-    api.commits(r.name).then(setCommits).catch(() => setCommits([]));
+    setCommitsError(null);
+    api.commits(r.name).then(setCommits, (e) => (setCommitsError(`Couldn't load the commits: ${errorText(e)}. Close and open the project again to retry.`), setCommits([])));
   }, [r.name]);
 
   return (
@@ -530,6 +532,7 @@ function RepoDrawer({ repo: r, gh, onClose }: { repo: Repo; gh?: GithubInfo; onC
         <div>
           <div className="eyebrow mb-3">Recent commits</div>
           {!commits && <div className="skeleton h-40 rounded-xl" />}
+          <ErrorLine error={commitsError} />
           <ol className="relative space-y-0">
             {commits?.map((c) => (
               <li key={c.hash} className="group relative flex gap-3 py-2 pl-5 before:absolute before:left-[3px] before:top-0 before:h-full before:w-px before:bg-line">
