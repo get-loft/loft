@@ -12656,8 +12656,9 @@ pub(crate) mod tests {
     }
 
     /// The CI poller's tick settles every Delivery not ended whose PR its card says merged or closed, in any state: it
-    /// leaves Live work and Needs you, nobody is woken, GitHub isn't read for it, and nothing resumes it after. One with
-    /// its PR open, no PR, done and waiting on the merge, or of a plan kept in Loft stays as it is.
+    /// leaves Live work and Needs you, nobody is woken, its runs are stopped and its queued wakes dropped, GitHub isn't
+    /// read for it, and nothing resumes it after. One with its PR open, no PR, done and waiting on the merge, or of a
+    /// plan kept in Loft stays as it is.
     #[tokio::test]
     async fn a_delivery_whose_pr_merged_or_closed_settles_on_the_next_tick_in_any_state() {
         let st = state();
@@ -12692,6 +12693,15 @@ pub(crate) mod tests {
 
         assert_eq!(live_specs(&st).await, vec![1, 10, 20, 30, 40, 50, 60, 70, 80]);
         assert_eq!(stalled_items(&st).len(), 4);
+        // The Code reviewer's run is on #40's final review; a wake for #30, and one for #70, wait for the Dev.
+        let cr = busy(&st, "Code Review", "ended-prs", "code_reviewer");
+        let wake = |spec: i64, step| crate::delivery::Wake { repo: slug.into(), spec, step };
+        crate::agents::wake_on_ticket(&st, &cr.id, &format!("{slug}#40"), true, "final review".into(), wake(40, crate::delivery::Step::FinalReview { round: 0 }));
+        run_starts(&st, &cr);
+        let kill = st.rt.lock().unwrap().running[&cr.id].clone();
+        crate::agents::wake_on_ticket(&st, &dev.id, &format!("{slug}#31"), true, "build #31".into(), wake(30, crate::delivery::Step::Build { ticket: 31, round: 0 }));
+        let other = wake(70, crate::delivery::Step::Build { ticket: 71, round: 0 });
+        crate::agents::wake_on_ticket(&st, &dev.id, &format!("{slug}#71"), true, "build #71".into(), other.clone());
         let (lead_wakes, dev_wakes, asked) = (woken(&st, &lead).len(), woken(&st, &dev).len(), fake.seen("/").len());
 
         crate::delivery::follow_all(&st).await;
@@ -12708,7 +12718,12 @@ pub(crate) mod tests {
         let items = stalled_items(&st);
         assert_eq!(items.len(), 3);
         assert!(!items.iter().any(|i| i["id"].as_str().unwrap().starts_with(&format!("stalled:{slug}:10:"))), "{items:?}");
-        assert_eq!((woken(&st, &lead).len(), woken(&st, &dev).len()), (lead_wakes, dev_wakes), "nobody is woken");
+        assert_eq!((woken(&st, &lead).len(), woken(&st, &dev).len()), (lead_wakes, dev_wakes - 1), "nobody is woken");
+        assert_eq!(woken(&st, &dev), ["build #71"], "#30's queued wake is dropped");
+        let queued: Vec<crate::delivery::Wake> = st.rt.lock().unwrap().delivery_queued[&dev.id].iter().map(|(w, _)| w.clone()).collect();
+        assert_eq!(queued, [other]);
+        assert!(stopped(&kill).await, "the final review's run was stopped");
+        assert!(!st.rt.lock().unwrap().delivery_running.contains_key(&cr.id));
         assert_eq!(fake.seen("/").len(), asked, "no GitHub read of its own");
 
         // Nothing brings it back: not a restart, nor Resume.

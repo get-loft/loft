@@ -3456,7 +3456,8 @@ fn pr_ended<'a>(prs: &'a [crate::db::PullRequest], d: &Delivery) -> Option<&'a s
 
 /// Settles `d` when its PR merged or closed ([`pr_ended`]), in whatever state it was: stalled, paused, running or in its
 /// final review, it would stay so for ever, in Live work and Needs you. Its stall goes with it, so nothing resumes it
-/// (not the user, the Lead, nor Loft after a restart), and nobody is woken. The caller holds the repo's publish lock,
+/// (not the user, the Lead, nor Loft after a restart), and nobody is woken: as Pause does, the runs still working on
+/// its steps are stopped and its Delivery wakes still queued are dropped. The caller holds the repo's publish lock,
 /// or runs at start-up before anything else. Whether it settled.
 fn settle_if_pr_ended(state: &AppState, d: &Delivery, prs: &[crate::db::PullRequest]) -> bool {
     if !ENDS_WITH_PR.contains(&d.state.as_str()) || (d.state == "ready" && !follows_ready_ci(d)) {
@@ -3470,10 +3471,12 @@ fn settle_if_pr_ended(state: &AppState, d: &Delivery, prs: &[crate::db::PullRequ
         (d.resume_to, d.stall_reason, d.stalled_at, d.stall_resets_at) = (String::new(), String::new(), String::new(), String::new());
         (d.stalled_on, d.stall_ask, d.quiet) = (vec![], None, false);
     });
-    if settled.is_some() {
-        tracing::info!("delivery {}#{}: settled ({was}): {} #{} {how}", d.repo, d.spec, pr_name(d), d.pr.unwrap_or_default());
-    }
-    settled.is_some()
+    let Some(settled) = settled else { return false };
+    tracing::info!("delivery {}#{}: settled ({was}): {} #{} {how}", d.repo, d.spec, pr_name(d), d.pr.unwrap_or_default());
+    // Settled first: the stopped runs' ends then find nothing to stall.
+    let (stopped, _) = drop_wakes(state, &settled);
+    stop_runs(state, &stopped, &format!("Run stopped: its Delivery's PR {how}."));
+    true
 }
 
 /// Settles every Delivery whose PR merged or closed ([`settle_if_pr_ended`]), each under its repo's publish lock.
@@ -4257,12 +4260,7 @@ pub async fn pause(state: &AppState, repo: &str, spec: i64) -> Result<String, St
     let d = update(state, repo, spec, |d| d.resume_to = std::mem::replace(&mut d.state, "paused".into())).ok_or("Nothing was paused: the Delivery record couldn't be saved.")?;
     tracing::info!("delivery {repo}#{spec}: paused");
     let (stopped, dropped) = drop_wakes(state, &d);
-    for id in &stopped {
-        for p in state.db.list_permissions(Some(id)).unwrap_or_default().into_iter().filter(|p| p.status == "pending") {
-            let _ = crate::agents::decide(state, &p.id, "deny", None, Some("Run stopped: the user paused its Delivery.".into()), None);
-        }
-        crate::agents::stop(state, id);
-    }
+    stop_runs(state, &stopped, "Run stopped: the user paused its Delivery.");
     let names = |ids: &[String]| ids.iter().map(|id| state.db.get_agent(id).ok().flatten().map_or_else(|| id.clone(), |a| a.name)).collect::<Vec<_>>().join(" and ");
     let mut line = format!("Paused {}.", subject(&d));
     if !stopped.is_empty() {
@@ -4274,7 +4272,17 @@ pub async fn pause(state: &AppState, repo: &str, spec: i64) -> Result<String, St
     Ok(format!("{line} Loft sends no more wakes until you resume it."))
 }
 
-/// Pause's hold on the agents' runs: forgets the steps of `d` that runs are working on, and drops its wakes
+/// Stops the runs of `agents` the way the agent's Stop does, denying their pending permissions with `why`.
+fn stop_runs(state: &AppState, agents: &[String], why: &str) {
+    for id in agents {
+        for p in state.db.list_permissions(Some(id)).unwrap_or_default().into_iter().filter(|p| p.status == "pending") {
+            let _ = crate::agents::decide(state, &p.id, "deny", None, Some(why.into()), None);
+        }
+        crate::agents::stop(state, id);
+    }
+}
+
+/// Pause's hold on the agents' runs, a settled Delivery's too: forgets the steps of `d` that runs are working on, and drops its wakes
 /// still queued (their prompts too). The agents whose run to stop, and those whose queued wake was dropped.
 fn drop_wakes(state: &AppState, d: &Delivery) -> (Vec<String>, Vec<String>) {
     let of_d = |w: &Wake| w.repo == d.repo && w.spec == d.spec;
