@@ -88,6 +88,24 @@ and as the entry itself at the top or in `scratch/`.
 A new tool's signature is one more row in `SIGNED`; add its case to
 `outside_clones_build_output_goes_by_its_signature_and_its_age_and_the_same_name_without_one_stays`.
 
+## A closed ticket's scratch folder
+
+An agent's `scratch/<n>/` is throwaway output for ticket `n`, and it sometimes holds clones: benchmarks, a throwaway
+Loft. Once `n` is closed or merged:
+
+- build output in it goes after "Delete build output untouched for", by `SIGNED` above, as anywhere else;
+- the whole folder goes after a day untouched when the git check finds nothing to lose in its clones, as any closed
+  ticket's folder;
+- otherwise it goes once untouched for "Delete clones untouched for", with no git check: a clone on a detached HEAD,
+  with commits not pushed, or whose origin is another clone in the workspace doesn't keep it past that. It keeps the
+  git check when a repo in it has a worktree outside the folder (removing it would cut that worktree off from its
+  commits), or when `#n` is open, or can't be read, in any other project of the agent (the folder may be that ticket's).
+
+While `n` is open, or GitHub can't say, nothing changes: a `scratch/<n>` with repos in it goes only when the git
+check finds nothing to lose. A working agent's folder is never touched. Just before removing it, the sweep reads
+`#n` again (reopened: kept; GitHub can't say: kept as "couldn't confirm #n is closed"), its age, and whether the
+agent started working. Clean still checks git before deleting it by hand; its row says when the sweep will take it.
+
 ## Xcode DerivedData
 
 Agents build iOS apps into Xcode's global DerivedData folder (`~/Library/Developer/Xcode/DerivedData`, or the absolute
