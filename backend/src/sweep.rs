@@ -1714,7 +1714,10 @@ fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, git: &d
             (Some("agent started working".into()), 0, String::new())
         } else if is_clone(&f) {
             if !checks.contains_key(&f.path) {
-                let batch: Vec<&Folder> = folders[n..].iter().take_while(|g| is_clone(g) && base(g) == base(&f)).filter(|g| !busy(&g.agent)).take(crate::git_check::CHECKS_AT_ONCE).collect();
+                // A batch stops at an agent that is working: one that ends later would get a check of its own while
+                // the clones behind it waited on answers from before then.
+                checks.clear();
+                let batch: Vec<&Folder> = folders[n..].iter().take_while(|g| is_clone(g) && base(g) == base(&f) && !busy(&g.agent)).take(crate::git_check::CHECKS_AT_ONCE).collect();
                 let found: Vec<_> = std::thread::scope(|s| batch.iter().map(|g| s.spawn(|| clone_git(&g.agent, &g.rel))).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap_or_default()).collect());
                 checks.extend(batch.iter().map(|g| g.path.clone()).zip(found));
             }
@@ -5039,6 +5042,33 @@ mod tests {
         apply(&storage.canonical().unwrap(), p.folders, &|_| false, &no_git, &check, &mut log, &|_| {});
         assert_eq!(most.into_inner(), crate::git_check::CHECKS_AT_ONCE);
         assert_eq!(log.lines.iter().map(|l| l.rel.as_str()).collect::<Vec<_>>(), ["w1", "w2", "w3", "w4", "w5", "base"], "{:?}", log.skipped);
+    }
+
+    #[test]
+    fn a_clone_is_not_removed_on_a_check_made_before_a_working_agent_s_clones() {
+        let storage = temp().join("storage");
+        for c in ["p/c1", "q/c1", "q/c2", "q/c3", "q/c4", "r/c1"] {
+            file(&storage.join(c).join(".git/HEAD"));
+        }
+        age_by(&storage, WEEK_AND_A_DAY);
+        let mut p = Plan::default();
+        for id in ["p", "q", "r"] {
+            plan_clones(&storage, Some(id), &|_| false, SystemTime::now(), Duration::from_secs(7 * 24 * 60 * 60), &mut p);
+        }
+        let commit = storage.join("r/c1/new-commit");
+        // q works until p's clone is gone; r commits while q's clones are checked.
+        let busy = |id: &str| id == "q" && storage.join("p/c1").exists();
+        let check = |id: &str, _: &str| {
+            if id == "q" {
+                file(&commit);
+            }
+            let safe = id != "r" || !commit.exists();
+            crate::git_check::GitCheck { state: if safe { "safe" } else { "unsafe" }, lines: vec![], ignored: vec![] }
+        };
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders, &busy, &no_git, &check, &mut log, &|_| {});
+        assert!(commit.exists(), "{:?}", log.lines);
+        assert_eq!(log.skipped, [skip("r", "c1", "kept: ")]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
