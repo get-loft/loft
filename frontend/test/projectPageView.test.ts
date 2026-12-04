@@ -61,6 +61,7 @@ test("the Overview shows the project's details, and a failed panel offers Try ag
     assert.ok(text().includes(s), `shows ${s}`);
   }
   assert.match(text(), /Couldn't read the commits: git log failed/);
+  assert.equal(div.querySelectorAll('[aria-label="Loading the commits"]').length, 0, "not busy once they fail");
   assert.match(text(), /Couldn't read the contributors: git log failed/);
   const retry = [...div.querySelectorAll("button")].find((b) => b.textContent === "Try again")!;
   assert.ok(retry, "Try again");
@@ -78,10 +79,11 @@ test("Recent commits shows a skeleton while the commits load, then the commits",
   const div = await render("/projects/harbor", (api) => {
     api.activity = () => new Promise((r) => (answer = r));
   });
-  assert.ok(div.querySelector('[aria-label="Loading"] .skeleton'), "a skeleton while the commits load");
+  // #936: the skeleton tells a screen reader the list is loading, as the #926 dialogs do.
+  assert.ok(div.querySelector('[aria-busy="true"][aria-label="Loading the commits"] .skeleton'), "a busy skeleton while the commits load");
   await act(async () => answer({ commits: [{ hash: "b2d0e1f00", subject: "Ship the waveform", author: "Rosa", login: "rosa-lima", timestamp: Date.now() / 1000 - 60, insertions: null, deletions: null }], contributors: [] }));
   await act(async () => new Promise((r) => setTimeout(r, 20)));
-  assert.equal(div.querySelectorAll('[aria-label="Loading"]').length, 0);
+  assert.equal(div.querySelectorAll('[aria-label="Loading the commits"], [aria-busy="true"]').length, 0, "not busy once they load");
   assert.match(div.textContent ?? "", /Ship the waveform/);
 });
 
