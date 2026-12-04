@@ -85,6 +85,9 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
     api.workspaces().then(setS).catch((e) => setSErr(errorText(e)));
     api.cleanLog().then(setLast).catch((e) => setLastErr(errorText(e)));
     api.agentDevices().then((d) => setDevices(d.devices)).catch((e) => setDevErr(errorText(e)));
+    // `?log=sweep` or `?log=clean` (the update status's link while a restart waits for one): that run's log, live.
+    const log = new URLSearchParams(window.location.search).get("log");
+    if (log === "sweep" || log === "clean") api.cleanLog(log === "sweep").then(setShown).catch(() => {});
   }, []);
   // Old sizes are measured again in the background: the new ones show once done.
   usePoll(s?.measuring ? () => api.workspaces().then(setS).catch(() => {}) : null, 3000);

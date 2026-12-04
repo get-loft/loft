@@ -159,3 +159,35 @@ test("The inspector's Clean workspace button opens Clean filtered to that agent"
   assert.equal(link.getAttribute("href"), "/settings/clean?agent=agent%201");
   unmount();
 });
+
+const sweepLog = { at: new Date().toISOString(), what: "Sweep before update", title: "Sweep before update…", running: true, ended_at: null, sweep: true, lines: [], skipped: [], freed_bytes: 0, removed: 0, failed: 0 };
+
+test("while a restart sweeps, the navbar says so with the run indicator and links to the sweep's log; no Restart button", async () => {
+  const since = new Date(Date.now() - 65_000).toISOString();
+  api.update = async () => ({ phase: "restart", current: "abc", latest: null, running_agents: 0, error: null, why: null, before_restart: { what: "sweeping", since } });
+  const { UpdateStatus } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
+  const { div, unmount } = await render(h(UpdateStatus, { live: true }));
+  await flush();
+  assert.match(div.textContent!, /1m 5s/);
+  assert.equal(div.querySelector("[role=status]")!.textContent, "Sweeping workspaces before the restart");
+  assert.ok(div.querySelector(".motion-safe\\:animate-star"), "the run indicator's star turns");
+  assert.equal(div.querySelector("a")!.getAttribute("href"), "/settings?log=sweep#workspaces");
+  assert.equal([...div.querySelectorAll("button")].find((b) => b.textContent === "Restart"), undefined);
+  unmount();
+});
+
+test("Settings → Disk opened with ?log=sweep shows the sweep's live log", async () => {
+  dom.reconfigure({ url: "http://localhost/settings?log=sweep" });
+  const asked: unknown[] = [];
+  api.workspaces = async () => sizes();
+  api.cleanLog = async (sweep?: boolean) => (asked.push(sweep), sweepLog);
+  api.agentDevices = async () => ({ devices: [] });
+  const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
+  const { div, unmount } = await render(h(DiskSettings, { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, notesMb: 500, onNotesMb() {} }));
+  await flush();
+  dom.reconfigure({ url: "http://localhost/settings" });
+  assert.ok(asked.includes(true), "asked for the sweep's log");
+  // The log opens in a dialog on the page, live.
+  assert.equal(document.querySelector("dialog h3, [role=dialog] h3")?.textContent, "Sweep before update");
+  unmount();
+});
