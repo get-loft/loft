@@ -24,6 +24,9 @@ public enum Theme {
     public static let attention = Color(red: 1.00, green: 0.72, blue: 0.25)
     public static let failure = Color(red: 1.00, green: 0.42, blue: 0.40)
     #endif
+    /// Text in `working`: the same mint in dark mode, a deeper teal in light mode, where the mint reads faintly on white
+    /// (5.6:1 instead of 1.8:1). Dots, icons and chip fills keep `working`.
+    public static let workingInk = dynamic(light: rgb(0x1A, 0x75, 0x63), dark: rgb(0x5F, 0xD4, 0xB8))
     /// Text in those colours on a pale tint of themselves (risk labels): the same in dark mode, darker in light
     /// mode, where the bright amber and red read faintly on white (about 5:1 instead of 1.6:1 and 2.5:1).
     #if os(macOS)

@@ -63,7 +63,7 @@ struct ConnectView: View {
                 switch result {
                 case .success(let info):
                     Label("Reached Loft \(info.version ?? "")\(info.host.map { " on \($0)" } ?? "")", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(Theme.working)
+                        .foregroundStyle(Theme.workingInk)
                     if !info.supports(.tasks) {
                         Label("This server is older and doesn't support issues or the activity feed. Update Loft on the Mac for the full app.", systemImage: "info.circle")
                             .font(.footnote)

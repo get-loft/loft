@@ -101,4 +101,10 @@ final class ThemeTests: XCTestCase {
         }
         XCTAssertLessThan(contrastOnWhite(Theme.failure), 4.5, "the bright red is why")
     }
+
+    func testWorkingTextIsReadableOnWhiteAndUnchangedInDark() {
+        XCTAssertGreaterThanOrEqual(contrastOnWhite(Theme.workingInk), 4.5)
+        XCTAssertEqual(hex(Theme.workingInk, .darkAqua), hex(Theme.working, .darkAqua))
+        XCTAssertLessThan(contrastOnWhite(Theme.working), 4.5, "the bright mint is why")
+    }
 }

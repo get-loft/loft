@@ -72,7 +72,7 @@ struct TaskDetailView: View {
                     CollapsibleText(text: t.description, lineLimit: 8).font(.subheadline)
                 }
                 if let notice {
-                    Label(notice, systemImage: "checkmark.circle").font(.footnote).foregroundStyle(Theme.working)
+                    Label(notice, systemImage: "checkmark.circle").font(.footnote).foregroundStyle(Theme.workingInk)
                 }
             }
 

@@ -73,7 +73,7 @@ struct SpecDeliverySection: View {
                         .disabled(merging || !store.canWrite)
                         .accessibilityIdentifier("mergeDelivery")
                     }
-                    if let merged { Label(merged, systemImage: "checkmark.circle").font(.footnote).foregroundStyle(Theme.working).accessibilityIdentifier("deliveryResult") }
+                    if let merged { Label(merged, systemImage: "checkmark.circle").font(.footnote).foregroundStyle(Theme.workingInk).accessibilityIdentifier("deliveryResult") }
                     if let error { Text(error).font(.footnote).foregroundStyle(Theme.failure) }
                 }
             }
@@ -125,7 +125,7 @@ private struct TicketRow: View {
                             Image(systemName: v == "pass" ? "checkmark.circle.fill" : "clock")
                             Text("\(role) \(v == "pass" ? "passed" : "waiting")")
                         }
-                        .font(.caption2).foregroundStyle(v == "pass" ? Theme.working : .secondary)
+                        .font(.caption2).foregroundStyle(v == "pass" ? Theme.workingInk : .secondary)
                     }
                 }
             }
@@ -142,7 +142,7 @@ private struct TicketRow: View {
     private var tone: Color {
         if ticket.state == "open" && !ticket.waitingOn.isEmpty { return Theme.attention }
         return switch ticket.state {
-        case "closed": Theme.working
+        case "closed": Theme.workingInk
         case "needs_human": Theme.attention
         case "started", "review", "closing": Theme.accent
         default: .secondary

@@ -296,7 +296,7 @@ private struct SummaryGrid: View {
                 Text(store.hasLoaded ? "\(n)" : "–")
                     .font(.system(.title, design: .rounded).weight(.semibold))
                     .contentTransition(.numericText())
-                    .foregroundStyle(n > 0 ? s.color : .secondary)
+                    .foregroundStyle(n > 0 ? (s == .working ? Theme.workingInk : s.color) : .secondary)
                 Text(s.shortLabel)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
