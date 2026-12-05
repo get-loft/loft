@@ -3,7 +3,7 @@ import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Link, useLocation } from "react-router";
 import { permCard } from "../../lib/pending";
-import { uiGrillCommand } from "../../lib/uiGrill";
+import { sendRoute, uiGrillCommand } from "../../lib/uiGrill";
 import { UiGrillRouteLine } from "./UiGrillRouteLine";
 import {
   AlertCircle, ArrowUp, Brain, ChevronRight, Clock, Copy, FolderPlus, Hourglass, ImagePlus, Info, ListTodo, Loader2, Mic, Play, Plus, RefreshCw, RotateCcw, SendHorizontal, Square, Wrench, X, BookOpen,
@@ -481,9 +481,10 @@ export function Chat({
     // their instructions or topic, the others run and leave the rest in the composer. Cut from the untrimmed text, so
     // the picked word's place still holds. /grill and /grill-ui take the images too; any other goes as a message with them.
     const cmd = splitCommand(t, commandNames, pick);
-    if (cmd?.command === "/grill") return startGrill(cmd.rest);
-    if (cmd?.command === "/grill-ui") return startUiGrill(cmd.rest);
-    if (images.length > 0) {
+    const route = sendRoute(cmd?.command, images.length > 0);
+    if (cmd && route === "grill") return startGrill(cmd.rest);
+    if (cmd && route === "grill-ui") return startUiGrill(cmd.rest);
+    if (route === "message") {
       stick.current = true;
       await act(sending, () => sendText(v, images));
       return;

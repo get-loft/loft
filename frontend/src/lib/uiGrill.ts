@@ -38,6 +38,15 @@ export function uiGrillCommand(rest: string): { topic: string } | { hint: string
   return topic ? { topic } : { hint: UI_GRILL_HINT };
 }
 
+/** Where the composer sends a message whose one command is `command` (none: a plain message): /grill and /grill-ui
+ *  start their grill, taking any images with them; any other command with images goes as a message with them, and
+ *  without images runs as a command. */
+export function sendRoute(command: string | undefined, hasImages: boolean): "grill" | "grill-ui" | "message" | "command" {
+  if (command === "/grill") return "grill";
+  if (command === "/grill-ui") return "grill-ui";
+  return command && !hasImages ? "command" : "message";
+}
+
 /** The line `/grill-ui` adds to the chat it was typed in (`ui_grill_route` on a notice): started on the team's Designer,
  *  refused while that Designer is in another grill, or running here in a team with no Designer, with a button asking
  *  lofty for one (`setup`, sent once; `sent_at` from this browser, another one or the phone). */
