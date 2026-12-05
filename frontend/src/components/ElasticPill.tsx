@@ -2,12 +2,12 @@ import { useLayoutEffect, useRef } from "react";
 import { cx } from "../lib/format";
 import { pillDelays, pillEdges, pillMode } from "../lib/elasticPill";
 
-const ACTIVE = '[aria-current="page"], [aria-pressed="true"], [data-tab="on"]';
+const ACTIVE = '[aria-current="page"], [aria-pressed="true"]';
 
 /** The active pill of a `segmented` control (#612), shared by every one: the first child of its track (`relative`), under
  *  the tabs (`relative` too), in a layer over the track's padding box that keeps its rebound inside the rail (clipping
  *  the track itself would cut the tooltips hanging below it). The tabs are the track's `[data-tab]` elements; the active
- *  one is the one with `aria-current="page"`, `aria-pressed="true"` or `data-tab="on"`, or none. Switching tabs stretches it elastically
+ *  one is the one with `aria-current="page"` or `aria-pressed="true"`, or none. Switching tabs stretches it elastically
  *  (`.elastic-pill` in index.css); with no active tab it fades out, and back in on the next one. `className` sets its
  *  inset and fill. */
 export function ElasticPill({ className }: { className: string }) {

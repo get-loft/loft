@@ -65,7 +65,9 @@ export default function ProjectsPage() {
             {(["activity", "name", "commits"] as Sort[]).map((s) => (
               <button
                 key={s}
-                data-tab={sort === s ? "on" : ""}
+                type="button"
+                data-tab
+                aria-pressed={sort === s}
                 onClick={() => setSort(s)}
                 className={cx("relative rounded-full px-3 py-1 text-[12px] capitalize", sort === s ? "text-fg" : "text-fg-3 hover:text-fg")}
               >
