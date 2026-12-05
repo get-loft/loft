@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { cx } from "../../lib/format";
 import { fmtCost, fmtCount, sparkIndex, type WeekStats } from "../../lib/weekStats";
 import {
@@ -19,6 +19,7 @@ import {
 import { useMorph } from "../../hooks/useMorph";
 import { useWidth } from "../../hooks/useWidth";
 import { Tip } from "../../components/Charts";
+import { ElasticPill } from "../../components/ElasticPill";
 
 /** Room under the plot for the x labels. */
 const AXIS = 20;
@@ -176,22 +177,16 @@ function Legend({ series, extra, hl, onHl }: { series: Series[]; extra?: string[
   );
 }
 
-/** A small `segmented` switch between views: the active pill slides between them. */
+/** A small `segmented` switch between views, with the elastic active pill. */
 function Segmented<T extends string>({ label, value, onChange, options }: { label: string; value: T; onChange: (v: T) => void; options: [T, string][] }) {
-  const box = useRef<HTMLDivElement>(null);
-  const [pill, setPill] = useState<{ left: number; width: number } | null>(null);
-  const active = options.findIndex(([v]) => v === value);
-  useLayoutEffect(() => {
-    const b = box.current?.children[active + 1] as HTMLElement | undefined;
-    if (b) setPill({ left: b.offsetLeft, width: b.offsetWidth });
-  }, [active]);
   return (
-    <div ref={box} role="group" aria-label={label} className="relative inline-flex items-center rounded-full border border-line bg-ink-900 p-0.5">
-      <span aria-hidden className={cx("absolute inset-y-0.5 rounded-full bg-white/10 transition-[left,width] duration-300 ease-out", !pill && "hidden")} style={pill ?? undefined} />
+    <div role="group" aria-label={label} className="relative inline-flex items-center rounded-full border border-line bg-ink-900 p-0.5">
+      <ElasticPill className="inset-y-0.5 bg-white/10" />
       {options.map(([v, text]) => (
         <button
           key={v}
           type="button"
+          data-tab
           aria-pressed={v === value}
           onClick={() => onChange(v)}
           className={cx("relative rounded-full px-[11px] py-[3px] text-[12px] transition-colors", v === value ? "text-fg" : "text-fg-3 hover:text-fg")}

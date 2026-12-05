@@ -11,6 +11,7 @@ import { useGithubInfo } from "../hooks/useGithubInfo";
 import { useCountUp } from "../hooks/useCountUp";
 import { Heatmap, ShareBars } from "../components/Charts";
 import { Meter } from "../components/Meter";
+import { ElasticPill } from "../components/ElasticPill";
 import { DeliveryLine } from "../components/DeliveryLine";
 import { GithubUser } from "../components/GithubUser";
 import { StatusChips, sum } from "../components/ProjectCard";
@@ -87,21 +88,16 @@ export default function ProjectPage() {
   );
 }
 
-/** A page's tabs (`nav-tab`): the active one's pill slides between them. */
+/** A page's tabs (`nav-tab`), with the elastic active pill. */
 function PageTabs({ tabs, active }: { tabs: { to: string; label: string }[]; active: number }) {
-  const nav = useRef<HTMLElement>(null);
-  const [pill, setPill] = useState<{ left: number; width: number } | null>(null);
-  useLayoutEffect(() => {
-    const a = nav.current?.children[active + 1] as HTMLElement | undefined;
-    if (a) setPill({ left: a.offsetLeft, width: a.offsetWidth });
-  }, [active]);
   return (
-    <nav ref={nav} className="relative mt-5 mb-3 flex items-center gap-1" aria-label="Project page">
-      <span aria-hidden className={cx("absolute inset-y-0 rounded-full bg-white/[0.08] transition-[left,width] duration-300 ease-out", !pill && "hidden")} style={pill ?? undefined} />
+    <nav className="relative mt-5 mb-3 flex items-center gap-1" aria-label="Project page">
+      <ElasticPill className="inset-y-0 bg-white/[0.08]" />
       {tabs.map((t, i) => (
         <Link
           key={t.to}
           to={t.to}
+          data-tab
           aria-current={i === active ? "page" : undefined}
           className={cx("relative rounded-full px-3 py-1.5 text-[12.5px] transition-colors", i === active ? "text-fg" : "text-fg-3 hover:text-fg")}
         >

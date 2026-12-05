@@ -6,6 +6,7 @@ import { cx } from "../lib/format";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { ProjectCard } from "../components/ProjectCard";
+import { ElasticPill } from "../components/ElasticPill";
 import { useRepos } from "../hooks/lists";
 import { useInfo } from "../hooks/useOffered";
 import { useGithubInfo, useRefresh } from "../hooks/useGithubInfo";
@@ -59,12 +60,14 @@ export default function ProjectsPage() {
             <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-fg-3" />
             <input className="input w-56 rounded-full py-1.5 pl-8" placeholder="Filter by name or language" value={query} onChange={(e) => setQuery(e.target.value)} />
           </label>
-          <div className="flex rounded-full border border-line bg-ink-900 p-0.5">
+          <div className="relative flex rounded-full border border-line bg-ink-900 p-0.5">
+            <ElasticPill className="inset-y-0.5 bg-white/10" />
             {(["activity", "name", "commits"] as Sort[]).map((s) => (
               <button
                 key={s}
+                data-tab={sort === s ? "on" : ""}
                 onClick={() => setSort(s)}
-                className={cx("rounded-full px-3 py-1 text-[12px] capitalize", sort === s ? "bg-white/10 text-fg" : "text-fg-3 hover:text-fg")}
+                className={cx("relative rounded-full px-3 py-1 text-[12px] capitalize", sort === s ? "text-fg" : "text-fg-3 hover:text-fg")}
               >
                 {s}
               </button>

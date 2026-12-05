@@ -175,6 +175,26 @@
   animation: glow-drift-info 60s ease-in-out infinite;
   will-change: transform;
 }
+/* A `segmented` control's active pill (ElasticPill.tsx): switching tabs, the edge in front runs first and the one behind
+   follows 110ms later (--pill-dl / --pill-dr), each with a slight rebound, so it stretches between the tabs for a moment. */
+.elastic-pill {
+  opacity: 0;
+  transition:
+    left 420ms cubic-bezier(0.34, 1.45, 0.5, 1) var(--pill-dl, 0ms),
+    right 420ms cubic-bezier(0.34, 1.45, 0.5, 1) var(--pill-dr, 0ms),
+    opacity 200ms;
+}
+.elastic-pill[data-mode="fade"] {
+  transition: opacity 200ms;
+}
+.elastic-pill[data-mode="still"] {
+  transition: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .elastic-pill {
+    transition: none !important;
+  }
+}
 /* Under reduced motion, nothing inside animates: every element renders in its final state. */
 @media (prefers-reduced-motion: reduce) {
   .motion-calm, .motion-calm * {
