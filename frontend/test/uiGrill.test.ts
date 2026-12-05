@@ -50,6 +50,15 @@ test("/grill-ui takes the text after it as the topic, and waits for one without 
   assert.equal(UI_GRILL_HINT, "Add what to design, like the PR card, or #N for a spec or ticket not started yet, then press Enter.");
 });
 
+test("/grill and /grill-ui with images are still recognised as the message's command", () => {
+  // The composer cuts the command first: images no longer turn it into a plain message.
+  const names = ["/grill", "/grill-ui", "/compact"];
+  assert.deepEqual(splitCommand("/grill-ui the PR card, like these", names), { command: "/grill-ui", rest: "the PR card, like these" });
+  assert.deepEqual(splitCommand("/grill pricing", names), { command: "/grill", rest: "pricing" });
+  // With no topic, the hint shows and the images stay attached.
+  assert.deepEqual(uiGrillCommand(splitCommand("/grill-ui", names)!.rest), { hint: UI_GRILL_HINT });
+});
+
 test("the end of a UI grill on a free topic shows its ticket's repo", () => {
   assert.equal(endCardHeading({ kind: "ui", repo: "octo/app" }, 1), "UI grill done · octo/app");
 });
