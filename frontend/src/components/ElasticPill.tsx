@@ -78,7 +78,7 @@ function place(pill: HTMLElement, from: number | null, to: number | null, still:
   // The clip layer is the track's padding box, so the pill's edges are measured from it.
   const box = pill.parentElement!;
   const tab = tabsOf(pill)[to];
-  const edges = pillEdges(box.getBoundingClientRect(), tab.getBoundingClientRect(), box.clientLeft, box.clientWidth);
+  const edges = pillEdges(box.getBoundingClientRect(), tab.getBoundingClientRect());
   if (mode === "move") {
     const d = pillDelays(from!, to);
     pill.style.setProperty("--pill-dl", `${d.left}ms`);
