@@ -283,8 +283,15 @@ skeletons and small boxes.
 - Actions: a pending button breathes (opacity pulse) until the server answers; a resolved row
   slides out and collapses, counts update, and a short toast confirms. A running segment of a
   Delivery's progress bar carries a slow light sweep; a Stalled dot pulses.
-- Hover: rows get a 2.5% white fill and an accent title; avatars tilt like stickers; a tab's
-  active pill slides between tabs.
+- Hover: rows get a 2.5% white fill and an accent title; avatars tilt like stickers.
+- Every `segmented` control (the header's `nav-tab`s, a page's tabs, sort orders, Days / Weeks)
+  moves its active pill the same elastic way: switching tabs, the edge in front runs first and
+  the one behind follows 110ms later, each edge 420ms with a slight rebound
+  (`cubic-bezier(.34, 1.45, .5, 1)`), so for a moment the pill stretches between the two tabs
+  and then gathers on the new one. Going left, the delay flips; a jump over several tabs trails
+  by the same 110ms. On first render the pill is already in place; a resize moves it without
+  animating; on a route with no tab (the Home) the header's pill fades out, and fades back in
+  on the next tab without stretching. Under `prefers-reduced-motion` it just changes place.
 - The Home's two glows (lime and the hint of `{colors.info}`) drift slowly on a ~60s loop,
   moving and scaling a little with CSS transforms, at the same intensity.
 - The agent flock drifts slowly. Its tilt follows the cursor smoothly and stays small, so the

@@ -28,6 +28,7 @@ import { Toaster } from "./components/FloatingBar";
 import { Talk } from "./components/Talk";
 import { VoiceSetup } from "./components/VoiceSetup";
 import { HelpMenu } from "./components/HelpMenu";
+import { ElasticPill } from "./components/ElasticPill";
 import { Tip } from "./components/HoverTip";
 import { goKeys } from "./lib/shortcuts";
 import { interviewPath } from "./lib/interview";
@@ -226,8 +227,8 @@ export default function App() {
   const showSimulator = useShowSimulator() && offers.simulator;
   const tab = ({ isActive }: { isActive: boolean }) =>
     cx(
-      "flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] transition-colors max-lg:px-2 max-[24rem]:px-1.5",
-      isActive ? "bg-white/[0.08] text-fg" : "text-fg-3 hover:text-fg",
+      "relative flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] transition-colors max-lg:px-2 max-[24rem]:px-1.5",
+      isActive ? "text-fg" : "text-fg-3 hover:text-fg",
     );
   return (
     <div className="flex h-full flex-col">
@@ -237,14 +238,16 @@ export default function App() {
             <Logo />
             <span className="text-[15px] font-medium tracking-tight max-sm:hidden">loft</span>
           </NavLink>
-          <nav className="flex items-center gap-1 rounded-full border border-line bg-ink-900 p-1 max-[24rem]:gap-0 max-[24rem]:p-0.5">
+          <nav className="relative flex items-center gap-1 rounded-full border border-line bg-ink-900 p-1 max-[24rem]:gap-0 max-[24rem]:p-0.5">
+            {/* Off any tab's route (the Home), the pill fades out. */}
+            <ElasticPill className="inset-y-1 bg-white/[0.08] max-[24rem]:inset-y-0.5" />
             <Tip left name="Projects" keys={goKeys("/projects")}>
-              <NavLink to="/projects" className={tab} aria-label="Projects">
+              <NavLink to="/projects" className={tab} data-tab aria-label="Projects">
                 <FolderGit2 className="size-3.5" /> <span className="max-md:hidden">Projects</span>
               </NavLink>
             </Tip>
             <Tip left name="Agents" keys={goKeys("/agents")}>
-              <NavLink to="/agents" className={tab} aria-label="Agents">
+              <NavLink to="/agents" className={tab} data-tab aria-label="Agents">
                 {/* The dot sits on the icon so it still shows on phones, where the label hides. */}
                 <span className="relative">
                   <Bot className="size-3.5" />
@@ -254,18 +257,18 @@ export default function App() {
               </NavLink>
             </Tip>
             <Tip left name="Issues" keys={goKeys("/issues")}>
-              <NavLink to={issuesLink(location.pathname)} className={tab} aria-label="Issues">
+              <NavLink to={issuesLink(location.pathname)} className={tab} data-tab aria-label="Issues">
                 <ListTodo className="size-3.5" /> <span className="max-md:hidden">Issues</span>
               </NavLink>
             </Tip>
             <Tip left name="Saved">
-              <NavLink to="/saved" className={tab} aria-label="Saved">
+              <NavLink to="/saved" className={tab} data-tab aria-label="Saved">
                 <Bookmark className="size-3.5" /> <span className="max-md:hidden">Saved</span>
               </NavLink>
             </Tip>
             {showSimulator && (
               <Tip left name="Simulator" keys={goKeys("/simulator")}>
-                <NavLink to="/simulator" className={tab} aria-label="Simulator">
+                <NavLink to="/simulator" className={tab} data-tab aria-label="Simulator">
                   <Smartphone className="size-3.5" /> <span className="max-md:hidden">Simulator</span>
                 </NavLink>
               </Tip>
