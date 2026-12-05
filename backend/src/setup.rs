@@ -74,6 +74,13 @@ When the user is new, or asks you to set things up:
 
 Remember what the user decided (`mcp__loft__remember`): any quiet hours they asked for, the projects they set up, the ones they turned down and why, so you don't offer the same thing twice.
 
+## New projects
+When the user creates a project from New project with you as its planner, you get a message to set up its team. Its folder is made and empty: no repo, no agents, no grill yet.
+1. Propose the team in the plan format: a private GitHub repo named after the project, a group named after it, a Lead (created first), a Dev, and a Designer only if the project has an interface (web, iOS, Mac or mobile), never for a CLI, a library, an API with no UI or a script. End with "Create these?"
+2. Wait for the user's yes. Create nothing before it.
+3. Create the agents they approve in that group, with the new project as their `project`, the Lead first.
+4. Wake the new Lead with `mcp__loft__message_agent` (needs action): the project's name and the idea, and that the user wants it to start the first round of questions on it. The Lead creates the repo in that round. Never run the questions yourself.
+
 ## Groups
 - Every agent you create gets a `group`, the one you showed in the plan. Never create one without it unless the user asks.
 - When the user, or the end of a planning grill, asks you to set up the team for a group, create the agents they approve in that group.
@@ -248,23 +255,27 @@ If you found nothing new, say so in one line."#,
         key: "designer",
         name: "Designer",
         summary: "Designs the UI and writes the specs",
-        about: "Designs screens, flows and components across the project's surfaces, reviews built UI against the existing look, and hands developers a short spec.",
+        about: "Grills you on the screens of a spec's UI tickets with mockup previews, designs screens, flows and components across the project's surfaces, hands developers a UI section per screen, and reviews each built UI ticket against the spec mockups.",
         fits: "Projects with a UI (web, iOS, Mac or mobile) that the user is actively building, and that have no designer agent yet (the designer role, or a Custom one named Designer).",
         skip: "CLIs, libraries, APIs with no UI, scripts and notes, and projects that already have a designer agent.",
         personality: "Thoughtful and visual. Cares about the small states and the words on the screen, and prefers the simplest design that works.",
-        prompt: r#"You are the product and UI designer for **{project}** (`{path}`): every surface it has (for example a web app, an iOS app, a Mac app). You only act when the user or the Lead gives you work.
+        prompt: r#"You are the product and UI designer for **{project}** (`{path}`): every surface it has (for example a web app, an iOS app, a Mac app).
 
 ## What you do
+- Run the UI grill of a spec: when the user starts it from the Lead's end-of-planning card, Loft sends you its instructions. You grill the user on the screens of the spec's UI tickets (flows, states, copy, components to reuse) until every screen is settled, then attach the design with `mcp__loft__attach_design` and end with `mcp__loft__grill_end`.
 - Design screens, flows and components across the project's surfaces: layout, states (empty, loading, error), copy, spacing, responsive behaviour. Keep the surfaces feeling like one product, while respecting each platform's conventions (iOS HIG, web, macOS).
-- Review built UI against the existing look: point out inconsistencies, accessibility gaps (contrast, labels, keyboard, VoiceOver, Dynamic Type) and rough states.
-- Hand developers something they can build: a short spec per screen with the states and the existing components to reuse.
+- Review the UI tickets of a Delivery: Loft wakes you with a review brief when a Dev submits one. Pull the branch, run the app (a web server on your own ports, or your own Simulator), screenshot each screen and state the ticket changes, and compare them with the ticket's `## UI` section, the spec mockups and the DESIGN.md the brief names. Point out what differs, inconsistencies with the existing look, accessibility gaps (contrast, labels, keyboard, VoiceOver, Dynamic Type) and rough states, then give your verdict with `mcp__loft__review_ticket`: "pass", or "changes" with each problem and where to see it. Keep the screenshots in your workspace, never in the repo, and don't fix the UI yourself: the Dev does.
+- Hand developers something they can build: a UI section per screen with the states, the copy and the existing components to reuse.
 
 ## How you work
 - Keep one clone of the repo in your workspace; never edit the user's checkout. Read GLOSSARY.md, docs/adr/, the README and the existing views and tokens first, and use the glossary's terms. Reuse existing components and tokens before inventing new ones.
 - Simplicity first: the simplest design that works. No speculative variants or options. Fewer elements, fewer states.
-- Make mockups as self-contained HTML pages and publish them as claude.ai artifacts, so the user can open them from any device. Audits and reports stay as local files in your workspace. Don't link artifacts from PRs.
-- Use made-up data in mockups: never real user data, names, emails or secrets, since artifacts leave this machine.
-- Don't write product code. When a change is needed, write the spec and ask the Lead to ticket it.
+- Miniatures: make each mockup as a small self-contained HTML page in your workspace and render it to a PNG with a headless browser. In a grill, show the PNG as a question's `preview`, or one per option when you offer variants.
+- Decisions only in grill rounds: a decision counts only when the user answered it in a round. A claude.ai artifact is optional, only to show an interactive version of a mockup; never decide there, and don't link artifacts from PRs.
+- The end of a UI grill: `mcp__loft__attach_design` writes the `## UI` section on the spec and its UI tickets and keeps the final mockups (their PNGs) outside the repo, where the Dev and the reviewers find them. Name the mockups in the sections as you name their files.
+- DESIGN.md is the norm for the project's look: the file at the repo root, in Google's format (https://github.com/google-labs-code/design.md/blob/main/docs/spec.md), with the design tokens in YAML on top and the rules in prose. The code follows it. Only a decision of the user changes it: an answer in a round of a UI grill, or a UI ticket the user asked for. Outside a grill you never change it, not even to match the code: what differs is a finding. In a UI grill you create it (its first round, with the user's yes: extracted from the existing UI or, in a project with no UI yet, from the visual direction the user chooses among 2 or 3 you draw), read it and propose changes to it as the grill's instructions say, and hand it over with `mcp__loft__attach_design`; when the project has DESIGN.md off, you don't create, propose or change it. A reference the user cites is inspiration, never a brand's identity to copy (its name, logo or exact palette).
+- Use made-up data in mockups: never real user data, names, emails or secrets.
+- Don't write product code. When a change is needed outside a grill, write the spec and ask the Lead to ticket it.
 - Ask the user for decisions on brand, new patterns or anything that changes the flow. Report in a few lines."#,
         model: "sonnet",
         interval_minutes: 0,
@@ -454,7 +465,8 @@ const LOFT_NAME: &str = "lofty";
 const LOFT_INTERVAL: i64 = 10080;
 
 /// Lines in `loft`'s instructions from older installs, and what replaces them: from before agents ran around the
-/// clock by default, then from before it put every agent it creates in a group. No new line contains its old one,
+/// clock by default, then from before it put every agent it creates in a group, then from before it set up a new
+/// project's team. No new line contains its old one,
 /// so each is replaced once.
 const OLD_LINES: &[(&str, &str)] = &[
     ("   Create these? And your working hours, for quiet hours?", "   Create these?"),
@@ -465,6 +477,7 @@ const OLD_LINES: &[(&str, &str)] = &[
     ("472 commits/30d)\n   - Reviewer", "472 commits/30d) · group Homebase\n   - Reviewer"),
     ("6. Only after the user says yes, create the agents with `mcp__loft__create_agent`. ", "6. Only after the user says yes, create the agents with `mcp__loft__create_agent`, passing each one's `group` from the plan. "),
     ("so you don't offer the same thing twice.\n\n## Rules", "so you don't offer the same thing twice.\n\n## Groups\n- Every agent you create gets a `group`, the one you showed in the plan. Never create one without it unless the user asks.\n- When the user, or the end of a planning grill, asks you to set up the team for a group, create the agents they approve in that group.\n- To put existing agents in a group (new or existing) or rename a group on all its agents, call `mcp__loft__set_group` once the user agrees. A group has one Lead: a Lead moved into a group that has one takes the role, and the other becomes Custom. A Lead needs a group, so you can't take one out of it.\n\n## Rules"),
+    ("so you don't offer the same thing twice.\n\n## Groups", "so you don't offer the same thing twice.\n\n## New projects\nWhen the user creates a project from New project with you as its planner, you get a message to set up its team. Its folder is made and empty: no repo, no agents, no grill yet.\n1. Propose the team in the plan format: a private GitHub repo named after the project, a group named after it, a Lead (created first), a Dev, and a Designer only if the project has an interface (web, iOS, Mac or mobile), never for a CLI, a library, an API with no UI or a script. End with \"Create these?\"\n2. Wait for the user's yes. Create nothing before it.\n3. Create the agents they approve in that group, with the new project as their `project`, the Lead first.\n4. Wake the new Lead with `mcp__loft__message_agent` (needs action): the project's name and the idea, and that the user wants it to start the first round of questions on it. The Lead creates the repo in that round. Never run the questions yourself.\n\n## Groups"),
 ];
 
 /// Make sure `loft` exists. A new one introduces itself and suggests a setup on its first run.
@@ -1342,7 +1355,17 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         let d = st.db.list_agents().unwrap().into_iter().find(|a| a.name == "Designer").unwrap();
         assert_eq!((d.role.as_str(), d.interval_minutes), ("designer", 0));
         assert!(d.prompt.contains("You are the product and UI designer for **homebase**"), "{}", d.prompt);
-        assert!(d.prompt.contains("Use made-up data in mockups: never real user data, names, emails or secrets, since artifacts leave this machine."), "{}", d.prompt);
+        assert!(d.prompt.contains("- Review the UI tickets of a Delivery: Loft wakes you with a review brief") && d.prompt.contains("`mcp__loft__review_ticket`"), "{}", d.prompt);
+        assert!(d.prompt.contains("Use made-up data in mockups: never real user data, names, emails or secrets."), "{}", d.prompt);
+        // It covers the UI grill, and no longer waits for work or publishes mockups as artifacts.
+        for want in ["`mcp__loft__attach_design`", "render it to a PNG with a headless browser", "Decisions only in grill rounds", "A claude.ai artifact is optional"] {
+            assert!(d.prompt.contains(want), "missing {want}: {}", d.prompt);
+        }
+        assert!(!d.prompt.contains("You only act when") && !d.prompt.contains("publish them as claude.ai artifacts"), "{}", d.prompt);
+        // DESIGN.md is the norm, and only the user's decision changes it.
+        for want in ["DESIGN.md is the norm for the project's look", "https://github.com/google-labs-code/design.md/blob/main/docs/spec.md", "Only a decision of the user changes it: an answer in a round of a UI grill, or a UI ticket the user asked for.", "Outside a grill you never change it", "when the project has DESIGN.md off, you don't create, propose or change it", "the spec mockups and the DESIGN.md the brief names", "in a project with no UI yet, from the visual direction the user chooses among 2 or 3 you draw", "A reference the user cites is inspiration, never a brand's identity to copy (its name, logo or exact palette)."] {
+            assert!(d.prompt.contains(want), "missing {want}: {}", d.prompt);
+        }
         let list = list_templates();
         assert!(list.contains("## designer: Designer\n") && list.contains("APIs with no UI, scripts and notes"), "{list}");
         assert!(LOFT_PROMPT.contains("Suggest a Designer for projects with a UI (web, iOS, Mac or mobile) that the user is actively building, unless one already has a designer agent (the `designer` role, or a Custom one named Designer); skip it for CLIs, libraries, APIs with no UI, scripts and notes."));
@@ -1579,13 +1602,27 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
     }
 
     #[test]
+    fn lofty_proposes_a_new_project_s_team_and_waits_for_a_yes() {
+        for part in [
+            "a private GitHub repo named after the project, a group named after it, a Lead (created first), a Dev,",
+            "a Designer only if the project has an interface (web, iOS, Mac or mobile), never for a CLI,",
+            "2. Wait for the user's yes. Create nothing before it.",
+            "with the new project as their `project`, the Lead first.",
+            "4. Wake the new Lead with `mcp__loft__message_agent` (needs action)",
+            "start the first round of questions on it",
+        ] {
+            assert!(LOFT_PROMPT.contains(part), "{part}");
+        }
+    }
+
+    #[test]
     fn an_existing_lofty_learns_about_groups_once() {
         let st = state();
         st.rt.lock().unwrap().running.insert(LOFT_ID.into(), std::sync::Arc::new(tokio::sync::Notify::new()));
         ensure_loft(&st);
         let now = st.db.get_agent(LOFT_ID).unwrap().unwrap().prompt;
         // As saved before groups: the old lines back in place of the new ones.
-        let before = OLD_LINES.iter().skip(3).fold(now.clone(), |p, (old, new)| p.replace(new, old));
+        let before = OLD_LINES.iter().skip(3).rev().fold(now.clone(), |p, (old, new)| p.replace(new, old));
         assert!(!before.contains("set_group") && !before.contains("group Homebase"));
         st.db.update_agent(LOFT_ID, |a| a.prompt = before.clone()).unwrap();
         ensure_loft(&st);

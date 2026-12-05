@@ -1,10 +1,12 @@
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Link, useLocation } from "react-router";
 import { permCard } from "../../lib/pending";
+import { sendRoute, uiGrillCommand } from "../../lib/uiGrill";
+import { UiGrillRouteLine } from "./UiGrillRouteLine";
 import {
-  AlertCircle, ArrowUp, Brain, ChevronRight, Clock, Copy, FolderPlus, Hourglass, ImagePlus, Info, ListTodo, Loader2, Mic, Play, Plus, RefreshCw, RotateCcw, SendHorizontal, Square, Wrench, X,
+  AlertCircle, ArrowUp, Brain, ChevronRight, Clock, Copy, FolderPlus, Hourglass, ImagePlus, Info, ListTodo, Loader2, Mic, Play, Plus, RefreshCw, RotateCcw, SendHorizontal, Square, Wrench, X, BookOpen,
 } from "lucide-react";
 import { api, roleLabel, type Agent, type GrillSession, type Message, type PermissionRequest, type PullRequest } from "../../lib/api";
 import { cx, fmtInterval, fmtQuiet, fmtSchedule, shortToolName } from "../../lib/format";
@@ -18,6 +20,11 @@ import { memberLabel, useOrg } from "../../lib/org";
 import { PermissionCard } from "./PermissionCard";
 import { PullRequestCard } from "./PullRequestCard";
 import { MessagePrs, PrsContext } from "./TaggedPrs";
+import { MessageIssues } from "./IssueCard";
+import { useTasks } from "../../hooks/lists";
+import { issueIdFrom } from "../../lib/issueLinks";
+import { OpenIssue, useIssueClick } from "../../lib/openIssue";
+import { IssueModal } from "../Tasks";
 import { GrillBar } from "./GrillBar";
 import { SubagentBar } from "./SubagentBar";
 import { GrillRound } from "./GrillRound";
@@ -34,7 +41,7 @@ import { RunIndicator } from "../../components/RunTimer";
 import { lastFinishedRun } from "../../lib/runTimer";
 import { useAutoGrow } from "../../lib/autoGrow";
 import { openShortcut } from "../../lib/shortcuts";
-import { EMPTY_DRAFT, loadDraft } from "../../lib/draft";
+import { afterGrillStart, EMPTY_DRAFT, loadDraft } from "../../lib/draft";
 import { openTalk } from "../../lib/talk";
 import { needsSetup } from "../../lib/voiceSetup";
 import { useWhisper } from "../../hooks/voice";
@@ -59,6 +66,8 @@ import { SaveButton } from "./SaveMessage";
 import { linkedMessage } from "../../lib/saved";
 import { AnswerCard } from "./AnswerCard";
 import { answerCard } from "../../lib/answerCard";
+import { askQuestion, chosenAnswers } from "../../lib/askUser";
+import { AskButtons } from "./AskButtons";
 import { useOffered } from "../../hooks/useOffered";
 import { QUOTE_GONE_NOTE, jumpStep, messageAnchor, quotable, quoteGone, quoteOf, replyLabel, replyOf, copiedToBox } from "../../lib/reply";
 
@@ -101,9 +110,19 @@ function reachable(href: string | undefined) {
   return href.replace(LOOPBACK, `$1${host}`);
 }
 
-/** How chat Markdown renders links: issue links as chips, others reachable from the phone, external ones in a new tab. */
+/** A Loft issue link (`/issues/<id>`): opens the issue in the app (in the chat, a modal over it); its card shows under
+ *  the message (MessageIssues). An issue Loft doesn't list stays the plain link it was. */
+function IssueAnchor({ id, href, children, ...rest }: { id: string; href?: string; children?: ReactNode }) {
+  const known = useTasks().items?.some((t) => t.id === id);
+  const onClick = useIssueClick(id);
+  return known ? <Link to={`/issues/${id}`} onClick={onClick} {...rest}>{children}</Link> : <a href={href} {...rest}>{children}</a>;
+}
+
+/** How chat Markdown renders links: Loft issue links in the app, other issue links as chips, others reachable from the phone, external ones in a new tab. */
 export const MD_COMPONENTS: Components = {
   a: ({ node: _node, href: raw, children, ...rest }) => {
+    const issue = issueIdFrom(raw);
+    if (issue) return <IssueAnchor id={issue} href={reachable(raw)} {...rest}>{children}</IssueAnchor>;
     const task = raw && TASK_LINK.exec(raw);
     if (task) return <TaskChip id={task[1]} />;
     const href = reachable(raw);
@@ -168,6 +187,8 @@ export function Chat({
   const [menuIndex, setMenuIndex] = useState(0);
   const [showEarlier, setShowEarlier] = useState(false);
   const [resuming, setResuming] = useState(false);
+  // The Loft issue open in a modal over the chat (#886): a link or card in a message opens it.
+  const [issue, setIssue] = useState<string | null>(null);
   const picker = useRef<HTMLInputElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
@@ -364,11 +385,31 @@ export function Chat({
     }
   };
 
+  // The composer's images go with a grill's start, and leave the composer with its text.
   const startGrill = (topic: string) => {
+    const sent = images;
     stick.current = true;
     return act(sending, async () => {
-      await api.grillStart(agent.id, topic ? `Grill me on ${topic}` : "Grill me");
-      putDraft(agent.id, { ...loadDraft(agent.id), text: "" });
+      await api.grillStart(agent.id, topic ? `Grill me on ${topic}` : "Grill me", sent);
+      putDraft(agent.id, afterGrillStart(loadDraft(agent.id), sent));
+    });
+  };
+
+  // `/grill-ui <topic>`: a UI grill on that free topic, here or on the team's Designer (a line in this chat says which),
+  // with the composer's images. With no topic, the composer waits for one, images kept. Refused while the Designer is
+  // in another grill: the text and images stay.
+  const startUiGrill = (rest: string) => {
+    const c = uiGrillCommand(rest);
+    if ("hint" in c) {
+      setText("/grill-ui ");
+      setCmdNote(c.hint);
+      return;
+    }
+    const sent = images;
+    stick.current = true;
+    return act(sending, async () => {
+      const r = await api.uiGrillStart(agent.id, c.topic, sent);
+      if (!r.busy) putDraft(agent.id, afterGrillStart(loadDraft(agent.id), sent));
     });
   };
 
@@ -400,6 +441,7 @@ export function Chat({
       setCmdNote("Add what to plan, then press Enter.");
       return;
     }
+    if (name === "/grill-ui") return startUiGrill(keep);
     // The CLI's own: a terminal-only one says why it can't run; any other goes to the agent as the message.
     const c = commands.find((x) => x.name === name);
     if (c?.tag === "terminal") return setCmdError(terminalNote(c));
@@ -423,23 +465,31 @@ export function Chat({
   const waitingOnYou = [...perms.values()].some((p) => p.agent_id === agent.id && p.status === "pending") || (!!grill && (grill.state === "active" || grill.state === "paused"));
   const asked = useMemo(() => answerCard(messages, waitingOnYou), [messages, waitingOnYou]);
   const card = asked && asked.message.id !== answered ? asked : null;
+  // `ask_user` questions' buttons: the option each answered one was answered with, and a tap sends its label.
+  const chosen = useMemo(() => chosenAnswers(messages), [messages]);
+  const onAnswer = useCallback(async (label: string) => {
+    stick.current = true;
+    await api.send(agent.id, label);
+  }, [agent.id]);
 
   // `pick`: the command picked from the menu, which runs mid-message (see `picked`).
   const send = async (t = text, pick: CommandWord | null = picked): Promise<void> => {
     const v = t.trim();
     if (!v && images.length === 0) return;
     if (uploading || failed) return;
-    if (images.length > 0) {
+    // The message's one command, leading or picked wherever it sits: /compact, /grill and /grill-ui take the rest as
+    // their instructions or topic, the others run and leave the rest in the composer. Cut from the untrimmed text, so
+    // the picked word's place still holds. /grill and /grill-ui take the images too; any other goes as a message with them.
+    const cmd = splitCommand(t, commandNames, pick);
+    const route = sendRoute(cmd?.command, images.length > 0);
+    if (cmd && route === "grill") return startGrill(cmd.rest);
+    if (cmd && route === "grill-ui") return startUiGrill(cmd.rest);
+    if (route === "message") {
       stick.current = true;
       await act(sending, () => sendText(v, images));
       return;
     }
-    // The message's one command, leading or picked wherever it sits: /compact and /grill take the rest as their
-    // instructions or topic, the others run and leave the rest in the composer. Cut from the untrimmed text, so
-    // the picked word's place still holds.
-    const cmd = splitCommand(t, commandNames, pick);
     if (cmd?.command === "/compact") return compactContext(cmd.rest);
-    if (cmd?.command === "/grill") return startGrill(cmd.rest);
     if (cmd?.command === "/loop") return loopCommand(cmd.rest);
     if (cmd?.command === "/schedule") return scheduleCommand(cmd.rest);
     if (cmd && INFO_COMMANDS.includes(cmd.command)) return infoCommand(cmd.command.slice(1), cmd.rest);
@@ -515,6 +565,7 @@ export function Chat({
   const watch = runWatch(agent, messages[messages.length - 1]?.created_at, now);
 
   return (
+    <OpenIssue.Provider value={setIssue}>
     <div
       className="relative flex h-full min-w-0 flex-col"
       {...drop.handlers}
@@ -560,10 +611,12 @@ export function Chat({
             <ContextSize session={agent.session_id != null} tokens={agent.context_tokens ?? null} running={running} onCompact={() => compactContext("")} onClear={() => clearContext()} onResume={() => setResuming(true)} />
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        {/* On a phone each button gets a 44px slot, and `hit-44` a 44px hit area that fills it: the icons stay small. */}
+        <div className="flex shrink-0 items-center gap-1.5 max-md:gap-0 max-md:*:min-w-11 max-md:*:justify-center" data-testid="chat-header-actions">
           {running ? (
             <Tip name="Stop the run">
               <ActionButton
+                className="hit-44"
                 variant="secondary"
                 aria-label="Stop"
                 icon={<Square className="size-3 fill-current" />}
@@ -577,6 +630,7 @@ export function Chat({
           ) : (
             <Tip name="Wake: run a check-in now">
               <ActionButton
+                className="hit-44"
                 variant="secondary"
                 aria-label="Wake"
                 icon={<Play className="size-3 fill-current" />}
@@ -590,6 +644,7 @@ export function Chat({
           )}
           <Tip name="Clear context (/clear): memory is kept">
             <ActionButton
+              className="hit-44"
               variant="ghost"
               icon={<RotateCcw className="size-3.5" />}
               pending={clear.busy}
@@ -646,7 +701,7 @@ export function Chat({
             }
             // Only round cards read the session: other rows get null and skip re-rendering on grill events.
             const session = it.m.meta?.grill?.role === "round" ? grill : null;
-            return <MessageRow key={it.m.id} m={it.m} agent={agent} agents={agents} grill={session} onClearWith={clearWith} onReply={onReply} onCopy={onCopy} onJump={onJump} />;
+            return <MessageRow key={it.m.id} m={it.m} agent={agent} agents={agents} grill={session} chosen={chosen.get(it.m.id)} onAnswer={onAnswer} onClearWith={clearWith} onReply={onReply} onCopy={onCopy} onJump={onJump} />;
           })}
           </PrsContext.Provider>
           {loading && items.length === 0 && <ChatLoading agent={agent} />}
@@ -725,7 +780,7 @@ export function Chat({
             />
           )}
           <SubagentBar agent={agent} />
-          {grill && (grill.state === "active" || grill.state === "paused") && <GrillBar session={grill} />}
+          {grill && grill.state !== "ended" && <GrillBar agent={agent} session={grill} />}
           {card && (
             <AnswerCard
               card={card}
@@ -925,7 +980,9 @@ export function Chat({
         </div>
       </div>
       {resuming && <ResumeDialog agentId={agent.id} running={running} onClose={() => setResuming(false)} />}
+      {issue && <IssueModal id={issue} onClose={() => setIssue(null)} />}
     </div>
+    </OpenIssue.Provider>
   );
 }
 
@@ -992,11 +1049,14 @@ function ChatLoading({ agent }: { agent: Agent }) {
   );
 }
 
-export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, onClearWith, onReply, onCopy, onJump }: {
+export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, chosen, onAnswer, onClearWith, onReply, onCopy, onJump }: {
   m: Message;
   agent: Agent;
   agents: Agent[];
   grill: GrillSession | null;
+  /** An `ask_user` question's chosen option, and what a tap on one does. */
+  chosen?: string;
+  onAnswer?: (label: string) => Promise<unknown>;
   onClearWith: (next: string) => Promise<void>;
   onReply: (m: Message) => void;
   onCopy: (m: Message) => void;
@@ -1103,6 +1163,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
     );
   }
   if (m.kind === "notice" && m.meta?.plan_task_id) return <PlanCard taskId={m.meta.plan_task_id} agents={agents} />;
+  if (m.kind === "notice" && m.meta?.ui_grill_route) return <UiGrillRouteLine m={m} />;
   if (m.kind === "notice") {
     return (
       <div className="flex items-center justify-center gap-1.5 whitespace-pre-wrap [overflow-wrap:anywhere] text-center font-mono text-[11px] text-fg-3">
@@ -1110,6 +1171,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
       </div>
     );
   }
+  if (m.kind === "remembered") return <Remembered m={m} />;
   if (m.kind === "thinking") return <Thinking m={m} />;
   if (m.meta?.grill?.role === "round") return <GrillRound m={m} agentId={agent.id} session={grill} />;
   if (m.role === "user" && m.meta?.from_member) return <HandoffBubble m={m} agent={agent} />;
@@ -1160,6 +1222,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
         <MessageTasks m={m} />
         <MessageTags m={m} />
         <MessagePrs text={m.content ?? ""} project={agent.project} className="w-full max-w-[80%]" />
+        <MessageIssues text={m.content ?? ""} className="w-full max-w-[80%]" />
         {m.meta?.mentions?.length > 0 && (
           <div className="font-mono text-[10.5px] text-fg-3">→ {m.meta.mentions_only ? "sent to" : "also sent to"} {m.meta.mentions.map((x: { name: string }) => x.name).join(", ")}</div>
         )}
@@ -1171,13 +1234,14 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
   if (m.meta?.grill?.end_card) {
     return (
       <div className="space-y-2">
-        <MessageRow m={{ ...m, meta: { ...m.meta, grill: { ...m.meta.grill, end_card: null } } }} agent={agent} agents={agents} grill={grill} onClearWith={onClearWith} onReply={onReply} onCopy={onCopy} onJump={onJump} />
+        <MessageRow m={{ ...m, meta: { ...m.meta, grill: { ...m.meta.grill, end_card: null } } }} agent={agent} agents={agents} grill={grill} chosen={chosen} onAnswer={onAnswer} onClearWith={onClearWith} onReply={onReply} onCopy={onCopy} onJump={onJump} />
         <EndCard agentId={m.agent_id} messageId={m.id} card={m.meta.grill.end_card} onClear={onClearWith} />
       </div>
     );
   }
   // A mentioned agent's reply, copied into this chat.
   const replier = m.meta?.mention_reply ? findAgent(agents, m.meta.from_agent?.id) : undefined;
+  const asked = askQuestion(m);
   return (
     <div id={messageAnchor(m.id)} className="flex gap-3 pt-1" {...press}>
       <Sticker avatar={(replier ?? agent).avatar} lead={(replier ?? agent).role === "lead"} shared={!!(replier ?? agent).shared_by} size={26} className="mt-0.5" />
@@ -1188,7 +1252,9 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
         )}
         <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>{m.content}</Markdown>
       </div>
+      {asked && onAnswer && <AskButtons q={asked} chosen={chosen} onAnswer={onAnswer} />}
       <MessagePrs text={m.content ?? ""} project={agent.project} className="mt-2" />
+      <MessageIssues text={m.content ?? ""} className="mt-2" />
       <MessageFooter m={m} side="left" reply={<>{reply}{save}</>} />
       </div>
     </div>
@@ -1224,6 +1290,30 @@ function SentToAgent({ use, result, agent, agents }: { use: Message; result?: Me
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+/** The memories Loft attached to a run because they looked relevant to its message (automatic recall). */
+function Remembered({ m }: { m: Message }) {
+  const [open, setOpen] = useState(false);
+  const list: { id: number; title: string; type: string }[] = m.meta?.memories ?? [];
+  if (!list.length) return null;
+  return (
+    <div className="pl-9">
+      <button className="flex items-center gap-1.5 font-mono text-[11.5px] text-fg-3 hover:text-fg-2" aria-expanded={open} onClick={() => setOpen(!open)} title="Long-term memories Loft gave the agent with this message">
+        <BookOpen className="size-3.5" /> Remembered {list.length}
+        <ChevronRight className={cx("size-3 transition", open && "rotate-90")} />
+      </button>
+      {open && (
+        <ul className="mt-1.5 space-y-0.5 border-l border-line pl-3 text-[12.5px] leading-relaxed text-fg-3">
+          {list.map((r) => (
+            <li key={r.id} className="[overflow-wrap:anywhere]">
+              <span className="font-mono text-[10.5px]">#{r.id}</span> {r.title}{r.type ? <span className="text-fg-3/70"> · {r.type}</span> : null}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

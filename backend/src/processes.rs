@@ -402,11 +402,21 @@ pub async fn stop_left_running(State(state): State<AppState>, UrlPath(id): UrlPa
 // ---- the process table ------------------------------------------------
 
 /// `pid` and the processes it runs under, up to launchd.
-fn ancestors(procs: &[Proc], mut pid: i32) -> HashSet<i32> {
-    let parents: HashMap<i32, i32> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
+fn ancestors(procs: &[Proc], pid: i32) -> HashSet<i32> {
+    lineage(&procs.iter().map(|p| (p.pid, (p.ppid, p.age_secs))).collect(), pid)
+}
+
+/// [`ancestors`] from each process's parent and age. A parent younger than its child is not its parent: Windows keeps
+/// the PID of a parent that exited, and soon gives that PID to a new process. A second or two of slack, as ages read
+/// at different moments.
+fn lineage(table: &HashMap<i32, (i32, u64)>, mut pid: i32) -> HashSet<i32> {
     let mut seen = HashSet::new();
     while pid > 1 && seen.insert(pid) {
-        pid = parents.get(&pid).copied().unwrap_or(0);
+        let Some(&(ppid, age)) = table.get(&pid) else { break };
+        if table.get(&ppid).is_some_and(|&(_, parent_age)| parent_age + 2 < age) {
+            break;
+        }
+        pid = ppid;
     }
     seen
 }
@@ -699,6 +709,16 @@ mod started_tests {
     use super::*;
 
     #[test]
+    fn a_parent_younger_than_its_child_is_a_reused_pid_not_an_ancestor() {
+        // 30 runs under 20 (its shell) and 10; 20's parent 5 exited and its PID went to a server started since.
+        let table = HashMap::from([(30, (20, 600)), (20, (5, 650)), (5, (10, 0)), (10, (1, 900))]);
+        assert_eq!(lineage(&table, 30), HashSet::from([30, 20]));
+        // A parent read a second younger than its child, which it started at once, is still its parent.
+        let table = HashMap::from([(30, (20, 5)), (20, (10, 4)), (10, (1, 900))]);
+        assert_eq!(lineage(&table, 30), HashSet::from([30, 20, 10]));
+    }
+
+    #[test]
     fn a_pid_handed_to_another_process_while_the_user_was_asked_is_not_stopped() {
         let started = |list: &[(i32, u64, &str)]| Started(list.iter().map(|(pid, at, c)| (*pid, (*at, c.to_string()))).collect());
         let before = started(&[(10, 1000, "node server.js"), (11, 1000, "node a.js"), (12, 1000, "node b.js"), (13, 1000, "sleep 99")]);
@@ -929,7 +949,7 @@ mod tests {
         assert!(untracked.alive(), "a process Loft didn't track for the agent stays");
 
         crate::sweep::record(&st, "Idle processes", lines).await;
-        let Json(log) = crate::sweep::log(State(st.clone())).await;
+        let Json(log) = crate::sweep::log(State(st.clone()), Default::default()).await;
         assert_eq!((log.what.as_str(), log.removed, log.lines[0].done.as_str()), ("Idle processes", 1, "Stopped process"));
     }
 
@@ -970,7 +990,7 @@ mod tests {
         assert_eq!((lines[0].agent.as_str(), lines[0].command.clone()), (a.id.as_str(), format!("kill {}", daemon.pid())));
         until("the daemon stops", 5, || !daemon.alive()).await;
         crate::sweep::record(&st, "Idle processes", lines).await;
-        let Json(log) = crate::sweep::log(State(st.clone())).await;
+        let Json(log) = crate::sweep::log(State(st.clone()), Default::default()).await;
         assert_eq!((log.what.as_str(), log.removed), ("Idle processes", 1));
         assert!(outside.alive(), "a process outside every workspace isn't an agent's");
         assert!(borrowed.alive(), "the other agent isn't idle");
@@ -1252,7 +1272,7 @@ mod tests {
         assert_eq!(done, json!({ "stopped": 1 }));
         until("the server stops", 5, || !server.alive()).await;
         assert!(helper.alive(), "Xcode's helper stays");
-        let axum::Json(log) = crate::sweep::log(State(st.clone())).await;
+        let axum::Json(log) = crate::sweep::log(State(st.clone()), Default::default()).await;
         assert_eq!((log.what.as_str(), log.removed), ("Stopped processes", 1));
         assert!(row(&sizes().await)["processes"] == json!(0));
     }
@@ -1680,7 +1700,7 @@ mod tests {
     async fn serve_kills(st: &mut AppState) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        st.cfg = Arc::new(crate::state::Config { port, storage_dir: st.cfg.storage_dir.clone(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone() });
+        st.cfg = Arc::new(crate::state::Config { port, storage_dir: st.cfg.storage_dir.clone(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone() });
         let app = axum::Router::new().route("/kill/{agent_id}", axum::routing::post(handle)).with_state(st.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     }

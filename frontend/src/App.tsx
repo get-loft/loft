@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
-import { Bookmark, Bot, GitBranch, Inbox, ListTodo, Settings as SettingsIcon, ShieldAlert, Smartphone } from "lucide-react";
+import { Bookmark, Bot, FolderGit2, Inbox, ListTodo, Settings as SettingsIcon, ShieldAlert, Smartphone } from "lucide-react";
 import { api, type Settings } from "./lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "./lib/events";
 import { cx } from "./lib/format";
@@ -9,8 +9,9 @@ import { unreadBadge, unreadCount, unreadTitle } from "./lib/unread";
 import { pendingItems } from "./lib/pending";
 import { useAgents, usePermissions } from "./hooks/lists";
 import { badgeText, badgeTitle, badgeTone, countAfter, countsOf, iconAction, type Counts } from "./lib/needsYou";
-import ReposPage from "./pages/Repos";
-import ProjectSettingsPage from "./pages/ProjectSettings";
+import HomePage from "./pages/Home";
+import ProjectsPage from "./pages/Projects";
+import ProjectPage from "./pages/ProjectPage";
 import AgentsPage from "./pages/agents/AgentsPage";
 import SettingsPage, { SETTINGS_SAVED } from "./pages/Settings";
 import CleanPage from "./pages/Clean";
@@ -27,8 +28,10 @@ import { Toaster } from "./components/FloatingBar";
 import { Talk } from "./components/Talk";
 import { VoiceSetup } from "./components/VoiceSetup";
 import { HelpMenu } from "./components/HelpMenu";
+import { ElasticPill } from "./components/ElasticPill";
 import { Tip } from "./components/HoverTip";
 import { goKeys } from "./lib/shortcuts";
+import { interviewPath } from "./lib/interview";
 import { useOffered, useSimulatorPage } from "./hooks/useOffered";
 import { fmtClock } from "./lib/time";
 import { useNow } from "./lib/useNow";
@@ -188,6 +191,11 @@ function OldIssue() {
   return <Navigate to={`/issues?q=${encodeURIComponent(`#${number}`)}&project=${encodeURIComponent(project)}`} replace />;
 }
 
+function OldInterview() {
+  const { id = "" } = useParams();
+  return <Navigate to={interviewPath(id)} replace />;
+}
+
 function OldTask() {
   const { id } = useParams();
   return <Navigate to={oldTasksTarget(id, window.location.search)} replace />;
@@ -219,8 +227,8 @@ export default function App() {
   const showSimulator = useShowSimulator() && offers.simulator;
   const tab = ({ isActive }: { isActive: boolean }) =>
     cx(
-      "flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] transition-colors max-lg:px-2 max-[24rem]:px-1.5",
-      isActive ? "bg-white/[0.08] text-fg" : "text-fg-3 hover:text-fg",
+      "relative flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] transition-colors max-lg:px-2 max-[24rem]:px-1.5",
+      isActive ? "text-fg" : "text-fg-3 hover:text-fg",
     );
   return (
     <div className="flex h-full flex-col">
@@ -230,14 +238,16 @@ export default function App() {
             <Logo />
             <span className="text-[15px] font-medium tracking-tight max-sm:hidden">loft</span>
           </NavLink>
-          <nav className="flex items-center gap-1 rounded-full border border-line bg-ink-900 p-1 max-[24rem]:gap-0 max-[24rem]:p-0.5">
-            <Tip left name="Repos" keys={goKeys("/repos")}>
-              <NavLink to="/repos" className={tab} aria-label="Repos">
-                <GitBranch className="size-3.5" /> <span className="max-md:hidden">Repos</span>
+          <nav className="relative flex items-center gap-1 rounded-full border border-line bg-ink-900 p-1 max-[24rem]:gap-0 max-[24rem]:p-0.5">
+            {/* Off any tab's route (the Home), the pill fades out. */}
+            <ElasticPill className="inset-y-1 bg-white/[0.08] max-[24rem]:inset-y-0.5" />
+            <Tip left name="Projects" keys={goKeys("/projects")}>
+              <NavLink to="/projects" className={tab} data-tab aria-label="Projects">
+                <FolderGit2 className="size-3.5" /> <span className="max-md:hidden">Projects</span>
               </NavLink>
             </Tip>
             <Tip left name="Agents" keys={goKeys("/agents")}>
-              <NavLink to="/agents" className={tab} aria-label="Agents">
+              <NavLink to="/agents" className={tab} data-tab aria-label="Agents">
                 {/* The dot sits on the icon so it still shows on phones, where the label hides. */}
                 <span className="relative">
                   <Bot className="size-3.5" />
@@ -247,18 +257,18 @@ export default function App() {
               </NavLink>
             </Tip>
             <Tip left name="Issues" keys={goKeys("/issues")}>
-              <NavLink to={issuesLink(location.pathname)} className={tab} aria-label="Issues">
+              <NavLink to={issuesLink(location.pathname)} className={tab} data-tab aria-label="Issues">
                 <ListTodo className="size-3.5" /> <span className="max-md:hidden">Issues</span>
               </NavLink>
             </Tip>
             <Tip left name="Saved">
-              <NavLink to="/saved" className={tab} aria-label="Saved">
+              <NavLink to="/saved" className={tab} data-tab aria-label="Saved">
                 <Bookmark className="size-3.5" /> <span className="max-md:hidden">Saved</span>
               </NavLink>
             </Tip>
             {showSimulator && (
               <Tip left name="Simulator" keys={goKeys("/simulator")}>
-                <NavLink to="/simulator" className={tab} aria-label="Simulator">
+                <NavLink to="/simulator" className={tab} data-tab aria-label="Simulator">
                   <Smartphone className="size-3.5" /> <span className="max-md:hidden">Simulator</span>
                 </NavLink>
               </Tip>
@@ -296,12 +306,15 @@ export default function App() {
       <VoiceSetup />
       <main className="min-h-0 flex-1">
         <Routes>
-          <Route path="/" element={<Navigate to="/repos" replace />} />
-          <Route path="/repos" element={<ReposPage />} />
-          <Route path="/repos/:name/settings" element={<ProjectSettingsPage />} />
+          <Route path="/" element={<HomePage />} />
+          <Route path="/stats" element={<HomePage />} />
+          <Route path="/projects" element={<ProjectsPage />} />
+          <Route path="/projects/:name" element={<ProjectPage />} />
+          <Route path="/projects/:name/settings" element={<ProjectPage />} />
           <Route path="/agents" element={<AgentsPage />} />
           <Route path="/agents/:id" element={<AgentsPage />} />
-          <Route path="/agents/:id/interview" element={<AgentsPage />} />
+          {/* The interview's old page, and the apps' deep links: now a modal over the chat. */}
+          <Route path="/agents/:id/interview" element={<OldInterview />} />
           {/* The old GitHub Issues tab's links: each opens that issue, found in the list. */}
           <Route path="/issues" element={<TasksPage />} />
           <Route path="/issues/:id" element={<TasksPage />} />

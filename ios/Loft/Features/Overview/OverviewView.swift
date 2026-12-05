@@ -296,7 +296,7 @@ private struct SummaryGrid: View {
                 Text(store.hasLoaded ? "\(n)" : "–")
                     .font(.system(.title, design: .rounded).weight(.semibold))
                     .contentTransition(.numericText())
-                    .foregroundStyle(n > 0 ? s.color : .secondary)
+                    .foregroundStyle(n > 0 ? s.ink : .secondary)
                 Text(s.shortLabel)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -496,7 +496,7 @@ struct ApprovalCard: View {
                 let answers = AskQuestion.answers(qs, picks: picks)
                 AdaptiveStack {
                     Button(role: .destructive) { decide("deny") } label: { Text("Skip").frame(maxWidth: .infinity) }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.bordered).failureInkWhenEnabled()
                     Button { decide("allow_once", answers: answers) } label: { Text("Send answers").frame(maxWidth: .infinity) }
                         .buttonStyle(.accent)
                         .disabled(answers == nil)
@@ -508,7 +508,7 @@ struct ApprovalCard: View {
                 explainer
                 AdaptiveStack {
                     Button(role: .destructive) { decide("deny") } label: { Text("Deny").frame(maxWidth: .infinity) }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.bordered).failureInkWhenEnabled()
                     Button { decide("allow_once") } label: { Text("Allow once").frame(maxWidth: .infinity) }
                         .buttonStyle(.accent)
                     // A kill with no program to name has no rule to save.

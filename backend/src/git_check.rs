@@ -133,11 +133,21 @@ impl GitDirs {
 }
 
 pub async fn run(storage: &Path, agent: &str, rel: &str, projects: &[String]) -> GitCheck {
+    checked(storage, agent, rel, projects, false).await
+}
+
+/// [`run`] for the daily sweep, which only needs to know whether the clone is safe: a stash, linked worktrees or
+/// uncommitted changes keep it whatever its remotes say, so it stops there, before `ls-remote` and GitHub.
+pub async fn for_sweep(storage: &Path, agent: &str, rel: &str, projects: &[String]) -> GitCheck {
+    checked(storage, agent, rel, projects, true).await
+}
+
+async fn checked(storage: &Path, agent: &str, rel: &str, projects: &[String], quick: bool) -> GitCheck {
     let (ws, repo) = match place(storage, agent, rel) {
         Ok(p) => p,
         Err(why) => return unknown(why),
     };
-    let mut c = check_repo(&ws, storage, &repo).await;
+    let mut c = check_repo(&ws, storage, &repo, quick).await;
     if c.state == "safe" && crate::sweep::main_clones(&ws, projects).contains_key(rel) {
         c.lines.push("the agent clones it again on its next ticket".into());
     }
@@ -170,7 +180,8 @@ async fn repos_check(storage: &Path, entry: &Path, name: &str, shown: &str) -> G
     let Some(repos) = repos_in(&entry) else { return unknown("too many git repos in it") };
     let (mut state, mut lines) = ("safe", vec![]);
     for repo in &repos {
-        let c = check_repo(&entry, storage, repo).await;
+        // Its branches have no work tree to compare: it stays unless the user deletes it, or the sweep's clone days.
+        let c = if is_bare(repo) { unknown("a bare repo: its branches aren't checked") } else { check_repo(&entry, storage, repo, false).await };
         if c.state == "safe" {
             continue;
         }
@@ -188,16 +199,27 @@ async fn repos_check(storage: &Path, entry: &Path, name: &str, shown: &str) -> G
     GitCheck { state, lines, ignored: vec![] }
 }
 
+/// Whether `dir` is a bare repo (`seed.git`), or a git folder kept apart from its work tree: its own git folder, with
+/// `HEAD`, `objects` and `refs` of any kind (symlinks too: shared objects) and maybe no `config`, as git reads it.
+/// Taking a folder wrongly for one only locks it.
+pub fn is_bare(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|n| n != ".git") && dir.join(".git").symlink_metadata().is_err() && ["HEAD", "objects", "refs"].iter().all(|f| dir.join(f).symlink_metadata().is_ok())
+}
+
 /// The repos in `dir`, itself included: each folder in it, at any depth, with a `.git` of any kind (a `.git` folder
-/// of its own included). Symlinks aren't followed, nor `.git` folders, which hold no repo of their own. None past
-/// [`MAX_REPOS`].
+/// of its own included), and each bare repo. Symlinks aren't followed, nor `.git` folders or bare repos, which hold no
+/// repo of their own. None past [`MAX_REPOS`].
 fn repos_in(dir: &Path) -> Option<Vec<PathBuf>> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> bool {
-        if dir.join(".git").symlink_metadata().is_ok() {
+        let bare = is_bare(dir);
+        if bare || dir.join(".git").symlink_metadata().is_ok() {
             out.push(dir.to_path_buf());
             if out.len() > MAX_REPOS {
                 return false;
             }
+        }
+        if bare {
+            return true;
         }
         std::fs::read_dir(dir).into_iter().flatten().flatten().all(|e| e.file_name() == ".git" || !e.file_type().is_ok_and(|t| t.is_dir()) || walk(&e.path(), out))
     }
@@ -206,8 +228,9 @@ fn repos_in(dir: &Path) -> Option<Vec<PathBuf>> {
 }
 
 /// The repo's check, its git folders all inside `within` (the workspace, or a `scratch/` entry). A remote anywhere in
-/// agent storage `storage` doesn't count: the same pass may remove its folder, and the agents can delete it.
-async fn check_repo(within: &Path, storage: &Path, repo: &Path) -> GitCheck {
+/// agent storage `storage` doesn't count: the same pass may remove its folder, and the agents can delete it. `quick`
+/// returns as soon as a local reason keeps it (see [`for_sweep`]).
+async fn check_repo(within: &Path, storage: &Path, repo: &Path, quick: bool) -> GitCheck {
     let Ok(goes) = storage.canonical() else { return unknown("can't find agent storage") };
     let goes = goes.as_path();
     let dirs = match plain_config(within, repo) {
@@ -223,6 +246,22 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path) -> GitCheck {
     let Some(staged) = git(repo, &dirs, &["ls-files", "-s", "-z"]).await else { return unknown("git failed") };
     if staged.split('\0').any(|e| e.starts_with("160000 ")) {
         return unknown("has submodules: their work isn't checked");
+    }
+    if quick {
+        let mut lines = vec![];
+        if has_stash(&dirs.common, &packed) {
+            lines.push("Stashed changes".to_string());
+        }
+        if dirs.dir == dirs.common && has_worktrees(&dirs.common) {
+            lines.push("Has worktrees: delete them first".into());
+        }
+        let changed = status.lines().filter(|l| !l.is_empty()).count();
+        if changed > 0 {
+            lines.push(format!("Uncommitted changes ({changed} file{})", if changed == 1 { "" } else { "s" }));
+        }
+        if !lines.is_empty() {
+            return GitCheck { state: "unsafe", lines, ignored: vec![] };
+        }
     }
     let mut refs: Vec<(String, String)> = branches.into_iter().map(|b| (format!("refs/heads/{b}"), b)).collect();
     // A detached HEAD's commits are on no branch.
@@ -725,7 +764,7 @@ fn plain_config(within: &Path, repo: &Path) -> Result<GitDirs, &'static str> {
     let mut real = vec![];
     for d in [&dir, &common] {
         match d.canonical() {
-            Ok(c) if c.starts_with(within) => real.push(c),
+            Ok(c) if crate::sys::within(&c, within) => real.push(c),
             _ => return Err(OUTSIDE),
         }
     }
@@ -826,7 +865,7 @@ fn remote_at(repo: &Path, url: &str, goes: &Path) -> Remote {
         url
     };
     match repo.join(path).canonical() {
-        Ok(p) if p.starts_with(goes) => Remote::Inside,
+        Ok(p) if crate::sys::within(&p, goes) => Remote::Inside,
         Ok(_) => Remote::Elsewhere,
         Err(_) => Remote::Missing,
     }
@@ -880,7 +919,7 @@ fn config_value(v: &str) -> String {
 
 /// A git file's text; None when it isn't there, an error past [`MAX_FILE`] or when it isn't a regular file
 /// (opening a FIFO would block).
-fn read_small(f: &Path) -> std::io::Result<Option<String>> {
+pub(crate) fn read_small(f: &Path) -> std::io::Result<Option<String>> {
     use std::io::Read;
     match f.symlink_metadata() {
         Ok(m) if m.is_file() => {}
@@ -910,7 +949,7 @@ fn has_stash(common: &Path, packed: &str) -> bool {
 fn has_worktrees(common: &Path) -> bool {
     std::fs::read_dir(common.join("worktrees")).into_iter().flatten().flatten().any(|e| {
         // A worktree whose folder is gone is stale: git prunes it.
-        std::fs::read_to_string(e.path().join("gitdir")).map_or(true, |g| Path::new(g.trim()).exists())
+        read_small(&e.path().join("gitdir")).ok().flatten().is_none_or(|g| Path::new(g.trim()).exists())
     })
 }
 
@@ -1062,6 +1101,21 @@ mod tests {
         // Its project names the clone's repo (`origin`), so it is the agent's main clone.
         let c = run(&storage, "a", "loft", &["origin".into()]).await;
         assert_eq!(c.lines, ["Clean, all pushed: safe to delete", "the agent clones it again on its next ticket"]);
+    }
+
+    #[tokio::test]
+    async fn the_sweep_s_check_stops_at_a_local_reason_to_keep_the_clone() {
+        let (storage, loft) = setup();
+        assert_eq!(for_sweep(&storage, "a", "loft", &[]).await, run(&storage, "a", "loft", &[]).await, "a safe clone gets the whole check");
+        commit(&loft, "b.txt");
+        fs::write(loft.join("a.txt"), "x").unwrap();
+        sh(&loft, &["stash", "-q"]);
+        sh(&loft, &["worktree", "add", "-q", "--detach", "../wt"]);
+        fs::write(loft.join("c.txt"), "c").unwrap();
+        assert_eq!(run(&storage, "a", "loft", &[]).await.lines[0], "1 commit not pushed (main)");
+        let local = vec!["Stashed changes".into(), "Has worktrees: delete them first".into(), "Uncommitted changes (1 file)".into()];
+        // Not asked about main: its remote is never reached.
+        assert_eq!(for_sweep(&storage, "a", "loft", &[]).await, GitCheck { state: "unsafe", lines: local, ignored: vec![] });
     }
 
     #[tokio::test]
@@ -1475,6 +1529,43 @@ node_modules
         // A commit GitHub has nowhere stays not pushed, even with branches the clone hasn't fetched to compare.
         commit(&loft, "z.txt");
         assert_eq!(run(&storage, "a", "loft", &[]).await.lines, ["2 commits not pushed (detached HEAD)"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_clone_that_leaves_pr_assets_out_of_its_fetch_is_safe_while_github_s_pr_assets_moves_on() {
+        let (storage, loft, remote) = github_clone("prassets1", true);
+        // An agent publishes PR images on pr-assets through GitHub's contents API: commits only GitHub has.
+        let api = storage.parent().unwrap().join("api-prassets1");
+        sh(storage.parent().unwrap(), &["clone", "-q", remote.to_str().unwrap(), api.to_str().unwrap()]);
+        sh(&api, &["config", "user.name", "T"]);
+        sh(&api, &["config", "user.email", "t@example.com"]);
+        sh(&api, &["switch", "-q", "--orphan", "pr-assets"]);
+        commit(&api, "shot1.png");
+        sh(&api, &["push", "-q", "origin", "pr-assets"]);
+        // The clone leaves it out, as the prompt says, and fetches: no pr-assets ref, none of its commits.
+        sh(&loft, &["config", "--add", "remote.origin.fetch", "^refs/heads/pr-assets"]);
+        sh(&loft, &["fetch", "-q", "origin"]);
+        let has = |rev: &str| crate::sys::command("git").arg("-C").arg(&loft).args(["cat-file", "-e", rev]).output().unwrap().status.success();
+        assert!(!has(&sha(&api, "HEAD")), "pr-assets wasn't fetched");
+        assert!(!loft.join(".git/refs/remotes/origin/pr-assets").exists());
+        sh(&loft, &["switch", "-q", "-c", "feat"]);
+        commit(&loft, "f.txt");
+        sh(&loft, &["push", "-q", "origin", "feat"]);
+        assert_eq!(run(&storage, "a", "loft", &[]).await, GitCheck { state: "safe", lines: vec!["Clean, all pushed: safe to delete".into()], ignored: vec![] });
+        // A local branch whose commits GitHub has only on pr-assets, which moved on since: GitHub's pr-assets holds them.
+        sh(&loft, &["switch", "-q", "-c", "shots", "main"]);
+        commit(&loft, "old.png");
+        sh(&loft, &["push", "-q", "--force", "origin", "shots:pr-assets"]);
+        sh(&api, &["fetch", "-q", "origin"]);
+        sh(&api, &["reset", "-q", "--hard", "origin/pr-assets"]);
+        commit(&api, "shot2.png");
+        sh(&api, &["push", "-q", "origin", "pr-assets"]);
+        assert!(!has(&sha(&api, "HEAD")));
+        assert_eq!(run(&storage, "a", "loft", &[]).await.state, "safe", "the commit is on GitHub's pr-assets");
+        // A commit on no GitHub ref is still not pushed, counted with what's under it as for any branch not fetched.
+        commit(&loft, "new.png");
+        assert_eq!(run(&storage, "a", "loft", &[]).await.lines, ["2 commits not pushed (shots)"]);
     }
 
     #[cfg(unix)]

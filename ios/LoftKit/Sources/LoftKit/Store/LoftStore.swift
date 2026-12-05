@@ -1129,6 +1129,7 @@ public final class LoftStore {
         case .code: try await post("open-editor")
         case .grill(let topic):
             await send(topic.isEmpty ? "Grill me" : "Grill me on \(topic)", to: agentId, meta: ["grill": ["role": "start_request"]])
+        case .grillUI(let topic): try await startUIGrill(agentId: agentId, topic: topic)
         case .loop(let rest):
             if rest.lowercased() == "stop" {
                 try await requireWrite().needsYouRequest(method: "DELETE", path: "/api/agents/\(agentId)/loop", body: nil)
@@ -1178,6 +1179,29 @@ public final class LoftStore {
         if let m = r.message { insert(m) }
         scheduleSave()
         return nil
+    }
+
+    /// "UI grill" on an end-of-planning card, for its spec `entry` (0 the top one, then `more`'s). The server starts the
+    /// Designer's UI grill once and marks the card, so a second tap, another device or the web starts nothing more.
+    public func startUIGrill(agentId: String, messageId: Int64, entry: Int) async throws {
+        let r = try await requireWrite().startUIGrill(agentId: agentId, messageId: messageId, entry: entry)
+        if let m = r.message { insert(m) }
+        scheduleSave()
+    }
+
+    /// `/grill-ui <topic>` (a free topic or `#N`) sent from agent `agentId`'s chat. The server starts the UI grill here or
+    /// on the team's Designer and adds a line to this chat saying which. Returns true when nothing started because that
+    /// Designer is in another grill (the line says so), so the composer keeps the text. With no topic it throws the hint.
+    @discardableResult
+    public func startUIGrill(agentId: String, topic: String) async throws -> Bool {
+        let topic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !topic.isEmpty else { throw APIError.server(status: 400, message: UIGrillRoute.hint) }
+        let r = try await requireWrite().startUIGrill(agentId: agentId, topic: topic, clientId: UUID().uuidString)
+        for m in [r.message, r.notice].compactMap({ $0 }) { insert(m) }
+        scheduleSave()
+        // Running here: the round bar follows the session without waiting for the live stream.
+        if r.message != nil { await refreshGrill(agentId) }
+        return r.busy == true
     }
 
     /// Load issue `taskId`'s Delivery for its card.
@@ -1249,6 +1273,12 @@ public final class LoftStore {
 
     public func repos() async throws -> [RepoSummary] { try await requireWrite().repos() }
     public func repoGithub() async throws -> [String: RepoGithub] { try await requireWrite().repoGithub() }
+    /// New project: the server makes the folder and wakes the planner; then the agents are reloaded so its chat opens.
+    public func createProject(name: String, idea: String, plannerId: String) async throws -> NewProject.Created {
+        let created = try await requireWrite().createProject(name: name, idea: idea, plannerId: plannerId)
+        try? await refresh()
+        return created
+    }
     public func agentsTotals() async throws -> AgentsTotals { try await requireWrite().agentsTotals() }
     public func settingsView() async throws -> JSONValue { try await requireWrite().settingsView() }
     /// Saves only `changes`: the server keeps every key left out, and an absent `github_token` keeps the saved one.
@@ -1296,7 +1326,7 @@ public final class LoftStore {
     public func cleanFolders(agentId: String, rel: String) async throws -> [CleanItem] { try await requireWrite().cleanFolders(agentId: agentId, rel: rel) }
     public func cleanCheck(agentId: String, rel: String) async throws -> GitCheck { try await requireWrite().cleanCheck(agentId: agentId, rel: rel) }
     public func clean(agentId: String?, paths: [String]) async throws -> CleanLog { try await requireWrite().clean(agentId: agentId, paths: paths) }
-    public func cleanLog() async throws -> CleanLog { try await requireWrite().cleanLog() }
+    public func cleanLog(sweep: Bool? = nil) async throws -> CleanLog { try await requireWrite().cleanLog(sweep: sweep) }
     public func leftRunning() async throws -> [String: [LeftProcess]] { try await requireWrite().leftRunning() }
     public func stopLeftRunning(agentId: String) async throws { try await requireWrite().stopLeftRunning(agentId: agentId) }
     public func agentDevices() async throws -> [AgentDevice] { try await requireWrite().agentDevices() }
@@ -1312,6 +1342,17 @@ public final class LoftStore {
     /// without it.
     public func idleTimeoutHours() async throws -> Int? {
         try await requireWrite().serverSettings()["idle_timeout_hours"]?.numberValue.map { Int($0) }
+    }
+
+    /// Settings › Disk: days until the sweep removes build output no file in has changed; nil on a Mac without it.
+    public func buildOutputDays() async throws -> Int? {
+        try await requireWrite().serverSettings()["build_output_days"]?.numberValue.map { Int($0) }
+    }
+
+    /// Settings › Disk: days until the sweep deletes a clone no file in has changed, when git says it's all pushed;
+    /// nil on a Mac without it.
+    public func idleCloneDays() async throws -> Int? {
+        try await requireWrite().serverSettings()["idle_clone_days"]?.numberValue.map { Int($0) }
     }
 
     /// Saves only the idle timeout, as `saveBackupDir` does the folder.

@@ -1,18 +1,18 @@
 import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router";
-import { ArrowLeft, Plus } from "lucide-react";
+import { Link } from "react-router";
+import { Plus } from "lucide-react";
 import { api, TEAM_SETTINGS, type ProjectActions, type ProjectBranches, type ProjectMergeMethods, type ProjectSetting, type ProjectSettingsView, type ReviewerRow } from "../lib/api";
 import { SettingsCard } from "../components/SettingsCard";
 import { Sticker } from "../components/Sticker";
 import { ErrorLine } from "../components/Callout";
 import { errorText, useAction } from "../lib/useAction";
 import { cx } from "../lib/format";
+import { Meter } from "../components/Meter";
 import { fmtDateTime, relTime } from "../lib/time";
 import { monthName, percentText, planLabel, usageLine, usagePercent, usageTone } from "../lib/includedUsage";
 
-/** A project's own settings, opened from its repo panel: each starts at Loft's default, and shows who changed it and when. */
-export default function ProjectSettingsPage() {
-  const project = useParams().name ?? "";
+/** A project's own settings, the Settings tab of its Project page: each starts at Loft's default, and shows who changed it and when. */
+export function ProjectSettings({ project }: { project: string }) {
   const [view, setView] = useState<ProjectSettingsView | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -23,26 +23,17 @@ export default function ProjectSettingsPage() {
   }, [project]);
 
   return (
-    <div className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-3xl space-y-5 px-4 py-8 pb-28 sm:px-5">
-        <div>
-          <Link to="/repos" className="inline-flex items-center gap-1.5 text-[12.5px] text-fg-3 hover:text-fg">
-            <ArrowLeft className="size-3.5" /> Repos
-          </Link>
-          <div className="eyebrow mt-4">Project settings</div>
-          <h1 className="mt-1 font-serif text-[34px] leading-none tracking-tight [overflow-wrap:anywhere]">{project}</h1>
-        </div>
-        {err && <ErrorLine error={err} />}
-        {!view && !err && <div className="skeleton h-60 rounded-2xl" />}
-        {view?.settings.map((s) =>
-          !TEAM_SETTINGS.includes(s.key) ? (
-            <SettingCard key={s.key} project={project} setting={s} onSaved={setView} />
-          ) : s.key === TEAM_SETTINGS[0] ? (
-            <TeamCard key="team" project={project} settings={view.settings.filter((t) => TEAM_SETTINGS.includes(t.key))} onSaved={setView} />
-          ) : null,
-        )}
-        {view && <ActionsMinutes project={project} />}
-      </div>
+    <div className="space-y-5">
+      {err && <ErrorLine error={err} />}
+      {!view && !err && <div className="skeleton h-60 rounded-2xl" />}
+      {view?.settings.map((s) =>
+        !TEAM_SETTINGS.includes(s.key) ? (
+          <SettingCard key={s.key} project={project} setting={s} onSaved={setView} />
+        ) : s.key === TEAM_SETTINGS[0] ? (
+          <TeamCard key="team" project={project} settings={view.settings.filter((t) => TEAM_SETTINGS.includes(t.key))} onSaved={setView} />
+        ) : null,
+      )}
+      {view && <ActionsMinutes project={project} />}
     </div>
   );
 }
@@ -88,9 +79,7 @@ function ActionsMinutes({ project }: { project: string }) {
           </div>
         )}
         <div className="space-y-1">
-          <div className="h-1.5 overflow-hidden rounded-full bg-ink-700">
-            <div className={cx("h-full rounded-full", usageTone(pct))} style={{ width: `${Math.min(100, pct)}%` }} />
-          </div>
+          <Meter pct={pct} tone={usageTone(pct)} />
           <p className="text-[11.5px] text-fg-3">
             {o.account}: {usageLine(o.minutes, o.dollars, o.included)}, {percentText(pct)}% of its Included usage{o.source === "billing" ? " as GitHub bills the org" : ""}, from {plan}{o.estimate ? " (an estimate)" : ""}. {o.included.source === "github" ? "Details" : "The plan is picked"} in {settingsLink}.
           </p>

@@ -129,6 +129,74 @@ pub async fn upload(State(state): State<AppState>, Path(id): Path<String>, body:
     Ok(Json(json!({ "file": file })))
 }
 
+/// Copies an image file the agent made (a grill preview) into its uploads, under the same filter and limit as an
+/// uploaded image, and returns the stored name. A relative path is taken from the agent's workspace.
+pub fn import_image(state: &AppState, agent_id: &str, path: &str) -> Result<String, String> {
+    let (bytes, ext) = read_image(state, agent_id, path)?;
+    let file = format!("{}.{ext}", uuid::Uuid::new_v4());
+    let d = dir(state, agent_id);
+    std::fs::create_dir_all(&d).and_then(|_| std::fs::write(d.join(&file), &bytes)).map_err(|e| format!("can't copy {path}: {e}"))?;
+    Ok(file)
+}
+
+/// Reads an image file the agent made, under the same filter and limit as an uploaded image: its bytes and the
+/// extension its bytes call for. A relative path is taken from the agent's workspace.
+pub fn read_image(state: &AppState, agent_id: &str, path: &str) -> Result<(Vec<u8>, &'static str), String> {
+    let bytes = read_file(state, agent_id, path, MAX_BYTES as u64).map_err(|e| match e {
+        ReadError::Missing => format!("no file at {path}"),
+        ReadError::TooBig(_) => format!("{path} is over 3.75 MB"),
+        ReadError::Io(e) => format!("can't read {path}: {e}"),
+    })?;
+    let ext = sniff(&bytes[..bytes.len().min(64)])
+        .filter(|e| !matches!(*e, "mp4" | "mov" | "webm"))
+        .ok_or_else(|| format!("{path} isn't a PNG, JPEG, GIF or WebP image"))?;
+    Ok((bytes, ext))
+}
+
+/// Why `read_file` didn't read a file: each caller says it in its own words.
+pub enum ReadError {
+    Missing,
+    TooBig(u64),
+    Io(std::io::Error),
+}
+
+/// Reads a file the agent gave by path, at most `max_bytes` long. A relative path is taken from the agent's workspace.
+pub fn read_file(state: &AppState, agent_id: &str, path: &str, max_bytes: u64) -> Result<Vec<u8>, ReadError> {
+    let given = FsPath::new(path.trim());
+    let src = if given.is_absolute() { given.to_path_buf() } else { workspace(state, agent_id).join(given) };
+    let meta = std::fs::metadata(&src).ok().filter(|m| m.is_file()).ok_or(ReadError::Missing)?;
+    if meta.len() > max_bytes {
+        return Err(ReadError::TooBig(meta.len()));
+    }
+    std::fs::read(&src).map_err(ReadError::Io)
+}
+
+/// Removes uploads by name, e.g. previews copied for a round that was then refused.
+pub fn remove(state: &AppState, agent_id: &str, files: &[String]) {
+    for f in files.iter().filter(|f| media_type(f).is_some()) {
+        let _ = std::fs::remove_file(dir(state, agent_id).join(f));
+    }
+}
+
+/// Copies `from`'s uploads `files` (already `validate`d) into `to`'s, under the same names, e.g. a `/grill-ui`'s
+/// images for the Designer it starts on. Returns the copies `to` didn't have yet, which `remove` takes back.
+pub fn copy(state: &AppState, from: &str, to: &str, files: &[String]) -> std::io::Result<Vec<String>> {
+    let (src, dst) = (dir(state, from), dir(state, to));
+    std::fs::create_dir_all(&dst)?;
+    let mut made = vec![];
+    for f in files.iter().filter(|f| media_type(f).is_some()) {
+        if dst.join(f).is_file() {
+            continue;
+        }
+        if let Err(e) = std::fs::copy(src.join(f), dst.join(f)) {
+            remove(state, to, &made);
+            return Err(e);
+        }
+        made.push(f.clone());
+    }
+    Ok(made)
+}
+
 pub async fn get(State(state): State<AppState>, Path((id, file)): Path<(String, String)>, req: Request) -> Response {
     // A UUID only: `..` would leave the workspaces, and on Windows `\\host\share` would replace the path and open a share.
     if !crate::api::is_plain_id(&id) {
@@ -198,6 +266,12 @@ pub fn markers(state: &AppState, agent_id: &str, files: &[String]) -> String {
         out.push_str(&format!("\n{MARK}{f}]"));
     }
     out
+}
+
+/// `markers` for the images a message's `meta` carries: a grill's start, whose prompt isn't the message's text.
+pub fn meta_markers(state: &AppState, agent_id: &str, meta: &Value) -> String {
+    let files: Vec<String> = meta["images"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect();
+    markers(state, agent_id, &files)
 }
 
 /// A stream-json user message for `prompt` if it carries image markers; `None` means send it as plain text.

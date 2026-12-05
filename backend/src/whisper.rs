@@ -644,10 +644,11 @@ fn on_path(program: &str) -> bool {
 }
 
 /// What `scripts/voice-feature.sh <arg>` prints: the one place that knows how to look for the tools (`tools`) and which
-/// packages install them here (`install`, `size`).
+/// packages install them here (`install`, `size`). Nothing when it fails: a failed bash's stdout is an error (on
+/// Windows, WSL's bash without a distro says so there), not an answer.
 async fn voice_feature(root: &Path, arg: &str) -> String {
-    let out = crate::sys::async_command("bash").args(["scripts/voice-feature.sh", arg]).current_dir(root).output().await;
-    out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+    let out = crate::sys::async_command(crate::sys::program("bash")).args(["scripts/voice-feature.sh", arg]).current_dir(root).output().await;
+    out.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
 }
 
 /// What the tools weigh here, for the dialog's "needs CMake and LLVM (…)"; a rough guess when the script can't say.
@@ -1202,6 +1203,10 @@ mod tests {
     async fn the_size_has_a_fallback_when_the_script_cant_say() {
         let root = tmp("size-fallback");
         std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(install_size(&root).await, "a few hundred MB");
+        // A script (or a bash) that fails says why on stdout: that is not the size.
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/voice-feature.sh"), "echo 'no distribution installed'; exit 1\n").unwrap();
         assert_eq!(install_size(&root).await, "a few hundred MB");
     }
 }

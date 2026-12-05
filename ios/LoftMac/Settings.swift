@@ -47,7 +47,9 @@ struct SettingsSection: View {
                 general
                 BackupsSettings(folder: binding("backup_dir", ""), folderError: folderError)
                 DiskSettings(idleHours: Binding(get: { Int(draft["idle_timeout_hours"]?.numberValue ?? 4) },
-                                                set: { draft["idle_timeout_hours"] = .number(Double(max(1, $0))) }))
+                                                set: { draft["idle_timeout_hours"] = .number(Double(max(1, $0))) }),
+                             buildDays: Int(draft["build_output_days"]?.numberValue ?? 3),
+                             cloneDays: draft["idle_clone_days"]?.numberValue.map { Int($0) })
                 GithubBudgetSettings()
                 SpendSettings()
                 Section("Updates") {
@@ -300,10 +302,14 @@ private struct BackupsSettings: View {
 private struct DiskSettings: View {
     @Environment(LoftStore.self) private var store
     @Binding var idleHours: Int
+    /// Days until the sweep removes build output untouched (Settings › Disk on the web edits it).
+    let buildDays: Int
+    /// Days until the sweep deletes a clone untouched that git says is all pushed; nil from a Loft without it.
+    let cloneDays: Int?
     @State private var sizes: WorkspaceSizes?
     @State private var devices: [AgentDevice]?
     @State private var last: CleanLog?
-    @State private var sheet: CleanSheet.Start?
+    @State private var sheet: CleanModel.Start?
 
     var body: some View {
         Section("Disk") {
@@ -344,12 +350,13 @@ private struct DiskSettings: View {
                 }
             }
             .accessibilityIdentifier("idleTimeout")
-            Text("Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for 3 days, daily.")
+            Text("Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for \(daysText(buildDays)), daily and in the workspaces of a ticket's agents when it ends, and the same in Xcode's DerivedData from agents' builds (your projects' entries stay)\(cloneDays.map { ", and deletes a clone untouched for \(daysText($0)) once git says everything in it is pushed (its DerivedData goes with it)" } ?? "").")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .task { await load() }
-        .sheet(item: $sheet) { start in
-            CleanSheet(start: start, names: Dictionary(sizes?.agents.map { ($0.id, $0.name) } ?? [], uniquingKeysWith: { a, _ in a })) { await load() }
+        // Closing it reloads the Disk row: a sweep it showed may have ended.
+        .sheet(item: $sheet, onDismiss: { Task { await load() } }) { start in
+            CleanSheet(start: start, model: CleanModel(store: store, names: Dictionary(sizes?.agents.map { ($0.id, $0.name) } ?? [], uniquingKeysWith: { a, _ in a }))) { await load() }
         }
     }
 
@@ -365,7 +372,7 @@ private struct GithubBudgetSettings: View {
     @Environment(LoftStore.self) private var store
     @State private var budget: JSONValue?
 
-    private static let sources = ["prs": "Pull request cards", "mirror": "Issue mirror", "repos": "Repos page", "inbox": "GitHub inbox",
+    private static let sources = ["prs": "Pull request cards", "mirror": "Issue mirror", "repos": "Projects page", "inbox": "GitHub inbox",
                                   "user": "Your clicks", "agent": "Agents' Loft tools", "other": "Other"]
 
     var body: some View {

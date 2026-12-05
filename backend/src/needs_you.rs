@@ -138,6 +138,18 @@ fn redact_word(word: &str, hide: bool) -> (String, bool) {
     (redact_embedded(word), next)
 }
 
+/// "620 MB", "1.2 GB": as the web app's fmtBytes says a size, from MB up.
+fn size_text(bytes: u64) -> String {
+    let (mut n, mut unit) = (bytes as f64 / 1e6, "MB");
+    for u in ["GB", "TB"] {
+        if n < 1000.0 {
+            break;
+        }
+        (n, unit) = (n / 1000.0, u);
+    }
+    if n < 10.0 { format!("{n:.1} {unit}") } else { format!("{} {unit}", n.round()) }
+}
+
 fn text(s: &str, max: usize) -> String {
     clip(&redact(s), max)
 }
@@ -152,15 +164,6 @@ fn open_chat(agent_id: &str) -> Value {
 
 fn open_task(task_id: &str) -> Value {
     json!({ "kind": "open", "label": "Open issue", "target": { "screen": "task", "task_id": task_id } })
-}
-
-/// The Loft issue of a Delivery's spec (or standalone ticket).
-fn delivery_issue<'a>(tasks: &'a [Task], d: &crate::db::Delivery) -> Option<&'a Task> {
-    if d.local {
-        tasks.iter().find(|t| t.id == d.spec_id)
-    } else {
-        tasks.iter().find(|t| t.github.as_ref().is_some_and(|g| g.repo.eq_ignore_ascii_case(&d.repo) && g.number == d.spec))
-    }
 }
 
 /// Opens a Delivery's spec (or standalone ticket): its Loft issue, else its issue on GitHub.
@@ -187,13 +190,14 @@ fn urlencode(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c.to_string() } else { format!("%{:02X}", c as u32) }).collect()
 }
 
-/// What a permission prompt is asking to run, in words a person can check.
+/// What a permission prompt is asking to run, in words a person can check. A command comes before the agent's own
+/// description of it, so a long description can't push it out of sight or past MAX_TEXT.
 fn permission_text(tool: &str, input: &Value) -> String {
     let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
     match tool {
         "Bash" => {
             let d = s("description");
-            if d.is_empty() { format!("$ {}", s("command")) } else { format!("{d}\n$ {}", s("command")) }
+            if d.is_empty() { format!("$ {}", s("command")) } else { format!("$ {}\n{d}", s("command")) }
         }
         "Edit" | "Write" | "MultiEdit" | "Read" => s("file_path"),
         "WebFetch" => s("url"),
@@ -567,9 +571,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     // Deliveries waiting on a step no agent is working on: only the user can bring them back.
     for d in state.db.deliveries_in_state("stalled").map_err(e)? {
         let id = crate::delivery::stalled_item_id(&d);
-        let issue = delivery_issue(&tasks, &d);
-        let title = crate::delivery::title_of(&d, issue.map(|t| t.title.as_str()));
-        let open = open_delivery(&d, issue);
+        let issue = crate::delivery::delivery_task(state, &d);
+        let title = crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()));
+        let open = open_delivery(&d, issue.as_ref());
         // The run that stalled it ended asking the user something: the question leads, and Reply answers the agent
         // (its call carries the Delivery on); Resume still wakes it afresh.
         let ask = d.stall_ask.as_ref().and_then(|a| name(&a.agent).map(|who| (who, a)));
@@ -594,7 +598,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             actions.push(action("answer", "Reply", "POST", format!("/api/agents/{agent_id}/messages"), json!({ "text": "" })));
             actions.push(open_chat(agent_id));
         }
-        let mut links: Vec<Value> = issue.map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
+        let mut links: Vec<Value> = issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
         // A Billing block: the owner's billing page comes first, and tapping the push opens it.
         let billing = d.billing.as_ref().filter(|_| d.stall_reason == "billing");
         if let Some(b) = billing {
@@ -643,8 +647,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             continue;
         }
         let id = format!("done:{}:{}", d.repo, d.spec);
-        let issue = delivery_issue(&tasks, &d);
-        let title = crate::delivery::title_of(&d, issue.map(|t| t.title.as_str()));
+        let issue = crate::delivery::delivery_task(state, &d);
+        let title = crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()));
         let pr_url = d.pr.map(|n| tracked.map_or_else(|| format!("https://github.com/{}/pull/{n}", d.repo), |p| p.url.clone()));
         let (reason, act, link) = match &pr_url {
             Some(url) if !d.local => (
@@ -662,20 +666,20 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             Some(m) => format!("{reason} {m}"),
             None => reason,
         };
-        let mut links: Vec<Value> = issue.map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
+        let mut links: Vec<Value> = issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
         links.extend(Some(link).filter(|l| !l.is_null()));
         items.push(Item {
             kind: "delivery_done",
             urgency: 1,
             agent: None,
-            task_id: issue.map(|t| t.id.clone()),
+            task_id: issue.as_ref().map(|t| t.id.clone()),
             title: text(&format!("Delivery done: {title}"), MAX_TITLE),
             reason: text(&reason, MAX_REASON),
             text: String::new(),
             created_at: d.done_at.clone(),
             links,
             // The issue first: it's where the push opens.
-            actions: vec![open_delivery(&d, issue), act, dismiss(&id)],
+            actions: vec![open_delivery(&d, issue.as_ref()), act, dismiss(&id)],
             push: ("Delivery done".to_string(), title),
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
@@ -690,23 +694,23 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     for d in done.into_iter().filter(|d| crate::delivery::can_reopen(state, d)) {
         let open: Vec<&crate::db::DeliveryTicket> = d.tickets.iter().filter(|t| t.state == "open").collect();
         let id = format!("reopen:{}:{}:{}", d.repo, d.spec, open.iter().map(|t| t.number.to_string()).collect::<Vec<_>>().join(","));
-        let issue = delivery_issue(&tasks, &d);
-        let title = crate::delivery::title_of(&d, issue.map(|t| t.title.as_str()));
+        let issue = crate::delivery::delivery_task(state, &d);
+        let title = crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()));
         let names = open.iter().map(|t| format!("#{}", t.number)).collect::<Vec<_>>();
         let (pr, many) = (d.pr.unwrap_or_default(), open.len() > 1);
         items.push(Item {
             kind: "delivery_reopen",
             urgency: 1,
             agent: None,
-            task_id: issue.map(|t| t.id.clone()),
+            task_id: issue.as_ref().map(|t| t.id.clone()),
             title: text(&format!("New tickets on a done Delivery: {title}"), MAX_TITLE),
             reason: text(&format!("{} {} open, published after the Delivery was done. Reopen delivery builds {}; spec PR #{pr} goes back to draft until the final review passes again.", names.join(", "), if many { "are" } else { "is" }, if many { "them" } else { "it" }), MAX_REASON),
             text: open.iter().map(|t| format!("#{} {}", t.number, t.title)).collect::<Vec<_>>().join("\n"),
             created_at: if d.done_at.is_empty() { d.created_at.clone() } else { d.done_at.clone() },
-            links: issue.map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default(),
+            links: issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default(),
             actions: vec![
                 action("reopen", "Reopen delivery", "POST", "/api/deliveries/reopen".into(), json!({ "repo": d.repo, "spec": d.spec })),
-                open_delivery(&d, issue),
+                open_delivery(&d, issue.as_ref()),
                 dismiss(&id),
             ],
             push: ("New tickets on a done Delivery".to_string(), title),
@@ -1024,6 +1028,37 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             project: None,
             pr: None,
             id,
+        });
+    }
+
+    // An agent's notes/ + scratch/ past Settings → Disk's warning, as last measured (sweep::measure_notes): one item per
+    // agent while it stays over, leading to Clean with that agent picked. Nothing is removed for it.
+    let warn = crate::sweep::notes_warn(&state.settings.get());
+    let mut over: Vec<(String, u64)> = state.rt.lock().unwrap().notes_bytes.iter().filter(|(_, b)| **b > warn).map(|(id, b)| (id.clone(), *b)).collect();
+    over.sort();
+    for (id, bytes) in over {
+        let Some((agent_id, agent_name)) = name(&id) else { continue };
+        let item_id = format!("notes_big:{agent_id}");
+        let (size, limit) = (size_text(bytes), size_text(warn));
+        // The web app's Clean, with this agent picked; a path of its own where Loft has no Tailscale address to give.
+        let clean = format!("/settings/clean?agent={}", urlencode(&agent_id));
+        let url = crate::tailnet::web_url(state.cfg.port).map_or_else(|| clean.clone(), |web| format!("{web}{clean}"));
+        let actions = vec![json!({ "kind": "open", "label": "Open Clean", "target": { "url": url } }), dismiss(&item_id)];
+        items.push(Item {
+            kind: "notes_big",
+            urgency: 1,
+            task_id: None,
+            title: text(&format!("{agent_name}'s notes and scratch take {size}"), MAX_TITLE),
+            reason: text(&format!("notes/ + scratch/ passed the {limit} warning in Settings → Disk."), MAX_REASON),
+            text: text("Clean lists what's in them, with this agent picked: tick what to delete. Nothing is deleted for this warning; it goes once they're back under.", MAX_TEXT),
+            created_at: Utc::now().to_rfc3339(),
+            links: vec![],
+            actions,
+            push: (format!("{agent_name}'s notes and scratch take {size}"), format!("Over the {limit} warning")),
+            project: agent_project(&agent_id),
+            pr: None,
+            agent: Some((agent_id, agent_name)),
+            id: item_id,
         });
     }
 
@@ -1587,7 +1622,7 @@ mod tests {
 
         let p = item(&v, "permission");
         assert!(!p.to_string().contains("ghp_abcdef"), "the token is redacted everywhere");
-        assert_eq!(p["text"], json!("Push the fix\n$ git push https://x:[redacted]@github.com/o/r"));
+        assert_eq!(p["text"], json!("$ git push https://x:[redacted]@github.com/o/r\nPush the fix"), "the command comes first");
         assert_eq!((p["agent"]["name"].clone(), p["actions"][0]["path"].clone(), p["actions"][0]["body"].clone()), (json!("Dev"), json!("/api/permissions/p1"), json!({ "decision": "allow_once" })));
         assert_eq!(item(&v, "question")["reason"], json!("Should I use B2 or S3?"));
         assert_eq!(item(&v, "task_failed")["reason"], json!("Failed: Xcode 27 missing"));
@@ -1676,6 +1711,58 @@ mod tests {
         assert!(same_site(&h(Some("same-origin"))).is_ok());
         assert!(same_site(&h(Some("cross-site"))).is_err());
         assert!(same_site(&h(Some("same-site"))).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn notes_and_scratch_past_the_warning_show_until_a_clean_brings_them_under_and_nothing_is_deleted_for_it() {
+        let st = state();
+        let mut s = st.settings.get();
+        s.notes_warn_mb = 1;
+        st.settings.save(s).unwrap();
+        let (big, small) = (agent(&st, "Big"), agent(&st, "Small"));
+        let (bw, sw) = (crate::agents::workspace(&st, &big.id), crate::agents::workspace(&st, &small.id));
+        // Each folder under 1 MB, together over it.
+        std::fs::create_dir_all(bw.join("notes")).unwrap();
+        std::fs::create_dir_all(bw.join("scratch/12")).unwrap();
+        std::fs::write(bw.join("notes/report.md"), vec![b'x'; 600_000]).unwrap();
+        std::fs::write(bw.join("scratch/12/run.log"), vec![b'x'; 600_000]).unwrap();
+        std::fs::create_dir_all(sw.join("notes")).unwrap();
+        std::fs::write(sw.join("notes/report.md"), vec![b'x'; 500_000]).unwrap();
+        // Build output elsewhere in the workspace doesn't count.
+        std::fs::create_dir_all(sw.join("loft/target")).unwrap();
+        std::fs::write(sw.join("loft/target/big.bin"), vec![b'x'; 2_000_000]).unwrap();
+        crate::sweep::measure_notes(&st);
+        let warned = |st: &AppState| collect(st).unwrap().into_iter().filter(|i| i.kind == "notes_big").collect::<Vec<_>>();
+        let w = warned(&st);
+        assert_eq!(w.iter().map(|i| i.agent.clone().unwrap().0).collect::<Vec<_>>(), vec![big.id.clone()], "only the agent over the warning");
+        assert_eq!((w[0].id.as_str(), w[0].title.as_str()), (format!("notes_big:{}", big.id).as_str(), "Big's notes and scratch take 1.2 MB"));
+        assert_eq!(w[0].reason, "notes/ + scratch/ passed the 1.0 MB warning in Settings → Disk.");
+        assert!(w[0].actions[0]["target"]["url"].as_str().unwrap().ends_with(&format!("/settings/clean?agent={}", big.id)), "{:?}", w[0].actions);
+        assert!(w[0].actions.iter().any(|a| a["kind"] == "dismiss"));
+
+        // Measured again, still there: the warning removes nothing.
+        crate::sweep::measure_notes(&st);
+        assert_eq!(warned(&st).len(), 1);
+        assert!(bw.join("notes/report.md").exists() && bw.join("scratch/12/run.log").exists(), "nothing deleted");
+
+        // Dismissed, it stays hidden while still over.
+        let _ = dismiss_item(State(st.clone()), Path(format!("notes_big:{}", big.id))).await.unwrap();
+        crate::sweep::measure_notes_of(&st, &big.id);
+        assert!(warned(&st).is_empty(), "dismissed");
+
+        // The user cleans scratch: back under, the item goes.
+        use crate::sys::Canonical;
+        let body = serde_json::from_value(json!({ "agent": big.id, "paths": [bw.canonical().unwrap().join("scratch")] })).unwrap();
+        let axum::Json(log) = crate::sweep::clean(State(st.clone()), axum::Json(body)).await;
+        assert_eq!(log.removed, 1, "{log:?}");
+        assert!(warned(&st).is_empty(), "under the warning after the clean");
+        assert!(bw.join("notes/report.md").exists());
+
+        // A week later a run fills scratch again: the warning that was dismissed shows again.
+        std::fs::create_dir_all(bw.join("scratch/13")).unwrap();
+        std::fs::write(bw.join("scratch/13/run.log"), vec![b'x'; 600_000]).unwrap();
+        crate::sweep::measure_notes_of(&st, &big.id);
+        assert_eq!(warned(&st).iter().map(|i| i.id.clone()).collect::<Vec<_>>(), vec![format!("notes_big:{}", big.id)], "a new time over the warning");
     }
 
     #[tokio::test]

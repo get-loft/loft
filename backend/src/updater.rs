@@ -59,7 +59,30 @@ pub struct UpdateStatus {
     pub why: Option<String>,
     /// A voice rebuild: when the build, then the restart, began (RFC 3339), so a dialog opened later shows the true time.
     pub since: Option<String>,
+    /// What the restart waits for once its build is on disk, while it sweeps or waits for a sweep or clean.
+    pub before_restart: Option<Held>,
 }
+
+/// A restart held by a sweep or a clean: which, and since when (RFC 3339).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Held {
+    pub what: HeldBy,
+    pub since: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldBy {
+    /// The update's own sweep, "Sweep before update".
+    Sweeping,
+    /// A sweep that was already running.
+    Sweep,
+    /// A clean the user started.
+    Clean,
+}
+
+/// How long a full sweep (daily or before an update) spares the next update its own.
+const SWEPT_RECENTLY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The commit this binary was built from (empty when it was built outside a git checkout).
 pub const BUILT_FROM: &str = env!("LOFT_COMMIT");
@@ -323,7 +346,7 @@ pub fn rebuild(state: AppState, root: PathBuf, undo: impl FnOnce(&AppState) + Se
                 // Built: the restart waits for running agents, and the status says so.
                 let n = running_agents(&state);
                 set(&state, |s| *s = UpdateStatus { phase: Phase::Restart, running_agents: n, why: Some(VOICE_WHY.into()), since: Some(now_rfc3339()), ..restart_status(&head, n, None) });
-                before_restart(&state, false).await;
+                let _clean = before_restart(&state, false).await;
                 restart(&state);
             }
             Err(e) => {
@@ -475,22 +498,50 @@ async fn wait_for_idle(state: &AppState) -> bool {
 }
 
 /// Once the update is built: waits for agents started by hand during the build (the new build is on disk, so
-/// Loft restarts into it even if auto-update was turned off meanwhile), then sweeps unless `retry`: a retry after a
-/// failed exec already swept before its first attempt, and sweeping again would walk every workspace and ask GitHub
-/// for tickets on each attempt for as long as exec keeps failing.
-async fn before_restart(state: &AppState, retry: bool) {
+/// Loft restarts into it even if auto-update was turned off meanwhile), then sweeps unless `retry` or a full sweep
+/// finished in the last 24 hours: a retry after a failed exec already swept before its first attempt, and sweeping
+/// again would walk every workspace and ask GitHub for tickets on each attempt for as long as exec keeps failing.
+/// Then waits for a sweep and for a clean the user started, and answers both locks (RUNNING first, sweep.rs's order),
+/// held until the restart, so neither starts in between and is cut off midway. The status says what it waits for.
+async fn before_restart(state: &AppState, retry: bool) -> (tokio::sync::MutexGuard<'static, ()>, tokio::sync::MutexGuard<'static, ()>) {
     while running_agents(state) > 0 {
         tokio::time::sleep(IDLE_POLL).await;
     }
-    if !retry {
-        crate::sweep::run(state, Some("Sweep before update"), None, crate::sweep::IDLE).await;
+    let since = now_rfc3339();
+    let held = |what| set(state, |s| s.before_restart = Some(Held { what, since: since.clone() }));
+    if !retry && !swept_recently(&state.rt.lock().unwrap().sweep, chrono::Local::now()) {
+        held(HeldBy::Sweeping);
+        crate::sweep::run(state, Some("Sweep before update"), None, false).await;
     }
+    let sweep = match crate::sweep::RUNNING.try_lock() {
+        Ok(g) => g,
+        Err(_) => {
+            held(HeldBy::Sweep);
+            crate::sweep::RUNNING.lock().await
+        }
+    };
+    let clean = match crate::sweep::CLEANING.try_lock() {
+        Ok(g) => g,
+        Err(_) => {
+            held(HeldBy::Clean);
+            crate::sweep::CLEANING.lock().await
+        }
+    };
+    set(state, |s| s.before_restart = None);
+    (sweep, clean)
+}
+
+/// Whether the last sweep's log is a full sweep that finished less than 24 hours before `now`.
+fn swept_recently(log: &crate::sweep::Log, now: chrono::DateTime<chrono::Local>) -> bool {
+    matches!(log.what.as_str(), "Daily sweep" | "Sweep before update")
+        && !log.running
+        && log.ended_at.is_some_and(|t| (now - t).to_std().is_ok_and(|d| d < SWEPT_RECENTLY))
 }
 
 /// One restart attempt with the build on disk: `before_restart`, then `restart`, which only returns when exec
 /// failed; the next attempt then waits out the backoff, which doubles.
 async fn attempt_restart(state: &AppState, retry_at: &mut Option<std::time::Instant>, backoff: &mut Duration, restart: impl FnOnce(&AppState)) {
-    before_restart(state, retry_at.is_some()).await;
+    let _clean = before_restart(state, retry_at.is_some()).await;
     restart(state);
     *retry_at = Some(std::time::Instant::now() + *backoff);
     *backoff = next_backoff(*backoff);
@@ -988,12 +1039,25 @@ mod tests {
 
     /// Starts the repo's `name` (start.sh or dev.sh) with a Loft that keeps running, sends the script (only its own
     /// process, as `kill <pid>` does) `signal` once Loft is up, and returns its exit code. Fails unless Loft, and
-    /// dev.sh's Vite, are gone by then.
+    /// dev.sh's Vite, are gone by then. Loft up means the scripts' traps are set: they set them before starting it.
+    /// The signal may still land the moment Loft starts, before the script waits on it, as a real one can.
+    /// The script starts with SIGINT and SIGTERM at their defaults, as from a terminal: a test run started as a
+    /// background job (`cargo test &`) ignores SIGINT, and bash can't trap a signal it started out ignoring.
     #[cfg(unix)]
     fn stopped(name: &str, signal: i32) -> Option<i32> {
+        use std::os::unix::process::CommandExt;
         let dir = crate::testdir::TempDir::new("stopped");
         let path = fakes(&dir, 0, &format!("echo $$ > '{}/loft-pid'\nexec sleep 30", dir.display()));
-        let mut child = script(&dir, &path, name, &[]).spawn().unwrap();
+        let mut cmd = script(&dir, &path, name, &[]);
+        // Only async-signal-safe calls between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
         let pid = |file: &str| read(dir.join(file)).trim().parse::<i32>().unwrap_or(0);
         let started = soon(|| pid("loft-pid") > 0 && (name != "dev.sh" || pid("vite") > 0));
         unsafe { libc::kill(child.id() as i32, signal) };
@@ -1188,8 +1252,13 @@ mod tests {
 
     use std::time::{Duration, SystemTime};
 
+    /// One `before_restart` test at a time: one waiting on a lock another test holds, while holding the other lock
+    /// itself, would hold that test up for good.
+    static RESTARTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_update_sweeps_before_restarting() {
+        let _one = RESTARTS.lock().await;
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Worker");
         let ws = crate::agents::workspace(&st, &a.id);
@@ -1204,27 +1273,169 @@ mod tests {
         for p in ["loft/Cargo.toml", "loft/target/debug/app", "loft/target", "loft/.git", "loft"] {
             crate::testdir::set_modified(&ws.join(p), then);
         }
-        super::before_restart(&st, false).await;
+        let _clean = super::before_restart(&st, false).await;
         assert!(!ws.join("loft/target").exists(), "the update restarted with its build output");
-        assert!(st.rt.lock().unwrap().clean.at.is_some());
+        assert!(st.rt.lock().unwrap().sweep.at.is_some());
+    }
+
+    /// The restart waits for a clean the user started, and none starts until it has happened.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_restart_waits_for_the_user_s_clean() {
+        let _one = RESTARTS.lock().await;
+        let st = crate::tasks::tests::state();
+        let cleaning = crate::sweep::CLEANING.lock().await;
+        let st2 = st.clone();
+        let restart = tokio::spawn(async move {
+            let _clean = super::before_restart(&st2, true).await;
+            crate::sweep::CLEANING.try_lock().is_err()
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!restart.is_finished(), "restarted in the middle of a clean");
+        drop(cleaning);
+        assert!(restart.await.unwrap(), "a clean could start before the restart");
+    }
+
+    /// A sweep that started while the restart waited for a clean isn't cut off either: the restart waits for it
+    /// too, then holds both locks so neither starts before it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_restart_waits_for_a_sweep_that_started_meanwhile() {
+        let _one = RESTARTS.lock().await;
+        let st = crate::tasks::tests::state();
+        // The sweep that started meanwhile (the test takes no other lock while holding it).
+        let sweeping = crate::sweep::RUNNING.lock().await;
+        let st2 = st.clone();
+        let restart = tokio::spawn(async move {
+            let _both = super::before_restart(&st2, true).await;
+            crate::sweep::RUNNING.try_lock().is_err() && crate::sweep::CLEANING.try_lock().is_err()
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!restart.is_finished(), "restarted in the middle of a sweep");
+        drop(sweeping);
+        assert!(restart.await.unwrap(), "a sweep or clean could start before the restart");
     }
 
     /// Only the first attempt sweeps: retries after a failed exec restart without walking the workspaces again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_retry_after_a_failed_exec_doesnt_sweep_again() {
+        let _one = RESTARTS.lock().await;
         let st = crate::tasks::tests::state();
         let (mut retry_at, mut backoff) = (None, super::RESTART_BACKOFF);
         let fail = |st: &crate::state::AppState| super::restart_with(st, false, || Err(std::io::Error::other("boom")));
         let mut sweeps = 0;
         for _ in 0..3 {
-            st.rt.lock().unwrap().clean.at = None;
+            st.rt.lock().unwrap().sweep.at = None;
             super::attempt_restart(&st, &mut retry_at, &mut backoff, fail).await;
-            sweeps += st.rt.lock().unwrap().clean.at.is_some() as usize;
+            sweeps += st.rt.lock().unwrap().sweep.at.is_some() as usize;
         }
         assert_eq!(sweeps, 1);
         assert_eq!(backoff, super::RESTART_BACKOFF * 8);
         assert!(retry_at.is_some());
         assert_eq!(st.update.lock().unwrap().why.as_deref(), Some("restart failed: boom"));
+    }
+
+    fn held(st: &crate::state::AppState) -> Option<super::HeldBy> {
+        st.update.lock().unwrap().before_restart.as_ref().map(|h| h.what)
+    }
+
+    /// Waits up to 30 s for the status to say `what`: other tests take the same sweep locks for a moment.
+    async fn holds(st: &crate::state::AppState, what: super::HeldBy) -> bool {
+        for _ in 0..300 {
+            if held(st) == Some(what) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// While the update's own sweep waits or runs, the status says so; once it holds both locks, it says nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_status_says_the_restart_sweeps_until_it_holds_both_locks() {
+        let _one = RESTARTS.lock().await;
+        let st = crate::tasks::tests::state();
+        let other = crate::sweep::RUNNING.lock().await;
+        let st2 = st.clone();
+        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, false).await) });
+        assert!(holds(&st, super::HeldBy::Sweeping).await);
+        drop(other);
+        restart.await.unwrap();
+        assert_eq!(held(&st), None);
+    }
+
+    /// Waiting for a clean the user started says so, and a sweep already running is waited for and named too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_status_names_the_sweep_or_clean_the_restart_waits_for() {
+        let _one = RESTARTS.lock().await;
+        let st = crate::tasks::tests::state();
+        let cleaning = crate::sweep::CLEANING.lock().await;
+        let st2 = st.clone();
+        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true).await) });
+        assert!(holds(&st, super::HeldBy::Clean).await);
+        drop(cleaning);
+        restart.await.unwrap();
+        assert_eq!(held(&st), None);
+
+        let sweeping = crate::sweep::RUNNING.lock().await;
+        let st2 = st.clone();
+        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true).await) });
+        assert!(holds(&st, super::HeldBy::Sweep).await);
+        drop(sweeping);
+        restart.await.unwrap();
+        assert_eq!(held(&st), None);
+    }
+
+    /// After a normal update the phase is still `updating` when the restart waits: the status says what it waits for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_normal_update_s_restart_wait_shows_while_updating() {
+        let _one = RESTARTS.lock().await;
+        let st = crate::tasks::tests::state();
+        assert!(super::claim(&st, false).is_some());
+        let cleaning = crate::sweep::CLEANING.lock().await;
+        let st2 = st.clone();
+        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true).await) });
+        assert!(holds(&st, super::HeldBy::Clean).await);
+        assert_eq!(st.update.lock().unwrap().phase, super::Phase::Updating);
+        drop(cleaning);
+        restart.await.unwrap();
+    }
+
+    fn sweep_log(what: &str, ended_hours_ago: Option<i64>, running: bool) -> crate::sweep::Log {
+        let ended_at = ended_hours_ago.map(|h| chrono::Local::now() - chrono::Duration::hours(h));
+        crate::sweep::Log { what: what.into(), at: ended_at, ended_at, running, sweep: true, ..Default::default() }
+    }
+
+    #[test]
+    fn only_a_full_sweep_that_ended_in_the_last_24_hours_counts() {
+        let now = chrono::Local::now();
+        assert!(super::swept_recently(&sweep_log("Daily sweep", Some(1), false), now));
+        assert!(super::swept_recently(&sweep_log("Sweep before update", Some(23), false), now));
+        assert!(!super::swept_recently(&sweep_log("Daily sweep", Some(25), false), now), "older than a day");
+        assert!(!super::swept_recently(&sweep_log("Daily sweep", None, true), now), "still running");
+        assert!(!super::swept_recently(&sweep_log("Daily sweep", None, false), now), "cut off by a restart");
+        assert!(!super::swept_recently(&sweep_log("Clean all", Some(1), false), now), "a clean, not a sweep");
+        assert!(!super::swept_recently(&crate::sweep::Log::default(), now), "never swept");
+    }
+
+    /// With a daily sweep an hour ago, the update restarts without sweeping again; the log stays the daily one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_skips_its_sweep_after_a_recent_daily_sweep() {
+        let _one = RESTARTS.lock().await;
+        let st = crate::tasks::tests::state();
+        let daily = sweep_log("Daily sweep", Some(1), false);
+        st.rt.lock().unwrap().sweep = daily.clone();
+        let _clean = super::before_restart(&st, false).await;
+        let log = st.rt.lock().unwrap().sweep.clone();
+        assert_eq!((log.what.as_str(), log.ended_at), ("Daily sweep", daily.ended_at));
+    }
+
+    /// With the last daily sweep two days ago, the update sweeps as before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_sweeps_when_the_last_sweep_is_older_than_a_day() {
+        let _one = RESTARTS.lock().await;
+        let st = crate::tasks::tests::state();
+        st.rt.lock().unwrap().sweep = sweep_log("Daily sweep", Some(48), false);
+        let _clean = super::before_restart(&st, false).await;
+        assert_eq!(st.rt.lock().unwrap().sweep.what, "Sweep before update");
     }
 
     /// Runs git in `dir` without the user's config; returns stdout.

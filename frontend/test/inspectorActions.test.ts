@@ -20,7 +20,8 @@ before(async () => {
   ({ createRoot } = await import("react-dom/client"));
   vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
   ({ api } = await vite.ssrLoadModule("/src/lib/api.ts"));
-  ({ DangerZone, MemoryTab } = await vite.ssrLoadModule("/src/pages/agents/Inspector.tsx"));
+  ({ DangerZone } = await vite.ssrLoadModule("/src/pages/agents/Inspector.tsx"));
+  ({ MemoryTab } = await vite.ssrLoadModule("/src/pages/agents/MemoryTab.tsx"));
 });
 after(() => vite.close());
 
@@ -62,7 +63,8 @@ test("Clear it and Delete agent show they're working, then their error", async (
 test("adding and forgetting a memory show they're working, then their error", async () => {
   const add = slowFail("add failed");
   const forget = slowFail("forget failed");
-  api.memories = () => Promise.resolve([{ id: 7, title: "Use pnpm", content: "", tags: "", created_at: new Date().toISOString() }]);
+  api.memories = () => Promise.resolve([{ id: 7, title: "Use pnpm", content: "", tags: "", created_at: new Date().toISOString(), type: "feedback", source: "user", use_count: 0 }]);
+  api.memoryStatus = () => Promise.resolve({ embeddings: "ready" });
   api.addMemory = add.call;
   api.deleteMemory = forget.call;
   const div = render(h(MemoryTab, { agent }));

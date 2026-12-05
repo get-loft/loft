@@ -19,7 +19,7 @@ export type Combos = Record<Rebindable, string>;
 export const GO: Record<string, { path: string; label: string }> = {
   a: { path: "/agents", label: "Agents" },
   i: { path: "/issues", label: "Issues" },
-  r: { path: "/repos", label: "Repos" },
+  r: { path: "/projects", label: "Projects" },
   s: { path: "/settings", label: "Settings" },
   m: { path: "/simulator", label: "Simulator" },
 };
