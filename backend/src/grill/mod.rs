@@ -1146,6 +1146,7 @@ fn start_ui_on(state: &AppState, agent: &Agent, text: &str, lang: &str, spec: Gr
         s.spec = Some(spec);
         // `save` tells the Delivery's clients: the session opens.
         save(state, &mut s).map_err(internal)?;
+        let wake = wake + &crate::uploads::meta_markers(state, &agent.id, &meta);
         let mut meta = meta;
         meta["grill"] = json!({ "session_id": s.id, "role": "start_request", "kind": UI });
         let message = add_msg(state, &agent.id, None, "user", "text", text, meta);
@@ -1281,6 +1282,7 @@ pub fn start_ui_topic(state: &AppState, agent: &Agent, topic: &str, repo: Option
             "{text}\n\n[UI grill: the user started it with /grill-ui on a free topic: “{topic}”. No spec or ticket exists for it yet: the grill ends in {ticket} that you publish once the screens are settled. Follow Planning: UI grill in your instructions.\n{design_md}\nThen look at the project's DESIGN.md, or its existing UI when it has none, and the screens this topic touches, with your sub-agents (in the foreground, or wait for their reports: a text-only reply ends the run), render the mockups the first questions need, and call `mcp__loft__grill_round` with the topic and the first round, in the language of this message.]"
         );
         save(state, &mut s).map_err(internal)?;
+        let wake = wake + &crate::uploads::meta_markers(state, &agent.id, &meta);
         let mut meta = meta;
         meta["grill"] = json!({ "session_id": s.id, "role": "start_request", "kind": UI });
         let message = add_msg(state, &agent.id, None, "user", "text", &text, meta);
@@ -1345,6 +1347,8 @@ fn route_user_message(state: &AppState, agent: &Agent, text: &str, grill: Option
         s.private_repos = private.to_vec();
         save(state, &mut s).map_err(internal)?;
         meta["grill"] = json!({ "session_id": s.id, "role": "start_request" });
+        // Images sent with `/grill` go to the agent with its start.
+        let images = crate::uploads::meta_markers(state, &agent.id, &meta);
         let message = add_msg(state, &agent.id, None, "user", "text", text, meta);
         // A grill for a new Project plans for that folder, not the agent's main project.
         let agent = &scope(agent, &s);
@@ -1364,7 +1368,7 @@ fn route_user_message(state: &AppState, agent: &Agent, text: &str, grill: Option
         let which = which_project(agent);
         let ci = ci_mode_note(private, agent.projects.len() > 1);
         let wake = format!(
-            "{text}\n\n[Grill mode: the user wants to be grilled. Follow the grilling discipline in your instructions: read the project's existing documents as facts, look up the other facts you need with your sub-agents (in the foreground, or wait for their reports: a text-only reply ends the run), then call `mcp__loft__grill_round` with the topic and the first round (every question whose prerequisites are already settled, each with a recommendation), in the language the user wrote in.{for_new}{new_project}{foundation}{which}{ci}]"
+            "{text}\n\n[Grill mode: the user wants to be grilled. Follow the grilling discipline in your instructions: read the project's existing documents as facts, look up the other facts you need with your sub-agents (in the foreground, or wait for their reports: a text-only reply ends the run), then call `mcp__loft__grill_round` with the topic and the first round (every question whose prerequisites are already settled, each with a recommendation), in the language the user wrote in.{for_new}{new_project}{foundation}{which}{ci}]{images}"
         );
         return Ok(Routed::Handled { message, wake: Some(wake) });
     }
@@ -1641,6 +1645,9 @@ pub struct UiGrillBody {
     topic: String,
     /// Chosen by the client; a resend with the same id starts nothing new.
     client_id: Option<String>,
+    /// Uploads (from `POST /agents/{id}/uploads`) sent with it: they go to whoever runs the grill, with its start.
+    #[serde(default)]
+    images: Vec<String>,
 }
 
 /// `POST /api/agents/{id}/ui-grill`: `/grill-ui <topic>` typed in the agent's chat starts a UI grill on that free topic
@@ -1658,6 +1665,7 @@ pub async fn start_ui_grill(State(state): State<AppState>, Path(id): Path<String
             return Ok(Json(json!({ "ok": true, "duplicate": true, "message": prev })));
         }
     let topic = ui_topic(&b.topic)?;
+    crate::uploads::validate(&state, &id, &b.images)?;
     // `#N`: a spec or ticket published in the project it was typed in, before its build starts.
     let about = match issue_number(&topic) {
         None => None,
@@ -1673,6 +1681,10 @@ pub async fn start_ui_grill(State(state): State<AppState>, Path(id): Path<String
     let designer = if agent.role == "designer" { None } else { crate::planning::designer(&state, agent.team()) };
     let Some(mut designer) = designer else {
         let repo = crate::planning::github_home(&state, &agent).await.ok();
+        let mut meta = meta;
+        if !b.images.is_empty() {
+            meta["images"] = json!(b.images);
+        }
         let (message, wake) = start_ui_about(&state, &agent, &topic, about, repo.as_deref(), meta, true)?;
         crate::agents::wake(&state, &id, wake, "grill");
         let notice = (agent.role != "designer").then(|| no_designer_notice(&state, &agent, &topic)).flatten();
@@ -1689,7 +1701,14 @@ pub async fn start_ui_grill(State(state): State<AppState>, Path(id): Path<String
         meta["ui_grill_route"] = json!({ "outcome": outcome, "agent_id": designer.id, "agent_name": designer.name, "topic": topic });
         add_msg(&state, &id, None, "system", "notice", &text, meta)
     };
-    match start_ui_about(&state, &designer, &topic, about, repo.as_deref(), json!({}), false) {
+    // The images go to the Designer's uploads, so its chat shows them and its run reads them; taken back if it's busy.
+    let copied = crate::uploads::copy(&state, &id, &designer.id, &b.images).map_err(|e| internal(e.to_string()))?;
+    let started = if b.images.is_empty() { json!({}) } else { json!({ "images": b.images }) };
+    let started = start_ui_about(&state, &designer, &topic, about, repo.as_deref(), started, false);
+    if started.is_err() {
+        crate::uploads::remove(&state, &designer.id, &copied);
+    }
+    match started {
         Ok((_, wake)) => {
             crate::agents::wake(&state, &designer.id, wake, "grill");
             let notice = route("started", format!("UI grill started with {}.", designer.name), meta);
@@ -2654,7 +2673,7 @@ pub(crate) mod tests {
     }
 
     /// A PNG saved in `a`'s uploads, as `POST /agents/{id}/uploads` would.
-    fn upload(st: &AppState, a: &Agent) -> String {
+    pub(crate) fn upload(st: &AppState, a: &Agent) -> String {
         let file = format!("{}.png", uuid::Uuid::new_v4());
         let d = crate::uploads::dir(st, &a.id);
         std::fs::create_dir_all(&d).unwrap();
@@ -2699,6 +2718,48 @@ pub(crate) mod tests {
         // The chat's copy of the answers says how many images each had.
         let posted = st.db.list_messages(&o.id, 50, None).unwrap().into_iter().find(|m| m.meta["grill"]["role"] == json!("answers")).unwrap();
         assert!(posted.content.contains("1. Like this one [1 image]\n2. [1 image]\n3. Let's discuss: [1 image]"), "{}", posted.content);
+    }
+
+    #[tokio::test]
+    async fn grill_with_images_starts_and_carries_them_to_the_agent() {
+        let st = state();
+        let o = planner(&st, "Lead");
+        // Busy, so the grill's wake is queued instead of starting a real claude run.
+        st.rt.lock().unwrap().running.insert(o.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let (shot, mock) = (upload(&st, &o), upload(&st, &o));
+        // `/grill <topic>` with images, as the web composer sends it.
+        let start = |client_id: &str| {
+            let body = json!({ "text": "Grill me on the PR card", "images": [shot, mock], "client_id": client_id, "meta": { "grill": { "role": "start_request" } } });
+            crate::api::send_message(axum::extract::State(st.clone()), axum::extract::Path(o.id.clone()), axum::Json(serde_json::from_value(body).unwrap()))
+        };
+        let v = start("c1").await.unwrap().0;
+        let s = active(&st, &o.id).unwrap();
+        assert_eq!((s.kind.as_str(), s.status.as_str()), ("normal", "preparing"));
+        let message = &v["message"];
+        assert_eq!((message["content"].as_str(), message["meta"]["images"].clone()), (Some("Grill me on the PR card"), json!([shot, mock])));
+        assert_eq!(message["meta"]["grill"], json!({ "session_id": s.id, "role": "start_request" }));
+        // The agent gets them with its start, as chat images.
+        let woken = st.rt.lock().unwrap().grill_queued.get(&o.id).cloned().unwrap_or_default();
+        assert_eq!(woken.len(), 1, "{woken:?}");
+        assert!(woken[0].starts_with("Grill me on the PR card\n\n[Grill mode:"), "{}", woken[0]);
+        for f in [&shot, &mock] {
+            assert!(woken[0].contains(&format!("[loft-image:{f}]")), "{}", woken[0]);
+        }
+        assert!(crate::uploads::stdin_line(&st, &o.id, &woken[0]).await.unwrap().contains("\"type\":\"image\""));
+
+        // Sent again (a retry): no second grill, no second message with the images.
+        assert_eq!(start("c1").await.unwrap().0["duplicate"], true);
+        assert_eq!(active(&st, &o.id).unwrap().id, s.id);
+        assert_eq!(st.rt.lock().unwrap().grill_queued.get(&o.id).map(|w| w.len()), Some(1));
+        let with_images = st.db.list_messages(&o.id, 50, None).unwrap().into_iter().filter(|m| m.meta["images"].is_array()).count();
+        assert_eq!(with_images, 1);
+
+        // Images that aren't this agent's uploads start nothing.
+        let other = planner(&st, "Dev");
+        let body = json!({ "text": "Grill me", "images": [upload(&st, &other)], "meta": { "grill": { "role": "start_request" } } });
+        let e = crate::api::send_message(axum::extract::State(st.clone()), axum::extract::Path(o.id.clone()), axum::Json(serde_json::from_value(body).unwrap())).await.unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        assert_eq!(active(&st, &o.id).unwrap().id, s.id);
     }
 
     #[tokio::test]

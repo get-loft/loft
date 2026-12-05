@@ -178,6 +178,25 @@ pub fn remove(state: &AppState, agent_id: &str, files: &[String]) {
     }
 }
 
+/// Copies `from`'s uploads `files` (already `validate`d) into `to`'s, under the same names, e.g. a `/grill-ui`'s
+/// images for the Designer it starts on. Returns the copies `to` didn't have yet, which `remove` takes back.
+pub fn copy(state: &AppState, from: &str, to: &str, files: &[String]) -> std::io::Result<Vec<String>> {
+    let (src, dst) = (dir(state, from), dir(state, to));
+    std::fs::create_dir_all(&dst)?;
+    let mut made = vec![];
+    for f in files.iter().filter(|f| media_type(f).is_some()) {
+        if dst.join(f).is_file() {
+            continue;
+        }
+        if let Err(e) = std::fs::copy(src.join(f), dst.join(f)) {
+            remove(state, to, &made);
+            return Err(e);
+        }
+        made.push(f.clone());
+    }
+    Ok(made)
+}
+
 pub async fn get(State(state): State<AppState>, Path((id, file)): Path<(String, String)>, req: Request) -> Response {
     // A UUID only: `..` would leave the workspaces, and on Windows `\\host\share` would replace the path and open a share.
     if !crate::api::is_plain_id(&id) {
@@ -247,6 +266,12 @@ pub fn markers(state: &AppState, agent_id: &str, files: &[String]) -> String {
         out.push_str(&format!("\n{MARK}{f}]"));
     }
     out
+}
+
+/// `markers` for the images a message's `meta` carries: a grill's start, whose prompt isn't the message's text.
+pub fn meta_markers(state: &AppState, agent_id: &str, meta: &Value) -> String {
+    let files: Vec<String> = meta["images"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect();
+    markers(state, agent_id, &files)
 }
 
 /// A stream-json user message for `prompt` if it carries image markers; `None` means send it as plain text.

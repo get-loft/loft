@@ -1171,12 +1171,13 @@ export const api = {
   grillAnswer: (agentId: string, sessionId: string, questionId: string, text: string, discuss = false, images: string[] = []) =>
     req<{ ok: boolean }>("POST", `/agents/${agentId}/messages`, { text, images, meta: { grill: { role: "answer", session_id: sessionId, question_id: questionId, discuss } } }),
   /** Asks a Planning agent for a grill; the backend opens the session. */
-  grillStart: (agentId: string, text: string) =>
-    req<{ ok: boolean }>("POST", `/agents/${agentId}/messages`, { text, client_id: crypto.randomUUID(), meta: { grill: { role: "start_request" } } }),
+  grillStart: (agentId: string, text: string, images: string[] = []) =>
+    req<{ ok: boolean }>("POST", `/agents/${agentId}/messages`, { text, images, client_id: crypto.randomUUID(), meta: { grill: { role: "start_request" } } }),
   /** `/grill-ui <topic>`: starts a UI grill on that free topic in this agent's chat, or on the team's Designer; `busy`
-   *  when that Designer is in another grill and nothing started. The backend opens the session. */
-  uiGrillStart: (agentId: string, topic: string) =>
-    req<{ ok: boolean; duplicate?: boolean; busy?: boolean; agent_id?: string }>("POST", `/agents/${agentId}/ui-grill`, { topic, client_id: crypto.randomUUID() }),
+   *  when that Designer is in another grill and nothing started. The backend opens the session; `images` go with its
+   *  start to whichever agent runs it. */
+  uiGrillStart: (agentId: string, topic: string, images: string[] = []) =>
+    req<{ ok: boolean; duplicate?: boolean; busy?: boolean; agent_id?: string }>("POST", `/agents/${agentId}/ui-grill`, { topic, images, client_id: crypto.randomUUID() }),
   restartRun: (id: string) => req("POST", `/agents/${id}/restart`),
   resetSession: (id: string) => req<Agent>("POST", `/agents/${id}/reset-session`),
   loopStart: (id: string, interval: string, prompt: string) => req<{ ok: boolean }>("POST", `/agents/${id}/loop`, { interval, prompt }),

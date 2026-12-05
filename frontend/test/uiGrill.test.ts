@@ -1,7 +1,7 @@
 // Run with `npm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { endCardHeading, UI_GRILL_HINT, uiGrillCommand, uiGrillHold, uiGrillRouteView, uiGrillStartedLabel, uiGrillState } from "../src/lib/uiGrill.ts";
+import { endCardHeading, sendRoute, UI_GRILL_HINT, uiGrillCommand, uiGrillHold, uiGrillRouteView, uiGrillStartedLabel, uiGrillState } from "../src/lib/uiGrill.ts";
 import { splitCommand } from "../src/lib/commandHighlight.ts";
 
 const grill = { agent_id: "d1", agent_name: "Iris", message: "Grill me on the UI of spec #40: Offline mode" };
@@ -48,6 +48,22 @@ test("/grill-ui takes the text after it as the topic, and waits for one without 
   assert.deepEqual(splitCommand("/grill the login flow", names), { command: "/grill", rest: "the login flow" }, "/grill stays a planning grill");
   assert.deepEqual(uiGrillCommand(splitCommand("/GRILL-UI   ", names)!.rest), { hint: UI_GRILL_HINT });
   assert.equal(UI_GRILL_HINT, "Add what to design, like the PR card, or #N for a spec or ticket not started yet, then press Enter.");
+});
+
+test("/grill and /grill-ui with images start their grill; any other command with images goes as a message", () => {
+  const names = ["/grill", "/grill-ui", "/compact"];
+  const route = (text: string, images: boolean) => sendRoute(splitCommand(text, names, null)?.command, images);
+  assert.equal(route("/grill-ui the PR card, like these", true), "grill-ui");
+  assert.equal(route("/grill pricing", true), "grill");
+  assert.equal(route("/grill-ui", true), "grill-ui", "no topic: the hint shows, and the images stay attached");
+  assert.equal(route("/compact keep the plan", true), "message", "/compact with images goes as a message with them");
+  assert.equal(route("look at these", true), "message");
+  // Without images, nothing changes.
+  assert.equal(route("/grill-ui the PR card", false), "grill-ui");
+  assert.equal(route("/grill pricing", false), "grill");
+  assert.equal(route("/compact keep the plan", false), "command");
+  assert.equal(route("hello", false), "message");
+  assert.deepEqual(uiGrillCommand(splitCommand("/grill-ui", names)!.rest), { hint: UI_GRILL_HINT });
 });
 
 test("the end of a UI grill on a free topic shows its ticket's repo", () => {
