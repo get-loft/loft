@@ -317,6 +317,12 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                                            input: ["command": "gh pr checks 619 --repo get-loft/loft --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name'", "description": "probe"],
                                            reason: "Backend Agent wants Loft to run this command in its workspace, as its probe", rule: "", status: "pending", createdAt: ago(1)))
         }
+        if args.contains("-fixture-said-permission") {
+            // A group change: Loft's sentence, with the agent's own words quoted under it (#629).
+            perms.append(PermissionRequest(id: "g1", agentId: "be", source: "prompt", toolName: "mcp__loft__set_group", input: ["group": "platform", "agents": .array(["Backend Agent"]), "rename": ""],
+                                           reason: "Backend Agent wants to put Backend Agent in the group platform.", said: "The platform work is mine now; grouping keeps its issues together.",
+                                           rule: "mcp__loft__set_group", status: "pending", createdAt: ago(1)))
+        }
         if args.contains("-fixture-agent-asks") {
             // The Orchestrator's last word is a question: suggested replies show under it.
             msgs["orch"]?.append(m(20, "orch", "assistant", "text", "Tests are green on the settings PR. Should I merge it now or wait for QA?", 1))
