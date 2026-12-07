@@ -306,10 +306,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         }
         if args.contains("-fixture-kill-permission") {
             // A kill with a program to name (Always allow offered), and one with none (Allow once and Deny only).
-            perms.append(PermissionRequest(id: "k1", agentId: "be", source: "prompt", toolName: "Kill", input: ["command": "pkill -x Loft"],
-                                           reason: "Stops 1 process Backend Agent didn't start: 4242 (not an agent's: Loft.app)", rule: "Kill(/Users/me/Library/Developer/Xcode/DerivedData/*/Build/Products/Debug/Loft.app/Contents/MacOS/Loft)", status: "pending", createdAt: ago(2)))
-            perms.append(PermissionRequest(id: "k2", agentId: "be", source: "prompt", toolName: "Kill", input: ["command": "pkill -x worker"],
-                                           reason: "Stops 1 process Reviewer is running: 4243", rule: "", status: "pending", createdAt: ago(1)))
+            perms.append(PermissionRequest(id: "k1", agentId: "be", source: "prompt", toolName: "Kill", input: ["command": "pkill -x Loft", "processes": "4242 (not an agent's: Loft.app)"],
+                                           reason: "Stops 1 process Backend Agent didn't start and that run outside its workspace.", rule: "Kill(/Users/me/Library/Developer/Xcode/DerivedData/*/Build/Products/Debug/Loft.app/Contents/MacOS/Loft)", status: "pending", createdAt: ago(2)))
+            perms.append(PermissionRequest(id: "k2", agentId: "be", source: "prompt", toolName: "Kill", input: ["command": "pkill -x worker", "processes": "4243 (Reviewer's: worker --watch)"],
+                                           reason: "A command outside Backend Agent's runs (PID 4100) asks to stop 1 process.", rule: "", status: "pending", createdAt: ago(1)))
         }
         if args.contains("-fixture-probe-permission") {
             // A new heartbeat probe: Allow once and Deny only, its whole command in the card (#620).

@@ -25,6 +25,15 @@ final class PermissionRequestTests: XCTestCase {
         XCTAssertEqual(empty.said, "")
     }
 
+    /// A kill shows Loft's list of the processes it stops under its command (#629); nothing else does.
+    func testAKillListsItsProcesses() {
+        let list = "4242 (Reviewer's: claude --print), 77 (Loft: loft serve)"
+        XCTAssertEqual(request("Kill", ["command": "kill 4242 77", "processes": .string(list)]).killProcesses, list)
+        XCTAssertNil(request("Kill", ["command": "kill 4242"]).killProcesses)
+        XCTAssertNil(request("Kill", ["command": "kill 4242", "processes": ""]).killProcesses)
+        XCTAssertNil(request("Bash", ["command": "ls", "processes": .string(list)]).killProcesses)
+    }
+
     /// A probe shows its exact command, whole; other requests keep their summary.
     func testAProbeShowsItsExactCommand() {
         let long = "gh pr checks 619 --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name' && echo " + String(repeating: "x", count: 300)
