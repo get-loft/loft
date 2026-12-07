@@ -1323,9 +1323,10 @@ function QuietFold({ fold, render }: { fold: Fold<Item>; render: (it: Item) => R
               {usd && <span className="shrink-0 whitespace-nowrap">· {usd}</span>}
             </>
           ) : (
-            <span className="truncate">
-              {runs.length} quiet check-ins · {fmtRange(fmtClock(runs[0].at), fmtClock(runs[runs.length - 1].at))}{usd && <> · {usd}</>}
-            </span>
+            <>
+              <span className="min-w-0 truncate">{runs.length} quiet check-ins · {fmtRange(fmtClock(runs[0].at), fmtClock(runs[runs.length - 1].at))}</span>
+              {usd && <span className="shrink-0 whitespace-nowrap">· {usd}</span>}
+            </>
           )}
           <ChevronRight className={cx("size-3 shrink-0 transition", open && "rotate-90")} />
         </span>
@@ -1345,7 +1346,7 @@ function QuietCheck({ run, note, render }: { run: Fold<Item>["runs"][number]; no
   return (
     <li>
       <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex w-full items-center gap-2.5 rounded-lg px-1.5 py-[3px] text-left text-fg-3 hover:bg-white/[0.025] hover:text-fg-2 focus-visible:bg-white/[0.025] focus-visible:text-fg-2 focus-visible:outline-2 focus-visible:outline-accent">
-        <span className="w-[4.5em] shrink-0 font-mono text-[11px] tabular-nums">{fmtClock(run.at)}</span>
+        <span className="min-w-[5.5em] shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums">{fmtClock(run.at)}</span>
         <span className="min-w-0 flex-1 truncate text-[12.5px]" title={note}>{note}</span>
         <ChevronRight className={cx("ml-auto size-3 shrink-0 transition", open && "rotate-90")} />
       </button>
