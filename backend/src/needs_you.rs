@@ -279,7 +279,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     // A Lead's proposed LoftFlow: it changes nothing until you approve it (ADR 0008).
     for p in state.db.loftflow_proposals().map_err(e)? {
         let who = who_name(&p.agent_id);
-        let base = format!("/api/projects/loftflow/proposals/{}", p.id);
+        // What's approved is the step list, which only the web card draws: a client that shows just the title and reason
+        // gets a link there, never an Approve (ADR 0008). The card posts to /api/projects/loftflow/proposals/{id}.
+        let review = crate::tailnet::web_url(state.cfg.port).map_or_else(|| "/needs-you".to_string(), |web| format!("{web}/needs-you"));
         items.push(Item {
             id: format!("loftflow:{}", p.id),
             kind: "loftflow",
@@ -291,12 +293,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             task_id: None,
             created_at: p.created_at.clone(),
             links: vec![],
-            actions: vec![
-                action("approve", "Approve", "POST", base.clone(), json!({ "decision": "approve" })),
-                action("deny", "Reject", "POST", base, json!({ "decision": "reject" })),
-            ],
+            actions: vec![json!({ "kind": "open", "label": "Review in Loft", "target": { "url": review } })],
             // Fixed text: the reason is the agent's own words, and a push leaves the machine.
-            push: (format!("{who} proposes a LoftFlow change"), "Approve or reject it in Needs you".into()),
+            push: (format!("{who} proposes a LoftFlow change"), "Review it in Needs you in Loft on the web".into()),
             project: Some(p.project.clone()),
             pr: None,
             loftflow: Some(crate::loftflow::proposal_view(state, &p)),

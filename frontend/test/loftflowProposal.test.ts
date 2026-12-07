@@ -29,10 +29,8 @@ const item = (stale = false): NeedsYouItem => ({
   id: "loftflow:7", type: "loftflow", urgency: 2, agent: { id: "l", name: "Lead" }, task_id: null, title: "Run Security before QA",
   reason: "Security fails often.", text: "Security fails often on secrets in config; running it first saves QA a run.",
   created_at: new Date().toISOString(), age_seconds: 0, links: [], project: "loft",
-  actions: [
-    { kind: "approve", label: "Approve", method: "POST", path, body: { decision: "approve" } },
-    { kind: "deny", label: "Reject", method: "POST", path, body: { decision: "reject" } },
-  ],
+  // The server hands out only a link to this card (ADR 0008): the card decides from the proposal's id.
+  actions: [{ kind: "open", label: "Review in Loft", target: { url: "/needs-you" } }],
   loftflow: { id: 7, project: "loft", now: { steps: NOW }, proposed: { steps: PROPOSED }, stale, roles: ROLES, lead_avatar: { svg: "<svg/>" } },
 });
 
@@ -85,7 +83,7 @@ test("a flow the user changed since the proposal says so above the columns", asy
 test("Approve sends the approval, breathes while pending, then toasts and slides out", async () => {
   const sent: unknown[] = [];
   const answer = later<object>();
-  api.needsYouCall = (a: { path: string; body: unknown }) => (sent.push([a.path, a.body]), answer.promise);
+  api.decideLoftflow = (id: number, decision: string) => (sent.push([`/api/projects/loftflow/proposals/${id}`, { decision }]), answer.promise);
   let done = 0;
   const { div, unmount } = await render(h(LoftFlowProposal, { item: item(), onDone: () => done++ }));
   await click(button(div, "Approve"));
@@ -101,7 +99,7 @@ test("Approve sends the approval, breathes while pending, then toasts and slides
 });
 
 test("Reject toasts; a failed one keeps the item and says why", async () => {
-  api.needsYouCall = async () => {
+  api.decideLoftflow = async () => {
     throw new Error("That proposal is gone: it was approved, rejected or replaced.");
   };
   const { div, unmount } = await render(h(LoftFlowProposal, { item: item(), onDone: () => {} }));
@@ -109,7 +107,7 @@ test("Reject toasts; a failed one keeps the item and says why", async () => {
   assert.match(text(div), /That proposal is gone: it was approved, rejected or replaced\./);
   assert.doesNotMatch(div.querySelector('[data-needs-you="loftflow"]')!.className, /row-out/);
   assert.equal(button(div, "Approve").disabled, false, "it can be tried again");
-  api.needsYouCall = async () => ({});
+  api.decideLoftflow = async () => ({});
   await click(button(div, "Reject"));
   assert.match(text(document.body), /Proposal rejected/);
   await unmount();

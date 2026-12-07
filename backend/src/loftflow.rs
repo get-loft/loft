@@ -473,8 +473,13 @@ mod tests {
         assert_eq!(i["loftflow"]["now"]["steps"], default_json());
         assert_eq!(i["loftflow"]["proposed"]["steps"][1]["roles"], json!([{ "role": "security" }]));
         assert_eq!(i["loftflow"]["stale"], false);
-        let kinds: Vec<&str> = i["actions"].as_array().unwrap().iter().map(|a| a["kind"].as_str().unwrap()).collect();
-        assert_eq!(kinds, ["approve", "deny"]);
+        // A client that draws only the title and reason (the iPhone, the Mac) gets a link to the web card, never a
+        // one-tap Approve: what's approved is the step list.
+        let actions = i["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0]["kind"], "open");
+        assert!(actions[0]["target"]["url"].as_str().unwrap().ends_with("/needs-you"));
+        assert!(actions.iter().all(|a| a.get("method").is_none() && a.get("path").is_none()), "{actions:?}");
         // It can't be dismissed: Reject is how it goes.
         let dismissed = crate::needs_you::dismiss_item(State(st.clone()), Path(i["id"].as_str().unwrap().into())).await;
         assert!(dismissed.is_err());
