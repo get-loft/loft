@@ -78,12 +78,15 @@ export function panelBadge(stage: Stage, d: Parameters<typeof deliveryStateLine>
 /** A ticket built elsewhere, under its row on the spec panel: why it was skipped, sentence-cased. */
 export const elsewhereNote = (skipped: string) => `${skipped.charAt(0).toUpperCase()}${skipped.slice(1)}: it counts as done when it closes.`;
 
-/** The Delivery's "Needs you" (warn: the user acts) and "Waiting for the Lead" (muted: the Lead acts) lines; none when nobody waits. */
-export function deliveryWaits(d: { waiting_on_you?: number[]; waiting_for_lead?: number[] } | null): { text: string; tone: "warn" | "muted" }[] {
+/** The Delivery's "Needs you" (warn: the user acts), "Waiting for the Lead" (muted: the Lead acts) and "Waiting for the design" (muted: UI tickets wait for the
+ *  mockup approved in the UI grill) lines; none when nobody waits. */
+export function deliveryWaits(d: { waiting_on_you?: number[]; waiting_for_lead?: number[]; tickets?: { number: number; step?: string | null }[] } | null): { text: string; tone: "warn" | "muted" }[] {
   const list = (ns: number[]) => ns.map((n) => `#${n}`).join(", ");
+  const design = d?.tickets?.filter((t) => t.step === "Design").map((t) => t.number) ?? [];
   const you = d?.waiting_on_you?.length ? [{ text: `${NEEDS_YOU_LABEL}: ${list(d.waiting_on_you)}`, tone: "warn" as const }] : [];
   const lead = d?.waiting_for_lead?.length ? [{ text: `Waiting for the Lead: ${list(d.waiting_for_lead)}`, tone: "muted" as const }] : [];
-  return [...you, ...lead];
+  const ui = design.length ? [{ text: `Waiting for the design: ${list(design)}`, tone: "muted" as const }] : [];
+  return [...you, ...lead, ...ui];
 }
 
 /** A ticket's state in a few words and a tone: the one wording and colour for the board, the spec panel and the Delivery card. An open one waiting on tickets outside its spec says which (`owner/repo#n`); one in review whose reviewers all passed is waiting for CI.

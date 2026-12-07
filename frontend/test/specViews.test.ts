@@ -234,6 +234,9 @@ test("the waiting lines read Needs you for the user and Waiting for the Lead", (
   assert.deepEqual(deliveryWaits({ waiting_on_you: [4, 7], waiting_for_lead: [9] }), [{ text: "Needs you: #4, #7", tone: "warn" }, { text: "Waiting for the Lead: #9", tone: "muted" }]);
   assert.deepEqual(deliveryWaits({ waiting_on_you: [] }), []);
   assert.deepEqual(deliveryWaits(null), []);
+  // UI tickets held back by the LoftFlow's Design step.
+  const tickets = [{ number: 41, step: "Design" }, { number: 42, step: "Build" }, { number: 43, step: "Design" }];
+  assert.deepEqual(deliveryWaits({ waiting_for_lead: [42], tickets }), [{ text: "Waiting for the Lead: #42", tone: "muted" }, { text: "Waiting for the design: #41, #43", tone: "muted" }]);
 });
 
 test("a ready ticket the Lead hasn't assigned yet waits for the Lead", () => {

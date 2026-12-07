@@ -49,8 +49,8 @@ export function Bar({ done, total, stage }: { done: number; total: number; stage
   );
 }
 
-/** The "Needs you" and "waiting for the Lead" lines of a Delivery, the same on the spec panel and the Delivery card. */
-export function DeliveryWaits({ d, className }: { d: { waiting_on_you?: number[]; waiting_for_lead?: number[] } | null; className?: string }) {
+/** The "Needs you", "waiting for the Lead" and "waiting for the design" lines of a Delivery, the same on the spec panel and the Delivery card. */
+export function DeliveryWaits({ d, className }: { d: Parameters<typeof deliveryWaits>[0]; className?: string }) {
   return <>{deliveryWaits(d).map((l) => <div key={l.text} className={cx(TONE_TEXT[l.tone], className)}>{l.text}</div>)}</>;
 }
 
@@ -69,7 +69,7 @@ export function Who({ d, agentById }: { d: DeliverySummary | null; agentById: Ma
   const running = d?.tickets.filter((t) => t.agent_id) ?? [];
   // Waiting for CI: no agent is on it, Loft follows its CI on GitHub.
   const onCi = d?.tickets.filter((t) => t.waiting_for_ci) ?? [];
-  if (!d || (!running.length && !onCi.length && !d.waiting_for_lead?.length && !d.waiting_on_you?.length)) return null;
+  if (!d || (!running.length && !onCi.length && !deliveryWaits(d).length)) return null;
   return (
     <div className="space-y-0.5 text-[11.5px] text-fg-2">
       {running.map((t) => {
