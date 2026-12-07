@@ -176,7 +176,7 @@ function ToolCard({ req, compact }: { req: PermissionRequest; compact: boolean }
       </div>
       {req.reason && <p className="mt-2 text-[13px] text-fg-2">“{req.reason}”</p>}
       {detail && !compact && (
-        <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-line bg-ink-950 px-3 py-2 font-mono text-[12px] text-fg-2">{detail}</pre>
+        <pre className="mt-2 whitespace-pre-wrap break-all rounded-lg border border-line bg-ink-950 px-3 py-2 font-mono text-[12px] text-fg-2">{detail}</pre>
       )}
       {pending ? (
         <div className="mt-3 space-y-2.5">

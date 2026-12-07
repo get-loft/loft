@@ -210,6 +210,13 @@ async fn approve(state: &AppState, me: &Agent, command: &str, what: &str) -> Res
         let message = format!("Not added, and the command didn't run: it has {lines} lines, and a probe or watch command can have at most {MAX_COMMAND_LINES}, so the user sees all of it. Shorten it.");
         return Err(Refused { kept: "too many lines", message });
     }
+    // Blank-drawing characters hide what follows them as empty space (U+2800 braille blank, Hangul fillers, a run of
+    // no-break or other wide spaces), and invisible ones change what the shown text means.
+    let blank_run = command.chars().collect::<Vec<_>>().windows(2).any(|w| w.iter().all(|c| c.is_whitespace() && !c.is_ascii()));
+    if blank_run || command.chars().any(|c| c == '\u{2800}' || crate::design::is_invisible(c)) {
+        let message = "Not added, and the command didn't run: it has invisible or blank-drawing characters (zero-width, bidi, braille blank, Hangul filler, runs of no-break spaces), so the user wouldn't see all of it. Use plain text.".into();
+        return Err(Refused { kept: "has invisible characters", message });
+    }
     // The card shows the command redacted, so a part it hides would run unseen. A probe's text is stored, listed and
     // echoed in prompts too, so it shouldn't carry a secret anyway.
     if crate::needs_you::redact(command) != command {
@@ -1214,6 +1221,27 @@ mod tests {
         assert!(r.is_ok() && asked.len() == 1, "{r:?}");
         let ws = workspace(&st, &a.id);
         assert!(ws.join("twenty").exists() && !ws.join("x").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_with_blank_or_invisible_characters_is_refused_without_asking() {
+        let st = crate::tasks::tests::state();
+        let a = agent(&st);
+        // Security's forms: one line padded with blanks pushes its end out of sight.
+        let pad = |c: char| format!("echo hi{}; touch ran-hidden", c.to_string().repeat(1400));
+        let forms = [pad('\u{2800}'), pad('\u{3164}'), pad('\u{a0}'), pad('\u{3000}'), "echo hi\u{a0}\u{a0}; touch ran-hidden".into(), "echo \u{202e}nur-neddih hcuot".into(), "echo hi\u{200b}".into()];
+        for c in &forms {
+            let (r, asked) = call(&st, &a.id, "add_probe", json!({ "name": "Blank", "command": c, "why": "x" }), answering(&st, Some("allow_once"))).await;
+            let r = r.unwrap_err();
+            assert!(asked.is_empty() && r.contains("invisible or blank-drawing"), "{c:?}: {r}");
+            let (r, asked) = call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 30, "reason": "x", "watch": c }), answering(&st, Some("allow_once"))).await;
+            assert!(asked.is_empty() && r.unwrap_err().contains("invisible or blank-drawing"), "{c:?}");
+        }
+        assert!(!agents::workspace(&st, &a.id).join("ran-hidden").exists());
+        // One no-break space, or plain spaces, are asked about.
+        let (r, asked) = call(&st, &a.id, "add_probe", json!({ "name": "Plain", "command": "echo a\u{a0}b    c", "why": "x" }), answering(&st, Some("allow_once"))).await;
+        assert!(r.is_ok() && asked.len() == 1, "{r:?}");
     }
 
     #[cfg(unix)]

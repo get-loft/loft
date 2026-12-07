@@ -300,7 +300,7 @@ fn mockup_name(path: &str, ext: &str) -> String {
 /// Whether `c` is a Unicode format character (General Category Cf), invisible, such as a zero-width space, or
 /// reordering the text around it, such as a bidi override; or another character that shows nothing: Hangul fillers,
 /// the grapheme joiner and variation selectors. A name holding one doesn't read as what it is.
-fn is_invisible(c: char) -> bool {
+pub(crate) fn is_invisible(c: char) -> bool {
     const CF: &[(u32, u32)] = &[
         (0xAD, 0xAD), (0x600, 0x605), (0x61C, 0x61C), (0x6DD, 0x6DD), (0x70F, 0x70F), (0x890, 0x891), (0x8E2, 0x8E2),
         (0x180E, 0x180E), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0x2066, 0x206F), (0xFEFF, 0xFEFF),
