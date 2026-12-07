@@ -29,7 +29,7 @@ function sourceText(m: Memory, agent: Agent): string {
   // A team memory whose agent was deleted has no `by`: it was never the viewing agent's.
   const who = m.own === false ? (m.by ?? "a former agent") : agent.name;
   switch (m.source) {
-    case "user": return m.source_ref ? `You told ${who} in a run` : "You added it";
+    case "user": return "You added it";
     case "agent_run": return `${who} learned it in a run`;
     case "web": return "Read on the web: unverified";
     case "email": return "From an email: unverified";
