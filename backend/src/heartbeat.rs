@@ -1163,12 +1163,11 @@ mod tests {
         assert!(asked.is_empty() && r.contains("didn't run") && r.contains(&MAX_COMMAND.to_string()), "{r}");
         let (r, asked) = call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 30, "reason": "x", "watch": long }), answering(&st, Some("allow_once"))).await;
         assert!(asked.is_empty() && r.unwrap_err().contains("didn't run"));
-        // The longest one it asks about shows in full on the Needs you card, its description after it.
+        // The longest one it asks about shows in full on the Needs you card.
         let longest = "x".repeat(MAX_COMMAND);
         let (r, asked) = call(&st, &a.id, "add_probe", json!({ "name": "Longest", "command": longest, "why": "y".repeat(5000) }), answering(&st, Some("deny"))).await;
         assert!(r.is_err() && asked.len() == 1);
-        let card = crate::needs_you::permission_card_text(&asked[0]);
-        assert!(card.contains(&format!("$ {longest}\n")), "the command's end is cut");
+        assert_eq!(crate::needs_you::permission_command(&asked[0]), Some((longest, None)), "the command's end is cut");
     }
 
     #[cfg(unix)]

@@ -40,6 +40,8 @@ Feature flag: `needs_you` in `GET /api/info` → `features`.
 | `repo` | string \| null | PR items: the GitHub slug (`acme/shop`), the same as `pr.repo` |
 | `seen` | bool | The user has seen it, on any client (`POST /api/needs-you/seen`). Seen items stay listed, less prominent; a changed item has a new id, so it's unseen again, and an item that leaves the list and comes back (an issue blocked again) is unseen again too |
 | `pr` | object \| null | PR items only: `{repo: "owner/name", project, number, title, url, author, draft: false, checks: "passing"\|"none", checks_green: true, review_requested}` |
+| `command` | string \| null | `permission` items for a shell command (`Bash`, `Probe`): the exact command, alone. Show it as the command; the agent's own words never belong in it |
+| `description` | string \| null | With `command`, for `Bash`: the agent's description of it, shown apart from the command. Null for `Probe` (its `reason` says what it is) |
 
 **All text is plain text.** Never render it as HTML. Anything that looks like a credential (known token
 prefixes, JWTs, `Bearer …`, `password=…`, `token: …`) is replaced with `[redacted]` before it's sent.
