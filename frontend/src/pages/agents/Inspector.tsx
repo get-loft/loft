@@ -304,10 +304,11 @@ function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; group
 
       <WorkspaceSize id={agent.id} />
 
-      <div>
-        <button className="btn text-[12.5px]" onClick={() => exportAgent(agent)} title="Its definition only: no memories, chat, files, projects or permissions">
+      <div className="space-y-1.5">
+        <button className="btn text-[12.5px]" onClick={() => exportAgent(agent)}>
           <Download className="size-3.5" /> Export agent
         </button>
+        <p className="text-[11.5px] text-fg-3">Its definition only: no memories, chat, files, projects or permissions.</p>
       </div>
 
       <DangerZone agent={agent} onCleared={onCleared} />
