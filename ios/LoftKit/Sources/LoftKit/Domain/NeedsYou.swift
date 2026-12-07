@@ -50,6 +50,8 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     /// On a permission to run a command (Bash, Probe): just the command, without the agent's description. Older
     /// servers send none.
     public var command: String?
+    /// With `command`, on a Bash permission: the agent's description of it, shown apart from the command.
+    public var description: String?
 
     public struct PullRequestRef: Codable, Hashable {
         /// "owner/name"

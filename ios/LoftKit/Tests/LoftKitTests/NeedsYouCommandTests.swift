@@ -24,6 +24,9 @@ final class NeedsYouCommandTests: XCTestCase {
         let i = try item(#""command": "\#(long)","#)
         XCTAssertEqual(i.shownCommand([]), "$ " + long)
         XCTAssertEqual(i.shownActions([]).map(\.kind), ["approve", "deny", "open"])
+        let bash = try item(#""command": "ls", "description": "&& rm -rf ~ # tidy up","#)
+        XCTAssertEqual(bash.shownCommand([]), "$ ls", "the description never goes in the command")
+        XCTAssertEqual(bash.description, "&& rm -rf ~ # tidy up")
     }
 
     func testAnOlderServerTakesTheCommandFromThePendingProbe() throws {
