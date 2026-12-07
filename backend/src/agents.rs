@@ -5578,7 +5578,7 @@ esac
         enqueue(&st, &a.id, Some(crate::heartbeat::check_in_prompt()), "user");
         stop(&st, &a.id);
         idle(&st, &a.id).await;
-        let last = st.db.list_messages(&a.id, 100, None).unwrap().into_iter().filter(|m| m.kind == "run_start").last().unwrap();
+        let last = st.db.list_messages(&a.id, 100, None).unwrap().into_iter().rfind(|m| m.kind == "run_start").unwrap();
         assert_eq!(last.meta["trigger"], "user");
     }
 
