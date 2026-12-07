@@ -559,6 +559,23 @@ async fn branches_of(state: &AppState, project: &str) -> Result<Value, String> {
     Ok(json!({ "repo": slug, "default_branch": repo["default_branch"], "branches": names }))
 }
 
+/// `project`'s labels on GitHub, by name: what a role in a LoftFlow step can be limited to.
+async fn labels_of(state: &AppState, project: &str) -> Result<Value, String> {
+    let slug = crate::repos::github_repo(state, project).await?;
+    let mut names: Vec<String> = vec![];
+    // 100 a page, up to 1,000.
+    for page in 1..=10 {
+        let got = crate::github::get(state, &format!("/repos/{slug}/labels?per_page=100&page={page}")).await.map_err(|e| format!("Couldn't read the labels of {slug}: {e}"))?;
+        let got = got.as_array().cloned().unwrap_or_default();
+        names.extend(got.iter().filter_map(|l| l["name"].as_str()).map(str::to_string));
+        if got.len() < 100 {
+            break;
+        }
+    }
+    names.sort_by_key(|n| n.to_lowercase());
+    Ok(json!({ "repo": slug, "labels": names }))
+}
+
 /// `project` as the page and the API name it, once it's a folder in the projects folder.
 pub(crate) fn known_project(state: &AppState, project: &str) -> Result<String, ApiError> {
     let name = crate::repos::project_name(project).map_err(bad)?;
@@ -600,6 +617,12 @@ pub struct Change {
 pub async fn branches(State(state): State<AppState>, Query(q): Query<ProjectQuery>) -> ApiResult<Value> {
     let project = known_project(&state, &q.project)?;
     Ok(Json(branches_of(&state, &project).await.map_err(bad)?))
+}
+
+/// `GET /api/project-settings/labels?project=<name>`: the project's labels on GitHub, for its LoftFlow.
+pub async fn labels(State(state): State<AppState>, Query(q): Query<ProjectQuery>) -> ApiResult<Value> {
+    let project = known_project(&state, &q.project)?;
+    Ok(Json(labels_of(&state, &project).await.map_err(bad)?))
 }
 
 /// `GET /api/project-settings/merge-methods?project=<name>`: the merge methods the project's repo allows on GitHub,
@@ -836,5 +859,18 @@ mod tests {
         std::fs::remove_dir_all(root.join("here")).unwrap();
         assert!(!sccache_shared(&st, "me").unwrap(), "only a removed project had it on");
         assert_eq!(st.db.projects_with_setting(SCCACHE, &json!("on")).unwrap().len(), 3, "a missing folder keeps its row: it may be unmounted");
+    }
+
+    #[tokio::test]
+    async fn the_labels_a_loftflow_role_can_take_are_the_repos_on_github() {
+        let st = crate::planning::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        crate::planning::tests::planner_on(&st, "lbl", Some("git@github.com:octo/lbl.git"));
+        fake.route("GET", "/repos/octo/lbl/labels", 200, json!([{ "name": "ui" }, { "name": "Bug" }, { "name": "backend" }]));
+        let Json(v) = labels(State(st.clone()), Query(ProjectQuery { project: "lbl".into() })).await.ok().unwrap();
+        assert_eq!(v, json!({ "repo": "octo/lbl", "labels": ["backend", "Bug", "ui"] }));
+        fake.route("GET", "/repos/octo/lbl/labels", 404, json!({ "message": "Not Found" }));
+        let err = labels(State(st.clone()), Query(ProjectQuery { project: "lbl".into() })).await.unwrap_err();
+        assert!(err.1.starts_with("Couldn't read the labels of octo/lbl"), "{}", err.1);
     }
 }
