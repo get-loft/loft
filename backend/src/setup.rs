@@ -880,12 +880,18 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
         }
     };
     let new_group = !all.iter().any(|a| a.team() == group);
+    // A rename onto a group that has agents puts both groups' agents and team memories together.
+    let merge = !rename.is_empty() && rename != group && !new_group;
     let who = moving.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
     let patch = json!({ "group": group, "agents": moving.iter().map(|a| a.name.clone()).collect::<Vec<_>>(), "rename": rename });
 
     let allowed = me.builtin || me.allowed_tools.iter().any(|r| crate::agents::rule_matches(r, GROUP_RULE, &patch));
     if !allowed {
-        let what = if rename.is_empty() { format!("put {who} in the group {group}") } else { format!("rename the group {rename} to {group}") };
+        let what = match (rename.is_empty(), merge) {
+            (true, _) => format!("put {who} in the group {group}"),
+            (false, true) => format!("merge the group {rename} into the existing group {group}"),
+            (false, false) => format!("rename the group {rename} to {group}"),
+        };
         let reason = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(String::from).unwrap_or_else(|| format!("{} wants to {what}.", me.name));
         let d = crate::agents::ask_permission(state, &me.id, "prompt", GROUP_RULE, patch.clone(), &reason, GROUP_RULE.into()).await;
         if !d.allow {
@@ -917,6 +923,8 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
     };
     Ok(if rename.is_empty() {
         format!("Put {who} in the group {group}{}.{note}", if new_group { " (a new group)" } else { "" })
+    } else if merge {
+        format!("Merged the group {rename} into {group} on {who}.{note}")
     } else {
         format!("Renamed the group {rename} to {group} on {who}.{note}")
     })
@@ -1564,7 +1572,7 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         (fy.group, fy.role) = ("Shop".into(), "lead".into());
         st.db.save_agent(&fy).unwrap();
         let out = set_group(&st, &me, &json!({ "group": "Home", "rename": "Shop" })).await.unwrap();
-        assert_eq!(out, "Renamed the group Shop to Home on Fy. Fy is its Lead now (Cy became Custom).");
+        assert_eq!(out, "Merged the group Shop into Home on Fy. Fy is its Lead now (Cy became Custom).");
         let leads: Vec<String> = st.db.list_agents().unwrap().into_iter().filter(|a| a.team() == "Home" && a.role == "lead").map(|a| a.name).collect();
         assert_eq!(leads, ["Fy"]);
     }
@@ -1612,6 +1620,26 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         crate::agents::decide(&st, &req.id, "allow", None, None, None).unwrap();
         assert_eq!(call.await.unwrap().unwrap(), "Put QA in the group Home (a new group).");
         assert_eq!(group_of(&st, "QA").0, "Home");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rename_onto_an_existing_group_asks_to_merge_them() {
+        let st = state();
+        let me = agent(&st, "Dev");
+        grouped(&st, &[("QA", "Garden", "qa"), ("Ops", "Home", "dev")]);
+        let call = {
+            let (st, me) = (st.clone(), me.clone());
+            tokio::spawn(async move { set_group(&st, &me, &json!({ "group": "Home", "rename": "Garden" })).await })
+        };
+        let req = loop {
+            if let Some(p) = st.db.list_permissions(None).unwrap().into_iter().find(|p| p.status == "pending") {
+                break p;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(req.reason, "Dev wants to merge the group Garden into the existing group Home.");
+        crate::agents::decide(&st, &req.id, "allow", None, None, None).unwrap();
+        assert_eq!(call.await.unwrap().unwrap(), "Merged the group Garden into Home on QA.");
     }
 
     #[test]

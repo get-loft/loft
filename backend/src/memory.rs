@@ -240,25 +240,36 @@ pub fn start(dir: std::path::PathBuf, db: Db) {
             // A download can stall or fail (it's about 130 MB): try again later, a few times, before giving up.
             for (attempt, wait_min) in [0u64, 2, 10, 30, 60].into_iter().enumerate() {
                 std::thread::sleep(std::time::Duration::from_secs(wait_min * 60));
-                *MODEL_STATE.lock().unwrap() = ModelState::Loading;
-                match rt.block_on(model_files(&dir, HF)).and_then(load_model) {
-                    Ok(m) => {
-                        *MODEL.lock().unwrap() = Some(m);
-                        *MODEL_STATE.lock().unwrap() = ModelState::Ready;
-                        tracing::info!("memory: embedding model ready");
-                        reindex(&db);
-                        return;
-                    }
-                    Err(e) => {
-                        *MODEL_STATE.lock().unwrap() = ModelState::Failed;
-                        tracing::warn!("memory: no embedding model yet (attempt {}), recall is keyword-only: {e}", attempt + 1);
-                    }
+                if try_load(&MODEL, attempt, || rt.block_on(model_files(&dir, HF)).and_then(load_model)) {
+                    tracing::info!("memory: embedding model ready");
+                    reindex(&db);
+                    return;
                 }
             }
         }
         #[cfg(not(embedding_engine))]
         let _ = (dir, db, rt);
     });
+}
+
+/// One try at loading the model into `slot`: Ready with it, or Failed on an error or a panic (in ONNX Runtime), so a
+/// panic never leaves it Loading and the next attempt still runs.
+#[cfg_attr(not(embedding_engine), allow(dead_code))]
+fn try_load<M>(slot: &Mutex<Option<M>>, attempt: usize, load: impl FnOnce() -> Result<M, String>) -> bool {
+    *MODEL_STATE.lock().unwrap() = ModelState::Loading;
+    let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)).unwrap_or_else(|_| Err("loading it panicked".into()));
+    match loaded {
+        Ok(m) => {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(m);
+            *MODEL_STATE.lock().unwrap() = ModelState::Ready;
+            true
+        }
+        Err(e) => {
+            *MODEL_STATE.lock().unwrap() = ModelState::Failed;
+            tracing::warn!("memory: no embedding model yet (attempt {}), recall is keyword-only: {e}", attempt + 1);
+            false
+        }
+    }
 }
 
 /// Embeds `texts` (as queries or as passages). None while the model isn't ready.
@@ -1377,6 +1388,18 @@ mod tests {
         assert_eq!(with_model(&model, |_| -> Result<i32, String> { Err("bad input".into()) }), None);
         assert_eq!(with_model(&model, |m| Ok(*m + 1)), Some(42), "the next call still runs");
         assert!(!model.is_poisoned());
+    }
+
+    #[test]
+    fn a_panic_while_the_model_loads_doesnt_leave_it_loading() {
+        let model: Mutex<Option<i32>> = Mutex::new(None);
+        // Only failures here: Ready would let other tests' searches look for the (absent) real model.
+        assert!(!try_load(&model, 0, || -> Result<i32, String> { panic!("ONNX Runtime failed") }));
+        assert_eq!(model_state(), ModelState::Failed, "the next attempt runs");
+        assert!(!try_load(&model, 1, || -> Result<i32, String> { Err("download failed".into()) }));
+        assert_eq!(model_state(), ModelState::Failed);
+        assert!(model.lock().unwrap().is_none());
+        *MODEL_STATE.lock().unwrap() = ModelState::Off;
     }
 
     #[test]

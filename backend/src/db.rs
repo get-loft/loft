@@ -1250,7 +1250,7 @@ fn saved_from_row(r: &Row) -> rusqlite::Result<SavedItem> {
 pub const MEM_COLS: &str = "id, agent_id, title, content, tags, created_at, updated_at, type, scope, team, pinned, valid_from, valid_to, superseded_by, version_of, end_reason, source, source_ref, confidence, last_used_at, use_count, stale";
 
 /// The memories `agent_id` sees: its own, and its team's (`team`, empty when it has none).
-const VISIBLE: &str = "(agent_id = ?1 OR (scope = 'team' AND team = ?2 AND ?2 <> ''))";
+const VISIBLE: &str = "((agent_id = ?1 AND ?1 <> '') OR (scope = 'team' AND team = ?2 AND ?2 <> ''))";
 
 fn memory_from_row(r: &Row) -> rusqlite::Result<Memory> {
     Ok(Memory {
@@ -1689,11 +1689,23 @@ impl Db {
 
     pub fn delete_agent(&self, id: &str) -> Result<()> {
         let c = self.0.lock().unwrap();
+        // The team whose memories it sees (memory::ctx): its group, unless it's a shared agent.
+        let group = "trim(COALESCE(json_extract(data, '$.group'), ''))";
+        let own = "json_extract(data, '$.shared_by') IS NULL";
+        let team: Option<String> = c.query_row(&format!("SELECT {group} FROM agents WHERE id = ?1 AND {own}"), [id], |r| r.get(0)).optional()?;
         c.execute("DELETE FROM agents WHERE id = ?1", [id])?;
         c.execute("DELETE FROM messages WHERE agent_id = ?1", [id])?;
         // Its team's memories are the team's: they stay, with no owner. Only its own are deleted.
-        c.execute("UPDATE memories SET agent_id = '' WHERE agent_id = ?1 AND scope = 'team'", [id])?;
-        c.execute("DELETE FROM memories WHERE agent_id = ?1", [id])?;
+        c.execute("UPDATE memories SET agent_id = '' WHERE agent_id = ?1 AND ?1 <> '' AND scope = 'team'", [id])?;
+        c.execute("DELETE FROM memories WHERE agent_id = ?1 AND ?1 <> ''", [id])?;
+        // It was its team's last agent: nobody is left to see or delete the team's ownerless memories, and a group
+        // given that name later must not inherit them.
+        if let Some(team) = team.filter(|t| !t.is_empty()) {
+            let left: bool = c.query_row(&format!("SELECT EXISTS (SELECT 1 FROM agents WHERE {group} = ?1 AND {own})"), [&team], |r| r.get(0))?;
+            if !left {
+                c.execute("DELETE FROM memories WHERE agent_id = '' AND scope = 'team' AND team = ?1", [&team])?;
+            }
+        }
         c.execute("DELETE FROM permissions WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM pull_requests WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM pending_fyis WHERE agent_id = ?1", [id])?;
@@ -3664,5 +3676,42 @@ mod tests {
         assert_eq!(left, 0, "its own memories are gone");
         // A teammate can still change it.
         assert!(db.edit_memory("b", "Home", shared.id, &MemoryEdit { pinned: Some(true), ..Default::default() }, "").unwrap().is_ok());
+    }
+
+    #[test]
+    fn the_last_agent_of_a_team_takes_its_ownerless_memories_along() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        for (id, group) in [("a", "Home"), ("b", " Home "), ("c", "Garden")] {
+            db.save_agent(&Agent { group: group.into(), ..agent(id) }).unwrap();
+        }
+        let team = |agent: &str, team: &str, title: &str| {
+            let m = Memory { agent_id: agent.into(), title: title.into(), content: title.into(), kind: "project".into(), scope: "team".into(), team: team.into(), ..Default::default() };
+            db.add_memory_with(&m).unwrap().id
+        };
+        let (home_a, home_b, garden) = (team("a", "Home", "Deploys go through staging"), team("b", "Home", "Releases on Friday"), team("c", "Garden", "Water daily"));
+        let ids = |agent: &str, team: &str| db.list_visible(agent, team).unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>();
+        // b is still in Home: a's team memory stays with it.
+        db.delete_agent("a").unwrap();
+        assert_eq!(ids("b", "Home"), [home_a, home_b]);
+        // Home's last agent: its ownerless memories go, and a new group called Home starts empty. Garden's stay.
+        db.delete_agent("b").unwrap();
+        db.save_agent(&Agent { group: "Home".into(), ..agent("d") }).unwrap();
+        assert!(ids("d", "Home").is_empty());
+        let rows: i64 = db.0.lock().unwrap().query_row("SELECT count(*) FROM memories WHERE team = 'Home'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "with their history");
+        assert_eq!(ids("c", "Garden"), [garden]);
+    }
+
+    #[test]
+    fn an_empty_agent_id_sees_and_deletes_no_ownerless_memory() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        db.save_agent(&Agent { group: "Home".into(), ..agent("b") }).unwrap();
+        let m = Memory { agent_id: "a".into(), title: "t".into(), content: "c".into(), kind: "project".into(), scope: "team".into(), team: "Home".into(), ..Default::default() };
+        let id = db.add_memory_with(&m).unwrap().id;
+        db.delete_agent("a").unwrap();
+        assert!(db.list_visible("", "").unwrap().is_empty());
+        assert!(db.get_memory("", "", id).unwrap().is_none());
+        db.delete_agent("").unwrap();
+        assert_eq!(db.list_visible("b", "Home").unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>(), [id]);
     }
 }
