@@ -73,7 +73,7 @@ export function parseAgentFile(text: string, size: number): { file: AgentFile } 
   const avatar = o.avatar as Record<string, unknown> | undefined;
   const interval = o.interval_minutes;
   if (
-    name === null || !name.trim() || name.trim().length > 100 || /\p{Cc}/u.test(name) ||
+    name === null || !name.trim() || [...name.trim()].length > 100 || /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(name) ||
     role === null || !ROLES.includes(role) || prompt === null || personality === null || model === null || !MODELS.includes(model) ||
     typeof interval !== "number" || !Number.isInteger(interval) || interval < 0 ||
     !Array.isArray(o.quiet_hours) || !o.quiet_hours.every(isWindow) || !avatar || typeof avatar.svg !== "string"

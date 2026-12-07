@@ -118,4 +118,12 @@ test("invalid, oversized and newer files are refused with a plain message", () =
   assert.equal(refused(JSON.stringify({ ...ok, name: "x".repeat(101) })), "This isn't a Loft agent file.");
   assert.equal(refused(JSON.stringify({ ...ok, name: "Loft\nDev" })), "This isn't a Loft agent file.");
   assert.equal(refused(JSON.stringify({ ...ok, name: "Loft\u0007Dev" })), "This isn't a Loft agent file.");
+  // Counted in characters, not UTF-16 units: 100 emoji pass, 101 don't.
+  assert.ok("file" in parseAgentFile(JSON.stringify({ ...ok, name: "🤖".repeat(100) }), 1));
+  assert.equal(refused(JSON.stringify({ ...ok, name: "🤖".repeat(101) })), "This isn't a Loft agent file.");
+  // No invisible format characters or line separators, so it can't pass for another agent's name.
+  for (const c of ["\u200b", "\u202e", "\u2066", "\ufeff", "\u2028", "\u2029"]) {
+    assert.equal(refused(JSON.stringify({ ...ok, name: `Loft${c}Dev` })), "This isn't a Loft agent file.", JSON.stringify(c));
+  }
+  assert.ok("file" in parseAgentFile(JSON.stringify({ ...ok, name: "Zoë Ålund-Dev 2" }), 1), "letters with accents pass");
 });

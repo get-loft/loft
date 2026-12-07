@@ -72,7 +72,7 @@ export function ImportAgentDialog({ agents, groups, projects, onClose, onCreated
             <div className="space-y-1.5">
               <span className="eyebrow">Standing instructions and personality</span>
               <p className="text-[12px] text-warn">It will act on these instructions on this Mac. Import only from someone you trust.</p>
-              <div className="max-h-72 space-y-3 overflow-y-auto rounded-2xl border border-line px-4 py-3 text-[12.5px] leading-relaxed text-fg-2">
+              <div tabIndex={0} aria-label="Instructions" className="max-h-72 space-y-3 overflow-y-auto rounded-2xl border border-line px-4 py-3 text-[12.5px] leading-relaxed text-fg-2">
                 <p className="whitespace-pre-wrap break-words">{file.prompt || "None."}</p>
                 {file.personality && <p className="whitespace-pre-wrap break-words text-fg-3">{file.personality}</p>}
               </div>
