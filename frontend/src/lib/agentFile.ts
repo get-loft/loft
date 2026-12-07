@@ -87,6 +87,9 @@ const isWindow = (w: unknown) => {
     typeof o.start === "string" && HHMM.test(o.start) && typeof o.end === "string" && HHMM.test(o.end);
 };
 
+/** How a name reads: without default-ignorables, any run of spaces (NBSP too) as one, and case aside. */
+const nameKey = (s: string) => s.replace(/\p{Default_Ignorable_Code_Point}/gu, "").replace(/\s+/gu, " ").trim().toLowerCase();
+
 /**
  * The agent in a file's text, or why it's refused. Only the known fields are kept, each checked for its type; the
  * server checks the rest (role, schedule, the sticker's SVG) when the agent is created.
@@ -120,7 +123,8 @@ export function parseAgentFile(text: string, size: number): { file: AgentFile; n
   const [cleanPersonality, fromPersonality] = stripHidden(personality, true);
   removed.push(...fromPrompt, ...fromPersonality);
   const chars = [...stripped.trim()];
-  if (!chars.length) return { error: NOT_AN_AGENT };
+  // A name of only soft hyphens, joiners or selectors would import invisible.
+  if (!nameKey(stripped)) return { error: NOT_AN_AGENT };
   const cleanName = chars.slice(0, NAME_MAX).join("").trim();
   if (!ROLES.includes(role)) return { error: `This agent file names a role Loft doesn't have ("${role.slice(0, 40)}").` };
   if (!MODEL.test(model)) return { error: `This agent file names a model Loft doesn't run ("${model.slice(0, 40)}"): it takes Haiku, Sonnet, Opus or Fable, with or without [1m].` };
@@ -135,9 +139,6 @@ export function parseAgentFile(text: string, size: number): { file: AgentFile; n
     ].filter(Boolean),
   };
 }
-
-/** How a name reads: without default-ignorables, any run of spaces (NBSP too) as one, and case aside. */
-const nameKey = (s: string) => s.replace(/\p{Default_Ignorable_Code_Point}/gu, "").replace(/\s+/gu, " ").trim().toLowerCase();
 
 /** `name`, or with the first free suffix " (2)", " (3)"… when an agent already has a name that reads the same. */
 export function uniqueName(name: string, taken: string[]): string {
