@@ -195,7 +195,7 @@ fn urlencode(s: &str) -> String {
 fn permission_text(tool: &str, input: &Value) -> String {
     let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
     match tool {
-        "Bash" => {
+        "Bash" | crate::heartbeat::PROBE_TOOL => {
             let d = s("description");
             if d.is_empty() { format!("$ {}", s("command")) } else { format!("$ {}\n{d}", s("command")) }
         }
@@ -284,7 +284,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         // ever allowed once.
         let always = match p.tool_name.as_str() {
             "Kill" => crate::processes::kill_spec(&p.rule).is_some(),
-            "Checkout" => false,
+            "Checkout" | crate::heartbeat::PROBE_TOOL => false,
             _ => true,
         };
         let mut actions = vec![action("approve", "Allow once", "POST", base.clone(), json!({ "decision": "allow_once" }))];
@@ -1409,10 +1409,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_kill_with_no_rule_or_a_change_to_a_checkout_offers_no_always_allow() {
+    async fn a_kill_with_no_rule_a_change_to_a_checkout_or_a_probe_offers_no_always_allow() {
         let st = state();
         let dev = agent(&st, "Dev");
-        for (id, tool, rule) in [("k1", "Kill", "Kill(/d/*/App)"), ("k2", "Kill", ""), ("c1", "Checkout", ""), ("c2", "Checkout", "Checkout(/d/loft)")] {
+        for (id, tool, rule) in [("k1", "Kill", "Kill(/d/*/App)"), ("k2", "Kill", ""), ("c1", "Checkout", ""), ("c2", "Checkout", "Checkout(/d/loft)"), ("p1", crate::heartbeat::PROBE_TOOL, "")] {
             st.db.save_permission(&PermissionRequest {
                 id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(), input: json!({ "command": "pkill sleep" }),
                 reason: String::new(), rule: rule.into(), status: "pending".into(), created_at: now(),
@@ -1424,6 +1424,9 @@ mod tests {
         assert_eq!(kinds("k2"), vec!["approve", "deny", "open"]);
         assert_eq!(kinds("c1"), vec!["approve", "deny", "open"]);
         assert_eq!(kinds("c2"), vec!["approve", "deny", "open"]);
+        assert_eq!(kinds("p1"), vec!["approve", "deny", "open"]);
+        let p1 = items.iter().find(|i| i.id == "permission:p1").unwrap();
+        assert!(p1.text.starts_with("$ pkill sleep"), "the exact command shows: {}", p1.text);
     }
 
     #[tokio::test]

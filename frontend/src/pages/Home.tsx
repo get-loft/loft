@@ -207,7 +207,7 @@ function Segmented({ tabs, active, className }: { tabs: { to: string; label: str
           to={t.to}
           data-tab
           aria-current={i === active ? "page" : undefined}
-          className={cx("relative rounded-full px-4 py-1.5 text-[13.5px] transition-colors", i === active ? "text-fg" : "text-fg-3 hover:text-fg")}
+          className={cx("hit-44 rounded-full px-4 py-1.5 text-[13.5px] transition-colors", i === active ? "text-fg" : "text-fg-3 hover:text-fg")}
         >
           {t.label}
         </Link>
