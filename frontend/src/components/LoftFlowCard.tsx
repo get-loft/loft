@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Check, GripVertical, Plus, X } from "lucide-react";
 import { api } from "../lib/api";
 import { errorText } from "../lib/useAction";
@@ -10,7 +10,8 @@ import {
 } from "../lib/loftflow";
 import { SettingsCard } from "./SettingsCard";
 import { Sticker } from "./Sticker";
-import { toast } from "./FloatingBar";
+import { clearToast, toast } from "./FloatingBar";
+import { menuShift } from "../lib/tipPosition";
 
 /** How many change lines show before Show all. */
 const SHOWN_CHANGES = 5;
@@ -41,6 +42,8 @@ export function LoftFlowCard({ project }: { project: string }) {
     (next: FlowStep[], at: number | null, undo?: string, prev = shown.current): boolean => {
       if (saving.current) return false;
       saving.current = true;
+      // An Undo still showing would put back the flow from before this edit too, so it goes.
+      clearToast();
       setSteps(next);
       setFail(null);
       api
@@ -375,6 +378,13 @@ function MenuRow({ on, onPick, children }: { on: boolean; onPick: () => void; ch
 /** A menu under its button, closed by a click outside or Escape. */
 function Popover({ open, onClose, menu, children }: { open: boolean; onClose: () => void; menu: ReactNode; children: ReactNode }) {
   const box = useRef<HTMLSpanElement>(null);
+  const pop = useRef<HTMLDivElement>(null);
+  // Opened near a phone's right edge, the menu moves left to stay on screen.
+  const [shift, setShift] = useState(0);
+  useLayoutEffect(() => {
+    if (!open || !pop.current || !box.current) return setShift(0);
+    setShift(menuShift(box.current.getBoundingClientRect().left, pop.current.offsetWidth, document.documentElement.clientWidth));
+  }, [open]);
   useEffect(() => {
     if (!open) return;
     const close = (e: MouseEvent) => !box.current?.contains(e.target as Node) && onClose();
@@ -389,7 +399,11 @@ function Popover({ open, onClose, menu, children }: { open: boolean; onClose: ()
   return (
     <span ref={box} className="relative inline-flex">
       {children}
-      {open && <div className="absolute left-0 top-full z-30 mt-1.5 w-72 max-w-[calc(100vw-4rem)] rounded-xl border border-line-strong bg-ink-800 shadow-xl">{menu}</div>}
+      {open && (
+        <div ref={pop} style={{ left: shift }} className="absolute top-full z-30 mt-1.5 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-line-strong bg-ink-800 shadow-xl">
+          {menu}
+        </div>
+      )}
     </span>
   );
 }
