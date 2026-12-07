@@ -47,7 +47,7 @@ export function UpdateStatus({ live }: { live: boolean }) {
   if (!view) return null;
   const [dot, label, title] = view;
 
-  // Sweeping or waiting for a sweep or clean, with the build on disk: the run indicator and a link to that run's log.
+  // Sweeping or waiting for a sweep, a clean or runs, with the build on disk: the run indicator, and a link to a sweep's or clean's log.
   const held = restartHeld(s);
   if (held) {
     return (
@@ -55,7 +55,7 @@ export function UpdateStatus({ live }: { live: boolean }) {
         <span className="text-[13px] leading-none text-accent motion-safe:animate-star" aria-hidden="true">✻</span>
         <RunTimer startedAt={held.since} />
         <span role="status">{held.text}</span>
-        <Link to={held.log} className="text-accent hover:underline">log</Link>
+        {held.log && <Link to={held.log} className="text-accent hover:underline">log</Link>}
       </span>
     );
   }

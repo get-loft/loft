@@ -15,6 +15,13 @@ test("a restart held by a sweep or clean says which and links to that run's log"
   assert.deepEqual(heldRestart("clean"), { text: "Waiting for a clean before the restart", log: "/settings?log=clean#workspaces" });
 });
 
+test("a restart held by runs says how many, with no log", () => {
+  assert.deepEqual(heldRestart("runs", 2), { text: "Waiting for 2 runs to finish before restarting", log: null });
+  assert.deepEqual(heldRestart("runs", 1), { text: "Waiting for 1 run to finish before restarting", log: null });
+  const since = "2026-12-04T10:00:00Z";
+  assert.deepEqual(restartHeld({ before_restart: { what: "runs", since }, running_agents: 3 }), { text: "Waiting for 3 runs to finish before restarting", log: null, since });
+});
+
 test("the wait shows whenever before_restart is set, also while still updating", () => {
   const since = "2026-12-04T10:00:00Z";
   assert.deepEqual(restartHeld({ before_restart: { what: "sweeping", since } }), { text: "Sweeping workspaces before the restart", log: "/settings?log=sweep#workspaces", since });
