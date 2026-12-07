@@ -119,7 +119,7 @@ function Overview({ agent, beats }: { agent: Agent; beats: Beat[] | null }) {
   );
 }
 
-type Item = { key: string; at: string; title: string; sub: string; icon: React.ReactNode; on?: boolean; toggle?: (on: boolean) => Promise<unknown>; cancel?: () => Promise<unknown> };
+type Item = { key: string; at: string; title: string; sub: string; note?: string | null; icon: React.ReactNode; on?: boolean; toggle?: (on: boolean) => Promise<unknown>; cancel?: () => Promise<unknown> };
 
 /** Everything that will wake it, soonest first: the next heartbeat check, its own wakes, /loop and /schedule. */
 function Upcoming({ agent }: { agent: Agent }) {
@@ -143,7 +143,8 @@ function Upcoming({ agent }: { agent: Agent }) {
       key: w.id,
       at: w.at,
       title: w.reason,
-      sub: (w.watch ? `Set by ${agent.name} · sooner if \`${w.watch}\` changes` : `Set by ${agent.name}`) + (note ? ` · watch ${note}` : "") + (agent.interval_minutes > 0 ? "" : " · held while the heartbeat is off"),
+      sub: (w.watch ? `Set by ${agent.name} · sooner if \`${w.watch}\` changes` : `Set by ${agent.name}`) + (agent.interval_minutes > 0 ? "" : " · held while the heartbeat is off"),
+      note: note && `watch ${note}`,
       icon: w.watch ? <Eye className="size-3.5" /> : <AlarmClock className="size-3.5" />,
       on: w.enabled !== false,
       toggle: (v) => api.wakeToggle(agent.id, w.id, v),
@@ -174,7 +175,7 @@ function Upcoming({ agent }: { agent: Agent }) {
                     {off ? "off" : agent.running && it.key === "hb" && new Date(it.at).getTime() <= Date.now() ? "after this run" : nextRunText(it.at).replace(/^next /, "")}
                   </span>
                 </div>
-                <div className="break-words font-mono text-[10.5px] text-fg-3">{it.sub} · {fmtDayTime(it.at)}</div>
+                <div className="break-words font-mono text-[10.5px] text-fg-3">{it.sub} · {it.note && <><span className={cx(it.on !== false && "text-warn")}>{it.note}</span> · </>}{fmtDayTime(it.at)}</div>
               </div>
               {it.toggle && <Switch on={!off} busy={act.busy && which === it.key} label={it.title} onChange={(v) => run(it.key, () => it.toggle!(v))} />}
               {it.cancel && (

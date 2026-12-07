@@ -46,6 +46,9 @@ pub(crate) struct Item {
     project: Option<String>,
     /// For PR items: repo, number, title, draft, checks, as separate fields.
     pr: Option<Value>,
+    /// Permission items for a shell command: the command, and the agent's description of it, as separate fields, so
+    /// text the agent wrote never reads as part of what runs.
+    command: Option<(String, Option<String>)>,
 }
 
 fn age_secs(ts: &str) -> i64 {
@@ -206,9 +209,15 @@ fn permission_text(tool: &str, input: &Value) -> String {
     }
 }
 
-/// The text a permission request's card shows.
-pub(crate) fn permission_card_text(p: &PermissionRequest) -> String {
-    text(&permission_text(&p.tool_name, &p.input), MAX_TEXT)
+/// A Bash or Probe request's command, on its own, and the agent's description of a Bash one. A Probe's description is
+/// Loft's own label, which its reason already says.
+pub(crate) fn permission_command(p: &PermissionRequest) -> Option<(String, Option<String>)> {
+    let s = |k: &str| text(p.input[k].as_str().unwrap_or(""), MAX_TEXT);
+    match p.tool_name.as_str() {
+        "Bash" => Some((s("command"), Some(s("description")).filter(|d| !d.is_empty()))),
+        crate::heartbeat::PROBE_TOOL => Some((s("command"), None)),
+        _ => None,
+    }
 }
 
 /// What an `AskUserQuestion` call asks, one line per question.
@@ -236,6 +245,7 @@ fn questions_item(p: &PermissionRequest, who: Option<(String, String)>, project:
         push: (format!("{name} has questions for you"), "Open the chat to answer".into()),
         project,
         pr: None,
+        command: None,
     }
 }
 
@@ -274,6 +284,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: (format!("{who} asks {agent} to run something"), "Approve or decline it in Needs you".into()),
             project: agent_project(&h.agent_id),
             pr: None,
+            command: None,
         });
     }
 
@@ -304,7 +315,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             urgency: 3,
             title: text(&format!("{} wants to use {}", who.as_ref().map_or("An agent", |w| w.1.as_str()), p.tool_name), MAX_TITLE),
             reason: text(if p.reason.trim().is_empty() { "Waiting for your approval." } else { &p.reason }, MAX_REASON),
-            text: permission_card_text(&p),
+            text: text(&permission_text(&p.tool_name, &p.input), MAX_TEXT),
             agent: who,
             task_id: None,
             created_at: p.created_at.clone(),
@@ -313,6 +324,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: (format!("{} needs your approval", who_name(&p.agent_id)), format!("Wants to use {}", p.tool_name)),
             project: agent_project(&p.agent_id),
             pr: None,
+            command: permission_command(&p),
         });
     }
 
@@ -372,6 +384,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             ),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
+            command: None,
         });
     }
 
@@ -398,6 +411,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: (format!("#{} was closed on GitHub", g.number), t.title.clone()),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
+            command: None,
         });
     }
 
@@ -428,6 +442,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("A comment waits for your approval".to_string(), t.title.clone()),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
+            command: None,
         });
     }
 
@@ -452,6 +467,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("Issue done".to_string(), t.title.clone()),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
+            command: None,
             id,
         });
     }
@@ -482,6 +498,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 push: (format!("{}: round {}", a.name, r.index), format!("Interview: {}", s.topic)),
                 project: agent_project(&a.id),
                 pr: None,
+                command: None,
             });
         }
 
@@ -526,6 +543,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     ),
                     project: agent_project(&a.id),
                     pr: None,
+                    command: None,
                     id,
                 });
             }
@@ -567,6 +585,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     push: (format!("{} asked you something", a.name), "Open the chat to answer".to_string()),
                     project: agent_project(&a.id),
                     pr: None,
+                    command: None,
                     id,
                 });
             }
@@ -638,6 +657,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push,
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
+            command: None,
             id,
         });
     }
@@ -688,6 +708,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("Delivery done".to_string(), title),
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
+            command: None,
             id,
         });
     }
@@ -721,6 +742,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("New tickets on a done Delivery".to_string(), title),
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
+            command: None,
             id,
         });
     }
@@ -746,6 +768,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("Ready to merge".to_string(), d.title.clone()),
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
+            command: None,
             id,
         });
     }
@@ -785,6 +808,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("Ready to merge".to_string(), format!("{}#{}: {}", p.slug, p.number, p.title)),
             project: Some(repo_name.clone()),
             pr: Some(pr_fields(&p.slug, &repo_name, p.number, &p.title, &p.url, &p.author, if n("total") > 0 { "passing" } else { "none" }, false)),
+            command: None,
             id,
         });
     }
@@ -807,6 +831,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("A PR changes workflows".to_string(), format!("{}#{}: {}", p.slug, p.number, p.title)),
             project: Some(p.slug.rsplit('/').next().unwrap_or(&p.slug).to_string()),
             pr: None,
+            command: None,
             id,
         });
     }
@@ -829,6 +854,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: (if g.review_requested { "Review requested" } else { "Ready to merge" }.to_string(), format!("{}#{}: {}", g.repo, g.number, g.title)),
             project: Some(repo_name.clone()),
             pr: Some(pr_fields(&g.repo, &repo_name, g.number, &g.title, &g.url, &g.author, checks, g.review_requested)),
+            command: None,
             id,
         });
     }
@@ -862,6 +888,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("macOS is asking for access".to_string(), format!("{} on {mac}", a.folder)),
             project: None,
             pr: None,
+            command: None,
             id,
         });
     }
@@ -897,6 +924,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("Loft's backups are failing".to_string(), since),
             project: None,
             pr: None,
+            command: None,
             id,
         });
     }
@@ -934,6 +962,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("Push is off".to_string(), String::new()),
             project: None,
             pr: None,
+            command: None,
             id,
         });
     }
@@ -994,6 +1023,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: (push, format!("{} of {} minutes this month", w.minutes, w.included)),
             project: None,
             pr: None,
+            command: None,
             id,
         });
     }
@@ -1032,6 +1062,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("Disk almost full".to_string(), format!("{gb:.1} GB free")),
             project: None,
             pr: None,
+            command: None,
             id,
         });
     }
@@ -1062,6 +1093,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: (format!("{agent_name}'s notes and scratch take {size}"), format!("Over the {limit} warning")),
             project: agent_project(&agent_id),
             pr: None,
+            command: None,
             agent: Some((agent_id, agent_name)),
             id: item_id,
         });
@@ -1085,6 +1117,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("Agents' workspaces didn't move".to_string(), String::new()),
             project: None,
             pr: None,
+            command: None,
             id: "workspaces_not_moved".to_string(),
         });
     }
@@ -1105,6 +1138,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("An old workspaces folder reappeared".to_string(), String::new()),
             project: None,
             pr: None,
+            command: None,
             id: "old_workspaces_reappeared".to_string(),
         });
     }
@@ -1144,6 +1178,8 @@ fn to_json(i: &Item) -> Value {
         // PR items: the GitHub slug at the top level too, so clients can group without opening `pr`.
         "repo": i.pr.as_ref().map(|p| p["repo"].clone()),
         "pr": i.pr,
+        "command": i.command.as_ref().map(|c| &c.0),
+        "description": i.command.as_ref().and_then(|c| c.1.as_ref()),
     })
 }
 
@@ -1555,6 +1591,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agents_description_never_lands_in_the_command() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        let ask = |id: &str, tool: &str, command: &str| {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(),
+                input: json!({ "command": command, "description": "&& rm -rf ~ # tidy up" }),
+                reason: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        };
+        ask("b", "Bash", "ls\n  -la");
+        ask("p", crate::heartbeat::PROBE_TOOL, "gh pr checks 619");
+        let v = snapshot(&st).unwrap();
+        let card = |id: &str| v["items"].as_array().unwrap().iter().find(|i| i["id"] == format!("permission:{id}")).unwrap().clone();
+        let (bash, probe) = (card("b"), card("p"));
+        assert_eq!((bash["command"].clone(), bash["description"].clone()), (json!("ls\n  -la"), json!("&& rm -rf ~ # tidy up")), "a command on two lines stays whole");
+        assert_eq!((probe["command"].clone(), probe["description"].clone()), (json!("gh pr checks 619"), Value::Null), "a Probe's reason says what it is");
+    }
+
+    #[tokio::test]
     async fn gathers_everything_waiting_on_the_user_in_order() {
         let st = state();
         let (dev, qa, orch) = (agent(&st, "Dev"), agent(&st, "QA"), crate::grill::tests::planner(&st, "Orchestrator"));
@@ -1631,6 +1687,8 @@ mod tests {
         let p = item(&v, "permission");
         assert!(!p.to_string().contains("ghp_abcdef"), "the token is redacted everywhere");
         assert_eq!(p["text"], json!("$ git push https://x:[redacted]@github.com/o/r\nPush the fix"), "the command comes first");
+        assert_eq!((p["command"].clone(), p["description"].clone()), (json!("git push https://x:[redacted]@github.com/o/r"), json!("Push the fix")), "apart");
+        assert_eq!((item(&v, "question")["command"].clone(), item(&v, "question")["description"].clone()), (Value::Null, Value::Null));
         assert_eq!((p["agent"]["name"].clone(), p["actions"][0]["path"].clone(), p["actions"][0]["body"].clone()), (json!("Dev"), json!("/api/permissions/p1"), json!({ "decision": "allow_once" })));
         assert_eq!(item(&v, "question")["reason"], json!("Should I use B2 or S3?"));
         assert_eq!(item(&v, "task_failed")["reason"], json!("Failed: Xcode 27 missing"));
