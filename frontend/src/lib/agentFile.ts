@@ -112,7 +112,7 @@ export function parseAgentFile(text: string, size: number): { file: AgentFile; n
   const avatar = o.avatar as Record<string, unknown> | undefined;
   const interval = o.interval_minutes;
   if (
-    name === null || prompt === null || personality === null || role === null || model === null ||
+    name === null || !name.trim() || prompt === null || personality === null || role === null || model === null ||
     typeof interval !== "number" || !Number.isInteger(interval) || interval < 0 ||
     !Array.isArray(o.quiet_hours) || !o.quiet_hours.every(isWindow) || !avatar || typeof avatar.svg !== "string"
   ) {
@@ -123,8 +123,8 @@ export function parseAgentFile(text: string, size: number): { file: AgentFile; n
   const [cleanPersonality, fromPersonality] = stripHidden(personality, true);
   removed.push(...fromPrompt, ...fromPersonality);
   const chars = [...stripped.trim()];
-  // A name of only soft hyphens, joiners or selectors would import invisible.
-  if (!nameKey(stripped)) return { error: NOT_AN_AGENT };
+  // A name of only hidden characters, soft hyphens, joiners or selectors would import invisible.
+  if (!nameKey(stripped)) return { error: "This agent's name is empty once its hidden characters are removed: Loft won't import it." };
   const cleanName = chars.slice(0, NAME_MAX).join("").trim();
   if (!ROLES.includes(role)) return { error: `This agent file names a role Loft doesn't have ("${role.slice(0, 40)}").` };
   if (!MODEL.test(model)) return { error: `This agent file names a model Loft doesn't run ("${model.slice(0, 40)}"): it takes Haiku, Sonnet, Opus or Fable, with or without [1m].` };
