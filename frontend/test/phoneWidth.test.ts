@@ -191,9 +191,24 @@ test("at 320px the agent panel's tabs are icons on a phone, with Commands open o
   // The open tab's name hides on a phone, and the badge sits on its icon instead of beside it.
   const name = [...tab("Commands").querySelectorAll("span")].find((s) => s.textContent === "Commands")!;
   assert.ok(name?.classList.contains("max-sm:hidden"), "Commands' name hides on a phone");
-  const badge = [...tab("Access").querySelectorAll("span")].find((s) => s.textContent === "1")!;
+  const badge = [...tab("Access, 1 pending").querySelectorAll("span")].find((s) => s.textContent === "1")!;
   assert.ok(badge, "Access shows its badge");
   for (const c of ["max-sm:absolute", "max-sm:ml-0"]) assert.ok(badge.classList.contains(c), c);
-  assert.ok(tab("Access").classList.contains("relative"));
+  assert.ok(tab("Access, 1 pending").classList.contains("hit-44"), "the badge's tab is relative, and 44px to touch");
   assert.ok(tab("Files"), "Files is in the row");
+});
+
+test("the agent panel's tabs are a tablist that says which tab is open, and Access names its pending count", async () => {
+  stub({});
+  const { Inspector } = await vite.ssrLoadModule("/src/pages/agents/Inspector.tsx");
+  const { MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts");
+  const perms = [1, 2].map((id) => ({ id, status: "pending", tool: "Bash", input: {}, created_at: new Date().toISOString() }));
+  const div = await renderEl(h(MemoryRouter, null, h(Inspector, { agent: { ...agent, avatar: { svg: "<svg></svg>" }, prompt: "", personality: "", model: "opus", effort: "", role: "custom", projects: [] }, groups: [], projects: [], perms, onCleared: () => {} })));
+  const tabs = [...div.querySelectorAll('[role="tablist"] [role="tab"]')] as HTMLElement[];
+  assert.deepEqual(tabs.map((t) => t.getAttribute("aria-label")), ["Config", "Autonomy", "Access, 2 pending", "Memory", "Commands", "Files"]);
+  const selected = () => tabs.filter((t) => t.getAttribute("aria-selected") === "true").map((t) => t.getAttribute("aria-label"));
+  assert.deepEqual(selected(), ["Config"]);
+  await act(async () => tabs[5].click());
+  assert.deepEqual(selected(), ["Files"]);
+  assert.ok(tabs.every((t) => t.classList.contains("hit-44")), "every tab gets a 44px hit area on a phone");
 });
