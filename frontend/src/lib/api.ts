@@ -654,7 +654,7 @@ export type UpdateStatus = {
   /** A voice rebuild: when its build, then its restart, began. */
   since?: string | null;
   /** For "restart": the sweep or clean the restart waits for, with its build on disk, and since when. */
-  before_restart?: { what: "sweeping" | "sweep" | "clean"; since: string } | null;
+  before_restart?: { what: "sweeping" | "sweep" | "clean" | "runs"; since: string } | null;
 };
 
 export type Settings = {

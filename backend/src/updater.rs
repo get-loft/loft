@@ -63,7 +63,7 @@ pub struct UpdateStatus {
     pub before_restart: Option<Held>,
 }
 
-/// A restart held by a sweep or a clean: which, and since when (RFC 3339).
+/// A restart held by a sweep, a clean or runs: which, and since when (RFC 3339).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Held {
     pub what: HeldBy,
@@ -79,6 +79,8 @@ pub enum HeldBy {
     Sweep,
     /// A clean the user started.
     Clean,
+    /// Agent runs; `running_agents` says how many.
+    Runs,
 }
 
 /// How long a full sweep (daily or before an update) spares the next update its own.
@@ -537,9 +539,18 @@ async fn before_restart(state: &AppState, retry: bool) -> (tokio::sync::MutexGua
     }
 }
 
-/// Waits until no agent runs.
+/// Waits until no agent runs, and the status says how many it waits for meanwhile.
 async fn until_idle(state: &AppState) {
-    while running_agents(state) > 0 {
+    let since = now_rfc3339();
+    loop {
+        let n = running_agents(state);
+        if n == 0 {
+            return;
+        }
+        set(state, |s| {
+            s.running_agents = n;
+            s.before_restart = Some(Held { what: HeldBy::Runs, since: since.clone() });
+        });
         tokio::time::sleep(IDLE_POLL).await;
     }
 }
@@ -1344,6 +1355,26 @@ mod tests {
         restart.await.unwrap();
     }
 
+    /// While the restart waits for runs that started during the sweep, the status says so and how many.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_status_says_the_restart_waits_for_runs() {
+        let _one = RESTARTS.lock().await;
+        let st = crate::tasks::tests::state();
+        let sweeping = crate::sweep::RUNNING.lock().await;
+        let st2 = st.clone();
+        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true).await) });
+        assert!(holds(&st, super::HeldBy::Sweep).await);
+        for id in ["a", "b"] {
+            st.rt.lock().unwrap().running.insert(id.into(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        }
+        drop(sweeping);
+        assert!(holds(&st, super::HeldBy::Runs).await);
+        assert_eq!(st.update.lock().unwrap().running_agents, 2);
+        st.rt.lock().unwrap().running.clear();
+        restart.await.unwrap();
+        assert_eq!(held(&st), None);
+    }
+
     /// While the restart waits for a run that started during the sweep, it holds neither lock: the user's clean,
     /// sweeps and the logs that wait for a clean (`sweep::record`) go on.
     #[tokio::test(flavor = "multi_thread")]
@@ -1356,8 +1387,8 @@ mod tests {
         assert!(holds(&st, super::HeldBy::Sweep).await);
         st.rt.lock().unwrap().running.insert("a".into(), std::sync::Arc::new(tokio::sync::Notify::new()));
         drop(sweeping);
-        // The restart took both locks and found the run.
-        assert!(holds_nothing(&st).await);
+        // The restart took both locks, found the run and let them go.
+        assert!(holds(&st, super::HeldBy::Runs).await);
         let both = tokio::time::timeout(Duration::from_secs(30), async { (crate::sweep::RUNNING.lock().await, crate::sweep::CLEANING.lock().await) }).await;
         assert!(both.is_ok(), "a clean or sweep waits for the restart while it waits for a run");
         drop(both);
@@ -1393,17 +1424,6 @@ mod tests {
     async fn holds(st: &crate::state::AppState, what: super::HeldBy) -> bool {
         for _ in 0..300 {
             if held(st) == Some(what) {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        false
-    }
-
-    /// Waits up to 30 s for the status to stop naming what the restart waits for.
-    async fn holds_nothing(st: &crate::state::AppState) -> bool {
-        for _ in 0..300 {
-            if held(st).is_none() {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
