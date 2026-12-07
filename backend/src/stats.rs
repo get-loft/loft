@@ -18,8 +18,6 @@ pub const WEEKS: usize = 12;
 pub const DAYS: usize = 14;
 /// A repo's merged PRs and closed issues are read from GitHub at most this often.
 const GITHUB_TTL: Duration = Duration::from_secs(10 * 60);
-/// Pages of 100 read per list and repo, at most.
-const MAX_PAGES: usize = 5;
 
 /// The Monday 00:00 that starts the week `now` is in, in `now`'s zone.
 pub fn week_start<Tz: TimeZone>(now: &DateTime<Tz>) -> DateTime<Tz> {
@@ -138,11 +136,11 @@ fn ms(v: &Value) -> Option<i64> {
     v.as_str().and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|t| t.timestamp_millis())
 }
 
-/// Reads `slug`'s PRs merged and issues closed since `since`, a page of 100 at a time, newest first.
+/// Reads `slug`'s PRs merged and issues closed since `since`, a page of 100 at a time, newest first, to the end.
 async fn read_github(state: &AppState, slug: &str, since: DateTime<Utc>) -> Result<GithubTimes> {
     let from = since.timestamp_millis();
     let mut out = GithubTimes { since: from, ..Default::default() };
-    for page in 1..=MAX_PAGES {
+    for page in 1.. {
         let v = crate::github::get(state, &format!("/repos/{slug}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}")).await?;
         let items = v.as_array().cloned().unwrap_or_default();
         out.merged.extend(items.iter().filter_map(|p| ms(&p["merged_at"])).filter(|t| *t >= from));
@@ -152,7 +150,7 @@ async fn read_github(state: &AppState, slug: &str, since: DateTime<Utc>) -> Resu
         }
     }
     let since_q = since.format("%Y-%m-%dT%H:%M:%SZ");
-    for page in 1..=MAX_PAGES {
+    for page in 1.. {
         let v = crate::github::get(state, &format!("/repos/{slug}/issues?state=closed&since={since_q}&per_page=100&page={page}")).await?;
         let items = v.as_array().cloned().unwrap_or_default();
         // A ticket closed as not planned or a duplicate wasn't done; the issues list holds PRs too.
@@ -192,13 +190,13 @@ pub async fn weeks(state: &AppState, now: DateTime<Local>) -> Result<Weeks> {
     };
     let first = starts[0].with_timezone(&Utc);
 
-    // Commits, by project, from every branch's log.
+    // Commits, by project, from every branch's log but `pr-assets`, which only holds PR screenshots.
     let repos = crate::repos::list(state, false).await;
     let (after, before) = (format!("--since=@{}", first.timestamp()), format!("--until=@{}", now.timestamp()));
     let logs = futures::future::join_all(repos.iter().map(|r| {
         let dir = std::path::PathBuf::from(&r.path);
         let (after, before) = (after.clone(), before.clone());
-        async move { crate::repos::git(&dir, &["log", "--all", &after, &before, "--format=%ct"]).await.unwrap_or_default() }
+        async move { crate::repos::git(&dir, &["log", "--exclude=refs/heads/pr-assets", "--exclude=refs/remotes/*/pr-assets", "--all", &after, &before, "--format=%ct"]).await.unwrap_or_default() }
     }))
     .await;
     let today = now.date_naive();
@@ -397,6 +395,41 @@ mod tests {
         assert_eq!(reads, 2);
         weeks(&st, now).await.unwrap();
         assert_eq!(fake.seen("/repos/octo/alpha").len(), reads);
+    }
+
+    #[tokio::test]
+    async fn pr_screenshots_arent_commits_and_a_busy_repo_is_read_to_the_end() {
+        let st = crate::mirror::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        crate::mirror::tests::project(&st, "busy", Some("https://github.com/octo/busy"));
+        let now = Local::now();
+        let t = week_start(&now) + (now - week_start(&now)) / 2;
+        let dir = st.settings.boot().projects_dir.join("busy");
+        let git = |args: &[&str]| assert!(crate::sys::command("git").arg("-C").arg(&dir).args(args).status().unwrap().success());
+        commit(&dir, t, "work");
+        let out = crate::sys::command("git").arg("-C").arg(&dir).args(["symbolic-ref", "--short", "HEAD"]).output().unwrap();
+        let branch = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        // Screenshots go on an orphan `pr-assets` branch, here and on the remote.
+        git(&["checkout", "-q", "--orphan", "pr-assets"]);
+        commit(&dir, t, "pr1/shot.png");
+        commit(&dir, t, "pr2/shot.png");
+        git(&["update-ref", "refs/remotes/origin/pr-assets", "HEAD"]);
+        git(&["checkout", "-q", &branch]);
+
+        // 601 PRs merged this week: six full pages and one more.
+        let iso = t.with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let pr = |n: usize| json!({ "number": n, "merged_at": iso, "updated_at": iso });
+        for page in 1..=6 {
+            let path = format!("/repos/octo/busy/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}");
+            fake.route("GET", &path, 200, json!((0..100).map(|i| pr(page * 100 + i)).collect::<Vec<_>>()));
+        }
+        fake.route("GET", "/repos/octo/busy/pulls", 200, json!([pr(1)]));
+        fake.route("GET", "/repos/octo/busy/issues", 200, json!([]));
+
+        let w = weeks(&st, now).await.unwrap();
+        assert_eq!(w.commits.weeks[WEEKS - 1], 1, "only the commit outside pr-assets");
+        assert_eq!(w.prs_merged.weeks[WEEKS - 1], 601, "every page, not the first five");
+        assert!(w.github_errors.is_empty(), "{:?}", w.github_errors);
     }
 
     #[tokio::test]
