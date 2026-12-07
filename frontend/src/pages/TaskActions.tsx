@@ -414,7 +414,8 @@ export function PublishCard({ task: t, repo, onEdit }: { task: Task; repo?: stri
             </>
           )}
         </div>
-        <ActionButton variant="secondary" icon={<CloudUpload className="size-3.5" />} pending={publish.busy} pendingLabel="Publishing…" disabled={!!why} onClick={() => publish.run(() => api.publishTask(t.id))} title={why ?? `Create it on ${repo}`}>
+        {/* On a phone the button gets its own row, so the text keeps the width beside its icon. */}
+        <ActionButton variant="secondary" icon={<CloudUpload className="size-3.5" />} className="max-sm:basis-full max-sm:justify-center" pending={publish.busy} pendingLabel="Publishing…" disabled={!!why} onClick={() => publish.run(() => api.publishTask(t.id))} title={why ?? `Create it on ${repo}`}>
           Publish to GitHub
         </ActionButton>
       </div>
