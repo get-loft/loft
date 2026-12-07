@@ -737,9 +737,9 @@ mod tests {
         let r = st.db.add_memory(&a.id, "Release day", "Releases ship on Friday mornings.", "").unwrap();
         let recall = |q: &'static str| { let st = st.clone(); let id = a.id.clone(); async move { said(&call_tool(&st, &id, "recall", json!({ "query": q })).await).0.to_string() } };
         let by_title = recall("deploys").await;
-        assert_eq!(by_title, format!("#{} (project · {}) [ops] Deploys\nEvery deploy goes to staging first.", d.id, &d.created_at[..10]));
+        assert_eq!(by_title, format!("<memory id=\"{}\" about=\"project · {}\" tags=\"ops\">\nDeploys\nEvery deploy goes to staging first.\n</memory>", d.id, &d.created_at[..10]));
         let by_body = recall("friday").await;
-        assert!(by_body.starts_with(&format!("#{} ", r.id)) && by_body.ends_with("Releases ship on Friday mornings."), "{by_body}");
+        assert!(by_body.starts_with(&format!("<memory id=\"{}\" ", r.id)) && by_body.ends_with("Releases ship on Friday mornings.\n</memory>"), "{by_body}");
         let all = recall("").await;
         assert!(all.contains("staging first.") && all.contains("Friday mornings."), "{all}");
         assert_eq!(recall("nothing like it").await, "No matching memories.");
@@ -751,7 +751,7 @@ mod tests {
         let a = crate::tasks::tests::agent(&st, "Worker");
         let status = st.db.add_memory(&a.id, "Release status", "Release is in QA.", "").unwrap();
         let deploys = st.db.add_memory(&a.id, "Deploys", "Every deploy goes to staging first.", "").unwrap();
-        let ids = |text: String| text.split("\n\n").map(|m| m.split(' ').next().unwrap().to_string()).collect::<Vec<_>>();
+        let ids = |text: String| text.split("<memory id=\"").skip(1).map(|m| format!("#{}", m.split('"').next().unwrap())).collect::<Vec<_>>();
         let all = said(&call_tool(&st, &a.id, "recall", json!({})).await).0.to_string();
         assert_eq!(ids(all), [format!("#{}", deploys.id), format!("#{}", status.id)], "newest first");
         call_tool(&st, &a.id, "update", json!({ "id": status.id, "content": "Release shipped." })).await;
