@@ -2261,6 +2261,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
             t.commits = commits.clone();
             t.verdicts = reviewers.iter().map(|(r, _)| (r.to_string(), "pending".to_string())).collect();
             t.step = 0;
+            t.checks = steps.iter().map(|s| s.iter().map(|(r, _)| r.clone()).collect()).collect();
             if ci {
                 t.verdicts.insert("ci".into(), "pending".into());
             }
@@ -2303,7 +2304,7 @@ fn reviewer_names(reviewers: &[(String, crate::db::Agent)]) -> String {
 }
 
 /// Whether ticket `t` carries `label`: `ui` as [`is_ui`] reads it, any other on its Loft issue.
-fn has_label(state: &AppState, d: &Delivery, t: &DeliveryTicket, label: &str) -> bool {
+pub(crate) fn has_label(state: &AppState, d: &Delivery, t: &DeliveryTicket, label: &str) -> bool {
     if label.eq_ignore_ascii_case("ui") {
         return is_ui(state, d, t);
     }
@@ -2621,14 +2622,18 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     };
 
     if verdict == "pass" {
-        // The step's last pass hands the ticket to the next check step, if one applies.
-        let next = check_steps(state, &d, &t).get(t.step + 1).cloned();
+        // The step's last pass hands the ticket to the next check step fixed at its submit; a role whose agent
+        // left the team since is skipped, and so is a step left with none.
+        let next = t.checks.iter().enumerate().skip(t.step + 1).find_map(|(i, roles)| {
+            let s: Vec<(String, crate::db::Agent)> = roles.iter().filter_map(|r| with_role(state, &d, r).map(|a| (r.clone(), a))).collect();
+            (!s.is_empty()).then_some((i, s))
+        });
         let mut stepped = false;
         let d = update(state, &slug, d.spec, |d| {
             if let Some(t) = d.ticket_mut(n) {
                 t.verdicts.insert(role.into(), "pass".into());
-                if let Some(next) = next.as_ref().filter(|_| t.verdicts.iter().all(|(r, v)| r == "ci" || v == "pass")) {
-                    t.step += 1;
+                if let Some((i, next)) = next.as_ref().filter(|_| t.verdicts.iter().all(|(r, v)| r == "ci" || v == "pass")) {
+                    t.step = *i;
                     t.verdicts.extend(next.iter().map(|(r, _)| (r.clone(), "pending".to_string())));
                     stepped = true;
                 }
@@ -2638,7 +2643,7 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
             }
         })
         .ok_or("The Delivery record couldn't be saved.")?;
-        if let Some(next) = next.filter(|_| stepped) {
+        if let Some((_, next)) = next.filter(|_| stepped) {
             // This step is done, so a stalled Delivery carries on with the next.
             let d = unstalled(state, d, n);
             let t = d.ticket(n).expect("just saved");

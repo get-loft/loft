@@ -10283,6 +10283,64 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_check_steps_are_fixed_at_the_submit_so_a_label_removed_mid_round_skips_no_later_step() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lf-unlabel", "octo/lf-unlabel");
+        let (dev, team) = building_both(&st, &fake, name, &["qa", "security"]).await;
+        let (qa, sec) = (&team[0], &team[1]);
+        let labelled = |labels: Value, at: &str| {
+            let mut t41 = gh_ticket(slug, 41, "open", "## What to build\n\nStore.");
+            (t41["labels"], t41["updated_at"]) = (labels, json!(at));
+            crate::mirror::bring_in(&st, name, slug, &t41).unwrap();
+        };
+        labelled(json!([{ "name": "ready-for-agent" }, { "name": "backend" }]), "2026-10-31T00:00:00Z");
+        let build = json!({ "kind": "build", "roles": [{ "role": "dev" }] });
+        loftflow(&st, name, json!([build, check(json!([{ "role": "qa", "label": "backend" }])), check(json!([{ "role": "security" }]))])).await;
+        let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) are reviewing it, and Loft follows its CI. Then Security review it."), "{out}");
+
+        // The Dev takes `backend` off the issue during the review: Security still reviews before it closes.
+        labelled(json!([{ "name": "ready-for-agent" }]), "2026-10-31T00:05:00Z");
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert!(!crate::delivery::has_label(&st, &d, d.ticket(41).unwrap(), "backend"), "the mirror took the label off");
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(out, "Posted your pass on #500. Next on #41: security agent (Security) reviewing it.");
+        assert_eq!(woken(&st, sec).len(), 1);
+        assert_eq!(standing(&st, slug, 41).0, "review");
+        let out = tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert!(out.contains("Closed #41"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_flow_edited_mid_round_skips_no_step_still_to_run() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lf-edited", "octo/lf-edited");
+        let (dev, team) = building_both(&st, &fake, name, &["qa", "code_reviewer", "security"]).await;
+        let (qa, cr, sec) = (&team[0], &team[1], &team[2]);
+        let build = json!({ "kind": "build", "roles": [{ "role": "dev" }] });
+        let (q, c, s) = (check(json!([{ "role": "qa" }])), check(json!([{ "role": "code_reviewer" }])), check(json!([{ "role": "security" }])));
+        loftflow(&st, name, json!([build, q, c, s])).await;
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(woken(&st, cr).len(), 1);
+
+        // The user drops the step that already passed while the Code reviewer reviews.
+        loftflow(&st, name, json!([build, c, s])).await;
+        let out = tool(&st, cr, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(out, "Posted your pass on #500. Next on #41: security agent (Security) reviewing it.");
+        assert_eq!(woken(&st, sec).len(), 1);
+        let out = tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert!(out.contains("Closed #41"), "{out}");
+
+        // A new submit reads the edited flow afresh.
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert_eq!(d.ticket(42).unwrap().checks, vec![vec!["code_reviewer".to_string()], vec!["security".to_string()]]);
+    }
+
+    #[tokio::test]
     async fn a_loftflow_without_the_final_code_review_marks_the_pr_ready_after_the_last_ticket() {
         let st = state();
         let fake = own_fake(&st);

@@ -356,10 +356,14 @@ pub struct DeliveryTicket {
     /// "pending" or "pass".
     #[serde(default)]
     pub verdicts: std::collections::BTreeMap<String, String>,
-    /// The LoftFlow check step its verdicts are from this round: its place among the check steps that apply to it,
-    /// from 0. A submit starts it at the first.
+    /// The LoftFlow check step its verdicts are from this round: its place in `checks`, from 0. A submit starts it at
+    /// the first.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub step: usize,
+    /// The roles of each LoftFlow check step that applies to it this round, in order, fixed at its submit: a label
+    /// or a flow changed during the round, or an agent that left, can't shift or drop a step still to run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<Vec<String>>,
     /// When the commits were last submitted (RFC 3339): how long a commit with no check yet has waited for one.
     #[serde(default)]
     pub submitted_at: String,
