@@ -1,5 +1,5 @@
 // A failed load shows its error with Try again, never an empty list or an endless skeleton (get-loft/loft#635), in
-// jsdom with `api` stubbed: Autonomy, Memory, the Inspector's workspace, Projects and Clean. Clean's Delete selected asks first.
+// jsdom with `api` stubbed: Autonomy, Memory, the Inspector's workspace and its size, Projects and Clean. Clean's Delete selected asks first.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
@@ -99,13 +99,43 @@ test("Inspector workspace: a failed file list says so with Try again", async () 
 });
 
 test("Projects: a failed read of the projects folder says so with Try again, not skeleton cards", async () => {
-  const repos = failsThen(1, []);
+  let answer = (_: unknown[]) => {};
+  const repos = Object.assign(() => (repos.calls++ === 0 ? Promise.reject(new Error("server down")) : new Promise((ok) => (answer = ok))), { calls: 0 });
   api.repos = repos;
   api.github = () => Promise.resolve({});
   const { default: ProjectsPage } = await vite.ssrLoadModule("/src/pages/Projects.tsx");
   const { div, unmount } = await render(h(ProjectsPage));
   assert.equal(div.querySelectorAll(".skeleton").length, 0);
   await triesAgain(div, /Couldn't read the projects folder/, () => repos.calls);
+  assert.equal(div.querySelectorAll(".skeleton").length, 6, "while it reads again: the skeleton cards, as before the first answer");
+  await act(async () => answer([]));
+  assert.equal(div.querySelectorAll(".skeleton").length, 0);
+  unmount();
+});
+
+test("Memory: a failed load of the forgotten memories says so with Try again, not 'Nothing forgotten'", async () => {
+  const ended = failsThen(1, []);
+  api.memories = () => Promise.resolve([]);
+  api.endedMemories = ended;
+  api.memoryStatus = () => Promise.resolve({ embeddings: "off" });
+  const { MemoryTab } = await vite.ssrLoadModule("/src/pages/agents/MemoryTab.tsx");
+  const { div, unmount } = await render(h(MemoryTab, { agent }));
+  await act(async () => button(div, "Forgotten and replaced")!.click());
+  await flush();
+  assert.doesNotMatch(div.textContent!, /Nothing forgotten/);
+  await triesAgain(div, /Couldn't load the forgotten memories/, () => ended.calls);
+  assert.match(div.textContent!, /Nothing forgotten/);
+  unmount();
+});
+
+test("Inspector: a failed workspace size says so with Try again, not '…' forever", async () => {
+  const size = failsThen(1, { bytes: 2048 });
+  api.workspaceSize = size;
+  const { WorkspaceSize } = await vite.ssrLoadModule("/src/pages/agents/Inspector.tsx");
+  const { div, unmount } = await render(h(WorkspaceSize, { id: "a1" }));
+  assert.doesNotMatch(div.textContent!, /…/);
+  await triesAgain(div, /Couldn't load the workspace size/, () => size.calls);
+  assert.match(div.textContent!, /Workspace 2(\.0)? KB/);
   unmount();
 });
 

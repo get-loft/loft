@@ -327,13 +327,20 @@ function exportAgent(a: Agent) {
 /** How much disk the agent's workspace takes, and a link to Clean showing only its items. */
 export function WorkspaceSize({ id }: { id: string }) {
   const [bytes, setBytes] = useState<number | null>(null);
-  useEffect(() => {
+  const [failed, setFailed] = useState<string | null>(null);
+  const load = useCallback(() => {
     setBytes(null);
-    api.workspaceSize(id).then((r) => setBytes(r.bytes)).catch(() => {});
+    setFailed(null);
+    api.workspaceSize(id).then((r) => setBytes(r.bytes)).catch((e) => setFailed(`Couldn't load the workspace size: ${errorText(e)}`));
   }, [id]);
+  useEffect(load, [load]);
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-      <span className="text-[12.5px] text-fg-3">Workspace {bytes === null ? "…" : fmtBytes(bytes)}</span>
+      {failed ? (
+        <ErrorLine error={failed} onRetry={load} className="min-w-0 flex-1" />
+      ) : (
+        <span className="text-[12.5px] text-fg-3">Workspace {bytes === null ? "…" : fmtBytes(bytes)}</span>
+      )}
       <Link to={`/settings/clean?agent=${encodeURIComponent(id)}`} className="btn shrink-0 text-[12.5px]">Clean workspace</Link>
     </div>
   );

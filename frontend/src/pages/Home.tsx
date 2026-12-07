@@ -5,7 +5,7 @@ import { useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
 import { useAgents } from "../hooks/lists";
 import { pickGreeting } from "../lib/greetings";
-import { flockCast, flockTip, onStalled, PHONE_TITLE, ticketOf } from "../lib/flock";
+import { flockAgent, flockCast, PHONE_TITLE } from "../lib/flock";
 import type { DeliverySummary } from "../lib/specViews";
 import type { FlockAgent } from "../components/AgentFlock";
 import { ElasticPill } from "../components/ElasticPill";
@@ -114,18 +114,7 @@ export default function HomePage() {
 
   const working = (agents ?? []).filter((a) => a.running).length;
   const flock = useMemo<FlockAgent[]>(() => {
-    const all = (agents ?? []).map((a) => {
-      const busy = !!a.running;
-      const stalled = busy && onStalled(a.id, deliveries ?? []);
-      return {
-        id: a.id,
-        svg: a.avatar.svg,
-        lead: a.role === "lead",
-        working: busy,
-        dot: busy ? (stalled ? "bad" : "accent") : null,
-        tip: flockTip(a.name, busy, ticketOf(a.id, deliveries ?? []), stalled),
-      } satisfies FlockAgent;
-    });
+    const all = (agents ?? []).map((a) => flockAgent(a, deliveries ?? []));
     // Working agents first: they take the larger, nearer spots.
     return flockCast([...all.filter((a) => a.working), ...all.filter((a) => !a.working)], phone);
   }, [agents, deliveries, phone]);
