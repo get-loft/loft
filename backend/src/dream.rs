@@ -613,7 +613,7 @@ pub fn apply_plan(db: &Db, agent_id: &str, team: &str, snapshot: &HashMap<i64, M
         }
         // A team lesson stays the team's; anything else is the agent's own.
         let team_only = from.iter().all(|m| m.scope == "team");
-        db.add_memory_with(&Memory {
+        let m = Memory {
             agent_id: agent_id.into(),
             title,
             content: body.into(),
@@ -623,7 +623,14 @@ pub fn apply_plan(db: &Db, agent_id: &str, team: &str, snapshot: &HashMap<i64, M
             source: read_untrusted.clone().unwrap_or_else(|| "dream".into()),
             source_ref: a.from.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","),
             ..Default::default()
-        })?;
+        };
+        // The agent may have left the team while it dreamt: then the lesson isn't saved for a team it's no longer in.
+        if !team_only {
+            db.add_memory_with(&m)?;
+        } else if db.add_team_memory(&m)?.is_none() {
+            out.refused += 1;
+            continue;
+        }
         out.added += 1;
     }
     Ok(out)
@@ -677,6 +684,30 @@ mod tests {
         assert!(ended.iter().any(|m| m.id == old.id && m.superseded_by == Some(new.id) && m.end_reason == "contradicted"));
         let typed = db.get_memory("a", "", rel.id).unwrap().unwrap();
         assert_eq!((typed.kind.as_str(), typed.content.as_str()), ("project", "Code freeze starts on Monday 2026-12-07."));
+    }
+
+    #[test]
+    fn a_team_lesson_isnt_saved_once_its_writer_left_the_team() {
+        let st = crate::tasks::tests::state();
+        let dev = crate::tasks::tests::agent(&st, "Dev");
+        let dev = st.db.update_agent(&dev.id, |a| a.group = "Ops".into()).unwrap().unwrap();
+        let team = |title: &str| st.db.add_memory_with(&Memory { agent_id: dev.id.clone(), title: title.into(), content: format!("{title}."), kind: "project".into(), source: "agent_run".into(), scope: "team".into(), team: "Ops".into(), ..Default::default() }).unwrap();
+        let (x, y) = (team("Deploys go via staging"), team("Staging runs smoke tests"));
+        let snap: HashMap<i64, Memory> = st.db.list_visible(&dev.id, "Ops").unwrap().into_iter().map(|m| (m.id, m)).collect();
+        let plan = |title: &str| parse_plan(&json!({ "add": [{ "title": title, "body": "Releases wait for staging smoke tests.", "type": "procedure", "from": [x.id, y.id] }] }).to_string()).unwrap();
+
+        // Still in the team: the lesson is the team's.
+        assert_eq!(apply_plan(&st.db, &dev.id, "Ops", &snap, &plan("Check staging")).unwrap().added, 1);
+        assert!(st.db.list_visible(&dev.id, "Ops").unwrap().iter().any(|m| m.title == "Check staging" && m.scope == "team"));
+
+        // It leaves (the team's last agent) while a dream that read the team's memories is still running.
+        st.db.update_agent(&dev.id, |a| a.group = String::new()).unwrap();
+        let o = apply_plan(&st.db, &dev.id, "Ops", &snap, &plan("Check staging again")).unwrap();
+        assert_eq!((o.added, o.refused), (0, 1));
+        // A new group of that name starts empty.
+        let qa = crate::tasks::tests::agent(&st, "QA");
+        let qa = st.db.update_agent(&qa.id, |a| a.group = "Ops".into()).unwrap().unwrap();
+        assert!(st.db.list_visible(&qa.id, "Ops").unwrap().is_empty());
     }
 
     #[test]

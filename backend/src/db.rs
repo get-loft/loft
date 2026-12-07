@@ -2585,18 +2585,36 @@ impl Db {
     /// Saves `m` as a new current memory: its id, dates, history and use are Loft's.
     pub fn add_memory_with(&self, m: &Memory) -> Result<Memory> {
         let c = self.0.lock().unwrap();
-        let created_at = now();
-        let scope = if m.scope == "team" && !m.team.is_empty() { "team" } else { "agent" };
-        let team = if scope == "team" { m.team.as_str() } else { "" };
-        c.execute(
-            "INSERT INTO memories (agent_id, title, content, tags, created_at, type, scope, team, pinned, valid_from, source, source_ref, confidence)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?5, ?10, ?11, ?12)",
-            params![m.agent_id, m.title, m.content, m.tags, created_at, m.kind, scope, team, m.pinned, m.source, m.source_ref, m.confidence],
-        )?;
-        let id = c.last_insert_rowid();
-        Ok(c.query_row(&format!("SELECT {MEM_COLS} FROM memories WHERE id = ?1"), [id], memory_from_row)?)
+        insert_memory(&c, m)
     }
 
+    /// `add_memory_with` for a team memory, only while its writer is still one of the team's own (not shared) agents,
+    /// checked under the same lock: None when it left. One saved after the team's last agent left would outlive the
+    /// team and reach the next group given its name.
+    pub fn add_team_memory(&self, m: &Memory) -> Result<Option<Memory>> {
+        let c = self.0.lock().unwrap();
+        let sql = format!("SELECT EXISTS (SELECT 1 FROM agents WHERE id = ?1 AND {AGENT_TEAM} = ?2 AND ?2 <> '' AND {NOT_SHARED})");
+        if !c.query_row(&sql, params![m.agent_id, m.team], |r| r.get::<_, bool>(0))? {
+            return Ok(None);
+        }
+        insert_memory(&c, m).map(Some)
+    }
+}
+
+fn insert_memory(c: &Connection, m: &Memory) -> Result<Memory> {
+    let created_at = now();
+    let scope = if m.scope == "team" && !m.team.is_empty() { "team" } else { "agent" };
+    let team = if scope == "team" { m.team.as_str() } else { "" };
+    c.execute(
+        "INSERT INTO memories (agent_id, title, content, tags, created_at, type, scope, team, pinned, valid_from, source, source_ref, confidence)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?5, ?10, ?11, ?12)",
+        params![m.agent_id, m.title, m.content, m.tags, created_at, m.kind, scope, team, m.pinned, m.source, m.source_ref, m.confidence],
+    )?;
+    let id = c.last_insert_rowid();
+    Ok(c.query_row(&format!("SELECT {MEM_COLS} FROM memories WHERE id = ?1"), [id], memory_from_row)?)
+}
+
+impl Db {
     /// The agent's own current memories, oldest first by when each was last saved or updated, so an updated memory
     /// counts as new.
     pub fn list_memories(&self, agent_id: &str) -> Result<Vec<Memory>> {

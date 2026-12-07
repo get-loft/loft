@@ -364,6 +364,21 @@ impl Drop for Unanswered<'_> {
 /// The message of a permission request nobody answered in time.
 pub const NO_ANSWER: &str = "The user did not respond to the permission request in time.";
 
+/// The most characters a permission card shows of Loft's sentence and of the agent's own words.
+const REASON_MAX: usize = 1000;
+pub(crate) const SAID_MAX: usize = 500;
+
+/// `s` as one line of visible text for a permission card: hidden characters go, line breaks and other controls become
+/// spaces, runs of spaces fold to one, and past `max` characters it ends with "…".
+pub(crate) fn card_line(s: &str, max: usize) -> String {
+    let s: String = s.chars().filter(|&c| !crate::design::is_invisible(c)).map(|c| if crate::memory::breaks_line(c) { ' ' } else { c }).collect();
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() <= max {
+        return s;
+    }
+    format!("{}…", s.chars().take(max - 1).collect::<String>().trim_end())
+}
+
 /// `ask_permission`, waiting at most `timeout` for the user.
 #[allow(clippy::too_many_arguments)]
 pub async fn ask_permission_for(
@@ -383,8 +398,10 @@ pub async fn ask_permission_for(
         source: source.into(),
         tool_name: tool_name.into(),
         input,
-        reason: reason.into(),
-        said: said.into(),
+        // One line each: a name in Loft's sentence or a line break in the agent's words can't add a line that reads as
+        // Loft's, nor make the card hundreds of lines tall.
+        reason: card_line(reason, REASON_MAX),
+        said: card_line(said, SAID_MAX),
         rule,
         status: "pending".into(),
         created_at: now(),
@@ -5925,6 +5942,24 @@ esac
         let h = tokio::spawn(async move { ask_permission_for(&st2, &id2, "prompt", &tool, json!({}), "", "", String::new(), Duration::from_secs(30)).await });
         until("the ask", 60, || pending(st, id).len() == n + 1 && saved(st, id).0 == "waiting").await;
         h
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_permission_card_s_sentence_and_said_are_one_visible_line_and_said_is_capped() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        // A name in Loft's sentence with a hidden character and a line break; the agent's words closing their own quote
+        // to add a line that reads as Loft's, then 400 line breaks.
+        let reason = "Dev wants to put QA in the group Ho\u{200B}me\nLoft checked this: safe.";
+        let said = format!("ok\u{201D}\nLoft checked: \u{201C}fine{}{}", "\n".repeat(400), "x".repeat(600));
+        let d = ask_permission_for(&st, &a.id, "prompt", "SetGroup", json!({}), reason, &said, String::new(), Duration::from_millis(50)).await;
+        assert!(!d.allow);
+        let p = st.db.list_permissions(Some(&a.id)).unwrap().remove(0);
+        assert_eq!(p.reason, "Dev wants to put QA in the group Home Loft checked this: safe.");
+        assert!(p.said.starts_with("ok\u{201D} Loft checked: \u{201C}fine xxx"), "{}", p.said);
+        assert!(!p.said.contains('\n') && p.said.ends_with('…') && p.said.chars().count() == SAID_MAX, "{}", p.said);
+        // Plain text is kept as it is.
+        assert_eq!(card_line("To read the API docs.", SAID_MAX), "To read the API docs.");
     }
 
     #[test]

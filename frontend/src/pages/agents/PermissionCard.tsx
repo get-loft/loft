@@ -12,7 +12,8 @@ import { ASK_TOOL, answerFor, answersOf, questionsOf, toggle, typeOther, type Pi
 function describeInput(p: PermissionRequest) {
   const i = p.input ?? {};
   if (p.tool_name === ASK_TOOL) return questionsOf(i).map((q) => q.question).join("\n");
-  if (typeof i.command === "string") return i.command;
+  // A Kill's processes are Loft's reading of what it would stop: shown under the command.
+  if (typeof i.command === "string") return p.tool_name === "Kill" && typeof i.processes === "string" ? `${i.command}\n${i.processes}` : i.command;
   if (typeof i.file_path === "string") return i.file_path;
   if (typeof i.url === "string") return i.url;
   const s = JSON.stringify(i);

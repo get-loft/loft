@@ -202,6 +202,11 @@ fn permission_text(tool: &str, input: &Value) -> String {
             let d = s("description");
             if d.is_empty() { format!("$ {}", s("command")) } else { format!("$ {}\n{d}", s("command")) }
         }
+        // The processes a kill would stop, as Loft read them, under the command.
+        "Kill" => {
+            let p = s("processes");
+            if p.is_empty() { format!("$ {}", s("command")) } else { format!("$ {}\n{p}", s("command")) }
+        }
         "Edit" | "Write" | "MultiEdit" | "Read" => s("file_path"),
         "WebFetch" => s("url"),
         crate::agents::ASK_TOOL => question_texts(input).join("\n"),
@@ -1505,6 +1510,21 @@ mod tests {
         }).unwrap();
         let items = collect(&st).unwrap();
         assert_eq!(items.iter().find(|i| i.id == "permission:r1").unwrap().reason, "“To read the API docs.”");
+    }
+
+    #[tokio::test]
+    async fn a_kill_s_processes_show_under_its_command_as_loft_read_them() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        st.db.save_permission(&PermissionRequest {
+            id: "k1".into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: "Kill".into(),
+            input: json!({ "command": "kill 4242", "pids": [4242], "processes": "4242 (Reviewer's: claude --print)" }),
+            reason: "Stops 1 process Dev didn't start and that run outside its workspace.".into(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+        }).unwrap();
+        let items = collect(&st).unwrap();
+        let k = items.iter().find(|i| i.id == "permission:k1").unwrap();
+        assert_eq!(k.text, "$ kill 4242\n4242 (Reviewer's: claude --print)");
+        assert_eq!(k.reason, "Stops 1 process Dev didn't start and that run outside its workspace.");
     }
 
     #[tokio::test]

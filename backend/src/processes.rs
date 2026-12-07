@@ -654,15 +654,16 @@ async fn kill(state: &AppState, a: &Agent, req: KillRequest) -> Output {
         .unwrap_or_default();
     let n = foreign.len();
     let es = if n == 1 { "" } else { "es" };
-    // The processes' command lines are whatever started them, an agent's text among them: in `said`, quoted apart.
     let reason = if inside {
         format!("Stops {n} process{es} {} didn't start and that run outside its workspace.", a.name)
     } else {
         format!("A command outside {}'s runs (PID {caller}) asks to stop {n} process{es}.", a.name)
     };
-    let input = json!({ "command": command, "pids": foreign });
+    // The list is Loft's own reading of the processes, owners included: it shows under the command, never quoted as
+    // the agent's words.
+    let input = json!({ "command": command, "pids": foreign, "processes": list.join(", ") });
     let asked_at = Started::now();
-    let d = crate::agents::ask_permission_for(state, &a.id, "prompt", "Kill", input, &reason, &list.join(", "), rule, ASK_TIMEOUT).await;
+    let d = crate::agents::ask_permission_for(state, &a.id, "prompt", "Kill", input, &reason, "", rule, ASK_TIMEOUT).await;
     if d.allow {
         // The answer may come many minutes later: a process that ended meanwhile may have left its PID to another.
         let before = Started::of(&procs, asked_at);
@@ -1372,7 +1373,7 @@ mod tests {
             until("a permission request", 60, || pending(&st, &a.id).len() == 1).await;
             let req = pending(&st, &a.id).remove(0);
             assert!(req.reason.contains(&format!("A command outside {}'s runs (PID {caller})", a.name)), "{}", req.reason);
-            assert!(req.said.contains(&format!("{pid} ({}'s:", a.name)), "{}", req.said);
+            assert!(req.input["processes"].as_str().unwrap().contains(&format!("{pid} ({}'s:", a.name)), "{}", req.input);
             assert!(server.alive(), "it was stopped before the user answered");
             crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
             let v = asking.await.unwrap();
@@ -1401,8 +1402,9 @@ mod tests {
         let req = pending(&st, &a.id).remove(0);
         assert_eq!(req.tool_name, "Kill");
         assert_eq!(req.input["command"], format!("kill {pid}"));
-        assert!(req.said.contains(&format!("{pid} (not an agent's: /bin/sleep 60)")), "{}", req.said);
-        assert!(!req.reason.contains("/bin/sleep"), "the process list is quoted apart, out of Loft's sentence: {}", req.reason);
+        assert!(req.input["processes"].as_str().unwrap().contains(&format!("{pid} (not an agent's: /bin/sleep 60)")), "{}", req.input);
+        // Loft's reading of the processes shows under the command, never quoted as the agent's words.
+        assert!(!req.reason.contains("/bin/sleep") && req.said.is_empty(), "{} / {}", req.reason, req.said);
         assert!(other.alive(), "it was stopped before the user answered");
         // "Always allow" saves the program, not these processes.
         assert_eq!(req.rule, "Kill(/bin/sleep)");
@@ -1518,7 +1520,7 @@ mod tests {
             assert!(alive(claude) && is_running(&st, &b.id), "{tool} stopped the other agent");
             let req = st.db.list_permissions(Some(&a.id)).unwrap().into_iter().find(|p| p.input["command"].as_str().unwrap().starts_with(tool)).unwrap();
             assert_eq!(req.status, "expired");
-            assert!(req.said.contains(&format!("{claude} (Reviewer's:")), "{}", req.said);
+            assert!(req.input["processes"].as_str().unwrap().contains(&format!("{claude} (Reviewer's:")), "{}", req.input);
         }
         crate::agents::stop(&st, &b.id);
         until("the run to stop", 60, || !is_running(&st, &b.id)).await;
@@ -1554,7 +1556,7 @@ mod tests {
             async move { ask(&st, &id, "kill", &["-CONT", &me.to_string()]).await }
         });
         until("a permission request", 60, || pending(&st, &a.id).len() == 1).await;
-        assert!(pending(&st, &a.id)[0].said.contains(&format!("{me} (Loft:")));
+        assert!(pending(&st, &a.id)[0].input["processes"].as_str().unwrap().contains(&format!("{me} (Loft:")));
         crate::agents::decide(&st, &pending(&st, &a.id)[0].id, "deny", None, None, None).unwrap();
         let v = asking.await.unwrap();
         assert_eq!(v["code"], 1);
@@ -1593,7 +1595,7 @@ mod tests {
         assert!(other.alive());
         let req = &st.db.list_permissions(Some(&a.id)).unwrap()[0];
         assert_eq!((req.input["command"].as_str(), req.status.as_str()), (Some(format!("killall {name}").as_str()), "expired"));
-        assert!(req.said.contains(&format!("{} (not an agent's: ", other.pid())), "{}", req.said);
+        assert!(req.input["processes"].as_str().unwrap().contains(&format!("{} (not an agent's: ", other.pid())), "{}", req.input);
 
         // Nothing by that name: killall's own answer.
         let v = ask(&st, &a.id, "killall", &["ks-no-such-process"]).await;
@@ -1963,7 +1965,7 @@ mod job_tests {
                 until("a permission request", 10, || pending(&st, &a.id).len() == 1).await;
                 let req = pending(&st, &a.id).remove(0);
                 assert_eq!((req.tool_name.as_str(), req.input["command"].as_str()), ("Kill", Some(format!("kill {pid}").as_str())));
-                assert!(req.said.contains(&format!("{pid} (not an agent's: ")) && req.said.contains("PING.EXE"), "{}", req.said);
+                assert!(req.input["processes"].as_str().unwrap().contains(&format!("{pid} (not an agent's: ")) && req.input["processes"].as_str().unwrap().contains("PING.EXE"), "{}", req.input);
                 assert!(alive(other.pid()), "it was stopped before the user answered");
                 crate::agents::decide(&st, &req.id, answer, None, None, None).unwrap();
                 let v = asking.await.unwrap();
@@ -1995,7 +1997,7 @@ mod job_tests {
                 until("a permission request", 10, || pending(&st, &a.id).len() == 1).await;
                 let req = pending(&st, &a.id).remove(0);
                 assert!(req.reason.contains(&format!("A command outside {}'s runs (PID {caller})", a.name)), "{}", req.reason);
-                assert!(req.said.contains(&format!("{pid} ({}'s:", a.name)), "{}", req.said);
+                assert!(req.input["processes"].as_str().unwrap().contains(&format!("{pid} ({}'s:", a.name)), "{}", req.input);
                 crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
                 let v = asking.await.unwrap();
                 assert!(v["code"] == 1 && v["stderr"].as_str().unwrap().contains("doesn't run in one of your runs"), "{v}");

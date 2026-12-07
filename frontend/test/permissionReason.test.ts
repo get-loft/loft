@@ -62,6 +62,16 @@ test("a past Kill or Checkout keeps its command on the compact history card; oth
   unmount();
 });
 
+test("a Kill's processes, Loft's reading of them, show under its command and never as the agent's quoted words", () => {
+  const processes = "4242 (Reviewer's: claude --print), 77 (Loft: loft serve)";
+  const reason = "Stops 2 processes Dev didn't start and that run outside its workspace.";
+  const { div, unmount } = render(h(PermissionCard as any, { req: { ...req, tool_name: "Kill", reason, said: "", input: { command: "kill 4242 77", pids: [4242, 77], processes } } }));
+  assert.equal(div.querySelector("pre")?.textContent, `kill 4242 77\n${processes}`);
+  assert.deepEqual(shown(div, "Stops"), [reason]);
+  assert.equal([...div.querySelectorAll("p")].some((e) => e.textContent?.startsWith("“")), false);
+  unmount();
+});
+
 test("the Needs you card keeps the server's line break between the sentence and the quoted words", () => {
   const text = `${reason}\n“${said}”`;
   const item = {
