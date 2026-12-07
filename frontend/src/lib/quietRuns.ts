@@ -12,7 +12,8 @@ export type Fold<T> = { t: "quiet"; key: number; runs: QuietRun<T>[] };
 /**
  * Folds consecutive quiet runs into one item. `msg` gives an item's (first) message. A quiet run keeps its tool rows,
  * cost line, any other text and the rest; its divider, `HEARTBEAT_OK` reply and the heartbeat notice go. Anything
- * else ends the fold. A run that asked permission or hit an error isn't quiet: it shows as any other run.
+ * else ends the fold, such as a permission card (stored without a run). A run that hit an error isn't quiet: it shows
+ * as any other run.
  */
 export function foldQuiet<T>(items: T[], msg: (it: T) => RunMessage): (T | Fold<T>)[] {
   const quiet = new Set<string>();
@@ -22,7 +23,7 @@ export function foldQuiet<T>(items: T[], msg: (it: T) => RunMessage): (T | Fold<
   }
   for (const it of items) {
     const m = msg(it);
-    if (m.run_id && (m.kind === "permission" || m.kind === "error")) quiet.delete(m.run_id);
+    if (m.run_id && m.kind === "error") quiet.delete(m.run_id);
   }
   if (!quiet.size) return items;
   const out: (T | Fold<T>)[] = [];

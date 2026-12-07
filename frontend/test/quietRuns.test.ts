@@ -78,14 +78,18 @@ test("a quiet run keeps any text other than the HEARTBEAT_OK ack, to show when i
   assert.ok(!runs[0].items.some((x: M) => x.content === "HEARTBEAT_OK"));
 });
 
-test("a run that asked permission or hit an error isn't folded", () => {
-  for (const kind of ["permission", "error"]) {
-    const msgs = run("r1", true);
-    msgs.splice(2, 0, m("r1", kind, "system"));
-    const out = fold([...msgs, ...run("r2", true)]);
-    assert.equal(out.length, msgs.length + 1, kind);
-    assert.deepEqual(shape(out).at(-1), "fold:r2", kind);
-  }
+test("a run that hit an error isn't folded", () => {
+  const msgs = run("r1", true);
+  msgs.splice(2, 0, m("r1", "error", "system"));
+  const out = fold([...msgs, ...run("r2", true)]);
+  assert.equal(out.length, msgs.length + 1);
+  assert.deepEqual(shape(out).at(-1), "fold:r2");
+});
+
+test("a permission card (stored without a run) stays in view and ends the fold", () => {
+  const msgs = run("r1", true);
+  msgs.splice(2, 0, m(null, "permission", "system"));
+  assert.deepEqual(shape(fold(msgs)), ["fold:r1", "permission", "fold:r1"]);
 });
 
 test("a user message sent mid-run splits it into two folds with different keys", () => {
