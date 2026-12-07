@@ -781,6 +781,15 @@ fn a_cd_that_may_not_run_counts_where_it_was_and_where_it_goes() {
         format!("function f\n{{\n  cd {clone}\n}}\ngit reset --hard"),
         format!("{{ cd {clone}; }} & git reset --hard"),
         format!("{{ cd {clone}; }} &\ngit reset --hard"),
+        format!("{{ cd {clone}; }}& git reset --hard"),
+        // bash puts the whole list before a `&` in the background, not only its last command.
+        format!("cd {clone} && npm run dev &\nsleep 5\ngit reset --hard"),
+        format!("cd {clone} && npm run dev > dev.log 2>&1 &\ngit reset --hard"),
+        format!("cd {clone} || exit 1 & git reset --hard"),
+        format!("cd {clone} && make && echo ok & git reset --hard"),
+        format!("{{ cd {clone}; }} && make & git reset --hard"),
+        format!("{{ cd {clone}; }} || true & git reset --hard"),
+        format!("cd {clone} &&\n  make & git reset --hard"),
     ] {
         assert_eq!(asks(&cmd, USER), Some(user.clone()), "should ask: {cmd}");
     }
@@ -792,6 +801,12 @@ fn a_cd_that_may_not_run_counts_where_it_was_and_where_it_goes() {
         format!("cd {clone} && git pull"),
         format!("true &&\ngit log -1\ncd {clone}\ngit reset --hard"),
         format!("[ -d x ] && cd /tmp; cd {clone}; git reset --hard"),
+        // Only what follows the `cd` in its own list is in the background.
+        format!("{{ cd {clone}; }}; make & git reset --hard"),
+        format!("{{ cd {clone}; }}\nmake &\ngit reset --hard"),
+        format!("cd {clone}; make & git reset --hard"),
+        format!("cd {clone} && {{ make & }}; git reset --hard"),
+        format!("cd {clone}; x=$(make &); git reset --hard"),
     ] {
         assert_eq!(asks(&cmd, USER), None, "should run: {cmd}");
     }
@@ -2071,7 +2086,9 @@ fn heredoc_substitutions_answer_quickly_however_many_or_nested() {
     for open in ["$(", "$(a) $(", "$((a;"] {
         assert_eq!(commands(&format!("cat <<EOF\n{}\nEOF", open.repeat(50_000))), vec![TOO_COMPLEX], "{open}");
     }
-    assert!(start.elapsed() < std::time::Duration::from_secs(10), "took {:?}", start.elapsed());
+    // About 1.5 s alone, but up to 16 s seen while other test binaries load the machine: the limit is there to catch a
+    // blow-up that grows with each nesting level, which would take far longer.
+    assert!(start.elapsed() < std::time::Duration::from_secs(60), "took {:?}", start.elapsed());
 }
 
 /// Each real backtick in a heredoc body is found, however the ones around it pair up or nest.
