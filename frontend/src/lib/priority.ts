@@ -2,6 +2,9 @@
 
 export type Priority = "low" | "normal" | "high" | "urgent";
 
+/** A spec or a ticket (labelled `spec` or `ready-for-agent`) has a Priority, mirrored as a GitHub label; other issues keep theirs in Loft. */
+export const hasPriority = (labels: string[]) => labels.some((l) => ["spec", "ready-for-agent"].includes(l.toLowerCase()));
+
 /** The control's choices, highest first. */
 export const PRIORITIES = [
   ["high", "High"],

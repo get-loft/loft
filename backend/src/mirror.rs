@@ -2,8 +2,8 @@
 //! so is every closed one that already has a Loft issue. The shared fields (title, description,
 //! labels, owner, open or closed) are kept in step both ways: GitHub's changes arrive on the poll, and
 //! Loft's edits are written to GitHub right away. When both sides changed, GitHub wins. Done closes
-//! the GitHub issue as completed, cancelled as not planned, and the reverse. The priority is mirrored
-//! as a `priority:high` or `priority:low` label (`tasks::sync_priority`).
+//! the GitHub issue as completed, cancelled as not planned, and the reverse. A spec's or a ticket's
+//! priority is mirrored as a `priority:high` or `priority:low` label (`tasks::sync_priority`).
 //!
 //! Each repo is polled every 2 minutes for what changed since the last read, with `If-None-Match`, so
 //! a quiet repo costs a 304 that doesn't count against the rate limit. A full read of the open issues
@@ -573,7 +573,7 @@ fn apply(state: &AppState, project: &str, repo: &str, i: &Value, report: &mut Re
                 id: uuid::Uuid::new_v4().to_string(),
                 title: if title.is_empty() { format!("#{number}") } else { title },
                 description,
-                priority: crate::tasks::labelled_priority(&labels).into(),
+                priority: if crate::tasks::has_priority_label(&labels) { crate::tasks::labelled_priority(&labels) } else { "normal" }.into(),
                 labels,
                 owner,
                 github: Some(link(repo, i)),
@@ -836,7 +836,8 @@ async fn reconcile(state: &AppState, mut t: Task, what: &str, report: &mut Repor
 }
 
 /// What changed in the shared fields between `before` and `after`, as a GitHub issue PATCH body.
-/// Loft-only fields (agent, status beyond open/closed, due date, notes) are never in it; the priority goes as its label.
+/// Loft-only fields (agent, status beyond open/closed, priority, due date, notes) are never in it; a spec's or a
+/// ticket's priority goes as its label.
 fn patch(before: &Task, after: &Task) -> Value {
     let mut p = json!({});
     if before.title != after.title {
@@ -1506,12 +1507,12 @@ pub(crate) mod tests {
 
         let edit = json!({ "title": "Retry cap at 5", "labels": ["bug", "sync"], "owner": "pedro", "priority": "high", "due_at": "2026-11-01T00:00:00Z", "description": "Body of Retry cap" });
         let Json(v) = crate::tasks::update(State(st.clone()), axum::extract::Path(id.clone()), Json(edit)).await.unwrap();
-        assert_eq!(patches(&fake, repo), [json!({ "title": "Retry cap at 5", "labels": ["bug", "sync", "priority:high"], "assignees": ["pedro"] })], "only the shared fields that changed, and the priority as its label");
+        assert_eq!(patches(&fake, repo), [json!({ "title": "Retry cap at 5", "labels": ["bug", "sync"], "assignees": ["pedro"] })], "only the shared fields that changed");
         assert_eq!(v["github"]["updated_at"], "2026-10-04T00:00:00Z", "Loft remembers GitHub's answer, so its own write isn't a change");
 
         // Loft-only fields alone send nothing.
         let a = crate::tasks::tests::agent(&st, "Builder");
-        let _ = crate::tasks::update(State(st.clone()), axum::extract::Path(id.clone()), Json(json!({ "agent_id": a.id, "due_at": null }))).await.unwrap();
+        let _ = crate::tasks::update(State(st.clone()), axum::extract::Path(id.clone()), Json(json!({ "priority": "low", "agent_id": a.id, "due_at": null }))).await.unwrap();
         crate::tasks::mcp_call(&st, &a, "update_issue", &json!({ "id": id, "status": "in_progress", "note": "halfway" }), |k: &str| Err(k.to_string())).unwrap().unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(patches(&fake, repo).len(), 1);
@@ -1528,16 +1529,20 @@ pub(crate) mod tests {
         let repo = "octo/wt-prio";
         let at = "2026-10-02T00:00:00Z";
         let id = one_mirrored(&st, &fake, "wt-prio", repo, at).await;
+        // A ticket: labelled `ready-for-agent`.
+        let mut t = st.db.get_task(&id).unwrap().unwrap();
+        t.labels = vec!["bug".into(), "ready-for-agent".into()];
+        st.db.save_task(&t).unwrap();
         fake.route("GET", "/repos/octo/wt-prio/issues/1", 200, gh(repo, 1, "Retry cap", "open", at));
         fake.route("PATCH", "/repos/octo/wt-prio/issues/1", 200, gh(repo, 1, "Retry cap", "open", at));
         let set = |p: &str| crate::tasks::update(State(st.clone()), axum::extract::Path(id.clone()), Json(json!({ "priority": p })));
 
         // Set in Loft: the label follows on GitHub, and normal has none.
         let Json(v) = set("high").await.unwrap();
-        assert_eq!((&v["priority"], &v["labels"]), (&json!("high"), &json!(["bug", "priority:high"])));
+        assert_eq!((&v["priority"], &v["labels"]), (&json!("high"), &json!(["bug", "ready-for-agent", "priority:high"])));
         let _ = set("low").await.unwrap();
         let _ = set("normal").await.unwrap();
-        assert_eq!(patches(&fake, repo), [json!({ "labels": ["bug", "priority:high"] }), json!({ "labels": ["bug", "priority:low"] }), json!({ "labels": ["bug"] })]);
+        assert_eq!(patches(&fake, repo), [json!({ "labels": ["bug", "ready-for-agent", "priority:high"] }), json!({ "labels": ["bug", "ready-for-agent", "priority:low"] }), json!({ "labels": ["bug", "ready-for-agent"] })]);
 
         // Labelled on GitHub: the priority follows on the next poll.
         let poll = |updated: &str, labels: &[&str], title: &str| {
@@ -1548,31 +1553,35 @@ pub(crate) mod tests {
             sync_project(&st, "wt-prio", true)
         };
         let priority = || st.db.get_task(&id).unwrap().unwrap().priority;
-        poll("2026-10-05T00:00:00Z", &["bug", "Priority:Low"], "Retry cap").await.unwrap();
+        poll("2026-10-05T00:00:00Z", &["bug", "ready-for-agent", "Priority:Low"], "Retry cap").await.unwrap();
         assert_eq!(priority(), "low");
         // Urgent in Loft is `priority:high` on GitHub, and stays urgent while GitHub changes something else.
         let _ = set("urgent").await.unwrap();
-        poll("2026-10-06T00:00:00Z", &["bug", "priority:high"], "Retry cap at 5").await.unwrap();
+        poll("2026-10-06T00:00:00Z", &["bug", "ready-for-agent", "priority:high"], "Retry cap at 5").await.unwrap();
         assert_eq!(priority(), "urgent");
         // The label taken off on GitHub: normal again.
-        poll("2026-10-07T00:00:00Z", &["bug"], "Retry cap at 5").await.unwrap();
+        poll("2026-10-07T00:00:00Z", &["bug", "ready-for-agent"], "Retry cap at 5").await.unwrap();
+        assert_eq!(priority(), "normal");
+        // No longer a ticket: a priority label on GitHub leaves its priority alone.
+        poll("2026-10-08T00:00:00Z", &["bug", "priority:low"], "Retry cap at 5").await.unwrap();
         assert_eq!(priority(), "normal");
     }
 
     #[tokio::test]
-    async fn an_issue_first_read_from_github_takes_its_priority_from_its_label() {
+    async fn a_spec_or_ticket_first_read_from_github_takes_its_priority_from_its_label() {
         let st = state();
         let fake = own_fake(&st);
         let repo = "octo/mir-prio";
         project(&st, "mir-prio", Some("https://github.com/octo/mir-prio"));
         let at = "2026-10-02T00:00:00Z";
-        let (mut high, mut low) = (gh(repo, 1, "First", "open", at), gh(repo, 2, "Last", "open", at));
-        high["labels"] = json!([{ "name": "priority:high" }]);
-        low["labels"] = json!([{ "name": "priority:low" }]);
-        fake.route("GET", "/repos/octo/mir-prio/issues", 200, json!([high, low, gh(repo, 3, "Plain", "open", at)]));
+        let (mut high, mut low, mut plain) = (gh(repo, 1, "First", "open", at), gh(repo, 2, "Last", "open", at), gh(repo, 4, "Not a ticket", "open", at));
+        high["labels"] = json!([{ "name": "spec" }, { "name": "priority:high" }]);
+        low["labels"] = json!([{ "name": "ready-for-agent" }, { "name": "priority:low" }]);
+        plain["labels"] = json!([{ "name": "priority:high" }]);
+        fake.route("GET", "/repos/octo/mir-prio/issues", 200, json!([high, low, gh(repo, 3, "Plain", "open", at), plain]));
         sync_project(&st, "mir-prio", true).await.unwrap();
         let p: Vec<Value> = mirrored(&st, repo).iter().map(|t| t["priority"].clone()).collect();
-        assert_eq!(p, [json!("high"), json!("low"), json!("normal")]);
+        assert_eq!(p, [json!("high"), json!("low"), json!("normal"), json!("normal")], "only a spec or a ticket takes its label's priority");
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@ import { JSDOM } from "jsdom";
 import { createServer, type ViteDevServer } from "vite";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { priorityChip, priorityLabelLine } from "../src/lib/priority.ts";
+import { hasPriority, priorityChip, priorityLabelLine } from "../src/lib/priority.ts";
 import { ticketsOf } from "../src/lib/specViews.ts";
 
 const dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true });
@@ -98,6 +98,13 @@ test("a priority changed elsewhere shows; without GitHub there's no label line",
   assert.equal(host.querySelector(".font-mono"), null);
   rerender({ value: "low", github: false, save: saver().save });
   assert.deepEqual(pressed(host), ["Low"]);
+});
+
+test("only a spec or a ticket has a Priority: the labels the backend mirrors it for", () => {
+  assert.equal(hasPriority(["spec"]), true);
+  assert.equal(hasPriority(["Ready-For-Agent", "ui"]), true);
+  assert.equal(hasPriority(["bug"]), false);
+  assert.equal(hasPriority([]), false);
 });
 
 test("the label line names the GitHub label, none for Normal", () => {

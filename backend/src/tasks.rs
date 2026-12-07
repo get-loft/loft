@@ -43,9 +43,18 @@ pub(crate) fn labelled_priority(labels: &[String]) -> &'static str {
     }
 }
 
-/// Keeps a mirrored issue's priority and its GitHub label in step, from `before` to `t`: a new priority
-/// rewrites the label, and a label changed on its own (on GitHub, or among the labels) sets the priority.
+/// A spec or a ticket (labelled `spec` or `ready-for-agent`): its priority is mirrored as a GitHub label.
+/// Other issues keep theirs in Loft.
+pub(crate) fn has_priority_label(labels: &[String]) -> bool {
+    labels.iter().any(|l| l.eq_ignore_ascii_case("spec") || l.eq_ignore_ascii_case("ready-for-agent"))
+}
+
+/// Keeps a mirrored spec's or ticket's priority and its GitHub label in step, from `before` to `t`: a new
+/// priority rewrites the label, and a label changed on its own (on GitHub, or among the labels) sets the priority.
 pub(crate) fn sync_priority(before: &Task, t: &mut Task) {
+    if !has_priority_label(&t.labels) {
+        return;
+    }
     if t.priority != before.priority {
         t.labels.retain(|l| !l.to_ascii_lowercase().starts_with("priority:"));
         t.labels.extend(priority_label(&t.priority).map(String::from));

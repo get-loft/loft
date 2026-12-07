@@ -25,8 +25,9 @@ import { ErrorLine } from "../components/Callout";
 import { errorText, useAction } from "../lib/useAction";
 import { TaskStatus } from "../components/TaskStatus";
 import { taskStatus, toneText } from "../lib/taskStatus";
-import { boardIssues, isSpecTicket, NEEDS_YOU, parseBoard, standaloneOnStages, withOpen, type DeliverySummary } from "../lib/specViews";
+import { boardIssues, NEEDS_YOU, parseBoard, standaloneOnStages, withOpen, type DeliverySummary } from "../lib/specViews";
 import { PriorityControl } from "../components/PriorityControl";
+import { hasPriority } from "../lib/priority";
 import { agentInGroup, groupAgents, groupProjects, inGroup, projectsOf, teamOf } from "../lib/team";
 import { OpenIssue, useIssueClick } from "../lib/openIssue";
 
@@ -276,7 +277,7 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
   const blocking = tasks.filter((x) => x.depends_on.includes(t.id));
   const parentClick = useIssueClick(parent?.id ?? "");
   // A spec or a ticket has a Priority (the Delivery builds by it); other issues keep theirs in the facts.
-  const prioritised = isSpec(t) || isSpecTicket(t, deliveries) || isStandaloneTicket(t);
+  const prioritised = hasPriority(t.labels);
 
   return (
     <div className="mx-auto max-w-[820px] space-y-6 px-6 py-6">
@@ -357,7 +358,7 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
       {isStandaloneTicket(t) && <DeliveryCard key={t.id} task={t} agentById={agentById} />}
       {t.state === "open" && !t.agent_id && !isSpec(t) && !isStandaloneTicket(t) && agents.length > 0 && <HandOffCard key={t.id} task={t} agents={agents} />}
       {t.state === "open" && !t.github && <PublishCard task={t} repo={repos[t.project]} onEdit={() => setEditAsked((n) => n + 1)} />}
-      {t.github && <OwnedBy task={t} agent={agent} deps={deps} />}
+      {t.github && <OwnedBy task={t} agent={agent} deps={deps} prioritised={prioritised} />}
 
       {agent && (
         <Link to={`/agents/${agent.id}`} className="panel flex items-center gap-3 p-3 transition-colors hover:bg-white/[0.03]">
@@ -472,8 +473,9 @@ function Fact({ label, children }: { label: string; children: React.ReactNode })
   );
 }
 
-/** A mirrored issue's fields, split by who owns them: GitHub (edits go there) and Loft (never sent). */
-function OwnedBy({ task: t, agent, deps }: { task: Task; agent?: Agent; deps: Task[] }) {
+/** A mirrored issue's fields, split by who owns them: GitHub (edits go there) and Loft (never sent). A spec's or a ticket's
+ *  priority (`prioritised`) has its own control and is a GitHub label, so it isn't listed here. */
+function OwnedBy({ task: t, agent, deps, prioritised }: { task: Task; agent?: Agent; deps: Task[]; prioritised: boolean }) {
   const g = t.github!;
   const open = deps.filter((d) => d.state === "open").length;
   return (
@@ -490,9 +492,9 @@ function OwnedBy({ task: t, agent, deps }: { task: Task; agent?: Agent; deps: Ta
         <div className="eyebrow mb-2">In Loft</div>
         <Fact label="Status"><TaskStatus status={t.status} /></Fact>
         <Fact label="Agent">{agent ? <><Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={18} /> {agent.name}</> : <span className="text-fg-3">nobody yet</span>}</Fact>
-        <Fact label="Priority">{t.priority}</Fact>
+        {!prioritised && <Fact label="Priority">{t.priority}</Fact>}
         <Fact label="When done">closes #{g.number} on GitHub</Fact>
-        <div className="mt-2 font-mono text-[10.5px] text-fg-3">Who works on it, its progress and notes stay in Loft. Its priority is a label on GitHub too.</div>
+        <div className="mt-2 font-mono text-[10.5px] text-fg-3">{prioritised ? "Who works on it, its progress and notes stay in Loft. Its priority is a label on GitHub too." : "Who works on it, its progress, priority and notes stay in Loft."}</div>
       </section>
     </div>
   );
