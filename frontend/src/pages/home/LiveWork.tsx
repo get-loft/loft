@@ -172,7 +172,13 @@ function DeliveryRow({ d: from, agentById, now }: { d: LiveDelivery; agentById: 
                 {s.ticket !== null ? (
                   <>
                     <span className="shrink-0"><span className="text-fg-3">on </span><span className="text-fg-2">#{s.ticket}</span></span>
-                    {s.title && <span className="-ml-1.5 min-w-0 shrink-[1000] truncate text-fg-2" title={stepText(s)}>{s.title}</span>}
+                    {/* The title only takes the room left over, so the step shrinks only once the title is down to
+                        "x…"; it never goes narrower than that, and a title as short as that never shrinks. */}
+                    {s.title && (
+                      <span className={cx("-ml-1.5 truncate text-fg-2", s.title.length > 3 ? "min-w-[2.5em] max-w-fit grow basis-0" : "shrink-0")} title={stepText(s)}>
+                        {s.title}
+                      </span>
+                    )}
                     {s.step && <span className="-ml-1.5 min-w-0 truncate text-fg-2" title={stepText(s)}>· {s.step}</span>}
                   </>
                 ) : (
