@@ -210,8 +210,15 @@ fn permission_text(tool: &str, input: &Value) -> String {
 }
 
 /// A permission item's reason: Loft's sentence, and the agent's own words quoted on the line under it.
+/// A `request_permission` reason is all the agent's words, so it's quoted too, as on the web card.
 fn permission_reason(p: &PermissionRequest) -> String {
-    let reason = if p.reason.trim().is_empty() { "Waiting for your approval." } else { &p.reason };
+    let reason = if p.reason.trim().is_empty() {
+        "Waiting for your approval.".to_string()
+    } else if p.source == "request" {
+        format!("“{}”", p.reason.trim())
+    } else {
+        p.reason.clone()
+    };
     if p.said.trim().is_empty() { reason.to_string() } else { format!("{reason}\n“{}”", p.said.trim()) }
 }
 
@@ -1490,6 +1497,14 @@ mod tests {
         let reason = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap().reason.clone();
         assert_eq!(reason("g1"), "Dev wants to put QA in the group Home.\n“QA joins the Home team.”");
         assert_eq!(reason("g2"), "Dev wants to put QA in the group Home.");
+
+        // A request_permission reason is the agent's own words: quoted, as on the web card.
+        st.db.save_permission(&PermissionRequest {
+            id: "r1".into(), agent_id: dev.id.clone(), source: "request".into(), tool_name: "WebFetch".into(), input: json!({}),
+            reason: " To read the API docs. ".into(), said: String::new(), rule: "WebFetch".into(), status: "pending".into(), created_at: now(),
+        }).unwrap();
+        let items = collect(&st).unwrap();
+        assert_eq!(items.iter().find(|i| i.id == "permission:r1").unwrap().reason, "“To read the API docs.”");
     }
 
     #[tokio::test]

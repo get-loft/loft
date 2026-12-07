@@ -562,14 +562,15 @@ pub fn waits_for_member(org: bool, a: &Agent, tool: &str) -> bool {
 /// mode: Err with why when they decline or don't answer.
 pub async fn member_approves(state: &AppState, a: &Agent, tool: &str, args: &Value) -> Result<(), String> {
     let s = |k: &str| args[k].as_str().unwrap_or("").trim().to_string();
-    let reason = match tool {
-        "hand_off" => format!("{} wants to hand a job to its copy in {}'s Loft: {}", a.name, s("member"), s("text")),
-        "remember" => format!("{} wants to save a memory every member's copy reads: {}", a.name, s("title")),
-        "update" => format!("{} wants to change a memory every member's copy reads: {}", a.name, s("title")),
-        _ => format!("{} wants to delete a memory every member's copy reads.", a.name),
+    // Loft's sentence, and the agent's own words (the job, the memory's title) apart in `said`, quoted on the card.
+    let (reason, said) = match tool {
+        "hand_off" => (format!("{} wants to hand a job to its copy in a colleague's Loft.", a.name), s("text")),
+        "remember" => (format!("{} wants to save a memory every member's copy reads.", a.name), s("title")),
+        "update" => (format!("{} wants to change a memory every member's copy reads.", a.name), s("title")),
+        _ => (format!("{} wants to delete a memory every member's copy reads.", a.name), String::new()),
     };
-    let reason: String = reason.chars().take(600).collect();
-    let d = crate::agents::ask_permission_for(state, &a.id, "prompt", &format!("mcp__loft__{tool}"), args.clone(), &reason, "", String::new(), APPROVAL_TIMEOUT).await;
+    let said: String = said.chars().take(600).collect();
+    let d = crate::agents::ask_permission_for(state, &a.id, "prompt", &format!("mcp__loft__{tool}"), args.clone(), &reason, &said, String::new(), APPROVAL_TIMEOUT).await;
     if d.allow { Ok(()) } else { Err(format!("Not done: {}", d.message.unwrap_or_else(|| "the member didn't approve it.".into()))) }
 }
 
@@ -942,7 +943,10 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             let asked = asked.expect("the member is asked");
-            assert!(asked.reason.contains("check the deploy") && asked.tool_name == "mcp__loft__hand_off", "{:?}", asked.reason);
+            assert_eq!(asked.tool_name, "mcp__loft__hand_off");
+            // The agent's words go in `said`, never in Loft's sentence.
+            assert_eq!(asked.reason, "Ops wants to hand a job to its copy in a colleague's Loft.");
+            assert_eq!(asked.said, "check the deploy");
             if let Some(d) = answer {
                 crate::agents::decide(&st, &asked.id, d, None, None, None).unwrap();
             }

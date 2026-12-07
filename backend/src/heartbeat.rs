@@ -197,8 +197,9 @@ struct Refused {
     message: String,
 }
 
-/// Asks the user to allow a new probe or watch command, showing it exactly. `Err` says why it won't run.
-async fn approve(state: &AppState, me: &Agent, command: &str, what: &str) -> Result<(), Refused> {
+/// Asks the user to allow a new probe or watch command, showing it exactly. `what` is Loft's label for it, `said` the
+/// agent's own words (the probe's name and why, the watch's reason), quoted apart. `Err` says why it won't run.
+async fn approve(state: &AppState, me: &Agent, command: &str, what: &str, said: &str) -> Result<(), Refused> {
     let n = command.chars().count();
     if n > MAX_COMMAND {
         let message = format!("Not added, and the command didn't run: it's {n} characters, and the user's approval card shows at most {MAX_COMMAND} in full. Shorten it.");
@@ -225,7 +226,7 @@ async fn approve(state: &AppState, me: &Agent, command: &str, what: &str) -> Res
     }
     let input = json!({ "command": command, "description": what });
     let reason = format!("{} wants Loft to run this command in its workspace, as its {what}", me.name);
-    let d = agents::ask_permission_for(state, &me.id, "prompt", PROBE_TOOL, input, &reason, "", String::new(), ASK_TIMEOUT).await;
+    let d = agents::ask_permission_for(state, &me.id, "prompt", PROBE_TOOL, input, &reason, said, String::new(), ASK_TIMEOUT).await;
     if d.allow {
         return Ok(());
     }
@@ -245,16 +246,16 @@ fn off_why(refused: &Option<String>) -> String {
 /// command, once at a time. Allowed, it runs from then on; denied or unanswered, it's turned off, and turning it back
 /// on asks again.
 fn ask_unapproved(state: &AppState, a: &Agent) {
-    let probes = a.heartbeat.probes.iter().filter(|p| p.enabled && !p.approved).map(|p| (p.id.clone(), p.command.clone(), format!("heartbeat probe \"{}\", at every heartbeat check: {}", p.name, p.why)));
-    let watches = a.wakes.iter().filter(|w| w.enabled && !w.approved).filter_map(|w| Some((w.id.clone(), w.watch.clone()?, format!("watch, every {} until its wake: {}", fmt_minutes(MIN_WAKE), w.reason))));
-    for (id, command, what) in probes.chain(watches).collect::<Vec<_>>() {
+    let probes = a.heartbeat.probes.iter().filter(|p| p.enabled && !p.approved).map(|p| (p.id.clone(), p.command.clone(), PROBE_WHAT.to_string(), probe_said(&p.name, &p.why)));
+    let watches = a.wakes.iter().filter(|w| w.enabled && !w.approved).filter_map(|w| Some((w.id.clone(), w.watch.clone()?, watch_what(), w.reason.clone())));
+    for (id, command, what, said) in probes.chain(watches).collect::<Vec<_>>() {
         let key = format!("approve:{id}");
         if !state.rt.lock().unwrap().probing.insert(key.clone()) {
             continue;
         }
         let (state, a) = (state.clone(), a.clone());
         tokio::spawn(async move {
-            let refused = approve(&state, &a, &command, &format!("{what} (set before Loft asked about each command)")).await.err().map(|r| r.kept.to_string());
+            let refused = approve(&state, &a, &command, &format!("{what} (set before Loft asked about each command)"), &said).await.err().map(|r| r.kept.to_string());
             let allowed = refused.is_none();
             // Only the command that was shown: one changed meanwhile is asked about again.
             if let Ok(Some(a)) = state.db.update_agent(&a.id, |a| {
@@ -761,7 +762,7 @@ async fn schedule_wake(state: &AppState, me: &Agent, args: &Value) -> Result<Str
         return Err(format!("A wake like this is off: {what} was {}. Don't set it again; ask them if you think it's needed.", off_why(&off.refused)));
     }
     if let Some(c) = &watch {
-        approve(state, me, c, &format!("watch, every {} until its wake: {reason}", fmt_minutes(MIN_WAKE))).await.map_err(|r| r.message)?;
+        approve(state, me, c, &watch_what(), &reason).await.map_err(|r| r.message)?;
     }
     let mut w = Wake { id: format!("w{}", &uuid::Uuid::new_v4().simple().to_string()[..6]), at: at.to_rfc3339(), reason, created_at: now.to_rfc3339(), enabled: true, watch: watch.clone(), approved: true, refused: None, watch_fingerprint: None, watch_output: None, watch_checked_at: None };
     let mut extra = String::new();
@@ -802,6 +803,18 @@ async fn schedule_wake(state: &AppState, me: &Agent, args: &Value) -> Result<Str
     }
 }
 
+/// Loft's label for a probe or a watch on its approval card; the agent's words for it go apart (see [`approve`]).
+const PROBE_WHAT: &str = "heartbeat probe, at every heartbeat check";
+
+fn watch_what() -> String {
+    format!("watch, every {} until its wake", fmt_minutes(MIN_WAKE))
+}
+
+/// A probe's name and why, as the agent gave them.
+fn probe_said(name: &str, why: &str) -> String {
+    if why.is_empty() { name.to_string() } else { format!("{name}: {why}") }
+}
+
 /// Why the agent can't add a probe of `command`: it has it already, the user turned it off, or it's at the limit.
 fn probe_refused(a: &Agent, command: &str) -> Result<(), String> {
     if let Some(p) = a.heartbeat.probes.iter().find(|p| p.command == command) {
@@ -825,7 +838,7 @@ async fn add_probe(state: &AppState, me: &Agent, args: &Value) -> Result<String,
         return Err("name and command are required".into());
     }
     probe_refused(me, &command)?;
-    approve(state, me, &command, &format!("heartbeat probe \"{name}\", at every heartbeat check: {why}")).await.map_err(|r| r.message)?;
+    approve(state, me, &command, PROBE_WHAT, &probe_said(&name, &why)).await.map_err(|r| r.message)?;
     // Its first run, now: the baseline, and a check that it works.
     let (fp, output, code, error) = run_command(&probe_dir(state, me), &command).await;
     if let Some(e) = error {
@@ -1037,7 +1050,10 @@ mod tests {
         r.unwrap();
         assert_eq!(asked.len(), 1, "asked once, before it ran");
         assert_eq!((asked[0].tool_name.as_str(), asked[0].input["command"].as_str()), (PROBE_TOOL, Some("touch probe-ran")));
-        assert!(asked[0].reason.contains("see it ran"), "{}", asked[0].reason);
+        // The probe's name and why are the agent's words: in `said`, never in Loft's sentence or its description.
+        assert_eq!(asked[0].said, "Touch: see it ran");
+        assert!(!asked[0].reason.contains("Touch") && !asked[0].reason.contains("see it ran"), "{}", asked[0].reason);
+        assert_eq!(asked[0].input["description"], PROBE_WHAT);
         assert_eq!(st.db.get_permission(&asked[0].id).unwrap().unwrap().status, "allowed_once");
         assert!(workspace(&st, &a.id).join("probe-ran").exists());
         assert!(st.db.get_agent(&a.id).unwrap().unwrap().allowed_tools.is_empty());
@@ -1046,6 +1062,8 @@ mod tests {
         r.unwrap();
         assert_eq!(asked.len(), 1);
         assert_eq!((asked[0].tool_name.as_str(), asked[0].input["command"].as_str()), (PROBE_TOOL, Some("touch watch-ran")));
+        assert_eq!(asked[0].said, "look at CI");
+        assert!(!asked[0].reason.contains("look at CI"), "{}", asked[0].reason);
         assert!(workspace(&st, &a.id).join("watch-ran").exists());
         // A wake that watches nothing runs nothing, so it isn't asked about.
         let (r, asked) = call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 30, "reason": "later" }), answering(&st, None)).await;

@@ -195,7 +195,8 @@ pub async fn handle(
     if let Some(u) = req.unwatched
         && let Ok(Some(a)) = state.db.get_agent(&agent_id)
     {
-        let reason = format!("{} runs {}, which can stop any process, and Loft can't tell whose: {}", a.name, u.program, u.command);
+        // The command shows in its own box (the input), so the sentence leaves it out.
+        let reason = format!("{} runs {}, which can stop any process, and Loft can't tell whose.", a.name, u.program);
         let input = json!({ "command": u.command });
         // A Kill with no rule: Allow once or Deny.
         let d = crate::agents::ask_permission_for(&state, &a.id, "prompt", "Kill", input, &reason, "", String::new(), deadline.saturating_duration_since(tokio::time::Instant::now())).await;
@@ -220,14 +221,15 @@ pub async fn handle(
             continue;
         }
         let folder = at.display().to_string();
-        let reason = if let Some(cd) = change.command.strip_prefix(TOO_COMPLEX).and_then(|c| c.strip_prefix(": ")) {
-            format!("{} runs a command from {folder} after `{cd}`, and Loft can't tell where that goes: what follows may change any of your checkouts", a.name)
+        // The command shows in its own box (the input), so the sentence leaves it out.
+        let reason = if change.command.strip_prefix(TOO_COMPLEX).is_some_and(|c| c.starts_with(": ")) {
+            format!("{} runs a command from {folder} after a cd Loft can't follow: what follows may change any of your checkouts", a.name)
         } else if unchecked {
             format!("{} runs a command too complex for Loft to check, from {folder}: it may stop other processes or change your checkouts", a.name)
         } else if above {
-            format!("{} wants to run a command somewhere in {folder}, which holds your projects, and Loft can't tell which checkout it changes: {}", a.name, change.command)
+            format!("{} wants to run a command somewhere in {folder}, which holds your projects, and Loft can't tell which checkout it changes.", a.name)
         } else {
-            format!("{} wants to change your checkout at {folder}, not its own clone: {}", a.name, change.command)
+            format!("{} wants to change your checkout at {folder}, not its own clone.", a.name)
         };
         let input = json!({ "command": change.command, "folder": folder });
         let wait = deadline.saturating_duration_since(tokio::time::Instant::now());

@@ -1866,7 +1866,9 @@ async fn loft_asks_the_user_about_a_change_under_the_projects_folder() {
     let req = pending().remove(0);
     assert_eq!(req.tool_name, "Checkout");
     assert_eq!(req.input["folder"], user.display().to_string());
-    assert!(req.reason.contains("git checkout --detach 3ddf495c"), "{}", req.reason);
+    // The command shows in its own box: Loft's sentence leaves it out, and it isn't repeated in `said`.
+    assert_eq!(req.input["command"], "git checkout --detach 3ddf495c");
+    assert!(!req.reason.contains("git checkout") && req.said.is_empty(), "{} / {}", req.reason, req.said);
     crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
     let v = asking.await.unwrap();
     assert_eq!(v["allow"], false);
@@ -1893,7 +1895,7 @@ async fn loft_asks_the_user_about_a_change_under_the_projects_folder() {
 }
 
 /// A folder that holds the projects folder (`cd ~/$X`, `cd /Users/*/dev/loft` land somewhere in it) asks, like a `cd`
-/// Loft can't place, and the prompt for that one names the `cd`.
+/// Loft can't place, and the prompt for that one shows the `cd` in its command box, out of Loft's sentence.
 #[tokio::test(flavor = "multi_thread")]
 async fn loft_asks_about_a_folder_above_the_projects_folder_and_names_a_cd_it_cant_place() {
     use axum::extract::{Path as P, State};
@@ -1904,15 +1906,17 @@ async fn loft_asks_about_a_folder_above_the_projects_folder_and_names_a_cd_it_ca
     let clone = st.cfg.storage_dir.join("x/loft");
     for (folder, command, says) in [
         (projects.parent().unwrap().to_path_buf(), "git reset --hard".to_string(), "which holds your projects"),
-        (clone, format!("{TOO_COMPLEX}: cd $X"), "after `cd $X`"),
+        (clone, format!("{TOO_COMPLEX}: cd $X"), "after a cd Loft can't follow"),
     ] {
         let (state, id) = (st.clone(), a.id.clone());
-        let req = GuardRequest { changes: vec![Change { folder, command }], unwatched: None };
+        let req = GuardRequest { changes: vec![Change { folder, command: command.clone() }], unwatched: None };
         let asking = tokio::spawn(async move { handle(State(state), P(id), axum::Json(req)).await.0 });
         crate::agents::tests::until("a permission request", 10, || pending().len() == 1 || asking.is_finished()).await;
         assert!(!asking.is_finished(), "should ask: {says}");
         let req = pending().remove(0);
         assert!(req.reason.contains(says), "{}", req.reason);
+        assert_eq!(req.input["command"], command.as_str());
+        assert!(!req.reason.contains("$X") && !req.reason.contains("reset") && req.said.is_empty(), "{}", req.reason);
         crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
         assert_eq!(asking.await.unwrap()["allow"], false);
     }
@@ -1949,6 +1953,7 @@ async fn loft_asks_the_user_before_powershell_wmic_or_tskill_runs() {
     assert_eq!((req.tool_name.as_str(), req.rule.as_str()), ("Kill", ""));
     assert_eq!(req.input["command"], "powershell -c 'Stop-Process -Id 1'");
     assert!(req.reason.contains("runs powershell, which can stop any process"), "{}", req.reason);
+    assert!(!req.reason.contains("Stop-Process") && req.said.is_empty(), "the command is in its box only: {}", req.reason);
     assert!(crate::agents::decide(&st, &req.id, "allow_always", None, None, None).is_err());
     crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
     let v = asking.await.unwrap();
