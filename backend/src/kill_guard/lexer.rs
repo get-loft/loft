@@ -245,6 +245,8 @@ pub(super) struct Frame {
     pub(super) foreach: bool,
     /// Its commands may not run: an `if`, a loop, a `case`, or a `{` group that may not (after `&&`, a function's body).
     pub(super) maybe: bool,
+    /// A `{` group: the command it begins, the first of those in it.
+    pub(super) group: Option<usize>,
 }
 
 #[derive(Default)]
@@ -292,6 +294,8 @@ pub(super) struct Level {
     pub(super) quoted: bool,
     /// A group (or `if`, loop) just closed: a zsh `always` may follow it.
     pub(super) closed: bool,
+    /// The first command of the `{` group that just closed: a `&` after it runs them all in the background.
+    pub(super) closed_group: Option<usize>,
     /// A `case` was opened and its `in` (or zsh's `{`) hasn't come.
     pub(super) case_pending: bool,
     /// The command the last `(` ended: `()` right after it makes it a function's name.
@@ -302,7 +306,7 @@ pub(super) struct Level {
 
 impl Level {
     pub(super) fn new() -> Self {
-        Level { cur: None, word: String::new(), in_word: false, live: false, redirect: None, frames: vec![Frame::default()], heredocs: vec![], quoted: false, closed: false, paren_cmd: None, case_pending: false, chained: false }
+        Level { cur: None, word: String::new(), in_word: false, live: false, redirect: None, frames: vec![Frame::default()], heredocs: vec![], quoted: false, closed: false, closed_group: None, paren_cmd: None, case_pending: false, chained: false }
     }
 
     pub(super) fn frame(&mut self) -> &mut Frame {
@@ -358,7 +362,7 @@ impl Level {
                 "{" => {
                     let cmd = &mut p.cmds[id];
                     cmd.maybe |= cmd.words.iter().zip(&cmd.quoted).any(|(w, q)| w == "function" && !q);
-                    self.frames.push(Frame { maybe: cmd.maybe, ..Default::default() });
+                    self.frames.push(Frame { maybe: cmd.maybe, group: Some(id), ..Default::default() });
                 }
                 "while" | "until" | "if" | "for" | "select" | "repeat" => self.frames.push(Frame { maybe: true, ..Default::default() }),
                 "foreach" => self.frames.push(Frame { foreach: true, maybe: true, ..Default::default() }),
@@ -392,7 +396,9 @@ impl Level {
 
     /// Closes the compound command open.
     pub(super) fn pop(&mut self) {
-        self.closed = self.frames.pop().is_some();
+        let f = self.frames.pop();
+        self.closed = f.is_some();
+        self.closed_group = f.and_then(|f| f.group);
     }
 
     /// Ends the command being lexed: it takes its place in each open pipeline.
@@ -669,8 +675,16 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                 // `&&` goes on with the list, `&` ends it and runs the command before it in the background.
                 if next == Some('&') {
                     i += 1;
-                } else if let Some(id) = l.cur {
-                    p.cmds[id].maybe = true;
+                } else {
+                    if let Some(id) = l.cur {
+                        p.cmds[id].maybe = true;
+                    }
+                    // `{ cd x; } &`: the group's commands too.
+                    if let Some(from) = l.closed_group.filter(|_| l.closed) {
+                        for c in &mut p.cmds[from..] {
+                            c.maybe = true;
+                        }
+                    }
                 }
                 l.separate(p);
                 l.chained = next == Some('&');
@@ -687,10 +701,17 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                 l.pipe(p);
             }
             '\n' => {
+                // `function f` + newline: the `{` on the next line is its body, which runs only when it is called.
+                l.end_word(p);
+                let body_next = l.cur.is_some_and(|id| {
+                    let c = &p.cmds[id];
+                    c.words.iter().zip(&c.quoted).any(|(w, q)| w == "function" && !q) && command_position(&c.words, &c.quoted)
+                });
                 // `case x` + newline + `in` goes on.
                 let case_pending = l.case_pending;
                 l.separate(p);
                 l.case_pending = case_pending;
+                l.chained |= body_next;
                 i = read_heredocs(p, c, i, &mut l.heredocs);
             }
             '<' | '>' => {

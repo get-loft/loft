@@ -52,6 +52,9 @@ pub(super) struct Dirs {
     pub(super) cleared: Option<(Option<Blind>, Vec<PathBuf>)>,
     /// The text being followed may not run (`false && eval 'cd x'`): a move in it may leave the shell where it was.
     pub(super) unsure: bool,
+    /// Other folders a `cd -` may go back to: the `old` a move that may not have run replaced (`cd x; [ -d b ] &&
+    /// cd b; cd -` goes back to where it was before `cd x` when `b` is missing). A move that surely runs drops them.
+    pub(super) olds: Vec<PathBuf>,
 }
 
 /// The folder a `cd` the guard can't place left, and that `cd`.
@@ -285,13 +288,17 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         // A move here may leave the shell where it was: it may not run (`false && cd x`, `cd x &`, a function's body,
         // `false && eval 'cd x'`), or bash runs it in a subshell (`cd x | cat`).
         let unsure = cmd.maybe || dirs.unsure || piped(cmds, cmd);
-        let mut cleared = None;
+        let (mut cleared, mut olds) = (None, vec![]);
         if builtin && matches!(name, "cd" | "chdir" | "pushd" | "popd") {
             dirs.moved = true;
             cleared = dirs.cleared.take();
+            olds = dirs.olds.clone();
             if unsure {
                 dirs.maybe.extend(dirs.cwd.clone());
                 dirs.cleared = cleared.clone();
+                dirs.olds.extend(dirs.old.clone().or(dirs.start.clone()));
+            } else {
+                dirs.olds.clear();
             }
         }
         let folders = match name {
@@ -302,19 +309,22 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 let two_words = args.iter().filter(|a| !a.starts_with('-') && *a != "}").count() >= 2;
                 match i.map(|i| (args[i].as_str(), live[i])) {
                     None => dirs.cd(dirs::home_dir()),
-                    Some(("-" | "~-" | "$OLDPWD" | "${OLDPWD}", _)) => match cleared {
-                        // Back to a folder the guard couldn't place: it still can't.
-                        Some((blind @ Some(_), maybe)) => {
-                            dirs.blind = blind;
-                            dirs.maybe.extend(maybe);
-                            dirs.lose();
+                    Some(("-" | "~-" | "$OLDPWD" | "${OLDPWD}", _)) => {
+                        dirs.maybe.extend(olds);
+                        match cleared {
+                            // Back to a folder the guard couldn't place: it still can't.
+                            Some((blind @ Some(_), maybe)) => {
+                                dirs.blind = blind;
+                                dirs.maybe.extend(maybe);
+                                dirs.lose();
+                            }
+                            Some((None, maybe)) => {
+                                dirs.maybe.extend(maybe);
+                                dirs.cd(dirs.old.clone());
+                            }
+                            None => dirs.cd(dirs.old.clone().or(dirs.start.clone())),
                         }
-                        Some((None, maybe)) => {
-                            dirs.maybe.extend(maybe);
-                            dirs.cd(dirs.old.clone());
-                        }
-                        None => dirs.cd(dirs.old.clone().or(dirs.start.clone())),
-                    },
+                    }
                     // zsh's `cd -2`, `cd +1`: a folder of the stack, which the guard doesn't follow. After `--` it's a folder.
                     Some((d, _)) if two_words || (stack_entry(d) && !after_dashes(args, i)) => dirs.lose(),
                     // A variable, a substitution, a glob or braces: the guard can't tell where the shell lands.
