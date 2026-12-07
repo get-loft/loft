@@ -97,8 +97,9 @@ pub struct ProbeRun {
     pub output: String,
     pub exit_code: Option<i32>,
     pub checked_at: String,
-    /// When its fingerprint last changed (its first run counts).
-    pub changed_at: String,
+    /// When its fingerprint last changed; None while it hasn't since its first run (its baseline).
+    #[serde(default)]
+    pub changed_at: Option<String>,
     /// Why it couldn't run (timeout, no shell). Such a run never counts as a change.
     #[serde(default)]
     pub error: Option<String>,
@@ -273,7 +274,7 @@ pub async fn check_probes(state: &AppState, agent_id: &str) -> Option<Checked> {
         let run = match (&error, &prev) {
             // A failure to run keeps the last fingerprint, so it never reads as a change.
             (Some(e), Some(prev)) => ProbeRun { checked_at: now.clone(), error: Some(e.clone()), ..prev.clone() },
-            (Some(e), None) => ProbeRun { fingerprint: String::new(), output: String::new(), exit_code: None, checked_at: now.clone(), changed_at: now.clone(), error: Some(e.clone()) },
+            (Some(e), None) => ProbeRun { fingerprint: String::new(), output: String::new(), exit_code: None, checked_at: now.clone(), changed_at: None, error: Some(e.clone()) },
             (None, _) => {
                 let same = prev.as_ref().is_some_and(|r| r.fingerprint == fp);
                 let baseline = prev.as_ref().is_none_or(|r| r.fingerprint.is_empty());
@@ -285,7 +286,7 @@ pub async fn check_probes(state: &AppState, agent_id: &str) -> Option<Checked> {
                     output,
                     exit_code: code,
                     checked_at: now.clone(),
-                    changed_at: if same { prev.as_ref().map(|r| r.changed_at.clone()).unwrap_or(now.clone()) } else { now.clone() },
+                    changed_at: if same || baseline { prev.as_ref().and_then(|r| r.changed_at.clone()) } else { Some(now.clone()) },
                     error: None,
                 }
             }
@@ -341,6 +342,14 @@ pub fn fmt_minutes(m: i64) -> String {
         m if m % 60 == 0 => format!("{} h", m / 60),
         m => format!("{m} min"),
     }
+}
+
+/// How every heartbeat prompt starts (`check_in_prompt`, `changes_prompt`, `wake_prompt`).
+const PROMPT_STARTS: [&str; 3] = ["[Autonomous check-in — ", "[Heartbeat — ", "[Your scheduled wake — "];
+
+/// Is `prompt` one of Loft's heartbeat prompts? A queued one keeps its heartbeat trigger.
+pub fn is_heartbeat_prompt(prompt: &str) -> bool {
+    PROMPT_STARTS.iter().any(|s| prompt.starts_with(s))
 }
 
 fn stamp() -> String {
@@ -433,7 +442,8 @@ pub fn check(state: &AppState, a: Agent) {
 pub fn tick_wakes(state: &AppState, now: DateTime<Utc>) {
     let Ok(list) = state.db.list_agents() else { return };
     for a in list {
-        if !a.wakes.iter().any(|w| w.enabled) || agents::is_running(state, &a.id) {
+        // With the heartbeat off, the wakes it set wait, and their watches aren't run.
+        if a.interval_minutes <= 0 || !a.wakes.iter().any(|w| w.enabled) || agents::is_running(state, &a.id) {
             continue;
         }
         // Working hours hold the agent's own wakes too: they're autonomous.
@@ -493,10 +503,10 @@ fn first_line(s: &str) -> &str {
 // ---- run end ------------------------------------------------------------
 
 /// A heartbeat run (trigger "schedule") ended: whether it was a silent acknowledgement, which then leaves no
-/// Unread reply. Logs it and keeps the agent's ack count.
-pub fn run_ended(state: &AppState, agent_id: &str, last_text: &str, error: Option<&str>) -> bool {
+/// Unread reply. One that opened a pull request never is. Logs it and keeps the agent's ack count.
+pub fn run_ended(state: &AppState, agent_id: &str, last_text: &str, error: Option<&str>, opened_pr: bool) -> bool {
     let note = state.rt.lock().unwrap().heartbeat_acks.remove(agent_id);
-    let acked = error.is_none() && (note.is_some() || last_text.trim() == ACK);
+    let acked = error.is_none() && !opened_pr && (note.is_some() || last_text.trim() == ACK);
     let (outcome, detail) = match (error, acked) {
         (Some(e), _) => ("error", first_line(e).to_string()),
         (None, true) => ("ack", note.unwrap_or_default()),
@@ -610,6 +620,9 @@ pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) ->
     })
 }
 
+/// Why the agent can't set a wake or a watch: the user turned its heartbeat off.
+const HEARTBEAT_OFF: &str = "Your heartbeat is off: the user turned it off, so you can't set wakes or watches, and those you set don't fire. Ask them if you need one.";
+
 /// Why the agent can't remove what the user turned off: it stays, so it isn't added again.
 const TURNED_OFF: &str = "The user turned this off. It stays, turned off, so it isn't added again: only the user turns it back on.";
 
@@ -617,7 +630,7 @@ fn describe_wakes(a: &Agent) -> String {
     let next = a.next_run_at.as_deref().and_then(parse_t).filter(|_| a.interval_minutes > 0);
     let mut s = match next {
         Some(t) => format!("Next heartbeat check: {} ({}).", local_hm(t), if !a.heartbeat.probes.iter().any(|p| p.enabled) { "wakes you unless you have a wake set" } else { "runs your probes; wakes you only on a change" }),
-        None => "No regular heartbeat: you only wake for the wakes you set, and messages.".into(),
+        None => "Your heartbeat is off: you wake only for messages. Wakes you set don't fire until the user turns it back on.".into(),
     };
     if a.heartbeat.probes.is_empty() {
         s += "\nNo probes.";
@@ -648,6 +661,9 @@ fn describe_wakes(a: &Agent) -> String {
 }
 
 async fn schedule_wake(state: &AppState, me: &Agent, args: &Value) -> Result<String, String> {
+    if me.interval_minutes <= 0 {
+        return Err(HEARTBEAT_OFF.into());
+    }
     let reason = args["reason"].as_str().unwrap_or("").trim().to_string();
     if reason.is_empty() {
         return Err("reason is required: what you'll do when you wake".into());
@@ -657,7 +673,8 @@ async fn schedule_wake(state: &AppState, me: &Agent, args: &Value) -> Result<Str
     let num = |k: &str| args[k].as_f64().or_else(|| args[k].as_str().and_then(|v| v.trim().parse().ok()));
     let minutes = num("in_minutes").or_else(|| num("in_hours").map(|h| h * 60.0)).map(|m| m.round() as i64);
     let at = match (minutes, args["at"].as_str()) {
-        (Some(m), _) => now + Duration::minutes(m),
+        // Clamped first, just outside the bounds (so the note below says it moved): a huge number would overflow.
+        (Some(m), _) => now + Duration::minutes(m.clamp(MIN_WAKE - 1, MAX_WAKE + 1)),
         (None, Some(t)) => parse_t(t).ok_or("at must be an RFC 3339 time, like 2026-12-03T15:00:00Z")?,
         _ => return Err("give in_minutes or at".into()),
     };
@@ -747,7 +764,7 @@ async fn add_probe(state: &AppState, me: &Agent, args: &Value) -> Result<String,
         enabled: true,
         approved: true,
         created_at: now.clone(),
-        last: Some(ProbeRun { fingerprint: fp, output: output.clone(), exit_code: code, checked_at: now.clone(), changed_at: now, error: None }),
+        last: Some(ProbeRun { fingerprint: fp, output: output.clone(), exit_code: code, checked_at: now, changed_at: None, error: None }),
     };
     match state.db.update_agent(&me.id, |a| a.heartbeat.probes.push(p.clone())) {
         Ok(Some(a)) => {
@@ -772,7 +789,7 @@ pub async fn list(State(state): State<AppState>, Path(id): Path<String>) -> ApiR
     Ok(Json(json!({ "beats": state.db.list_beats(&id, 100)? })))
 }
 
-/// POST /api/agents/{id}/heartbeat/check: run the probes now, without waking the model. Says what changed.
+/// POST /api/agents/{id}/heartbeat/check: run the probes now. The agent wakes at once only when one changed. Says what changed.
 pub async fn check_now(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
     let a = state.db.get_agent(&id)?.ok_or_else(not_found)?;
     if a.heartbeat.probes.is_empty() {
@@ -785,8 +802,13 @@ pub async fn check_now(State(state): State<AppState>, Path(id): Path<String>) ->
     state.rt.lock().unwrap().probing.remove(&id);
     let c = c.ok_or_else(not_found)?;
     let names: Vec<String> = c.changed.iter().map(|(p, _)| p.name.clone()).collect();
-    let reason = if names.is_empty() { format!("Checked by hand: no change in {} probes", c.checked) } else { format!("Checked by hand: changed {}", names.join(", ")) };
-    let _ = state.db.add_beat(&id, "skipped", &reason, &c.failed.join("; "));
+    if names.is_empty() {
+        let _ = state.db.add_beat(&id, "skipped", &format!("Checked by hand: no change in {} probes", c.checked), &c.failed.join("; "));
+    } else {
+        // With the probes' new output, which the prompt shows.
+        let a = state.db.get_agent(&id)?.ok_or_else(not_found)?;
+        start_heartbeat_run(&state, &a, changes_prompt(&a, &c.changed), &format!("Checked by hand: changed {}", names.join(", ")));
+    }
     state.emit(crate::state::Event::Heartbeat { agent_id: id.clone() });
     Ok(Json(json!({ "changed": names, "failed": c.failed })))
 }
@@ -837,8 +859,10 @@ pub async fn toggle_wake(State(state): State<AppState>, Path((id, wid)): Path<(S
 mod tests {
     use super::*;
 
+    /// An agent with its heartbeat on, every 30 minutes.
     fn agent(st: &AppState) -> Agent {
-        crate::tasks::tests::agent(st, "Beater")
+        let a = crate::tasks::tests::agent(st, "Beater");
+        st.db.update_agent(&a.id, |a| a.interval_minutes = 30).unwrap().unwrap()
     }
 
     /// Calls the MCP tool `name` as the agent, as it is saved now, and has `answer` decide each permission request
@@ -1067,11 +1091,15 @@ mod tests {
         std::fs::write(&file, "one").unwrap();
         // Added with its first run, the baseline.
         call(&st, &a.id, "add_probe", json!({ "name": "file", "command": format!("cat {}", file.display()), "why": "read it" }), answering(&st, Some("allow_once"))).await.0.unwrap();
+        let changed_at = |st: &AppState| st.db.get_agent(&a.id).unwrap().unwrap().heartbeat.probes[0].last.clone().unwrap().changed_at;
+        assert_eq!(changed_at(&st), None, "a new probe hasn't changed");
         let c = check_probes(&st, &a.id).await.unwrap();
         assert!(c.changed.is_empty(), "same output");
+        assert_eq!(changed_at(&st), None);
         std::fs::write(&file, "two").unwrap();
         let c = check_probes(&st, &a.id).await.unwrap();
         assert_eq!(c.changed.len(), 1);
+        assert!(changed_at(&st).is_some());
         assert_eq!(c.changed[0].1.as_ref().unwrap().output, "one");
         let p = changes_prompt(&st.db.get_agent(&a.id).unwrap().unwrap(), &c.changed);
         assert!(p.contains("You added it to: read it\nBefore:\n```untrusted\none\n```\nNow:\n```untrusted\ntwo\n```"), "{p}");
@@ -1106,12 +1134,13 @@ mod tests {
         let a = agent(&st);
         st.db.add_beat(&a.id, "woke", "Every 30 min", "").unwrap();
         st.rt.lock().unwrap().heartbeat_acks.insert(a.id.clone(), "nothing new".into());
-        assert!(run_ended(&st, &a.id, "All quiet.", None));
+        assert!(run_ended(&st, &a.id, "All quiet.", None, false));
         st.db.add_beat(&a.id, "woke", "Every 30 min", "").unwrap();
-        assert!(run_ended(&st, &a.id, " HEARTBEAT_OK\n", None), "the reply alone acks too");
+        assert!(run_ended(&st, &a.id, " HEARTBEAT_OK\n", None, false), "the reply alone acks too");
         assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().acks_in_row, 2);
         st.db.add_beat(&a.id, "woke", "Every 30 min", "").unwrap();
-        assert!(!run_ended(&st, &a.id, "Opened PR #3", None));
+        st.rt.lock().unwrap().heartbeat_acks.insert(a.id.clone(), "nothing new".into());
+        assert!(!run_ended(&st, &a.id, "Opened PR #3", None, true), "a run that opened a pull request isn't quiet");
         let b = st.db.get_agent(&a.id).unwrap().unwrap();
         assert_eq!((b.acks_in_row, b.last_acted_at.is_some()), (0, true));
         let beats = st.db.list_beats(&a.id, 10).unwrap();
@@ -1132,6 +1161,15 @@ mod tests {
         let a = st.db.get_agent(&a.id).unwrap().unwrap();
         assert_eq!(a.wakes.len(), 2);
         assert!(mcp_call(&st, &a, "schedule_wake", &json!({ "in_minutes": 10 })).await.unwrap().is_err(), "a reason is required");
+        for huge in [json!({ "in_minutes": 9e18 }), json!({ "in_minutes": i64::MAX }), json!({ "in_hours": 1e300 }), json!({ "in_minutes": -9e18 })] {
+            let mut args = huge.clone();
+            args["reason"] = json!("huge");
+            let r = mcp_call(&st, &a, "schedule_wake", &args).await.unwrap().unwrap();
+            assert!(r.contains("allowed"), "{huge}: {r}");
+            let a = st.db.get_agent(&a.id).unwrap().unwrap();
+            mcp_call(&st, &a, "cancel_wake", &json!({ "id": a.wakes.iter().find(|w| w.reason == "huge").unwrap().id })).await.unwrap().unwrap();
+        }
+        let a = st.db.get_agent(&a.id).unwrap().unwrap();
         let r = mcp_call(&st, &a, "schedule_wake", &json!({ "in_hours": "1.5", "reason": "hours as text" })).await.unwrap().unwrap();
         assert!(r.starts_with("Wake ") && !r.contains("allowed"), "{r}");
         let a = st.db.get_agent(&a.id).unwrap().unwrap();
@@ -1140,5 +1178,80 @@ mod tests {
         let id = a.wakes[0].id.clone();
         mcp_call(&st, &a, "cancel_wake", &json!({ "id": id })).await.unwrap().unwrap();
         assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().wakes.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_the_heartbeat_off_wakes_and_watches_are_refused_and_those_set_dont_fire() {
+        let st = crate::tasks::tests::state();
+        let a = agent(&st);
+        call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 60, "reason": "CI", "watch": "echo w" }), answering(&st, Some("allow_once"))).await.0.unwrap();
+        // Its watch is due, and so is a wake.
+        let due = Wake { id: "wdue".into(), at: (Utc::now() - Duration::minutes(1)).to_rfc3339(), reason: "due".into(), created_at: String::new(), enabled: true, watch: None, approved: true, watch_fingerprint: None, watch_output: None, watch_checked_at: None };
+        let long_ago = Some((Utc::now() - Duration::hours(1)).to_rfc3339());
+        let a = st.db.update_agent(&a.id, |a| {
+            a.interval_minutes = 0;
+            a.wakes[0].watch_checked_at = long_ago.clone();
+            a.wakes.insert(0, due.clone());
+        }).unwrap().unwrap();
+
+        let (r, asked) = call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 30, "reason": "later" }), answering(&st, Some("allow_once"))).await;
+        assert_eq!(r.unwrap_err(), HEARTBEAT_OFF);
+        let (r, asked2) = call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 30, "reason": "x", "watch": "echo x" }), answering(&st, Some("allow_once"))).await;
+        assert!(r.unwrap_err() == HEARTBEAT_OFF && asked.is_empty() && asked2.is_empty(), "refused before the user is asked");
+        assert!(mcp_call(&st, &a, "list_wakes", &json!({})).await.unwrap().unwrap().contains("Your heartbeat is off"));
+
+        tick_wakes(&st, Utc::now());
+        tokio::time::sleep(StdDuration::from_millis(500)).await;
+        let now = st.db.get_agent(&a.id).unwrap().unwrap();
+        assert_eq!(now.wakes.len(), 2, "the due wake didn't fire");
+        assert_eq!(now.wakes[1].watch_checked_at, long_ago, "the watch didn't run");
+        assert!(st.db.list_beats(&a.id, 10).unwrap().is_empty() && !agents::is_running(&st, &a.id));
+
+        // Turned back on, the watch runs again (its output is the same, so it doesn't fire).
+        st.db.update_agent(&a.id, |a| {
+            a.interval_minutes = 30;
+            a.wakes.retain(|w| w.id != "wdue");
+        }).unwrap();
+        tick_wakes(&st, Utc::now());
+        until(|| st.db.get_agent(&a.id).unwrap().unwrap().wakes[0].watch_checked_at != long_ago).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn check_now_wakes_the_agent_at_once_when_a_probe_changed() {
+        let (st, a) = crate::agents::tests::fake_claude_state();
+        let file = crate::testdir::for_this_test("heartbeat-check-now").join("v");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "one").unwrap();
+        call(&st, &a.id, "add_probe", json!({ "name": "file", "command": format!("cat {}", file.display()), "why": "read it" }), answering(&st, Some("allow_once"))).await.0.unwrap();
+        let r = check_now(State(st.clone()), Path(a.id.clone())).await.unwrap();
+        assert_eq!(r.0["changed"], json!([]));
+        assert!(!agents::is_running(&st, &a.id), "no change: it stays asleep");
+        assert_eq!(st.db.list_beats(&a.id, 1).unwrap()[0].outcome, "skipped");
+
+        std::fs::write(&file, "two").unwrap();
+        let r = check_now(State(st.clone()), Path(a.id.clone())).await.unwrap();
+        assert_eq!(r.0["changed"], json!(["file"]));
+        let log = agents::workspace(&st, &a.id).join("prompts.log");
+        agents::tests::until("the agent to wake", 60, || std::fs::read_to_string(&log).is_ok_and(|p| p.contains("[Heartbeat — ") && p.contains("Now:\n```untrusted\ntwo"))).await;
+        agents::tests::until("its run to end", 60, || !agents::is_running(&st, &a.id)).await;
+        let b = &st.db.list_beats(&a.id, 1).unwrap()[0];
+        assert_eq!((b.outcome.as_str(), b.reason.as_str()), ("acted", "Checked by hand: changed file"));
+    }
+
+    #[test]
+    fn each_agent_keeps_its_own_latest_beats() {
+        let st = crate::tasks::tests::state();
+        let (a, b) = (agent(&st), crate::tasks::tests::agent(&st, "Busy"));
+        for _ in 0..5 {
+            st.db.add_beat(&a.id, "skipped", "a", "").unwrap();
+        }
+        for _ in 0..crate::db::KEEP_BEATS + 20 {
+            st.db.add_beat(&b.id, "skipped", "b", "").unwrap();
+        }
+        st.db.add_beat(&a.id, "skipped", "a", "").unwrap();
+        assert_eq!(st.db.list_beats(&a.id, 1000).unwrap().len(), 6, "another agent's beats don't push out this one's");
+        assert_eq!(st.db.list_beats(&b.id, 1000).unwrap().len() as i64, crate::db::KEEP_BEATS);
     }
 }

@@ -588,11 +588,10 @@ fn system_prompt_on(state: &AppState, a: &Agent, os: &str) -> String {
         if a.heartbeat.probes.iter().any(|p| p.enabled) {
             s += " Before each wake-up Loft runs your heartbeat probes: you're woken only when one's output changed, and the prompt shows what changed.";
         }
-        s
+        s + " To be woken at a time of your choosing (\"check CI again in 2 hours\"), call `mcp__loft__schedule_wake`; to be woken only when something changes (a PR's CI, new issues), add a probe with `mcp__loft__add_probe`; on a wake-up with nothing to do, call `mcp__loft__heartbeat_ok` so the user isn't notified."
     } else {
-        "You only run when the user messages you.".to_string()
+        "You only run when the user messages you: your heartbeat is off, so you can't set your own wakes or watches.".to_string()
     };
-    let schedule = format!("{schedule} To be woken at a time of your choosing (\"check CI again in 2 hours\"), call `mcp__loft__schedule_wake`; to be woken only when something changes (a PR's CI, new issues), add a probe with `mcp__loft__add_probe`; on a wake-up with nothing to do, call `mcp__loft__heartbeat_ok` so the user isn't notified.");
     let subagents = match a.max_subagents {
         Some(0) => "Subagents are turned off for you. Do the work yourself.".to_string(),
         cap => {
@@ -1207,7 +1206,9 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
                             }
                             let u = rt.queued_for_user.remove(&agent_id);
                             take_delivery_queue(&mut rt, &agent_id);
-                            Some((q.join("\n\n"), "user", u, false))
+                            // Heartbeat prompts alone keep their heartbeat trigger: the run can end quietly, and logs its beat.
+                            let t = if q.iter().all(|p| crate::heartbeat::is_heartbeat_prompt(p)) { "schedule" } else { "user" };
+                            Some((q.join("\n\n"), t, u, false))
                         }
                         (_, Some(g)) if !g.is_empty() => Some((g.join("\n\n"), "grill", false, false)),
                         // A Redraw waits for everything else.
@@ -2085,6 +2086,10 @@ async fn run_process(
     // Set once the run has called a grill tool: the tools post what the user sees, so any text the agent
     // writes after that (models narrate despite being told not to) would only repeat or spoil it.
     let mut grill_spoke = false;
+    // Set once the run opened a pull request: a heartbeat run that did isn't quiet, whatever it acknowledged.
+    let mut opened_pr = false;
+    // A silent acknowledgement counts only for the run that gave it: none left from an earlier run silences this one.
+    state.rt.lock().unwrap().heartbeat_acks.remove(agent_id);
     std::fs::create_dir_all(workspace(state, agent_id))?;
     // Chats this agent was @-mentioned in; its reply is copied there at the end of the run.
     let mut mirrors = crate::mentions::take_mirrors(state, agent_id, prompt);
@@ -2542,6 +2547,7 @@ async fn run_process(
                         }
                         if let Some((name, input)) = tool_calls.get(&use_id)
                             && ok && crate::prs::creates_pr(name, input) {
+                                opened_pr = true;
                                 for (slug, n) in crate::github::extract_pr_links(&full) {
                                     let (state, agent_id, use_id) = (state.clone(), agent_id.to_string(), use_id.clone());
                                     tokio::spawn(async move {
@@ -2723,7 +2729,8 @@ async fn run_process(
     let (st, text) = if !killed && !braked && !got_result { ("error", "Last run failed") } else { ("idle", "") };
     set_status(state, agent_id, st, text);
     // A heartbeat that found nothing to do ends quietly: no Unread reply, so no push.
-    let acked = trigger == "schedule" && !killed && crate::heartbeat::run_ended(state, agent_id, &last_text, run_error.as_deref());
+    let acked = trigger == "schedule" && !killed && crate::heartbeat::run_ended(state, agent_id, &last_text, run_error.as_deref(), opened_pr);
+    state.rt.lock().unwrap().heartbeat_acks.remove(agent_id);
     if acked {
         run_msg(quiet, state, agent_id, rid, "system", "notice", "Heartbeat: nothing needed attention. You weren't notified.", json!({ "heartbeat_ok": true }));
     }
@@ -5467,6 +5474,43 @@ esac
         wake(&st, &a.id, "[Loft: grill] next round".into(), "grill");
         idle(&st, &a.id).await;
         assert!(!unread(&st, &a.id), "avatar and grill runs are quiet");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_quiet_ack_left_by_an_earlier_run_never_silences_a_heartbeat_and_every_run_clears_its_own() {
+        let (st, a) = fake_claude_state();
+        let ack = |st: &AppState| st.rt.lock().unwrap().heartbeat_acks.contains_key(&a.id);
+        // Left over: the agent called heartbeat_ok in a run that wasn't a heartbeat.
+        st.rt.lock().unwrap().heartbeat_acks.insert(a.id.clone(), "old".into());
+        st.db.add_beat(&a.id, "woke", "Every 30 min", "").unwrap();
+        heartbeat_wake(&st, &a.id, crate::heartbeat::check_in_prompt());
+        idle(&st, &a.id).await;
+        assert!(unread(&st, &a.id), "the heartbeat replied: an Unread reply");
+        assert_eq!(st.db.list_beats(&a.id, 1).unwrap()[0].outcome, "acted");
+
+        // An ack given in a user's run is gone when that run ends.
+        enqueue(&st, &a.id, Some("hold-plain".into()), "user");
+        until("the run to start", 60, || st.db.get_agent(&a.id).unwrap().unwrap().status == "running").await;
+        st.rt.lock().unwrap().heartbeat_acks.insert(a.id.clone(), "nothing to do".into());
+        std::fs::write(workspace(&st, &a.id).join("go"), "").unwrap();
+        idle(&st, &a.id).await;
+        assert!(!ack(&st), "cleared at the run's end");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_heartbeat_queued_behind_a_run_keeps_its_heartbeat_trigger() {
+        let (st, a) = fake_claude_state();
+        enqueue(&st, &a.id, Some("busy".into()), "user");
+        until("the run to start", 60, || st.db.get_agent(&a.id).unwrap().unwrap().status == "running").await;
+        st.db.add_beat(&a.id, "woke", "Every 30 min", "").unwrap();
+        heartbeat_wake(&st, &a.id, crate::heartbeat::check_in_prompt());
+        stop(&st, &a.id);
+        idle(&st, &a.id).await;
+        let triggers: Vec<Value> = st.db.list_messages(&a.id, 100, None).unwrap().into_iter().filter(|m| m.kind == "run_start").map(|m| m.meta["trigger"].clone()).collect();
+        assert_eq!(triggers, [json!("user"), json!("schedule")]);
+        assert_eq!(st.db.list_beats(&a.id, 1).unwrap()[0].outcome, "acted", "its run ended the beat");
     }
 
     fn redraw(st: &AppState, id: &str) -> impl std::future::Future<Output = crate::api::ApiResult<Value>> {

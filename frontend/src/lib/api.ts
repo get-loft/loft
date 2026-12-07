@@ -87,7 +87,7 @@ export type Agent = {
   queued_messages?: number[];
 };
 
-export type ProbeRun = { fingerprint: string; output: string; exit_code: number | null; checked_at: string; changed_at: string; error?: string | null };
+export type ProbeRun = { fingerprint: string; output: string; exit_code: number | null; checked_at: string; changed_at: string | null; error?: string | null };
 /** A probe the agent added (only it adds or removes them); the user can turn it off. */
 export type Probe = { id: string; name: string; command: string; why?: string; enabled: boolean; created_at?: string; last?: ProbeRun | null };
 export type Heartbeat = { probes: Probe[] };
