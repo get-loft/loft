@@ -25,7 +25,8 @@ import { ErrorLine } from "../components/Callout";
 import { errorText, useAction } from "../lib/useAction";
 import { TaskStatus } from "../components/TaskStatus";
 import { taskStatus, toneText } from "../lib/taskStatus";
-import { boardIssues, NEEDS_YOU, parseBoard, standaloneOnStages, withOpen, type DeliverySummary } from "../lib/specViews";
+import { boardIssues, isSpecTicket, NEEDS_YOU, parseBoard, standaloneOnStages, withOpen, type DeliverySummary } from "../lib/specViews";
+import { PriorityControl } from "../components/PriorityControl";
 import { agentInGroup, groupAgents, groupProjects, inGroup, projectsOf, teamOf } from "../lib/team";
 import { OpenIssue, useIssueClick } from "../lib/openIssue";
 
@@ -274,6 +275,8 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
   const deps = t.depends_on.map((id) => tasks.find((x) => x.id === id)).filter((x): x is Task => !!x);
   const blocking = tasks.filter((x) => x.depends_on.includes(t.id));
   const parentClick = useIssueClick(parent?.id ?? "");
+  // A spec or a ticket has a Priority (the Delivery builds by it); other issues keep theirs in the facts.
+  const prioritised = isSpec(t) || isSpecTicket(t, deliveries) || isStandaloneTicket(t);
 
   return (
     <div className="mx-auto max-w-[820px] space-y-6 px-6 py-6">
@@ -307,7 +310,7 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
             {t.state === "open" ? "Open" : t.status === "cancelled" ? "Closed · not planned" : "Closed"}
           </span>
           <TaskStatus status={t.status} variant="chip" />
-          {t.priority !== "normal" && <span className={cx("chip", (t.priority === "high" || t.priority === "urgent") && "text-warn")}>{t.priority}</span>}
+          {!prioritised && t.priority !== "normal" && <span className={cx("chip", (t.priority === "high" || t.priority === "urgent") && "text-warn")}>{t.priority}</span>}
           {t.project && <span className="chip">{t.project}</span>}
           {t.github && (
             <a href={t.github.url} target="_blank" rel="noreferrer" className="chip gap-1 hover:text-fg" title={`Mirrors ${t.github.repo}#${t.github.number} on GitHub (${t.github.state} there)`}>
@@ -336,6 +339,11 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
                 <GithubUser login={t.owner} size={16} />
               </div>
             )}
+          </div>
+        )}
+        {prioritised && (
+          <div className="pt-2">
+            <PriorityControl value={t.priority} github={!!t.github} save={(priority) => api.updateTask(t.id, { priority })} />
           </div>
         )}
         <div className="pt-2">
@@ -484,7 +492,7 @@ function OwnedBy({ task: t, agent, deps }: { task: Task; agent?: Agent; deps: Ta
         <Fact label="Agent">{agent ? <><Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={18} /> {agent.name}</> : <span className="text-fg-3">nobody yet</span>}</Fact>
         <Fact label="Priority">{t.priority}</Fact>
         <Fact label="When done">closes #{g.number} on GitHub</Fact>
-        <div className="mt-2 font-mono text-[10.5px] text-fg-3">Who works on it, its progress, priority and notes stay in Loft.</div>
+        <div className="mt-2 font-mono text-[10.5px] text-fg-3">Who works on it, its progress and notes stay in Loft. Its priority is a label on GitHub too.</div>
       </section>
     </div>
   );
