@@ -19,6 +19,8 @@ import { useAction } from "../../lib/useAction";
 export function ImportAgentDialog({ agents, groups, projects, onClose, onCreated }: { agents: Agent[]; groups: string[]; projects: string[]; onClose: () => void; onCreated: (a: Agent) => void }) {
   const [file, setFile] = useState<AgentFile | null>(null);
   const [refused, setRefused] = useState<string | null>(null);
+  // What reading the file changed: hidden characters removed, a long name cut.
+  const [cleaned, setCleaned] = useState<string[]>([]);
   const [group, setGroup] = useState("");
   const [picked, setPicked] = useState<string[]>([]);
   const [typed, setTyped] = useState("");
@@ -33,6 +35,7 @@ export function ImportAgentDialog({ agents, groups, projects, onClose, onCreated
     else {
       setRefused(null);
       setFile(r.file);
+      setCleaned(r.notes);
     }
   };
   const plan = file && importPayload(file, group, withTyped({ projects: picked }, typed).projects, agents.map((a) => a.name));
@@ -65,8 +68,8 @@ export function ImportAgentDialog({ agents, groups, projects, onClose, onCreated
               <div className="min-w-0">
                 <div className="truncate text-[16px] text-fg">{plan.payload.name}</div>
                 <div className="mt-0.5 font-mono text-[11.5px] text-fg-3">{roleLabel(plan.payload.role)} · {file.model}</div>
-                {plan.payload.name !== file.name && <div className="mt-1 text-[11.5px] text-fg-3">An agent is already named {file.name}: this one becomes {plan.payload.name}.</div>}
-                {plan.notes.map((n) => <div key={n} className="mt-1 text-[11.5px] text-fg-3">{n}</div>)}
+                {plan.payload.name !== file.name && <div className="mt-1 break-words text-[11.5px] text-fg-3">An agent is already named {file.name}: this one becomes {plan.payload.name}.</div>}
+                {[...cleaned, ...plan.notes].map((n) => <div key={n} className="mt-1 break-words text-[11.5px] text-fg-3">{n}</div>)}
               </div>
             </div>
             <div className="space-y-1.5">

@@ -50,23 +50,33 @@ const CUSTOM_ON_IMPORT: Record<string, string> = { lead: "Lead", code_reviewer: 
 /**
  * Characters that can hide text or turn it around, by Unicode property so no list needs chasing: default-ignorable
  * code points (zero-width spaces, tag characters, variation selectors, Hangul fillers…), bidi controls, the line and
- * paragraph separators, U+2800 and the interlinear annotation marks, and lone surrogates. Text keeps the five that
- * real writing needs (SOFT HYPHEN, ZWNJ and ZWJ for Persian words and emoji like 👩‍💻, VS15 and VS16 for emoji style),
- * but not three or more of them in a row, which no writing needs. A name keeps none of them, nor NBSP, so it can't
- * pass for another agent's.
+ * paragraph separators, U+2800 and the interlinear annotation marks, lone surrogates, and control characters (tab and
+ * newline kept in text). The import removes them, with a note, so every file Loft exported comes back in. It keeps the
+ * five that real writing needs (SOFT HYPHEN, ZWNJ and ZWJ for Persian words and emoji like 👩‍💻, VS15 and VS16 for
+ * emoji style), but not three or more of them in a row, which no writing needs.
  */
-const IN_TEXT = "­‌‍︎️";
-const HIDDEN = String.raw`\p{Default_Ignorable_Code_Point}\p{Bidi_Control}  ⠀￹-￻\uD800-\uDFFF`;
-const HIDDEN_IN_TEXT = new RegExp(String.raw`[${IN_TEXT}]{3,}|(?![${IN_TEXT}])[${HIDDEN}]|(?![\t\n\r])\p{Cc}`, "u");
-const HIDDEN_IN_NAME = new RegExp(String.raw`[${HIDDEN}\p{Cc} ]`, "u");
+const KEPT = String.raw`\u00AD\u200C\u200D\uFE0E\uFE0F`;
+const HIDDEN = String.raw`\p{Default_Ignorable_Code_Point}\p{Bidi_Control}\u2028\u2029\u2800\uFFF9-\uFFFB\uD800-\uDFFF`;
+const HIDDEN_IN_TEXT = new RegExp(String.raw`(?![${KEPT}])[${HIDDEN}]|(?![\t\n\r])\p{Cc}`, "gu");
+const HIDDEN_IN_NAME = new RegExp(String.raw`(?![${KEPT}])[${HIDDEN}]|\p{Cc}`, "gu");
+const KEPT_RUN = new RegExp(String.raw`[${KEPT}]{3,}`, "gu");
+/** The longest name, in characters. */
+const NAME_MAX = 100;
 
-/**
- * The first hidden character in `s` (see HIDDEN, or a control character, with tab and newline allowed when `lines`), as
- * "U+XXXX", or null. They could hide instructions in an imported prompt, or make a name pass for another agent's.
- */
-function hiddenChar(s: string, lines: boolean): string | null {
-  const c = (lines ? HIDDEN_IN_TEXT : HIDDEN_IN_NAME).exec(s)?.[0];
-  return c ? `U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}` : null;
+const code = (c: string) => `U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`;
+
+/** `s` without its hidden characters (see HIDDEN; tab and newline kept when `lines`), and the ones removed. */
+function stripHidden(s: string, lines: boolean): [string, string[]] {
+  const removed: string[] = [];
+  const take = (c: string) => (removed.push(...c), "");
+  return [s.replace(lines ? HIDDEN_IN_TEXT : HIDDEN_IN_NAME, take).replace(KEPT_RUN, take), removed];
+}
+
+/** "Removed 3 hidden characters (U+202E, U+200B, …)." for `removed`, its first five kinds named. */
+function removedNote(removed: string[]): string {
+  const kinds = [...new Set(removed.map(code))];
+  const n = removed.length;
+  return `Removed ${n} hidden character${n === 1 ? "" : "s"} (${kinds.slice(0, 5).join(", ")}${kinds.length > 5 ? ", …" : ""}): they could hide what it says.`;
 }
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
@@ -77,11 +87,14 @@ const isWindow = (w: unknown) => {
     typeof o.start === "string" && HHMM.test(o.start) && typeof o.end === "string" && HHMM.test(o.end);
 };
 
+/** How a name reads: without default-ignorables, any run of spaces (NBSP too) as one, and case aside. */
+const nameKey = (s: string) => s.replace(/\p{Default_Ignorable_Code_Point}/gu, "").replace(/\s+/gu, " ").trim().toLowerCase();
+
 /**
  * The agent in a file's text, or why it's refused. Only the known fields are kept, each checked for its type; the
  * server checks the rest (role, schedule, the sticker's SVG) when the agent is created.
  */
-export function parseAgentFile(text: string, size: number): { file: AgentFile } | { error: string } {
+export function parseAgentFile(text: string, size: number): { file: AgentFile; notes: string[] } | { error: string } {
   if (size > MAX_AGENT_FILE) return { error: `This file is too big for an agent file (over ${MAX_AGENT_FILE / 1024} KB).` };
   let v: unknown;
   try {
@@ -99,33 +112,41 @@ export function parseAgentFile(text: string, size: number): { file: AgentFile } 
   const avatar = o.avatar as Record<string, unknown> | undefined;
   const interval = o.interval_minutes;
   if (
-    name === null || !name.trim() || [...name.trim()].length > 100 || prompt === null || personality === null || role === null || model === null ||
+    name === null || prompt === null || personality === null || role === null || model === null ||
     typeof interval !== "number" || !Number.isInteger(interval) || interval < 0 ||
     !Array.isArray(o.quiet_hours) || !o.quiet_hours.every(isWindow) || !avatar || typeof avatar.svg !== "string"
   ) {
     return { error: NOT_AN_AGENT };
   }
-  for (const [field, text] of [["name", name], ["prompt", prompt], ["personality", personality]]) {
-    const c = hiddenChar(text, field !== "name");
-    if (c) return { error: `This agent's ${field} has a hidden character (${c}), which could hide what it says: Loft won't import it.` };
-  }
+  const [stripped, removed] = stripHidden(name, false);
+  const [cleanPrompt, fromPrompt] = stripHidden(prompt, true);
+  const [cleanPersonality, fromPersonality] = stripHidden(personality, true);
+  removed.push(...fromPrompt, ...fromPersonality);
+  const chars = [...stripped.trim()];
+  // A name of only soft hyphens, joiners or selectors would import invisible.
+  if (!nameKey(stripped)) return { error: NOT_AN_AGENT };
+  const cleanName = chars.slice(0, NAME_MAX).join("").trim();
   if (!ROLES.includes(role)) return { error: `This agent file names a role Loft doesn't have ("${role.slice(0, 40)}").` };
   if (!MODEL.test(model)) return { error: `This agent file names a model Loft doesn't run ("${model.slice(0, 40)}"): it takes Haiku, Sonnet, Opus or Fable, with or without [1m].` };
   return {
     file: {
-      loft_agent: version, name: name.trim(), role, prompt, personality, model, interval_minutes: interval,
+      loft_agent: version, name: cleanName, role, prompt: cleanPrompt, personality: cleanPersonality, model, interval_minutes: interval,
       quiet_hours: (o.quiet_hours as QuietWindow[]).map((w) => ({ days: w.days, start: w.start, end: w.end })), avatar: { svg: avatar.svg },
     },
+    notes: [
+      removed.length ? removedNote(removed) : "",
+      chars.length > NAME_MAX ? `Its name was cut to ${NAME_MAX} characters.` : "",
+    ].filter(Boolean),
   };
 }
 
-/** `name`, or with the first free suffix " (2)", " (3)"… when an agent already has it (case aside). */
+/** `name`, or with the first free suffix " (2)", " (3)"… when an agent already has a name that reads the same. */
 export function uniqueName(name: string, taken: string[]): string {
-  const used = new Set(taken.map((t) => t.trim().toLowerCase()));
-  if (!used.has(name.toLowerCase())) return name;
+  const used = new Set(taken.map(nameKey));
+  if (!used.has(nameKey(name))) return name;
   for (let n = 2; ; n++) {
     const next = `${name} (${n})`;
-    if (!used.has(next.toLowerCase())) return next;
+    if (!used.has(nameKey(next))) return next;
   }
 }
 
