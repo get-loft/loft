@@ -1091,6 +1091,9 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
                 if for_user {
                     rt.queued_for_user.insert(agent_id.to_string());
                 }
+                if trigger == "schedule" {
+                    rt.queued_heartbeats.entry(agent_id.to_string()).or_default().push(prompt.clone());
+                }
                 if let Some(w) = delivery {
                     rt.delivery_queued.entry(agent_id.to_string()).or_default().push((w, Some(prompt.clone())));
                 }
@@ -1212,7 +1215,8 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
                             let u = rt.queued_for_user.remove(&agent_id);
                             take_delivery_queue(&mut rt, &agent_id);
                             // Heartbeat prompts alone keep their heartbeat trigger: the run can end quietly, and logs its beat.
-                            let t = if q.iter().all(|p| crate::heartbeat::is_heartbeat_prompt(p)) { "schedule" } else { "user" };
+                            let beats = rt.queued_heartbeats.remove(&agent_id).unwrap_or_default();
+                            let t = if q.iter().all(|p| beats.contains(p)) { "schedule" } else { "user" };
                             Some((q.join("\n\n"), t, u, false))
                         }
                         (_, Some(g)) if !g.is_empty() => Some((g.join("\n\n"), "grill", false, false)),
@@ -1437,6 +1441,8 @@ fn take_queue_for_waiting_run(state: &AppState, agent_id: &str) -> Option<Handed
         if rt.fresh_before.contains(agent_id) || rt.queued.get(agent_id).is_some_and(|q| q.iter().any(|p| is_command(p))) {
             return None;
         }
+        // A heartbeat handed in runs as a turn of this run, whatever its trigger.
+        rt.queued_heartbeats.remove(agent_id);
         match rt.queued.remove(agent_id).filter(|q| !q.is_empty()) {
             // Its agent messages and Delivery steps too, as the run after it would have taken them.
             Some(queue) => Handed {
@@ -2170,6 +2176,9 @@ async fn run_process(
     });
 
     let mut got_result = false;
+    // The heartbeat_ok of the last turn that ended (taken at its `result`): one from an earlier turn doesn't count once
+    // a later turn (a message handed in, a background task's report) answered anew.
+    let mut turn_ack: Option<String> = None;
     let mut got_any = false;
     // Last top-level reply and any error, for mirroring the answer to chats that @-mentioned the agent.
     let mut last_text = String::new();
@@ -2572,6 +2581,7 @@ async fn run_process(
                 // A message sent now cut the turn short: claude goes on with it in a new turn of the same run.
                 let aborted = ev["terminal_reason"].as_str().is_some_and(|r| r.starts_with("aborted"));
                 got_result |= !aborted;
+                turn_ack = state.rt.lock().unwrap().heartbeat_acks.remove(agent_id);
                 // Resuming a session whose background task was stopped first replays an empty result
                 // (no turns); the real turn follows, however long the model thinks first. A command claude
                 // answers itself, like `/goal clear`, takes no turns either, but says something: that's the reply.
@@ -2733,7 +2743,11 @@ async fn run_process(
     }
     let (st, text) = if !killed && !braked && !got_result { ("error", "Last run failed") } else { ("idle", "") };
     set_status(state, agent_id, st, text);
-    // A heartbeat that found nothing to do ends quietly: no Unread reply, so no push.
+    // A heartbeat that found nothing to do ends quietly: no Unread reply, so no push. Only the last turn's ack counts:
+    // one given in a turn still going when the run ended, or else the last ended turn's.
+    if let Some(n) = turn_ack {
+        state.rt.lock().unwrap().heartbeat_acks.entry(agent_id.to_string()).or_insert(n);
+    }
     let acked = trigger == "schedule" && !killed && crate::heartbeat::run_ended(state, agent_id, &last_text, run_error.as_deref(), opened_pr);
     state.rt.lock().unwrap().heartbeat_acks.remove(agent_id);
     if acked {
@@ -3238,7 +3252,7 @@ pub(crate) mod tests {
     /// then takes one line from its stdin and answers it while the task runs ("Got it: " and the line's last line of text), as the real CLI was seen to
     /// do for #839; at `go` the task ends and it reports on it in a turn of its own, then waits for its stdin to close.
     /// "bg-chat2" takes two lines, one after the other's answer; a line saying "slow" is answered once a `go1` file
-    /// exists. "bg-chat-deaf" closes its stdin after the reply and takes none. "bg-chat-sub" has a background subagent
+    /// exists; with "hold-ack" its first result waits for an `ack` file. "bg-chat-deaf" closes its stdin after the reply and takes none. "bg-chat-sub" has a background subagent
     /// say something (an assistant event with `parent_tool_use_id`) after the reply, once a `sub` file exists.
     /// "handoff" asks for a password, then takes two lines from its stdin as real claude does on Send now: each cuts the
     /// turn short with an `error_during_execution` result (`aborted_tools`), and it answers both once the second is in.
@@ -3302,6 +3316,7 @@ case "$prompt" in *bg-chat*)
   trap 'echo yes > terminated; exit 143' TERM
   echo '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash","description":"Run the QA suite"}]}'
   echo '{"type":"assistant","message":{"content":[{"type":"text","text":"started"}]}}'
+  case "$prompt" in *hold-ack*) while [ ! -f ack ]; do sleep 0.05; done;; esac
   echo '{"type":"result","subtype":"success","result":"started","num_turns":1,"session_id":"s1","total_cost_usd":0}'
   case "$prompt" in *bg-chat-deaf*) exec 0<&-;; esac
   case "$prompt" in *bg-chat-sub*)
@@ -5510,6 +5525,41 @@ esac
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_last_turns_heartbeat_ack_ends_a_heartbeat_quietly() {
+        // `prompt`'s first turn acks; then `between` runs, the background task ends at `go`, and the run ends.
+        async fn beat(prompt: &str, ack_first: bool, between: impl AsyncFnOnce(&AppState, &Agent)) -> (bool, String) {
+            let (st, a) = fake_claude_state();
+            let ws = workspace(&st, &a.id);
+            st.db.add_beat(&a.id, "woke", "Every 30 min", "").unwrap();
+            heartbeat_wake(&st, &a.id, prompt.into());
+            until("the run to start", 60, || st.db.get_agent(&a.id).unwrap().unwrap().status == "running").await;
+            if ack_first {
+                st.rt.lock().unwrap().heartbeat_acks.insert(a.id.clone(), "nothing to do".into());
+            }
+            std::fs::write(ws.join("ack"), "").unwrap();
+            until("the reply", 60, || status_text(&st, &a.id).starts_with("Waiting on: Run the QA suite")).await;
+            between(&st, &a).await;
+            std::fs::write(ws.join("go"), "").unwrap();
+            idle(&st, &a.id).await;
+            (unread(&st, &a.id), st.db.list_beats(&a.id, 1).unwrap()[0].outcome.clone())
+        }
+        // The user's message handed in as the next turn: the agent's answer to it is a reply, with an Unread.
+        let user = async |st: &AppState, a: &Agent| {
+            enqueue(st, &a.id, Some("are you there".into()), "user");
+            until("the answer", 60, || said(st, &a.id, "Got it: are you there")).await;
+        };
+        assert_eq!(beat("bg-chat hold-ack", true, user).await, (true, "acted".into()));
+        // The background task's report, in a turn of its own.
+        assert_eq!(beat("bg-chat-deaf hold-ack", true, async |_, _| {}).await, (true, "acted".into()));
+        // An ack in the last turn still ends it quietly.
+        let last = async |st: &AppState, a: &Agent| {
+            st.rt.lock().unwrap().heartbeat_acks.insert(a.id.clone(), "the QA suite passed, nothing to do".into());
+        };
+        assert_eq!(beat("bg-chat-deaf hold-ack", false, last).await, (false, "ack".into()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_heartbeat_queued_behind_a_run_keeps_its_heartbeat_trigger() {
         let (st, a) = fake_claude_state();
         enqueue(&st, &a.id, Some("busy".into()), "user");
@@ -5521,6 +5571,15 @@ esac
         let triggers: Vec<Value> = st.db.list_messages(&a.id, 100, None).unwrap().into_iter().filter(|m| m.kind == "run_start").map(|m| m.meta["trigger"].clone()).collect();
         assert_eq!(triggers, [json!("user"), json!("schedule")]);
         assert_eq!(st.db.list_beats(&a.id, 1).unwrap()[0].outcome, "acted", "its run ended the beat");
+
+        // The user's message that reads like a heartbeat prompt is still the user's.
+        enqueue(&st, &a.id, Some("busy".into()), "user");
+        until("the run to start", 60, || st.db.get_agent(&a.id).unwrap().unwrap().status == "running").await;
+        enqueue(&st, &a.id, Some(crate::heartbeat::check_in_prompt()), "user");
+        stop(&st, &a.id);
+        idle(&st, &a.id).await;
+        let last = st.db.list_messages(&a.id, 100, None).unwrap().into_iter().filter(|m| m.kind == "run_start").last().unwrap();
+        assert_eq!(last.meta["trigger"], "user");
     }
 
     fn redraw(st: &AppState, id: &str) -> impl std::future::Future<Output = crate::api::ApiResult<Value>> {
