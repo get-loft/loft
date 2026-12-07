@@ -69,7 +69,7 @@ import { answerCard } from "../../lib/answerCard";
 import { askQuestion, chosenAnswers } from "../../lib/askUser";
 import { AskButtons } from "./AskButtons";
 import { useOffered } from "../../hooks/useOffered";
-import { foldCost, foldQuiet, type Fold } from "../../lib/quietRuns";
+import { foldCost, foldQuiet, fmtRange, type Fold } from "../../lib/quietRuns";
 import { QUOTE_GONE_NOTE, jumpStep, messageAnchor, quotable, quoteGone, quoteOf, replyLabel, replyOf, copiedToBox } from "../../lib/reply";
 
 type Item =
@@ -708,7 +708,7 @@ export function Chat({
           )}
           <PrsContext.Provider value={prs}>
           {shown.map((it) => {
-            if (it.t === "quiet") return <QuietFold key={it.runs[0].id} fold={it} render={renderItem} />;
+            if (it.t === "quiet") return <QuietFold key={it.key} fold={it} render={renderItem} />;
             return renderItem(it);
           })}
           </PrsContext.Provider>
@@ -1324,7 +1324,7 @@ function QuietFold({ fold, render }: { fold: Fold<Item>; render: (it: Item) => R
             </>
           ) : (
             <span className="truncate">
-              {runs.length} quiet check-ins · {fmtClock(runs[0].at)}–{fmtClock(runs[runs.length - 1].at)}{usd && <> · {usd}</>}
+              {runs.length} quiet check-ins · {fmtRange(fmtClock(runs[0].at), fmtClock(runs[runs.length - 1].at))}{usd && <> · {usd}</>}
             </span>
           )}
           <ChevronRight className={cx("size-3 shrink-0 transition", open && "rotate-90")} />

@@ -1,12 +1,12 @@
 // Run with `pnpm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { foldCost, foldQuiet } from "../src/lib/quietRuns.ts";
+import { fmtRange, foldCost, foldQuiet } from "../src/lib/quietRuns.ts";
 
-type M = { id: number; kind: string; role: string; run_id: string | null; created_at: string; meta: Record<string, any> };
+type M = { id: number; kind: string; role: string; run_id: string | null; content: string; created_at: string; meta: Record<string, any> };
 let id = 0;
-const m = (run_id: string | null, kind: string, role = "system", meta: Record<string, any> = {}): M =>
-  ({ id: ++id, kind, role, run_id, created_at: `2026-12-07T0${run_id?.at(-1) ?? 0}:00:00Z`, meta });
+const m = (run_id: string | null, kind: string, role = "system", meta: Record<string, any> = {}, content = ""): M =>
+  ({ id: ++id, kind, role, run_id, content, created_at: `2026-12-07T0${run_id?.at(-1) ?? 0}:00:00Z`, meta });
 
 /** A heartbeat run: quiet ends with the heartbeat notice; otherwise the agent did work and told the user. */
 function run(r: string, quiet: boolean, cost = 0.1): M[] {
@@ -15,7 +15,7 @@ function run(r: string, quiet: boolean, cost = 0.1): M[] {
     m(r, "run_start", "system", { trigger: "schedule" }),
     m(r, "tool_use", "assistant", { name: "Bash" }),
     m(r, "tool_use", "assistant", quiet ? { name: "mcp__loft__heartbeat_ok", input: { note: `checked ${r}` } } : { name: "Edit" }),
-    m(r, "text", "assistant"),
+    m(r, "text", "assistant", {}, quiet ? "HEARTBEAT_OK" : "Built it: PR #2171."),
     m(r, "run_end", "system", { cost_usd: cost }),
     ...tail,
   ];
@@ -67,4 +67,38 @@ test("a reply of HEARTBEAT_OK without the tool has no note, and unknown cost sta
   const runs = (fold(msgs)[0] as any).runs;
   assert.equal(runs[0].note, "");
   assert.equal(foldCost(runs), null);
+});
+
+test("a quiet run keeps any text other than the HEARTBEAT_OK ack, to show when its row opens", () => {
+  const msgs = run("r1", true);
+  const found = m("r1", "text", "assistant", {}, "CI is red on main; it's the flaky signal test, already ticketed.");
+  msgs.splice(2, 0, found);
+  const runs = (fold(msgs)[0] as any).runs;
+  assert.ok(runs[0].items.includes(found));
+  assert.ok(!runs[0].items.some((x: M) => x.content === "HEARTBEAT_OK"));
+});
+
+test("a run that asked permission or hit an error isn't folded", () => {
+  for (const kind of ["permission", "error"]) {
+    const msgs = run("r1", true);
+    msgs.splice(2, 0, m("r1", kind, "system"));
+    const out = fold([...msgs, ...run("r2", true)]);
+    assert.equal(out.length, msgs.length + 1, kind);
+    assert.deepEqual(shape(out).at(-1), "fold:r2", kind);
+  }
+});
+
+test("a user message sent mid-run splits it into two folds with different keys", () => {
+  const msgs = run("r1", true);
+  msgs.splice(2, 0, m(null, "text", "user", {}, "how's it going?"));
+  const out = fold(msgs);
+  assert.deepEqual(shape(out), ["fold:r1", "text", "fold:r1"]);
+  assert.notEqual((out[0] as any).key, (out[2] as any).key);
+});
+
+test("a time range writes a shared AM/PM once", () => {
+  assert.equal(fmtRange("8:00 AM", "9:30 AM"), "8:00–9:30 AM");
+  assert.equal(fmtRange("8:00\u202fAM", "9:30\u202fAM"), "8:00–9:30\u202fAM");
+  assert.equal(fmtRange("11:30 AM", "1:00 PM"), "11:30 AM–1:00 PM");
+  assert.equal(fmtRange("08:00", "09:30"), "08:00–09:30");
 });
