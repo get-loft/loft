@@ -604,7 +604,16 @@ pub async fn resume_after_restart(state: &AppState, stalled: Vec<(String, i64)>)
         if settle_if_pr_ended(state, &d, &state.db.list_pull_requests(None).unwrap_or_default()) {
             continue;
         }
-        if let Err(e) = reconcile(state, &d).await {
+        // The card may not have been read since the start: GitHub says, before anyone is woken.
+        let looked = match pr_ended_on_github(state, &d).await {
+            Ok(Some(how)) => {
+                settle(state, &d, how);
+                continue;
+            }
+            Ok(None) => reconcile(state, &d).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = looked {
             let since = DateTime::parse_from_rfc3339(&d.stalled_at).map_or(chrono::Duration::zero(), |t| Utc::now() - t.with_timezone(&Utc));
             if crate::github::is_lasting(&e) || since >= chrono::Duration::minutes(QUIET_RESTART_MINUTES) {
                 tracing::warn!("delivery {repo}#{spec}: not resumed after the restart: {e}");
@@ -619,7 +628,8 @@ pub async fn resume_after_restart(state: &AppState, stalled: Vec<(String, i64)>)
         let now = Utc::now();
         let kept = |t: &&String| DateTime::parse_from_rfc3339(t).is_ok_and(|t| now - t.with_timezone(&Utc) < chrono::Duration::days(1));
         let Some(d) = update(state, &repo, spec, |d| d.auto_resumes = d.auto_resumes.iter().filter(kept).cloned().chain([now.to_rfc3339()]).collect()) else { continue };
-        match resume_held(state, &repo, spec, d).await {
+        let mut resumed = vec![];
+        match resume_held(state, &repo, spec, d, &mut resumed).await {
             Ok(line) => {
                 tracing::info!("delivery {repo}#{spec}: {line}");
                 if let Some(t) = state.db.get_delivery(&repo, spec).ok().flatten().and_then(|d| delivery_task(state, &d)) {
@@ -638,9 +648,9 @@ pub async fn resume_after_restart(state: &AppState, stalled: Vec<(String, i64)>)
                         });
                         announce(state, &repo, spec);
                     }
-                    // Resumed in part: the tickets still waiting on a run stall it again.
+                    // Resumed in part: the tickets still waiting on a run stall it again, not the ones just resumed.
                     Some(d) => {
-                        let tickets: Vec<i64> = d.tickets.iter().filter(|t| lost_run(t)).map(|t| t.number).collect();
+                        let tickets: Vec<i64> = d.tickets.iter().filter(|t| lost_run(t) && !resumed.contains(&t.number)).map(|t| t.number).collect();
                         if let Some(d) = stall(state, &d, "restart", tickets, None, None) {
                             state.rt.lock().unwrap().news_at_start.insert(stalled_item_id(&d));
                         }
@@ -716,7 +726,9 @@ fn loft_issue(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>) -> Opt
     if d.local {
         return state.db.get_task(t.map_or(d.spec_id.as_str(), |t| t.id.as_str())).ok().flatten();
     }
-    state.db.task_of_issue(&d.repo, t.map_or(d.spec, |t| t.number)).ok().flatten()
+    // A ticket in another repo is mirrored from its own.
+    let repo = t.map_or(d.repo.as_str(), |t| if t.repo.is_empty() { &d.repo } else { &t.repo });
+    state.db.task_of_issue(repo, t.map_or(d.spec, |t| t.number)).ok().flatten()
 }
 
 /// `owner/repo#n`: how a blocker outside the spec is named.
@@ -3460,10 +3472,22 @@ fn pr_ended<'a>(prs: &'a [crate::db::PullRequest], d: &Delivery) -> Option<&'a s
 /// its steps are stopped and its Delivery wakes still queued are dropped. The caller holds the repo's publish lock,
 /// or runs at start-up before anything else. Whether it settled.
 fn settle_if_pr_ended(state: &AppState, d: &Delivery, prs: &[crate::db::PullRequest]) -> bool {
+    pr_ended(prs, d).is_some_and(|how| settle(state, d, how))
+}
+
+/// "merged" or "closed" when GitHub says `d`'s PR merged or closed, asked now: the card may not have been read since
+/// Loft started. None while it's open, or with no PR or a plan kept in Loft.
+async fn pr_ended_on_github(state: &AppState, d: &Delivery) -> Result<Option<&'static str>, String> {
+    let Some(n) = d.pr.filter(|_| !d.local) else { return Ok(None) };
+    let p = crate::github::get(state, &format!("/repos/{}/pulls/{n}", d.repo)).await.map_err(|e| format!("couldn't read {} #{n} on GitHub: {e}", pr_name(d)))?;
+    Ok(if p["merged"] == true || p["merged_at"].is_string() { Some("merged") } else if p["state"] == "closed" { Some("closed") } else { None })
+}
+
+/// Settles `d`, whose PR merged or closed (`how`), as [`settle_if_pr_ended`] says. Whether it settled.
+fn settle(state: &AppState, d: &Delivery, how: &str) -> bool {
     if !ENDS_WITH_PR.contains(&d.state.as_str()) || (d.state == "ready" && !follows_ready_ci(d)) {
         return false;
     }
-    let Some(how) = pr_ended(prs, d) else { return false };
     let was = d.state.clone();
     let settled = update(state, &d.repo, d.spec, |d| {
         d.state = "settled".into();
@@ -4027,11 +4051,12 @@ async fn resume_needs_human(state: &AppState, d: Delivery) -> Result<String, Str
 pub async fn resume(state: &AppState, repo: &str, spec: i64) -> Result<String, String> {
     let _held = state.publish_locks.of(repo).lock_owned().await;
     let d = state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.ok_or_else(|| format!("Spec #{spec} on {repo} has no Delivery."))?;
-    resume_held(state, repo, spec, d).await
+    resume_held(state, repo, spec, d, &mut vec![]).await
 }
 
-/// [`resume`] of `d`, read under the repo's publish lock, which the caller holds.
-async fn resume_held(state: &AppState, repo: &str, spec: i64, d: Delivery) -> Result<String, String> {
+/// [`resume`] of `d`, read under the repo's publish lock, which the caller holds. The tickets whose step it woke
+/// again go in `resumed`, also when it fails part way.
+async fn resume_held(state: &AppState, repo: &str, spec: i64, d: Delivery, resumed: &mut Vec<i64>) -> Result<String, String> {
     if d.state == "stalled" && crate::db::ci_stall(&d.stall_reason) {
         return resume_ci(state, d).await;
     }
@@ -4079,9 +4104,15 @@ async fn resume_held(state: &AppState, repo: &str, spec: i64, d: Delivery) -> Re
         }
         _ => {
             let inflight: Vec<DeliveryTicket> = d.tickets.iter().filter(|t| matches!(t.state.as_str(), "started" | "review" | "closing")).cloned().collect();
+            // A stall on named tickets resumes those: the others' steps never stopped (or were resumed already).
+            let stuck: Vec<&DeliveryTicket> = inflight.iter().filter(|t| d.state != "stalled" || d.stalled_on.is_empty() || d.stalled_on.contains(&t.number)).collect();
             let mut lines = String::new();
-            for t in &inflight {
+            for t in &stuck {
                 lines += &resume_ticket(state, repo, spec, t, &stalled).await?;
+                resumed.push(t.number);
+            }
+            if stuck.is_empty() && !inflight.is_empty() {
+                unstall(&|_| {})?;
             }
             if !inflight.is_empty() {
                 lines
