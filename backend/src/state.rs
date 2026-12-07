@@ -92,6 +92,9 @@ pub struct RunInfo {
     pub subagents: Vec<Subagent>,
     /// The run answers the user, so a Restart carries that over to the run it starts.
     pub for_user: bool,
+    /// A user's message was sent into the run (Send now, or handed to it while it waited): a heartbeat run that took
+    /// one never ends quietly.
+    pub took_user: bool,
     /// Tool calls (ids) whose result hasn't come back yet.
     pub tools_open: Vec<String>,
     /// Send now: the way into the run's claude (message id, prompt) while its stdin is open and takes the user's

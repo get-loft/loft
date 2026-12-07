@@ -351,6 +351,11 @@ pub async fn check_probes(state: &AppState, agent_id: &str) -> Option<Checked> {
     }
     let checked = results.len();
     if let Ok(Some(a)) = state.db.update_agent(agent_id, |a| {
+        // The heartbeat is off (or was turned off while they ran): their new output isn't kept, so a change still
+        // wakes the agent once it's back on.
+        if a.interval_minutes <= 0 {
+            return;
+        }
         for p in a.heartbeat.probes.iter_mut() {
             if let Some((_, r)) = results.iter().find(|(id, _)| *id == p.id) {
                 p.last = Some(r.clone());
@@ -559,10 +564,11 @@ fn first_line(s: &str) -> &str {
 // ---- run end ------------------------------------------------------------
 
 /// A heartbeat run (trigger "schedule") ended: whether it was a silent acknowledgement, which then leaves no
-/// Unread reply. One that opened a pull request never is. Logs it and keeps the agent's ack count.
-pub fn run_ended(state: &AppState, agent_id: &str, last_text: &str, error: Option<&str>, opened_pr: bool) -> bool {
+/// Unread reply. One that `acted` (opened a pull request, took a user's message) never is. Logs it and keeps the
+/// agent's ack count.
+pub fn run_ended(state: &AppState, agent_id: &str, last_text: &str, error: Option<&str>, acted: bool) -> bool {
     let note = state.rt.lock().unwrap().heartbeat_acks.remove(agent_id);
-    let acked = error.is_none() && !opened_pr && (note.is_some() || last_text.trim() == ACK);
+    let acked = error.is_none() && !acted && (note.is_some() || last_text.trim() == ACK);
     let (outcome, detail) = match (error, acked) {
         (Some(e), _) => ("error", first_line(e).to_string()),
         (None, true) => ("ack", note.unwrap_or_default()),
@@ -1482,11 +1488,14 @@ mod tests {
         let now = st.db.get_agent(&a.id).unwrap().unwrap();
         assert!(st.db.list_beats(&a.id, 10).unwrap().iter().all(|b| b.outcome != "woke"), "nobody was woken");
         assert_eq!((now.wakes.len(), now.wakes[0].watch_checked_at.clone()), (1, long_ago), "the watch kept nothing");
+        assert_eq!(now.heartbeat.probes[0].last.as_ref().unwrap().output.trim(), "1", "nor did the probe");
 
-        // Back on, the watch sees the change and wakes the agent.
+        // Back on, the watch sees the change and wakes the agent, and the probe sees its change too.
         st.db.update_agent(&a.id, |a| a.interval_minutes = 30).unwrap();
         tick_wakes(&st, Utc::now());
         until(|| st.db.get_agent(&a.id).unwrap().unwrap().wakes.is_empty()).await;
+        let c = check_probes(&st, &a.id).await.unwrap();
+        assert_eq!(c.changed.iter().map(|(p, _)| p.name.as_str()).collect::<Vec<_>>(), ["P"]);
     }
 
     #[cfg(unix)]

@@ -1410,7 +1410,7 @@ pub fn send_now(state: &AppState, agent_id: &str, id: i64) -> Result<bool> {
         info.sent.push((id, prompt));
         // The user's message makes the run answer them: its reply is an Unread reply.
         if users {
-            info.for_user = true;
+            (info.for_user, info.took_user) = (true, true);
         }
     }
     state.db.mark_sent_now(agent_id, id, true)?;
@@ -1488,7 +1488,7 @@ fn commit_handed(state: &AppState, agent_id: &str, h: Handed) {
         if h.for_user
             && let Some(i) = rt.runs.get_mut(agent_id)
         {
-            i.for_user = true;
+            (i.for_user, i.took_user) = (true, true);
         }
     }
     emit_run(state, agent_id);
@@ -2683,6 +2683,7 @@ async fn run_process(
     let info = end_run_info(state, agent_id);
     // A message the user sent now made this run an answer to them.
     let for_user = for_user || info.as_ref().is_some_and(|i| i.for_user);
+    let took_user = info.as_ref().is_some_and(|i| i.took_user);
     if info.is_some_and(|i| !i.subagents.is_empty()) {
         emit_run(state, agent_id);
     }
@@ -2755,7 +2756,8 @@ async fn run_process(
     if let Some(n) = turn_ack {
         state.rt.lock().unwrap().heartbeat_acks.entry(agent_id.to_string()).or_insert(n);
     }
-    let acked = trigger == "schedule" && !killed && crate::heartbeat::run_ended(state, agent_id, &last_text, run_error.as_deref(), opened_pr);
+    // A run that opened a pull request, or took a user's message (handed in to it), is never quiet.
+    let acked = trigger == "schedule" && !killed && crate::heartbeat::run_ended(state, agent_id, &last_text, run_error.as_deref(), opened_pr || took_user);
     state.rt.lock().unwrap().heartbeat_acks.remove(agent_id);
     if acked {
         run_msg(quiet, state, agent_id, rid, "system", "notice", "Heartbeat: nothing needed attention. You weren't notified.", json!({ "heartbeat_ok": true }));
@@ -5558,6 +5560,12 @@ esac
             until("the answer", 60, || said(st, &a.id, "Got it: are you there")).await;
         };
         assert_eq!(beat("bg-chat hold-ack", true, user).await, (true, "acted".into()));
+        // An ack in the turn that answered the user's message doesn't make it quiet.
+        let user_then_ack = async |st: &AppState, a: &Agent| {
+            user(st, a).await;
+            st.rt.lock().unwrap().heartbeat_acks.insert(a.id.clone(), "nothing to do".into());
+        };
+        assert_eq!(beat("bg-chat hold-ack", false, user_then_ack).await, (true, "acted".into()));
         // The background task's report, in a turn of its own.
         assert_eq!(beat("bg-chat-deaf hold-ack", true, async |_, _| {}).await, (true, "acted".into()));
         // An ack in the last turn still ends it quietly.
