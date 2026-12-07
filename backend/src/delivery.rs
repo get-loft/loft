@@ -4492,10 +4492,13 @@ async fn start_loft_issue(state: &AppState, t: &crate::db::Task) -> ApiResult<Va
 /// Start that got in since keeps its record.
 async fn forget_unstarted(state: &AppState, repo: &str, spec: i64) -> Result<(), crate::api::ApiError> {
     let _held = state.publish_locks.of(repo).lock_owned().await;
-    if state.db.get_delivery(repo, spec)?.is_some_and(|d| d.state == "planned") {
-        state.db.delete_delivery(repo, spec)?;
-    }
-    Ok(())
+    // Under the Delivery's own lock too: an update in flight would save it back after the delete.
+    locked(repo, spec, || -> Result<(), crate::api::ApiError> {
+        if state.db.get_delivery(repo, spec)?.is_some_and(|d| d.state == "planned") {
+            state.db.delete_delivery(repo, spec)?;
+        }
+        Ok(())
+    })
 }
 
 /// Start delivery on spec #spec's Loft issue, for a spec published before this build or whose end-of-planning
@@ -5764,6 +5767,28 @@ mod tests {
         update(&st, &d.repo, d.spec, |d| d.state = "planned".into());
         forget_unstarted(&st, &d.repo, d.spec).await.unwrap();
         assert!(st.db.get_delivery(&d.repo, d.spec).unwrap().is_none(), "an unstarted one is forgotten");
+    }
+
+    /// A refused Start forgets the planned record while an update of it is in flight (it read it first and saves it
+    /// last): the record stays gone.
+    #[tokio::test]
+    async fn an_update_in_flight_doesnt_bring_back_a_forgotten_record() {
+        let st = crate::planning::tests::state();
+        record_local_spec(&st, "web", "spec-id", "Dark mode", "");
+        let d = local_of(&st, "web", "spec-id").unwrap();
+        let slow = std::thread::spawn({
+            let (st, repo) = (st.clone(), d.repo.clone());
+            move || {
+                update(&st, &repo, 1, |d| {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    d.title = "Dark mode, renamed".into();
+                })
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        forget_unstarted(&st, &d.repo, d.spec).await.unwrap();
+        slow.join().unwrap();
+        assert!(st.db.get_delivery(&d.repo, d.spec).unwrap().is_none(), "the forgotten record came back");
     }
 
     #[tokio::test]
