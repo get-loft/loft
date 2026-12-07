@@ -360,6 +360,9 @@ impl Drop for Unanswered<'_> {
     }
 }
 
+/// The message of a permission request nobody answered in time.
+pub const NO_ANSWER: &str = "The user did not respond to the permission request in time.";
+
 /// `ask_permission`, waiting at most `timeout` for the user.
 #[allow(clippy::too_many_arguments)]
 pub async fn ask_permission_for(
@@ -405,7 +408,7 @@ pub async fn ask_permission_for(
             pending.answered = true;
             d
         }
-        _ => Decision { allow: false, message: Some("The user did not respond to the permission request in time.".into()), input: None },
+        _ => Decision { allow: false, message: Some(NO_ANSWER.into()), input: None },
     };
     drop(pending);
     decision
