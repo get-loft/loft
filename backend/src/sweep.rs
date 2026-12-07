@@ -4811,7 +4811,7 @@ mod tests {
         std::os::unix::fs::symlink(s.join("linked/real/.git"), s.join("linked/repo/.git")).unwrap();
         let kept = vec![
             ("dirty", "projects/demo: Uncommitted changes (1 file)".to_string()),
-            ("inside", "repo: 1 commit not pushed (main) · repo: Remote origin is inside agent storage: it can go too · origin.git: Can't check: a bare repo: its branches aren't checked".into()),
+            ("inside", "origin.git: Can't check: a bare repo: its branches aren't checked · repo: 1 commit not pushed (main) · repo: Remote origin is inside agent storage: it can go too".into()),
             ("local", "repo: 1 commit not pushed (main)".into()),
             ("stashed", "repo: Stashed changes".into()),
             ("self", "self: 1 commit not pushed (main)".into()),
