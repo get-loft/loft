@@ -2038,12 +2038,13 @@ fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, now: Sy
                 show(log);
                 continue;
             }
+            // Measured now: the build output in it may have gone earlier in this run. Before the mark, so a run that
+            // starts meanwhile doesn't wait on the measuring.
+            let bytes = du(&f.path).0;
             let _removing = Removing::mark(&f.agent);
             if busy(&f.agent) {
                 (Some("agent started working".into()), 0, String::new())
             } else {
-                // Measured now: the build output in it may have gone earlier in this run.
-                let bytes = du(&f.path).0;
                 let (e, b) = removed(remove(root, &f.path), &f.path, bytes);
                 (e, b, String::new())
             }
@@ -2710,12 +2711,12 @@ static REMOVED: Mutex<Vec<(u64, PathBuf, u64)>> = Mutex::new(Vec::new());
 const REMOVED_KEPT: usize = 256;
 /// One save at a time: each writes the same temporary file.
 static SAVING: Mutex<()> = Mutex::new(());
-/// Whether sizes Settings showed old are being measured again ([`remeasure`]).
 /// The agents a removal is under way for, once per removal: a run that starts meanwhile waits for its agent's to
 /// end ([`removals_done`]).
 static REMOVING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// How often a run that starts during a removal in its workspace asks again whether it has ended.
 const REMOVAL_POLL: Duration = Duration::from_millis(100);
+/// Whether sizes Settings showed old are being measured again ([`remeasure`]).
 static MEASURING: AtomicBool = AtomicBool::new(false);
 /// The measured sizes, in Loft's data folder: Settings shows them at once after a restart.
 const SIZES_FILE: &str = "sizes.json";

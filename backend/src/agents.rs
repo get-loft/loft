@@ -5764,8 +5764,11 @@ esac
         let removing = crate::sweep::Removing::mark(&a.id);
         let _ = send(&st, &a.id, "hello").await.ok().unwrap();
         assert!(is_running(&st, &a.id));
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(!prompts(&st, &a.id).contains("hello"), "Claude started while the removal was under way");
+        // Long enough for Claude to start on a loaded machine, were the run not waiting.
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!prompts(&st, &a.id).contains("hello"), "Claude started while the removal was under way");
+        }
         drop(removing);
         idle(&st, &a.id).await;
         assert!(prompts(&st, &a.id).contains("hello"));
