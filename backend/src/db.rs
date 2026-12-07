@@ -853,13 +853,36 @@ fn read_agent(c: &Connection, id: &str) -> Result<Option<Agent>> {
     })
 }
 
+/// The team whose memories an agent sees (memory::ctx): its group, unless it's a shared agent.
+const AGENT_TEAM: &str = "trim(COALESCE(json_extract(data, '$.group'), ''))";
+const NOT_SHARED: &str = "json_extract(data, '$.shared_by') IS NULL";
+
 fn write_agent(c: &Connection, a: &Agent) -> Result<()> {
+    let was: Option<String> = c.query_row(&format!("SELECT {AGENT_TEAM} FROM agents WHERE id = ?1 AND {NOT_SHARED}"), [&a.id], |r| r.get(0)).optional()?;
     c.execute(
         "INSERT INTO agents (id, data, created_at, position)
          VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(position), 0) + 1 FROM agents))
          ON CONFLICT(id) DO UPDATE SET data = excluded.data",
         params![a.id, serde_json::to_string(a)?, a.created_at],
     )?;
+    // It left its team: the team memories it wrote stay the team's, with no owner, and don't follow it.
+    if let Some(team) = was.filter(|t| !t.is_empty() && t != a.team()) {
+        c.execute("UPDATE memories SET agent_id = '' WHERE agent_id = ?1 AND ?1 <> '' AND scope = 'team' AND team = ?2", params![a.id, team])?;
+        forget_empty_team(c, &team)?;
+    }
+    Ok(())
+}
+
+/// With no agent of its own left in `team`, nobody can see or delete its ownerless memories, and a group given that
+/// name later must not inherit them: they go.
+fn forget_empty_team(c: &Connection, team: &str) -> Result<()> {
+    if team.is_empty() {
+        return Ok(());
+    }
+    let left: bool = c.query_row(&format!("SELECT EXISTS (SELECT 1 FROM agents WHERE {AGENT_TEAM} = ?1 AND {NOT_SHARED})"), [team], |r| r.get(0))?;
+    if !left {
+        c.execute("DELETE FROM memories WHERE agent_id = '' AND scope = 'team' AND team = ?1", [team])?;
+    }
     Ok(())
 }
 
@@ -1689,22 +1712,14 @@ impl Db {
 
     pub fn delete_agent(&self, id: &str) -> Result<()> {
         let c = self.0.lock().unwrap();
-        // The team whose memories it sees (memory::ctx): its group, unless it's a shared agent.
-        let group = "trim(COALESCE(json_extract(data, '$.group'), ''))";
-        let own = "json_extract(data, '$.shared_by') IS NULL";
-        let team: Option<String> = c.query_row(&format!("SELECT {group} FROM agents WHERE id = ?1 AND {own}"), [id], |r| r.get(0)).optional()?;
+        let team: Option<String> = c.query_row(&format!("SELECT {AGENT_TEAM} FROM agents WHERE id = ?1 AND {NOT_SHARED}"), [id], |r| r.get(0)).optional()?;
         c.execute("DELETE FROM agents WHERE id = ?1", [id])?;
         c.execute("DELETE FROM messages WHERE agent_id = ?1", [id])?;
         // Its team's memories are the team's: they stay, with no owner. Only its own are deleted.
         c.execute("UPDATE memories SET agent_id = '' WHERE agent_id = ?1 AND ?1 <> '' AND scope = 'team'", [id])?;
         c.execute("DELETE FROM memories WHERE agent_id = ?1 AND ?1 <> ''", [id])?;
-        // It was its team's last agent: nobody is left to see or delete the team's ownerless memories, and a group
-        // given that name later must not inherit them.
-        if let Some(team) = team.filter(|t| !t.is_empty()) {
-            let left: bool = c.query_row(&format!("SELECT EXISTS (SELECT 1 FROM agents WHERE {group} = ?1 AND {own})"), [&team], |r| r.get(0))?;
-            if !left {
-                c.execute("DELETE FROM memories WHERE agent_id = '' AND scope = 'team' AND team = ?1", [&team])?;
-            }
+        if let Some(team) = team {
+            forget_empty_team(&c, &team)?;
         }
         c.execute("DELETE FROM permissions WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM pull_requests WHERE agent_id = ?1", [id])?;

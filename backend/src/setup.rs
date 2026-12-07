@@ -896,7 +896,11 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
             (false, true) => format!("merge the group {rename} into the existing group {group}"),
             (false, false) => format!("rename the group {rename} to {group}"),
         };
-        let reason = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(String::from).unwrap_or_else(|| format!("{} wants to {what}.", me.name));
+        // Loft's own sentence, so a merge never reads as a rename, with the agent's reason under it.
+        let mut reason = format!("{} wants to {what}.", me.name);
+        if let Some(r) = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()) {
+            reason = format!("{reason}\n{r}");
+        }
         let d = crate::agents::ask_permission(state, &me.id, "prompt", GROUP_RULE, patch.clone(), &reason, GROUP_RULE.into()).await;
         if !d.allow {
             return Err(format!("The user declined.{}", d.message.map(|m| format!(" Their note: {m}")).unwrap_or_default()));
@@ -1560,6 +1564,29 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
     }
 
     #[tokio::test]
+    async fn a_team_its_last_agent_leaves_loses_its_memories() {
+        let st = state();
+        let me = grouped(&st, &[("A", "Den", "dev"), ("B", "Den", "qa")]);
+        let id = |name: &str| st.db.list_agents().unwrap().into_iter().find(|a| a.name == name).unwrap().id;
+        let team = |name: &str, title: &str| {
+            let m = crate::db::Memory { agent_id: id(name), title: title.into(), content: title.into(), scope: "team".into(), team: "Den".into(), ..Default::default() };
+            st.db.add_memory_with(&m).unwrap()
+        };
+        team("A", "A's Den note");
+        team("B", "B's Den note");
+        let own = crate::db::Memory { agent_id: id("B"), title: "B's own".into(), content: "Mine.".into(), ..Default::default() };
+        st.db.add_memory_with(&own).unwrap();
+        st.db.delete_agent(&id("A")).unwrap();
+        // B moves away, the last of Den: its team memory doesn't follow it, and Den's go.
+        set_group(&st, &me, &json!({ "group": "Garden", "agents": ["B"] })).await.unwrap();
+        let titles = |agent: &str, team: &str| st.db.list_visible(agent, team).unwrap().into_iter().map(|m| m.title).collect::<Vec<_>>();
+        assert_eq!(titles(&id("B"), "Garden"), ["B's own"]);
+        let out = set_group(&st, &me, &json!({ "group": "Den", "agents": ["lofty"] })).await.unwrap();
+        assert_eq!(out, "Put lofty in the group Den (a new group).");
+        assert_eq!(titles(&me.id, "Den"), Vec::<String>::new(), "a new Den inherits nothing");
+    }
+
+    #[tokio::test]
     async fn a_lead_moved_into_a_group_with_a_lead_takes_the_role() {
         let st = state();
         let me = grouped(&st, &[("Ana", "Garden", "lead"), ("Bo", "Home", "lead"), ("Cy", "Web", "lead"), ("Dev", "Home", "dev"), ("Eve", "Shop", "lead")]);
@@ -1614,7 +1641,7 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         };
         let call = ask(st.clone(), me.clone());
         let req = pending(&st).await;
-        assert_eq!((req.tool_name.as_str(), req.reason.as_str(), req.input["group"].as_str()), (GROUP_RULE, "QA joins the Home team.", Some("Home")));
+        assert_eq!((req.tool_name.as_str(), req.reason.as_str(), req.input["group"].as_str()), (GROUP_RULE, "Dev wants to put QA in the group Home.\nQA joins the Home team.", Some("Home")));
         crate::agents::decide(&st, &req.id, "deny", None, Some("not now".into()), None).unwrap();
         assert_eq!(call.await.unwrap().unwrap_err(), "The user declined. Their note: not now");
         assert_eq!(group_of(&st, "QA").0, "");
@@ -1633,7 +1660,7 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         grouped(&st, &[("QA", "Garden", "qa"), ("Ops", "Home", "dev")]);
         let call = {
             let (st, me) = (st.clone(), me.clone());
-            tokio::spawn(async move { set_group(&st, &me, &json!({ "group": "Home", "rename": "Garden" })).await })
+            tokio::spawn(async move { set_group(&st, &me, &json!({ "group": "Home", "rename": "Garden", "reason": "Dev wants to rename the group Garden to Home." })).await })
         };
         let req = loop {
             if let Some(p) = st.db.list_permissions(None).unwrap().into_iter().find(|p| p.status == "pending") {
@@ -1641,7 +1668,8 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
-        assert_eq!(req.reason, "Dev wants to merge the group Garden into the existing group Home.");
+        // Loft's sentence comes first, whatever the agent's reason says.
+        assert_eq!(req.reason, "Dev wants to merge the group Garden into the existing group Home.\nDev wants to rename the group Garden to Home.");
         crate::agents::decide(&st, &req.id, "allow", None, None, None).unwrap();
         assert_eq!(call.await.unwrap().unwrap(), "Merged the group Garden into Home on QA.");
         // To its own name: nothing to do, and no card.

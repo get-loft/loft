@@ -1681,6 +1681,32 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_last_agent_leaving_its_group_takes_the_teams_memories_with_the_team() {
+        let st = crate::tasks::tests::state();
+        let (mut a, mut b) = (crate::tasks::tests::agent(&st, "A"), crate::tasks::tests::agent(&st, "B"));
+        for x in [&mut a, &mut b] {
+            x.group = "Loftroom".into();
+            st.db.save_agent(x).unwrap();
+        }
+        let note = |who: &str, title: &str| crate::db::Memory { agent_id: who.into(), title: title.into(), content: title.into(), scope: "team".into(), team: "Loftroom".into(), ..Default::default() };
+        st.db.add_memory_with(&note(&a.id, "A's note")).unwrap();
+        st.db.add_memory_with(&note(&b.id, "B's note")).unwrap();
+        // A leaves from its settings: its team memory stays the team's, B still sees both.
+        patch(&st, &a.id, serde_json::json!({ "group": "" })).await.unwrap();
+        let titles = |agent: &str, team: &str| {
+            let mut t: Vec<String> = st.db.list_visible(agent, team).unwrap().into_iter().map(|m| m.title).collect();
+            t.sort();
+            t
+        };
+        assert_eq!(titles(&b.id, "Loftroom"), ["A's note", "B's note"]);
+        assert_eq!(titles(&a.id, ""), Vec::<String>::new());
+        // B, the last, leaves too: nothing is left under Loftroom for a later group of that name.
+        patch(&st, &b.id, serde_json::json!({ "group": "" })).await.unwrap();
+        let c = crate::tasks::tests::agent(&st, "C");
+        assert_eq!(titles(&c.id, "Loftroom"), Vec::<String>::new());
+    }
+
+    #[tokio::test]
     async fn a_never_wakes_window_survives_a_save() {
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Dev");

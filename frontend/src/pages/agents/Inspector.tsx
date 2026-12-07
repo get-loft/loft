@@ -56,7 +56,7 @@ const MCP_TEMPLATES: Record<string, unknown> = {
   filesystem: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "~/projects"] },
 };
 
-export function Inspector({ agent, groups, projects, perms, onCleared }: { agent: Agent; groups: string[]; projects: string[]; perms: PermissionRequest[]; onCleared: () => void }) {
+export function Inspector({ agent, groups, projects, perms, lastOfTeam, onCleared }: { agent: Agent; groups: string[]; projects: string[]; perms: PermissionRequest[]; lastOfTeam: boolean; onCleared: () => void }) {
   const [tab, setTab] = useState<Tab>("config");
   const pending = perms.filter((p) => p.status === "pending").length;
   const tabs: { id: Tab; label: string; icon: React.ReactNode; badge?: number }[] = [
@@ -96,7 +96,7 @@ export function Inspector({ agent, groups, projects, perms, onCleared }: { agent
         ))}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {tab === "config" && <ConfigTab key={agent.id} agent={agent} groups={groups} projects={projects} onCleared={onCleared} />}
+        {tab === "config" && <ConfigTab key={agent.id} agent={agent} groups={groups} projects={projects} lastOfTeam={lastOfTeam} onCleared={onCleared} />}
         {tab === "autonomy" && <AutonomyTab key={agent.id} agent={agent} />}
         {tab === "permissions" && <AccessTab agent={agent} perms={perms} />}
         {tab === "memory" && <MemoryTab key={agent.id} agent={agent} />}
@@ -133,7 +133,7 @@ export const FRESH_CONTEXT_HINT =
 
 type Draft = { group: string; projects: string[] } & Pick<Agent, "name" | "personality" | "prompt" | "model" | "effort" | "subagent_model" | "max_subagents" | "role" | "fresh_context" | "permission_mode">;
 
-function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; groups: string[]; projects: string[]; onCleared: () => void }) {
+function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: Agent; groups: string[]; projects: string[]; lastOfTeam: boolean; onCleared: () => void }) {
   const initial = useMemo<Draft>(
     () => ({
       name: agent.name, group: agent.group ?? "", projects: projectsOf(agent), personality: agent.personality, prompt: agent.prompt,
@@ -317,7 +317,7 @@ function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; group
         <p className="text-[11.5px] text-fg-3">Its definition only: no memories, chat, files, projects or permissions.</p>
       </div>
 
-      <DangerZone agent={agent} onCleared={onCleared} />
+      <DangerZone agent={agent} lastOfTeam={lastOfTeam} onCleared={onCleared} />
     </div>
   );
 }
@@ -351,7 +351,7 @@ export function WorkspaceSize({ id }: { id: string }) {
   );
 }
 
-export function DangerZone({ agent, onCleared }: { agent: Agent; onCleared: () => void }) {
+export function DangerZone({ agent, lastOfTeam = false, onCleared }: { agent: Agent; lastOfTeam?: boolean; onCleared: () => void }) {
   const [confirm, setConfirm] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [purge, setPurge] = useState(true);
@@ -385,6 +385,7 @@ export function DangerZone({ agent, onCleared }: { agent: Agent; onCleared: () =
               <input type="checkbox" checked={purge} onChange={(e) => setPurge(e.target.checked)} />
               Also delete its workspace{size !== null && ` (frees ${fmtBytes(size)})`}
             </label>
+            {lastOfTeam && <p className="text-[12.5px] text-fg-2">It's the last agent of {agent.group?.trim()}: the team's memories are deleted with it, for good.</p>}
             <div className="flex gap-2">
               <ActionButton variant="danger" pending={remove.busy} pendingLabel="Deleting…" onClick={() => remove.run(() => api.deleteAgent(agent.id, purge))}>Delete {agent.name}</ActionButton>
               <button className="btn-ghost" disabled={remove.busy} onClick={() => { remove.setError(null); setConfirm(false); }}>Cancel</button>

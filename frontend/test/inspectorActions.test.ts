@@ -60,6 +60,17 @@ test("Clear it and Delete agent show they're working, then their error", async (
   assert.ok([...div.querySelectorAll('[role="alert"]')].some((e) => e.textContent === "delete failed" || e.textContent === "clear failed"));
 });
 
+test("deleting a team's last agent says its memories go with it; another agent's dialog doesn't", async () => {
+  api.workspaceSize = () => Promise.resolve({ bytes: 0 });
+  const line = "It's the last agent of Acme: the team's memories are deleted with it, for good.";
+  for (const last of [true, false]) {
+    const div = render(h(DangerZone, { agent: { ...agent, group: " Acme " }, lastOfTeam: last, onCleared: () => {} }));
+    act(() => button(div, "Delete agent").click());
+    await act(async () => {});
+    assert.equal(div.textContent!.includes(line), last, div.textContent!);
+  }
+});
+
 test("adding and forgetting a memory show they're working, then their error", async () => {
   const add = slowFail("add failed");
   const forget = slowFail("forget failed");
