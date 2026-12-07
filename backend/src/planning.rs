@@ -6693,7 +6693,7 @@ pub(crate) mod tests {
         let shape: Vec<(i64, &str, Vec<i64>, Vec<String>)> = d.tickets.iter().map(|t| (t.number, t.state.as_str(), t.blocked_by.clone(), t.waiting_on.clone())).collect();
         assert_eq!(shape, vec![(41, "closed", vec![], vec![]), (42, "elsewhere", vec![], vec![]), (43, "open", vec![42], vec![]), (45, "started", vec![41], vec![]), (46, "open", vec![], vec!["octo/elsewhere#98".to_string()])]);
         assert_eq!(d.tickets.iter().filter(|t| t.ui).map(|t| t.number).collect::<Vec<_>>(), [43], "labelled `ui`: the Designer reviews it");
-        assert_eq!(v["tickets"][1], json!({ "number": 42, "title": "Ticket 42", "state": "elsewhere", "skipped": "is labelled in-progress", "waiting_on": [], "agent_id": null, "agent_name": null, "waiting": null, "waiting_for_ci": false, "ci_since": null }));
+        assert_eq!(v["tickets"][1], json!({ "number": 42, "title": "Ticket 42", "state": "elsewhere", "skipped": "is labelled in-progress", "waiting_on": [], "agent_id": null, "agent_name": null, "waiting": null, "waiting_for_ci": false, "ci_since": null, "step": null }));
         assert_eq!(v["current"], json!({ "number": 45, "title": "Ticket 45" }));
 
         // Again, or on another device: who has it, and nothing started twice.
@@ -10323,6 +10323,38 @@ pub(crate) mod tests {
         let out = tool(&st, cr, "review_ticket", json!({ "number": 42, "verdict": "changes", "notes": "api.rs:1 panics." })).await.unwrap();
         assert!(out.contains("so it waits for the user now"), "{out}");
         assert_eq!(standing(&st, slug, 42).0, "needs_human");
+    }
+
+    /// The step the Delivery card names for ticket `n`.
+    fn step_of(st: &AppState, slug: &str, n: i64) -> Value {
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        crate::delivery::delivery_json(st, &d)["tickets"].as_array().unwrap().iter().find(|t| t["number"] == n).unwrap()["step"].clone()
+    }
+
+    #[tokio::test]
+    async fn the_delivery_card_names_each_tickets_loftflow_step() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lf-step", "octo/lf-step");
+        let (dev, team) = building_both(&st, &fake, name, &["qa", "security", "code_reviewer"]).await;
+        let (qa, sec) = (&team[0], &team[1]);
+        let build = json!({ "kind": "build", "roles": [{ "role": "dev" }] });
+        let design = json!({ "kind": "design", "roles": [{ "role": "designer", "label": "ui" }], "on": true });
+        loftflow(&st, name, json!([design, build, check(json!([{ "role": "qa" }, { "role": "security" }])), check(json!([{ "role": "code_reviewer" }]))])).await;
+
+        assert_eq!(standing(&st, slug, 41).0, "started");
+        assert_eq!(step_of(&st, slug, 41), json!("Build"));
+        // An open ticket: none, unless it's a UI ticket waiting for its mockup while the Design step is on.
+        assert_eq!(standing(&st, slug, 42).0, "open");
+        assert_eq!(step_of(&st, slug, 42), Value::Null);
+        crate::delivery::mark_ui(&st, slug, 40, 42);
+        assert_eq!(step_of(&st, slug, 42), json!("Design"));
+
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert_eq!(step_of(&st, slug, 41), json!("QA + Security"));
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(step_of(&st, slug, 41), json!("Code Review"));
     }
 
     #[tokio::test]

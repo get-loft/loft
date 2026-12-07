@@ -20,6 +20,8 @@ test("a step names its ticket, or what it does without one", () => {
   assert.equal(stepText({ ticket: 604, title: "Filter chips", what: null }), "#604 Filter chips");
   assert.equal(stepText({ ticket: 604, title: null, what: null }), "#604");
   assert.equal(stepText({ ticket: null, title: null, what: "the final review" }), "the final review");
+  assert.equal(stepText({ ticket: 992, title: "Priority", what: null, step: "QA + Security" }), "#992 Priority · QA + Security");
+  assert.equal(stepText({ ticket: 993, title: null, what: null, step: "Build" }), "#993 · Build");
 });
 
 test("Pause swaps the row to Paused with nobody on it; Resume back to running", () => {
