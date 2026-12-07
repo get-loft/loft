@@ -188,6 +188,11 @@ pub async fn build_folder(storage: &Path, folder: &Path, rel: &str) -> GitCheck 
     repos_check(storage, folder, rel, rel).await
 }
 
+/// `rel` as a reason shows it: `/` between folders on every OS, though a walk on Windows gives `src\pkg`.
+fn slashed(rel: &Path) -> String {
+    rel.to_string_lossy().replace('\\', "/")
+}
+
 /// Each repo in `entry` (`name` in the lines, `shown` where its git folders must be), as for [`scratch`].
 async fn repos_check(storage: &Path, entry: &Path, name: &str, shown: &str) -> GitCheck {
     let entry = entry.to_path_buf();
@@ -202,7 +207,7 @@ async fn repos_check(storage: &Path, entry: &Path, name: &str, shown: &str) -> G
         if c.state == "unknown" || state == "safe" {
             state = c.state;
         }
-        let at = repo.strip_prefix(&entry).ok().filter(|r| !r.as_os_str().is_empty()).map_or_else(|| name.to_string(), |r| r.to_string_lossy().into_owned());
+        let at = repo.strip_prefix(&entry).ok().filter(|r| !r.as_os_str().is_empty()).map_or_else(|| name.to_string(), slashed);
         let outside = format!("Can't check: {OUTSIDE}");
         lines.extend(c.lines.into_iter().map(|l| if l == outside { format!("{at}: Can't check: git folder outside {shown}") } else { format!("{at}: {l}") }));
     }
@@ -1168,6 +1173,13 @@ mod tests {
         fs::write(dir.join(f), f).unwrap();
         sh(dir, &["add", f]);
         sh(dir, &["commit", "-q", "-m", f]);
+    }
+
+    #[test]
+    fn a_repo_in_a_reason_has_slashes_between_its_folders_on_every_os() {
+        // What Windows' walk gives (`src\pkg`), checked on every OS: the reason is the same text on all of them.
+        assert_eq!(slashed(Path::new(r"src\pkg")), "src/pkg");
+        assert_eq!(slashed(&Path::new("src").join("pkg")), "src/pkg");
     }
 
     #[tokio::test]
