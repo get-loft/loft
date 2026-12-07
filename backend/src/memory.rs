@@ -240,7 +240,7 @@ pub fn start(dir: std::path::PathBuf, db: Db) {
             // A download can stall or fail (it's about 130 MB): try again later, a few times, before giving up.
             for (attempt, wait_min) in [0u64, 2, 10, 30, 60].into_iter().enumerate() {
                 std::thread::sleep(std::time::Duration::from_secs(wait_min * 60));
-                if try_load(&MODEL, attempt, || rt.block_on(model_files(&dir, HF)).and_then(load_model)) {
+                if try_load(&MODEL, &MODEL_STATE, attempt, || rt.block_on(model_files(&dir, HF)).and_then(load_model)) {
                     tracing::info!("memory: embedding model ready");
                     reindex(&db);
                     return;
@@ -252,20 +252,20 @@ pub fn start(dir: std::path::PathBuf, db: Db) {
     });
 }
 
-/// One try at loading the model into `slot`: Ready with it, or Failed on an error or a panic (in ONNX Runtime), so a
-/// panic never leaves it Loading and the next attempt still runs.
+/// One try at loading the model into `slot`: `state` Ready with it, or Failed on an error or a panic (in ONNX
+/// Runtime), so a panic never leaves it Loading and the next attempt still runs.
 #[cfg_attr(not(embedding_engine), allow(dead_code))]
-fn try_load<M>(slot: &Mutex<Option<M>>, attempt: usize, load: impl FnOnce() -> Result<M, String>) -> bool {
-    *MODEL_STATE.lock().unwrap() = ModelState::Loading;
+fn try_load<M>(slot: &Mutex<Option<M>>, state: &Mutex<ModelState>, attempt: usize, load: impl FnOnce() -> Result<M, String>) -> bool {
+    *state.lock().unwrap() = ModelState::Loading;
     let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)).unwrap_or_else(|_| Err("loading it panicked".into()));
     match loaded {
         Ok(m) => {
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(m);
-            *MODEL_STATE.lock().unwrap() = ModelState::Ready;
+            *state.lock().unwrap() = ModelState::Ready;
             true
         }
         Err(e) => {
-            *MODEL_STATE.lock().unwrap() = ModelState::Failed;
+            *state.lock().unwrap() = ModelState::Failed;
             tracing::warn!("memory: no embedding model yet (attempt {}), recall is keyword-only: {e}", attempt + 1);
             false
         }
@@ -1397,14 +1397,16 @@ mod tests {
 
     #[test]
     fn a_panic_while_the_model_loads_doesnt_leave_it_loading() {
-        let model: Mutex<Option<i32>> = Mutex::new(None);
-        // Only failures here: Ready would let other tests' searches look for the (absent) real model.
-        assert!(!try_load(&model, 0, || -> Result<i32, String> { panic!("ONNX Runtime failed") }));
-        assert_eq!(model_state(), ModelState::Failed, "the next attempt runs");
-        assert!(!try_load(&model, 1, || -> Result<i32, String> { Err("download failed".into()) }));
-        assert_eq!(model_state(), ModelState::Failed);
+        let (model, state): (Mutex<Option<i32>>, _) = (Mutex::new(None), Mutex::new(ModelState::Off));
+        assert!(!try_load(&model, &state, 0, || -> Result<i32, String> { panic!("ONNX Runtime failed") }));
+        assert_eq!(*state.lock().unwrap(), ModelState::Failed, "the next attempt runs");
+        assert!(!try_load(&model, &state, 1, || -> Result<i32, String> { Err("download failed".into()) }));
+        assert_eq!(*state.lock().unwrap(), ModelState::Failed);
         assert!(model.lock().unwrap().is_none());
-        *MODEL_STATE.lock().unwrap() = ModelState::Off;
+        assert!(try_load(&model, &state, 2, || Ok(42)));
+        assert_eq!((*state.lock().unwrap(), *model.lock().unwrap()), (ModelState::Ready, Some(42)));
+        // Its own state: the one other tests read is never Failed or Ready meanwhile.
+        assert_eq!(model_state(), ModelState::Off);
     }
 
     #[test]
