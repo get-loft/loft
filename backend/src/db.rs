@@ -1497,12 +1497,10 @@ impl Db {
             }
             conn.pragma_update(None, "user_version", 1)?;
         }
-        // Memories an agent saved as the user's during a run (a run id in source_ref) are the agent's, once: they stay
-        // trusted and recalled, only the label changes. The ones the user wrote in the Memory tab have no run id.
-        if conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 2 {
-            conn.execute("UPDATE memories SET source = 'agent_run' WHERE source = 'user' AND source_ref <> ''", [])?;
-            conn.pragma_update(None, "user_version", 2)?;
-        }
+        // Memories an agent saved as the user's during a run (a run id in source_ref) are the agent's: they stay
+        // trusted and recalled, only the label changes. The ones the user wrote in the Memory tab have no run id, and
+        // nothing saves a `user` memory with one any more, so this needs no user_version step another branch could take.
+        conn.execute("UPDATE memories SET source = 'agent_run' WHERE source = 'user' AND source_ref <> ''", [])?;
         // Agents saved before the six roles get one, once: the `lead` flag becomes Lead, and the rest come
         // from their old role, name and title. The user can change it.
         let unroled: Vec<(Value, &str)> = {
@@ -3360,24 +3358,22 @@ mod tests {
     }
 
     #[test]
-    fn memories_an_agent_saved_as_the_users_become_its_own_once() {
+    fn memories_an_agent_saved_as_the_users_become_its_own_whatever_the_user_version() {
         let path = crate::testdir::for_this_test("user-memories").join("user-memories.db");
         let mem = |source: &str, run: &str| Memory { agent_id: "a".into(), title: format!("{source} {run}"), content: "c".into(), kind: "feedback".into(), source: source.into(), source_ref: run.into(), ..Default::default() };
         let ids = {
             let db = Db::open(&path).unwrap();
             let ids = [mem("user", "run-1"), mem("user", ""), mem("agent_run", "run-2"), mem("web", "run-3")].map(|m| db.add_memory_with(&m).unwrap().id);
-            db.0.lock().unwrap().pragma_update(None, "user_version", 1).unwrap();
+            // Another branch's migration may have taken any user_version step: it doesn't skip this one.
+            db.0.lock().unwrap().pragma_update(None, "user_version", 2).unwrap();
             ids
         };
         let sources = |db: &Db| ids.map(|id| db.get_memory("a", "", id).unwrap().unwrap().source);
         let db = Db::open(&path).unwrap();
         assert_eq!(sources(&db), ["agent_run", "user", "agent_run", "web"], "only the run-id user memory changes");
-        // One saved as the user's after the migration (none should be) stays as it is on the next open.
-        let late = db.add_memory_with(&mem("user", "run-4")).unwrap().id;
         drop(db);
         let db = Db::open(&path).unwrap();
-        assert_eq!(sources(&db), ["agent_run", "user", "agent_run", "web"]);
-        assert_eq!(db.get_memory("a", "", late).unwrap().unwrap().source, "user", "the second open changes nothing");
+        assert_eq!(sources(&db), ["agent_run", "user", "agent_run", "web"], "the next open changes nothing more");
         let _ = std::fs::remove_file(&path);
     }
 

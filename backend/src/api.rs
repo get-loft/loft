@@ -876,7 +876,7 @@ pub struct MemoryQuery {
 fn memory_json(state: &AppState, agent_id: &str, m: &crate::db::Memory) -> Value {
     let mut v = json!(m);
     v["own"] = json!(m.agent_id == agent_id);
-    if m.source == "agent_run" || (m.source == "user" && !m.source_ref.is_empty()) {
+    if m.source == "agent_run" {
         v["source_msg"] = json!(state.db.run_first_message(&m.agent_id, &m.source_ref).ok().flatten());
     }
     if m.agent_id != agent_id {
