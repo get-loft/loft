@@ -64,7 +64,7 @@ export function ItemCard({ item, fresh, onDone }: { item: NeedsYouItem; fresh: b
             <span className="whitespace-nowrap">{relTime(item.created_at)}</span>
           </span>
         </div>
-        <p className="text-[13px] text-fg-2 [overflow-wrap:anywhere]">{item.reason}</p>
+        <p className="whitespace-pre-line text-[13px] text-fg-2 [overflow-wrap:anywhere]">{item.reason}</p>
         {view.command && (
           // Whole, never scrolled: what's allowed is all on screen, above the buttons.
           <div role="group" aria-label="Command" className="whitespace-pre-wrap rounded-lg border border-line bg-white/[0.03] px-3 py-2 font-mono text-[12px] text-fg [overflow-wrap:anywhere]" data-needs-you-command>
