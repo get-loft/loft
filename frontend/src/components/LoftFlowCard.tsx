@@ -303,11 +303,11 @@ export function RoleChip({ role, label, labels, onOpen, onLabel, onRemove }: {
   const body = (
     <>
       {face}
-      <span className="text-[13px] text-fg">{role.label}</span>
-      {label && <span className="chip py-0 text-[10.5px]">{label}</span>}
+      <span className="shrink-0 text-[13px] text-fg">{role.label}</span>
+      {label && <span className="chip block min-w-0 truncate py-0 text-[10.5px]" title={label}>{label}</span>}
     </>
   );
-  const pill = "inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-ink-850 py-0.5 pl-1 text-[13px]";
+  const pill = "inline-flex max-w-full min-w-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-line-strong bg-ink-850 py-0.5 pl-1 text-[13px]";
   if (labels === undefined) return <span className={cx(pill, "pr-3")} title={role.agent?.name}>{body}</span>;
   return (
     <Popover open={open} onClose={() => setOpen(false)} menu={
