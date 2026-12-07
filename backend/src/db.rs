@@ -1687,6 +1687,8 @@ impl Db {
         let c = self.0.lock().unwrap();
         c.execute("DELETE FROM agents WHERE id = ?1", [id])?;
         c.execute("DELETE FROM messages WHERE agent_id = ?1", [id])?;
+        // Its team's memories are the team's: they stay, with no owner. Only its own are deleted.
+        c.execute("UPDATE memories SET agent_id = '' WHERE agent_id = ?1 AND scope = 'team'", [id])?;
         c.execute("DELETE FROM memories WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM permissions WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM pull_requests WHERE agent_id = ?1", [id])?;
@@ -2594,20 +2596,32 @@ impl Db {
             .optional()?)
     }
 
-    /// Full-text (BM25) matches for `query` among every row, best first, with their bm25 score (lower is better).
-    /// Titles weigh most, then tags.
-    pub fn fts_ranks(&self, query: &str) -> Result<Vec<(i64, f64)>> {
+    /// Full-text (BM25) matches for `query` among the memories `agent_id` sees that hold now, or at `as_of`, best
+    /// first, with their bm25 score (lower is better). Titles weigh most, then tags.
+    pub fn fts_ranks(&self, agent_id: &str, team: &str, query: &str, as_of: Option<&str>) -> Result<Vec<(i64, f64)>> {
         let Some(q) = fts_query(query) else { return Ok(vec![]) };
         let c = self.0.lock().unwrap();
-        let mut st = c.prepare("SELECT rowid, bm25(memories_fts, 5.0, 1.0, 2.0) FROM memories_fts WHERE memories_fts MATCH ?1 ORDER BY 2 LIMIT 500")?;
-        let rows = st.query_map([q], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut st = c.prepare(&format!(
+            "SELECT memories.id, bm25(memories_fts, 5.0, 1.0, 2.0) FROM memories_fts JOIN memories ON memories.id = memories_fts.rowid
+             WHERE memories_fts MATCH ?3 AND {VISIBLE}
+                 AND (CASE WHEN ?4 IS NULL THEN valid_to IS NULL ELSE valid_from <= ?4 AND (valid_to IS NULL OR valid_to > ?4) END)
+             ORDER BY 2 LIMIT 500"
+        ))?;
+        let rows = st.query_map(params![agent_id, team, q, as_of], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Moves the team memories of the group `from` to the group `to`, when the group is renamed.
+    pub fn rename_team_memories(&self, from: &str, to: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE memories SET team = ?2 WHERE scope = 'team' AND team = ?1", params![from, to])?;
+        Ok(())
     }
 
     /// The agent's own current memories that match `query` in their words (stemmed) or as a substring.
     #[cfg(test)]
     pub fn search_memories(&self, agent_id: &str, query: &str) -> Result<Vec<Memory>> {
-        let fts: std::collections::HashSet<i64> = self.fts_ranks(query)?.into_iter().map(|(id, _)| id).collect();
+        let fts: std::collections::HashSet<i64> = self.fts_ranks(agent_id, "", query, None)?.into_iter().map(|(id, _)| id).collect();
         let like = query.to_lowercase();
         Ok(self
             .list_memories(agent_id)?
@@ -3592,5 +3606,35 @@ mod tests {
         );
         drop(db);
         assert_eq!(Db::open(&path).unwrap().ledger_runs(&ago(400), &(now + Duration::days(1)).to_rfc3339()).unwrap().len(), 4, "only once");
+    }
+
+    #[test]
+    fn deleting_an_agent_keeps_its_team_memories_with_no_owner() {
+        // A database made before memory v2: its rows are migrated, then the agent is deleted.
+        let path = crate::testdir::for_this_test("delete-team-memories").join("m.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE memories (id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, content TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);").unwrap();
+            c.execute("INSERT INTO memories (agent_id, content, created_at) VALUES ('a', 'An old note of a', '2026-01-01')", []).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let team = |agent: &str, title: &str| {
+            let m = Memory { agent_id: agent.into(), title: title.into(), content: title.into(), kind: "project".into(), scope: "team".into(), team: "Home".into(), ..Default::default() };
+            db.add_memory_with(&m).unwrap()
+        };
+        let shared = team("a", "Deploys go through staging");
+        let e = MemoryEdit { content: Some("Every deploy goes through staging.".into()), ..Default::default() };
+        db.edit_memory("a", "Home", shared.id, &e, "updated").unwrap().unwrap();
+        team("b", "Releases on Friday");
+        db.add_memory("a", "Own note", "Only a's.", "").unwrap();
+
+        db.delete_agent("a").unwrap();
+        let seen: Vec<(String, String)> = db.list_visible("b", "Home").unwrap().into_iter().map(|m| (m.agent_id, m.title)).collect();
+        assert_eq!(seen, [(String::new(), "Deploys go through staging".into()), ("b".into(), "Releases on Friday".into())], "the team keeps it, with no owner");
+        assert_eq!(db.memory_history("b", "Home", shared.id).unwrap().len(), 1, "with its history");
+        let left: i64 = db.0.lock().unwrap().query_row("SELECT count(*) FROM memories WHERE agent_id = 'a'", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "its own memories are gone");
+        // A teammate can still change it.
+        assert!(db.edit_memory("b", "Home", shared.id, &MemoryEdit { pinned: Some(true), ..Default::default() }, "").unwrap().is_ok());
     }
 }

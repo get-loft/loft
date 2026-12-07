@@ -1146,7 +1146,7 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
                 flush_memory(&state, &agent_id, kill.clone(), true).await;
             }
             // Automatic recall: the memories relevant to this message go with it.
-            let full = if !throwaway && !is_command(&prompt) && !matches!(trigger, "avatar" | "grill" | "compact") { with_recall(&state, &agent_id, full) } else { full };
+            let full = if !throwaway && !is_command(&prompt) && !matches!(trigger, "avatar" | "grill" | "compact") { with_recall(&state, &agent_id, full).await } else { full };
             let mut delivered = false;
             let failed = match run_once(&state, &agent_id, &full, trigger, for_user, throwaway, kill.clone(), &mut delivered).await {
                 Ok(error) => error,
@@ -1263,9 +1263,9 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
 }
 
 /// `full` with the memories relevant to `prompt` that this Session hasn't had yet (memory.rs), remembered as given.
-fn with_recall(state: &AppState, agent_id: &str, full: String) -> String {
+async fn with_recall(state: &AppState, agent_id: &str, full: String) -> String {
     let Ok(Some(a)) = state.db.get_agent(agent_id) else { return full };
-    let found = crate::memory::recall_for_prompt(state, &a, &full);
+    let found = crate::memory::recall_for_prompt(state, &a, &full).await;
     if found.is_empty() {
         state.rt.lock().unwrap().recalled_now.remove(agent_id);
         return full;

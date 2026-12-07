@@ -255,13 +255,31 @@ fn embed(texts: &[String], query: bool) -> Option<Vec<Vec<f32>>> {
     #[cfg(embedding_engine)]
     {
         let input: Vec<String> = texts.iter().map(|t| if query { format!("{QUERY_PREFIX}{t}") } else { t.clone() }).collect();
-        let mut m = MODEL.lock().unwrap();
-        return m.as_mut()?.embed(input, Some(EMBED_BATCH)).map_err(|e| tracing::warn!("memory: embedding failed: {e}")).ok();
+        return with_model(&MODEL, |m| m.embed(input, Some(EMBED_BATCH)).map_err(|e| e.to_string()));
     }
     #[cfg(not(embedding_engine))]
     {
         let _ = query;
         None
+    }
+}
+
+/// Runs `f` on the loaded model. A failure or a panic (in ONNX Runtime) is logged and gives None; a panic is caught
+/// before the lock is released, so the model stays usable.
+#[cfg_attr(not(embedding_engine), allow(dead_code))]
+fn with_model<M, T>(model: &Mutex<Option<M>>, f: impl FnOnce(&mut M) -> Result<T, String>) -> Option<T> {
+    let mut m = model.lock().unwrap_or_else(|e| e.into_inner());
+    let m = m.as_mut()?;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(m))) {
+        Ok(Ok(v)) => Some(v),
+        Ok(Err(e)) => {
+            tracing::warn!("memory: embedding failed: {e}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("memory: embedding panicked");
+            None
+        }
     }
 }
 
@@ -281,7 +299,12 @@ pub fn reindex(db: &Db) {
     if model_state() != ModelState::Ready {
         return;
     }
-    let _one = INDEXING.lock().unwrap();
+    reindex_with(db, |texts| embed(texts, false));
+}
+
+/// `reindex` with `embed` given. A batch that fails is skipped (and tried again on the next re-index), not the rest.
+fn reindex_with(db: &Db, embed: impl Fn(&[String]) -> Option<Vec<Vec<f32>>>) {
+    let _one = INDEXING.lock().unwrap_or_else(|e| e.into_inner());
     let todo: Vec<(i64, String, String)> = db
         .memories_to_embed()
         .unwrap_or_default()
@@ -294,7 +317,7 @@ pub fn reindex(db: &Db) {
         .collect();
     for chunk in todo.chunks(EMBED_BATCH) {
         let texts: Vec<String> = chunk.iter().map(|(_, t, _)| t.clone()).collect();
-        let Some(vs) = embed(&texts, false) else { return };
+        let Some(vs) = embed(&texts) else { continue };
         for ((id, _, h), v) in chunk.iter().zip(vs) {
             if let Err(e) = db.set_memory_embedding(*id, h, &v) {
                 tracing::warn!("memory #{id}: couldn't save its embedding: {e}");
@@ -375,9 +398,18 @@ fn has_word(text: &str, word: &str) -> bool {
     text.contains(&stem)
 }
 
-pub fn search(db: &Db, agent_id: &str, team: &str, q: &Query) -> Result<Vec<Hit>> {
-    let qv = embed(&[q.text.to_string()], true).and_then(|mut v| v.pop());
+pub async fn search(db: &Db, agent_id: &str, team: &str, q: &Query<'_>) -> Result<Vec<Hit>> {
+    let qv = query_vector(q.text).await;
     search_with(db, agent_id, team, q, qv.as_deref(), Utc::now())
+}
+
+/// The query's embedding, made on a blocking thread: the model takes a while and must not hold up the async runtime.
+async fn query_vector(text: &str) -> Option<Vec<f32>> {
+    if model_state() != ModelState::Ready {
+        return None;
+    }
+    let text = text.to_string();
+    tokio::task::spawn_blocking(move || embed(&[text], true)).await.ok().flatten().and_then(|mut v| v.pop())
 }
 
 /// `search` with the query's embedding given (None: keyword-only).
@@ -391,7 +423,7 @@ pub fn search_with(db: &Db, agent_id: &str, team: &str, q: &Query, qv: Option<&[
     }
     let ids: HashSet<i64> = cands.iter().map(|m| m.id).collect();
     // Keyword ranks: BM25 first, then the whole query as a substring.
-    let mut lex: Vec<i64> = db.fts_ranks(q.text)?.into_iter().map(|(id, _)| id).filter(|id| ids.contains(id)).collect();
+    let mut lex: Vec<i64> = db.fts_ranks(agent_id, team, q.text, q.as_of)?.into_iter().map(|(id, _)| id).filter(|id| ids.contains(id)).collect();
     let needle = q.text.trim().to_lowercase();
     if needle.chars().count() >= 3 {
         for m in &cands {
@@ -533,14 +565,14 @@ fn relevant(h: &Hit, nwords: usize) -> bool {
 }
 
 /// The memories relevant to `prompt` that this Session hasn't been given yet, at most `RECALL_MAX`.
-pub fn recall_for_prompt(state: &AppState, a: &Agent, prompt: &str) -> Vec<Memory> {
+pub async fn recall_for_prompt(state: &AppState, a: &Agent, prompt: &str) -> Vec<Memory> {
     let text: String = prompt.chars().take(2000).collect();
     let nwords = query_words(&text).len();
     if nwords == 0 {
         return vec![];
     }
     let (db, team) = ctx(state, &a.id);
-    let hits = search(&db, &a.id, &team, &Query { text: &text, limit: 12, ..Default::default() }).unwrap_or_default();
+    let hits = search(&db, &a.id, &team, &Query { text: &text, limit: 12, ..Default::default() }).await.unwrap_or_default();
     let picked: Vec<Memory> = hits.into_iter().filter(|h| relevant(h, nwords) && !a.recalled.contains(&h.m.id)).take(RECALL_MAX).map(|h| h.m).collect();
     if !picked.is_empty() {
         let _ = db.touch_memories(&picked.iter().map(|m| m.id).collect::<Vec<_>>());
@@ -704,7 +736,7 @@ pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) ->
                 };
                 all.map(|ms| ms.into_iter().rev().filter(|m| kind.as_deref().is_none_or(|k| m.kind == k)).collect())
             } else {
-                search(&db, &me.id, &team, &Query { text: &q, kind: kind.as_deref(), as_of: as_of.as_deref(), limit }).map(|hs| hs.into_iter().map(|h| h.m).collect())
+                search(&db, &me.id, &team, &Query { text: &q, kind: kind.as_deref(), as_of: as_of.as_deref(), limit }).await.map(|hs| hs.into_iter().map(|h| h.m).collect())
             };
             match found {
                 Ok(ms) if ms.is_empty() => Ok("No matching memories.".into()),
@@ -1228,5 +1260,45 @@ mod tests {
         assert_eq!(import_markdown(&other, "b", "", &md).unwrap(), 1);
         let got = &other.list_memories("b").unwrap()[0];
         assert_eq!((got.source.as_str(), got.kind.as_str(), got.pinned), ("web", "reference", false), "still untrusted: {web:?}");
+    }
+
+    #[test]
+    fn keyword_search_finds_the_agents_own_among_many_others() {
+        let db = db();
+        // More than 500 better matches it doesn't see now: other agents' and its own forgotten ones.
+        for i in 0..300 {
+            add(&db, "b", &format!("Deploys of b {i}"), "Deploys.", "project");
+            let gone = add(&db, "a", &format!("Deploys a forgot {i}"), "Deploys.", "project");
+            db.delete_memory("a", gone.id).unwrap();
+        }
+        let mine = add(&db, "a", "Release checklist", "Before releasing, the deploys wait for staging.", "project");
+        // "deploying" matches "deploys" by its stem only, not as a substring.
+        let hits = search_with(&db, "a", "", &Query { text: "deploying", limit: 5, ..Default::default() }, None, Utc::now()).unwrap();
+        assert_eq!(hits.iter().map(|h| h.m.id).collect::<Vec<_>>(), [mine.id]);
+    }
+
+    #[test]
+    fn a_panic_in_the_model_leaves_it_usable() {
+        let model = Mutex::new(Some(41));
+        assert_eq!(with_model(&model, |_| -> Result<i32, String> { panic!("ONNX Runtime failed") }), None);
+        assert_eq!(with_model(&model, |_| -> Result<i32, String> { Err("bad input".into()) }), None);
+        assert_eq!(with_model(&model, |m| Ok(*m + 1)), Some(42), "the next call still runs");
+        assert!(!model.is_poisoned());
+    }
+
+    #[test]
+    fn a_reindex_skips_a_batch_that_fails() {
+        let db = db();
+        let ids: Vec<i64> = (0..EMBED_BATCH * 2 + 1).map(|i| add(&db, "a", &format!("Note {i}"), "A note.", "project").id).collect();
+        let calls = std::cell::Cell::new(0);
+        reindex_with(&db, |texts| {
+            calls.set(calls.get() + 1);
+            (calls.get() != 1).then(|| texts.iter().map(|_| vec![1.0, 0.0]).collect())
+        });
+        assert_eq!(calls.get(), 3, "every batch is tried");
+        assert_eq!(db.memory_embeddings(&ids).unwrap().len(), EMBED_BATCH + 1, "the batches after the failed one are embedded");
+        // The failed batch is tried again next time.
+        reindex_with(&db, |texts| Some(texts.iter().map(|_| vec![1.0, 0.0]).collect()));
+        assert_eq!(db.memory_embeddings(&ids).unwrap().len(), ids.len());
     }
 }
