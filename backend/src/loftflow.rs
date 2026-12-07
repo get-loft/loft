@@ -91,6 +91,11 @@ pub fn checks(state: &AppState, project: &str) -> Vec<Vec<StepRole>> {
     flow(state, project).steps.into_iter().filter(|s| s.kind == Kind::Check && s.on).map(|s| s.roles).collect()
 }
 
+/// Whether `project`'s flow has its Design step on: UI tickets wait for the design from the spec's UI grill.
+pub fn design_on(state: &AppState, project: &str) -> bool {
+    flow(state, project).steps.iter().any(|s| s.kind == Kind::Design && s.on)
+}
+
 /// Whether `project`'s flow ends with the final Code Review.
 pub fn has_final_review(state: &AppState, project: &str) -> bool {
     flow(state, project).steps.iter().any(|s| s.kind == Kind::FinalReview && s.on)

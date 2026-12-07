@@ -37,6 +37,7 @@ test("ticket states read in words", () => {
   assert.equal(ticketState({ state: "whatever" }).text, "open");
   assert.deepEqual(ticketState({ state: "changes" }), { text: "fixing", tone: "accent" });
   assert.equal(ticketState({ state: "review", waiting_for_ci: true }).text, "waiting for CI");
+  assert.deepEqual(ticketState({ state: "open", waiting_for_design: true }), { text: "waiting for the design", tone: "muted" });
 });
 
 const task = (o: Record<string, unknown>) => ({ labels: ["spec"], state: "open", status: "inbox", parent_id: null, updated_at: "2026-01-01", github: null, ...o }) as unknown as Task;
@@ -215,6 +216,9 @@ test("the waiting lines read Needs you for the user and Waiting for the Lead", (
   assert.deepEqual(deliveryWaits({ waiting_on_you: [4, 7], waiting_for_lead: [9] }), [{ text: "Needs you: #4, #7", tone: "warn" }, { text: "Waiting for the Lead: #9", tone: "muted" }]);
   assert.deepEqual(deliveryWaits({ waiting_on_you: [] }), []);
   assert.deepEqual(deliveryWaits(null), []);
+  // UI tickets held back by the LoftFlow's Design step.
+  const tickets = [{ number: 41, waiting_for_design: true }, { number: 42 }, { number: 43, waiting_for_design: true }];
+  assert.deepEqual(deliveryWaits({ waiting_for_lead: [42], tickets }), [{ text: "Waiting for the Lead: #42", tone: "muted" }, { text: "Waiting for the design: #41, #43", tone: "muted" }]);
 });
 
 test("a ready ticket the Lead hasn't assigned yet waits for the Lead", () => {

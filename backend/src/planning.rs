@@ -3944,7 +3944,7 @@ pub(crate) mod tests {
 
         // Closing ticket #9 of another repo, or another repo's #9, frees nothing; the right one does, in any case.
         crate::delivery::update(&st, slug, 40, |d| d.tickets[0].state = "closed".into());
-        assert_eq!(crate::delivery::ready_tickets(&delivery(&st, slug)).iter().map(|t| t.number).collect::<Vec<_>>(), [43]);
+        assert_eq!(crate::delivery::ready_tickets(&st, &delivery(&st, slug)).iter().map(|t| t.number).collect::<Vec<_>>(), [43]);
         crate::delivery::blocker_closed(&st, "octo/ext-done", 9, slug).await;
         crate::delivery::blocker_closed(&st, slug, 9, slug).await;
         assert_eq!(delivery(&st, slug).tickets[1].waiting_on, ["octo/ext-api#9"]);
@@ -3952,7 +3952,7 @@ pub(crate) mod tests {
         crate::delivery::blocker_closed(&st, "Octo/Ext-API", 9, slug).await;
         let d = delivery(&st, slug);
         assert!(d.tickets[1].waiting_on.is_empty());
-        assert_eq!(crate::delivery::ready_tickets(&d).iter().map(|t| t.number).collect::<Vec<_>>(), [42, 43]);
+        assert_eq!(crate::delivery::ready_tickets(&st, &d).iter().map(|t| t.number).collect::<Vec<_>>(), [42, 43]);
         assert!(woken(&st, &lead).last().is_some_and(|w| w.contains("Octo/Ext-API#9 closed: tickets that waited on it are ready")));
     }
 
@@ -6693,7 +6693,7 @@ pub(crate) mod tests {
         let shape: Vec<(i64, &str, Vec<i64>, Vec<String>)> = d.tickets.iter().map(|t| (t.number, t.state.as_str(), t.blocked_by.clone(), t.waiting_on.clone())).collect();
         assert_eq!(shape, vec![(41, "closed", vec![], vec![]), (42, "elsewhere", vec![], vec![]), (43, "open", vec![42], vec![]), (45, "started", vec![41], vec![]), (46, "open", vec![], vec!["octo/elsewhere#98".to_string()])]);
         assert_eq!(d.tickets.iter().filter(|t| t.ui).map(|t| t.number).collect::<Vec<_>>(), [43], "labelled `ui`: the Designer reviews it");
-        assert_eq!(v["tickets"][1], json!({ "number": 42, "title": "Ticket 42", "state": "elsewhere", "skipped": "is labelled in-progress", "waiting_on": [], "agent_id": null, "agent_name": null, "waiting": null, "waiting_for_ci": false, "ci_since": null }));
+        assert_eq!(v["tickets"][1], json!({ "number": 42, "title": "Ticket 42", "state": "elsewhere", "skipped": "is labelled in-progress", "waiting_on": [], "agent_id": null, "agent_name": null, "waiting": null, "waiting_for_ci": false, "ci_since": null, "waiting_for_design": false }));
         assert_eq!(v["current"], json!({ "number": 45, "title": "Ticket 45" }));
 
         // Again, or on another device: who has it, and nothing started twice.
@@ -12697,6 +12697,62 @@ pub(crate) mod tests {
 
     fn ui_grill_of(st: &AppState, slug: &str, n: i64) -> Option<Value> {
         crate::delivery::delivery_json(st, &st.db.get_delivery(slug, n).unwrap().unwrap()).get("ui_grill").cloned()
+    }
+
+    /// #991: with the LoftFlow's Design step on, Start delivery builds the spec's other tickets while its UI tickets
+    /// wait; the UI grill still runs on it, and once it ends with the user's approved design the UI ticket starts
+    /// on its own.
+    #[tokio::test]
+    async fn with_the_design_step_on_ui_tickets_wait_for_the_approved_mockup_and_then_start_on_their_own() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("design-step", "octo/design-step");
+        let mut screen = ticket("Screen", &[]);
+        screen["ui"] = json!(true);
+        let (lead, card, _) = planned_with(&st, &fake, name, vec![screen, ticket("Store", &[])], |_, _| {}).await;
+        let iris = team_designer(&st, name);
+        let dev = busy(&st, "Builder", name, "dev");
+        st.rt.lock().unwrap().running.insert(lead.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_issue(slug, 40, "Rounds", &["spec"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_issue(slug, 41, "Screen", &["ui"]));
+        for n in [40, 41] {
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "patched"));
+        }
+        // The user turns the Design step on in Project settings.
+        let mut flow = serde_json::to_value(crate::loftflow::default_flow(&st, name)).unwrap();
+        flow["steps"][0]["on"] = json!(true);
+        crate::loftflow::put_route(State(st.clone()), Json(json!({ "project": name, "steps": flow["steps"] }))).await.ok().unwrap();
+        let card_tickets = || crate::delivery::delivery_json(&st, &st.db.get_delivery(slug, 40).unwrap().unwrap())["tickets"].clone();
+        let states = || st.db.get_delivery(slug, 40).unwrap().unwrap().tickets.iter().map(|t| t.state.clone()).collect::<Vec<_>>();
+
+        // Start delivery: the UI ticket #41 waits for the design, and #42 is built straight away.
+        press(&st, &lead, &card).await.unwrap();
+        assert_eq!(states(), ["open", "started"]);
+        let w = woken(&st, &dev);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("build ticket #42 \"Store\""), "{}", w[0]);
+        assert_eq!((&card_tickets()[0]["waiting_for_design"], &card_tickets()[1]["waiting_for_design"]), (&json!(true), &json!(false)));
+
+        // Its UI grill still runs on the spec, which has started, and the UI ticket waits through it.
+        grill_ui(&st, &lead, "#40", "c1").await.unwrap();
+        assert!(crate::grill::active(&st, &iris.id).is_some());
+        crate::delivery::update(&st, slug, 40, |d| d.ticket_mut(42).unwrap().state = "closed".into()).unwrap();
+        let out = attach(&st, &iris, json!({ "spec": "### Home", "tickets": [{ "ticket": 41, "section": "### Home" }] })).await.unwrap();
+        assert!(out.starts_with("Attached the design:"), "{out}");
+        assert_eq!(states(), ["open", "closed"], "not while the grill runs");
+        assert_eq!(card_tickets()[0]["waiting_for_design"], true);
+
+        // The grill ends with the approved design: #41 starts with nobody pressing anything.
+        crate::grill::mcp_call(&st, &iris, "grill_end", &json!({ "summary": "Done." })).unwrap().unwrap();
+        for _ in 0..200 {
+            if states()[0] != "open" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(states(), ["started", "closed"]);
+        let w = woken(&st, &dev);
+        assert!(w.last().unwrap().contains("build ticket #41 \"Screen\""), "{w:?}");
+        assert_eq!(card_tickets()[0]["waiting_for_design"], false);
     }
 
     #[tokio::test]
