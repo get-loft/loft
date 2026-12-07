@@ -9,10 +9,12 @@ import { useNow } from "../../lib/useNow";
 import { activeProjects, projectHref, type ActiveProject } from "../../lib/projectPage";
 import type { DeliverySummary } from "../../lib/specViews";
 
-/** The columns every row shares: name, Deliveries, PRs, local changes, last activity, the ›. Phones drop the PRs and
- *  the › (no hover there) and set the facts smaller, so the name keeps room. */
+/** The columns every row shares (each row is a subgrid of the list): name, Deliveries, PRs, local changes, last
+ *  activity, the ›. Phones drop the PRs and the › (no hover there), set the facts smaller and size them to the
+ *  widest one, so they fit and the name keeps the rest. */
 const COLS =
-  "grid grid-cols-[minmax(0,1fr)_6.5rem_3.5rem_6.5rem_2.5rem_0.75rem] items-center gap-x-3 max-sm:grid-cols-[minmax(0,1fr)_4.5rem_4.75rem_2rem] max-sm:gap-x-2";
+  "grid grid-cols-[minmax(0,1fr)_6.5rem_3.5rem_6.5rem_2.5rem_0.75rem] gap-x-3 max-sm:grid-cols-[minmax(0,1fr)_auto_auto_auto] max-sm:gap-x-2";
+const ROW = "col-span-full grid grid-cols-subgrid items-center";
 /** A fact in mono: 12px, 11px on phones. */
 const FACT = "whitespace-nowrap font-mono text-[12px] tabular-nums max-sm:text-[11px]";
 
@@ -55,7 +57,7 @@ export function ActiveProjects({ deliveries, className, style }: { deliveries: D
         </div>
       )}
       {rows.length > 0 && (
-        <ul className="divide-y divide-line">
+        <ul className={cx(COLS, "divide-y divide-line")}>
           {rows.map((p, i) => (
             <Row key={p.name} p={p} now={now} style={{ animationDelay: `${delay + 120 + i * 35}ms` }} />
           ))}
@@ -69,8 +71,8 @@ export function ActiveProjects({ deliveries, className, style }: { deliveries: D
 function Row({ p, now, style }: { p: ActiveProject; now: number; style: CSSProperties }) {
   const none = <span className="text-fg-3">—</span>;
   return (
-    <li className="animate-rise" style={style}>
-      <Link to={projectHref(p.name)} className={cx(COLS, "group px-5 py-3.5 transition-colors hover:bg-white/[0.025]")}>
+    <li className={cx(ROW, "animate-rise")} style={style}>
+      <Link to={projectHref(p.name)} className={cx(ROW, "group px-5 py-3.5 transition-colors hover:bg-white/[0.025]")}>
         <span className="truncate text-[14px] font-medium text-fg transition-colors group-hover:text-accent">{p.name}</span>
         <span className={cx(FACT, "text-right")}>
           {p.deliveries > 0 ? <span className="text-accent">{p.deliveries} {p.deliveries === 1 ? "Delivery" : "Deliveries"}</span> : none}
