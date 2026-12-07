@@ -68,8 +68,8 @@ export function ImportAgentDialog({ agents, groups, projects, onClose, onCreated
               <div className="min-w-0">
                 <div className="truncate text-[16px] text-fg">{plan.payload.name}</div>
                 <div className="mt-0.5 font-mono text-[11.5px] text-fg-3">{roleLabel(plan.payload.role)} · {file.model}</div>
-                {plan.payload.name !== file.name && <div className="mt-1 text-[11.5px] text-fg-3">An agent is already named {file.name}: this one becomes {plan.payload.name}.</div>}
-                {[...cleaned, ...plan.notes].map((n) => <div key={n} className="mt-1 text-[11.5px] text-fg-3">{n}</div>)}
+                {plan.payload.name !== file.name && <div className="mt-1 break-words text-[11.5px] text-fg-3">An agent is already named {file.name}: this one becomes {plan.payload.name}.</div>}
+                {[...cleaned, ...plan.notes].map((n) => <div key={n} className="mt-1 break-words text-[11.5px] text-fg-3">{n}</div>)}
               </div>
             </div>
             <div className="space-y-1.5">

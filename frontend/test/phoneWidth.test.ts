@@ -229,3 +229,20 @@ test("the agent panel's tabs are a tablist that says which tab is open, and Acce
   assert.deepEqual(selected(), ["Files"]);
   assert.ok(tabs.every((t) => t.classList.contains("hit-44")), "every tab gets a 44px hit area on a phone");
 });
+
+test("the Import dialog's notes wrap a long name with no spaces, so the dialog can't scroll sideways on a phone", async () => {
+  stub({});
+  const { ImportAgentDialog } = await vite.ssrLoadModule("/src/pages/agents/ImportAgentDialog.tsx");
+  const { agentFile } = await vite.ssrLoadModule("/src/lib/agentFile.ts");
+  const name = "a-very-long-agent-name-without-any-spaces-".repeat(2);
+  const text = JSON.stringify(agentFile({ ...agent, name, avatar: { svg: "<svg></svg>" }, prompt: "Hi\u200b.", personality: "", model: "opus", role: "dev" }));
+  await renderEl(h(ImportAgentDialog, { agents: [{ name }], groups: [], projects: [], onClose: () => {}, onCreated: () => {} }));
+  // The last file input: other tests' panels stay mounted.
+  const input = [...document.body.querySelectorAll('input[type="file"][accept^=".json"]')].pop() as HTMLInputElement;
+  Object.defineProperty(input, "files", { value: [{ size: text.length, text: async () => text }] });
+  await act(async () => input.dispatchEvent(new window.Event("change", { bubbles: true })));
+  await act(async () => new Promise((r) => setTimeout(r, 20)));
+  const notes = [...document.body.querySelectorAll("div")].filter((d) => /^(An agent is already named|Removed 1 hidden)/.test(d.textContent ?? ""));
+  assert.equal(notes.length, 2, "the twin note and the removed note both show");
+  assert.ok(notes.every((d) => d.classList.contains("break-words")), "each note breaks a long word");
+});
