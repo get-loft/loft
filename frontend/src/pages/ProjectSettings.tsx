@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
-import { Plus } from "lucide-react";
-import { api, TEAM_SETTINGS, type ProjectActions, type ProjectBranches, type ProjectMergeMethods, type ProjectSetting, type ProjectSettingsView, type ReviewerRow } from "../lib/api";
+import { api, TEAM_SETTINGS, type ProjectActions, type ProjectBranches, type ProjectMergeMethods, type ProjectSetting, type ProjectSettingsView } from "../lib/api";
 import { SettingsCard } from "../components/SettingsCard";
-import { Sticker } from "../components/Sticker";
+import { LoftFlowCard } from "../components/LoftFlowCard";
 import { ErrorLine } from "../components/Callout";
 import { errorText, useAction } from "../lib/useAction";
 import { cx } from "../lib/format";
@@ -27,7 +26,10 @@ export function ProjectSettings({ project }: { project: string }) {
       {err && <ErrorLine error={err} />}
       {!view && !err && <div className="skeleton h-60 rounded-2xl" />}
       {view?.settings.map((s) =>
-        !TEAM_SETTINGS.includes(s.key) ? (
+        // The LoftFlow takes the Ticket reviewers' place: they only shape its default.
+        s.kind === "reviewers" ? (
+          <LoftFlowCard key={s.key} project={project} />
+        ) : !TEAM_SETTINGS.includes(s.key) ? (
           <SettingCard key={s.key} project={project} setting={s} onSaved={setView} />
         ) : s.key === TEAM_SETTINGS[0] ? (
           <TeamCard key="team" project={project} settings={view.settings.filter((t) => TEAM_SETTINGS.includes(t.key))} onSaved={setView} />
@@ -96,25 +98,19 @@ function ActionsMinutes({ project }: { project: string }) {
 }
 
 /** One setting: its choices (the chosen one marked), what each does, Loft's default and who changed it last. */
-function SettingCard({ project, setting: s, onSaved }: { project: string; setting: ProjectSetting; onSaved: (v: ProjectSettingsView) => void }) {
+function SettingCard({ project, setting: s, onSaved }: { project: string; setting: Exclude<ProjectSetting, { kind: "reviewers" }>; onSaved: (v: ProjectSettingsView) => void }) {
   const save = useAction();
-  const choose = (value: string | string[] | number) => {
+  const choose = (value: string | number) => {
     if (value === s.value) return;
     save.run(async () => onSaved(await api.setProjectSetting(project, s.key, value)));
   };
   const label = (): string => {
-    if (s.kind === "reviewers") {
-      const on = s.reviewers.filter((r) => s.value.includes(r.role)).map((r) => r.label);
-      return on.length > 1 ? `${on.slice(0, -1).join(", ")} and ${on[on.length - 1]}` : (on[0] ?? "no one");
-    }
     if (s.kind === "number") return `${s.value} ${s.value === 1 ? s.unit.replace(/s$/, "") : s.unit}`;
     return s.kind === "branch" ? s.value || "the default branch" : (s.choices.find((c) => c.value === s.value)?.label ?? s.value);
   };
   return (
     <SettingsCard title={s.label} description={s.help} error={save.error}>
-      {s.kind === "reviewers" ? (
-        <Reviewers project={project} rows={s.reviewers} value={s.value} busy={save.busy} onChoose={choose} />
-      ) : s.kind === "branch" ? (
+      {s.kind === "branch" ? (
         <BranchPicker project={project} setting={s} busy={save.busy} onChoose={choose} />
       ) : s.kind === "number" ? (
         <NumberPicker setting={s} busy={save.busy} onChoose={choose} />
@@ -355,75 +351,5 @@ function BranchPicker({ project, setting: s, busy, onChoose }: { project: string
       {!list && !err && <p className="text-[11.5px] text-fg-3">Reading the branches on GitHub…</p>}
       {err && <p role="alert" className="text-[12.5px] text-bad [overflow-wrap:anywhere]">{err}</p>}
     </div>
-  );
-}
-
-/** The ticket reviewers: one compact row per role, its agent's sticker, name and role with a switch, or, when the team
- *  has no one in it, a dimmed row whose Create asks Loft's own agent to set one up. */
-function Reviewers({ project, rows, value, busy, onChoose }: { project: string; rows: ReviewerRow[]; value: string[]; busy: boolean; onChoose: (v: string[]) => void }) {
-  const flip = (role: string, on: boolean) => onChoose(on ? [...value, role] : value.filter((r) => r !== role));
-  return (
-    <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-ink-900">
-      {rows.map((r) => (
-        <li key={r.role} className="flex items-center gap-3 px-3 py-2.5">
-          {r.agent ? (
-            <>
-              <Sticker avatar={r.agent.avatar} size={30} />
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                  <Link to={`/agents/${r.agent.id}`} className="truncate text-[13.5px] text-fg hover:underline">{r.agent.name}</Link>
-                  <span className="chip py-0 text-[10px]">{r.label}</span>
-                </div>
-                <p className="mt-0.5 text-[11.5px] text-fg-3">{r.note}</p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={r.on}
-                aria-label={`${r.agent.name} reviews each ticket`}
-                title={r.on ? "Reviews each ticket" : "Doesn't review each ticket"}
-                disabled={busy}
-                onClick={() => flip(r.role, !r.on)}
-                className={cx("flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors disabled:opacity-60", r.on ? "bg-accent" : "bg-ink-700")}
-              >
-                <span className={cx("size-4 rounded-full bg-ink-950 transition-transform", r.on && "translate-x-4")} />
-              </button>
-            </>
-          ) : (
-            <MissingRole project={project} row={r} />
-          )}
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-/** A reviewer role the team has no one in: dimmed, with Create, which asks Loft's own agent to set one up. */
-function MissingRole({ project, row: r }: { project: string; row: ReviewerRow }) {
-  const ask = useAction();
-  const [asked, setAsked] = useState<{ id: string; name: string } | null>(null);
-  return (
-    <>
-      <span className="size-[30px] shrink-0 rounded-full border border-dashed border-fg-3/50 opacity-60" />
-      <div className="min-w-0 flex-1 opacity-60">
-        <div className="text-[13.5px] text-fg-2">No {r.label} on the team</div>
-        <p className="mt-0.5 text-[11.5px] text-fg-3">{r.note}</p>
-        {ask.error && <p role="alert" className="mt-1 text-[12px] text-bad [overflow-wrap:anywhere]">{ask.error}</p>}
-      </div>
-      {asked ? (
-        <Link to={`/agents/${asked.id}`} className="shrink-0 text-[12px] text-fg-3 hover:text-fg">
-          Asked {asked.name}
-        </Link>
-      ) : (
-        <button
-          type="button"
-          disabled={ask.busy}
-          onClick={() => ask.run(async () => setAsked((await api.createReviewer(project, r.role)).agent))}
-          className="btn shrink-0 whitespace-nowrap disabled:opacity-60"
-        >
-          <Plus className="size-3.5" /> Create
-        </button>
-      )}
-    </>
   );
 }

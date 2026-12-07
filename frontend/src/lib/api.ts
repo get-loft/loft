@@ -3,6 +3,7 @@ import { errorText } from "./useAction.ts";
 import type { AgentTemplate } from "./newAgent";
 import type { PlanName } from "./includedUsage";
 import type { UiGrill } from "./uiGrill";
+import type { FlowStep, LoftFlowView } from "./loftflow";
 
 export type Avatar = { svg: string };
 
@@ -1043,9 +1044,11 @@ export const api = {
   /** Asks Loft's own agent `loft` to set up an agent in a reviewer role the project's team has no one in. */
   /** Gives the agents whose main project it is the project's team defaults that are set; `applied` names the ones it changed. */
   applyTeamDefaults: (project: string) => req<ProjectSettingsView & { applied: { id: string; name: string }[] }>("POST", "/project-settings/apply-team", { project }),
-  createReviewer: (project: string, role: string) => req<{ agent: { id: string; name: string }; message: string }>("POST", "/project-settings/reviewer", { project, role }),
   projectBranches: (project: string) => req<ProjectBranches>("GET", `/project-settings/branches?project=${encodeURIComponent(project)}`),
   projectMergeMethods: (project: string) => req<ProjectMergeMethods>("GET", `/project-settings/merge-methods?project=${encodeURIComponent(project)}`),
+  projectLabels: (project: string) => req<{ repo: string; labels: string[] }>("GET", `/project-settings/labels?project=${encodeURIComponent(project)}`),
+  loftflow: (project: string) => req<LoftFlowView>("GET", `/projects/loftflow?project=${encodeURIComponent(project)}`),
+  setLoftflow: (project: string, steps: FlowStep[]) => req<LoftFlowView>("PUT", "/projects/loftflow", { project, steps }),
 
   agents: () => req<Agent[]>("GET", "/agents"),
   /** Only what the ⌘J shortcut reads; see docs/needs-you-api.md for the whole item. */
