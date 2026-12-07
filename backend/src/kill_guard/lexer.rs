@@ -407,11 +407,15 @@ impl Level {
 
     /// `;`, `&&`, `||`, `&` or a newline: the next command starts a new pipeline.
     pub(super) fn separate(&mut self, p: &mut Parse) {
+        self.end_word(p);
+        // A `&&` or `||` at the end of a line (or before a comment) still holds for the command on the next one.
+        if self.cur.is_some() {
+            self.chained = false;
+        }
         self.end(p);
         // `always` after a `;` is a command's name, not the keyword.
         self.closed = false;
         self.case_pending = false;
-        self.chained = false;
         let f = self.frame();
         (f.pipe, f.place) = (None, 0);
     }

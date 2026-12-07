@@ -647,22 +647,34 @@ fn a_cd_to_a_folder_named_by_a_variable_asks() {
         assert!(all.contains(&PathBuf::from(USER)), "should ask: {cmd} (in {cwd}): {all:?}");
     }
     // From the agent's own clone too: a folder with no literal start may be any checkout, so a change there asks as
-    // too complex to check.
+    // too complex to check, naming the `cd`. The folder is the hook's, as Windows reads it (with a drive letter).
     let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
-    for cmd in [
-        "cd $VAR && git pull",
-        "D=/nowhere/dev/loft; cd $D && git reset --hard",
-        "cd \"$(git rev-parse --show-toplevel)\" && git reset --hard",
-        "cd `pwd` && git reset --hard",
-        "pushd $X && git reset --hard",
-        "cd ${D}/sub && git reset --hard",
-        "cd -P $D && git reset --hard",
-        "D=/nowhere/dev/loft; chdir $D && pnpm install",
-        "cd $X; cd ~+; pnpm install",
+    let clone = outermost_checkout(Path::new(&*crate::sys::from_bash_path(CLONE).unwrap()));
+    for (cmd, cd) in [
+        ("cd $VAR && git pull", "cd $VAR"),
+        ("D=/nowhere/dev/loft; cd $D && git reset --hard", "cd $D"),
+        ("cd \"$(git rev-parse --show-toplevel)\" && git reset --hard", "cd $(…)"),
+        ("cd `pwd` && git reset --hard", "cd $(…)"),
+        ("pushd $X && git reset --hard", "pushd $X"),
+        ("cd ${D}/sub && git reset --hard", "cd ${D}/sub"),
+        ("cd -P $D && git reset --hard", "cd -P $D"),
+        ("D=/nowhere/dev/loft; chdir $D && pnpm install", "chdir $D"),
+        ("cd $X; cd ~+; pnpm install", "cd $X"),
+        // A later `cd` to an absolute path that may not run, or a `cd -` back, leaves it unknown.
+        ("cd $X; false && cd /nowhere/dev/loft/agent-local-storage/abc/loft; git reset --hard", "cd $X"),
+        ("cd $X; cd /nowhere/dev/loft/agent-local-storage/abc/loft; cd -; git reset --hard", "cd $X"),
     ] {
-        assert_eq!(outside_changes(&input(cmd), &[storage()]), vec![Change { folder: CLONE.into(), command: TOO_COMPLEX.into() }], "should ask: {cmd}");
+        assert_eq!(outside_changes(&input(cmd), &[storage()]), vec![Change { folder: clone.clone(), command: format!("{TOO_COMPLEX}: {cd}") }], "should ask: {cmd}");
     }
-    for cmd in ["cd $X && git status", "popd $X; git reset --hard", "cd -; git pull", "cd /nowhere/dev/loft/agent-local-storage/abc/loft && git pull", "cd loft && git pull"] {
+    for cmd in [
+        "cd $X && git status",
+        "popd $X; git reset --hard",
+        "cd -; git pull",
+        "cd /nowhere/dev/loft/agent-local-storage/abc/loft && git pull",
+        "cd loft && git pull",
+        // A later `cd` to an absolute path puts the shell there, wherever it was.
+        "cd $X; cd /nowhere/dev/loft/agent-local-storage/abc/loft; git reset --hard",
+    ] {
         assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
     }
 }
@@ -704,10 +716,30 @@ fn a_cd_that_may_not_run_counts_where_it_was_and_where_it_goes() {
     for cmd in ["false && cd /nowhere/dev/loft/agent-local-storage/abc/loft; git pull", "if false; then cd /nowhere/dev/loft/agent-local-storage/abc/loft; fi; git reset --hard"] {
         assert_eq!(asks(cmd, USER), Some(user.clone()), "should ask: {cmd}");
     }
-    // A `cd` that runs: a `{ }` group, or first in its list.
-    for cmd in ["{ cd /nowhere/dev/loft/agent-local-storage/abc/loft; }; git pull", "cd /nowhere/dev/loft/agent-local-storage/abc/loft && git pull"] {
-        assert_eq!(asks(cmd, USER), None, "should run: {cmd}");
+    // A `pushd` or `popd` that may not run, and a `&&` or `||` that ends a line (or comes before a comment), hold too.
+    let clone = "/nowhere/dev/loft/agent-local-storage/abc/loft";
+    for cmd in [
+        format!("[ -d x ] && pushd {clone}; git reset --hard"),
+        format!("if [ -d x ]; then pushd {clone}; fi; git reset --hard"),
+        format!("cd /nowhere/dev/loft &&\n  git log -1 &&\n  cd {clone}\ngit reset --hard"),
+        format!("true && # note\ncd {clone}\ngit reset --hard"),
+        format!("[ -d x ] ||\n\n  cd {clone}; git reset --hard"),
+    ] {
+        assert_eq!(asks(&cmd, USER), Some(user.clone()), "should ask: {cmd}");
     }
+    assert_eq!(asks(&format!("pushd {USER}; [ -d x ] && popd; git reset --hard"), CLONE), Some(user.clone()));
+    // A `cd` that runs: a `{ }` group, first in its list, on a line of its own, or to an absolute path after one that
+    // may not have run.
+    for cmd in [
+        format!("{{ cd {clone}; }}; git pull"),
+        format!("cd {clone} && git pull"),
+        format!("true &&\ngit log -1\ncd {clone}\ngit reset --hard"),
+        format!("[ -d x ] && cd /tmp; cd {clone}; git reset --hard"),
+    ] {
+        assert_eq!(asks(&cmd, USER), None, "should run: {cmd}");
+    }
+    // Unless a `cd -` goes back to where it may have been.
+    assert!(asks_all(&format!("[ -d x ] && cd /tmp; cd {clone}; cd -; git reset --hard"), USER).contains(&user));
 }
 
 #[test]
@@ -1428,7 +1460,7 @@ fn git_in_a_workspace_that_isnt_a_clone_changes_the_checkout_around_it() {
     assert_eq!(in_storage("git clone --separate-git-dir ../x/mine.git /src mine"), Vec::<PathBuf>::new());
     // Before this command, the shell may have been anywhere: the workspace stands for it.
     for cmd in ["cd -; git checkout main", "cd loft && popd && git reset --hard"] {
-        assert_eq!(asks(cmd, &at(&ws)), Some(project.clone()), "should ask: {cmd}");
+        assert_eq!(in_storage_at(cmd, &ws), vec![project.clone()], "should ask: {cmd}");
     }
     assert_eq!(in_storage_at("cd -; git checkout main", &clone), Vec::<PathBuf>::new());
     let (pr, w) = (project.display(), ws.display());
@@ -1786,6 +1818,43 @@ async fn loft_asks_the_user_about_a_change_under_the_projects_folder() {
     crate::agents::decide(&st, &pending()[0].id, "deny", None, None, None).unwrap();
     assert_eq!(again.await.unwrap()["allow"], false);
 
+}
+
+/// A folder that holds the projects folder (`cd ~/$X`, `cd /Users/*/dev/loft` land somewhere in it) asks, like a `cd`
+/// Loft can't place, and the prompt for that one names the `cd`.
+#[tokio::test(flavor = "multi_thread")]
+async fn loft_asks_about_a_folder_above_the_projects_folder_and_names_a_cd_it_cant_place() {
+    use axum::extract::{Path as P, State};
+    let st = crate::tasks::tests::state();
+    let a = crate::tasks::tests::agent(&st, "Web QA");
+    let projects = crate::sys::canonical(st.settings.get().projects_dir).unwrap();
+    let pending = || st.db.list_permissions(Some(&a.id)).unwrap().into_iter().filter(|p| p.status == "pending").collect::<Vec<_>>();
+    let clone = st.cfg.storage_dir.join("x/loft");
+    for (folder, command, says) in [
+        (projects.parent().unwrap().to_path_buf(), "git reset --hard".to_string(), "which holds your projects"),
+        (clone, format!("{TOO_COMPLEX}: cd $X"), "after `cd $X`"),
+    ] {
+        let (state, id) = (st.clone(), a.id.clone());
+        let req = GuardRequest { changes: vec![Change { folder, command }], unwatched: None };
+        let asking = tokio::spawn(async move { handle(State(state), P(id), axum::Json(req)).await.0 });
+        crate::agents::tests::until("a permission request", 10, || pending().len() == 1 || asking.is_finished()).await;
+        assert!(!asking.is_finished(), "should ask: {says}");
+        let req = pending().remove(0);
+        assert!(req.reason.contains(says), "{}", req.reason);
+        crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
+        assert_eq!(asking.await.unwrap()["allow"], false);
+    }
+}
+
+/// A Loft that takes the hook's call and never answers fails it, so the hook asks instead of waiting on.
+#[test]
+fn the_hook_gives_up_on_a_loft_that_never_answers() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/guard/agent", listener.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(crate::processes::post(&url, "{}").is_err()));
+    let _held = listener.accept().unwrap();
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(true));
 }
 
 /// A command that runs PowerShell, wmic or tskill asks the user once, Allow once or Deny, before any checkout (#505).
