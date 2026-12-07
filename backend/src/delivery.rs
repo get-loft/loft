@@ -190,19 +190,31 @@ pub fn record_local_standalone(state: &AppState, project: &str, id: &str, title:
 /// design: also one attached while it ended, and, when it is reopened, one it kept from a build before this rule.
 pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Delivery)) -> Option<Delivery> {
     // Held from the read to the save: two changes at once (an end and a design attached) both stay.
-    let lock = UPDATING.lock().unwrap_or_else(|e| e.into_inner()).entry((repo.to_string(), spec)).or_default().clone();
-    let held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut d = state.db.get_delivery(repo, spec).ok()??;
-    let ended = |d: &Delivery| matches!(d.state.as_str(), "settled" | "merged");
-    let was = ended(&d);
-    f(&mut d);
-    // The spec has ended (or had, before a reopen): its mockups are gone or go, and so does the design that names them.
-    let now = ended(&d);
-    if was || now {
-        d.design = None;
+    let key = (repo.to_string(), spec);
+    let lock = UPDATING.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default().clone();
+    let saved = {
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        (|| {
+            let mut d = state.db.get_delivery(repo, spec).ok()??;
+            let ended = |d: &Delivery| matches!(d.state.as_str(), "settled" | "merged");
+            let was = ended(&d);
+            f(&mut d);
+            // The spec has ended (or had, before a reopen): its mockups are gone or go, and so does the design that names them.
+            let now = ended(&d);
+            if was || now {
+                d.design = None;
+            }
+            state.db.save_delivery(&d).ok()?;
+            Some((d, now))
+        })()
+    };
+    // Its lock goes once no other update holds it (only the map and this one do): one waiting keeps it.
+    let mut locks = UPDATING.lock().unwrap_or_else(|e| e.into_inner());
+    if std::sync::Arc::strong_count(&lock) == 2 {
+        locks.remove(&key);
     }
-    state.db.save_delivery(&d).ok()?;
-    drop(held);
+    drop(locks);
+    let (d, now) = saved?;
     if now {
         crate::design::forget_mockups(state, &d);
     }
@@ -211,7 +223,8 @@ pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Deliv
 }
 
 /// [`update`]'s lock of each Delivery, by repo and spec: without it the later of two saves writes back what it read
-/// before the other saved, and the other's change is lost.
+/// before the other saved, and the other's change is lost. A lock is taken out of it, and an update takes its own, only
+/// with the map held, so one nothing else holds can go.
 type Locks = std::collections::HashMap<(String, i64), std::sync::Arc<std::sync::Mutex<()>>>;
 static UPDATING: std::sync::LazyLock<std::sync::Mutex<Locks>> = std::sync::LazyLock::new(Default::default);
 
@@ -5555,6 +5568,19 @@ mod tests {
         });
         let d = st.db.get_delivery(repo, 40).unwrap().unwrap();
         assert_eq!((d.state.as_str(), d.design), ("settled", None));
+    }
+
+    /// Each update's lock goes when it ends: Deliveries that come and end leave nothing behind in UPDATING.
+    #[test]
+    fn update_keeps_no_lock_of_a_delivery_after_it() {
+        let st = crate::tasks::tests::state();
+        let repo = "octo/no-lock-left";
+        for spec in 1..=20 {
+            record_spec(&st, repo, spec, "no-lock-left", "planner", "spec/x");
+            update(&st, repo, spec, |d| d.state = "settled".into()).unwrap();
+        }
+        assert!(update(&st, repo, 99, |_| ()).is_none(), "no Delivery #99");
+        assert!(!UPDATING.lock().unwrap().keys().any(|(r, _)| r == repo), "{:?}", UPDATING.lock().unwrap().keys().collect::<Vec<_>>());
     }
 
     #[test]
