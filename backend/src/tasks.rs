@@ -385,7 +385,7 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
         context = format!("The user sends you this issue again: it was {}{by_whom}{}", before.status, if why.is_empty() { ".".to_string() } else { format!(", because: {why}") });
         // A blocked issue's agent may still have it in mind: it's someone else's now.
         if let Some(p) = previous.as_ref().filter(|p| p.id != agent.id && before.status == "blocked" && is_running(state, &p.id)) {
-            agents::enqueue(state, &p.id, Some(format!("[Task {}] {} was sent to {} by the user. Stop working on it.", t.id, t.title, agent.name)), "user");
+            agents::enqueue_with(state, &p.id, Some(format!("[Task {}] {} was sent to {} by the user. Stop working on it.", t.id, t.title, agent.name)), json!({ "from_loft": true }), "user");
         }
     } else {
         log_status(state, &t, by_id, &format!("Sent to {} by {}", agent.name, who(state, by_id)));
@@ -859,7 +859,7 @@ pub async fn cancel(State(state): State<AppState>, Path(id): Path<String>, body:
         if b.stop_run {
             stopped = agents::stop(&state, agent_id);
         } else if is_running(&state, agent_id) {
-            agents::enqueue(&state, agent_id, Some(format!("[Task {}] {} was cancelled by the user. Stop working on it.", t.id, t.title)), "user");
+            agents::enqueue_with(&state, agent_id, Some(format!("[Task {}] {} was cancelled by the user. Stop working on it.", t.id, t.title)), json!({ "from_loft": true }), "user");
         }
     }
     Ok(Json(json!({ "task": t, "stopped": stopped })))
@@ -1437,6 +1437,12 @@ pub(crate) mod tests {
             assert!(texts.contains(&format!("Sent again to Builder by you: it was {status}")), "{status}: {texts:?}");
             // The agent that blocked it is told it's someone else's now; one that failed it ended already.
             assert_eq!(queued(&st, &a).contains("was sent to Builder by the user"), status == "blocked", "{status}");
+            if status == "blocked" {
+                // A dream reads Loft's notice as Loft's, not as the user's words.
+                let journal = st.db.chat_text_since(&a.id, "", 50).unwrap();
+                assert!(journal.iter().any(|(from, text, _)| from == "Loft" && text.contains("was sent to Builder by the user")), "{journal:?}");
+                assert!(!journal.iter().any(|(from, _, _)| from == "user"), "{journal:?}");
+            }
 
             // Blocked again, back to the same agent.
             stuck(&st, &t.id, status);
@@ -1463,6 +1469,10 @@ pub(crate) mod tests {
         execute(&st, &own.id, Some(&a.id), "", By::Agent(&a)).unwrap();
         assert_eq!(status_of(&st, &own.id), "in_progress");
         assert!(queued(&st, &a).contains("Own"), "{}", queued(&st, &a));
+        // A brief an agent gave itself isn't the user's word in its dream's journal.
+        let journal = st.db.chat_text_since(&a.id, "", 50).unwrap();
+        let brief = journal.iter().find(|(_, text, _)| text.contains("Own")).expect("the brief is in the chat");
+        assert_eq!(brief.0, "Loft", "{journal:?}");
     }
 
     #[tokio::test]
