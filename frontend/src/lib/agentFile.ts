@@ -48,21 +48,24 @@ const MODEL = /^(haiku|sonnet|opus|fable)(\[1m\])?$/;
 const CUSTOM_ON_IMPORT: Record<string, string> = { lead: "Lead", code_reviewer: "Code reviewer", qa: "QA", security: "Security" };
 
 /**
- * Characters that can hide text or turn it around: bidi controls, zero-width spaces and joiners other than ZWJ and
- * ZWNJ (which emoji like 👩‍💻 and Persian words need), BOM, tag characters, the combining grapheme joiner, Mongolian
- * free variation selectors and vowel separator, variation selectors supplement, the line and paragraph separators,
- * blank-looking letters (Hangul fillers U+115F, U+1160, U+3164, U+FFA0, and U+2800) and lone surrogates.
+ * Characters that can hide text or turn it around, by Unicode property so no list needs chasing: default-ignorable
+ * code points (zero-width spaces, tag characters, variation selectors, Hangul fillers…), bidi controls, the line and
+ * paragraph separators, U+2800 and the interlinear annotation marks, and lone surrogates. Text keeps the five that
+ * real writing needs (SOFT HYPHEN, ZWNJ and ZWJ for Persian words and emoji like 👩‍💻, VS15 and VS16 for emoji style),
+ * but not three or more of them in a row, which no writing needs. A name keeps none of them, nor NBSP, so it can't
+ * pass for another agent's.
  */
-const HIDDEN = "\\u034F\\u061C\\u115F\\u1160\\u180B-\\u180F\\u200B\\u200E\\u200F\\u2028\\u2029\\u202A-\\u202E\\u2060-\\u2069\\u2800\\u3164\\uFEFF\\uFFA0\\u{E0000}-\\u{E007F}\\u{E0100}-\\u{E01EF}\\uD800-\\uDFFF";
-const HIDDEN_IN_TEXT = new RegExp(`[${HIDDEN}]|(?![\\t\\n\\r])\\p{Cc}`, "u");
-const HIDDEN_IN_LINE = new RegExp(`[${HIDDEN}\\p{Cc}]`, "u");
+const IN_TEXT = "­‌‍︎️";
+const HIDDEN = String.raw`\p{Default_Ignorable_Code_Point}\p{Bidi_Control}  ⠀￹-￻\uD800-\uDFFF`;
+const HIDDEN_IN_TEXT = new RegExp(String.raw`[${IN_TEXT}]{3,}|(?![${IN_TEXT}])[${HIDDEN}]|(?![\t\n\r])\p{Cc}`, "u");
+const HIDDEN_IN_NAME = new RegExp(String.raw`[${HIDDEN}\p{Cc} ]`, "u");
 
 /**
  * The first hidden character in `s` (see HIDDEN, or a control character, with tab and newline allowed when `lines`), as
  * "U+XXXX", or null. They could hide instructions in an imported prompt, or make a name pass for another agent's.
  */
 function hiddenChar(s: string, lines: boolean): string | null {
-  const c = (lines ? HIDDEN_IN_TEXT : HIDDEN_IN_LINE).exec(s)?.[0];
+  const c = (lines ? HIDDEN_IN_TEXT : HIDDEN_IN_NAME).exec(s)?.[0];
   return c ? `U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}` : null;
 }
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
