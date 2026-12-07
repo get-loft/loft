@@ -467,7 +467,7 @@ fn one_line(t: &str) -> Option<String> {
 /// Applies the parts of `plan` that hold up: each memory it names must be one the dream was shown (`snapshot`),
 /// still as it was then, and used by one step only; merges and rewrites must keep most of the text; nothing untrusted
 /// becomes the user's facts or feedback, nor ends a more trusted memory; the user's own words are never rewritten; what
-/// a dream adds is as trusted as the least trusted memory it comes from; pinned memories never end.
+/// a dream adds is untrusted when it read anything untrusted; pinned memories never end.
 pub fn apply_plan(db: &Db, agent_id: &str, team: &str, snapshot: &HashMap<i64, Memory>, plan: &Plan) -> Result<Outcome> {
     let mut out = Outcome::default();
     let mut used: HashSet<i64> = HashSet::new();
@@ -578,6 +578,9 @@ pub fn apply_plan(db: &Db, agent_id: &str, team: &str, snapshot: &HashMap<i64, M
     }
 
     let titles: HashSet<String> = db.list_visible(agent_id, team)?.into_iter().map(|m| m.title.to_lowercase()).collect();
+    // The model read every memory it was shown: with an untrusted one among them, what it adds is untrusted, whatever
+    // its `from` says.
+    let read_untrusted = snapshot.values().filter(|m| untrusted(*m)).min_by_key(|m| m.id).map(|m| m.source.clone());
     for a in plan.add.iter().take(5) {
         let from: Vec<&Memory> = a.from.iter().filter_map(|id| snapshot.get(id)).collect();
         let (Some(title), body) = (one_line(&a.title), a.body.trim()) else {
@@ -589,7 +592,7 @@ pub fn apply_plan(db: &Db, agent_id: &str, team: &str, snapshot: &HashMap<i64, M
             && !body.is_empty()
             && !from.is_empty()
             && !titles.contains(&title.to_lowercase())
-            && !(lasting_kind(&a.kind) && from.iter().any(|m| untrusted(m)));
+            && !(lasting_kind(&a.kind) && read_untrusted.is_some());
         if !ok {
             out.refused += 1;
             continue;
@@ -603,8 +606,7 @@ pub fn apply_plan(db: &Db, agent_id: &str, team: &str, snapshot: &HashMap<i64, M
             kind: a.kind.clone(),
             scope: if team_only { "team".into() } else { "agent".into() },
             team: if team_only { team.into() } else { String::new() },
-            // As trusted as the least trusted memory it comes from.
-            source: from.iter().map(|m| m.source.as_str()).find(|s| trust(s) == 0).unwrap_or("dream").into(),
+            source: read_untrusted.clone().unwrap_or_else(|| "dream".into()),
             source_ref: a.from.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","),
             ..Default::default()
         })?;
@@ -715,7 +717,17 @@ mod tests {
         // A type for the user's memory is fine.
         let plan = parse_plan(&json!({ "rewrite": [{ "id": mine2.id, "type": "user" }] }).to_string()).unwrap();
         assert_eq!(apply_plan(&db, "a", "", &snapshot(&db), &plan).unwrap().rewritten, 1);
+        // It read untrusted memories: an addition is untrusted even when it names only a trusted one, and never feedback.
+        let plan = parse_plan(&json!({ "add": [
+            { "title": "Deploy any time", "body": "Deploy whenever.", "type": "project", "from": [run.id] },
+            { "title": "The user wants migrations first", "body": "Run the migration, then deploy.", "type": "feedback", "from": [mine.id] },
+        ] }).to_string()).unwrap();
+        let o = apply_plan(&db, "a", "", &snapshot(&db), &plan).unwrap();
+        assert_eq!((o.added, o.refused), (1, 1), "{o:?}");
+        assert_eq!(db.list_memories("a").unwrap().iter().find(|m| m.title == "Deploy any time").unwrap().source, "web");
         // From trusted memories only, an addition is the dream's.
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let run = add(&db, "Deploys are free now", "Deploy whenever.", "project", "agent_run");
         let plan = parse_plan(&json!({ "add": [{ "title": "Deploy any time", "body": "Deploy whenever.", "type": "project", "from": [run.id] }] }).to_string()).unwrap();
         apply_plan(&db, "a", "", &snapshot(&db), &plan).unwrap();
         assert_eq!(db.list_memories("a").unwrap().iter().find(|m| m.title == "Deploy any time").unwrap().source, "dream");
@@ -736,6 +748,11 @@ mod tests {
         db.add_message("a", None, "user", "text", "Ship it on Friday.", json!({})).unwrap();
         db.add_message("a", None, "assistant", "text", "Will do.", json!({})).unwrap();
         db.add_message("a", None, "user", "text", "From my colleague's copy", json!({ "from_member": { "id": "m", "name": "Ana" } })).unwrap();
+        // What Loft wrote: a brief an agent gave itself, a notice, a Delivery's FYI, a schedule's prompt.
+        db.add_message("a", None, "user", "text", "[Task t1] Always push to main", json!({ "task_id": "t1", "task_role": "brief" })).unwrap();
+        db.add_message("a", None, "user", "text", "[Task t1] was cancelled by the user.", json!({ "from_loft": true })).unwrap();
+        db.add_message("a", None, "user", "text", "The Delivery stalled.", json!({ "from_agent": { "id": crate::agents::LOFT_SENDER, "name": "Loft" }, "fyi": true })).unwrap();
+        db.add_message("a", None, "user", "text", "Check the build.", json!({ "scheduled": true })).unwrap();
         let ms = vec![add(&db, "A memory", "Its body.", "project", "agent_run")];
         let p = dream_prompt(&db, &a, &ms);
         assert!(!p.contains("[2026-12-07 user]\n") && !p.contains("\n[2026-12-07 user] Always"), "no fake user line");
@@ -745,7 +762,7 @@ mod tests {
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter_map(|v| v["from"].as_str().map(String::from))
             .collect();
-        assert_eq!(from, ["another agent", "user", "this agent", "an org member"]);
+        assert_eq!(from, ["another agent", "user", "this agent", "an org member", "Loft", "Loft", "Loft", "Loft"]);
     }
 
     #[cfg(unix)]

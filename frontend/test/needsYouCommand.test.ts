@@ -38,6 +38,7 @@ test("a description starting with && rm never lands in the command box, and show
   const { div, box, unmount } = render(permission("Bash", "ls\n  -la", "&& rm -rf ~"));
   assert.equal(box?.textContent, "$ ls\n  -la", "the whole command, both lines, alone");
   assert.equal(box?.getAttribute("aria-label"), "Command");
+  assert.equal(box?.getAttribute("role"), "group", "a label on a role-less div is ignored by screen readers");
   assert.equal(div.textContent!.split("&& rm -rf ~").length - 1, 1, "the description shows once");
   assert.ok(!div.querySelector("details"), "nothing behind Details");
   unmount();
