@@ -574,10 +574,14 @@ function ShareCard({ agent }: { agent: Agent }) {
   );
 }
 
-function FilesTab({ agent }: { agent: Agent }) {
+export function FilesTab({ agent }: { agent: Agent }) {
   const [files, setFiles] = useState<FileEntry[] | null>(null);
   const opening = useAction();
-  const load = useCallback(() => { api.files(agent.id).then(setFiles); }, [agent.id]);
+  const [failed, setFailed] = useState<string | null>(null);
+  const load = useCallback(() => {
+    setFailed(null);
+    api.files(agent.id).then(setFiles).catch((e) => setFailed(`Couldn't list the workspace: ${errorText(e)}`));
+  }, [agent.id]);
   useEffect(load, [load]);
   // refresh when a run finishes
   useEffect(() => { if (!agent.running) load(); }, [agent.running, load]);
@@ -606,7 +610,7 @@ function FilesTab({ agent }: { agent: Agent }) {
         </ActionButton>
         <ErrorLine error={opening.error} className="mt-1.5" />
       </div>
-      {!files && <div className="skeleton h-40 rounded-xl" />}
+      {!files && (failed ? <ErrorLine error={failed} onRetry={load} /> : <div className="skeleton h-40 rounded-xl" />)}
       <ul className="font-mono text-[12px]">
         {files?.map((f) => (
           <li key={f.path} className="flex items-center gap-2 rounded-md py-1 hover:bg-white/[0.03]" style={{ paddingLeft: f.depth * 16 + 4 }}>

@@ -116,13 +116,14 @@ export default function HomePage() {
   const flock = useMemo<FlockAgent[]>(() => {
     const all = (agents ?? []).map((a) => {
       const busy = !!a.running;
+      const stalled = busy && onStalled(a.id, deliveries ?? []);
       return {
         id: a.id,
         svg: a.avatar.svg,
         lead: a.role === "lead",
         working: busy,
-        dot: busy ? (onStalled(a.id, deliveries ?? []) ? "bad" : "accent") : null,
-        tip: flockTip(a.name, busy, ticketOf(a.id, deliveries ?? [])),
+        dot: busy ? (stalled ? "bad" : "accent") : null,
+        tip: flockTip(a.name, busy, ticketOf(a.id, deliveries ?? []), stalled),
       } satisfies FlockAgent;
     });
     // Working agents first: they take the larger, nearer spots.
