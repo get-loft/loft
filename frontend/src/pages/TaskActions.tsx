@@ -116,13 +116,14 @@ export function HandOffCard({ task: t, agents }: { task: Task; agents: Agent[] }
   return (
     <section className="rounded-2xl border border-accent/25 bg-accent/[0.05] p-4">
       <div className="flex flex-wrap items-center gap-3">
-        <div className="min-w-0 flex-1">
+        {/* On a phone the text gets its own row and the controls the full width below it, not a one-word column. */}
+        <div className="min-w-0 flex-1 max-sm:basis-full">
           <div className="text-[14px]">Hand this issue to an agent</div>
           <div className="mt-0.5 text-[12.5px] text-fg-3">
             {t.github ? `It works from #${t.github.number}'s text and reports progress here; GitHub keeps the title, labels and state.` : "It gets the description and reports progress here."}
           </div>
         </div>
-        <select value={agentId} onChange={(e) => setAgentId(e.target.value)} className="chip bg-ink-850 text-[12px]" aria-label="Agent to hand it to">
+        <select value={agentId} onChange={(e) => setAgentId(e.target.value)} className="chip min-w-0 bg-ink-850 text-[12px] max-sm:flex-1" aria-label="Agent to hand it to">
           {sorted.map((a) => <option key={a.id} value={a.id}>{a.name}{has(a) ? "" : ` · ${a.project || "no project"}`}</option>)}
         </select>
         <ActionButton icon={<Play className="size-3 fill-current" />} pending={start.busy} pendingLabel="Starting…" disabled={!agentId} onClick={() => start.run(() => api.runTask(t.id, agentId))}>
