@@ -879,9 +879,13 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
             out
         }
     };
+    // Renamed to its own name: nothing to do, and nothing to ask the user.
+    if rename == group {
+        return Ok(format!("The group is already called {group}."));
+    }
     let new_group = !all.iter().any(|a| a.team() == group);
     // A rename onto a group that has agents puts both groups' agents and team memories together.
-    let merge = !rename.is_empty() && rename != group && !new_group;
+    let merge = !rename.is_empty() && !new_group;
     let who = moving.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
     let patch = json!({ "group": group, "agents": moving.iter().map(|a| a.name.clone()).collect::<Vec<_>>(), "rename": rename });
 
@@ -900,7 +904,7 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
     }
 
     // Team memories belong to the group: renamed, they go with it, so its agents still see them.
-    if !rename.is_empty() && rename != group {
+    if !rename.is_empty() {
         state.db.rename_team_memories(rename, &group).map_err(|e| e.to_string())?;
     }
     let mut lead: Option<Agent> = None;
@@ -1640,6 +1644,11 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         assert_eq!(req.reason, "Dev wants to merge the group Garden into the existing group Home.");
         crate::agents::decide(&st, &req.id, "allow", None, None, None).unwrap();
         assert_eq!(call.await.unwrap().unwrap(), "Merged the group Garden into Home on QA.");
+        // To its own name: nothing to do, and no card.
+        let args = json!({ "group": " Home ", "rename": "Home" });
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), set_group(&st, &me, &args)).await.expect("no card to wait on").unwrap();
+        assert_eq!(out, "The group is already called Home.");
+        assert!(st.db.list_permissions(None).unwrap().iter().all(|p| p.status != "pending"), "no Needs you ask");
     }
 
     #[test]
