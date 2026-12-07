@@ -663,8 +663,23 @@ fn a_cd_to_a_folder_named_by_a_variable_asks() {
         // A later `cd` to an absolute path that may not run, or a `cd -` back, leaves it unknown.
         ("cd $X; false && cd /nowhere/dev/loft/agent-local-storage/abc/loft; git reset --hard", "cd $X"),
         ("cd $X; cd /nowhere/dev/loft/agent-local-storage/abc/loft; cd -; git reset --hard", "cd $X"),
+        // Only a `cd` that surely runs in this shell clears: not in a function's body, a group after `&&`, text `eval`
+        // runs after `&&`, or a pipeline.
+        ("cd $X; f() { cd /nowhere/dev/loft/agent-local-storage/abc/loft; }; git reset --hard", "cd $X"),
+        ("cd $X; function f { cd /nowhere/dev/loft/agent-local-storage/abc/loft; }; git reset --hard", "cd $X"),
+        ("cd $X; [ -d x ] && { echo ok; cd /nowhere/dev/loft/agent-local-storage/abc/loft; }; git reset --hard", "cd $X"),
+        ("cd $X; false && eval 'cd /nowhere/dev/loft/agent-local-storage/abc/loft'; git reset --hard", "cd $X"),
+        ("cd $X; cd /nowhere/dev/loft/agent-local-storage/abc/loft | cat; git reset --hard", "cd $X"),
     ] {
         assert_eq!(outside_changes(&input(cmd), &[storage()]), vec![Change { folder: clone.clone(), command: format!("{TOO_COMPLEX}: {cd}") }], "should ask: {cmd}");
+    }
+    // A move that may not run, between the absolute `cd` and `cd -`, keeps the way back (Security's R1).
+    for cmd in [
+        "cd $X; cd /nowhere/dev/loft/agent-local-storage/abc/loft; [ -d build ] && cd build; cd -; git reset --hard",
+        "cd $X; cd /nowhere/dev/loft/agent-local-storage/abc/loft; true || cd /tmp; cd -; git reset --hard",
+        "cd $X; cd /nowhere/dev/loft/agent-local-storage/abc/loft; if [ -d b ]; then cd b; fi; cd -; git reset --hard",
+    ] {
+        assert!(outside_changes(&input(cmd), &[storage()]).contains(&Change { folder: clone.clone(), command: format!("{TOO_COMPLEX}: cd $X") }), "should ask: {cmd}");
     }
     for cmd in [
         "cd $X && git status",
