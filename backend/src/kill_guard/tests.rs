@@ -638,28 +638,75 @@ fn cd_dash_pushd_and_popd_follow_the_folder() {
 
 #[test]
 fn a_cd_to_a_folder_named_by_a_variable_asks() {
-    // Where it can't tell, it asks about the checkout around where the command was last known to be (on Windows,
-    // that checkout gets a drive letter).
-    let user = Some(PathBuf::from(USER));
+    // Where it can't tell, it asks about the checkout around where the command was last known to be, and the literal
+    // start of the folder (on Windows, those get a drive letter).
     for (cmd, cwd) in [("cd $X && git commit -m x", USER), ("cd /nowhere/dev/loft && cd \"$X\" && git commit -m x", CLONE), ("cd /nowhere/dev/loft; cd ../$X; pnpm install", CLONE)] {
-        assert!(asks(cmd, cwd).is_some(), "should ask: {cmd} (in {cwd})");
+        let all = asks_all(cmd, cwd);
+        assert!(!all.is_empty(), "should ask: {cmd} (in {cwd})");
         #[cfg(unix)]
-        assert_eq!(asks(cmd, cwd), user, "should ask: {cmd} (in {cwd})");
+        assert!(all.contains(&PathBuf::from(USER)), "should ask: {cmd} (in {cwd}): {all:?}");
     }
-    // From the agent's own clone, that is the clone: it runs.
+    // From the agent's own clone too: a folder with no literal start may be any checkout, so a change there asks as
+    // too complex to check.
+    let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
     for cmd in [
+        "cd $VAR && git pull",
         "D=/nowhere/dev/loft; cd $D && git reset --hard",
         "cd \"$(git rev-parse --show-toplevel)\" && git reset --hard",
         "cd `pwd` && git reset --hard",
         "pushd $X && git reset --hard",
         "cd ${D}/sub && git reset --hard",
         "cd -P $D && git reset --hard",
-        "popd $X; git reset --hard",
+        "D=/nowhere/dev/loft; chdir $D && pnpm install",
+        "cd $X; cd ~+; pnpm install",
     ] {
-        assert!(asks_all(cmd, CLONE).is_empty(), "should run: {cmd}");
+        assert_eq!(outside_changes(&input(cmd), &[storage()]), vec![Change { folder: CLONE.into(), command: TOO_COMPLEX.into() }], "should ask: {cmd}");
     }
-    for cmd in ["cd -; git pull", "cd /nowhere/dev/loft/agent-local-storage/abc/loft && git pull", "cd loft && git pull"] {
+    for cmd in ["cd $X && git status", "popd $X; git reset --hard", "cd -; git pull", "cd /nowhere/dev/loft/agent-local-storage/abc/loft && git pull", "cd loft && git pull"] {
         assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
+    }
+}
+
+/// A glob or braces in a `cd`'s folder: the shell lands somewhere in the folder its literal part names, which asks.
+#[cfg(unix)]
+#[test]
+fn a_cd_to_a_glob_or_braces_asks_about_its_literal_folder() {
+    let dev = Some(PathBuf::from("/nowhere/dev"));
+    for cmd in ["cd /nowhere/dev/lo*/ && git reset --hard", "cd /nowhere/dev/{loft,x} && git reset --hard", "cd /nowhere/dev/$X && git pull", "cd ../../../../lo?/ && git reset --hard"] {
+        assert_eq!(asks(cmd, CLONE), dev, "should ask: {cmd}");
+    }
+    // The reviewers' command: `~/dev` is in the home folder.
+    let home = dirs::home_dir().unwrap();
+    assert_eq!(asks("cd ~/dev/lo*/ && git reset --hard", CLONE), Some(home.join("dev")));
+    // In the agent's own storage it runs.
+    assert_eq!(asks("cd /nowhere/dev/loft/agent-local-storage/abc/lo*/ && git reset --hard", CLONE), None);
+}
+
+/// A `cd` that may not run (after `&&` or `||`, in the background, in an `if`, a loop or a `case`) leaves the shell
+/// where it was or where it went: a change after it asks about both.
+#[cfg(unix)]
+#[test]
+fn a_cd_that_may_not_run_counts_where_it_was_and_where_it_goes() {
+    let (user, other) = (PathBuf::from(USER), PathBuf::from("/nowhere/dev/other"));
+    for cmd in [
+        "false && cd /nowhere/dev/other; git pull",
+        "true || cd /nowhere/dev/other; git pull",
+        "cd /nowhere/dev/other & git pull",
+        "if false; then cd /nowhere/dev/other; fi; git pull",
+        "while false; do cd /nowhere/dev/other; done; git pull",
+        "case x in y) cd /nowhere/dev/other;; esac; git pull",
+    ] {
+        let mut all = asks_all(cmd, USER);
+        all.sort();
+        assert_eq!(all, [user.clone(), other.clone()], "should ask: {cmd}");
+    }
+    // From the user's checkout to the agent's clone: it may not get there.
+    for cmd in ["false && cd /nowhere/dev/loft/agent-local-storage/abc/loft; git pull", "if false; then cd /nowhere/dev/loft/agent-local-storage/abc/loft; fi; git reset --hard"] {
+        assert_eq!(asks(cmd, USER), Some(user.clone()), "should ask: {cmd}");
+    }
+    // A `cd` that runs: a `{ }` group, or first in its list.
+    for cmd in ["{ cd /nowhere/dev/loft/agent-local-storage/abc/loft; }; git pull", "cd /nowhere/dev/loft/agent-local-storage/abc/loft && git pull"] {
+        assert_eq!(asks(cmd, USER), None, "should run: {cmd}");
     }
 }
 
@@ -919,7 +966,6 @@ fn loops_heredocs_traps_and_other_forms_it_misread_ask() {
         format!("trap 'c\\d {u}' DEBUG; pnpm install"),
         format!("trap 'c\"\"d {u}' DEBUG; pnpm install"),
         format!("trap \"c''d {u}\" DEBUG; pnpm install"),
-        format!("cd $X; cd ~+; pnpm install"),
         format!("trap 'cd {u}' DEBUG; cd ~+; pnpm install"),
         format!("alias g='cd {u}; pnpm install'; eval 'true; g'"),
         format!("alias g='cd {u}'; g; pnpm install"),
@@ -1158,7 +1204,6 @@ fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
         "D=/nowhere/dev/loft; env -C $D pnpm install",
         "D=/nowhere/dev/loft; git -c core.worktree=$D reset --hard",
         "D=/nowhere/dev/loft; git -c core.worktree=$D checkout .",
-        "D=/nowhere/dev/loft; chdir $D && pnpm install",
         "K=core.worktree; git -c $K=/nowhere/dev/loft checkout .",
         "E=core.worktree=/nowhere/dev/loft; git -c $E checkout .",
         "G=GIT_DIR; env $G=/nowhere/dev/loft/.git git reset --hard",
@@ -1183,7 +1228,7 @@ fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
         "typeset -T D d; D=/nowhere/dev/loft/agent-local-storage/abc/loft; d=(/nowhere/dev/loft); git -C $D reset --hard",
         "_=/nowhere/dev/loft/agent-local-storage/abc/loft; echo /nowhere/dev/loft >/dev/null; git -C $_ reset --hard",
         "MATCH=/nowhere/dev/loft/agent-local-storage/abc/loft; [[ /nowhere/dev/loft =~ .* ]]; git -C $MATCH reset --hard",
-        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; cd $D && git reset --hard; D=/nowhere/dev/loft; pnpm -C $D install",
+        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; git -C $D reset --hard; D=/nowhere/dev/loft; pnpm -C $D install",
         "X=echo; : ${X::=git}; $X -C /nowhere/dev/loft reset --hard",
         "X=echo; X[1,-1]=git; $X -C /nowhere/dev/loft reset --hard",
         "X=git; =$X -C /nowhere/dev/loft reset --hard",
@@ -1845,6 +1890,23 @@ fn a_command_nested_past_the_depth_cap_asks_instead_of_hanging() {
     assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
     assert_eq!(asks_all(&format!("{}git -C {USER} reset --hard", "eval ".repeat(MAX_DEPTH)), CLONE), vec![PathBuf::from(USER)]);
     assert!(asks_all(&format!("{}git status", "eval ".repeat(MAX_DEPTH)), CLONE).is_empty());
+}
+
+/// A kill in shell text nested past the cap isn't looked for, so the command asks instead of running: the reviewers'
+/// `$( )` nine deep before a `sudo kill`, and a kill nested past the cap where only the kill scan reads (`cmd` lines).
+#[test]
+fn a_kill_nested_past_the_depth_cap_asks() {
+    let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
+    let commands = |cmd: &str| outside_changes(&input(cmd), &[storage()]).into_iter().map(|c| c.command).collect::<Vec<_>>();
+    let nested = format!("{}true{}; sudo kill -9 1", "echo $(".repeat(MAX_DEPTH + 1), ")".repeat(MAX_DEPTH + 1));
+    assert!(!unscoped(&nested), "too deep to read: not refused");
+    assert_eq!(commands(&nested), vec![TOO_COMPLEX]);
+    let cmd = format!("{}taskkill //PID 1", "cmd //c ".repeat(MAX_DEPTH + 2));
+    assert_eq!(commands(&cmd), vec![TOO_COMPLEX]);
+    // Within the cap, the kill is found and refused as usual, and nothing asks.
+    let cmd = format!("{}taskkill //PID 1", "cmd //c ".repeat(MAX_DEPTH - 1));
+    assert!(unscoped(&cmd));
+    assert!(commands(&cmd).is_empty());
 }
 
 /// `$( )` and backticks nested in one another count toward the cap too, so a long run of them answers instead of
