@@ -255,15 +255,15 @@ function Probes({ agent }: { agent: Agent }) {
                     <span className="truncate">{p.name}</span>
                   </div>
                   {p.why && <div className="mt-0.5 pl-5 text-[11.5px] leading-snug text-fg-2">{p.why}</div>}
-                  <div className="mt-1 flex items-center gap-1.5 pl-5 font-mono text-[10.5px] text-fg-3">
+                  <div className="mt-1 flex items-start gap-1.5 pl-5 font-mono text-[10.5px] leading-4 text-fg-3">
                     {approvalNote(p) ? (
                       <span className={cx(p.enabled && "text-warn")}>{approvalNote(p)} · not run</span>
                     ) : !p.enabled ? (
                       <span>off · not run</span>
                     ) : last ? (
                       <>
-                        <span className={cx("size-1.5 shrink-0 rounded-full", last.error ? "bg-bad" : last.exit_code ? "bg-warn" : "bg-good")} />
-                        <span className="truncate">{last.error ?? (last.changed_at ? `changed ${relTime(last.changed_at)} · ` : "") + `checked ${relTime(last.checked_at)}`}</span>
+                        <span className={cx("mt-[5px] size-1.5 shrink-0 rounded-full", last.error ? "bg-bad" : last.exit_code ? "bg-warn" : "bg-good")} />
+                        <span className="min-w-0 break-words">{last.error ?? (last.changed_at ? `changed ${relTime(last.changed_at)} · ` : "") + `checked ${relTime(last.checked_at)}`}</span>
                       </>
                     ) : (
                       <span>not checked yet</span>

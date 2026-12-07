@@ -440,6 +440,17 @@ mod tests {
         assert!(w.github_errors.is_empty(), "{:?}", w.github_errors);
     }
 
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn a_server_that_answers_full_pages_forever_is_read_to_the_cap() {
         let st = crate::mirror::tests::state();
@@ -451,7 +462,16 @@ mod tests {
         fake.route("GET", "/repos/octo/endless/pulls", 200, json!((0..100).map(|n| json!({ "number": n, "merged_at": iso, "updated_at": iso })).collect::<Vec<_>>()));
         fake.route("GET", "/repos/octo/endless/issues", 200, json!((0..100).map(|n| json!({ "number": n, "closed_at": iso })).collect::<Vec<_>>()));
 
-        let w = weeks(&st, now).await.unwrap();
+        // The warnings, caught on this test's thread; a missing cap fails on the timeout instead of hanging.
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = log.clone();
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt().with_ansi(false).with_writer(move || Sink(sink.clone())).finish(),
+        );
+        let w = tokio::time::timeout(Duration::from_secs(30), weeks(&st, now)).await.expect("stopped at the cap").unwrap();
+        let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("octo/endless: stopped reading merged PRs at 100 pages"), "{log}");
+        assert!(log.contains("octo/endless: stopped reading closed issues at 100 pages"), "{log}");
         assert_eq!(fake.seen("/repos/octo/endless/pulls").len(), MAX_PAGES);
         assert_eq!(fake.seen("/repos/octo/endless/issues").len(), MAX_PAGES);
         assert_eq!(w.prs_merged.weeks[WEEKS - 1], 100 * MAX_PAGES as i64, "what was read still counts");

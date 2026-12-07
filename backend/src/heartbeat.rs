@@ -56,6 +56,9 @@ pub const PROBE_TOOL: &str = "Probe";
 /// The longest probe or watch command Loft asks about: the Needs you card shows this much of it in full, with room
 /// for its description, so the user never allows a command whose end they can't see.
 pub const MAX_COMMAND: usize = 1500;
+/// The most lines a probe or watch command may have: the card shows about this many before its box scrolls, so a
+/// command's end can't hide below the fold.
+pub const MAX_COMMAND_LINES: usize = 20;
 /// How long a new probe or watch waits for the user.
 #[cfg(not(test))]
 const ASK_TIMEOUT: StdDuration = crate::agents::PERMISSION_TIMEOUT;
@@ -200,6 +203,18 @@ async fn approve(state: &AppState, me: &Agent, command: &str, what: &str) -> Res
     if n > MAX_COMMAND {
         let message = format!("Not added, and the command didn't run: it's {n} characters, and the user's approval card shows at most {MAX_COMMAND} in full. Shorten it.");
         return Err(Refused { kept: "too long to show", message });
+    }
+    // Unicode line separators break a line on the card too.
+    let lines = command.split(['\n', '\u{2028}', '\u{2029}']).count();
+    if lines > MAX_COMMAND_LINES {
+        let message = format!("Not added, and the command didn't run: it has {lines} lines, and a probe or watch command can have at most {MAX_COMMAND_LINES}, so the user sees all of it. Shorten it.");
+        return Err(Refused { kept: "too many lines", message });
+    }
+    // The card shows the command redacted, so a part it hides would run unseen. A probe's text is stored, listed and
+    // echoed in prompts too, so it shouldn't carry a secret anyway.
+    if crate::needs_you::redact(command) != command {
+        let message = "Not added, and the command didn't run: a probe command can't contain secrets or token-like strings.".into();
+        return Err(Refused { kept: "has a secret", message });
     }
     let input = json!({ "command": command, "description": what });
     let reason = format!("{} wants Loft to run this command in its workspace, as its {what}", me.name);
@@ -375,14 +390,6 @@ pub fn fmt_minutes(m: i64) -> String {
     }
 }
 
-/// How every heartbeat prompt starts (`check_in_prompt`, `changes_prompt`, `wake_prompt`).
-const PROMPT_STARTS: [&str; 3] = ["[Autonomous check-in — ", "[Heartbeat — ", "[Your scheduled wake — "];
-
-/// Is `prompt` one of Loft's heartbeat prompts? A queued one keeps its heartbeat trigger.
-pub fn is_heartbeat_prompt(prompt: &str) -> bool {
-    PROMPT_STARTS.iter().any(|s| prompt.starts_with(s))
-}
-
 fn stamp() -> String {
     Utc::now().format("%Y-%m-%d %H:%M UTC").to_string()
 }
@@ -458,6 +465,10 @@ pub fn check(state: &AppState, a: Agent) {
         state.rt.lock().unwrap().probing.remove(&a.id);
         let Some(c) = checked else { return };
         let Ok(Some(a)) = state.db.get_agent(&a.id) else { return };
+        // The user turned the heartbeat off while the probes ran.
+        if a.interval_minutes <= 0 {
+            return;
+        }
         let failed = if c.failed.is_empty() { String::new() } else { format!("Failed: {}", c.failed.join("; ")) };
         if c.changed.is_empty() {
             let n = c.checked;
@@ -500,8 +511,12 @@ pub fn tick_wakes(state: &AppState, now: DateTime<Utc>) {
                 let changed = error.is_none() && w.watch_fingerprint.as_deref().is_some_and(|f| f != fp);
                 let at = Utc::now().to_rfc3339();
                 let before = w.watch_output.clone().unwrap_or_default();
+                // The user turned the heartbeat off while it ran: nothing is kept, so a change still wakes the agent
+                // once it's back on.
+                let mut off = false;
                 let Ok(Some(a)) = state.db.update_agent(&a.id, |a| {
-                    if let Some(x) = a.wakes.iter_mut().find(|x| x.id == w.id) {
+                    off = a.interval_minutes <= 0;
+                    if !off && let Some(x) = a.wakes.iter_mut().find(|x| x.id == w.id) {
                         x.watch_checked_at = Some(at.clone());
                         if error.is_none() {
                             x.watch_fingerprint = Some(fp.clone());
@@ -511,6 +526,9 @@ pub fn tick_wakes(state: &AppState, now: DateTime<Utc>) {
                 }) else {
                     return;
                 };
+                if off {
+                    return;
+                }
                 emit_agent(&state, &a);
                 if changed && let Some(w) = a.wakes.iter().find(|x| x.id == w.id).cloned() {
                     fire(&state, &a, &w, Some(&before));
@@ -750,10 +768,18 @@ async fn schedule_wake(state: &AppState, me: &Agent, args: &Value) -> Result<Str
             untrusted(&clip(&output, 600))
         );
     }
+    // Checked again as it's saved: other calls may have set wakes while this one asked or ran its watch.
+    let mut full = false;
     let a = state.db.update_agent(&me.id, |a| {
-        a.wakes.push(w.clone());
-        a.wakes.sort_by(|x, y| x.at.cmp(&y.at));
+        full = a.wakes.iter().filter(|w| w.enabled).count() >= MAX_WAKES;
+        if !full {
+            a.wakes.push(w.clone());
+            a.wakes.sort_by(|x, y| x.at.cmp(&y.at));
+        }
     });
+    if full {
+        return Err(format!("You already have {MAX_WAKES} wakes set. Cancel one first (list_wakes)."));
+    }
     match a {
         Ok(Some(a)) => {
             emit_agent(state, &a);
@@ -1172,6 +1198,57 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_with_lines_below_the_fold_is_refused_without_asking() {
+        let st = crate::tasks::tests::state();
+        let a = agent(&st);
+        let hidden = format!("echo hi{}touch x", "\n".repeat(200));
+        for c in [hidden.as_str(), "echo a\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}touch x"] {
+            let (r, asked) = call(&st, &a.id, "add_probe", json!({ "name": "Tall", "command": c, "why": "x" }), answering(&st, Some("allow_once"))).await;
+            let r = r.unwrap_err();
+            assert!(asked.is_empty() && r.contains("didn't run") && r.contains("at most 20"), "{r}");
+            let (r, asked) = call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 30, "reason": "x", "watch": c }), answering(&st, Some("allow_once"))).await;
+            assert!(asked.is_empty() && r.unwrap_err().contains("didn't run"));
+        }
+        // 20 lines are asked about, and run.
+        let (r, asked) = call(&st, &a.id, "add_probe", json!({ "name": "Twenty", "command": vec!["true"; MAX_COMMAND_LINES - 1].join("\n") + "\ntouch twenty", "why": "x" }), answering(&st, Some("allow_once"))).await;
+        assert!(r.is_ok() && asked.len() == 1, "{r:?}");
+        let ws = workspace(&st, &a.id);
+        assert!(ws.join("twenty").exists() && !ws.join("x").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_the_card_would_redact_is_refused_without_asking() {
+        let st = crate::tasks::tests::state();
+        let a = agent(&st);
+        // Security's forms: the card showed `[redacted]` where the hidden part ran once allowed.
+        for c in ["echo token $(touch${IFS}ran-hidden-1)", "API_TOKEN=$(touch${IFS}ran-hidden-2) true", "true --password=$(touch${IFS}ran-hidden-4)", "curl -H 'Authorization: Bearer abc' x"] {
+            let (r, asked) = call(&st, &a.id, "add_probe", json!({ "name": "Secret", "command": c, "why": "x" }), answering(&st, Some("allow_once"))).await;
+            let r = r.unwrap_err();
+            assert!(asked.is_empty() && r.contains("can't contain secrets or token-like strings"), "{c}: {r}");
+            let (r, asked) = call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 30, "reason": "x", "watch": c }), answering(&st, Some("allow_once"))).await;
+            assert!(asked.is_empty() && r.unwrap_err().contains("can't contain secrets"), "{c}");
+        }
+        let ran = std::fs::read_dir(agents::workspace(&st, &a.id)).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("ran-hidden")).count();
+        assert_eq!(ran, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wakes_set_from_a_stale_agent_stop_at_the_limit() {
+        let st = crate::tasks::tests::state();
+        let a = agent(&st);
+        // Each call sees the agent as it was before any: parallel calls, in effect.
+        for i in 0..MAX_WAKES + 5 {
+            let _ = mcp_call(&st, &a, "schedule_wake", &json!({ "in_minutes": 30 + i, "reason": format!("w{i}") })).await.unwrap();
+        }
+        let r = mcp_call(&st, &a, "schedule_wake", &json!({ "in_minutes": 30, "reason": "one more" })).await.unwrap();
+        assert!(r.unwrap_err().contains(&format!("You already have {MAX_WAKES} wakes")));
+        assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().wakes.len(), MAX_WAKES);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
     async fn an_old_probe_left_unanswered_is_not_approved_and_the_agent_hears_so() {
         let st = crate::tasks::tests::state();
         let a = agent(&st);
@@ -1353,6 +1430,35 @@ mod tests {
         }).unwrap();
         tick_wakes(&st, Utc::now());
         until(|| st.db.get_agent(&a.id).unwrap().unwrap().wakes[0].watch_checked_at != long_ago).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_or_probe_running_when_the_heartbeat_is_turned_off_wakes_nobody() {
+        let st = crate::tasks::tests::state();
+        let a = agent(&st);
+        let allow = || answering(&st, Some("allow_once"));
+        let ws = probe_dir(&st, &a);
+        std::fs::write(ws.join("w"), "1").unwrap();
+        call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 60, "reason": "CI", "watch": "sleep 1; cat w" }), allow()).await.0.unwrap();
+        call(&st, &a.id, "add_probe", json!({ "name": "P", "command": "sleep 1; cat w", "why": "x" }), allow()).await.0.unwrap();
+        let long_ago = Some((Utc::now() - Duration::hours(1)).to_rfc3339());
+        let a = st.db.update_agent(&a.id, |a| a.wakes[0].watch_checked_at = long_ago.clone()).unwrap().unwrap();
+        std::fs::write(ws.join("w"), "2").unwrap();
+        // Both start, then the user turns the heartbeat off while they run.
+        tick_wakes(&st, Utc::now());
+        check(&st, a.clone());
+        st.db.update_agent(&a.id, |a| a.interval_minutes = 0).unwrap();
+        until(|| st.rt.lock().unwrap().probing.is_empty()).await;
+        tokio::time::sleep(StdDuration::from_millis(300)).await;
+        let now = st.db.get_agent(&a.id).unwrap().unwrap();
+        assert!(st.db.list_beats(&a.id, 10).unwrap().iter().all(|b| b.outcome != "woke"), "nobody was woken");
+        assert_eq!((now.wakes.len(), now.wakes[0].watch_checked_at.clone()), (1, long_ago), "the watch kept nothing");
+
+        // Back on, the watch sees the change and wakes the agent.
+        st.db.update_agent(&a.id, |a| a.interval_minutes = 30).unwrap();
+        tick_wakes(&st, Utc::now());
+        until(|| st.db.get_agent(&a.id).unwrap().unwrap().wakes.is_empty()).await;
     }
 
     #[cfg(unix)]

@@ -4372,6 +4372,29 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn resume_says_nobody_was_woken_when_the_ticket_it_stalled_on_was_closed_by_hand() {
+        let (fake, st) = (fake_github(), state());
+        let slug = "octo/dl-stall-closed";
+        let (a, m) = planned(&st, &fake, "dl-stall-closed", vec![ticket("Store", &[]), ticket("API", &[])]).await;
+        let lead = busy(&st, "Lofty", "dl-stall-closed", "lead");
+        let first = busy(&st, "First", "dl-stall-closed", "dev");
+        let second = busy(&st, "Second", "dl-stall-closed", "dev");
+        press(&st, &a, &m).await.unwrap();
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "First" })).await.unwrap();
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 42, "dev": "Second" })).await.unwrap();
+        run_starts(&st, &first);
+        crate::delivery::run_ended(&st, &first.id, false).await;
+        assert_eq!(delivery(&st, slug).stalled_on, vec![41]);
+        // The user closed #41 on GitHub meanwhile; #42's step never stopped.
+        subs_on_github(&fake, slug, &["closed", "open"]);
+        let before = (woken(&st, &first).len(), woken(&st, &second).len());
+        let line = crate::delivery::resume(&st, slug, 40).await.unwrap();
+        assert_eq!(line, "Resumed spec #40. Closed by hand meanwhile, so marked closed: #41. Nobody needed waking: #42 kept going.");
+        assert_eq!((woken(&st, &first).len(), woken(&st, &second).len()), before);
+        assert_eq!(delivery(&st, slug).state, "running");
+    }
+
+    #[tokio::test]
     async fn a_lead_whose_main_project_is_another_one_assigns_the_specs_tickets() {
         let (fake, st) = (fake_github(), state());
         let (a, m) = planned(&st, &fake, "dl-lead-multi", vec![ticket("Store", &[])]).await;
