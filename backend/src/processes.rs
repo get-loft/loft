@@ -463,12 +463,13 @@ pub fn cli() -> ! {
 }
 
 /// A plain HTTP/1.1 POST to Loft on localhost, with no runtime to start: this runs inside an agent's command (and
-/// in the Bash hook). No read timeout: a kill of someone else's process, or a change to a user's checkout, waits for
-/// the user.
+/// in the Bash hook). A kill of someone else's process, or a change to a user's checkout, waits for the user, so it
+/// reads for a little longer than Loft asks: a Loft that takes the call and never answers fails it then.
 pub fn post(url: &str, body: &str) -> anyhow::Result<Value> {
     let rest = url.strip_prefix("http://").ok_or_else(|| anyhow::anyhow!("bad Loft URL"))?;
     let (host, path) = rest.split_once('/').ok_or_else(|| anyhow::anyhow!("bad Loft URL"))?;
     let mut s = std::net::TcpStream::connect(host)?;
+    s.set_read_timeout(Some(POST_READ_TIMEOUT))?;
     // A Loft one member of an org runs wants its instance token (org.rs), which this command inherited.
     let instance = std::env::var(crate::org::INSTANCE_VAR).map(|t| format!("{}: {t}\r\n", crate::org::INSTANCE_HEADER)).unwrap_or_default();
     write!(
@@ -483,6 +484,12 @@ pub fn post(url: &str, body: &str) -> anyhow::Result<Value> {
     anyhow::ensure!(status.split_whitespace().nth(1) == Some("200"), "{status}");
     Ok(serde_json::from_str(body)?)
 }
+
+/// How long `post` waits for Loft's answer: past Loft's own wait for the user, and within the hook's (`agents::TOOL_WAIT`).
+#[cfg(not(test))]
+const POST_READ_TIMEOUT: Duration = Duration::from_secs(crate::agents::PERMISSION_TIMEOUT.as_secs() + 30);
+#[cfg(test)]
+const POST_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 // ---- Kill rules -------------------------------------------------------
 

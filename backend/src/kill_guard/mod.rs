@@ -129,11 +129,11 @@ fn outside_changes(input: &str, ceiling: &[PathBuf]) -> Vec<Change> {
     let storage = ceiling.first().map(|c| real(c.clone())).unwrap_or_default();
     let mut changes = checkout_changes(command, &cwd, ceiling);
     // A kill nested too deep to look for asks too, once.
-    if scan(command, 0, false).deep && !changes.iter().any(|c| c.command == TOO_COMPLEX) {
+    if scan(command, 0, false).deep && !changes.iter().any(Change::unchecked) {
         changes.push(Change { folder: outermost_checkout(&cwd), command: TOO_COMPLEX.into() });
     }
     // A command too deep for Loft to check asks wherever it runs, even from an agent's own workspace.
-    changes.into_iter().filter(|c| c.command == TOO_COMPLEX || !crate::storage::holds_in(&c.folder, &storage)).collect()
+    changes.into_iter().filter(|c| c.unchecked() || !crate::storage::holds_in(&c.folder, &storage)).collect()
 }
 
 fn check(input: &str) -> Result<(), &'static str> {
@@ -212,13 +212,20 @@ pub async fn handle(
         // Read again each time: an "Always allow" for one folder may cover the next.
         let Ok(Some(a)) = state.db.get_agent(&agent_id) else { break };
         let at = change.folder.clone();
-        let unchecked = change.command == TOO_COMPLEX;
-        if !unchecked && (!crate::sys::within(&at, &projects) || crate::storage::holds_in(&at, &storage)) {
+        let unchecked = change.unchecked();
+        // A folder that holds the projects folder (`cd ~/$X`, `cd /Users/*/dev/loft` land somewhere in `~` or `/Users`)
+        // may be any checkout in it: that asks too.
+        let above = at.is_absolute() && crate::sys::within(&projects, &at) && at != projects;
+        if !unchecked && !above && (!crate::sys::within(&at, &projects) || crate::storage::holds_in(&at, &storage)) {
             continue;
         }
         let folder = at.display().to_string();
-        let reason = if unchecked {
+        let reason = if let Some(cd) = change.command.strip_prefix(TOO_COMPLEX).and_then(|c| c.strip_prefix(": ")) {
+            format!("{} runs a command from {folder} after `{cd}`, and Loft can't tell where that goes: what follows may change any of your checkouts", a.name)
+        } else if unchecked {
             format!("{} runs a command too complex for Loft to check, from {folder}: it may stop other processes or change your checkouts", a.name)
+        } else if above {
+            format!("{} wants to run a command somewhere in {folder}, which holds your projects, and Loft can't tell which checkout it changes: {}", a.name, change.command)
         } else {
             format!("{} wants to change your checkout at {folder}, not its own clone: {}", a.name, change.command)
         };

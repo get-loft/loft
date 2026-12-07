@@ -12,6 +12,13 @@ pub struct Change {
     pub command: String,
 }
 
+impl Change {
+    /// Whether Loft couldn't check the command (`TOO_COMPLEX`).
+    pub(super) fn unchecked(&self) -> bool {
+        self.command.starts_with(TOO_COMPLEX)
+    }
+}
+
 /// Package manager commands that build or install into the folder they run in.
 pub(super) const PM_CHANGES: &[&str] = &["install", "i", "ci", "add", "remove", "rm", "uninstall", "update", "up", "build"];
 /// cargo commands that write into the folder (`target/`, `Cargo.lock`).
@@ -38,9 +45,14 @@ pub(super) struct Dirs {
     /// literal start of a folder the guard can't name (`cd ~/dev/lo*/` may be anywhere in `~/dev`).
     pub(super) maybe: Vec<PathBuf>,
     /// A `cd` went to a folder with no literal start (`cd $X`, `cd "$(…)"`) from this one: a change after it may be in
-    /// any checkout, and asks from there.
-    pub(super) blind: Option<PathBuf>,
+    /// any checkout, and asks from there, naming that `cd`.
+    pub(super) blind: Option<Blind>,
+    /// The `blind` and `maybe` a `cd` to an absolute path cleared, which a `cd -` right back brings back.
+    pub(super) cleared: Option<(Option<Blind>, Vec<PathBuf>)>,
 }
+
+/// The folder a `cd` the guard can't place left, and that `cd`.
+pub(super) type Blind = (PathBuf, String);
 
 impl Dirs {
     /// `path` from the current folder; an absolute one (`/x`, `~/x`, `$HOME/x`) even when that is unknown. With `..`
@@ -67,6 +79,7 @@ impl Dirs {
     pub(super) fn cd(&mut self, to: Option<PathBuf>) {
         if let Some(from) = std::mem::replace(&mut self.cwd, to) {
             self.old = Some(from);
+            self.cleared = None;
         }
     }
 
@@ -92,12 +105,13 @@ impl Dirs {
     }
 
     /// `cd` to a folder with a variable, a substitution, a glob or braces: the shell is somewhere under the path's
-    /// literal start (`~/dev/lo*/` is in `~/dev`), or anywhere when it has none (`$X`, `lo*`).
-    pub(super) fn lose_to(&mut self, path: &str) {
+    /// literal start (`~/dev/lo*/` is in `~/dev`), or anywhere when it has none (`$X`, `lo*`): then `cd` is the command
+    /// that went there.
+    pub(super) fn lose_to(&mut self, path: &str, cd: &str) {
         let from = self.cwd.clone().or(self.start.clone()).unwrap_or_default();
         let literal: Vec<&str> = path.split('/').take_while(|p| !folder_expands(p) && !p.contains(['*', '?', '[', '{'])).collect();
         match literal.join("/") {
-            l if l.is_empty() && !path.starts_with('/') => self.blind = self.blind.take().or(Some(from)),
+            l if l.is_empty() && !path.starts_with('/') => self.blind = self.blind.take().or(Some((from, cd.to_string()))),
             l => self.maybe.extend(self.at(if l.is_empty() { "/" } else { &l })),
         }
         self.lose();
@@ -107,6 +121,23 @@ impl Dirs {
     pub(super) fn visited(&self) -> Vec<PathBuf> {
         self.stack.iter().flatten().chain(self.old.iter()).chain(&self.maybe).cloned().collect()
     }
+}
+
+/// A command's words as the agent wrote them, near enough to name it: the lexer keeps a `$( )` or backticks as a bare
+/// `$`, shown as `$(…)`.
+pub(super) fn shown(words: &[String]) -> String {
+    let word = |w: &String| {
+        let mut out = String::new();
+        let mut chars = w.chars().peekable();
+        while let Some(c) = chars.next() {
+            out.push(c);
+            if c == '$' && !chars.peek().is_some_and(|n| n.is_alphanumeric() || "_{@*#?!-$".contains(*n)) {
+                out.push_str("(…)");
+            }
+        }
+        out
+    };
+    words.iter().map(word).collect::<Vec<_>>().join(" ")
 }
 
 /// Every change `command`, run in `cwd` with git's `ceiling` folders (GIT_CEILING_DIRECTORIES), makes to a checkout
@@ -122,20 +153,21 @@ pub(crate) fn checkout_changes(command: &str, cwd: &Path, ceiling: &[PathBuf]) -
     let mut out: Vec<Change> = vec![];
     for c in found {
         // A symlink into a user's checkout counts as that checkout.
+        let too_complex = c.unchecked();
         let folder = real(c.folder);
         // Each folder once, and the ask of a command too deep to follow once besides.
-        let too_complex = c.command == TOO_COMPLEX;
-        if !out.iter().any(|o| (o.command == TOO_COMPLEX) == too_complex && (too_complex || o.folder == folder)) {
+        if !out.iter().any(|o| o.unchecked() == too_complex && (too_complex || o.folder == folder)) {
             out.push(Change { folder, ..c });
         }
     }
     // A folder that asks as too complex to check needn't ask again.
-    let unchecked: Vec<PathBuf> = out.iter().filter(|c| c.command == TOO_COMPLEX).map(|c| c.folder.clone()).collect();
-    out.retain(|c| c.command == TOO_COMPLEX || !unchecked.contains(&c.folder));
+    let unchecked: Vec<PathBuf> = out.iter().filter(|c| c.unchecked()).map(|c| c.folder.clone()).collect();
+    out.retain(|c| c.unchecked() || !unchecked.contains(&c.folder));
     out
 }
 
-/// The command of the Change a command gets when its shell text nests deeper than `MAX_DEPTH`.
+/// The command of the Change a command gets when its shell text nests deeper than `MAX_DEPTH`. After a `cd` the guard
+/// can't place, it is followed by that `cd`: `(too complex for Loft to check): cd $X`.
 pub(super) const TOO_COMPLEX: &str = "(too complex for Loft to check)";
 
 /// Shell text nested deeper than this (`sh -c "eval '...'"`, or `$( )` and backticks in one another) isn't scanned: a kill there runs, and a command there asks.
@@ -166,9 +198,9 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
     // The folders as each open subshell found them, to go back to when it ends.
     let mut saved: Vec<(usize, Dirs)> = vec![];
     // A change made after a `cd` the guard can't place at all (`blind`) may be in any checkout: Loft asks.
-    let blind = |since: (usize, Option<PathBuf>), out: &mut Vec<Change>| {
-        if let (Some(from), true) = (since.1, out.len() > since.0) {
-            out.push(Change { folder: outermost_checkout(&from), command: TOO_COMPLEX.into() });
+    let blind = |since: (usize, Option<Blind>), out: &mut Vec<Change>| {
+        if let (Some((from, cd)), true) = (since.1, out.len() > since.0) {
+            out.push(Change { folder: outermost_checkout(&from), command: format!("{TOO_COMPLEX}: {cd}") });
         }
     };
     let mut since = (out.len(), None);
@@ -247,6 +279,10 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         let moved = dirs.moved;
         if builtin && matches!(name, "cd" | "chdir" | "pushd" | "popd") {
             dirs.moved = true;
+            // A move that may not run (`false && cd x`, `cd x &`) may leave the shell where it was.
+            if cmd.maybe {
+                dirs.maybe.extend(dirs.cwd.clone());
+            }
         }
         let folders = match name {
             // zsh's other name for `cd`.
@@ -254,18 +290,31 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 let (physical, i) = dir_word(args);
                 // zsh's `cd old new` swaps `old` for `new` in the path.
                 let two_words = args.iter().filter(|a| !a.starts_with('-') && *a != "}").count() >= 2;
-                // A `cd` that may not run (`false && cd x`, `cd x &`) may leave the shell where it was.
-                if cmd.maybe {
-                    dirs.maybe.extend(dirs.cwd.clone());
-                }
                 match i.map(|i| (args[i].as_str(), live[i])) {
                     None => dirs.cd(dirs::home_dir()),
-                    Some(("-" | "~-" | "$OLDPWD" | "${OLDPWD}", _)) => dirs.cd(dirs.old.clone().or(dirs.start.clone())),
+                    Some(("-" | "~-" | "$OLDPWD" | "${OLDPWD}", _)) => match dirs.cleared.take() {
+                        // Back to a folder the guard couldn't place: it still can't.
+                        Some((blind @ Some(_), maybe)) => {
+                            (dirs.blind, dirs.maybe) = (blind, maybe);
+                            dirs.lose();
+                        }
+                        Some((None, maybe)) => {
+                            dirs.maybe = maybe;
+                            dirs.cd(dirs.old.clone());
+                        }
+                        None => dirs.cd(dirs.old.clone().or(dirs.start.clone())),
+                    },
                     // zsh's `cd -2`, `cd +1`: a folder of the stack, which the guard doesn't follow. After `--` it's a folder.
                     Some((d, _)) if two_words || (stack_entry(d) && !after_dashes(args, i)) => dirs.lose(),
                     // A variable, a substitution, a glob or braces: the guard can't tell where the shell lands.
-                    Some((d, live)) if folder_expands(d) || hides(d, live) => dirs.lose_to(d),
-                    Some((d, _)) => dirs.cd(if physical { dirs.at(d) } else { dirs.at_text(d) }),
+                    Some((d, live)) if folder_expands(d) || hides(d, live) => dirs.lose_to(d, &shown(words)),
+                    Some((d, _)) => {
+                        dirs.cd(if physical { dirs.at(d) } else { dirs.at_text(d) });
+                        // A `cd` that surely runs to an absolute path (`cd $X; cd /x`): the shell is there, wherever it was.
+                        if !cmd.maybe && !two_words && (d.starts_with('/') || d == "~" || d.starts_with("~/")) && dirs.cwd.is_some() {
+                            dirs.cleared = Some((dirs.blind.take(), std::mem::take(&mut dirs.maybe)));
+                        }
+                    }
                 }
                 continue;
             }
@@ -289,7 +338,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                     }
                     Some((d, live)) if folder_expands(d) || hides(d, live) => {
                         dirs.stack.push(from);
-                        dirs.lose_to(d);
+                        dirs.lose_to(d, &shown(words));
                     }
                     Some((d, _)) => {
                         dirs.stack.push(from);
