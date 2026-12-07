@@ -70,15 +70,19 @@ export function Inspector({ agent, groups, projects, perms, onCleared }: { agent
   return (
     <div className="flex h-full flex-col">
       {/* On a phone the tabs are icons spread with no gap, the badge on its icon, so all six fit at 320px in every state. */}
-      <div className="flex gap-1 border-b border-line px-3 py-2.5 max-sm:justify-between max-sm:gap-0 max-sm:px-1.5">
+      <div role="tablist" className="flex gap-1 border-b border-line px-3 py-2.5 max-sm:justify-between max-sm:gap-0 max-sm:px-1.5">
         {tabs.map((t, i) => (
           // The last tabs' tooltips open leftwards, so they stay inside the panel.
           <Tip key={t.id} name={t.label} left={i < 4}>
             <button
               onClick={() => setTab(t.id)}
-              aria-label={t.label}
+              role="tab"
+              aria-selected={tab === t.id}
+              // The badge is only colour and a number, so its count is in the name too.
+              aria-label={t.badge ? `${t.label}, ${t.badge} pending` : t.label}
+              // hit-44: the tabs are 22px tall, and on a phone they sit over 44px apart, so the boxes don't touch.
               className={cx(
-                "relative flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12.5px] transition",
+                "hit-44 flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12.5px] transition",
                 tab === t.id ? "bg-white/[0.08] text-fg" : "text-fg-3 hover:text-fg",
               )}
             >
