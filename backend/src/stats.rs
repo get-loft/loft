@@ -18,6 +18,8 @@ pub const WEEKS: usize = 12;
 pub const DAYS: usize = 14;
 /// A repo's merged PRs and closed issues are read from GitHub at most this often.
 const GITHUB_TTL: Duration = Duration::from_secs(10 * 60);
+/// Pages of 100 read per list and repo, at most: far past any real repo, it stops a server that never ends.
+const MAX_PAGES: usize = 100;
 
 /// The Monday 00:00 that starts the week `now` is in, in `now`'s zone.
 pub fn week_start<Tz: TimeZone>(now: &DateTime<Tz>) -> DateTime<Tz> {
@@ -140,7 +142,7 @@ fn ms(v: &Value) -> Option<i64> {
 async fn read_github(state: &AppState, slug: &str, since: DateTime<Utc>) -> Result<GithubTimes> {
     let from = since.timestamp_millis();
     let mut out = GithubTimes { since: from, ..Default::default() };
-    for page in 1.. {
+    for page in 1..=MAX_PAGES {
         let v = crate::github::get(state, &format!("/repos/{slug}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}")).await?;
         let items = v.as_array().cloned().unwrap_or_default();
         out.merged.extend(items.iter().filter_map(|p| ms(&p["merged_at"])).filter(|t| *t >= from));
@@ -148,9 +150,12 @@ async fn read_github(state: &AppState, slug: &str, since: DateTime<Utc>) -> Resu
         if items.len() < 100 || items.last().and_then(|p| ms(&p["updated_at"])).is_some_and(|t| t < from) {
             break;
         }
+        if page == MAX_PAGES {
+            tracing::warn!("stats: {slug}: stopped reading merged PRs at {MAX_PAGES} pages");
+        }
     }
     let since_q = since.format("%Y-%m-%dT%H:%M:%SZ");
-    for page in 1.. {
+    for page in 1..=MAX_PAGES {
         let v = crate::github::get(state, &format!("/repos/{slug}/issues?state=closed&since={since_q}&per_page=100&page={page}")).await?;
         let items = v.as_array().cloned().unwrap_or_default();
         // A ticket closed as not planned or a duplicate wasn't done; the issues list holds PRs too.
@@ -158,6 +163,9 @@ async fn read_github(state: &AppState, slug: &str, since: DateTime<Utc>) -> Resu
         out.closed.extend(items.iter().filter(done).filter_map(|i| ms(&i["closed_at"])).filter(|t| *t >= from));
         if items.len() < 100 {
             break;
+        }
+        if page == MAX_PAGES {
+            tracing::warn!("stats: {slug}: stopped reading closed issues at {MAX_PAGES} pages");
         }
     }
     Ok(out)
@@ -429,6 +437,24 @@ mod tests {
         let w = weeks(&st, now).await.unwrap();
         assert_eq!(w.commits.weeks[WEEKS - 1], 1, "only the commit outside pr-assets");
         assert_eq!(w.prs_merged.weeks[WEEKS - 1], 601, "every page, not the first five");
+        assert!(w.github_errors.is_empty(), "{:?}", w.github_errors);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_answers_full_pages_forever_is_read_to_the_cap() {
+        let st = crate::mirror::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        crate::mirror::tests::project(&st, "endless", Some("https://github.com/octo/endless"));
+        let now = Local::now();
+        let iso = now.with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        // Every page is full and recent, whatever page is asked for.
+        fake.route("GET", "/repos/octo/endless/pulls", 200, json!((0..100).map(|n| json!({ "number": n, "merged_at": iso, "updated_at": iso })).collect::<Vec<_>>()));
+        fake.route("GET", "/repos/octo/endless/issues", 200, json!((0..100).map(|n| json!({ "number": n, "closed_at": iso })).collect::<Vec<_>>()));
+
+        let w = weeks(&st, now).await.unwrap();
+        assert_eq!(fake.seen("/repos/octo/endless/pulls").len(), MAX_PAGES);
+        assert_eq!(fake.seen("/repos/octo/endless/issues").len(), MAX_PAGES);
+        assert_eq!(w.prs_merged.weeks[WEEKS - 1], 100 * MAX_PAGES as i64, "what was read still counts");
         assert!(w.github_errors.is_empty(), "{:?}", w.github_errors);
     }
 

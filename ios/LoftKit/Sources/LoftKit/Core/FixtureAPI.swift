@@ -1072,6 +1072,20 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                              project: q.project, pr: nil)
             list.items.insert(q, at: 0)
         }
+        // `-fixture-probe-permission`: the probe's item, with its command in its own field (#620).
+        if ProcessInfo.processInfo.arguments.contains("-fixture-probe-permission"), let p = list.items.first(where: { $0.id == "permission:p1" }) {
+            let cmd = "gh pr checks 619 --repo get-loft/loft --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name'"
+            var q = NeedsYouItem(id: "permission:pr1", type: "permission", urgency: 3, agent: .init(id: "be", name: "Backend Agent"), taskId: nil,
+                                 title: "Backend Agent wants to use Probe",
+                                 reason: "Backend Agent wants Loft to run this command in its workspace, as its probe",
+                                 text: "$ \(cmd)\nprobe", createdAt: p.createdAt, ageSeconds: p.ageSeconds, links: [], actions: [
+                                    NeedsYouAction(kind: "approve", label: "Allow once", method: "POST", path: "/api/permissions/pr1", body: ["decision": "allow_once"]),
+                                    NeedsYouAction(kind: "deny", label: "Deny", method: "POST", path: "/api/permissions/pr1", body: ["decision": "deny"]),
+                                    NeedsYouAction(kind: "open", label: "Open chat", target: .init(screen: "chat", agentId: "be"))],
+                                 project: p.project, pr: nil)
+            q.command = cmd
+            list.items.insert(q, at: 0)
+        }
         // The demo (and the App Store shots) read like real work, not the redaction and line-limit tests' text.
         if scripted {
             for n in list.items.indices {

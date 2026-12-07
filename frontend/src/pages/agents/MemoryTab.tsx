@@ -175,7 +175,8 @@ export function MemoryTab({ agent }: { agent: Agent }) {
         </div>
         {showEnded && (
           <ul className="space-y-1.5">
-            {!ended && (endedFailed ? <li><ErrorLine error={endedFailed} onRetry={load} /></li> : <div className="skeleton h-10 rounded-xl" />)}
+            {/* A failed reload says so above the list it couldn't refresh. */}
+            {endedFailed ? <li><ErrorLine error={endedFailed} onRetry={load} /></li> : !ended && <div className="skeleton h-10 rounded-xl" />}
             {ended?.length === 0 && <li className="py-2 text-[12px] text-fg-3">Nothing forgotten.</li>}
             {ended?.map((m) => <EndedRow key={m.id} agent={agent} m={m} />)}
           </ul>
@@ -301,9 +302,10 @@ function MemoryRow({ agent, m }: { agent: Agent; m: Memory }) {
               </Tip>
             </span>
           </div>
-          <ErrorLine error={act.error ?? forget.error} className="mt-1.5 pl-5" />
+          {/* Past the actions' 10px hang on a phone, so they cover neither the error nor the first version's Restore. */}
+          <ErrorLine error={act.error ?? forget.error} className="mt-1.5 pl-5 max-md:mt-2.5" />
           {showHistory && (
-            <div className="mt-2 space-y-1.5 border-l border-line pl-3 ml-5">
+            <div className="mt-2 space-y-1.5 border-l border-line pl-3 ml-5 max-md:mt-2.5">
               {!history && <div className="skeleton h-8 rounded-lg" />}
               {history?.length === 0 && <div className="text-[11.5px] text-fg-3">No earlier versions.</div>}
               {history?.map((h) => <EndedRow key={h.id} agent={agent} m={h} compact />)}

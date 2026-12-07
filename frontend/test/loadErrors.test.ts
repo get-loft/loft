@@ -128,12 +128,35 @@ test("Memory: a failed load of the forgotten memories says so with Try again, no
   unmount();
 });
 
+test("Memory: a failed reload of the forgotten memories says so above the list it couldn't refresh", async () => {
+  const old = { id: 3, title: "Use yarn", content: "", tags: "", created_at: new Date().toISOString(), valid_to: new Date().toISOString(), end_reason: "forgotten", type: "feedback", source: "user", use_count: 0 };
+  let n = 0;
+  // The first load answers, the reload fails, Try again answers.
+  api.memories = () => Promise.resolve([]);
+  api.endedMemories = () => (n++ === 1 ? Promise.reject(new Error("server down")) : Promise.resolve([old]));
+  const { MemoryTab } = await vite.ssrLoadModule("/src/pages/agents/MemoryTab.tsx");
+  const { div, unmount } = await render(h(MemoryTab, { agent }));
+  const toggle = () => act(async () => button(div, "Forgotten and replaced")!.click());
+  await toggle();
+  await flush();
+  assert.match(div.textContent!, /Use yarn/);
+  await toggle();
+  await toggle();
+  await flush();
+  assert.match(div.textContent!, /Use yarn/, "the last list stays");
+  await triesAgain(div, /Couldn't load the forgotten memories/, () => n);
+  assert.match(div.textContent!, /Use yarn/);
+  unmount();
+});
+
 test("Inspector: a failed workspace size says so with Try again, not '…' forever", async () => {
   const size = failsThen(1, { bytes: 2048 });
   api.workspaceSize = size;
   const { WorkspaceSize } = await vite.ssrLoadModule("/src/pages/agents/Inspector.tsx");
   const { div, unmount } = await render(h(WorkspaceSize, { id: "a1" }));
   assert.doesNotMatch(div.textContent!, /…/);
+  // No flex-1 around the error, so on a wide screen Try again sits next to it, not across a gap.
+  assert.ok(!div.querySelector('[role="alert"]')!.parentElement!.classList.contains("flex-1"));
   await triesAgain(div, /Couldn't load the workspace size/, () => size.calls);
   assert.match(div.textContent!, /Workspace 2(\.0)? KB/);
   unmount();
