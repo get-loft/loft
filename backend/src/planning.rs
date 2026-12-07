@@ -10097,14 +10097,17 @@ pub(crate) mod tests {
         assert_eq!(ticket_reviewers(&st, name), ["qa", "code_reviewer"], "nothing refused was saved");
         assert_eq!(revs(&change(json!([])).await.unwrap().0)["value"], json!([]), "none at all");
 
-        // The Lead's tool takes a list, or the roles in one string.
+        // The Lead reads them, but only the user changes them: they shape the LoftFlow (ADR 0008).
+        change(json!(["qa"])).await.unwrap();
         let lead = busy(&st, "Lead", name, "lead");
-        let out = settings_tool(&st, &lead, "set_project_setting", json!({ "key": "ticket_reviewers", "value": "security, code_reviewer" })).await.unwrap();
-        assert!(out.contains("- Ticket reviewers (`ticket_reviewers`): `[security, code_reviewer]`. Loft's default: `[qa, security, designer]`. Choices: a list of `qa` ("), "{out}");
-        assert!(out.contains("Changed by Lead at "), "{out}");
-        settings_tool(&st, &lead, "set_project_setting", json!({ "key": "ticket_reviewers", "value": ["qa"] })).await.unwrap();
-        assert_eq!(revs(&read().await.unwrap().0)["changed"]["agent"]["name"], "Lead");
+        let out = settings_tool(&st, &lead, "project_settings", json!({})).await.unwrap();
+        assert!(out.contains("- Ticket reviewers (`ticket_reviewers`): `[qa]`. Loft's default: `[qa, security, designer]`. Choices: a list of `qa` ("), "{out}");
+        for value in [json!("security, code_reviewer"), json!(["qa", "security"])] {
+            let err = settings_tool(&st, &lead, "set_project_setting", json!({ "key": "ticket_reviewers", "value": value })).await.unwrap_err();
+            assert_eq!(err, "Only the user changes who reviews rv-set's tickets, in its LoftFlow on rv-set's Project settings page: ask them.");
+        }
         assert_eq!(ticket_reviewers(&st, name), ["qa"]);
+        assert_eq!(revs(&read().await.unwrap().0)["changed"]["agent"], Value::Null, "still the user's change");
 
         // Create asks Loft's own agent for a role the team has no one in.
         let create = |role: &str| create_reviewer(State(st.clone()), Json(serde_json::from_value(json!({ "project": name, "role": role })).unwrap()));
@@ -10253,6 +10256,140 @@ pub(crate) mod tests {
         let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         assert!(out.starts_with("Submitted #41: designer agent (Designer) are reviewing it"), "{out}");
         assert!(woken(&st, &team[0])[0].contains("This is a UI ticket: run the app on the branch"), "{:?}", woken(&st, &team[0]));
+    }
+
+    // ---- The Delivery runs the project's LoftFlow (#989) ----
+
+    /// The user saves `steps` as `name`'s LoftFlow.
+    async fn loftflow(st: &AppState, name: &str, steps: Value) {
+        crate::loftflow::put_route(State(st.clone()), Json(json!({ "project": name, "steps": steps }))).await.ok().unwrap();
+    }
+
+    fn check(roles: Value) -> Value {
+        json!({ "kind": "check", "roles": roles })
+    }
+
+    fn verdicts(st: &AppState, slug: &str, n: i64) -> Value {
+        serde_json::to_value(&st.db.get_delivery(slug, 40).unwrap().unwrap().ticket(n).unwrap().verdicts).unwrap()
+    }
+
+    #[tokio::test]
+    async fn check_steps_run_in_order_their_roles_together_and_a_fail_runs_every_step_again_on_the_new_head() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lf-order", "octo/lf-order");
+        let (dev, team) = building_both(&st, &fake, name, &["qa", "security", "code_reviewer"]).await;
+        let (qa, sec, cr) = (&team[0], &team[1], &team[2]);
+        let build = json!({ "kind": "build", "roles": [{ "role": "dev" }] });
+        loftflow(&st, name, json!([build, check(json!([{ "role": "qa" }, { "role": "security" }])), check(json!([{ "role": "code_reviewer" }]))])).await;
+
+        // The first step's roles are woken together; the next waits.
+        let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) and security agent (Security) are reviewing it, and Loft follows its CI. Then Code reviewer review it."), "{out}");
+        assert_eq!((woken(&st, qa).len(), woken(&st, sec).len(), woken(&st, cr).len()), (1, 1, 0));
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pending", "security": "pending" }));
+        assert!(tool(&st, cr, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "x" })).await.unwrap_err().starts_with("#41 isn't waiting for your review"));
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(out, "Posted your pass on #500. #41 waits for its other reviewers.");
+        assert!(woken(&st, cr).is_empty());
+
+        // The step's last pass wakes the next step.
+        let out = tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(out, "Posted your pass on #500. Next on #41: code_reviewer agent (Code reviewer) reviewing it.");
+        let w = woken(&st, cr);
+        assert!(w.len() == 1 && w[0].contains("review ticket #41 \"Store\""), "{w:?}");
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "code_reviewer": "pending", "qa": "pass", "security": "pass" }));
+        assert_eq!(standing(&st, slug, 41).0, "review");
+
+        // A fail sends it back to its Dev; the new head goes through every step again, from the first.
+        let out = tool(&st, cr, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "store.rs:3 drops the error." })).await.unwrap();
+        assert!(out.ends_with("The Dev is fixing #41 (round 1 of 3)."), "{out}");
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "1234567abc"] })).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) and security agent (Security) are reviewing it"), "{out}");
+        assert_eq!((woken(&st, qa).len(), woken(&st, sec).len(), woken(&st, cr).len()), (2, 2, 1));
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pending", "security": "pending" }));
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(woken(&st, cr).len(), 2);
+        let out = tool(&st, cr, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Fixed." })).await.unwrap();
+        assert!(out.contains("Closed #41"), "{out}");
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+
+        // `max_rounds` still holds across steps: the last round goes to the user.
+        crate::project_settings::set(&st, name, "max_rounds", &json!(1), None).unwrap();
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        tool(&st, sec, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        let out = tool(&st, cr, "review_ticket", json!({ "number": 42, "verdict": "changes", "notes": "api.rs:1 panics." })).await.unwrap();
+        assert!(out.contains("so it waits for the user now"), "{out}");
+        assert_eq!(standing(&st, slug, 42).0, "needs_human");
+    }
+
+    #[tokio::test]
+    async fn a_role_applies_only_to_tickets_with_its_label_and_a_step_with_no_agent_is_skipped() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lf-labels", "octo/lf-labels");
+        // #41 is a UI ticket; #42 is labelled `backend`. No Security on the team.
+        let (dev, team) = building_ui(&st, &fake, name, &["qa", "designer"]).await;
+        let (qa, designer) = (&team[0], &team[1]);
+        fake.route("POST", &format!("/repos/{slug}/issues/42/comments"), 201, json!({}));
+        fake.route("GET", &format!("/repos/{slug}/issues/42"), 200, gh_ticket(slug, 42, "open", "## What to build\n\nAPI."));
+        fake.route("PATCH", &format!("/repos/{slug}/issues/42"), 200, gh_ticket(slug, 42, "closed", "## What to build\n\nAPI."));
+        let mut t42 = gh_ticket(slug, 42, "open", "## What to build\n\nAPI.");
+        t42["labels"] = json!([{ "name": "ready-for-agent" }, { "name": "backend" }]);
+        crate::mirror::bring_in(&st, name, slug, &t42).unwrap();
+        let build = json!({ "kind": "build", "roles": [{ "role": "dev" }] });
+        loftflow(
+            &st,
+            name,
+            json!([
+                build,
+                check(json!([{ "role": "qa" }, { "role": "security" }])),
+                check(json!([{ "role": "security" }])),
+                check(json!([{ "role": "designer", "label": "ui" }])),
+                check(json!([{ "role": "qa", "label": "backend" }])),
+            ]),
+        )
+        .await;
+
+        // #41: QA (Security has no agent), then the Designer; the `backend` step doesn't apply.
+        let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) are reviewing it, and Loft follows its CI. Then Designer review it. Loft wakes you"), "{out}");
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pending" }));
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(out, "Posted your pass on #500. Next on #41: designer agent (Designer) reviewing it.");
+        let out = tool(&st, designer, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Matches." })).await.unwrap();
+        assert!(out.contains("Closed #41"), "{out}");
+        assert_eq!(woken(&st, qa).len(), 1, "QA's `backend` step skipped #41");
+
+        // #42: QA, then QA again for `backend`; the Designer's step skips it.
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        assert!(out.starts_with("Submitted #42: qa agent (QA) are reviewing it, and Loft follows its CI. Then QA review it."), "{out}");
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(out, "Posted your pass on #500. Next on #42: qa agent (QA) reviewing it.");
+        assert_eq!(verdicts(&st, slug, 42), json!({ "ci": "pending", "qa": "pending" }));
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "Backend ok." })).await.unwrap();
+        assert!(out.contains("Closed #42"), "{out}");
+        assert_eq!(woken(&st, designer).len(), 1, "not woken for #42");
+    }
+
+    #[tokio::test]
+    async fn a_loftflow_without_the_final_code_review_marks_the_pr_ready_after_the_last_ticket() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lf-no-final", "octo/lf-no-final");
+        let (dev, team) = building_both(&st, &fake, name, &["qa", "code_reviewer"]).await;
+        let build = json!({ "kind": "build", "roles": [{ "role": "dev" }] });
+        loftflow(&st, name, json!([build, check(json!([{ "role": "qa" }]))])).await;
+        for (n, commits) in [(41, submit_41()["commits"].clone()), (42, json!(["0123abcd"]))] {
+            tool(&st, &dev, "submit_ticket", json!({ "number": n, "commits": commits })).await.unwrap();
+            let out = tool(&st, &team[0], "review_ticket", json!({ "number": n, "verdict": "pass", "notes": "ok" })).await.unwrap();
+            if n == 42 {
+                assert!(out.contains("It was the spec's last open ticket: spec PR #500 is now ready for review"), "{out}");
+            }
+        }
+        assert!(woken(&st, &team[1]).is_empty(), "the Code reviewer isn't woken");
+        assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().state, "ready");
     }
 
     // ---- Briefs of UI tickets name the branch's DESIGN.md (#580) ----

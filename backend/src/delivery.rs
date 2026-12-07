@@ -2300,13 +2300,9 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     }
     refuse_behind(state, &d).await?;
     refuse_unpushed(state, &d, &commits).await?;
-    // The Designer reviews only UI tickets.
-    let ui = is_ui(state, &d, t);
-    let reviewers: Vec<(&str, crate::db::Agent)> = crate::project_settings::ticket_reviewers(state, &d.project)
-        .into_iter()
-        .filter(|r| *r != "designer" || ui)
-        .filter_map(|r| with_role(state, &d, r).map(|a| (r, a)))
-        .collect();
+    // The LoftFlow's first check step that applies to it reviews it first; each next one once that one passed.
+    let steps = check_steps(state, &d, t);
+    let reviewers = steps.first().cloned().unwrap_or_default();
     // A plan kept in Loft has no GitHub CI to follow, and with the CI mode `at the end` it's followed once the PR is ready.
     let ci = ci_per_ticket(state, &d);
     let d = unstalled(state, d, n);
@@ -2316,6 +2312,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
             (t.wait_for, t.wait_reason) = (String::new(), String::new());
             t.commits = commits.clone();
             t.verdicts = reviewers.iter().map(|(r, _)| (r.to_string(), "pending".to_string())).collect();
+            t.step = 0;
             if ci {
                 t.verdicts.insert("ci".into(), "pending".into());
             }
@@ -2346,9 +2343,40 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         let step = Step::Review { ticket: n, role: role.to_string(), round: t.rounds };
         crate::agents::wake_on_ticket(state, &a.id, &ticket_key(&d, Some(n)), false, review_brief(state, &d, t, role).await, wake_for(&d, step));
     }
-    let names = reviewers.iter().map(|(r, a)| format!("{} ({})", a.name, crate::planning::role_label(r))).collect::<Vec<_>>().join(" and ");
+    let names = reviewer_names(&reviewers);
+    let then: String = steps[1..].iter().map(|s| format!(" Then {} review it.", s.iter().map(|(r, _)| crate::planning::role_label(r)).collect::<Vec<_>>().join(" and "))).collect();
     let (and_ci, fails, green) = if ci { (", and Loft follows its CI", " or the CI fails", " and the CI is green") } else { ("", "", "") };
-    Ok(format!("Submitted {name}: {names} are reviewing it{and_ci}. Loft wakes you if they ask for changes{fails}, and closes it when they pass{green}.{next}"))
+    Ok(format!("Submitted {name}: {names} are reviewing it{and_ci}.{then} Loft wakes you if they ask for changes{fails}, and closes it when they pass{green}.{next}"))
+}
+
+/// `Tester (QA) and Guard (Security)`.
+fn reviewer_names(reviewers: &[(String, crate::db::Agent)]) -> String {
+    reviewers.iter().map(|(r, a)| format!("{} ({})", a.name, crate::planning::role_label(r))).collect::<Vec<_>>().join(" and ")
+}
+
+/// Whether ticket `t` carries `label`: `ui` as [`is_ui`] reads it, any other on its Loft issue.
+fn has_label(state: &AppState, d: &Delivery, t: &DeliveryTicket, label: &str) -> bool {
+    if label.eq_ignore_ascii_case("ui") {
+        return is_ui(state, d, t);
+    }
+    loft_issue(state, d, Some(t)).is_some_and(|x| x.labels.iter().any(|l| l.eq_ignore_ascii_case(label)))
+}
+
+/// The project's LoftFlow check steps that apply to ticket `t`, in order, each with its roles that do: a role
+/// with a label only when the ticket carries it, and only when the team has an agent in it. A step left with no
+/// role is skipped.
+fn check_steps(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> Vec<Vec<(String, crate::db::Agent)>> {
+    crate::loftflow::checks(state, &d.project)
+        .into_iter()
+        .map(|roles| {
+            roles
+                .into_iter()
+                .filter(|r| r.label.as_deref().is_none_or(|l| has_label(state, d, t, l)))
+                .filter_map(|r| with_role(state, d, &r.role).map(|a| (r.role, a)))
+                .collect::<Vec<_>>()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 /// How a waiting ticket says what it waits on, mid-sentence: `waiting on octo/api#12: needs its field.` with
@@ -2645,15 +2673,33 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     };
 
     if verdict == "pass" {
+        // The step's last pass hands the ticket to the next check step, if one applies.
+        let next = check_steps(state, &d, &t).get(t.step + 1).cloned();
+        let mut stepped = false;
         let d = update(state, &slug, d.spec, |d| {
             if let Some(t) = d.ticket_mut(n) {
                 t.verdicts.insert(role.into(), "pass".into());
+                if let Some(next) = next.as_ref().filter(|_| t.verdicts.iter().all(|(r, v)| r == "ci" || v == "pass")) {
+                    t.step += 1;
+                    t.verdicts.extend(next.iter().map(|(r, _)| (r.clone(), "pending".to_string())));
+                    stepped = true;
+                }
                 if waiting_for_ci(t) {
                     t.ci_since = crate::db::now();
                 }
             }
         })
         .ok_or("The Delivery record couldn't be saved.")?;
+        if let Some(next) = next.filter(|_| stepped) {
+            // This step is done, so a stalled Delivery carries on with the next.
+            let d = unstalled(state, d, n);
+            let t = d.ticket(n).expect("just saved");
+            for (r, a) in &next {
+                let step = Step::Review { ticket: n, role: r.clone(), round: t.rounds };
+                crate::agents::wake_on_ticket(state, &a.id, &ticket_key(&d, Some(n)), false, review_brief(state, &d, t, r).await, wake_for(&d, step));
+            }
+            return Ok(format!("Posted your pass on {on}.{labelled} Next on {name}: {} reviewing it.", reviewer_names(&next)));
+        }
         let t = d.ticket(n).expect("just saved");
         if t.verdicts.iter().any(|(r, v)| r != "ci" && v != "pass") {
             // A stalled Delivery stays stalled: the verdict it waits on may be the other reviewer's.
@@ -4950,8 +4996,12 @@ pub async fn start_from_card(State(state): State<AppState>, Path((id, mid)): Pat
 }
 
 /// Every ticket of a Delivery Loft ran is closed: wakes the team's Code reviewer to review the whole spec
-/// PR once. None when the team has no Code reviewer (the PR is then marked ready right away).
+/// PR once. None when the project's LoftFlow has no final Code Review or the team has no Code reviewer (the PR is
+/// then marked ready right away).
 pub(crate) fn begin_final_review(state: &AppState, d: &Delivery) -> Option<String> {
+    if !crate::loftflow::has_final_review(state, &d.project) {
+        return None;
+    }
     let cr = with_role(state, d, "code_reviewer")?;
     // A ready call that failed before is moot: the Code reviewer's pass makes it again.
     let d = update(state, &d.repo, d.spec, |d| (d.state, d.ready_retry) = ("final_review".into(), false))?;
