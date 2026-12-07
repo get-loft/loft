@@ -670,6 +670,12 @@ fn a_cd_to_a_folder_named_by_a_variable_asks() {
         ("cd $X; [ -d x ] && { echo ok; cd /nowhere/dev/loft/agent-local-storage/abc/loft; }; git reset --hard", "cd $X"),
         ("cd $X; false && eval 'cd /nowhere/dev/loft/agent-local-storage/abc/loft'; git reset --hard", "cd $X"),
         ("cd $X; cd /nowhere/dev/loft/agent-local-storage/abc/loft | cat; git reset --hard", "cd $X"),
+        // A function's `{` on the next line, and a group in the background (Security's round 3, N1).
+        ("cd $X; function f\n{\n  cd /nowhere/dev/loft/agent-local-storage/abc/loft\n}\ngit reset --hard", "cd $X"),
+        ("cd $X; function f\n{ cd /nowhere/dev/loft/agent-local-storage/abc/loft; }; git reset --hard", "cd $X"),
+        ("cd $X; { cd /nowhere/dev/loft/agent-local-storage/abc/loft; } & git reset --hard", "cd $X"),
+        ("cd $X; { cd /nowhere/dev/loft/agent-local-storage/abc/loft; } &\ngit reset --hard", "cd $X"),
+        ("cd $X; { echo a; cd /nowhere/dev/loft/agent-local-storage/abc/loft; } & wait; git reset --hard", "cd $X"),
     ] {
         assert_eq!(outside_changes(&input(cmd), &[storage()]), vec![Change { folder: clone.clone(), command: format!("{TOO_COMPLEX}: {cd}") }], "should ask: {cmd}");
     }
@@ -691,6 +697,38 @@ fn a_cd_to_a_folder_named_by_a_variable_asks() {
         "cd $X; cd /nowhere/dev/loft/agent-local-storage/abc/loft; git reset --hard",
     ] {
         assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
+    }
+}
+
+/// A move that may not run leaves `old` where it was: a `cd -` after it may go back to where the shell was before the
+/// last sure move, and a change there asks (Security's round 3, R5). A sure move after it drops that.
+#[cfg(unix)]
+#[test]
+fn a_cd_back_after_a_move_that_may_not_run_may_land_before_the_last_sure_one() {
+    let (c, g, user) = (CLONE, "git reset --hard", PathBuf::from(USER));
+    for cmd in [
+        format!("cd {c}; [ -d b ] && cd b; cd -; {g}"),
+        format!("cd {c}; if [ -d b ]; then cd b; fi; cd -; {g}"),
+        format!("cd {c}; true || cd /tmp; cd -; {g}"),
+        format!("cd {c}; [ -d b ] && pushd b; cd -; {g}"),
+        format!("cd {c} && {{ [ -d b ] && cd b; make; cd -; }}; {g}"),
+        format!("cd {c}; cd b | cat; cd -; {g}"),
+        format!("cd {c}; f() {{ cd b; }}; cd -; {g}"),
+        format!("cd {c}; [ -d b ] && cd b; cd \"$OLDPWD\"; {g}"),
+        format!("cd {c}; [ -d b ] && cd b; cd -; cd -; {g}"),
+    ] {
+        assert!(asks_all(&cmd, USER).contains(&user), "should ask about the checkout: {cmd}");
+    }
+    for cmd in [format!("cd /nowhere/dev/loft; git status; cd {c}; [ -d b ] && cd b; cd -; {g}"), format!("cd /nowhere/dev/loft; cd {c}; if [ -d b ]; then cd b; fi; cd -; {g}"), format!("pushd /nowhere/dev/loft; cd {c}; [ -d b ] && cd b; cd -; {g}")] {
+        assert!(asks_all(&cmd, CLONE).contains(&user), "should ask about the checkout: {cmd}");
+    }
+    for (cmd, cwd) in [
+        (format!("cd {c}; cd b; cd -; {g}"), USER),
+        (format!("cd {c}; [ -d b ] && cd b; {g}"), USER),
+        (format!("cd {c}; [ -d b ] && cd b; cd {c}; cd -; {g}"), USER),
+        (format!("cd /nowhere/dev/loft; cd {c}; cd b; cd -; {g}"), CLONE),
+    ] {
+        assert_eq!(asks_all(&cmd, cwd), Vec::<PathBuf>::new(), "should run: {cmd}");
     }
 }
 
@@ -739,6 +777,10 @@ fn a_cd_that_may_not_run_counts_where_it_was_and_where_it_goes() {
         format!("cd /nowhere/dev/loft &&\n  git log -1 &&\n  cd {clone}\ngit reset --hard"),
         format!("true && # note\ncd {clone}\ngit reset --hard"),
         format!("[ -d x ] ||\n\n  cd {clone}; git reset --hard"),
+        // A function's `{` on the next line, and a group in the background.
+        format!("function f\n{{\n  cd {clone}\n}}\ngit reset --hard"),
+        format!("{{ cd {clone}; }} & git reset --hard"),
+        format!("{{ cd {clone}; }} &\ngit reset --hard"),
     ] {
         assert_eq!(asks(&cmd, USER), Some(user.clone()), "should ask: {cmd}");
     }
