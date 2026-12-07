@@ -53,6 +53,9 @@ pub const MAX_WAKE: i64 = 7 * 24 * 60;
 /// The tool name of the permission request for a new probe or watch command. It's allowed once, never always: each
 /// new command is shown to the user.
 pub const PROBE_TOOL: &str = "Probe";
+/// The longest probe or watch command Loft asks about: the Needs you card shows this much of it in full, with room
+/// for its description, so the user never allows a command whose end they can't see.
+pub const MAX_COMMAND: usize = 1500;
 /// How long a new probe or watch waits for the user.
 #[cfg(not(test))]
 const ASK_TIMEOUT: StdDuration = crate::agents::PERMISSION_TIMEOUT;
@@ -83,6 +86,9 @@ pub struct Probe {
     /// The user allowed its command. One saved before Loft asked has none: it doesn't run until they do.
     #[serde(default)]
     pub approved: bool,
+    /// Why one saved before Loft asked was turned off when Loft asked about it (see `Refused`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
     #[serde(default)]
     pub created_at: String,
     /// Its last check; None until it ran once.
@@ -122,6 +128,9 @@ pub struct Wake {
     /// The user allowed `watch`. One saved before Loft asked has none: it isn't checked until they do.
     #[serde(default)]
     pub approved: bool,
+    /// Why one saved before Loft asked was turned off when Loft asked about it (see `Refused`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
     #[serde(default)]
     pub watch_fingerprint: Option<String>,
     #[serde(default)]
@@ -178,15 +187,36 @@ fn probe_dir(state: &AppState, a: &Agent) -> std::path::PathBuf {
     ws
 }
 
+/// Why a probe or watch command wasn't allowed: what's kept on one saved before Loft asked (`refused`), and what the
+/// agent is told.
+struct Refused {
+    kept: &'static str,
+    message: String,
+}
+
 /// Asks the user to allow a new probe or watch command, showing it exactly. `Err` says why it won't run.
-async fn approve(state: &AppState, me: &Agent, command: &str, what: &str) -> Result<(), String> {
+async fn approve(state: &AppState, me: &Agent, command: &str, what: &str) -> Result<(), Refused> {
+    let n = command.chars().count();
+    if n > MAX_COMMAND {
+        let message = format!("Not added, and the command didn't run: it's {n} characters, and the user's approval card shows at most {MAX_COMMAND} in full. Shorten it.");
+        return Err(Refused { kept: "too long to show", message });
+    }
     let input = json!({ "command": command, "description": what });
     let reason = format!("{} wants Loft to run this command in its workspace, as its {what}", me.name);
     let d = agents::ask_permission_for(state, &me.id, "prompt", PROBE_TOOL, input, &reason, String::new(), ASK_TIMEOUT).await;
     if d.allow {
         return Ok(());
     }
-    Err(format!("Not added, and the command didn't run: {}", d.message.unwrap_or_else(|| "the user denied it.".into())))
+    let kept = if d.message.as_deref() == Some(agents::NO_ANSWER) { "no answer" } else { "denied" };
+    Err(Refused { kept, message: format!("Not added, and the command didn't run: {}", d.message.unwrap_or_else(|| "the user denied it.".into())) })
+}
+
+/// Why a probe or wake is off, as the agent hears it.
+fn off_why(refused: &Option<String>) -> String {
+    match refused {
+        Some(r) => format!("not approved ({r})"),
+        None => "turned off by the user".into(),
+    }
 }
 
 /// Asks the user about each probe and watch of the agent that is on but was saved before Loft asked for every
@@ -202,14 +232,15 @@ fn ask_unapproved(state: &AppState, a: &Agent) {
         }
         let (state, a) = (state.clone(), a.clone());
         tokio::spawn(async move {
-            let allowed = approve(&state, &a, &command, &format!("{what} (set before Loft asked about each command)")).await.is_ok();
+            let refused = approve(&state, &a, &command, &format!("{what} (set before Loft asked about each command)")).await.err().map(|r| r.kept.to_string());
+            let allowed = refused.is_none();
             // Only the command that was shown: one changed meanwhile is asked about again.
             if let Ok(Some(a)) = state.db.update_agent(&a.id, |a| {
                 for p in a.heartbeat.probes.iter_mut().filter(|p| p.id == id && p.command == command) {
-                    (p.approved, p.enabled) = (allowed, p.enabled && allowed);
+                    (p.approved, p.enabled, p.refused) = (allowed, p.enabled && allowed, refused.clone());
                 }
                 for w in a.wakes.iter_mut().filter(|w| w.id == id && w.watch.as_deref() == Some(command.as_str())) {
-                    (w.approved, w.enabled) = (allowed, w.enabled && allowed);
+                    (w.approved, w.enabled, w.refused) = (allowed, w.enabled && allowed, refused.clone());
                 }
             }) {
                 emit_agent(&state, &a);
@@ -588,7 +619,7 @@ pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) ->
             let id = s("id");
             match me.wakes.iter().find(|w| w.id == id) {
                 None => return Some(Err(format!("No wake {id}. Call list_wakes."))),
-                Some(w) if !w.enabled => return Some(Err(TURNED_OFF.into())),
+                Some(w) if !w.enabled => return Some(Err(turned_off(&w.refused))),
                 Some(_) => {}
             }
             match state.db.update_agent(&me.id, |a| a.wakes.retain(|w| w.id != id)) {
@@ -605,7 +636,7 @@ pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) ->
             let id = s("id");
             match me.heartbeat.probes.iter().find(|p| p.id == id) {
                 None => return Some(Err(format!("No probe {id}. Call list_wakes."))),
-                Some(p) if !p.enabled => return Some(Err(TURNED_OFF.into())),
+                Some(p) if !p.enabled => return Some(Err(turned_off(&p.refused))),
                 Some(_) => {}
             }
             match state.db.update_agent(&me.id, |a| a.heartbeat.probes.retain(|p| p.id != id)) {
@@ -624,7 +655,9 @@ pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) ->
 const HEARTBEAT_OFF: &str = "Your heartbeat is off: the user turned it off, so you can't set wakes or watches, and those you set don't fire. Ask them if you need one.";
 
 /// Why the agent can't remove what the user turned off: it stays, so it isn't added again.
-const TURNED_OFF: &str = "The user turned this off. It stays, turned off, so it isn't added again: only the user turns it back on.";
+fn turned_off(refused: &Option<String>) -> String {
+    format!("This is off: it was {}. It stays, turned off, so it isn't added again: only the user turns it back on.", off_why(refused))
+}
 
 fn describe_wakes(a: &Agent) -> String {
     let next = a.next_run_at.as_deref().and_then(parse_t).filter(|_| a.interval_minutes > 0);
@@ -639,9 +672,9 @@ fn describe_wakes(a: &Agent) -> String {
     }
     for p in &a.heartbeat.probes {
         let state = match (p.enabled, p.approved) {
-            (false, _) => " (turned off by the user)",
-            (true, false) => " (waiting for the user to allow its command)",
-            (true, true) => "",
+            (false, _) => format!(" ({})", off_why(&p.refused)),
+            (true, false) => " (waiting for the user to allow its command)".into(),
+            (true, true) => String::new(),
         };
         s += &format!("\n- {} {}: `{}`{state}", p.id, p.name, p.command);
     }
@@ -651,7 +684,7 @@ fn describe_wakes(a: &Agent) -> String {
         s += "\nWakes:";
     }
     for w in &a.wakes {
-        let off = if w.enabled { "" } else { " (turned off by the user)" };
+        let off = if w.enabled { String::new() } else { format!(" ({})", off_why(&w.refused)) };
         s += &format!("\n- {} at {}{off}: {}", w.id, parse_t(&w.at).map(local_hm).unwrap_or_default(), w.reason);
         if let Some(c) = &w.watch {
             s += &format!(" (watching `{c}`{})", if w.enabled && !w.approved { ", waiting for the user to allow it" } else { "" });
@@ -691,13 +724,15 @@ async fn schedule_wake(state: &AppState, me: &Agent, args: &Value) -> Result<Str
         return Err(format!("You already have {MAX_WAKES} wakes set. Cancel one first (list_wakes)."));
     }
     let watch = args["watch"].as_str().map(str::trim).filter(|c| !c.is_empty()).map(String::from);
-    if let Some(c) = &watch {
-        if me.wakes.iter().any(|w| !w.enabled && w.watch.as_deref() == Some(c)) {
-            return Err("The user turned off a wake watching this command. Don't watch it again; ask them if you think it's needed.".into());
-        }
-        approve(state, me, c, &format!("watch, every {} until its wake: {reason}", fmt_minutes(MIN_WAKE))).await?;
+    // What the user turned off stays off: the same command watched, or the same plain wake set, again.
+    if let Some(off) = me.wakes.iter().find(|w| !w.enabled && w.watch == watch && (watch.is_some() || w.reason == reason)) {
+        let what = if watch.is_some() { "a wake watching this command" } else { "a wake for this reason" };
+        return Err(format!("A wake like this is off: {what} was {}. Don't set it again; ask them if you think it's needed.", off_why(&off.refused)));
     }
-    let mut w = Wake { id: format!("w{}", &uuid::Uuid::new_v4().simple().to_string()[..6]), at: at.to_rfc3339(), reason, created_at: now.to_rfc3339(), enabled: true, watch: watch.clone(), approved: true, watch_fingerprint: None, watch_output: None, watch_checked_at: None };
+    if let Some(c) = &watch {
+        approve(state, me, c, &format!("watch, every {} until its wake: {reason}", fmt_minutes(MIN_WAKE))).await.map_err(|r| r.message)?;
+    }
+    let mut w = Wake { id: format!("w{}", &uuid::Uuid::new_v4().simple().to_string()[..6]), at: at.to_rfc3339(), reason, created_at: now.to_rfc3339(), enabled: true, watch: watch.clone(), approved: true, refused: None, watch_fingerprint: None, watch_output: None, watch_checked_at: None };
     let mut extra = String::new();
     if let Some(c) = &watch {
         // The baseline: what the output is now.
@@ -728,24 +763,30 @@ async fn schedule_wake(state: &AppState, me: &Agent, args: &Value) -> Result<Str
     }
 }
 
+/// Why the agent can't add a probe of `command`: it has it already, the user turned it off, or it's at the limit.
+fn probe_refused(a: &Agent, command: &str) -> Result<(), String> {
+    if let Some(p) = a.heartbeat.probes.iter().find(|p| p.command == command) {
+        return Err(if p.enabled {
+            format!("You have this probe already: {} ({}).", p.name, p.id)
+        } else {
+            format!("This probe is off: {} was {}. Don't add it again; ask them if you think it's needed.", p.name, off_why(&p.refused))
+        });
+    }
+    // Those the user turned off stay, so only the others count.
+    if a.heartbeat.probes.iter().filter(|p| p.enabled).count() >= MAX_PROBES {
+        return Err(format!("You have {MAX_PROBES} probes already. Remove one first (list_wakes)."));
+    }
+    Ok(())
+}
+
 async fn add_probe(state: &AppState, me: &Agent, args: &Value) -> Result<String, String> {
     let s = |k: &str| args[k].as_str().unwrap_or("").trim().to_string();
     let (name, command, why) = (s("name"), s("command"), s("why"));
     if command.is_empty() || name.is_empty() {
         return Err("name and command are required".into());
     }
-    if let Some(p) = me.heartbeat.probes.iter().find(|p| p.command == command) {
-        return Err(if p.enabled {
-            format!("You have this probe already: {} ({}).", p.name, p.id)
-        } else {
-            format!("The user turned this probe off ({}). Don't add it again; ask them if you think it's needed.", p.name)
-        });
-    }
-    // Those the user turned off stay, so only the others count.
-    if me.heartbeat.probes.iter().filter(|p| p.enabled).count() >= MAX_PROBES {
-        return Err(format!("You have {MAX_PROBES} probes already. Remove one first (list_wakes)."));
-    }
-    approve(state, me, &command, &format!("heartbeat probe \"{name}\", at every heartbeat check: {why}")).await?;
+    probe_refused(me, &command)?;
+    approve(state, me, &command, &format!("heartbeat probe \"{name}\", at every heartbeat check: {why}")).await.map_err(|r| r.message)?;
     // Its first run, now: the baseline, and a check that it works.
     let (fp, output, code, error) = run_command(&probe_dir(state, me), &command).await;
     if let Some(e) = error {
@@ -763,10 +804,20 @@ async fn add_probe(state: &AppState, me: &Agent, args: &Value) -> Result<String,
         why,
         enabled: true,
         approved: true,
+        refused: None,
         created_at: now.clone(),
         last: Some(ProbeRun { fingerprint: fp, output: output.clone(), exit_code: code, checked_at: now, changed_at: None, error: None }),
     };
-    match state.db.update_agent(&me.id, |a| a.heartbeat.probes.push(p.clone())) {
+    // Checked again as it's saved: another call may have added it while the user was asked.
+    let mut refused = Ok(());
+    let saved = state.db.update_agent(&me.id, |a| {
+        refused = probe_refused(a, &p.command);
+        if refused.is_ok() {
+            a.heartbeat.probes.push(p.clone());
+        }
+    });
+    refused?;
+    match saved {
         Ok(Some(a)) => {
             emit_agent(state, &a);
             let every = if a.interval_minutes > 0 { format!("every {}", fmt_minutes(a.interval_minutes)) } else { "once the user turns your heartbeat on (it's off now)".into() };
@@ -829,6 +880,10 @@ pub async fn toggle_probe(State(state): State<AppState>, Path((id, pid)): Path<(
         .update_agent(&id, |a| {
             for p in a.heartbeat.probes.iter_mut().filter(|p| p.id == pid) {
                 p.enabled = t.enabled;
+                // Turned back on, it's asked about again.
+                if t.enabled {
+                    p.refused = None;
+                }
             }
         })?
         .ok_or_else(not_found)?;
@@ -847,6 +902,9 @@ pub async fn toggle_wake(State(state): State<AppState>, Path((id, wid)): Path<(S
         .update_agent(&id, |a| {
             for w in a.wakes.iter_mut().filter(|w| w.id == wid) {
                 w.enabled = t.enabled;
+                if t.enabled {
+                    w.refused = None;
+                }
             }
         })?
         .ok_or_else(not_found)?;
@@ -915,12 +973,12 @@ mod tests {
         // The user turns it off: it isn't run, and the agent can't add it back, nor remove it to add it again.
         let _ = toggle_probe(State(st.clone()), Path((a.id.clone(), p.id.clone())), Json(Toggle { enabled: false })).await.unwrap();
         let (r, asked) = call(&st, &a.id, "add_probe", json!({ "name": "Again", "command": "echo hi", "why": "x" }), allow()).await;
-        assert!(r.unwrap_err().contains("turned this probe off") && asked.is_empty());
+        assert!(r.unwrap_err().contains("Echo was turned off by the user") && asked.is_empty());
         assert_eq!(check_probes(&st, &a.id).await.unwrap().checked, 0);
         assert!(call(&st, &a.id, "list_wakes", json!({}), allow()).await.0.unwrap().contains("(turned off by the user)"));
         assert!(call(&st, &a.id, "remove_probe", json!({ "id": p.id }), allow()).await.0.unwrap_err().contains("only the user turns it back on"));
         let (r, asked) = call(&st, &a.id, "add_probe", json!({ "name": "Again", "command": "echo hi", "why": "x" }), allow()).await;
-        assert!(r.unwrap_err().contains("turned this probe off") && asked.is_empty());
+        assert!(r.unwrap_err().contains("Echo was turned off by the user") && asked.is_empty());
         let probes = st.db.get_agent(&a.id).unwrap().unwrap().heartbeat.probes;
         assert_eq!((probes.len(), probes[0].enabled), (1, false), "it stays, turned off");
     }
@@ -1053,6 +1111,9 @@ mod tests {
         })
         .await;
         assert!(!saved().heartbeat.probes[1].approved);
+        assert_eq!(saved().heartbeat.probes[1].refused.as_deref(), Some("denied"));
+        let listed = mcp_call(&st, &saved(), "list_wakes", &json!({})).await.unwrap().unwrap();
+        assert!(listed.contains("`touch denied` (not approved (denied))") && !listed.contains("turned off by the user"), "{listed}");
         assert_eq!(check_probes(&st, &a.id).await.unwrap().checked, 1);
         assert!(ws.join("allowed").exists() && !ws.join("denied").exists());
         tick_wakes(&st, Utc::now());
@@ -1060,6 +1121,7 @@ mod tests {
 
         // The user turns the denied one back on: it's asked about again, not run.
         let _ = toggle_probe(State(st.clone()), Path((a.id.clone(), "p2".into())), Json(Toggle { enabled: true })).await.unwrap();
+        assert_eq!(saved().heartbeat.probes[1].refused, None);
         assert_eq!(check_probes(&st, &a.id).await.unwrap().checked, 1);
         until(|| pending().iter().any(|p| p.input["command"] == "touch denied")).await;
         assert!(!ws.join("denied").exists());
@@ -1076,9 +1138,86 @@ mod tests {
         let _ = toggle_wake(State(st.clone()), Path((a.id.clone(), w.id.clone())), Json(Toggle { enabled: false })).await.unwrap();
         assert!(call(&st, &a.id, "cancel_wake", json!({ "id": w.id }), allow()).await.0.unwrap_err().contains("only the user turns it back on"));
         let (r, asked) = call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 30, "reason": "CI again", "watch": "echo w" }), allow()).await;
-        assert!(r.unwrap_err().contains("turned off a wake watching this command") && asked.is_empty());
+        assert!(r.unwrap_err().contains("a wake watching this command was turned off by the user") && asked.is_empty());
         let wakes = st.db.get_agent(&a.id).unwrap().unwrap().wakes;
         assert_eq!((wakes.len(), wakes[0].enabled), (1, false), "it stays, turned off");
+
+        // A plain wake, too: the same reason can't be set again.
+        call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 60, "reason": "nudge" }), allow()).await.0.unwrap();
+        let plain = st.db.get_agent(&a.id).unwrap().unwrap().wakes.into_iter().find(|w| w.reason == "nudge").unwrap();
+        let _ = toggle_wake(State(st.clone()), Path((a.id.clone(), plain.id.clone())), Json(Toggle { enabled: false })).await.unwrap();
+        let r = call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 60, "reason": "nudge" }), allow()).await.0;
+        assert!(r.unwrap_err().contains("a wake for this reason was turned off by the user"));
+        assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().wakes.len(), 2);
+        call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 60, "reason": "something else" }), allow()).await.0.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_longer_than_the_card_shows_in_full_is_refused_without_asking() {
+        let st = crate::tasks::tests::state();
+        let a = agent(&st);
+        let long = format!("echo {}", "x".repeat(MAX_COMMAND));
+        let (r, asked) = call(&st, &a.id, "add_probe", json!({ "name": "Long", "command": long, "why": "x" }), answering(&st, Some("allow_once"))).await;
+        let r = r.unwrap_err();
+        assert!(asked.is_empty() && r.contains("didn't run") && r.contains(&MAX_COMMAND.to_string()), "{r}");
+        let (r, asked) = call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 30, "reason": "x", "watch": long }), answering(&st, Some("allow_once"))).await;
+        assert!(asked.is_empty() && r.unwrap_err().contains("didn't run"));
+        // The longest one it asks about shows in full on the Needs you card, its description after it.
+        let longest = "x".repeat(MAX_COMMAND);
+        let (r, asked) = call(&st, &a.id, "add_probe", json!({ "name": "Longest", "command": longest, "why": "y".repeat(5000) }), answering(&st, Some("deny"))).await;
+        assert!(r.is_err() && asked.len() == 1);
+        let card = crate::needs_you::permission_card_text(&asked[0]);
+        assert!(card.contains(&format!("$ {longest}\n")), "the command's end is cut");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_probe_left_unanswered_is_not_approved_and_the_agent_hears_so() {
+        let st = crate::tasks::tests::state();
+        let a = agent(&st);
+        let old: Probe = serde_json::from_value(json!({ "id": "p1", "name": "Old", "command": "true", "why": "x", "enabled": true })).unwrap();
+        st.db.update_agent(&a.id, |x| x.heartbeat.probes = vec![old]).unwrap();
+        check_probes(&st, &a.id).await.unwrap();
+        let saved = || st.db.get_agent(&a.id).unwrap().unwrap();
+        // Past ASK_TIMEOUT (3 s in tests).
+        for _ in 0..60 {
+            if !saved().heartbeat.probes[0].enabled {
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(100)).await;
+        }
+        let p = saved().heartbeat.probes[0].clone();
+        assert_eq!((p.enabled, p.approved, p.refused.as_deref()), (false, false, Some("no answer")));
+        let listed = mcp_call(&st, &saved(), "list_wakes", &json!({})).await.unwrap().unwrap();
+        assert!(listed.contains("(not approved (no answer))") && !listed.contains("turned off by the user"), "{listed}");
+        let r = call(&st, &a.id, "add_probe", json!({ "name": "Old", "command": "true", "why": "x" }), answering(&st, None)).await.0.unwrap_err();
+        assert!(r.contains("not approved (no answer)"), "{r}");
+        let r = call(&st, &a.id, "remove_probe", json!({ "id": "p1" }), answering(&st, None)).await.0.unwrap_err();
+        assert!(r.contains("not approved (no answer)"), "{r}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_calls_adding_the_same_probe_at_once_add_it_once() {
+        let st = crate::tasks::tests::state();
+        let a = agent(&st);
+        let args = json!({ "name": "Twice", "command": "echo twice", "why": "x" });
+        let add = || {
+            let (st, a, args) = (st.clone(), a.clone(), args.clone());
+            tokio::spawn(async move { mcp_call(&st, &a, "add_probe", &args).await.unwrap() })
+        };
+        let (one, two) = (add(), add());
+        // Both are asked before either is allowed: each passed the checks before its ask.
+        let pending = || st.db.list_permissions(Some(&a.id)).unwrap().into_iter().filter(|p| p.status == "pending").collect::<Vec<_>>();
+        until(|| pending().len() == 2).await;
+        for p in pending() {
+            agents::decide(&st, &p.id, "allow_once", None, None, None).unwrap();
+        }
+        let (one, two) = (one.await.unwrap(), two.await.unwrap());
+        assert!(one.is_ok() != two.is_ok(), "{one:?} {two:?}");
+        assert!(one.err().or(two.err()).unwrap().contains("already"));
+        assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().heartbeat.probes.len(), 1);
     }
 
     #[cfg(unix)]
@@ -1121,7 +1260,7 @@ mod tests {
         assert!(p.contains(UNTRUSTED_NOTE), "{p}");
         assert!(p.contains(&format!("Now:\n````untrusted\n{injected}\n````\n")), "the fence in it can't close Loft's: {p}");
 
-        let w = Wake { id: "w1".into(), at: Utc::now().to_rfc3339(), reason: "CI".into(), created_at: String::new(), enabled: true, watch: Some("gh pr checks 1".into()), approved: true, watch_fingerprint: None, watch_output: Some(injected.into()), watch_checked_at: None };
+        let w = Wake { id: "w1".into(), at: Utc::now().to_rfc3339(), reason: "CI".into(), created_at: String::new(), enabled: true, watch: Some("gh pr checks 1".into()), approved: true, refused: None, watch_fingerprint: None, watch_output: Some(injected.into()), watch_checked_at: None };
         let p = wake_prompt(&w, Some("pending ``` x"));
         assert!(p.contains(UNTRUSTED_NOTE), "{p}");
         assert!(p.contains("Before:\n````untrusted\npending ``` x\n````\nNow:\n````untrusted\n"), "{p}");
@@ -1187,7 +1326,7 @@ mod tests {
         let a = agent(&st);
         call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 60, "reason": "CI", "watch": "echo w" }), answering(&st, Some("allow_once"))).await.0.unwrap();
         // Its watch is due, and so is a wake.
-        let due = Wake { id: "wdue".into(), at: (Utc::now() - Duration::minutes(1)).to_rfc3339(), reason: "due".into(), created_at: String::new(), enabled: true, watch: None, approved: true, watch_fingerprint: None, watch_output: None, watch_checked_at: None };
+        let due = Wake { id: "wdue".into(), at: (Utc::now() - Duration::minutes(1)).to_rfc3339(), reason: "due".into(), created_at: String::new(), enabled: true, watch: None, approved: true, refused: None, watch_fingerprint: None, watch_output: None, watch_checked_at: None };
         let long_ago = Some((Utc::now() - Duration::hours(1)).to_rfc3339());
         let a = st.db.update_agent(&a.id, |a| {
             a.interval_minutes = 0;

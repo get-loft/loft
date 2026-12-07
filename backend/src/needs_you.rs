@@ -206,6 +206,11 @@ fn permission_text(tool: &str, input: &Value) -> String {
     }
 }
 
+/// The text a permission request's card shows.
+pub(crate) fn permission_card_text(p: &PermissionRequest) -> String {
+    text(&permission_text(&p.tool_name, &p.input), MAX_TEXT)
+}
+
 /// What an `AskUserQuestion` call asks, one line per question.
 fn question_texts(input: &Value) -> Vec<String> {
     input["questions"].as_array().into_iter().flatten().filter_map(|q| q["question"].as_str().map(String::from)).collect()
@@ -299,7 +304,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             urgency: 3,
             title: text(&format!("{} wants to use {}", who.as_ref().map_or("An agent", |w| w.1.as_str()), p.tool_name), MAX_TITLE),
             reason: text(if p.reason.trim().is_empty() { "Waiting for your approval." } else { &p.reason }, MAX_REASON),
-            text: text(&permission_text(&p.tool_name, &p.input), MAX_TEXT),
+            text: permission_card_text(&p),
             agent: who,
             task_id: None,
             created_at: p.created_at.clone(),

@@ -65,7 +65,12 @@ function ItemCard({ item, fresh, onDone }: { item: NeedsYouItem; fresh: boolean;
           </span>
         </div>
         <p className="text-[13px] text-fg-2 [overflow-wrap:anywhere]">{item.reason}</p>
-        {item.text && (
+        {view.command && (
+          <div className="max-h-72 overflow-y-auto whitespace-pre-wrap rounded-lg border border-line bg-white/[0.03] px-3 py-2 font-mono text-[12px] text-fg [overflow-wrap:anywhere]" data-needs-you-command>
+            {view.command}
+          </div>
+        )}
+        {item.text && !view.command && (
           <details className="group">
             <summary className="cursor-pointer select-none font-mono text-[11px] text-fg-3 hover:text-fg">Details</summary>
             <div className="mt-2 max-h-72 overflow-y-auto whitespace-pre-wrap rounded-lg border border-line bg-white/[0.03] px-3 py-2 text-[12.5px] text-fg-2 [overflow-wrap:anywhere]">{item.text}</div>

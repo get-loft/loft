@@ -329,7 +329,12 @@ skeletons and small boxes.
 - `skeleton`: a shimmering block drawn where the real value will appear.
 - `run-indicator`: the chat's live line while work runs: a turning `{colors.accent}` ✻, a
   ticking timer and what is happening ("✻ 1m 55s · Writing…"); "✻ Done in 2m 23s" after.
-- `msg-act`: a message's actions, 28px ghost pills with a 44px hit area on touch.
+- `msg-act`: a message's actions, 28px ghost pills with a 44px hit area on a phone.
+- `hit-44`: a small control's 44px hit area on a phone, an invisible 44px box centered on it. Phone means
+  width < 48rem (`max-md:`) everywhere, never `pointer-coarse:`, so every touch size changes at the same
+  width. The box reaches past the control and must not reach another one: a control narrower or
+  shorter than 44px gets a 44px slot, or its neighbours sit 44px apart centre to centre (the chat
+  header's actions, a memory's actions, the (?) help's 32px slot plus a 6px gap).
 - `Sticker`: an agent's face (its avatar SVG with a white die-cut border, and the hat on the
   Lead). Wherever an agent is named in a row, its sticker replaces a plain dot; clicking it
   opens the agent.

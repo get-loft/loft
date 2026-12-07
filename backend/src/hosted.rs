@@ -192,7 +192,7 @@ mod tests {
         let mut a = agent(&st, "Watcher");
         let wake = |at: &str, watch: Option<&str>, checked: Option<&str>| crate::heartbeat::Wake {
             id: "w".into(), at: at.into(), reason: "look at CI".into(), created_at: "2026-11-27T09:00:00Z".into(), enabled: true,
-            watch: watch.map(String::from), approved: true, watch_fingerprint: None, watch_output: None, watch_checked_at: checked.map(String::from),
+            watch: watch.map(String::from), approved: true, refused: None, watch_fingerprint: None, watch_output: None, watch_checked_at: checked.map(String::from),
         };
         a.wakes.push(wake("2026-11-27T12:00:00Z", None, None));
         let r = report(vec![], std::slice::from_ref(&a), false, now);
