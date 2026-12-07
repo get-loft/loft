@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { canAlwaysAllow } from "../src/lib/permission.ts";
+import { approvalNote, canAlwaysAllow } from "../src/lib/permission.ts";
 
 test("a Kill offers Always allow only when Loft made a rule", () => {
   assert.equal(canAlwaysAllow({ tool_name: "Kill", rule: "Kill(/d/*/App)" }), true);
@@ -20,4 +20,13 @@ test("a probe or watch command never offers it", () => {
 test("other tools always offer it", () => {
   assert.equal(canAlwaysAllow({ tool_name: "Bash", rule: "Bash(git *)" }), true);
   assert.equal(canAlwaysAllow({ tool_name: "Bash", rule: "" }), true);
+});
+
+test("a probe or watch says when it waits for the user or wasn't approved", () => {
+  assert.equal(approvalNote({ enabled: true, approved: false }), "waiting for you to allow its command");
+  assert.equal(approvalNote({ enabled: false, approved: false, refused: "no answer" }), "not approved (no answer)");
+  assert.equal(approvalNote({ enabled: false, approved: false, refused: "denied" }), "not approved (denied)");
+  assert.equal(approvalNote({ enabled: false, approved: true }), null, "turned off by the user: just off");
+  assert.equal(approvalNote({ enabled: true, approved: true }), null);
+  assert.equal(approvalNote({ enabled: true }), null, "a backend without approvals");
 });

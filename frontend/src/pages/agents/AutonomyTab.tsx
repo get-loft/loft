@@ -7,6 +7,7 @@ import { fmtClock, fmtDayTime, nextRunText, relTime } from "../../lib/time";
 import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
 import { errorText, useAction } from "../../lib/useAction";
+import { approvalNote } from "../../lib/permission";
 import { QuietHours } from "./QuietHours";
 import { INTERVALS } from "./Inspector";
 
@@ -137,11 +138,12 @@ function Upcoming({ agent }: { agent: Agent }) {
     });
   }
   for (const w of agent.wakes ?? []) {
+    const note = w.watch ? approvalNote(w) : null;
     items.push({
       key: w.id,
       at: w.at,
       title: w.reason,
-      sub: (w.watch ? `Set by ${agent.name} · sooner if \`${w.watch}\` changes` : `Set by ${agent.name}`) + (agent.interval_minutes > 0 ? "" : " · held while the heartbeat is off"),
+      sub: (w.watch ? `Set by ${agent.name} · sooner if \`${w.watch}\` changes` : `Set by ${agent.name}`) + (note ? ` · watch ${note}` : "") + (agent.interval_minutes > 0 ? "" : " · held while the heartbeat is off"),
       icon: w.watch ? <Eye className="size-3.5" /> : <AlarmClock className="size-3.5" />,
       on: w.enabled !== false,
       toggle: (v) => api.wakeToggle(agent.id, w.id, v),
@@ -253,7 +255,9 @@ function Probes({ agent }: { agent: Agent }) {
                   </div>
                   {p.why && <div className="mt-0.5 pl-5 text-[11.5px] leading-snug text-fg-2">{p.why}</div>}
                   <div className="mt-1 flex items-center gap-1.5 pl-5 font-mono text-[10.5px] text-fg-3">
-                    {!p.enabled ? (
+                    {approvalNote(p) ? (
+                      <span className={cx(p.enabled && "text-warn")}>{approvalNote(p)} · not run</span>
+                    ) : !p.enabled ? (
                       <span>off · not run</span>
                     ) : last ? (
                       <>

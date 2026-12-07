@@ -65,8 +65,10 @@ export function placeOf(t: NeedsYouTarget | undefined, host: string): Place | nu
 
 /** What an item card shows besides its text: the places to go (open actions, then links, each place once, never this
  * page), the requests it can send, its answer box and its Done check (the `dismiss` action: it takes the item out of
- * the list). */
+ * the list). `command`: a permission's text when it starts with the command asked about (`$ …`), shown in the open,
+ * never behind Details, so the user sees what they allow. */
 type ItemView = {
+  command: string | null;
   open: { label: string; place: Place }[];
   calls: NeedsYouAction[];
   answer: NeedsYouAction | null;
@@ -87,6 +89,7 @@ export function itemView(i: NeedsYouItem, host: string): ItemView {
   for (const l of i.links) add(l.label, l.path ? { to: l.path } : l.url ? urlPlace(l.url, host) : null);
   const http = (a: NeedsYouAction) => a.kind !== "open" && !!a.path && !!a.method;
   return {
+    command: i.type === "permission" && i.text.startsWith("$ ") ? i.text : null,
     open,
     calls: i.actions.filter((a) => http(a) && a.kind !== "answer" && a.kind !== "dismiss"),
     answer: i.actions.find((a) => http(a) && a.kind === "answer") ?? null,
