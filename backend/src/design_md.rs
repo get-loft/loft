@@ -153,10 +153,10 @@ impl Tree {
                 text.push_str(more);
                 brackets.feed(" ");
                 brackets.feed(more);
-                if brackets.closed() {
-                    if let Some((text, path, at, _)) = open_flow.take() {
-                        self.flow_value(&text, &path, at)?;
-                    }
+                if brackets.closed()
+                    && let Some((text, path, at, _)) = open_flow.take()
+                {
+                    self.flow_value(&text, &path, at)?;
                 }
                 continue;
             }
