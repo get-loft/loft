@@ -142,12 +142,13 @@ const MODEL_REPO: &str = "Xenova/bge-small-en-v1.5";
 const MODEL_REV: &str = "ea104dacec62c0de699686887e3f920caeb4f3e3";
 const HF: &str = "https://huggingface.co";
 /// (path in the repo, SHA-256): the model, then the tokenizer's files in `fastembed::TokenizerFiles` order.
-const MODEL_FILES: [(&str, &str); 5] = [
-    ("onnx/model.onnx", "828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35"),
-    ("tokenizer.json", "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"),
-    ("config.json", "fa73f90bf92c8cace1fbcb709626306f2bdbc9ea3e5b5f94b440df9b6aa56350"),
-    ("special_tokens_map.json", "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3"),
-    ("tokenizer_config.json", "9261e7d79b44c8195c1cada2b453e55b00aeb81e907a6664974b4d7776172ab3"),
+/// Each file with its SHA-256 and the most bytes a download of it may bring (a bit above its real size).
+const MODEL_FILES: [(&str, &str, usize); 5] = [
+    ("onnx/model.onnx", "828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35", 160_000_000),
+    ("tokenizer.json", "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66", 1_000_000),
+    ("config.json", "fa73f90bf92c8cace1fbcb709626306f2bdbc9ea3e5b5f94b440df9b6aa56350", 64_000),
+    ("special_tokens_map.json", "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3", 64_000),
+    ("tokenizer_config.json", "9261e7d79b44c8195c1cada2b453e55b00aeb81e907a6664974b4d7776172ab3", 64_000),
 ];
 
 fn sha256_hex(b: &[u8]) -> String {
@@ -155,7 +156,7 @@ fn sha256_hex(b: &[u8]) -> String {
 }
 
 /// The model's files (`MODEL_FILES`, in order): from `dir` when they're there and match their hash, else downloaded
-/// from `base` at `MODEL_REV` and checked. A file that doesn't match is never returned nor kept.
+/// from `base` at `MODEL_REV` and checked. A file that doesn't match, or is bigger than its cap, is never returned nor kept.
 #[cfg_attr(not(embedding_engine), allow(dead_code))]
 async fn model_files(dir: &std::path::Path, base: &str) -> Result<Vec<Vec<u8>>, String> {
     let snapshot = dir.join(format!("models--{}", MODEL_REPO.replace('/', "--"))).join("snapshots").join(MODEL_REV);
@@ -165,7 +166,7 @@ async fn model_files(dir: &std::path::Path, base: &str) -> Result<Vec<Vec<u8>>, 
         .build()
         .map_err(|e| e.to_string())?;
     let mut files = Vec::new();
-    for (name, sha) in MODEL_FILES {
+    for (name, sha, max) in MODEL_FILES {
         let path = snapshot.join(name);
         if let Ok(b) = tokio::fs::read(&path).await
             && sha256_hex(&b) == sha
@@ -174,11 +175,7 @@ async fn model_files(dir: &std::path::Path, base: &str) -> Result<Vec<Vec<u8>>, 
             continue;
         }
         let url = format!("{base}/{MODEL_REPO}/resolve/{MODEL_REV}/{name}");
-        let got = client.get(&url).send().await.and_then(|r| r.error_for_status());
-        let b = match got {
-            Ok(r) => r.bytes().await.map_err(|e| format!("{name}: {e}"))?.to_vec(),
-            Err(e) => return Err(format!("{name}: {e}")),
-        };
+        let b = download(&client, &url, max).await.map_err(|e| format!("{name}: {e}"))?;
         if sha256_hex(&b) != sha {
             return Err(format!("{name} doesn't match its pinned SHA-256, so it isn't loaded"));
         }
@@ -194,6 +191,23 @@ async fn model_files(dir: &std::path::Path, base: &str) -> Result<Vec<Vec<u8>>, 
         files.push(b);
     }
     Ok(files)
+}
+
+/// The body at `url`, refused once it passes `max` bytes.
+async fn download(client: &reqwest::Client, url: &str, max: usize) -> Result<Vec<u8>, String> {
+    let mut r = client.get(url).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?;
+    let too_big = || format!("bigger than {max} bytes, so it isn't loaded");
+    if r.content_length().is_some_and(|n| n > max as u64) {
+        return Err(too_big());
+    }
+    let mut b = Vec::new();
+    while let Some(c) = r.chunk().await.map_err(|e| e.to_string())? {
+        if b.len() + c.len() > max {
+            return Err(too_big());
+        }
+        b.extend_from_slice(&c);
+    }
+    Ok(b)
 }
 
 /// The model made from `model_files`.
@@ -799,6 +813,11 @@ pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) ->
         }
         "forget" => {
             let Some(id) = id_arg(args) else { return Some(Err("id is required".into())) };
+            if let Ok(Some(m)) = db.get_memory(&me.id, &team, id) {
+                if m.source == "user" {
+                    return Some(Err(format!("#{id} is the user's own words: only the user changes it, in the Memory tab. Tell the user if it's no longer true.")));
+                }
+            }
             match db.forget_memory(&me.id, &team, id, "forgotten", None) {
                 Ok(Ok(())) => Ok("Forgotten.".into()),
                 Ok(Err(g)) => Err(gone(g)),
@@ -1010,6 +1029,22 @@ mod tests {
         assert_eq!(sha256_hex(b"tampered").len(), MODEL_FILES[0].1.len());
     }
 
+    #[tokio::test]
+    async fn a_model_download_stops_at_its_cap() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route("/sized", axum::routing::get(|| async { "x".repeat(100) }))
+            // No Content-Length: only counting the bytes stops it.
+            .route("/streamed", axum::routing::get(|| async { axum::body::Body::from_stream(futures::StreamExt::take(futures::stream::repeat_with(|| Ok::<_, std::io::Error>(vec![b'x'; 1000])), 1_000)) }));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let c = reqwest::Client::new();
+        assert_eq!(download(&c, &format!("{base}/sized"), 100).await.unwrap().len(), 100);
+        assert!(download(&c, &format!("{base}/sized"), 99).await.unwrap_err().contains("bigger than 99 bytes"));
+        assert!(download(&c, &format!("{base}/streamed"), 5_000).await.unwrap_err().contains("bigger than 5000 bytes"));
+        assert!(MODEL_FILES.iter().all(|(_, _, max)| *max <= 160_000_000), "the model is 133 MB");
+    }
+
     fn untyped_agent(st: &AppState) -> Agent {
         crate::tasks::tests::agent(st, "Rememberer")
     }
@@ -1042,8 +1077,11 @@ mod tests {
             let e = tool(&st, &a, "update", args).await.unwrap_err();
             assert!(e.contains("only the user changes it"), "{e}");
         }
+        let e = tool(&st, &a, "forget", json!({ "id": theirs.id })).await.unwrap_err();
+        assert!(e.contains("only the user changes it"), "{e}");
         let now = mem(&st, &a, theirs.id);
         assert_eq!((now.title.as_str(), now.content.as_str(), now.kind.as_str()), ("Deploys need my yes", "Ask first.", "feedback"));
+        assert!(now.valid_to.is_none(), "still current: {:?}", now.valid_to);
     }
 
     #[tokio::test]
