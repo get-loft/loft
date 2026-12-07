@@ -52,7 +52,7 @@ export function HelpHint({ label, children }: { label: string; children: ReactNo
         aria-expanded={open}
         aria-controls={open ? popover : undefined}
         aria-describedby={open ? popover : undefined}
-        className="-m-1.5 rounded-full p-1.5 text-fg-3 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
+        className="hit-44 -m-1.5 rounded-full p-1.5 text-fg-3 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
         onClick={() => setOpen((o) => !o)}
       >
         <CircleHelp className="size-3.5" />

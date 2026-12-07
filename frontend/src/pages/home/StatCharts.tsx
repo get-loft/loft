@@ -189,7 +189,7 @@ function Segmented<T extends string>({ label, value, onChange, options }: { labe
           data-tab
           aria-pressed={v === value}
           onClick={() => onChange(v)}
-          className={cx("relative rounded-full px-[11px] py-[3px] text-[12px] transition-colors", v === value ? "text-fg" : "text-fg-3 hover:text-fg")}
+          className={cx("hit-44 rounded-full px-[11px] py-[3px] text-[12px] transition-colors", v === value ? "text-fg" : "text-fg-3 hover:text-fg")}
         >
           {text}
         </button>

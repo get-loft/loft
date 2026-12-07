@@ -52,7 +52,7 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
             <h1 className="truncate text-[13px] text-fg">Interview with {agent.name}</h1>
             {session && shows !== "none" && <p className="mt-0.5 line-clamp-2 text-[13px] text-fg-2" title={session.topic}>{session.topic}</p>}
           </div>
-          <button className="btn-ghost -mr-2 size-7 shrink-0 justify-center p-0" onClick={close} aria-label="Close" title="Close (Esc)">
+          <button className="btn-ghost hit-44 -mr-2 size-7 shrink-0 justify-center p-0" onClick={close} aria-label="Close" title="Close (Esc)">
             <X className="size-4" />
           </button>
         </div>

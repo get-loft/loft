@@ -21,6 +21,8 @@ const TYPE_INFO: Record<MemoryType, { label: string; hint: string; tone: string 
 };
 
 const UNTRUSTED = new Set(["web", "email", "github"]);
+/** A memory row's action: a small icon, 44px on a touch screen. */
+const TOUCH = "inline-flex items-center pointer-coarse:size-11 pointer-coarse:justify-center";
 
 /** Where a memory came from, in words. */
 function sourceText(m: Memory, agent: Agent): string {
@@ -261,11 +263,11 @@ function MemoryRow({ agent, m }: { agent: Agent; m: Memory }) {
             <span>#{m.id}</span>
             <span>{relTime(m.updated_at ?? m.created_at)}</span>
             {m.tags && m.tags.split(",").map((t) => <span key={t} className="chip py-0 text-[10px]">{t.trim()}</span>)}
-            <span className={cx("ml-auto flex items-center gap-2 transition group-hover:opacity-100 focus-within:opacity-100", open || act.busy || act.error || forget.busy || forget.error ? "opacity-100" : "opacity-0")}>
+            <span className={cx("ml-auto flex items-center gap-2 transition group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:gap-0 pointer-coarse:opacity-100", open || act.busy || act.error || forget.busy || forget.error ? "opacity-100" : "opacity-0")}>
               <Tip name={m.pinned ? "Unpin" : untrusted ? "Unverified: can't be pinned" : "Pin: always in its prompt"}>
                 <ActionButton
                   variant="bare"
-                  className="hover:text-fg disabled:opacity-40"
+                  className={cx(TOUCH, "hover:text-fg disabled:opacity-40")}
                   icon={m.pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
                   disabled={act.busy || forget.busy || (untrusted && !m.pinned)}
                   onClick={() => act.run(() => api.editMemory(agent.id, m.id, { pinned: !m.pinned }))}
@@ -273,15 +275,15 @@ function MemoryRow({ agent, m }: { agent: Agent; m: Memory }) {
                 />
               </Tip>
               <Tip name="Edit">
-                <button className="hover:text-fg" onClick={() => { setEditing(true); setOpen(true); }} aria-label="Edit"><Pencil className="size-3.5" /></button>
+                <button className={cx(TOUCH, "hover:text-fg")} onClick={() => { setEditing(true); setOpen(true); }} aria-label="Edit"><Pencil className="size-3.5" /></button>
               </Tip>
               <Tip name="History">
-                <button className={cx("hover:text-fg", showHistory && "text-fg")} onClick={() => { setShowHistory((s) => !s); setOpen(true); }} aria-label="History" aria-expanded={showHistory}><History className="size-3.5" /></button>
+                <button className={cx(TOUCH, "hover:text-fg", showHistory && "text-fg")} onClick={() => { setShowHistory((s) => !s); setOpen(true); }} aria-label="History" aria-expanded={showHistory}><History className="size-3.5" /></button>
               </Tip>
-              <Tip name="Forget (you can bring it back)" left>
+              <Tip name="Forget (you can bring it back)">
                 <ActionButton
                   variant="bare"
-                  className="hover:text-bad"
+                  className={cx(TOUCH, "hover:text-bad")}
                   icon={<Trash2 className="size-3.5" />}
                   pending={forget.busy}
                   disabled={act.busy}

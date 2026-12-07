@@ -92,7 +92,7 @@ function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="min-w-0 rounded-xl border border-line bg-ink-850/60 px-3 py-2">
       <div className="truncate font-mono text-[15px] text-fg">{value}</div>
-      <div className="truncate text-[11px] text-fg-3">{label}</div>
+      <div className="text-[11px] leading-tight text-fg-3">{label}</div>
     </div>
   );
 }
@@ -174,7 +174,7 @@ function Upcoming({ agent }: { agent: Agent }) {
               {it.cancel && (
                 <ActionButton
                   variant="bare"
-                  className="mt-0.5 shrink-0 text-fg-3 hover:text-bad"
+                  className="hit-44 mt-0.5 shrink-0 text-fg-3 hover:text-bad"
                   icon={<X className="size-3.5" />}
                   pending={act.busy && which === it.key}
                   disabled={act.busy}
