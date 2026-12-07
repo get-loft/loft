@@ -5940,8 +5940,7 @@ mod tests {
     /// The first daily sweep isn't due the moment Loft starts.
     #[tokio::test]
     async fn the_first_daily_sweep_waits_after_loft_starts() {
-        use futures::FutureExt;
-        assert!(daily().tick().now_or_never().is_none());
+        assert!(tokio::time::timeout(Duration::from_secs(1), daily().tick()).await.is_err());
     }
 
     #[test]
