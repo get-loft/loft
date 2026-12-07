@@ -56,6 +56,9 @@ pub const PROBE_TOOL: &str = "Probe";
 /// The longest probe or watch command Loft asks about: the Needs you card shows this much of it in full, with room
 /// for its description, so the user never allows a command whose end they can't see.
 pub const MAX_COMMAND: usize = 1500;
+/// The most lines a probe or watch command may have: the card shows about this many before its box scrolls, so a
+/// command's end can't hide below the fold.
+pub const MAX_COMMAND_LINES: usize = 20;
 /// How long a new probe or watch waits for the user.
 #[cfg(not(test))]
 const ASK_TIMEOUT: StdDuration = crate::agents::PERMISSION_TIMEOUT;
@@ -200,6 +203,18 @@ async fn approve(state: &AppState, me: &Agent, command: &str, what: &str) -> Res
     if n > MAX_COMMAND {
         let message = format!("Not added, and the command didn't run: it's {n} characters, and the user's approval card shows at most {MAX_COMMAND} in full. Shorten it.");
         return Err(Refused { kept: "too long to show", message });
+    }
+    // Unicode line separators break a line on the card too.
+    let lines = command.split(['\n', '\u{2028}', '\u{2029}']).count();
+    if lines > MAX_COMMAND_LINES {
+        let message = format!("Not added, and the command didn't run: it has {lines} lines, and a probe or watch command can have at most {MAX_COMMAND_LINES}, so the user sees all of it. Shorten it.");
+        return Err(Refused { kept: "too many lines", message });
+    }
+    // The card shows the command redacted, so a part it hides would run unseen. A probe's text is stored, listed and
+    // echoed in prompts too, so it shouldn't carry a secret anyway.
+    if crate::needs_you::redact(command) != command {
+        let message = "Not added, and the command didn't run: a probe command can't contain secrets or token-like strings.".into();
+        return Err(Refused { kept: "has a secret", message });
     }
     let input = json!({ "command": command, "description": what });
     let reason = format!("{} wants Loft to run this command in its workspace, as its {what}", me.name);
@@ -750,10 +765,18 @@ async fn schedule_wake(state: &AppState, me: &Agent, args: &Value) -> Result<Str
             untrusted(&clip(&output, 600))
         );
     }
+    // Checked again as it's saved: other calls may have set wakes while this one asked or ran its watch.
+    let mut full = false;
     let a = state.db.update_agent(&me.id, |a| {
-        a.wakes.push(w.clone());
-        a.wakes.sort_by(|x, y| x.at.cmp(&y.at));
+        full = a.wakes.iter().filter(|w| w.enabled).count() >= MAX_WAKES;
+        if !full {
+            a.wakes.push(w.clone());
+            a.wakes.sort_by(|x, y| x.at.cmp(&y.at));
+        }
     });
+    if full {
+        return Err(format!("You already have {MAX_WAKES} wakes set. Cancel one first (list_wakes)."));
+    }
     match a {
         Ok(Some(a)) => {
             emit_agent(state, &a);
@@ -1168,6 +1191,57 @@ mod tests {
         let (r, asked) = call(&st, &a.id, "add_probe", json!({ "name": "Longest", "command": longest, "why": "y".repeat(5000) }), answering(&st, Some("deny"))).await;
         assert!(r.is_err() && asked.len() == 1);
         assert_eq!(crate::needs_you::permission_command(&asked[0]), Some((longest, None)), "the command's end is cut");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_with_lines_below_the_fold_is_refused_without_asking() {
+        let st = crate::tasks::tests::state();
+        let a = agent(&st);
+        let hidden = format!("echo hi{}touch x", "\n".repeat(200));
+        for c in [hidden.as_str(), "echo a\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}\u{2028}touch x"] {
+            let (r, asked) = call(&st, &a.id, "add_probe", json!({ "name": "Tall", "command": c, "why": "x" }), answering(&st, Some("allow_once"))).await;
+            let r = r.unwrap_err();
+            assert!(asked.is_empty() && r.contains("didn't run") && r.contains("at most 20"), "{r}");
+            let (r, asked) = call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 30, "reason": "x", "watch": c }), answering(&st, Some("allow_once"))).await;
+            assert!(asked.is_empty() && r.unwrap_err().contains("didn't run"));
+        }
+        // 20 lines are asked about, and run.
+        let (r, asked) = call(&st, &a.id, "add_probe", json!({ "name": "Twenty", "command": vec!["true"; MAX_COMMAND_LINES - 1].join("\n") + "\ntouch twenty", "why": "x" }), answering(&st, Some("allow_once"))).await;
+        assert!(r.is_ok() && asked.len() == 1, "{r:?}");
+        let ws = workspace(&st, &a.id);
+        assert!(ws.join("twenty").exists() && !ws.join("x").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_the_card_would_redact_is_refused_without_asking() {
+        let st = crate::tasks::tests::state();
+        let a = agent(&st);
+        // Security's forms: the card showed `[redacted]` where the hidden part ran once allowed.
+        for c in ["echo token $(touch${IFS}ran-hidden-1)", "API_TOKEN=$(touch${IFS}ran-hidden-2) true", "true --password=$(touch${IFS}ran-hidden-4)", "curl -H 'Authorization: Bearer abc' x"] {
+            let (r, asked) = call(&st, &a.id, "add_probe", json!({ "name": "Secret", "command": c, "why": "x" }), answering(&st, Some("allow_once"))).await;
+            let r = r.unwrap_err();
+            assert!(asked.is_empty() && r.contains("can't contain secrets or token-like strings"), "{c}: {r}");
+            let (r, asked) = call(&st, &a.id, "schedule_wake", json!({ "in_minutes": 30, "reason": "x", "watch": c }), answering(&st, Some("allow_once"))).await;
+            assert!(asked.is_empty() && r.unwrap_err().contains("can't contain secrets"), "{c}");
+        }
+        let ran = std::fs::read_dir(agents::workspace(&st, &a.id)).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("ran-hidden")).count();
+        assert_eq!(ran, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wakes_set_from_a_stale_agent_stop_at_the_limit() {
+        let st = crate::tasks::tests::state();
+        let a = agent(&st);
+        // Each call sees the agent as it was before any: parallel calls, in effect.
+        for i in 0..MAX_WAKES + 5 {
+            let _ = mcp_call(&st, &a, "schedule_wake", &json!({ "in_minutes": 30 + i, "reason": format!("w{i}") })).await.unwrap();
+        }
+        let r = mcp_call(&st, &a, "schedule_wake", &json!({ "in_minutes": 30, "reason": "one more" })).await.unwrap();
+        assert!(r.unwrap_err().contains(&format!("You already have {MAX_WAKES} wakes")));
+        assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().wakes.len(), MAX_WAKES);
     }
 
     #[cfg(unix)]
