@@ -495,6 +495,8 @@ pub fn decide(state: &AppState, id: &str, decision: &str, rule: Option<String>, 
     }
     // A change to a user's checkout is allowed one command at a time: a saved rule would turn the guard off there.
     anyhow::ensure!(!(req.tool_name == "Checkout" && decision == "allow_always"), "a change to your checkout can only be allowed once");
+    // Each new probe or watch command is shown to the user: no rule allows the next one.
+    anyhow::ensure!(!(req.tool_name == crate::heartbeat::PROBE_TOOL && decision == "allow_always"), "a probe or watch command can only be allowed once");
     // Answers are for these questions only: they are never saved.
     let persist = !asks && (decision == "allow_always" || (allow && req.source == "request"));
     req.status = match (allow, persist) {
