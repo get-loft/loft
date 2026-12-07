@@ -68,7 +68,11 @@ const code = (c: string) => `U+${c.codePointAt(0)!.toString(16).toUpperCase().pa
 /** `s` without its hidden characters (see HIDDEN; tab and newline kept when `lines`), and the ones removed. */
 function stripHidden(s: string, lines: boolean): [string, string[]] {
   const removed: string[] = [];
-  const take = (c: string) => (removed.push(...c), "");
+  // One by one: a spread of a long match (131,000 soft hyphens) would overflow the call's argument limit.
+  const take = (c: string) => {
+    for (const ch of c) removed.push(ch);
+    return "";
+  };
   return [s.replace(lines ? HIDDEN_IN_TEXT : HIDDEN_IN_NAME, take).replace(KEPT_RUN, take), removed];
 }
 
@@ -118,14 +122,15 @@ export function parseAgentFile(text: string, size: number): { file: AgentFile; n
   ) {
     return { error: NOT_AN_AGENT };
   }
-  const [stripped, removed] = stripHidden(name, false);
+  const [stripped, fromName] = stripHidden(name, false);
   const [cleanPrompt, fromPrompt] = stripHidden(prompt, true);
   const [cleanPersonality, fromPersonality] = stripHidden(personality, true);
-  removed.push(...fromPrompt, ...fromPersonality);
+  const removed = fromName.concat(fromPrompt, fromPersonality);
   const chars = [...stripped.trim()];
-  // A name of only hidden characters, soft hyphens, joiners or selectors would import invisible.
-  if (!nameKey(stripped)) return { error: "This agent's name is empty once its hidden characters are removed: Loft won't import it." };
   const cleanName = chars.slice(0, NAME_MAX).join("").trim();
+  // A name of only hidden characters, soft hyphens, joiners or selectors would import invisible, also when the cut
+  // leaves only those.
+  if (!nameKey(cleanName)) return { error: "This agent's name is empty once its hidden characters are removed: Loft won't import it." };
   if (!ROLES.includes(role)) return { error: `This agent file names a role Loft doesn't have ("${role.slice(0, 40)}").` };
   if (!MODEL.test(model)) return { error: `This agent file names a model Loft doesn't run ("${model.slice(0, 40)}"): it takes Haiku, Sonnet, Opus or Fable, with or without [1m].` };
   return {

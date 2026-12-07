@@ -30,7 +30,12 @@ export function ImportAgentDialog({ agents, groups, projects, onClose, onCreated
   const read = async (f: File | undefined) => {
     if (!f) return;
     setFile(null);
-    const r = parseAgentFile(f.size > MAX_AGENT_FILE ? "" : await f.text(), f.size);
+    let r: ReturnType<typeof parseAgentFile>;
+    try {
+      r = parseAgentFile(f.size > MAX_AGENT_FILE ? "" : await f.text(), f.size);
+    } catch {
+      r = { error: "Loft couldn't read this file as an agent file." };
+    }
     if ("error" in r) setRefused(r.error);
     else {
       setRefused(null);

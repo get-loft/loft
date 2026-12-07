@@ -228,4 +228,16 @@ test("invalid, oversized and newer files are refused with a plain message", () =
     assert.equal(refused(JSON.stringify({ ...ok, name })), empty, JSON.stringify(name));
   }
   assert.ok("file" in parseAgentFile(JSON.stringify({ ...ok, name: "Zoë Ålund-Dev 2" }), 1), "letters with accents pass");
+  // Nor one whose first 100 characters are only those, a letter after them: the cut would leave nothing to see.
+  assert.equal(refused(JSON.stringify({ ...ok, name: "\u00ad \u200d ".repeat(25) + "a" })), empty);
+});
+
+test("a file of hidden characters up to the size cap comes in cleaned, without overflowing", () => {
+  const ok = agentFile(agent);
+  for (const run of ["\u00ad".repeat(131_000), "\u007f".repeat(262_000)]) {
+    const text = JSON.stringify({ ...ok, prompt: `a${run}b` });
+    const r = parseAgentFile(text, MAX_AGENT_FILE - 1);
+    assert.ok("file" in r && r.file.prompt === "ab", JSON.stringify(r).slice(0, 200));
+    assert.match(r.notes[0], new RegExp(`^Removed ${run.length} hidden characters`));
+  }
 });
