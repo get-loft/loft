@@ -8,16 +8,16 @@ import { relTime } from "../../lib/time";
 import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
 import { Tip } from "../../components/HoverTip";
-import { useAction } from "../../lib/useAction";
+import { errorText, useAction } from "../../lib/useAction";
 
 /** What each type means, in the picker and on hover. */
-const TYPE_INFO: Record<MemoryType, { label: string; hint: string; tone: string }> = {
-  user: { label: "User", hint: "Who you are and what you prefer. Always in its prompt.", tone: "text-accent border-accent/30" },
-  feedback: { label: "Feedback", hint: "How you want it to work: corrections and approaches you confirmed. Always in its prompt.", tone: "text-warn border-warn/30" },
-  project: { label: "Project", hint: "Facts and decisions about the work. They age: the ones it used lately come first.", tone: "text-info border-info/30" },
-  reference: { label: "Reference", hint: "Where things live: URLs, paths, dashboards.", tone: "text-fg-2 border-line-strong" },
-  episode: { label: "Episode", hint: "What happened in one run.", tone: "text-merged border-merged/30" },
-  procedure: { label: "Procedure", hint: "A way of doing something that worked.", tone: "text-good border-good/30" },
+const TYPE_INFO: Record<MemoryType, { label: string; hint: string }> = {
+  user: { label: "User", hint: "Who you are and what you prefer. Always in its prompt." },
+  feedback: { label: "Feedback", hint: "How you want it to work: corrections and approaches you confirmed. Always in its prompt." },
+  project: { label: "Project", hint: "Facts and decisions about the work. They age: the ones it used lately come first." },
+  reference: { label: "Reference", hint: "Where things live: URLs, paths, dashboards." },
+  episode: { label: "Episode", hint: "What happened in one run." },
+  procedure: { label: "Procedure", hint: "A way of doing something that worked." },
 };
 
 const UNTRUSTED = new Set(["web", "email", "github"]);
@@ -53,7 +53,7 @@ function TypeChip({ type }: { type: Memory["type"] }) {
   const t = TYPE_INFO[type];
   return (
     <Tip name={t.hint}>
-      <span className={cx("chip py-0 text-[10px]", t.tone)}>{t.label.toLowerCase()}</span>
+      <span className="chip py-0 text-[10px]">{t.label.toLowerCase()}</span>
     </Tip>
   );
 }
@@ -86,8 +86,10 @@ export function MemoryTab({ agent }: { agent: Agent }) {
   const [ended, setEnded] = useState<Memory[] | null>(null);
   const [showEnded, setShowEnded] = useState(false);
   const [byMeaning, setByMeaning] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
   const load = useCallback(() => {
-    api.memories(agent.id).then(setMems).catch(() => setMems([]));
+    setFailed(null);
+    api.memories(agent.id).then(setMems).catch((e) => setFailed(`Couldn't load the memories: ${errorText(e)}`));
     if (showEnded) api.endedMemories(agent.id).then(setEnded).catch(() => setEnded([]));
   }, [agent.id, showEnded]);
   useEffect(load, [load]);
@@ -153,7 +155,7 @@ export function MemoryTab({ agent }: { agent: Agent }) {
           </div>
         )}
       </div>
-      {!mems && <div className="skeleton h-24 rounded-xl" />}
+      {!mems && (failed ? <ErrorLine error={failed} onRetry={load} /> : <div className="skeleton h-24 rounded-xl" />)}
       {mems?.length === 0 && <div className="py-6 text-center text-[12.5px] text-fg-3">Nothing remembered yet.</div>}
       {query && found?.length === 0 && <div className="py-4 text-center text-[12.5px] text-fg-3">No memory is about that.</div>}
       <ul className="space-y-2">

@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { FileUp, X } from "lucide-react";
+import { FileUp, TriangleAlert, X } from "lucide-react";
 import { api, roleLabel, type Agent } from "../../lib/api";
 import { importPayload, MAX_AGENT_FILE, parseAgentFile, type AgentFile } from "../../lib/agentFile";
 import { withTyped } from "../../lib/team";
@@ -8,7 +8,7 @@ import { GroupInput, ProjectsField } from "./ProjectsField";
 import { Sticker } from "../../components/Sticker";
 import { Dialog } from "../../components/Dialog";
 import { ActionButton } from "../../components/ActionButton";
-import { ErrorLine } from "../../components/Callout";
+import { Callout, ErrorLine } from "../../components/Callout";
 import { useAction } from "../../lib/useAction";
 
 /**
@@ -71,7 +71,7 @@ export function ImportAgentDialog({ agents, groups, projects, onClose, onCreated
             </div>
             <div className="space-y-1.5">
               <span className="eyebrow">Standing instructions and personality</span>
-              <p className="text-[12px] text-warn">It will act on these instructions on this Mac. Import only from someone you trust.</p>
+              <Callout tone="warn" icon={<TriangleAlert />}>It will act on these instructions on this Mac. Import only from someone you trust.</Callout>
               <div tabIndex={0} role="region" aria-label="Instructions" className="max-h-72 space-y-3 overflow-y-auto rounded-2xl border border-line px-4 py-3 text-[12.5px] leading-relaxed text-fg-2">
                 <p className="whitespace-pre-wrap break-words">{file.prompt || "None."}</p>
                 {file.personality && <p className="whitespace-pre-wrap break-words text-fg-3">{file.personality}</p>}

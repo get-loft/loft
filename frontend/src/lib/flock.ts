@@ -255,7 +255,8 @@ export function onStalled(agentId: string, deliveries: Work[]): boolean {
   return deliveries.some((d) => d.state === "stalled" && (d.agent_id === agentId || d.tickets.some((t) => t.agent_id === agentId)));
 }
 
-/** A sticker's tooltip: "Dev · on #604 Filter chips", "Dev · working" or "Dev · idle". */
-export function flockTip(name: string, working: boolean, ticket: string | null): string {
-  return `${name} · ${ticket ? `on ${ticket}` : working ? "working" : "idle"}`;
+/** A sticker's tooltip: "Dev · on #604 Filter chips", "Dev · working" or "Dev · idle"; "Dev · Stalled · on #604 …"
+ *  when its red dot says it is on a Stalled Delivery, so the dot has its word. */
+export function flockTip(name: string, working: boolean, ticket: string | null, stalled = false): string {
+  return `${name} · ${stalled ? "Stalled · " : ""}${ticket ? `on ${ticket}` : working ? "working" : "idle"}`;
 }
