@@ -221,10 +221,11 @@ test("invalid, oversized and newer files are refused with a plain message", () =
   assert.deepEqual(cut.notes, ["Its name was cut to 100 characters."]);
   const full = parseAgentFile(JSON.stringify({ ...ok, name: "x".repeat(100) }), 1);
   assert.ok("file" in full && full.notes.length === 0);
-  assert.equal(refused(JSON.stringify({ ...ok, name: "\u200b\u202e " })), "This isn't a Loft agent file.");
-  // Nor is a name of only the characters a name keeps: it would show as nothing.
+  const empty = "This agent's name is empty once its hidden characters are removed: Loft won't import it.";
+  assert.equal(refused(JSON.stringify({ ...ok, name: "\u200b\u202e " })), empty);
+  // Nor does a name of only the characters a name keeps: it would show as nothing.
   for (const name of ["\u00ad", "\u200d", " \u200d", "\ufe0f", "\u200c\u200c", " \u00ad"]) {
-    assert.equal(refused(JSON.stringify({ ...ok, name })), "This isn't a Loft agent file.", JSON.stringify(name));
+    assert.equal(refused(JSON.stringify({ ...ok, name })), empty, JSON.stringify(name));
   }
   assert.ok("file" in parseAgentFile(JSON.stringify({ ...ok, name: "Zoë Ålund-Dev 2" }), 1), "letters with accents pass");
 });
