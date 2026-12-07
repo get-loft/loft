@@ -205,3 +205,28 @@ test("+ Role lists the roles not in the step, dimming one with no one on the tea
   assert.deepEqual(sent[1][2].roles[0], { role: "qa", label: "backend" });
   await unmount();
 });
+
+test("a menu opened near a phone's right edge moves left to stay on screen", async () => {
+  const { menuShift } = await import("../src/lib/tipPosition.ts");
+  assert.equal(menuShift(246, 288, 390), -160, "+ Role in Check at 390px: its right edge lands 16px inside the screen");
+  assert.equal(menuShift(100, 288, 390), -14);
+  assert.equal(menuShift(20, 288, 1280), 0, "fits: stays at its button");
+  assert.equal(menuShift(100, 400, 390), -84, "wider than the screen: its left edge stays 16px inside");
+});
+
+test("an edit after a removal takes its Undo away, so Undo never drops that edit", async () => {
+  api.loftflow = async () => view(DEFAULT);
+  api.projectLabels = async () => ({ repo: "o/loft", labels: ["backend"] });
+  const sent: FlowStep[][] = [];
+  api.setLoftflow = async (_p: string, steps: FlowStep[]) => (sent.push(steps), view(steps));
+  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+
+  await click(button(div, "Remove Security"));
+  assert.ok(button(div, "Undo"), "the removal offers Undo");
+  await click([...div.querySelectorAll("ol > li")][2].querySelector('[aria-haspopup="menu"]')!);
+  await act(async () => {});
+  await click([...div.querySelectorAll('[role="menuitemradio"]')][1]);
+  assert.deepEqual(sent[1][2].roles, [{ role: "qa", label: "backend" }, { role: "designer", label: "ui" }]);
+  assert.equal(button(div, "Undo"), undefined, "the label edit took the Undo away");
+  await unmount();
+});

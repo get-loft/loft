@@ -7,6 +7,12 @@ export interface Box {
   height: number;
 }
 
+/** How far left a menu opened at its anchor's left edge moves so it stays `margin` px inside the viewport's right
+ *  edge, without passing its left one: 0 when it fits. */
+export function menuShift(left: number, width: number, viewport: number, margin = 16): number {
+  return Math.max(Math.min(0, viewport - margin - (left + width)), margin - left);
+}
+
 /**
  * The tooltip's fixed `left`/`top` for a mark at `anchor` (screen coordinates).
  * Centered above the mark `gap` px away, flipped below it when there's no room

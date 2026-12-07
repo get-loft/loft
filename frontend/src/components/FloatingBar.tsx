@@ -24,7 +24,7 @@ export function FloatingBar({ at, accent, role, children }: { at: keyof typeof A
 type ToastAction = { label: string; run: () => void };
 type Toast = { text: string; action?: ToastAction };
 
-const shown = new Set<(t: Toast) => void>();
+const shown = new Set<(t: Toast | null) => void>();
 const TOAST_MS = 2500;
 /** A toast with an action stays longer, so there's time to reach it. */
 const ACTION_MS = 6000;
@@ -33,6 +33,11 @@ const ACTION_MS = 6000;
  *  Needs a <Toaster/> on the page. */
 export function toast(text: string, action?: ToastAction) {
   shown.forEach((f) => f({ text, action }));
+}
+
+/** Hides the toast showing, if any: its action no longer applies. */
+export function clearToast() {
+  shown.forEach((f) => f(null));
 }
 
 export function Toaster() {
