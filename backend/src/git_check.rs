@@ -38,6 +38,8 @@ use crate::sys::Canonical;
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Past this many branches, or this much output from one git call, Check answers "unknown".
 const MAX_BRANCHES: usize = 200;
+/// Past this many refs of any kind besides tags (`refs/changes/*` from Gerrit too), Check answers "unknown".
+const MAX_REFS: usize = 1000;
 /// Past this many distinct branch tips on a remote, Check answers "unknown".
 const MAX_TIPS: usize = 1000;
 /// Past this many git repos in a `scratch/` entry, its check answers "unknown".
@@ -150,6 +152,9 @@ async fn checked(storage: &Path, agent: &str, rel: &str, projects: &[String], qu
         Err(why) => return unknown(why),
     };
     let mut c = check_repo(&ws, storage, &repo, quick).await;
+    if c.state == "safe" && lends(storage, &repo).await {
+        return GitCheck { state: "unsafe", lines: vec![LENDS.into()], ignored: vec![] };
+    }
     if c.state == "safe" && crate::sweep::main_clones(&ws, projects).contains_key(rel) {
         c.lines.push("the agent clones it again on its next ticket".into());
     }
@@ -200,11 +205,24 @@ async fn repos_check(storage: &Path, entry: &Path, name: &str, shown: &str) -> G
         let outside = format!("Can't check: {OUTSIDE}");
         lines.extend(c.lines.into_iter().map(|l| if l == outside { format!("{at}: Can't check: git folder outside {shown}") } else { format!("{at}: {l}") }));
     }
+    if state == "safe" && lends(storage, &entry).await {
+        return GitCheck { state: "unsafe", lines: vec![LENDS.into()], ignored: vec![] };
+    }
     if state == "safe" {
         let n = repos.len();
         lines = vec![format!("{n} git repo{} in it with nothing uncommitted, unpushed or stashed: safe to delete", if n == 1 { "" } else { "s" })];
     }
     GitCheck { state, lines, ignored: vec![] }
+}
+
+const LENDS: &str = "A repo outside it uses its git objects (alternates)";
+
+/// Whether a repo anywhere in agent storage `storage`, outside `folder`, borrows git objects from inside it
+/// (`git clone --shared` or `--reference`): deleting `folder` would leave that repo unreadable. True when it can't
+/// tell.
+async fn lends(storage: &Path, folder: &Path) -> bool {
+    let (Ok(root), Ok(folder)) = (storage.canonical(), folder.canonical()) else { return true };
+    tokio::task::spawn_blocking(move || crate::sweep::borrowed(&crate::sweep::lent(&root), &folder)).await.unwrap_or(true)
 }
 
 /// Whether `dir` is a bare repo (`seed.git`), or a git folder kept apart from its work tree: its own git folder, with
@@ -218,21 +236,26 @@ pub fn is_bare(dir: &Path) -> bool {
 /// of its own included), and each bare repo. Symlinks aren't followed, nor `.git` folders or bare repos, which hold no
 /// repo of their own. None past [`MAX_REPOS`].
 fn repos_in(dir: &Path) -> Option<Vec<PathBuf>> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> bool {
+    repos_under(dir, MAX_REPOS)
+}
+
+/// [`repos_in`], None past `max`.
+pub(crate) fn repos_under(dir: &Path, max: usize) -> Option<Vec<PathBuf>> {
+    fn walk(dir: &Path, max: usize, out: &mut Vec<PathBuf>) -> bool {
         let bare = is_bare(dir);
         if bare || dir.join(".git").symlink_metadata().is_ok() {
             out.push(dir.to_path_buf());
-            if out.len() > MAX_REPOS {
+            if out.len() > max {
                 return false;
             }
         }
         if bare {
             return true;
         }
-        std::fs::read_dir(dir).into_iter().flatten().flatten().all(|e| e.file_name() == ".git" || !e.file_type().is_ok_and(|t| t.is_dir()) || walk(&e.path(), out))
+        std::fs::read_dir(dir).into_iter().flatten().flatten().all(|e| e.file_name() == ".git" || !e.file_type().is_ok_and(|t| t.is_dir()) || walk(&e.path(), max, out))
     }
     let mut out = vec![];
-    walk(dir, &mut out).then_some(out)
+    walk(dir, max, &mut out).then_some(out)
 }
 
 /// The repo's check, its git folders all inside `within` (the workspace, or a `scratch/` entry). A remote anywhere in
@@ -261,7 +284,9 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path, quick: bool) -> 
     if staged.iter().any(|e| e.1.starts_with("160000 ")) {
         return unknown("has submodules: their work isn't checked");
     }
-    let hidden = staged.iter().filter(|e| e.0 == "S" || e.0.bytes().next().is_some_and(|c| c.is_ascii_lowercase())).count();
+    // A skip-worktree file that isn't on disk (outside a sparse checkout's cone) holds nothing the commit doesn't.
+    let on_disk = |e: &str| e.split_once('\t').is_some_and(|(_, f)| repo.join(f).symlink_metadata().is_ok());
+    let hidden = staged.iter().filter(|e| (e.0 == "S" && on_disk(e.1)) || e.0.bytes().next().is_some_and(|c| c.is_ascii_lowercase())).count();
     let changed = status.lines().filter(|l| !l.is_empty()).count();
     if quick {
         let mut lines = vec![];
@@ -979,28 +1004,37 @@ fn has_worktrees(common: &Path) -> bool {
 
 /// The refs the repo's refs files name (loose under `refs/`, and `packed-refs`), sorted, except tags, remote-tracking
 /// refs and the stash, which are checked their own way: branches, and refs like `refs/notes/commits` whose commits
-/// are work too. Symlinks are left out. An error past [`MAX_BRANCHES`], or for a name git could read as more than a
-/// ref (`a..b`, `x~1`) or as an option.
+/// are work too. Symlinks are left out. An error past [`MAX_BRANCHES`] branches or [`MAX_REFS`] refs, for a name git
+/// could read as more than a ref (`a..b`, `x~1`) or as an option, and for a ref file it can't read the name or kind of
+/// (a name that isn't UTF-8).
 fn local_refs(common: &Path, packed: &str) -> Result<Vec<String>, &'static str> {
-    fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
-        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let (Ok(t), Some(name)) = (e.file_type(), e.file_name().to_str().map(str::to_string)) else { continue };
+    fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> bool {
+        std::fs::read_dir(dir).into_iter().flatten().all(|e| {
+            let Ok(e) = e else { return false };
+            let (Ok(t), Some(name)) = (e.file_type(), e.file_name().to_str().map(str::to_string)) else { return false };
             let full = format!("{prefix}{name}");
             if t.is_dir() {
-                walk(&e.path(), &format!("{full}/"), out);
-            } else if t.is_file() {
+                return walk(&e.path(), &format!("{full}/"), out);
+            }
+            if t.is_file() {
                 out.push(full);
             }
-        }
+            true
+        })
     }
     let mut out = vec![];
-    walk(&common.join("refs"), "refs/", &mut out);
+    if !walk(&common.join("refs"), "refs/", &mut out) {
+        return Err("a ref name git wouldn't write");
+    }
     out.extend(packed.lines().filter(|l| !l.starts_with(['#', '^'])).filter_map(|l| l.split_once(' ')).map(|r| r.1.to_string()));
     out.retain(|r| !r.starts_with("refs/tags/") && !r.starts_with("refs/remotes/") && r != "refs/stash");
     out.sort();
     out.dedup();
-    if out.len() > MAX_BRANCHES {
+    if out.iter().filter(|r| r.starts_with("refs/heads/")).count() > MAX_BRANCHES {
         return Err("too many branches");
+    }
+    if out.len() > MAX_REFS {
+        return Err("too many refs");
     }
     let plain = |r: &str| !r.contains(|c: char| c.is_control() || " ~^:?*[\\".contains(c)) && !r.contains("..") && !r.contains("@{") && !r.split('/').any(|p| p.is_empty() || p.starts_with('.'));
     if !out.iter().all(|r| plain(r)) {
@@ -1142,6 +1176,87 @@ mod tests {
         // Its project names the clone's repo (`origin`), so it is the agent's main clone.
         let c = run(&storage, "a", "loft", &["origin".into()]).await;
         assert_eq!(c.lines, ["Clean, all pushed: safe to delete", "the agent clones it again on its next ticket"]);
+    }
+
+    /// A clone or scratch entry another repo borrows objects from (`git clone --shared`) isn't safe, wherever in agent
+    /// storage the borrower is and however deep.
+    #[tokio::test]
+    async fn a_repo_another_repo_borrows_objects_from_is_not_safe() {
+        let (storage, loft) = setup();
+        let base = storage.parent().unwrap();
+        let seed = storage.join("a/scratch/9/seed");
+        sh(&storage.join("a"), &["clone", "-q", base.join("origin.git").to_str().unwrap(), seed.to_str().unwrap()]);
+        // Borrowers deeper than the top of a workspace or a scratch entry.
+        fs::create_dir_all(storage.join("b/projects")).unwrap();
+        sh(&storage.join("b/projects"), &["clone", "-q", "--shared", loft.to_str().unwrap(), "demo"]);
+        fs::create_dir_all(storage.join("b/scratch/341/a")).unwrap();
+        sh(&storage.join("b/scratch/341/a"), &["clone", "-q", "--shared", seed.to_str().unwrap(), "b"]);
+        let lends = GitCheck { state: "unsafe", lines: vec![LENDS.into()], ignored: vec![] };
+        assert_eq!(run(&storage, "a", "loft", &[]).await, lends);
+        assert_eq!(for_sweep(&storage, "a", "loft", &[]).await, lends);
+        assert_eq!(scratch(&storage, "a", "9").await, lends);
+    }
+
+    /// A linked worktree's `.git` file, where its alternates can't be, lends nothing: it doesn't keep every repo.
+    #[tokio::test]
+    async fn a_worktree_at_the_top_of_a_workspace_lends_nothing() {
+        let (storage, loft) = setup();
+        sh(&loft, &["worktree", "add", "-q", "--detach", "../../c/wt"]);
+        let seed = storage.join("a/scratch/9/seed");
+        sh(&storage.join("a"), &["clone", "-q", storage.parent().unwrap().join("origin.git").to_str().unwrap(), seed.to_str().unwrap()]);
+        assert_eq!(scratch(&storage, "a", "9").await.state, "safe");
+    }
+
+    #[tokio::test]
+    async fn an_alternates_file_that_cant_be_read_lends_from_all_of_storage() {
+        let (storage, _) = setup();
+        let odd = storage.join("b/odd");
+        fs::create_dir_all(&odd).unwrap();
+        sh(&odd, &["init", "-q"]);
+        // A folder where the file should be: it can't be read.
+        fs::create_dir_all(odd.join(".git/objects/info/alternates")).unwrap();
+        assert_eq!(run(&storage, "a", "loft", &[]).await.lines, [LENDS]);
+    }
+
+    /// Outside a sparse checkout's cone, files are skip-worktree and not on disk: they hold nothing the commit doesn't.
+    #[tokio::test]
+    async fn skip_worktree_files_not_on_disk_dont_keep_a_clone() {
+        let (storage, loft) = setup();
+        commit(&loft, "b.txt");
+        sh(&loft, &["push", "-q"]);
+        sh(&loft, &["update-index", "--skip-worktree", "b.txt"]);
+        fs::remove_file(loft.join("b.txt")).unwrap();
+        assert_eq!(run(&storage, "a", "loft", &[]).await.state, "safe");
+    }
+
+    /// Refs that aren't branches (Gerrit's `refs/changes/*`) don't count toward the branches' cap, only toward their own.
+    #[tokio::test]
+    async fn many_pushed_custom_refs_dont_make_too_many_branches() {
+        let (storage, loft) = setup();
+        let head = fs::read_to_string(loft.join(".git/refs/heads/main")).unwrap();
+        let changes = loft.join(".git/refs/changes");
+        fs::create_dir_all(&changes).unwrap();
+        for i in 0..=MAX_BRANCHES {
+            fs::write(changes.join(i.to_string()), &head).unwrap();
+        }
+        assert_eq!(run(&storage, "a", "loft", &[]).await.state, "safe");
+        for i in MAX_BRANCHES..=MAX_REFS {
+            fs::write(changes.join(i.to_string()), &head).unwrap();
+        }
+        assert_eq!(run(&storage, "a", "loft", &[]).await, unknown("too many refs"));
+    }
+
+    /// A loose ref whose file name isn't UTF-8 (Linux allows it) can't be named to git: the check can't tell.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_ref_whose_name_isnt_utf8_makes_the_check_unknown() {
+        use std::os::unix::ffi::OsStrExt;
+        let (storage, loft) = setup();
+        commit(&loft, "b.txt");
+        let head = fs::read_to_string(loft.join(".git/refs/heads/main")).unwrap();
+        sh(&loft, &["reset", "-q", "--hard", "HEAD~1"]);
+        fs::write(loft.join(".git/refs/heads").join(std::ffi::OsStr::from_bytes(b"caf\xe9")), head).unwrap();
+        assert_eq!(run(&storage, "a", "loft", &[]).await, unknown("a ref name git wouldn't write"));
     }
 
     #[tokio::test]
