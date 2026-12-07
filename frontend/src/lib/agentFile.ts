@@ -28,7 +28,7 @@ export function agentFile(a: Agent): AgentFile {
     role: a.role ?? "custom",
     prompt: a.prompt,
     personality: a.personality,
-    // As it is: the server only holds haiku, sonnet, opus or fable, which the import takes.
+    // As it is: the import takes every model an agent runs on (MODEL), so none changes silently.
     model: a.model,
     interval_minutes: a.interval_minutes,
     quiet_hours: a.quiet_hours ?? [],
@@ -40,18 +40,20 @@ export function agentFile(a: Agent): AgentFile {
 export const agentFileName = (name: string) => `${name.replace(/[^\p{L}\p{N} ._-]/gu, "").trim() || "agent"}.loft-agent.json`;
 
 const NOT_AN_AGENT = "This isn't a Loft agent file.";
-/** The roles and models a file may name: the server's `planning::is_role`, and the agent settings' models. */
+/** The roles a file may name: the server's `planning::is_role`. */
 const ROLES = ["lead", "dev", "code_reviewer", "qa", "security", "designer", "custom"];
-const MODELS = ["haiku", "sonnet", "opus", "fable"];
+/** The models a file may name: the agent settings' four, each also with its 1M-context `[1m]` variant ("opus[1m]"). */
+const MODEL = /^(haiku|sonnet|opus|fable)(\[1m\])?$/;
 /** Roles that come in as Custom: a Lead takes over its group, and a reviewer's verdict counts on the project's PRs. */
 const CUSTOM_ON_IMPORT: Record<string, string> = { lead: "Lead", code_reviewer: "Code reviewer", qa: "QA", security: "Security" };
 
 /**
  * Characters that can hide text or turn it around: bidi controls, zero-width spaces and joiners other than ZWJ and
- * ZWNJ (which emoji like 👩‍💻 and Persian words need), BOM, tag characters, variation selectors supplement, the line
- * and paragraph separators, blank-looking letters (U+3164, U+2800) and lone surrogates.
+ * ZWNJ (which emoji like 👩‍💻 and Persian words need), BOM, tag characters, the combining grapheme joiner, Mongolian
+ * free variation selectors and vowel separator, variation selectors supplement, the line and paragraph separators,
+ * blank-looking letters (Hangul fillers U+115F, U+1160, U+3164, U+FFA0, and U+2800) and lone surrogates.
  */
-const HIDDEN = "\\u061C\\u200B\\u200E\\u200F\\u2028\\u2029\\u202A-\\u202E\\u2060-\\u2064\\u2066-\\u2069\\u2800\\u3164\\uFEFF\\u{E0000}-\\u{E007F}\\u{E0100}-\\u{E01EF}\\uD800-\\uDFFF";
+const HIDDEN = "\\u034F\\u061C\\u115F\\u1160\\u180B-\\u180F\\u200B\\u200E\\u200F\\u2028\\u2029\\u202A-\\u202E\\u2060-\\u2069\\u2800\\u3164\\uFEFF\\uFFA0\\u{E0000}-\\u{E007F}\\u{E0100}-\\u{E01EF}\\uD800-\\uDFFF";
 const HIDDEN_IN_TEXT = new RegExp(`[${HIDDEN}]|(?![\\t\\n\\r])\\p{Cc}`, "u");
 const HIDDEN_IN_LINE = new RegExp(`[${HIDDEN}\\p{Cc}]`, "u");
 
@@ -105,7 +107,7 @@ export function parseAgentFile(text: string, size: number): { file: AgentFile } 
     if (c) return { error: `This agent's ${field} has a hidden character (${c}), which could hide what it says: Loft won't import it.` };
   }
   if (!ROLES.includes(role)) return { error: `This agent file names a role Loft doesn't have ("${role.slice(0, 40)}").` };
-  if (!MODELS.includes(model)) return { error: `This agent file names a model Loft doesn't run ("${model.slice(0, 40)}"): it takes Haiku, Sonnet, Opus or Fable.` };
+  if (!MODEL.test(model)) return { error: `This agent file names a model Loft doesn't run ("${model.slice(0, 40)}"): it takes Haiku, Sonnet, Opus or Fable, with or without [1m].` };
   return {
     file: {
       loft_agent: version, name: name.trim(), role, prompt, personality, model, interval_minutes: interval,
