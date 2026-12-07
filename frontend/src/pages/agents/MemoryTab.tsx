@@ -21,8 +21,8 @@ const TYPE_INFO: Record<MemoryType, { label: string; hint: string }> = {
 };
 
 const UNTRUSTED = new Set(["web", "email", "github"]);
-/** A memory row's action: a small icon, 44px on a touch screen. */
-const TOUCH = "inline-flex items-center pointer-coarse:size-11 pointer-coarse:justify-center";
+/** A memory row's action: a small icon, in a 44px slot on a phone (width < 48rem, the `hit-44` rule). */
+const ACT = "inline-flex items-center justify-center max-md:size-11";
 
 /** Where a memory came from, in words. */
 function sourceText(m: Memory, agent: Agent): string {
@@ -254,7 +254,9 @@ function MemoryRow({ agent, m }: { agent: Agent; m: Memory }) {
               </div>
             </div>
           )}
-          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 pl-5 font-mono text-[10.5px] text-fg-3">
+          {/* On a phone the 44px actions hang 10px past their line, into the gap above (hence mt-2.5) and the card's padding
+              below, so the card grows by as little as they allow and they cover no other control. */}
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 pl-5 font-mono text-[10.5px] text-fg-3 max-md:mt-2.5">
             <TypeChip type={m.type} />
             {m.scope === "team" && (
               <Tip name={m.own === false && m.by ? `Shared by ${m.by} with ${m.team}` : `Shared with ${m.team}`}>
@@ -265,11 +267,11 @@ function MemoryRow({ agent, m }: { agent: Agent; m: Memory }) {
             <span>#{m.id}</span>
             <span>{relTime(m.updated_at ?? m.created_at)}</span>
             {m.tags && m.tags.split(",").map((t) => <span key={t} className="chip py-0 text-[10px]">{t.trim()}</span>)}
-            <span className={cx("ml-auto flex items-center gap-2 transition group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:gap-0 pointer-coarse:opacity-100", open || act.busy || act.error || forget.busy || forget.error ? "opacity-100" : "opacity-0")}>
+            <span className={cx("ml-auto flex items-center gap-2 transition group-hover:opacity-100 focus-within:opacity-100 max-md:-my-2.5 max-md:gap-0 max-md:opacity-100", open || act.busy || act.error || forget.busy || forget.error ? "opacity-100" : "opacity-0")}>
               <Tip name={m.pinned ? "Unpin" : untrusted ? "Unverified: can't be pinned" : "Pin: always in its prompt"}>
                 <ActionButton
                   variant="bare"
-                  className={cx(TOUCH, "hover:text-fg disabled:opacity-40")}
+                  className={cx(ACT, "hover:text-fg disabled:opacity-40")}
                   icon={m.pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
                   disabled={act.busy || forget.busy || (untrusted && !m.pinned)}
                   onClick={() => act.run(() => api.editMemory(agent.id, m.id, { pinned: !m.pinned }))}
@@ -277,15 +279,15 @@ function MemoryRow({ agent, m }: { agent: Agent; m: Memory }) {
                 />
               </Tip>
               <Tip name="Edit">
-                <button className={cx(TOUCH, "hover:text-fg")} onClick={() => { setEditing(true); setOpen(true); }} aria-label="Edit"><Pencil className="size-3.5" /></button>
+                <button className={cx(ACT, "hover:text-fg")} onClick={() => { setEditing(true); setOpen(true); }} aria-label="Edit"><Pencil className="size-3.5" /></button>
               </Tip>
               <Tip name="History">
-                <button className={cx(TOUCH, "hover:text-fg", showHistory && "text-fg")} onClick={() => { setShowHistory((s) => !s); setOpen(true); }} aria-label="History" aria-expanded={showHistory}><History className="size-3.5" /></button>
+                <button className={cx(ACT, "hover:text-fg", showHistory && "text-fg")} onClick={() => { setShowHistory((s) => !s); setOpen(true); }} aria-label="History" aria-expanded={showHistory}><History className="size-3.5" /></button>
               </Tip>
               <Tip name="Forget (you can bring it back)">
                 <ActionButton
                   variant="bare"
-                  className={cx(TOUCH, "hover:text-bad")}
+                  className={cx(ACT, "hover:text-bad")}
                   icon={<Trash2 className="size-3.5" />}
                   pending={forget.busy}
                   disabled={act.busy}

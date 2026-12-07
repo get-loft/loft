@@ -16,7 +16,7 @@ export function Toggle({ on, onChange, label, hint, help, end, disabled }: { on:
     <div className="flex w-full items-start gap-3">
       {!end && button}
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
+        <div className={cx("flex items-center gap-2", help && hint && "max-md:mb-1.5")}>
           <label id={`${id}-label`} htmlFor={id} className="cursor-pointer text-[13.5px] text-fg">{label}</label>
           {help && <HelpHint label={label}>{help}</HelpHint>}
         </div>

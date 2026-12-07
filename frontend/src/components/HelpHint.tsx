@@ -45,6 +45,7 @@ export function HelpHint({ label, children }: { label: string; children: ReactNo
   return (
     // The popover is outside this span (portalled) but still a React child, so its focusout comes here too.
     <span ref={root} onBlur={(e) => ![root.current, pop.current].some((el) => el?.contains(e.relatedTarget as Node | null)) && setOpen(false)}>
+      {/* On a phone it takes a 32px slot, so its 44px hit area reaches only 6px past it: label rows keep that gap. */}
       <button
         ref={button}
         type="button"
@@ -52,7 +53,7 @@ export function HelpHint({ label, children }: { label: string; children: ReactNo
         aria-expanded={open}
         aria-controls={open ? popover : undefined}
         aria-describedby={open ? popover : undefined}
-        className="hit-44 -m-1.5 rounded-full p-1.5 text-fg-3 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
+        className="hit-44 -m-1.5 max-md:m-[3px] rounded-full p-1.5 text-fg-3 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
         onClick={() => setOpen((o) => !o)}
       >
         <CircleHelp className="size-3.5" />

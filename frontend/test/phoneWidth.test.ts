@@ -18,7 +18,13 @@ before(async () => {
   vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
   ({ api } = await vite.ssrLoadModule("/src/lib/api.ts"));
 });
-after(() => vite.close());
+// Unmounted at the end, so their timers (Active projects' clock, the agent panel's polls) let the run exit.
+const roots: { unmount(): void }[] = [];
+after(async () => {
+  await act(async () => roots.forEach((r) => r.unmount()));
+  await vite.close();
+  dom.window.close();
+});
 
 const LONG = "a-very-long-commit-subject-without-spaces-that-would-push-the-page-sideways-on-a-phone".repeat(2);
 const repo = {
@@ -40,14 +46,18 @@ async function render(path: string, page: string, route = path) {
   const { MemoryRouter, Routes, Route } = await vite.ssrLoadModule("/test/withRouter.ts");
   const { default: Page } = await vite.ssrLoadModule(page);
   const div = document.body.appendChild(document.createElement("div"));
-  await act(async () => createRoot(div).render(h(MemoryRouter, { initialEntries: [path] }, h(Routes, null, h(Route, { path: route, element: h(Page) })))));
+  const root = createRoot(div);
+  roots.push(root);
+  await act(async () => root.render(h(MemoryRouter, { initialEntries: [path] }, h(Routes, null, h(Route, { path: route, element: h(Page) })))));
   await act(async () => new Promise((r) => setTimeout(r, 20)));
   return div;
 }
 async function renderEl(el: ReactNode) {
   const { createRoot } = await import("react-dom/client");
   const div = document.body.appendChild(document.createElement("div"));
-  await act(async () => createRoot(div).render(el));
+  const root = createRoot(div);
+  roots.push(root);
+  await act(async () => root.render(el));
   await act(async () => new Promise((r) => setTimeout(r, 20)));
   return div;
 }
@@ -99,11 +109,69 @@ test("the help (?), the interview's Close and the Autonomy tab's Cancel have 44p
   assert.ok(hit44(autonomy.querySelector('button[aria-label="Cancel"]')));
 });
 
-test("a memory's actions show on a touch screen, not only on hover, each 44px", async () => {
+test("a memory's actions show on a phone, not only on hover, each in a 44px slot, and keep the Memory tab inside the screen", async () => {
   stub({ memories: [{ id: 7, title: "Use pnpm", content: "", tags: "", created_at: new Date().toISOString(), type: "feedback", source: "user", use_count: 0 }], memoryStatus: { embeddings: "ready" }, endedMemories: [] });
   const { MemoryTab } = await vite.ssrLoadModule("/src/pages/agents/MemoryTab.tsx");
   const div = await renderEl(h(MemoryTab, { agent }));
   const actions = ["Pin", "Edit", "History", "Forget"].map((l) => div.querySelector(`button[aria-label="${l}"]`)!);
-  assert.ok(actions.every((b) => b.classList.contains("pointer-coarse:size-11")));
-  assert.ok(actions[0].closest("span.ml-auto")!.classList.contains("pointer-coarse:opacity-100"));
+  assert.ok(actions.every((b) => b.classList.contains("max-md:size-11")));
+  const row = actions[0].closest("span.ml-auto")!;
+  // Visible on a phone, by the same width rule as `hit-44`; the 44px slots hang into the gap and padding, so the card stays compact.
+  assert.ok(row.classList.contains("max-md:opacity-100") && row.classList.contains("max-md:-my-2.5"));
+  assert.ok(row.parentElement!.classList.contains("max-md:mt-2.5"));
+  // Every tooltip opens leftwards from its control (right-0), so the rightmost, Forget's, can't widen the tab.
+  const bubbles = actions.map((b) => b.nextElementSibling!);
+  assert.ok(bubbles.every((t) => t.classList.contains("right-0") && !t.classList.contains("left-0")));
+  assert.equal(div.innerHTML.includes("pointer-coarse"), false);
+});
+
+test("Active projects' rows are subgrids of the list, so on a phone each fact column fits its widest value", async () => {
+  const repos = ["harbor", "a-project-with-a-long-name"].map((name) => ({ ...repo, name, modified: 14 }));
+  stub({ repos, github: {} });
+  await act(async () => (await vite.ssrLoadModule("/src/hooks/lists.ts")).reposList.reload());
+  const { ActiveProjects } = await vite.ssrLoadModule("/src/pages/home/ActiveProjects.tsx");
+  const { MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts");
+  const div = await renderEl(h(MemoryRouter, null, h(ActiveProjects, { deliveries: [] })));
+  const list = div.querySelector('section[aria-label="Active projects"] ul')!;
+  assert.ok(list, "the rows show");
+  assert.ok(list.classList.contains("max-sm:grid-cols-[minmax(0,1fr)_auto_auto_auto]"));
+  const rows = [...list.children];
+  assert.equal(rows.length, 2);
+  for (const li of rows) {
+    for (const el of [li, li.querySelector("a")!]) assert.ok(el.classList.contains("grid-cols-subgrid") && el.classList.contains("col-span-full"));
+  }
+});
+
+test("the Autonomy tab's stats wrap their label and value instead of cutting them off", async () => {
+  stub({ heartbeats: { beats: [] } });
+  const { AutonomyTab } = await vite.ssrLoadModule("/src/pages/agents/AutonomyTab.tsx");
+  const { MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts");
+  const div = await renderEl(h(MemoryRouter, null, h(AutonomyTab, { agent })));
+  const stats = [...div.querySelectorAll("div.font-mono.text-\\[15px\\]")];
+  assert.ok(stats.length > 0, "the stats show");
+  for (const value of stats) {
+    const label = value.nextElementSibling!;
+    assert.ok(!value.classList.contains("truncate") && value.classList.contains("break-words"), value.className);
+    assert.ok(!label.classList.contains("truncate"), label.className);
+  }
+});
+
+test("on a phone the (?) help gets a 32px slot and a Toggle keeps 6px under it, so its hit area covers no input", async () => {
+  const { HelpHint } = await vite.ssrLoadModule("/src/components/HelpHint.tsx");
+  const { Toggle } = await vite.ssrLoadModule("/src/components/Toggle.tsx");
+  const help = await renderEl(h(HelpHint, { label: "Slot" }, "Long text"));
+  assert.ok(help.querySelector('button[aria-label="More about Slot"]')!.classList.contains("max-md:m-[3px]"));
+  const toggle = await renderEl(h(Toggle, { on: false, onChange: () => {}, label: "Sweep", hint: "Daily", help: "Long text" }));
+  assert.ok(toggle.querySelector('button[aria-label="More about Sweep"]')!.closest("div")!.classList.contains("max-md:mb-1.5"));
+});
+
+test("the agent panel's six tabs spread with no gap on a phone, so Files fits at 320px", async () => {
+  stub({});
+  const { Inspector } = await vite.ssrLoadModule("/src/pages/agents/Inspector.tsx");
+  const { MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts");
+  const div = await renderEl(h(MemoryRouter, null, h(Inspector, { agent: { ...agent, avatar: { svg: "<svg></svg>" }, prompt: "", personality: "", model: "opus", effort: "", role: "custom", projects: [] }, groups: [], projects: [], perms: [], onCleared: () => {} })));
+  const files = div.querySelector('button[aria-label="Files"]')!;
+  const row = files.closest("div.border-b")!;
+  assert.equal(row.querySelectorAll("button[aria-label]").length >= 6, true);
+  for (const c of ["max-sm:gap-0", "max-sm:justify-between", "max-sm:px-1.5"]) assert.ok(row.classList.contains(c), c);
 });

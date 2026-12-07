@@ -69,7 +69,8 @@ export function Inspector({ agent, groups, projects, perms, onCleared }: { agent
   ];
   return (
     <div className="flex h-full flex-col">
-      <div className="flex gap-1 border-b border-line px-3 py-2.5">
+      {/* On a phone the tabs spread with no gap, so all six fit at 320px. */}
+      <div className="flex gap-1 border-b border-line px-3 py-2.5 max-sm:justify-between max-sm:gap-0 max-sm:px-1.5">
         {tabs.map((t, i) => (
           // The last tabs' tooltips open leftwards, so they stay inside the panel.
           <Tip key={t.id} name={t.label} left={i < 4}>
