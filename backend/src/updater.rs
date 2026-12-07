@@ -503,7 +503,8 @@ async fn wait_for_idle(state: &AppState) -> bool {
 /// again would walk every workspace and ask GitHub for tickets on each attempt for as long as exec keeps failing.
 /// Then waits for a sweep and for a clean the user started, and answers both locks (RUNNING first, sweep.rs's order),
 /// held until the restart, so neither starts in between and is cut off midway. The status says what it waits for.
-/// Holding them, it waits again for agents: a run may have started during the sweep or while it waited.
+/// Holding them, it checks for agents again: a run may have started during the sweep or while it waited. If one
+/// did, it lets both go, waits for the runs to end and starts over, so the user's clean and the sweeps go on meanwhile.
 async fn before_restart(state: &AppState, retry: bool) -> (tokio::sync::MutexGuard<'static, ()>, tokio::sync::MutexGuard<'static, ()>) {
     until_idle(state).await;
     let since = now_rfc3339();
@@ -512,23 +513,28 @@ async fn before_restart(state: &AppState, retry: bool) -> (tokio::sync::MutexGua
         held(HeldBy::Sweeping);
         crate::sweep::run(state, Some("Sweep before update"), None, false).await;
     }
-    let sweep = match crate::sweep::RUNNING.try_lock() {
-        Ok(g) => g,
-        Err(_) => {
-            held(HeldBy::Sweep);
-            crate::sweep::RUNNING.lock().await
+    loop {
+        let sweep = match crate::sweep::RUNNING.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                held(HeldBy::Sweep);
+                crate::sweep::RUNNING.lock().await
+            }
+        };
+        let clean = match crate::sweep::CLEANING.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                held(HeldBy::Clean);
+                crate::sweep::CLEANING.lock().await
+            }
+        };
+        set(state, |s| s.before_restart = None);
+        if running_agents(state) == 0 {
+            return (sweep, clean);
         }
-    };
-    let clean = match crate::sweep::CLEANING.try_lock() {
-        Ok(g) => g,
-        Err(_) => {
-            held(HeldBy::Clean);
-            crate::sweep::CLEANING.lock().await
-        }
-    };
-    set(state, |s| s.before_restart = None);
-    until_idle(state).await;
-    (sweep, clean)
+        drop((sweep, clean));
+        until_idle(state).await;
+    }
 }
 
 /// Waits until no agent runs.
@@ -1338,6 +1344,28 @@ mod tests {
         restart.await.unwrap();
     }
 
+    /// While the restart waits for a run that started during the sweep, it holds neither lock: the user's clean,
+    /// sweeps and the logs that wait for a clean (`sweep::record`) go on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_restart_waiting_for_a_run_doesnt_hold_up_a_clean() {
+        let _one = RESTARTS.lock().await;
+        let st = crate::tasks::tests::state();
+        let sweeping = crate::sweep::RUNNING.lock().await;
+        let st2 = st.clone();
+        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true).await) });
+        assert!(holds(&st, super::HeldBy::Sweep).await);
+        st.rt.lock().unwrap().running.insert("a".into(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        drop(sweeping);
+        // The restart took both locks and found the run.
+        assert!(holds_nothing(&st).await);
+        let both = tokio::time::timeout(Duration::from_secs(30), async { (crate::sweep::RUNNING.lock().await, crate::sweep::CLEANING.lock().await) }).await;
+        assert!(both.is_ok(), "a clean or sweep waits for the restart while it waits for a run");
+        drop(both);
+        assert!(!restart.is_finished(), "restarted in the middle of a run");
+        st.rt.lock().unwrap().running.remove("a");
+        restart.await.unwrap();
+    }
+
     /// Only the first attempt sweeps: retries after a failed exec restart without walking the workspaces again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_retry_after_a_failed_exec_doesnt_sweep_again() {
@@ -1365,6 +1393,17 @@ mod tests {
     async fn holds(st: &crate::state::AppState, what: super::HeldBy) -> bool {
         for _ in 0..300 {
             if held(st) == Some(what) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// Waits up to 30 s for the status to stop naming what the restart waits for.
+    async fn holds_nothing(st: &crate::state::AppState) -> bool {
+        for _ in 0..300 {
+            if held(st).is_none() {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
