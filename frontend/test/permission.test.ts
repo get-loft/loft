@@ -12,6 +12,11 @@ test("a change to the user's checkout never offers it", () => {
   assert.equal(canAlwaysAllow({ tool_name: "Checkout", rule: "Checkout(/d/loft)" }), false);
 });
 
+test("a probe or watch command never offers it", () => {
+  assert.equal(canAlwaysAllow({ tool_name: "Probe", rule: "" }), false);
+  assert.equal(canAlwaysAllow({ tool_name: "Probe", rule: "Bash(gh *)" }), false);
+});
+
 test("other tools always offer it", () => {
   assert.equal(canAlwaysAllow({ tool_name: "Bash", rule: "Bash(git *)" }), true);
   assert.equal(canAlwaysAllow({ tool_name: "Bash", rule: "" }), true);

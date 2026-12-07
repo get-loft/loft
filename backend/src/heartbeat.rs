@@ -18,6 +18,7 @@
 //! Probes and watches are shell commands an agent writes, so each new one runs only once the user allows that exact
 //! command (`PROBE_TOOL`), always in the agent's workspace, never in the user's checkout. What they print reaches
 //! the agent as untrusted data. What the user turned off stays off: the agent can't remove it to add it again.
+//! Probes and watches saved before Loft asked (`approved` false) don't run until the user allows them the same way.
 //!
 //! Every check lands in the `heartbeats` table, which the Autonomy tab shows.
 use std::time::Duration as StdDuration;
@@ -79,6 +80,9 @@ pub struct Probe {
     /// The user turned it off: it isn't run. Only the user turns it back on.
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// The user allowed its command. One saved before Loft asked has none: it doesn't run until they do.
+    #[serde(default)]
+    pub approved: bool,
     #[serde(default)]
     pub created_at: String,
     /// Its last check; None until it ran once.
@@ -114,6 +118,9 @@ pub struct Wake {
     /// A command to watch meanwhile: the agent wakes early when its output changes.
     #[serde(default)]
     pub watch: Option<String>,
+    /// The user allowed `watch`. One saved before Loft asked has none: it isn't checked until they do.
+    #[serde(default)]
+    pub approved: bool,
     #[serde(default)]
     pub watch_fingerprint: Option<String>,
     #[serde(default)]
@@ -181,6 +188,36 @@ async fn approve(state: &AppState, me: &Agent, command: &str, what: &str) -> Res
     Err(format!("Not added, and the command didn't run: {}", d.message.unwrap_or_else(|| "the user denied it.".into())))
 }
 
+/// Asks the user about each probe and watch of the agent that is on but was saved before Loft asked for every
+/// command, once at a time. Allowed, it runs from then on; denied or unanswered, it's turned off, and turning it back
+/// on asks again.
+fn ask_unapproved(state: &AppState, a: &Agent) {
+    let probes = a.heartbeat.probes.iter().filter(|p| p.enabled && !p.approved).map(|p| (p.id.clone(), p.command.clone(), format!("heartbeat probe \"{}\", at every heartbeat check: {}", p.name, p.why)));
+    let watches = a.wakes.iter().filter(|w| w.enabled && !w.approved).filter_map(|w| Some((w.id.clone(), w.watch.clone()?, format!("watch, every {} until its wake: {}", fmt_minutes(MIN_WAKE), w.reason))));
+    for (id, command, what) in probes.chain(watches).collect::<Vec<_>>() {
+        let key = format!("approve:{id}");
+        if !state.rt.lock().unwrap().probing.insert(key.clone()) {
+            continue;
+        }
+        let (state, a) = (state.clone(), a.clone());
+        tokio::spawn(async move {
+            let allowed = approve(&state, &a, &command, &format!("{what} (set before Loft asked about each command)")).await.is_ok();
+            // Only the command that was shown: one changed meanwhile is asked about again.
+            if let Ok(Some(a)) = state.db.update_agent(&a.id, |a| {
+                for p in a.heartbeat.probes.iter_mut().filter(|p| p.id == id && p.command == command) {
+                    (p.approved, p.enabled) = (allowed, p.enabled && allowed);
+                }
+                for w in a.wakes.iter_mut().filter(|w| w.id == id && w.watch.as_deref() == Some(command.as_str())) {
+                    (w.approved, w.enabled) = (allowed, w.enabled && allowed);
+                }
+            }) {
+                emit_agent(&state, &a);
+            }
+            state.rt.lock().unwrap().probing.remove(&key);
+        });
+    }
+}
+
 /// Runs `command` in `dir`: (fingerprint, output, exit code, error).
 pub async fn run_command(dir: &std::path::Path, command: &str) -> (String, String, Option<i32>, Option<String>) {
     let shell = if cfg!(windows) { "bash" } else { "sh" };
@@ -224,8 +261,9 @@ pub struct Checked {
 /// baseline, not a change.
 pub async fn check_probes(state: &AppState, agent_id: &str) -> Option<Checked> {
     let a = state.db.get_agent(agent_id).ok()??;
+    ask_unapproved(state, &a);
     let dir = probe_dir(state, &a);
-    let runs = futures_join(a.heartbeat.probes.iter().filter(|p| p.enabled).map(|p| (p.clone(), dir.clone()))).await;
+    let runs = futures_join(a.heartbeat.probes.iter().filter(|p| p.enabled && p.approved).map(|p| (p.clone(), dir.clone()))).await;
     let now = Utc::now().to_rfc3339();
     let mut changed = Vec::new();
     let mut failed = Vec::new();
@@ -406,8 +444,9 @@ pub fn tick_wakes(state: &AppState, now: DateTime<Utc>) {
             fire(state, &a, &w, None);
             continue;
         }
+        ask_unapproved(state, &a);
         let every = Duration::minutes(MIN_WAKE);
-        let due_watch = a.wakes.iter().find(|w| w.enabled && w.watch.is_some() && w.watch_checked_at.as_deref().and_then(parse_t).is_none_or(|t| t + every <= now)).cloned();
+        let due_watch = a.wakes.iter().find(|w| w.enabled && w.approved && w.watch.is_some() && w.watch_checked_at.as_deref().and_then(parse_t).is_none_or(|t| t + every <= now)).cloned();
         if let Some(w) = due_watch {
             if !state.rt.lock().unwrap().probing.insert(format!("watch:{}", w.id)) {
                 continue;
@@ -586,7 +625,12 @@ fn describe_wakes(a: &Agent) -> String {
         s += "\nProbes:";
     }
     for p in &a.heartbeat.probes {
-        s += &format!("\n- {} {}: `{}`{}", p.id, p.name, p.command, if p.enabled { "" } else { " (turned off by the user)" });
+        let state = match (p.enabled, p.approved) {
+            (false, _) => " (turned off by the user)",
+            (true, false) => " (waiting for the user to allow its command)",
+            (true, true) => "",
+        };
+        s += &format!("\n- {} {}: `{}`{state}", p.id, p.name, p.command);
     }
     if a.wakes.is_empty() {
         s += "\nNo wakes set.";
@@ -597,7 +641,7 @@ fn describe_wakes(a: &Agent) -> String {
         let off = if w.enabled { "" } else { " (turned off by the user)" };
         s += &format!("\n- {} at {}{off}: {}", w.id, parse_t(&w.at).map(local_hm).unwrap_or_default(), w.reason);
         if let Some(c) = &w.watch {
-            s += &format!(" (watching `{c}`)");
+            s += &format!(" (watching `{c}`{})", if w.enabled && !w.approved { ", waiting for the user to allow it" } else { "" });
         }
     }
     s
@@ -636,7 +680,7 @@ async fn schedule_wake(state: &AppState, me: &Agent, args: &Value) -> Result<Str
         }
         approve(state, me, c, &format!("watch, every {} until its wake: {reason}", fmt_minutes(MIN_WAKE))).await?;
     }
-    let mut w = Wake { id: format!("w{}", &uuid::Uuid::new_v4().simple().to_string()[..6]), at: at.to_rfc3339(), reason, created_at: now.to_rfc3339(), enabled: true, watch: watch.clone(), watch_fingerprint: None, watch_output: None, watch_checked_at: None };
+    let mut w = Wake { id: format!("w{}", &uuid::Uuid::new_v4().simple().to_string()[..6]), at: at.to_rfc3339(), reason, created_at: now.to_rfc3339(), enabled: true, watch: watch.clone(), approved: true, watch_fingerprint: None, watch_output: None, watch_checked_at: None };
     let mut extra = String::new();
     if let Some(c) = &watch {
         // The baseline: what the output is now.
@@ -701,6 +745,7 @@ async fn add_probe(state: &AppState, me: &Agent, args: &Value) -> Result<String,
         command,
         why,
         enabled: true,
+        approved: true,
         created_at: now.clone(),
         last: Some(ProbeRun { fingerprint: fp, output: output.clone(), exit_code: code, checked_at: now.clone(), changed_at: now, error: None }),
     };
@@ -926,6 +971,76 @@ mod tests {
         assert_eq!(a.wakes[0].watch_output.as_deref(), Some(ws.as_str()));
     }
 
+    /// Waits up to 5 s for `f`.
+    async fn until(mut f: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        panic!("timed out");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_probe_or_watch_saved_before_loft_asked_runs_only_once_the_user_allows_its_command() {
+        let st = crate::tasks::tests::state();
+        let a = agent(&st);
+        let ws = agents::workspace(&st, &a.id);
+        // As a develop build saved them before Loft asked about each command: no `approved`.
+        let old_probe = |id: &str, command: &str| -> Probe {
+            serde_json::from_value(json!({ "id": id, "name": id, "command": command, "why": "x", "enabled": true, "created_at": "2026-12-01T00:00:00Z", "last": null })).unwrap()
+        };
+        let old_watch: Wake = serde_json::from_value(json!({ "id": "w1", "at": (Utc::now() + Duration::days(1)).to_rfc3339(), "reason": "CI", "created_at": "2026-12-01T00:00:00Z", "enabled": true, "watch": "touch watched" })).unwrap();
+        st.db.update_agent(&a.id, |x| {
+            x.heartbeat.probes = vec![old_probe("p1", "touch allowed"), old_probe("p2", "touch denied")];
+            x.wakes = vec![old_watch.clone()];
+        })
+        .unwrap();
+        let pending = || st.db.list_permissions(Some(&a.id)).unwrap().into_iter().filter(|p| p.status == "pending").collect::<Vec<_>>();
+
+        // Checks run none of them, and ask about each once, showing its exact command.
+        tick_wakes(&st, Utc::now());
+        assert_eq!(check_probes(&st, &a.id).await.unwrap().checked, 0);
+        tick_wakes(&st, Utc::now());
+        until(|| pending().len() == 3).await;
+        tokio::time::sleep(StdDuration::from_millis(200)).await;
+        let asked = pending();
+        assert_eq!(asked.len(), 3, "asked once each");
+        let mut commands: Vec<&str> = asked.iter().map(|p| p.input["command"].as_str().unwrap()).collect();
+        commands.sort();
+        assert_eq!(commands, ["touch allowed", "touch denied", "touch watched"]);
+        assert!(asked.iter().all(|p| p.tool_name == PROBE_TOOL));
+        for f in ["allowed", "denied", "watched"] {
+            assert!(!ws.join(f).exists(), "{f} ran before the user allowed it");
+        }
+        assert!(mcp_call(&st, &st.db.get_agent(&a.id).unwrap().unwrap(), "list_wakes", &json!({})).await.unwrap().unwrap().contains("waiting for the user to allow"));
+
+        // Allowed, it runs from then on; denied, it's turned off.
+        for p in &asked {
+            let d = if p.input["command"] == "touch denied" { "deny" } else { "allow_once" };
+            agents::decide(&st, &p.id, d, None, None, None).unwrap();
+        }
+        let saved = || st.db.get_agent(&a.id).unwrap().unwrap();
+        until(|| {
+            let a = saved();
+            a.heartbeat.probes[0].approved && !a.heartbeat.probes[1].enabled && a.wakes[0].approved
+        })
+        .await;
+        assert!(!saved().heartbeat.probes[1].approved);
+        assert_eq!(check_probes(&st, &a.id).await.unwrap().checked, 1);
+        assert!(ws.join("allowed").exists() && !ws.join("denied").exists());
+        tick_wakes(&st, Utc::now());
+        until(|| ws.join("watched").exists()).await;
+
+        // The user turns the denied one back on: it's asked about again, not run.
+        let _ = toggle_probe(State(st.clone()), Path((a.id.clone(), "p2".into())), Json(Toggle { enabled: true })).await.unwrap();
+        assert_eq!(check_probes(&st, &a.id).await.unwrap().checked, 1);
+        until(|| pending().iter().any(|p| p.input["command"] == "touch denied")).await;
+        assert!(!ws.join("denied").exists());
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_wake_the_user_turned_off_cant_be_cancelled_and_set_again() {
@@ -978,7 +1093,7 @@ mod tests {
         assert!(p.contains(UNTRUSTED_NOTE), "{p}");
         assert!(p.contains(&format!("Now:\n````untrusted\n{injected}\n````\n")), "the fence in it can't close Loft's: {p}");
 
-        let w = Wake { id: "w1".into(), at: Utc::now().to_rfc3339(), reason: "CI".into(), created_at: String::new(), enabled: true, watch: Some("gh pr checks 1".into()), watch_fingerprint: None, watch_output: Some(injected.into()), watch_checked_at: None };
+        let w = Wake { id: "w1".into(), at: Utc::now().to_rfc3339(), reason: "CI".into(), created_at: String::new(), enabled: true, watch: Some("gh pr checks 1".into()), approved: true, watch_fingerprint: None, watch_output: Some(injected.into()), watch_checked_at: None };
         let p = wake_prompt(&w, Some("pending ``` x"));
         assert!(p.contains(UNTRUSTED_NOTE), "{p}");
         assert!(p.contains("Before:\n````untrusted\npending ``` x\n````\nNow:\n````untrusted\n"), "{p}");
