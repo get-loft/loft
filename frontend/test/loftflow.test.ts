@@ -76,6 +76,8 @@ test("each change reads as one line of the log", () => {
   assert.equal(say(setLabel(DEFAULT, 2, "qa", "backend")), "put QA in Check only on backend tickets");
   assert.equal(say(DEFAULT, setLabel(DEFAULT, 2, "qa", "backend")), "put QA in Check on every ticket");
   assert.equal(changeLine({ at: "", by: "user", before: { steps: DEFAULT }, after: { steps: removeStep(DEFAULT, 3) } }), "You removed the Code Review");
+  const lead = { at: "", by: "lead", note: "Security fails often.", before: { steps: DEFAULT }, after: { steps: removeStep(DEFAULT, 3) } };
+  assert.equal(changeLine(lead), `Lead's proposal, approved by you: "Security fails often."`);
 });
 
 // The card, rendered.

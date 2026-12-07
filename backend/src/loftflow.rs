@@ -160,15 +160,18 @@ fn view(state: &AppState, project: &str) -> Value {
         })
         .collect();
     let edited = state.db.loftflow(project).ok().flatten().is_some();
-    // Every role a step can have, as the user sees it, with the team's agent in it (none: a step skips it).
-    let roles: Vec<Value> = std::iter::once("dev")
+    json!({ "project": project, "flow": flow(state, project), "default": !edited, "log": log, "roles": roles(state, project) })
+}
+
+/// Every role a step can have, as the user sees it, with the team's agent in it (none: a step skips it).
+fn roles(state: &AppState, project: &str) -> Vec<Value> {
+    std::iter::once("dev")
         .chain(crate::project_settings::REVIEWER_ROLES.iter().map(|(k, _)| *k))
         .map(|r| {
             let agent = state.db.agent_with_role(project, r).ok().flatten().map(|a| json!({ "id": a.id, "name": a.name, "avatar": a.avatar }));
             json!({ "role": r, "label": crate::planning::role_label(r), "agent": agent })
         })
-        .collect();
-    json!({ "project": project, "flow": flow(state, project), "default": !edited, "log": log, "roles": roles })
+        .collect()
 }
 
 fn project_of(raw: &str) -> Result<String, crate::api::ApiError> {
@@ -259,12 +262,14 @@ fn propose(state: &AppState, me: &Agent, args: &Value) -> Result<String, String>
 }
 
 /// A proposal as its Needs you item shows it: the flow now and the proposed one, and whether the user changed the flow
-/// after the Lead proposed (then Now is the current flow, not the one the Lead saw).
+/// after the Lead proposed (then Now is the current flow, not the one the Lead saw), the roles as the editor names them,
+/// and the Lead's avatar for its sticker.
 pub(crate) fn proposal_view(state: &AppState, p: &crate::db::LoftFlowProposal) -> Value {
     let now = flow(state, &p.project);
     let seen: Option<LoftFlow> = serde_json::from_str(&p.before).ok();
     let proposed: Value = serde_json::from_str(&p.after).unwrap_or(Value::Null);
-    json!({ "id": p.id, "project": p.project, "now": now, "proposed": proposed, "stale": seen.as_ref() != Some(&now) })
+    let lead = state.db.get_agent(&p.agent_id).ok().flatten().map(|a| a.avatar);
+    json!({ "id": p.id, "project": p.project, "now": now, "proposed": proposed, "stale": seen.as_ref() != Some(&now), "roles": roles(state, &p.project), "lead_avatar": lead })
 }
 
 #[derive(Deserialize)]

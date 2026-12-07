@@ -40,7 +40,7 @@ Feature flag: `needs_you` in `GET /api/info` → `features`.
 | `repo` | string \| null | PR items: the GitHub slug (`acme/shop`), the same as `pr.repo` |
 | `seen` | bool | The user has seen it, on any client (`POST /api/needs-you/seen`). Seen items stay listed, less prominent; a changed item has a new id, so it's unseen again, and an item that leaves the list and comes back (an issue blocked again) is unseen again too |
 | `pr` | object \| null | PR items only: `{repo: "owner/name", project, number, title, url, author, draft: false, checks: "passing"\|"none", checks_green: true, review_requested}` |
-| `loftflow` | object \| null | `loftflow` items only: `{id, project, now: {steps}, proposed: {steps}, stale}`. `now` is the project's LoftFlow as it is now; `stale` is true when the user changed it after the Lead proposed. Steps as `GET /api/projects/loftflow` returns them |
+| `loftflow` | object \| null | `loftflow` items only: `{id, project, now: {steps}, proposed: {steps}, stale, roles, lead_avatar}`. `now` is the project's LoftFlow as it is now; `stale` is true when the user changed it after the Lead proposed. Steps and `roles` as `GET /api/projects/loftflow` returns them |
 
 **All text is plain text.** Never render it as HTML. Anything that looks like a credential (known token
 prefixes, JWTs, `Bearer …`, `password=…`, `token: …`) is replaced with `[redacted]` before it's sent.

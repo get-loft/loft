@@ -9,6 +9,7 @@ import { isTyping } from "../lib/shortcuts";
 import { ActionButton } from "../components/ActionButton";
 import { ErrorLine } from "../components/Callout";
 import { ConfirmDialog } from "../components/Dialog";
+import { LoftFlowProposal } from "../components/LoftFlowProposal";
 import { errorText, useAction } from "../lib/useAction";
 import { answerBody, beingLookedAt, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, idsChanged, itemView, kindTag, shortTitle, unseenIds, urgencyOf, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
 
@@ -268,9 +269,9 @@ export default function NeedsYouPage() {
         )}
         {list && list.items.length > 0 && (
           <ul className="flex flex-col gap-2.5">
-            {list.items.map((i) => (
-              <ItemCard key={i.id} item={i} fresh={fresh.has(i.id)} onDone={load} />
-            ))}
+            {list.items.map((i) =>
+              i.type === "loftflow" && i.loftflow ? <LoftFlowProposal key={i.id} item={i} onDone={load} /> : <ItemCard key={i.id} item={i} fresh={fresh.has(i.id)} onDone={load} />,
+            )}
           </ul>
         )}
       </div>
