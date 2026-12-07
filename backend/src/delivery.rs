@@ -43,69 +43,71 @@ pub async fn track_open_prs(state: AppState) {
 /// The Delivery of spec #spec on `repo`, made when the spec is published, with its branch. A record
 /// already there keeps what it has, and gets the branch if it had none.
 pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, planner: &str, branch: &str) {
-    let d = match state.db.get_delivery(repo, spec) {
-        Ok(Some(mut d)) => {
-            if d.branch.is_empty() {
-                d.branch = branch.into();
+    locked(repo, spec, || {
+        let d = match state.db.get_delivery(repo, spec) {
+            Ok(Some(mut d)) => {
+                if d.branch.is_empty() {
+                    d.branch = branch.into();
+                }
+                if d.project.is_empty() {
+                    (d.project, d.planner) = (project.into(), planner.into());
+                }
+                d
             }
-            if d.project.is_empty() {
-                (d.project, d.planner) = (project.into(), planner.into());
-            }
-            d
+            Ok(None) => Delivery {
+                repo: repo.into(),
+                spec,
+                project: project.into(),
+                planner: planner.into(),
+                branch: branch.into(),
+                pr: None,
+                state: "planned".into(),
+                resume_to: String::new(),
+                stall_reason: String::new(),
+                stall_resets_at: String::new(),
+                stalled_at: String::new(),
+                stalled_on: vec![],
+                stall_ask: None,
+                lead_resumes: vec![],
+                brake: String::new(),
+                auto_resumes: vec![],
+                quiet: false,
+                done_at: String::new(),
+                ready_retry: false,
+                tickets: vec![],
+                current: None,
+                dev: String::new(),
+                final_rounds: 0,
+                final_ci: String::new(),
+                final_ci_since: String::new(),
+                final_ci_fix: String::new(),
+                final_no_ci: String::new(),
+                actions_runs: Default::default(),
+                reviewed_to: String::new(),
+                draft_again: None,
+                billing: None,
+                infra: None,
+                ci_queued_since: String::new(),
+                ci_head: String::new(),
+                ci_head_seen: String::new(),
+                workflows: None,
+                last_notes: String::new(),
+                migrated: false,
+                standalone: false,
+                local: false,
+                spec_id: String::new(),
+                base: String::new(),
+                bases: Default::default(),
+                title: String::new(),
+                design: None,
+                created_at: crate::db::now(),
+            },
+            Err(e) => return tracing::warn!("delivery {repo}#{spec}: {e}"),
+        };
+        if state.db.save_delivery(&d).is_ok() {
+            changed(state, &d);
         }
-        Ok(None) => Delivery {
-            repo: repo.into(),
-            spec,
-            project: project.into(),
-            planner: planner.into(),
-            branch: branch.into(),
-            pr: None,
-            state: "planned".into(),
-            resume_to: String::new(),
-            stall_reason: String::new(),
-            stall_resets_at: String::new(),
-            stalled_at: String::new(),
-            stalled_on: vec![],
-            stall_ask: None,
-            lead_resumes: vec![],
-            brake: String::new(),
-            auto_resumes: vec![],
-            quiet: false,
-            done_at: String::new(),
-            ready_retry: false,
-            tickets: vec![],
-            current: None,
-            dev: String::new(),
-            final_rounds: 0,
-            final_ci: String::new(),
-            final_ci_since: String::new(),
-            final_ci_fix: String::new(),
-            final_no_ci: String::new(),
-            actions_runs: Default::default(),
-            reviewed_to: String::new(),
-            draft_again: None,
-            billing: None,
-            infra: None,
-            ci_queued_since: String::new(),
-            ci_head: String::new(),
-            ci_head_seen: String::new(),
-            workflows: None,
-            last_notes: String::new(),
-            migrated: false,
-            standalone: false,
-            local: false,
-            spec_id: String::new(),
-            base: String::new(),
-            bases: Default::default(),
-            title: String::new(),
-            design: None,
-            created_at: crate::db::now(),
-        },
-        Err(e) => return tracing::warn!("delivery {repo}#{spec}: {e}"),
-    };
-    if state.db.save_delivery(&d).is_ok() {
-        changed(state, &d);
-    }
+    });
 }
 
 /// Tells the clients showing the Delivery that it changed.
@@ -189,31 +191,19 @@ pub fn record_local_standalone(state: &AppState, project: &str, id: &str, title:
 /// Changes the Delivery of spec #spec on `repo`, if it has one, and saves it. An ended one keeps no spec mockups and no
 /// design: also one attached while it ended, and, when it is reopened, one it kept from a build before this rule.
 pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Delivery)) -> Option<Delivery> {
-    // Held from the read to the save: two changes at once (an end and a design attached) both stay.
-    let key = (repo.to_string(), spec);
-    let lock = UPDATING.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default().clone();
-    let saved = {
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        (|| {
-            let mut d = state.db.get_delivery(repo, spec).ok()??;
-            let ended = |d: &Delivery| matches!(d.state.as_str(), "settled" | "merged");
-            let was = ended(&d);
-            f(&mut d);
-            // The spec has ended (or had, before a reopen): its mockups are gone or go, and so does the design that names them.
-            let now = ended(&d);
-            if was || now {
-                d.design = None;
-            }
-            state.db.save_delivery(&d).ok()?;
-            Some((d, now))
-        })()
-    };
-    // Its lock goes once no other update holds it (only the map and this one do): one waiting keeps it.
-    let mut locks = UPDATING.lock().unwrap_or_else(|e| e.into_inner());
-    if std::sync::Arc::strong_count(&lock) == 2 {
-        locks.remove(&key);
-    }
-    drop(locks);
+    let saved = locked(repo, spec, || {
+        let mut d = state.db.get_delivery(repo, spec).ok()??;
+        let ended = |d: &Delivery| matches!(d.state.as_str(), "settled" | "merged");
+        let was = ended(&d);
+        f(&mut d);
+        // The spec has ended (or had, before a reopen): its mockups are gone or go, and so does the design that names them.
+        let now = ended(&d);
+        if was || now {
+            d.design = None;
+        }
+        state.db.save_delivery(&d).ok()?;
+        Some((d, now))
+    });
     let (d, now) = saved?;
     if now {
         crate::design::forget_mockups(state, &d);
@@ -222,7 +212,24 @@ pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Deliv
     Some(d)
 }
 
-/// [`update`]'s lock of each Delivery, by repo and spec: without it the later of two saves writes back what it read
+/// Runs `body` (a read of the Delivery of spec #spec on `repo`, a change and its save) holding that Delivery's lock, so
+/// two changes at once (an end and a design attached) both stay.
+fn locked<T>(repo: &str, spec: i64, body: impl FnOnce() -> T) -> T {
+    let key = (repo.to_string(), spec);
+    let lock = UPDATING.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default().clone();
+    let done = {
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        body()
+    };
+    // Its lock goes once nothing else holds it (only the map and this call do): one waiting keeps it.
+    let mut locks = UPDATING.lock().unwrap_or_else(|e| e.into_inner());
+    if std::sync::Arc::strong_count(&lock) == 2 {
+        locks.remove(&key);
+    }
+    done
+}
+
+/// The lock of each Delivery that [`locked`] holds, by repo and spec: without it the later of two saves writes back what it read
 /// before the other saved, and the other's change is lost. A lock is taken out of it, and an update takes its own, only
 /// with the map held, so one nothing else holds can go.
 type Locks = std::collections::HashMap<(String, i64), std::sync::Arc<std::sync::Mutex<()>>>;
@@ -5568,6 +5575,28 @@ mod tests {
         });
         let d = st.db.get_delivery(repo, 40).unwrap().unwrap();
         assert_eq!((d.state.as_str(), d.design), ("settled", None));
+    }
+
+    /// A spec published again (it gets its branch) while a design is attached: the attach reads the Delivery first and
+    /// saves it last. Both stay.
+    #[test]
+    fn a_spec_published_again_and_a_design_at_once_both_stay() {
+        let st = crate::tasks::tests::state();
+        let repo = "octo/branch-and-design";
+        record_spec(&st, repo, 40, "branch-and-design", "planner", "");
+        let design = crate::db::Design { dir: "/nowhere".into(), mockups: vec![], tickets: vec![], by: "designer".into(), attached_at: crate::db::now(), grill: None, before: vec![], branch_made: false };
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                update(&st, repo, 40, |d| {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    d.design = Some(design);
+                })
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            record_spec(&st, repo, 40, "branch-and-design", "planner", "spec/40-x");
+        });
+        let d = st.db.get_delivery(repo, 40).unwrap().unwrap();
+        assert_eq!((d.branch.as_str(), d.design.is_some()), ("spec/40-x", true));
     }
 
     /// Each update's lock goes when it ends: Deliveries that come and end leave nothing behind in UPDATING.
