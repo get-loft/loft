@@ -47,8 +47,11 @@ pub(super) struct Dirs {
     /// A `cd` went to a folder with no literal start (`cd $X`, `cd "$(…)"`) from this one: a change after it may be in
     /// any checkout, and asks from there, naming that `cd`.
     pub(super) blind: Option<Blind>,
-    /// The `blind` and `maybe` a `cd` to an absolute path cleared, which a `cd -` right back brings back.
+    /// The `blind` and `maybe` a `cd` to an absolute path cleared, which a `cd -` right back brings back. A later move
+    /// that surely runs drops it; one that may not keeps it.
     pub(super) cleared: Option<(Option<Blind>, Vec<PathBuf>)>,
+    /// The text being followed may not run (`false && eval 'cd x'`): a move in it may leave the shell where it was.
+    pub(super) unsure: bool,
 }
 
 /// The folder a `cd` the guard can't place left, and that `cd`.
@@ -79,7 +82,6 @@ impl Dirs {
     pub(super) fn cd(&mut self, to: Option<PathBuf>) {
         if let Some(from) = std::mem::replace(&mut self.cwd, to) {
             self.old = Some(from);
-            self.cleared = None;
         }
     }
 
@@ -255,7 +257,10 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         // or stdin may end anywhere.
         if matches!(name.as_str(), "source" | ".") {
             let body = shell_script(cmds, i, &["-s".to_string()]).unwrap_or_default();
+            let unsure = dirs.unsure || cmd.maybe || piped(cmds, cmd);
+            let was = std::mem::replace(&mut dirs.unsure, unsure);
             changes(&body, dirs, depth + 1, out);
+            dirs.unsure = was;
             let file = args.iter().find(|a| !a.starts_with('-') || a.len() == 1);
             if file.is_none_or(|f| f == "-" || expands(f) || f.contains("/dev/")) {
                 dirs.lose();
@@ -277,11 +282,16 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         // Another program's `cd` or `eval` (`env cd x`, `/x/eval`) runs nothing in this shell: it doesn't move it.
         let builtin = shell_builtin(&all[..all.len() - words.len()], &cmd.quoted, &words[0]);
         let moved = dirs.moved;
+        // A move here may leave the shell where it was: it may not run (`false && cd x`, `cd x &`, a function's body,
+        // `false && eval 'cd x'`), or bash runs it in a subshell (`cd x | cat`).
+        let unsure = cmd.maybe || dirs.unsure || piped(cmds, cmd);
+        let mut cleared = None;
         if builtin && matches!(name, "cd" | "chdir" | "pushd" | "popd") {
             dirs.moved = true;
-            // A move that may not run (`false && cd x`, `cd x &`) may leave the shell where it was.
-            if cmd.maybe {
+            cleared = dirs.cleared.take();
+            if unsure {
                 dirs.maybe.extend(dirs.cwd.clone());
+                dirs.cleared = cleared.clone();
             }
         }
         let folders = match name {
@@ -292,14 +302,15 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 let two_words = args.iter().filter(|a| !a.starts_with('-') && *a != "}").count() >= 2;
                 match i.map(|i| (args[i].as_str(), live[i])) {
                     None => dirs.cd(dirs::home_dir()),
-                    Some(("-" | "~-" | "$OLDPWD" | "${OLDPWD}", _)) => match dirs.cleared.take() {
+                    Some(("-" | "~-" | "$OLDPWD" | "${OLDPWD}", _)) => match cleared {
                         // Back to a folder the guard couldn't place: it still can't.
                         Some((blind @ Some(_), maybe)) => {
-                            (dirs.blind, dirs.maybe) = (blind, maybe);
+                            dirs.blind = blind;
+                            dirs.maybe.extend(maybe);
                             dirs.lose();
                         }
                         Some((None, maybe)) => {
-                            dirs.maybe = maybe;
+                            dirs.maybe.extend(maybe);
                             dirs.cd(dirs.old.clone());
                         }
                         None => dirs.cd(dirs.old.clone().or(dirs.start.clone())),
@@ -311,7 +322,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                     Some((d, _)) => {
                         dirs.cd(if physical { dirs.at(d) } else { dirs.at_text(d) });
                         // A `cd` that surely runs to an absolute path (`cd $X; cd /x`): the shell is there, wherever it was.
-                        if !cmd.maybe && !two_words && (d.starts_with('/') || d == "~" || d.starts_with("~/")) && dirs.cwd.is_some() {
+                        if !unsure && !two_words && (d.starts_with('/') || d == "~" || d.starts_with("~/")) && dirs.cwd.is_some() {
                             dirs.cleared = Some((dirs.blind.take(), std::mem::take(&mut dirs.maybe)));
                         }
                     }
@@ -371,7 +382,9 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             }
             "eval" => {
                 if builtin {
+                    let was = std::mem::replace(&mut dirs.unsure, unsure);
                     changes(&args.join(" "), dirs, depth + 1, out);
+                    dirs.unsure = was;
                 } else {
                     changes(&args.join(" "), &mut dirs.clone(), depth + 1, out);
                 }
@@ -396,6 +409,12 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         out.extend(folders.into_iter().map(|folder| Change { folder, command: words.join(" ") }));
     }
     blind(since, out);
+}
+
+/// Whether `cmd` is in a pipeline of more than one command, at any level (`{ cd x; } | cat`): bash runs each in a
+/// subshell, zsh all but the last.
+pub(super) fn piped(cmds: &[Cmd], cmd: &Cmd) -> bool {
+    cmd.pipes.iter().any(|&(pipe, place)| place > 0 || cmds.iter().any(|c| c.pipes.contains(&(pipe, 1))))
 }
 
 /// The texts `$( … )` and `` ` … ` `` in `s` run (a here-document body), each as written between its brackets. What

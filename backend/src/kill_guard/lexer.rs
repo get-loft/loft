@@ -220,8 +220,8 @@ pub(super) struct Cmd {
     pub(super) scope: Vec<usize>,
     /// `NAME()` follows it: it is a function's name.
     pub(super) defines: bool,
-    /// It may not run, or runs in the background: it comes after `&&` or `||`, before `&`, or in an `if`, a loop or a
-    /// `case`. A `cd` there may leave the shell where it was.
+    /// It may not run, or runs in the background: it comes after `&&` or `||`, before `&`, or in an `if`, a loop, a
+    /// `case` or a function's body. A `cd` there may leave the shell where it was.
     pub(super) maybe: bool,
 }
 
@@ -243,7 +243,7 @@ pub(super) struct Frame {
     pub(super) pattern: Option<bool>,
     /// `end` closes it (zsh `foreach`).
     pub(super) foreach: bool,
-    /// Its commands may not run: an `if`, a loop or a `case`, not a `{` group.
+    /// Its commands may not run: an `if`, a loop, a `case`, or a `{` group that may not (after `&&`, a function's body).
     pub(super) maybe: bool,
 }
 
@@ -296,7 +296,7 @@ pub(super) struct Level {
     pub(super) case_pending: bool,
     /// The command the last `(` ended: `()` right after it makes it a function's name.
     pub(super) paren_cmd: Option<usize>,
-    /// A `&&` or `||` came before the next command: it may not run.
+    /// A `&&` or `||`, or a function's `()`, came before the next command: it may not run.
     pub(super) chained: bool,
 }
 
@@ -353,8 +353,13 @@ impl Level {
         let first = keyword && command_position(&p.cmds[id].words, &p.cmds[id].quoted);
         if first {
             match word.as_str() {
-                // The command the `{` begins (`{ cd x; }`) is in the group.
-                "{" => self.frames.push(Frame::default()),
+                // The command the `{` begins (`{ cd x; }`) is in the group. A group after `&&` or `||`, or a function's
+                // body (`function f { cd x; }`), may not run.
+                "{" => {
+                    let cmd = &mut p.cmds[id];
+                    cmd.maybe |= cmd.words.iter().zip(&cmd.quoted).any(|(w, q)| w == "function" && !q);
+                    self.frames.push(Frame { maybe: cmd.maybe, ..Default::default() });
+                }
                 "while" | "until" | "if" | "for" | "select" | "repeat" => self.frames.push(Frame { maybe: true, ..Default::default() }),
                 "foreach" => self.frames.push(Frame { foreach: true, maybe: true, ..Default::default() }),
                 "case" => self.case_pending = true,
@@ -633,6 +638,8 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                     && let Some(id) = l.paren_cmd.take()
                 {
                     p.cmds[id].defines = true;
+                    // Its body runs only when the function is called.
+                    l.chained = true;
                 }
                 if l.frames.len() > 1 {
                     l.frames.pop();
