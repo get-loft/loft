@@ -230,3 +230,39 @@ test("an edit after a removal takes its Undo away, so Undo never drops that edit
   assert.equal(button(div, "Undo"), undefined, "the label edit took the Undo away");
   await unmount();
 });
+
+test("an edit made while a save runs shows at once and saves right after it, never dropped", async () => {
+  api.loftflow = async () => view(DEFAULT);
+  const sent: FlowStep[][] = [];
+  const answers: ReturnType<typeof later<LoftFlowView>>[] = [];
+  api.setLoftflow = (_p: string, steps: FlowStep[]) => {
+    sent.push(steps);
+    const a = later<LoftFlowView>();
+    answers.push(a);
+    return a.promise;
+  };
+  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+  const check = () => div.querySelectorAll("ol > li")[2].textContent!;
+
+  // Design on, then × on QA while that save is still out.
+  await click(div.querySelector('[role="switch"]')!);
+  await click(button(div, "Remove QA"));
+  assert.equal(sent.length, 1, "one save at a time");
+  assert.doesNotMatch(check(), /QA/, "the second edit shows at once");
+  await act(async () => answers[0].resolve(view(sent[0])));
+  assert.doesNotMatch(check(), /QA/, "the first answer doesn't put QA back");
+  assert.equal(sent.length, 2, "the waiting edit saves next");
+  assert.equal(sent[1][0].on, true, "with the first edit in it");
+  assert.deepEqual(sent[1][2].roles.map((r) => r.role), ["security", "designer"]);
+  await act(async () => answers[1].resolve(view(sent[1])));
+  assert.match(button(div, "Undo")?.textContent ?? "", /Undo/, "the removal's Undo shows once it saved");
+
+  // A failed save takes the edit waiting on it with it, and says so.
+  await click(button(div, "Remove Security"));
+  await click(div.querySelector('[role="switch"]')!);
+  await act(async () => answers[2].reject(new Error("the server didn't answer")));
+  assert.equal(sent.length, 3, "the waiting edit isn't sent");
+  assert.equal(div.querySelector('[role="switch"]')!.getAttribute("aria-checked"), "true", "Design is back on");
+  assert.match(check(), /Security.*Couldn't save: the server didn't answer\. Your change was undone\./);
+  await unmount();
+});

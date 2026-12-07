@@ -37,30 +37,52 @@ export function LoftFlowCard({ project }: { project: string }) {
   }, [project]);
   useEffect(load, [load]);
 
-  /** Shows `next` and saves it; `prev` is what a failure or Undo puts back (what's shown, unless a drag changed it). */
+  // An edit made while a save runs: it shows at once and saves right after (the latest one holds every edit before it).
+  type Edit = { next: FlowStep[]; at: number | null; undo?: string; prev: FlowStep[] };
+  const waiting = useRef<Edit | null>(null);
+
+  const send = useCallback(
+    (e: Edit) => {
+      saving.current = true;
+      api
+        .setLoftflow(project, e.next)
+        .then((v) => {
+          setView(v);
+          // A later edit is still to save: keep showing it.
+          if (waiting.current) return;
+          setSteps(v.flow.steps);
+          if (e.undo) toast(e.undo, { label: "Undo", run: () => saveRef.current(e.prev, null) });
+        })
+        .catch((err) => {
+          // Put back what was saved last: the edits waiting on this one go too.
+          setSteps(e.prev);
+          setFail({ at: e.at, why: errorText(err) });
+          waiting.current = null;
+        })
+        .finally(() => {
+          saving.current = false;
+          const w = waiting.current;
+          waiting.current = null;
+          if (w) send(w);
+        });
+    },
+    [project],
+  );
+
+  /** Shows `next` and saves it, after the save running if there is one; `prev` is what a failure or Undo puts back
+   *  (what's shown, unless a drag changed it). */
   const save = useCallback(
     (next: FlowStep[], at: number | null, undo?: string, prev = shown.current): boolean => {
-      if (saving.current) return false;
-      saving.current = true;
       // An Undo still showing would put back the flow from before this edit too, so it goes.
       clearToast();
       setSteps(next);
+      shown.current = next;
       setFail(null);
-      api
-        .setLoftflow(project, next)
-        .then((v) => {
-          setView(v);
-          setSteps(v.flow.steps);
-          if (undo) toast(undo, { label: "Undo", run: () => saveRef.current(prev, null) });
-        })
-        .catch((e) => {
-          setSteps(prev);
-          setFail({ at, why: errorText(e) });
-        })
-        .finally(() => (saving.current = false));
+      if (saving.current) waiting.current = { next, at, undo, prev };
+      else send({ next, at, undo, prev });
       return true;
     },
-    [project],
+    [send],
   );
   const saveRef = useRef(save);
   saveRef.current = save;
