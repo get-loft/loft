@@ -10909,9 +10909,11 @@ pub(crate) mod tests {
         let w = woken(&st, &dev);
         assert!(w.len() == 1 && w[0].contains("build ticket #41") && w[0].contains(&line), "{w:?}");
 
-        // The ticket ends: its mockups go, as a spec's do.
+        // The ticket ends: its mockups go, as a spec's do, and the design that names them.
+        assert!(st.db.get_delivery(slug, 41).unwrap().unwrap().design.is_some());
         crate::delivery::update(&st, slug, 41, |d| d.state = "settled".into()).unwrap();
         assert!(!dir.exists());
+        assert_eq!(st.db.get_delivery(slug, 41).unwrap().unwrap().design, None);
     }
 
     #[tokio::test]

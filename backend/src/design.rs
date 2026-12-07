@@ -217,32 +217,10 @@ fn names(given: &Value, t: &GrillTicket, target: &Target) -> bool {
 /// fenced code block, where specs and tickets quote `## UI` or `## Branch`; and the fence left open, if any: its
 /// character and length.
 fn headings(text: &str) -> (Vec<(&str, bool)>, Option<(char, usize)>) {
-    let mut fence: Option<(char, usize)> = None;
-    let mut out = vec![];
-    for line in text.lines() {
-        let indent = line.len() - line.trim_start_matches(' ').len();
-        let t = (indent <= 3).then(|| &line[indent..]);
-        // A run of three or more ` or ~, and what follows it; a backtick fence's info string has no backtick.
-        let marker = t.and_then(|t| {
-            let c = t.chars().next().filter(|c| "`~".contains(*c))?;
-            let n = t.chars().take_while(|&x| x == c).count();
-            (n >= 3 && !(c == '`' && t[n..].contains('`'))).then(|| (c, n, &t[n..]))
-        });
-        let heading = match (fence, marker) {
-            (None, Some((c, n, _))) => {
-                fence = Some((c, n));
-                false
-            }
-            (Some((c, n)), Some((c2, n2, rest))) if c2 == c && n2 >= n && rest.trim().is_empty() => {
-                fence = None;
-                false
-            }
-            (Some(_), _) => false,
-            (None, None) => t.is_some_and(|t| t.starts_with("## ")),
-        };
-        out.push((line, heading));
-    }
-    (out, fence)
+    use crate::design_md::{Fenced, Fences};
+    let mut fences = Fences::default();
+    let out = text.lines().map(|line| (line, matches!(fences.line(line), Fenced::Text(Some(t)) if t.starts_with("## ")))).collect();
+    (out, fences.open)
 }
 
 /// The UI section the agent wrote, without a `## UI` heading of its own. Refused when empty, when it has a `##`

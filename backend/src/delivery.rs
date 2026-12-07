@@ -186,15 +186,20 @@ pub fn record_local_standalone(state: &AppState, project: &str, id: &str, title:
     });
 }
 
-/// Changes the Delivery of spec #spec on `repo`, if it has one, and saves it. One that ends this way loses its spec mockups.
+/// Changes the Delivery of spec #spec on `repo`, if it has one, and saves it. One that ends this way loses its spec mockups
+/// and its design.
 pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Delivery)) -> Option<Delivery> {
     let mut d = state.db.get_delivery(repo, spec).ok()??;
     let ended = |d: &Delivery| matches!(d.state.as_str(), "settled" | "merged");
     let was = ended(&d);
     f(&mut d);
+    // The spec has ended: its mockups go, and the design that names them.
+    let ends = !was && ended(&d);
+    if ends {
+        d.design = None;
+    }
     state.db.save_delivery(&d).ok()?;
-    // The spec has ended: its mockups go.
-    if !was && ended(&d) {
+    if ends {
         crate::design::forget_mockups(state, &d);
     }
     changed(state, &d);

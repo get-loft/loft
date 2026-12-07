@@ -36,6 +36,7 @@ pub fn given(state: &AppState, agent_id: &str, v: &str) -> Result<String, String
     let bytes = crate::uploads::read_file(state, agent_id, v, MAX_BYTES as u64).map_err(|e| match e {
         ReadError::Missing => format!("there's no file at {} (give the file's content, or its path)", v.trim()),
         ReadError::TooBig(len) => format!("it's {len} bytes, over the {MAX_BYTES} Loft takes"),
+        ReadError::Outside => format!("{} isn't in your workspace: Loft reads files only there (or give the file's content)", v.trim()),
         ReadError::Io(e) => format!("can't read {}: {e}", v.trim()),
     })?;
     String::from_utf8(bytes).map_err(|_| format!("{} isn't UTF-8 text", v.trim()))
@@ -58,41 +59,33 @@ pub fn check(text: &str) -> Result<(), String> {
     tree.read(lines[1..close].iter().enumerate().map(|(i, l)| (i + 2, *l)))?;
 
     // The body: its `##` sections and its ```yaml blocks, outside other code blocks.
-    let mut fence: Option<(char, usize, bool)> = None;
+    let mut fences = Fences::default();
+    let mut yaml = false;
     let mut block: Vec<(usize, &str)> = vec![];
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut known: Vec<Option<usize>> = vec![None; SECTIONS.len()];
     let mut last: Option<(usize, usize, &str)> = None;
     for (i, line) in lines.iter().enumerate().skip(close + 1) {
         let n = i + 1;
-        let indent = line.len() - line.trim_start_matches(' ').len();
-        let t = (indent <= 3).then(|| &line[indent..]);
-        let marker = t.and_then(|t| {
-            let c = t.chars().next().filter(|c| "`~".contains(*c))?;
-            let k = t.chars().take_while(|&x| x == c).count();
-            (k >= 3 && !(c == '`' && t[k..].contains('`'))).then(|| (c, k, t[k..].trim()))
-        });
-        match (fence, marker) {
-            (None, Some((c, k, info))) => {
-                let yaml = matches!(info.split_whitespace().next().map(|w| w.to_ascii_lowercase()).as_deref(), Some("yaml" | "yml"));
-                fence = Some((c, k, yaml));
+        let t = match fences.line(line) {
+            Fenced::Opens(info) => {
+                yaml = matches!(info.split_whitespace().next().map(|w| w.to_ascii_lowercase()).as_deref(), Some("yaml" | "yml"));
                 continue;
             }
-            (Some((c, k, yaml)), Some((c2, k2, rest))) if c2 == c && k2 >= k && rest.is_empty() => {
+            Fenced::Closes => {
                 if yaml {
                     tree.read(block.drain(..))?;
                 }
-                fence = None;
                 continue;
             }
-            (Some((_, _, yaml)), _) => {
+            Fenced::Code => {
                 if yaml {
                     block.push((n, line));
                 }
                 continue;
             }
-            (None, None) => {}
-        }
+            Fenced::Text(t) => t,
+        };
         let Some(name) = t.and_then(|t| t.strip_prefix("## ")) else { continue };
         let name = name.trim().trim_end_matches('#').trim();
         let key = name.to_lowercase().replace(['’', '‘'], "'");
@@ -109,7 +102,7 @@ pub fn check(text: &str) -> Result<(), String> {
         }
         last = Some((at, n, name));
     }
-    if let Some((_, _, true)) = fence {
+    if fences.open.is_some() && yaml {
         tree.read(block.drain(..))?;
     }
 
@@ -150,15 +143,20 @@ impl Tree {
         let mut stack: Vec<Open> = vec![];
         // Lines indented past this belong to the value above them: a sequence item, a block scalar, a continued value.
         let mut past: Option<usize> = None;
-        // A flow collection that goes on over the lines below its key: its text so far, the key's path and line.
-        let mut open_flow: Option<(String, String, usize)> = None;
+        // A flow collection that goes on over the lines below its key: its text so far, the key's path and line, and
+        // its brackets so far (counted as each line comes, so a long one is read in linear time).
+        let mut open_flow: Option<(String, String, usize, Brackets)> = None;
         for (n, line) in lines {
-            if let Some((text, ..)) = open_flow.as_mut() {
+            if let Some((text, _, _, brackets)) = open_flow.as_mut() {
+                let more = strip_comment(line.trim());
                 text.push(' ');
-                text.push_str(strip_comment(line.trim()));
-                if closed(text) {
-                    let (text, path, at) = open_flow.take().unwrap_or_default();
-                    self.flow_value(&text, &path, at)?;
+                text.push_str(more);
+                brackets.feed(" ");
+                brackets.feed(more);
+                if brackets.closed() {
+                    if let Some((text, path, at, _)) = open_flow.take() {
+                        self.flow_value(&text, &path, at)?;
+                    }
                 }
                 continue;
             }
@@ -212,17 +210,19 @@ impl Tree {
             if value.starts_with('|') || value.starts_with('>') {
                 past = Some(indent);
             } else if value.starts_with(['{', '[']) {
-                if closed(value) {
+                let mut brackets = Brackets::new();
+                brackets.feed(value);
+                if brackets.closed() {
                     self.flow_value(value, &path, n)?;
                 } else {
-                    open_flow = Some((value.to_string(), path.clone(), n));
+                    open_flow = Some((value.to_string(), path.clone(), n, brackets));
                 }
             } else {
                 self.refs_in(value, n, path.split('.').next() == Some("components"));
             }
             stack.push(Open { indent, path, map: value.is_empty(), child: None });
         }
-        if let Some((text, path, at)) = open_flow {
+        if let Some((text, path, at, _)) = open_flow {
             return Err(format!("line {at}: the `{}` that opens the value of `{path}` never closes", &text[..1]));
         }
         Ok(())
@@ -244,7 +244,7 @@ impl Tree {
 
     /// Reads the flow collection that is the whole value of the key at `path` (line `n`).
     fn flow_value(&mut self, text: &str, path: &str, n: usize) -> Result<(), String> {
-        let rest = self.flow(text, Some(path), n, path.split('.').next() == Some("components"))?;
+        let rest = self.flow(text, Some(path), n, path.split('.').next() == Some("components"), 1)?;
         match strip_comment(rest).trim() {
             "" => Ok(()),
             extra => Err(format!("line {n}: `{extra}` follows the end of the value of `{path}`")),
@@ -253,8 +253,12 @@ impl Tree {
 
     /// Reads the flow collection (`{a: 1, b: {c: 2}}` or `[x, y]`) that opens `s`: the keys of its mappings under
     /// `path` (none inside a sequence, which a reference can't reach into) and the references in its values. Returns
-    /// what follows its closing bracket.
-    fn flow<'a>(&mut self, s: &'a str, path: Option<&str>, n: usize, components: bool) -> Result<&'a str, String> {
+    /// what follows its closing bracket. `depth` is how many collections it is in, itself included: past
+    /// `MAX_NESTING` it's refused.
+    fn flow<'a>(&mut self, s: &'a str, path: Option<&str>, n: usize, components: bool, depth: usize) -> Result<&'a str, String> {
+        if depth > MAX_NESTING {
+            return Err(format!("line {n}: the value nests more than {MAX_NESTING} brackets deep"));
+        }
         let close = if s.starts_with('{') { '}' } else { ']' };
         let invalid = |rest: &str| format!("line {n}: `{}` isn't valid YAML at `{}`", s.trim(), rest.trim());
         let mut rest = &s[1..];
@@ -268,7 +272,7 @@ impl Tree {
                 continue;
             }
             let key = if rest.starts_with(['{', '[']) {
-                rest = self.flow(rest, None, n, components)?;
+                rest = self.flow(rest, None, n, components, depth + 1)?;
                 None
             } else {
                 let (k, r) = flow_scalar(rest).ok_or_else(|| invalid(rest))?;
@@ -294,7 +298,7 @@ impl Tree {
             }
             rest = r.trim_start();
             if rest.starts_with(['{', '[']) {
-                rest = self.flow(rest, child.as_deref(), n, components)?;
+                rest = self.flow(rest, child.as_deref(), n, components, depth + 1)?;
             } else {
                 let (v, r) = flow_scalar(rest).ok_or_else(|| invalid(rest))?;
                 self.refs_in(v, n, components);
@@ -356,21 +360,83 @@ fn flow_scalar(s: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Whether a flow collection's text closes every `{` and `[` it opens, outside quotes.
-fn closed(text: &str) -> bool {
-    let (mut depth, mut quote, mut prev, mut escaped) = (0i32, None, ' ', false);
-    for c in text.chars() {
-        match (quote, c) {
-            (Some('"'), '\\') if !escaped => escaped = true,
-            (Some(q), c) if c == q && !escaped => quote = None,
-            (None, '"' | '\'') if prev.is_whitespace() || "{[,:".contains(prev) => quote = Some(c),
-            (None, '{' | '[') => depth += 1,
-            (None, '}' | ']') => depth -= 1,
-            _ => escaped = false,
-        }
-        prev = c;
+/// How deep flow collections may nest in one another (`[[[…]]]`): a DESIGN.md that goes deeper is refused, before
+/// reading it would run the stack out.
+const MAX_NESTING: usize = 64;
+
+/// The `{` and `[` a flow collection's text opens and closes, outside quotes, counted as its text comes in.
+struct Brackets {
+    depth: i64,
+    quote: Option<char>,
+    prev: char,
+    escaped: bool,
+}
+
+impl Brackets {
+    fn new() -> Self {
+        Brackets { depth: 0, quote: None, prev: ' ', escaped: false }
     }
-    depth <= 0
+
+    fn feed(&mut self, text: &str) {
+        for c in text.chars() {
+            match (self.quote, c) {
+                (Some('"'), '\\') if !self.escaped => self.escaped = true,
+                (Some(q), c) if c == q && !self.escaped => self.quote = None,
+                (None, '"' | '\'') if self.prev.is_whitespace() || "{[,:".contains(self.prev) => self.quote = Some(c),
+                (None, '{' | '[') => self.depth += 1,
+                (None, '}' | ']') => self.depth -= 1,
+                _ => self.escaped = false,
+            }
+            self.prev = c;
+        }
+    }
+
+    /// Whether the text so far closes every bracket it opens.
+    fn closed(&self) -> bool {
+        self.depth <= 0
+    }
+}
+
+/// Markdown's fenced code blocks, read line by line: the fence open, if any (its character and length).
+#[derive(Default)]
+pub(crate) struct Fences {
+    pub(crate) open: Option<(char, usize)>,
+}
+
+/// A Markdown line, as [`Fences`] reads it.
+pub(crate) enum Fenced<'a> {
+    /// It opens a fence, with this info string (`yaml`).
+    Opens(&'a str),
+    Closes,
+    /// A line inside a fence.
+    Code,
+    /// A line outside any fence, without its indentation when that is three spaces at most (None past that).
+    Text(Option<&'a str>),
+}
+
+impl Fences {
+    pub(crate) fn line<'a>(&mut self, line: &'a str) -> Fenced<'a> {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let t = (indent <= 3).then(|| &line[indent..]);
+        // A run of three or more ` or ~, and what follows it; a backtick fence's info string has no backtick.
+        let marker = t.and_then(|t| {
+            let c = t.chars().next().filter(|c| "`~".contains(*c))?;
+            let n = t.chars().take_while(|&x| x == c).count();
+            (n >= 3 && !(c == '`' && t[n..].contains('`'))).then(|| (c, n, t[n..].trim()))
+        });
+        match (self.open, marker) {
+            (None, Some((c, n, info))) => {
+                self.open = Some((c, n));
+                Fenced::Opens(info)
+            }
+            (Some((c, n)), Some((c2, n2, rest))) if c2 == c && n2 >= n && rest.is_empty() => {
+                self.open = None;
+                Fenced::Closes
+            }
+            (Some(_), _) => Fenced::Code,
+            (None, None) => Fenced::Text(t),
+        }
+    }
 }
 
 /// A value without its ` # comment`, outside quotes.
@@ -478,6 +544,32 @@ mod tests {
         assert_eq!(check(&GOOD.replace("rounded: \"{rounded.md}\"", "surface: \"{colors.light}\"")), Ok(()));
         assert_eq!(check(&GOOD.replace("  md: 8px", "  md: 8px\n  card: \"{colors.light}\"")), Err("line 10: `{colors.light}` refers to a group of tokens: outside `components`, a reference points to a single value".into()));
         assert_eq!(check(&GOOD.replace("  md: 8px", "  card: \"{colors.light.surface}\"\n  md: 8px")), Ok(()));
+    }
+
+    /// A DESIGN.md a Designer can attach (prompt injection) whose value nests 49 thousand brackets deep is refused
+    /// with its line: reading it doesn't run the stack out and take Loft down.
+    #[test]
+    fn a_value_nested_too_deep_is_refused_not_a_crash() {
+        let deep = |n: usize| format!("---\nspacing: {}{}\n---\n", "[".repeat(n), "]".repeat(n));
+        assert!(deep(49_000).len() <= MAX_BYTES);
+        assert_eq!(check(&deep(49_000)), Err(format!("line 2: the value nests more than {MAX_NESTING} brackets deep")));
+        assert_eq!(check(&deep(MAX_NESTING)), Ok(()));
+        assert!(check(&deep(MAX_NESTING + 1)).is_err());
+        // Mappings in mappings, and in a ```yaml block.
+        let maps = format!("---\nname: x\n---\n\n```yaml\nspacing: {}{}\n```\n", "{a:".repeat(24_000), "}".repeat(24_000));
+        assert!(maps.len() <= MAX_BYTES);
+        assert_eq!(check(&maps), Err(format!("line 6: the value nests more than {MAX_NESTING} brackets deep")));
+    }
+
+    /// A flow collection over 49 thousand lines that never closes is read in linear time: its brackets are counted as
+    /// each line comes, not again from the start.
+    #[test]
+    fn a_long_open_flow_is_read_in_linear_time() {
+        let text = format!("---\nspacing: [\n{}---\n", "[\n".repeat(49_000));
+        assert!(text.len() <= MAX_BYTES);
+        let start = std::time::Instant::now();
+        assert_eq!(check(&text), Err("line 2: the `[` that opens the value of `spacing` never closes".into()));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "took {:?}", start.elapsed());
     }
 
     #[test]
