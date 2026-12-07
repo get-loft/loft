@@ -2827,7 +2827,7 @@ impl Db {
                      WHEN json_extract(meta, '$.from_agent.id') = ?4 OR json_extract(meta, '$.from_loft')
                           OR json_extract(meta, '$.scheduled') THEN 'Loft'
                      WHEN json_extract(meta, '$.from_agent') IS NOT NULL THEN 'another agent'
-                     WHEN json_extract(meta, '$.task_role') = 'brief' AND json_extract(meta, '$.by_user') IS NOT 1 THEN 'Loft'
+                     WHEN json_extract(meta, '$.task_role') = 'brief' AND json_extract(meta, '$.user_wrote') IS NOT 1 THEN 'Loft'
                      WHEN json_extract(meta, '$.from_member') IS NOT NULL THEN 'an org member'
                      ELSE 'user' END, content, created_at FROM (
                  SELECT id, role, content, created_at, meta FROM messages

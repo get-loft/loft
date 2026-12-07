@@ -402,7 +402,7 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
             // The user's own issue, sent by the user: the journal reads it as the user's words (db.rs `chat_text_since`).
             let mut meta = json!({ "task_id": t.id, "task_role": "brief" });
             if matches!(by, By::User) && t.created_by == "user" {
-                meta["by_user"] = json!(true);
+                meta["user_wrote"] = json!(true);
             }
             agents::enqueue_with(state, &agent.id, Some(text), meta, "user");
         }
