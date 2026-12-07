@@ -204,7 +204,7 @@ function StartedCard({ d, a, children }: { d: IssueDelivery; a: ReturnType<typeo
   const since = line.tone === "ci" ? ciWait(d, now) : null;
   return (
     <section className={cx("@container grid min-w-0 gap-3 rounded-2xl border p-4", TONE_CARD[line.tone])} aria-label={`Delivery: ${title}`} data-delivery-state={line.tone}>
-      <div className="flex items-start gap-2.5">
+      <div className="flex flex-wrap items-start gap-2.5">
         <ToneIcon tone={line.tone} />
         <div className="min-w-0 flex-1 pt-0.5">
           <h3 className="flex flex-wrap items-baseline gap-x-2 text-[15px] font-medium tracking-[-0.01em]">
@@ -224,7 +224,10 @@ function StartedCard({ d, a, children }: { d: IssueDelivery; a: ReturnType<typeo
             </div>
           )}
         </div>
-        <DeliveryButtons d={d} a={a} />
+        {/* On a phone the buttons get their own row, so the reason isn't squeezed beside them. */}
+        <div className="flex items-center gap-2.5 empty:hidden max-sm:basis-full" data-delivery-buttons>
+          <DeliveryButtons d={d} a={a} />
+        </div>
       </div>
       <SaidLine said={a.said} />
       <ErrorLine error={a.error} />
@@ -364,7 +367,8 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
   return (
     <section className="rounded-2xl border border-accent/25 bg-accent/[0.05] p-4">
       <div className="flex flex-wrap items-center gap-3">
-        <div className="min-w-0 flex-1">
+        {/* On a phone the text gets its own row and the button goes under it, not a squeezed column. */}
+        <div className="min-w-0 flex-1 max-sm:basis-full">
           <div className="text-[14px]">Start delivery</div>
           <div className="mt-0.5 text-[12.5px] text-fg-3">
             {!n
@@ -604,7 +608,7 @@ export function StuckCard({ task: t, agents }: { task: Task; agents: Agent[] }) 
   return (
     <section className={cx("rounded-2xl border p-4", failed ? "border-bad/30 bg-bad/[0.06]" : "border-warn/30 bg-warn/[0.06]")}>
       <div className="flex flex-wrap items-start gap-3">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 max-sm:basis-full">
           <div className="text-[14px] text-fg">{failed ? "Failed" : "Blocked"}{agent ? ` · ${agent.name}` : ""}</div>
           <div className="mt-1 whitespace-pre-wrap break-words text-[13px] text-fg-2">{t.error.trim() || "No reason given."}</div>
         </div>
@@ -634,7 +638,7 @@ export function ClosedOnGithubCard({ task: t }: { task: Task }) {
   return (
     <section className="rounded-2xl border border-warn/30 bg-warn/[0.06] p-4">
       <div className="flex flex-wrap items-center gap-3">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 max-sm:basis-full">
           <div className="text-[14px] text-fg">#{n} was closed on GitHub</div>
           <div className="mt-0.5 text-[12.5px] text-fg-2">It's still being worked on here. Cancel it, or keep working and reopen #{n} on GitHub.</div>
         </div>
