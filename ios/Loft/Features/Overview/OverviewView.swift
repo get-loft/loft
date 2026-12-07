@@ -463,10 +463,15 @@ struct ApprovalCard: View {
                 }
             }
             if !request.isQuestions {
-                // A probe's command is shown whole: it runs on every heartbeat once allowed.
-                Text(request.probeCommand ?? request.summary)
+                // A probe's command is shown whole: it runs on every heartbeat once allowed. A kill lists what it stops.
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(request.probeCommand ?? request.summary)
+                        .lineLimit(request.probeCommand == nil ? 4 : nil)
+                    if let processes = request.killProcesses {
+                        Text(processes).foregroundStyle(.secondary)
+                    }
+                }
                     .font(.footnote.monospaced())
-                    .lineLimit(request.probeCommand == nil ? 4 : nil)
                     .textSelection(.enabled)
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)

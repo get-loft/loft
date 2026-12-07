@@ -274,6 +274,13 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
         return "$ \(cmd)"
     }
 
+    /// A kill's processes as Loft listed them ("4242 (Reviewer's: …), 77 (Loft: …)"), shown under its command; nil for
+    /// anything else.
+    public var killProcesses: String? {
+        guard toolName == "Kill", let p = input?["processes"]?.stringValue, !p.isEmpty else { return nil }
+        return p
+    }
+
     /// The whole request as text, for the explainer: the command, the file, the URL, or the input as JSON.
     public var detail: String {
         if let cmd = input?["command"]?.stringValue { return cmd }
