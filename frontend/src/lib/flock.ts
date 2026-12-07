@@ -1,5 +1,7 @@
 /** The Home's agent flock, without three.js: who floats where, how big, and what its tooltip says. */
 import type { DeliverySummary } from "./specViews.ts";
+import type { Agent } from "./api.ts";
+import type { FlockAgent } from "../components/AgentFlock.tsx";
 
 /** A sticker's place in the flock's box: `x` and `y` from 0 to 1 (y down), `depth` from 0 (far) to 1 (near), and its
  *  size as a share of the box's height. */
@@ -259,4 +261,19 @@ export function onStalled(agentId: string, deliveries: Work[]): boolean {
  *  when its red dot says it is on a Stalled Delivery, so the dot has its word. */
 export function flockTip(name: string, working: boolean, ticket: string | null, stalled = false): string {
   return `${name} · ${stalled ? "Stalled · " : ""}${ticket ? `on ${ticket}` : working ? "working" : "idle"}`;
+}
+
+/** An agent's sticker in the Home's flock: a working agent has a dot, red with "Stalled" in its tooltip when its
+ *  Delivery is Stalled. */
+export function flockAgent(a: Pick<Agent, "id" | "name" | "role" | "running" | "avatar">, deliveries: Work[]): FlockAgent {
+  const busy = !!a.running;
+  const stalled = busy && onStalled(a.id, deliveries);
+  return {
+    id: a.id,
+    svg: a.avatar.svg,
+    lead: a.role === "lead",
+    working: busy,
+    dot: busy ? (stalled ? "bad" : "accent") : null,
+    tip: flockTip(a.name, busy, ticketOf(a.id, deliveries), stalled),
+  };
 }

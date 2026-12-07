@@ -311,6 +311,12 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             perms.append(PermissionRequest(id: "k2", agentId: "be", source: "prompt", toolName: "Kill", input: ["command": "pkill -x worker"],
                                            reason: "Stops 1 process Reviewer is running: 4243", rule: "", status: "pending", createdAt: ago(1)))
         }
+        if args.contains("-fixture-probe-permission") {
+            // A new heartbeat probe: Allow once and Deny only, its whole command in the card (#620).
+            perms.append(PermissionRequest(id: "pr1", agentId: "be", source: "prompt", toolName: "Probe",
+                                           input: ["command": "gh pr checks 619 --repo get-loft/loft --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name'", "description": "probe"],
+                                           reason: "Backend Agent wants Loft to run this command in its workspace, as its probe", rule: "", status: "pending", createdAt: ago(1)))
+        }
         if args.contains("-fixture-agent-asks") {
             // The Orchestrator's last word is a question: suggested replies show under it.
             msgs["orch"]?.append(m(20, "orch", "assistant", "text", "Tests are green on the settings PR. Should I merge it now or wait for QA?", 1))

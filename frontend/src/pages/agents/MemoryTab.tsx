@@ -87,10 +87,14 @@ export function MemoryTab({ agent }: { agent: Agent }) {
   const [showEnded, setShowEnded] = useState(false);
   const [byMeaning, setByMeaning] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
+  const [endedFailed, setEndedFailed] = useState<string | null>(null);
   const load = useCallback(() => {
     setFailed(null);
     api.memories(agent.id).then(setMems).catch((e) => setFailed(`Couldn't load the memories: ${errorText(e)}`));
-    if (showEnded) api.endedMemories(agent.id).then(setEnded).catch(() => setEnded([]));
+    if (showEnded) {
+      setEndedFailed(null);
+      api.endedMemories(agent.id).then(setEnded).catch((e) => setEndedFailed(`Couldn't load the forgotten memories: ${errorText(e)}`));
+    }
   }, [agent.id, showEnded]);
   useEffect(load, [load]);
   useEffect(() => { api.memoryStatus().then((s) => setByMeaning(s.embeddings === "ready")).catch(() => {}); }, []);
@@ -171,7 +175,7 @@ export function MemoryTab({ agent }: { agent: Agent }) {
         </div>
         {showEnded && (
           <ul className="space-y-1.5">
-            {!ended && <div className="skeleton h-10 rounded-xl" />}
+            {!ended && (endedFailed ? <li><ErrorLine error={endedFailed} onRetry={load} /></li> : <div className="skeleton h-10 rounded-xl" />)}
             {ended?.length === 0 && <li className="py-2 text-[12px] text-fg-3">Nothing forgotten.</li>}
             {ended?.map((m) => <EndedRow key={m.id} agent={agent} m={m} />)}
           </ul>
