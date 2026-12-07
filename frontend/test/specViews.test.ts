@@ -197,6 +197,25 @@ test("an open ticket waiting on another spec's ticket says which", () => {
   assert.equal(ticketState({ state: "started", waiting_on: ["o/ext#9"] }).text, "building");
 });
 
+test("a ticket in a LoftFlow step names it, then its state only when that adds something", () => {
+  const at = (state: string, step: string | null, more: object = {}) => ticketState({ state, step, ...more });
+  assert.deepEqual(at("started", "Build"), { text: "Build", tone: "accent" });
+  assert.deepEqual(at("changes", "Build"), { text: "Build · fixing", tone: "accent" });
+  assert.deepEqual(at("started", "Build", { waiting: "waiting on #3: needs its API." }), { text: "Build · waiting", tone: "muted" });
+  assert.deepEqual(at("review", "QA + Security"), { text: "QA + Security", tone: "accent" });
+  assert.deepEqual(at("review", "QA + Security", { waiting_for_ci: true }), { text: "QA + Security · waiting for CI", tone: "accent" });
+  assert.deepEqual(at("review", "Code Review"), { text: "Code Review", tone: "accent" });
+  assert.deepEqual(at("open", "Design"), { text: "Design · waiting for your mockup approval", tone: "muted" });
+  // Done and Needs you read as today; no step reads as today.
+  assert.deepEqual(at("closed", "QA + Security"), { text: "done", tone: "good" });
+  assert.deepEqual(at("needs_human", "Build"), { text: "Needs you", tone: "warn" });
+  assert.deepEqual(at("started", null), { text: "building", tone: "accent" });
+  // The board's tickets carry the step from the Delivery.
+  const s = task({ id: "s", github: { repo: "o/r", number: 9 } });
+  const d = del({ tickets: [{ number: 10, title: "A", state: "review", skipped: "", step: "QA + Security" }] });
+  assert.deepEqual(ticketsOf(s, d, [s]).map((t) => ticketState(t).text), ["QA + Security"]);
+});
+
 test("one state for every ticket, whichever page asks", () => {
   const at = (state: string, more: object = {}) => ticketState({ state, ...more });
   assert.deepEqual(at("open"), { text: "open", tone: "muted" });
