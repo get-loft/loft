@@ -1,0 +1,50 @@
+import XCTest
+@testable import LoftKit
+
+/// A permission's Needs you row shows the command Allow once runs (#620): the item's `command`, or a probe's
+/// pending request; a probe whose command can't be shown offers no Allow.
+final class NeedsYouCommandTests: XCTestCase {
+    private func item(_ fields: String) throws -> NeedsYouItem {
+        try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data("""
+            {"id": "permission:p9", "type": "permission", "urgency": 3, "title": "Backend Agent wants to use Probe",
+             "reason": "Waiting for your approval.", "text": "$ gh pr checks 619\\nprobe", \(fields)
+             "actions": [
+               {"kind": "approve", "label": "Allow once", "method": "POST", "path": "/api/permissions/p9", "body": {"decision": "allow_once"}},
+               {"kind": "deny", "label": "Deny", "method": "POST", "path": "/api/permissions/p9", "body": {"decision": "deny"}},
+               {"kind": "open", "label": "Open chat", "target": {"screen": "chat", "agent_id": "a"}}]}
+            """.utf8))
+    }
+
+    private func probe(_ input: JSONValue?) -> PermissionRequest {
+        PermissionRequest(id: "p9", agentId: "a", source: "prompt", toolName: "Probe", input: input, reason: nil, rule: "", status: "pending", createdAt: Date())
+    }
+
+    func testTheItemsCommandIsShownWholeWithoutTheDescription() throws {
+        let long = String(repeating: "gh pr checks 619 --json state ", count: 20)
+        let i = try item(#""command": "\#(long)","#)
+        XCTAssertEqual(i.shownCommand([]), "$ " + long)
+        XCTAssertEqual(i.shownActions([]).map(\.kind), ["approve", "deny", "open"])
+    }
+
+    func testAnOlderServerTakesTheCommandFromThePendingProbe() throws {
+        let i = try item("")
+        XCTAssertEqual(i.shownCommand([probe(["command": "gh pr checks 619"])]), "$ gh pr checks 619")
+        XCTAssertEqual(i.shownActions([probe(["command": "gh pr checks 619"])]).map(\.kind), ["approve", "deny", "open"])
+    }
+
+    func testAProbeWhoseCommandCantBeShownOffersNoAllow() throws {
+        let i = try item("")
+        XCTAssertTrue(i.isProbe([]), "told by the title when its request isn't loaded")
+        XCTAssertNil(i.shownCommand([]))
+        XCTAssertEqual(i.shownActions([]).map(\.kind), ["deny", "open"])
+        XCTAssertEqual(i.shownActions([probe(nil)]).map(\.kind), ["deny", "open"])
+    }
+
+    func testOtherPermissionsKeepTheirActions() throws {
+        var i = try item("")
+        i.title = "Backend Agent wants to use Edit"
+        XCTAssertFalse(i.isProbe([]))
+        XCTAssertNil(i.shownCommand([]))
+        XCTAssertEqual(i.shownActions([]).map(\.kind), ["approve", "deny", "open"])
+    }
+}
