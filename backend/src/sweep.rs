@@ -1299,12 +1299,14 @@ pub(crate) fn borrowed(lent: &[(PathBuf, PathBuf)], entry: &Path) -> bool {
 }
 
 /// The last [`lent`], reused for `SIZE_FOR`: Clean checks each clone on its own, and the walk takes seconds.
-static LENT: Mutex<Option<(std::time::Instant, PathBuf, Vec<(PathBuf, PathBuf)>)>> = Mutex::new(None);
+static LENT: Mutex<Option<(std::time::Instant, PathBuf, Lent)>> = Mutex::new(None);
+/// Each (repo, folder it borrows objects from).
+type Lent = Vec<(PathBuf, PathBuf)>;
 
 /// Each (repo, folder it borrows objects from) in agent storage `root`, as its `objects/info/alternates` names them:
 /// every repo in a workspace, at any depth. A linked worktree's (a `.git` file) are its base clone's. An alternates
 /// file that can't be read lends from all of `root`. Blocking.
-pub(crate) fn lent(root: &Path) -> Vec<(PathBuf, PathBuf)> {
+pub(crate) fn lent(root: &Path) -> Lent {
     let mut last = LENT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, r, l)) = last.as_ref()
         && r == root
@@ -1317,7 +1319,7 @@ pub(crate) fn lent(root: &Path) -> Vec<(PathBuf, PathBuf)> {
     l
 }
 
-fn walk_lent(root: &Path) -> Vec<(PathBuf, PathBuf)> {
+fn walk_lent(root: &Path) -> Lent {
     let repos = subdirs(root).flat_map(|(_, ws)| crate::git_check::repos_under(&ws, usize::MAX).unwrap_or_default());
     let mut out = vec![];
     for repo in repos {
