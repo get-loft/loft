@@ -37,6 +37,25 @@ const LABELS: &[(&str, &str, &str)] = &[
 /// The label of a UI ticket, created on a repo the first time one goes there.
 const UI_LABEL: (&str, &str, &str) = ("ui", "c5def5", "A ticket that changes the UI");
 
+/// The labels of a high and a low priority (`tasks::priority_label`), created on a repo the first time one goes there.
+const PRIORITY_LABELS: [(&str, &str, &str); 2] = [("priority:high", "d93f0b", "Built before the rest"), ("priority:low", "c2e0c6", "Built after the rest")];
+
+/// A `priority` argument: high, normal or low; normal when left out.
+fn priority_arg(v: &Value, what: &str) -> Result<&'static str, String> {
+    match v {
+        Value::Null => Ok("normal"),
+        v => ["high", "normal", "low"].into_iter().find(|p| v.as_str() == Some(p)).ok_or_else(|| format!("{what}: `priority` is high, normal or low, not {v}")),
+    }
+}
+
+/// Makes sure `slug` has the label of `priority`, when it has one.
+async fn ensure_priority_label(state: &AppState, slug: &str, priority: &str) -> Result<(), String> {
+    match PRIORITY_LABELS.iter().find(|(name, ..)| crate::tasks::priority_label(priority) == Some(name)) {
+        Some((name, color, description)) => ensure_label(state, slug, name, color, description).await,
+        None => Ok(()),
+    }
+}
+
 const MAX_TITLE: usize = 200;
 const MAX_TICKETS: usize = 50;
 
@@ -48,12 +67,13 @@ pub fn mcp_tools() -> Vec<Value> {
             "title": { "type": "string", "description": "The spec's title: what gets built, in a few words." },
             "project": { "type": "string", "description": "When you work in several projects: the one this is for (its repo gets it). Defaults to your starred main project." },
             "body": { "type": "string", "description": "The spec in Markdown, following the spec template." },
+            "priority": { "type": "string", "enum": ["high", "normal", "low"], "description": "How soon the spec should be built: free Devs take the tickets of a higher-priority spec first. Labelled `priority:high` or `priority:low` on GitHub. Leave it out for normal." },
             "docs_branch": { "type": "string", "description": "In a grill that committed glossary or ADR changes: the docs branch, pushed to GitHub first. The spec branch starts from it, or gets it merged in when it already exists, so the spec PR carries the docs and no Docs PR is opened. Leave it out when there are no docs commits." },
             "ci_mode": { "type": "string", "enum": ["per_ticket", "at_the_end"], "description": "In a grill on a private repo: the CI mode the user answered. Once the spec is published, Loft saves it as the project's `ci_mode` Project setting with `set_project_setting`, as changed by you. Leave it out when it wasn't asked or was left unanswered." }
         }, "required": ["title", "body"] }
     }), json!({
         "name": "publish_tickets",
-        "description": "Publish tickets as GitHub issues, each on its project's repo (the spec's unless the ticket names another), only after the user approved the breakdown. Loft creates them blockers first as sub-issues of the spec, labelled `ready-for-agent` (plus `ui` for a ticket marked `ui`) and assigned to the user, and links each blocker as a GitHub issue dependency. Under a spec with a spec PR, Loft adds a \"## Branch\" section to each ticket naming the spec branch and the spec PR. When the project has no GitHub repo they become Loft issues under the spec instead, with the blockers as dependencies, and nothing goes to GitHub. Without `spec` it publishes one standalone ticket. Calling it again with the same tickets skips what is already published, so a retry after a failure is safe.",
+        "description": "Publish tickets as GitHub issues, each on its project's repo (the spec's unless the ticket names another), only after the user approved the breakdown. Loft creates them blockers first as sub-issues of the spec, labelled `ready-for-agent` (plus `ui` for a ticket marked `ui`, and `priority:high` or `priority:low` for its priority) and assigned to the user, and links each blocker as a GitHub issue dependency. Under a spec with a spec PR, Loft adds a \"## Branch\" section to each ticket naming the spec branch and the spec PR. When the project has no GitHub repo they become Loft issues under the spec instead, with the blockers as dependencies, and nothing goes to GitHub. Without `spec` it publishes one standalone ticket. Calling it again with the same tickets skips what is already published, so a retry after a failure is safe.",
         "inputSchema": { "type": "object", "properties": {
             "spec": { "type": ["integer", "string"], "description": "The spec from publish_spec: its GitHub issue number, or its Loft issue id when the plan is kept in Loft. Leave it out only for a single standalone ticket." },
             "project": { "type": "string", "description": "When you work in several projects: the spec's project. Defaults to your starred main project." },
@@ -61,6 +81,7 @@ pub fn mcp_tools() -> Vec<Value> {
                 "title": { "type": "string", "description": "What the slice delivers, in a few words." },
                 "body": { "type": "string", "description": "The ticket in Markdown, following the ticket template." },
                 "project": { "type": "string", "description": "The project whose repo gets this ticket, one of yours: its Repo line. Defaults to the spec's project. On GitHub it stays a sub-issue of the spec and keeps its blockers across repos." },
+                "priority": { "type": "string", "enum": ["high", "normal", "low"], "description": "How soon it should be built: of a spec's ready tickets, free Devs take a higher-priority one first. Labelled `priority:high` or `priority:low` on GitHub when Loft creates the ticket. Leave it out for normal." },
                 "ui": { "type": "boolean", "description": "True when the ticket changes the UI (screens, components, states or copy users see): Loft labels it `ui`, and only UI tickets get the Designer's UI grill and review. Leave it out otherwise." },
                 "repo": { "type": "string", "description": "Only for a plan kept in Loft whose project folder holds several repos: the repo inside it this ticket changes, as its subfolder (`api`). Its Delivery branches and merges there. Leave it out otherwise." },
                 "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "What must land before this one: the title of a ticket in this list, or a blocker outside it written `owner/repo#n` (a ticket of another spec or repo, say one of the API that a UI ticket needs). Loft links it as a GitHub dependency and the Delivery waits until it closes. Publish the spec with the blockers first, so you have their numbers. Never guess a blocker: name only what the ticket needs, and the breakdown round lets the user confirm it." }
@@ -114,20 +135,23 @@ pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) ->
         let ci_mode = args["ci_mode"].as_str().map(str::trim).filter(|m| !m.is_empty());
         match ci_mode.filter(|m| ![crate::project_settings::PER_TICKET, crate::project_settings::AT_THE_END].contains(m)) {
             Some(m) => Err(format!("`{m}` isn't a CI mode: pass `per_ticket` or `at_the_end`, or leave `ci_mode` out. Nothing was published.")),
-            None => match publish_spec(state, me, args["title"].as_str().unwrap_or(""), args["body"].as_str().unwrap_or(""), docs).await {
-                Ok((msg, slug, spec)) => {
-                    crate::grill::record_published(state, &me.id, &slug, Some(spec), vec![]);
-                    // The user's answer in the grill: saved for the Lead, or when the grill has it (`grill_ci_mode`).
-                    let saved = match ci_mode {
-                        None => String::new(),
-                        Some(m) => match crate::project_settings::grill_ci_mode(state, me, m).await {
-                            Ok(project) => format!("\nThe CI mode `{m}` is saved in {project}'s Project settings, as changed by you."),
-                            Err(e) => format!("\nThe CI mode wasn't saved: {e}"),
-                        },
-                    };
-                    Ok(format!("{msg}{saved}"))
-                }
-                Err(e) => Err(e),
+            None => match priority_arg(&args["priority"], "The spec") {
+                Err(e) => Err(format!("{e}. Nothing was published.")),
+                Ok(priority) => match publish_spec(state, me, args["title"].as_str().unwrap_or(""), args["body"].as_str().unwrap_or(""), docs, priority).await {
+                    Ok((msg, slug, spec)) => {
+                        crate::grill::record_published(state, &me.id, &slug, Some(spec), vec![]);
+                        // The user's answer in the grill: saved for the Lead, or when the grill has it (`grill_ci_mode`).
+                        let saved = match ci_mode {
+                            None => String::new(),
+                            Some(m) => match crate::project_settings::grill_ci_mode(state, me, m).await {
+                                Ok(project) => format!("\nThe CI mode `{m}` is saved in {project}'s Project settings, as changed by you."),
+                                Err(e) => format!("\nThe CI mode wasn't saved: {e}"),
+                            },
+                        };
+                        Ok(format!("{msg}{saved}"))
+                    }
+                    Err(e) => Err(e),
+                },
             },
         }
     };
@@ -361,7 +385,7 @@ mod in_loft {
     }
 
     /// The spec as a Loft issue labelled `spec`; the same title again returns the one already saved.
-    pub(super) async fn spec(state: &AppState, me: &Agent, title: &str, body: &str, why: &str) -> Result<(String, String, IssueLink), String> {
+    pub(super) async fn spec(state: &AppState, me: &Agent, title: &str, body: &str, priority: &str, why: &str) -> Result<(String, String, IssueLink), String> {
         let project = me.project.trim().to_string();
         let _held = state.publish_locks.of(&format!("loft:{project}")).lock_owned().await;
         let k = key(title);
@@ -372,7 +396,7 @@ mod in_loft {
                 (t, msg)
             }
             None => {
-                let t = make(state, me, json!({ "title": title, "description": body.trim(), "labels": ["spec"], "project": project, "status": "inbox" }))?;
+                let t = make(state, me, json!({ "title": title, "description": body.trim(), "labels": ["spec"], "project": project, "status": "inbox", "priority": priority }))?;
                 let msg = format!("Saved the spec as a Loft issue labelled `spec`, id {} [{}], link: {}: {why}, so the plan stays in Loft and nothing went to GitHub. Pass `spec: \"{}\"` to publish_tickets.", t.id, t.status, crate::tasks::link(&t.id), t.id);
                 (t, msg)
             }
@@ -424,7 +448,7 @@ mod in_loft {
                 Some(s) => (s.clone(), false),
                 None => {
                     let made = make(state, me, json!({
-                        "title": t.title, "description": t.body, "labels": t.labels(), "project": t.home.project.trim(), "status": "ready",
+                        "title": t.title, "description": t.body, "labels": t.labels(), "project": t.home.project.trim(), "status": "ready", "priority": t.priority,
                         "parent_id": spec.as_ref().map(|s| s.id.clone()), "depends_on": blockers,
                     }))?;
                     fresh += 1;
@@ -504,7 +528,7 @@ pub(crate) async fn login(state: &AppState) -> Result<String, String> {
 
 /// The reply, the repo and the spec published (or already there). On GitHub the reply also gives the
 /// spec branch and spec PR, or says why they couldn't be made: the spec stays published either way.
-async fn publish_spec(state: &AppState, me: &Agent, title: &str, body: &str, docs: Option<&str>) -> Result<(String, String, IssueLink), String> {
+async fn publish_spec(state: &AppState, me: &Agent, title: &str, body: &str, docs: Option<&str>, priority: &str) -> Result<(String, String, IssueLink), String> {
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if title.is_empty() || body.trim().is_empty() {
         return Err("title and body are required".into());
@@ -517,11 +541,11 @@ async fn publish_spec(state: &AppState, me: &Agent, title: &str, body: &str, doc
     }
     let slug = match github_home(state, me).await {
         Ok(slug) => slug,
-        Err(why) => return in_loft::spec(state, me, &title, body, &why).await,
+        Err(why) => return in_loft::spec(state, me, &title, body, priority, &why).await,
     };
     let _held = state.publish_locks.of(&slug).lock_owned().await;
     let k = key(&title);
-    let (msg, n) = spec_issue(state, me, &slug, &title, &k, body).await?;
+    let (msg, n) = spec_issue(state, me, &slug, &title, &k, body, priority).await?;
     crate::delivery::record_spec(state, &slug, n, me.project.trim(), &me.id, &spec_branch(n, title.as_str()));
     let made = state.db.get_delivery(&slug, n).ok().flatten().filter(|d| d.pr.is_some());
     let pr = match spec_pr(state, &slug, n, &title, docs).await {
@@ -552,13 +576,14 @@ fn loft_issue_at(tasks: &[crate::db::Task], repo: &str, n: i64) -> String {
 }
 
 /// The spec's issue on `slug`: the reply and its number, published now or found already there.
-async fn spec_issue(state: &AppState, me: &Agent, slug: &str, title: &str, k: &str, body: &str) -> Result<(String, i64), String> {
+async fn spec_issue(state: &AppState, me: &Agent, slug: &str, title: &str, k: &str, body: &str, priority: &str) -> Result<(String, i64), String> {
     let already = |n: i64| (format!("The spec \"{title}\" is already published as #{n}: https://github.com/{slug}/issues/{n}. Nothing new was created and its text wasn't changed."), n);
     if let Ok(Some(n)) = state.db.published_issue(slug, "spec", k) {
         return Ok(already(n));
     }
     let login = login(state).await?;
     ensure_labels(state, slug).await?;
+    ensure_priority_label(state, slug, priority).await?;
     // Created before but never recorded (the reply was lost): adopt it rather than publish it twice.
     let existing = crate::github::get(state, &format!("/repos/{slug}/issues?labels=spec&state=all&per_page=100"))
         .await
@@ -572,7 +597,7 @@ async fn spec_issue(state: &AppState, me: &Agent, slug: &str, title: &str, k: &s
         state,
         reqwest::Method::POST,
         &format!("/repos/{slug}/issues"),
-        Some(json!({ "title": title, "body": body.trim(), "labels": ["spec"], "assignees": [login] })),
+        Some(json!({ "title": title, "body": body.trim(), "labels": std::iter::once("spec").chain(crate::tasks::priority_label(priority)).collect::<Vec<_>>(), "assignees": [login] })),
     )
     .await
     .map_err(|e| format!("GitHub rejected the spec on {slug}: {e}"))?;
@@ -966,6 +991,8 @@ struct Ticket {
     repo: String,
     /// A UI ticket, labelled `ui` besides `ready-for-agent`.
     ui: bool,
+    /// High, normal or low.
+    priority: &'static str,
     /// The planner as if the ticket's project were its only one: the `project` the ticket names, one of
     /// the planner's own (`all`), else the spec's (`me`).
     home: Agent,
@@ -1019,7 +1046,8 @@ fn tickets_in(all: &Agent, me: &Agent, args: &Value) -> Result<Vec<Ticket>, Stri
             Value::Null => false,
             v => v.as_bool().ok_or_else(|| format!("\"{title}\": `ui` is true or false, not {v}"))?,
         };
-        out.push(Ticket { title, body, blocked_by, external, repo, ui, home });
+        let priority = priority_arg(&t["priority"], &format!("\"{title}\""))?;
+        out.push(Ticket { title, body, blocked_by, external, repo, ui, priority, home });
     }
     Ok(out)
 }
@@ -1153,6 +1181,9 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
         let (name, color, description) = UI_LABEL;
         ensure_label(state, &slugs[i], name, color, description).await.map_err(|e| format!("Nothing new was published: {e}."))?;
     }
+    for (i, t) in ts.iter().enumerate() {
+        ensure_priority_label(state, &slugs[i], t.priority).await.map_err(|e| format!("Nothing new was published: {e}."))?;
+    }
     // What GitHub already has: the spec's sub-issues (from any repo), or the open tickets for a standalone
     // one. A ticket created before but never recorded (the reply was lost) is adopted, not published twice.
     let listed = match spec {
@@ -1207,7 +1238,7 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
                 Some(b) if repo == slug => with_branch(&t.body, b),
                 _ => t.body.clone(),
             };
-            let v = crate::github::request(state, reqwest::Method::POST, &format!("/repos/{repo}/issues"), Some(json!({ "title": t.title, "body": body, "labels": t.labels(), "assignees": [login] })))
+            let v = crate::github::request(state, reqwest::Method::POST, &format!("/repos/{repo}/issues"), Some(json!({ "title": t.title, "body": body, "labels": t.labels().into_iter().chain(crate::tasks::priority_label(t.priority)).collect::<Vec<_>>(), "assignees": [login] })))
                 .await
                 .map_err(|e| format!("GitHub rejected the ticket \"{}\" on {repo}: {e}. {retry}", t.title))?;
             let (Some(n), Some(id)) = (v["number"].as_i64(), v["id"].as_i64()) else {
@@ -2504,6 +2535,66 @@ pub(crate) mod tests {
         crate::mirror::tests::reads_done("tickets-ui").await;
         assert_eq!(by(41).labels, ["ready-for-agent", "ui"]);
         assert_eq!(posts(&fake, slug, "issues").len(), 2, "nothing created");
+    }
+
+    #[tokio::test]
+    async fn a_spec_and_its_tickets_get_their_priority_as_a_github_label_and_on_their_loft_issues() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/tickets-prio";
+        let a = planner_on(&st, "tickets-prio", Some("https://github.com/octo/tickets-prio"));
+        repo(&fake, slug, &["spec", "ready-for-agent"], 0);
+        let labelled = |n: i64, title: &str, labels: &[&str]| {
+            let mut v = created(slug, n, title, "x");
+            v["labels"] = json!(labels.iter().map(|l| json!({ "name": l })).collect::<Vec<_>>());
+            v
+        };
+        fake.in_turn("POST", &format!("/repos/{slug}/issues"), vec![
+            (201, labelled(40, "Offline mode", &["spec", "priority:high"])),
+            (201, labelled(41, "Store", &["ready-for-agent", "priority:low"])),
+            (201, labelled(42, "Sync", &["ready-for-agent"])),
+        ]);
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, labelled(40, "Offline mode", &["spec", "priority:high"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/40/sub_issues"), 200, json!([]));
+        fake.route("POST", &format!("/repos/{slug}/issues/40/sub_issues"), 201, json!({}));
+
+        let spec = json!({ "title": "Offline mode", "body": "## Problem Statement\n\nIt hurts.", "priority": "high" });
+        mcp_call(&st, &a, "publish_spec", &spec).await.unwrap().unwrap();
+        let mut store = ticket("Store", &[]);
+        store["priority"] = json!("low");
+        let mut sync = ticket("Sync", &[]);
+        sync["priority"] = json!("normal");
+        publish_tickets(&st, &a, Some(40), vec![store, sync]).await.unwrap();
+
+        // Normal has no label; each label is created on the repo once.
+        let labels: Vec<Value> = posts(&fake, slug, "issues").iter().map(|i| i["labels"].clone()).collect();
+        assert_eq!(labels, [json!(["spec", "priority:high"]), json!(["ready-for-agent", "priority:low"]), json!(["ready-for-agent"])]);
+        let made: Vec<Value> = posts(&fake, slug, "labels").iter().map(|l| l["name"].clone()).filter(|n| n.as_str().is_some_and(|n| n.starts_with("priority:"))).collect();
+        assert_eq!(made, [json!("priority:high"), json!("priority:low")]);
+        let by = |n: i64| st.db.task_of_issue(slug, n).unwrap().unwrap().priority;
+        assert_eq!((by(40), by(41), by(42)), ("high".to_string(), "low".to_string(), "normal".to_string()));
+
+        let mut odd = ticket("Odd", &[]);
+        odd["priority"] = json!("urgent");
+        let err = publish_tickets(&st, &a, Some(40), vec![odd]).await.unwrap_err();
+        assert!(err.contains("`priority` is high, normal or low"), "{err}");
+        let err = mcp_call(&st, &a, "publish_spec", &json!({ "title": "Other", "body": "x", "priority": "top" })).await.unwrap().unwrap_err();
+        assert!(err.contains("`priority` is high, normal or low") && err.contains("Nothing was published"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_plan_kept_in_loft_gets_its_priority_with_no_label() {
+        let st = state();
+        let fake = own_fake(&st);
+        let a = planner_on(&st, "plan-prio", None);
+        mcp_call(&st, &a, "publish_spec", &json!({ "title": "Offline mode", "body": "x", "priority": "low" })).await.unwrap().unwrap();
+        let spec = st.db.list_tasks().unwrap().into_iter().find(|t| t.labels == ["spec"]).unwrap();
+        let mut store = ticket("Store", &[]);
+        store["priority"] = json!("high");
+        mcp_call(&st, &a, "publish_tickets", &json!({ "spec": spec.id, "tickets": [store] })).await.unwrap().unwrap();
+        let store = st.db.list_tasks().unwrap().into_iter().find(|t| t.title == "Store").unwrap();
+        assert_eq!((spec.priority.as_str(), store.priority.as_str(), store.labels.as_slice()), ("low", "high", &["ready-for-agent".to_string()][..]));
+        assert!(fake.seen("/").is_empty(), "no GitHub request at all");
     }
 
     #[tokio::test]
@@ -4867,7 +4958,7 @@ pub(crate) mod tests {
     fn standing(st: &AppState, slug: &str, n: i64) -> (String, Option<i64>, Option<i64>) {
         let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
         let t = d.ticket(n).unwrap().state.clone();
-        (t, d.current, crate::delivery::next_ticket(&d).map(|t| t.number))
+        (t, d.current, crate::delivery::next_ticket(st, &d).map(|t| t.number))
     }
 
     #[tokio::test]

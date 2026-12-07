@@ -22,6 +22,38 @@ const USER_STATUSES: &[&str] = &["inbox", "ready", "done"];
 /// Statuses an agent may report on a task it owns.
 const AGENT_STATUSES: &[&str] = &["in_progress", "blocked", "waiting_approval", "done", "failed"];
 
+/// The GitHub label that mirrors a priority: `priority:high` (for high and urgent), `priority:low`, none for normal.
+pub(crate) fn priority_label(priority: &str) -> Option<&'static str> {
+    match priority {
+        "high" | "urgent" => Some("priority:high"),
+        "low" => Some("priority:low"),
+        _ => None,
+    }
+}
+
+/// The priority `labels` give: high or low by their priority label, normal without one.
+pub(crate) fn labelled_priority(labels: &[String]) -> &'static str {
+    let has = |name: &str| labels.iter().any(|l| l.eq_ignore_ascii_case(name));
+    if has("priority:high") {
+        "high"
+    } else if has("priority:low") {
+        "low"
+    } else {
+        "normal"
+    }
+}
+
+/// Keeps a mirrored issue's priority and its GitHub label in step, from `before` to `t`: a new priority
+/// rewrites the label, and a label changed on its own (on GitHub, or among the labels) sets the priority.
+pub(crate) fn sync_priority(before: &Task, t: &mut Task) {
+    if t.priority != before.priority {
+        t.labels.retain(|l| !l.to_ascii_lowercase().starts_with("priority:"));
+        t.labels.extend(priority_label(&t.priority).map(String::from));
+    } else if labelled_priority(&t.labels) != labelled_priority(&before.labels) && priority_label(&t.priority) != priority_label(labelled_priority(&t.labels)) {
+        t.priority = labelled_priority(&t.labels).into();
+    }
+}
+
 pub(crate) fn emit(state: &AppState, t: &Task) {
     state.emit(Event::Task { task: json!(t) });
 }
@@ -489,6 +521,9 @@ pub async fn update(State(state): State<AppState>, Path(id): Path<String>, Json(
     }
     let before = t.clone();
     apply_fields(&state, &mut t, &p).map_err(bad)?;
+    if t.github.is_some() {
+        sync_priority(&before, &mut t);
+    }
     if let Some(s) = p.get("status").and_then(|v| v.as_str())
         && s != t.status
     {

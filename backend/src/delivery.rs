@@ -927,10 +927,57 @@ fn sweep_ended(state: &AppState, d: &Delivery, n: i64) {
     crate::sweep::ticket_ended(state, &tag(d, t), &agents);
 }
 
-/// The next ticket to build: the first open one whose blockers are all closed.
-pub(crate) fn next_ticket(d: &Delivery) -> Option<&DeliveryTicket> {
+/// The next ticket to build: of the open ones whose blockers are all closed, the one with the highest priority,
+/// the first published on a tie.
+pub(crate) fn next_ticket<'a>(state: &AppState, d: &'a Delivery) -> Option<&'a DeliveryTicket> {
     let closed = |n: &i64| d.ticket(*n).is_some_and(|t| t.state == "closed");
-    d.tickets.iter().find(|t| t.state == "open" && t.waiting_on.is_empty() && t.blocked_by.iter().all(closed))
+    let open = d.tickets.iter().filter(|t| t.state == "open" && t.waiting_on.is_empty() && t.blocked_by.iter().all(closed)).collect();
+    by_priority(state, d, open).into_iter().next()
+}
+
+/// A priority's place in the order free Devs take work: high (and urgent) first, low last.
+fn rank(priority: &str) -> u8 {
+    match priority {
+        "urgent" | "high" => 0,
+        "low" => 2,
+        _ => 1,
+    }
+}
+
+/// The priority rank of ticket `t` of `d`, or of its spec with None, read from the Loft issue that holds it:
+/// normal when there's none.
+fn rank_of(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>) -> u8 {
+    let task = match t {
+        Some(t) if d.local => state.db.get_task(&t.id),
+        Some(t) => state.db.task_of_issue(if t.repo.is_empty() { &d.repo } else { &t.repo }, t.number),
+        None if d.local => state.db.get_task(&d.spec_id),
+        None => state.db.task_of_issue(&d.repo, d.spec),
+    };
+    task.ok().flatten().map_or(1, |t| rank(&t.priority))
+}
+
+/// Tickets `ts` of `d`, the highest priority first; ties keep their order, the published one.
+pub(crate) fn by_priority<'a>(state: &AppState, d: &Delivery, mut ts: Vec<&'a DeliveryTicket>) -> Vec<&'a DeliveryTicket> {
+    ts.sort_by_cached_key(|t| rank_of(state, d, Some(t)));
+    ts
+}
+
+/// The ready tickets of the running Deliveries of `d`'s project, in the order free Devs take them: the
+/// highest-priority spec's first, each spec's highest-priority ticket first; ties keep the published order.
+/// Named as the Lead reads them: `#7`, and `#12 (spec #10)` for a ticket of another spec than `d`'s.
+fn hand_out_order(state: &AppState, d: &Delivery) -> Vec<String> {
+    let project = d.project.trim();
+    let mut ds: Vec<Delivery> = state.db.all_deliveries().unwrap_or_default().into_iter().filter(|o| o.state == "running" && !project.is_empty() && o.project.trim() == project).collect();
+    if !ds.iter().any(|o| o.repo == d.repo && o.spec == d.spec) {
+        ds.push(d.clone());
+    }
+    ds.sort_by_cached_key(|o| (rank_of(state, o, None), o.spec));
+    ds.iter()
+        .flat_map(|o| {
+            let theirs = o.repo != d.repo || o.spec != d.spec;
+            by_priority(state, o, ready_tickets(o)).into_iter().map(move |t| if theirs { format!("{} ({})", tag(o, t), subject(o)) } else { tag(o, t) })
+        })
+        .collect()
 }
 
 /// No ticket is being built, reviewed, waiting for its fix or waiting for the user: nothing will wake the
@@ -1371,7 +1418,7 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str) -> R
     if !d.local {
         crate::workflows::record(state, repo, spec).await;
     }
-    let n = next_ticket(&d).map(|t| t.number).ok_or_else(|| {
+    let n = next_ticket(state, &d).map(|t| t.number).ok_or_else(|| {
         let waits: Vec<String> = d.tickets.iter().filter(|t| t.state == "open").flat_map(|t| t.waiting_on.clone()).collect();
         let by = if waits.is_empty() { String::new() } else { format!(" It waits on {}: start the Delivery that owns {} first.", list_of(&waits), if waits.len() == 1 { "it" } else { "them" }) };
         format!("Spec #{spec} has no ticket ready to start: every open ticket is blocked, or none was published.{by}")
@@ -1419,10 +1466,15 @@ fn lead_brief(state: &AppState, d: &Delivery, why: &str) -> String {
             format!("  - {}: {}", a.name, if on.is_empty() { free } else { format!("on {}", on.join(", ")) })
         })
         .collect();
+    let order = match hand_out_order(state, d) {
+        o if o.is_empty() => String::new(),
+        o => format!("Ready, highest priority first: {}. Hand them out in that order, the first to a free Dev.\n", o.join(", ")),
+    };
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. {why}\n\
          Tickets:\n{tickets}\n\
          Devs:\n{devs}\n\
+         {order}\
          - Hand out the ready tickets with `mcp__loft__assign_ticket` (ticket and the Dev's name). You may hand several ready tickets to different Devs at once; a blocked ticket is refused. A Dev whose ticket is in review can take the next one: Loft sends it any fix first, after it submits the ticket it's building. Loft wakes the Dev with its brief, takes each ticket through review and closes it, and wakes you again when a ticket closes, when the Delivery stalls and when it's done.\n\
          - Hand out only what is ready now, and do nothing else on this Delivery: Loft coordinates it.",
         about = subject(d),
@@ -1648,7 +1700,7 @@ async fn advance(state: &AppState, repo: &str, spec: i64) -> String {
     }
     let Some(d) = state.db.get_delivery(repo, spec).ok().flatten() else { return out };
     if let Some(lead) = lead_of(state, &d) {
-        let ready: Vec<String> = ready_tickets(&d).iter().map(|t| tag(&d, t)).collect();
+        let ready: Vec<String> = by_priority(state, &d, ready_tickets(&d)).iter().map(|t| tag(&d, t)).collect();
         if ready.is_empty() {
             return format!("{out}\nThe {} has no ticket ready to hand out.", subject(&d));
         }
@@ -1670,7 +1722,7 @@ async fn advance(state: &AppState, repo: &str, spec: i64) -> String {
     if in_review > 1 {
         return String::new();
     }
-    let Some(t) = next_ticket(&d).cloned() else {
+    let Some(t) = next_ticket(state, &d).cloned() else {
         return if in_review > 0 { String::new() } else { format!("\nThe {} has no ticket left to start.", subject(&d)) };
     };
     let (n, name) = (t.number, tag(&d, &t));
@@ -2790,7 +2842,7 @@ fn tell_closed(state: &AppState, repo: &str, spec: i64, n: i64) {
     if !ready.is_empty() && state.db.list_agents().unwrap_or_default().iter().any(|a| is_team_dev(&d, a) && free(&d, &a.id)) {
         return;
     }
-    let ready = match ready.iter().map(|t| tag(&d, t)).collect::<Vec<_>>() {
+    let ready = match by_priority(state, &d, ready).iter().map(|t| tag(&d, t)).collect::<Vec<_>>() {
         r if r.is_empty() => "Nothing is ready to hand out yet.".to_string(),
         r => format!("Ready, but every Dev is busy: {}.", r.join(", ")),
     };
@@ -3720,7 +3772,7 @@ pub(crate) async fn retry(state: &AppState, repo: &str) {
         let waits = |s: &str| d.tickets.iter().any(|t| t.state == s);
         let fix_due = d.tickets.iter().any(|t| t.state == "changes" && !building(&d, builder_id(&d, t)));
         let in_review = d.tickets.iter().filter(|t| t.state == "review").count();
-        let next_due = lead_of(state, &d).is_none() && !waits("started") && !waits("needs_human") && in_review <= 1 && next_ticket(&d).is_some();
+        let next_due = lead_of(state, &d).is_none() && !waits("started") && !waits("needs_human") && in_review <= 1 && next_ticket(state, &d).is_some();
         if fix_due || next_due {
             let line = advance(state, repo, d.spec).await;
             tracing::info!("delivery {repo}#{}: {}", d.spec, line.trim());
@@ -5001,8 +5053,8 @@ pub async fn reopen(state: &AppState, repo: &str, spec: i64) -> Result<String, S
     let pr = d.pr.expect("reopenable");
     // Who takes the new tickets, before anything changes on GitHub.
     let lead = lead_of(state, &d);
-    let next = next_ticket(&d).map(|t| t.number);
-    let ready: Vec<String> = ready_tickets(&d).iter().map(|t| tag(&d, t)).collect();
+    let next = next_ticket(state, &d).map(|t| t.number);
+    let ready: Vec<String> = by_priority(state, &d, ready_tickets(&d)).iter().map(|t| tag(&d, t)).collect();
     let agent = builder(state, &d, &d.planner);
     if lead.is_none() && agent.is_none() {
         return Err("Nothing was reopened: nobody can build the tickets, the team has no Dev and the agent that planned the spec is gone.".into());
@@ -5457,6 +5509,63 @@ async fn finish_merge(d: &Delivery, m: &Merge) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A running Delivery of spec #spec on `repo` in project "prio", its tickets open and unblocked, the spec and
+    /// each ticket mirrored as a Loft issue with its priority: `tickets` are (number, priority).
+    fn prioritised(st: &AppState, repo: &str, spec: (i64, &str), tickets: &[(i64, &str)]) -> Delivery {
+        let mirror = |n: i64, priority: &str| {
+            let github = Some(crate::db::GithubLink { repo: repo.into(), number: n, ..Default::default() });
+            let t = crate::db::Task { id: uuid::Uuid::new_v4().to_string(), title: format!("#{n}"), priority: priority.into(), github, ..Default::default() };
+            st.db.save_task(&t).unwrap();
+        };
+        mirror(spec.0, spec.1);
+        record_spec(st, repo, spec.0, "prio", "", "spec/x");
+        for &(n, p) in tickets {
+            mirror(n, p);
+        }
+        update(st, repo, spec.0, |d| {
+            d.state = "running".into();
+            d.tickets = tickets.iter().map(|&(n, _)| DeliveryTicket::new(n, format!("T{n}"), vec![], "open")).collect();
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn the_next_ticket_is_the_highest_priority_ready_one_and_ties_keep_the_published_order() {
+        let st = crate::tasks::tests::state();
+        let d = prioritised(&st, "octo/prio-one", (10, "normal"), &[(11, "low"), (12, "normal"), (13, "high"), (14, "urgent"), (15, "normal")]);
+        assert_eq!(next_ticket(&st, &d).map(|t| t.number), Some(13), "high and urgent rank alike: the first published wins");
+        let order: Vec<i64> = by_priority(&st, &d, ready_tickets(&d)).iter().map(|t| t.number).collect();
+        assert_eq!(order, [13, 14, 12, 15, 11]);
+        // A blocked high-priority ticket waits; the next best ready one goes.
+        let d = update(&st, "octo/prio-one", 10, |d| {
+            d.ticket_mut(13).unwrap().blocked_by = vec![11];
+            d.ticket_mut(14).unwrap().state = "started".into();
+        })
+        .unwrap();
+        assert_eq!(next_ticket(&st, &d).map(|t| t.number), Some(12));
+        // A ticket with no Loft issue counts as normal.
+        let d = update(&st, "octo/prio-one", 10, |d| d.tickets.insert(0, DeliveryTicket::new(9, "T9", vec![], "open"))).unwrap();
+        assert_eq!(next_ticket(&st, &d).map(|t| t.number), Some(9));
+    }
+
+    #[test]
+    fn the_lead_hands_out_the_highest_priority_specs_tickets_first() {
+        let st = crate::tasks::tests::state();
+        let low = prioritised(&st, "octo/prio-team", (10, "low"), &[(11, "high")]);
+        let first = prioritised(&st, "octo/prio-team", (20, "normal"), &[(21, "normal"), (22, "high")]);
+        prioritised(&st, "octo/prio-team", (30, "normal"), &[(31, "normal")]);
+        prioritised(&st, "octo/prio-team", (40, "high"), &[(41, "low"), (42, "normal")]);
+        // Not running, or another project: left out.
+        prioritised(&st, "octo/prio-team", (50, "high"), &[(51, "high")]);
+        update(&st, "octo/prio-team", 50, |d| d.state = "planned".into());
+        prioritised(&st, "octo/prio-other", (60, "high"), &[(61, "high")]);
+        update(&st, "octo/prio-other", 60, |d| d.project = "other".into());
+
+        assert_eq!(hand_out_order(&st, &first), ["#42 (spec #40)", "#41 (spec #40)", "#22", "#21", "#31 (spec #30)", "#11 (spec #10)"]);
+        let brief = lead_brief(&st, &low, "A Dev is free.");
+        assert!(brief.contains("Ready, highest priority first: #42 (spec #40), #41 (spec #40), #22 (spec #20), #21 (spec #20), #31 (spec #30), #11. Hand them out in that order"), "{brief}");
+    }
 
     #[test]
     fn a_blocker_is_named_owner_repo_number_and_dot_segments_are_not_names() {
