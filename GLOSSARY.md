@@ -24,6 +24,10 @@ _Avoid_: Workspace (that is the agent's private folder), group
 The page at Loft's root, the first one the user sees. Its Overview shows, in order, what needs the user, the work moving now (by Delivery) and the projects; its Stats tab (`/stats`) shows this week's numbers and the charts.
 _Avoid_: Dashboard, Repos page
 
+**Live view**:
+A web page, turned on in Settings like the Simulator, that shows one team at a glance: the team in the middle and a card for each of its agents, with what the agent is doing and its state (Working, Needs you, Waiting or Idle). A line joins each working agent to the team and turns to the attention colour when that agent needs the user. Web only; hosted lofts have it too.
+_Avoid_: Dashboard, live map, monitor
+
 **Project page**:
 One project's own page in Loft, opened from the Projects list or the Home: an Overview tab (branch, local changes, pull requests, issues, Deliveries, recent commits, sites) and a Settings tab with its Project settings.
 _Avoid_: Repo drawer, repo panel
