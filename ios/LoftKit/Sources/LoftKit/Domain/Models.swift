@@ -260,8 +260,15 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
     /// Whether Always allow can save something. A Kill's rule is only ever one Loft made for a program it can
     /// name (the backend checks it), so an empty rule means none.
     public var canAlwaysAllow: Bool {
-        // A change to the user's checkout is only ever allowed once.
-        toolName != "Checkout" && (toolName != "Kill" || !(rule ?? "").isEmpty)
+        // A change to the user's checkout, and a new heartbeat probe or watch command, are only ever allowed once.
+        toolName != "Checkout" && toolName != "Probe" && (toolName != "Kill" || !(rule ?? "").isEmpty)
+    }
+
+    /// A new heartbeat probe or watch command, shown in full as `$ command` so you see exactly what will run; nil for
+    /// anything else.
+    public var probeCommand: String? {
+        guard toolName == "Probe", let cmd = input?["command"]?.stringValue else { return nil }
+        return "$ \(cmd)"
     }
 
     /// The whole request as text, for the explainer: the command, the file, the URL, or the input as JSON.
