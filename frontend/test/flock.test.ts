@@ -162,6 +162,8 @@ test("tooltips name the ticket an agent is on in a running Delivery", () => {
   assert.equal(flockTip("Dev", true, "#604 Filter chips"), "Dev · on #604 Filter chips");
   assert.equal(flockTip("Scout", true, null), "Scout · working");
   assert.equal(flockTip("QA", false, null), "QA · idle");
+  // The red Stalled dot has its word.
+  assert.equal(flockTip("Dev", true, "#604 Filter chips", true), "Dev · Stalled · on #604 Filter chips");
 });
 
 test("an agent on a Stalled Delivery is marked", () => {

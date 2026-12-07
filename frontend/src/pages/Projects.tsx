@@ -7,7 +7,7 @@ import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { ProjectCard } from "../components/ProjectCard";
 import { ElasticPill } from "../components/ElasticPill";
-import { useRepos } from "../hooks/lists";
+import { reposList, useRepos } from "../hooks/lists";
 import { useInfo } from "../hooks/useOffered";
 import { useGithubInfo, useRefresh } from "../hooks/useGithubInfo";
 import { NewProjectDialog } from "./NewProjectDialog";
@@ -20,7 +20,7 @@ function lastActivity(r: Repo) {
 
 /** Every project in the projects folder, searchable and sorted; a card opens its Project page. */
 export default function ProjectsPage() {
-  const repos = useRepos().items;
+  const { items: repos, failed } = useRepos();
   const github = useGithubInfo();
   const { gh } = github;
   const info = useInfo();
@@ -92,8 +92,9 @@ export default function ProjectsPage() {
           </Callout>
         )}
 
+        {!repos && failed && <ErrorLine error={`Couldn't read the projects folder: ${failed}`} onRetry={() => reposList.reload()} />}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
-          {!repos && Array.from({ length: 6 }).map((_, i) => <div key={i} className="skeleton h-[230px] rounded-2xl" />)}
+          {!repos && !failed && Array.from({ length: 6 }).map((_, i) => <div key={i} className="skeleton h-[230px] rounded-2xl" />)}
           {visible.map((r, i) => (
             <ProjectCard key={r.name} repo={r} gh={gh[r.name]} index={i} />
           ))}

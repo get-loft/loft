@@ -237,7 +237,7 @@ function Overview({ r, github }: { r: Repo; github: ReturnType<typeof useGithubI
                   {r.sites.map((s) => (
                     <li key={s.url}>
                       <a href={s.url} target="_blank" rel="noreferrer" className="group inline-flex max-w-full items-center gap-1.5 text-[13.5px] text-accent hover:underline" title={s.description ?? s.url}>
-                        {s.private ? <Lock className="size-3.5 shrink-0 text-warn" aria-label="this machine only" /> : <Globe className="size-3.5 shrink-0 text-fg-3" />}
+                        {s.private ? <Lock className="size-3.5 shrink-0 text-fg-3" aria-label="this machine only" /> : <Globe className="size-3.5 shrink-0 text-fg-3" />}
                         <span className="truncate">{s.name}</span>
                         <span className="truncate font-mono text-[11px] text-fg-3">{s.url.replace(/^https?:\/\//, "")}</span>
                         <ArrowUpRight className="size-3 shrink-0" />

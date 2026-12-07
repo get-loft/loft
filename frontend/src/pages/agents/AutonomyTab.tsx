@@ -6,7 +6,7 @@ import { cx, fmtInterval } from "../../lib/format";
 import { fmtClock, fmtDayTime, nextRunText, relTime } from "../../lib/time";
 import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
-import { useAction } from "../../lib/useAction";
+import { errorText, useAction } from "../../lib/useAction";
 import { QuietHours } from "./QuietHours";
 import { INTERVALS } from "./Inspector";
 
@@ -32,7 +32,11 @@ export function AutonomyTab({ agent }: { agent: Agent }) {
   const save = () => saving.run(() => api.updateAgent(agent.id, draft));
 
   const [beats, setBeats] = useState<Beat[] | null>(null);
-  const load = useCallback(() => { api.heartbeats(agent.id).then((r) => setBeats(r.beats)).catch(() => setBeats([])); }, [agent.id]);
+  const [failed, setFailed] = useState<string | null>(null);
+  const load = useCallback(() => {
+    setFailed(null);
+    api.heartbeats(agent.id).then((r) => setBeats(r.beats)).catch((e) => setFailed(`Couldn't load the heartbeat's activity: ${errorText(e)}`));
+  }, [agent.id]);
   useEffect(load, [load]);
   useServerEvents(useCallback((e: ServerEvent) => { if (e.type === "heartbeat" && e.agent_id === agent.id) load(); }, [agent.id, load]));
 
@@ -51,7 +55,7 @@ export function AutonomyTab({ agent }: { agent: Agent }) {
           <ErrorLine error={saving.error} className="min-w-0 basis-full break-words" />
         </div>
       )}
-      <Activity beats={beats} agent={agent} />
+      <Activity beats={beats} failed={failed} onRetry={load} agent={agent} />
     </div>
   );
 }
@@ -312,7 +316,7 @@ function Cadence({ agent, draft, set }: { agent: Agent; draft: Draft; set: <K ex
 const OUTCOME: Record<string, { label: string; icon: React.ReactNode; node: string; text: string }> = {
   acted: { label: "Acted", icon: <Zap className="size-3" />, node: "bg-good text-ink-950", text: "text-good" },
   ack: { label: "Nothing to do", icon: <Moon className="size-3" />, node: "bg-ink-700 text-fg-2", text: "text-fg-2" },
-  woke: { label: "Working", icon: <Loader2 className="size-3 animate-spin" />, node: "bg-accent text-ink-950", text: "text-accent" },
+  woke: { label: "Working", icon: <Loader2 className="size-3 animate-spin" />, node: "bg-info text-ink-950", text: "text-info" },
   error: { label: "Failed", icon: <AlertTriangle className="size-3" />, node: "bg-bad text-fg", text: "text-bad" },
 };
 
@@ -340,7 +344,7 @@ function DayStrip({ beats }: { beats: Beat[] }) {
     if (b.outcome === "skipped") s.quiet++;
     else s.wakes.push(b.outcome);
   }
-  const color = (w: string[]) => (w.includes("error") ? "bg-bad" : w.includes("acted") ? "bg-good" : w.includes("woke") ? "bg-accent" : "bg-fg-3");
+  const color = (w: string[]) => (w.includes("error") ? "bg-bad" : w.includes("acted") ? "bg-good" : w.includes("woke") ? "bg-info" : "bg-fg-3");
   return (
     <div className="rounded-xl border border-line bg-ink-850/40 px-3 pb-2 pt-3">
       <div className="flex h-9 items-end gap-[2px]">
@@ -366,7 +370,7 @@ function DayStrip({ beats }: { beats: Beat[] }) {
 }
 
 /** The heartbeat's story: a day strip, then a timeline where wakes stand out and quiet checks fold away. */
-function Activity({ beats, agent }: { beats: Beat[] | null; agent: Agent }) {
+function Activity({ beats, failed, onRetry, agent }: { beats: Beat[] | null; failed: string | null; onRetry: () => void; agent: Agent }) {
   const [more, setMore] = useState(false);
   const [open, setOpen] = useState<Set<number>>(new Set());
   const list = entries(beats ?? []);
@@ -374,7 +378,7 @@ function Activity({ beats, agent }: { beats: Beat[] | null; agent: Agent }) {
   const toggle = (id: number) => setOpen((o) => { const n = new Set(o); if (!n.delete(id)) n.add(id); return n; });
   return (
     <Section title="Activity" icon={<Bot className="size-3.5" />}>
-      {!beats && <div className="skeleton h-24 rounded-xl" />}
+      {!beats && (failed ? <ErrorLine error={failed} onRetry={onRetry} /> : <div className="skeleton h-24 rounded-xl" />)}
       {beats && beats.length === 0 && <div className="py-3 text-center text-[12.5px] text-fg-3">No checks yet.</div>}
       {beats && beats.length > 0 && (
         <>
