@@ -28,6 +28,7 @@ export function agentFile(a: Agent): AgentFile {
     role: a.role ?? "custom",
     prompt: a.prompt,
     personality: a.personality,
+    // As it is: the server only holds haiku, sonnet, opus or fable, which the import takes.
     model: a.model,
     interval_minutes: a.interval_minutes,
     quiet_hours: a.quiet_hours ?? [],
@@ -42,6 +43,26 @@ const NOT_AN_AGENT = "This isn't a Loft agent file.";
 /** The roles and models a file may name: the server's `planning::is_role`, and the agent settings' models. */
 const ROLES = ["lead", "dev", "code_reviewer", "qa", "security", "designer", "custom"];
 const MODELS = ["haiku", "sonnet", "opus", "fable"];
+/** Roles that come in as Custom: a Lead takes over its group, and a reviewer's verdict counts on the project's PRs. */
+const CUSTOM_ON_IMPORT: Record<string, string> = { lead: "Lead", code_reviewer: "Code reviewer", qa: "QA", security: "Security" };
+
+/**
+ * Characters that can hide text or turn it around: bidi controls, zero-width spaces and joiners other than ZWJ and
+ * ZWNJ (which emoji like 👩‍💻 and Persian words need), BOM, tag characters, variation selectors supplement, the line
+ * and paragraph separators, blank-looking letters (U+3164, U+2800) and lone surrogates.
+ */
+const HIDDEN = "\\u061C\\u200B\\u200E\\u200F\\u2028\\u2029\\u202A-\\u202E\\u2060-\\u2064\\u2066-\\u2069\\u2800\\u3164\\uFEFF\\u{E0000}-\\u{E007F}\\u{E0100}-\\u{E01EF}\\uD800-\\uDFFF";
+const HIDDEN_IN_TEXT = new RegExp(`[${HIDDEN}]|(?![\\t\\n\\r])\\p{Cc}`, "u");
+const HIDDEN_IN_LINE = new RegExp(`[${HIDDEN}\\p{Cc}]`, "u");
+
+/**
+ * The first hidden character in `s` (see HIDDEN, or a control character, with tab and newline allowed when `lines`), as
+ * "U+XXXX", or null. They could hide instructions in an imported prompt, or make a name pass for another agent's.
+ */
+function hiddenChar(s: string, lines: boolean): string | null {
+  const c = (lines ? HIDDEN_IN_TEXT : HIDDEN_IN_LINE).exec(s)?.[0];
+  return c ? `U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}` : null;
+}
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 /** Whether `w` is a working-hours window as the server stores it: days 0 (Monday) to 6, start and end as HH:MM. */
@@ -73,13 +94,18 @@ export function parseAgentFile(text: string, size: number): { file: AgentFile } 
   const avatar = o.avatar as Record<string, unknown> | undefined;
   const interval = o.interval_minutes;
   if (
-    name === null || !name.trim() || [...name.trim()].length > 100 || /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(name) ||
-    role === null || !ROLES.includes(role) || prompt === null || personality === null || model === null || !MODELS.includes(model) ||
+    name === null || !name.trim() || [...name.trim()].length > 100 || prompt === null || personality === null || role === null || model === null ||
     typeof interval !== "number" || !Number.isInteger(interval) || interval < 0 ||
     !Array.isArray(o.quiet_hours) || !o.quiet_hours.every(isWindow) || !avatar || typeof avatar.svg !== "string"
   ) {
     return { error: NOT_AN_AGENT };
   }
+  for (const [field, text] of [["name", name], ["prompt", prompt], ["personality", personality]]) {
+    const c = hiddenChar(text, field !== "name");
+    if (c) return { error: `This agent's ${field} has a hidden character (${c}), which could hide what it says: Loft won't import it.` };
+  }
+  if (!ROLES.includes(role)) return { error: `This agent file names a role Loft doesn't have ("${role.slice(0, 40)}").` };
+  if (!MODELS.includes(model)) return { error: `This agent file names a model Loft doesn't run ("${model.slice(0, 40)}"): it takes Haiku, Sonnet, Opus or Fable.` };
   return {
     file: {
       loft_agent: version, name: name.trim(), role, prompt, personality, model, interval_minutes: interval,
@@ -102,13 +128,14 @@ export function uniqueName(name: string, taken: string[]): string {
  * What Import sends to `POST /api/agents`, the New agent dialog's path, and notes where it differs from the file. Its
  * schedule starts off: it would wake on its own and act on the file's instructions before the user said a word. A Lead
  * comes in as Custom: creating a Lead takes the role from its group's Lead, and only the server knows who that is now.
+ * So does a reviewer (Code reviewer, QA, Security): its verdicts gate the project's PRs, so the user gives it that role.
  */
 export function importPayload(f: AgentFile, group: string, projects: string[], taken: string[]) {
   const payload = {
     name: uniqueName(f.name, taken),
     group: group.trim(),
     projects,
-    role: f.role === "lead" ? "custom" : f.role,
+    role: CUSTOM_ON_IMPORT[f.role] ? "custom" : f.role,
     prompt: f.prompt,
     personality: f.personality,
     model: f.model,
@@ -117,7 +144,7 @@ export function importPayload(f: AgentFile, group: string, projects: string[], t
     avatar: f.avatar,
   };
   const notes = [
-    f.role === "lead" ? "It comes in as Custom: make it Lead in its settings." : "",
+    CUSTOM_ON_IMPORT[f.role] ? `It comes in as Custom: make it ${CUSTOM_ON_IMPORT[f.role]} in its settings.` : "",
     f.interval_minutes ? `Its schedule (${fmtInterval(f.interval_minutes)}) is off until you turn it on.` : "",
   ].filter(Boolean);
   return { payload, notes };
