@@ -76,10 +76,19 @@ test("one team: the Lead as the hub and a card in each state, in order, Idle dim
     assert.deepEqual(now.map((c) => c.getAttribute("href")), ["/agents/Asker", "/agents/Builder", "/agents/Idler", "/agents/Waiter"]);
     assert.match(now[2].textContent!, /Working.*Picked up #983/);
 
-    // The switcher: picking acme shows it with its name as the hub, and the pick is remembered.
-    const acme = [...div.querySelectorAll('[aria-label="Team"] button')].find((b) => b.textContent === "acme") as HTMLElement;
-    act(() => acme.click());
-    assert.match(div.querySelector('section[aria-label="Team"]')!.textContent!, /acme.*No Lead/);
+    // Chips: only Needs you carries a status colour; Waiting is neutral with a hollow dot.
+    assert.match(cards[0].querySelector(".chip")!.className, /text-warn/);
+    assert.doesNotMatch(cards[2].querySelector(".chip")!.className, /text-(warn|info|bad|good)/);
+
+    // The switcher: a menu of the teams with their agent counts and a check on the current one.
+    const button = div.querySelector('button[aria-label^="Team:"]') as HTMLElement;
+    assert.equal(button.getAttribute("aria-label"), "Team: loft");
+    act(() => button.click());
+    const items = [...div.querySelectorAll('[role="menuitemradio"]')] as HTMLElement[];
+    assert.deepEqual(items.map((i) => [i.textContent, i.getAttribute("aria-checked")]), [["acme1", "false"], ["loft5", "true"]]);
+    act(() => items[0].click());
+    assert.equal(div.querySelector('[role="menu"]'), null, "the menu closes on a pick");
+    assert.match(div.querySelector('section[aria-label="Team"]')!.textContent!, /acme.*No Lead · 1 agent/);
     assert.equal(localStorage.getItem("loft:live-view-team"), "acme");
   } finally {
     done();

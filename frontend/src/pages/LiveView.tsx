@@ -1,19 +1,21 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
-import { Users } from "lucide-react";
+import { Check, ChevronDown, Users } from "lucide-react";
 import { useAgents, usePermissions } from "../hooks/lists";
 import { cx } from "../lib/format";
-import { relTimeShort } from "../lib/time";
+import { fmtDateTime, relTimeShort } from "../lib/time";
 import { useNow } from "../lib/useNow";
 import { asksSince, liveTeam, loadTeam, pickTeam, saveTeam, teamsOf, type LiveCard, type LiveState } from "../lib/liveView";
+import { teamOf } from "../lib/team";
 import { Sticker } from "../components/Sticker";
 
-/** Each state's dot and word. The accent only marks the live dot; status colours always come with their word. */
-const TONE: Record<LiveState, { dot: string; text: string }> = {
-  needs_you: { dot: "bg-warn animate-pulse-soft", text: "text-warn" },
-  working: { dot: "bg-accent animate-pulse-soft", text: "text-fg-2" },
-  waiting: { dot: "bg-info", text: "text-info" },
-  idle: { dot: "bg-fg-3", text: "text-fg-3" },
+/** Each state's chip. Only Needs you carries a status colour, next to its word; Working's dot is the live dot; Waiting
+ *  has a hollow dot and Idle none. */
+const TONE: Record<LiveState, { chip: string; dot: string | null }> = {
+  needs_you: { chip: "border-warn/30 text-warn", dot: "bg-warn animate-pulse-soft" },
+  working: { chip: "text-fg-2", dot: "bg-accent animate-pulse-soft" },
+  waiting: { chip: "text-fg-2", dot: "border-[1.5px] border-fg-3" },
+  idle: { chip: "text-fg-3", dot: null },
 };
 
 /**
@@ -27,6 +29,7 @@ export default function LiveViewPage() {
   const [picked, setPicked] = useState<string | null>(() => loadTeam());
   const now = useNow(30_000);
   const teams = useMemo(() => teamsOf(agents ?? []), [agents]);
+  const counts = useMemo(() => countByTeam(agents ?? []), [agents]);
   const team = agents ? pickTeam(agents, picked) : null;
   const asks = useMemo(() => asksSince(permissions ?? []), [permissions]);
   const view = useMemo(() => (agents && team !== null ? liveTeam(agents, team, asks) : null), [agents, team, asks]);
@@ -39,7 +42,7 @@ export default function LiveViewPage() {
     <div className="mx-auto max-w-[1600px] px-5 py-6 max-sm:px-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-[20px] font-medium tracking-[-0.01em]">Live view</h1>
-        {teams.length > 0 && team !== null && <TeamSwitcher teams={teams} value={team} onChange={pick} />}
+        {teams.length > 0 && team !== null && <TeamSwitcher teams={teams} counts={counts} value={team} onChange={pick} />}
       </div>
 
       {!agents && (
@@ -61,7 +64,7 @@ export default function LiveViewPage() {
 
       {view && (
         <div className="mt-6 grid items-start gap-6 sm:grid-cols-[260px_minmax(0,1fr)]">
-          <Hub hub={view.hub} now={now} />
+          <Hub hub={view.hub} count={view.cards.length} now={now} />
           {view.cards.length ? (
             <ul className="space-y-2" aria-label={`${view.team}'s agents`}>
               {view.cards.map((c) => (
@@ -71,7 +74,7 @@ export default function LiveViewPage() {
               ))}
             </ul>
           ) : (
-            <p className="panel px-5 py-6 text-[13px] text-fg-3">No other agent in {view.team} yet.</p>
+            <p className="panel px-5 py-6 text-[13px] text-fg-3">No agents in this team yet.</p>
           )}
         </div>
       )}
@@ -79,21 +82,49 @@ export default function LiveViewPage() {
   );
 }
 
-/** The `segmented` team picker; it scrolls inside itself when the teams don't fit, never the page. */
-function TeamSwitcher({ teams, value, onChange }: { teams: string[]; value: string; onChange: (t: string) => void }) {
+/** The team picker: a `button-secondary` with the team's name that opens a menu of the teams, each with its agent count
+ *  and a check on the current one. */
+function TeamSwitcher({ teams, counts, value, onChange }: { teams: string[]; counts: Map<string, number>; value: string; onChange: (t: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: Event) => {
+      if (e instanceof KeyboardEvent ? e.key === "Escape" : !box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", close);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", close);
+    };
+  }, [open]);
   return (
-    <div role="group" aria-label="Team" className="flex max-w-full items-center overflow-x-auto rounded-full border border-line bg-ink-900 p-0.5">
-      {teams.map((t) => (
-        <button
-          key={t}
-          type="button"
-          aria-pressed={t === value}
-          onClick={() => onChange(t)}
-          className={cx("shrink-0 whitespace-nowrap rounded-full px-3 py-1 text-[12.5px] transition-colors", t === value ? "bg-white/10 text-fg" : "text-fg-3 hover:text-fg")}
-        >
-          {t}
-        </button>
-      ))}
+    <div ref={box} className="relative min-w-0">
+      <button type="button" className="btn max-w-full" aria-haspopup="menu" aria-expanded={open} aria-label={`Team: ${value}`} onClick={() => setOpen((o) => !o)}>
+        <span className="truncate">{value}</span> <ChevronDown className="size-3.5 shrink-0 text-fg-3" aria-hidden />
+      </button>
+      {open && (
+        <div role="menu" aria-label="Teams" className="absolute right-0 z-30 mt-1.5 max-h-80 w-60 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border border-line-strong bg-ink-800 p-1 shadow-xl shadow-black/40">
+          {teams.map((t) => (
+            <button
+              key={t}
+              type="button"
+              role="menuitemradio"
+              aria-checked={t === value}
+              onClick={() => {
+                onChange(t);
+                setOpen(false);
+              }}
+              className={cx("flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-fg transition-colors hover:bg-white/[0.06]", t === value && "bg-white/[0.06]")}
+            >
+              <span className="w-3.5 shrink-0">{t === value && <Check className="size-3.5 text-accent" aria-hidden />}</span>
+              <span className="min-w-0 flex-1 truncate">{t}</span>
+              <span className="shrink-0 font-mono text-[11px] tabular-nums text-fg-3">{counts.get(t) ?? 0}</span>
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -101,28 +132,30 @@ function TeamSwitcher({ teams, value, onChange }: { teams: string[]; value: stri
 function StateChip({ card }: { card: LiveCard }) {
   const tone = TONE[card.state];
   return (
-    <span className="chip shrink-0">
-      <span className={cx("size-1.5 rounded-full", tone.dot)} aria-hidden />
-      <span className={tone.text}>{card.label}</span>
+    <span className={cx("chip shrink-0", tone.chip)}>
+      {tone.dot && <span className={cx("size-1.5 rounded-full", tone.dot)} aria-hidden />}
+      {card.label}
     </span>
   );
 }
 
 function Since({ card, now }: { card: LiveCard; now: number }) {
   const t = relTimeShort(card.since, now);
-  return t ? <span className="shrink-0 font-mono text-[11px] tabular-nums text-fg-3" title={card.since ?? undefined}>{t}</span> : null;
+  return t ? <span className="shrink-0 font-mono text-[11px] tabular-nums text-fg-3" title={card.since ? `${card.label} since ${fmtDateTime(card.since)}` : undefined}>{t}</span> : null;
 }
 
 /** The team's Lead, which opens its chat, or the team's name when it has none. */
-function Hub({ hub, now }: { hub: ReturnType<typeof liveTeam>["hub"]; now: number }) {
+function Hub({ hub, count, now }: { hub: ReturnType<typeof liveTeam>["hub"]; count: number; now: number }) {
   if ("name" in hub) {
     return (
       <section className="panel flex flex-col items-center gap-2 px-5 py-8 text-center max-sm:flex-row max-sm:py-4 max-sm:text-left" aria-label="Team">
-        <Users className="size-8 text-fg-2 max-sm:size-6" aria-hidden />
+        <span className="grid size-24 shrink-0 place-items-center rounded-full border border-dashed border-line-strong bg-ink-800 text-fg-2 max-sm:size-12">
+          <Users className="size-8 max-sm:size-5" aria-hidden />
+        </span>
         <div className="min-w-0">
           <div className="eyebrow">Team</div>
           <div className="truncate text-[16px] font-medium tracking-[-0.01em]">{hub.name}</div>
-          <div className="text-[12.5px] text-fg-3">No Lead</div>
+          <div className="font-mono text-[11px] text-fg-3">No Lead · {count} agent{count === 1 ? "" : "s"}</div>
         </div>
       </section>
     );
@@ -139,7 +172,7 @@ function Hub({ hub, now }: { hub: ReturnType<typeof liveTeam>["hub"]; now: numbe
           <StateChip card={c} />
           <Since card={c} now={now} />
         </div>
-        {c.line && <div className="line-clamp-2 text-[12.5px] text-fg-3">{c.line}</div>}
+        {c.line && <div className="line-clamp-2 text-[12.5px] text-fg-2">{c.line}</div>}
       </div>
     </Link>
   );
@@ -151,19 +184,30 @@ function Card({ card: c, now }: { card: LiveCard; now: number }) {
     <Link
       to={c.href}
       data-state={c.state}
-      className={cx("panel flex items-center gap-3 px-4 py-3 transition-colors hover:bg-ink-800", c.dim && "opacity-50 hover:opacity-100")}
+      className={cx(
+        "group flex items-center gap-3 rounded-xl border bg-ink-850 py-2.5 pl-2.5 pr-3.5 transition-colors hover:bg-ink-800",
+        c.state === "needs_you" ? "border-warn/35" : "border-line-strong",
+        c.dim && "opacity-50 hover:opacity-100",
+      )}
     >
-      <Sticker avatar={c.agent.avatar} size={40} />
+      <Sticker avatar={c.agent.avatar} size={32} />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
-          <span className="min-w-0 truncate text-[13.5px] text-fg">{c.agent.name}</span>
+          <span className="min-w-0 truncate text-[13.5px] text-fg group-hover:text-accent">{c.agent.name}</span>
           <span className="ml-auto flex shrink-0 items-center gap-2">
             <StateChip card={c} />
             <Since card={c} now={now} />
           </span>
         </div>
-        <div className="truncate text-[12.5px] text-fg-3">{c.line || "No status line."}</div>
+        {c.line && <div className="truncate text-[12.5px] text-fg-2">{c.line}</div>}
       </div>
     </Link>
   );
+}
+
+/** How many agents each team has, for the switcher. */
+function countByTeam(agents: Parameters<typeof teamsOf>[0]): Map<string, number> {
+  const m = new Map<string, number>();
+  for (const t of agents.map(teamOf)) if (t) m.set(t, (m.get(t) ?? 0) + 1);
+  return m;
 }
