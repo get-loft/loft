@@ -37,7 +37,6 @@ function render(item: object) {
 test("a description starting with && rm never lands in the command box, and shows once under it", () => {
   const { div, box, unmount } = render(permission("Bash", "ls\n  -la", "&& rm -rf ~"));
   assert.equal(box?.textContent, "$ ls\n  -la", "the whole command, both lines, alone");
-  assert.equal(box?.getAttribute("tabindex"), "0", "the box scrolls with the keyboard");
   assert.equal(box?.getAttribute("aria-label"), "Command");
   assert.equal(div.textContent!.split("&& rm -rf ~").length - 1, 1, "the description shows once");
   assert.ok(!div.querySelector("details"), "nothing behind Details");
@@ -48,5 +47,17 @@ test("a Probe's command shows alone, with no description", () => {
   const { div, box, unmount } = render(permission("Probe", "gh pr checks 619", null));
   assert.equal(box?.textContent, "$ gh pr checks 619");
   assert.equal(div.textContent!.split("gh pr checks 619").length - 1, 1, "the command shows once");
+  unmount();
+});
+
+test("a command with lines below a scroll fold shows whole, with Allow after it", () => {
+  // Security's form: 20 lines, the last one out of sight in a box that scrolled.
+  const command = `echo hi${"\n".repeat(19)}touch x`;
+  const { div, box, unmount } = render(permission("Probe", command, null));
+  assert.equal(box?.textContent, `$ ${command}`);
+  assert.ok(!/max-h|overflow-(y-)?(auto|scroll|hidden)/.test(box!.className), `never scrolled: ${box!.className}`);
+  assert.equal(box?.getAttribute("tabindex"), null);
+  const allow = [...div.querySelectorAll("button")].find((b) => b.textContent === "Allow once")!;
+  assert.ok(box!.compareDocumentPosition(allow) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, "Allow comes after the whole command");
   unmount();
 });
