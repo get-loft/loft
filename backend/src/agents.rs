@@ -5406,8 +5406,13 @@ esac
         let mut events = st.events.subscribe();
         let r = crate::api::mark_read(axum::extract::State(st.clone()), axum::extract::Path(a.id.clone())).await.ok().unwrap().0;
         assert_eq!(r["unread_reply"], json!(false));
-        let ev = serde_json::to_value(events.try_recv().unwrap()).unwrap();
-        assert_eq!((ev["type"].clone(), ev["agent"]["id"].clone(), ev["agent"]["unread_reply"].clone()), (json!("agent_updated"), json!(a.id), json!(false)), "other browsers hear about it");
+        // The run's task can still emit its last agent_updated after `idle` sees it stop: look past it.
+        let mut heard = vec![];
+        while let Ok(ev) = events.try_recv() {
+            let ev = serde_json::to_value(ev).unwrap();
+            heard.push((ev["type"].clone(), ev["agent"]["id"].clone(), ev["agent"]["unread_reply"].clone()));
+        }
+        assert!(heard.contains(&(json!("agent_updated"), json!(a.id), json!(false))), "other browsers hear about it: {heard:?}");
         assert!(crate::api::mark_read(axum::extract::State(st.clone()), axum::extract::Path("nope".into())).await.is_err());
     }
 
