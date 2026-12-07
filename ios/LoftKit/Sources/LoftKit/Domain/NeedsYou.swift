@@ -85,16 +85,16 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
         return permissions.first { "permission:\($0.id)" == id }?.probeCommand
     }
 
-    /// A new heartbeat probe: it runs on every heartbeat once allowed.
-    public func isProbe(_ permissions: [PermissionRequest]) -> Bool {
+    /// A permission to run a command: the item carries `command` (Bash, Probe), or on an older server its pending
+    /// request is a heartbeat probe. Never told by the title, so rewording it can't turn the check off.
+    public func runsCommand(_ permissions: [PermissionRequest]) -> Bool {
         guard type == "permission" else { return false }
-        if let p = permissions.first(where: { "permission:\($0.id)" == id }) { return p.toolName == "Probe" }
-        return title.hasSuffix(" wants to use Probe")
+        return command != nil || permissions.contains { "permission:\($0.id)" == id && $0.toolName == "Probe" }
     }
 
-    /// The actions offered: no Allow for a probe whose command can't be shown, so nothing runs unseen.
+    /// The actions offered: no Allow for a command that can't be shown, so nothing runs unseen.
     public func shownActions(_ permissions: [PermissionRequest]) -> [NeedsYouAction] {
-        guard isProbe(permissions), shownCommand(permissions) == nil else { return actions }
+        guard runsCommand(permissions), shownCommand(permissions) == nil else { return actions }
         return actions.filter { $0.kind != "approve" && $0.kind != "approve_always" }
     }
 }

@@ -35,18 +35,27 @@ final class NeedsYouCommandTests: XCTestCase {
         XCTAssertEqual(i.shownActions([probe(["command": "gh pr checks 619"])]).map(\.kind), ["approve", "deny", "open"])
     }
 
-    func testAProbeWhoseCommandCantBeShownOffersNoAllow() throws {
+    func testACommandThatCantBeShownOffersNoAllow() throws {
         let i = try item("")
-        XCTAssertTrue(i.isProbe([]), "told by the title when its request isn't loaded")
-        XCTAssertNil(i.shownCommand([]))
+        XCTAssertEqual(i.shownActions([probe(nil)]).map(\.kind), ["deny", "open"], "a pending probe with no command")
+        let empty = try item(#""command": "","#)
+        XCTAssertNil(empty.shownCommand([]))
+        XCTAssertEqual(empty.shownActions([]).map(\.kind), ["deny", "open"], "an empty `command`, request not loaded")
+    }
+
+    func testTheTitleNeverDecides() throws {
+        var i = try item(#""command": "","#)
+        i.title = "Backend Agent asks to run a heartbeat check"
+        XCTAssertTrue(i.runsCommand([]), "a reworded title keeps the check on")
         XCTAssertEqual(i.shownActions([]).map(\.kind), ["deny", "open"])
-        XCTAssertEqual(i.shownActions([probe(nil)]).map(\.kind), ["deny", "open"])
+        XCTAssertEqual(try item("").shownActions([]).map(\.kind), ["approve", "deny", "open"],
+                       "a Probe title alone, with no `command` or pending probe, isn't a command")
     }
 
     func testOtherPermissionsKeepTheirActions() throws {
         var i = try item("")
         i.title = "Backend Agent wants to use Edit"
-        XCTAssertFalse(i.isProbe([]))
+        XCTAssertFalse(i.runsCommand([]))
         XCTAssertNil(i.shownCommand([]))
         XCTAssertEqual(i.shownActions([]).map(\.kind), ["approve", "deny", "open"])
     }
