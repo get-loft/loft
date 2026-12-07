@@ -3,7 +3,7 @@ import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Link, useLocation } from "react-router";
 import { permCard } from "../../lib/pending";
-import { uiGrillCommand } from "../../lib/uiGrill";
+import { sendRoute, uiGrillCommand } from "../../lib/uiGrill";
 import { UiGrillRouteLine } from "./UiGrillRouteLine";
 import {
   AlertCircle, ArrowUp, Brain, Check, ChevronRight, Clock, Copy, FolderPlus, Hourglass, ImagePlus, Info, ListTodo, Loader2, Mic, Play, Plus, RefreshCw, RotateCcw, SendHorizontal, Square, Wrench, X, BookOpen,
@@ -41,7 +41,7 @@ import { RunIndicator } from "../../components/RunTimer";
 import { lastFinishedRun } from "../../lib/runTimer";
 import { useAutoGrow } from "../../lib/autoGrow";
 import { openShortcut } from "../../lib/shortcuts";
-import { EMPTY_DRAFT, loadDraft } from "../../lib/draft";
+import { afterGrillStart, EMPTY_DRAFT, loadDraft } from "../../lib/draft";
 import { openTalk } from "../../lib/talk";
 import { needsSetup } from "../../lib/voiceSetup";
 import { useWhisper } from "../../hooks/voice";
@@ -393,16 +393,19 @@ export function Chat({
     }
   };
 
+  // The composer's images go with a grill's start, and leave the composer with its text.
   const startGrill = (topic: string) => {
+    const sent = images;
     stick.current = true;
     return act(sending, async () => {
-      await api.grillStart(agent.id, topic ? `Grill me on ${topic}` : "Grill me");
-      putDraft(agent.id, { ...loadDraft(agent.id), text: "" });
+      await api.grillStart(agent.id, topic ? `Grill me on ${topic}` : "Grill me", sent);
+      putDraft(agent.id, afterGrillStart(loadDraft(agent.id), sent));
     });
   };
 
-  // `/grill-ui <topic>`: a UI grill on that free topic, here or on the team's Designer (a line in this chat says which).
-  // With no topic, the composer waits for one. Refused while the Designer is in another grill: the text stays.
+  // `/grill-ui <topic>`: a UI grill on that free topic, here or on the team's Designer (a line in this chat says which),
+  // with the composer's images. With no topic, the composer waits for one, images kept. Refused while the Designer is
+  // in another grill: the text and images stay.
   const startUiGrill = (rest: string) => {
     const c = uiGrillCommand(rest);
     if ("hint" in c) {
@@ -410,10 +413,11 @@ export function Chat({
       setCmdNote(c.hint);
       return;
     }
+    const sent = images;
     stick.current = true;
     return act(sending, async () => {
-      const r = await api.uiGrillStart(agent.id, c.topic);
-      if (!r.busy) putDraft(agent.id, { ...loadDraft(agent.id), text: "" });
+      const r = await api.uiGrillStart(agent.id, c.topic, sent);
+      if (!r.busy) putDraft(agent.id, afterGrillStart(loadDraft(agent.id), sent));
     });
   };
 
@@ -481,18 +485,19 @@ export function Chat({
     const v = t.trim();
     if (!v && images.length === 0) return;
     if (uploading || failed) return;
-    if (images.length > 0) {
+    // The message's one command, leading or picked wherever it sits: /compact, /grill and /grill-ui take the rest as
+    // their instructions or topic, the others run and leave the rest in the composer. Cut from the untrimmed text, so
+    // the picked word's place still holds. /grill and /grill-ui take the images too; any other goes as a message with them.
+    const cmd = splitCommand(t, commandNames, pick);
+    const route = sendRoute(cmd?.command, images.length > 0);
+    if (cmd && route === "grill") return startGrill(cmd.rest);
+    if (cmd && route === "grill-ui") return startUiGrill(cmd.rest);
+    if (route === "message") {
       stick.current = true;
       await act(sending, () => sendText(v, images));
       return;
     }
-    // The message's one command, leading or picked wherever it sits: /compact, /grill and /grill-ui take the rest as
-    // their instructions or topic, the others run and leave the rest in the composer. Cut from the untrimmed text, so
-    // the picked word's place still holds.
-    const cmd = splitCommand(t, commandNames, pick);
     if (cmd?.command === "/compact") return compactContext(cmd.rest);
-    if (cmd?.command === "/grill") return startGrill(cmd.rest);
-    if (cmd?.command === "/grill-ui") return startUiGrill(cmd.rest);
     if (cmd?.command === "/loop") return loopCommand(cmd.rest);
     if (cmd?.command === "/schedule") return scheduleCommand(cmd.rest);
     if (cmd && INFO_COMMANDS.includes(cmd.command)) return infoCommand(cmd.command.slice(1), cmd.rest);

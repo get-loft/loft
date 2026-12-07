@@ -8,6 +8,7 @@ import { pickGreeting } from "../lib/greetings";
 import { flockCast, flockTip, onStalled, PHONE_TITLE, ticketOf } from "../lib/flock";
 import type { DeliverySummary } from "../lib/specViews";
 import type { FlockAgent } from "../components/AgentFlock";
+import { ElasticPill } from "../components/ElasticPill";
 import { ForYou } from "./home/ForYou";
 import { LiveWork } from "./home/LiveWork";
 import { ActiveProjects } from "./home/ActiveProjects";
@@ -195,21 +196,16 @@ export default function HomePage() {
   );
 }
 
-/** A `segmented` switch of links: the active pill slides between them. Part of the title, so the flock keeps clear. */
+/** A `segmented` switch of links with the elastic active pill. Part of the title, so the flock keeps clear. */
 function Segmented({ tabs, active, className }: { tabs: { to: string; label: string }[]; active: number; className?: string }) {
-  const nav = useRef<HTMLElement>(null);
-  const [pill, setPill] = useState<{ left: number; width: number } | null>(null);
-  useLayoutEffect(() => {
-    const a = nav.current?.children[active + 1] as HTMLElement | undefined;
-    if (a) setPill({ left: a.offsetLeft, width: a.offsetWidth });
-  }, [active]);
   return (
-    <nav ref={nav} data-title aria-label="Home" className={cx("relative inline-flex items-center rounded-full border border-line bg-ink-900 p-0.5", className)}>
-      <span aria-hidden className={cx("absolute inset-y-0.5 rounded-full bg-white/10 transition-[left,width] duration-300 ease-out", !pill && "hidden")} style={pill ?? undefined} />
+    <nav data-title aria-label="Home" className={cx("relative inline-flex items-center rounded-full border border-line bg-ink-900 p-0.5", className)}>
+      <ElasticPill className="inset-y-0.5 bg-white/10" />
       {tabs.map((t, i) => (
         <Link
           key={t.to}
           to={t.to}
+          data-tab
           aria-current={i === active ? "page" : undefined}
           className={cx("relative rounded-full px-4 py-1.5 text-[13.5px] transition-colors", i === active ? "text-fg" : "text-fg-3 hover:text-fg")}
         >

@@ -10476,8 +10476,72 @@ pub(crate) mod tests {
 
     /// `/grill-ui <topic>` typed in `a`'s chat, as the web sends it.
     async fn grill_ui(st: &AppState, a: &Agent, topic: &str, client_id: &str) -> Result<Value, crate::api::ApiError> {
-        let body = serde_json::from_value(json!({ "topic": topic, "client_id": client_id })).unwrap();
+        grill_ui_with(st, a, topic, client_id, &[]).await
+    }
+
+    /// `grill_ui` with images attached.
+    async fn grill_ui_with(st: &AppState, a: &Agent, topic: &str, client_id: &str, images: &[String]) -> Result<Value, crate::api::ApiError> {
+        let body = serde_json::from_value(json!({ "topic": topic, "client_id": client_id, "images": images })).unwrap();
         crate::grill::start_ui_grill(State(st.clone()), Path(a.id.clone()), Json(body)).await.map(|j| j.0)
+    }
+
+    /// Whether `a`'s grill wakes so far carry `file` as a chat image.
+    fn woken_with(st: &AppState, a: &Agent, file: &str) -> bool {
+        st.rt.lock().unwrap().grill_queued.get(&a.id).is_some_and(|w| w.last().is_some_and(|p| p.contains(&format!("[loft-image:{file}]"))))
+    }
+
+    #[tokio::test]
+    async fn grill_ui_with_images_carries_them_to_whoever_runs_the_grill() {
+        use crate::grill::tests::upload;
+        let st = state();
+        let _fake = own_fake(&st);
+        let a = planner_on(&st, "ui-shots", Some("git@github.com:octo/ui-shots.git"));
+        st.rt.lock().unwrap().running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+
+        // No team Designer: it runs here, its start shows the images, and the agent gets them.
+        let shot = upload(&st, &a);
+        let v = grill_ui_with(&st, &a, "the PR card", "c1", std::slice::from_ref(&shot)).await.unwrap();
+        let s = crate::grill::active(&st, &a.id).unwrap();
+        assert_eq!((s.kind.as_str(), v["message"]["meta"]["images"].clone()), ("ui", json!([shot])));
+        assert!(woken_with(&st, &a, &shot));
+        // Sent again (a retry): no second grill, no second start with the images.
+        assert_eq!(grill_ui_with(&st, &a, "the PR card", "c1", std::slice::from_ref(&shot)).await.unwrap()["duplicate"], true);
+        assert_eq!(crate::grill::active(&st, &a.id).unwrap().id, s.id);
+        assert_eq!(st.rt.lock().unwrap().grill_queued.get(&a.id).map(|w| w.len()), Some(1));
+        assert_eq!(st.db.list_messages(&a.id, 50, None).unwrap().iter().filter(|m| m.meta["images"].is_array()).count(), 1);
+        // Images that aren't this agent's uploads start nothing.
+        let other = planner_on(&st, "ui-shots-2", None);
+        let e = grill_ui_with(&st, &a, "the issue modal", "c2", &[upload(&st, &other)]).await.unwrap_err();
+        assert_eq!(e.0, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(crate::grill::active(&st, &a.id).unwrap().id, s.id);
+
+        // With a Designer: the images go to its uploads, on its start, and to its run.
+        let mut d = crate::tasks::tests::agent(&st, "Iris");
+        (d.group, d.role) = ("ui-shots".into(), "designer".into());
+        st.db.save_agent(&d).unwrap();
+        st.rt.lock().unwrap().running.insert(d.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let (one, two) = (upload(&st, &a), upload(&st, &a));
+        let v = grill_ui_with(&st, &a, "the PR card", "c3", &[one.clone(), two.clone()]).await.unwrap();
+        assert_eq!(v["agent_id"], json!(d.id));
+        let start = last_msg(&st, &d);
+        assert_eq!((start.content.as_str(), start.meta["images"].clone()), ("Grill me on the UI: the PR card", json!([one, two])));
+        for f in [&one, &two] {
+            assert!(crate::uploads::dir(&st, &d.id).join(f).is_file(), "{f}");
+            assert!(woken_with(&st, &d, f));
+        }
+        assert_eq!(last_msg(&st, &a).meta["ui_grill_route"]["outcome"], "started");
+
+        // The Designer is busy: nothing starts, and no copy of the images is left with it.
+        let three = upload(&st, &a);
+        let v = grill_ui_with(&st, &a, "the issue modal", "c4", std::slice::from_ref(&three)).await.unwrap();
+        assert_eq!(v["busy"], true);
+        assert!(!crate::uploads::dir(&st, &d.id).join(&three).exists());
+        assert!(crate::uploads::dir(&st, &a.id).join(&three).is_file());
+        assert_eq!(st.rt.lock().unwrap().grill_queued.get(&d.id).map(|w| w.len()), Some(1));
+        // An image it already has stays with it.
+        let again = grill_ui_with(&st, &a, "the issue modal", "c5", std::slice::from_ref(&one)).await.unwrap();
+        assert_eq!(again["busy"], true);
+        assert!(crate::uploads::dir(&st, &d.id).join(&one).is_file());
     }
 
     #[tokio::test]
