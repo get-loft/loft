@@ -69,7 +69,7 @@ export function Inspector({ agent, groups, projects, perms, onCleared }: { agent
   ];
   return (
     <div className="flex h-full flex-col">
-      {/* On a phone the tabs spread with no gap, so all six fit at 320px. */}
+      {/* On a phone the tabs are icons spread with no gap, the badge on its icon, so all six fit at 320px in every state. */}
       <div className="flex gap-1 border-b border-line px-3 py-2.5 max-sm:justify-between max-sm:gap-0 max-sm:px-1.5">
         {tabs.map((t, i) => (
           // The last tabs' tooltips open leftwards, so they stay inside the panel.
@@ -83,9 +83,9 @@ export function Inspector({ agent, groups, projects, perms, onCleared }: { agent
               )}
             >
               {t.icon}
-              {/* Only the open tab keeps its name: five names don't fit the panel. */}
-              {tab === t.id && t.label}
-              {!!t.badge && <span className="ml-0.5 rounded-full bg-warn px-1.5 font-mono text-[10px] text-ink-950">{t.badge}</span>}
+              {/* Only the open tab keeps its name: five names don't fit the panel, and on a phone none does. */}
+              {tab === t.id && <span className="max-sm:hidden">{t.label}</span>}
+              {!!t.badge && <span className="ml-0.5 rounded-full bg-warn px-1.5 font-mono text-[10px] text-ink-950 max-sm:absolute max-sm:-right-0.5 max-sm:-top-1 max-sm:ml-0 max-sm:px-1 max-sm:text-[9px]">{t.badge}</span>}
             </button>
           </Tip>
         ))}
@@ -337,7 +337,7 @@ export function WorkspaceSize({ id }: { id: string }) {
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
       {failed ? (
-        <ErrorLine error={failed} onRetry={load} className="min-w-0 flex-1" />
+        <ErrorLine error={failed} onRetry={load} className="min-w-0" />
       ) : (
         <span className="text-[12.5px] text-fg-3">Workspace {bytes === null ? "…" : fmtBytes(bytes)}</span>
       )}

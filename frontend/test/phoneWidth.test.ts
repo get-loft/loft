@@ -119,6 +119,10 @@ test("a memory's actions show on a phone, not only on hover, each in a 44px slot
   // Visible on a phone, by the same width rule as `hit-44`; the 44px slots hang into the gap and padding, so the card stays compact.
   assert.ok(row.classList.contains("max-md:opacity-100") && row.classList.contains("max-md:-my-2.5"));
   assert.ok(row.parentElement!.classList.contains("max-md:mt-2.5"));
+  // What comes under them starts past the hang too, so they cover no Restore and no error.
+  await act(async () => (actions[2] as HTMLElement).click());
+  const history = div.querySelector("div.border-l")!;
+  assert.ok(history?.classList.contains("max-md:mt-2.5"), "history starts past the actions");
   // Every tooltip opens leftwards from its control (right-0), so the rightmost, Forget's, can't widen the tab.
   const bubbles = actions.map((b) => b.nextElementSibling!);
   assert.ok(bubbles.every((t) => t.classList.contains("right-0") && !t.classList.contains("left-0")));
@@ -174,4 +178,22 @@ test("the agent panel's six tabs spread with no gap on a phone, so Files fits at
   const row = files.closest("div.border-b")!;
   assert.equal(row.querySelectorAll("button[aria-label]").length >= 6, true);
   for (const c of ["max-sm:gap-0", "max-sm:justify-between", "max-sm:px-1.5"]) assert.ok(row.classList.contains(c), c);
+});
+
+test("at 320px the agent panel's tabs are icons on a phone, with Commands open or an Access badge, so Files stays in the row", async () => {
+  stub({});
+  const { Inspector } = await vite.ssrLoadModule("/src/pages/agents/Inspector.tsx");
+  const { MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts");
+  const perms = [{ id: 1, status: "pending", tool: "Bash", input: {}, created_at: new Date().toISOString() }];
+  const div = await renderEl(h(MemoryRouter, null, h(Inspector, { agent: { ...agent, avatar: { svg: "<svg></svg>" }, prompt: "", personality: "", model: "opus", effort: "", role: "custom", projects: [] }, groups: [], projects: [], perms, onCleared: () => {} })));
+  const tab = (l: string) => div.querySelector(`button[aria-label="${l}"]`)!;
+  await act(async () => (tab("Commands") as HTMLElement).click());
+  // The open tab's name hides on a phone, and the badge sits on its icon instead of beside it.
+  const name = [...tab("Commands").querySelectorAll("span")].find((s) => s.textContent === "Commands")!;
+  assert.ok(name?.classList.contains("max-sm:hidden"), "Commands' name hides on a phone");
+  const badge = [...tab("Access").querySelectorAll("span")].find((s) => s.textContent === "1")!;
+  assert.ok(badge, "Access shows its badge");
+  for (const c of ["max-sm:absolute", "max-sm:ml-0"]) assert.ok(badge.classList.contains(c), c);
+  assert.ok(tab("Access").classList.contains("relative"));
+  assert.ok(tab("Files"), "Files is in the row");
 });
