@@ -87,3 +87,17 @@ test("adding and forgetting a memory show they're working, then their error", as
   await act(async () => forget.fail());
   assert.ok([...div.querySelectorAll('[role="alert"]')].some((e) => e.textContent === "forget failed"));
 });
+
+test("a team memory whose agent was deleted never says the viewing agent learned it", async () => {
+  const at = new Date().toISOString();
+  const team = (id: number, by?: string) => ({ id, title: `Team ${id}`, content: "", tags: "", created_at: at, type: "project", source: "agent_run", source_ref: "run", scope: "team", team: "loft", own: false, by, use_count: 0 });
+  api.memories = () => Promise.resolve([team(1), team(2, "QA"), { ...team(3), own: true, scope: "agent" }]);
+  api.memoryStatus = () => Promise.resolve({ embeddings: "ready" });
+  const div = render(h(MemoryTab, { agent }));
+  await act(async () => {});
+  for (const b of div.querySelectorAll('button[aria-expanded="false"]')) act(() => (b as HTMLElement).click());
+  const text = div.textContent!;
+  assert.ok(text.includes("a former agent learned it in a run"), text);
+  assert.ok(text.includes("QA learned it in a run"));
+  assert.equal(text.split("Dev learned it in a run").length - 1, 1, "only Dev's own memory");
+});
