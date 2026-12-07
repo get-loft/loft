@@ -311,6 +311,17 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             perms.append(PermissionRequest(id: "k2", agentId: "be", source: "prompt", toolName: "Kill", input: ["command": "pkill -x worker", "processes": "4243 (Reviewer's: worker --watch)"],
                                            reason: "A command outside Backend Agent's runs (PID 4100) asks to stop 1 process.", rule: "", status: "pending", createdAt: ago(1)))
         }
+        if args.contains("-fixture-long-commands") {
+            // A kill and a checkout change whose commands run past four lines: both show whole (#629).
+            perms.append(PermissionRequest(id: "k3", agentId: "be", source: "prompt", toolName: "Kill",
+                                           input: ["command": "for p in $(pgrep -f 'cargo test --bin loft'); do echo stopping $p; kill -TERM $p; done; sleep 2; pkill -KILL -f 'target/debug/deps/loft-' && echo done; rm -rf /tmp/loft-test-*",
+                                                   "processes": "4242 (Reviewer's: cargo test --bin loft), 4250 (not an agent's: target/debug/deps/loft-3f2a)"],
+                                           reason: "Stops 2 processes Backend Agent didn't start and that run outside its workspace.", rule: "", status: "pending", createdAt: ago(2)))
+            perms.append(PermissionRequest(id: "c1", agentId: "be", source: "prompt", toolName: "Checkout",
+                                           input: ["command": "cd ~/dev/loft && git fetch origin && git switch -C release origin/develop && git cherry-pick 9fc093a7 054aefce && npm --prefix frontend run build && git push --force-with-lease origin release && rm -rf frontend/dist",
+                                                   "folder": "/Users/me/dev/loft"],
+                                           reason: "Backend Agent wants to change your checkout at /Users/me/dev/loft, not its own clone.", rule: "", status: "pending", createdAt: ago(1)))
+        }
         if args.contains("-fixture-probe-permission") {
             // A new heartbeat probe: Allow once and Deny only, its whole command in the card (#620).
             perms.append(PermissionRequest(id: "pr1", agentId: "be", source: "prompt", toolName: "Probe",
