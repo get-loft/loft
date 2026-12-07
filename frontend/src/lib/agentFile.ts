@@ -28,7 +28,8 @@ export function agentFile(a: Agent): AgentFile {
     role: a.role ?? "custom",
     prompt: a.prompt,
     personality: a.personality,
-    model: fileModel(a.model),
+    // As it is: the server only holds haiku, sonnet, opus or fable, which the import takes.
+    model: a.model,
     interval_minutes: a.interval_minutes,
     quiet_hours: a.quiet_hours ?? [],
     avatar: { svg: a.avatar.svg },
@@ -46,18 +47,20 @@ const MODELS = ["haiku", "sonnet", "opus", "fable"];
 const CUSTOM_ON_IMPORT: Record<string, string> = { lead: "Lead", code_reviewer: "Code reviewer", qa: "QA", security: "Security" };
 
 /**
- * The model a file names, one the import accepts: an agent on a full model id or a variant ("claude-opus-5-5",
- * "opus[1m]") is written as its family, and one with none of them as Sonnet, the server's default for a new agent.
+ * Characters that can hide text or turn it around: bidi controls, zero-width spaces and joiners other than ZWJ and
+ * ZWNJ (which emoji like 👩‍💻 and Persian words need), BOM, tag characters, variation selectors supplement, the line
+ * and paragraph separators, blank-looking letters (U+3164, U+2800) and lone surrogates.
  */
-const fileModel = (m: string) => MODELS.find((f) => m.toLowerCase().includes(f)) ?? "sonnet";
+const HIDDEN = "\\u061C\\u200B\\u200E\\u200F\\u2028\\u2029\\u202A-\\u202E\\u2060-\\u2064\\u2066-\\u2069\\u2800\\u3164\\uFEFF\\u{E0000}-\\u{E007F}\\u{E0100}-\\u{E01EF}\\uD800-\\uDFFF";
+const HIDDEN_IN_TEXT = new RegExp(`[${HIDDEN}]|(?![\\t\\n\\r])\\p{Cc}`, "u");
+const HIDDEN_IN_LINE = new RegExp(`[${HIDDEN}\\p{Cc}]`, "u");
 
 /**
- * The first invisible or direction character in `s` (Unicode Cf, such as U+200B or U+202E, the line and paragraph
- * separators, or a control character, with tab and newline allowed when `lines`), as "U+XXXX", or null. They could hide instructions
- * in an imported prompt, or make a name pass for another agent's.
+ * The first hidden character in `s` (see HIDDEN, or a control character, with tab and newline allowed when `lines`), as
+ * "U+XXXX", or null. They could hide instructions in an imported prompt, or make a name pass for another agent's.
  */
 function hiddenChar(s: string, lines: boolean): string | null {
-  const c = (lines ? /[\p{Cf}\u2028\u2029]|(?![\t\n\r])\p{Cc}/u : /[\p{Cc}\p{Cf}\u2028\u2029]/u).exec(s)?.[0];
+  const c = (lines ? HIDDEN_IN_TEXT : HIDDEN_IN_LINE).exec(s)?.[0];
   return c ? `U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}` : null;
 }
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;

@@ -691,6 +691,9 @@ pub struct MemoryEdit {
     pub kind: Option<String>,
     pub pinned: Option<bool>,
     pub tags: Option<String>,
+    /// A new, lower-trust source for the new text (memory.rs `update`); never from the API.
+    #[serde(skip)]
+    pub source: Option<String>,
 }
 
 /// Why `edit_memory` or `forget_memory` couldn't change a memory.
@@ -2651,9 +2654,10 @@ impl Db {
         }
         tx.execute(
             "UPDATE memories SET title = ?2, content = ?3, tags = coalesce(?4, tags), type = coalesce(?5, type), pinned = coalesce(?6, pinned),
-                 updated_at = ?7, valid_from = CASE WHEN ?8 THEN ?7 ELSE valid_from END, stale = CASE WHEN ?8 THEN 0 ELSE stale END
+                 updated_at = ?7, valid_from = CASE WHEN ?8 THEN ?7 ELSE valid_from END, stale = CASE WHEN ?8 THEN 0 ELSE stale END,
+                 source = coalesce(?9, source)
              WHERE id = ?1",
-            params![id, title, content, e.tags, e.kind, e.pinned, t, rewritten],
+            params![id, title, content, e.tags, e.kind, e.pinned, t, rewritten, e.source],
         )?;
         let m = tx.query_row(&format!("SELECT {MEM_COLS} FROM memories WHERE id = ?1"), [id], memory_from_row)?;
         tx.commit()?;
@@ -2783,12 +2787,16 @@ impl Db {
     }
 
     /// The chat's words (the user's messages and the agent's replies, no tools) after `since`, oldest first, the latest
-    /// `limit` of them: what a dream reads as the run journal.
+    /// `limit` of them: what a dream reads as the run journal. Each is (who wrote it: `user`, `agent` for the agent's
+    /// own replies, `another agent` or `an org member`; its text; when).
     pub fn chat_text_since(&self, agent_id: &str, since: &str, limit: i64) -> Result<Vec<(String, String, String)>> {
         let c = self.0.lock().unwrap();
         let mut st = c.prepare(
-            "SELECT role, content, created_at FROM (
-                 SELECT id, role, content, created_at FROM messages
+            "SELECT CASE WHEN role != 'user' THEN 'agent'
+                     WHEN json_extract(meta, '$.from_agent') IS NOT NULL THEN 'another agent'
+                     WHEN json_extract(meta, '$.from_member') IS NOT NULL THEN 'an org member'
+                     ELSE 'user' END, content, created_at FROM (
+                 SELECT id, role, content, created_at, meta FROM messages
                  WHERE agent_id = ?1 AND kind = 'text' AND created_at > ?2 AND json_extract(meta, '$.subagent') IS NULL
                  ORDER BY id DESC LIMIT ?3
              ) ORDER BY id",
