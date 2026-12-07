@@ -227,13 +227,15 @@ fn permission_reason(p: &PermissionRequest) -> String {
     if p.said.trim().is_empty() { reason.to_string() } else { format!("{reason}\n“{}”", p.said.trim()) }
 }
 
-/// A Bash or Probe request's command, on its own, and the agent's description of a Bash one. A Probe's description is
-/// Loft's own label, which its reason already says.
+/// A Bash, Probe or Kill request's command, on its own, and the line under it: the agent's description of a Bash one,
+/// Loft's reading of the processes a Kill stops. A Probe's description is Loft's own label, which its reason already says.
 pub(crate) fn permission_command(p: &PermissionRequest) -> Option<(String, Option<String>)> {
     let s = |k: &str| text(p.input[k].as_str().unwrap_or(""), MAX_TEXT);
     match p.tool_name.as_str() {
         "Bash" => Some((s("command"), Some(s("description")).filter(|d| !d.is_empty()))),
         crate::heartbeat::PROBE_TOOL => Some((s("command"), None)),
+        // A kill is decided by what it stops: Loft's reading of the processes is its description line.
+        "Kill" => Some((s("command"), Some(s("processes")).filter(|p| !p.is_empty()))),
         _ => None,
     }
 }
@@ -1524,6 +1526,8 @@ mod tests {
         let items = collect(&st).unwrap();
         let k = items.iter().find(|i| i.id == "permission:k1").unwrap();
         assert_eq!(k.text, "$ kill 4242\n4242 (Reviewer's: claude --print)");
+        // Shown open above Allow, like a Bash command: the command in its box, the processes on the line under it.
+        assert_eq!(k.command, Some(("kill 4242".into(), Some("4242 (Reviewer's: claude --print)".into()))));
         assert_eq!(k.reason, "Stops 1 process Dev didn't start and that run outside its workspace.");
     }
 
