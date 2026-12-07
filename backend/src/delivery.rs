@@ -4816,11 +4816,33 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
     v
 }
 
+/// The LoftFlow step ticket `t` is in, as the Delivery card and Live work name it: "Design" for a UI ticket held
+/// until its mockup is approved, "Build" while its Dev builds or fixes it, and while it's reviewed the roles of its
+/// check step joined with " + " ("QA + Security"). None while it waits to start, after it, or once it's done.
+pub(crate) fn ticket_step(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> Option<String> {
+    fn role(r: &String) -> &str {
+        match r.as_str() {
+            "qa" => "QA",
+            "security" => "Security",
+            "designer" => "Designer",
+            "code_reviewer" => "Code Review",
+            "dev" => "Dev",
+            other => other,
+        }
+    }
+    match t.state.as_str() {
+        "started" | "changes" => Some("Build".into()),
+        "review" | "closing" => t.checks.get(t.step).filter(|rs| !rs.is_empty()).map(|rs| rs.iter().map(role).collect::<Vec<_>>().join(" + ")),
+        "open" if waits_for_design(state, d, t) => Some("Design".into()),
+        _ => None,
+    }
+}
+
 /// A Delivery's tickets as its card shows them: state, blockers, the agent at work on one in play (none while only
 /// its CI is left), what a waiting one waits on, and since when one waits for CI.
 fn tickets_json(state: &AppState, d: &Delivery) -> Value {
     let agent = |t: &DeliveryTicket| state.db.get_agent(builder_id(d, t)).ok().flatten().filter(|_| matches!(t.state.as_str(), "started" | "review" | "changes" | "closing") && !waiting_for_ci(t));
-    json!(d.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "state": t.state, "skipped": t.skipped, "waiting_on": t.waiting_on, "agent_id": agent(t).map(|a| a.id), "agent_name": agent(t).map(|a| a.name), "waiting": (t.state == "started" && !t.wait_for.is_empty()).then(|| waiting_text(state, d, t)), "waiting_for_ci": waiting_for_ci(t), "ci_since": ci_since(t), "waiting_for_design": waits_for_design(state, d, t) })).collect::<Vec<_>>())
+    json!(d.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "state": t.state, "skipped": t.skipped, "waiting_on": t.waiting_on, "agent_id": agent(t).map(|a| a.id), "agent_name": agent(t).map(|a| a.name), "waiting": (t.state == "started" && !t.wait_for.is_empty()).then(|| waiting_text(state, d, t)), "waiting_for_ci": waiting_for_ci(t), "ci_since": ci_since(t), "step": ticket_step(state, d, t) })).collect::<Vec<_>>())
 }
 
 /// The open blockers outside `d`'s spec that its tickets wait on, each with the Delivery it belongs to
@@ -4952,14 +4974,14 @@ pub async fn live_route(State(state): State<AppState>) -> ApiResult<Value> {
                     if on.iter().any(|s| s["agent_id"] == json!(a.id) && s["ticket"] == json!(ticket)) {
                         continue;
                     }
-                    on.push(json!({ "agent_id": a.id, "agent_name": a.name, "ticket": ticket, "title": ticket.and_then(|n| d.ticket(n)).map(|t| t.title.as_str()), "what": step_what(&w.step), "since": a.last_run_at }));
+                    on.push(json!({ "agent_id": a.id, "agent_name": a.name, "ticket": ticket, "title": ticket.and_then(|n| d.ticket(n)).map(|t| t.title.as_str()), "what": step_what(&w.step), "step": ticket.and_then(|n| d.ticket(n)).and_then(|t| ticket_step(&state, d, t)), "since": a.last_run_at }));
                 }
             }
             // Stalled with nobody at work: who it stalled on, and since when.
             if on.is_empty() && d.state == "stalled" {
                 for t in d.stalled_on.iter().filter_map(|n| d.ticket(*n)).filter(|t| matches!(t.state.as_str(), "started" | "changes")) {
                     if let Some(a) = named(builder_id(d, t)) {
-                        on.push(json!({ "agent_id": a.id, "agent_name": a.name, "ticket": t.number, "title": t.title, "what": null, "since": (!d.stalled_at.is_empty()).then_some(d.stalled_at.as_str()) }));
+                        on.push(json!({ "agent_id": a.id, "agent_name": a.name, "ticket": t.number, "title": t.title, "what": null, "step": ticket_step(&state, d, t), "since": (!d.stalled_at.is_empty()).then_some(d.stalled_at.as_str()) }));
                     }
                 }
             }
@@ -5649,7 +5671,7 @@ mod tests {
         prioritised(&st, repo, (10, "normal"), &[(11, "high"), (12, "normal")]);
         let d = update(&st, repo, 10, |d| d.ticket_mut(11).unwrap().ui = true).unwrap();
         let ready = |d: &Delivery| ready_tickets(&st, d).iter().map(|t| t.number).collect::<Vec<_>>();
-        let waits = |d: &Delivery| tickets_json(&st, d).as_array().unwrap().iter().map(|t| t["waiting_for_design"].as_bool().unwrap()).collect::<Vec<_>>();
+        let waits = |d: &Delivery| tickets_json(&st, d).as_array().unwrap().iter().map(|t| t["step"] == "Design").collect::<Vec<_>>();
 
         // Off (the default): every ticket goes as today, the UI one first by its priority.
         assert_eq!(next_ticket(&st, &d).map(|t| t.number), Some(11));
@@ -5965,10 +5987,10 @@ mod tests {
         let run = &ds[5];
         assert_eq!((run["title"].as_str(), run["issue_id"].as_str(), run["project"].as_str()), (Some("Search filters"), Some(spec.id.as_str()), Some("web")));
         assert_eq!(run["tickets"].as_array().unwrap().iter().map(|t| t["state"].as_str().unwrap()).collect::<Vec<_>>(), vec!["closed", "started", "open"]);
-        assert_eq!(run["steps"], serde_json::json!([{ "agent_id": dev.id, "agent_name": "Dev", "ticket": 3, "title": "T3", "what": null, "since": "2026-12-03T09:00:00+00:00" }]));
+        assert_eq!(run["steps"], serde_json::json!([{ "agent_id": dev.id, "agent_name": "Dev", "ticket": 3, "title": "T3", "what": null, "step": "Build", "since": "2026-12-03T09:00:00+00:00" }]));
         assert_eq!(run["can_pause"], true);
         // Stalled with nobody running: the Dev it stalled on, since it stalled.
-        assert_eq!(ds[0]["steps"], serde_json::json!([{ "agent_id": quiet_dev.id, "agent_name": "Dev 2", "ticket": 21, "title": "T21", "what": null, "since": "2026-12-03T08:18:00+00:00" }]));
+        assert_eq!(ds[0]["steps"], serde_json::json!([{ "agent_id": quiet_dev.id, "agent_name": "Dev 2", "ticket": 21, "title": "T21", "what": null, "step": "Build", "since": "2026-12-03T08:18:00+00:00" }]));
         assert_eq!((ds[0]["can_resume"].clone(), ds[0]["title"].clone(), ds[0]["issue_id"].clone()), (serde_json::json!(true), serde_json::json!("#20"), Value::Null));
         assert_eq!((ds[2]["steps"].clone(), ds[2]["can_resume"].clone()), (serde_json::json!([]), serde_json::json!(true)), "paused: nobody on it");
         assert_eq!(ds[3]["ci_since"], "2026-12-03T08:00:00+00:00");

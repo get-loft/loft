@@ -160,7 +160,15 @@ fn view(state: &AppState, project: &str) -> Value {
         })
         .collect();
     let edited = state.db.loftflow(project).ok().flatten().is_some();
-    json!({ "project": project, "flow": flow(state, project), "default": !edited, "log": log })
+    // Every role a step can have, as the user sees it, with the team's agent in it (none: a step skips it).
+    let roles: Vec<Value> = std::iter::once("dev")
+        .chain(crate::project_settings::REVIEWER_ROLES.iter().map(|(k, _)| *k))
+        .map(|r| {
+            let agent = state.db.agent_with_role(project, r).ok().flatten().map(|a| json!({ "id": a.id, "name": a.name, "avatar": a.avatar }));
+            json!({ "role": r, "label": crate::planning::role_label(r), "agent": agent })
+        })
+        .collect();
+    json!({ "project": project, "flow": flow(state, project), "default": !edited, "log": log, "roles": roles })
 }
 
 fn project_of(raw: &str) -> Result<String, crate::api::ApiError> {
@@ -221,6 +229,9 @@ mod tests {
         let v = get(&st, "never-touched").await;
         assert_eq!(v["flow"]["steps"], default_json());
         assert_eq!((v["default"].clone(), v["log"].clone()), (json!(true), json!([])));
+        // Every role a step can have, with the team's agent in it: none on this team.
+        let roles: Vec<_> = v["roles"].as_array().unwrap().iter().map(|r| (r["role"].as_str().unwrap(), r["label"].as_str().unwrap(), r["agent"].is_null())).collect();
+        assert_eq!(roles, [("dev", "Dev", true), ("qa", "QA", true), ("security", "Security", true), ("designer", "Designer", true), ("code_reviewer", "Code reviewer", true)]);
         // Its Ticket reviewers shape the check step; none at all leaves no check step.
         crate::project_settings::set(&st, "rv", "ticket_reviewers", &json!(["security", "code_reviewer"]), None).unwrap();
         assert_eq!(checks(&st, "rv"), vec![vec![role("security", None), role("code_reviewer", None)]]);

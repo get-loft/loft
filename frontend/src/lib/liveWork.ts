@@ -1,9 +1,10 @@
 /** The Home's Live work, without React: what `GET /api/deliveries/live` sends and how a row reads it. */
 import type { IssueDelivery } from "./api";
 
-/** An agent whose run is on a step of the Delivery now: on a ticket, or doing `what` without one (the final review),
- *  since `since` (RFC 3339) when that run started. A Stalled Delivery's names the Dev it stalled on, since it stalled. */
-export type LiveStep = { agent_id: string; agent_name: string; ticket: number | null; title: string | null; what: string | null; since: string | null };
+/** An agent whose run is on a step of the Delivery now: on a ticket, in its LoftFlow `step` ("Build", "QA + Security"), or
+ *  doing `what` without one (the final review), since `since` (RFC 3339) when that run started. A Stalled Delivery's
+ *  names the Dev it stalled on, since it stalled. */
+export type LiveStep = { agent_id: string; agent_name: string; ticket: number | null; title: string | null; what: string | null; step?: string | null; since: string | null };
 
 /** A Delivery under way: its card's fields, plus its title, its spec's Loft issue (null when Loft has none), its project and its steps. */
 export type LiveDelivery = Omit<IssueDelivery, "spec"> & {
@@ -28,10 +29,11 @@ export function progress(d: Pick<IssueDelivery, "tickets">): { done: number; tot
   return { done: all.filter((t) => t.state === "closed").length, total: all.length };
 }
 
-/** What a step's agent is on: "#604 Filter chips", or what it does without a ticket. */
-export function stepText(s: Pick<LiveStep, "ticket" | "title" | "what">): string {
+/** What a step's agent is on: "#604 Filter chips · QA + Security", or what it does without a ticket. */
+export function stepText(s: Pick<LiveStep, "ticket" | "title" | "what" | "step">): string {
   if (s.ticket === null) return s.what ?? "";
-  return s.title ? `#${s.ticket} ${s.title}` : `#${s.ticket}`;
+  const on = s.title ? `#${s.ticket} ${s.title}` : `#${s.ticket}`;
+  return s.step ? `${on} · ${s.step}` : on;
 }
 
 const PAUSED_LINE = { tone: "paused", text: "Paused: Loft sends no wakes until you resume it." };
