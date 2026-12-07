@@ -4112,7 +4112,9 @@ async fn resume_held(state: &AppState, repo: &str, spec: i64, d: Delivery, resum
                 resumed.push(t.number);
             }
             if stuck.is_empty() && !inflight.is_empty() {
+                // The tickets it stalled on aren't in flight any more (closed by hand meanwhile): the others never stopped.
                 unstall(&|_| {})?;
+                lines = format!(" Nobody needed waking: {} kept going.", list_of(&inflight.iter().map(|t| tag(&d, t)).collect::<Vec<_>>()));
             }
             if !inflight.is_empty() {
                 lines

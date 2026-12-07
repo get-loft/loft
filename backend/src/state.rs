@@ -148,6 +148,8 @@ pub struct Runtime {
     /// agents whose queued work includes the user's own message or a schedule: the run it starts counts
     /// for an Unread reply
     pub queued_for_user: std::collections::HashSet<String>,
+    /// agent id -> the heartbeat prompts Loft queued in `queued`: a queue of only these runs as a heartbeat
+    pub queued_heartbeats: HashMap<String, Vec<String>>,
     /// agent id -> grill prompts waiting for the current run; run quietly after user work
     pub grill_queued: HashMap<String, Vec<String>>,
     /// agents whose Redraw waits for the current run; it runs after the rest of the queue
