@@ -892,7 +892,7 @@ fn remember(state: &AppState, me: &Agent, db: &Db, team: &str, args: &Value) -> 
 
 /// Whether `c` breaks a title's one visible line: a control character (CR, VT, FF, U+0085…), a line or paragraph
 /// separator, or a hidden one (tag characters, bidi controls, zero-width spaces).
-fn breaks_line(c: char) -> bool {
+pub(crate) fn breaks_line(c: char) -> bool {
     c.is_control() || c == '\u{2028}' || c == '\u{2029}' || crate::design::is_invisible(c)
 }
 
