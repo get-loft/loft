@@ -715,11 +715,11 @@ mod tests {
         let b = crate::tasks::tests::agent(&st, "Mate");
         st.db.update_agent(&b.id, |b| b.group = "Acme".into()).unwrap();
         let r = call(&a, json!({ "title": "CI", "content": "GitHub Actions", "type": "reference", "scope": "team", "source": "user" })).await;
-        assert!(r.starts_with("Saved memory #"), "{r}");
+        assert!(r.starts_with("Saved memory #") && r.contains("as yours"), "{r}");
         let seen = said(&call_tool(&st, &b.id, "recall", json!({ "query": "ci" })).await).0.to_string();
-        assert!(seen.contains("reference · team Acme · the user said"), "a teammate recalls it: {seen}");
+        assert!(seen.contains("reference · team Acme ·") && !seen.contains("the user said"), "a teammate recalls it, not as the user's: {seen}");
         let m = &st.db.list_visible(&b.id, "Acme").unwrap()[0];
-        assert_eq!((m.kind.as_str(), m.source.as_str(), m.agent_id.as_str()), ("reference", "user", a.id.as_str()));
+        assert_eq!((m.kind.as_str(), m.source.as_str(), m.agent_id.as_str()), ("reference", "agent_run", a.id.as_str()));
         // Updating keeps the old text in its history; forgetting keeps it too.
         let r = said(&call_tool(&st, &b.id, "update", json!({ "id": m.id, "content": "GitHub Actions, then Buildkite for iOS" })).await).0.to_string();
         assert_eq!(r, format!("Updated memory #{}", m.id));
