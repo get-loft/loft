@@ -152,7 +152,8 @@ async fn checked(storage: &Path, agent: &str, rel: &str, projects: &[String], qu
         Err(why) => return unknown(why),
     };
     let mut c = check_repo(&ws, storage, &repo, quick).await;
-    if c.state == "safe" && lends(storage, &repo).await {
+    // Ignored files alone (Clean's Delete anyway) let it go too.
+    if (c.state == "safe" || !c.ignored.is_empty()) && lends(storage, &repo).await {
         return GitCheck { state: "unsafe", lines: vec![LENDS.into()], ignored: vec![] };
     }
     if c.state == "safe" && crate::sweep::main_clones(&ws, projects).contains_key(rel) {
@@ -215,7 +216,7 @@ async fn repos_check(storage: &Path, entry: &Path, name: &str, shown: &str) -> G
     GitCheck { state, lines, ignored: vec![] }
 }
 
-const LENDS: &str = "A repo outside it uses its git objects (alternates)";
+pub(crate) const LENDS: &str = "A repo outside it uses its git objects (alternates)";
 
 /// Whether a repo anywhere in agent storage `storage`, outside `folder`, borrows git objects from inside it
 /// (`git clone --shared` or `--reference`): deleting `folder` would leave that repo unreadable. True when it can't
@@ -284,8 +285,9 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path, quick: bool) -> 
     if staged.iter().any(|e| e.1.starts_with("160000 ")) {
         return unknown("has submodules: their work isn't checked");
     }
-    // A skip-worktree file that isn't on disk (outside a sparse checkout's cone) holds nothing the commit doesn't.
-    let on_disk = |e: &str| e.split_once('\t').is_some_and(|(_, f)| repo.join(f).symlink_metadata().is_ok());
+    // A skip-worktree file that isn't on disk (outside a sparse checkout's cone) holds nothing the commit doesn't. A
+    // name that isn't UTF-8 (U+FFFD once read) can't be looked up: it counts as on disk.
+    let on_disk = |e: &str| e.split_once('\t').is_some_and(|(_, f)| f.contains('\u{FFFD}') || repo.join(f).symlink_metadata().is_ok());
     let hidden = staged.iter().filter(|e| (e.0 == "S" && on_disk(e.1)) || e.0.bytes().next().is_some_and(|c| c.is_ascii_lowercase())).count();
     let changed = status.lines().filter(|l| !l.is_empty()).count();
     if quick {
@@ -1227,6 +1229,24 @@ mod tests {
         sh(&loft, &["update-index", "--skip-worktree", "b.txt"]);
         fs::remove_file(loft.join("b.txt")).unwrap();
         assert_eq!(run(&storage, "a", "loft", &[]).await.state, "safe");
+    }
+
+    /// A skip-worktree file whose name isn't UTF-8 (Linux allows it) can't be looked up on disk: it counts as there.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_skip_worktree_file_whose_name_isnt_utf8_keeps_the_clone() {
+        use std::os::unix::ffi::OsStrExt;
+        let (storage, loft) = setup();
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        fs::write(loft.join(name), "a").unwrap();
+        sh(&loft, &["add", "-A"]);
+        sh(&loft, &["commit", "-q", "-m", "latin-1"]);
+        sh(&loft, &["push", "-q"]);
+        let out = crate::sys::command("git").arg("-C").arg(&loft).args(["update-index", "--skip-worktree", "--"]).arg(name).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        fs::write(loft.join(name), "work").unwrap();
+        let want = GitCheck { state: "unsafe", lines: vec!["Files git status doesn't look at (1 file marked skip-worktree or assume-unchanged)".into()], ignored: vec![] };
+        assert_eq!(run(&storage, "a", "loft", &[]).await, want);
     }
 
     /// Refs that aren't branches (Gerrit's `refs/changes/*`) don't count toward the branches' cap, only toward their own.
