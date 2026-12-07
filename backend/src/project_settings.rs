@@ -701,7 +701,7 @@ pub fn mcp_tools() -> Vec<Value> {
 }
 
 /// The project a tool call names, or the caller's main project; one of the caller's projects either way.
-fn project_arg(me: &Agent, args: &Value) -> Result<String, String> {
+pub(crate) fn project_arg(me: &Agent, args: &Value) -> Result<String, String> {
     let project = args["project"].as_str().map(str::trim).filter(|p| !p.is_empty()).unwrap_or(me.project.trim()).to_string();
     if project.is_empty() {
         return Err("project is required: you have no main project.".into());
