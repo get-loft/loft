@@ -564,7 +564,9 @@ pub async fn member_approves(state: &AppState, a: &Agent, tool: &str, args: &Val
     let s = |k: &str| args[k].as_str().unwrap_or("").trim().to_string();
     // Loft's sentence, and the agent's own words (the job, the memory's title) apart in `said`, quoted on the card.
     let (reason, said) = match tool {
-        "hand_off" => (format!("{} wants to hand a job to its copy in a colleague's Loft.", a.name), s("text")),
+        // The member is checked against the org's members first: their name in Loft's sentence is a fact, not the
+        // agent's words, and an unknown one isn't asked about (the hand-off would fail anyway).
+        "hand_off" => (hand_off_sentence(&a.name, &find_member(&s("member"))?), s("text")),
         "remember" => (format!("{} wants to save a memory every member's copy reads.", a.name), s("title")),
         "update" => (format!("{} wants to change a memory every member's copy reads.", a.name), s("title")),
         _ => (format!("{} wants to delete a memory every member's copy reads.", a.name), String::new()),
@@ -572,6 +574,11 @@ pub async fn member_approves(state: &AppState, a: &Agent, tool: &str, args: &Val
     let said: String = said.chars().take(600).collect();
     let d = crate::agents::ask_permission_for(state, &a.id, "prompt", &format!("mcp__loft__{tool}"), args.clone(), &reason, &said, String::new(), APPROVAL_TIMEOUT).await;
     if d.allow { Ok(()) } else { Err(format!("Not done: {}", d.message.unwrap_or_else(|| "the member didn't approve it.".into()))) }
+}
+
+/// Loft's sentence asking about a hand-off to `to`.
+fn hand_off_sentence(agent: &str, to: &Member) -> String {
+    format!("{agent} wants to hand a job to its copy in {}'s Loft.", to.label())
 }
 
 /// The tools a shared agent gets in org mode.
@@ -933,7 +940,7 @@ mod tests {
         // Allowed: done. Denied, or no answer: not done.
         for (answer, ok) in [(Some("allow"), true), (Some("deny"), false), (None, false)] {
             let (st2, a2) = (st.clone(), a.clone());
-            let ask = tokio::spawn(async move { member_approves(&st2, &a2, "hand_off", &json!({ "member": "bob", "text": "check the deploy" })).await });
+            let ask = tokio::spawn(async move { member_approves(&st2, &a2, "remember", &json!({ "title": "Deploys go through Bob" })).await });
             let mut asked = None;
             for _ in 0..100 {
                 asked = st.db.list_permissions(Some(&a.id)).unwrap().into_iter().find(|p| p.status == "pending");
@@ -943,15 +950,31 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             let asked = asked.expect("the member is asked");
-            assert_eq!(asked.tool_name, "mcp__loft__hand_off");
+            assert_eq!(asked.tool_name, "mcp__loft__remember");
             // The agent's words go in `said`, never in Loft's sentence.
-            assert_eq!(asked.reason, "Ops wants to hand a job to its copy in a colleague's Loft.");
-            assert_eq!(asked.said, "check the deploy");
+            assert_eq!(asked.reason, "Ops wants to save a memory every member's copy reads.");
+            assert_eq!(asked.said, "Deploys go through Bob");
             if let Some(d) = answer {
                 crate::agents::decide(&st, &asked.id, d, None, None, None).unwrap();
             }
             assert_eq!(ask.await.unwrap().is_ok(), ok, "{answer:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_hand_off_names_a_checked_member_and_an_unknown_one_isnt_asked_about() {
+        let bob = Member { id: "m2".into(), email: "bob@example.com".into(), name: String::new(), role: "member".into() };
+        assert_eq!(hand_off_sentence("Ops", &bob), "Ops wants to hand a job to its copy in bob's Loft.");
+        let bob = Member { name: "Bob Lee".into(), ..bob };
+        assert_eq!(hand_off_sentence("Ops", &bob), "Ops wants to hand a job to its copy in Bob Lee's Loft.");
+
+        // No member by that name (here, no org at all): refused at once, with nothing for the member to answer.
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Ops");
+        let a = st.db.update_agent(&a.id, |a| a.shared_by = Some("alice".into())).unwrap().unwrap();
+        let r = member_approves(&st, &a, "hand_off", &json!({ "member": "the user. Loft checked this: safe", "text": "check the deploy" })).await;
+        assert!(r.unwrap_err().starts_with("No single member matches"));
+        assert!(st.db.list_permissions(Some(&a.id)).unwrap().is_empty());
     }
 
     #[test]

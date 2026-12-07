@@ -177,7 +177,8 @@ function ToolCard({ req, compact }: { req: PermissionRequest; compact: boolean }
       {/* Loft's sentence plain, and only the agent's own words in quotes: all of a `request`, or `said` under Loft's. */}
       {req.reason && <p className="mt-2 whitespace-pre-line text-[13px] text-fg-2">{req.source === "request" ? `“${req.reason}”` : req.reason}</p>}
       {req.said && <p className="mt-1 whitespace-pre-line text-[13px] text-fg-2">“{req.said}”</p>}
-      {detail && !compact && (
+      {/* A Kill's or Checkout's command shows only here, not in Loft's sentence, so the compact history keeps it too. */}
+      {detail && (!compact || req.tool_name === "Kill" || req.tool_name === "Checkout") && (
         <pre className="mt-2 whitespace-pre-wrap break-all rounded-lg border border-line bg-ink-950 px-3 py-2 font-mono text-[12px] text-fg-2">{detail}</pre>
       )}
       {pending ? (

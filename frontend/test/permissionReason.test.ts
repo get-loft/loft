@@ -49,6 +49,19 @@ test("a request_permission card is all the agent's words, so it stays quoted", (
   unmount();
 });
 
+test("a past Kill or Checkout keeps its command on the compact history card; other tools' input stays hidden there", () => {
+  const done = { ...req, status: "denied", said: undefined };
+  for (const tool_name of ["Kill", "Checkout"]) {
+    const reason = `Web QA runs powershell, which can stop any process, and Loft can't tell whose.`;
+    const { div, unmount } = render(h(PermissionCard as any, { req: { ...done, tool_name, reason, input: { command: "pkill -f vite" } }, compact: true }));
+    assert.equal(div.querySelector("pre")?.textContent, "pkill -f vite", tool_name);
+    unmount();
+  }
+  const { div, unmount } = render(h(PermissionCard as any, { req: { ...done, tool_name: "Bash", input: { command: "ls" } }, compact: true }));
+  assert.equal(div.querySelector("pre"), null);
+  unmount();
+});
+
 test("the Needs you card keeps the server's line break between the sentence and the quoted words", () => {
   const text = `${reason}\n“${said}”`;
   const item = {
