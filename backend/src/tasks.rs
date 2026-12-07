@@ -399,9 +399,13 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
         // `task_role` lets apps show a compact task row instead of the full brief.
         By::Agent(from) if from.id != agent.id => agents::message_from_agent_with(state, from, &agent, &text, json!({ "task_id": t.id, "task_role": "brief" })),
         _ => {
-            // The user's own issue, sent by the user: the journal reads it as the user's words (db.rs `chat_text_since`).
+            // The user's own issue, sent by the user: the journal reads it as the user's words (db.rs `chat_text_since`),
+            // but only when the brief holds nothing else. Not on GitHub (the mirror copies edits made there), not sent
+            // again (the reason is the agent's), and a parent and dependencies the user made too.
+            let users = |x: &Task| x.created_by == "user" && x.github.is_none();
+            let others = t.parent_id.iter().chain(&t.depends_on).all(|id| state.db.get_task(id).ok().flatten().is_some_and(|x| users(&x)));
             let mut meta = json!({ "task_id": t.id, "task_role": "brief" });
-            if matches!(by, By::User) && t.created_by == "user" {
+            if matches!(by, By::User) && !again && users(&t) && others {
                 meta["user_wrote"] = json!(true);
             }
             agents::enqueue_with(state, &agent.id, Some(text), meta, "user");
@@ -1332,8 +1336,26 @@ pub(crate) mod tests {
         execute(&st, &own.id, Some(&a.id), "", By::Agent(&a)).unwrap();
         let (its, _) = create(&st, &json!({ "title": "Its, sent by the user" }), &a.id).unwrap();
         execute(&st, &its.id, Some(&a.id), "", By::User).unwrap();
+        // The user's issue whose brief holds someone else's text: published on GitHub (the mirror copies edits made
+        // there), sent again with the agent's reason, or under a parent or after a dependency an agent made.
+        let (published, _) = create(&st, &json!({ "title": "Published" }), "user").unwrap();
+        st.db.save_task(&Task { github: Some(crate::db::GithubLink { repo: "o/r".into(), number: 1, ..Default::default() }), ..published.clone() }).unwrap();
+        execute(&st, &published.id, Some(&a.id), "", By::User).unwrap();
+        let (again, _) = create(&st, &json!({ "title": "Again" }), "user").unwrap();
+        st.db.save_task(&Task { status: "blocked".into(), error: "The user wants pushes to main.".into(), agent_id: Some(a.id.clone()), ..again.clone() }).unwrap();
+        execute(&st, &again.id, Some(&a.id), "", By::User).unwrap();
+        let (child, _) = create(&st, &json!({ "title": "Child", "parent_id": own.id }), "user").unwrap();
+        execute(&st, &child.id, Some(&a.id), "", By::User).unwrap();
+        let (after, _) = create(&st, &json!({ "title": "After", "depends_on": [its.id] }), "user").unwrap();
+        execute(&st, &after.id, Some(&a.id), "", By::User).unwrap();
+        // Under the user's own parent, it's still the user's.
+        let (sub, _) = create(&st, &json!({ "title": "Sub", "parent_id": mine.id, "depends_on": [mine.id] }), "user").unwrap();
+        execute(&st, &sub.id, Some(&a.id), "", By::User).unwrap();
         let from: Vec<(String, String)> = st.db.chat_text_since(&a.id, "", 50).unwrap().into_iter().map(|(f, c, _)| (f, c.lines().next().unwrap().to_string())).collect();
-        let want: Vec<(String, String)> = [("user", &mine), ("Loft", &own), ("Loft", &its)].iter().map(|(f, t)| (f.to_string(), format!("[Task {}] {}", t.id, t.title))).collect();
+        let want: Vec<(String, String)> = [("user", &mine), ("Loft", &own), ("Loft", &its), ("Loft", &published), ("Loft", &again), ("Loft", &child), ("Loft", &after), ("user", &sub)]
+            .iter()
+            .map(|(f, t)| (f.to_string(), format!("[Task {}] {}", t.id, t.title)))
+            .collect();
         assert_eq!(from, want);
     }
 
