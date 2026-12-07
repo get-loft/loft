@@ -179,7 +179,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
             const l = ticketState(x);
             const verdicts = Object.entries(x.verdicts);
             return (
-              <li key={x.key} className="relative -ml-[25px] grid grid-cols-[16px_46px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 rounded-md px-1.5 py-1 text-[12.5px] hover:bg-white/[0.04] @min-[521px]:grid-cols-[16px_46px_minmax(0,1fr)_auto_auto_150px]">
+              <li key={x.key} className="relative -ml-[25px] grid grid-cols-[16px_46px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 rounded-md px-1.5 py-1 text-[12.5px] hover:bg-white/[0.04] @min-[521px]:grid-cols-[16px_46px_minmax(10rem,1fr)_auto_auto_150px]">
                 <span className={cx("grid size-4 place-items-center rounded-full", TONE_BG[l.tone], l.tone === "muted" ? "text-fg-3" : "text-ink-950")}>
                   {x.state === "closed" ? <Check className="size-3" /> : x.current ? <CircleDot className="size-3" /> : null}
                 </span>
@@ -190,11 +190,11 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                   <span className={cx("col-[3/-1] truncate @min-[521px]:col-auto", x.state === "closed" ? "text-fg-3" : "text-fg")}>{x.title}</span>
                 )}
                 {verdicts.length > 0 && (
-                  <span className="col-start-3 inline-flex gap-2 font-mono text-[10px] whitespace-nowrap @min-[521px]:col-auto">
-                    {verdicts.map(([role, v]) => <span key={role} className={v === "pass" ? "text-good" : "text-fg-3"} title={`${role}: ${v}`}>{role} {v === "pass" ? "✓" : "…"}</span>)}
+                  <span className="col-[3/-1] flex flex-wrap gap-x-2 font-mono text-[10px] @min-[521px]:col-auto">
+                    {verdicts.map(([role, v]) => <span key={role} className={cx("whitespace-nowrap", v === "pass" ? "text-good" : "text-fg-3")} title={`${role}: ${v}`}>{role} {v === "pass" ? "✓" : "…"}</span>)}
                   </span>
                 )}
-                <span className={cx("font-mono text-[10.5px] whitespace-nowrap @min-[521px]:col-start-5 @min-[521px]:justify-self-auto", verdicts.length ? "col-start-4 justify-self-end" : "col-start-3 justify-self-start", TONE_TEXT[still && l.tone === "accent" ? "muted" : l.tone])} title={x.waiting ?? undefined}>{l.text}</span>
+                <span className={cx("col-[3/-1] font-mono text-[10.5px] @min-[521px]:col-[5/6]", TONE_TEXT[still && l.tone === "accent" ? "muted" : l.tone])} title={x.waiting ?? undefined}>{l.text}</span>
                 <span className={cx("relative z-10 col-[3/-1] flex min-w-0 justify-self-start @min-[521px]:col-start-6", !who && "hidden @min-[521px]:flex")}>
                   {who?.kind === "agent" && <AgentLink id={who.id} name={who.name} agentById={c.agentById} />}
                   {who?.kind === "ci" && (d?.checks_url ? <a href={d.checks_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] whitespace-nowrap text-fg-3 hover:text-fg hover:underline">GitHub checks <ExternalLink className="size-3" /></a> : <span className="text-[12px] text-fg-3">GitHub checks</span>)}
