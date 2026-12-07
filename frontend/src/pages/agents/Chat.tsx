@@ -1314,7 +1314,7 @@ function QuietFold({ fold, render }: { fold: Fold<Item>; render: (it: Item) => R
     <div>
       <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="group flex w-full items-center gap-3 pb-0.5 pt-1.5 text-fg-3 focus-visible:outline-none">
         <span className="h-px flex-1 bg-line" />
-        <span className="inline-flex max-w-[78%] items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[11px] tabular-nums group-hover:bg-white/[0.025] group-hover:text-fg-2 group-focus-visible:bg-white/[0.025] group-focus-visible:text-fg-2 group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-accent">
+        <span className="inline-flex max-w-[90%] items-center sm:max-w-[78%] gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[11px] tabular-nums group-hover:bg-white/[0.025] group-hover:text-fg-2 group-focus-visible:bg-white/[0.025] group-focus-visible:text-fg-2 group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-accent">
           <Check className="size-3 shrink-0" />
           {one ? (
             <>
