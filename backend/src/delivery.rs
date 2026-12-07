@@ -189,6 +189,9 @@ pub fn record_local_standalone(state: &AppState, project: &str, id: &str, title:
 /// Changes the Delivery of spec #spec on `repo`, if it has one, and saves it. An ended one keeps no spec mockups and no
 /// design: also one attached while it ended, and, when it is reopened, one it kept from a build before this rule.
 pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Delivery)) -> Option<Delivery> {
+    // Held from the read to the save: two changes at once (an end and a design attached) both stay.
+    let lock = UPDATING.lock().unwrap_or_else(|e| e.into_inner()).entry((repo.to_string(), spec)).or_default().clone();
+    let held = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut d = state.db.get_delivery(repo, spec).ok()??;
     let ended = |d: &Delivery| matches!(d.state.as_str(), "settled" | "merged");
     let was = ended(&d);
@@ -199,12 +202,18 @@ pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Deliv
         d.design = None;
     }
     state.db.save_delivery(&d).ok()?;
+    drop(held);
     if now {
         crate::design::forget_mockups(state, &d);
     }
     changed(state, &d);
     Some(d)
 }
+
+/// [`update`]'s lock of each Delivery, by repo and spec: without it the later of two saves writes back what it read
+/// before the other saved, and the other's change is lost.
+type Locks = std::collections::HashMap<(String, i64), std::sync::Arc<std::sync::Mutex<()>>>;
+static UPDATING: std::sync::LazyLock<std::sync::Mutex<Locks>> = std::sync::LazyLock::new(Default::default);
 
 /// What a Delivery wake asks of its agent: the step, and the call that moves it on.
 #[derive(Clone, Debug, PartialEq)]
@@ -5524,6 +5533,28 @@ mod tests {
         // A running Delivery keeps the design it is given.
         update(&st, repo, 40, |d| d.design = Some(design())).unwrap();
         assert!(saved().is_some());
+    }
+
+    /// An end and a design attached at the same instant: the design's change reads the Delivery first and saves it last.
+    /// Both stay (the Delivery ended, with no design), whichever goes first.
+    #[test]
+    fn an_end_and_a_design_at_once_both_stay() {
+        let st = crate::tasks::tests::state();
+        let repo = "octo/end-and-design";
+        record_spec(&st, repo, 40, "end-and-design", "planner", "spec/40-x");
+        let design = crate::db::Design { dir: "/nowhere".into(), mockups: vec![], tickets: vec![], by: "designer".into(), attached_at: crate::db::now(), grill: None, before: vec![], branch_made: false };
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                update(&st, repo, 40, |d| {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    d.design = Some(design);
+                })
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            update(&st, repo, 40, |d| d.state = "settled".into()).unwrap();
+        });
+        let d = st.db.get_delivery(repo, 40).unwrap().unwrap();
+        assert_eq!((d.state.as_str(), d.design), ("settled", None));
     }
 
     #[test]
