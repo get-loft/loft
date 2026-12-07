@@ -289,12 +289,13 @@ function Steps({ project, steps, role, fail, save, setSteps, announce }: {
 
 /** A role in a step: its agent's sticker, its name, its label and, in a check step, × to remove it. Clicking a check
  *  step's role opens "Only on tickets labelled…". */
-function RoleChip({ role, label, labels, onOpen, onLabel, onRemove }: {
+export function RoleChip({ role, label, labels, onOpen, onLabel, onRemove }: {
   role: FlowRole;
   label?: string;
+  /** None: a read-only chip. */
   labels?: { list: string[] } | { err: string } | null;
-  onOpen: () => void;
-  onLabel: (l: string | null) => void;
+  onOpen?: () => void;
+  onLabel?: (l: string | null) => void;
   onRemove?: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -312,13 +313,13 @@ function RoleChip({ role, label, labels, onOpen, onLabel, onRemove }: {
     <Popover open={open} onClose={() => setOpen(false)} menu={
       <div role="menu" aria-label={`Only on tickets labelled… (${role.label})`} className="py-1">
         <div className="px-3 pb-1 pt-1.5 text-[11.5px] text-fg-3">Only on tickets labelled…</div>
-        <MenuRow onPick={() => (setOpen(false), onLabel(null))} on={!label}>Every ticket</MenuRow>
+        <MenuRow onPick={() => (setOpen(false), onLabel?.(null))} on={!label}>Every ticket</MenuRow>
         {labels === null && <div className="mx-3 my-1.5 h-5 skeleton rounded-lg" />}
         {labels && "err" in labels && <p className="px-3 py-1.5 text-[12px] text-bad [overflow-wrap:anywhere]">Couldn't read the repo's labels: {labels.err}</p>}
         {labels && "list" in labels && (
           <div className="max-h-60 overflow-y-auto">
             {labels.list.map((l) => (
-              <MenuRow key={l} onPick={() => (setOpen(false), onLabel(l))} on={l === label}>
+              <MenuRow key={l} onPick={() => (setOpen(false), onLabel?.(l))} on={l === label}>
                 <span className="font-mono text-[12px]">{l}</span>
               </MenuRow>
             ))}
@@ -327,7 +328,7 @@ function RoleChip({ role, label, labels, onOpen, onLabel, onRemove }: {
       </div>
     }>
       <span className={cx(pill, onRemove ? "pr-1" : "pr-3")}>
-        <button type="button" aria-haspopup="menu" aria-expanded={open} title={role.agent ? `${role.agent.name}: pick a label` : "Pick a label"} onClick={() => (setOpen(!open), onOpen())} className="inline-flex items-center gap-1.5">
+        <button type="button" aria-haspopup="menu" aria-expanded={open} title={role.agent ? `${role.agent.name}: pick a label` : "Pick a label"} onClick={() => (setOpen(!open), onOpen?.())} className="inline-flex items-center gap-1.5">
           {body}
         </button>
         {onRemove && (

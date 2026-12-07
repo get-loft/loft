@@ -46,6 +46,8 @@ pub(crate) struct Item {
     project: Option<String>,
     /// For PR items: repo, number, title, draft, checks, as separate fields.
     pr: Option<Value>,
+    /// For a Lead's LoftFlow proposal: the flow now and the proposed one (loftflow.rs `proposal_view`).
+    loftflow: Option<Value>,
 }
 
 fn age_secs(ts: &str) -> i64 {
@@ -231,6 +233,7 @@ fn questions_item(p: &PermissionRequest, who: Option<(String, String)>, project:
         push: (format!("{name} has questions for you"), "Open the chat to answer".into()),
         project,
         pr: None,
+        loftflow: None,
     }
 }
 
@@ -269,6 +272,34 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: (format!("{who} asks {agent} to run something"), "Approve or decline it in Needs you".into()),
             project: agent_project(&h.agent_id),
             pr: None,
+            loftflow: None,
+        });
+    }
+
+    // A Lead's proposed LoftFlow: it changes nothing until you approve it (ADR 0008).
+    for p in state.db.loftflow_proposals().map_err(e)? {
+        let who = who_name(&p.agent_id);
+        let base = format!("/api/projects/loftflow/proposals/{}", p.id);
+        items.push(Item {
+            id: format!("loftflow:{}", p.id),
+            kind: "loftflow",
+            urgency: 2,
+            title: text(&p.title, MAX_TITLE),
+            reason: text(&p.reason, MAX_REASON),
+            text: text(&p.reason, MAX_TEXT),
+            agent: name(&p.agent_id),
+            task_id: None,
+            created_at: p.created_at.clone(),
+            links: vec![],
+            actions: vec![
+                action("approve", "Approve", "POST", base.clone(), json!({ "decision": "approve" })),
+                action("deny", "Reject", "POST", base, json!({ "decision": "reject" })),
+            ],
+            // Fixed text: the reason is the agent's own words, and a push leaves the machine.
+            push: (format!("{who} proposes a LoftFlow change"), "Approve or reject it in Needs you".into()),
+            project: Some(p.project.clone()),
+            pr: None,
+            loftflow: Some(crate::loftflow::proposal_view(state, &p)),
         });
     }
 
@@ -308,6 +339,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: (format!("{} needs your approval", who_name(&p.agent_id)), format!("Wants to use {}", p.tool_name)),
             project: agent_project(&p.agent_id),
             pr: None,
+            loftflow: None,
         });
     }
 
@@ -367,6 +399,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             ),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
+            loftflow: None,
         });
     }
 
@@ -393,6 +426,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: (format!("#{} was closed on GitHub", g.number), t.title.clone()),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
+            loftflow: None,
         });
     }
 
@@ -423,6 +457,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("A comment waits for your approval".to_string(), t.title.clone()),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
+            loftflow: None,
         });
     }
 
@@ -447,6 +482,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("Issue done".to_string(), t.title.clone()),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
+            loftflow: None,
             id,
         });
     }
@@ -477,6 +513,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 push: (format!("{}: round {}", a.name, r.index), format!("Interview: {}", s.topic)),
                 project: agent_project(&a.id),
                 pr: None,
+                loftflow: None,
             });
         }
 
@@ -521,6 +558,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     ),
                     project: agent_project(&a.id),
                     pr: None,
+                    loftflow: None,
                     id,
                 });
             }
@@ -562,6 +600,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     push: (format!("{} asked you something", a.name), "Open the chat to answer".to_string()),
                     project: agent_project(&a.id),
                     pr: None,
+                    loftflow: None,
                     id,
                 });
             }
@@ -633,6 +672,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push,
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
+            loftflow: None,
             id,
         });
     }
@@ -683,6 +723,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("Delivery done".to_string(), title),
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
+            loftflow: None,
             id,
         });
     }
@@ -716,6 +757,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("New tickets on a done Delivery".to_string(), title),
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
+            loftflow: None,
             id,
         });
     }
@@ -741,6 +783,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("Ready to merge".to_string(), d.title.clone()),
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
+            loftflow: None,
             id,
         });
     }
@@ -780,6 +823,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("Ready to merge".to_string(), format!("{}#{}: {}", p.slug, p.number, p.title)),
             project: Some(repo_name.clone()),
             pr: Some(pr_fields(&p.slug, &repo_name, p.number, &p.title, &p.url, &p.author, if n("total") > 0 { "passing" } else { "none" }, false)),
+            loftflow: None,
             id,
         });
     }
@@ -802,6 +846,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("A PR changes workflows".to_string(), format!("{}#{}: {}", p.slug, p.number, p.title)),
             project: Some(p.slug.rsplit('/').next().unwrap_or(&p.slug).to_string()),
             pr: None,
+            loftflow: None,
             id,
         });
     }
@@ -824,6 +869,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: (if g.review_requested { "Review requested" } else { "Ready to merge" }.to_string(), format!("{}#{}: {}", g.repo, g.number, g.title)),
             project: Some(repo_name.clone()),
             pr: Some(pr_fields(&g.repo, &repo_name, g.number, &g.title, &g.url, &g.author, checks, g.review_requested)),
+            loftflow: None,
             id,
         });
     }
@@ -857,6 +903,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("macOS is asking for access".to_string(), format!("{} on {mac}", a.folder)),
             project: None,
             pr: None,
+            loftflow: None,
             id,
         });
     }
@@ -892,6 +939,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("Loft's backups are failing".to_string(), since),
             project: None,
             pr: None,
+            loftflow: None,
             id,
         });
     }
@@ -929,6 +977,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("Push is off".to_string(), String::new()),
             project: None,
             pr: None,
+            loftflow: None,
             id,
         });
     }
@@ -989,6 +1038,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: (push, format!("{} of {} minutes this month", w.minutes, w.included)),
             project: None,
             pr: None,
+            loftflow: None,
             id,
         });
     }
@@ -1027,6 +1077,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("Disk almost full".to_string(), format!("{gb:.1} GB free")),
             project: None,
             pr: None,
+            loftflow: None,
             id,
         });
     }
@@ -1057,6 +1108,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: (format!("{agent_name}'s notes and scratch take {size}"), format!("Over the {limit} warning")),
             project: agent_project(&agent_id),
             pr: None,
+            loftflow: None,
             agent: Some((agent_id, agent_name)),
             id: item_id,
         });
@@ -1080,6 +1132,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("Agents' workspaces didn't move".to_string(), String::new()),
             project: None,
             pr: None,
+            loftflow: None,
             id: "workspaces_not_moved".to_string(),
         });
     }
@@ -1100,6 +1153,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("An old workspaces folder reappeared".to_string(), String::new()),
             project: None,
             pr: None,
+            loftflow: None,
             id: "old_workspaces_reappeared".to_string(),
         });
     }
@@ -1139,6 +1193,7 @@ fn to_json(i: &Item) -> Value {
         // PR items: the GitHub slug at the top level too, so clients can group without opening `pr`.
         "repo": i.pr.as_ref().map(|p| p["repo"].clone()),
         "pr": i.pr,
+        "loftflow": i.loftflow,
     })
 }
 
@@ -1250,9 +1305,10 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<J
 }
 
 /// `POST /api/needs-you/{id}/dismiss`: hide an item until it changes (a changed item gets a new id).
-/// Permission prompts and open grill rounds can't be dismissed: they block an agent until answered.
+/// Permission prompts and open grill rounds can't be dismissed: they block an agent until answered. Nor can a LoftFlow
+/// proposal: Reject is how it goes.
 pub async fn dismiss_item(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    if id.starts_with("permission:") || id.starts_with("grill:") {
+    if id.starts_with("permission:") || id.starts_with("grill:") || id.starts_with("loftflow:") {
         return Err(ApiError(StatusCode::BAD_REQUEST, "This one needs an answer; it can't be dismissed.".into()));
     }
     if id == "workspaces_not_moved" {

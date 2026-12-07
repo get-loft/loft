@@ -30,6 +30,8 @@ export type NeedsYouItem = {
   project: string | null;
   /** PR items only: the pull request it is about. */
   pr?: { number: number; title: string } | null;
+  /** A Lead's LoftFlow proposal only: the flow now and the proposed one. */
+  loftflow?: import("./loftflow.ts").FlowProposal | null;
   /** Seen on some client (the list was opened there). Seen items stay listed, less prominent. */
   seen?: boolean;
 };

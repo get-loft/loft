@@ -7,7 +7,8 @@ export type StepRole = { role: string; label?: string };
 export type FlowStep = { kind: StepKind; roles: StepRole[]; on: boolean };
 /** A role a step can have, as the user sees it, with the team's agent in it (null: a step skips it). */
 export type FlowRole = { role: string; label: string; agent: { id: string; name: string; avatar: Avatar } | null };
-export type FlowLogEntry = { at: string; by: string; before: { steps: FlowStep[] } | null; after: { steps: FlowStep[] } | null };
+/** `note`: an approved Lead's proposal's reason (`by` is "lead"). */
+export type FlowLogEntry = { at: string; by: string; before: { steps: FlowStep[] } | null; after: { steps: FlowStep[] } | null; note?: string };
 export type LoftFlowView = { project: string; flow: { steps: FlowStep[] }; default: boolean; log: FlowLogEntry[]; roles: FlowRole[] };
 
 /** The roles a check step takes. */
@@ -109,6 +110,14 @@ export function describeChange(before: FlowStep[], after: FlowStep[], roleName: 
 
 /** A line of the change log: who did what. */
 export function changeLine(e: FlowLogEntry, roleName?: (role: string) => string): string {
+  if (e.by === "lead") return `Lead's proposal, approved by you: "${e.note ?? ""}"`;
   const who = e.by === "user" ? "You" : e.by;
   return `${who} ${describeChange(e.before?.steps ?? [], e.after?.steps ?? [], roleName)}`;
 }
+
+/** A Lead's proposed LoftFlow, as its Needs you item carries it: the flow now, the proposed one, and whether the user
+ *  changed the flow after the Lead proposed. */
+export type FlowProposal = { id: number; project: string; now: { steps: FlowStep[] }; proposed: { steps: FlowStep[] }; stale: boolean; roles: FlowRole[]; lead_avatar: Avatar | null };
+
+/** The steps a read-only list shows: those that run (the Design step only when it's on). */
+export const runningSteps = (steps: FlowStep[]) => steps.filter((s) => s.on);

@@ -1,13 +1,15 @@
 //! A project's LoftFlow (ADR 0008): the ordered steps its Deliveries run. A project the user never changed reads
 //! the default made from its Ticket reviewers setting. Only the user changes it, through `PUT /api/projects/loftflow`
-//! (a user endpoint, ADR 0004); no MCP tool does. Every change is logged: who, when, and the flow before and after.
+//! (a user endpoint, ADR 0004); no MCP tool does. The Lead can only propose one (`propose_loftflow`): it waits in Needs
+//! you and applies on the user's Approve. Every change is logged: who, when, and the flow before and after.
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::{ApiResult, bad};
+use crate::db::Agent;
 use crate::state::AppState;
 
 /// How many log lines the endpoint returns.
@@ -16,6 +18,9 @@ const LOG_LIMIT: usize = 50;
 const MAX_STEPS: usize = 12;
 /// GitHub's longest label name.
 const MAX_LABEL: usize = 50;
+/// A proposal's title and reason, at most.
+const MAX_TITLE: usize = 120;
+const MAX_REASON: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -154,21 +159,24 @@ fn view(state: &AppState, project: &str) -> Value {
         .loftflow_log(project, LOG_LIMIT)
         .unwrap_or_default()
         .into_iter()
-        .map(|(at, by, before, after)| {
+        .map(|(at, by, before, after, note)| {
             let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
-            json!({ "at": at, "by": by, "before": parse(&before), "after": parse(&after) })
+            json!({ "at": at, "by": by, "before": parse(&before), "after": parse(&after), "note": note })
         })
         .collect();
     let edited = state.db.loftflow(project).ok().flatten().is_some();
-    // Every role a step can have, as the user sees it, with the team's agent in it (none: a step skips it).
-    let roles: Vec<Value> = std::iter::once("dev")
+    json!({ "project": project, "flow": flow(state, project), "default": !edited, "log": log, "roles": roles(state, project) })
+}
+
+/// Every role a step can have, as the user sees it, with the team's agent in it (none: a step skips it).
+fn roles(state: &AppState, project: &str) -> Vec<Value> {
+    std::iter::once("dev")
         .chain(crate::project_settings::REVIEWER_ROLES.iter().map(|(k, _)| *k))
         .map(|r| {
             let agent = state.db.agent_with_role(project, r).ok().flatten().map(|a| json!({ "id": a.id, "name": a.name, "avatar": a.avatar }));
             json!({ "role": r, "label": crate::planning::role_label(r), "agent": agent })
         })
-        .collect();
-    json!({ "project": project, "flow": flow(state, project), "default": !edited, "log": log, "roles": roles })
+        .collect()
 }
 
 fn project_of(raw: &str) -> Result<String, crate::api::ApiError> {
@@ -197,9 +205,104 @@ pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -
     let before = flow(&state, &project);
     if after != before {
         let (b, a) = (serde_json::to_string(&before).unwrap(), serde_json::to_string(&after).unwrap());
-        state.db.save_loftflow(&project, "user", &b, &a)?;
+        state.db.save_loftflow(&project, "user", "", &b, &a)?;
     }
     Ok(Json(view(&state, &project)))
+}
+
+// ---- the Lead's proposals --------------------------------------------------
+
+pub fn mcp_tools() -> Vec<Value> {
+    vec![json!({
+        "name": "propose_loftflow",
+        "description": "As a project's Lead: propose a whole new LoftFlow for it, with a short title and your reason. It changes nothing: it waits in the user's Needs you, showing the flow now and the one you propose, and applies only if the user approves it. A new proposal replaces the one the project had waiting. Read the current flow first: `steps` is the whole list, in order, each `{ kind, roles: [{ role, label? }], on }`. `kind` is `design` (optional, first: the Designer only on `ui`, `on` true or false), `build` (exactly one: the Dev), `check` (after the build: one or more of `qa`, `security`, `designer`, `code_reviewer`, each on every ticket or only on tickets with its `label`, all running together) or `final_review` (optional, last: the Code reviewer).",
+        "inputSchema": { "type": "object", "properties": {
+            "project": { "type": "string", "description": "The project; your main project when omitted." },
+            "title": { "type": "string", "description": "What changes, in a few words, like \"Run Security before QA\"." },
+            "reason": { "type": "string", "description": "Why, in a sentence the user reads before approving." },
+            "steps": { "type": "array", "items": { "type": "object" }, "description": "The whole proposed LoftFlow, in order." }
+        }, "required": ["title", "reason", "steps"] }
+    })]
+}
+
+/// Handle the proposal tool. None when `name` isn't it.
+pub fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) -> Option<Result<String, String>> {
+    (name == "propose_loftflow").then(|| propose(state, me, args))
+}
+
+/// `propose_loftflow`: the Lead's whole new flow waits in Needs you; nothing changes until the user approves it.
+fn propose(state: &AppState, me: &Agent, args: &Value) -> Result<String, String> {
+    if me.role != "lead" {
+        return Err("Only the project's Lead proposes a LoftFlow change. Tell the Lead what you'd change and why.".into());
+    }
+    let project = crate::project_settings::project_arg(me, args)?;
+    let words = |k: &str, max: usize| -> Result<String, String> {
+        let v = args[k].as_str().map(str::trim).filter(|v| !v.is_empty()).ok_or(format!("`{k}` is required."))?;
+        if v.chars().count() > max {
+            return Err(format!("`{k}` has at most {max} characters."));
+        }
+        Ok(v.to_string())
+    };
+    let (title, reason) = (words("title", MAX_TITLE)?, words("reason", MAX_REASON)?);
+    let after: LoftFlow = serde_json::from_value(json!({ "steps": args["steps"] })).map_err(|e| format!("`steps` isn't a LoftFlow: {e}"))?;
+    let after = valid(after)?;
+    let before = flow(state, &project);
+    if after == before {
+        return Err(format!("That is {project}'s LoftFlow already: there is nothing to propose."));
+    }
+    state
+        .db
+        .propose_loftflow(&crate::db::LoftFlowProposal {
+            id: 0,
+            project: project.clone(),
+            agent_id: me.id.clone(),
+            title,
+            reason,
+            before: serde_json::to_string(&before).unwrap(),
+            after: serde_json::to_string(&after).unwrap(),
+            created_at: crate::db::now(),
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(format!("Proposed. It waits in the user's Needs you; {project}'s LoftFlow stays as it is unless the user approves it."))
+}
+
+/// A proposal as its Needs you item shows it: the flow now and the proposed one, and whether the user changed the flow
+/// after the Lead proposed (then Now is the current flow, not the one the Lead saw), the roles as the editor names them,
+/// and the Lead's avatar for its sticker.
+pub(crate) fn proposal_view(state: &AppState, p: &crate::db::LoftFlowProposal) -> Value {
+    let now = flow(state, &p.project);
+    let seen: Option<LoftFlow> = serde_json::from_str(&p.before).ok();
+    let proposed: Value = serde_json::from_str(&p.after).unwrap_or(Value::Null);
+    let lead = state.db.get_agent(&p.agent_id).ok().flatten().map(|a| a.avatar);
+    json!({ "id": p.id, "project": p.project, "now": now, "proposed": proposed, "stale": seen.as_ref() != Some(&now), "roles": roles(state, &p.project), "lead_avatar": lead })
+}
+
+#[derive(Deserialize)]
+pub struct Decision {
+    decision: String,
+}
+
+/// `POST /api/projects/loftflow/proposals/{id}` with `{ decision: "approve" | "reject" }`: the user's answer to a
+/// Lead's proposal. Approve saves the proposed flow, logged as the Lead's proposal with its reason; Reject drops it.
+pub async fn decide_route(State(state): State<AppState>, Path(id): Path<i64>, Json(body): Json<Decision>) -> ApiResult<Value> {
+    let p = state.db.loftflow_proposals()?.into_iter().find(|p| p.id == id).ok_or_else(|| crate::api::ApiError(axum::http::StatusCode::NOT_FOUND, "That proposal is gone: it was approved, rejected or replaced.".into()))?;
+    match body.decision.as_str() {
+        "approve" => {
+            let after: LoftFlow = serde_json::from_str(&p.after).map_err(|e| bad(format!("The proposal isn't a LoftFlow any more: {e}")))?;
+            let after = valid(after).map_err(bad)?;
+            let before = flow(&state, &p.project);
+            if after != before {
+                state.db.save_loftflow(&p.project, "lead", &p.reason, &serde_json::to_string(&before).unwrap(), &serde_json::to_string(&after).unwrap())?;
+            }
+            state.db.delete_loftflow_proposal(id)?;
+            Ok(Json(view(&state, &p.project)))
+        }
+        "reject" => {
+            state.db.delete_loftflow_proposal(id)?;
+            Ok(Json(view(&state, &p.project)))
+        }
+        _ => Err(bad("decision is `approve` or `reject`")),
+    }
 }
 
 #[cfg(test)]
@@ -318,7 +421,122 @@ mod tests {
         let tools = crate::mcp::tools(&crate::tasks::tests::state());
         for t in tools.as_array().unwrap() {
             let text = t.to_string().to_lowercase();
-            assert!(!text.contains("loftflow"), "{}", t["name"]);
+            assert!(t["name"] == "propose_loftflow" || !text.contains("loftflow"), "{}", t["name"]);
         }
+    }
+
+    fn member(st: &AppState, role: &str) -> Agent {
+        let mut a = crate::tasks::tests::agent(st, role);
+        st.db.update_agent(&a.id, |x| (x.role, x.project) = (role.into(), "loft".into())).unwrap();
+        a = st.db.get_agent(&a.id).unwrap().unwrap();
+        a
+    }
+
+    fn security_first() -> Value {
+        json!([
+            { "kind": "build", "roles": [{ "role": "dev" }] },
+            { "kind": "check", "roles": [{ "role": "security" }] },
+            { "kind": "check", "roles": [{ "role": "qa" }] },
+            { "kind": "final_review", "roles": [{ "role": "code_reviewer" }] },
+        ])
+    }
+
+    fn propose_as(st: &AppState, me: &Agent, title: &str, steps: Value) -> Result<String, String> {
+        mcp_call(st, me, "propose_loftflow", &json!({ "title": title, "reason": "Security fails often; running it first saves QA a run.", "steps": steps })).unwrap()
+    }
+
+    /// The Needs you item of the project's waiting proposal.
+    fn item(st: &AppState) -> Option<Value> {
+        crate::needs_you::snapshot(st).unwrap()["items"].as_array().unwrap().iter().find(|i| i["type"] == "loftflow").cloned()
+    }
+
+    async fn decide(st: &AppState, id: &Value, decision: &str) -> Result<Value, crate::api::ApiError> {
+        decide_route(State(st.clone()), Path(id.as_i64().unwrap()), Json(Decision { decision: decision.into() })).await.map(|Json(v)| v)
+    }
+
+    #[tokio::test]
+    async fn only_the_lead_proposes_and_a_proposal_changes_nothing_until_approved() {
+        let st = crate::tasks::tests::state();
+        for role in ["dev", "qa", "security", "designer", "code_reviewer", "custom"] {
+            let err = propose_as(&st, &member(&st, role), "Run Security before QA", security_first()).unwrap_err();
+            assert!(err.contains("Only the project's Lead"), "{role}: {err}");
+        }
+        assert!(item(&st).is_none());
+        let lead = member(&st, "lead");
+        propose_as(&st, &lead, "Run Security before QA", security_first()).unwrap();
+        assert_eq!(get(&st, "loft").await["default"], true, "nothing saved");
+        assert_eq!(get(&st, "loft").await["log"], json!([]));
+        let i = item(&st).unwrap();
+        assert_eq!((i["title"].clone(), i["project"].clone(), i["urgency"].clone()), (json!("Run Security before QA"), json!("loft"), json!(2)));
+        assert_eq!(i["reason"], "Security fails often; running it first saves QA a run.");
+        assert_eq!(i["agent"]["id"], json!(lead.id));
+        assert_eq!(i["loftflow"]["now"]["steps"], default_json());
+        assert_eq!(i["loftflow"]["proposed"]["steps"][1]["roles"], json!([{ "role": "security" }]));
+        assert_eq!(i["loftflow"]["stale"], false);
+        let kinds: Vec<&str> = i["actions"].as_array().unwrap().iter().map(|a| a["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["approve", "deny"]);
+        // It can't be dismissed: Reject is how it goes.
+        let dismissed = crate::needs_you::dismiss_item(State(st.clone()), Path(i["id"].as_str().unwrap().into())).await;
+        assert!(dismissed.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_proposal_out_of_shape_or_the_same_flow_is_refused() {
+        let st = crate::tasks::tests::state();
+        let lead = member(&st, "lead");
+        assert!(propose_as(&st, &lead, "No build", json!([{ "kind": "check", "roles": [{ "role": "qa" }] }])).is_err());
+        assert!(propose_as(&st, &lead, "Same", default_json()).unwrap_err().contains("already"));
+        assert!(propose_as(&st, &lead, " ", security_first()).unwrap_err().contains("`title` is required"));
+        let other = mcp_call(&st, &lead, "propose_loftflow", &json!({ "project": "not-mine", "title": "t", "reason": "r", "steps": security_first() })).unwrap();
+        assert!(other.unwrap_err().contains("isn't one of your projects"));
+        assert!(item(&st).is_none());
+    }
+
+    #[tokio::test]
+    async fn approve_applies_the_proposal_and_logs_it_with_the_lead_and_its_reason() {
+        let st = crate::tasks::tests::state();
+        propose_as(&st, &member(&st, "lead"), "Run Security before QA", security_first()).unwrap();
+        let id = item(&st).unwrap()["loftflow"]["id"].clone();
+        let v = decide(&st, &id, "approve").await.ok().unwrap();
+        assert_eq!(v["flow"]["steps"][1]["roles"], json!([{ "role": "security" }]));
+        assert_eq!(checks(&st, "loft"), vec![vec![role("security", None)], vec![role("qa", None)]]);
+        let log = v["log"].as_array().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!((log[0]["by"].clone(), log[0]["note"].clone()), (json!("lead"), json!("Security fails often; running it first saves QA a run.")));
+        assert_eq!(log[0]["before"]["steps"], default_json());
+        assert!(item(&st).is_none(), "it left Needs you");
+        assert_eq!(decide(&st, &id, "approve").await.unwrap_err().0, axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn reject_discards_the_proposal() {
+        let st = crate::tasks::tests::state();
+        propose_as(&st, &member(&st, "lead"), "Run Security before QA", security_first()).unwrap();
+        let id = item(&st).unwrap()["loftflow"]["id"].clone();
+        assert_eq!(decide(&st, &id, "maybe").await.unwrap_err().0, axum::http::StatusCode::BAD_REQUEST);
+        let v = decide(&st, &id, "reject").await.ok().unwrap();
+        assert_eq!((v["default"].clone(), v["log"].clone()), (json!(true), json!([])));
+        assert!(item(&st).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_flow_the_user_changed_after_the_proposal_shows_as_out_of_date_and_approve_still_replaces_it() {
+        let st = crate::tasks::tests::state();
+        let lead = member(&st, "lead");
+        propose_as(&st, &lead, "Run QA alone", json!([{ "kind": "build", "roles": [{ "role": "dev" }] }, { "kind": "check", "roles": [{ "role": "qa" }] }])).unwrap();
+        // A new proposal replaces the one waiting.
+        propose_as(&st, &lead, "Run Security before QA", security_first()).unwrap();
+        let items = crate::needs_you::snapshot(&st).unwrap()["items"].as_array().unwrap().iter().filter(|i| i["type"] == "loftflow").count();
+        assert_eq!(items, 1);
+        let mine = json!([{ "kind": "build", "roles": [{ "role": "dev" }] }, { "kind": "check", "roles": [{ "role": "qa" }, { "role": "security" }] }]);
+        put(&st, "loft", mine.clone()).await.ok().unwrap();
+        let i = item(&st).unwrap();
+        assert_eq!(i["title"], "Run Security before QA");
+        assert_eq!((i["loftflow"]["stale"].clone(), i["loftflow"]["now"]["steps"][1]["roles"].clone()), (json!(true), mine[1]["roles"].clone()));
+        let v = decide(&st, &i["loftflow"]["id"], "approve").await.ok().unwrap();
+        assert_eq!(v["flow"]["steps"], get(&st, "loft").await["flow"]["steps"]);
+        assert_eq!(v["flow"]["steps"][1]["roles"], json!([{ "role": "security" }]));
+        assert_eq!(v["log"][0]["before"]["steps"][1]["roles"], mine[1]["roles"], "it logs the flow it replaced");
+        assert_eq!(v["log"].as_array().unwrap().len(), 2);
     }
 }
