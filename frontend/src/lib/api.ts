@@ -88,8 +88,8 @@ export type Agent = {
 };
 
 export type ProbeRun = { fingerprint: string; output: string; exit_code: number | null; checked_at: string; changed_at: string | null; error?: string | null };
-/** A probe the agent added (only it adds or removes them); the user can turn it off. */
-/** `approved`: the user allowed its command; `refused`: why Loft turned it off when it asked ("denied", "no answer"). */
+/** A probe the agent added (only it adds or removes them); the user can turn it off. `approved`: the user allowed its
+ * command; `refused`: why Loft turned it off when it asked ("denied", "no answer"). */
 export type Probe = { id: string; name: string; command: string; why?: string; enabled: boolean; approved?: boolean; refused?: string | null; created_at?: string; last?: ProbeRun | null };
 export type Heartbeat = { probes: Probe[] };
 export type AgentWake = { id: string; at: string; reason: string; created_at: string; enabled?: boolean; watch?: string | null; approved?: boolean; refused?: string | null; watch_output?: string | null; watch_checked_at?: string | null };

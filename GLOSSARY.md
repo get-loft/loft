@@ -100,6 +100,22 @@ _Avoid_: Conversation, thread
 A fact an agent keeps across sessions: a one-line title and a body. Every session starts with the titles of the agent's memories; the agent reads a body with `recall` when it needs it, and updates a memory instead of saving a near-copy.
 _Avoid_: Note, knowledge
 
+**Memory type**:
+What kind of fact a memory is: user, feedback, project, reference, episode or procedure. The user's facts and feedback are always relevant; project facts and references age. A memory is the agent's own or, with team scope, shared by every agent in its group.
+_Avoid_: Category, tag, kind
+
+**Forget**:
+Ending a memory, by the agent (`forget`) or the user (in its Memory tab), when it's wrong or no longer true. Nothing is deleted: the memory leaves the index and recall, keeps its history, and the user can bring it back.
+_Avoid_: Delete, remove
+
+**Consolidation**:
+Loft keeping an agent's memories tidy without the user: before a session is summarised, a quiet turn asks the agent to save what's worth keeping, and in its off hours, about once a day when its memory changed, a dream merges near-duplicates, supersedes contradicted facts and makes relative dates absolute. Its only trace is each memory's history.
+_Avoid_: Cleanup, compaction (that is the session's), pruning
+
+**Agent export**:
+Saving an agent's definition (name, role, instructions, personality, model, schedule and sticker) to a `.loft-agent.json` file, from its settings, to import into another Loft from the New agent dialog. It never carries memories, chat, files, projects, group or permissions; an imported Lead comes in as Custom.
+_Avoid_: Backup, clone, copy agent
+
 **Org** (hosted only):
 The people who share one hosted Loft machine. Each **member** has their own system user, Loft and coding agent login on it; owners also manage members and billing in the control plane.
 _Avoid_: Team (that is a group's agents), workspace, company
@@ -170,6 +186,10 @@ _Avoid_: Local task, draft issue
 The flow that takes an idea to agent-ready tickets: grill, spec, tickets.
 _Avoid_: Grill mode (grilling is one step of it)
 
+**Interview**:
+A grill as Loft shows it: an agent asking the user questions in rounds, inside the chat, until it ends with a summary. The user starts it with `/grill`; while one is open, the agent waits for the round's answers.
+_Avoid_: Grill (in the UI), questionnaire, survey
+
 **Round**:
 The set of questions an agent asks at once during a grill: every question whose prerequisites are settled. The user answers them all, then sends the round.
 _Avoid_: Batch, queue
@@ -221,6 +241,24 @@ _Avoid_: Feature PR, epic PR
 **Owner**:
 The GitHub user an issue is assigned to, shown with their GitHub profile picture. Always a person, never an agent: agents act on GitHub as the user who runs Loft.
 _Avoid_: Assignee (GitHub's field name; the concept is ownership), claimer
+
+## Autonomy
+
+**Heartbeat**:
+An agent's regular check, every interval set in its Autonomy tab, outside its quiet hours. A check runs the agent's probes and wakes the model only when one changed; an agent with no probes wakes every check unless it set its own wake.
+_Avoid_: Cron, poll, ping
+
+**Probe**:
+A shell command an agent adds (`add_probe`) for its heartbeat to run with no model, like `gh pr list`. Loft keeps a fingerprint of its output and wakes the agent only when it changes. Each new command runs once the user allows it, always in the agent's workspace; the user can turn a probe off, and it stays off.
+_Avoid_: Watcher, check, trigger
+
+**Wake**:
+A time an agent sets to be woken (`schedule_wake`), optionally watching a command so it wakes early when the command's output changes. Wakes are kept within limits from now and are refused while the heartbeat is off; the user can turn one off and back on.
+_Avoid_: Alarm, reminder, timer
+
+**Quiet ack**:
+An agent ending a wake with nothing to do (`heartbeat_ok`, or a final reply of exactly `HEARTBEAT_OK`): the run leaves no Unread reply and no push, and its note goes only to the heartbeat log, shown as "Nothing to do".
+_Avoid_: Silent reply, no-op, quiet hours (those are when the heartbeat doesn't check)
 
 ## Workspaces and disk
 
