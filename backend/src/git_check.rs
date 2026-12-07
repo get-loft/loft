@@ -7,10 +7,12 @@
 //! their config files first, and runs nothing when they hold any key outside a short allowlist (filter drivers,
 //! promisor remotes, fsmonitor, includes…, and a ref storage other than files). Git is then told those exact
 //! folders (`GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`) and discovers nothing, so it reads no config Loft didn't.
-//! Only read-only commands run, each with a timeout and capped output: `git status --porcelain`,
-//! `git ls-remote --heads --tags <remote>` for each remote outside agent storage, `git rev-list --count <ref> --not
-//! <the tips ls-remote named>` for each branch its refs files name and for a detached HEAD, `git for-each-ref` for
-//! tags, `git ls-files -o -i` for ignored files, and the sweep's `git ls-files`. Pushed is what the remote says now,
+//! Only read-only commands run, each with a timeout and capped output: `git status --porcelain
+//! --untracked-files=normal` (whatever the user's gitconfig says), `git ls-files -s -v` for skip-worktree and
+//! assume-unchanged files, `git ls-remote --heads --tags <remote>` for each remote outside agent storage, `git rev-list
+//! --count <ref> --not <the tips ls-remote named>` for each branch and other ref (`refs/notes/commits`) its refs files
+//! name and for a detached HEAD, `git for-each-ref` for tags, `git ls-files -o -i` for ignored files, and the sweep's
+//! `git ls-files`. Pushed is what the remote says now,
 //! never a remote-tracking ref, which goes stale; a remote that can't be reached keeps the folder. A commit counts as
 //! pushed only to a remote its config names that lives outside agent storage, where the same pass (or any agent) may
 //! remove it: a local-path url in storage (or one that's gone) goes with it. Unpushed tags, and ignored files that
@@ -174,6 +176,12 @@ pub async fn folder(storage: &Path, agent: &str, name: &str) -> GitCheck {
     }
 }
 
+/// The check of build folder `folder` (`rel` in its workspace) that holds git repos (`.venv/src/<pkg>`), before the
+/// sweep deletes it: each repo checked as for a `scratch/` entry, its git folders inside `folder`.
+pub async fn build_folder(storage: &Path, folder: &Path, rel: &str) -> GitCheck {
+    repos_check(storage, folder, rel, rel).await
+}
+
 /// Each repo in `entry` (`name` in the lines, `shown` where its git folders must be), as for [`scratch`].
 async fn repos_check(storage: &Path, entry: &Path, name: &str, shown: &str) -> GitCheck {
     let entry = entry.to_path_buf();
@@ -240,13 +248,21 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path, quick: bool) -> 
     let Some(remotes) = remotes(repo, &dirs, goes) else { return unknown("unusual remote name") };
     let Ok(packed) = read_small(&dirs.common.join("packed-refs")) else { return unknown("can't read its refs") };
     let packed = packed.unwrap_or_default();
-    let Some(branches) = branches(&dirs.common, &packed) else { return unknown("too many branches") };
-    let Some(status) = git(repo, &dirs, &["status", "--porcelain", "--ignore-submodules=all"]).await else { return unknown("git failed") };
+    let refs = match local_refs(&dirs.common, &packed) {
+        Ok(r) => r,
+        Err(why) => return unknown(why),
+    };
+    // Untracked files are listed whatever the user's `status.showUntrackedFiles` says.
+    let Some(status) = git(repo, &dirs, &["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=all"]).await else { return unknown("git failed") };
+    // Each index entry, tagged (`-v`): `S` is skip-worktree and a lower-case tag assume-unchanged, both hidden from status.
+    let Some(staged) = git(repo, &dirs, &["ls-files", "-s", "-v", "-z"]).await else { return unknown("git failed") };
+    let staged: Vec<(&str, &str)> = staged.split('\0').filter_map(|e| e.split_once(' ')).collect();
     // A repo inside the clone, added to the index (a gitlink, with or without `.gitmodules`), is hidden from status.
-    let Some(staged) = git(repo, &dirs, &["ls-files", "-s", "-z"]).await else { return unknown("git failed") };
-    if staged.split('\0').any(|e| e.starts_with("160000 ")) {
+    if staged.iter().any(|e| e.1.starts_with("160000 ")) {
         return unknown("has submodules: their work isn't checked");
     }
+    let hidden = staged.iter().filter(|e| e.0 == "S" || e.0.bytes().next().is_some_and(|c| c.is_ascii_lowercase())).count();
+    let changed = status.lines().filter(|l| !l.is_empty()).count();
     if quick {
         let mut lines = vec![];
         if has_stash(&dirs.common, &packed) {
@@ -255,15 +271,13 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path, quick: bool) -> 
         if dirs.dir == dirs.common && has_worktrees(&dirs.common) {
             lines.push("Has worktrees: delete them first".into());
         }
-        let changed = status.lines().filter(|l| !l.is_empty()).count();
-        if changed > 0 {
-            lines.push(format!("Uncommitted changes ({changed} file{})", if changed == 1 { "" } else { "s" }));
-        }
+        lines.extend(local_changes(changed, hidden));
         if !lines.is_empty() {
             return GitCheck { state: "unsafe", lines, ignored: vec![] };
         }
     }
-    let mut refs: Vec<(String, String)> = branches.into_iter().map(|b| (format!("refs/heads/{b}"), b)).collect();
+    // Branches by their name, other refs (`refs/notes/commits`) whole.
+    let mut refs: Vec<(String, String)> = refs.into_iter().map(|r| (r.clone(), r.strip_prefix("refs/heads/").unwrap_or(&r).to_string())).collect();
     // A detached HEAD's commits are on no branch.
     let Ok(Some(head)) = read_small(&dirs.dir.join("HEAD")) else { return unknown("can't read its HEAD") };
     if !head.starts_with("ref:") {
@@ -389,7 +403,6 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path, quick: bool) -> 
         sure = true;
         lines.push("Has worktrees: delete them first".into());
     }
-    let changed = status.lines().filter(|l| !l.is_empty()).count();
     // Ignored files that aren't build output (the sweep's table) are work too; `--directory` shows a folder whole.
     let Some(ignored) = git(repo, &dirs, &["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"]).await else { return unknown("git failed") };
     let listed: Vec<&str> = ignored.split('\0').filter(|f| !f.is_empty()).collect();
@@ -406,15 +419,14 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path, quick: bool) -> 
         })
         .collect();
     // Only these keep it: Clean may offer to delete it anyway, naming each one.
-    let anyway = lines.is_empty() && changed == 0 && unreachable.is_none() && !ignored.is_empty() && ignored.len() <= MAX_ANYWAY;
+    let anyway = lines.is_empty() && changed == 0 && hidden == 0 && unreachable.is_none() && !ignored.is_empty() && ignored.len() <= MAX_ANYWAY;
     if !ignored.is_empty() {
         sure = true;
         lines.push(format!("Ignored files that aren't build output ({})", ignored.iter().take(5).copied().collect::<Vec<_>>().join(", ")));
     }
-    if changed > 0 {
-        sure = true;
-        lines.push(format!("Uncommitted changes ({changed} file{})", if changed == 1 { "" } else { "s" }));
-    }
+    let local = local_changes(changed, hidden);
+    sure |= !local.is_empty();
+    lines.extend(local);
     if !lines.is_empty() {
         let ignored = if anyway { ignored.iter().map(|f| f.to_string()).collect() } else { vec![] };
         return GitCheck { state: if sure { "unsafe" } else { "unknown" }, lines, ignored };
@@ -423,6 +435,20 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path, quick: bool) -> 
         return unknown(&format!("remote {name} can't be reached"));
     }
     GitCheck { state: "safe", lines: vec!["Clean, all pushed: safe to delete".into()], ignored: vec![] }
+}
+
+/// What keeps a clone with `changed` files in `git status` and `hidden` ones git was told not to look at
+/// (skip-worktree, assume-unchanged): their changes, if any, are only in the work tree.
+fn local_changes(changed: usize, hidden: usize) -> Vec<String> {
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    let mut lines = vec![];
+    if changed > 0 {
+        lines.push(format!("Uncommitted changes ({changed} file{})", s(changed)));
+    }
+    if hidden > 0 {
+        lines.push(format!("Files git status doesn't look at ({hidden} file{} marked skip-worktree or assume-unchanged)", s(hidden)));
+    }
+    lines
 }
 
 /// Whether the clone has `sha` as a commit (a tag object peeled).
@@ -945,17 +971,17 @@ fn has_stash(common: &Path, packed: &str) -> bool {
     common.join("refs/stash").symlink_metadata().is_ok() || packed.lines().any(|l| l.ends_with(" refs/stash"))
 }
 
-/// Whether a linked worktree still lives off this clone: its commits and staged changes are kept in this `.git`.
+/// Whether a linked worktree still lives off this clone: its commits and staged changes are kept in this `.git`. A
+/// worktree whose folder is gone is stale (git prunes it); one that can't be read counts.
 fn has_worktrees(common: &Path) -> bool {
-    std::fs::read_dir(common.join("worktrees")).into_iter().flatten().flatten().any(|e| {
-        // A worktree whose folder is gone is stale: git prunes it.
-        read_small(&e.path().join("gitdir")).ok().flatten().is_none_or(|g| Path::new(g.trim()).exists())
-    })
+    crate::sweep::worktrees(common).is_none_or(|w| w.iter().any(|(tree, _)| tree.exists()))
 }
 
-/// The branches the repo's refs files name (loose under `refs/heads/`, and `packed-refs`), sorted; symlinks and
-/// names git wouldn't write are left out. None past [`MAX_BRANCHES`].
-fn branches(common: &Path, packed: &str) -> Option<Vec<String>> {
+/// The refs the repo's refs files name (loose under `refs/`, and `packed-refs`), sorted, except tags, remote-tracking
+/// refs and the stash, which are checked their own way: branches, and refs like `refs/notes/commits` whose commits
+/// are work too. Symlinks are left out. An error past [`MAX_BRANCHES`], or for a name git could read as more than a
+/// ref (`a..b`, `x~1`) or as an option.
+fn local_refs(common: &Path, packed: &str) -> Result<Vec<String>, &'static str> {
     fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let (Ok(t), Some(name)) = (e.file_type(), e.file_name().to_str().map(str::to_string)) else { continue };
@@ -968,12 +994,19 @@ fn branches(common: &Path, packed: &str) -> Option<Vec<String>> {
         }
     }
     let mut out = vec![];
-    walk(&common.join("refs/heads"), "", &mut out);
-    out.extend(packed.lines().filter_map(|l| l.split_once(' ')?.1.strip_prefix("refs/heads/").map(str::to_string)));
-    out.retain(|b| !b.is_empty() && b.len() <= 255 && !b.starts_with('-') && !b.contains(|c: char| c.is_control() || c.is_whitespace()) && !b.split('/').any(|p| p.is_empty() || p == "." || p == ".."));
+    walk(&common.join("refs"), "refs/", &mut out);
+    out.extend(packed.lines().filter(|l| !l.starts_with(['#', '^'])).filter_map(|l| l.split_once(' ')).map(|r| r.1.to_string()));
+    out.retain(|r| !r.starts_with("refs/tags/") && !r.starts_with("refs/remotes/") && r != "refs/stash");
     out.sort();
     out.dedup();
-    (out.len() <= MAX_BRANCHES).then_some(out)
+    if out.len() > MAX_BRANCHES {
+        return Err("too many branches");
+    }
+    let plain = |r: &str| !r.contains(|c: char| c.is_control() || " ~^:?*[\\".contains(c)) && !r.contains("..") && !r.contains("@{") && !r.split('/').any(|p| p.is_empty() || p.starts_with('.'));
+    if !out.iter().all(|r| plain(r)) {
+        return Err("a ref name git wouldn't write");
+    }
+    Ok(out)
 }
 
 /// The keys a git config file sets, as `section[.subsection].name`; None when a line isn't plainly one.
@@ -1026,11 +1059,19 @@ fn plain_key(key: &str) -> bool {
     }
 }
 
+// The user's global git config, as a test sets it for the git this thread runs.
+#[cfg(test)]
+thread_local!(static FAKE_GLOBAL: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) });
+
 /// Runs read-only git on exactly the repo's folders, with hooks and fsmonitor off, no lazy fetch and no optional
 /// locks, killed after [`TIMEOUT`]; its output if it succeeded within [`MAX_OUTPUT`].
 async fn git(repo: &Path, dirs: &GitDirs, args: &[&str]) -> Option<String> {
     use tokio::io::AsyncReadExt;
     let mut cmd = crate::sys::async_command("git");
+    #[cfg(test)]
+    if let Some(g) = FAKE_GLOBAL.with(|g| g.borrow().clone()) {
+        cmd.env("GIT_CONFIG_GLOBAL", g);
+    }
     cmd.current_dir(repo)
         .args(crate::repos::SAFE_GIT)
         .args(args)
@@ -1906,5 +1947,74 @@ node_modules
         drop(held);
         let done = tokio::time::timeout(std::time::Duration::from_secs(10), fifth).await;
         assert!(done.is_ok(), "it runs once a turn frees up");
+    }
+
+    #[tokio::test]
+    async fn an_untracked_file_counts_whatever_the_user_s_gitconfig_says() {
+        let (storage, loft) = setup();
+        let global = storage.parent().unwrap().join("gitconfig");
+        fs::write(&global, "[status]\n\tshowUntrackedFiles = no\n").unwrap();
+        FAKE_GLOBAL.with(|g| *g.borrow_mut() = Some(global));
+        fs::write(loft.join("notes.md"), "work").unwrap();
+        let want = GitCheck { state: "unsafe", lines: vec!["Uncommitted changes (1 file)".into()], ignored: vec![] };
+        assert_eq!(run(&storage, "a", "loft", &[]).await, want);
+        assert_eq!(for_sweep(&storage, "a", "loft", &[]).await, want);
+    }
+
+    #[tokio::test]
+    async fn a_file_git_status_was_told_not_to_look_at_keeps_the_clone() {
+        let (storage, loft) = setup();
+        let want = GitCheck { state: "unsafe", lines: vec!["Files git status doesn't look at (1 file marked skip-worktree or assume-unchanged)".into()], ignored: vec![] };
+        for flag in ["skip-worktree", "assume-unchanged"] {
+            sh(&loft, &["update-index", &format!("--{flag}"), "a.txt"]);
+            fs::write(loft.join("a.txt"), "changed").unwrap();
+            assert_eq!(run(&storage, "a", "loft", &[]).await, want, "{flag}");
+            assert_eq!(for_sweep(&storage, "a", "loft", &[]).await, want, "{flag}");
+            sh(&loft, &["update-index", &format!("--no-{flag}"), "a.txt"]);
+            sh(&loft, &["checkout", "-q", "a.txt"]);
+        }
+        assert_eq!(run(&storage, "a", "loft", &[]).await.state, "safe");
+    }
+
+    #[tokio::test]
+    async fn notes_custom_refs_and_every_branch_name_count_as_work() {
+        let (storage, loft) = setup();
+        commit(&loft, "b.txt");
+        // Names git takes: one past 255 bytes (not on Windows: its path is past 260), one starting with a dash, one
+        // with a no-break space.
+        let long = format!("{}x", "long/".repeat(52));
+        let names: Vec<&str> = [long.as_str(), "-dash", "no\u{a0}break"].into_iter().filter(|b| cfg!(unix) || b.len() < 255).collect();
+        for b in &names {
+            sh(&loft, &["update-ref", &format!("refs/heads/{b}"), "HEAD"]);
+        }
+        sh(&loft, &["update-ref", "refs/keep/x", "HEAD"]);
+        sh(&loft, &["reset", "-q", "--hard", "HEAD~1"]);
+        sh(&loft, &["notes", "add", "-m", "a note"]);
+        let c = run(&storage, "a", "loft", &[]).await;
+        let mut want: Vec<&str> = names.into_iter().chain(["refs/keep/x", "refs/notes/commits"]).collect();
+        want.sort();
+        let want: Vec<String> = want.iter().map(|r| format!("1 commit not pushed ({r})")).collect();
+        assert_eq!(c, GitCheck { state: "unsafe", lines: want, ignored: vec![] });
+        // Packed refs count the same.
+        sh(&loft, &["pack-refs", "--all"]);
+        assert_eq!(run(&storage, "a", "loft", &[]).await, c);
+        // A refs file git would read as more than a ref (`x~1` is x's parent) can't be checked.
+        let sha = sha(&loft, "HEAD");
+        fs::write(loft.join(".git/refs/heads/x~1"), format!("{sha}\n")).unwrap();
+        assert_eq!(run(&storage, "a", "loft", &[]).await, unknown("a ref name git wouldn't write"));
+    }
+
+    #[tokio::test]
+    async fn a_worktree_whose_gitdir_git_wrote_relative_keeps_its_base_clone() {
+        let (storage, loft) = setup();
+        sh(&loft, &["worktree", "add", "-q", "-b", "wt", "../wt"]);
+        // As git 2.48 writes it with `worktree.useRelativePaths`: from the worktree's folder in the base clone.
+        fs::write(loft.join(".git/worktrees/wt/gitdir"), "../../../../wt/.git\n").unwrap();
+        let want = GitCheck { state: "unsafe", lines: vec!["Has worktrees: delete them first".into()], ignored: vec![] };
+        assert_eq!(for_sweep(&storage, "a", "loft", &[]).await, want);
+        assert_eq!(run(&storage, "a", "loft", &[]).await, want);
+        // Its folder gone, it is stale.
+        fs::remove_dir_all(storage.join("a/wt")).unwrap();
+        assert_eq!(run(&storage, "a", "loft", &[]).await.state, "safe");
     }
 }

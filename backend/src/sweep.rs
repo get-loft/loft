@@ -1189,9 +1189,13 @@ async fn ticketed(state: &AppState, mut items: Vec<Item>) -> Vec<Item> {
         };
         if !i.blocked.is_empty() {
             if t.done() {
+                let (path, root) = (i.path.clone(), state.cfg.storage_dir.clone());
+                let borrows = tokio::task::spawn_blocking(move || root.canonical().map_or(true, |r| borrowed(&lent(&r), &path)));
                 let path = i.path.clone();
                 let why = if tokio::task::spawn_blocking(move || worktree_outside(&path)).await.unwrap_or(true) {
                     "a repo in it has a worktree outside: the sweep keeps it".to_string()
+                } else if borrows.await.unwrap_or(true) {
+                    format!("{BORROWED}: the sweep keeps it")
                 } else if open_elsewhere(state, &i.agent, n).await {
                     format!("#{n} may be open in another project: the sweep keeps it")
                 } else {
@@ -1248,17 +1252,65 @@ fn worktree_outside(entry: &Path) -> bool {
             return true;
         }
         if real_dir(&git) {
-            for wt in std::fs::read_dir(git.join("worktrees")).into_iter().flatten() {
-                let Ok(wt) = wt else { return true };
-                let Ok(Some(to)) = crate::git_check::read_small(&wt.path().join("gitdir")) else { return true };
-                if !wt.path().join(to.trim()).canonical().is_ok_and(|t| t.starts_with(entry)) || worktree_config_outside(&wt.path(), entry) {
-                    return true;
-                }
+            let Some(wts) = worktrees(&git) else { return true };
+            if wts.iter().any(|(tree, dir)| !tree.canonical().is_ok_and(|t| t.starts_with(entry)) || worktree_config_outside(dir, entry)) {
+                return true;
             }
         }
         !bare && std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.file_name() != ".git" && real_dir(&e.path()) && walk(&e.path(), entry))
     }
     walk(&entry, &entry)
+}
+
+/// The linked worktrees of git folder `git`, each as (the `.git` of its work tree, its folder under `worktrees/`):
+/// the work tree as its `gitdir` file names it, resolved from that folder, as git may write it relative. None when
+/// one can't be read. Check and the sweep both ask this.
+pub(crate) fn worktrees(git: &Path) -> Option<Vec<(PathBuf, PathBuf)>> {
+    let mut out = vec![];
+    for wt in std::fs::read_dir(git.join("worktrees")).into_iter().flatten() {
+        let dir = wt.ok()?.path();
+        let Ok(Some(to)) = crate::git_check::read_small(&dir.join("gitdir")) else { return None };
+        out.push((dir.join(to.trim()), dir));
+    }
+    Some(out)
+}
+
+const BORROWED: &str = "a repo outside it uses its git objects (alternates)";
+
+/// Whether a repo elsewhere in agent storage borrows git objects from inside `entry`: `lent` (see [`lent`]) names a
+/// folder in `entry` for a repo that isn't in it. Removing `entry` would leave that repo without them.
+fn borrowed(lent: &[(PathBuf, PathBuf)], entry: &Path) -> bool {
+    lent.iter().any(|(repo, to)| to.starts_with(entry) && !repo.starts_with(entry))
+}
+
+/// Each (repo, folder it borrows objects from) in agent storage `root`, as its `objects/info/alternates` names them:
+/// the repos at the top of each workspace, of each `scratch/` entry, and one level into a `scratch/` entry
+/// (`scratch/9/seed`). An alternates file that can't be read lends from all of `root`.
+fn lent(root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut repos = vec![];
+    for (_, ws) in subdirs(root) {
+        for (name, top) in subdirs(&ws) {
+            if name == "scratch" {
+                for (_, e) in subdirs(&top) {
+                    repos.extend(subdirs(&e).map(|d| d.1));
+                    repos.push(e);
+                }
+            } else {
+                repos.push(top);
+            }
+        }
+    }
+    let mut out = vec![];
+    for repo in repos {
+        let git = if crate::git_check::is_bare(&repo) { repo.clone() } else { repo.join(".git") };
+        let objects = git.join("objects");
+        match crate::git_check::read_small(&objects.join("info/alternates")) {
+            Ok(None) => {}
+            Ok(Some(text)) => out.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(|l| objects.join(l).canonical().ok()).map(|to| (repo.clone(), to))),
+            Err(_) => out.push((repo.clone(), root.to_path_buf())),
+        }
+    }
+    out
 }
 
 /// Whether git folder `dir` serves a work tree that isn't inside `entry`: its `core.worktree` is outside, or, for a
@@ -1274,6 +1326,9 @@ fn work_tree_outside(dir: &Path, entry: &Path, bare_looking: bool) -> bool {
         Ok(None) => return bare_looking,
         Err(_) => return true,
     };
+    if includes(&text) {
+        return true;
+    }
     match core_of(&text) {
         (_, Some(t)) => !dir.join(t).canonical().is_ok_and(|t| t.starts_with(entry)),
         (bare, None) => bare_looking && !bare,
@@ -1286,12 +1341,22 @@ fn work_tree_outside(dir: &Path, entry: &Path, bare_looking: bool) -> bool {
 fn worktree_config_outside(dir: &Path, entry: &Path) -> bool {
     match crate::git_check::read_small(&dir.join("config.worktree")) {
         Ok(None) => false,
-        Ok(Some(text)) => core_of(&text).1.is_some_and(|t| !dir.join(t).canonical().is_ok_and(|t| t.starts_with(entry))),
+        Ok(Some(text)) => includes(&text) || core_of(&text).1.is_some_and(|t| !dir.join(t).canonical().is_ok_and(|t| t.starts_with(entry))),
         Err(_) => true,
     }
 }
 
-/// A git config's `core.bare` and `core.worktree`, as far as a plain read finds them (includes aren't followed).
+/// Whether a git config includes another file (`[include]`, `[includeIf …]`), which may set `core.worktree`: its work
+/// tree may then be anywhere.
+fn includes(text: &str) -> bool {
+    text.lines().filter_map(|l| l.trim().strip_prefix('[')).any(|h| {
+        let section: String = h.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+        section.eq_ignore_ascii_case("include") || section.eq_ignore_ascii_case("includeif")
+    })
+}
+
+/// A git config's `core.bare` and `core.worktree`, as far as a plain read finds them (includes aren't followed: see
+/// [`includes`]).
 fn core_of(text: &str) -> (bool, Option<String>) {
     let (mut core, mut bare, mut tree) = (false, false, None);
     for mut l in text.lines().map(str::trim) {
@@ -1391,6 +1456,7 @@ fn test_output_in(notes: &Path) -> Vec<PathBuf> {
 #[allow(clippy::too_many_arguments)]
 fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, clone_idle: Duration, ticket: &dyn Fn(&str, u64) -> Ticket, open_elsewhere: &dyn Fn(&str, u64) -> bool, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, p: &mut Plan) {
     let Ok(root) = storage.canonical() else { return };
+    let lent = lent(&root);
     for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
         let id = e.file_name().to_string_lossy().to_string();
         if id.starts_with('.') || id.contains(char::is_control) || only.is_some_and(|o| o != id) || !e.file_type().is_ok_and(|t| t.is_dir()) || busy(&id) {
@@ -1425,6 +1491,10 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
         for (name, path) in real_dir(&scratch).then(|| std::fs::read_dir(&scratch)).into_iter().flatten().flatten().flatten().map(|e| (e.file_name().to_string_lossy().to_string(), e.path())) {
             if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
                 p.skipped.push(skip(&id, &rel(&path), "symlink"));
+                continue;
+            }
+            if borrowed(&lent, &path) {
+                p.skipped.push(skip(&id, &rel(&path), BORROWED));
                 continue;
             }
             match ticket_number(&name).map(|n| (n, ticket(&id, n))) {
@@ -1684,8 +1754,8 @@ pub fn plan(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now
     p
 }
 
-/// The plan without the folders in a clone that git tracks any file in, or can't say: they are skipped. Some teams
-/// commit `Pods/` or `bin/`.
+/// The plan without the folders in a clone that git tracks any file in, or can't say, and those holding a git repo
+/// the git check doesn't find safe: they are skipped. Some teams commit `Pods/` or `bin/`.
 fn untracked(rt: &tokio::runtime::Handle, mut p: Plan) -> Plan {
     let folders = std::mem::take(&mut p.folders);
     for f in folders {
@@ -1704,9 +1774,18 @@ fn untracked(rt: &tokio::runtime::Handle, mut p: Plan) -> Plan {
             }
         }
         match repo.map(|r| rt.block_on(crate::git_check::tracks(&ws, r, &f.path))) {
-            None | Some(Some(false)) => p.folders.push(f),
             Some(Some(true)) => p.skipped.push(skip(&f.agent, &f.rel, "tracked by git")),
             Some(None) => p.skipped.push(skip(&f.agent, &f.rel, "git can't say whether it tracks it")),
+            // A git checkout in it (`.venv/src/<pkg>`) goes only when the git check finds nothing to lose there.
+            None | Some(Some(false)) if holds_git(&f.path) => {
+                let c = rt.block_on(crate::git_check::build_folder(ws.parent().unwrap_or(&ws), &f.path, &f.rel));
+                if c.state == "safe" {
+                    p.folders.push(f);
+                } else {
+                    p.skipped.push(skip(&f.agent, &f.rel, &format!("kept: {}", c.lines.join(" · "))));
+                }
+            }
+            None | Some(Some(false)) => p.folders.push(f),
         }
     }
     p
@@ -2324,7 +2403,18 @@ fn remove_under(root: &Path, path: &Path) -> Result<(), String> {
     for n in parents {
         dir = open_dir(dir.as_raw_fd(), n)?;
     }
-    remove_at(&dir, last)
+    remove_at(&dir, last, device(&dir)?)
+}
+
+/// The device the folder `dir` is on.
+#[cfg(unix)]
+fn device(dir: &OwnedFd) -> Result<libc::dev_t, String> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid fd and out pointer.
+    if unsafe { libc::fstat(dir.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(st.st_dev)
 }
 
 /// On Windows, each folder from `root` down is held open without delete sharing, so it can't be renamed or swapped
@@ -2478,9 +2568,10 @@ fn open_dir(dir: libc::c_int, name: &std::ffi::CStr) -> Result<OwnedFd, String> 
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Removes `name` in `dir`: a folder with all in it, or anything else as it is.
+/// Removes `name` in `dir`, on device `dev`: a folder with all in it, or anything else as it is. A folder on another
+/// device (a mount point) isn't entered: the removal fails there, the rest of what it could remove gone.
 #[cfg(unix)]
-fn remove_at(dir: &OwnedFd, name: &std::ffi::CStr) -> Result<(), String> {
+fn remove_at(dir: &OwnedFd, name: &std::ffi::CStr, dev: libc::dev_t) -> Result<(), String> {
     let last = || Err(std::io::Error::last_os_error().to_string());
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: valid fd, C string and out pointer.
@@ -2488,10 +2579,13 @@ fn remove_at(dir: &OwnedFd, name: &std::ffi::CStr) -> Result<(), String> {
         return last();
     }
     if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+        if st.st_dev != dev {
+            return Err("a mount point: not removed".into());
+        }
         let sub = open_dir(dir.as_raw_fd(), name)?;
         for n in entries(&sub)? {
             // Gone already: a sweep and a clean removing overlapping folders side by side.
-            match remove_at(&sub, &n) {
+            match remove_at(&sub, &n, dev) {
                 Err(_) if !there(&sub, &n) => {}
                 r => r?,
             }
@@ -6425,5 +6519,77 @@ mod tests {
         assert_eq!(l.lines.iter().map(|x| (x.agent.as_str(), x.rel.as_str(), x.error.is_none())).collect::<Vec<_>>(), [(a.id.as_str(), "app", true), (a.id.as_str(), "DerivedData/App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", true), (a.id.as_str(), "DerivedData/AppTests-bbbbbbbbbbbbbbbbbbbbbbbbbbbb", true)], "{:?}", l.skipped);
         assert!(!app.exists() && !dc.join("App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa").exists() && !dc.join("AppTests-bbbbbbbbbbbbbbbbbbbbbbbbbbbb").exists());
         assert!(lib.exists() && theirs.exists() && user.exists());
+    }
+
+    #[test]
+    fn a_git_checkout_in_a_build_folder_goes_only_when_its_git_check_finds_nothing_to_lose() {
+        let storage = temp();
+        let repo = storage.join("a/loft");
+        clone(&repo);
+        file(&repo.join("pyproject.toml"));
+        file(&repo.join(".venv/lib/x.py"));
+        // An editable install from git (`pip install -e git+…`) with a commit on no remote.
+        let pkg = repo.join(".venv/src/pkg");
+        git(&pkg, &["init", "-q", "-b", "main"]);
+        for kv in [["user.name", "T"], ["user.email", "t@example.com"]] {
+            git(&pkg, &["config", kv[0], kv[1]]);
+        }
+        commit_in(&pkg, "a.py");
+        let l = sweep(&storage, None, &|_| false, later(), IDLE);
+        assert!(pkg.join("a.py").exists() && !repo.join("target").exists());
+        assert!(l.skipped.contains(&skip("a", "loft/.venv", "kept: src/pkg: 1 commit not pushed (main)")), "{:?}", l.skipped);
+        // Nothing to lose in it: it goes.
+        fs::remove_dir_all(&pkg).unwrap();
+        git(&pkg, &["init", "-q"]);
+        sweep(&storage, None, &|_| false, later(), IDLE);
+        assert!(!repo.join(".venv").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_on_another_device_than_its_parent_is_not_removed() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = temp();
+        file(&root.join("a/out/data.bin"));
+        let parent = open_dir(libc::AT_FDCWD, &std::ffi::CString::new(root.join("a").as_os_str().as_bytes()).unwrap()).unwrap();
+        let dev = device(&parent).unwrap();
+        // As if `out` were a mount point.
+        assert_eq!(remove_at(&parent, c"out", dev ^ 1), Err("a mount point: not removed".into()));
+        assert!(root.join("a/out/data.bin").exists());
+        remove_at(&parent, c"out", dev).unwrap();
+        assert!(!root.join("a/out").exists());
+    }
+
+    #[test]
+    fn a_scratch_repo_another_repo_borrows_objects_from_stays_and_so_does_one_whose_config_includes_a_file() {
+        let storage = temp();
+        let ws = storage.join("a");
+        let seed = ws.join("scratch/340/seed");
+        git(&seed, &["init", "-q"]);
+        let at = |now: SystemTime| {
+            let mut p = Plan::default();
+            plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Closed, &no_elsewhere, &git_of(&storage), &mut p);
+            p
+        };
+        let reason = |p: &Plan, n: u64| p.skipped.iter().find(|k| k.rel == format!("scratch/{n}")).map(|k| k.reason.clone()).unwrap_or_default();
+        let two_days = SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60);
+        assert_eq!(planned(&at(two_days)), ["scratch/340"]);
+        // A clone made with `--reference scratch/340/seed`: its objects are there.
+        git(&ws.join("loft"), &["init", "-q"]);
+        fs::write(ws.join("loft/.git/objects/info/alternates"), format!("{}\n", seed.join(".git/objects").display())).unwrap();
+        for now in [two_days, SystemTime::now() + WEEK_AND_A_DAY] {
+            let p = at(now);
+            assert!(p.folders.is_empty() && reason(&p, 340) == BORROWED, "{:?}", p.skipped);
+        }
+        // Relative to its objects folder, as git reads it too.
+        fs::write(ws.join("loft/.git/objects/info/alternates"), "../../../scratch/340/seed/.git/objects\n").unwrap();
+        assert_eq!(reason(&at(two_days), 340), BORROWED);
+        fs::remove_dir_all(ws.join("loft")).unwrap();
+        // A config that includes another file may set its work tree there.
+        let s = benchmark_scratch(&ws, 341);
+        let config = s.join("local/.git/config");
+        fs::write(&config, format!("{}[include]\n\tpath = ../../elsewhere.cfg\n", fs::read_to_string(&config).unwrap())).unwrap();
+        let p = at(SystemTime::now() + WEEK_AND_A_DAY);
+        assert!(!planned(&p).contains(&"scratch/341".to_string()) && reason(&p, 341).ends_with(" · a repo in it has a worktree outside"), "{:?}", p.skipped);
     }
 }
