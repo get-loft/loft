@@ -225,7 +225,7 @@ async fn approve(state: &AppState, me: &Agent, command: &str, what: &str) -> Res
     }
     let input = json!({ "command": command, "description": what });
     let reason = format!("{} wants Loft to run this command in its workspace, as its {what}", me.name);
-    let d = agents::ask_permission_for(state, &me.id, "prompt", PROBE_TOOL, input, &reason, String::new(), ASK_TIMEOUT).await;
+    let d = agents::ask_permission_for(state, &me.id, "prompt", PROBE_TOOL, input, &reason, "", String::new(), ASK_TIMEOUT).await;
     if d.allow {
         return Ok(());
     }

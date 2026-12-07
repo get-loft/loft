@@ -569,7 +569,7 @@ pub async fn member_approves(state: &AppState, a: &Agent, tool: &str, args: &Val
         _ => format!("{} wants to delete a memory every member's copy reads.", a.name),
     };
     let reason: String = reason.chars().take(600).collect();
-    let d = crate::agents::ask_permission_for(state, &a.id, "prompt", &format!("mcp__loft__{tool}"), args.clone(), &reason, String::new(), APPROVAL_TIMEOUT).await;
+    let d = crate::agents::ask_permission_for(state, &a.id, "prompt", &format!("mcp__loft__{tool}"), args.clone(), &reason, "", String::new(), APPROVAL_TIMEOUT).await;
     if d.allow { Ok(()) } else { Err(format!("Not done: {}", d.message.unwrap_or_else(|| "the member didn't approve it.".into()))) }
 }
 

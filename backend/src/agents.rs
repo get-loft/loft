@@ -330,9 +330,10 @@ pub async fn ask_permission(
     tool_name: &str,
     input: Value,
     reason: &str,
+    said: &str,
     rule: String,
 ) -> Decision {
-    ask_permission_for(state, agent_id, source, tool_name, input, reason, rule, PERMISSION_TIMEOUT).await
+    ask_permission_for(state, agent_id, source, tool_name, input, reason, said, rule, PERMISSION_TIMEOUT).await
 }
 
 /// Marks a request expired when it ends unanswered: at the timeout, or when whoever asked stops waiting (a kill
@@ -372,6 +373,7 @@ pub async fn ask_permission_for(
     tool_name: &str,
     input: Value,
     reason: &str,
+    said: &str,
     rule: String,
     timeout: Duration,
 ) -> Decision {
@@ -382,6 +384,7 @@ pub async fn ask_permission_for(
         tool_name: tool_name.into(),
         input,
         reason: reason.into(),
+        said: said.into(),
         rule,
         status: "pending".into(),
         created_at: now(),
@@ -5880,7 +5883,7 @@ esac
         st.rt.lock().unwrap().runs.get_mut(&a.id).unwrap().tools_open.clear();
         let mut ask = crate::db::PermissionRequest {
             id: "p-quiet".into(), agent_id: a.id.clone(), source: "prompt".into(), tool_name: "Bash".into(), input: json!({ "command": "ls" }),
-            reason: String::new(), rule: "Bash(ls)".into(), status: "pending".into(), created_at: crate::db::now(),
+            reason: String::new(), said: String::new(), rule: "Bash(ls)".into(), status: "pending".into(), created_at: crate::db::now(),
         };
         st.db.save_permission(&ask).unwrap();
         restart_quiet(&st).await;
@@ -5919,7 +5922,7 @@ esac
     async fn ask(st: &AppState, id: &str, tool: &str) -> tokio::task::JoinHandle<Decision> {
         let n = pending(st, id).len();
         let (st2, id2, tool) = (st.clone(), id.to_string(), tool.to_string());
-        let h = tokio::spawn(async move { ask_permission_for(&st2, &id2, "prompt", &tool, json!({}), "", String::new(), Duration::from_secs(30)).await });
+        let h = tokio::spawn(async move { ask_permission_for(&st2, &id2, "prompt", &tool, json!({}), "", "", String::new(), Duration::from_secs(30)).await });
         until("the ask", 60, || pending(st, id).len() == n + 1 && saved(st, id).0 == "waiting").await;
         h
     }
@@ -5935,7 +5938,7 @@ esac
         save_status(&st, &asking.id, "waiting", "Waiting for permission: Bash");
         st.db.save_permission(&crate::db::PermissionRequest {
             id: "p-d".into(), agent_id: asking.id.clone(), source: "prompt".into(), tool_name: "Bash".into(), input: json!({}),
-            reason: String::new(), rule: String::new(), status: "pending".into(), created_at: crate::db::now(),
+            reason: String::new(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: crate::db::now(),
         }).unwrap();
         let mut events = st.events.subscribe();
 

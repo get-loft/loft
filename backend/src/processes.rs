@@ -661,7 +661,7 @@ async fn kill(state: &AppState, a: &Agent, req: KillRequest) -> Output {
     };
     let input = json!({ "command": command, "pids": foreign });
     let asked_at = Started::now();
-    let d = crate::agents::ask_permission_for(state, &a.id, "prompt", "Kill", input, &reason, rule, ASK_TIMEOUT).await;
+    let d = crate::agents::ask_permission_for(state, &a.id, "prompt", "Kill", input, &reason, "", rule, ASK_TIMEOUT).await;
     if d.allow {
         // The answer may come many minutes later: a process that ended meanwhile may have left its PID to another.
         let before = Started::of(&procs, asked_at);

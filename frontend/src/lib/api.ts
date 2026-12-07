@@ -440,7 +440,10 @@ export type PermissionRequest = {
   source: "prompt" | "request" | "questions";
   tool_name: string;
   input: Record<string, any>;
+  /** Loft's sentence (for `request`, the agent's own words). */
   reason: string;
+  /** The agent's own words under Loft's sentence (set_group, create_agent, set_schedule); empty when none. */
+  said?: string;
   rule: string;
   status: "pending" | "allowed_once" | "allowed_always" | "denied" | "expired";
   created_at: string;

@@ -198,7 +198,7 @@ pub async fn handle(
         let reason = format!("{} runs {}, which can stop any process, and Loft can't tell whose: {}", a.name, u.program, u.command);
         let input = json!({ "command": u.command });
         // A Kill with no rule: Allow once or Deny.
-        let d = crate::agents::ask_permission_for(&state, &a.id, "prompt", "Kill", input, &reason, String::new(), deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+        let d = crate::agents::ask_permission_for(&state, &a.id, "prompt", "Kill", input, &reason, "", String::new(), deadline.saturating_duration_since(tokio::time::Instant::now())).await;
         if !d.allow {
             let why = d.message.unwrap_or_else(|| "The user denied it.".into());
             let message = format!(
@@ -231,7 +231,7 @@ pub async fn handle(
         };
         let input = json!({ "command": change.command, "folder": folder });
         let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let d = crate::agents::ask_permission_for(&state, &a.id, "prompt", "Checkout", input, &reason, String::new(), wait).await;
+        let d = crate::agents::ask_permission_for(&state, &a.id, "prompt", "Checkout", input, &reason, "", String::new(), wait).await;
         if d.allow {
             continue;
         }

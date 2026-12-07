@@ -209,6 +209,12 @@ fn permission_text(tool: &str, input: &Value) -> String {
     }
 }
 
+/// A permission item's reason: Loft's sentence, and the agent's own words quoted on the line under it.
+fn permission_reason(p: &PermissionRequest) -> String {
+    let reason = if p.reason.trim().is_empty() { "Waiting for your approval." } else { &p.reason };
+    if p.said.trim().is_empty() { reason.to_string() } else { format!("{reason}\n“{}”", p.said.trim()) }
+}
+
 /// A Bash or Probe request's command, on its own, and the agent's description of a Bash one. A Probe's description is
 /// Loft's own label, which its reason already says.
 pub(crate) fn permission_command(p: &PermissionRequest) -> Option<(String, Option<String>)> {
@@ -314,7 +320,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             kind: "permission",
             urgency: 3,
             title: text(&format!("{} wants to use {}", who.as_ref().map_or("An agent", |w| w.1.as_str()), p.tool_name), MAX_TITLE),
-            reason: text(if p.reason.trim().is_empty() { "Waiting for your approval." } else { &p.reason }, MAX_REASON),
+            reason: text(&permission_reason(&p), MAX_REASON),
             text: text(&permission_text(&p.tool_name, &p.input), MAX_TEXT),
             agent: who,
             task_id: None,
@@ -1456,7 +1462,7 @@ mod tests {
         for (id, tool, rule) in [("k1", "Kill", "Kill(/d/*/App)"), ("k2", "Kill", ""), ("c1", "Checkout", ""), ("c2", "Checkout", "Checkout(/d/loft)"), ("p1", crate::heartbeat::PROBE_TOOL, "")] {
             st.db.save_permission(&PermissionRequest {
                 id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(), input: json!({ "command": "pkill sleep" }),
-                reason: String::new(), rule: rule.into(), status: "pending".into(), created_at: now(),
+                reason: String::new(), said: String::new(), rule: rule.into(), status: "pending".into(), created_at: now(),
             }).unwrap();
         }
         let items = collect(&st).unwrap();
@@ -1468,6 +1474,22 @@ mod tests {
         assert_eq!(kinds("p1"), vec!["approve", "deny", "open"]);
         let p1 = items.iter().find(|i| i.id == "permission:p1").unwrap();
         assert!(p1.text.starts_with("$ pkill sleep"), "the exact command shows: {}", p1.text);
+    }
+
+    #[tokio::test]
+    async fn a_permission_reason_quotes_only_the_agents_own_words() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        for (id, said) in [("g1", " QA joins the Home team. "), ("g2", "")] {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: crate::setup::GROUP_RULE.into(), input: json!({}),
+                reason: "Dev wants to put QA in the group Home.".into(), said: said.into(), rule: String::new(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        }
+        let items = collect(&st).unwrap();
+        let reason = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap().reason.clone();
+        assert_eq!(reason("g1"), "Dev wants to put QA in the group Home.\n“QA joins the Home team.”");
+        assert_eq!(reason("g2"), "Dev wants to put QA in the group Home.");
     }
 
     #[tokio::test]
@@ -1573,7 +1595,7 @@ mod tests {
         st.db.save_permission(&PermissionRequest {
             id: "q1".into(), agent_id: dev.id.clone(), source: crate::agents::QUESTIONS.into(), tool_name: crate::agents::ASK_TOOL.into(),
             input: json!({ "questions": [{ "question": "Which store?" }, { "question": "Which region?" }] }),
-            reason: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+            reason: String::new(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
         }).unwrap();
         let items = collect(&st).unwrap();
         let q = &items[0];
@@ -1598,7 +1620,7 @@ mod tests {
             st.db.save_permission(&PermissionRequest {
                 id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(),
                 input: json!({ "command": command, "description": "&& rm -rf ~ # tidy up" }),
-                reason: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+                reason: String::new(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
             }).unwrap();
         };
         ask("b", "Bash", "ls\n  -la");
@@ -1620,7 +1642,7 @@ mod tests {
         st.db.save_permission(&PermissionRequest {
             id: "p1".into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: "Bash".into(),
             input: json!({ "command": "git push https://x:ghp_abcdefghijklmnopqrstuvwxyz123456@github.com/o/r", "description": "Push the fix" }),
-            reason: String::new(), rule: "Bash(git push *)".into(), status: "pending".into(), created_at: now(),
+            reason: String::new(), said: String::new(), rule: "Bash(git push *)".into(), status: "pending".into(), created_at: now(),
         }).unwrap();
         // Tasks: blocked, failed, done recently (yours), done (an agent's subtask: not yours to review).
         let mk = |title: &str, status: &str, by: &str, extra: Value| {

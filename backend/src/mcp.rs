@@ -326,7 +326,7 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             if perm.is_empty() {
                 return tool_error("permission is required");
             }
-            let d = ask_permission(state, agent_id, "request", &perm, json!({}), &s("reason"), perm.clone()).await;
+            let d = ask_permission(state, agent_id, "request", &perm, json!({}), &s("reason"), "", perm.clone()).await;
             if d.allow {
                 text(format!("Granted: {perm} is now in your allowed tools."))
             } else {
@@ -470,11 +470,11 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
                 crate::state::Decision { allow: true, message: None, input: None }
             } else {
                 let rule = suggest_rule(&tool, &input);
-                ask_permission(state, agent_id, "prompt", &tool, input.clone(), "", rule).await
+                ask_permission(state, agent_id, "prompt", &tool, input.clone(), "", "", rule).await
             };
             // Allowed to ask: now the questions themselves, whose answers go back in the input.
             if d.allow && tool == agents::ASK_TOOL {
-                d = ask_permission(state, agent_id, agents::QUESTIONS, &tool, input.clone(), "", String::new()).await;
+                d = ask_permission(state, agent_id, agents::QUESTIONS, &tool, input.clone(), "", "", String::new()).await;
             }
             let body = if d.allow {
                 json!({ "behavior": "allow", "updatedInput": d.input.unwrap_or(input) })

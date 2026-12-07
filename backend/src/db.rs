@@ -724,7 +724,11 @@ pub struct PermissionRequest {
     pub source: String,
     pub tool_name: String,
     pub input: Value,
+    /// Loft's sentence for the ask (for `request`, the agent's own words).
     pub reason: String,
+    /// The agent's own words under Loft's sentence (set_group, create_agent, set_schedule), quoted on the cards.
+    #[serde(default)]
+    pub said: String,
     /// Suggested rule to add to allowed_tools when granted "always".
     pub rule: String,
     /// pending | allowed_once | allowed_always | denied | expired

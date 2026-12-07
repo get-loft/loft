@@ -792,8 +792,9 @@ async fn create_agent(state: &AppState, me: &Agent, args: &Value) -> Result<Stri
 
     let allowed = me.allowed_tools.iter().any(|r| crate::agents::rule_matches(r, CREATE_RULE, &patch));
     if !allowed {
-        let reason = Some(s("reason")).filter(|r| !r.is_empty()).unwrap_or_else(|| format!("{} wants to create the agent {name}.", me.name));
-        let d = crate::agents::ask_permission(state, &me.id, "prompt", CREATE_RULE, patch.clone(), &reason, CREATE_RULE.into()).await;
+        // Loft's own sentence, with the agent's reason quoted under it (`said`), so its words never read as Loft's.
+        let reason = format!("{} wants to create the agent {name}.", me.name);
+        let d = crate::agents::ask_permission(state, &me.id, "prompt", CREATE_RULE, patch.clone(), &reason, &s("reason"), CREATE_RULE.into()).await;
         if !d.allow {
             return Err(format!("The user declined.{}", d.message.map(|m| format!(" Their note: {m}")).unwrap_or_default()));
         }
@@ -896,12 +897,10 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
             (false, true) => format!("merge the group {rename} into the existing group {group}"),
             (false, false) => format!("rename the group {rename} to {group}"),
         };
-        // Loft's own sentence, so a merge never reads as a rename, with the agent's reason under it.
-        let mut reason = format!("{} wants to {what}.", me.name);
-        if let Some(r) = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()) {
-            reason = format!("{reason}\n{r}");
-        }
-        let d = crate::agents::ask_permission(state, &me.id, "prompt", GROUP_RULE, patch.clone(), &reason, GROUP_RULE.into()).await;
+        // Loft's own sentence, so a merge never reads as a rename, with the agent's reason quoted under it (`said`).
+        let reason = format!("{} wants to {what}.", me.name);
+        let said = args["reason"].as_str().unwrap_or("").trim();
+        let d = crate::agents::ask_permission(state, &me.id, "prompt", GROUP_RULE, patch.clone(), &reason, said, GROUP_RULE.into()).await;
         if !d.allow {
             return Err(format!("The user declined.{}", d.message.map(|m| format!(" Their note: {m}")).unwrap_or_default()));
         }
@@ -977,8 +976,9 @@ async fn set_schedule(state: &AppState, me: &Agent, args: &Value) -> Result<Stri
     };
     let patch = json!({ "interval_minutes": interval, "quiet_hours": quiet });
     if !me.allowed_tools.iter().any(|r| crate::agents::rule_matches(r, SCHEDULE_RULE, &patch)) {
-        let reason = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(String::from).unwrap_or_else(|| format!("{} wants to change its schedule.", me.name));
-        let d = crate::agents::ask_permission(state, &me.id, "prompt", SCHEDULE_RULE, patch.clone(), &reason, SCHEDULE_RULE.into()).await;
+        let reason = format!("{} wants to change its schedule.", me.name);
+        let said = args["reason"].as_str().unwrap_or("").trim();
+        let d = crate::agents::ask_permission(state, &me.id, "prompt", SCHEDULE_RULE, patch.clone(), &reason, said, SCHEDULE_RULE.into()).await;
         if !d.allow {
             return Err(format!("The user declined.{}", d.message.map(|m| format!(" Their note: {m}")).unwrap_or_default()));
         }
@@ -1100,7 +1100,7 @@ mod tests {
         let me = agent(&st, "Dev");
         std::fs::create_dir_all(st.settings.boot().projects_dir.join("site")).unwrap();
         let st2 = st.clone();
-        let call = tokio::spawn(async move { create_agent(&st2, &me, &json!({ "template": "docs", "project": "site" })).await });
+        let call = tokio::spawn(async move { create_agent(&st2, &me, &json!({ "template": "docs", "project": "site", "reason": " Docs for the site. " })).await });
         // A permission card waits for the user; deny it.
         let req = loop {
             if let Some(p) = st.db.list_permissions(None).unwrap().into_iter().find(|p| p.status == "pending") {
@@ -1108,7 +1108,8 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
-        assert_eq!(req.tool_name, CREATE_RULE);
+        // Loft's sentence, and the agent's reason as its own words under it.
+        assert_eq!((req.tool_name.as_str(), req.reason.as_str(), req.said.as_str()), (CREATE_RULE, "Dev wants to create the agent Docs.", "Docs for the site."));
         crate::agents::decide(&st, &req.id, "deny", None, Some("not now".into()), None).unwrap();
         assert_eq!(call.await.unwrap().unwrap_err(), "The user declined. Their note: not now");
         assert!(!st.db.list_agents().unwrap().iter().any(|a| a.name == "Docs"));
@@ -1285,7 +1286,7 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
-        assert_eq!((req.tool_name.as_str(), req.reason.as_str()), (SCHEDULE_RULE, "Agreed: every 6h"));
+        assert_eq!((req.tool_name.as_str(), req.reason.as_str(), req.said.as_str()), (SCHEDULE_RULE, "Dev wants to change its schedule.", "Agreed: every 6h"));
         crate::agents::decide(&st, &req.id, "allow_once", None, None, None).unwrap();
         assert_eq!(call.await.unwrap().unwrap(), "You now check in every 6 hour(s), works Mon–Fri 09:00–18:00.");
         let a = st.db.get_agent(&me.id).unwrap().unwrap();
@@ -1641,7 +1642,7 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         };
         let call = ask(st.clone(), me.clone());
         let req = pending(&st).await;
-        assert_eq!((req.tool_name.as_str(), req.reason.as_str(), req.input["group"].as_str()), (GROUP_RULE, "Dev wants to put QA in the group Home.\nQA joins the Home team.", Some("Home")));
+        assert_eq!((req.tool_name.as_str(), req.reason.as_str(), req.said.as_str(), req.input["group"].as_str()), (GROUP_RULE, "Dev wants to put QA in the group Home.", "QA joins the Home team.", Some("Home")));
         crate::agents::decide(&st, &req.id, "deny", None, Some("not now".into()), None).unwrap();
         assert_eq!(call.await.unwrap().unwrap_err(), "The user declined. Their note: not now");
         assert_eq!(group_of(&st, "QA").0, "");
@@ -1669,7 +1670,7 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
         // Loft's sentence comes first, whatever the agent's reason says.
-        assert_eq!(req.reason, "Dev wants to merge the group Garden into the existing group Home.\nDev wants to rename the group Garden to Home.");
+        assert_eq!((req.reason.as_str(), req.said.as_str()), ("Dev wants to merge the group Garden into the existing group Home.", "Dev wants to rename the group Garden to Home."));
         crate::agents::decide(&st, &req.id, "allow", None, None, None).unwrap();
         assert_eq!(call.await.unwrap().unwrap(), "Merged the group Garden into Home on QA.");
         // To its own name: nothing to do, and no card.
