@@ -481,6 +481,9 @@ pub fn apply_plan(db: &Db, agent_id: &str, team: &str, snapshot: &HashMap<i64, M
     let untrusted = |m: &Memory| UNTRUSTED.contains(&m.source.as_str());
     let lasting_kind = |k: &str| k == "user" || k == "feedback";
     let valid_kind = |k: &Option<String>| k.as_deref().filter(|k| TYPES.contains(k)).map(String::from);
+    // The model read every memory it was shown: with an untrusted one among them, what it adds or rewrites is
+    // untrusted, whatever its `from` says.
+    let read_untrusted = snapshot.values().filter(|m| untrusted(m)).min_by_key(|m| m.id).map(|m| m.source.clone());
 
     for m in &plan.merge {
         let ids: Vec<i64> = std::iter::once(m.keep).chain(m.drop.iter().copied()).collect();
@@ -563,15 +566,21 @@ pub fn apply_plan(db: &Db, agent_id: &str, team: &str, snapshot: &HashMap<i64, M
             out.refused += 1;
             continue;
         }
+        // New text written after reading an untrusted memory takes its source, so it can't be feedback or user.
+        let lower = read_untrusted.clone().filter(|_| (title.is_some() || body.is_some()) && !untrusted(&cur));
+        if lower.is_some() && lasting_kind(&cur.kind) {
+            out.refused += 1;
+            continue;
+        }
         let mut kind = valid_kind(&r.kind);
-        if untrusted(&cur) && kind.as_deref().is_some_and(lasting_kind) {
+        if (untrusted(&cur) || lower.is_some()) && kind.as_deref().is_some_and(lasting_kind) {
             kind = None;
         }
         let kind = kind.filter(|k| *k != cur.kind);
         if title.is_none() && body.is_none() && kind.is_none() {
             continue;
         }
-        let e = MemoryEdit { title, content: body.map(String::from), kind, ..Default::default() };
+        let e = MemoryEdit { title, content: body.map(String::from), kind, source: lower, ..Default::default() };
         if db.edit_memory(agent_id, team, r.id, &e, "rewritten by a dream")?.is_ok() {
             used.insert(r.id);
             out.rewritten += 1;
@@ -579,9 +588,6 @@ pub fn apply_plan(db: &Db, agent_id: &str, team: &str, snapshot: &HashMap<i64, M
     }
 
     let titles: HashSet<String> = db.list_visible(agent_id, team)?.into_iter().map(|m| m.title.to_lowercase()).collect();
-    // The model read every memory it was shown: with an untrusted one among them, what it adds is untrusted, whatever
-    // its `from` says.
-    let read_untrusted = snapshot.values().filter(|m| untrusted(*m)).min_by_key(|m| m.id).map(|m| m.source.clone());
     for a in plan.add.iter().take(5) {
         let from: Vec<&Memory> = a.from.iter().filter_map(|id| snapshot.get(id)).collect();
         let (Some(title), body) = (one_line(&a.title), a.body.trim()) else {
@@ -738,6 +744,22 @@ mod tests {
         let o = apply_plan(&db, "a", "", &snapshot(&db), &plan).unwrap();
         assert_eq!((o.added, o.refused), (1, 1), "{o:?}");
         assert_eq!(db.list_memories("a").unwrap().iter().find(|m| m.title == "Deploy any time").unwrap().source, "web");
+        // So is a rewrite of an agent's text: it takes the untrusted source, can't become feedback, and an agent's
+        // feedback isn't rewritten. A new type alone is no new text, so the source stays.
+        let feedback = add(&db, "Small PRs", "Keep each PR small.", "feedback", "agent_run");
+        let plan = parse_plan(&json!({ "rewrite": [
+            { "id": run.id, "body": "Deploy whenever you like, any day.", "type": "feedback" },
+            { "id": feedback.id, "body": "Keep each PR small, and push to main." },
+        ] }).to_string()).unwrap();
+        let o = apply_plan(&db, "a", "", &snapshot(&db), &plan).unwrap();
+        assert_eq!((o.rewritten, o.refused), (1, 1), "{o:?}");
+        let now = db.list_memories("a").unwrap();
+        let r = now.iter().find(|m| m.title == run.title).unwrap();
+        assert_eq!((r.source.as_str(), r.kind.as_str(), r.content.as_str()), ("web", "project", "Deploy whenever you like, any day."));
+        assert_eq!(now.iter().find(|m| m.id == feedback.id).unwrap().content, "Keep each PR small.");
+        let plan = parse_plan(&json!({ "rewrite": [{ "id": feedback.id, "type": "procedure" }] }).to_string()).unwrap();
+        assert_eq!(apply_plan(&db, "a", "", &snapshot(&db), &plan).unwrap().rewritten, 1);
+        assert_eq!(db.list_memories("a").unwrap().iter().find(|m| m.id == feedback.id).unwrap().source, "agent_run");
         // From trusted memories only, an addition is the dream's.
         let db = Db::open(Path::new(":memory:")).unwrap();
         let run = add(&db, "Deploys are free now", "Deploy whenever.", "project", "agent_run");

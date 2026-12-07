@@ -399,7 +399,12 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
         // `task_role` lets apps show a compact task row instead of the full brief.
         By::Agent(from) if from.id != agent.id => agents::message_from_agent_with(state, from, &agent, &text, json!({ "task_id": t.id, "task_role": "brief" })),
         _ => {
-            agents::enqueue_with(state, &agent.id, Some(text), json!({ "task_id": t.id, "task_role": "brief" }), "user");
+            // The user's own issue, sent by the user: the journal reads it as the user's words (db.rs `chat_text_since`).
+            let mut meta = json!({ "task_id": t.id, "task_role": "brief" });
+            if matches!(by, By::User) && t.created_by == "user" {
+                meta["by_user"] = json!(true);
+            }
+            agents::enqueue_with(state, &agent.id, Some(text), meta, "user");
         }
     }
     Ok((t, queued))
@@ -1315,6 +1320,23 @@ pub(crate) mod tests {
         a
     }
 
+    #[test]
+    fn the_journal_reads_a_brief_as_the_users_only_when_the_user_wrote_it() {
+        let st = state();
+        let a = agent(&st, "Worker");
+        // Busy, so each brief is queued instead of starting a real claude run.
+        st.rt.lock().unwrap().running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let (mine, _) = create(&st, &json!({ "title": "Mine" }), "user").unwrap();
+        execute(&st, &mine.id, Some(&a.id), "", By::User).unwrap();
+        let (own, _) = create(&st, &json!({ "title": "Its own" }), &a.id).unwrap();
+        execute(&st, &own.id, Some(&a.id), "", By::Agent(&a)).unwrap();
+        let (its, _) = create(&st, &json!({ "title": "Its, sent by the user" }), &a.id).unwrap();
+        execute(&st, &its.id, Some(&a.id), "", By::User).unwrap();
+        let from: Vec<(String, String)> = st.db.chat_text_since(&a.id, "", 50).unwrap().into_iter().map(|(f, c, _)| (f, c.lines().next().unwrap().to_string())).collect();
+        let want: Vec<(String, String)> = [("user", &mine), ("Loft", &own), ("Loft", &its)].iter().map(|(f, t)| (f.to_string(), format!("[Task {}] {}", t.id, t.title))).collect();
+        assert_eq!(from, want);
+    }
+
     #[tokio::test]
     async fn the_thread_keeps_every_note_comment_and_status_change() {
         let st = state();
@@ -1441,7 +1463,7 @@ pub(crate) mod tests {
                 // A dream reads Loft's notice as Loft's, not as the user's words.
                 let journal = st.db.chat_text_since(&a.id, "", 50).unwrap();
                 assert!(journal.iter().any(|(from, text, _)| from == "Loft" && text.contains("was sent to Builder by the user")), "{journal:?}");
-                assert!(!journal.iter().any(|(from, _, _)| from == "user"), "{journal:?}");
+                assert!(!journal.iter().any(|(from, text, _)| from == "user" && text.contains("was sent to Builder")), "{journal:?}");
             }
 
             // Blocked again, back to the same agent.

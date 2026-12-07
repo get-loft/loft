@@ -2818,7 +2818,7 @@ impl Db {
 
     /// The chat's words (the user's messages and the agent's replies, no tools) after `since`, oldest first, the latest
     /// `limit` of them: what a dream reads as the run journal. Each is (who wrote it: `user`, `agent` for the agent's
-    /// own replies, `Loft` for what Loft wrote (a task's brief, a notice, a schedule's prompt), `another agent` or
+    /// own replies, `Loft` for what Loft wrote (a task's brief, unless the user wrote and sent it, a notice, a schedule's prompt), `another agent` or
     /// `an org member`; its text; when).
     pub fn chat_text_since(&self, agent_id: &str, since: &str, limit: i64) -> Result<Vec<(String, String, String)>> {
         let c = self.0.lock().unwrap();
@@ -2827,7 +2827,7 @@ impl Db {
                      WHEN json_extract(meta, '$.from_agent.id') = ?4 OR json_extract(meta, '$.from_loft')
                           OR json_extract(meta, '$.scheduled') THEN 'Loft'
                      WHEN json_extract(meta, '$.from_agent') IS NOT NULL THEN 'another agent'
-                     WHEN json_extract(meta, '$.task_role') = 'brief' THEN 'Loft'
+                     WHEN json_extract(meta, '$.task_role') = 'brief' AND json_extract(meta, '$.by_user') IS NOT 1 THEN 'Loft'
                      WHEN json_extract(meta, '$.from_member') IS NOT NULL THEN 'an org member'
                      ELSE 'user' END, content, created_at FROM (
                  SELECT id, role, content, created_at, meta FROM messages

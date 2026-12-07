@@ -909,8 +909,8 @@ pub(crate) fn breaks_line(c: char) -> bool {
 
 /// What's wrong with an agent's title, if anything.
 fn title_error(title: &str) -> Option<String> {
-    if title.chars().any(breaks_line) {
-        return Some("title must be one line of visible text, with no line breaks, control or hidden characters; put the details in content".into());
+    if let Some(c) = title.chars().find(|&c| breaks_line(c)) {
+        return Some(format!("title must be one line of visible text, with no line breaks, control or hidden characters (it has U+{:04X}); put the details in content", c as u32));
     }
     let n = title.chars().count();
     (n > TITLE_MAX).then(|| format!("title is {n} characters: keep it under {TITLE_MAX} and put the details in content"))
@@ -1140,6 +1140,11 @@ mod tests {
             assert!(tool(&st, &a, "update", json!({ "id": id, "title": title })).await.unwrap_err().starts_with("title must be one line"), "{:?}", c as u32);
         }
         assert_eq!(mem(&st, &a, id).title, "Deploy steps");
+        // The error names the character, so an agent knows what to remove from an emoji like ⚠️.
+        let e = tool(&st, &a, "remember", json!({ "title": "Careful \u{26A0}\u{FE0F} with deploys", "content": "c", "type": "project" })).await.unwrap_err();
+        assert!(e.contains("(it has U+FE0F)"), "{e}");
+        assert!(tool(&st, &a, "update", json!({ "id": id, "title": "Pair \u{1F469}\u{200D}\u{1F4BB}" })).await.unwrap_err().contains("(it has U+200D)"));
+        assert!(tool(&st, &a, "update", json!({ "id": id, "title": "a\nb" })).await.unwrap_err().contains("(it has U+000A)"));
     }
 
     #[tokio::test]

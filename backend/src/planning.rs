@@ -182,7 +182,8 @@ pub async fn send_team_setup(State(state): State<AppState>, Path((id, mid)): Pat
     if !state.db.mark_team_setup_sent(&id, mid, at)? {
         return Ok(Json(json!({ "ok": true, "duplicate": true, "message": m })));
     }
-    crate::agents::enqueue_with(&state, to, Some(text.to_string()), json!({}), "user");
+    // The grilling agent wrote it, so it isn't the user's words (db.rs `chat_text_since`).
+    crate::agents::enqueue_with(&state, to, Some(text.to_string()), json!({ "from_loft": true }), "user");
     let m = state.db.get_message(&id, mid)?.ok_or_else(not_found)?;
     state.emit(crate::state::Event::Message { message: json!(m) });
     Ok(Json(json!({ "ok": true, "message": m })))
@@ -2943,6 +2944,9 @@ pub(crate) mod tests {
         let setup = card.meta["grill"]["end_card"]["setup"]["message"].as_str().unwrap();
         let to_loft = st.db.list_messages(crate::setup::LOFT_ID, 50, None).unwrap().into_iter().filter(|m| m.role == "user" && m.content == setup).count();
         assert_eq!(to_loft, 1);
+        // The grilling agent wrote it: loft's journal doesn't read it as the user's words.
+        let from: Vec<String> = st.db.chat_text_since(crate::setup::LOFT_ID, "", 50).unwrap().into_iter().filter(|(_, c, _)| c == setup).map(|(f, _, _)| f).collect();
+        assert_eq!(from, ["Loft"]);
 
         // A card without a setup, or another agent's message, sends nothing.
         let plain = crate::tasks::tests::agent(&st, "card-setup-other");
