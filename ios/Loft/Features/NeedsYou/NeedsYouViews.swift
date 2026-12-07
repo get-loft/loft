@@ -201,7 +201,14 @@ struct NeedsYouRow: View {
                 Text(item.reason).font(.footnote).foregroundStyle(.secondary)
             }
             if item.changesWorkflows { WorkflowWarningLabel() }
-            if showsText, !item.text.isEmpty {
+            if let cmd = item.shownCommand(store.permissions) {
+                // The command is shown whole, on every surface: Allow once runs exactly this.
+                Text(cmd).font(.footnote.monospaced()).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8).background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .accessibilityLabel("Command: \(cmd)")
+                    .accessibilityIdentifier("needsYouCommand")
+            } else if showsText, !item.text.isEmpty {
                 Text(item.text).font(.footnote.monospaced()).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8).background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -239,7 +246,7 @@ struct NeedsYouRow: View {
     }
 
     @ViewBuilder private var actions: some View {
-        let visible = item.actions.filter { $0.kind != "dismiss" }
+        let visible = item.shownActions(store.permissions).filter { $0.kind != "dismiss" }
         HStack(alignment: .top, spacing: 6) {
             buttons(visible)
             Spacer(minLength: 0)

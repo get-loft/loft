@@ -47,6 +47,9 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     public var pr: PullRequestRef?
     /// Seen on some client (the list was opened there, web or iPhone). Seen items stay listed, less prominent.
     public var seen: Bool?
+    /// On a permission to run a command (Bash, Probe): just the command, without the agent's description. Older
+    /// servers send none.
+    public var command: String?
 
     public struct PullRequestRef: Codable, Hashable {
         /// "owner/name"
@@ -71,6 +74,26 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     /// "Answer them in the chat." isn't shown.
     public func asksQuestions(_ permissions: [PermissionRequest]) -> Bool {
         permissions.contains { "permission:\($0.id)" == id && $0.isQuestions }
+    }
+
+    /// The command a permission asks to run, as `$ command`, shown whole so you see what Allow once runs: the item's
+    /// own field, or for a probe on an older server, the pending request's input.
+    public func shownCommand(_ permissions: [PermissionRequest]) -> String? {
+        if let c = command, !c.isEmpty { return "$ \(c)" }
+        return permissions.first { "permission:\($0.id)" == id }?.probeCommand
+    }
+
+    /// A new heartbeat probe: it runs on every heartbeat once allowed.
+    public func isProbe(_ permissions: [PermissionRequest]) -> Bool {
+        guard type == "permission" else { return false }
+        if let p = permissions.first(where: { "permission:\($0.id)" == id }) { return p.toolName == "Probe" }
+        return title.hasSuffix(" wants to use Probe")
+    }
+
+    /// The actions offered: no Allow for a probe whose command can't be shown, so nothing runs unseen.
+    public func shownActions(_ permissions: [PermissionRequest]) -> [NeedsYouAction] {
+        guard isProbe(permissions), shownCommand(permissions) == nil else { return actions }
+        return actions.filter { $0.kind != "approve" && $0.kind != "approve_always" }
     }
 }
 
