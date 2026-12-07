@@ -177,7 +177,24 @@ test("the agent panel's six tabs spread with no gap on a phone, so Files fits at
   const files = div.querySelector('button[aria-label="Files"]')!;
   const row = files.closest("div.border-b")!;
   assert.equal(row.querySelectorAll("button[aria-label]").length >= 6, true);
-  for (const c of ["max-sm:gap-0", "max-sm:justify-between", "max-sm:px-1.5"]) assert.ok(row.classList.contains(c), c);
+  for (const c of ["max-md:gap-0", "max-md:justify-between", "max-md:px-1.5"]) assert.ok(row.classList.contains(c), c);
+});
+
+test("at 700px the agent panel's tabs spread like on a phone, so each 44px hit box stays off the next tab", async () => {
+  stub({});
+  const { Inspector } = await vite.ssrLoadModule("/src/pages/agents/Inspector.tsx");
+  const { MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts");
+  const div = await renderEl(h(MemoryRouter, null, h(Inspector, { agent: { ...agent, avatar: { svg: "<svg></svg>" }, prompt: "", personality: "", model: "opus", effort: "", role: "custom", projects: [] }, groups: [], projects: [], perms: [], onCleared: () => {} })));
+  // jsdom has no layout, so the width is checked by Tailwind's breakpoints: max-sm is below 640px, max-md below 768px,
+  // the same rule as hit-44's (width < 48rem) in index.css.
+  const css = (await import("node:fs")).readFileSync(new URL("../src/index.css", import.meta.url), "utf8");
+  assert.match(css.slice(css.indexOf(".hit-44 {")), /^[^}]*@media \(width < 48rem\)/);
+  const applies = (c: string, px: number) => !c.includes(":") || (c.startsWith("max-sm:") ? px < 640 : c.startsWith("max-md:") ? px < 768 : false);
+  const at700 = (el: Element) => [...el.classList].filter((c) => applies(c, 700)).map((c) => c.replace(/^max-(sm|md):/, ""));
+  const config = div.querySelector('button[aria-label="Config"]')!;
+  assert.ok(hit44(config), "Config's hit box is 44px at 700px");
+  const row = at700(config.closest('[role="tablist"]')!);
+  assert.ok(row.includes("justify-between") && row.includes("gap-0"), `the row spreads at 700px: ${row.join(" ")}`);
 });
 
 test("at 320px the agent panel's tabs are icons on a phone, with Commands open or an Access badge, so Files stays in the row", async () => {
