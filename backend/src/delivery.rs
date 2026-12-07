@@ -5661,7 +5661,7 @@ mod tests {
     pub(crate) fn design_step_on(st: &AppState, project: &str) {
         let mut f = crate::loftflow::default_flow(st, project);
         f.steps[0].on = true;
-        st.db.save_loftflow(project, "user", "", &serde_json::to_string(&f).unwrap()).unwrap();
+        st.db.save_loftflow(project, "user", "", "", &serde_json::to_string(&f).unwrap()).unwrap();
     }
 
     #[test]
