@@ -893,6 +893,10 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
         }
     }
 
+    // Team memories belong to the group: renamed, they go with it, so its agents still see them.
+    if !rename.is_empty() && rename != group {
+        state.db.rename_team_memories(rename, &group).map_err(|e| e.to_string())?;
+    }
     let mut lead: Option<Agent> = None;
     for a in &moving {
         let saved = state.db.update_agent(&a.id, |a| a.group = group.clone()).map_err(|e| e.to_string())?;
@@ -1522,6 +1526,25 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         assert_eq!((group_of(&st, "Other").0, group_of(&st, "Loose").0), ("Garden".into(), String::new()));
         let err = set_group(&st, &me, &json!({ "group": "X", "rename": "Home" })).await.unwrap_err();
         assert_eq!(err, "No agent is in the group Home. The groups: Garden, Homebase.");
+    }
+
+    #[tokio::test]
+    async fn renaming_a_group_takes_its_team_memories_along() {
+        let st = state();
+        let me = grouped(&st, &[("Dev", "Home", "dev"), ("QA", "Home", "qa"), ("Other", "Garden", "dev")]);
+        let id = |name: &str| st.db.list_agents().unwrap().into_iter().find(|a| a.name == name).unwrap().id;
+        let team = |name: &str, group: &str, title: &str| {
+            let m = crate::db::Memory { agent_id: id(name), title: title.into(), content: title.into(), scope: "team".into(), team: group.into(), ..Default::default() };
+            st.db.add_memory_with(&m).unwrap()
+        };
+        let home = team("Dev", "Home", "Deploys go through staging");
+        let garden = team("Other", "Garden", "Garden note");
+        set_group(&st, &me, &json!({ "group": "Homebase", "rename": "Home" })).await.unwrap();
+        // QA sees Dev's team memory under the new name; another group's stays where it was.
+        let (db, t) = crate::memory::ctx(&st, &id("QA"));
+        assert_eq!(t, "Homebase");
+        assert_eq!(db.list_visible(&id("QA"), &t).unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>(), [home.id]);
+        assert_eq!(st.db.get_memory(&id("Other"), "Garden", garden.id).unwrap().unwrap().team, "Garden");
     }
 
     #[tokio::test]

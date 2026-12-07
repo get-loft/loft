@@ -1146,7 +1146,7 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
                 flush_memory(&state, &agent_id, kill.clone(), true).await;
             }
             // Automatic recall: the memories relevant to this message go with it.
-            let full = if !throwaway && !is_command(&prompt) && !matches!(trigger, "avatar" | "grill" | "compact") { with_recall(&state, &agent_id, full) } else { full };
+            let full = if !throwaway && !is_command(&prompt) && !matches!(trigger, "avatar" | "grill" | "compact") { with_recall(&state, &agent_id, full).await } else { full };
             let mut delivered = false;
             let failed = match run_once(&state, &agent_id, &full, trigger, for_user, throwaway, kill.clone(), &mut delivered).await {
                 Ok(error) => error,
@@ -1263,9 +1263,9 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
 }
 
 /// `full` with the memories relevant to `prompt` that this Session hasn't had yet (memory.rs), remembered as given.
-fn with_recall(state: &AppState, agent_id: &str, full: String) -> String {
+async fn with_recall(state: &AppState, agent_id: &str, full: String) -> String {
     let Ok(Some(a)) = state.db.get_agent(agent_id) else { return full };
-    let found = crate::memory::recall_for_prompt(state, &a, &full);
+    let found = crate::memory::recall_for_prompt(state, &a, &full).await;
     if found.is_empty() {
         state.rt.lock().unwrap().recalled_now.remove(agent_id);
         return full;
@@ -1431,6 +1431,8 @@ struct Handed {
     steps: Vec<(crate::delivery::Wake, Option<String>)>,
     for_user: bool,
     fyis: Vec<(i64, String)>,
+    /// The heartbeat prompts in `queue`, so a put-back heartbeat still runs as one.
+    heartbeats: Vec<String>,
 }
 
 /// Takes the queue for the waiting run. None, leaving it as it is, when a Fresh context clear or a slash command
@@ -1442,7 +1444,7 @@ fn take_queue_for_waiting_run(state: &AppState, agent_id: &str) -> Option<Handed
             return None;
         }
         // A heartbeat handed in runs as a turn of this run, whatever its trigger.
-        rt.queued_heartbeats.remove(agent_id);
+        let heartbeats = rt.queued_heartbeats.remove(agent_id).unwrap_or_default();
         match rt.queued.remove(agent_id).filter(|q| !q.is_empty()) {
             // Its agent messages and Delivery steps too, as the run after it would have taken them.
             Some(queue) => Handed {
@@ -1453,6 +1455,7 @@ fn take_queue_for_waiting_run(state: &AppState, agent_id: &str) -> Option<Handed
                 steps: rt.delivery_queued.remove(agent_id).unwrap_or_default(),
                 for_user: rt.queued_for_user.remove(agent_id),
                 fyis: vec![],
+                heartbeats,
             },
             None => Handed {
                 prompt: String::new(),
@@ -1462,6 +1465,7 @@ fn take_queue_for_waiting_run(state: &AppState, agent_id: &str) -> Option<Handed
                 steps: vec![],
                 for_user: false,
                 fyis: vec![],
+                heartbeats,
             },
         }
     };
@@ -1504,6 +1508,9 @@ fn put_back(state: &AppState, agent_id: &str, h: Handed) {
     }
     if !h.steps.is_empty() {
         rt.delivery_queued.entry(id.clone()).or_default().splice(0..0, h.steps);
+    }
+    if !h.heartbeats.is_empty() {
+        rt.queued_heartbeats.entry(id.clone()).or_default().splice(0..0, h.heartbeats);
     }
     if h.for_user {
         rt.queued_for_user.insert(id);
@@ -4434,6 +4441,7 @@ esac
         {
             let mut rt = st.rt.lock().unwrap();
             rt.queued.insert(a.id.clone(), vec!["first".into(), "second".into()]);
+            rt.queued_heartbeats.insert(a.id.clone(), vec!["first".into()]);
             rt.queued_messages.insert(a.id.clone(), vec![(7, "second".into())]);
             rt.delivery_queued.insert(a.id.clone(), vec![(w.clone(), Some("first".into()))]);
             rt.queued_for_user.insert(a.id.clone());
@@ -4446,6 +4454,7 @@ esac
         put_back(&st, &a.id, h);
         let rt = st.rt.lock().unwrap();
         assert_eq!(rt.queued[&a.id], vec!["first", "second", "third"]);
+        assert_eq!(rt.queued_heartbeats[&a.id], vec!["first"], "a heartbeat put back still runs as one");
         assert_eq!(rt.queued_messages[&a.id], vec![(7, "second".to_string())]);
         assert_eq!(rt.delivery_queued[&a.id].len(), 1);
         assert!(rt.queued_for_user.contains(&a.id) && rt.delivery_running.get(&a.id).is_none_or(|r| r.is_empty()));

@@ -892,17 +892,11 @@ pub async fn list_memories(State(state): State<AppState>, Path(id): Path<String>
     let ms: Vec<crate::db::Memory> = if q.q.trim().is_empty() {
         db.list_visible(&id, &team)?.into_iter().filter(|m| kind.is_none_or(|k| m.kind == k)).collect()
     } else {
-        let text = q.q.trim().to_string();
-        let (db2, team2, id2) = (db.clone(), team.clone(), id.clone());
-        let kind2 = kind.map(String::from);
-        tokio::task::spawn_blocking(move || {
-            crate::memory::search(&db2, &id2, &team2, &crate::memory::Query { text: &text, kind: kind2.as_deref(), limit: 50, ..Default::default() })
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!(e))??
-        .into_iter()
-        .map(|h| h.m)
-        .collect()
+        crate::memory::search(&db, &id, &team, &crate::memory::Query { text: q.q.trim(), kind, limit: 50, ..Default::default() })
+            .await?
+            .into_iter()
+            .map(|h| h.m)
+            .collect()
     };
     Ok(Json(json!(ms.iter().map(|m| memory_json(&state, &id, m)).collect::<Vec<_>>())))
 }

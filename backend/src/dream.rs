@@ -128,13 +128,13 @@ fn looked_after(db: &Db, a: &Agent, team: &str) -> Vec<Memory> {
     db.list_visible(&a.id, team).unwrap_or_default().into_iter().filter(|m| m.agent_id == a.id || m.scope == "team").collect()
 }
 
-/// Whether there's anything for a dream to do: memories changed since the last one, or untyped ones.
+/// Whether there's anything for a dream to do: memories changed since the last one, or untyped ones it will see.
 fn has_work(db: &Db, a: &Agent, team: &str) -> bool {
     let ms = looked_after(db, a, team);
     if ms.len() < MIN_MEMORIES {
         return false;
     }
-    ms.iter().any(|m| m.kind.is_empty()) || db.memories_changed_since(&a.id, team, a.last_dream_at.as_deref()).unwrap_or(0) > 0
+    in_dream(&ms).iter().any(|m| m.kind.is_empty()) || db.memories_changed_since(&a.id, team, a.last_dream_at.as_deref()).unwrap_or(0) > 0
 }
 
 /// Every few minutes: dreams that are due, one at a time.
@@ -252,11 +252,16 @@ fn duplicate_pairs(db: &Db, ms: &[Memory]) -> Vec<(i64, i64)> {
     pairs
 }
 
-fn dream_prompt(db: &Db, a: &Agent, ms: &[Memory]) -> String {
-    // The most recently changed first, when there are too many for one dream.
+/// The memories a dream is shown: the most recently changed first, when there are too many for one dream.
+fn in_dream(ms: &[Memory]) -> Vec<&Memory> {
     let mut ms: Vec<&Memory> = ms.iter().collect();
     ms.sort_by(|x, y| y.valid_from.cmp(&x.valid_from));
     ms.truncate(MAX_IN_DREAM);
+    ms
+}
+
+fn dream_prompt(db: &Db, a: &Agent, ms: &[Memory]) -> String {
+    let ms = in_dream(ms);
     let since = a.last_dream_at.as_deref().unwrap_or("");
     let lines: Vec<String> = ms
         .iter()
@@ -801,5 +806,29 @@ mod tests {
         assert!(flush_due(&a, false));
         a.memory_flushed = true;
         assert!(!flush_due(&a, false) && !flush_due(&a, true), "once per Session");
+    }
+
+    #[test]
+    fn untyped_memories_the_dream_wont_see_are_no_work() {
+        let mut a: Agent = serde_json::from_value(json!({
+            "id": "a", "name": "a", "personality": "", "prompt": "", "model": "", "effort": "", "interval_minutes": 0,
+            "allowed_tools": [], "disallowed_tools": [], "mcp_servers": {}, "permission_mode": "auto", "avatar": { "svg": "" },
+            "status": "idle", "status_text": "", "session_id": null, "last_run_at": null, "next_run_at": null,
+            "total_cost_usd": 0.0, "created_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        // The oldest is untyped; the MAX_IN_DREAM newer ones fill the dream, so it never gets to it.
+        let old = add(&db, "Untyped", "An old note.", "", "agent_run");
+        for i in 0..MAX_IN_DREAM {
+            add(&db, &format!("Fact {i}"), "A fact.", "project", "agent_run");
+        }
+        a.last_dream_at = Some(Utc::now().to_rfc3339());
+        assert!(!has_work(&db, &a, ""), "nothing changed, and the untyped one is out of the dream's view");
+        // Once it's among the memories the dream sees, typing it is work.
+        db.edit_memory("a", "", old.id, &MemoryEdit { content: Some("An old note, saved again.".into()), ..Default::default() }, "updated").unwrap().unwrap();
+        a.last_dream_at = Some(Utc::now().to_rfc3339());
+        assert!(in_dream(&looked_after(&db, &a, "")).iter().any(|m| m.id == old.id));
+        assert!(has_work(&db, &a, ""));
     }
 }
