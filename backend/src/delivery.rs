@@ -186,20 +186,20 @@ pub fn record_local_standalone(state: &AppState, project: &str, id: &str, title:
     });
 }
 
-/// Changes the Delivery of spec #spec on `repo`, if it has one, and saves it. One that ends this way loses its spec mockups
-/// and its design.
+/// Changes the Delivery of spec #spec on `repo`, if it has one, and saves it. An ended one keeps no spec mockups and no
+/// design: also one attached while it ended, and, when it is reopened, one it kept from a build before this rule.
 pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Delivery)) -> Option<Delivery> {
     let mut d = state.db.get_delivery(repo, spec).ok()??;
     let ended = |d: &Delivery| matches!(d.state.as_str(), "settled" | "merged");
     let was = ended(&d);
     f(&mut d);
-    // The spec has ended: its mockups go, and the design that names them.
-    let ends = !was && ended(&d);
-    if ends {
+    // The spec has ended (or had, before a reopen): its mockups are gone or go, and so does the design that names them.
+    let now = ended(&d);
+    if was || now {
         d.design = None;
     }
     state.db.save_delivery(&d).ok()?;
-    if ends {
+    if now {
         crate::design::forget_mockups(state, &d);
     }
     changed(state, &d);
@@ -5495,6 +5495,36 @@ async fn finish_merge(d: &Delivery, m: &Merge) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An ended Delivery keeps no design. One attached while it ended (`attach_design` waits on GitHub before it saves)
+    /// loses it, and its mockups, in that save; one an older build kept loses it when the Delivery is reopened.
+    #[test]
+    fn an_ended_delivery_keeps_no_design() {
+        let st = crate::tasks::tests::state();
+        let repo = "octo/ended-design";
+        record_spec(&st, repo, 40, "ended-design", "planner", "spec/40-x");
+        let dir = crate::design::mockups_dir(&st, repo, 40);
+        let design = || crate::db::Design { dir: dir.display().to_string(), mockups: vec!["home.png".into()], tickets: vec![41], by: "designer".into(), attached_at: crate::db::now(), grill: None, before: vec![], branch_made: false };
+        let saved = || st.db.get_delivery(repo, 40).unwrap().unwrap().design;
+
+        update(&st, repo, 40, |d| d.state = "settled".into()).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("home.png"), "png").unwrap();
+        assert_eq!(update(&st, repo, 40, |d| d.design = Some(design())).unwrap().design, None);
+        assert_eq!(saved(), None);
+        assert!(!dir.exists(), "the mockups it was given stay behind");
+
+        // Saved by a build before this rule, then reopened.
+        let mut old = st.db.get_delivery(repo, 40).unwrap().unwrap();
+        old.design = Some(design());
+        st.db.save_delivery(&old).unwrap();
+        assert_eq!(update(&st, repo, 40, |d| d.state = "running".into()).unwrap().design, None);
+        assert_eq!(saved(), None);
+
+        // A running Delivery keeps the design it is given.
+        update(&st, repo, 40, |d| d.design = Some(design())).unwrap();
+        assert!(saved().is_some());
+    }
 
     #[test]
     fn a_blocker_is_named_owner_repo_number_and_dot_segments_are_not_names() {

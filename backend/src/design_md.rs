@@ -122,6 +122,9 @@ pub fn check(text: &str) -> Result<(), String> {
 #[derive(Default)]
 struct Tree {
     keys: HashMap<String, usize>,
+    /// The bytes of the paths in `keys`: a child repeats its parents' names, so a long key with many children would
+    /// keep far more than the file's size. Past `MAX_PATH_BYTES` the file is refused.
+    path_bytes: usize,
     groups: HashSet<String>,
     refs: Vec<(String, usize, bool)>,
 }
@@ -230,6 +233,10 @@ impl Tree {
 
     /// Notes a key by its dotted path, and its parent as a group; refuses it when it's there already.
     fn key(&mut self, path: &str, n: usize) -> Result<(), String> {
+        self.path_bytes += path.len();
+        if self.path_bytes > MAX_PATH_BYTES {
+            return Err(format!("line {n}: the token names add up to over {MAX_PATH_BYTES} bytes, counting each one with its parents' names: shorten the long keys"));
+        }
         if let Some(first) = self.keys.insert(path.to_string(), n) {
             return Err(match path.rsplit_once('.') {
                 None => format!("line {n}: the top-level key `{path}` is defined again (first at line {first}): each one goes once in the whole file, front matter and ```yaml blocks together"),
@@ -363,6 +370,8 @@ fn flow_scalar(s: &str) -> Option<(&str, &str)> {
 /// How deep flow collections may nest in one another (`[[[…]]]`): a DESIGN.md that goes deeper is refused, before
 /// reading it would run the stack out.
 const MAX_NESTING: usize = 64;
+/// How many bytes of token paths (`colors.light.surface`) a check keeps: a real DESIGN.md keeps a few dozen KB.
+const MAX_PATH_BYTES: usize = 2_000_000;
 
 /// The `{` and `[` a flow collection's text opens and closes, outside quotes, counted as its text comes in.
 struct Brackets {
@@ -570,6 +579,34 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(check(&text), Err("line 2: the `[` that opens the value of `spacing` never closes".into()));
         assert!(start.elapsed() < std::time::Duration::from_secs(2), "took {:?}", start.elapsed());
+    }
+
+    /// Security's shape: one 50,000-character key with thousands of short children kept 505 MB of paths. It is refused
+    /// once the paths pass `MAX_PATH_BYTES`, block and flow alike; Loft's own DESIGN.md keeps far less.
+    #[test]
+    fn a_long_key_with_many_children_is_refused_before_it_takes_much_memory() {
+        let long = "k".repeat(50_000);
+        // Short names: 0, 1, …, z, 10, … in base 36.
+        let name = |mut i: u32| {
+            let mut s = String::new();
+            loop {
+                s.insert(0, char::from_digit(i % 36, 36).unwrap());
+                i /= 36;
+                if i == 0 {
+                    return s;
+                }
+            }
+        };
+        let refused = format!("the token names add up to over {MAX_PATH_BYTES} bytes, counting each one with its parents' names: shorten the long keys");
+        let block = format!("---\n{long}:\n{}---\n", (0..7_000).map(|i| format!("  {}:\n", name(i))).collect::<String>());
+        assert!(block.len() <= MAX_BYTES);
+        assert_eq!(check(&block), Err(format!("line 41: {refused}")));
+        let flow = format!("---\nx: {{{long}: {{{}}}}}\n---\n", (0..5_000).map(|i| format!("{}: 1", name(i))).collect::<Vec<_>>().join(", "));
+        assert!(flow.len() <= MAX_BYTES);
+        assert_eq!(check(&flow), Err(format!("line 2: {refused}")));
+        let mut tree = Tree::default();
+        tree.read(include_str!("../../DESIGN.md").lines().skip(1).take_while(|l| *l != "---").enumerate().map(|(i, l)| (i + 2, l))).unwrap();
+        assert!(tree.path_bytes < MAX_PATH_BYTES / 20, "{}", tree.path_bytes);
     }
 
     #[test]

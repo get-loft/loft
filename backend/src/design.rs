@@ -628,7 +628,11 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
     }
     let branch_made = (d.standalone && committed.is_some()) || d.design.as_ref().is_some_and(|g| g.branch_made);
     let design = Design { dir: dir.display().to_string(), mockups: kept_names.clone(), tickets, by: me.id.clone(), attached_at: crate::db::now(), grill: Some(s.id.clone()), before: taken, branch_made };
-    crate::delivery::update(state, &d.repo, d.spec, |d| d.design = Some(design)).ok_or("The Delivery record couldn't be saved.")?;
+    let saved = crate::delivery::update(state, &d.repo, d.spec, |d| d.design = Some(design)).ok_or("The Delivery record couldn't be saved.")?;
+    // It ended while the sections were written: `update` kept no design and took the mockups away.
+    if saved.design.is_none() {
+        return Err(format!("{} ended while the design was being attached, so it keeps no design and no mockups (the UI sections were written: {}).", spec_shown, written.join(", ")));
+    }
     let kept = if kept_names.is_empty() { "No mockups are attached.".to_string() } else { format!("{} mockup(s) are in `{}`: {}.", kept_names.len(), dir.display(), kept_names.join(", ")) };
     let md = match (&committed, given_md) {
         (Some(Some(sha)), _) if d.standalone => format!(" DESIGN.md is committed at the root of the ticket branch `{}` ({}): the ticket's Delivery builds on it, and it goes in the ticket's PR.", d.branch, &sha[..sha.len().min(7)]),
