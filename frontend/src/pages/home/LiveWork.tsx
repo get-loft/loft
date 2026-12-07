@@ -6,6 +6,7 @@ import { useLiveConnection, useServerEvents, type ServerEvent } from "../../lib/
 import { cx } from "../../lib/format";
 import { relTimeShort } from "../../lib/time";
 import { useAgents } from "../../hooks/lists";
+import { useNavSetting } from "../../hooks/useNavSetting";
 import { useNow } from "../../lib/useNow";
 import { useAction } from "../../lib/useAction";
 import { loadError } from "../../lib/forYou";
@@ -24,6 +25,7 @@ const SEGMENT: Record<Segment, string> = { done: "bg-good", active: "bg-accent",
  *  Read again (debounced) on a Delivery event, when an agent starts or ends a run, and on each (re)connect. */
 export function LiveWork({ className, style }: { className?: string; style?: CSSProperties }) {
   const live = useLiveConnection();
+  const showLiveView = useNavSetting("show_live_view");
   const agents = useAgents().items;
   const [work, setWork] = useState<Work | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -70,11 +72,14 @@ export function LiveWork({ className, style }: { className?: string; style?: CSS
     <section className={cx("panel animate-rise overflow-hidden", className)} style={style} aria-label="Live work">
       <div className="flex items-center justify-between gap-3 border-b border-line px-5 py-3.5">
         <h2 className="text-[16px] font-medium tracking-[-0.01em]">Live work</h2>
-        {work && count > 0 && (
-          <span className="font-mono text-[11px] text-fg-3 tabular-nums">
-            {count} {count === 1 ? "Delivery" : "Deliveries"}
-          </span>
-        )}
+        <span className="flex items-center gap-2">
+          {work && count > 0 && (
+            <span className="font-mono text-[11px] text-fg-3 tabular-nums">
+              {count} {count === 1 ? "Delivery" : "Deliveries"}
+            </span>
+          )}
+          {showLiveView && <Link to="/live" className="btn-ghost -my-1.5 text-[12.5px]">Open live view</Link>}
+        </span>
       </div>
       {!work && !err && (
         <div className="space-y-3 p-5" aria-busy="true" aria-label="Loading Live work">

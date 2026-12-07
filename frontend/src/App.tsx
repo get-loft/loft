@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
-import { Bookmark, Bot, FolderGit2, Inbox, ListTodo, Settings as SettingsIcon, ShieldAlert, Smartphone } from "lucide-react";
-import { api, type Settings } from "./lib/api";
+import { Bookmark, Bot, FolderGit2, Inbox, ListTodo, Settings as SettingsIcon, ShieldAlert, Smartphone, Waypoints } from "lucide-react";
+import { api } from "./lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "./lib/events";
 import { cx } from "./lib/format";
 import { oldTasksTarget } from "./lib/oldTasks";
@@ -13,7 +13,8 @@ import HomePage from "./pages/Home";
 import ProjectsPage from "./pages/Projects";
 import ProjectPage from "./pages/ProjectPage";
 import AgentsPage from "./pages/agents/AgentsPage";
-import SettingsPage, { SETTINGS_SAVED } from "./pages/Settings";
+import SettingsPage from "./pages/Settings";
+import LiveViewPage from "./pages/LiveView";
 import CleanPage from "./pages/Clean";
 import SimulatorPage from "./pages/Simulator";
 import TasksPage from "./pages/Tasks";
@@ -32,6 +33,7 @@ import { Tip } from "./components/HoverTip";
 import { goKeys } from "./lib/shortcuts";
 import { interviewPath } from "./lib/interview";
 import { useOffered, useSimulatorPage } from "./hooks/useOffered";
+import { useNavSetting } from "./hooks/useNavSetting";
 import { fmtClock } from "./lib/time";
 import { useNow } from "./lib/useNow";
 
@@ -172,18 +174,6 @@ function UnreadDot() {
   );
 }
 
-/** Whether the Simulator tab is on (Settings → Navigation). Off until the settings load. */
-function useShowSimulator() {
-  const [show, setShow] = useState(false);
-  useEffect(() => {
-    api.settings().then((v) => setShow(v.settings.show_simulator)).catch(() => {});
-    const onSaved = (e: Event) => setShow((e as CustomEvent<Settings>).detail.show_simulator);
-    window.addEventListener(SETTINGS_SAVED, onSaved);
-    return () => window.removeEventListener(SETTINGS_SAVED, onSaved);
-  }, []);
-  return show;
-}
-
 /** `/issues/:project/:number` from the old Issues tab: the list, searched for `#number` in that project. */
 function OldIssue() {
   const { project = "", number = "" } = useParams();
@@ -223,7 +213,8 @@ export default function App() {
   const location = useLocation();
   const live = useLiveConnection();
   const offers = useOffered();
-  const showSimulator = useShowSimulator() && offers.simulator;
+  const showSimulator = useNavSetting("show_simulator") && offers.simulator;
+  const showLiveView = useNavSetting("show_live_view");
   const tab = ({ isActive }: { isActive: boolean }) =>
     cx(
       "flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] transition-colors max-lg:px-2 max-[24rem]:px-1.5",
@@ -263,6 +254,13 @@ export default function App() {
                 <Bookmark className="size-3.5" /> <span className="max-md:hidden">Saved</span>
               </NavLink>
             </Tip>
+            {showLiveView && (
+              <Tip left name="Live view">
+                <NavLink to="/live" className={tab} aria-label="Live view">
+                  <Waypoints className="size-3.5" /> <span className="max-md:hidden">Live view</span>
+                </NavLink>
+              </Tip>
+            )}
             {showSimulator && (
               <Tip left name="Simulator" keys={goKeys("/simulator")}>
                 <NavLink to="/simulator" className={tab} aria-label="Simulator">
@@ -323,6 +321,8 @@ export default function App() {
           <Route path="/saved" element={<SavedPage />} />
           <Route path="/saved/:id" element={<SavedPage />} />
           <Route path="/simulator" element={<SimulatorRoute />} />
+          {/* Offered only while Settings → Navigation's "Show Live view" is on. */}
+          {showLiveView && <Route path="/live" element={<LiveViewPage />} />}
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/settings/clean" element={<CleanPage />} />
         </Routes>

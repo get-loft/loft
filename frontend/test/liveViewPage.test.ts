@@ -1,0 +1,118 @@
+// The Live view in jsdom (#982): one team with a card in each state, kept live, and the Settings switch that offers it.
+import { after, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { JSDOM } from "jsdom";
+import { createServer, type ViteDevServer } from "vite";
+import { act, createElement as h, type ReactNode } from "react";
+
+const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/", pretendToBeVisual: true });
+Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
+for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "CustomEvent", "localStorage", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
+const matchMedia = (query: string) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
+Object.assign(dom.window, { matchMedia });
+Object.assign(globalThis, { matchMedia, EventSource: class { addEventListener() {} removeEventListener() {} close() {} }, ResizeObserver: class { observe() {} unobserve() {} disconnect() {} } });
+
+const at = new Date(Date.now() - 12 * 60_000).toISOString();
+const agent = (id: string, over: object = {}) => ({ id, name: id, project: "loft", group: "loft", role: "dev", avatar: { svg: "<svg/>" }, status: "idle", status_text: "", last_run_at: at, interval_minutes: 0, ...over });
+const AGENTS = [
+  agent("Lead", { role: "lead", status_text: "Planning" }),
+  agent("Idler", { status_text: "Done for now" }),
+  agent("Asker", { status: "waiting", status_text: "Needs Bash permission" }),
+  agent("Builder", { running: true, status: "running", status_text: "Building #982" }),
+  agent("Waiter", { running: true, status: "running", waiting_on: ["CI"], status_text: "Waiting on CI" }),
+  agent("Outsider", { group: "acme" }),
+];
+let showLiveView = false;
+globalThis.fetch = (async (url: string) => {
+  if (url.includes("/api/agents")) return new Response(JSON.stringify(AGENTS));
+  if (url.includes("/api/settings")) return new Response(JSON.stringify({ settings: { show_live_view: showLiveView } }));
+  return new Promise(() => {});
+}) as typeof fetch;
+
+let vite: ViteDevServer;
+let mod: (path: string) => Promise<Record<string, any>>;
+before(async () => {
+  vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
+  mod = (p) => vite.ssrLoadModule(p);
+});
+after(() => { vite.close(); dom.window.close(); });
+
+const settle = () => act(() => new Promise((r) => setTimeout(r, 100)));
+async function render(node: (MemoryRouter: any) => ReactNode) {
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter } = await mod("/test/withRouter.ts");
+  const div = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(div);
+  act(() => root.render(node(MemoryRouter)));
+  await settle();
+  return { div, done: () => { act(() => root.unmount()); div.remove(); } };
+}
+
+test("one team: the Lead as the hub and a card in each state, in order, Idle dimmed, each opening its chat", async () => {
+  localStorage.clear();
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  const { div, done } = await render((R) => h(R, null, h(LiveViewPage)));
+  try {
+    const hub = div.querySelector('a[aria-label^="Lead, Lead"]')!;
+    assert.ok(hub, "the Lead is the hub");
+    assert.equal(hub.getAttribute("href"), "/agents/Lead");
+    const cards = [...div.querySelectorAll("li a")];
+    assert.deepEqual(cards.map((c) => c.getAttribute("data-state")), ["needs_you", "working", "waiting", "idle"]);
+    assert.deepEqual(cards.map((c) => c.getAttribute("href")), ["/agents/Asker", "/agents/Builder", "/agents/Waiter", "/agents/Idler"]);
+    assert.match(cards[0].textContent!, /Needs you.*12m.*Needs Bash permission/);
+    assert.match(cards[1].textContent!, /Working.*Building #982/);
+    assert.match(cards[2].textContent!, /Waiting/);
+    assert.ok(cards[3].className.includes("opacity-50") && !cards[0].className.includes("opacity-50"), "only Idle is dimmed");
+    assert.ok(!div.textContent!.includes("Outsider"), "only the picked team");
+
+    // Live: an agent starting a run moves up without a reload.
+    const { agentsList } = await mod("/src/hooks/lists.ts");
+    act(() => agentsList.set((as: any[]) => as.map((a) => (a.id === "Idler" ? { ...a, running: true, status: "running", status_text: "Picked up #983" } : a))));
+    await settle();
+    const now = [...div.querySelectorAll("li a")];
+    assert.deepEqual(now.map((c) => c.getAttribute("href")), ["/agents/Asker", "/agents/Builder", "/agents/Idler", "/agents/Waiter"]);
+    assert.match(now[2].textContent!, /Working.*Picked up #983/);
+
+    // The switcher: picking acme shows it with its name as the hub, and the pick is remembered.
+    const acme = [...div.querySelectorAll('[aria-label="Team"] button')].find((b) => b.textContent === "acme") as HTMLElement;
+    act(() => acme.click());
+    assert.match(div.querySelector('section[aria-label="Team"]')!.textContent!, /acme.*No Lead/);
+    assert.equal(localStorage.getItem("loft:live-view-team"), "acme");
+  } finally {
+    done();
+  }
+});
+
+for (const on of [false, true]) {
+  test(`with the setting ${on ? "on" : "off"}, the navbar ${on ? "shows" : "has no"} Live view and /live ${on ? "opens it" : "isn't offered"}`, async () => {
+    showLiveView = on;
+    const { default: App } = await mod("/src/App.tsx");
+    const { div, done } = await render((R) => h(R, { initialEntries: ["/live"] }, h(App)));
+    try {
+      assert.equal(!!div.querySelector('header a[aria-label="Live view"]'), on);
+      assert.equal(!!div.querySelector("main h1")?.textContent?.includes("Live view"), on);
+    } finally {
+      done();
+    }
+  });
+}
+
+test("the Settings switch shows and hides Home's Open live view link as it saves", async () => {
+  const { SETTINGS_SAVED } = await mod("/src/pages/Settings.tsx");
+  const { useNavSetting } = await mod("/src/hooks/useNavSetting.ts");
+  const { LiveWork } = await mod("/src/pages/home/LiveWork.tsx");
+  showLiveView = false;
+  function Probe() {
+    return h("span", { id: "probe" }, useNavSetting("show_live_view") ? "on" : "off");
+  }
+  const { div, done } = await render((R) => h(R, null, h(Probe), h(LiveWork)));
+  try {
+    assert.equal(div.querySelector("#probe")!.textContent, "off");
+    assert.equal(div.querySelector('a[href="/live"]'), null, "no Open live view while it's off");
+    act(() => window.dispatchEvent(new CustomEvent(SETTINGS_SAVED, { detail: { show_live_view: true } })));
+    assert.equal(div.querySelector("#probe")!.textContent, "on");
+    assert.equal(div.querySelector('a[href="/live"]')!.textContent, "Open live view");
+  } finally {
+    done();
+  }
+});
