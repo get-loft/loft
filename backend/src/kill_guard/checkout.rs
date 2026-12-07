@@ -34,6 +34,12 @@ pub(super) struct Dirs {
     pub(super) git_env: Vec<PathBuf>,
     /// The work the whole command has taken so far, shared by every copy: see `MAX_WORK`.
     pub(super) work: std::rc::Rc<std::cell::Cell<usize>>,
+    /// Other folders the shell may be in: where it was before a `cd` that may not have run (`false && cd x`), and the
+    /// literal start of a folder the guard can't name (`cd ~/dev/lo*/` may be anywhere in `~/dev`).
+    pub(super) maybe: Vec<PathBuf>,
+    /// A `cd` went to a folder with no literal start (`cd $X`, `cd "$(…)"`) from this one: a change after it may be in
+    /// any checkout, and asks from there.
+    pub(super) blind: Option<PathBuf>,
 }
 
 impl Dirs {
@@ -85,9 +91,21 @@ impl Dirs {
         }
     }
 
-    /// The folders the shell has been in during the command that it may go back to (`cd -`, `popd`).
+    /// `cd` to a folder with a variable, a substitution, a glob or braces: the shell is somewhere under the path's
+    /// literal start (`~/dev/lo*/` is in `~/dev`), or anywhere when it has none (`$X`, `lo*`).
+    pub(super) fn lose_to(&mut self, path: &str) {
+        let from = self.cwd.clone().or(self.start.clone()).unwrap_or_default();
+        let literal: Vec<&str> = path.split('/').take_while(|p| !folder_expands(p) && !p.contains(['*', '?', '[', '{'])).collect();
+        match literal.join("/") {
+            l if l.is_empty() && !path.starts_with('/') => self.blind = self.blind.take().or(Some(from)),
+            l => self.maybe.extend(self.at(if l.is_empty() { "/" } else { &l })),
+        }
+        self.lose();
+    }
+
+    /// The folders the shell has been in during the command that it may go back to (`cd -`, `popd`), or may be in.
     pub(super) fn visited(&self) -> Vec<PathBuf> {
-        self.stack.iter().flatten().chain(self.old.iter()).cloned().collect()
+        self.stack.iter().flatten().chain(self.old.iter()).chain(&self.maybe).cloned().collect()
     }
 }
 
@@ -111,6 +129,9 @@ pub(crate) fn checkout_changes(command: &str, cwd: &Path, ceiling: &[PathBuf]) -
             out.push(Change { folder, ..c });
         }
     }
+    // A folder that asks as too complex to check needn't ask again.
+    let unchecked: Vec<PathBuf> = out.iter().filter(|c| c.command == TOO_COMPLEX).map(|c| c.folder.clone()).collect();
+    out.retain(|c| c.command == TOO_COMPLEX || !unchecked.contains(&c.folder));
     out
 }
 
@@ -144,6 +165,13 @@ pub(super) fn changes(text: &str, dirs: &mut Dirs, depth: usize, out: &mut Vec<C
 pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Change>) {
     // The folders as each open subshell found them, to go back to when it ends.
     let mut saved: Vec<(usize, Dirs)> = vec![];
+    // A change made after a `cd` the guard can't place at all (`blind`) may be in any checkout: Loft asks.
+    let blind = |since: (usize, Option<PathBuf>), out: &mut Vec<Change>| {
+        if let (Some(from), true) = (since.1, out.len() > since.0) {
+            out.push(Change { folder: outermost_checkout(&from), command: TOO_COMPLEX.into() });
+        }
+    };
+    let mut since = (out.len(), None);
     for (i, cmd) in cmds.iter().enumerate() {
         let scope = &cmd.scope;
         while saved.last().is_some_and(|(s, _)| !scope.contains(s)) {
@@ -152,10 +180,12 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         for &s in &scope[saved.len()..] {
             saved.push((s, dirs.clone()));
         }
+        blind(since, out);
+        since = (out.len(), dirs.blind.clone());
         let all = &cmd.words;
         // `export GIT_DIR=x`, `declare -x GIT_DIR=x`, `GIT_DIR=x;`: later git commands use that folder.
         if all.first().is_some_and(|w| matches!(base(w), "export" | "declare" | "typeset" | "readonly" | "local")) || all.iter().all(|w| assignment(w).is_some()) {
-            for v in all.iter().filter_map(|w| w.strip_prefix("GIT_WORK_TREE=").or(w.strip_prefix("GIT_DIR="))) {
+            for v in all.iter().filter_map(|w| git_env_value(w)) {
                 dirs.set_git_env(v);
             }
         }
@@ -224,13 +254,17 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 let (physical, i) = dir_word(args);
                 // zsh's `cd old new` swaps `old` for `new` in the path.
                 let two_words = args.iter().filter(|a| !a.starts_with('-') && *a != "}").count() >= 2;
+                // A `cd` that may not run (`false && cd x`, `cd x &`) may leave the shell where it was.
+                if cmd.maybe {
+                    dirs.maybe.extend(dirs.cwd.clone());
+                }
                 match i.map(|i| (args[i].as_str(), live[i])) {
                     None => dirs.cd(dirs::home_dir()),
                     Some(("-" | "~-" | "$OLDPWD" | "${OLDPWD}", _)) => dirs.cd(dirs.old.clone().or(dirs.start.clone())),
                     // zsh's `cd -2`, `cd +1`: a folder of the stack, which the guard doesn't follow. After `--` it's a folder.
                     Some((d, _)) if two_words || (stack_entry(d) && !after_dashes(args, i)) => dirs.lose(),
                     // A variable, a substitution, a glob or braces: the guard can't tell where the shell lands.
-                    Some((d, live)) if folder_expands(d) || hides(d, live) => dirs.lose(),
+                    Some((d, live)) if folder_expands(d) || hides(d, live) => dirs.lose_to(d),
                     Some((d, _)) => dirs.cd(if physical { dirs.at(d) } else { dirs.at_text(d) }),
                 }
                 continue;
@@ -249,9 +283,13 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                         }
                     }
                     // `pushd +1` rotates the stack, which the guard doesn't follow.
-                    Some((d, live)) if ((stack_entry(d) || d == "-") && !after_dashes(args, i)) || folder_expands(d) || hides(d, live) => {
+                    Some((d, _)) if (stack_entry(d) || d == "-") && !after_dashes(args, i) => {
                         dirs.stack.push(from);
                         dirs.lose();
+                    }
+                    Some((d, live)) if folder_expands(d) || hides(d, live) => {
+                        dirs.stack.push(from);
+                        dirs.lose_to(d);
                     }
                     Some((d, _)) => {
                         dirs.stack.push(from);
@@ -274,7 +312,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             "sh" | "bash" | "zsh" | "dash" | "ksh" => {
                 if let Some(t) = shell_script(cmds, i, args) {
                     let mut inner = dirs.clone();
-                    for v in vars.iter().filter_map(|v| v.strip_prefix("GIT_WORK_TREE=").or(v.strip_prefix("GIT_DIR="))) {
+                    for v in vars.iter().filter_map(|v| git_env_value(v)) {
                         inner.set_git_env(v);
                     }
                     inner.enter(&chdir);
@@ -291,17 +329,24 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 continue;
             }
             _ => {
-                // `env -C <folder> cmd` runs cmd there. Where the guard can't tell, each folder it may be in.
-                let mut at = dirs.clone();
-                at.enter(&chdir);
-                match at.cwd {
-                    Some(_) => command_folders(name, args, live, &vars, &mut at),
-                    None => unknown_in(&at, None).into_iter().flat_map(|f| command_folders(name, args, live, &vars, &mut Dirs { cwd: Some(f), ..at.clone() })).collect(),
+                // `env -C <folder> cmd` runs cmd there. Where the guard can't tell, each folder it may be in, and where a
+                // `cd` that may not have run left it.
+                let places = std::iter::once(dirs.cwd.clone()).chain(dirs.maybe.iter().cloned().map(Some));
+                let mut folders = vec![];
+                for cwd in places {
+                    let mut at = Dirs { cwd, ..dirs.clone() };
+                    at.enter(&chdir);
+                    folders.extend(match at.cwd {
+                        Some(_) => command_folders(name, args, live, &vars, &mut at),
+                        None => unknown_in(&at, None).into_iter().flat_map(|f| command_folders(name, args, live, &vars, &mut Dirs { cwd: Some(f), ..at.clone() })).collect(),
+                    });
                 }
+                folders
             }
         };
         out.extend(folders.into_iter().map(|folder| Change { folder, command: words.join(" ") }));
     }
+    blind(since, out);
 }
 
 /// The texts `$( … )` and `` ` … ` `` in `s` run (a here-document body), each as written between its brackets. What
@@ -701,11 +746,16 @@ pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], l
     tree.unwrap_or(found).into_iter().chain(repos).chain(outer.git_env.iter().cloned()).collect()
 }
 
+/// The folder an assignment to `GIT_WORK_TREE` or `GIT_DIR` names (`GIT_DIR=x/.git` is `x/.git`).
+pub(super) fn git_env_value(word: &str) -> Option<&str> {
+    word.strip_prefix("GIT_WORK_TREE=").or(word.strip_prefix("GIT_DIR="))
+}
+
 /// The folders a git command names with a literal absolute path before its subcommand (`-C`, `--work-tree`, `--git-dir`,
 /// `-c core.worktree=`, `GIT_DIR=`, `GIT_WORK_TREE=`), and those an earlier command of the line set: they are asked
 /// about even when the folder git runs in is unknown.
 pub(super) fn named_folders(dirs: &Dirs, vars: &[&String], args: &[String]) -> Vec<PathBuf> {
-    let mut values: Vec<&str> = vars.iter().filter_map(|v| v.strip_prefix("GIT_WORK_TREE=").or(v.strip_prefix("GIT_DIR="))).collect();
+    let mut values: Vec<&str> = vars.iter().filter_map(|v| git_env_value(v)).collect();
     let mut it = args.iter().map(String::as_str);
     while let Some(a) = it.next() {
         match a {
