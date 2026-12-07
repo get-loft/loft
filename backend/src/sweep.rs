@@ -104,6 +104,8 @@ pub fn days_text(n: u64) -> String {
 const DEPTH: usize = 3;
 /// How often the day's sweep runs.
 const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long after Loft starts the first daily sweep runs.
+const FIRST_SWEEP: Duration = Duration::from_secs(10 * 60);
 /// How long a measured size is reused: Settings and the delete dialog reload often, and a walk is slow.
 const SIZE_FOR: Duration = Duration::from_secs(60);
 /// The last run's log, in Loft's data folder next to its database: outside the agents' workspaces, not out of
@@ -485,7 +487,9 @@ fn clean_derived(dir: &Path, path: PathBuf, entries: &[crate::derived_data::Entr
 /// Removes a DerivedData entry an agent's build made into `log`, unless its agent is working now.
 fn remove_derived(dir: &Path, e: &crate::derived_data::Entry, busy: &dyn Fn(&str) -> bool, log: &mut Log) {
     let (bytes, command) = (size(&e.path), rm_command(&e.path));
+    let removing = Removing::mark(&e.agent);
     let (error, bytes) = if busy(&e.agent) { (Some("agent started working".into()), 0) } else { removed(remove(dir, &e.path), &e.path, bytes) };
+    drop(removing);
     log.push(Line { agent: e.agent.clone(), path: e.path.clone(), rel: e.rel(), bytes, error, command, done: String::new() });
 }
 
@@ -725,7 +729,9 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                     let clone = !rel.contains('/') && path.join(".git").symlink_metadata().is_ok();
                     let bytes = size(&path);
                     let command = rm_command(&path);
+                    let removing = Removing::mark(&id);
                     let (error, bytes) = if busy(&id) { (Some("agent started working".into()), 0) } else { removed(remove_item(&root, &path), &path, bytes) };
+                    drop(removing);
                     // A clone's DerivedData entries go with it.
                     let clone = clone && error.is_none();
                     log.push(Line { agent: id.clone(), path, rel: rel.clone(), bytes, error, command, done: String::new() });
@@ -909,14 +915,19 @@ pub async fn record(state: &AppState, what: &'static str, lines: Vec<Line>) {
     save(state, &log);
 }
 
-/// The day's sweep, the first right after Loft starts.
+/// The day's sweep, the first `FIRST_SWEEP` after Loft starts: not while the runs Loft resumes are starting.
 pub async fn scheduler(state: AppState) {
-    let mut tick = tokio::time::interval(EVERY);
+    let mut tick = daily();
     loop {
         tick.tick().await;
         crate::updater::sweep_set_aside();
         run(&state, Some("Daily sweep"), None, false).await;
     }
+}
+
+/// The day's sweep's ticks, the first `FIRST_SWEEP` from now.
+fn daily() -> tokio::time::Interval {
+    tokio::time::interval_at(tokio::time::Instant::now() + FIRST_SWEEP, EVERY)
 }
 
 /// Bytes past which `notes/` + `scratch/` gets Needs you's warning: Settings → Disk's megabytes.
@@ -2014,6 +2025,7 @@ fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, now: Sy
                 show(log);
                 continue;
             }
+            let _removing = Removing::mark(&f.agent);
             if busy(&f.agent) {
                 (Some("agent started working".into()), 0, String::new())
             } else {
@@ -2026,12 +2038,15 @@ fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, now: Sy
             log.skipped.push(skip(&f.agent, &f.rel, &why));
             show(log);
             continue;
-        } else if busy(&f.agent) {
-            // Asked again: the re-check may have waited on GitHub.
-            (Some("agent started working".into()), 0, String::new())
         } else {
-            let (e, b) = removed(remove(root, &f.path), &f.path, f.bytes);
-            (e, b, String::new())
+            let _removing = Removing::mark(&f.agent);
+            // Asked again: the re-check may have waited on GitHub.
+            if busy(&f.agent) {
+                (Some("agent started working".into()), 0, String::new())
+            } else {
+                let (e, b) = removed(remove(root, &f.path), &f.path, f.bytes);
+                (e, b, String::new())
+            }
         };
         log.push(Line { agent: f.agent, path: f.path, rel: f.rel, bytes, error, command: f.command, done });
         show(log);
@@ -2075,6 +2090,7 @@ fn removed(r: Result<(), String>, path: &Path, bytes: u64) -> (Option<String>, u
 fn trim(root: &Path, f: &Folder, busy: &dyn Fn(&str) -> bool) -> (Option<String>, u64) {
     let (mut freed, mut left) = (0, None);
     for (file, bytes) in &f.files {
+        let _removing = Removing::mark(&f.agent);
         if busy(&f.agent) {
             return (Some("agent started working".into()), freed);
         }
@@ -2087,6 +2103,34 @@ fn trim(root: &Path, f: &Folder, busy: &dyn Fn(&str) -> bool) -> (Option<String>
         }
     }
     (left, freed)
+}
+
+/// Agent `id` marked as having a removal under way, until dropped. Taken before `busy` is asked a last time: a run
+/// that starts after that answer counts as running first and then waits for the mark to go, so either the removal
+/// sees the run or the run waits for the removal.
+pub(crate) struct Removing(String);
+
+impl Removing {
+    pub(crate) fn mark(id: &str) -> Self {
+        REMOVING.lock().unwrap_or_else(|e| e.into_inner()).push(id.into());
+        Removing(id.into())
+    }
+}
+
+impl Drop for Removing {
+    fn drop(&mut self) {
+        let mut r = REMOVING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = r.iter().position(|a| *a == self.0) {
+            r.swap_remove(i);
+        }
+    }
+}
+
+/// Waits until no removal is under way for agent `id`. A run calls it as it starts, once it counts as running.
+pub async fn removals_done(id: &str) {
+    while REMOVING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|a| a == id) {
+        tokio::time::sleep(REMOVAL_POLL).await;
+    }
 }
 
 /// Real (not symlinked) directories, never a dotfile one.
@@ -2654,6 +2698,11 @@ const REMOVED_KEPT: usize = 256;
 /// One save at a time: each writes the same temporary file.
 static SAVING: Mutex<()> = Mutex::new(());
 /// Whether sizes Settings showed old are being measured again ([`remeasure`]).
+/// The agents a removal is under way for, once per removal: a run that starts meanwhile waits for its agent's to
+/// end ([`removals_done`]).
+static REMOVING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// How often a run that starts during a removal in its workspace asks again whether it has ended.
+const REMOVAL_POLL: Duration = Duration::from_millis(100);
 static MEASURING: AtomicBool = AtomicBool::new(false);
 /// The measured sizes, in Loft's data folder: Settings shows them at once after a restart.
 const SIZES_FILE: &str = "sizes.json";
@@ -5862,6 +5911,37 @@ mod tests {
         apply(&storage.canonical().unwrap(), p.folders, &busy, SystemTime::now(), &no_ticket, &no_git, &check, &mut log, &|_| {});
         assert!(commit.exists(), "{:?}", log.lines);
         assert_eq!(log.skipped, [skip("r", "c1", "kept: ")]);
+    }
+
+    /// The agent is marked as removing before the last ask and until the clone is gone: a run that starts after
+    /// that ask waits for the mark to go.
+    #[test]
+    fn an_agent_is_marked_while_its_clone_is_removed() {
+        let storage = temp().join("storage");
+        let id = "marked-while-removing";
+        file(&storage.join(id).join("c1/.git/HEAD"));
+        age_by(&storage, WEEK_AND_A_DAY);
+        let mut p = Plan::default();
+        plan_clones(&storage, None, &|_| false, SystemTime::now(), Duration::from_secs(7 * 24 * 60 * 60), &mut p);
+        let marked = || REMOVING.lock().unwrap().iter().any(|a| a == id);
+        let asked = std::cell::RefCell::new(vec![]);
+        let busy = |_: &str| {
+            asked.borrow_mut().push(marked());
+            false
+        };
+        let check = |_: &str, _: &str| crate::git_check::GitCheck { state: "safe", lines: vec![], ignored: vec![] };
+        let mut log = Log::default();
+        apply(&storage.canonical().unwrap(), p.folders, &busy, SystemTime::now(), &no_ticket, &no_git, &check, &mut log, &|_| {});
+        assert!(!storage.join(id).join("c1").exists(), "{:?}", log.skipped);
+        assert_eq!(asked.borrow().last(), Some(&true), "the last ask came before the mark");
+        assert!(!marked(), "the mark outlived the removal");
+    }
+
+    /// The first daily sweep isn't due the moment Loft starts.
+    #[tokio::test]
+    async fn the_first_daily_sweep_waits_after_loft_starts() {
+        use futures::FutureExt;
+        assert!(daily().tick().now_or_never().is_none());
     }
 
     #[test]

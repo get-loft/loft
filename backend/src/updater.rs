@@ -503,10 +503,9 @@ async fn wait_for_idle(state: &AppState) -> bool {
 /// again would walk every workspace and ask GitHub for tickets on each attempt for as long as exec keeps failing.
 /// Then waits for a sweep and for a clean the user started, and answers both locks (RUNNING first, sweep.rs's order),
 /// held until the restart, so neither starts in between and is cut off midway. The status says what it waits for.
+/// Holding them, it waits again for agents: a run may have started during the sweep or while it waited.
 async fn before_restart(state: &AppState, retry: bool) -> (tokio::sync::MutexGuard<'static, ()>, tokio::sync::MutexGuard<'static, ()>) {
-    while running_agents(state) > 0 {
-        tokio::time::sleep(IDLE_POLL).await;
-    }
+    until_idle(state).await;
     let since = now_rfc3339();
     let held = |what| set(state, |s| s.before_restart = Some(Held { what, since: since.clone() }));
     if !retry && !swept_recently(&state.rt.lock().unwrap().sweep, chrono::Local::now()) {
@@ -528,7 +527,15 @@ async fn before_restart(state: &AppState, retry: bool) -> (tokio::sync::MutexGua
         }
     };
     set(state, |s| s.before_restart = None);
+    until_idle(state).await;
     (sweep, clean)
+}
+
+/// Waits until no agent runs.
+async fn until_idle(state: &AppState) {
+    while running_agents(state) > 0 {
+        tokio::time::sleep(IDLE_POLL).await;
+    }
 }
 
 /// Whether the last sweep's log is a full sweep that finished less than 24 hours before `now`.
@@ -1312,6 +1319,23 @@ mod tests {
         assert!(!restart.is_finished(), "restarted in the middle of a sweep");
         drop(sweeping);
         assert!(restart.await.unwrap(), "a sweep or clean could start before the restart");
+    }
+
+    /// A run that started during the sweep isn't cut off: holding both locks, the restart waits for it to end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_restart_waits_for_a_run_that_started_during_the_sweep() {
+        let _one = RESTARTS.lock().await;
+        let st = crate::tasks::tests::state();
+        let sweeping = crate::sweep::RUNNING.lock().await;
+        let st2 = st.clone();
+        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true).await) });
+        assert!(holds(&st, super::HeldBy::Sweep).await);
+        st.rt.lock().unwrap().running.insert("a".into(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        drop(sweeping);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!restart.is_finished(), "restarted in the middle of a run");
+        st.rt.lock().unwrap().running.remove("a");
+        restart.await.unwrap();
     }
 
     /// Only the first attempt sweeps: retries after a failed exec restart without walking the workspaces again.

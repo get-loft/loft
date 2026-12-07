@@ -1114,6 +1114,8 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
     let agent_id = agent_id.to_string();
     tokio::spawn(async move {
         let _ended = RunEnded { state: state.clone(), agent_id: agent_id.clone(), kill: kill.clone() };
+        // A removal the Sweep or a Clean started in its workspace before it counted as running ends first.
+        crate::sweep::removals_done(&agent_id).await;
         let mut prompt = prompt;
         let mut trigger = trigger;
         let mut for_user = for_user;
@@ -5743,6 +5745,22 @@ esac
 
     fn prompts(st: &AppState, id: &str) -> String {
         std::fs::read_to_string(workspace(st, id).join("prompts.log")).unwrap_or_default()
+    }
+
+    /// A run that starts while the Sweep removes a folder in its workspace counts as running at once, so the
+    /// removal's last ask sees it, and starts Claude only once the removal has ended.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_waits_for_a_removal_in_its_workspace() {
+        let (st, a) = fake_claude_state();
+        let removing = crate::sweep::Removing::mark(&a.id);
+        let _ = send(&st, &a.id, "hello").await.ok().unwrap();
+        assert!(is_running(&st, &a.id));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!prompts(&st, &a.id).contains("hello"), "Claude started while the removal was under way");
+        drop(removing);
+        idle(&st, &a.id).await;
+        assert!(prompts(&st, &a.id).contains("hello"));
     }
 
     /// The agent's `n`th run has started and its first event (the session) has come in, so the quiet
