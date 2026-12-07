@@ -463,9 +463,11 @@ struct ApprovalCard: View {
                 }
             }
             if !request.isQuestions {
-                Text(request.summary)
+                // A probe's command is shown whole: it runs on every heartbeat once allowed.
+                Text(request.probeCommand ?? request.summary)
                     .font(.footnote.monospaced())
-                    .lineLimit(4)
+                    .lineLimit(request.probeCommand == nil ? 4 : nil)
+                    .textSelection(.enabled)
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
@@ -511,7 +513,7 @@ struct ApprovalCard: View {
                         .buttonStyle(.bordered).failureInkWhenEnabled()
                     Button { decide("allow_once") } label: { Text("Allow once").frame(maxWidth: .infinity) }
                         .buttonStyle(.accent)
-                    // A kill with no program to name has no rule to save.
+                    // A kill with no program to name, a change to the checkout and a probe have no rule to save.
                     if request.canAlwaysAllow {
                         Menu {
                             Button("Always allow \(request.rule ?? request.toolName)") { confirmAlways = true }
