@@ -324,8 +324,8 @@ export default function App() {
           <Route path="/saved" element={<SavedPage />} />
           <Route path="/saved/:id" element={<SavedPage />} />
           <Route path="/simulator" element={<SimulatorRoute />} />
-          {/* Offered only while Settings → Navigation's "Show Live view" is on. */}
-          {showLiveView && <Route path="/live" element={<LiveViewPage />} />}
+          {/* Offered only while Settings → Navigation's "Show Live view" is on; otherwise it goes Home. */}
+          {showLiveView !== null && <Route path="/live" element={showLiveView ? <LiveViewPage /> : <Navigate to="/" replace />} />}
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/settings/clean" element={<CleanPage />} />
         </Routes>

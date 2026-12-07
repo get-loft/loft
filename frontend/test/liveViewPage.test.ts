@@ -13,6 +13,7 @@ Object.assign(dom.window, { matchMedia });
 Object.assign(globalThis, { matchMedia, EventSource: class { addEventListener() {} removeEventListener() {} close() {} }, ResizeObserver: class { observe() {} unobserve() {} disconnect() {} } });
 
 const at = new Date(Date.now() - 12 * 60_000).toISOString();
+const asked = new Date(Date.now() - 5 * 60_000).toISOString();
 const agent = (id: string, over: object = {}) => ({ id, name: id, project: "loft", group: "loft", role: "dev", avatar: { svg: "<svg/>" }, status: "idle", status_text: "", last_run_at: at, interval_minutes: 0, ...over });
 const AGENTS = [
   agent("Lead", { role: "lead", status_text: "Planning" }),
@@ -25,6 +26,7 @@ const AGENTS = [
 let showLiveView = false;
 globalThis.fetch = (async (url: string) => {
   if (url.includes("/api/agents")) return new Response(JSON.stringify(AGENTS));
+  if (url.includes("/api/permissions")) return new Response(JSON.stringify([{ id: "p1", agent_id: "Asker", source: "prompt", tool_name: "Bash", input: {}, reason: "", rule: "", status: "pending", created_at: asked }]));
   if (url.includes("/api/settings")) return new Response(JSON.stringify({ settings: { show_live_view: showLiveView } }));
   return new Promise(() => {});
 }) as typeof fetch;
@@ -59,9 +61,10 @@ test("one team: the Lead as the hub and a card in each state, in order, Idle dim
     const cards = [...div.querySelectorAll("li a")];
     assert.deepEqual(cards.map((c) => c.getAttribute("data-state")), ["needs_you", "working", "waiting", "idle"]);
     assert.deepEqual(cards.map((c) => c.getAttribute("href")), ["/agents/Asker", "/agents/Builder", "/agents/Waiter", "/agents/Idler"]);
-    assert.match(cards[0].textContent!, /Needs you.*12m.*Needs Bash permission/);
+    assert.match(cards[0].textContent!, /Needs you.*5m.*Needs Bash permission/, "since the ask, not the run");
     assert.match(cards[1].textContent!, /Working.*Building #982/);
     assert.match(cards[2].textContent!, /Waiting/);
+    assert.doesNotMatch(cards[3].textContent!, /\d+m/, "an Idle card has no since: when its run ended isn't known");
     assert.ok(cards[3].className.includes("opacity-50") && !cards[0].className.includes("opacity-50"), "only Idle is dimmed");
     assert.ok(!div.textContent!.includes("Outsider"), "only the picked team");
 
@@ -91,6 +94,7 @@ for (const on of [false, true]) {
     try {
       assert.equal(!!div.querySelector('header a[aria-label="Live view"]'), on);
       assert.equal(!!div.querySelector("main h1")?.textContent?.includes("Live view"), on);
+      if (!on) assert.ok(!div.querySelector("main h1")?.textContent?.includes("Live view") && div.querySelector('[aria-label="Live work"]'), "/live goes Home");
     } finally {
       done();
     }

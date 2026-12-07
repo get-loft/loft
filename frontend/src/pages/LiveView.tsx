@@ -1,11 +1,11 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { Users } from "lucide-react";
-import { useAgents } from "../hooks/lists";
+import { useAgents, usePermissions } from "../hooks/lists";
 import { cx } from "../lib/format";
 import { relTimeShort } from "../lib/time";
 import { useNow } from "../lib/useNow";
-import { liveTeam, loadTeam, pickTeam, saveTeam, teamsOf, type LiveCard, type LiveState } from "../lib/liveView";
+import { asksSince, liveTeam, loadTeam, pickTeam, saveTeam, teamsOf, type LiveCard, type LiveState } from "../lib/liveView";
 import { Sticker } from "../components/Sticker";
 
 /** Each state's dot and word. The accent only marks the live dot; status colours always come with their word. */
@@ -23,11 +23,13 @@ const TONE: Record<LiveState, { dot: string; text: string }> = {
  */
 export default function LiveViewPage() {
   const agents = useAgents().items;
+  const permissions = usePermissions().items;
   const [picked, setPicked] = useState<string | null>(() => loadTeam());
   const now = useNow(30_000);
   const teams = useMemo(() => teamsOf(agents ?? []), [agents]);
   const team = agents ? pickTeam(agents, picked) : null;
-  const view = useMemo(() => (agents && team !== null ? liveTeam(agents, team) : null), [agents, team]);
+  const asks = useMemo(() => asksSince(permissions ?? []), [permissions]);
+  const view = useMemo(() => (agents && team !== null ? liveTeam(agents, team, asks) : null), [agents, team, asks]);
   const pick = (t: string) => {
     setPicked(t);
     saveTeam(t);

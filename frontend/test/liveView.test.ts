@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cardOf, liveTeam, loadTeam, pickTeam, saveTeam, sinceOf, stateOf, teamsOf, type LiveAgent } from "../src/lib/liveView.ts";
+import { asksSince, cardOf, liveTeam, loadTeam, pickTeam, saveTeam, sinceOf, stateOf, teamsOf, type LiveAgent } from "../src/lib/liveView.ts";
 
 const agent = (id: string, over: Partial<LiveAgent> = {}): LiveAgent => ({
   id, name: id, project: "loft", group: "loft", role: "dev", avatar: { svg: "<svg/>" }, status: "idle", status_text: "", last_run_at: "2026-12-07T10:00:00Z", ...over,
@@ -14,11 +14,18 @@ test("each state: Needs you, Working, Waiting and Idle", () => {
   assert.equal(stateOf(agent("a", { status: "running", running: false })), "idle", "a saved status alone isn't Working");
 });
 
-test("since: the wait, the last output, or the run's start", () => {
+test("since: the oldest pending ask, the wait, the run's start, and none when Idle", () => {
+  const asks = asksSince([
+    { agent_id: "a", status: "pending", created_at: "2026-12-07T11:40:00Z" },
+    { agent_id: "a", status: "pending", created_at: "2026-12-07T11:20:00Z" },
+    { agent_id: "a", status: "denied", created_at: "2026-12-07T09:00:00Z" },
+  ]);
+  assert.equal(sinceOf(agent("a", { status: "waiting" }), undefined, asks), "2026-12-07T11:20:00Z", "the oldest ask still pending");
+  assert.equal(sinceOf(agent("b", { status: "waiting" }), undefined, asks), null, "no pending ask known yet: no since");
   assert.equal(sinceOf(agent("a", { running: true, waiting_on: ["x"], waiting_since: "2026-12-07T11:00:00Z" })), "2026-12-07T11:00:00Z");
-  assert.equal(sinceOf(agent("a", { status: "waiting", last_output_at: "2026-12-07T11:30:00Z" })), "2026-12-07T11:30:00Z");
   assert.equal(sinceOf(agent("a", { running: true })), "2026-12-07T10:00:00Z");
-  assert.equal(sinceOf(agent("a", { last_run_at: null })), null);
+  assert.equal(sinceOf(agent("a")), null, "Idle: when the last run ended isn't known, so no since");
+  assert.equal(cardOf(agent("a", { status: "waiting" }), asks).since, "2026-12-07T11:20:00Z");
 });
 
 test("a card: its state's word, its status line, dimmed when Idle, and it opens the chat", () => {
