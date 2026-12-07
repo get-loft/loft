@@ -463,10 +463,11 @@ struct ApprovalCard: View {
                 }
             }
             if !request.isQuestions {
-                // A probe's command is shown whole: it runs on every heartbeat once allowed. A kill lists what it stops.
+                // A probe's, a kill's and a checkout change's command is shown whole: what is approved is what is seen.
+                // A kill lists what it stops.
                 VStack(alignment: .leading, spacing: 4) {
                     Text(request.probeCommand ?? request.summary)
-                        .lineLimit(request.probeCommand == nil ? 4 : nil)
+                        .lineLimit(request.showsWholeCommand ? nil : 4)
                     if let processes = request.killProcesses {
                         Text(processes).foregroundStyle(.secondary)
                     }
