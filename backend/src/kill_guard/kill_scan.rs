@@ -14,6 +14,8 @@ pub(super) struct Found {
     pub(super) path: bool,
     /// The first program it runs that can stop any process and that Loft can't watch (`UNWATCHED`): the user is asked.
     pub(super) asks: Option<&'static str>,
+    /// Part of it nests past `MAX_DEPTH`, where a kill isn't looked for: Loft asks the user.
+    pub(super) deep: bool,
 }
 
 impl Found {
@@ -22,6 +24,7 @@ impl Found {
         self.kill |= f.kill;
         self.path |= f.path;
         self.asks = self.asks.or(f.asks);
+        self.deep |= f.deep;
     }
 }
 
@@ -29,6 +32,7 @@ impl Found {
 pub(super) fn scan(text: &str, depth: usize, shell: bool) -> Found {
     let mut f = Found::default();
     let Some(cmds) = (depth <= MAX_DEPTH).then(|| parse(text)).flatten() else {
+        f.deep = true;
         return f;
     };
     for i in 0..cmds.len() {
@@ -158,6 +162,7 @@ pub(super) fn cmd_word(word: &str, quoted: bool) -> Found {
 pub(super) fn scan_cmd(text: &str, depth: usize) -> Found {
     let mut f = Found::default();
     if depth > MAX_DEPTH {
+        f.deep = true;
         return f;
     }
     // Each command's words, and whether each was quoted.
