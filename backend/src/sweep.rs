@@ -1835,7 +1835,9 @@ fn in_scratch(id: &str, path: &Path) -> bool {
 }
 
 /// Why the sweep keeps planned folder `f` after all, its git asked again just before it goes: a closed ticket's
-/// `scratch/<n>` whose clones go unchecked stays for a worktree outside or a repo borrowing its objects; another
+/// `scratch/<n>` whose clones go unchecked stays for a worktree outside or a repo borrowing its objects (the borrowers
+/// come from [`lent`]'s walk, reused for a minute, so one made in the last minute can be missed: a fresh walk per
+/// folder takes 13-16 s on real storage); another
 /// `scratch/` entry with git repos when `git` (agent, entry) doesn't find it safe; a build folder with git repos in it
 /// (`.venv/src/<pkg>`) when `build_git` (folder, rel) doesn't. None when it still goes.
 fn git_kept(root: &Path, f: &Folder, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, build_git: &dyn Fn(&Path, &str) -> crate::git_check::GitCheck) -> Option<String> {
@@ -6775,7 +6777,8 @@ mod tests {
     }
 
     /// A closed ticket's scratch whose clones go unchecked is asked again just before it goes: a repo that borrowed
-    /// its objects, or a worktree outside made after the plan, keeps it.
+    /// its objects, or a worktree outside made after the plan, keeps it. The borrowers come from the walk, reused for a
+    /// minute: one made in the last minute is missed while that walk is cached.
     #[test]
     fn a_closed_ticket_s_scratch_is_asked_for_borrowers_and_worktrees_again_before_it_goes() {
         let storage = temp().canonical().unwrap();
@@ -6785,9 +6788,14 @@ mod tests {
         let mut p = Plan::default();
         plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Closed, &no_elsewhere, &git_check, &mut p);
         assert_eq!(planned(&p), ["scratch/326", "scratch/327"]);
+        let before = walk_lent(&storage);
         git(&ws, &["clone", "-q", "--shared", lends.join("local").to_str().unwrap(), "loft2"]);
         git(&has_worktree.join("local"), &["worktree", "add", "-q", "--detach", ws.join("wt327").to_str().unwrap()]);
-        // Not the cache: a fresh walk sees the borrower.
+        // The walk from before the borrower is reused for a minute, so the re-check misses it: this is the window
+        // Security accepted.
+        *LENT.lock().unwrap() = Some((std::time::Instant::now(), storage.clone(), before));
+        assert!(!borrowed(&lent(&storage), &lends));
+        // Once the cache is over, a fresh walk sees the borrower.
         *LENT.lock().unwrap() = None;
         let mut log = Log::default();
         apply(&storage, p.folders, &|_| false, now, &|_, _| Ticket::Closed, &git_check, &no_build, &no_clone, &mut log, &|_| {});
