@@ -13,6 +13,18 @@ final class PermissionRequestTests: XCTestCase {
         XCTAssertTrue(request("Bash", ["command": "gh pr checks 619"], rule: "Bash(gh *)").canAlwaysAllow)
     }
 
+    /// `said` holds the agent's own words under Loft's sentence (#629); an older server sends none.
+    func testSaidDecodesWhenPresentAndIsNilWhenMissing() throws {
+        let base = #""id":"p","agent_id":"a","source":"prompt","tool_name":"mcp__loft__set_group","reason":"Dev wants to put Dev in the group ios.","rule":"","status":"pending","created_at":"2026-12-07T20:00:00Z""#
+        let with = try JSONCoding.decoder.decode(PermissionRequest.self, from: Data("{\(base),\"said\":\"It's mine now.\"}".utf8))
+        XCTAssertEqual(with.reason, "Dev wants to put Dev in the group ios.")
+        XCTAssertEqual(with.said, "It's mine now.")
+        let without = try JSONCoding.decoder.decode(PermissionRequest.self, from: Data("{\(base)}".utf8))
+        XCTAssertNil(without.said)
+        let empty = try JSONCoding.decoder.decode(PermissionRequest.self, from: Data("{\(base),\"said\":\"\"}".utf8))
+        XCTAssertEqual(empty.said, "")
+    }
+
     /// A probe shows its exact command, whole; other requests keep their summary.
     func testAProbeShowsItsExactCommand() {
         let long = "gh pr checks 619 --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name' && echo " + String(repeating: "x", count: 300)

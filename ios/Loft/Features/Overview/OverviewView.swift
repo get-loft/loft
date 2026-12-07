@@ -472,8 +472,12 @@ struct ApprovalCard: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
             }
+            // Loft's sentence plain, and only the agent's own words in quotes: all of a `request`, or `said` under Loft's.
             if let reason = request.reason, !reason.isEmpty {
-                Text(reason).font(.footnote).foregroundStyle(.secondary)
+                Text(request.source == "request" ? "“\(reason)”" : reason).font(.footnote).foregroundStyle(.secondary)
+            }
+            if let said = request.said, !said.isEmpty {
+                Text("“\(said)”").font(.footnote).foregroundStyle(.secondary)
             }
             let risks = request.risks
             if !risks.isEmpty {

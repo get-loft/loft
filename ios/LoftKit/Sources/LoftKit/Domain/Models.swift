@@ -243,7 +243,10 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
     public var source: String
     public var toolName: String
     public var input: JSONValue?
+    /// Loft's sentence for what's asked (set_group, create_agent, set_schedule), or all of a `request` in the agent's words.
     public var reason: String?
+    /// The agent's own words under Loft's sentence; missing or empty when it gave none.
+    public var said: String? = nil
     public var rule: String?
     /// pending | allowed_once | allowed_always | denied | expired
     public var status: String
