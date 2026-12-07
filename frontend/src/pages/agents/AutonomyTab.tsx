@@ -141,7 +141,7 @@ function Upcoming({ agent }: { agent: Agent }) {
       key: w.id,
       at: w.at,
       title: w.reason,
-      sub: w.watch ? `Set by ${agent.name} · sooner if \`${w.watch}\` changes` : `Set by ${agent.name}`,
+      sub: (w.watch ? `Set by ${agent.name} · sooner if \`${w.watch}\` changes` : `Set by ${agent.name}`) + (agent.interval_minutes > 0 ? "" : " · held while the heartbeat is off"),
       icon: w.watch ? <Eye className="size-3.5" /> : <AlarmClock className="size-3.5" />,
       on: w.enabled !== false,
       toggle: (v) => api.wakeToggle(agent.id, w.id, v),
@@ -217,10 +217,10 @@ function Probes({ agent }: { agent: Agent }) {
             icon={<RefreshCw className="size-3" />}
             pending={checking.busy}
             pendingLabel="Checking…"
-            title="Run the probes now, without waking the agent"
+            title="Run the probes now; the agent wakes only if one changed"
             onClick={() => checking.run(async () => {
               const r = await api.heartbeatCheck(agent.id);
-              setResult(r.changed.length ? `Changed: ${r.changed.join(", ")}. It wakes on its next check.` : "No change.");
+              setResult(r.changed.length ? `Changed: ${r.changed.join(", ")}. ${agent.name} is waking up to look.` : "No change.");
             })}
           >
             Check now
@@ -258,7 +258,7 @@ function Probes({ agent }: { agent: Agent }) {
                     ) : last ? (
                       <>
                         <span className={cx("size-1.5 shrink-0 rounded-full", last.error ? "bg-bad" : last.exit_code ? "bg-warn" : "bg-good")} />
-                        <span className="truncate">{last.error ?? `changed ${relTime(last.changed_at)} · checked ${relTime(last.checked_at)}`}</span>
+                        <span className="truncate">{last.error ?? (last.changed_at ? `changed ${relTime(last.changed_at)} · ` : "") + `checked ${relTime(last.checked_at)}`}</span>
                       </>
                     ) : (
                       <span>not checked yet</span>
@@ -284,7 +284,7 @@ function Probes({ agent }: { agent: Agent }) {
 /** What the chosen interval does for this agent, in one line: it depends on its probes. */
 function cadenceLine(agent: Agent, interval: number): string {
   const probes = probesOf(agent).filter((p) => p.enabled).length;
-  if (!interval) return `${agent.name} wakes only for your messages and for wakes it sets itself.`;
+  if (!interval) return `${agent.name} wakes only for your messages. It can't set its own wakes, and those it set wait until the heartbeat is back on.`;
   if (probes) return `Each check runs its ${plural(probes, "probe")}; ${agent.name} is woken only when one changed.`;
   return `Each check wakes ${agent.name}, unless it set its own next wake.`;
 }

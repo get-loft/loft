@@ -924,6 +924,9 @@ impl Serialize for Task {
 /// 12 calendar weeks.
 pub const RUN_LEDGER_DAYS: i64 = 85;
 
+/// How many heartbeat checks each agent's log keeps.
+pub const KEEP_BEATS: i64 = 300;
+
 pub fn now() -> String {
     Utc::now().to_rfc3339()
 }
@@ -1602,12 +1605,16 @@ impl Db {
         Ok(())
     }
 
-    /// Logs a heartbeat check; keeps the agent's latest 300. Returns its id.
+    /// Logs a heartbeat check; keeps the agent's latest `KEEP_BEATS`. Returns its id.
     pub fn add_beat(&self, agent_id: &str, outcome: &str, reason: &str, detail: &str) -> Result<i64> {
         let c = self.0.lock().unwrap();
         c.execute("INSERT INTO heartbeats (agent_id, at, outcome, reason, detail) VALUES (?1, ?2, ?3, ?4, ?5)", params![agent_id, now(), outcome, reason, detail])?;
         let id = c.last_insert_rowid();
-        c.execute("DELETE FROM heartbeats WHERE agent_id = ?1 AND id <= ?2 - 300", params![agent_id, id])?;
+        // Ids are shared by every agent: the 300th newest of this agent's own is the cut.
+        c.execute(
+            "DELETE FROM heartbeats WHERE agent_id = ?1 AND id <= (SELECT id FROM heartbeats WHERE agent_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+            params![agent_id, KEEP_BEATS],
+        )?;
         Ok(id)
     }
 
