@@ -96,7 +96,7 @@ function Switch({ on, busy, label, onChange }: { on: boolean; busy?: boolean; la
 function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="min-w-0 rounded-xl border border-line bg-ink-850/60 px-3 py-2">
-      <div className="truncate font-mono text-[15px] text-fg">{value}</div>
+      <div className="break-words font-mono text-[15px] leading-tight text-fg">{value}</div>
       <div className="text-[11px] leading-tight text-fg-3">{label}</div>
     </div>
   );
