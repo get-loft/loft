@@ -716,6 +716,9 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                         Some(rt.block_on(crate::git_check::run(storage, &id, &rel, projects.get(&id).map(Vec::as_slice).unwrap_or_default())))
                     } else if !rel.contains('/') && holds_git(&path) {
                         Some(rt.block_on(crate::git_check::folder(storage, &id, &rel)))
+                    } else if holds_git(&path) {
+                        // A build folder ticked inside a clone (`loft/.venv`), checked as the sweep checks it.
+                        Some(rt.block_on(crate::git_check::build_folder(storage, &path, &rel)))
                     } else {
                         None
                     };
@@ -1289,31 +1292,39 @@ pub(crate) fn worktrees(git: &Path) -> Option<Vec<(PathBuf, PathBuf)>> {
 const BORROWED: &str = "a repo outside it uses its git objects (alternates)";
 
 /// Whether a repo elsewhere in agent storage borrows git objects from inside `entry`: `lent` (see [`lent`]) names a
-/// folder in `entry` for a repo that isn't in it. Removing `entry` would leave that repo without them.
-fn borrowed(lent: &[(PathBuf, PathBuf)], entry: &Path) -> bool {
-    lent.iter().any(|(repo, to)| to.starts_with(entry) && !repo.starts_with(entry))
+/// folder in `entry`, or one `entry` is in (all of agent storage, for an alternates file it can't read), for a repo
+/// that isn't in it. Removing `entry` would leave that repo without them.
+pub(crate) fn borrowed(lent: &[(PathBuf, PathBuf)], entry: &Path) -> bool {
+    lent.iter().any(|(repo, to)| (to.starts_with(entry) || entry.starts_with(to)) && !repo.starts_with(entry))
 }
 
+/// The last [`lent`], reused for `SIZE_FOR`: Clean checks each clone on its own, and the walk takes seconds.
+static LENT: Mutex<Option<(std::time::Instant, PathBuf, Vec<(PathBuf, PathBuf)>)>> = Mutex::new(None);
+
 /// Each (repo, folder it borrows objects from) in agent storage `root`, as its `objects/info/alternates` names them:
-/// the repos at the top of each workspace, of each `scratch/` entry, and one level into a `scratch/` entry
-/// (`scratch/9/seed`). An alternates file that can't be read lends from all of `root`.
-fn lent(root: &Path) -> Vec<(PathBuf, PathBuf)> {
-    let mut repos = vec![];
-    for (_, ws) in subdirs(root) {
-        for (name, top) in subdirs(&ws) {
-            if name == "scratch" {
-                for (_, e) in subdirs(&top) {
-                    repos.extend(subdirs(&e).map(|d| d.1));
-                    repos.push(e);
-                }
-            } else {
-                repos.push(top);
-            }
-        }
+/// every repo in a workspace, at any depth. A linked worktree's (a `.git` file) are its base clone's. An alternates
+/// file that can't be read lends from all of `root`. Blocking.
+pub(crate) fn lent(root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut last = LENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, r, l)) = last.as_ref()
+        && r == root
+        && at.elapsed() < SIZE_FOR
+    {
+        return l.clone();
     }
+    let l = walk_lent(root);
+    *last = Some((std::time::Instant::now(), root.to_path_buf(), l.clone()));
+    l
+}
+
+fn walk_lent(root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let repos = subdirs(root).flat_map(|(_, ws)| crate::git_check::repos_under(&ws, usize::MAX).unwrap_or_default());
     let mut out = vec![];
     for repo in repos {
         let git = if crate::git_check::is_bare(&repo) { repo.clone() } else { repo.join(".git") };
+        if !real_dir(&git) {
+            continue;
+        }
         let objects = git.join("objects");
         match crate::git_check::read_small(&objects.join("info/alternates")) {
             Ok(None) => {}
@@ -3483,6 +3494,24 @@ mod tests {
         assert!(demo.join("a.txt").exists(), "{:?}", log.lines);
         assert!(log.skipped.iter().any(|s| s.rel == "projects" && s.reason.starts_with("kept: demo: ")), "{:?}", log.skipped);
         assert_eq!(removed_rels(&log), ["empty"]);
+    }
+
+    /// A build folder ticked by hand inside a clone goes only when the repos in it are safe, as in the sweep.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_checks_the_repos_in_a_build_folder_ticked_in_a_clone() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Venv");
+        let a = st.db.update_agent(&a.id, |a| (a.project, a.projects) = ("loft".into(), vec!["loft".into()])).unwrap().unwrap();
+        let ws = crate::agents::workspace(&st, &a.id);
+        let repo = ws.join("loft");
+        clone_of(&repo, "/Users/me/dev/loft");
+        file(&repo.join("pyproject.toml"));
+        let pkg = repo.join(".venv/src/pkg");
+        git(&pkg, &["init", "-q", "-b", "main"]);
+        git(&pkg, &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "a"]);
+        let log = clean_paths(&st, Some(&a.id), vec![repo.join(".venv").canonical().unwrap()]).await;
+        assert!(pkg.exists(), "{:?}", log.lines);
+        assert_eq!(log.skipped, [skip(&a.id, "loft/.venv", "kept: src/pkg: 1 commit not pushed (main)")]);
     }
 
     async fn clean_paths(st: &AppState, agent: Option<&str>, paths: Vec<PathBuf>) -> Log {
@@ -6656,6 +6685,8 @@ mod tests {
         // A clone made with `--reference scratch/340/seed`: its objects are there.
         git(&ws.join("loft"), &["init", "-q"]);
         fs::write(ws.join("loft/.git/objects/info/alternates"), format!("{}\n", seed.join(".git/objects").display())).unwrap();
+        // The walk is reused for a minute: this one is from before the clone.
+        *LENT.lock().unwrap() = None;
         for now in [two_days, SystemTime::now() + WEEK_AND_A_DAY] {
             let p = at(now);
             assert!(p.folders.is_empty() && reason(&p, 340) == BORROWED, "{:?}", p.skipped);
