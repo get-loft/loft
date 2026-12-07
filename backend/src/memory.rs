@@ -813,10 +813,10 @@ pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) ->
         }
         "forget" => {
             let Some(id) = id_arg(args) else { return Some(Err("id is required".into())) };
-            if let Ok(Some(m)) = db.get_memory(&me.id, &team, id) {
-                if m.source == "user" {
-                    return Some(Err(format!("#{id} is the user's own words: only the user changes it, in the Memory tab. Tell the user if it's no longer true.")));
-                }
+            if let Ok(Some(m)) = db.get_memory(&me.id, &team, id)
+                && m.source == "user"
+            {
+                return Some(Err(format!("#{id} is the user's own words: only the user changes it, in the Memory tab. Tell the user if it's no longer true.")));
             }
             match db.forget_memory(&me.id, &team, id, "forgotten", None) {
                 Ok(Ok(())) => Ok("Forgotten.".into()),
