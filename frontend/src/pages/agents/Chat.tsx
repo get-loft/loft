@@ -6,7 +6,7 @@ import { permCard } from "../../lib/pending";
 import { uiGrillCommand } from "../../lib/uiGrill";
 import { UiGrillRouteLine } from "./UiGrillRouteLine";
 import {
-  AlertCircle, ArrowUp, Brain, ChevronRight, Clock, Copy, FolderPlus, Hourglass, ImagePlus, Info, ListTodo, Loader2, Mic, Play, Plus, RefreshCw, RotateCcw, SendHorizontal, Square, Wrench, X, BookOpen,
+  AlertCircle, ArrowUp, Brain, Check, ChevronRight, Clock, Copy, FolderPlus, Hourglass, ImagePlus, Info, ListTodo, Loader2, Mic, Play, Plus, RefreshCw, RotateCcw, SendHorizontal, Square, Wrench, X, BookOpen,
 } from "lucide-react";
 import { api, roleLabel, type Agent, type GrillSession, type Message, type PermissionRequest, type PullRequest } from "../../lib/api";
 import { cx, fmtInterval, fmtQuiet, fmtSchedule, shortToolName } from "../../lib/format";
@@ -69,6 +69,7 @@ import { answerCard } from "../../lib/answerCard";
 import { askQuestion, chosenAnswers } from "../../lib/askUser";
 import { AskButtons } from "./AskButtons";
 import { useOffered } from "../../hooks/useOffered";
+import { foldCost, foldQuiet, type Fold } from "../../lib/quietRuns";
 import { QUOTE_GONE_NOTE, jumpStep, messageAnchor, quotable, quoteGone, quoteOf, replyLabel, replyOf, copiedToBox } from "../../lib/reply";
 
 type Item =
@@ -98,6 +99,11 @@ function buildItems(messages: Message[]): Item[] {
     else items.push({ t: "msg", m });
   }
   return items;
+}
+
+/** An item's first message: what tells which run it belongs to. */
+function itemMessage(it: Item): Message {
+  return it.t === "tool" || it.t === "dm" ? it.use : it.m;
 }
 
 // Agents' links point at GitHub, docs, previews: open them in a new tab so the chat stays put.
@@ -206,6 +212,8 @@ export function Chat({
   const visible = showEarlier || lastClear < 0 ? items : items.slice(lastClear);
   const hiddenCount = showEarlier || lastClear < 0 ? 0 : lastClear;
   const fresh = visible.every((it) => it.t === "msg" && it.m.kind === "clear");
+  // Consecutive quiet heartbeats fold into one line (#976). `visible` is a new slice each render: key on what makes it.
+  const shown = useMemo(() => foldQuiet(visible, itemMessage), [items, lastClear, showEarlier]);
   const lastRun = useMemo(() => lastFinishedRun(messages), [messages]);
 
   // The caret, so the / menu opens on the /word it's in, wherever that sits in the message.
@@ -559,6 +567,26 @@ export function Chat({
   const now = useNow(30_000, running);
   const watch = runWatch(agent, messages[messages.length - 1]?.created_at, now);
 
+  const renderItem = (it: Item) => {
+    if (it.t === "tool") {
+      const cards = prsByTool.get(it.use.meta?.id) ?? [];
+      return (
+        <Fragment key={it.use.id}>
+          <ToolRow use={it.use} result={it.result} />
+          {cards.map((pr) => <div key={pr.id} className="pl-9"><PullRequestCard pr={pr} /></div>)}
+        </Fragment>
+      );
+    }
+    if (it.t === "dm") return <SentToAgent key={it.use.id} use={it.use} result={it.result} agent={agent} agents={agents} />;
+    if (it.t === "perm") {
+      const req = perms.get(it.m.meta?.request_id);
+      return req ? <PermissionCard key={it.m.id} req={req} /> : null;
+    }
+    // Only round cards read the session: other rows get null and skip re-rendering on grill events.
+    const session = it.m.meta?.grill?.role === "round" ? grill : null;
+    return <MessageRow key={it.m.id} m={it.m} agent={agent} agents={agents} grill={session} chosen={chosen.get(it.m.id)} onAnswer={onAnswer} onClearWith={clearWith} onReply={onReply} onCopy={onCopy} onJump={onJump} />;
+  };
+
   return (
     <OpenIssue.Provider value={setIssue}>
     <div
@@ -679,24 +707,9 @@ export function Chat({
             </div>
           )}
           <PrsContext.Provider value={prs}>
-          {visible.map((it) => {
-            if (it.t === "tool") {
-              const cards = prsByTool.get(it.use.meta?.id) ?? [];
-              return (
-                <Fragment key={it.use.id}>
-                  <ToolRow use={it.use} result={it.result} />
-                  {cards.map((pr) => <div key={pr.id} className="pl-9"><PullRequestCard pr={pr} /></div>)}
-                </Fragment>
-              );
-            }
-            if (it.t === "dm") return <SentToAgent key={it.use.id} use={it.use} result={it.result} agent={agent} agents={agents} />;
-            if (it.t === "perm") {
-              const req = perms.get(it.m.meta?.request_id);
-              return req ? <PermissionCard key={it.m.id} req={req} /> : null;
-            }
-            // Only round cards read the session: other rows get null and skip re-rendering on grill events.
-            const session = it.m.meta?.grill?.role === "round" ? grill : null;
-            return <MessageRow key={it.m.id} m={it.m} agent={agent} agents={agents} grill={session} chosen={chosen.get(it.m.id)} onAnswer={onAnswer} onClearWith={clearWith} onReply={onReply} onCopy={onCopy} onJump={onJump} />;
+          {shown.map((it) => {
+            if (it.t === "quiet") return <QuietFold key={it.runs[0].id} fold={it} render={renderItem} />;
+            return renderItem(it);
           })}
           </PrsContext.Provider>
           {loading && items.length === 0 && <ChatLoading agent={agent} />}
@@ -1286,6 +1299,58 @@ function SentToAgent({ use, result, agent, agents }: { use: Message; result?: Me
         )}
       </div>
     </div>
+  );
+}
+
+/** Consecutive quiet heartbeats as one muted divider line (#976); opens to a row per check-in, each to its run's rows. */
+function QuietFold({ fold, render }: { fold: Fold<Item>; render: (it: Item) => ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const { runs } = fold;
+  const cost = foldCost(runs);
+  const usd = cost != null && <span title="Estimated at API list prices">${cost.toFixed(2)}</span>;
+  const one = runs.length === 1 && runs[0];
+  const note = (r: (typeof runs)[number]) => r.note || "Nothing to do";
+  return (
+    <div>
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="group flex w-full items-center gap-3 pb-0.5 pt-1.5 text-fg-3 focus-visible:outline-none">
+        <span className="h-px flex-1 bg-line" />
+        <span className="inline-flex max-w-[78%] items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[11px] tabular-nums group-hover:bg-white/[0.025] group-hover:text-fg-2 group-focus-visible:bg-white/[0.025] group-focus-visible:text-fg-2 group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-accent">
+          <Check className="size-3 shrink-0" />
+          {one ? (
+            <>
+              <span className="shrink-0 whitespace-nowrap">{fmtClock(one.at)} ·</span>
+              <span className="truncate font-sans text-[12px]" title={note(one)}>{note(one)}</span>
+              {usd && <span className="shrink-0 whitespace-nowrap">· {usd}</span>}
+            </>
+          ) : (
+            <span className="truncate">
+              {runs.length} quiet check-ins · {fmtClock(runs[0].at)}–{fmtClock(runs[runs.length - 1].at)}{usd && <> · {usd}</>}
+            </span>
+          )}
+          <ChevronRight className={cx("size-3 shrink-0 transition", open && "rotate-90")} />
+        </span>
+        <span className="h-px flex-1 bg-line" />
+      </button>
+      {open && (
+        <ul className="mb-1 ml-9 mt-0.5 border-l border-line pl-3">
+          {runs.map((r) => <QuietCheck key={r.id} run={r} note={note(r)} render={render} />)}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function QuietCheck({ run, note, render }: { run: Fold<Item>["runs"][number]; note: string; render: (it: Item) => ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <li>
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex w-full items-center gap-2.5 rounded-lg px-1.5 py-[3px] text-left text-fg-3 hover:bg-white/[0.025] hover:text-fg-2 focus-visible:bg-white/[0.025] focus-visible:text-fg-2 focus-visible:outline-2 focus-visible:outline-accent">
+        <span className="w-[4.5em] shrink-0 font-mono text-[11px] tabular-nums">{fmtClock(run.at)}</span>
+        <span className="min-w-0 flex-1 truncate text-[12.5px]" title={note}>{note}</span>
+        <ChevronRight className={cx("ml-auto size-3 shrink-0 transition", open && "rotate-90")} />
+      </button>
+      {open && <div className="space-y-1 pb-2 pt-1 [&_.pl-9]:pl-1.5">{run.items.map(render)}</div>}
+    </li>
   );
 }
 
