@@ -206,6 +206,10 @@ pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -
     if after != before {
         let (b, a) = (serde_json::to_string(&before).unwrap(), serde_json::to_string(&after).unwrap());
         state.db.save_loftflow(&project, "user", "", &b, &a)?;
+        // A waiting proposal now shows another Now, out of date: an open Needs you redraws it.
+        if state.db.loftflow_proposals()?.iter().any(|p| p.project == project) {
+            crate::needs_you::changed(&state);
+        }
     }
     Ok(Json(view(&state, &project)))
 }
@@ -534,7 +538,10 @@ mod tests {
         let items = crate::needs_you::snapshot(&st).unwrap()["items"].as_array().unwrap().iter().filter(|i| i["type"] == "loftflow").count();
         assert_eq!(items, 1);
         let mine = json!([{ "kind": "build", "roles": [{ "role": "dev" }] }, { "kind": "check", "roles": [{ "role": "qa" }, { "role": "security" }] }]);
+        let mut rx = st.events.subscribe();
         put(&st, "loft", mine.clone()).await.ok().unwrap();
+        let told = std::iter::from_fn(|| rx.try_recv().ok()).any(|e| matches!(e, crate::state::Event::NeedsYou { .. }));
+        assert!(told, "an open Needs you hears that the proposal's Now changed, though its ids didn't");
         let i = item(&st).unwrap();
         assert_eq!(i["title"], "Run Security before QA");
         assert_eq!((i["loftflow"]["stale"].clone(), i["loftflow"]["now"]["steps"][1]["roles"].clone()), (json!(true), mine[1]["roles"].clone()));

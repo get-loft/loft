@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { answerBody, badgeText, beingLookedAt, badgeTitle, badgeTone, clearAll, clearTitle, closeTarget, countAfter, countsOf, escCloses, freshAfter, headline, iconAction, idsChanged, itemView, kindTag, placeOf, shortTitle, unseenIds, urgencyOf, type NeedsYouItem } from "../src/lib/needsYou.ts";
+import { answerBody, badgeText, beingLookedAt, badgeTitle, badgeTone, clearAll, clearTitle, closeTarget, countAfter, countsOf, escCloses, freshAfter, headline, iconAction, idsChanged, itemView, reloadsOn, kindTag, placeOf, shortTitle, unseenIds, urgencyOf, type NeedsYouItem } from "../src/lib/needsYou.ts";
 
 const HOST = "mac.tail1234.ts.net";
 
@@ -144,6 +144,12 @@ test("the page reloads only when the ids change", () => {
   assert.equal(idsChanged(["a", "b"], ["a", "b"]), false);
   assert.equal(idsChanged(["a", "b"], ["b", "a"]), true);
   assert.equal(idsChanged(["a"], ["a", "c"]), true);
+});
+
+test("a LoftFlow proposal on the page reloads it on any event: its Now changes in place, with the same id", () => {
+  assert.equal(reloadsOn(["a", "b"], ["a", "b"]), false);
+  assert.equal(reloadsOn(["a", "b"], ["a"]), true);
+  assert.equal(reloadsOn(["loftflow:7", "a"], ["loftflow:7", "a"]), true);
 });
 
 test("the icon opens Needs you from any page and closes it while it's open", () => {

@@ -1399,6 +1399,15 @@ fn emit(state: &AppState, v: &Value) {
     });
 }
 
+/// An item changed in place (its ids are the same): tells clients anyway, so a page that draws more than the ids (a
+/// LoftFlow proposal's Now and its out-of-date line) reloads.
+pub(crate) fn changed(state: &AppState) {
+    if let Ok(v) = snapshot(state) {
+        state.needs_you.0.lock().unwrap().sent = fingerprint(&v);
+        emit(state, &v);
+    }
+}
+
 /// Emits this snapshot unless clients already have it: a seen mark or a Done emits at once, and the next tick doesn't
 /// send it again.
 fn emit_if_changed(state: &AppState, v: &Value) {

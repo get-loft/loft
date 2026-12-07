@@ -217,6 +217,12 @@ export function idsChanged(shown: string[], ids: string[]): boolean {
   return shown.length !== ids.length || shown.some((id, n) => id !== ids[n]);
 }
 
+/** Whether the page reloads on a `needs_you` event: its ids differ, or a LoftFlow proposal shows, which changes in place
+ *  (its Now, out of date) with the same id. */
+export function reloadsOn(shown: string[], ids: string[]): boolean {
+  return shown.some((id) => id.startsWith("loftflow:")) || idsChanged(shown, ids);
+}
+
 /** Where closing Needs you leads: back to the page it was opened from, or home when this tab started on it (opened
  * by its URL: the router's first entry has the key "default"). */
 export function closeTarget(historyKey: string): "back" | "/" {
