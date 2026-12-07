@@ -327,6 +327,10 @@ pub struct StallAsk {
     pub text: String,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeliveryTicket {
     pub number: i64,
@@ -352,6 +356,10 @@ pub struct DeliveryTicket {
     /// "pending" or "pass".
     #[serde(default)]
     pub verdicts: std::collections::BTreeMap<String, String>,
+    /// The LoftFlow check step its verdicts are from this round: its place among the check steps that apply to it,
+    /// from 0. A submit starts it at the first.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub step: usize,
     /// When the commits were last submitted (RFC 3339): how long a commit with no check yet has waited for one.
     #[serde(default)]
     pub submitted_at: String,
@@ -1054,6 +1062,20 @@ CREATE TABLE IF NOT EXISTS lead_delivery_options (
 );
 -- Every change to it: who, when, and the values before and after.
 CREATE TABLE IF NOT EXISTS lead_delivery_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    at TEXT NOT NULL,
+    by TEXT NOT NULL,
+    before TEXT NOT NULL,
+    after TEXT NOT NULL
+);
+-- Each project's LoftFlow (loftflow.rs): one row once the user changed it, else the default from its Ticket reviewers.
+CREATE TABLE IF NOT EXISTS loftflows (
+    project TEXT PRIMARY KEY,
+    data TEXT NOT NULL
+);
+-- Every change to it: who, when, and the flow before and after.
+CREATE TABLE IF NOT EXISTS loftflow_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project TEXT NOT NULL,
     at TEXT NOT NULL,
@@ -2287,6 +2309,30 @@ impl Db {
     pub fn lead_delivery_log(&self, project: &str, limit: usize) -> Result<Vec<(String, String, String, String)>> {
         let c = self.0.lock().unwrap();
         let mut st = c.prepare("SELECT at, by, before, after FROM lead_delivery_log WHERE project = ?1 ORDER BY id DESC LIMIT ?2")?;
+        let rows = st.query_map(params![project, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// A project's saved LoftFlow as JSON text, if the user ever changed it.
+    pub fn loftflow(&self, project: &str) -> Result<Option<String>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT data FROM loftflows WHERE project = ?1", params![project], |r| r.get(0)).optional()?)
+    }
+
+    /// Save a project's LoftFlow and the log line for the change, together.
+    pub fn save_loftflow(&self, project: &str, by: &str, before: &str, after: &str) -> Result<()> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO loftflows (project, data) VALUES (?1, ?2)", params![project, after])?;
+        tx.execute("INSERT INTO loftflow_log (project, at, by, before, after) VALUES (?1, ?2, ?3, ?4, ?5)", params![project, now(), by, before, after])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The latest changes to a project's LoftFlow, newest first: (at, by, before, after) as stored.
+    pub fn loftflow_log(&self, project: &str, limit: usize) -> Result<Vec<(String, String, String, String)>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT at, by, before, after FROM loftflow_log WHERE project = ?1 ORDER BY id DESC LIMIT ?2")?;
         let rows = st.query_map(params![project, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }

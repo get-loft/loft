@@ -34,6 +34,7 @@ mod hosted;
 mod org;
 mod kill_guard;
 mod lead_delivery;
+mod loftflow;
 mod chat_commands;
 mod login;
 mod loops;
@@ -127,6 +128,7 @@ fn api_routes() -> Router<AppState> {
         .route("/repos/{name}/commits", get(api::repo_commits))
         .route("/repos/{name}/activity", get(api::repo_activity))
         .route("/projects/lead-delivery", get(lead_delivery::get_route).put(lead_delivery::put_route))
+        .route("/projects/loftflow", get(loftflow::get_route).put(loftflow::put_route))
         .route("/projects", post(new_project::create))
         .route("/projects/check", get(new_project::check))
         .route("/project-settings", get(project_settings::get).put(project_settings::put))
