@@ -355,6 +355,12 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                 Which do you prefer?
                 """, 1))
         }
+        if args.contains("-fixture-agent-lists-many") {
+            // Six long options (#1017): the stacked suggestions stop at about 40% of the screen and scroll.
+            msgs["orch"]?.append(m(91, "orch", "assistant", "text", (1...6).map {
+                "- option \($0): serve the admin app against a mocked API and take the screenshots of the gift card list"
+            }.joined(separator: "\n") + "\n\nWhich do you prefer?", 1))
+        }
         if args.contains("-fixture-issue-links") {
             // Loft issue links (#798): a spec waiting for its Delivery (with `-fixture-specs`), a ticket, and one that doesn't exist.
             msgs["orch"]?.append(m(22, "orch", "assistant", "text",

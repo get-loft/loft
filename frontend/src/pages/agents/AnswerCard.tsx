@@ -19,10 +19,10 @@ export function AnswerCard({ card, agentName, busy, onAnswer, onReply }: {
           <div className="line-clamp-3 [overflow-wrap:anywhere] text-[13px] text-fg">{card.question}</div>
         </div>
       </div>
-      <div className="mt-2 flex flex-wrap gap-2 pl-6">
+      <div className="mt-2 flex max-h-[40dvh] flex-wrap gap-2 overflow-y-auto pl-6">
         {card.answers.map((a) => (
-          <button key={a} type="button" className="btn max-w-full text-[12.5px]" disabled={busy} onClick={() => onAnswer(a)} title={`Send “${a}”`} aria-label={a}>
-            <span className="line-clamp-2 text-left">{a}</span>
+          <button key={a} type="button" className="btn max-w-full rounded-2xl text-[12.5px]" disabled={busy} onClick={() => onAnswer(a)} title={`Send “${a}”`} aria-label={a}>
+            <span className="line-clamp-3 text-left">{a}</span>
           </button>
         ))}
         <button type="button" className="btn-ghost text-[12.5px] text-fg-2" onClick={onReply}>

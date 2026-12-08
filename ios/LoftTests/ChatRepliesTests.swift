@@ -54,4 +54,10 @@ final class ChatRepliesTests: XCTestCase {
         XCTAssertTrue(ChatReplies.picksOne("Do you prefer the first?"))
         XCTAssertFalse(ChatReplies.picksOne("Which is fine. What now?"))
     }
+
+    /// A long option stacks the replies one per row instead of cutting it off in a sideways chip (#1017).
+    func testALongReplyStacksTheSuggestions() {
+        XCTAssertFalse(SuggestedReplies.stacks(["Merge now", "Wait for QA"]))
+        XCTAssertTrue(SuggestedReplies.stacks(["Merge now", "take the two screenshots yourself: the gift card list"]))
+    }
 }
