@@ -114,8 +114,11 @@ const BOX = "interview-modal";
  * scrolled out of the box: WebKit hit-tests it), so they stopped at the first answer off screen. The header and the
  * footer each hold an invisible field that is always on screen, so ↑ (header) or ↓ (footer) always reach one: it passes
  * focus on to the answer field before or after the one just left. Touch screens only: Tab on a desktop never stops here.
+ * Safari's arrows can't be told apart from Tab, so on a touch screen with a hardware keyboard Shift+Tab stops at the
+ * first answer (Esc still closes). It stays focusable despite aria-hidden: Safari's arrows only stop on a field they
+ * can focus, and VoiceOver skips it.
  */
-function Hop({ step, fields }: { step: 1 | -1; fields: RefObject<HTMLDivElement | null> }) {
+export function Hop({ step, fields }: { step: 1 | -1; fields: RefObject<HTMLDivElement | null> }) {
   return (
     <input
       aria-hidden
