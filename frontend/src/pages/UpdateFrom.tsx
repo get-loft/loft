@@ -53,7 +53,7 @@ export function UpdateFromView({ value, saved, status, onChange }: { value: stri
           <span>{view.label}</span>
           <span className="max-sm:hidden" aria-hidden="true">·</span>
           <span className="text-fg-2 max-sm:basis-full">{runningOn(status)}</span>
-          {(status.phase === "blocked" || status.phase === "error") && <span className="basis-full font-sans">{view.title}</span>}
+          {(status.phase === "blocked" || status.phase === "error") && <span data-why className={cx("basis-full whitespace-pre-wrap", status.phase === "blocked" && "font-sans")}>{view.title}</span>}
         </div>
       )}
       {switches(value, following) && (
