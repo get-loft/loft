@@ -247,6 +247,8 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
     public var reason: String?
     /// The agent's own words under Loft's sentence; missing or empty when it gave none.
     public var said: String? = nil
+    /// Loft's title when the tool name wouldn't say what's asked ("Dev wants to watch a command"); nil otherwise.
+    public var title: String? = nil
     public var rule: String?
     /// pending | allowed_once | allowed_always | denied | expired
     public var status: String

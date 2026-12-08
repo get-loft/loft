@@ -444,6 +444,8 @@ export type PermissionRequest = {
   reason: string;
   /** The agent's own words under Loft's sentence (set_group, create_agent, set_schedule); empty when none. */
   said?: string;
+  /** Loft's title when the tool name wouldn't say what's asked ("Dev wants to watch a command"); absent otherwise. */
+  title?: string;
   rule: string;
   status: "pending" | "allowed_once" | "allowed_always" | "denied" | "expired";
   created_at: string;

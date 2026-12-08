@@ -38,3 +38,8 @@ test("the link finds the card in the transcript, not the Inspector's copy", () =
   assert.equal(permCard(transcript, "#perm-r1")?.textContent, "transcript");
   assert.equal(permCard(transcript, "#other"), null);
 });
+
+test("a watch or probe uses Loft's title", () => {
+  const [i] = pendingItems([{ ...req("w", "a1", "Probe", "2026-11-09T10:00:00Z"), title: "Loft Dev wants to watch a command" }], agents);
+  assert.equal(i.title, "Loft Dev wants to watch a command");
+});

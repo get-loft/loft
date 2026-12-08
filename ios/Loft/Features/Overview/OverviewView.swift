@@ -457,7 +457,7 @@ struct ApprovalCard: View {
             HStack(spacing: 10) {
                 Image(systemName: "hand.raised.fill").foregroundStyle(Theme.attention)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(store.agent(request.agentId)?.name ?? "An agent") \(request.isQuestions ? "has questions for you" : "needs approval")")
+                    Text(request.title ?? "\(store.agent(request.agentId)?.name ?? "An agent") \(request.isQuestions ? "has questions for you" : "needs approval")")
                         .font(.subheadline.weight(.semibold))
                     RelativeTime(date: request.createdAt).font(.caption).foregroundStyle(.secondary)
                 }

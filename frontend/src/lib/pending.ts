@@ -11,7 +11,7 @@ export function pendingItems(perms: PermissionRequest[], agents: Pick<Agent, "id
     .sort((a, b) => a.created_at.localeCompare(b.created_at))
     .map((p) => {
       const agent = names.get(p.agent_id) ?? "An agent";
-      return { id: p.id, agent, tool: p.tool_name, href: `/agents/${p.agent_id}#perm-${p.id}`, title: `${agent} wants to use ${p.tool_name}` };
+      return { id: p.id, agent, tool: p.tool_name, href: `/agents/${p.agent_id}#perm-${p.id}`, title: p.title ?? `${agent} wants to use ${p.tool_name}` };
     });
 }
 

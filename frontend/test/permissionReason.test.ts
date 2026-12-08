@@ -89,3 +89,13 @@ test("the Needs you card keeps the server's line break between the sentence and 
   assert.ok(p.classList.contains("whitespace-pre-line"));
   unmount();
 });
+
+test("a watch's or probe's card shows Loft's title, not the tool name; others keep Wants to use <tool>", () => {
+  const head = (div: Element) => div.querySelector("#perm-p1 span")?.textContent;
+  const watch = render(h(PermissionCard as any, { req: { ...req, tool_name: "Probe", title: "Dev wants to watch a command" } }));
+  assert.equal(head(watch.div), "Dev wants to watch a command");
+  watch.unmount();
+  const bash = render(h(PermissionCard as any, { req: { ...req, tool_name: "Bash" } }));
+  assert.equal(head(bash.div), "Wants to use Bash");
+  bash.unmount();
+});
