@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import { createServer, type ViteDevServer } from "vite";
 import { act, createElement as h, type ReactNode } from "react";
-import { chipsByRole, eventWords, liveTickets, nodeStates, thread, ticketTone, ticketWord, type LiveTicket, type ThreadLine } from "../src/lib/loftflowLive.ts";
+import { chipsByRole, eventWords, liveTickets, nodeStates, roundOf, thread, ticketTone, ticketWord, type LiveTicket, type ThreadLine } from "../src/lib/loftflowLive.ts";
 import type { LiveDelivery } from "../src/lib/liveWork.ts";
 import type { FlowStep, LoftFlowView } from "../src/lib/loftflow.ts";
 
@@ -127,6 +127,8 @@ test("a ticket nobody is on ends on what it waits for; one with too many rounds 
   const you = { ...ticket(35), state: "needs_human", rounds: 2, runs: [], log: [...T35.log, { at: ago(1), by: "qa", what: "changes", note: "Still loops." }] };
   assert.deepEqual(thread(you, roleOf).map(said), ["Round 1", "dev built", "security pass", "qa changes", "loop", "Round 2", "dev fixed", "qa changes", "loop to you"]);
   assert.deepEqual([ticketWord(you), ticketTone(you)], ["Waits for you", "you"]);
+  assert.equal(roundOf(you), "Round 2", "the round it was sent to you in, as its thread ends, not a round that never started");
+  assert.equal(roundOf(ticket(35)), "Round 2");
   assert.equal(ticketTone(ticket(35)), "moving");
   assert.deepEqual([eventWords("ci", "pass"), eventWords("ci", "fail")], ["Passed", "Failed"], "the CI's tag names it");
 });
@@ -255,6 +257,7 @@ test("a ticket that waits for you: warn in the list, its thread and the graph sa
   const word = all("section[aria-label='Moving now'] li span").find((s) => text(s) === "Waits for you")!;
   assert.ok(word.className.includes("text-warn"), "warn, not accent");
   assert.equal(div.querySelector("section[aria-label='Moving now'] .bg-accent"), null, "no moving dot");
+  assert.match(text(div.querySelector("section[aria-label='Moving now'] li")!), /Waits for you ?· Round 2 ?· /, "its last round, as its thread ends");
   await click(button("#49 Too many rounds here"));
   const rounds = [...div.querySelector('ol[aria-label="Rounds"]')!.children].map(text);
   assert.equal(rounds.at(-1), "!Too many rounds. Waits for you.");

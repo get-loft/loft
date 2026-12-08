@@ -78,8 +78,8 @@ export function ticketTone(t: LiveTicket): "done" | "you" | "moving" | "waiting"
 /** Its last round went to the user, not back to the Dev: too many rounds. */
 export const sentToYou = (t: LiveTicket) => t.state === "needs_human" && t.log[t.log.length - 1]?.what === "changes";
 
-/** "Round 2", from its changes rounds. */
-export const roundOf = (t: Pick<LiveTicket, "rounds">) => `Round ${t.rounds + 1}`;
+/** "Round 2", from its changes rounds. A ticket sent to the user stays on its last round: no next one started. */
+export const roundOf = (t: LiveTicket) => `Round ${sentToYou(t) ? t.rounds : t.rounds + 1}`;
 
 /** A role an agent has on the team, by its agent's id: the graph's nodes are roles. */
 export type RoleOf = (agentId: string) => string | null;
