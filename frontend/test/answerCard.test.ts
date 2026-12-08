@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { answerCard, asksSomething, listedOptions, offersAChoice, question, yesNo } from "../src/lib/answerCard.ts";
+import { answerCard, asksSomething, listedOptions, offersAChoice, picksOne, question, yesNo } from "../src/lib/answerCard.ts";
 
 // The iPhone's cases (ios/LoftTests/ChatRepliesTests.swift), so both apps agree on which messages ask.
 test("only a message whose last paragraph, outside code, ends on a question asks", () => {
@@ -25,6 +25,11 @@ test("an either/or question offers a choice, in English or Portuguese", () => {
   assert.ok(offersAChoice("Faço o merge agora ou espero?"));
   assert.ok(!offersAChoice("Should I retry the failed run?"));
   assert.ok(!offersAChoice("Should I order the tickets?"), "'or' inside a word");
+});
+
+test("a question picks one when it's either/or, starts with which, or says prefer", () => {
+  for (const q of ["Which do you prefer?", "Merge now or wait for QA?", "Qual porta?", "Both work. Which one?", "Do you prefer the first?"]) assert.ok(picksOne(q), q);
+  for (const q of ["What do you think?", "How should I proceed?", "Which is fine. What now?"]) assert.ok(!picksOne(q), q);
 });
 
 test("Yes/No only for a question answered by yes or no", () => {
@@ -69,6 +74,13 @@ test("an open question after a list of 2–6 options offers them; without a list
   assert.deepEqual(answerCard([m(1, "assistant", "Which do you prefer?")], false)?.answers, []);
   const many = Array.from({ length: 7 }, (_, i) => `- Option ${i}`).join("\n");
   assert.deepEqual(answerCard([m(1, "assistant", `${many}\n\nWhich do you prefer?`)], false)?.answers, []);
+});
+
+test("an open question that doesn't pick from the list above it gets Reply… only, not the list's items", () => {
+  assert.deepEqual(answerCard([m(1, "assistant", "Status:\n- Tests pass\n- CI green\n- Docs updated\n\nWhat do you think?")], false)?.answers, []);
+  assert.deepEqual(answerCard([m(1, "assistant", "I changed:\n- store.rs\n- db.rs\n\nHow should I proceed?")], false)?.answers, []);
+  assert.deepEqual(answerCard([m(1, "assistant", "- Rebase\n- Merge\n\nWhich one?")], false)?.answers, ["Rebase", "Merge"]);
+  assert.deepEqual(answerCard([m(1, "assistant", "- Rebase\n- Merge\n\nQual preferes?")], false)?.answers, ["Rebase", "Merge"]);
 });
 
 test("no card when the question is in code or followed by more text, after the user's message, or while something else waits on the user", () => {

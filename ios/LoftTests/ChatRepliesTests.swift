@@ -43,4 +43,14 @@ final class ChatRepliesTests: XCTestCase {
         XCTAssertEqual(ChatReplies.listedReplies(many + "\n\nWhich do you prefer?"), [], "too many for buttons")
         XCTAssertEqual(ChatReplies.listedReplies("- A\n- B\n\nThat's all.\n\nWhich one?"), [], "a paragraph between the list and the question")
     }
+
+    /// A list that isn't the options (a status, the files changed) isn't offered for an open question.
+    func testAnOpenQuestionThatDoesNotPickGetsNoListedReplies() {
+        XCTAssertEqual(ChatReplies.listedReplies("Status:\n- Tests pass\n- CI green\n- Docs updated\n\nWhat do you think?"), [])
+        XCTAssertEqual(ChatReplies.listedReplies("I changed:\n- store.rs\n- db.rs\n\nHow should I proceed?"), [])
+        XCTAssertEqual(ChatReplies.listedReplies("- Rebase\n- Merge\n\nQual preferes?"), ["Rebase", "Merge"])
+        XCTAssertEqual(ChatReplies.listedReplies("- Rebase\n \t- squashed\n- Merge\n\nWhich one?"), ["Rebase", "Merge"], "two whitespace characters of any kind nest an item, as on the web")
+        XCTAssertTrue(ChatReplies.picksOne("Do you prefer the first?"))
+        XCTAssertFalse(ChatReplies.picksOne("Which is fine. What now?"))
+    }
 }

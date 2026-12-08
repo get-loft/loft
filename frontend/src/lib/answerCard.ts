@@ -63,6 +63,14 @@ export function yesNo(q: string): boolean {
   return !!first && !OPEN_WORDS.has(first) && !normalize(sentence).startsWith("o que") && !normalize(sentence).startsWith("por que");
 }
 
+/** The question asks you to pick one: an either/or, or its last sentence starts with "which" ("qual") or says
+ * "prefer" ("Which do you prefer?", "Qual preferes?"). */
+export function picksOne(q: string): boolean {
+  if (offersAChoice(q)) return true;
+  const n = normalize(q.split(/(?<=[.!?])\s+/).filter(Boolean).at(-1) ?? "");
+  return /^(which|qual|quais) /.test(`${n} `) || /(^| )prefer/.test(n);
+}
+
 type Msg = { id: number; role: string; kind: string; content: string; meta?: Record<string, any> | null };
 
 export type AnswerCard<M extends Msg = Msg> = { message: M; question: string; answers: string[] };
@@ -80,8 +88,8 @@ export function answerCard<M extends Msg>(messages: M[], waitingOnYou: boolean):
   const q = question(m.content);
   const options = listedOptions(m.content);
   const listed = options.length >= 2 && options.length <= MAX_OPTIONS ? options : [];
-  // A yes/no question after a list (the Lead's tickets, "Publish these?") is about the whole list; any other one
-  // ("Which do you prefer?", "Merge now or wait?") picks from it.
-  const answers = yesNo(q) ? ["Yes", "No"] : listed;
+  // A yes/no question after a list (the Lead's tickets, "Publish these?") is about the whole list; only a question
+  // that picks ("Which do you prefer?", "Merge now or wait?") picks from it. "What do you think?" gets Reply….
+  const answers = yesNo(q) ? ["Yes", "No"] : picksOne(q) ? listed : [];
   return { message: m, question: q, answers };
 }
