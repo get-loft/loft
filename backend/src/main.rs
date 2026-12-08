@@ -130,6 +130,7 @@ fn api_routes() -> Router<AppState> {
         .route("/projects/lead-delivery", get(lead_delivery::get_route).put(lead_delivery::put_route))
         .route("/projects/loftflow", get(loftflow::get_route).put(loftflow::put_route))
         .route("/projects/loftflow/proposals/{id}", post(loftflow::decide_route))
+        .route("/projects/loftflow/draft", post(loftflow::draft_route))
         .route("/projects", post(new_project::create))
         .route("/projects/check", get(new_project::check))
         .route("/project-settings", get(project_settings::get).put(project_settings::put))

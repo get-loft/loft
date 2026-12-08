@@ -1,20 +1,22 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { X } from "lucide-react";
+import { ChevronDown, X } from "lucide-react";
 import { api } from "../lib/api";
 import { errorText, useAction } from "../lib/useAction";
 import { cx } from "../lib/format";
 import { fmtDateTime, relTime } from "../lib/time";
 import { useWidth } from "../hooks/useWidth";
 import {
-  addCheckStep, addFinalReview, addRole, changeLine, describeChange, graphRows, labelWords, missingRoles, moveStep, proposalRows, removeRole, removeStep,
-  setDesign, setLabel,
-  type FlowRole, type FlowStep, type LoftFlowView, type Mark, type StepKind,
+  addCheckStep, addFinalReview, addRole, asksFirst, changeLine, describeChange, graphRows, labelWords, missingRoles, moveStep, proposalRows, removeRole,
+  removeStep, setDesign, setLabel, templateOf,
+  type FlowRole, type FlowStep, type LoftFlowView, type Mark, type StepKind, type Template,
 } from "../lib/loftflow";
 import { layout, type Box, type LaidNode, type LaidRow, type Layout } from "../lib/flowLayout";
 import type { NeedsYouItem } from "../lib/needsYou";
 import { SettingsCard } from "./SettingsCard";
 import { Sticker } from "./Sticker";
-import { Dialog } from "./Dialog";
+import { ConfirmDialog, Dialog } from "./Dialog";
+import { Describe, DraftingLine, Templates, type Drafting } from "./LoftFlowStart";
+import { useServerEvents, type ServerEvent } from "../lib/events";
 import { ErrorLine } from "./Callout";
 import { clearToast, toast } from "./FloatingBar";
 import { menuShift } from "../lib/tipPosition";
@@ -78,7 +80,10 @@ function stepOf(steps: FlowStep[], p: Picked): number {
  *  and the dashed red loop from a failed check back to the Dev. Tapping a node, a frame's caption or an edge's words
  *  opens its panel: beside the canvas at xl, a bottom sheet below. Every edit saves at once and offers Undo; a failed
  *  save puts the flow back and says why. A Lead's proposal waiting in Needs you takes the graph's place, read-only,
- *  with its New, Changed and Removed marks, until it's approved or rejected here. */
+ *  with its New, Changed and Removed marks, until it's approved or rejected here.
+ *  A flow never changed opens on the templates and "Describe how you want work checked" (#1033); later the templates
+ *  open from the card's button and the box sits under the graph. A template over a flow the user changed asks first.
+ *  A description wakes the project's Lead, and the graph says it's drafting until its proposal comes back marked. */
 export function LoftFlowCard({ project }: { project: string }) {
   const [view, setView] = useState<LoftFlowView | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
@@ -89,6 +94,10 @@ export function LoftFlowCard({ project }: { project: string }) {
   const [toChecks, setToChecks] = useState(false);
   const [proposal, setProposal] = useState<NeedsYouItem | null>(null);
   const [said, setSaid] = useState("");
+  // The templates' section: open on a flow never changed, until the user closes it or picks one.
+  const [start, setStart] = useState<boolean | null>(null);
+  const [ask, setAsk] = useState<Template | null>(null);
+  const [drafting, setDrafting] = useState<Drafting | null>(null);
   const xl = useXl();
   const canvas = useWidth<HTMLDivElement>();
   const shown = useRef<FlowStep[]>([]);
@@ -142,14 +151,14 @@ export function LoftFlowCard({ project }: { project: string }) {
   const name = (r: string) => role(r).label;
 
   /** Shows `next` and saves it, after the save running if there is one; a failure or Undo puts back `prev`. */
-  const save = (next: FlowStep[], prev = shown.current) => {
+  const save = (next: FlowStep[], prev = shown.current, say?: string) => {
     if (JSON.stringify(next) === JSON.stringify(prev)) return;
     // An Undo still showing would put back the flow from before this edit too, so it goes.
     clearToast();
     setSteps(next);
     shown.current = next;
     setFail(null);
-    const e = { next, undo: sentence(describeChange(prev, next, name)), prev };
+    const e = { next, undo: say ?? sentence(describeChange(prev, next, name)), prev };
     if (saving.current) waiting.current = e;
     else send(e);
   };
@@ -167,6 +176,53 @@ export function LoftFlowCard({ project }: { project: string }) {
   useEffect(() => {
     if (picked && !open) setPicked(null);
   }, [picked, open]);
+
+  const use = (t: Template) => (setAsk(null), setStart(false), save(t.steps, shown.current, `Used the ${t.name} template`));
+  const pickTemplate = (t: Template) => (view && asksFirst(view, steps) ? setAsk(t) : use(t));
+
+  // The Lead's draft: it's back when a new proposal for this project waits in Needs you. A run that ends without one
+  // (after a moment, in case another run of the Lead's follows) stopped without a draft.
+  const draftRef = useRef(drafting);
+  draftRef.current = drafting;
+  const idle = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(idle.current), []);
+  const sendDraft = async (text: string) => {
+    const { lead } = await api.draftLoftflow(project, text);
+    setStart(false);
+    setDrafting({ lead, since: new Date().toISOString(), before: proposal?.loftflow?.id ?? null });
+  };
+  const checkDraft = useCallback(
+    (ended: boolean) => {
+      const stop = (d: Drafting | null) => d && { ...d, failed: `${d.lead.name} stopped without a draft.` };
+      api
+        .needsYouList()
+        .then((l) => {
+          const d = draftRef.current;
+          const item = l.items.find((i) => i.loftflow?.project === project);
+          if (!d || d.failed) return;
+          if (item && item.loftflow!.id !== d.before) {
+            setDrafting(null);
+            setProposal(item);
+          } else if (ended) setDrafting(stop);
+        })
+        .catch(() => ended && setDrafting(stop));
+    },
+    [project],
+  );
+  useServerEvents(
+    useCallback(
+      (e: ServerEvent) => {
+        const d = draftRef.current;
+        if (!d || d.failed) return;
+        if (e.type === "needs_you") checkDraft(false);
+        if (e.type === "agent_updated" && e.agent.id === d.lead.id) {
+          clearTimeout(idle.current);
+          if (!e.agent.running) idle.current = setTimeout(() => checkDraft(true), 2000);
+        }
+      },
+      [checkDraft],
+    ),
+  );
 
   const pick = (q: Picked, checks = false) => {
     setToChecks(checks);
@@ -203,8 +259,18 @@ export function LoftFlowCard({ project }: { project: string }) {
     />
   );
 
+  const starting = !!view && !p && (start ?? view.default);
+  const current = templateOf(steps)?.name ?? null;
+  const describe = view && <Describe lead={view.lead} start={starting} drafting={drafting} onSend={sendDraft} />;
+  const templatesButton = view && !p && (
+    <button type="button" className="btn shrink-0" aria-expanded={starting} onClick={() => setStart(!starting)}>
+      {current ?? "Templates"}
+      <ChevronDown aria-hidden className={cx("size-3.5 transition-transform", starting && "rotate-180")} />
+    </button>
+  );
+
   return (
-    <SettingsCard wide title="LoftFlow" description={`How every ticket travels on this project.${p ? "" : " Tap anything to change it."}`}>
+    <SettingsCard wide title="LoftFlow" description={`How every ticket travels on this project.${p ? "" : " Tap anything to change it."}`} action={templatesButton}>
       {loadErr ? (
         <div className="flex flex-wrap items-center gap-3">
           <p role="alert" className="min-w-0 flex-1 text-[13.5px] text-bad [overflow-wrap:anywhere]">Couldn't load the LoftFlow: {loadErr}.</p>
@@ -213,6 +279,13 @@ export function LoftFlowCard({ project }: { project: string }) {
       ) : (
         <>
           {p && proposal && <ProposalBanner item={proposal} onDone={load} />}
+          {drafting && !drafting.failed && <DraftingLine drafting={drafting} />}
+          {starting && (
+            <div data-start className="space-y-4">
+              <Templates current={current} role={role} onPick={pickTemplate} />
+              {describe}
+            </div>
+          )}
           <div className="border-line max-sm:-mx-5 max-sm:border-y sm:rounded-xl sm:border xl:grid xl:grid-cols-[minmax(0,1fr)_320px]">
             <div
               ref={canvas.ref}
@@ -250,7 +323,17 @@ export function LoftFlowCard({ project }: { project: string }) {
             </p>
           )}
           {fail && !open && <FailLine why={fail} />}
+          {!starting && describe}
           {view && <Changes view={view} name={name} />}
+          {ask && (
+            <ConfirmDialog
+              title={`Use the ${ask.name} template?`}
+              body={`It replaces the flow you changed. You can undo it right after.`}
+              confirmLabel={`Use ${ask.name}`}
+              onConfirm={() => use(ask)}
+              onClose={() => setAsk(null)}
+            />
+          )}
           {!xl && panel && (
             <Dialog title={open.role ? role(open.role).label : "Check"} size="sheet" onClose={() => close()} className="px-[18px] pb-[max(26px,env(safe-area-inset-bottom))] pt-2">
               <div aria-hidden className="mx-auto mb-3 h-1 w-[38px] rounded-full bg-ink-600" />
