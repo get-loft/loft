@@ -149,6 +149,15 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     if s.claude_bin != state.settings.get().claude_bin && !crate::settings::runnable(&s.claude_bin) {
         return Err(bad("Claude command must be a full path to a file, or a command on PATH, like claude"));
     }
+    // A new branch to update from is refused before it's saved when the checkout can't switch to it (the updater
+    // checks again before switching).
+    s.update_from = s.update_from.trim().to_string();
+    if !s.update_from.is_empty()
+        && s.update_from != state.settings.get().update_from
+        && let Err(why) = crate::updater::can_switch(&state.cfg.root, &s.update_from).await
+    {
+        return Err(bad(why));
+    }
     s.github_token = match token {
         Some(Value::String(t)) => t.trim().to_string(),
         _ => state.settings.get().github_token,

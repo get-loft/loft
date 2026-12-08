@@ -281,11 +281,11 @@ export default function App() {
               </Tip>
             )}
           </nav>
-          <div className="ml-auto flex items-center gap-4 max-lg:gap-2 max-[21rem]:gap-1">
+          <div className="ml-auto flex min-w-0 items-center gap-4 whitespace-nowrap max-lg:gap-2 max-[21rem]:gap-1">
             <PendingBadge />
             <NeedsYouBadge live={live} />
             {/* The meters and the clock don't fit on a phone, nor the live dot: Help takes its place and says it. */}
-            <div className="flex items-center gap-4 max-xl:hidden">
+            <div className="flex min-w-0 items-center gap-4 max-xl:hidden">
               <UpdateStatus live={live} />
               <UsageMeter live={live} />
               <TempMeter live={live} />
