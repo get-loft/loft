@@ -183,12 +183,11 @@ test("in a tight navbar the branch is left out whole, with its dot, not shrunk t
   await flush();
   const branch = div.querySelector("[data-branch]")!;
   assert.equal(branch.textContent, "· develop");
-  // jsdom has no layout: the classes that do it. A one-line box that wraps and hides its second line, after a zero-width
-  // first item, so a branch that doesn't fit wraps out of sight; the branch itself can't shrink below its width.
+  // jsdom has no layout: the classes that do it. A one-line box that wraps and hides its second line, after the label,
+  // so a branch that doesn't fit wraps out of sight; the branch itself can't shrink below its width.
   const box = branch.parentElement!;
   for (const c of ["flex", "flex-wrap", "h-[1lh]", "overflow-hidden", "min-w-0"]) assert.ok(box.classList.contains(c), c);
-  assert.equal(box.firstElementChild!.textContent, "\u200b", "a zero-width space gives the first line its height");
-  assert.notEqual(box.firstElementChild, branch);
+  assert.ok(box.firstElementChild === div.querySelector("[data-update-label]"), "the label gives the first line its height");
   assert.ok(!branch.classList.contains("min-w-0"), "the branch wraps rather than shrinks");
   unmount();
 });
@@ -215,11 +214,11 @@ test("in a tight navbar the Update label is cut with an ellipsis, after the bran
     const root = div.firstElementChild!;
     for (const c of ["min-w-0", "whitespace-nowrap"]) assert.ok(root.classList.contains(c), `${text}: the status ${c}`);
     assert.ok(root.getAttribute("title")!.length > 0, "the tooltip has it in full");
-    // The branch's box shrinks first, and brings its own gap, so once it's hidden the label gets all the room.
+    // The label and the branch share one wrapping box (#1036): the branch wraps away whole before the label loses
+    // anything. Shrinking the branch's box first still took a fraction of a pixel from the label, enough for "up to da…".
     const branch = div.querySelector("[data-branch]");
     if (branch) {
-      for (const c of ["shrink-[999]", "-ml-1.5"]) assert.ok(branch.parentElement!.classList.contains(c), `branch box ${c}`);
-      assert.ok(branch.classList.contains("ml-1.5"));
+      assert.ok(branch.parentElement === label.parentElement, `${text}: label and branch share the wrapping box`);
     }
     unmount();
   }
