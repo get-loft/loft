@@ -4927,7 +4927,7 @@ pub(crate) fn ticket_step(state: &AppState, d: &Delivery, t: &DeliveryTicket) ->
 /// its CI is left), what a waiting one waits on, and since when one waits for CI.
 fn tickets_json(state: &AppState, d: &Delivery) -> Value {
     let agent = |t: &DeliveryTicket| state.db.get_agent(builder_id(d, t)).ok().flatten().filter(|_| matches!(t.state.as_str(), "started" | "review" | "changes" | "closing") && !waiting_for_ci(t));
-    json!(d.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "state": t.state, "skipped": t.skipped, "waiting_on": t.waiting_on, "agent_id": agent(t).map(|a| a.id), "agent_name": agent(t).map(|a| a.name), "waiting": (t.state == "started" && !t.wait_for.is_empty()).then(|| waiting_text(state, d, t)), "waiting_for_ci": waiting_for_ci(t), "ci_since": ci_since(t), "step": ticket_step(state, d, t), "rounds": t.rounds, "log": t.log })).collect::<Vec<_>>())
+    json!(d.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "state": t.state, "skipped": t.skipped, "waiting_on": t.waiting_on, "agent_id": agent(t).map(|a| a.id), "agent_name": agent(t).map(|a| a.name), "waiting": (t.state == "started" && !t.wait_for.is_empty()).then(|| waiting_text(state, d, t)), "waiting_for_ci": waiting_for_ci(t), "ci_since": ci_since(t), "step": ticket_step(state, d, t), "rounds": t.rounds, "ui": t.ui, "log": t.log })).collect::<Vec<_>>())
 }
 
 /// The open blockers outside `d`'s spec that its tickets wait on, each with the Delivery it belongs to

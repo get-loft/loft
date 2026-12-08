@@ -18,6 +18,8 @@ export type LiveTicket = {
   /** Only its CI is left, since then. */
   ci: string | null;
   done: boolean;
+  /** A UI ticket: the Designer checks it too. */
+  ui: boolean;
 };
 
 const MOVING = ["started", "review", "changes", "closing", "needs_human"];
@@ -38,6 +40,7 @@ export function liveTickets(deliveries: LiveDelivery[], project: string): { movi
         runs: d.steps.filter((s) => s.ticket === t.number),
         ci: t.waiting_for_ci ? (t.ci_since ?? null) : null,
         done: t.state === "closed",
+        ui: !!t.ui,
       })),
     );
   const last = (t: LiveTicket) => t.log[t.log.length - 1]?.at ?? "";
@@ -47,14 +50,33 @@ export function liveTickets(deliveries: LiveDelivery[], project: string): { movi
   };
 }
 
-/** A ticket row's state word: its step now, Waiting for CI, Waits for you, or Closed. */
+/** A ticket row's state word: its step now, Waiting for CI, Waits for you, what it waits for with nobody on it, or
+ *  Closed. */
 export function ticketWord(t: LiveTicket): string {
   if (t.done) return "Closed";
   if (t.state === "needs_human") return "Waits for you";
   if (t.ci) return "Waiting for CI";
+  if (t.runs.length === 0) return waitWord(t);
   if (t.state === "changes") return "Back to the Dev";
   return t.step ?? "Build";
 }
+
+/** What a ticket nobody is on now waits for: "Waits for you", "Waiting for the Dev", "Waiting for QA + Security". */
+function waitWord(t: LiveTicket): string {
+  if (t.state === "needs_human") return "Waits for you";
+  if (t.state === "review" || t.state === "closing") return `Waiting for ${t.step ?? "the checks"}`;
+  return "Waiting for the Dev";
+}
+
+/** How a ticket's row looks: `done`, waits for `you` (warn), `moving` (an agent or its CI on it, accent) or `waiting`. */
+export function ticketTone(t: LiveTicket): "done" | "you" | "moving" | "waiting" {
+  if (t.done) return "done";
+  if (t.state === "needs_human") return "you";
+  return t.ci || t.runs.length > 0 ? "moving" : "waiting";
+}
+
+/** Its last round went to the user, not back to the Dev: too many rounds. */
+export const sentToYou = (t: LiveTicket) => t.state === "needs_human" && t.log[t.log.length - 1]?.what === "changes";
 
 /** "Round 2", from its changes rounds. */
 export const roundOf = (t: Pick<LiveTicket, "rounds">) => `Round ${t.rounds + 1}`;
@@ -62,21 +84,24 @@ export const roundOf = (t: Pick<LiveTicket, "rounds">) => `Round ${t.rounds + 1}
 /** A role an agent has on the team, by its agent's id: the graph's nodes are roles. */
 export type RoleOf = (agentId: string) => string | null;
 
-/** A line of a ticket's thread: a log line (`at` its index in the log), the loop back to the Dev after changes, a
- *  round's heading, a run on it now or its CI, or its end. */
+/** A line of a ticket's thread: a log line (`at` its index in the log), the loop back to the Dev after changes (or to
+ *  the user, `toYou`), a round's heading, a run on it now or its CI, what it waits for with nobody on it, or its end. */
 export type ThreadLine =
   | { kind: "round"; n: number }
   | { kind: "event"; at: number; by: string; what: string; note?: string; took: number | null }
-  | { kind: "loop"; at: number }
+  | { kind: "loop"; at: number; toYou: boolean }
   | { kind: "now"; by: string; since: string | null }
   | { kind: "ci"; since: string | null }
+  | { kind: "wait"; word: string }
   | { kind: "done" };
 
 /** A ticket's thread: its log in rounds, a changes verdict followed by the loop back to the Dev and the next round,
- *  then what runs on it now (or its CI), or its end. `took`: from the line it answers (the submit, or the changes it
+ *  then what runs on it now (or its CI, or what it waits for), or its end. A round's heading is never the last line:
+ *  a ticket sent to the user ends on that loop line. `took`: from the line it answers (the submit, or the changes it
  *  fixes) to this one, in ms. */
 export function thread(t: LiveTicket, roleOf: RoleOf): ThreadLine[] {
   const out: ThreadLine[] = [{ kind: "round", n: 1 }];
+  const toYou = sentToYou(t);
   let round = 1;
   let from: string | null = null;
   t.log.forEach((e, i) => {
@@ -86,22 +111,26 @@ export function thread(t: LiveTicket, roleOf: RoleOf): ThreadLine[] {
     if (e.what === "changes") {
       // Every reviewer of the round stopped: the Dev's fix answers this.
       from = e.at;
-      out.push({ kind: "loop", at: i });
-      out.push({ kind: "round", n: ++round });
+      const last = toYou && i === t.log.length - 1;
+      out.push({ kind: "loop", at: i, toYou: last });
+      if (!last) out.push({ kind: "round", n: ++round });
     }
   });
   if (t.done) out.push({ kind: "done" });
   else if (t.ci) out.push({ kind: "ci", since: t.ci });
-  else for (const r of t.runs) out.push({ kind: "now", by: roleOf(r.agent_id) ?? "dev", since: r.since });
+  else if (t.runs.length) for (const r of t.runs) out.push({ kind: "now", by: roleOf(r.agent_id) ?? "dev", since: r.since });
+  else if (!toYou) out.push({ kind: "wait", word: waitWord(t) });
   return out;
 }
 
-/** A node's live state: `run` (working now), `ok`, `fail` (asked for changes), or none (not reached yet). */
-export type Tone = "run" | "ok" | "fail";
+/** A node's live state: `run` (working now), `ok`, `fail` (asked for changes), `skip` (the ticket skips it), or none
+ *  (not reached yet). */
+export type Tone = "run" | "ok" | "fail" | "skip";
 export type NodeState = { tone: Tone; what: string; since?: string | null; took?: number | null };
 
 /** What each role's node says about ticket `t` at log line `at` (its whole log and the runs on it now when null): each
- *  role's last line in that round, a changes verdict lit red, and the runs now working. A new round starts with the
+ *  role's last line in that round, a changes verdict lit red, the runs now working, and the Designer skipped on a
+ *  ticket that isn't UI. A new round starts with the
  *  Dev's fix, so the checks of the round before clear then. */
 export function nodeStates(t: LiveTicket, roleOf: RoleOf, at: number | null = null): Map<string, NodeState> {
   const m = new Map<string, NodeState>();
@@ -117,6 +146,8 @@ export function nodeStates(t: LiveTicket, roleOf: RoleOf, at: number | null = nu
     const role = roleOf(r.agent_id);
     if (role) m.set(role, { tone: "run", what: "working", since: r.since });
   }
+  // The Designer checks UI tickets only.
+  if (!t.ui && !m.has("designer")) m.set("designer", { tone: "skip", what: "skipped" });
   return m;
 }
 
@@ -130,8 +161,8 @@ export function chipsByRole(tickets: LiveTicket[], roleOf: RoleOf): Map<string, 
   return m;
 }
 
-/** A log line in words, for the thread and the nodes: "Built it", "Passed", "Asked for changes", "CI failed". */
+/** A log line in words, for the thread and the nodes: "Built it", "Passed", "Asked for changes"; the CI's "Failed". */
 export function eventWords(by: string, what: string): string {
-  if (by === "ci") return what === "pass" ? "CI passed" : "CI failed";
-  return { built: "Built it", fixed: "Fixed it", pass: "Passed", changes: "Asked for changes", working: "Working" }[what] ?? what;
+  if (by === "ci") return what === "pass" ? "Passed" : "Failed";
+  return { built: "Built it", fixed: "Fixed it", pass: "Passed", changes: "Asked for changes", working: "Working", skipped: "Skipped" }[what] ?? what;
 }

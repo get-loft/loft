@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import { createServer, type ViteDevServer } from "vite";
 import { act, createElement as h, type ReactNode } from "react";
-import { chipsByRole, liveTickets, nodeStates, thread, ticketWord, type LiveTicket } from "../src/lib/loftflowLive.ts";
+import { chipsByRole, eventWords, liveTickets, nodeStates, thread, ticketTone, ticketWord, type LiveTicket, type ThreadLine } from "../src/lib/loftflowLive.ts";
 import type { LiveDelivery } from "../src/lib/liveWork.ts";
 import type { FlowStep, LoftFlowView } from "../src/lib/loftflow.ts";
 
@@ -106,10 +106,29 @@ test("a ticket's thread: its log in rounds, the loop back to the Dev after chang
 
 test("each node's state: now, the runs at work and the round's verdicts; at a line of the thread, that moment", () => {
   const now = nodeStates(ticket(35), roleOf);
-  assert.deepEqual(Object.fromEntries([...now].map(([r, s]) => [r, `${s.tone} ${s.what}`])), { dev: "ok fixed", security: "run working", qa: "run working" });
+  assert.deepEqual(Object.fromEntries([...now].map(([r, s]) => [r, `${s.tone} ${s.what}`])), { dev: "ok fixed", security: "run working", qa: "run working", designer: "skip skipped" });
   const then = nodeStates(ticket(35), roleOf, 2);
-  assert.deepEqual(Object.fromEntries([...then].map(([r, s]) => [r, `${s.tone} ${s.what}`])), { dev: "ok built", security: "ok pass", qa: "fail changes" });
+  assert.deepEqual(Object.fromEntries([...then].map(([r, s]) => [r, `${s.tone} ${s.what}`])), { dev: "ok built", security: "ok pass", qa: "fail changes", designer: "skip skipped" });
+  assert.equal(nodeStates({ ...ticket(35), ui: true }, roleOf).get("designer"), undefined, "a UI ticket: the Designer is to come");
   assert.deepEqual(Object.fromEntries(chipsByRole([ticket(35), ticket(41)], roleOf)), { qa: [35], security: [35], dev: [41] });
+});
+
+const said = (l: ThreadLine) => (l.kind === "event" ? `${l.by} ${l.what}` : l.kind === "round" ? `Round ${l.n}` : l.kind === "wait" ? `wait ${l.word}` : l.kind === "loop" ? `loop${l.toYou ? " to you" : ""}` : l.kind);
+
+test("a ticket nobody is on ends on what it waits for; one with too many rounds goes to you, not back to the Dev", () => {
+  const checks = { ...ticket(35), runs: [] };
+  assert.deepEqual(thread(checks, roleOf).slice(-2).map(said), ["dev fixed", "wait Waiting for QA + Security"]);
+  assert.deepEqual([ticketWord(checks), ticketTone(checks)], ["Waiting for QA + Security", "waiting"]);
+  const back = { ...ticket(35), state: "changes", runs: [], log: T35.log.slice(0, 3) };
+  assert.deepEqual(thread(back, roleOf).slice(-3).map(said), ["loop", "Round 2", "wait Waiting for the Dev"]);
+  const fresh = { ...ticket(41), runs: [] };
+  assert.deepEqual(thread(fresh, roleOf).map(said), ["Round 1", "wait Waiting for the Dev"], "no log, nobody on it");
+
+  const you = { ...ticket(35), state: "needs_human", rounds: 2, runs: [], log: [...T35.log, { at: ago(1), by: "qa", what: "changes", note: "Still loops." }] };
+  assert.deepEqual(thread(you, roleOf).map(said), ["Round 1", "dev built", "security pass", "qa changes", "loop", "Round 2", "dev fixed", "qa changes", "loop to you"]);
+  assert.deepEqual([ticketWord(you), ticketTone(you)], ["Waits for you", "you"]);
+  assert.equal(ticketTone(ticket(35)), "moving");
+  assert.deepEqual([eventWords("ci", "pass"), eventWords("ci", "fail")], ["Passed", "Failed"], "the CI's tag names it");
 });
 
 let vite: ViteDevServer;
@@ -154,13 +173,15 @@ test("Live at xl: nodes say which tickets their agent is on, a ticket's nodes sa
   assert.equal(text(node("Dev")).replace(/^Dev/, ""), "#41");
   assert.equal(node("QA").getAttribute("aria-label"), "QA, Probe, on #35");
   assert.ok(node("Security").className.includes("border-accent"), "at work: the accent border");
-  assert.match(text(div), /Moving now#35 Login redirectQA \+ SecurityRound 2 · 1h#41 Dark mode toggleBuildRound 1Finished#38 Export CSV✓Closed1 round · 1h/);
+  assert.match(text(div), /Moving now#35 Login redirectQA \+ Security· Round 2 · 1h#41 Dark mode toggleBuild· Round 1Finished#38 Export CSV✓Closed· 1 round · 1h/);
 
   await click(button("#35 Login redirect"));
   assert.match(text(node("QA")), /^QAWorking · \d+m \d+s$/, "QA's run, with its clock");
   assert.equal(text(node("Dev")), "DevFixed it · 9m");
   assert.ok(node("Dev").className.includes("border-good"));
   assert.equal(text(node("Code reviewer")), "Code reviewerReads the whole change", "not reached yet");
+  assert.equal(text(node("Designer, Sketch")), "DesignerSkipped", "not a UI ticket");
+  assert.ok(node("Designer, Sketch").className.includes("opacity-55"));
   const rounds = div.querySelector('ol[aria-label="Rounds"]')!;
   assert.deepEqual([...rounds.children].map(text).map((l) => l.replace(/\d+m \d+s$/, "<clock>")), [
     "Round 1",
@@ -207,11 +228,41 @@ test("Live on a phone opens on the ticket list; a ticket shows its graph and thr
   await click(all("button").find((b) => text(b).startsWith("#35 Login redirect"))!);
   assert.ok(div.querySelector('ol[aria-label="LoftFlow"]'), "its graph");
   assert.ok(div.querySelector('ol[aria-label="Rounds"]'), "its thread");
-  assert.ok(Number.parseFloat((div.querySelector('ol[aria-label="LoftFlow"]')!.parentElement as HTMLElement).style.height) > 0);
+  assert.ok(Number.parseFloat((div.querySelector('ol[aria-label="LoftFlow"]')!.parentElement as HTMLElement).style.minHeight) > 0);
   const right = all('ol[aria-label="LoftFlow"] [role="group"]').map((n) => Number.parseFloat((n as HTMLElement).style.left) + Number.parseFloat((n as HTMLElement).style.width));
   assert.ok(Math.max(...right) <= 320, "every node inside 320");
+  // The graph is above the thread, off screen: a tapped line scrolls its lit node into view.
+  const shown: Element[] = [];
+  (dom.window.HTMLElement.prototype as any).scrollIntoView = function (this: Element) { shown.push(this); };
+  await click(all("button").find((b) => text(b).startsWith("✗QA"))!);
+  assert.equal(shown.at(-1)?.getAttribute("aria-label")?.startsWith("QA"), true, "QA's node, lit");
+  assert.ok(shown.at(-1)!.hasAttribute("data-lit"));
+  delete (dom.window.HTMLElement.prototype as any).scrollIntoView;
   await click(button("All tickets"));
   assert.equal(div.querySelector('ol[aria-label="LoftFlow"]'), null);
+  } finally {
+    await unmount();
+  }
+});
+
+test("a ticket that waits for you: warn in the list, its thread and the graph say it went to you; the CI's line names it once", async () => {
+  (width = 1000), (md = true), (xl = true);
+  const T49 = { ...T35, number: 49, title: "Too many rounds here", state: "needs_human", step: null, rounds: 2, log: [...T35.log, { at: ago(1), by: "qa", what: "changes", note: "Still loops." }] };
+  work = { deliveries: [DELIVERY({ tickets: [T49, DELIVERY().tickets![2]], steps: [] })], outside: [], idle: [] };
+  const { div, unmount } = await render();
+  try {
+  await click(button("Live"));
+  const word = all("section[aria-label='Moving now'] li span").find((s) => text(s) === "Waits for you")!;
+  assert.ok(word.className.includes("text-warn"), "warn, not accent");
+  assert.equal(div.querySelector("section[aria-label='Moving now'] .bg-accent"), null, "no moving dot");
+  await click(button("#49 Too many rounds here"));
+  const rounds = [...div.querySelector('ol[aria-label="Rounds"]')!.children].map(text);
+  assert.equal(rounds.at(-1), "!Too many rounds. Waits for you.");
+  assert.ok(!rounds.at(-1)!.startsWith("Round"));
+  assert.match(text(div), /Too many rounds\. Waits for you\.Tap a line/);
+  assert.doesNotMatch(text(div), /Every check ran again/);
+  await click(button("#38 Export CSV"));
+  assert.deepEqual([...div.querySelector('ol[aria-label="Rounds"]')!.children].map(text).slice(-2), ["✓CIPassed6m", "✓Passed every check"]);
   } finally {
     await unmount();
   }

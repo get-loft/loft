@@ -20,7 +20,7 @@ import { ErrorLine } from "./Callout";
 import { clearToast, toast } from "./FloatingBar";
 import { menuShift } from "../lib/tipPosition";
 import { ArrowLeft, ChevronDown, X } from "lucide-react";
-import { chipsByRole, eventWords, nodeStates, type NodeState, type Tone } from "../lib/loftflowLive";
+import { chipsByRole, eventWords, nodeStates, sentToYou, type NodeState, type Tone } from "../lib/loftflowLive";
 import { LivePane, roleOfAgent, tookText, useFlowLive } from "./LoftFlowLive";
 import { ElasticPill } from "./ElasticPill";
 import { RunTimer } from "./RunTimer";
@@ -51,6 +51,8 @@ const DOES: Record<string, string> = {
 };
 const FAILS = "Back to the Dev. Then every check runs again.";
 const SENT = "on this ticket. Every check ran again.";
+// A ticket whose last round went to the user.
+const TO_YOU = <><span className="font-medium text-warn">Too many rounds.</span> Waits for you.</>;
 const DONE = { approve: "LoftFlow updated", reject: "Proposal rejected" };
 
 /** What's tapped: a role's node (`role`) or a check frame's caption (`role` null), by its step's kind and, for a check
@@ -282,6 +284,7 @@ export function LoftFlowCard({ project }: { project: string }) {
   return (
     <SettingsCard
       wide
+      stackAction
       title="LoftFlow"
       description={`How every ticket travels on this project.${p || live ? "" : " Tap anything to change it."}`}
       action={view && (
@@ -376,11 +379,11 @@ export function LoftFlowCard({ project }: { project: string }) {
 }
 
 /** The fail loop's words under the canvas, when the canvas is too narrow for them beside it. */
-function Legend({ loops = 0 }: { loops?: number }) {
+function Legend({ loops = 0, toYou = false }: { loops?: number; toYou?: boolean }) {
   return (
     <p className="flex items-center gap-2 text-[12px] text-fg-2">
       <span aria-hidden className="w-[18px] shrink-0 border-t-2 border-dashed border-bad" />
-      <span>{loops ? <><span className="text-bad">Sent back {loops}×</span> {SENT}</> : <><span className="text-bad">Didn't pass?</span> {FAILS}</>}</span>
+      <span>{toYou ? TO_YOU : loops ? <><span className="text-bad">Sent back {loops}×</span> {SENT}</> : <><span className="text-bad">Didn't pass?</span> {FAILS}</>}</span>
     </p>
   );
 }
@@ -407,9 +410,21 @@ function Live({ project, steps, role, xl, phone }: { project: string; steps: Flo
     return { state: states?.get(r), lit: lit === r };
   };
   const loops = sel ? sel.log.slice(0, (at ?? sel.log.length - 1) + 1).filter((e) => e.what === "changes").length : 0;
+  const toYou = !!sel && sentToYou(sel) && (at === null || at === sel.log.length - 1);
+  // On a phone the graph sits above the thread, off screen: a tapped line brings its node (or the graph) into view.
+  const box = useRef<HTMLDivElement>(null);
+  const show = (a: number | null) => {
+    setAt(a);
+    if (!phone) return;
+    requestAnimationFrame(() => {
+      const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const lit = box.current?.querySelector("[data-lit]");
+      (lit ?? box.current)?.scrollIntoView?.({ behavior: smooth ? "smooth" : "auto", block: lit ? "center" : "start" });
+    });
+  };
   const laid = canvas.width ? layout(graphRows(steps), canvas.width) : null;
   const graph = !phone || !!sel;
-  const pane = <LivePane tickets={tickets} err={err} onRetry={load} sel={sel} onSel={pick} at={at} onAt={setAt} role={role} phone={phone} />;
+  const pane = <LivePane tickets={tickets} err={err} onRetry={load} sel={sel} onSel={pick} at={at} onAt={show} role={role} phone={phone} />;
   return (
     <>
       {phone && sel && (
@@ -419,14 +434,15 @@ function Live({ project, steps, role, xl, phone }: { project: string; steps: Flo
         </button>
       )}
       {graph && (
-        <div className="border-line max-sm:-mx-5 max-sm:border-y sm:rounded-xl sm:border xl:grid xl:grid-cols-[minmax(0,1fr)_320px]">
-          <div ref={canvas.ref} className="relative bg-ink-900 bg-[radial-gradient(rgba(255,255,255,.08)_1px,transparent_1.3px)] bg-[length:22px_22px] sm:rounded-xl xl:rounded-r-none" style={{ height: laid?.height ?? 480 }}>
-            {laid && <Graph laid={laid} role={role} steps={steps} picked={null} editable={false} onPick={() => {}} onAdd={() => {}} onAddRole={() => {}} live={live} loops={loops} />}
+        <div ref={box} className="border-line max-sm:-mx-5 max-sm:border-y sm:rounded-xl sm:border xl:grid xl:grid-cols-[minmax(0,1fr)_320px]">
+          {/* At least the graph's height: beside a taller pane the dotted canvas fills the column. */}
+          <div ref={canvas.ref} className="relative bg-ink-900 bg-[radial-gradient(rgba(255,255,255,.08)_1px,transparent_1.3px)] bg-[length:22px_22px] sm:rounded-xl xl:rounded-r-none" style={{ minHeight: laid?.height ?? 480 }}>
+            {laid && <Graph laid={laid} role={role} steps={steps} picked={null} editable={false} onPick={() => {}} onAdd={() => {}} onAddRole={() => {}} live={live} loops={loops} toYou={toYou} />}
           </div>
           {xl && <div className="border-l border-line bg-ink-850 p-[18px] xl:rounded-r-xl">{pane}</div>}
         </div>
       )}
-      {graph && laid && !laid.note && laid.loop.length > 0 && <Legend loops={loops} />}
+      {graph && laid && !laid.note && laid.loop.length > 0 && <Legend loops={loops} toYou={toYou} />}
       {!xl && pane}
     </>
   );
@@ -461,12 +477,14 @@ function Skeleton({ laid }: { laid: Layout }) {
 
 /** The graph over the canvas: the edges and the loop (decoration), and the flow as an ordered list, one item per
  *  step, a frame's roles a list inside it, in reading and Tab order. */
-function Graph({ laid, role, steps, picked, editable, onPick, onAdd, onAddRole, live, loops = 0 }: {
+function Graph({ laid, role, steps, picked, editable, onPick, onAdd, onAddRole, live, loops = 0, toYou = false }: {
   laid: Layout;
   /** In Live, what each node says. */
   live?: (kind: StepKind, role: string) => NodeLive | undefined;
   /** In Live, how many times the picked ticket was sent back: the loop's caption says so. */
   loops?: number;
+  /** In Live, the picked ticket's last round went to the user: the caption says so. */
+  toYou?: boolean;
   role: (r: string) => FlowRole;
   steps: FlowStep[];
   picked: Picked | null;
@@ -529,7 +547,7 @@ function Graph({ laid, role, steps, picked, editable, onPick, onAdd, onAddRole, 
       )}
       {laid.note && (
         <p className="absolute w-40 text-[12.5px] leading-[1.4] text-fg-2" style={{ left: laid.note.x, top: laid.note.y }}>
-          {loops ? <><span className="font-medium text-bad">Sent back {loops}×</span> {SENT}</> : <><span className="font-medium text-bad">Didn't pass?</span> {FAILS}</>}
+          {toYou ? TO_YOU : loops ? <><span className="font-medium text-bad">Sent back {loops}×</span> {SENT}</> : <><span className="font-medium text-bad">Didn't pass?</span> {FAILS}</>}
         </p>
       )}
     </>
@@ -567,7 +585,7 @@ function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick, live }
     ghost ? "border-dashed bg-ink-900" : "bg-ink-800",
     picked ? "border-accent ring-4 ring-accent/15" : mark ? mark.border : tone ? TONE[tone] : "border-line-strong",
     live?.lit && "ring-4 ring-accent/15",
-    (ghost || nobody || node.mark === "removed") && "opacity-55",
+    (ghost || nobody || node.mark === "removed" || tone === "skip") && "opacity-55",
   );
   const body = (
     <>
@@ -602,7 +620,7 @@ function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick, live }
           {body}
         </button>
       ) : (
-        <div role="group" aria-label={label} className={look} style={place(node, origin)}>{body}</div>
+        <div role="group" aria-label={label} data-lit={live?.lit || undefined} className={look} style={place(node, origin)}>{body}</div>
       )}
     </>
   );
@@ -611,13 +629,14 @@ function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick, live }
 /** What a node says in Live: the tickets its agent is on now (every ticket), or what it did on the picked one. `lit`:
  *  the thread's picked line is its. */
 type NodeLive = { chips?: number[]; state?: NodeState; lit?: boolean };
-const TONE: Record<Tone, string> = { run: "border-accent", ok: "border-good", fail: "border-bad" };
+const TONE: Record<Tone, string> = { run: "border-accent", ok: "border-good", fail: "border-bad", skip: "border-line-strong" };
 
 /** A node's live line: "Working · 2m 14s" with its clock, "Passed · 4m", "Asked for changes"; on a narrow node, shorter. */
 function StateLine({ role, state, short }: { role: string; state: NodeState; short: boolean }) {
   if (state.tone === "run") {
     return <span className="text-accent">{!short && "Working · "}<RunTimer startedAt={state.since} /></span>;
   }
+  if (state.tone === "skip") return <span className="text-fg-3">Skipped</span>;
   const words = short ? (state.tone === "fail" ? "Changes" : role === "dev" ? "Built" : "Passed") : eventWords(role, state.what);
   // A changes verdict's words fill the line: no time after them.
   const t = !short && state.tone !== "fail" && tookText(state.took);
