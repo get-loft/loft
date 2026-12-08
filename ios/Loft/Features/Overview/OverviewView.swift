@@ -463,11 +463,10 @@ struct ApprovalCard: View {
                 }
             }
             if !request.isQuestions {
-                // A command is shown whole, whatever the tool: what is approved is what is seen.
+                // What is asked is shown whole, whatever the tool: what is approved is what is seen.
                 // A kill lists what it stops.
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(request.probeCommand ?? request.summary)
-                        .lineLimit(request.showsWholeCommand ? nil : 4)
+                    Text(request.approvalText)
                     if let processes = request.killProcesses {
                         Text(processes).foregroundStyle(.secondary)
                     }
