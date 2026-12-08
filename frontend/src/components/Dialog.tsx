@@ -79,8 +79,10 @@ const SIZE = {
   page: "h-full bg-ink-950 sm:h-auto sm:max-h-full sm:max-w-[960px] sm:rounded-2xl sm:border sm:border-line-strong",
   // A panel on the right, full height.
   drawer: "h-full max-w-[640px] border-l border-line bg-ink-900",
+  // A sheet from the bottom on a phone, a panel on the right from sm.
+  panel: "max-h-[85vh] rounded-t-2xl border-t border-line-strong bg-ink-900 sm:h-full sm:max-h-none sm:max-w-sm sm:rounded-none sm:border-l sm:border-t-0 sm:border-line",
 };
-const PLACE = { drawer: "justify-end", page: "items-center justify-center sm:p-6" };
+const PLACE = { drawer: "justify-end", page: "items-center justify-center sm:p-6", panel: "items-end sm:items-stretch sm:justify-end" };
 
 // Inside a dialog: a dialog opened from it stays in its box, which is how useDialogKeys tells it's on top.
 const Nested = createContext(false);
@@ -96,7 +98,7 @@ export function Dialog({ title, onClose, size = "md", top = false, className, ch
   useDialogKeys(box, onClose);
   const nested = useContext(Nested);
   const dialog = (
-    <div className={cx("fixed inset-0 z-50 flex", size === "drawer" || size === "page" ? PLACE[size] : top ? "items-start justify-center px-4 pt-[12vh]" : "items-center justify-center p-4")}>
+    <div className={cx("fixed inset-0 z-50 flex", size === "drawer" || size === "page" || size === "panel" ? PLACE[size] : top ? "items-start justify-center px-4 pt-[12vh]" : "items-center justify-center p-4")}>
       <div className="absolute inset-0 bg-black/60 backdrop-blur-[2px]" onClick={onClose} />
       <div
         ref={box}
@@ -105,7 +107,7 @@ export function Dialog({ title, onClose, size = "md", top = false, className, ch
         aria-label={title}
         tabIndex={-1}
         {...rest}
-        className={cx("relative w-full animate-rise overflow-y-auto shadow-2xl outline-none", SIZE[size], size !== "drawer" && size !== "page" && (top ? "max-h-[76vh]" : "max-h-[85vh]"), className)}
+        className={cx("relative w-full animate-rise overflow-y-auto shadow-2xl outline-none", SIZE[size], size !== "drawer" && size !== "page" && size !== "panel" && (top ? "max-h-[76vh]" : "max-h-[85vh]"), className)}
       >
         <Nested.Provider value>{children}</Nested.Provider>
       </div>

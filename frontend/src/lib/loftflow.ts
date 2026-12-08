@@ -121,3 +121,46 @@ export type FlowProposal = { id: number; project: string; now: { steps: FlowStep
 
 /** The steps a read-only list shows: those that run (the Design step only when it's on). */
 export const runningSteps = (steps: FlowStep[]) => steps.filter((s) => s.on);
+
+// ---- The agent graph (#1032): the flow drawn top to bottom, one node per role. ----
+
+/** Beside a Lead's proposal: what it does to a node. */
+export type Mark = "new" | "changed" | "removed";
+/** One agent's node: a role of the step at `step` (-1: a step the proposal removes), its label and its mark. */
+export type GraphNode = { step: number; role: string; label?: string; mark?: Mark };
+/** A row of the graph: one step. A check step with several roles is drawn as a frame, "Check · all at once". */
+export type GraphRow = { step: number; kind: StepKind; on: boolean; nodes: GraphNode[] };
+
+export const graphRows = (steps: FlowStep[]): GraphRow[] =>
+  steps.map((s, i) => ({ step: i, kind: s.kind, on: s.on, nodes: s.roles.map((r) => ({ step: i, role: r.role, label: r.label })) }));
+
+/** The proposed flow's rows, each node marked against the flow now: New, Changed (another label) or Removed (kept in
+ *  its row, or in a row of its own when its step goes). Check steps compare in order; the Design step's switch reads
+ *  as its node being New (on) or Removed (off). */
+export function proposalRows(now: FlowStep[], proposed: FlowStep[]): GraphRow[] {
+  const nowChecks = now.filter((s) => s.kind === "check");
+  let k = 0;
+  const gone = (row: GraphRow): GraphRow => ({ ...row, step: -1, nodes: row.nodes.map((n) => ({ ...n, step: -1, mark: "removed" })) });
+  const rows = graphRows(proposed).map((row): GraphRow => {
+    const s = proposed[row.step];
+    const was = s.kind === "check" ? nowChecks[k++] : now.find((x) => x.kind === s.kind);
+    if (s.kind === "design") return !!was?.on === s.on ? row : { ...row, nodes: row.nodes.map((n) => ({ ...n, mark: s.on ? "new" : "removed" })) };
+    if (!was) return { ...row, nodes: row.nodes.map((n) => ({ ...n, mark: "new" })) };
+    const nodes = row.nodes.map((n): GraphNode => {
+      const r = was.roles.find((x) => x.role === n.role);
+      return !r ? { ...n, mark: "new" } : r.label !== n.label ? { ...n, mark: "changed" } : n;
+    });
+    const removed = was.roles.filter((r) => !s.roles.some((x) => x.role === r.role)).map((r): GraphNode => ({ step: row.step, role: r.role, label: r.label, mark: "removed" }));
+    return { ...row, nodes: [...nodes, ...removed] };
+  });
+  // Steps the proposal drops: its extra check steps after the others, a dropped Code Review last.
+  const extra = graphRows(nowChecks.slice(k)).map(gone);
+  const end = rows[rows.length - 1]?.kind === "final_review" ? rows.length - 1 : rows.length;
+  rows.splice(end, 0, ...extra);
+  const review = now.findIndex((s) => s.kind === "final_review");
+  if (review >= 0 && !proposed.some((s) => s.kind === "final_review")) rows.push(gone(graphRows(now)[review]));
+  return rows;
+}
+
+/** A label condition in plain words, as its edge says it: "UI tickets only". */
+export const labelWords = (label: string) => `${label.length <= 3 ? label.toUpperCase() : label[0].toUpperCase() + label.slice(1)} tickets only`;
