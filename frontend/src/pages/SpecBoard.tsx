@@ -9,6 +9,7 @@ import { Origin } from "../components/Origin";
 import { parseFilters, withFilters } from "../lib/issueFilters";
 import { Sticker } from "../components/Sticker";
 import { GithubUser } from "../components/GithubUser";
+import { PriorityChip } from "../components/PriorityControl";
 import { STAGES, arrange, deliveryOf, parseBoard, specOfAgent, stageOf, ticketState, ticketsOf, withBoard, DROPPED, specMeta, type BoardOptions, type BoardType, type BoardTicket, type DeliverySummary, type SortKey, type Stage } from "../lib/specViews";
 import { Badge, Bar, STAGE_TONE, TONE_BG, TONE_TEXT, Who, progressOf, type Ctx } from "./SpecViews";
 
@@ -44,6 +45,7 @@ function TicketCard({ t, dense, agentById, open }: { t: BoardTicket; dense: bool
       <div className="flex items-start gap-1.5">
         <span className="font-mono text-[10.5px] text-fg-3">{t.number ? `#${t.number}` : "·"}</span>
         <span className={cx("min-w-0 flex-1 leading-snug", dense ? "truncate text-[12px]" : "text-[12.5px]", t.state === "closed" && "text-fg-3")}>{t.title}</span>
+        <PriorityChip value={t.priority} />
       </div>
       {(!dense || t.current || !!t.waiting_on?.length || t.waiting_for_ci || !!t.waiting || t.waiting_for_lead || t.state === "needs_human") && (
         <div className="mt-1 flex flex-wrap items-center gap-1">
@@ -88,7 +90,7 @@ function SpecHead({ s, v, children }: { s: Task; v: View; children?: React.React
   const d = deliveryOf(s, v.deliveries), stage = stageOf(s, d), p = progressOf(s, d, v.tasks), m = specMeta(s);
   return (
     <button onClick={() => v.openSpec(s.id)} className="block w-full space-y-1.5 text-left">
-      <div className="flex flex-wrap items-start gap-x-2 gap-y-1"><span className={cx("min-w-[9rem] flex-1 leading-snug", v.o.dense ? "truncate text-[12.5px]" : "text-[13px]")}>{s.title}</span><Badge stage={stage} d={d} /></div>
+      <div className="flex flex-wrap items-start gap-x-2 gap-y-1"><span className={cx("min-w-[9rem] flex-1 leading-snug", v.o.dense ? "truncate text-[12.5px]" : "text-[13px]")}>{s.title}</span><PriorityChip value={s.priority} /><Badge stage={stage} d={d} /></div>
       {p && <Bar {...p} stage={stage} />}
       {!v.o.dense && <Who d={d} agentById={v.agentById} />}
       <div className="flex flex-wrap items-center gap-x-2 font-mono text-[10.5px] text-fg-3">{d?.standalone && <span className="inline-flex items-center gap-1" title="A standalone ticket: no spec"><CircleDot className="size-3" />ticket</span>}<span title={d?.standalone ? "Where this ticket lives" : "Where this spec lives"}>{m.ref}</span>{m.project && <span title="Project">{m.project}</span>}{d?.pr && <span className="inline-flex items-center gap-1"><GitPullRequest className="size-3" />#{d.pr}</span>}{s.owner && <span className="ml-auto text-fg-2"><GithubUser login={s.owner} bare /></span>}</div>

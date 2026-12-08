@@ -169,10 +169,21 @@ function DeliveryRow({ d: from, agentById, now }: { d: LiveDelivery; agentById: 
                   {who ? <Sticker avatar={who.avatar} lead={who.role === "lead"} shared={!!who.shared_by} size={22} /> : <span className="block size-[22px] rounded-full bg-ink-700" />}
                 </Link>
                 <span className="shrink-0 text-fg">{s.agent_name}</span>
-                <span className="min-w-0 truncate">
-                  {s.ticket !== null && <span className="text-fg-3">on </span>}
-                  <span className="text-fg-2">{stepText(s)}</span>
-                </span>
+                {s.ticket !== null ? (
+                  <>
+                    <span className="shrink-0"><span className="text-fg-3">on </span><span className="text-fg-2">#{s.ticket}</span></span>
+                    {/* The title only takes the room left over, so the step shrinks only once the title is down to
+                        "x…"; it never goes narrower than that, and a title as short as that never shrinks. */}
+                    {s.title && (
+                      <span className={cx("-ml-1.5 truncate text-fg-2", s.title.length > 3 ? "min-w-[2.5em] max-w-fit grow basis-0" : "shrink-0")} title={stepText(s)}>
+                        {s.title}
+                      </span>
+                    )}
+                    {s.step && <span className="-ml-1.5 min-w-0 truncate text-fg-2" title={stepText(s)}>· {s.step}</span>}
+                  </>
+                ) : (
+                  <span className="min-w-0 truncate text-fg-2">{stepText(s)}</span>
+                )}
                 <span className="ml-auto shrink-0 pl-2 font-mono text-[11px] text-fg-3 tabular-nums">{relTimeShort(s.since, now)}</span>
               </li>
             );

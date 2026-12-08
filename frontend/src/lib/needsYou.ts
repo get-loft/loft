@@ -30,6 +30,8 @@ export type NeedsYouItem = {
   project: string | null;
   /** PR items only: the pull request it is about. */
   pr?: { number: number; title: string } | null;
+  /** A Lead's LoftFlow proposal only: the flow now and the proposed one. */
+  loftflow?: import("./loftflow.ts").FlowProposal | null;
   /** Permission items for a shell command: the exact command, and apart from it the agent's description (Bash only). */
   command?: string | null;
   description?: string | null;
@@ -221,6 +223,12 @@ export function shortTitle(title: string, project: string | null): { text: strin
 /** Whether a `needs_you` event's ids differ from the items shown, so the page reloads. */
 export function idsChanged(shown: string[], ids: string[]): boolean {
   return shown.length !== ids.length || shown.some((id, n) => id !== ids[n]);
+}
+
+/** Whether the page reloads on a `needs_you` event: its ids differ, or a LoftFlow proposal shows, which changes in place
+ *  (its Now, out of date) with the same id. */
+export function reloadsOn(shown: string[], ids: string[]): boolean {
+  return shown.some((id) => id.startsWith("loftflow:")) || idsChanged(shown, ids);
 }
 
 /** Where closing Needs you leads: back to the page it was opened from, or home when this tab started on it (opened

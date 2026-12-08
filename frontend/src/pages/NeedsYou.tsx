@@ -9,8 +9,9 @@ import { isTyping } from "../lib/shortcuts";
 import { ActionButton } from "../components/ActionButton";
 import { ErrorLine } from "../components/Callout";
 import { ConfirmDialog } from "../components/Dialog";
+import { LoftFlowProposal } from "../components/LoftFlowProposal";
 import { errorText, useAction } from "../lib/useAction";
-import { answerBody, beingLookedAt, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, idsChanged, itemView, kindTag, shortTitle, unseenIds, urgencyOf, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
+import { answerBody, beingLookedAt, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, reloadsOn, kindTag, shortTitle, unseenIds, urgencyOf, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
 
 const TONE = { bad: "bg-bad", warn: "bg-warn", accent: "bg-accent", muted: "bg-fg-3/40" } as const;
 const TAG = { bad: "border-bad/40 text-bad", warn: "border-warn/40 text-warn", info: "border-info/40 text-info", good: "border-good/40 text-good" } as const;
@@ -224,7 +225,7 @@ export default function NeedsYouPage() {
   useServerEvents(
     useCallback(
       (e: ServerEvent) => {
-        if (e.type === "resync" || (e.type === "needs_you" && idsChanged(shown.current, e.ids))) load();
+        if (e.type === "resync" || (e.type === "needs_you" && reloadsOn(shown.current, e.ids))) load();
       },
       [load],
     ),
@@ -279,9 +280,9 @@ export default function NeedsYouPage() {
         )}
         {list && list.items.length > 0 && (
           <ul className="flex flex-col gap-2.5">
-            {list.items.map((i) => (
-              <ItemCard key={i.id} item={i} fresh={fresh.has(i.id)} onDone={load} />
-            ))}
+            {list.items.map((i) =>
+              i.type === "loftflow" && i.loftflow ? <LoftFlowProposal key={i.id} item={i} onDone={load} /> : <ItemCard key={i.id} item={i} fresh={fresh.has(i.id)} onDone={load} />,
+            )}
           </ul>
         )}
       </div>

@@ -11,7 +11,7 @@ export type DeliverySummary = Omit<IssueDelivery, "tickets" | "spec"> & {
   local: boolean;
   /** A standalone ticket's Delivery. An older server sends none of those. */
   standalone?: boolean;
-  tickets: { number: number; id?: string; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; verdicts?: Record<string, string> }[];
+  tickets: { number: number; id?: string; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; verdicts?: Record<string, string>; step?: string | null }[];
 };
 
 export type Stage = "planned" | "delivery" | "ready" | "shipped" | "dropped";
@@ -78,16 +78,27 @@ export function panelBadge(stage: Stage, d: Parameters<typeof deliveryStateLine>
 /** A ticket built elsewhere, under its row on the spec panel: why it was skipped, sentence-cased. */
 export const elsewhereNote = (skipped: string) => `${skipped.charAt(0).toUpperCase()}${skipped.slice(1)}: it counts as done when it closes.`;
 
-/** The Delivery's "Needs you" (warn: the user acts) and "Waiting for the Lead" (muted: the Lead acts) lines; none when nobody waits. */
-export function deliveryWaits(d: { waiting_on_you?: number[]; waiting_for_lead?: number[] } | null): { text: string; tone: "warn" | "muted" }[] {
+/** The Delivery's "Needs you" (warn: the user acts), "Waiting for the Lead" (muted: the Lead acts) and "Waiting for the design" (muted: UI tickets wait for the
+ *  mockup approved in the UI grill) lines; none when nobody waits. */
+export function deliveryWaits(d: { waiting_on_you?: number[]; waiting_for_lead?: number[]; tickets?: { number: number; step?: string | null }[] } | null): { text: string; tone: "warn" | "muted" }[] {
   const list = (ns: number[]) => ns.map((n) => `#${n}`).join(", ");
+  const design = d?.tickets?.filter((t) => t.step === "Design").map((t) => t.number) ?? [];
   const you = d?.waiting_on_you?.length ? [{ text: `${NEEDS_YOU_LABEL}: ${list(d.waiting_on_you)}`, tone: "warn" as const }] : [];
   const lead = d?.waiting_for_lead?.length ? [{ text: `Waiting for the Lead: ${list(d.waiting_for_lead)}`, tone: "muted" as const }] : [];
-  return [...you, ...lead];
+  const ui = design.length ? [{ text: `Waiting for the design: ${list(design)}`, tone: "muted" as const }] : [];
+  return [...you, ...lead, ...ui];
 }
 
-/** A ticket's state in a few words and a tone: the one wording and colour for the board, the spec panel and the Delivery card. An open one waiting on tickets outside its spec says which (`owner/repo#n`); one in review whose reviewers all passed is waiting for CI. */
-export function ticketState(t: { state: string; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean }): { text: string; tone: "good" | "accent" | "warn" | "muted" } {
+/** A ticket's state in a few words and a tone: the one wording and colour for the board, the spec panel and the Delivery card. An open one waiting on tickets outside its spec says which (`owner/repo#n`); one in review whose reviewers all passed is waiting for CI.
+ *  In a LoftFlow step it names the step first, then the state only when that adds something: "Build", "Build · fixing", "QA + Security · waiting for CI", "Design · waiting for your mockup approval". */
+export function ticketState(t: { state: string; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean; step?: string | null }): { text: string; tone: "good" | "accent" | "warn" | "muted" } {
+  const l = stateOnly(t);
+  if (!t.step || t.state === "closed" || t.state === "needs_human") return l;
+  if (t.step === "Design") return { text: "Design · waiting for your mockup approval", tone: "muted" };
+  return { text: l.text === "building" || l.text === "in review" ? t.step : `${t.step} · ${l.text}`, tone: l.tone };
+}
+
+function stateOnly(t: Parameters<typeof ticketState>[0]): ReturnType<typeof ticketState> {
   const { state, waiting_on: waitingOn = [], waiting_for_ci: waitingForCi = false } = t;
   // A ticket its Dev reported waiting says so (what on is in its tooltip).
   if (t.waiting && state !== "closed") return { text: "waiting", tone: "muted" };
@@ -108,18 +119,18 @@ export function ticketState(t: { state: string; waiting?: string | null; waiting
 
 /* ---------- the board's tickets ---------- */
 
-export type BoardTicket = { key: string; number: number | null; title: string; state: string; skipped?: string; taskId: string | null; verdicts: Record<string, string>; current: boolean; agentId: string | null; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean };
+export type BoardTicket = { key: string; number: number | null; title: string; state: string; skipped?: string; taskId: string | null; verdicts: Record<string, string>; current: boolean; agentId: string | null; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean; priority?: Task["priority"]; step?: string | null };
 
 /** A spec's tickets: its Delivery's when it has them, else its sub-issues in Loft. Each knows its own issue, to open it. */
 export function ticketsOf(spec: Task, d: DeliverySummary | null, tasks: Task[]): BoardTicket[] {
   if (d?.tickets.length)
     return d.tickets.map((t) => {
       const own = t.id ? tasks.find((x) => x.id === t.id) : tasks.find((x) => !!spec.github && x.github?.repo === spec.github.repo && x.github.number === t.number);
-      return { key: `${t.number}`, number: own?.github?.number ?? t.number, title: t.title, state: t.state, skipped: t.skipped, taskId: own?.id ?? null, verdicts: t.verdicts ?? {}, current: !!t.agent_id, agentId: t.agent_id ?? null, waiting: t.waiting, waiting_on: t.waiting_on, waiting_for_ci: !!t.waiting_for_ci, waiting_for_lead: !!d.waiting_for_lead?.includes(t.number) };
+      return { key: `${t.number}`, number: own?.github?.number ?? t.number, title: t.title, state: t.state, skipped: t.skipped, taskId: own?.id ?? null, verdicts: t.verdicts ?? {}, current: !!t.agent_id, agentId: t.agent_id ?? null, waiting: t.waiting, waiting_on: t.waiting_on, waiting_for_ci: !!t.waiting_for_ci, waiting_for_lead: !!d.waiting_for_lead?.includes(t.number), priority: own?.priority, step: t.step };
     });
   return tasks
     .filter((x) => x.parent_id === spec.id && x.status !== "cancelled")
-    .map((x) => ({ key: x.id, number: x.github?.number ?? null, title: x.title, state: x.status === "done" ? "closed" : x.status === "in_progress" ? "started" : ["blocked", "failed", "waiting_approval"].includes(x.status) ? "needs_human" : "open", taskId: x.id, verdicts: {}, current: false, agentId: null }));
+    .map((x) => ({ key: x.id, number: x.github?.number ?? null, title: x.title, state: x.status === "done" ? "closed" : x.status === "in_progress" ? "started" : ["blocked", "failed", "waiting_approval"].includes(x.status) ? "needs_human" : "open", taskId: x.id, verdicts: {}, current: false, agentId: null, priority: x.priority }));
 }
 
 /* ---------- the board's options, kept in the URL ---------- */
