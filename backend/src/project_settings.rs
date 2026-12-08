@@ -822,7 +822,7 @@ pub async fn lead_change(state: &AppState, me: &Agent, args: &Value) -> Result<S
     }
     let project = project_arg(me, args)?;
     let key = args["key"].as_str().map(str::trim).filter(|k| !k.is_empty()).ok_or("key is required, like `ci_mode`")?;
-    // They shape the project's LoftFlow, which decides the checks a change gets before it merges (ADR 0008).
+    // They shape the project's LoftFlow, which decides the checks a change gets before it merges (ADR 0009).
     if key == TICKET_REVIEWERS {
         return Err(format!("Only the user changes who reviews {project}'s tickets, in its LoftFlow on {project}'s Project settings page: ask them."));
     }

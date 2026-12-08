@@ -358,11 +358,11 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         });
     }
 
-    // A Lead's proposed LoftFlow: it changes nothing until you approve it (ADR 0008).
+    // A Lead's proposed LoftFlow: it changes nothing until you approve it (ADR 0009).
     for p in state.db.loftflow_proposals().map_err(e)? {
         let who = who_name(&p.agent_id);
         // What's approved is the step list, which only the web card draws: a client that shows just the title and reason
-        // gets a link there, never an Approve (ADR 0008). The card posts to /api/projects/loftflow/proposals/{id}.
+        // gets a link there, never an Approve (ADR 0009). The card posts to /api/projects/loftflow/proposals/{id}.
         let review = crate::tailnet::web_url(state.cfg.port).map_or_else(|| "/needs-you".to_string(), |web| format!("{web}/needs-you"));
         items.push(Item {
             id: format!("loftflow:{}", p.id),
