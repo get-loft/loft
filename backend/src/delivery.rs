@@ -1024,7 +1024,7 @@ pub(crate) fn has_label(i: &Value, name: &str) -> bool {
 /// The sub-issues of spec #`spec` on `repo` as GitHub lists them, issues only (a PR or a row with no number is left
 /// out). Err says it couldn't read them.
 async fn spec_subs(state: &AppState, repo: &str, spec: i64) -> Result<Vec<Value>, String> {
-    let subs = crate::github::get(state, &format!("/repos/{repo}/issues/{spec}/sub_issues?per_page=100")).await.map_err(|e| format!("Couldn't read spec #{spec} on {repo}: {e}"))?;
+    let subs = crate::github::get(state, &format!("/repos/{repo}/issues/{spec}/sub_issues?per_page=100")).await.map_err(|e| format!("Couldn't read spec #{spec}'s tickets on {repo}: {e}"))?;
     Ok(subs.as_array().into_iter().flatten().filter(|x| x.get("pull_request").is_none() && x["number"].is_i64()).cloned().collect())
 }
 
