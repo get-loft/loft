@@ -71,7 +71,11 @@ export const setLabel = (steps: FlowStep[], i: number, role: string, label: stri
 /** The roles a step can still take: the check roles not in it yet. */
 export const missingRoles = (step: FlowStep | null) => CHECK_ROLES.filter((r) => !step?.roles.some((x) => x.role === r));
 
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+/** A flow as JSON with each object's keys sorted: the server sends them in another order than the app writes them. */
+const canon = (v: unknown) =>
+  JSON.stringify(v, (_, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x));
+/** Whether two flows (or steps) are the same, whatever order their keys come in. */
+export const same = (a: unknown, b: unknown) => canon(a) === canon(b);
 
 /** What one change did, as "added Designer to Check": the editor saves one change at a time. */
 export function describeChange(before: FlowStep[], after: FlowStep[], roleName: (role: string) => string = (r) => r): string {
@@ -92,7 +96,7 @@ export function describeChange(before: FlowStep[], after: FlowStep[], roleName: 
     return `removed the check step with ${list(b[i])}`;
   }
   if (a.length === b.length) {
-    const sorted = (f: FlowStep[]) => f.map((s) => JSON.stringify(s)).sort();
+    const sorted = (f: FlowStep[]) => f.map(canon).sort();
     if (same(sorted(a), sorted(b)) && !same(a, b)) return "reordered the check steps";
     const i = a.findIndex((_, j) => differs(j));
     if (i >= 0) {

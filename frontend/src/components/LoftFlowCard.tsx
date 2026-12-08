@@ -6,7 +6,7 @@ import { fmtDateTime, relTime } from "../lib/time";
 import { useWidth } from "../hooks/useWidth";
 import {
   addCheckStep, addFinalReview, addRole, asksFirst, changeLine, describeChange, graphRows, labelWords, missingRoles, moveStep, proposalRows, removeRole,
-  removeStep, setDesign, setLabel, templateOf,
+  removeStep, same, setDesign, setLabel, templateOf,
   type FlowRole, type FlowStep, type LoftFlowView, type Mark, type StepKind, type Template,
 } from "../lib/loftflow";
 import { layout, type Box, type LaidNode, type LaidRow, type Layout } from "../lib/flowLayout";
@@ -161,7 +161,7 @@ export function LoftFlowCard({ project }: { project: string }) {
 
   /** Shows `next` and saves it, after the save running if there is one; a failure or Undo puts back `prev`. */
   const save = (next: FlowStep[], prev = shown.current, say?: string) => {
-    if (JSON.stringify(next) === JSON.stringify(prev)) return;
+    if (same(next, prev)) return;
     // An Undo still showing would put back the flow from before this edit too, so it goes.
     clearToast();
     setSteps(next);

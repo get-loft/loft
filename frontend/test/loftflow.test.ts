@@ -602,6 +602,34 @@ test("over a flow the user changed, a template asks first; Cancel keeps the flow
   await unmount();
 });
 
+test("the server's key order still finds the template: it's marked, the button names it, and another one doesn't ask", async () => {
+  noProposal();
+  width = 880;
+  // serde_json sends each object's keys sorted: {kind, on, roles} and {label, role}, not the templates' order.
+  const sorted = (v: unknown): any =>
+    Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, x]) => [k, sorted(x)])) : v;
+  let shown = sorted(view(DEFAULT));
+  assert.deepEqual(Object.keys(shown.flow.steps[0]), ["kind", "on", "roles"], "the stub sends the server's order");
+  api.loftflow = async () => shown;
+  const saved: FlowStep[][] = [];
+  api.setLoftflow = async (_: string, s: FlowStep[]) => (saved.push(s), (shown = sorted(view(s, [{ at: "2026-12-08T10:00:00Z", by: "user", before: { steps: DEFAULT }, after: { steps: s } }]))));
+  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+  await act(async () => {});
+  assert.equal(cards(div)[1].getAttribute("aria-pressed"), "true", "the default flow is Careful");
+  assert.ok(button("Careful"), "and the button says so");
+  await click(cards(div)[0]);
+  await act(async () => {});
+  assert.equal(saved.length, 1);
+  assert.ok(button("Quick"), "after the save, the button names Quick");
+  await click(button("Quick"));
+  assert.equal(cards(div)[0].getAttribute("aria-pressed"), "true", "and Quick is marked");
+  await click(cards(div)[2]);
+  await act(async () => {});
+  assert.equal(sheet(), null, "a template's own flow doesn't ask");
+  assert.equal(saved.length, 2);
+  await unmount();
+});
+
 test("a description reaches the Lead: the graph says it's drafting, then shows the draft marked, and Approve saves it", async () => {
   width = 880;
   let waiting: any[] = [];
