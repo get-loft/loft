@@ -59,7 +59,7 @@ public enum ChatReplies {
             let line = lines[i]
             i -= 1
             // A nested item or an item's second line belongs to the item above it.
-            if line.trimmingCharacters(in: .whitespaces).isEmpty || line.prefix(2).filter(\.isWhitespace).count == 2 { continue }
+            if line.trimmingCharacters(in: .whitespaces).isEmpty || line.hasPrefix("\t") || line.prefix(2).filter(\.isWhitespace).count == 2 { continue }
             guard let item = listItem(line) else { break }
             let clean = item.replacingOccurrences(of: #"\*\*|__|`"#, with: "", options: .regularExpression)
                 .replacingOccurrences(of: #"\s+or$"#, with: "", options: [.regularExpression, .caseInsensitive])

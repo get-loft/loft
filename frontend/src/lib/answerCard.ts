@@ -44,7 +44,7 @@ export function listedOptions(text: string): string[] {
     const line = lines[i];
     if (!line.trim()) continue;
     // A nested item or an item's second line belongs to the item above it.
-    if (/^\s{2,}/.test(line)) continue;
+    if (/^(\t|\s{2,})/.test(line)) continue;
     const m = LIST_ITEM.exec(line.trim());
     if (!m) break;
     items.unshift(m[1].replace(/\*\*|__|`/g, "").replace(/\s+or$/i, "").replace(/[\s,;.]+$/, "").trim());

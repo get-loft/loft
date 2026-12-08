@@ -49,6 +49,7 @@ test("the numbered or bulleted list right before the question gives the options"
   assert.deepEqual(listedOptions("1) Ship it or\n\n2) Hold it\n\nShip or hold?"), ["Ship it", "Hold it"], "loose list, trailing 'or' dropped");
   assert.deepEqual(listedOptions("- A\n- B\n\nThat's all.\n\nShip or hold?"), [], "a paragraph between the list and the question");
   assert.deepEqual(listedOptions("Ship or hold?"), []);
+  assert.deepEqual(listedOptions("- Rebase on main\n\t- squashed into one commit\n- Merge main in\n\nWhich one?"), ["Rebase on main", "Merge main in"], "a tab nests an item");
 });
 
 const m = (id: number, role: string, content: string, kind = "text") => ({ id, role, kind, content });

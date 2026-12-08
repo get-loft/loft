@@ -50,6 +50,7 @@ final class ChatRepliesTests: XCTestCase {
         XCTAssertEqual(ChatReplies.listedReplies("I changed:\n- store.rs\n- db.rs\n\nHow should I proceed?"), [])
         XCTAssertEqual(ChatReplies.listedReplies("- Rebase\n- Merge\n\nQual preferes?"), ["Rebase", "Merge"])
         XCTAssertEqual(ChatReplies.listedReplies("- Rebase\n \t- squashed\n- Merge\n\nWhich one?"), ["Rebase", "Merge"], "two whitespace characters of any kind nest an item, as on the web")
+        XCTAssertEqual(ChatReplies.listedReplies("- Rebase on main\n\t- squashed into one commit\n- Merge main in\n\nWhich one?"), ["Rebase on main", "Merge main in"], "a tab nests an item")
         XCTAssertTrue(ChatReplies.picksOne("Do you prefer the first?"))
         XCTAssertFalse(ChatReplies.picksOne("Which is fine. What now?"))
     }
