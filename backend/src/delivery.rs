@@ -2279,12 +2279,15 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let t = d.ticket(n).expect("of_ticket found it");
     let name = tag(&d, t);
     if t.state != "started" {
+        // In the final fixes, the number to submit them with.
+        let with = if d.local { format!("\"{}\"", d.spec_id) } else { format!("#{}", d.pr.unwrap_or_default()) };
         let why = match t.state.as_str() {
-            "review" => "it's already submitted and waiting for its reviewers",
-            "changes" => "it has changes waiting, and Loft sends them to you once you submit the ticket you're building",
-            "closed" | "closing" => "it has passed review already",
-            "needs_human" => "it's waiting for the user after too many changes rounds",
-            _ => "it isn't the ticket being built",
+            "review" => "it's already submitted and waiting for its reviewers".into(),
+            "changes" => "it has changes waiting, and Loft sends them to you once you submit the ticket you're building".into(),
+            "closed" | "closing" if d.step_state() == "final_fixes" => format!("it has passed review already, and it's in the final review: submit the fixes with {with}"),
+            "closed" | "closing" => "it has passed review already".into(),
+            "needs_human" => "it's waiting for the user after too many changes rounds".into(),
+            _ => "it isn't the ticket being built".into(),
         };
         return Err(format!("{name} can't be submitted: {why}."));
     }
@@ -5160,7 +5163,8 @@ pub async fn reopen_route(State(state): State<AppState>, Json(w): Json<Which>) -
 }
 
 /// The Delivery whose spec PR (or spec) is #n on `slug`, or in a plan kept in Loft whose spec is the Loft
-/// issue named, with the repo's publish lock held. The name to use in replies.
+/// issue named, with the repo's publish lock held. The name to use in replies. A standalone ticket's own number
+/// counts in its final fixes, as its PR's does: the Dev knows it by that number.
 async fn final_of(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result<(String, String, Option<Delivery>, tokio::sync::OwnedMutexGuard<()>), String> {
     let n = match number_of(&args["number"]).ok_or("number is required")? {
         TicketNumber::GitHub(n) => n,
@@ -5173,7 +5177,8 @@ async fn final_of(state: &AppState, me: &crate::db::Agent, args: &Value) -> Resu
     };
     let slug = crate::planning::github_home(state, me).await?;
     let held = state.publish_locks.of(&slug).lock_owned().await;
-    let d = state.db.deliveries(&slug, false).map_err(|e| e.to_string())?.into_iter().find(|d| d.pr == Some(n) || d.spec == n).filter(|d| d.tickets.iter().all(|t| t.number != n) || d.pr == Some(n));
+    let d = state.db.deliveries(&slug, false).map_err(|e| e.to_string())?.into_iter().find(|d| d.pr == Some(n) || d.spec == n)
+        .filter(|d| d.tickets.iter().all(|t| t.number != n) || d.pr == Some(n) || (d.standalone && d.step_state() == "final_fixes"));
     Ok((slug, format!("#{n}"), d, held))
 }
 

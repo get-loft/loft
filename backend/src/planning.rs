@@ -8557,6 +8557,46 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_standalone_tickets_final_fixes_can_be_submitted_with_the_tickets_own_number() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/solo-fix";
+        let (a, m, team) = standalone(&st, &fake, "solo-fix", &["dev", "code_reviewer"]).await;
+        let (dev, cr) = (&team[0], &team[1]);
+        press(&st, &a, &m).await.unwrap();
+        ci_on(&fake, slug, "ticket/41-store", json!([]));
+        tool(&st, dev, "submit_ticket", submit_41()).await.unwrap();
+        assert_eq!(st.db.get_delivery(slug, 41).unwrap().unwrap().state, "final_review");
+        tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "store.rs:12 drops the error." })).await.unwrap();
+        // The Dev's fixes run ends without its submit, then it submits them with the ticket's number, as it knows it.
+        run_starts(&st, dev);
+        crate::delivery::run_ended(&st, &dev.id, false).await;
+        let d = st.db.get_delivery(slug, 41).unwrap().unwrap();
+        assert_eq!((d.state.as_str(), d.resume_to.as_str()), ("stalled", "final_fixes"));
+        let before = woken(&st, cr).len();
+        let out = tool(&st, dev, "submit_ticket", json!({ "number": 41, "commits": ["feed1234"] })).await.unwrap();
+        assert!(out.starts_with("Submitted the fixes for PR #500: "), "{out}");
+        assert_eq!(st.db.get_delivery(slug, 41).unwrap().unwrap().state, "final_review");
+        assert_eq!(woken(&st, cr).len(), before + 1, "the Code reviewer looks again");
+    }
+
+    #[tokio::test]
+    async fn a_passed_ticket_submitted_in_the_specs_final_fixes_is_told_the_pr_number() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/spec-fix";
+        let (dev, team) = building_both(&st, &fake, "spec-fix", &["code_reviewer"]).await;
+        let cr = &team[0];
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "store.rs:12 drops the error." })).await.unwrap();
+        assert_eq!(delivery(&st, slug).state, "final_fixes");
+        let err = tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["feed1234"] })).await.unwrap_err();
+        assert!(err.ends_with("can't be submitted: it has passed review already, and it's in the final review: submit the fixes with #500."), "{err}");
+        assert_eq!(delivery(&st, slug).state, "final_fixes");
+    }
+
+    #[tokio::test]
     async fn a_plan_kept_in_loft_stalls_the_same_way() {
         let st = state();
         let project = "st-local";
