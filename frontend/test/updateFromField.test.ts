@@ -68,6 +68,18 @@ test("a failed build's error keeps its lines", () => {
   assert.match(why.className, /\bwhitespace-pre-wrap\b/);
 });
 
+test("while an update builds, Settings names its step and how long it has been on it; a failed step names itself (#1043)", () => {
+  const since = new Date(Date.now() - 125_000).toISOString();
+  const render = mount({ value: "", status: { ...status("develop"), phase: "updating", latest: "def5678", step: "Pulling develop", step_since: since } });
+  const step = document.querySelector("[data-step]") as HTMLElement;
+  assert.match(step.textContent!, /^Pulling develop · 2m 5s$/);
+  assert.equal(step.querySelector("[aria-hidden=true]")!.textContent, " · 2m 5s", "the ticking time is hidden from the live region");
+  const error = "Building web failed: `pnpm run build` failed: error TS2304";
+  render({ value: "", status: { ...status("develop"), phase: "error", error } });
+  assert.equal(document.querySelector("[data-step]"), null);
+  assert.equal(document.querySelector("[data-why]")!.textContent, error);
+});
+
 test("an update waiting for a click shows its commit's subject and 'Update to <sha>' beside Update from (#1038)", async () => {
   const { api } = await vite.ssrLoadModule("/src/lib/api.ts");
   const sent: string[] = [];

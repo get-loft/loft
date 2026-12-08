@@ -26,6 +26,11 @@ export function updateView(s: UpdateStatus): { dot: string; label: string; title
   return v ? { dot: v[0], label: v[1], title: v[2] } : null;
 }
 
+/** While it updates, the step it is on and since when, shown like a held restart (a run indicator); null otherwise. */
+export function updateStep(s: UpdateStatus): { text: string; log: null; since: string } | null {
+  return s.phase === "updating" && s.step ? { text: s.step, log: null, since: s.step_since ?? "" } : null;
+}
+
 /** With Update from empty (the draft `value`), the branch Loft follows when it asks (the server says: it isn't
  * origin's default branch): Loft stays on it, and each new commit there waits for the Update click. */
 export function staysOn(value: string, s: Pick<UpdateStatus, "branch" | "asks" | "default_branch"> | null): string | null {

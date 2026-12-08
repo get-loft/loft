@@ -195,6 +195,25 @@ test("while a restart sweeps, the navbar says so with the run indicator and link
   unmount();
 });
 
+test("while an update builds, the navbar names its step with the run indicator and its time, not just 'updating' (#1043)", async () => {
+  const since = new Date(Date.now() - 185_000).toISOString();
+  api.update = async () => ({ phase: "updating", current: "abc", latest: "def5678", branch: "develop", running_agents: 0, error: null, why: null, step: "Building backend", step_since: since });
+  const { UpdateStatus } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
+  const { div, unmount } = await render(h(UpdateStatus, { live: true }));
+  await flush();
+  assert.equal(div.querySelector("[role=status]")!.textContent, "Building backend");
+  assert.match(div.textContent!, /3m 5s/);
+  assert.ok(div.querySelector(".motion-safe\\:animate-star"), "the run indicator's star turns");
+  assert.doesNotMatch(div.textContent!, /updating…/);
+  unmount();
+  // An older server sends no step: the label as before.
+  api.update = async () => ({ phase: "updating", current: "abc", latest: "def5678", running_agents: 0, error: null, why: null });
+  const old = await render(h(UpdateStatus, { live: true }));
+  await flush();
+  assert.match(old.div.querySelector("[data-update-label]")!.textContent!, /^updating…$/);
+  old.unmount();
+});
+
 test("in a tight navbar the branch, then the label, is left out whole, never cut, and the button stays whole (#1052)", async () => {
   api.update = async () => ({ phase: "available", current: "abc", latest: "def5678", latest_sha: "def5678a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e", running_agents: 0, error: null, why: null, branch: "develop" });
   const { UpdateStatus } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");

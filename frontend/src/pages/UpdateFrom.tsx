@@ -5,8 +5,9 @@ import { useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
 import { Callout } from "../components/Callout";
 import { UpdateToButton } from "../components/UpdateStatus";
+import { RunTimer } from "../components/RunTimer";
 import { SettingsField } from "../components/SettingsField";
-import { SWITCH_WARNING, UPDATE_BRANCHES, runningOn, staysOn, switches, updateView } from "../lib/updateFrom";
+import { SWITCH_WARNING, UPDATE_BRANCHES, runningOn, staysOn, switches, updateStep, updateView } from "../lib/updateFrom";
 
 /** Settings → Preferences, in auto-update's row: the branch of origin Loft follows, the Update status (the branch and
  * commit it runs, or why it can't update), and the warning before a switch. `value` is the draft, `saved` the
@@ -27,6 +28,7 @@ export function UpdateFrom(p: { value: string; saved: string; onChange: (v: stri
 export function UpdateFromView({ value, saved, status, onChange }: { value: string; saved: string; status: UpdateStatus | null; onChange: (v: string) => void }) {
   const following = saved || status?.branch || "";
   const view = status && updateView(status);
+  const step = status && updateStep(status);
   const stays = staysOn(value, status);
   return (
     <div className="space-y-2">
@@ -52,7 +54,15 @@ export function UpdateFromView({ value, saved, status, onChange }: { value: stri
       {view && (
         <div role="status" className="flex flex-wrap items-baseline gap-x-1.5 font-mono text-[11.5px] text-fg-3 [overflow-wrap:anywhere]">
           <span className={cx("size-1.5 shrink-0 self-center rounded-full", view.dot)} />
-          <span>{view.label}</span>
+          {step ? (
+            <span data-step className="text-fg-2">
+              {/* In a live region: the ticking time is hidden from screen readers, which read the step when it changes. */}
+              {step.text}
+              <span aria-hidden="true"> · <RunTimer startedAt={step.since} /></span>
+            </span>
+          ) : (
+            <span>{view.label}</span>
+          )}
           <span className="max-sm:hidden" aria-hidden="true">·</span>
           <span className="text-fg-2 max-sm:basis-full">{runningOn(status)}</span>
           {(status.phase === "blocked" || status.phase === "error") && <span data-why className={cx("basis-full whitespace-pre-wrap", status.phase === "blocked" && "font-sans")}>{view.title}</span>}

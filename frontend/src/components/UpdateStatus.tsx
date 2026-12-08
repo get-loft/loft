@@ -4,7 +4,7 @@ import { useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
 import { Link } from "react-router";
 import { restartDisabled, restartHeld } from "../lib/restartButton";
-import { runningOn, updateView } from "../lib/updateFrom";
+import { runningOn, updateStep, updateView } from "../lib/updateFrom";
 import { usePoll } from "../hooks/usePoll";
 import { useAction } from "../lib/useAction";
 import { ActionButton } from "./ActionButton";
@@ -44,8 +44,9 @@ export function UpdateStatus({ live }: { live: boolean }) {
   if (!view) return null;
   const { dot, label, title } = view;
 
-  // Sweeping or waiting for a sweep, a clean or runs, with the build on disk: the run indicator, and a link to a sweep's or clean's log.
-  const held = restartHeld(s);
+  // Sweeping or waiting for a sweep, a clean or runs, with the build on disk, or an update's step: the run indicator,
+  // and a link to a sweep's or clean's log.
+  const held = restartHeld(s) ?? updateStep(s);
   if (held) {
     return (
       <span className="flex min-w-0 items-center gap-1.5 whitespace-nowrap font-mono text-[11px] text-fg-3" title={held.text}>
