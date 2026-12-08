@@ -46,7 +46,7 @@ export default function LiveViewPage() {
       </div>
 
       {!agents && (
-        <div className="mt-6 grid gap-6 sm:grid-cols-[260px_minmax(0,1fr)]" aria-busy="true" aria-label="Loading the Live view">
+        <div className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-6 sm:grid-cols-[260px_minmax(0,1fr)]" aria-busy="true" aria-label="Loading the Live view">
           <div className="skeleton h-48 rounded-2xl" />
           <div className="space-y-2">
             {[0, 1, 2, 3].map((i) => <div key={i} className="skeleton h-16 rounded-2xl" />)}
@@ -63,7 +63,7 @@ export default function LiveViewPage() {
       )}
 
       {view && (
-        <div className="mt-6 grid items-start gap-6 sm:grid-cols-[260px_minmax(0,1fr)]">
+        <div className="mt-6 grid grid-cols-[minmax(0,1fr)] items-start gap-6 sm:grid-cols-[260px_minmax(0,1fr)]">
           <Hub hub={view.hub} count={view.cards.length} now={now} />
           {view.cards.length ? (
             <ul className="space-y-2" aria-label={`${view.team}'s agents`}>

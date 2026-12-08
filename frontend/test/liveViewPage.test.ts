@@ -90,6 +90,11 @@ test("one team: the Lead as the hub and a card in each state, in order, Idle dim
     assert.equal(div.querySelector('[role="menu"]'), null, "the menu closes on a pick");
     assert.match(div.querySelector('section[aria-label="Team"]')!.textContent!, /acme.*No Lead · 1 agent/);
     assert.equal(localStorage.getItem("loft:live-view-team"), "acme");
+
+    // On a phone the grid's one column is minmax(0,1fr), not sized to its content: a long team, Lead or status line
+    // then truncates inside the hub and the cards instead of scrolling the page sideways (jsdom has no layout).
+    const grid = div.querySelector('section[aria-label="Team"]')!.parentElement!;
+    assert.match(grid.className, /(^| )grid-cols-\[minmax\(0,1fr\)\]( |$)/);
   } finally {
     done();
   }
