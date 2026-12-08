@@ -805,39 +805,57 @@ pub(crate) async fn close_ticket(state: &AppState, project: &str, by: &Agent, sl
     let shas: Vec<String> = commits.iter().map(|c| format!("`{}`", &c[..7])).collect();
     let part = pr.map(|p| format!(", part of #{p}")).unwrap_or_default();
     let comment = format!("Done in {}{part}.", shas.join(", "));
-    // Posted this same comment but the close failed: the retry doesn't comment twice. Keyed by the
-    // comment so the reply always names a comment that is on the ticket. A record older than the
-    // ticket's last close (by hand on GitHub, then reopened) belongs to an earlier round.
-    let key = format!("{n} {comment}");
-    let rfc = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
-    let last_closed = i["closed_at"].as_str().and_then(rfc);
-    let posted = state.db.published_issue_at(&slug, "close_comment", &key).ok().flatten().and_then(|t| rfc(&t));
-    if !posted.is_some_and(|p| last_closed.is_none_or(|c| p > c)) {
-        crate::github::request(state, reqwest::Method::POST, &format!("/repos/{slug}/issues/{n}/comments"), Some(json!({ "body": comment })))
-            .await
-            .map_err(|e| format!("Couldn't comment on #{n}, so it wasn't closed: {e}"))?;
-        let _ = state.db.record_published_issue(&slug, "close_comment", &key, n);
-    }
-    let closed = crate::github::request(state, reqwest::Method::PATCH, &format!("/repos/{slug}/issues/{n}"), Some(json!({ "state": "closed", "state_reason": "completed" })))
-        .await
-        .map_err(|e| format!("Commented on #{n} but couldn't close it: {e}. Loft tries the close again on its next poll."))?;
-    // Closed: a close after a reopen comments again, whichever comments the failed tries left.
-    let _ = state.db.forget_published_issues_of(&slug, "close_comment", n);
-    // `in-progress` tells other Lofts the ticket is being built: a closed one isn't.
-    let in_progress = i["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|l| l.eq_ignore_ascii_case("in-progress")));
-    let unlabelled = if in_progress { crate::delivery::unlabel_issue(state, &slug, n, "in-progress").await.err().map(|e| format!("\nThe ticket is closed, but Loft {e}.")) } else { None };
-    // The mirror leaves an issue someone is working on open when GitHub closes it; this close is the work's end.
-    if let Some((mut t, _)) = crate::mirror::bring_in(state, project.trim(), &slug, &closed)
-        && t.status != "done"
-    {
-        crate::tasks::set_status(state, &mut t, "done", &by.id, Some(&format!("Closed by Loft: {}'s work passed review", by.name)));
-    }
+    let unlabelled = match comment_and_close(state, project, &slug, n, &i, &comment, "close_comment", &by.id, &format!("Closed by Loft: {}'s work passed review", by.name)).await {
+        Ok(unlabel) => unlabel.map(|e| format!("\nThe ticket is closed, but Loft {e}.")),
+        Err(CloseFailed::Comment(e)) => return Err(format!("Couldn't comment on #{n}, so it wasn't closed: {e}")),
+        Err(CloseFailed::Close(e)) => return Err(format!("Commented on #{n} but couldn't close it: {e}. Loft tries the close again on its next poll.")),
+    };
     state.emit(crate::state::Event::Issues { project: project.trim().to_string() });
     let ready = match ready_when_last(state, &slug, n, i["body"].as_str().unwrap_or("")).await {
         Ok(line) => line.unwrap_or_default(),
         Err(e) => format!("\nThe ticket is closed, but {e}."),
     };
     Ok(format!("Closed #{n} as completed with the comment \"{comment}\": https://github.com/{slug}/issues/{n}{}{ready}", unlabelled.unwrap_or_default()))
+}
+
+/// Where [`comment_and_close`] failed: at the comment (nothing was done) or at the close (the comment is on the issue).
+pub(crate) enum CloseFailed {
+    Comment(String),
+    Close(String),
+}
+
+/// Comments `comment` on open issue #n of `slug` (`i`, as GitHub has it) and closes it as completed. Then takes
+/// `in-progress` off it (it tells other Lofts the issue is being built: a closed one isn't) and marks its Loft issue in
+/// `project` done, as `by`'s with `note`. The comment is posted once: a retry after a failed close doesn't comment
+/// twice. Its record, under `kind`, is keyed by the comment, so the reply always names a comment that is on the issue;
+/// one older than the issue's last close (by hand on GitHub, then reopened) belongs to an earlier round. Ok carries
+/// what went wrong taking `in-progress` off, if anything.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn comment_and_close(state: &AppState, project: &str, slug: &str, n: i64, i: &Value, comment: &str, kind: &str, by: &str, note: &str) -> Result<Option<String>, CloseFailed> {
+    let key = format!("{n} {comment}");
+    let rfc = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
+    let last_closed = i["closed_at"].as_str().and_then(rfc);
+    let posted = state.db.published_issue_at(slug, kind, &key).ok().flatten().and_then(|t| rfc(&t));
+    if !posted.is_some_and(|p| last_closed.is_none_or(|c| p > c)) {
+        crate::github::request(state, reqwest::Method::POST, &format!("/repos/{slug}/issues/{n}/comments"), Some(json!({ "body": comment })))
+            .await
+            .map_err(|e| CloseFailed::Comment(e.to_string()))?;
+        let _ = state.db.record_published_issue(slug, kind, &key, n);
+    }
+    let closed = crate::github::request(state, reqwest::Method::PATCH, &format!("/repos/{slug}/issues/{n}"), Some(json!({ "state": "closed", "state_reason": "completed" })))
+        .await
+        .map_err(|e| CloseFailed::Close(e.to_string()))?;
+    // Closed: a close after a reopen comments again, whichever comments the failed tries left.
+    let _ = state.db.forget_published_issues_of(slug, kind, n);
+    let in_progress = i["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|l| l.eq_ignore_ascii_case("in-progress")));
+    let unlabelled = if in_progress { crate::delivery::unlabel_issue(state, slug, n, "in-progress").await.err() } else { None };
+    // The mirror leaves an issue someone is working on open when GitHub closes it; this close is the work's end.
+    if let Some((mut t, _)) = crate::mirror::bring_in(state, project.trim(), slug, &closed)
+        && t.status != "done"
+    {
+        crate::tasks::set_status(state, &mut t, "done", by, Some(note));
+    }
+    Ok(unlabelled)
 }
 
 /// After ticket #number closed: notes it on its Delivery (found by the ticket, or for a ticket the

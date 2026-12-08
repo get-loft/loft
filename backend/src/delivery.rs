@@ -3836,30 +3836,12 @@ async fn close_on_merge(state: &AppState, d: &Delivery, n: i64, comment: &str) -
     if i["state"] != "open" {
         return Ok(());
     }
-    // Keyed like `close_ticket`'s: a record older than the issue's last close (reopened since) is an earlier one's.
-    let key = format!("{n} {comment}");
-    let rfc = |t: &str| DateTime::parse_from_rfc3339(t).ok();
-    let last_closed = i["closed_at"].as_str().and_then(rfc);
-    let posted = state.db.published_issue_at(repo, "merge_comment", &key).ok().flatten().and_then(|t| rfc(&t));
-    if !posted.is_some_and(|p| last_closed.is_none_or(|c| p > c)) {
-        crate::github::request(state, reqwest::Method::POST, &format!("/repos/{repo}/issues/{n}/comments"), Some(json!({ "body": comment })))
-            .await
-            .map_err(|e| format!("couldn't comment on #{n}: {e}"))?;
-        let _ = state.db.record_published_issue(repo, "merge_comment", &key, n);
-    }
-    let closed = crate::github::request(state, reqwest::Method::PATCH, &format!("/repos/{repo}/issues/{n}"), Some(json!({ "state": "closed", "state_reason": "completed" })))
-        .await
-        .map_err(|e| format!("couldn't close #{n}: {e}"))?;
-    let _ = state.db.forget_published_issues_of(repo, "merge_comment", n);
-    let in_progress = i["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|l| l.eq_ignore_ascii_case("in-progress")));
-    if in_progress && let Err(e) = unlabel_issue(state, repo, n, "in-progress").await {
-        tracing::warn!("delivery {repo}#{}: #{n} is closed, but Loft {e}", d.spec);
-    }
-    // The mirror leaves an issue someone is working on open when GitHub closes it; this close is the Delivery's end.
-    if let Some((mut t, _)) = crate::mirror::bring_in(state, d.project.trim(), repo, &closed)
-        && t.status != "done"
-    {
-        crate::tasks::set_status(state, &mut t, "done", "loft", Some(&format!("Closed by Loft: the spec PR #{} merged", d.pr.unwrap_or_default())));
+    let note = format!("Closed by Loft: the spec PR #{} merged", d.pr.unwrap_or_default());
+    match crate::planning::comment_and_close(state, &d.project, repo, n, &i, comment, "merge_comment", "loft", &note).await {
+        Ok(Some(e)) => tracing::warn!("delivery {repo}#{}: #{n} is closed, but Loft {e}", d.spec),
+        Ok(None) => {}
+        Err(crate::planning::CloseFailed::Comment(e)) => return Err(format!("couldn't comment on #{n}: {e}")),
+        Err(crate::planning::CloseFailed::Close(e)) => return Err(format!("couldn't close #{n}: {e}")),
     }
     Ok(())
 }
