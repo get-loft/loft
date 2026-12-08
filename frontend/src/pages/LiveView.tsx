@@ -93,7 +93,8 @@ const STROKE: Record<LineTone, string> = { line: "stroke-line-strong", warn: "st
 /** The lines from the hub to each Working or Needs you card (`data-line`), measured from the grid they sit in: from the
  *  hub's right edge, level with its sticker (its first child), to the card's left edge. They lie in the gap between the
  *  two columns, under everything, so they never cover text; they are redrawn when the cards change state or order and
- *  when the grid resizes. Decoration only: screen readers skip them and the chips carry the meaning. None below 640px. */
+ *  when the grid or a card resizes (a short team's grid is the hub's height, so a card gaining a line doesn't resize
+ *  it). Decoration only: screen readers skip them and the chips carry the meaning. None below 640px. */
 function HubLines({ cards }: { cards: LiveCard[] }) {
   const svg = useRef<SVGSVGElement>(null);
   const [lines, setLines] = useState<{ d: string; tone: LineTone }[]>([]);
@@ -120,6 +121,7 @@ function HubLines({ cards }: { cards: LiveCard[] }) {
     draw();
     const ro = new ResizeObserver(draw);
     ro.observe(grid);
+    grid.querySelectorAll("li").forEach((li) => ro.observe(li));
     return () => ro.disconnect();
   }, [order]);
   return (

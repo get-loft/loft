@@ -10,7 +10,16 @@ Object.assign(globalThis, { window: dom.window, document: dom.window.document, I
 for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "CustomEvent", "localStorage", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
 const matchMedia = (query: string) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
 Object.assign(dom.window, { matchMedia });
-Object.assign(globalThis, { matchMedia, EventSource: class { onopen: (() => void) | null = null; constructor() { setTimeout(() => this.onopen?.(), 0); } addEventListener() {} removeEventListener() {} close() {} }, ResizeObserver: class { observe() {} unobserve() {} disconnect() {} } });
+Object.assign(globalThis, { matchMedia, EventSource: class { onopen: (() => void) | null = null; constructor() { setTimeout(() => this.onopen?.(), 0); } addEventListener() {} removeEventListener() {} close() {} }, ResizeObserver: class {
+  cb: () => void;
+  constructor(cb: () => void) { this.cb = cb; }
+  observe(el: Element) { observed.push([el, this.cb]); }
+  unobserve() {}
+  disconnect() { observed = observed.filter(([, cb]) => cb !== this.cb); }
+} });
+// What each ResizeObserver watches, so a test can resize one element and see who redraws.
+let observed: [Element, () => void][] = [];
+const resized = (el: Element) => observed.filter(([e]) => e === el).forEach(([, cb]) => cb());
 
 const at = new Date(Date.now() - 12 * 60_000).toISOString();
 const asked = new Date(Date.now() - 5 * 60_000).toISOString();
@@ -137,12 +146,17 @@ test("lines from the hub: one to each Working and Needs you card in its colour, 
   // jsdom has no layout: the hub is 260 wide with its sticker 32–120 down, and each card is 52 tall, 60 apart, from x 500.
   const proto = dom.window.Element.prototype;
   const real = proto.getBoundingClientRect;
+  let tall = false;
   const rect = (left: number, top: number, width: number, height: number) => ({ left, top, width, height, right: left + width, bottom: top + height, x: left, y: top, toJSON() {} }) as DOMRect;
   proto.getBoundingClientRect = function (this: Element) {
     if (this.hasAttribute("data-hub")) return rect(0, 0, 260, 240);
     if (this.parentElement?.hasAttribute("data-hub") && this === this.parentElement.firstElementChild) return rect(86, 32, 88, 88);
     const li = this.closest("li");
-    if (li && this.hasAttribute("data-state")) return rect(500, [...li.parentElement!.children].indexOf(li) * 60, 600, 52);
+    // A card with a second line (`tall`) is 18 taller and pushes the ones under it down.
+    if (li && this.hasAttribute("data-state")) {
+      const i = [...li.parentElement!.children].indexOf(li);
+      return rect(500, i * 60 + (tall && i > 0 ? 18 : 0), 600, tall && i === 0 ? 70 : 52);
+    }
     return rect(0, 0, 0, 0);
   };
   const { agentsList } = await mod("/src/hooks/lists.ts");
@@ -171,7 +185,18 @@ test("lines from the hub: one to each Working and Needs you card in its colour, 
       ["line", "stroke-line-strong", "M260 76 C392 76 368 86 500 86"],
       ["line", "stroke-line-strong", "M260 76 C392 76 368 146 500 146"],
     ]);
+
+    // The first card gains a second line, same state and order: in a short team the grid keeps the hub's height and
+    // doesn't resize, so it's the card's own resize that redraws the lines onto the cards' new middles.
+    tall = true;
+    act(() => resized(div.querySelector("li")!));
+    assert.deepEqual(lines(), [
+      ["bad", "stroke-bad", "M260 76 C392 76 368 35 500 35"],
+      ["line", "stroke-line-strong", "M260 76 C392 76 368 104 500 104"],
+      ["line", "stroke-line-strong", "M260 76 C392 76 368 164 500 164"],
+    ]);
   } finally {
+    tall = false;
     proto.getBoundingClientRect = real;
     done();
     liveWork = null;
