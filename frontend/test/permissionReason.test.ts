@@ -70,7 +70,8 @@ test("a Kill's processes, Loft's reading of them, show under its command and nev
   assert.equal(line?.textContent, processes, "the processes are a second line in the command's box");
   assert.equal(div.querySelector("pre")?.textContent, `kill 4242 77${processes}`);
   // Quieter than the command, and wrapped between words: break-all split them at 390.
-  assert.deepEqual(["block", "break-words", "text-fg-3"].filter((c) => line!.classList.contains(c)), ["block", "break-words", "text-fg-3"]);
+  // The box's break-all is inherited, so the line resets it.
+  assert.deepEqual(["block", "break-words", "text-fg-3", "[word-break:normal]"].filter((c) => line!.classList.contains(c)), ["block", "break-words", "text-fg-3", "[word-break:normal]"]);
   assert.deepEqual(shown(div, "Stops"), [reason]);
   assert.equal([...div.querySelectorAll("p")].some((e) => e.textContent?.startsWith("“")), false);
   unmount();

@@ -183,7 +183,8 @@ function ToolCard({ req, compact }: { req: PermissionRequest; compact: boolean }
       {detail && (!compact || req.tool_name === "Kill" || req.tool_name === "Checkout") && (
         <pre className="mt-2 whitespace-pre-wrap break-all rounded-lg border border-line bg-ink-950 px-3 py-2 font-mono text-[12px] text-fg-2">
           {detail}
-          {processes && <span className="block break-words text-fg-3">{processes}</span>}
+          {/* The box breaks the command anywhere; the list wraps between words. */}
+          {processes && <span className="block break-words text-fg-3 [word-break:normal]">{processes}</span>}
         </pre>
       )}
       {pending ? (
