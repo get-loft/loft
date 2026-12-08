@@ -94,6 +94,8 @@ test("a watch's or probe's card shows Loft's title, not the tool name; others ke
   const head = (div: Element) => div.querySelector("#perm-p1 span")?.textContent;
   const watch = render(h(PermissionCard as any, { req: { ...req, tool_name: "Probe", title: "Dev wants to watch a command" } }));
   assert.equal(head(watch.div), "Dev wants to watch a command");
+  const time = watch.div.querySelector("#perm-p1 span.ml-auto");
+  assert.ok(time?.classList.contains("whitespace-nowrap") && time.classList.contains("shrink-0"), "the time stays on one line beside a long title");
   watch.unmount();
   const bash = render(h(PermissionCard as any, { req: { ...req, tool_name: "Bash" } }));
   assert.equal(head(bash.div), "Wants to use Bash");

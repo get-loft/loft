@@ -104,11 +104,18 @@ function PendingBadge() {
         </button>
       </Tip>
       {open && (
-        <div role="menu" className="absolute right-0 top-full z-50 mt-2 flex w-72 flex-col rounded-lg border border-line-strong bg-ink-800/95 p-1 shadow-xl backdrop-blur">
+        <div role="menu" className="absolute right-0 top-full z-50 mt-2 flex w-72 flex-col max-md:fixed max-md:inset-x-4 max-md:top-14 max-md:w-auto rounded-lg border border-line-strong bg-ink-800/95 p-1 shadow-xl backdrop-blur">
           {items.map((i) => (
             <Link key={i.id} to={i.href} role="menuitem" title={i.title} onClick={() => setOpen(false)} className="flex items-baseline gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] hover:bg-white/5">
-              <span className="shrink-0 text-fg">{i.agent}</span>
-              <code className="min-w-0 truncate font-mono text-[11.5px] text-accent">{i.tool}</code>
+              {/* Loft's title says what a watch or probe asks; for other tools, the tool says it. */}
+              {i.titled ? (
+                <span className="min-w-0 truncate text-fg">{i.title}</span>
+              ) : (
+                <>
+                  <span className="shrink-0 text-fg">{i.agent}</span>
+                  <code className="min-w-0 truncate font-mono text-[11.5px] text-accent">{i.tool}</code>
+                </>
+              )}
             </Link>
           ))}
         </div>

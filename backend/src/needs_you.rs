@@ -250,7 +250,7 @@ pub(crate) fn permission_command(p: &PermissionRequest) -> Option<(String, Optio
 /// heartbeat probe. The tool name means nothing to the user; any other ask keeps "wants to use <tool>".
 fn permission_asks(p: &PermissionRequest) -> Option<&'static str> {
     (p.tool_name == crate::heartbeat::PROBE_TOOL)
-        .then(|| if p.input["description"].as_str().is_some_and(|d| d.starts_with("watch")) { "watch a command" } else { "add a heartbeat check" })
+        .then(|| if p.input["description"].as_str().is_some_and(|d| d.starts_with("watch")) { "watch a command" } else { "add a heartbeat probe" })
 }
 
 /// A permission card's title: "Dev wants to watch a command", or "Dev wants to use Bash".
@@ -1583,14 +1583,14 @@ mod tests {
         let item = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap();
         assert_eq!(item("w").title, "Dev wants to watch a command");
         assert_eq!(item("w2").title, "Dev wants to watch a command");
-        assert_eq!(item("p").title, "Dev wants to add a heartbeat check");
+        assert_eq!(item("p").title, "Dev wants to add a heartbeat probe");
         assert_eq!(item("b").title, "Dev wants to use Bash", "other cards keep their title");
         assert_eq!(item("w").push.1, "Wants to watch a command");
 
         // The permission itself carries it, for the chat cards; any other has none and shows its tool.
         let json = |id: &str| permission_json(&st, &st.db.get_permission(id).unwrap().unwrap());
         assert_eq!(json("w")["title"], "Dev wants to watch a command");
-        assert_eq!(json("p")["title"], "Dev wants to add a heartbeat check");
+        assert_eq!(json("p")["title"], "Dev wants to add a heartbeat probe");
         assert_eq!(json("b").get("title"), None);
     }
 
