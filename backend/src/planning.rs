@@ -6262,6 +6262,17 @@ pub(crate) mod tests {
         assert!(!posts(&fake, slug, "issues/500/comments").iter().any(|c| c["body"].as_str().unwrap().contains("Code reviewer")), "nothing is posted");
         assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().state, "final_review");
 
+        // #1058: a Code reviewer of another project folder with the same GitHub origin finds the Delivery too, but
+        // isn't on its team: refused, with nothing posted.
+        planner_on(&st, "cr-flow-copy", Some(&format!("git@github.com:{slug}.git")));
+        let outside = busy(&st, "Outside reviewer", "cr-flow-copy", "code_reviewer");
+        for verdict in ["pass", "changes"] {
+            let err = tool(&st, &outside, "review_ticket", json!({ "number": 500, "verdict": verdict, "notes": "x" })).await.unwrap_err();
+            assert_eq!(err, "#500 is reviewed by the Code reviewer agents of the project cr-flow, and you aren't one: nothing was posted.");
+        }
+        assert!(!posts(&fake, slug, "issues/500/comments").iter().any(|c| c["body"].as_str().unwrap().contains("Code reviewer")), "nothing is posted");
+        assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().state, "final_review");
+
         // Any finding is changes: back to the Dev, round 1 of 3, and the PR stays a draft.
         let before = woken(&st, &dev).len();
         let out = tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "store.rs:12 drops the error. split.rs:1 is long." })).await.unwrap();
