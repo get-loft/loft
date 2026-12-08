@@ -1,5 +1,6 @@
-/** The Live view without React: which team it shows, its hub, and each agent's card (state, text, since, order). */
+/** The Live view without React: which team it shows, its hub, and each agent's card (state, text, since, order, link). */
 import type { Agent, PermissionRequest } from "./api";
+import { stepText, type LiveWork } from "./liveWork.ts";
 import { NEEDS_YOU_LABEL } from "./taskStatus.ts";
 import { groupByTeam, teamOf } from "./team.ts";
 
@@ -10,47 +11,91 @@ export type LiveAgent = Pick<
   "id" | "name" | "project" | "avatar" | "status" | "status_text" | "last_run_at"
 > & Partial<Pick<Agent, "group" | "projects" | "role" | "running" | "waiting_on" | "waiting_since">>;
 
-export type LiveState = "needs_you" | "working" | "waiting" | "idle";
+/** `error`: its run failed. It is a Needs you card, sorted with them, with an Error chip. */
+export type LiveState = "needs_you" | "error" | "working" | "waiting" | "idle";
 
-export const STATE_LABEL: Record<LiveState, string> = { needs_you: NEEDS_YOU_LABEL, working: "Working", waiting: "Waiting", idle: "Idle" };
+export const STATE_LABEL: Record<LiveState, string> = { needs_you: NEEDS_YOU_LABEL, error: "Error", working: "Working", waiting: "Waiting", idle: "Idle" };
 
-/** Needs you first, then Working, Waiting, and Idle last. */
-const RANK: Record<LiveState, number> = { needs_you: 0, working: 1, waiting: 2, idle: 3 };
+/** Needs you (and Error) first, then Working, Waiting, and Idle last. */
+const RANK: Record<LiveState, number> = { needs_you: 0, error: 0, working: 1, waiting: 2, idle: 3 };
 
-/** An agent's state: waiting for a permission or the user's answers is Needs you; running is Working, or Waiting once
- *  it has replied and waits on background work; anything else is Idle. */
-export function stateOf(a: LiveAgent): LiveState {
-  if (a.status === "waiting") return "needs_you";
-  if (a.running && a.waiting_on?.length) return "waiting";
-  if (a.running) return "working";
-  return "idle";
-}
+/** What an agent is on in a Delivery, from Live work: the step its run is on ("#977 Quiet fold · Review", since that
+ *  run started), or the submitted ticket whose review or CI it waits on (`waits`). */
+export type DeliveryWork = { line: string; since: string | null; waits: boolean };
 
-/** When each agent's oldest pending ask (a permission or questions for the user) was made, by agent id. */
-export function asksSince(asks: Pick<PermissionRequest, "agent_id" | "status" | "created_at">[]): Map<string, string> {
-  const m = new Map<string, string>();
-  for (const r of asks) {
-    if (r.status !== "pending") continue;
-    const t = m.get(r.agent_id);
-    if (!t || r.created_at < t) m.set(r.agent_id, r.created_at);
+/** Each agent's Delivery work, by agent id: a step its run is on before a ticket it waits on, the first of each. */
+export function deliveryWork(work: Pick<LiveWork, "deliveries"> | null): Map<string, DeliveryWork> {
+  const m = new Map<string, DeliveryWork>();
+  for (const d of work?.deliveries ?? []) {
+    for (const s of d.steps) if (!m.has(s.agent_id)) m.set(s.agent_id, { line: stepText(s), since: s.since, waits: false });
+  }
+  for (const d of work?.deliveries ?? []) {
+    for (const w of d.waiting ?? []) {
+      if (!m.has(w.agent_id)) m.set(w.agent_id, { line: stepText({ ...w, what: null, step: w.on === "ci" ? "Waiting for CI" : "Waiting for review" }), since: w.since, waits: true });
+    }
   }
   return m;
 }
 
-/** Since when it has been in that state: its oldest pending ask for Needs you, its wait for Waiting, its run's start
- *  for Working. Idle has none: an agent doesn't say when its last run ended. */
-export function sinceOf(a: LiveAgent, state = stateOf(a), asks: Map<string, string> = new Map()): string | null {
-  if (state === "needs_you") return asks.get(a.id) ?? null;
-  if (state === "waiting") return a.waiting_since ?? a.last_run_at;
-  if (state === "working") return a.last_run_at;
+/** An agent's state: waiting for a permission or the user's answers is Needs you; running is Working, or Waiting once
+ *  it has replied and waits on background work; a failed run is Error; not running while a ticket it submitted waits
+ *  on its review or CI is Waiting; anything else is Idle. */
+export function stateOf(a: LiveAgent, work?: DeliveryWork): LiveState {
+  if (a.status === "waiting") return "needs_you";
+  if (a.running && a.waiting_on?.length) return "waiting";
+  if (a.running) return "working";
+  if (a.status === "error") return "error";
+  if (work?.waits) return "waiting";
+  return "idle";
+}
+
+/** Each agent's oldest pending ask (a permission or questions for the user): its id and when it was made. */
+export type Ask = { id: string; at: string };
+
+export function pendingAsks(asks: Pick<PermissionRequest, "id" | "agent_id" | "status" | "created_at">[]): Map<string, Ask> {
+  const m = new Map<string, Ask>();
+  for (const r of asks) {
+    if (r.status !== "pending") continue;
+    const t = m.get(r.agent_id);
+    if (!t || r.created_at < t.at) m.set(r.agent_id, { id: r.id, at: r.created_at });
+  }
+  return m;
+}
+
+/** Since when it has been in that state: its oldest pending ask for Needs you; for Waiting, the ticket's wait or its
+ *  own; for Working, its Delivery step's run, else its run's start. Error and Idle have none: an agent doesn't say
+ *  when its last run ended. */
+export function sinceOf(a: LiveAgent, state = stateOf(a), asks: Map<string, Ask> = new Map(), work?: DeliveryWork): string | null {
+  if (state === "needs_you") return asks.get(a.id)?.at ?? null;
+  if (state === "waiting") return work?.waits ? work.since : (a.waiting_since ?? a.last_run_at);
+  if (state === "working") return work?.since ?? a.last_run_at;
   return null;
+}
+
+/** Where a card leads: a Needs you card to its Needs you item (the permission or the questions it waits on), every
+ *  other card to the agent's chat, where an Error card's failed run shows. */
+export function hrefOf(a: LiveAgent, state: LiveState, asks: Map<string, Ask> = new Map()): string {
+  if (state !== "needs_you") return `/agents/${encodeURIComponent(a.id)}`;
+  const ask = asks.get(a.id);
+  return ask ? `/needs-you?item=${encodeURIComponent(`permission:${ask.id}`)}` : "/needs-you";
 }
 
 export type LiveCard = { agent: LiveAgent; state: LiveState; label: string; line: string; since: string | null; dim: boolean; href: string };
 
-export function cardOf(a: LiveAgent, asks: Map<string, string> = new Map()): LiveCard {
-  const state = stateOf(a);
-  return { agent: a, state, label: STATE_LABEL[state], line: a.status_text.trim(), since: sinceOf(a, state, asks), dim: state === "idle", href: `/agents/${a.id}` };
+/** An agent's card. Its second line is its Delivery ticket and step while it works on one or waits on its review or
+ *  CI, else its status line. */
+export function cardOf(a: LiveAgent, asks: Map<string, Ask> = new Map(), work?: DeliveryWork): LiveCard {
+  const state = stateOf(a, work);
+  const onDelivery = !!work && (state === "working" || state === "waiting");
+  return {
+    agent: a,
+    state,
+    label: STATE_LABEL[state],
+    line: onDelivery ? work.line : a.status_text.trim(),
+    since: sinceOf(a, state, asks, work),
+    dim: state === "idle",
+    href: hrefOf(a, state, asks),
+  };
 }
 
 /** Every team (a named group), A–Z. Agents with no group make no team. */
@@ -69,13 +114,13 @@ export function pickTeam(agents: LiveAgent[], last: string | null): string | nul
 export type LiveTeam = { team: string; hub: { lead: LiveCard } | { name: string }; cards: LiveCard[] };
 
 /** The team's hub (its Lead, or its name) and a card for each of its other agents, in state order, then by name. */
-export function liveTeam(agents: LiveAgent[], team: string, asks: Map<string, string> = new Map()): LiveTeam {
+export function liveTeam(agents: LiveAgent[], team: string, asks: Map<string, Ask> = new Map(), work: Map<string, DeliveryWork> = new Map()): LiveTeam {
   const lead = leadOf(agents, team);
   const cards = agents
     .filter((a) => teamOf(a) === team && a !== lead)
-    .map((a) => cardOf(a, asks))
+    .map((a) => cardOf(a, asks, work.get(a.id)))
     .sort((x, y) => RANK[x.state] - RANK[y.state] || x.agent.name.localeCompare(y.agent.name, undefined, { sensitivity: "base" }));
-  return { team, hub: lead ? { lead: cardOf(lead, asks) } : { name: team }, cards };
+  return { team, hub: lead ? { lead: cardOf(lead, asks, work.get(lead.id)) } : { name: team }, cards };
 }
 
 const KEY = "loft:live-view-team";

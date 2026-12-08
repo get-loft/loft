@@ -2,17 +2,19 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import { Check, ChevronDown, Users } from "lucide-react";
 import { useAgents, usePermissions } from "../hooks/lists";
+import { useLiveWork } from "../hooks/useLiveWork";
 import { cx } from "../lib/format";
 import { fmtDateTime, relTimeShort } from "../lib/time";
 import { useNow } from "../lib/useNow";
-import { asksSince, liveTeam, loadTeam, pickTeam, saveTeam, teamsOf, type LiveCard, type LiveState } from "../lib/liveView";
+import { deliveryWork, liveTeam, loadTeam, pendingAsks, pickTeam, saveTeam, teamsOf, type LiveCard, type LiveState } from "../lib/liveView";
 import { teamOf } from "../lib/team";
 import { Sticker } from "../components/Sticker";
 
-/** Each state's chip. Only Needs you carries a status colour, next to its word; Working's dot is the live dot; Waiting
- *  has a hollow dot and Idle none. */
+/** Each state's chip. Only Needs you and Error carry a status colour, next to their word; Working's dot is the live dot;
+ *  Waiting has a hollow dot and Idle none. */
 const TONE: Record<LiveState, { chip: string; dot: string | null }> = {
   needs_you: { chip: "border-warn/30 text-warn", dot: "bg-warn animate-pulse-soft" },
+  error: { chip: "border-bad/30 text-bad", dot: "bg-bad" },
   working: { chip: "text-fg-2", dot: "bg-accent animate-pulse-soft" },
   waiting: { chip: "text-fg-2", dot: "border-[1.5px] border-fg-3" },
   idle: { chip: "text-fg-3", dot: null },
@@ -20,8 +22,9 @@ const TONE: Record<LiveState, { chip: string; dot: string | null }> = {
 
 /**
  * The Live view: one team at a glance. Its hub (the Lead, or the team's name) and a card per agent, Needs you first and
- * Idle last, dimmed. The agents list follows the event stream, so the page never needs a reload. Below 640px the hub
- * sits on top and the cards are a list under it.
+ * Idle last, dimmed; an agent in a Delivery shows its ticket and step from Live work. The agents list and Live work
+ * follow the event stream, so the page never needs a reload. Below 640px the hub sits on top and the cards are a list
+ * under it.
  */
 export default function LiveViewPage() {
   const agents = useAgents().items;
@@ -31,8 +34,10 @@ export default function LiveViewPage() {
   const teams = useMemo(() => teamsOf(agents ?? []), [agents]);
   const counts = useMemo(() => countByTeam(agents ?? []), [agents]);
   const team = agents ? pickTeam(agents, picked) : null;
-  const asks = useMemo(() => asksSince(permissions ?? []), [permissions]);
-  const view = useMemo(() => (agents && team !== null ? liveTeam(agents, team, asks) : null), [agents, team, asks]);
+  const asks = useMemo(() => pendingAsks(permissions ?? []), [permissions]);
+  const { work: live } = useLiveWork(agents);
+  const work = useMemo(() => deliveryWork(live), [live]);
+  const view = useMemo(() => (agents && team !== null ? liveTeam(agents, team, asks, work) : null), [agents, team, asks, work]);
   const pick = (t: string) => {
     setPicked(t);
     saveTeam(t);
@@ -144,7 +149,7 @@ function Since({ card, now }: { card: LiveCard; now: number }) {
   return t ? <span className="shrink-0 font-mono text-[11px] tabular-nums text-fg-3" title={card.since ? `${card.label} since ${fmtDateTime(card.since)}` : undefined}>{t}</span> : null;
 }
 
-/** The team's Lead, which opens its chat, or the team's name when it has none. */
+/** The team's Lead, which opens its chat (or its Needs you item), or the team's name when it has none. */
 function Hub({ hub, count, now }: { hub: ReturnType<typeof liveTeam>["hub"]; count: number; now: number }) {
   if ("name" in hub) {
     return (
@@ -178,7 +183,8 @@ function Hub({ hub, count, now }: { hub: ReturnType<typeof liveTeam>["hub"]; cou
   );
 }
 
-/** An agent's card: sticker, name, state, status line and since when; it opens the agent's chat. Idle is dimmed. */
+/** An agent's card: sticker, name, state, its Delivery ticket and step or its status line, and since when. It opens its
+ *  Needs you item, or the agent's chat. Idle is dimmed. */
 function Card({ card: c, now }: { card: LiveCard; now: number }) {
   return (
     <Link
@@ -186,7 +192,7 @@ function Card({ card: c, now }: { card: LiveCard; now: number }) {
       data-state={c.state}
       className={cx(
         "group flex items-center gap-3 rounded-xl border bg-ink-850 py-2.5 pl-2.5 pr-3.5 transition-colors hover:bg-ink-800",
-        c.state === "needs_you" ? "border-warn/35" : "border-line-strong",
+        c.state === "needs_you" ? "border-warn/35" : c.state === "error" ? "border-bad/35" : "border-line-strong",
         c.dim && "opacity-50 hover:opacity-100",
       )}
     >

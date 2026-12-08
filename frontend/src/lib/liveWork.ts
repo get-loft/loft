@@ -6,7 +6,11 @@ import type { IssueDelivery } from "./api";
  *  names the Dev it stalled on, since it stalled. */
 export type LiveStep = { agent_id: string; agent_name: string; ticket: number | null; title: string | null; what: string | null; step?: string | null; since: string | null };
 
-/** A Delivery under way: its card's fields, plus its title, its spec's Loft issue (null when Loft has none), its project and its steps. */
+/** A submitted ticket's Dev, not running: it waits `on` the ticket's review, or its CI once its reviewers passed, since `since`. */
+export type LiveWait = { agent_id: string; agent_name: string; ticket: number; title: string; on: "review" | "ci"; since: string | null };
+
+/** A Delivery under way: its card's fields, plus its title, its spec's Loft issue (null when Loft has none), its project, its
+ *  steps and who waits on a review or CI (`waiting`, missing from older servers). */
 export type LiveDelivery = Omit<IssueDelivery, "spec"> & {
   repo: string;
   spec: number;
@@ -16,6 +20,7 @@ export type LiveDelivery = Omit<IssueDelivery, "spec"> & {
   project: string;
   created_at: string;
   steps: LiveStep[];
+  waiting?: LiveWait[];
 };
 
 /** An agent running with no Delivery step: its status line as `what`. */

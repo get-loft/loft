@@ -1,4 +1,4 @@
-// The Live view in jsdom (#982): one team with a card in each state, kept live, and the Settings switch that offers it.
+// The Live view in jsdom (#982, #983): one team with a card in each state, kept live, and the Settings switch that offers it.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
@@ -10,7 +10,7 @@ Object.assign(globalThis, { window: dom.window, document: dom.window.document, I
 for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "CustomEvent", "localStorage", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
 const matchMedia = (query: string) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
 Object.assign(dom.window, { matchMedia });
-Object.assign(globalThis, { matchMedia, EventSource: class { addEventListener() {} removeEventListener() {} close() {} }, ResizeObserver: class { observe() {} unobserve() {} disconnect() {} } });
+Object.assign(globalThis, { matchMedia, EventSource: class { onopen: (() => void) | null = null; constructor() { setTimeout(() => this.onopen?.(), 0); } addEventListener() {} removeEventListener() {} close() {} }, ResizeObserver: class { observe() {} unobserve() {} disconnect() {} } });
 
 const at = new Date(Date.now() - 12 * 60_000).toISOString();
 const asked = new Date(Date.now() - 5 * 60_000).toISOString();
@@ -21,8 +21,20 @@ const AGENTS = [
   agent("Asker", { status: "waiting", status_text: "Needs Bash permission" }),
   agent("Builder", { running: true, status: "running", status_text: "Building #982" }),
   agent("Waiter", { running: true, status: "running", waiting_on: ["CI"], status_text: "Waiting on CI" }),
+  agent("Failer", { status: "error", status_text: "Last run failed" }),
+  agent("Submitter", { status_text: "Submitted #979" }),
   agent("Outsider", { group: "acme" }),
 ];
+const stepAt = new Date(Date.now() - 3 * 60_000).toISOString();
+const ciAt = new Date(Date.now() - 8 * 60_000).toISOString();
+// Live work: Builder's run is on #977's Build step; Submitter waits on #979's CI. Only the first test sends it.
+const LIVE_WORK = {
+  deliveries: [{ steps: [{ agent_id: "Builder", agent_name: "Builder", ticket: 977, title: "Quiet fold", what: null, step: "Build", since: stepAt }], waiting: [{ agent_id: "Submitter", agent_name: "Submitter", ticket: 979, title: "Export agent", on: "ci", since: ciAt }] }],
+  outside: [],
+  idle: [],
+};
+let liveWork: object | null = null;
+const nyItem = (id: string) => ({ id, type: "permission", urgency: 3, agent: { id: "Asker", name: "Asker" }, task_id: null, title: `Asker asks (${id})`, reason: "", text: "", created_at: asked, age_seconds: 0, links: [], actions: [], project: null, seen: true });
 let showLiveView = false;
 let showSimulator = false;
 globalThis.fetch = (async (url: string) => {
@@ -30,6 +42,9 @@ globalThis.fetch = (async (url: string) => {
   if (url.includes("/api/permissions")) return new Response(JSON.stringify([{ id: "p1", agent_id: "Asker", source: "prompt", tool_name: "Bash", input: {}, reason: "", rule: "", status: "pending", created_at: asked }]));
   if (url.includes("/api/settings")) return new Response(JSON.stringify({ settings: { show_live_view: showLiveView, show_simulator: showSimulator } }));
   if (url.includes("/api/info")) return new Response(JSON.stringify({ platform: "macos", features: ["simulator"] }));
+  if (url.includes("/api/deliveries/live") && liveWork) return new Response(JSON.stringify(liveWork));
+  if (url.includes("/api/needs-you/seen")) return new Response("{}");
+  if (url.includes("/api/needs-you")) return new Response(JSON.stringify({ version: 1, count: 2, urgent: 2, new: 0, new_urgent: 0, generated_at: asked, items: [nyItem("permission:p0"), nyItem("permission:p1")] }));
   return new Promise(() => {});
 }) as typeof fetch;
 
@@ -52,8 +67,9 @@ async function render(node: (MemoryRouter: any) => ReactNode) {
   return { div, done: () => { act(() => root.unmount()); div.remove(); } };
 }
 
-test("one team: the Lead as the hub and a card in each state, in order, Idle dimmed, each opening its chat", async () => {
+test("one team: the Lead as the hub and a card in each state, in order, Idle dimmed, each opening its chat or Needs you item", async () => {
   localStorage.clear();
+  liveWork = LIVE_WORK;
   const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
   const { div, done } = await render((R) => h(R, null, h(LiveViewPage)));
   try {
@@ -64,13 +80,16 @@ test("one team: the Lead as the hub and a card in each state, in order, Idle dim
     // line clamps inside the card instead of sizing the block to its text (min-w-0 does nothing on a column's cross axis).
     assert.match(hub.querySelector(".eyebrow")!.parentElement!.className, /(^| )sm:w-full( |$)/);
     const cards = [...div.querySelectorAll("li a")];
-    assert.deepEqual(cards.map((c) => c.getAttribute("data-state")), ["needs_you", "working", "waiting", "idle"]);
-    assert.deepEqual(cards.map((c) => c.getAttribute("href")), ["/agents/Asker", "/agents/Builder", "/agents/Waiter", "/agents/Idler"]);
+    assert.deepEqual(cards.map((c) => c.getAttribute("data-state")), ["needs_you", "error", "working", "waiting", "waiting", "idle"]);
+    assert.deepEqual(cards.map((c) => c.getAttribute("href")), ["/needs-you?item=permission%3Ap1", "/agents/Failer", "/agents/Builder", "/agents/Submitter", "/agents/Waiter", "/agents/Idler"]);
     assert.match(cards[0].textContent!, /Needs you.*5m.*Needs Bash permission/, "since the ask, not the run");
-    assert.match(cards[1].textContent!, /Working.*Building #982/);
-    assert.match(cards[2].textContent!, /Waiting/);
-    assert.doesNotMatch(cards[3].textContent!, /\d+m/, "an Idle card has no since: when its run ended isn't known");
-    assert.ok(cards[3].className.includes("opacity-50") && !cards[0].className.includes("opacity-50"), "only Idle is dimmed");
+    assert.match(cards[1].textContent!, /Error.*Last run failed/);
+    assert.doesNotMatch(cards[1].textContent!, /\d+m/, "when the run failed isn't known");
+    assert.match(cards[2].textContent!, /Working.*3m.*#977 Quiet fold · Build/, "its Delivery step, since that step");
+    assert.match(cards[3].textContent!, /Waiting.*8m.*#979 Export agent · Waiting for CI/);
+    assert.match(cards[4].textContent!, /Waiting/);
+    assert.doesNotMatch(cards[5].textContent!, /\d+m/, "an Idle card has no since: when its run ended isn't known");
+    assert.ok(cards[5].className.includes("opacity-50") && !cards[0].className.includes("opacity-50"), "only Idle is dimmed");
     assert.ok(!div.textContent!.includes("Outsider"), "only the picked team");
 
     // Live: an agent starting a run moves up without a reload.
@@ -78,19 +97,21 @@ test("one team: the Lead as the hub and a card in each state, in order, Idle dim
     act(() => agentsList.set((as: any[]) => as.map((a) => (a.id === "Idler" ? { ...a, running: true, status: "running", status_text: "Picked up #983" } : a))));
     await settle();
     const now = [...div.querySelectorAll("li a")];
-    assert.deepEqual(now.map((c) => c.getAttribute("href")), ["/agents/Asker", "/agents/Builder", "/agents/Idler", "/agents/Waiter"]);
-    assert.match(now[2].textContent!, /Working.*Picked up #983/);
+    assert.deepEqual(now.map((c) => c.getAttribute("href")), ["/needs-you?item=permission%3Ap1", "/agents/Failer", "/agents/Builder", "/agents/Idler", "/agents/Submitter", "/agents/Waiter"]);
+    assert.match(now[3].textContent!, /Working.*Picked up #983/);
 
-    // Chips: only Needs you carries a status colour; Waiting is neutral with a hollow dot.
+    // Chips: only Needs you and Error carry a status colour, each with its word; Waiting is neutral with a hollow dot.
     assert.match(cards[0].querySelector(".chip")!.className, /text-warn/);
-    assert.doesNotMatch(cards[2].querySelector(".chip")!.className, /text-(warn|info|bad|good)/);
+    assert.match(cards[1].querySelector(".chip")!.className, /text-bad/);
+    assert.match(cards[1].className, /border-bad\/35/);
+    assert.doesNotMatch(cards[3].querySelector(".chip")!.className, /text-(warn|info|bad|good)/);
 
     // The switcher: a menu of the teams with their agent counts and a check on the current one.
     const button = div.querySelector('button[aria-label^="Team:"]') as HTMLElement;
     assert.equal(button.getAttribute("aria-label"), "Team: loft");
     act(() => button.click());
     const items = [...div.querySelectorAll('[role="menuitemradio"]')] as HTMLElement[];
-    assert.deepEqual(items.map((i) => [i.textContent, i.getAttribute("aria-checked")]), [["acme1", "false"], ["loft5", "true"]]);
+    assert.deepEqual(items.map((i) => [i.textContent, i.getAttribute("aria-checked")]), [["acme1", "false"], ["loft7", "true"]]);
     act(() => items[0].click());
     assert.equal(div.querySelector('[role="menu"]'), null, "the menu closes on a pick");
     assert.match(div.querySelector('section[aria-label="Team"]')!.textContent!, /acme.*No Lead · 1 agent/);
@@ -101,6 +122,20 @@ test("one team: the Lead as the hub and a card in each state, in order, Idle dim
     const grid = div.querySelector('section[aria-label="Team"]')!.parentElement!;
     assert.match(grid.className, /(^| )grid-cols-\[minmax\(0,1fr\)\]( |$)/);
     assert.match(div.querySelector('section[aria-label="Team"] .eyebrow')!.parentElement!.className, /(^| )sm:w-full( |$)/, "the no-Lead hub's name too");
+  } finally {
+    done();
+    liveWork = null;
+  }
+});
+
+test("a Needs you card's link opens Needs you on its item: scrolled to and ringed", async () => {
+  const { default: NeedsYouPage } = await mod("/src/pages/NeedsYou.tsx");
+  const { div, done } = await render((R) => h(R, { initialEntries: ["/needs-you?item=permission%3Ap1"] }, h(NeedsYouPage)));
+  try {
+    const items = [...div.querySelectorAll("li[data-needs-you]")];
+    assert.deepEqual(items.map((i) => i.getAttribute("data-picked")), [null, "true"]);
+    assert.match(items[1].className, /ring-fg-3/);
+    assert.doesNotMatch(items[1].className, /opacity-60/, "picked, a seen item isn't faded");
   } finally {
     done();
   }
