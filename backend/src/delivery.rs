@@ -1092,11 +1092,21 @@ fn in_team(agents: &[crate::db::Agent], d: &Delivery, a: &crate::db::Agent) -> b
     on_team(agents, &team_group(agents, d), &d.project, a)
 }
 
+/// The first agent (in list order) with `role` on the team of a Delivery of `project` delivered by `group` ([`on_team`]).
+fn role_on(agents: &[crate::db::Agent], group: &str, project: &str, role: &str) -> Option<crate::db::Agent> {
+    agents.iter().find(|a| a.role == role && on_team(agents, group, project, a)).cloned()
+}
+
 /// The first agent (in list order) with `role` on `d`'s team: its group's, or its project's ([`on_team`]).
 fn team_role(state: &AppState, d: &Delivery, role: &str) -> Option<crate::db::Agent> {
     let agents = state.db.list_agents().ok()?;
-    let group = team_group(&agents, d);
-    agents.iter().find(|a| a.role == role && on_team(&agents, &group, &d.project, a)).cloned()
+    role_on(&agents, &team_group(&agents, d), &d.project, role)
+}
+
+/// The agent with `role` that `project`'s Deliveries get by the team rule, when nobody planned them: the only group
+/// working in it ([`group_for`]), or its agents when that's none or several ([`on_team`]). Project settings show it.
+pub(crate) fn project_role(agents: &[crate::db::Agent], project: &str, role: &str) -> Option<crate::db::Agent> {
+    role_on(agents, &group_for(agents, project, ""), project, role)
 }
 
 /// A Dev of the Delivery's team: an agent with the Dev role on it ([`on_team`]), even one that doesn't have the

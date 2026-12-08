@@ -11220,6 +11220,24 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn ticket_reviewer_rows_show_the_groups_agents_by_the_delivery_team_rule() {
+        use crate::project_settings::{create_reviewer, get};
+        let st = state();
+        let name = "rv-grp";
+        planner_on(&st, name, None);
+        // The group's QA works in another of its projects only; its Deliveries here get it all the same.
+        grouped(&st, "Home QA", name, "rv-home", "qa");
+        let read = || get(State(st.clone()), axum::extract::Query(serde_json::from_value(json!({ "project": name })).unwrap()));
+        let rows = || async { read().await.unwrap().0["settings"].as_array().unwrap().iter().find(|s| s["key"] == "ticket_reviewers").unwrap()["reviewers"].clone() };
+        assert_eq!(rows().await[0]["agent"]["name"], "Home QA");
+        let create = create_reviewer(State(st.clone()), Json(serde_json::from_value(json!({ "project": name, "role": "qa" })).unwrap()));
+        assert_eq!(create.await.unwrap_err().1, "rv-grp already has a QA: Home QA.", "no duplicate offered");
+        // Another group's Security in another project isn't this team's.
+        grouped(&st, "Far Sec", "far", "rv-far", "security");
+        assert_eq!(rows().await[1]["agent"], Value::Null);
+    }
+
+    #[tokio::test]
     async fn a_delivery_waits_only_for_the_ticket_reviewers_turned_on_and_the_code_reviewer_still_reviews_at_the_end() {
         let st = state();
         let fake = own_fake(&st);

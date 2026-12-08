@@ -296,10 +296,11 @@ pub fn ticket_reviewers(state: &AppState, project: &str) -> Vec<&'static str> {
 /// team has none, so the page offers to create one) and whether it reviews each ticket.
 fn reviewer_rows(state: &AppState, project: &str) -> Vec<Value> {
     let on = ticket_reviewers(state, project);
+    let agents = state.db.list_agents().unwrap_or_default();
     REVIEWER_ROLES
         .iter()
         .map(|(role, note)| {
-            let agent = state.db.agent_with_role(project, role).ok().flatten().map(|a| json!({ "id": a.id, "name": a.name, "avatar": a.avatar }));
+            let agent = crate::delivery::project_role(&agents, project, role).map(|a| json!({ "id": a.id, "name": a.name, "avatar": a.avatar }));
             json!({ "role": role, "label": crate::planning::role_label(role), "note": note, "agent": agent, "on": on.contains(role) })
         })
         .collect()
@@ -661,11 +662,12 @@ pub async fn create_reviewer(State(state): State<AppState>, Json(r): Json<NewRev
     let project = known_project(&state, &r.project)?;
     let role = REVIEWER_ROLES.iter().map(|(k, _)| *k).find(|k| *k == r.role.trim()).ok_or_else(|| bad(format!("`{}` isn't a role that reviews tickets.", r.role.trim())))?;
     let label = crate::planning::role_label(role);
-    if let Some(a) = state.db.agent_with_role(&project, role)? {
+    let agents = state.db.list_agents()?;
+    if let Some(a) = crate::delivery::project_role(&agents, &project, role) {
         return Err(bad(format!("{project} already has a {label}: {}.", a.name)));
     }
     let loft = state.db.get_agent(crate::setup::LOFT_ID)?.ok_or_else(|| bad("Loft's own agent `loft` isn't there to set it up."))?;
-    let group = state.db.list_agents()?.into_iter().filter(|a| a.project.trim() == project || a.has_project(&project)).map(|a| a.team().to_string()).find(|g| !g.is_empty());
+    let group = agents.into_iter().filter(|a| a.project.trim() == project || a.has_project(&project)).map(|a| a.team().to_string()).find(|g| !g.is_empty());
     let group = group.map(|g| format!(" (the {g} group)")).unwrap_or_default();
     let job = match role {
         "code_reviewer" => "do the final review of each Delivery's spec PR",
