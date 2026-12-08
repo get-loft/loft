@@ -41,6 +41,8 @@ final class ChatRepliesTests: XCTestCase {
         XCTAssertEqual(ChatReplies.listedReplies("I changed:\n- store.rs\n- db.rs\n\nShould I open a PR or keep going?"), [])
         let qa = "Status:\n- Tests pass on the settings branch after the rebase\n- CI green on every job including the slow iOS one\n- Docs updated\n\nShould I merge now or wait for QA?"
         XCTAssertEqual(ChatReplies.listedReplies(qa), [], "Mobile QA's case on #1018")
+        XCTAssertFalse(ChatReplies.asksYesOrNo(ChatReplies.question(qa)), "and no Yes/No")
+        XCTAssertEqual(ChatReplies.shown(["Yes", "No"], for: ChatReplies.question(qa)), [])
         XCTAssertEqual(ChatReplies.listedReplies("- Rebase\n- Merge\n\nSo, which one?"), ["Rebase", "Merge"], "a leading So, is skipped")
         XCTAssertFalse(ChatReplies.asksYesOrNo("So, which one?"))
         XCTAssertFalse(ChatReplies.asksYesOrNo("OK, what now?"))

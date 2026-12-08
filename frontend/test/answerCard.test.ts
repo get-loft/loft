@@ -66,6 +66,7 @@ test("an either/or question gets only Reply…, with or without a list before it
   assert.deepEqual(answerCard([m(1, "assistant", "I changed:\n- store.rs\n- db.rs\n\nShould I open a PR or keep going?")], false)?.answers, []);
   const qa = "Status:\n- Tests pass on the settings branch after the rebase\n- CI green on every job including the slow iOS one\n- Docs updated\n\nShould I merge now or wait for QA?";
   assert.deepEqual(answerCard([m(1, "assistant", qa)], false)?.answers, [], "Mobile QA's case on #1018");
+  assert.ok(!yesNo("Should I merge now or wait for QA?"), "and no Yes/No");
   assert.deepEqual(answerCard([m(1, "assistant", "- Rebase\n- Merge\n\nSo, which one?")], false)?.answers, ["Rebase", "Merge"]);
   const many = Array.from({ length: 7 }, (_, i) => `- Option ${i}`).join("\n");
   assert.deepEqual(answerCard([m(1, "assistant", `${many}\n\nOption 0 or another?`)], false)?.answers, [], "too many for buttons");

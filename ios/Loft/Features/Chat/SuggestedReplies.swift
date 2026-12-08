@@ -66,7 +66,8 @@ struct SuggestedReplies: View {
 
     private static let dash = StrokeStyle(lineWidth: 1, dash: [4, 3])
     private static var maxStackHeight: CGFloat {
-        let scene = UIApplication.shared.connectedScenes.first { $0.activationState == .foregroundActive } as? UIWindowScene
-        return (scene?.keyWindow?.bounds.height ?? 800) * 0.4
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        return (scene?.keyWindow?.bounds.height ?? scene?.screen.bounds.height ?? 800) * 0.4
     }
 }
