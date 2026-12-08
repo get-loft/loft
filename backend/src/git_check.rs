@@ -235,7 +235,7 @@ pub fn is_bare(dir: &Path) -> bool {
 
 /// The repos in `dir`, itself included: each folder in it, at any depth, with a `.git` of any kind (a `.git` folder
 /// of its own included), and each bare repo. Symlinks aren't followed, nor `.git` folders or bare repos, which hold no
-/// repo of their own. None past [`MAX_REPOS`].
+/// repo of their own, sorted by path so a check's lines read the same on every OS. None past [`MAX_REPOS`].
 fn repos_in(dir: &Path) -> Option<Vec<PathBuf>> {
     repos_under(dir, MAX_REPOS)
 }
@@ -256,7 +256,10 @@ pub(crate) fn repos_under(dir: &Path, max: usize) -> Option<Vec<PathBuf>> {
         std::fs::read_dir(dir).into_iter().flatten().flatten().all(|e| e.file_name() == ".git" || !e.file_type().is_ok_and(|t| t.is_dir()) || walk(&e.path(), max, out))
     }
     let mut out = vec![];
-    walk(dir, max, &mut out).then_some(out)
+    walk(dir, max, &mut out).then(|| {
+        out.sort();
+        out
+    })
 }
 
 /// The repo's check, its git folders all inside `within` (the workspace, or a `scratch/` entry). A remote anywhere in
