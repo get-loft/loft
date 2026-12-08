@@ -97,6 +97,10 @@ pub struct Delivery {
     /// The ready-for-review call failed: the mirror retries it on its next poll.
     #[serde(default)]
     pub ready_retry: bool,
+    /// Its spec PR merged and Loft closed the spec and its tickets GitHub left open (`delivery::close_merged`):
+    /// done once. A close that failed leaves it false, so the next tick tries again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_closed: bool,
     /// Its tickets, blockers first.
     #[serde(default)]
     pub tickets: Vec<DeliveryTicket>,
@@ -2307,6 +2311,7 @@ impl Db {
                 kept_label: vec![],
                 done_at: String::new(),
                 ready_retry: has(&retry),
+                merge_closed: false,
                 tickets,
                 current: None,
                 dev: String::new(),

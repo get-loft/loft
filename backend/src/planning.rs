@@ -13865,8 +13865,8 @@ pub(crate) mod tests {
 
     /// The CI poller's tick settles every Delivery not ended whose PR its card says merged or closed, in any state: it
     /// leaves Live work and Needs you, nobody is woken, its runs are stopped and its queued wakes dropped, GitHub isn't
-    /// read for it, and nothing resumes it after. One with its PR open, no PR, done and waiting on the merge, or of a
-    /// plan kept in Loft stays as it is.
+    /// asked about its PR, and nothing resumes it after. A done one whose PR merged settles too (#651). One with its PR
+    /// open, no PR, or of a plan kept in Loft stays as it is.
     #[tokio::test]
     async fn a_delivery_whose_pr_merged_or_closed_settles_on_the_next_tick_in_any_state() {
         let st = state();
@@ -13886,14 +13886,14 @@ pub(crate) mod tests {
         for (n, how) in [(110, "merged"), (120, "merged"), (130, "closed"), (140, "merged"), (150, "closed"), (160, "merged")] {
             card(&st, slug, n, how);
         }
-        // Left as they are.
-        on_pr(&st, slug, 70, "stalled", Some(170), &dev);
-        card(&st, slug, 170, "open");
-        on_pr(&st, slug, 80, "stalled", None, &dev);
         let mut done = on_pr(&st, slug, 90, "ready", Some(190), &dev);
         done.done_at = crate::db::now();
         st.db.save_delivery(&done).unwrap();
         card(&st, slug, 190, "merged");
+        // Left as they are.
+        on_pr(&st, slug, 70, "stalled", Some(170), &dev);
+        card(&st, slug, 170, "open");
+        on_pr(&st, slug, 80, "stalled", None, &dev);
         let mut local = on_pr(&st, "loft:ended-prs", 1, "stalled", Some(5), &dev);
         local.local = true;
         st.db.save_delivery(&local).unwrap();
@@ -13914,10 +13914,10 @@ pub(crate) mod tests {
 
         crate::delivery::follow_all(&st).await;
         let state_of = |spec: i64| st.db.get_delivery(slug, spec).unwrap().unwrap().state;
-        for spec in [10, 20, 30, 40, 50, 60] {
+        for spec in [10, 20, 30, 40, 50, 60, 90] {
             assert_eq!(state_of(spec), "settled", "#{spec}");
         }
-        assert_eq!((state_of(70), state_of(80), state_of(90)), ("stalled".into(), "stalled".into(), "ready".into()));
+        assert_eq!((state_of(70), state_of(80)), ("stalled".into(), "stalled".into()));
         assert_eq!(st.db.get_delivery("loft:ended-prs", 1).unwrap().unwrap().state, "stalled");
         let d = st.db.get_delivery(slug, 10).unwrap().unwrap();
         assert_eq!((d.stall_reason.as_str(), d.resume_to.as_str(), d.stalled_on.len()), ("", "", 0), "its stall goes with it");
@@ -13932,7 +13932,7 @@ pub(crate) mod tests {
         assert_eq!(queued, [other]);
         assert!(stopped(&kill).await, "the final review's run was stopped");
         assert!(!st.rt.lock().unwrap().delivery_running.contains_key(&cr.id));
-        assert_eq!(fake.seen("/").len(), asked, "no GitHub read of its own");
+        assert!(fake.seen("/").iter().skip(asked).all(|s| !s.path.contains("/pulls")), "its PR isn't read on GitHub");
 
         // Nothing brings it back: not a restart, nor Resume.
         assert!(crate::delivery::stall_lost_runs(&st).iter().all(|(r, spec)| r != slug || ![10, 20, 30, 40, 50, 60].contains(spec)));
@@ -13970,5 +13970,125 @@ pub(crate) mod tests {
         let d = st.db.get_delivery(slug, 20).unwrap().unwrap();
         assert_eq!((d.state.as_str(), d.quiet), ("settled", false));
         assert_eq!(woken(&st, &dev).len(), 0);
+    }
+
+    // ---- A merged spec PR closes the spec and its tickets (#651) ----
+
+    /// Issue #n on `slug` as GitHub gives it, `open` or `closed`, with these labels.
+    fn gh_issue_in(slug: &str, n: i64, state: &str, labels: &[&str]) -> Value {
+        let mut i = gh_issue(slug, n, &format!("Issue {n}"), labels);
+        (i["id"], i["state"]) = (json!(n * 100), json!(state));
+        i
+    }
+
+    /// The PATCH bodies issue #n on `slug` got.
+    fn patches(fake: &Fake, slug: &str, n: i64) -> Vec<Value> {
+        let path = format!("/repos/{slug}/issues/{n}");
+        fake.seen(&path).into_iter().filter(|s| s.method == "PATCH" && s.path == path).map(|s| s.body).collect()
+    }
+
+    /// Merged into develop, where GitHub's `Closes #` closes nothing: the next tick settles the Delivery and closes its
+    /// spec and its tickets still open as completed, each with a comment naming the PR, takes `in-progress` off and marks
+    /// their Loft issues done. A ticket already closed gets no comment. A close GitHub refuses is tried again on the next
+    /// tick without a second comment, and once all are closed nothing is asked again.
+    #[tokio::test]
+    async fn a_spec_pr_merged_into_develop_closes_the_spec_and_its_open_tickets_and_settles_the_delivery() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/merge-closes";
+        let dev = busy(&st, "Builder", "ended-prs", "dev");
+        let mut d = on_pr(&st, slug, 40, "running", Some(140), &dev);
+        d.tickets.push(crate::db::DeliveryTicket::new(42, "T", vec![], "closed"));
+        d.current = Some(41);
+        st.db.save_delivery(&d).unwrap();
+        card(&st, slug, 140, "merged");
+        let mut p = st.db.list_pull_requests(None).unwrap().into_iter().find(|p| p.slug == slug).unwrap();
+        p.base_ref = "develop".into();
+        st.db.save_pull_request(&p).unwrap();
+        let issue = |n: i64| format!("/repos/{slug}/issues/{n}");
+        fake.in_turn("GET", &issue(40), vec![(200, gh_issue_in(slug, 40, "open", &["spec"])), (200, gh_issue_in(slug, 40, "closed", &["spec"]))]);
+        fake.route("GET", &issue(41), 200, gh_issue_in(slug, 41, "open", &["ready-for-agent", "in-progress"]));
+        fake.route("GET", &issue(42), 200, gh_issue_in(slug, 42, "closed", &["ready-for-agent"]));
+        for n in [40, 41] {
+            fake.route("POST", &format!("{}/comments", issue(n)), 201, json!({}));
+        }
+        fake.route("PATCH", &issue(40), 200, gh_issue_in(slug, 40, "closed", &["spec"]));
+        fake.in_turn("PATCH", &issue(41), vec![(422, json!({ "message": "Validation Failed" })), (200, gh_issue_in(slug, 41, "closed", &["ready-for-agent", "in-progress"]))]);
+        fake.route("DELETE", &format!("{}/labels/in-progress", issue(41)), 200, json!([]));
+        // The spec's Loft issue is being worked on, which a close from GitHub alone would leave open.
+        let (mut spec, _) = crate::mirror::bring_in(&st, "ended-prs", slug, &gh_issue_in(slug, 40, "open", &["spec"])).unwrap();
+        spec.status = "in_progress".into();
+        st.db.save_task(&spec).unwrap();
+
+        crate::delivery::follow_all(&st).await;
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert_eq!((d.state.as_str(), d.merge_closed), ("settled", false), "settled, but #41's close failed");
+        assert!(fake.seen(&format!("{}/labels", issue(41))).is_empty(), "still open: it keeps `in-progress`");
+
+        crate::delivery::follow_all(&st).await;
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert!(d.merge_closed);
+        assert!(d.tickets.iter().all(|t| t.state == "closed") && d.current.is_none(), "{:?}", d.tickets);
+        let comment = json!({ "body": "Closed by Loft: the spec PR #140 merged." });
+        assert_eq!(posts(&fake, slug, "issues/40/comments"), [comment.clone()]);
+        assert_eq!(posts(&fake, slug, "issues/41/comments"), [comment], "once, though its close was tried twice");
+        assert!(posts(&fake, slug, "issues/42/comments").is_empty(), "already closed");
+        let closed = json!({ "state": "closed", "state_reason": "completed" });
+        assert_eq!(patches(&fake, slug, 40), [closed.clone()]);
+        assert_eq!(patches(&fake, slug, 41), [closed.clone(), closed]);
+        assert!(patches(&fake, slug, 42).is_empty());
+        assert_eq!(fake.seen(&format!("{}/labels/in-progress", issue(41))).iter().filter(|s| s.method == "DELETE").count(), 1);
+        let spec = st.db.get_task(&spec.id).unwrap().unwrap();
+        assert_eq!((spec.status.as_str(), spec.github.unwrap().state.as_str()), ("done", "closed"));
+        assert_eq!(crate::delivery::delivery_json(&st, &d)["state_line"], json!({ "tone": "done", "text": "Done: its spec PR merged." }));
+
+        let asked = fake.seen("/").len();
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(fake.seen("/").len(), asked, "nothing left to close");
+    }
+
+    /// A Delivery that never started settles when its spec PR merges, its spec and tickets closed, so its panel no longer
+    /// says it hasn't started. A spec PR closed without merging only settles its Delivery, as before: no issue is closed
+    /// or commented on.
+    #[tokio::test]
+    async fn a_planned_delivery_whose_spec_pr_merged_settles_and_a_spec_pr_closed_unmerged_closes_no_issue() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/merge-planned";
+        let dev = busy(&st, "Builder", "ended-prs", "dev");
+        let mut planned = on_pr(&st, slug, 10, "planned", Some(110), &dev);
+        planned.tickets = vec![crate::db::DeliveryTicket::new(11, "T", vec![], "open"), crate::db::DeliveryTicket::new(12, "T", vec![11], "open")];
+        st.db.save_delivery(&planned).unwrap();
+        card(&st, slug, 110, "merged");
+        on_pr(&st, slug, 20, "running", Some(120), &dev);
+        card(&st, slug, 120, "closed");
+        for (n, labels) in [(10, &["spec"][..]), (11, &["ready-for-agent"][..]), (12, &["ready-for-agent"][..]), (20, &["spec"][..]), (21, &["ready-for-agent", "in-progress"][..])] {
+            let issue = format!("/repos/{slug}/issues/{n}");
+            fake.route("GET", &issue, 200, gh_issue_in(slug, n, "open", labels));
+            fake.route("POST", &format!("{issue}/comments"), 201, json!({}));
+            fake.route("PATCH", &issue, 200, gh_issue_in(slug, n, "closed", labels));
+        }
+        // The spec's Loft issue, mirrored when it was published.
+        crate::mirror::bring_in(&st, "ended-prs", slug, &gh_issue_in(slug, 10, "open", &["spec"])).unwrap();
+        let shown = crate::delivery::delivery_json(&st, &planned);
+        assert_eq!((shown["started"].clone(), shown["state_line"].clone()), (json!(false), Value::Null), "Not started");
+
+        crate::delivery::follow_all(&st).await;
+        let d = st.db.get_delivery(slug, 10).unwrap().unwrap();
+        assert_eq!((d.state.as_str(), d.merge_closed), ("settled", true));
+        assert!(d.tickets.iter().all(|t| t.state == "closed"), "{:?}", d.tickets);
+        assert_eq!(crate::delivery::delivery_json(&st, &d)["state_line"], json!({ "tone": "done", "text": "Done: its spec PR merged." }));
+        for n in [10, 11, 12] {
+            assert_eq!(posts(&fake, slug, &format!("issues/{n}/comments")), [json!({ "body": "Closed by Loft: the spec PR #110 merged." })], "#{n}");
+            assert_eq!(patches(&fake, slug, n), [json!({ "state": "closed", "state_reason": "completed" })], "#{n}");
+        }
+        let spec = st.db.task_of_issue(slug, 10).unwrap().expect("the spec's Loft issue");
+        assert_eq!((spec.status.as_str(), spec.github.unwrap().state.as_str()), ("done", "closed"), "its panel shows it shipped");
+
+        let d = st.db.get_delivery(slug, 20).unwrap().unwrap();
+        assert_eq!((d.state.as_str(), d.merge_closed), ("settled", false));
+        for n in [20, 21] {
+            assert!(fake.seen(&format!("/repos/{slug}/issues/{n}")).is_empty(), "#{n} isn't touched");
+        }
     }
 }

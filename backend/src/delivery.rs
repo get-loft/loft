@@ -78,6 +78,7 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
                 kept_label: vec![],
                 done_at: String::new(),
                 ready_retry: false,
+                merge_closed: false,
                 tickets: vec![],
                 current: None,
                 dev: String::new(),
@@ -3723,9 +3724,16 @@ async fn pr_ended_on_github(state: &AppState, d: &Delivery) -> Result<Option<&'s
     Ok(if p["merged"] == true || p["merged_at"].is_string() { Some("merged") } else if p["state"] == "closed" { Some("closed") } else { None })
 }
 
+/// Whether `d` settles now that its PR merged or closed (`how`): in one of [`ENDS_WITH_PR`]'s states, or, when its spec
+/// PR merged, in any state not ended yet, a planned one or a done one waiting on that merge too.
+fn settles(d: &Delivery, how: &str) -> bool {
+    let ends = ENDS_WITH_PR.contains(&d.state.as_str()) && (d.state != "ready" || follows_ready_ci(d));
+    ends || how == "merged" && !d.standalone && !d.local && !matches!(d.state.as_str(), "settled" | "merged")
+}
+
 /// Settles `d`, whose PR merged or closed (`how`), as [`settle_if_pr_ended`] says. Whether it settled.
 fn settle(state: &AppState, d: &Delivery, how: &str) -> bool {
-    if !ENDS_WITH_PR.contains(&d.state.as_str()) || (d.state == "ready" && !follows_ready_ci(d)) {
+    if !settles(d, how) {
         return false;
     }
     let was = d.state.clone();
@@ -3743,16 +3751,105 @@ fn settle(state: &AppState, d: &Delivery, how: &str) -> bool {
     true
 }
 
-/// Settles every Delivery whose PR merged or closed ([`settle_if_pr_ended`]), each under its repo's publish lock.
+/// Whether Loft still has to close what `d`'s spec PR left open when it merged ([`close_merged`]).
+fn closes_on_merge(d: &Delivery) -> bool {
+    !d.standalone && !d.local && !d.merge_closed
+}
+
+/// Settles every Delivery whose PR merged or closed ([`settle_if_pr_ended`]), and closes what a merged spec PR left
+/// open ([`close_merged`]), even of one already settled, each under its repo's publish lock.
 async fn settle_ended_prs(state: &AppState) {
     let Ok(prs) = state.db.list_pull_requests(None) else { return };
-    let due: Vec<Delivery> = ENDS_WITH_PR.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()).filter(|d| pr_ended(&prs, d).is_some()).collect();
+    let due = |d: &Delivery| pr_ended(&prs, d).is_some_and(|how| settles(d, how) || how == "merged" && closes_on_merge(d));
+    let due: Vec<Delivery> = state.db.all_deliveries().unwrap_or_default().into_iter().filter(due).collect();
     for d in due {
         let _held = state.publish_locks.of(&d.repo).lock_owned().await;
         // Read again under the lock: a submit or a review may have changed it.
         let Some(d) = state.db.get_delivery(&d.repo, d.spec).ok().flatten() else { continue };
         settle_if_pr_ended(state, &d, &prs);
+        if pr_ended(&prs, &d) == Some("merged") && closes_on_merge(&d)
+            && let Some(d) = state.db.get_delivery(&d.repo, d.spec).ok().flatten()
+        {
+            close_merged(state, &d).await;
+        }
     }
+}
+
+/// `d`'s spec PR merged, into whatever base: GitHub closes the issues a PR's `Closes #` names only on a merge into the
+/// default branch, so Loft closes the spec and each of its tickets still open on GitHub as completed, with a comment
+/// naming the PR, takes `in-progress` off them and marks their Loft issues done. One already closed gets no comment.
+/// Done once (`merge_closed`): a GitHub error leaves it for the next tick, which doesn't post a comment again on an
+/// issue whose close failed after it. The caller holds the repo's publish lock.
+async fn close_merged(state: &AppState, d: &Delivery) {
+    let Some(pr) = d.pr else { return };
+    let comment = format!("Closed by Loft: the spec PR #{pr} merged.");
+    let mut issues = vec![d.spec];
+    issues.extend(d.tickets.iter().map(|t| t.number).filter(|&n| n != d.spec));
+    let mut failed = vec![];
+    for n in issues {
+        if let Err(e) = close_on_merge(state, d, n, &comment).await {
+            failed.push(e);
+        }
+    }
+    if !failed.is_empty() {
+        tracing::warn!("delivery {}#{}: its spec PR #{pr} merged, but {}: the next tick tries again", d.repo, d.spec, failed.join("; "));
+        return;
+    }
+    let open: Vec<i64> = d.tickets.iter().filter(|t| t.state != "closed").map(|t| t.number).collect();
+    let Some(closed) = update(state, &d.repo, d.spec, |d| {
+        d.merge_closed = true;
+        for t in &mut d.tickets {
+            t.state = "closed".into();
+        }
+        d.current = None;
+    }) else {
+        return;
+    };
+    for n in open {
+        sweep_ended(state, &closed, n);
+    }
+    tracing::info!("delivery {}#{}: its spec PR #{pr} merged: the spec and its tickets are closed", d.repo, d.spec);
+    state.emit(crate::state::Event::Issues { project: d.project.trim().to_string() });
+}
+
+/// Closes issue #n of `d`'s spec, as [`close_merged`] says, when it's still open on GitHub. One GitHub no longer has
+/// is fine.
+async fn close_on_merge(state: &AppState, d: &Delivery, n: i64, comment: &str) -> Result<(), String> {
+    let repo = d.repo.as_str();
+    let i = match crate::github::get(state, &format!("/repos/{repo}/issues/{n}")).await {
+        Ok(i) => i,
+        Err(e) if crate::github::is_gone(&e) => return Ok(()),
+        Err(e) => return Err(format!("couldn't read #{n}: {e}")),
+    };
+    if i["state"] != "open" {
+        return Ok(());
+    }
+    // Keyed like `close_ticket`'s: a record older than the issue's last close (reopened since) is an earlier one's.
+    let key = format!("{n} {comment}");
+    let rfc = |t: &str| DateTime::parse_from_rfc3339(t).ok();
+    let last_closed = i["closed_at"].as_str().and_then(rfc);
+    let posted = state.db.published_issue_at(repo, "merge_comment", &key).ok().flatten().and_then(|t| rfc(&t));
+    if !posted.is_some_and(|p| last_closed.is_none_or(|c| p > c)) {
+        crate::github::request(state, reqwest::Method::POST, &format!("/repos/{repo}/issues/{n}/comments"), Some(json!({ "body": comment })))
+            .await
+            .map_err(|e| format!("couldn't comment on #{n}: {e}"))?;
+        let _ = state.db.record_published_issue(repo, "merge_comment", &key, n);
+    }
+    let closed = crate::github::request(state, reqwest::Method::PATCH, &format!("/repos/{repo}/issues/{n}"), Some(json!({ "state": "closed", "state_reason": "completed" })))
+        .await
+        .map_err(|e| format!("couldn't close #{n}: {e}"))?;
+    let _ = state.db.forget_published_issues_of(repo, "merge_comment", n);
+    let in_progress = i["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|l| l.eq_ignore_ascii_case("in-progress")));
+    if in_progress && let Err(e) = unlabel_issue(state, repo, n, "in-progress").await {
+        tracing::warn!("delivery {repo}#{}: #{n} is closed, but Loft {e}", d.spec);
+    }
+    // The mirror leaves an issue someone is working on open when GitHub closes it; this close is the Delivery's end.
+    if let Some((mut t, _)) = crate::mirror::bring_in(state, d.project.trim(), repo, &closed)
+        && t.status != "done"
+    {
+        crate::tasks::set_status(state, &mut t, "done", "loft", Some(&format!("Closed by Loft: the spec PR #{} merged", d.pr.unwrap_or_default())));
+    }
+    Ok(())
 }
 
 /// Follows the CI of `d`'s ready PR, on its head commit on GitHub, once that includes the Dev's last CI fix. Green,
@@ -5234,6 +5331,7 @@ fn state_line(state: &AppState, d: &Delivery) -> Value {
             stalled = format!("{waiting} on the ready {}", final_tag(d));
             ("ci", stalled.as_str())
         }
+        "ready" | "settled" if d.merge_closed => ("done", "Done: its spec PR merged."),
         "ready" | "settled" if reopenable(d) => ("done", "Done, but tickets published since are open: Reopen delivery builds them."),
         "ready" | "settled" | "merged" => ("done", "Done: every review passed."),
         _ if d.tickets.iter().any(|t| t.state == "needs_human") => ("needs_you", "Needs you: a ticket had too many rounds of changes."),
