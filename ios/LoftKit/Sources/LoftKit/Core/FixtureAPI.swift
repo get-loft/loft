@@ -329,10 +329,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                                            reason: "Backend Agent wants to change your checkout at /Users/me/dev/loft, not its own clone.", rule: "", status: "pending", createdAt: ago(1)))
         }
         if args.contains("-fixture-probe-permission") {
-            // A new heartbeat probe: Allow once and Deny only, its whole command in the card (#620).
+            // A new watch: Allow (remembered for the agent, #1003) and Deny only, its whole command in the card (#620), titled by Loft (#1002).
             perms.append(PermissionRequest(id: "pr1", agentId: "be", source: "prompt", toolName: "Probe",
-                                           input: ["command": "gh pr checks 619 --repo get-loft/loft --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name'", "description": "probe"],
-                                           reason: "Backend Agent wants Loft to run this command in its workspace, as its probe", rule: "", status: "pending", createdAt: ago(1)))
+                                           input: ["command": "gh pr checks 619 --repo get-loft/loft --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name'", "description": "watch, every 5 min until its wake"],
+                                           reason: "Allow remembers this exact command for Backend Agent; remove it in its Autonomy tab. Backend Agent wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.",
+                                           said: "Wake me when CI on #619 settles.", title: "Backend Agent wants to watch a command", rule: "", status: "pending", createdAt: ago(1)))
         }
         if args.contains("-fixture-said-permission") {
             // A group change: Loft's sentence, with the agent's own words quoted under it (#629).
@@ -1099,10 +1100,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         if ProcessInfo.processInfo.arguments.contains("-fixture-probe-permission"), let p = list.items.first(where: { $0.id == "permission:p1" }) {
             let cmd = "gh pr checks 619 --repo get-loft/loft --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name'"
             var q = NeedsYouItem(id: "permission:pr1", type: "permission", urgency: 3, agent: .init(id: "be", name: "Backend Agent"), taskId: nil,
-                                 title: "Backend Agent wants to use Probe",
-                                 reason: "Backend Agent wants Loft to run this command in its workspace, as its probe",
-                                 text: "$ \(cmd)\nprobe", createdAt: p.createdAt, ageSeconds: p.ageSeconds, links: [], actions: [
-                                    NeedsYouAction(kind: "approve", label: "Allow once", method: "POST", path: "/api/permissions/pr1", body: ["decision": "allow_once"]),
+                                 title: "Backend Agent wants to watch a command",
+                                 reason: "Allow remembers this exact command for Backend Agent; remove it in its Autonomy tab. Backend Agent wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.\n“Wake me when CI on #619 settles.”",
+                                 text: "$ \(cmd)", createdAt: p.createdAt, ageSeconds: p.ageSeconds, links: [], actions: [
+                                    NeedsYouAction(kind: "approve", label: "Allow", method: "POST", path: "/api/permissions/pr1", body: ["decision": "allow_once"]),
                                     NeedsYouAction(kind: "deny", label: "Deny", method: "POST", path: "/api/permissions/pr1", body: ["decision": "deny"]),
                                     NeedsYouAction(kind: "open", label: "Open chat", target: .init(screen: "chat", agentId: "be"))],
                                  project: p.project, pr: nil)

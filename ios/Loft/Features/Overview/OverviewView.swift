@@ -457,7 +457,7 @@ struct ApprovalCard: View {
             HStack(spacing: 10) {
                 Image(systemName: "hand.raised.fill").foregroundStyle(Theme.attention)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(store.agent(request.agentId)?.name ?? "An agent") \(request.isQuestions ? "has questions for you" : "needs approval")")
+                    Text(request.cardTitle(agentName: store.agent(request.agentId)?.name))
                         .font(.subheadline.weight(.semibold))
                     RelativeTime(date: request.createdAt).font(.caption).foregroundStyle(.secondary)
                 }
@@ -520,7 +520,7 @@ struct ApprovalCard: View {
                 AdaptiveStack {
                     Button(role: .destructive) { decide("deny") } label: { Text("Deny").frame(maxWidth: .infinity) }
                         .buttonStyle(.bordered).failureInkWhenEnabled()
-                    Button { decide("allow_once") } label: { Text("Allow once").frame(maxWidth: .infinity) }
+                    Button { decide("allow_once") } label: { Text(request.remembersAllow ? "Allow" : "Allow once").frame(maxWidth: .infinity) }
                         .buttonStyle(.accent)
                     // A kill with no program to name, a change to the checkout and a probe have no rule to save.
                     if request.canAlwaysAllow {

@@ -247,12 +247,19 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
     public var reason: String?
     /// The agent's own words under Loft's sentence; missing or empty when it gave none.
     public var said: String? = nil
+    /// Loft's title when the tool name wouldn't say what's asked ("Dev wants to watch a command"); nil otherwise.
+    public var title: String? = nil
     public var rule: String?
     /// pending | allowed_once | allowed_always | denied | expired
     public var status: String
     public var createdAt: Date
 
     public var isPending: Bool { status == "pending" }
+
+    /// The approval card's title: Loft's own when it has one (a watch, a heartbeat probe), else who asks and how.
+    public func cardTitle(agentName: String?) -> String {
+        title ?? "\(agentName ?? "An agent") \(isQuestions ? "has questions for you" : "needs approval")"
+    }
 
     /// An agent's multiple-choice questions: answered in the web chat, where the options show; here only skipped.
     public var isQuestions: Bool { source == "questions" }
@@ -266,6 +273,10 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
         // A change to the user's checkout, and a new heartbeat probe or watch command, are only ever allowed once.
         toolName != "Checkout" && toolName != "Probe" && (toolName != "Kill" || !(rule ?? "").isEmpty)
     }
+
+    /// A new heartbeat probe or watch command: allowing it is remembered for the agent, so its button says Allow, not
+    /// Allow once (and it's no saved rule, so not Always allow either).
+    public var remembersAllow: Bool { toolName == "Probe" && source == "prompt" }
 
     /// A new heartbeat probe or watch command, shown in full as `$ command` so you see exactly what will run; nil for
     /// anything else.
