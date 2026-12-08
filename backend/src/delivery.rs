@@ -4208,12 +4208,30 @@ async fn resume_needs_human(state: &AppState, d: Delivery) -> Result<String, Str
 pub async fn resume(state: &AppState, repo: &str, spec: i64) -> Result<String, String> {
     let _held = state.publish_locks.of(repo).lock_owned().await;
     let d = state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.ok_or_else(|| format!("Spec #{spec} on {repo} has no Delivery."))?;
+    // Paused because the spec has another Owner ([`pause_if_owner_lost`]): their Loft delivers it, until it comes back.
+    if d.state == "paused"
+        && let Ok(me) = crate::planning::login(state).await
+        && let Some(owner) = owner_elsewhere(state, &d, &me)
+    {
+        return Err(format!("Nothing was resumed: {} is delivered by @{owner}, its Owner on GitHub, so their Loft delivers it. To resume it here, take it over on the spec's page first (Take over).", subject(&d)));
+    }
     resume_held(state, repo, spec, d, &mut vec![]).await
 }
 
 /// [`resume`] of `d`, read under the repo's publish lock, which the caller holds. The tickets whose step it woke
 /// again go in `resumed`, also when it fails part way.
 async fn resume_held(state: &AppState, repo: &str, spec: i64, d: Delivery, resumed: &mut Vec<i64>) -> Result<String, String> {
+    // Paused by a new Owner while stalled or waiting for the user ([`owner_lost`]): back to that, and resumed as such.
+    let back = |d: &Delivery| {
+        let mut b = d.clone();
+        b.unstall();
+        b
+    };
+    let d = if d.state == "paused" && (!d.stall_reason.is_empty() || waits_for_user(&back(&d))) {
+        update(state, repo, spec, |d| if d.stall_reason.is_empty() { d.unstall() } else { d.state = "stalled".into() }).ok_or("Nothing was resumed: the Delivery record couldn't be saved.")?
+    } else {
+        d
+    };
     if d.state == "stalled" && crate::db::ci_stall(&d.stall_reason) {
         return resume_ci(state, d).await;
     }
@@ -4460,6 +4478,70 @@ pub async fn pause(state: &AppState, repo: &str, spec: i64) -> Result<String, St
         line += &format!(" Dropped the Delivery wake queued for {}.", names(&dropped));
     }
     Ok(format!("{line} Loft sends no more wakes until you resume it."))
+}
+
+/// The states of a Delivery under way that a new Owner of its spec pauses ([`pause_if_owner_lost`]).
+const OWNER_PAUSES: [&str; 5] = ["running", "stalled", "final_review", "final_fixes", "needs_human"];
+
+/// The spec Owner of `d` as mirrored when it's someone else than Loft's user (`me`): their Loft delivers it (ADR 0008).
+/// None for one with no Owner (open to the team), a plan kept in Loft or a standalone ticket.
+fn owner_elsewhere(state: &AppState, d: &Delivery, me: &str) -> Option<String> {
+    if d.local || d.standalone {
+        return None;
+    }
+    let owner = delivery_task(state, d)?.owner.trim().to_string();
+    (!owner.is_empty() && !owner.eq_ignore_ascii_case(me)).then_some(owner)
+}
+
+/// On the mirror's poll of `repo`: each Delivery under way here ([`OWNER_PAUSES`]) whose spec's Owner, as mirrored,
+/// is now someone else is paused, since their Loft delivers it (ADR 0008). As Pause does, the runs working on its
+/// steps stop and its Delivery wakes still queued are dropped; its open tickets lose `in-progress`, so the new
+/// Owner's Start can hand them out; and the spec's thread says who took it over. Its commits stay on the spec branch.
+/// A stalled one, or one waiting for the user, keeps that to go back to on Resume. A planned one is left as it is
+/// (its page shows the mirrored Owner), and so is a spec with no Owner. Nothing while Loft's user isn't known. The
+/// caller holds the repo's publish lock.
+pub(crate) async fn pause_if_owner_lost(state: &AppState, repo: &str) {
+    let ours: Vec<Delivery> = OWNER_PAUSES.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()).filter(|d| !d.local && !d.standalone && d.repo.eq_ignore_ascii_case(repo)).collect();
+    // Loft's user is read (once per token) only when a Delivery here has an Owner to compare.
+    if !ours.iter().any(|d| delivery_task(state, d).is_some_and(|t| !t.owner.trim().is_empty())) {
+        return;
+    }
+    let Ok(me) = crate::planning::login(state).await else { return };
+    for d in ours {
+        if let Some(owner) = owner_elsewhere(state, &d, &me) {
+            owner_lost(state, d, &owner).await;
+        }
+    }
+}
+
+/// [`pause_if_owner_lost`] of `d`, whose spec's Owner is now `owner`.
+async fn owner_lost(state: &AppState, d: Delivery, owner: &str) {
+    let was = d.state.clone();
+    // Paused first: the stopped runs' ends then find nothing to stall. A stall keeps its reason and the state it goes
+    // back to, so Resume resumes it as the stall it was.
+    let paused = update(state, &d.repo, d.spec, |d| {
+        if d.state == "stalled" {
+            d.state = "paused".into();
+        } else {
+            d.resume_to = std::mem::replace(&mut d.state, "paused".into());
+        }
+    });
+    let Some(d) = paused else { return };
+    tracing::info!("delivery {}#{}: paused ({was}): @{owner} is the spec's Owner now", d.repo, d.spec);
+    let (stopped, _) = drop_wakes(state, &d);
+    stop_runs(state, &stopped, &format!("Run stopped: @{owner} is now the Owner of spec #{}, so their Loft delivers it.", d.spec));
+    // The tickets this Delivery handed out and didn't close: the ones it labelled `in-progress`.
+    let mut freed = vec![];
+    for t in d.tickets.iter().filter(|t| matches!(t.state.as_str(), "started" | "review" | "changes" | "closing" | "needs_human")) {
+        match unlabel_issue(state, &d.repo, t.number, "in-progress").await {
+            Ok(()) => freed.push(format!("#{}", t.number)),
+            Err(e) => tracing::warn!("delivery {}#{}: {e}", d.repo, d.spec),
+        }
+    }
+    let Some(t) = delivery_task(state, &d) else { return };
+    let freed = if freed.is_empty() { String::new() } else { format!(" {} lost `in-progress`, so their Loft can hand them out.", list_of(&freed)) };
+    let text = format!("@{owner} took over {}: they are its Owner on GitHub now, so their Loft delivers it. Loft paused the Delivery here and stopped the work on its step; its commits stay on the {}.{freed} Resume carries it on here if the spec comes back to you.", subject(&d), branch_name(&d));
+    crate::tasks::log_status(state, &t, "loft", &text);
 }
 
 /// Stops the runs of `agents` the way the agent's Stop does, denying their pending permissions with `why`.

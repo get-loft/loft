@@ -226,6 +226,8 @@ pub async fn sync_project(state: &AppState, project: &str, full: bool) -> Option
             }
         }
         crate::planning::retry_ready(state, &repo, full).await;
+        // A spec that has another Owner now: its Delivery here pauses and frees its tickets (ADR 0008).
+        crate::delivery::pause_if_owner_lost(state, &repo).await;
     }
     // Takes the lock itself.
     crate::delivery::retry(state, &repo).await;
