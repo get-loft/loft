@@ -26,12 +26,11 @@ export function updateView(s: UpdateStatus): { dot: string; label: string; title
   return v ? { dot: v[0], label: v[1], title: v[2] } : null;
 }
 
-/** With Update from empty (the draft `value`), the branch Loft follows when it isn't the default one: Loft stays on
- * it, and each new commit there waits for the Update click. */
-export function staysOn(value: string, branch: string | null | undefined): string | null {
-  const main = UPDATE_BRANCHES[0];
-  if (value.trim() || !branch || branch === main) return null;
-  return `Loft stays on ${branch}: pick ${main} to go back. Each new commit on ${branch} waits for your click.`;
+/** With Update from empty (the draft `value`), the branch Loft follows when it asks (the server says: it isn't
+ * origin's default branch): Loft stays on it, and each new commit there waits for the Update click. */
+export function staysOn(value: string, s: Pick<UpdateStatus, "branch" | "asks" | "default_branch"> | null): string | null {
+  if (value.trim() || !s?.asks || !s.branch || !s.default_branch) return null;
+  return `Loft stays on ${s.branch}: pick ${s.default_branch} to go back. Each new commit on ${s.branch} waits for your click.`;
 }
 
 /** Shown before a switch is saved. It names no branch: it is an alert, and would be read again on each keystroke. */

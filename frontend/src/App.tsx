@@ -292,14 +292,18 @@ export default function App() {
             <div className="flex min-w-0 items-center gap-4 max-xl:hidden">
               <UpdateStatus live={live} />
               <UsageMeter live={live} />
-              <TempMeter live={live} />
+              {/* Six tabs leave "Update to <sha>" no room at 1280-1439 even without the clock: RAM and temperature make way. */}
+              <span className={cx("flex items-center gap-4", six && "max-[90rem]:hidden")}>
+                <TempMeter live={live} />
+              </span>
             </div>
             <span className="flex items-center gap-1.5 font-mono text-[11px] text-fg-3 max-sm:hidden" title={live ? "Live event stream connected" : "Reconnecting to backend…"}>
               <span className={cx("size-1.5 rounded-full", live ? "bg-good animate-pulse-soft" : "bg-bad")} />
               <span>{live ? "live" : "offline"}</span>
             </span>
-            {/* Six tabs leave the Update label no room at 1280-1439: the clock makes way. */}
-            <span className={six ? "max-[90rem]:hidden" : "max-xl:hidden"}>
+            {/* Five or six tabs leave "Update to <sha>" no room at 1280-1439: the clock makes way, after the branch and the
+                Update label. */}
+            <span className={showLiveView || showSimulator ? "max-[90rem]:hidden" : "max-xl:hidden"}>
               <Clock />
             </span>
             <HelpMenu live={live} />

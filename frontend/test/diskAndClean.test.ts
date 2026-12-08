@@ -176,23 +176,33 @@ test("while a restart sweeps, the navbar says so with the run indicator and link
   unmount();
 });
 
-test("in a tight navbar the branch is left out whole, with its dot, not shrunk to '·…'", async () => {
-  api.update = async () => ({ phase: "waiting", current: "abc", latest: "def", running_agents: 1, error: null, why: null, branch: "develop" });
+test("in a tight navbar the branch, then the label, is left out whole, never cut, and the button stays whole (#1052)", async () => {
+  api.update = async () => ({ phase: "available", current: "abc", latest: "def5678", latest_sha: "def5678a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e", running_agents: 0, error: null, why: null, branch: "develop" });
   const { UpdateStatus } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
   const { div, unmount } = await render(h(UpdateStatus, { live: true }));
   await flush();
+  const label = div.querySelector("[data-update-label]")!;
   const branch = div.querySelector("[data-branch]")!;
   assert.equal(branch.textContent, "· develop");
-  // jsdom has no layout: the classes that do it. A one-line box that wraps and hides its second line, after the label,
-  // so a branch that doesn't fit wraps out of sight; the branch itself can't shrink below its width.
-  const box = branch.parentElement!;
-  for (const c of ["flex", "flex-wrap", "h-[1lh]", "overflow-hidden", "min-w-0"]) assert.ok(box.classList.contains(c), c);
-  assert.ok(box.firstElementChild === div.querySelector("[data-update-label]"), "the label gives the first line its height");
-  assert.ok(!branch.classList.contains("min-w-0"), "the branch wraps rather than shrinks");
+  // jsdom has no layout: the classes that do it. A one-line box that wraps and hides its other lines, with the dot
+  // first, so the branch and then the label wrap out of sight whole; neither can shrink or be cut. Right-aligned, so
+  // the dot stays beside the button once they're gone.
+  const box = label.parentElement!;
+  assert.ok(branch.parentElement === box, "label and branch share the wrapping box");
+  for (const c of ["flex", "flex-wrap", "justify-end", "h-[1lh]", "overflow-hidden"]) assert.ok(box.classList.contains(c), c);
+  assert.ok(box.firstElementChild!.querySelector(".rounded-full") && box.firstElementChild!.classList.contains("h-[1lh]"), "the dot keeps line one");
+  assert.deepEqual([box.firstElementChild!.nextElementSibling, label.nextElementSibling], [label, branch], "the label, then the branch: the branch gives way first");
+  for (const el of [label, branch]) for (const c of ["min-w-0", "truncate"]) assert.ok(!el.classList.contains(c), `${el.textContent}: no ${c}`);
+  // The status is a grid whose only shrinking column is the box's, down to the dot: the button keeps its width, so it
+  // never runs over the meter beside it.
+  const root = div.firstElementChild!;
+  for (const c of ["grid", "grid-cols-[minmax(0.375rem,max-content)]", "whitespace-nowrap"]) assert.ok(root.classList.contains(c), c);
+  assert.ok(!root.classList.contains("min-w-0"), "the status can't shrink below the dot and the button");
+  assert.equal(root.querySelector("button")!.textContent, "Update to def5678");
   unmount();
 });
 
-test("in a tight navbar the Update label is cut with an ellipsis, after the branch, instead of running over the meters (#1011)", async () => {
+test("in a tight navbar a status keeps its full sentence in the tooltip; a held restart's line is cut with an ellipsis (#1011)", async () => {
   const { UpdateStatus } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
   const since = new Date().toISOString();
   const cases = [
@@ -206,19 +216,16 @@ test("in a tight navbar the Update label is cut with an ellipsis, after the bran
     api.update = async () => ({ current: "abc", latest: "def", running_agents: 0, error: null, why: null, branch: "develop", ...over });
     const { div, unmount } = await render(h(UpdateStatus, { live: true }));
     await flush();
-    // jsdom has no layout: the classes that do it. The status can shrink, and so can its label, which is cut with an
-    // ellipsis; the tooltip keeps the full sentence.
     const label = div.querySelector("[data-update-label], [role=status]")!;
     assert.equal(label.textContent, text);
-    for (const c of ["min-w-0", "truncate"]) assert.ok(label.classList.contains(c), `${text}: ${c}`);
     const root = div.firstElementChild!;
-    for (const c of ["min-w-0", "whitespace-nowrap"]) assert.ok(root.classList.contains(c), `${text}: the status ${c}`);
+    assert.ok(root.classList.contains("whitespace-nowrap"), `${text}: the status whitespace-nowrap`);
     assert.ok(root.getAttribute("title")!.length > 0, "the tooltip has it in full");
-    // The label and the branch share one wrapping box (#1036): the branch wraps away whole before the label loses
-    // anything. Shrinking the branch's box first still took a fraction of a pixel from the label, enough for "up to da…".
-    const branch = div.querySelector("[data-branch]");
-    if (branch) {
-      assert.ok(branch.parentElement === label.parentElement, `${text}: label and branch share the wrapping box`);
+    if (label.getAttribute("role") === "status") {
+      for (const c of ["min-w-0", "truncate"]) assert.ok(label.classList.contains(c), `${text}: ${c}`);
+    } else {
+      const branch = div.querySelector("[data-branch]");
+      assert.ok(branch?.parentElement === label.parentElement, `${text}: label and branch share the wrapping box`);
     }
     unmount();
   }
@@ -259,25 +266,30 @@ test("Settings → Disk opens the run's live log from ?log=, on load and from a 
 });
 
 test("an update from another branch waits for 'Update to <sha>' in the navbar; the click installs that commit (#1038)", async () => {
-  api.update = async () => ({ phase: "available", current: "abc1234", latest: "def5678", subject: "Add the Update click", running_agents: 0, error: null, why: null, branch: "develop" });
+  const full = "def5678a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e";
+  api.update = async () => ({ phase: "available", current: "abc1234", latest: "def5678", latest_sha: full, subject: "Add the Update click", running_agents: 0, error: null, why: null, branch: "develop" });
   const sent: string[] = [];
   let answer = later<{ ok: boolean }>();
   api.installUpdate = (sha: string) => (sent.push(sha), answer.promise);
   const { UpdateStatus } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
-  const { div, unmount } = await render(h(UpdateStatus, { live: true }));
+  const { Toaster } = await vite.ssrLoadModule("/src/components/FloatingBar.tsx");
+  const { div, unmount } = await render(h("div", {}, h(UpdateStatus, { live: true }), h(Toaster)));
   await flush();
-  assert.equal(div.querySelector("[data-update-label]")!.textContent, "update available");
-  assert.match(div.firstElementChild!.getAttribute("title")!, /^def5678 from develop is available: Add the Update click\. It installs only when you click Update to def5678\./);
-  const button = () => div.querySelector("button")!;
+  const bar = div.querySelector("[title]")!;
+  assert.equal(bar.querySelector("[data-update-label]")!.textContent, "update available");
+  assert.match(bar.getAttribute("title")!, /^def5678 from develop is available: Add the Update click\. It installs only when you click Update to def5678\./);
+  const button = () => bar.querySelector("button")!;
   assert.equal(button().textContent, "Update to def5678");
-  // Refused: the branch moved on. It says so, and the button can be clicked again.
+  assert.equal(button().title, `${full}\nAdd the Update click`, "the full sha and the subject on the button's own title (#1052)");
+  // Refused: the branch moved on. It says so in a toast, not in the bar, and the button can be clicked again (#1052).
   await act(async () => void button().click());
-  await act(async () => answer.reject(new Error("The branch moved on: Loft now offers 9abcdef.")));
-  assert.match(div.textContent!, /Couldn't update: The branch moved on: Loft now offers 9abcdef\./);
+  await act(async () => answer.reject(new Error("Not installed: develop moved on. Loft now offers 9abcdef.")));
+  assert.equal(div.querySelector("[role=status]")!.textContent, "Not installed: develop moved on. Loft now offers 9abcdef.");
+  assert.doesNotMatch(bar.textContent!, /moved on/);
   answer = later();
   await act(async () => void button().click());
   await act(async () => answer.resolve({ ok: true }));
-  assert.deepEqual(sent, ["def5678", "def5678"], "exactly the commit it showed");
+  assert.deepEqual(sent, [full, full], "exactly the commit it showed");
   assert.equal(button().getAttribute("aria-busy"), "true", "busy until the status moves on");
   assert.equal(button().textContent, "Updating…");
   unmount();
