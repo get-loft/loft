@@ -94,7 +94,7 @@ export function UpdateToButton({ s, bar = false }: { s: Status; bar?: boolean })
   const [sent, setSent] = useState<string | null>(null);
   const sha = s.latest ?? "";
   // The server installs only the exact commit it offers: the full sha, never a 7-character prefix.
-  const full = s.latest_sha ?? sha;
+  const full = s.latest_sha ?? "";
   const update = () => ask.run(async () => {
     await api.installUpdate(full);
     setSent(full);
@@ -104,6 +104,8 @@ export function UpdateToButton({ s, bar = false }: { s: Status; bar?: boolean })
     if (bar && ask.error) toast(ask.error);
   }, [bar, ask.error]);
   const title = s.subject ? `${full}\n${s.subject}` : full;
+  // Without the full sha (an older server) a click could only be refused.
+  if (!full) return null;
   return (
     <>
       <ActionButton

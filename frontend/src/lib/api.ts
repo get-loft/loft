@@ -660,6 +660,10 @@ export type UpdateStatus = {
   latest_sha?: string | null;
   /** For "available": the subject line of the commit it offers (older servers omit it). */
   subject?: string | null;
+  /** Whether each new commit on `branch` waits for the Update click: it isn't origin's default branch (older servers omit it). */
+  asks?: boolean;
+  /** origin's default branch, which updates by itself (older servers omit it). */
+  default_branch?: string | null;
   running_agents: number;
   error: string | null;
   /** For "restart": why the restart hasn't happened. For "blocked": why the checkout can't update. */

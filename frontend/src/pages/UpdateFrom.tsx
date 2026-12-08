@@ -27,7 +27,7 @@ export function UpdateFrom(p: { value: string; saved: string; onChange: (v: stri
 export function UpdateFromView({ value, saved, status, onChange }: { value: string; saved: string; status: UpdateStatus | null; onChange: (v: string) => void }) {
   const following = saved || status?.branch || "";
   const view = status && updateView(status);
-  const stays = staysOn(value, status?.branch);
+  const stays = staysOn(value, status);
   return (
     <div className="space-y-2">
       <SettingsField label="Update from" hint="The branch of origin Loft follows. Pick one or type its name." help="Switching fetches the branch, checks it out, rebuilds Loft and restarts once no agent runs. Refused while Loft's checkout has changes or commits that aren't on origin.">

@@ -177,7 +177,7 @@ test("while a restart sweeps, the navbar says so with the run indicator and link
 });
 
 test("in a tight navbar the branch, then the label, is left out whole, never cut, and the button stays whole (#1052)", async () => {
-  api.update = async () => ({ phase: "available", current: "abc", latest: "def5678", running_agents: 0, error: null, why: null, branch: "develop" });
+  api.update = async () => ({ phase: "available", current: "abc", latest: "def5678", latest_sha: "def5678a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e", running_agents: 0, error: null, why: null, branch: "develop" });
   const { UpdateStatus } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
   const { div, unmount } = await render(h(UpdateStatus, { live: true }));
   await flush();
@@ -266,7 +266,8 @@ test("Settings → Disk opens the run's live log from ?log=, on load and from a 
 });
 
 test("an update from another branch waits for 'Update to <sha>' in the navbar; the click installs that commit (#1038)", async () => {
-  api.update = async () => ({ phase: "available", current: "abc1234", latest: "def5678", subject: "Add the Update click", running_agents: 0, error: null, why: null, branch: "develop" });
+  const full = "def5678a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e";
+  api.update = async () => ({ phase: "available", current: "abc1234", latest: "def5678", latest_sha: full, subject: "Add the Update click", running_agents: 0, error: null, why: null, branch: "develop" });
   const sent: string[] = [];
   let answer = later<{ ok: boolean }>();
   api.installUpdate = (sha: string) => (sent.push(sha), answer.promise);
@@ -279,7 +280,7 @@ test("an update from another branch waits for 'Update to <sha>' in the navbar; t
   assert.match(bar.getAttribute("title")!, /^def5678 from develop is available: Add the Update click\. It installs only when you click Update to def5678\./);
   const button = () => bar.querySelector("button")!;
   assert.equal(button().textContent, "Update to def5678");
-  assert.equal(button().title, "def5678\nAdd the Update click", "the sha and the subject on the button's own title (#1052)");
+  assert.equal(button().title, `${full}\nAdd the Update click`, "the full sha and the subject on the button's own title (#1052)");
   // Refused: the branch moved on. It says so in a toast, not in the bar, and the button can be clicked again (#1052).
   await act(async () => void button().click());
   await act(async () => answer.reject(new Error("Not installed: develop moved on. Loft now offers 9abcdef.")));
@@ -288,7 +289,7 @@ test("an update from another branch waits for 'Update to <sha>' in the navbar; t
   answer = later();
   await act(async () => void button().click());
   await act(async () => answer.resolve({ ok: true }));
-  assert.deepEqual(sent, ["def5678", "def5678"], "exactly the commit it showed");
+  assert.deepEqual(sent, [full, full], "exactly the commit it showed");
   assert.equal(button().getAttribute("aria-busy"), "true", "busy until the status moves on");
   assert.equal(button().textContent, "Updating…");
   unmount();
