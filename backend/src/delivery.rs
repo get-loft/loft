@@ -5498,6 +5498,10 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
     let (slug, n, d, _held) = final_of(state, me, args).await?;
     let d = d.filter(|d| d.step_state() == "final_review").ok_or_else(|| format!("{n} isn't a spec PR waiting for its Code Review: the Code reviewer reviews the whole spec PR once every ticket is closed."))?;
     refuse_paused(&d)?;
+    // The Delivery was found by the caller's GitHub repo, which another project folder can share.
+    if !agents_in_role(state, &d, "code_reviewer").iter().any(|a| a.id == me.id) {
+        return Err(format!("{n} is reviewed by the Code reviewer agents of the project {}, and you aren't one: nothing was posted.", d.project.trim()));
+    }
     let pr = d.pr.unwrap_or_default();
     if !d.local && pr == 0 {
         return Err("The Delivery has no spec PR.".into());
