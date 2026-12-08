@@ -847,8 +847,7 @@ pub(crate) async fn comment_and_close(state: &AppState, project: &str, slug: &st
         .map_err(|e| CloseFailed::Close(e.to_string()))?;
     // Closed: a close after a reopen comments again, whichever comments the failed tries left.
     let _ = state.db.forget_published_issues_of(slug, kind, n);
-    let in_progress = i["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|l| l.eq_ignore_ascii_case("in-progress")));
-    let unlabelled = if in_progress { crate::delivery::unlabel_issue(state, slug, n, "in-progress").await.err() } else { None };
+    let unlabelled = if crate::delivery::has_label(i, "in-progress") { crate::delivery::unlabel_issue(state, slug, n, "in-progress").await.err() } else { None };
     // The mirror leaves an issue someone is working on open when GitHub closes it; this close is the work's end.
     if let Some((mut t, _)) = crate::mirror::bring_in(state, project.trim(), slug, &closed)
         && t.status != "done"

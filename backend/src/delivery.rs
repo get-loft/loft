@@ -1016,6 +1016,18 @@ fn builder_id<'a>(d: &'a Delivery, t: &'a DeliveryTicket) -> &'a str {
     if t.agent.is_empty() { &d.dev } else { &t.agent }
 }
 
+/// Whether issue `i` on GitHub has label `name` (in any case).
+pub(crate) fn has_label(i: &Value, name: &str) -> bool {
+    i["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|l| l.eq_ignore_ascii_case(name)))
+}
+
+/// The sub-issues of spec #`spec` on `repo` as GitHub lists them, issues only (a PR or a row with no number is left
+/// out). Err says it couldn't read them.
+async fn spec_subs(state: &AppState, repo: &str, spec: i64) -> Result<Vec<Value>, String> {
+    let subs = crate::github::get(state, &format!("/repos/{repo}/issues/{spec}/sub_issues?per_page=100")).await.map_err(|e| format!("Couldn't read spec #{spec} on {repo}: {e}"))?;
+    Ok(subs.as_array().into_iter().flatten().filter(|x| x.get("pull_request").is_none() && x["number"].is_i64()).cloned().collect())
+}
+
 /// Whether `a` works in `project`: its main project or one of its projects. An empty project has nobody.
 fn works_in(a: &crate::db::Agent, project: &str) -> bool {
     let project = project.trim();
@@ -2257,8 +2269,8 @@ async fn start_by_lead(state: &AppState, me: &crate::db::Agent, args: &Value, no
             return Err(not_ready(off));
         }
     } else if let Some(g) = t.github.as_ref().filter(|_| is_spec) {
-        let subs = crate::github::get(state, &format!("/repos/{}/issues/{}/sub_issues?per_page=100", g.repo, g.number)).await.map_err(|e| format!("Couldn't read spec #{} on {}: {e}", g.number, g.repo))?;
-        let open: Vec<&Value> = subs.as_array().into_iter().flatten().filter(|x| x.get("pull_request").is_none() && x["state"] == "open").collect();
+        let subs = spec_subs(state, &g.repo, g.number).await?;
+        let open: Vec<&Value> = subs.iter().filter(|x| x["state"] == "open").collect();
         if open.is_empty() {
             return Err(format!("Spec #{} has no open tickets: publish its tickets first.", g.number));
         }
@@ -5027,7 +5039,7 @@ async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64
     if state.db.get_delivery(repo, spec)?.is_none_or(|d| planned(&d)) {
         let read = |path: String| async move { crate::github::get(state, &format!("/repos/{repo}{path}")).await.map_err(|e| bad(format!("Couldn't read spec #{spec} on {repo}: {e}"))) };
         let i = read(format!("/issues/{spec}")).await?;
-        let is_spec = i["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("spec")));
+        let is_spec = has_label(&i, "spec");
         if !is_spec || i["state"] != "open" || i.get("pull_request").is_some() {
             return Err(bad(format!("#{spec} isn't an open spec on GitHub (an issue labelled `spec`), so it has no Delivery.")));
         }
@@ -5035,8 +5047,7 @@ async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64
         if let Owner::Other(who) = &owner {
             return Err(bad(owned_elsewhere(spec, who)));
         }
-        let subs: Vec<Value> = read(format!("/issues/{spec}/sub_issues?per_page=100")).await?.as_array().cloned().unwrap_or_default();
-        let subs: Vec<Value> = subs.into_iter().filter(|x| x.get("pull_request").is_none() && x["number"].is_i64()).collect();
+        let subs = spec_subs(state, repo, spec).await.map_err(bad)?;
         if !subs.iter().any(|x| x["state"] == "open") {
             return Err(bad(format!("Spec #{spec} has no open sub-issue on GitHub, so there is no ticket to deliver.")));
         }
@@ -5137,7 +5148,7 @@ fn standing_on_github(x: &Value, repo: &str, prs: &[Value]) -> (&'static str, Op
     };
     let skipped = if !other.eq_ignore_ascii_case(repo) {
         Some(elsewhere_in(&other, n, repo))
-    } else if x["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("in-progress"))) {
+    } else if has_label(x, "in-progress") {
         Some("is labelled in-progress".to_string())
     } else {
         own_pr().map(|pr| format!("has its own open PR #{pr}"))
@@ -5203,7 +5214,7 @@ pub async fn take_over_from_issue(State(state): State<AppState>, Path(id): Path<
     let (repo, spec, st) = (g.repo.as_str(), g.number, &state);
     let read = |path: String| async move { crate::github::get(st, &format!("/repos/{repo}{path}")).await.map_err(|e| bad(format!("Couldn't read spec #{spec} on {repo}: {e}"))) };
     let i = read(format!("/issues/{spec}")).await?;
-    let is_spec = i["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("spec")));
+    let is_spec = has_label(&i, "spec");
     if !is_spec || i["state"] != "open" || i.get("pull_request").is_some() {
         return Err(bad(format!("#{spec} isn't an open spec on GitHub (an issue labelled `spec`), so there's nothing to take over.")));
     }
@@ -5213,7 +5224,7 @@ pub async fn take_over_from_issue(State(state): State<AppState>, Path(id): Path<
         Owner::Nobody(_) => None,
         Owner::Other(who) => Some(who),
     };
-    let subs: Vec<Value> = read(format!("/issues/{spec}/sub_issues?per_page=100")).await?.as_array().into_iter().flatten().filter(|x| x.get("pull_request").is_none() && x["number"].is_i64()).cloned().collect();
+    let subs = spec_subs(&state, repo, spec).await.map_err(bad)?;
     let open = subs.iter().filter(|x| x["state"] == "open" && crate::planning::repo_of(x, repo).eq_ignore_ascii_case(repo)).count();
     let kept = elsewhere_open(&subs, repo);
     claim_spec(&state, repo, spec, &Claim { login: me.clone(), subs }).await.map_err(bad)?;
@@ -5275,8 +5286,7 @@ async fn reread_tickets(state: &AppState, repo: &str, spec: i64) -> Result<Optio
     if let Owner::Other(who) = &owner {
         return Err(owned_elsewhere(spec, who));
     }
-    let subs = crate::github::get(state, &format!("/repos/{repo}/issues/{spec}/sub_issues?per_page=100")).await.map_err(|e| format!("Couldn't read spec #{spec} on {repo}: {e}"))?;
-    let subs: Vec<Value> = subs.as_array().into_iter().flatten().filter(|x| x.get("pull_request").is_none() && x["number"].is_i64()).cloned().collect();
+    let subs = spec_subs(state, repo, spec).await?;
     let prs = own_open_prs(state, repo, spec).await?;
     let _held = state.publish_locks.of(repo).lock_owned().await;
     update(state, repo, spec, |d| {
@@ -5527,16 +5537,12 @@ async fn spec_owner(state: &AppState, t: &crate::db::Task) -> Option<Value> {
     }
     // For Take over's confirmation to warn before anything changes.
     v["mockups_elsewhere"] = json!(mockups_elsewhere(state, &g.repo, g.number, &t.description));
-    match crate::github::get(state, &format!("/repos/{}/issues/{}/sub_issues?per_page=100", g.repo, g.number)).await {
+    match spec_subs(state, &g.repo, g.number).await {
         Ok(subs) => {
-            let labelled = |x: &Value| x["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("in-progress")));
             let tickets: Vec<Value> = subs
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|x| x.get("pull_request").is_none() && x["number"].is_i64())
+                .iter()
                 .map(|x| {
-                    let mut t = json!({ "number": x["number"], "title": x["title"], "state": if x["state"] != "open" { "closed" } else if labelled(x) { "in_progress" } else { "open" } });
+                    let mut t = json!({ "number": x["number"], "title": x["title"], "state": if x["state"] != "open" { "closed" } else if has_label(x, "in-progress") { "in_progress" } else { "open" } });
                     // One in another repo: Take over doesn't change its Owner.
                     let r = crate::planning::repo_of(x, &g.repo);
                     if !r.eq_ignore_ascii_case(&g.repo) {
@@ -5547,7 +5553,7 @@ async fn spec_owner(state: &AppState, t: &crate::db::Task) -> Option<Value> {
                 .collect();
             v["github_tickets"] = json!(tickets);
         }
-        Err(e) => v["github_error"] = json!(format!("Couldn't read spec #{}'s tickets on {}: {e}", g.number, g.repo)),
+        Err(e) => v["github_error"] = json!(e),
     }
     Some(v)
 }
