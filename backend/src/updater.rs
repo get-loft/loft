@@ -313,6 +313,8 @@ async fn asks(root: &Path, branch: &str, result: &Result<Option<String>, String>
 pub struct Click {
     offered: Option<String>,
     approved: Option<String>,
+    /// Every commit the status has offered since Loft started, so a click on an older one says the branch moved on.
+    seen: Vec<String>,
 }
 
 /// The user chose `sha` (Update from saved, whose switch counts as the click for the branch's commit then).
@@ -321,17 +323,25 @@ pub fn approve(state: &AppState, sha: &str) {
 }
 
 /// The user's click on "Update to <sha>": installs the commit the status offers if `sha` (its full sha) is still
-/// that one, and wakes the loop to install it. `Err` says why not, for a 409: the branch moved on, or nothing waits.
+/// that one, and wakes the loop to install it. `Err` says why not, for a 409: the branch moved on since it offered
+/// `sha`, it never offered `sha`, or nothing waits.
 pub fn click(state: &AppState, sha: &str) -> Result<(), String> {
     let status = state.update.lock().unwrap().clone();
-    let offered = state.rt.lock().unwrap().update_click.offered.clone();
+    let (offered, seen) = {
+        let rt = state.rt.lock().unwrap();
+        (rt.update_click.offered.clone(), rt.update_click.seen.iter().any(|s| s == sha))
+    };
     match offered {
         Some(full) if status.phase == Phase::Available && full == sha => {
             approve(state, &full);
             wake();
             Ok(())
         }
-        _ if status.phase == Phase::Available => Err(format!("The branch moved on: Loft now offers {}.", status.latest.unwrap_or_default())),
+        _ if status.phase == Phase::Available && seen => {
+            let branch = status.branch.as_deref().unwrap_or("the branch");
+            Err(format!("Not installed: {branch} moved on. Loft now offers {}.", status.latest.unwrap_or_default()))
+        }
+        _ if status.phase == Phase::Available => Err("That isn't the update Loft offers.".into()),
         _ => Err("No update waits for a click.".into()),
     }
 }
@@ -830,7 +840,11 @@ fn checked(state: &AppState, head: &str, branch: Option<String>, result: Result<
             None => {
                 let subject = ask.filter(|_| state.rt.lock().unwrap().update_click.approved.as_ref() != Some(&up));
                 if let Some(subject) = subject {
-                    state.rt.lock().unwrap().update_click.offered = Some(up.clone());
+                    let click = &mut state.rt.lock().unwrap().update_click;
+                    if !click.seen.contains(&up) {
+                        click.seen.push(up.clone());
+                    }
+                    click.offered = Some(up.clone());
                     set(state, |s| *s = UpdateStatus { phase: Phase::Available, current: short(head), branch, latest: Some(short(&up)), latest_sha: Some(up.clone()), subject: Some(subject), ..Default::default() });
                     return None;
                 }
@@ -2029,11 +2043,12 @@ mod tests {
         let s = from_in(&st, &clone, &dev, "develop", None).await;
         assert_eq!((&s["phase"], &s["latest"], &s["subject"]), (&"available".into(), &b[..7].into(), &"b".into()), "{s}");
         // A click on what the page showed before is refused, so it never installs a commit the user didn't see.
-        assert_eq!(super::click(&st, &a).unwrap_err(), format!("The branch moved on: Loft now offers {}.", &b[..7]));
-        // Only the full sha: another commit sharing its first 7 characters (or its short form) is refused.
+        assert_eq!(super::click(&st, &a).unwrap_err(), format!("Not installed: develop moved on. Loft now offers {}.", &b[..7]));
+        // Only the full sha: another commit sharing its first 7 characters (or its short form) is refused, as a sha
+        // Loft never offered.
         let twin = format!("{}{}", &b[..7], if b.ends_with('0') { "1" } else { "0" }.repeat(b.len() - 7));
-        for sha in ["", &b[..4], &b[..7], &twin] {
-            assert!(super::click(&st, sha).is_err(), "{sha:?}");
+        for sha in ["", &b[..4], &b[..7], &twin, "deadbeef"] {
+            assert_eq!(super::click(&st, sha).unwrap_err(), "That isn't the update Loft offers.", "{sha:?}");
         }
         super::click(&st, &b).unwrap();
         assert_eq!(from_in(&st, &clone, &dev, "develop", None).await["phase"], "waiting");

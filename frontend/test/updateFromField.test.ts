@@ -91,9 +91,24 @@ test("'Update to <sha>' sends the full sha and shows it as its tooltip (#1052)",
   mount({ value: "develop", saved: "develop", status: { ...status("develop"), phase: "available", latest: "def5678", latest_sha: full, subject: "x" } });
   const button = document.querySelector("[data-update-to] button") as HTMLButtonElement;
   assert.equal(button.textContent, "Update to def5678");
-  assert.equal(button.title, full);
+  assert.equal(button.title, `${full}\nx`, "the full sha and the subject");
   await act(async () => void button.click());
   assert.deepEqual(sent, [full]);
+});
+
+test("in Settings 'Update to <sha>' is a 44-point secondary button, and a refusal shows under it (#1052)", async () => {
+  const { api } = await vite.ssrLoadModule("/src/lib/api.ts");
+  api.installUpdate = async () => {
+    throw new Error("That isn't the update Loft offers.");
+  };
+  mount({ value: "develop", saved: "develop", status: { ...status("develop"), phase: "available", latest: "def5678", subject: "x" } });
+  const row = document.querySelector("[data-update-to]")!;
+  assert.match(row.className, /items-center/);
+  const button = row.querySelector("button") as HTMLButtonElement;
+  assert.deepEqual([button.classList.contains("btn"), button.classList.contains("hit-44")], [true, true]);
+  assert.equal(button.querySelector(".font-mono")!.textContent, "def5678", "the sha in mono");
+  await act(async () => void button.click());
+  assert.equal(row.querySelector("[role=alert]")?.textContent, "That isn't the update Loft offers.");
 });
 
 test("an empty Update from on a branch other than main says Loft stays there (#1052)", () => {

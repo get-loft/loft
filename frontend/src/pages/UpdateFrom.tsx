@@ -59,7 +59,8 @@ export function UpdateFromView({ value, saved, status, onChange }: { value: stri
         </div>
       )}
       {status?.phase === "available" && (
-        <div data-update-to className="flex flex-wrap items-baseline gap-x-2 text-[12.5px]">
+        // The subject, then the button, which goes under it when the row wraps.
+        <div data-update-to className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[12.5px]">
           {status.subject && <span className="min-w-0 text-fg-2 [overflow-wrap:anywhere]">{status.subject}</span>}
           <UpdateToButton s={status} />
         </div>
