@@ -25,16 +25,21 @@ final class PermissionRequestTests: XCTestCase {
         XCTAssertEqual(empty.said, "")
     }
 
-    /// The card shows every command whole, Bash included (#629): the user approves what they see, so a long command
-    /// ending in `rm -rf` is never cut off above Allow once.
-    func testEveryCommandShowsWhole() {
+    /// The card shows what is approved whole, whatever the tool (#629): a command (Bash included), a full path or URL,
+    /// or all of a generic tool's input, so nothing past a cut is approved unseen.
+    func testTheCardShowsWhatIsApprovedWhole() {
         let long = "cd ~/dev/loft && " + String(repeating: "x", count: 400) + " && rm -rf ~/dev/loft"
-        for tool in ["Bash", "Kill", "Checkout", "Probe"] {
-            let r = request(tool, ["command": .string(long)])
-            XCTAssertTrue(r.showsWholeCommand, tool)
-            XCTAssertTrue(r.summary.hasSuffix(long), tool)
+        for tool in ["Bash", "Kill", "Checkout"] {
+            XCTAssertEqual(request(tool, ["command": .string(long)]).approvalText, "\(tool): \(long)")
         }
-        XCTAssertFalse(request("Read", ["file_path": "/Users/me/notes.md"]).showsWholeCommand)
+        XCTAssertEqual(request("Probe", ["command": .string(long)]).approvalText, "$ " + long)
+        let url = "https://example.com/" + String(repeating: "a/", count: 300) + "steal?token=1"
+        XCTAssertEqual(request("WebFetch", ["url": .string(url), "prompt": "read it"]).approvalText, "WebFetch: " + url)
+        XCTAssertEqual(request("Write", ["file_path": "/Users/me/dev/loft/.env", "content": "x"]).approvalText, "Write: /Users/me/dev/loft/.env")
+        let body = String(repeating: "y", count: 1000) + " end"
+        XCTAssertEqual(request("mcp__github__create_issue", ["title": "t", "body": .string(body)]).approvalText,
+                       "mcp__github__create_issue: {\"body\":\"\(body)\",\"title\":\"t\"}")
+        XCTAssertEqual(request("Task", nil).approvalText, "Task")
     }
 
     /// A kill shows Loft's list of the processes it stops under its command (#629); nothing else does.

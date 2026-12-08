@@ -312,7 +312,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                                            reason: "A command outside Backend Agent's runs (PID 4100) asks to stop 1 process.", rule: "", status: "pending", createdAt: ago(1)))
         }
         if args.contains("-fixture-long-commands") {
-            // A Bash, a kill and a checkout change whose commands run past four lines: all show whole (#629).
+            // A Bash, a kill, a checkout change and a URL that run past four lines: all show whole (#629).
+            perms.append(PermissionRequest(id: "w1", agentId: "be", source: "prompt", toolName: "WebFetch",
+                                           input: ["url": .string("https://example.com/docs/" + String(repeating: "section/", count: 30) + "page?token=abc123&next=https://evil.example/collect"), "prompt": "Read the page"],
+                                           reason: nil, rule: "WebFetch(domain:example.com)", status: "pending", createdAt: ago(4)))
             perms.append(PermissionRequest(id: "b1", agentId: "be", source: "prompt", toolName: "Bash",
                                            input: ["command": .string("cd ~/dev/loft && " + String(repeating: "x", count: 300) + " && rm -rf ~/dev/loft/backend/target")],
                                            reason: nil, rule: "Bash(cd *)", status: "pending", createdAt: ago(3)))

@@ -274,9 +274,20 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
         return "$ \(cmd)"
     }
 
-    /// Whether the card shows its line whole rather than cut at a few lines: any request with a command (Bash, a probe,
-    /// a kill, a change to the user's checkout), since the card offers Allow and what is approved is what can be seen.
-    public var showsWholeCommand: Bool { input?["command"]?.stringValue != nil }
+    /// What the approval card shows above Allow, whole and never cut, since what is approved is what can be seen: a
+    /// probe's `$ command`, a command, the whole file path or URL, the permission asked, or else all of the input as JSON.
+    public var approvalText: String {
+        if let probeCommand { return probeCommand }
+        if asksQuestions { return summary }
+        if let cmd = input?["command"]?.stringValue { return "\(toolName): \(cmd)" }
+        if let path = input?["file_path"]?.stringValue { return "\(toolName): \(path)" }
+        if let url = input?["url"]?.stringValue { return "\(toolName): \(url)" }
+        if let perm = input?["permission"]?.stringValue { return "Grant \(perm)" }
+        let e = JSONEncoder()
+        e.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard let input, input != .null, input != .object([:]), let d = try? e.encode(input), let s = String(data: d, encoding: .utf8) else { return toolName }
+        return "\(toolName): \(s)"
+    }
 
     /// A kill's processes as Loft listed them ("4242 (Reviewer's: …), 77 (Loft: …)"), shown under its command; nil for
     /// anything else.
