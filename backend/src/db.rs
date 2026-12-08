@@ -82,6 +82,14 @@ pub struct Delivery {
     /// While stalled: a `restart` stall Loft resumes itself at start-up, so it's not pushed and the Lead isn't told.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet: bool,
+    /// While paused because its spec got another Owner (`delivery::pause_if_owner_lost`): their login. Resume puts
+    /// `in-progress` back on the tickets it took it off.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub taken_by: String,
+    /// The tickets that kept `in-progress` when that pause couldn't take it off: the mirror's poll tries again while
+    /// the spec is someone else's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_label: Vec<i64>,
     /// When Loft marked its spec PR ready, or set a plan kept in Loft to ready (RFC 3339): the Delivery done
     /// item and the planner's wake, once. Empty before.
     #[serde(default)]
@@ -239,6 +247,8 @@ impl Delivery {
         self.stall_ask = None;
         self.brake.clear();
         self.quiet = false;
+        self.taken_by.clear();
+        self.kept_label.clear();
     }
 
     /// Ticket #n's step went ahead (its call came, or it moved to another Dev): a stall goes only when no
@@ -2293,6 +2303,8 @@ impl Db {
                 brake: String::new(),
                 auto_resumes: vec![],
                 quiet: false,
+                taken_by: String::new(),
+                kept_label: vec![],
                 done_at: String::new(),
                 ready_retry: has(&retry),
                 tickets,

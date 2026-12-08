@@ -74,6 +74,8 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
                 brake: String::new(),
                 auto_resumes: vec![],
                 quiet: false,
+                taken_by: String::new(),
+                kept_label: vec![],
                 done_at: String::new(),
                 ready_retry: false,
                 tickets: vec![],
@@ -1704,9 +1706,7 @@ async fn begin(state: &AppState, d: &Delivery, n: i64, agent: &crate::db::Agent)
         }
         note(state, &t.id, &agent.id, &format!("Started by Loft's Delivery: with {} on the {} `{}`.", agent.name, branch_name(d), d.branch));
     } else {
-        crate::github::request(state, reqwest::Method::POST, &format!("/repos/{}/issues/{n}/labels", d.repo), Some(json!({ "labels": ["in-progress"] })))
-            .await
-            .map_err(|e| format!("Couldn't label #{n} `in-progress`: {e}"))?;
+        label_in_progress(state, d, n).await?;
     }
     let again = back_to_draft(state, d, n).await;
     // Done before (its final review passed): like a reopen, the next final review covers only what comes after now.
@@ -2814,6 +2814,14 @@ fn changes_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, rounds: u32
         arg = ticket_arg(d, t),
         branch = d.branch,
     )
+}
+
+/// Labels `d`'s ticket #n `in-progress`: it's being built, so no other Loft's Start hands it out.
+async fn label_in_progress(state: &AppState, d: &Delivery, n: i64) -> Result<(), String> {
+    crate::github::request(state, reqwest::Method::POST, &format!("/repos/{}/issues/{n}/labels", d.repo), Some(json!({ "labels": ["in-progress"] })))
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("Couldn't label #{n} `in-progress`: {e}"))
 }
 
 /// Adds label `name` to issue or PR #n, creating it on the repo first if it's missing.
@@ -4215,6 +4223,15 @@ pub async fn resume(state: &AppState, repo: &str, spec: i64) -> Result<String, S
     {
         return Err(format!("Nothing was resumed: {} is delivered by @{owner}, its Owner on GitHub, so their Loft delivers it. To resume it here, take it over on the spec's page first (Take over).", subject(&d)));
     }
+    // Back from another Owner: the tickets that pause freed are in play here again, so they're `in-progress` again.
+    let d = if d.state == "paused" && !d.taken_by.is_empty() {
+        for t in d.tickets.iter().filter(|t| held_out(t)) {
+            label_in_progress(state, &d, t.number).await.map_err(|e| format!("Nothing was resumed: {e}. Resume tries again."))?;
+        }
+        update(state, repo, spec, |d| (d.taken_by, d.kept_label) = (String::new(), vec![])).ok_or("Nothing was resumed: the Delivery record couldn't be saved.")?
+    } else {
+        d
+    };
     resume_held(state, repo, spec, d, &mut vec![]).await
 }
 
@@ -4500,10 +4517,14 @@ fn owner_elsewhere(state: &AppState, d: &Delivery, me: &str) -> Option<String> {
 /// A stalled one, or one waiting for the user, keeps that to go back to on Resume. A planned one is left as it is
 /// (its page shows the mirrored Owner), and so is a spec with no Owner. Nothing while Loft's user isn't known. The
 /// caller holds the repo's publish lock.
+/// One paused so earlier whose tickets kept `in-progress` (GitHub failed to take it off) tries again, while the spec is
+/// still someone else's.
 pub(crate) async fn pause_if_owner_lost(state: &AppState, repo: &str) {
-    let ours: Vec<Delivery> = OWNER_PAUSES.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()).filter(|d| !d.local && !d.standalone && d.repo.eq_ignore_ascii_case(repo)).collect();
+    let here = |d: &Delivery| !d.local && !d.standalone && d.repo.eq_ignore_ascii_case(repo);
+    let ours: Vec<Delivery> = OWNER_PAUSES.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()).filter(here).collect();
+    let kept: Vec<Delivery> = state.db.deliveries_in_state("paused").unwrap_or_default().into_iter().filter(|d| here(d) && !d.kept_label.is_empty()).collect();
     // Loft's user is read (once per token) only when a Delivery here has an Owner to compare.
-    if !ours.iter().any(|d| delivery_task(state, d).is_some_and(|t| !t.owner.trim().is_empty())) {
+    if !ours.iter().chain(&kept).any(|d| delivery_task(state, d).is_some_and(|t| !t.owner.trim().is_empty())) {
         return;
     }
     let Ok(me) = crate::planning::login(state).await else { return };
@@ -4512,6 +4533,82 @@ pub(crate) async fn pause_if_owner_lost(state: &AppState, repo: &str) {
             owner_lost(state, d, &owner).await;
         }
     }
+    for d in kept {
+        if let Some(owner) = owner_elsewhere(state, &d, &me) {
+            unlabel_kept(state, d, &owner).await;
+        }
+    }
+}
+
+/// The tickets `d` handed out and didn't close: the ones it labelled `in-progress`.
+fn held_out(t: &DeliveryTicket) -> bool {
+    matches!(t.state.as_str(), "started" | "review" | "changes" | "closing" | "needs_human")
+}
+
+/// "it" or "them", for `n` tickets.
+fn it_them(n: usize) -> &'static str {
+    if n == 1 { "it" } else { "them" }
+}
+
+/// Takes `in-progress` off the tickets `d` freed for `owner` (whose Loft delivers the spec now), the ones in `of`. The
+/// ones GitHub failed for are kept in `kept_label`, for the next poll, with the first error.
+async fn free_tickets(state: &AppState, d: &Delivery, of: &[i64]) -> (Vec<i64>, Vec<i64>, String) {
+    let (mut freed, mut kept, mut why) = (vec![], vec![], String::new());
+    for &n in of {
+        match unlabel_issue(state, &d.repo, n, "in-progress").await {
+            Ok(()) => freed.push(n),
+            Err(e) => {
+                tracing::warn!("delivery {}#{}: {e}", d.repo, d.spec);
+                if why.is_empty() {
+                    why = e;
+                }
+                kept.push(n);
+            }
+        }
+    }
+    let k = kept.clone();
+    update(state, &d.repo, d.spec, |d| d.kept_label = k);
+    (freed, kept, why)
+}
+
+/// "#41 and #42"
+fn numbers(ns: &[i64]) -> String {
+    list_of(&ns.iter().map(|n| format!("#{n}")).collect::<Vec<_>>())
+}
+
+/// What the spec's thread says of the tickets freed and kept by [`free_tickets`]: the kept ones are named, so the user
+/// can take the label off by hand.
+fn freed_line(freed: &[i64], kept: &[i64], why: &str) -> String {
+    let mut line = String::new();
+    if !freed.is_empty() {
+        line += &format!(" {} lost `in-progress`, so their Loft can hand {} out.", numbers(freed), it_them(freed.len()));
+    }
+    if !kept.is_empty() {
+        let has = if kept.len() == 1 { "has" } else { "have" };
+        line += &format!(" {} still {has} `in-progress`: {why}. Loft tries again on its next polls, or take it off by hand so their Loft can hand {} out.", numbers(kept), it_them(kept.len()));
+    }
+    line
+}
+
+/// [`pause_if_owner_lost`] of a paused `d` whose tickets in `kept_label` kept `in-progress`: tried again, and the
+/// spec's thread says so once they're all freed.
+async fn unlabel_kept(state: &AppState, d: Delivery, owner: &str) {
+    let (freed, kept, _) = free_tickets(state, &d, &d.kept_label).await;
+    if freed.is_empty() || !kept.is_empty() {
+        return;
+    }
+    let Some(t) = delivery_task(state, &d) else { return };
+    let text = format!("{} lost `in-progress` now, so @{owner}'s Loft can hand {} out.", numbers(&freed), it_them(freed.len()));
+    crate::tasks::log_status(state, &t, "loft", &text);
+}
+
+/// The Owner of a Delivery paused because its spec got another Owner, while it's still someone else's: Resume is
+/// refused until it comes back. Read with Loft's user as known already, None when it isn't.
+fn taken_now(state: &AppState, d: &Delivery) -> Option<String> {
+    if d.state != "paused" || d.taken_by.is_empty() {
+        return None;
+    }
+    owner_elsewhere(state, d, &crate::planning::known_login(state)?)
 }
 
 /// [`pause_if_owner_lost`] of `d`, whose spec's Owner is now `owner`.
@@ -4525,21 +4622,16 @@ async fn owner_lost(state: &AppState, d: Delivery, owner: &str) {
         } else {
             d.resume_to = std::mem::replace(&mut d.state, "paused".into());
         }
+        d.taken_by = owner.into();
     });
     let Some(d) = paused else { return };
     tracing::info!("delivery {}#{}: paused ({was}): @{owner} is the spec's Owner now", d.repo, d.spec);
     let (stopped, _) = drop_wakes(state, &d);
     stop_runs(state, &stopped, &format!("Run stopped: @{owner} is now the Owner of spec #{}, so their Loft delivers it.", d.spec));
-    // The tickets this Delivery handed out and didn't close: the ones it labelled `in-progress`.
-    let mut freed = vec![];
-    for t in d.tickets.iter().filter(|t| matches!(t.state.as_str(), "started" | "review" | "changes" | "closing" | "needs_human")) {
-        match unlabel_issue(state, &d.repo, t.number, "in-progress").await {
-            Ok(()) => freed.push(format!("#{}", t.number)),
-            Err(e) => tracing::warn!("delivery {}#{}: {e}", d.repo, d.spec),
-        }
-    }
+    let out: Vec<i64> = d.tickets.iter().filter(|t| held_out(t)).map(|t| t.number).collect();
+    let (freed, kept, why) = free_tickets(state, &d, &out).await;
     let Some(t) = delivery_task(state, &d) else { return };
-    let freed = if freed.is_empty() { String::new() } else { format!(" {} lost `in-progress`, so their Loft can hand them out.", list_of(&freed)) };
+    let freed = freed_line(&freed, &kept, &why);
     let text = format!("@{owner} took over {}: they are its Owner on GitHub now, so their Loft delivers it. Loft paused the Delivery here and stopped the work on its step; its commits stay on the {}.{freed} Resume carries it on here if the spec comes back to you.", subject(&d), branch_name(&d));
     crate::tasks::log_status(state, &t, "loft", &text);
 }
@@ -4953,7 +5045,13 @@ fn state_line(state: &AppState, d: &Delivery) -> Value {
             stalled = format!("Stalled: {}.", stall_why(&d.stall_reason, &d.stall_resets_at));
             ("stalled", stalled.as_str())
         }
-        "paused" => ("paused", "Paused: Loft sends no wakes until you resume it."),
+        "paused" => match taken_now(state, d) {
+            Some(owner) => {
+                stalled = format!("Paused: @{owner} is the spec's Owner now, so their Loft delivers it.");
+                ("paused", stalled.as_str())
+            }
+            None => ("paused", "Paused: Loft sends no wakes until you resume it."),
+        },
         "needs_human" if d.final_ci == "fixing" => ("needs_you", "Needs you: too many rounds of changes for the CI of the ready PR."),
         "needs_human" => ("needs_you", "Needs you: too many rounds of changes in the final review."),
         "final_review" => ("final", "Final review: the Code reviewer is reviewing the whole PR."),
@@ -5004,7 +5102,7 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
         "billing_url": d.billing.as_ref().filter(|_| d.state == "stalled" && d.stall_reason == "billing").map(|b| b.url.as_str()),
         "state_line": state_line(state, d),
         "can_pause": pausable(d),
-        "can_resume": matches!(d.state.as_str(), "stalled" | "paused") || waits_for_user(d),
+        "can_resume": (matches!(d.state.as_str(), "stalled" | "paused") || waits_for_user(d)) && taken_now(state, d).is_none(),
         "can_reopen": can_reopen(state, d),
         "needs_human": d.state == "needs_human" || d.tickets.iter().any(|t| t.state == "needs_human"),
         "started": d.state != "planned",

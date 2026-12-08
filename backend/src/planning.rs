@@ -491,12 +491,18 @@ async fn ensure_labels(state: &AppState, slug: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// [`login`] as read already for the current token, without asking GitHub.
+pub(crate) fn known_login(state: &AppState) -> Option<String> {
+    let token = crate::github::token(state).unwrap_or_default();
+    state.publish_known.logins.lock().unwrap_or_else(|e| e.into_inner()).get(&token).cloned()
+}
+
 /// The login of the token's user: everything Loft publishes is assigned to them.
 pub(crate) async fn login(state: &AppState) -> Result<String, String> {
-    let token = crate::github::token(state).unwrap_or_default();
-    if let Some(l) = state.publish_known.logins.lock().unwrap_or_else(|e| e.into_inner()).get(&token) {
-        return Ok(l.clone());
+    if let Some(l) = known_login(state) {
+        return Ok(l);
     }
+    let token = crate::github::token(state).unwrap_or_default();
     let me_gh = crate::github::get(state, "/user").await.map_err(|e| format!("Couldn't read the GitHub user of Loft's token: {e}"))?;
     let l = me_gh["login"].as_str().ok_or("GitHub didn't say who the token belongs to.")?.to_string();
     state.publish_known.logins.lock().unwrap_or_else(|e| e.into_inner()).insert(token, l.clone());
@@ -9758,6 +9764,11 @@ pub(crate) mod tests {
         fake.seen(&format!("/repos/{slug}/issues/")).into_iter().filter(|s| s.method == "DELETE" && s.path.ends_with("/labels/in-progress")).map(|s| s.path).collect()
     }
 
+    /// The `in-progress` labels put on on the fake, by ticket path.
+    fn labelled_in_progress(fake: &Fake, slug: &str) -> Vec<String> {
+        fake.seen(&format!("/repos/{slug}/issues/")).into_iter().filter(|s| s.method == "POST" && s.path.ends_with("/labels") && s.body["labels"] == json!(["in-progress"])).map(|s| s.path).collect()
+    }
+
     /// The lines of the spec's thread saying someone took it over.
     fn took_over(st: &AppState, issue: &crate::db::Task) -> Vec<String> {
         st.db.list_task_comments(&issue.id, 100, None).unwrap().into_iter().filter(|c| c.kind == "status" && c.text.contains("took over")).map(|c| c.text).collect()
@@ -9787,9 +9798,11 @@ pub(crate) mod tests {
         assert!(stopped(&kill).await, "the Dev's run on #41 was stopped");
         assert!(!st.rt.lock().unwrap().delivery_running.contains_key(&dev.id));
         assert_eq!(unlabelled(&fake, slug), [format!("/repos/{slug}/issues/41/labels/in-progress")], "only the ticket it handed out: #42 never had the label");
-        assert_eq!(took_over(&st, &spec), ["@octo-mate took over spec #40: they are its Owner on GitHub now, so their Loft delivers it. Loft paused the Delivery here and stopped the work on its step; its commits stay on the spec branch. #41 lost `in-progress`, so their Loft can hand them out. Resume carries it on here if the spec comes back to you."]);
+        assert_eq!(took_over(&st, &spec), ["@octo-mate took over spec #40: they are its Owner on GitHub now, so their Loft delivers it. Loft paused the Delivery here and stopped the work on its step; its commits stay on the spec branch. #41 lost `in-progress`, so their Loft can hand it out. Resume carries it on here if the spec comes back to you."]);
         let shown = crate::delivery::issue_delivery(State(st.clone()), Path(spec.id.clone())).await.unwrap().0;
         assert_eq!((&shown["state"], &shown["owner"], &shown["owner_is_you"]), (&json!("paused"), &json!("octo-mate"), &json!(false)));
+        assert_eq!(shown["can_resume"], false, "no Resume while it's theirs");
+        assert_eq!(shown["state_line"]["text"], "Paused: @octo-mate is the spec's Owner now, so their Loft delivers it.");
 
         // The next poll does it once only, and the stopped run's end stalls nothing.
         crate::mirror::sync_project(&st, "ow-lost", true).await.unwrap();
@@ -9805,12 +9818,52 @@ pub(crate) mod tests {
         listed_with_owner(&fake, slug, "octo-me", "2026-11-03T00:00:00Z");
         crate::mirror::sync_project(&st, "ow-lost", true).await.unwrap();
         assert_eq!(delivery(&st, slug).state, "paused");
+        let shown = crate::delivery::issue_delivery(State(st.clone()), Path(spec.id.clone())).await.unwrap().0;
+        assert_eq!((&shown["can_resume"], &shown["state_line"]["text"]), (&json!(true), &json!("Paused: Loft sends no wakes until you resume it.")));
         subs_on_github(&fake, slug, &["open", "open"]);
         fake.route("GET", &format!("/repos/{slug}/commits"), 200, json!([]));
         st.rt.lock().unwrap().fresh_before.remove(&dev.id);
+        let before = labelled_in_progress(&fake, slug).len();
         let v = resume_card(&st, &spec).await.unwrap();
         assert_eq!(v["message"], "Resumed spec #40. Builder is building #41 again.");
         assert_eq!(v["state"], "running");
+        assert_eq!(labelled_in_progress(&fake, slug)[before..], [format!("/repos/{slug}/issues/41/labels")], "#41 is in progress on GitHub again");
+        let d = delivery(&st, slug);
+        assert!(d.taken_by.is_empty() && d.kept_label.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_ticket_github_fails_to_free_is_named_in_the_thread_and_freed_on_a_later_poll() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ow-kept";
+        let (dev, _) = building(&st, &fake, "ow-kept", &["qa"]).await;
+        let spec = crate::mirror::bring_in(&st, "ow-kept", slug, &listed_with_owner(&fake, slug, "octo-me", "2026-11-01T00:00:00Z")).unwrap().0;
+        let gone = format!("/repos/{slug}/issues/41/labels/in-progress");
+        fake.route("DELETE", &gone, 502, json!({ "message": "Bad gateway" }));
+        run_starts(&st, &dev);
+
+        listed_with_owner(&fake, slug, "octo-mate", "2026-11-02T00:00:00Z");
+        crate::mirror::sync_project(&st, "ow-kept", true).await.unwrap();
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.taken_by.as_str(), d.kept_label.clone()), ("paused", "octo-mate", vec![41]));
+        assert_eq!(unlabelled(&fake, slug), [gone.clone()]);
+        let line = took_over(&st, &spec);
+        assert_eq!(line.len(), 1);
+        assert!(line[0].contains("its commits stay on the spec branch. #41 still has `in-progress`: couldn't take `in-progress` off #41: "), "{line:?}");
+        assert!(line[0].contains("Loft tries again on its next polls, or take it off by hand so their Loft can hand it out. Resume carries it on"), "{line:?}");
+
+        // GitHub answers again: the next poll frees it, and the thread says so.
+        fake.route("DELETE", &gone, 200, json!([]));
+        crate::mirror::sync_project(&st, "ow-kept", true).await.unwrap();
+        assert_eq!(unlabelled(&fake, slug).len(), 2);
+        assert!(delivery(&st, slug).kept_label.is_empty());
+        let freed: Vec<String> = st.db.list_task_comments(&spec.id, 100, None).unwrap().into_iter().filter(|c| c.kind == "status" && c.text.contains("lost `in-progress` now")).map(|c| c.text).collect();
+        assert_eq!(freed, ["#41 lost `in-progress` now, so @octo-mate's Loft can hand it out."]);
+
+        // Nothing left to free: no more tries.
+        crate::mirror::sync_project(&st, "ow-kept", true).await.unwrap();
+        assert_eq!((unlabelled(&fake, slug).len(), delivery(&st, slug).state.as_str()), (2, "paused"));
     }
 
     #[tokio::test]
@@ -9853,8 +9906,10 @@ pub(crate) mod tests {
         subs_on_github(&fake, slug, &["open", "open"]);
         fake.route("GET", &format!("/repos/{slug}/commits"), 200, json!([]));
         st.rt.lock().unwrap().fresh_before.remove(&dev.id);
+        let before = labelled_in_progress(&fake, slug).len();
         let v = resume_card(&st, &spec).await.unwrap();
         assert_eq!((&v["message"], &v["state"]), (&json!("Resumed spec #40. Builder is building #41 again."), &json!("running")));
+        assert_eq!(labelled_in_progress(&fake, slug)[before..], [format!("/repos/{slug}/issues/41/labels")], "#41 is in progress on GitHub again");
         let w = woken(&st, &dev);
         assert!(w.last().unwrap().contains("This is a resume: the Delivery stalled because"), "resumed as its stall: {w:?}");
     }
@@ -9881,8 +9936,10 @@ pub(crate) mod tests {
 
         listed_with_owner(&fake, slug, "octo-me", "2026-11-03T00:00:00Z");
         crate::mirror::sync_project(&st, "ow-human", true).await.unwrap();
+        let before = labelled_in_progress(&fake, slug).len();
         let v = resume_card(&st, &spec).await.unwrap();
         assert_eq!(v["message"], "Resumed spec #40. Builder is fixing #41 again, with a fresh 3 rounds of changes.");
+        assert_eq!(labelled_in_progress(&fake, slug)[before..], [format!("/repos/{slug}/issues/41/labels")], "#41 is in progress on GitHub again");
         let d = delivery(&st, slug);
         assert_eq!((d.state.as_str(), d.tickets[0].state.as_str(), d.tickets[0].rounds), ("running", "started", 0));
     }
