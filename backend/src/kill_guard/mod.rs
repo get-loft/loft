@@ -31,7 +31,8 @@
 //! Its limits, which the prompt rule covers: it guards against honest mistakes, not an agent set on evading it. It
 //! reads shell text, so it doesn't see a script file the agent writes and runs, a command name built at run time
 //! (`k=/bin/kill; $k 123`), Loft's functions unset or redefined (`unset -f kill`, `alias kill=...`), or other
-//! languages sending a signal (osascript, python, node). It fails open: input it can't read lets the command run.
+//! languages sending a signal (osascript, python, node). Shell text nested too deep for it to read asks the user, and
+//! so does a command Loft should ask about when Loft doesn't answer.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -64,7 +65,7 @@ asks the user before stopping any other.";
 
 /// Runs as the hook: reads Claude Code's hook input on stdin and exits 2, which blocks the call and shows stderr to
 /// the agent, for a kill that skips Loft's or a change to a user's checkout the user didn't allow. Input it can't
-/// read passes, and so does a change when Loft doesn't answer.
+/// read passes. When Loft doesn't answer, it has Claude Code ask instead.
 pub fn hook() -> ! {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
@@ -78,14 +79,23 @@ pub fn hook() -> ! {
     let unwatched = unwatched_in(&input);
     if let (false, Ok(url)) = (changes.is_empty() && unwatched.is_none(), std::env::var(URL_VAR)) {
         let body = json!({ "changes": changes, "unwatched": unwatched });
-        if let Ok(v) = crate::processes::post(&url, &body.to_string())
-            && v["allow"] == false
-        {
-            eprintln!("{}", v["message"].as_str().unwrap_or_default());
-            std::process::exit(2);
+        match crate::processes::post(&url, &body.to_string()) {
+            Ok(v) if v["allow"] == false => {
+                eprintln!("{}", v["message"].as_str().unwrap_or_default());
+                std::process::exit(2);
+            }
+            Ok(_) => {}
+            Err(_) => println!("{}", ask(LOFT_DOWN)),
         }
     }
     std::process::exit(0)
+}
+
+const LOFT_DOWN: &str = "Loft didn't answer, so it can't tell whether this command stops other processes or changes the user's own checkouts.";
+
+/// The hook's answer that has Claude Code ask before the command runs.
+fn ask(reason: &str) -> Value {
+    json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "ask", "permissionDecisionReason": reason } })
 }
 
 /// The `hooks` of a settings file that installs the hook, run as `exe kill-guard` (by its Git Bash path on Windows, where
@@ -117,8 +127,13 @@ fn outside_changes(input: &str, ceiling: &[PathBuf]) -> Vec<Change> {
     let Some(cwd) = cwd else { return vec![] };
     // Loft's ceiling is the storage folder.
     let storage = ceiling.first().map(|c| real(c.clone())).unwrap_or_default();
+    let mut changes = checkout_changes(command, &cwd, ceiling);
+    // A kill nested too deep to look for asks too, once.
+    if scan(command, 0, false).deep && !changes.iter().any(Change::unchecked) {
+        changes.push(Change { folder: outermost_checkout(&cwd), command: TOO_COMPLEX.into() });
+    }
     // A command too deep for Loft to check asks wherever it runs, even from an agent's own workspace.
-    checkout_changes(command, &cwd, ceiling).into_iter().filter(|c| c.command == TOO_COMPLEX || !crate::storage::holds_in(&c.folder, &storage)).collect()
+    changes.into_iter().filter(|c| c.unchecked() || !crate::storage::holds_in(&c.folder, &storage)).collect()
 }
 
 fn check(input: &str) -> Result<(), &'static str> {
@@ -180,10 +195,11 @@ pub async fn handle(
     if let Some(u) = req.unwatched
         && let Ok(Some(a)) = state.db.get_agent(&agent_id)
     {
-        let reason = format!("{} runs {}, which can stop any process, and Loft can't tell whose: {}", a.name, u.program, u.command);
+        // The command shows in its own box (the input), so the sentence leaves it out.
+        let reason = format!("{} runs {}, which can stop any process, and Loft can't tell whose.", a.name, u.program);
         let input = json!({ "command": u.command });
         // A Kill with no rule: Allow once or Deny.
-        let d = crate::agents::ask_permission_for(&state, &a.id, "prompt", "Kill", input, &reason, String::new(), deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+        let d = crate::agents::ask_permission_for(&state, &a.id, "prompt", "Kill", input, &reason, "", String::new(), deadline.saturating_duration_since(tokio::time::Instant::now())).await;
         if !d.allow {
             let why = d.message.unwrap_or_else(|| "The user denied it.".into());
             let message = format!(
@@ -197,25 +213,33 @@ pub async fn handle(
         // Read again each time: an "Always allow" for one folder may cover the next.
         let Ok(Some(a)) = state.db.get_agent(&agent_id) else { break };
         let at = change.folder.clone();
-        let unchecked = change.command == TOO_COMPLEX;
-        if !unchecked && (!crate::sys::within(&at, &projects) || crate::storage::holds_in(&at, &storage)) {
+        let unchecked = change.unchecked();
+        // A folder that holds the projects folder (`cd ~/$X`, `cd /Users/*/dev/loft` land somewhere in `~` or `/Users`)
+        // may be any checkout in it: that asks too.
+        let above = at.is_absolute() && crate::sys::within(&projects, &at) && at != projects;
+        if !unchecked && !above && (!crate::sys::within(&at, &projects) || crate::storage::holds_in(&at, &storage)) {
             continue;
         }
         let folder = at.display().to_string();
-        let reason = if unchecked {
-            format!("{} runs a command too complex for Loft to check, from {folder}: it may change your checkouts", a.name)
+        // The command shows in its own box (the input), so the sentence leaves it out.
+        let reason = if change.command.strip_prefix(TOO_COMPLEX).is_some_and(|c| c.starts_with(": ")) {
+            format!("{} runs a command from {folder} after a cd Loft can't follow: what follows may change any of your checkouts", a.name)
+        } else if unchecked {
+            format!("{} runs a command too complex for Loft to check, from {folder}: it may stop other processes or change your checkouts", a.name)
+        } else if above {
+            format!("{} wants to run a command somewhere in {folder}, which holds your projects, and Loft can't tell which checkout it changes.", a.name)
         } else {
-            format!("{} wants to change your checkout at {folder}, not its own clone: {}", a.name, change.command)
+            format!("{} wants to change your checkout at {folder}, not its own clone.", a.name)
         };
         let input = json!({ "command": change.command, "folder": folder });
         let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let d = crate::agents::ask_permission_for(&state, &a.id, "prompt", "Checkout", input, &reason, String::new(), wait).await;
+        let d = crate::agents::ask_permission_for(&state, &a.id, "prompt", "Checkout", input, &reason, "", String::new(), wait).await;
         if d.allow {
             continue;
         }
         let why = d.message.unwrap_or_else(|| "The user denied it.".into());
         let ws = crate::agents::workspace(&state, &a.id);
-        let what = if unchecked { "is too complex for Loft to check and could change the user's own checkouts".to_string() } else { format!("changes {folder}, the user's own checkout") };
+        let what = if unchecked { "is too complex for Loft to check and could stop processes that aren't yours or change the user's own checkouts".to_string() } else { format!("changes {folder}, the user's own checkout") };
         let message = format!(
             "Loft didn't run this: it {what}, so it asked the user. {why} Work in your own clone in your workspace ({}): clone the project there if it isn't yet.",
             ws.display()

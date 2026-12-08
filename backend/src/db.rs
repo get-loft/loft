@@ -716,6 +716,9 @@ pub struct MemoryEdit {
     pub kind: Option<String>,
     pub pinned: Option<bool>,
     pub tags: Option<String>,
+    /// A new, lower-trust source for the new text (memory.rs `update`); never from the API.
+    #[serde(skip)]
+    pub source: Option<String>,
 }
 
 /// Why `edit_memory` or `forget_memory` couldn't change a memory.
@@ -746,7 +749,11 @@ pub struct PermissionRequest {
     pub source: String,
     pub tool_name: String,
     pub input: Value,
+    /// Loft's sentence for the ask (for `request`, the agent's own words).
     pub reason: String,
+    /// The agent's own words under Loft's sentence (set_group, create_agent, set_schedule), quoted on the cards.
+    #[serde(default)]
+    pub said: String,
     /// Suggested rule to add to allowed_tools when granted "always".
     pub rule: String,
     /// pending | allowed_once | allowed_always | denied | expired
@@ -865,6 +872,8 @@ pub struct Task {
     pub updated_at: String,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
+    /// It was linked to a GitHub issue once: it may hold text edited there, even after the link is gone.
+    pub was_on_github: bool,
 }
 
 fn read_agent(c: &Connection, id: &str) -> Result<Option<Agent>> {
@@ -875,13 +884,46 @@ fn read_agent(c: &Connection, id: &str) -> Result<Option<Agent>> {
     })
 }
 
+/// The team whose memories an agent sees (memory::ctx): its group, unless it's a shared agent.
+const AGENT_TEAM: &str = "trim(COALESCE(json_extract(data, '$.group'), ''))";
+const NOT_SHARED: &str = "json_extract(data, '$.shared_by') IS NULL";
+
 fn write_agent(c: &Connection, a: &Agent) -> Result<()> {
+    let was: Option<String> = c.query_row(&format!("SELECT {AGENT_TEAM} FROM agents WHERE id = ?1 AND {NOT_SHARED}"), [&a.id], |r| r.get(0)).optional()?;
     c.execute(
         "INSERT INTO agents (id, data, created_at, position)
          VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(position), 0) + 1 FROM agents))
          ON CONFLICT(id) DO UPDATE SET data = excluded.data",
         params![a.id, serde_json::to_string(a)?, a.created_at],
     )?;
+    if let Some(team) = was.filter(|t| !t.is_empty() && t != a.team()) {
+        let to = if a.shared_by.is_none() { a.team() } else { "" };
+        if !to.is_empty() && !team_has_agents(c, &team)? {
+            // The team's last agent moved: the team's memories go with it, joining the new group's when it has some.
+            c.execute("UPDATE memories SET team = ?2 WHERE scope = 'team' AND team = ?1", params![team, to])?;
+        } else {
+            // It left its team: the team memories it wrote stay the team's, with no owner, and don't follow it.
+            c.execute("UPDATE memories SET agent_id = '' WHERE agent_id = ?1 AND ?1 <> '' AND scope = 'team' AND team = ?2", params![a.id, team])?;
+            forget_empty_team(c, &team)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a non-shared agent is in `team`.
+fn team_has_agents(c: &Connection, team: &str) -> Result<bool> {
+    Ok(c.query_row(&format!("SELECT EXISTS (SELECT 1 FROM agents WHERE {AGENT_TEAM} = ?1 AND {NOT_SHARED})"), [team], |r| r.get(0))?)
+}
+
+/// With no agent of its own left in `team`, nobody can see or delete its ownerless memories, and a group given that
+/// name later must not inherit them: they go.
+fn forget_empty_team(c: &Connection, team: &str) -> Result<()> {
+    if team.is_empty() {
+        return Ok(());
+    }
+    if !team_has_agents(c, team)? {
+        c.execute("DELETE FROM memories WHERE agent_id = '' AND scope = 'team' AND team = ?1", [team])?;
+    }
     Ok(())
 }
 
@@ -917,7 +959,7 @@ impl Task {
 impl Serialize for Task {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut m = s.serialize_struct("Task", 26)?;
+        let mut m = s.serialize_struct("Task", 27)?;
         m.serialize_field("id", &self.id)?;
         m.serialize_field("title", &self.title)?;
         m.serialize_field("description", &self.description)?;
@@ -941,6 +983,7 @@ impl Serialize for Task {
         m.serialize_field("updated_at", &self.updated_at)?;
         m.serialize_field("started_at", &self.started_at)?;
         m.serialize_field("completed_at", &self.completed_at)?;
+        m.serialize_field("was_on_github", &self.was_on_github)?;
         m.end()
     }
 }
@@ -948,6 +991,9 @@ impl Serialize for Task {
 /// How many days of run ends the run ledger keeps: enough for the previous Usage week and the Stats tab's
 /// 12 calendar weeks.
 pub const RUN_LEDGER_DAYS: i64 = 85;
+
+/// How many heartbeat checks each agent's log keeps.
+pub const KEEP_BEATS: i64 = 300;
 
 pub fn now() -> String {
     Utc::now().to_rfc3339()
@@ -1295,7 +1341,7 @@ fn saved_from_row(r: &Row) -> rusqlite::Result<SavedItem> {
 pub const MEM_COLS: &str = "id, agent_id, title, content, tags, created_at, updated_at, type, scope, team, pinned, valid_from, valid_to, superseded_by, version_of, end_reason, source, source_ref, confidence, last_used_at, use_count, stale";
 
 /// The memories `agent_id` sees: its own, and its team's (`team`, empty when it has none).
-const VISIBLE: &str = "(agent_id = ?1 OR (scope = 'team' AND team = ?2 AND ?2 <> ''))";
+const VISIBLE: &str = "((agent_id = ?1 AND ?1 <> '') OR (scope = 'team' AND team = ?2 AND ?2 <> ''))";
 
 fn memory_from_row(r: &Row) -> rusqlite::Result<Memory> {
     Ok(Memory {
@@ -1547,6 +1593,10 @@ impl Db {
             }
             conn.pragma_update(None, "user_version", 1)?;
         }
+        // Memories an agent saved as the user's during a run (a run id in source_ref) are the agent's: they stay
+        // trusted and recalled, only the label changes. The ones the user wrote in the Memory tab have no run id, and
+        // nothing saves a `user` memory with one any more, so this needs no user_version step another branch could take.
+        conn.execute("UPDATE memories SET source = 'agent_run' WHERE source = 'user' AND source_ref <> ''", [])?;
         // Agents saved before the six roles get one, once: the `lead` flag becomes Lead, and the rest come
         // from their old role, name and title. The user can change it.
         let unroled: Vec<(Value, &str)> = {
@@ -1658,12 +1708,16 @@ impl Db {
         Ok(())
     }
 
-    /// Logs a heartbeat check; keeps the agent's latest 300. Returns its id.
+    /// Logs a heartbeat check; keeps the agent's latest `KEEP_BEATS`. Returns its id.
     pub fn add_beat(&self, agent_id: &str, outcome: &str, reason: &str, detail: &str) -> Result<i64> {
         let c = self.0.lock().unwrap();
         c.execute("INSERT INTO heartbeats (agent_id, at, outcome, reason, detail) VALUES (?1, ?2, ?3, ?4, ?5)", params![agent_id, now(), outcome, reason, detail])?;
         let id = c.last_insert_rowid();
-        c.execute("DELETE FROM heartbeats WHERE agent_id = ?1 AND id <= ?2 - 300", params![agent_id, id])?;
+        // Ids are shared by every agent: the 300th newest of this agent's own is the cut.
+        c.execute(
+            "DELETE FROM heartbeats WHERE agent_id = ?1 AND id <= (SELECT id FROM heartbeats WHERE agent_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+            params![agent_id, KEEP_BEATS],
+        )?;
         Ok(id)
     }
 
@@ -1731,9 +1785,15 @@ impl Db {
 
     pub fn delete_agent(&self, id: &str) -> Result<()> {
         let c = self.0.lock().unwrap();
+        let team: Option<String> = c.query_row(&format!("SELECT {AGENT_TEAM} FROM agents WHERE id = ?1 AND {NOT_SHARED}"), [id], |r| r.get(0)).optional()?;
         c.execute("DELETE FROM agents WHERE id = ?1", [id])?;
         c.execute("DELETE FROM messages WHERE agent_id = ?1", [id])?;
-        c.execute("DELETE FROM memories WHERE agent_id = ?1", [id])?;
+        // Its team's memories are the team's: they stay, with no owner. Only its own are deleted.
+        c.execute("UPDATE memories SET agent_id = '' WHERE agent_id = ?1 AND ?1 <> '' AND scope = 'team'", [id])?;
+        c.execute("DELETE FROM memories WHERE agent_id = ?1 AND ?1 <> ''", [id])?;
+        if let Some(team) = team {
+            forget_empty_team(&c, &team)?;
+        }
         c.execute("DELETE FROM permissions WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM pull_requests WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM pending_fyis WHERE agent_id = ?1", [id])?;
@@ -2644,18 +2704,36 @@ impl Db {
     /// Saves `m` as a new current memory: its id, dates, history and use are Loft's.
     pub fn add_memory_with(&self, m: &Memory) -> Result<Memory> {
         let c = self.0.lock().unwrap();
-        let created_at = now();
-        let scope = if m.scope == "team" && !m.team.is_empty() { "team" } else { "agent" };
-        let team = if scope == "team" { m.team.as_str() } else { "" };
-        c.execute(
-            "INSERT INTO memories (agent_id, title, content, tags, created_at, type, scope, team, pinned, valid_from, source, source_ref, confidence)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?5, ?10, ?11, ?12)",
-            params![m.agent_id, m.title, m.content, m.tags, created_at, m.kind, scope, team, m.pinned, m.source, m.source_ref, m.confidence],
-        )?;
-        let id = c.last_insert_rowid();
-        Ok(c.query_row(&format!("SELECT {MEM_COLS} FROM memories WHERE id = ?1"), [id], memory_from_row)?)
+        insert_memory(&c, m)
     }
 
+    /// `add_memory_with` for a team memory, only while its writer is still one of the team's own (not shared) agents,
+    /// checked under the same lock: None when it left. One saved after the team's last agent left would outlive the
+    /// team and reach the next group given its name.
+    pub fn add_team_memory(&self, m: &Memory) -> Result<Option<Memory>> {
+        let c = self.0.lock().unwrap();
+        let sql = format!("SELECT EXISTS (SELECT 1 FROM agents WHERE id = ?1 AND {AGENT_TEAM} = ?2 AND ?2 <> '' AND {NOT_SHARED})");
+        if !c.query_row(&sql, params![m.agent_id, m.team], |r| r.get::<_, bool>(0))? {
+            return Ok(None);
+        }
+        insert_memory(&c, m).map(Some)
+    }
+}
+
+fn insert_memory(c: &Connection, m: &Memory) -> Result<Memory> {
+    let created_at = now();
+    let scope = if m.scope == "team" && !m.team.is_empty() { "team" } else { "agent" };
+    let team = if scope == "team" { m.team.as_str() } else { "" };
+    c.execute(
+        "INSERT INTO memories (agent_id, title, content, tags, created_at, type, scope, team, pinned, valid_from, source, source_ref, confidence)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?5, ?10, ?11, ?12)",
+        params![m.agent_id, m.title, m.content, m.tags, created_at, m.kind, scope, team, m.pinned, m.source, m.source_ref, m.confidence],
+    )?;
+    let id = c.last_insert_rowid();
+    Ok(c.query_row(&format!("SELECT {MEM_COLS} FROM memories WHERE id = ?1"), [id], memory_from_row)?)
+}
+
+impl Db {
     /// The agent's own current memories, oldest first by when each was last saved or updated, so an updated memory
     /// counts as new.
     pub fn list_memories(&self, agent_id: &str) -> Result<Vec<Memory>> {
@@ -2690,20 +2768,32 @@ impl Db {
             .optional()?)
     }
 
-    /// Full-text (BM25) matches for `query` among every row, best first, with their bm25 score (lower is better).
-    /// Titles weigh most, then tags.
-    pub fn fts_ranks(&self, query: &str) -> Result<Vec<(i64, f64)>> {
+    /// Full-text (BM25) matches for `query` among the memories `agent_id` sees that hold now, or at `as_of`, best
+    /// first, with their bm25 score (lower is better). Titles weigh most, then tags.
+    pub fn fts_ranks(&self, agent_id: &str, team: &str, query: &str, as_of: Option<&str>) -> Result<Vec<(i64, f64)>> {
         let Some(q) = fts_query(query) else { return Ok(vec![]) };
         let c = self.0.lock().unwrap();
-        let mut st = c.prepare("SELECT rowid, bm25(memories_fts, 5.0, 1.0, 2.0) FROM memories_fts WHERE memories_fts MATCH ?1 ORDER BY 2 LIMIT 500")?;
-        let rows = st.query_map([q], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut st = c.prepare(&format!(
+            "SELECT memories.id, bm25(memories_fts, 5.0, 1.0, 2.0) FROM memories_fts JOIN memories ON memories.id = memories_fts.rowid
+             WHERE memories_fts MATCH ?3 AND {VISIBLE}
+                 AND (CASE WHEN ?4 IS NULL THEN valid_to IS NULL ELSE valid_from <= ?4 AND (valid_to IS NULL OR valid_to > ?4) END)
+             ORDER BY 2 LIMIT 500"
+        ))?;
+        let rows = st.query_map(params![agent_id, team, q, as_of], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Moves the team memories of the group `from` to the group `to`, when the group is renamed.
+    pub fn rename_team_memories(&self, from: &str, to: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE memories SET team = ?2 WHERE scope = 'team' AND team = ?1", params![from, to])?;
+        Ok(())
     }
 
     /// The agent's own current memories that match `query` in their words (stemmed) or as a substring.
     #[cfg(test)]
     pub fn search_memories(&self, agent_id: &str, query: &str) -> Result<Vec<Memory>> {
-        let fts: std::collections::HashSet<i64> = self.fts_ranks(query)?.into_iter().map(|(id, _)| id).collect();
+        let fts: std::collections::HashSet<i64> = self.fts_ranks(agent_id, "", query, None)?.into_iter().map(|(id, _)| id).collect();
         let like = query.to_lowercase();
         Ok(self
             .list_memories(agent_id)?
@@ -2750,9 +2840,10 @@ impl Db {
         }
         tx.execute(
             "UPDATE memories SET title = ?2, content = ?3, tags = coalesce(?4, tags), type = coalesce(?5, type), pinned = coalesce(?6, pinned),
-                 updated_at = ?7, valid_from = CASE WHEN ?8 THEN ?7 ELSE valid_from END, stale = CASE WHEN ?8 THEN 0 ELSE stale END
+                 updated_at = ?7, valid_from = CASE WHEN ?8 THEN ?7 ELSE valid_from END, stale = CASE WHEN ?8 THEN 0 ELSE stale END,
+                 source = coalesce(?9, source)
              WHERE id = ?1",
-            params![id, title, content, e.tags, e.kind, e.pinned, t, rewritten],
+            params![id, title, content, e.tags, e.kind, e.pinned, t, rewritten, e.source],
         )?;
         let m = tx.query_row(&format!("SELECT {MEM_COLS} FROM memories WHERE id = ?1"), [id], memory_from_row)?;
         tx.commit()?;
@@ -2882,17 +2973,25 @@ impl Db {
     }
 
     /// The chat's words (the user's messages and the agent's replies, no tools) after `since`, oldest first, the latest
-    /// `limit` of them: what a dream reads as the run journal.
+    /// `limit` of them: what a dream reads as the run journal. Each is (who wrote it: `user`, `agent` for the agent's
+    /// own replies, `Loft` for what Loft wrote (a task's brief, unless the user wrote and sent it, a notice, a schedule's prompt), `another agent` or
+    /// `an org member`; its text; when).
     pub fn chat_text_since(&self, agent_id: &str, since: &str, limit: i64) -> Result<Vec<(String, String, String)>> {
         let c = self.0.lock().unwrap();
         let mut st = c.prepare(
-            "SELECT role, content, created_at FROM (
-                 SELECT id, role, content, created_at FROM messages
+            "SELECT CASE WHEN role != 'user' THEN 'agent'
+                     WHEN json_extract(meta, '$.from_agent.id') = ?4 OR json_extract(meta, '$.from_loft')
+                          OR json_extract(meta, '$.scheduled') THEN 'Loft'
+                     WHEN json_extract(meta, '$.from_agent') IS NOT NULL THEN 'another agent'
+                     WHEN json_extract(meta, '$.task_role') = 'brief' AND json_extract(meta, '$.user_wrote') IS NOT 1 THEN 'Loft'
+                     WHEN json_extract(meta, '$.from_member') IS NOT NULL THEN 'an org member'
+                     ELSE 'user' END, content, created_at FROM (
+                 SELECT id, role, content, created_at, meta FROM messages
                  WHERE agent_id = ?1 AND kind = 'text' AND created_at > ?2 AND json_extract(meta, '$.subagent') IS NULL
                  ORDER BY id DESC LIMIT ?3
              ) ORDER BY id",
         )?;
-        let rows = st.query_map(params![agent_id, since, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let rows = st.query_map(params![agent_id, since, limit, crate::agents::LOFT_SENDER], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -3427,6 +3526,26 @@ mod tests {
     }
 
     #[test]
+    fn memories_an_agent_saved_as_the_users_become_its_own_whatever_the_user_version() {
+        let path = crate::testdir::for_this_test("user-memories").join("user-memories.db");
+        let mem = |source: &str, run: &str| Memory { agent_id: "a".into(), title: format!("{source} {run}"), content: "c".into(), kind: "feedback".into(), source: source.into(), source_ref: run.into(), ..Default::default() };
+        let ids = {
+            let db = Db::open(&path).unwrap();
+            let ids = [mem("user", "run-1"), mem("user", ""), mem("agent_run", "run-2"), mem("web", "run-3")].map(|m| db.add_memory_with(&m).unwrap().id);
+            // Another branch's migration may have taken any user_version step: it doesn't skip this one.
+            db.0.lock().unwrap().pragma_update(None, "user_version", 2).unwrap();
+            ids
+        };
+        let sources = |db: &Db| ids.map(|id| db.get_memory("a", "", id).unwrap().unwrap().source);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(sources(&db), ["agent_run", "user", "agent_run", "web"], "only the run-id user memory changes");
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(sources(&db), ["agent_run", "user", "agent_run", "web"], "the next open changes nothing more");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn restored_fyis_go_back_ahead_of_newer_ones_and_leave_with_their_agent() {
         let path = crate::testdir::for_this_test("fyis").join("fyis.db");
         let db = Db::open(&path).unwrap();
@@ -3683,5 +3802,147 @@ mod tests {
         );
         drop(db);
         assert_eq!(Db::open(&path).unwrap().ledger_runs(&ago(400), &(now + Duration::days(1)).to_rfc3339()).unwrap().len(), 4, "only once");
+    }
+
+    #[test]
+    fn deleting_an_agent_keeps_its_team_memories_with_no_owner() {
+        // A database made before memory v2: its rows are migrated, then the agent is deleted.
+        let path = crate::testdir::for_this_test("delete-team-memories").join("m.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE memories (id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, content TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);").unwrap();
+            c.execute("INSERT INTO memories (agent_id, content, created_at) VALUES ('a', 'An old note of a', '2026-01-01')", []).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let team = |agent: &str, title: &str| {
+            let m = Memory { agent_id: agent.into(), title: title.into(), content: title.into(), kind: "project".into(), scope: "team".into(), team: "Home".into(), ..Default::default() };
+            db.add_memory_with(&m).unwrap()
+        };
+        let shared = team("a", "Deploys go through staging");
+        let e = MemoryEdit { content: Some("Every deploy goes through staging.".into()), ..Default::default() };
+        db.edit_memory("a", "Home", shared.id, &e, "updated").unwrap().unwrap();
+        team("b", "Releases on Friday");
+        db.add_memory("a", "Own note", "Only a's.", "").unwrap();
+
+        db.delete_agent("a").unwrap();
+        let seen: Vec<(String, String)> = db.list_visible("b", "Home").unwrap().into_iter().map(|m| (m.agent_id, m.title)).collect();
+        assert_eq!(seen, [(String::new(), "Deploys go through staging".into()), ("b".into(), "Releases on Friday".into())], "the team keeps it, with no owner");
+        assert_eq!(db.memory_history("b", "Home", shared.id).unwrap().len(), 1, "with its history");
+        let left: i64 = db.0.lock().unwrap().query_row("SELECT count(*) FROM memories WHERE agent_id = 'a'", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "its own memories are gone");
+        // A teammate can still change it.
+        assert!(db.edit_memory("b", "Home", shared.id, &MemoryEdit { pinned: Some(true), ..Default::default() }, "").unwrap().is_ok());
+    }
+
+    #[test]
+    fn the_last_agent_of_a_team_takes_its_ownerless_memories_along() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        for (id, group) in [("a", "Home"), ("b", " Home "), ("c", "Garden")] {
+            db.save_agent(&Agent { group: group.into(), ..agent(id) }).unwrap();
+        }
+        let team = |agent: &str, team: &str, title: &str| {
+            let m = Memory { agent_id: agent.into(), title: title.into(), content: title.into(), kind: "project".into(), scope: "team".into(), team: team.into(), ..Default::default() };
+            db.add_memory_with(&m).unwrap().id
+        };
+        let (home_a, home_b, garden) = (team("a", "Home", "Deploys go through staging"), team("b", "Home", "Releases on Friday"), team("c", "Garden", "Water daily"));
+        let ids = |agent: &str, team: &str| db.list_visible(agent, team).unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>();
+        // b is still in Home: a's team memory stays with it.
+        db.delete_agent("a").unwrap();
+        assert_eq!(ids("b", "Home"), [home_a, home_b]);
+        // Home's last agent: its ownerless memories go, and a new group called Home starts empty. Garden's stay.
+        db.delete_agent("b").unwrap();
+        db.save_agent(&Agent { group: "Home".into(), ..agent("d") }).unwrap();
+        assert!(ids("d", "Home").is_empty());
+        let rows: i64 = db.0.lock().unwrap().query_row("SELECT count(*) FROM memories WHERE team = 'Home'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "with their history");
+        assert_eq!(ids("c", "Garden"), [garden]);
+    }
+
+    fn team_memory(db: &Db, agent: &str, team: &str, title: &str) -> i64 {
+        let m = Memory { agent_id: agent.into(), title: title.into(), content: title.into(), kind: "project".into(), scope: "team".into(), team: team.into(), ..Default::default() };
+        db.add_memory_with(&m).unwrap().id
+    }
+
+    fn team_ids(db: &Db, agent: &str, team: &str) -> Vec<i64> {
+        db.list_visible(agent, team).unwrap().into_iter().map(|m| m.id).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    }
+
+    fn regroup(db: &Db, id: &str, group: &str) {
+        db.update_agent(id, |a| a.group = group.into()).unwrap().unwrap();
+    }
+
+    fn team_rows(db: &Db, team: &str) -> i64 {
+        db.0.lock().unwrap().query_row("SELECT count(*) FROM memories WHERE team = ?1", [team], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_team_s_memories_move_with_its_last_agent_to_a_new_group() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        for id in ["a", "b"] {
+            db.save_agent(&Agent { group: "Acme".into(), ..agent(id) }).unwrap();
+        }
+        // Its own team memory (with an old version) and one an agent that's gone left ownerless.
+        let (mine, theirs) = (team_memory(&db, "a", "Acme", "Deploys go through staging"), team_memory(&db, "b", "Acme", "Releases on Friday"));
+        db.edit_memory("a", "Acme", mine, &MemoryEdit { content: Some("Every deploy goes through staging.".into()), ..Default::default() }, "updated").unwrap().unwrap();
+        db.delete_agent("b").unwrap();
+        regroup(&db, "a", "Acme Inc");
+        assert_eq!(team_ids(&db, "a", "Acme Inc"), [mine, theirs]);
+        assert_eq!(db.get_memory("a", "Acme Inc", mine).unwrap().unwrap().agent_id, "a", "still its own");
+        assert_eq!(db.memory_history("a", "Acme Inc", mine).unwrap().len(), 1, "with its history");
+        assert_eq!(team_rows(&db, "Acme"), 0);
+    }
+
+    #[test]
+    fn a_team_s_memories_move_when_only_the_group_s_case_changes() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        db.save_agent(&Agent { group: "beta".into(), ..agent("c") }).unwrap();
+        let m = team_memory(&db, "c", "beta", "Ship on green");
+        regroup(&db, "c", "Beta");
+        assert_eq!(team_ids(&db, "c", "Beta"), [m]);
+    }
+
+    #[test]
+    fn a_team_s_last_agent_moving_into_a_group_with_agents_merges_their_memories() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        db.save_agent(&Agent { group: "Beta".into(), ..agent("c") }).unwrap();
+        db.save_agent(&Agent { group: "Ops".into(), ..agent("d") }).unwrap();
+        let (beta, ops) = (team_memory(&db, "c", "Beta", "Ship on green"), team_memory(&db, "d", "Ops", "Pager on weekends"));
+        regroup(&db, "c", "Ops");
+        assert_eq!(team_ids(&db, "d", "Ops"), [beta, ops]);
+        assert_eq!(team_ids(&db, "c", "Ops"), [beta, ops]);
+    }
+
+    #[test]
+    fn a_team_s_memories_stay_or_go_as_before_when_no_last_agent_moves_to_a_group() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        for (id, group) in [("a", "Ops"), ("d", "Ops"), ("e", "Lab")] {
+            db.save_agent(&Agent { group: group.into(), ..agent(id) }).unwrap();
+        }
+        let ops = team_memory(&db, "d", "Ops", "Pager on weekends");
+        // Leaving while a teammate stays: its team memories stay, ownerless, and don't follow it.
+        regroup(&db, "d", "Solo");
+        assert_eq!(team_ids(&db, "a", "Ops"), [ops]);
+        assert!(team_ids(&db, "d", "Solo").is_empty());
+        assert_eq!(db.get_memory("a", "Ops", ops).unwrap().unwrap().agent_id, "");
+        // Out of every group: no team to go to, so they're cleaned up.
+        team_memory(&db, "e", "Lab", "Gloves on");
+        regroup(&db, "e", "");
+        assert_eq!(team_rows(&db, "Lab"), 0);
+        // Deleting the last agent still deletes them.
+        db.delete_agent("a").unwrap();
+        assert_eq!(team_rows(&db, "Ops"), 0);
+    }
+
+    #[test]
+    fn an_empty_agent_id_sees_and_deletes_no_ownerless_memory() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        db.save_agent(&Agent { group: "Home".into(), ..agent("b") }).unwrap();
+        let m = Memory { agent_id: "a".into(), title: "t".into(), content: "c".into(), kind: "project".into(), scope: "team".into(), team: "Home".into(), ..Default::default() };
+        let id = db.add_memory_with(&m).unwrap().id;
+        db.delete_agent("a").unwrap();
+        assert!(db.list_visible("", "").unwrap().is_empty());
+        assert!(db.get_memory("", "", id).unwrap().is_none());
+        db.delete_agent("").unwrap();
+        assert_eq!(db.list_visible("b", "Home").unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>(), [id]);
     }
 }

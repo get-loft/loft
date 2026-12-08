@@ -37,6 +37,13 @@ test("a stalled Delivery with a question leads to the agent's chat and the Deliv
   assert.deepEqual(answerBody(v.answer!, "Drop it"), { text: "Drop it" });
 });
 
+test("a permission for a command shows the command in the open, not behind Details", () => {
+  const probe = item({ type: "permission", title: "Dev wants to use Probe", reason: "Dev wants Loft to run this command…", text: "$ gh pr checks 12 --json state", command: "gh pr checks 12 --json state" });
+  assert.equal(itemView(probe, HOST).command, "gh pr checks 12 --json state");
+  assert.equal(itemView(item({ type: "permission", text: "$ ls\nfrom an older Loft" }), HOST).command, null, "only the command field is a command");
+  assert.equal(itemView(item({ type: "question", text: "$ 5 for lunch?", command: "x" }), HOST).command, null);
+});
+
 test("a permission sends its decisions; Allow, Always allow and Deny keep their bodies", () => {
   const v = itemView(item({
     type: "permission",

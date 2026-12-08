@@ -4,6 +4,7 @@ import { useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
 import { Link } from "react-router";
 import { restartDisabled, restartHeld } from "../lib/restartButton";
+import { runningOn, updateView } from "../lib/updateFrom";
 import { usePoll } from "../hooks/usePoll";
 import { useAction } from "../lib/useAction";
 import { ActionButton } from "./ActionButton";
@@ -33,21 +34,12 @@ export function UpdateStatus({ live }: { live: boolean }) {
   );
   if (!s) return null;
 
-  const agents = `${s.running_agents} agent${s.running_agents === 1 ? "" : "s"}`;
-  const views: Partial<Record<string, [string, string, string]>> = {
-    up_to_date: ["bg-good", "up to date", `Running ${s.current}, the latest commit.`],
-    waiting: ["bg-warn animate-pulse-soft", "update available, waiting for agents", `${s.latest} is available. Installs once ${agents} finish.`],
-    updating: ["bg-warn animate-pulse-soft", "updating…", `Building ${s.latest}; loft restarts when done.`],
-    restart: ["bg-warn animate-pulse-soft", "restart to update", s.why ?? "A newer build is on disk than the one running."],
-    error: ["bg-bad", "update failed", s.error ?? "Update failed."],
-    blocked: ["bg-warn", "can't update", s.why ?? "Loft's checkout can't be updated."],
-  };
   // Hidden when disabled, and for anything unexpected (e.g. an older backend without /api/update).
-  const view = views[s.phase];
+  const view = updateView(s);
   if (!view) return null;
-  const [dot, label, title] = view;
+  const { dot, label, title } = view;
 
-  // Sweeping or waiting for a sweep or clean, with the build on disk: the run indicator and a link to that run's log.
+  // Sweeping or waiting for a sweep, a clean or runs, with the build on disk: the run indicator, and a link to a sweep's or clean's log.
   const held = restartHeld(s);
   if (held) {
     return (
@@ -55,7 +47,7 @@ export function UpdateStatus({ live }: { live: boolean }) {
         <span className="text-[13px] leading-none text-accent motion-safe:animate-star" aria-hidden="true">✻</span>
         <RunTimer startedAt={held.since} />
         <span role="status">{held.text}</span>
-        <Link to={held.log} className="text-accent hover:underline">log</Link>
+        {held.log && <Link to={held.log} className="text-accent hover:underline">log</Link>}
       </span>
     );
   }
@@ -66,9 +58,11 @@ export function UpdateStatus({ live }: { live: boolean }) {
   });
   const working = ask.busy || (sent && !s.why?.startsWith("restart failed"));
   return (
-    <span className="flex items-center gap-1.5 font-mono text-[11px] text-fg-3" title={title}>
-      <span className={cx("size-1.5 rounded-full", dot)} />
+    <span className="flex min-w-0 items-center gap-1.5 whitespace-nowrap font-mono text-[11px] text-fg-3" title={`${title} Loft ${runningOn(s)}.`}>
+      <span className={cx("size-1.5 shrink-0 rounded-full", dot)} />
       {label}
+      {/* The branch gives way first when the bar is tight, with its dot; the tooltip has it in full. */}
+      {s.branch && <span data-branch className="min-w-0 max-w-[22ch] truncate text-fg-2">· {s.branch}</span>}
       {s.phase === "restart" && (
         <ActionButton type="button" variant="link" pending={working} pendingLabel="Restarting…" disabled={restartDisabled(s, working)} onClick={restart}>
           Restart

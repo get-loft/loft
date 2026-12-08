@@ -426,7 +426,7 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
         context = format!("The user sends you this issue again: it was {}{by_whom}{}", before.status, if why.is_empty() { ".".to_string() } else { format!(", because: {why}") });
         // A blocked issue's agent may still have it in mind: it's someone else's now.
         if let Some(p) = previous.as_ref().filter(|p| p.id != agent.id && before.status == "blocked" && is_running(state, &p.id)) {
-            agents::enqueue(state, &p.id, Some(format!("[Task {}] {} was sent to {} by the user. Stop working on it.", t.id, t.title, agent.name)), "user");
+            agents::enqueue_with(state, &p.id, Some(format!("[Task {}] {} was sent to {} by the user. Stop working on it.", t.id, t.title, agent.name)), json!({ "from_loft": true }), "user");
         }
     } else {
         log_status(state, &t, by_id, &format!("Sent to {} by {}", agent.name, who(state, by_id)));
@@ -440,7 +440,16 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
         // `task_role` lets apps show a compact task row instead of the full brief.
         By::Agent(from) if from.id != agent.id => agents::message_from_agent_with(state, from, &agent, &text, json!({ "task_id": t.id, "task_role": "brief" })),
         _ => {
-            agents::enqueue_with(state, &agent.id, Some(text), json!({ "task_id": t.id, "task_role": "brief" }), "user");
+            // The user's own issue, sent by the user: the journal reads it as the user's words (db.rs `chat_text_since`),
+            // but only when the brief holds nothing else. Never on GitHub (the mirror copies edits made there), not sent
+            // again (the reason is the agent's), and a parent and dependencies the user made too.
+            let users = |x: &Task| x.created_by == "user" && x.github.is_none() && !x.was_on_github;
+            let others = t.parent_id.iter().chain(&t.depends_on).all(|id| state.db.get_task(id).ok().flatten().is_some_and(|x| users(&x)));
+            let mut meta = json!({ "task_id": t.id, "task_role": "brief" });
+            if matches!(by, By::User) && !again && users(&t) && others {
+                meta["user_wrote"] = json!(true);
+            }
+            agents::enqueue_with(state, &agent.id, Some(text), meta, "user");
         }
     }
     Ok((t, queued))
@@ -903,7 +912,7 @@ pub async fn cancel(State(state): State<AppState>, Path(id): Path<String>, body:
         if b.stop_run {
             stopped = agents::stop(&state, agent_id);
         } else if is_running(&state, agent_id) {
-            agents::enqueue(&state, agent_id, Some(format!("[Task {}] {} was cancelled by the user. Stop working on it.", t.id, t.title)), "user");
+            agents::enqueue_with(&state, agent_id, Some(format!("[Task {}] {} was cancelled by the user. Stop working on it.", t.id, t.title)), json!({ "from_loft": true }), "user");
         }
     }
     Ok(Json(json!({ "task": t, "stopped": stopped })))
@@ -1359,6 +1368,41 @@ pub(crate) mod tests {
         a
     }
 
+    #[test]
+    fn the_journal_reads_a_brief_as_the_users_only_when_the_user_wrote_it() {
+        let st = state();
+        let a = agent(&st, "Worker");
+        // Busy, so each brief is queued instead of starting a real claude run.
+        st.rt.lock().unwrap().running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let (mine, _) = create(&st, &json!({ "title": "Mine" }), "user").unwrap();
+        execute(&st, &mine.id, Some(&a.id), "", By::User).unwrap();
+        let (own, _) = create(&st, &json!({ "title": "Its own" }), &a.id).unwrap();
+        execute(&st, &own.id, Some(&a.id), "", By::Agent(&a)).unwrap();
+        let (its, _) = create(&st, &json!({ "title": "Its, sent by the user" }), &a.id).unwrap();
+        execute(&st, &its.id, Some(&a.id), "", By::User).unwrap();
+        // The user's issue whose brief holds someone else's text: published on GitHub (the mirror copies edits made
+        // there), sent again with the agent's reason, or under a parent or after a dependency an agent made.
+        let (published, _) = create(&st, &json!({ "title": "Published" }), "user").unwrap();
+        st.db.save_task(&Task { github: Some(crate::db::GithubLink { repo: "o/r".into(), number: 1, ..Default::default() }), ..published.clone() }).unwrap();
+        execute(&st, &published.id, Some(&a.id), "", By::User).unwrap();
+        let (again, _) = create(&st, &json!({ "title": "Again" }), "user").unwrap();
+        st.db.save_task(&Task { status: "blocked".into(), error: "The user wants pushes to main.".into(), agent_id: Some(a.id.clone()), ..again.clone() }).unwrap();
+        execute(&st, &again.id, Some(&a.id), "", By::User).unwrap();
+        let (child, _) = create(&st, &json!({ "title": "Child", "parent_id": own.id }), "user").unwrap();
+        execute(&st, &child.id, Some(&a.id), "", By::User).unwrap();
+        let (after, _) = create(&st, &json!({ "title": "After", "depends_on": [its.id] }), "user").unwrap();
+        execute(&st, &after.id, Some(&a.id), "", By::User).unwrap();
+        // Under the user's own parent, it's still the user's.
+        let (sub, _) = create(&st, &json!({ "title": "Sub", "parent_id": mine.id, "depends_on": [mine.id] }), "user").unwrap();
+        execute(&st, &sub.id, Some(&a.id), "", By::User).unwrap();
+        let from: Vec<(String, String)> = st.db.chat_text_since(&a.id, "", 50).unwrap().into_iter().map(|(f, c, _)| (f, c.lines().next().unwrap().to_string())).collect();
+        let want: Vec<(String, String)> = [("user", &mine), ("Loft", &own), ("Loft", &its), ("Loft", &published), ("Loft", &again), ("Loft", &child), ("Loft", &after), ("user", &sub)]
+            .iter()
+            .map(|(f, t)| (f.to_string(), format!("[Task {}] {}", t.id, t.title)))
+            .collect();
+        assert_eq!(from, want);
+    }
+
     #[tokio::test]
     async fn the_thread_keeps_every_note_comment_and_status_change() {
         let st = state();
@@ -1481,6 +1525,12 @@ pub(crate) mod tests {
             assert!(texts.contains(&format!("Sent again to Builder by you: it was {status}")), "{status}: {texts:?}");
             // The agent that blocked it is told it's someone else's now; one that failed it ended already.
             assert_eq!(queued(&st, &a).contains("was sent to Builder by the user"), status == "blocked", "{status}");
+            if status == "blocked" {
+                // A dream reads Loft's notice as Loft's, not as the user's words.
+                let journal = st.db.chat_text_since(&a.id, "", 50).unwrap();
+                assert!(journal.iter().any(|(from, text, _)| from == "Loft" && text.contains("was sent to Builder by the user")), "{journal:?}");
+                assert!(!journal.iter().any(|(from, text, _)| from == "user" && text.contains("was sent to Builder")), "{journal:?}");
+            }
 
             // Blocked again, back to the same agent.
             stuck(&st, &t.id, status);
@@ -1507,6 +1557,10 @@ pub(crate) mod tests {
         execute(&st, &own.id, Some(&a.id), "", By::Agent(&a)).unwrap();
         assert_eq!(status_of(&st, &own.id), "in_progress");
         assert!(queued(&st, &a).contains("Own"), "{}", queued(&st, &a));
+        // A brief an agent gave itself isn't the user's word in its dream's journal.
+        let journal = st.db.chat_text_since(&a.id, "", 50).unwrap();
+        let brief = journal.iter().find(|(_, text, _)| text.contains("Own")).expect("the brief is in the chat");
+        assert_eq!(brief.0, "Loft", "{journal:?}");
     }
 
     #[tokio::test]

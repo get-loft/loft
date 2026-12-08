@@ -1113,7 +1113,10 @@ pub fn start_ui(state: &AppState, agent: &Agent, text: &str, spec: GrillSpec) ->
 #[allow(clippy::too_many_arguments)]
 fn start_ui_on(state: &AppState, agent: &Agent, text: &str, lang: &str, spec: GrillSpec, how: &str, meta: Value, replace: bool) -> Result<(Option<Message>, String), ApiError> {
     // One UI grill per spec (with its tickets) or standalone ticket at a time: a second one's design would replace the
-    // first's (`design::attach`). The agent's own is superseded below, as any grill it runs.
+    // first's (`design::attach`). The agent's own is superseded below, as any grill it runs. The spec's lock, held until
+    // this one is saved, keeps two agents from both finding none and both starting.
+    let lock = state.grill_locks.of(&format!("ui:{}#{}:{}", spec.repo.to_lowercase(), spec.number, spec.id));
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(o) = ui_grill_on(state, &spec.repo, spec.number, &spec.id).filter(|o| o.agent_id != agent.id) {
         let name = state.db.get_agent(&o.agent_id).ok().flatten().map(|a| a.name).unwrap_or_default();
         let about = o.spec.as_ref().map_or_else(|| spec.subject(), GrillSpec::subject);
@@ -1194,7 +1197,9 @@ async fn ui_issue(state: &AppState, repo: &str, n: i64) -> Result<(GrillSpec, &'
         let tickets = if d.standalone {
             vec![GrillTicket { number: n, title: title.clone(), url: url.clone() }]
         } else {
-            d.tickets.iter().filter(|t| crate::delivery::is_ui(state, &d, t)).map(|t| GrillTicket { number: t.number, title: t.title.clone(), url: format!("https://github.com/{repo}/issues/{}", t.number) }).collect()
+            // A ticket in another repo (a sub-issue there) lives in its own.
+            let url = |t: &crate::db::DeliveryTicket| format!("https://github.com/{}/issues/{}", if t.repo.is_empty() { repo } else { &t.repo }, t.number);
+            d.tickets.iter().filter(|t| crate::delivery::is_ui(state, &d, t)).map(|t| GrillTicket { number: t.number, title: t.title.clone(), url: url(t) }).collect()
         };
         let spec = GrillSpec { repo: repo.into(), number: n, title, id: String::new(), url, tickets, ticket: d.standalone.then_some(n) };
         return Ok((spec, lang(&i)));
@@ -1853,10 +1858,12 @@ fn sweep(state: &AppState, now: chrono::DateTime<chrono::Utc>) -> Vec<(String, S
                 let answered = s.rounds.iter().flat_map(|r| &r.questions).any(|q| q.state != "open" && q.state != "carried");
                 s.summarized = !answered;
                 if finish(state, &mut s, "timeout").is_ok() && answered {
+                    // A UI grill has no docs branch, so no Docs PR.
+                    let docs = if s.is_ui() { "" } else { DOCS_PR_STEP };
                     wakes.push((
                         s.agent_id.clone(),
                         format!(
-                            "[Grill {} on \"{}\" ended after a day without answers]\n\n{}\n\n{DOCS_PR_STEP}call `mcp__loft__grill_end` with a summary of what was covered (the user's language), then reply with nothing.",
+                            "[Grill {} on \"{}\" ended after a day without answers]\n\n{}\n\n{docs}call `mcp__loft__grill_end` with a summary of what was covered (the user's language), then reply with nothing.",
                             s.id,
                             s.topic,
                             transcript(&s)
@@ -3153,12 +3160,42 @@ pub(crate) mod tests {
         let wakes = sweep(&st, now + chrono::Duration::hours(25));
         assert_eq!(wakes.len(), 1);
         assert!(wakes[0].1.contains("grill_end") && wakes[0].1.contains("A?"));
+        assert!(wakes[0].1.contains("`gh pr create`") && wakes[0].1.contains("docs_pr"), "a planning grill opens its Docs PR: {}", wakes[0].1);
         assert!(active(&st, &o.id).is_none());
         assert_eq!(rows(&st, &o).last().unwrap(), "Grill ended", "a day without answers ends it as before");
         // A start request nobody followed up on expires, and the agent is asked for the round.
         on_user_message(&st, &o, "Grill me", Some(&json!({ "role": "start_request" })), json!({})).ok().unwrap();
         assert_eq!(sweep(&st, chrono::Utc::now() + chrono::Duration::minutes(21)).len(), 1);
         assert!(active(&st, &o.id).is_none());
+    }
+
+    #[test]
+    fn a_ui_grill_that_ends_after_a_day_opens_no_docs_pr() {
+        let st = state();
+        let d = planner(&st, "Iris");
+        start_ui(&st, &d, "Grill me on the UI of spec #40: Offline mode", ui_spec()).unwrap();
+        round(&st, &d, &["Empty state shows a hint?", "Error copy says retry?"]).unwrap();
+        answer(&st, &d, &qids(&st, &d)[0], "yes");
+        let now = chrono::Utc::now();
+        sweep(&st, now + chrono::Duration::minutes(31));
+        let wakes = sweep(&st, now + chrono::Duration::hours(25));
+        assert_eq!(wakes.len(), 1);
+        assert!(wakes[0].1.contains("grill_end") && wakes[0].1.contains("Empty state shows a hint?"), "{}", wakes[0].1);
+        assert!(!wakes[0].1.contains("gh pr create") && !wakes[0].1.contains("docs_pr") && !wakes[0].1.contains("docs branch"), "{}", wakes[0].1);
+    }
+
+    #[test]
+    fn two_agents_starting_a_ui_grill_on_one_spec_at_once_start_one() {
+        for _ in 0..20 {
+            let st = state();
+            let agents: Vec<Agent> = (0..6).map(|i| planner(&st, &format!("Designer {i}"))).collect();
+            let started: usize = std::thread::scope(|sc| {
+                let runs: Vec<_> = agents.iter().map(|a| sc.spawn(|| start_ui(&st, a, "Grill me on the UI of spec #40: Offline mode", ui_spec()).is_ok())).collect();
+                runs.into_iter().map(|r| r.join().unwrap() as usize).sum()
+            });
+            let open = st.db.open_grills().unwrap().into_iter().filter(|s| s.is_ui()).count();
+            assert_eq!((started, open), (1, 1));
+        }
     }
 
     #[test]

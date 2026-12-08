@@ -827,6 +827,8 @@ async fn reconcile(state: &AppState, mut t: Task, what: &str, report: &mut Repor
         return;
     }
     t.github = None;
+    // Its text and created_by are GitHub's last: never read as the user's own words again.
+    t.was_on_github = true;
     t.updated_at = now();
     if state.db.save_task(&t).is_ok() {
         crate::tasks::emit(state, &t);
@@ -1080,6 +1082,25 @@ pub(crate) mod tests {
     use super::*;
     use crate::github::tests::own_fake;
     use crate::github::tests::state_with_token;
+
+    #[tokio::test]
+    async fn an_issue_that_left_github_never_reads_as_the_users_own_words() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        // Busy, so the brief is queued instead of starting a real claude run.
+        st.rt.lock().unwrap().running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        // The user's issue, published, then edited on GitHub: the mirror copies GitHub's text and keeps created_by.
+        let (t, _) = crate::tasks::create(&st, &json!({ "title": "Mine" }), "user").unwrap();
+        let linked = Task { github: Some(GithubLink { repo: "o/r".into(), number: 1, ..Default::default() }), title: "Edited on GitHub".into(), ..t };
+        st.db.save_task(&linked).unwrap();
+        // Deleted on GitHub: it stays in Loft, unlinked.
+        reconcile(&st, linked.clone(), "was deleted", &mut Report::default()).await;
+        let left = st.db.get_task(&linked.id).unwrap().unwrap();
+        assert!(left.github.is_none() && left.created_by == "user");
+        crate::tasks::execute(&st, &left.id, Some(&a.id), "", crate::tasks::By::User).unwrap();
+        let from: Vec<String> = st.db.chat_text_since(&a.id, "", 50).unwrap().into_iter().map(|(f, _, _)| f).collect();
+        assert_eq!(from, ["Loft"]);
+    }
 
     /// The full reads `spawn_sync` started, by project, until a test waits for them.
     pub(crate) static SPAWNED: std::sync::Mutex<std::collections::BTreeMap<String, Vec<tokio::task::JoinHandle<()>>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());

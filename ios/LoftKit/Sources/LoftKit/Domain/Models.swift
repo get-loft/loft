@@ -243,13 +243,23 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
     public var source: String
     public var toolName: String
     public var input: JSONValue?
+    /// Loft's sentence for what's asked (set_group, create_agent, set_schedule), or all of a `request` in the agent's words.
     public var reason: String?
+    /// The agent's own words under Loft's sentence; missing or empty when it gave none.
+    public var said: String? = nil
+    /// Loft's title when the tool name wouldn't say what's asked ("Dev wants to watch a command"); nil otherwise.
+    public var title: String? = nil
     public var rule: String?
     /// pending | allowed_once | allowed_always | denied | expired
     public var status: String
     public var createdAt: Date
 
     public var isPending: Bool { status == "pending" }
+
+    /// The approval card's title: Loft's own when it has one (a watch, a heartbeat probe), else who asks and how.
+    public func cardTitle(agentName: String?) -> String {
+        title ?? "\(agentName ?? "An agent") \(isQuestions ? "has questions for you" : "needs approval")"
+    }
 
     /// An agent's multiple-choice questions: answered in the web chat, where the options show; here only skipped.
     public var isQuestions: Bool { source == "questions" }
@@ -260,8 +270,41 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
     /// Whether Always allow can save something. A Kill's rule is only ever one Loft made for a program it can
     /// name (the backend checks it), so an empty rule means none.
     public var canAlwaysAllow: Bool {
-        // A change to the user's checkout is only ever allowed once.
-        toolName != "Checkout" && (toolName != "Kill" || !(rule ?? "").isEmpty)
+        // A change to the user's checkout, and a new heartbeat probe or watch command, are only ever allowed once.
+        toolName != "Checkout" && toolName != "Probe" && (toolName != "Kill" || !(rule ?? "").isEmpty)
+    }
+
+    /// A new heartbeat probe or watch command: allowing it is remembered for the agent, so its button says Allow, not
+    /// Allow once (and it's no saved rule, so not Always allow either).
+    public var remembersAllow: Bool { toolName == "Probe" && source == "prompt" }
+
+    /// A new heartbeat probe or watch command, shown in full as `$ command` so you see exactly what will run; nil for
+    /// anything else.
+    public var probeCommand: String? {
+        guard toolName == "Probe", let cmd = input?["command"]?.stringValue else { return nil }
+        return "$ \(cmd)"
+    }
+
+    /// What the approval card shows above Allow, whole and never cut, since what is approved is what can be seen: a
+    /// probe's `$ command`, a command, the whole file path or URL, the permission asked, or else all of the input as JSON.
+    public var approvalText: String {
+        if let probeCommand { return probeCommand }
+        if asksQuestions { return summary }
+        if let cmd = input?["command"]?.stringValue { return "\(toolName): \(cmd)" }
+        if let path = input?["file_path"]?.stringValue { return "\(toolName): \(path)" }
+        if let url = input?["url"]?.stringValue { return "\(toolName): \(url)" }
+        if let perm = input?["permission"]?.stringValue { return "Grant \(perm)" }
+        let e = JSONEncoder()
+        e.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard let input, input != .null, input != .object([:]), let d = try? e.encode(input), let s = String(data: d, encoding: .utf8) else { return toolName }
+        return "\(toolName): \(s)"
+    }
+
+    /// A kill's processes as Loft listed them ("4242 (Reviewer's: …), 77 (Loft: …)"), shown under its command; nil for
+    /// anything else.
+    public var killProcesses: String? {
+        guard toolName == "Kill", let p = input?["processes"]?.stringValue, !p.isEmpty else { return nil }
+        return p
     }
 
     /// The whole request as text, for the explainer: the command, the file, the URL, or the input as JSON.

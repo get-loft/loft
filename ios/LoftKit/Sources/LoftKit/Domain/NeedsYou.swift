@@ -47,6 +47,11 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     public var pr: PullRequestRef?
     /// Seen on some client (the list was opened there, web or iPhone). Seen items stay listed, less prominent.
     public var seen: Bool?
+    /// On a permission to run a command (Bash, Probe): just the command, without the agent's description. Older
+    /// servers send none.
+    public var command: String?
+    /// With `command`, on a Bash permission: the agent's description of it, shown apart from the command.
+    public var description: String?
 
     public struct PullRequestRef: Codable, Hashable {
         /// "owner/name"
@@ -71,6 +76,33 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     /// "Answer them in the chat." isn't shown.
     public func asksQuestions(_ permissions: [PermissionRequest]) -> Bool {
         permissions.contains { "permission:\($0.id)" == id && $0.isQuestions }
+    }
+
+    /// A permission's reason, shown above its command where a row shows the command in its place (the Mac list): what
+    /// Loft says it asks, and for a probe or watch that Allow remembers it. Nil when there's no command, or none to say.
+    public func reasonAboveText(_ permissions: [PermissionRequest]) -> String? {
+        guard type == "permission", !text.isEmpty, !reason.isEmpty, !asksQuestions(permissions) else { return nil }
+        return reason
+    }
+
+    /// The command a permission asks to run, as `$ command`, shown whole so you see what Allow once runs: the item's
+    /// own field, or for a probe on an older server, the pending request's input.
+    public func shownCommand(_ permissions: [PermissionRequest]) -> String? {
+        if let c = command, !c.isEmpty { return "$ \(c)" }
+        return permissions.first { "permission:\($0.id)" == id }?.probeCommand
+    }
+
+    /// A permission to run a command: the item carries `command` (Bash, Probe), or on an older server its pending
+    /// request is a heartbeat probe. Never told by the title, so rewording it can't turn the check off.
+    public func runsCommand(_ permissions: [PermissionRequest]) -> Bool {
+        guard type == "permission" else { return false }
+        return command != nil || permissions.contains { "permission:\($0.id)" == id && $0.toolName == "Probe" }
+    }
+
+    /// The actions offered: no Allow for a command that can't be shown, so nothing runs unseen.
+    public func shownActions(_ permissions: [PermissionRequest]) -> [NeedsYouAction] {
+        guard runsCommand(permissions), shownCommand(permissions) == nil else { return actions }
+        return actions.filter { $0.kind != "approve" && $0.kind != "approve_always" }
     }
 }
 

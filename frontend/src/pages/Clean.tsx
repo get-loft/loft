@@ -105,7 +105,7 @@ export default function CleanPage() {
           <h1 className="text-[20px] font-medium tracking-tight">Clean</h1>
           <span role="status" className="min-w-0 text-[12.5px] text-fg-3 max-sm:basis-full sm:ml-auto sm:truncate">{[cleanProgress(checking, s ? s.agents.length : null, git), sizesAge(sizes)].filter(Boolean).join(" · ")}</span>
         </div>
-        {err && <Callout tone="bad" icon={<TriangleAlert />}>{err}</Callout>}
+        {err && (table ? <Callout tone="bad" icon={<TriangleAlert />}>{err}</Callout> : <ErrorLine error={`Couldn't measure the workspaces: ${err}`} onRetry={checkSpace} />)}
         {!table && checking && <CleanSkeleton />}
         {table && <CleanTable onProgress={setGit} table={table} name={name} left={left} notes={{ over: notesOver(s), warn: s?.notes_warn_bytes ?? 0 }} search={search} stop={{ agent: stopping, busy: stop.busy, error: stop.error }} busy={busy} onTick={tick} onStop={stopThem} onConfirm={confirm} />}
       </div>
@@ -182,6 +182,8 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
   const [more, setMore] = useState<Set<string>>(new Set());
   // The clone Delete anyway asks about, and the ignored files that go with it.
   const [anyway, setAnyway] = useState<{ item: CleanItem; files: string[] } | null>(null);
+  // Delete selected asks first, like every other destructive action.
+  const [asking, setAsking] = useState(false);
   const { items, ticked } = table;
   const toggle = (path: string, on: boolean) => onTick([path], on);
   // The git checks running: the first round on the table's clones, or Check git on all. Null when idle.
@@ -450,12 +452,25 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
           }}
         />
       )}
+      {asking && chosen.length > 0 && (
+        <ConfirmDialog
+          title={`Delete ${chosen.length === 1 ? chosen[0].name : `${chosen.length} items`}?`}
+          danger
+          confirmLabel="Delete"
+          body={<p>This frees {fmtBytes(total)} and can't be undone.</p>}
+          onClose={() => setAsking(false)}
+          onConfirm={() => {
+            setAsking(false);
+            onConfirm(chosen.map((i) => i.path));
+          }}
+        />
+      )}
       <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line pt-2">
         <span className="w-full min-w-0 text-[13px] text-fg-2 sm:w-auto sm:flex-1">
           {chosen.length === 0 ? "Nothing selected" : `${chosen.length} selected · ${fmtBytes(total)}`}
         </span>
         <CopyCommands items={chosen} name={name} />
-        <button className="btn-primary" disabled={chosen.length === 0 || busy} onClick={() => onConfirm(chosen.map((i) => i.path))}>
+        <button className="btn-primary" disabled={chosen.length === 0 || busy} onClick={() => setAsking(true)}>
           Delete selected
         </button>
       </div>

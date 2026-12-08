@@ -32,6 +32,11 @@ export type NeedsYouItem = {
   pr?: { number: number; title: string } | null;
   /** A Lead's LoftFlow proposal only: the flow now and the proposed one. */
   loftflow?: import("./loftflow.ts").FlowProposal | null;
+  /** Permission items for a shell command: the exact command, and apart from it the agent's description (Bash only). */
+  command?: string | null;
+  description?: string | null;
+  /** Permission items: the tool asked about (the title may be clipped). */
+  tool?: string | null;
   /** Seen on some client (the list was opened there). Seen items stay listed, less prominent. */
   seen?: boolean;
 };
@@ -67,8 +72,10 @@ export function placeOf(t: NeedsYouTarget | undefined, host: string): Place | nu
 
 /** What an item card shows besides its text: the places to go (open actions, then links, each place once, never this
  * page), the requests it can send, its answer box and its Done check (the `dismiss` action: it takes the item out of
- * the list). */
+ * the list). `command`: the command a permission asks to run, shown alone and in the open, never behind Details, so the
+ * user sees exactly what they allow. */
 type ItemView = {
+  command: string | null;
   open: { label: string; place: Place }[];
   calls: NeedsYouAction[];
   answer: NeedsYouAction | null;
@@ -89,6 +96,7 @@ export function itemView(i: NeedsYouItem, host: string): ItemView {
   for (const l of i.links) add(l.label, l.path ? { to: l.path } : l.url ? urlPlace(l.url, host) : null);
   const http = (a: NeedsYouAction) => a.kind !== "open" && !!a.path && !!a.method;
   return {
+    command: i.type === "permission" ? (i.command ?? null) : null,
     open,
     calls: i.actions.filter((a) => http(a) && a.kind !== "answer" && a.kind !== "dismiss"),
     answer: i.actions.find((a) => http(a) && a.kind === "answer") ?? null,
