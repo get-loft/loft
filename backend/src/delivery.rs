@@ -3778,13 +3778,15 @@ async fn settle_ended_prs(state: &AppState) {
 /// `d`'s spec PR merged, into whatever base: GitHub closes the issues a PR's `Closes #` names only on a merge into the
 /// default branch, so Loft closes the spec and each of its tickets still open on GitHub as completed, with a comment
 /// naming the PR, takes `in-progress` off them and marks their Loft issues done. One already closed gets no comment.
-/// Done once (`merge_closed`): a GitHub error leaves it for the next tick, which doesn't post a comment again on an
+/// A ticket in another repo (a sub-issue there) is left alone, open or not: it keeps its Owner, and its number names
+/// another issue in the spec's repo. Done once (`merge_closed`): a GitHub error leaves it for the next tick, which doesn't post a comment again on an
 /// issue whose close failed after it. The caller holds the repo's publish lock.
 async fn close_merged(state: &AppState, d: &Delivery) {
     let Some(pr) = d.pr else { return };
     let comment = format!("Closed by Loft: the spec PR #{pr} merged.");
     let mut issues = vec![d.spec];
-    issues.extend(d.tickets.iter().map(|t| t.number).filter(|&n| n != d.spec));
+    let here = |t: &DeliveryTicket| t.repo.trim().is_empty();
+    issues.extend(d.tickets.iter().filter(|t| here(t)).map(|t| t.number).filter(|&n| n != d.spec));
     let mut failed = vec![];
     for n in issues {
         if let Err(e) = close_on_merge(state, d, n, &comment).await {
@@ -3795,10 +3797,10 @@ async fn close_merged(state: &AppState, d: &Delivery) {
         tracing::warn!("delivery {}#{}: its spec PR #{pr} merged, but {}: the next tick tries again", d.repo, d.spec, failed.join("; "));
         return;
     }
-    let open: Vec<i64> = d.tickets.iter().filter(|t| t.state != "closed").map(|t| t.number).collect();
+    let open: Vec<i64> = d.tickets.iter().filter(|t| here(t) && t.state != "closed").map(|t| t.number).collect();
     let Some(closed) = update(state, &d.repo, d.spec, |d| {
         d.merge_closed = true;
-        for t in &mut d.tickets {
+        for t in d.tickets.iter_mut().filter(|t| here(t)) {
             t.state = "closed".into();
         }
         d.current = None;

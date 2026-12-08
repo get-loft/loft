@@ -14073,6 +14073,42 @@ pub(crate) mod tests {
         assert_eq!(fake.seen("/").len(), asked, "nothing left to close");
     }
 
+    /// A ticket in another repo (a sub-issue there, "elsewhere") is left alone when the spec PR merges: neither it nor the
+    /// issue with its number in the spec's repo is read, commented on or closed, and it stays as it was in the Delivery.
+    #[tokio::test]
+    async fn a_merged_spec_pr_leaves_a_ticket_in_another_repo_and_the_spec_repo_issue_with_its_number_alone() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (slug, other) = ("octo/merge-elsewhere", "octo/other");
+        let dev = busy(&st, "Builder", "ended-prs", "dev");
+        let mut d = on_pr(&st, slug, 10, "running", Some(110), &dev);
+        d.tickets = vec![
+            crate::db::DeliveryTicket::new(11, "T", vec![], "open"),
+            crate::db::DeliveryTicket { repo: other.into(), ..crate::db::DeliveryTicket::new(13, "T", vec![], "elsewhere") },
+        ];
+        d.current = None;
+        st.db.save_delivery(&d).unwrap();
+        card(&st, slug, 110, "merged");
+        // #13 is open in both repos: an unrelated issue in the spec's, the sub-issue in the other.
+        for (repo, n, labels) in [(slug, 10, &["spec"][..]), (slug, 11, &["ready-for-agent"][..]), (slug, 13, &[][..]), (other, 13, &["in-progress"][..])] {
+            let issue = format!("/repos/{repo}/issues/{n}");
+            fake.route("GET", &issue, 200, gh_issue_in(repo, n, "open", labels));
+            fake.route("POST", &format!("{issue}/comments"), 201, json!({}));
+            fake.route("PATCH", &issue, 200, gh_issue_in(repo, n, "closed", labels));
+        }
+
+        crate::delivery::follow_all(&st).await;
+        let d = st.db.get_delivery(slug, 10).unwrap().unwrap();
+        assert_eq!((d.state.as_str(), d.merge_closed), ("settled", true));
+        for n in [10, 11] {
+            assert_eq!(patches(&fake, slug, n), [json!({ "state": "closed", "state_reason": "completed" })], "#{n}");
+        }
+        assert!(fake.seen(&format!("/repos/{slug}/issues/13")).is_empty(), "the spec repo's #13 isn't the ticket");
+        assert!(fake.seen(&format!("/repos/{other}/issues/13")).is_empty(), "it keeps its Owner");
+        let states: Vec<(i64, &str)> = d.tickets.iter().map(|t| (t.number, t.state.as_str())).collect();
+        assert_eq!(states, [(11, "closed"), (13, "elsewhere")]);
+    }
+
     /// A Delivery that never started settles when its spec PR merges, its spec and tickets closed, so its panel no longer
     /// says it hasn't started. A spec PR closed without merging only settles its Delivery, as before: no issue is closed
     /// or commented on.
