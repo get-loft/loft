@@ -10316,6 +10316,126 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_restart_reads_the_specs_owner_on_github_and_pauses_one_taken_over_while_loft_was_down() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ow-restart";
+        let (dev, _) = building(&st, &fake, "ow-restart", &["qa"]).await;
+        let spec = crate::mirror::bring_in(&st, "ow-restart", slug, &listed_with_owner(&fake, slug, "octo-me", "2026-11-01T00:00:00Z")).unwrap().0;
+        fake.route("DELETE", &format!("/repos/{slug}/issues/41/labels/in-progress"), 200, json!([]));
+        subs_on_github(&fake, slug, &["open", "open"]);
+        fake.route("GET", &format!("/repos/{slug}/commits"), 200, json!([]));
+
+        // Still the user's on GitHub: the restart resumes it on its own, as before.
+        let lost = crate::delivery::stall_lost_runs(&st);
+        assert_eq!(lost, [(slug.to_string(), 40)]);
+        let wakes = woken(&st, &dev).len();
+        crate::delivery::resume_after_restart(&st, lost).await;
+        assert_eq!(delivery(&st, slug).state, "running");
+        let w = woken(&st, &dev);
+        assert!(w.len() == wakes + 1 && w[wakes].contains("This is a resume"), "{w:?}");
+
+        // A teammate took it over while Loft was down, and the mirror hasn't read it yet: paused for them, nobody woken.
+        crate::delivery::update(&st, slug, 40, |d| d.auto_resumes.clear());
+        listed_with_owner(&fake, slug, "octo-mate", "2026-11-02T00:00:00Z");
+        let lost = crate::delivery::stall_lost_runs(&st);
+        assert_eq!(lost, [(slug.to_string(), 40)]);
+        crate::delivery::resume_after_restart(&st, lost).await;
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.taken_by.as_str(), d.stall_reason.as_str(), d.quiet), ("paused", "octo-mate", "restart", false), "{d:?}");
+        assert!(d.auto_resumes.is_empty(), "nothing resumed, nothing counted");
+        assert!(woken(&st, &dev).is_empty(), "nobody woken, and its wakes still queued are dropped as Pause drops them");
+        assert_eq!(unlabelled(&fake, slug), [format!("/repos/{slug}/issues/41/labels/in-progress")]);
+        assert_eq!(took_over(&st, &spec), ["@octo-mate took over spec #40: they are its Owner on GitHub now, so their Loft delivers it. Loft paused the Delivery here and stopped the work on its step; its commits stay on the spec branch. #41 lost `in-progress`, so their Loft can hand it out. Resume carries it on here if the spec comes back to you."]);
+        assert!(stalled_items(&st).is_empty() && st.rt.lock().unwrap().news_at_start.is_empty(), "no stall to push");
+        assert!(resume_card(&st, &spec).await.err().unwrap().1.contains("is delivered by @octo-mate"));
+
+        // The mirror's poll then reads the new Owner: nothing done twice.
+        crate::mirror::sync_project(&st, "ow-restart", true).await.unwrap();
+        assert_eq!((delivery(&st, slug).state.as_str(), unlabelled(&fake, slug).len(), took_over(&st, &spec).len()), ("paused", 1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_restart_that_cant_read_the_specs_owner_wakes_nobody_and_the_poll_reads_it_again() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ow-restart-down";
+        let (dev, _) = building(&st, &fake, "ow-restart-down", &["qa"]).await;
+        crate::mirror::bring_in(&st, "ow-restart-down", slug, &listed_with_owner(&fake, slug, "octo-me", "2026-11-01T00:00:00Z")).unwrap();
+        fake.route("DELETE", &format!("/repos/{slug}/issues/41/labels/in-progress"), 200, json!([]));
+        subs_on_github(&fake, slug, &["open", "open"]);
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 502, json!({ "message": "Bad Gateway" }));
+
+        let lost = crate::delivery::stall_lost_runs(&st);
+        let wakes = woken(&st, &dev).len();
+        crate::delivery::resume_after_restart(&st, lost).await;
+        let d = delivery(&st, slug);
+        assert!(d.state == "stalled" && d.quiet && d.stall_reason == "restart" && d.auto_resumes.is_empty(), "{d:?}");
+        assert_eq!(woken(&st, &dev).len(), wakes, "nobody woken");
+        assert!(unlabelled(&fake, slug).is_empty());
+
+        // GitHub answers again, with a teammate as the Owner: the Delivery poll pauses it for them, nobody woken.
+        listed_with_owner(&fake, slug, "octo-mate", "2026-11-02T00:00:00Z");
+        crate::delivery::follow_all(&st).await;
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.taken_by.as_str()), ("paused", "octo-mate"), "{d:?}");
+        assert!(woken(&st, &dev).is_empty(), "nobody woken, and its wakes still queued are dropped");
+        assert_eq!(unlabelled(&fake, slug).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_restart_github_refuses_the_specs_owner_for_good_stays_stalled_and_is_announced() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ow-restart-gone";
+        let (dev, _) = building(&st, &fake, "ow-restart-gone", &["qa"]).await;
+        subs_on_github(&fake, slug, &["open", "open"]);
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 404, json!({ "message": "Not Found" }));
+        let lost = crate::delivery::stall_lost_runs(&st);
+        let wakes = woken(&st, &dev).len();
+        crate::delivery::resume_after_restart(&st, lost).await;
+        let d = delivery(&st, slug);
+        assert!(d.state == "stalled" && !d.quiet && d.stall_reason == "restart" && d.auto_resumes.is_empty(), "{d:?}");
+        assert!(st.rt.lock().unwrap().news_at_start.contains(&crate::delivery::stalled_item_id(&d)), "pushed");
+        assert_eq!(stalled_items(&st).len(), 1);
+        assert_eq!(woken(&st, &dev).len(), wakes, "nobody woken");
+    }
+
+    #[tokio::test]
+    async fn resume_reads_the_specs_owner_on_github_before_the_mirror_does() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ow-resume-gh";
+        let (dev, _) = building(&st, &fake, "ow-resume-gh", &["qa"]).await;
+        let spec = crate::mirror::bring_in(&st, "ow-resume-gh", slug, &listed_with_owner(&fake, slug, "octo-me", "2026-11-01T00:00:00Z")).unwrap().0;
+        run_starts(&st, &dev);
+        crate::delivery::run_ended(&st, &dev.id, false).await;
+        assert_eq!(delivery(&st, slug).state, "stalled");
+        subs_on_github(&fake, slug, &["open", "open"]);
+        fake.route("GET", &format!("/repos/{slug}/commits"), 200, json!([]));
+        st.rt.lock().unwrap().fresh_before.remove(&dev.id);
+        let wakes = woken(&st, &dev).len();
+
+        // A teammate is the Owner on GitHub, and the mirror hasn't read it: refused.
+        listed_with_owner(&fake, slug, "octo-mate", "2026-11-02T00:00:00Z");
+        let err = resume_card(&st, &spec).await.err().unwrap().1;
+        assert_eq!(err, "Nothing was resumed: spec #40 is delivered by @octo-mate, its Owner on GitHub, so their Loft delivers it. To resume it here, take it over on the spec's page first (Take over).");
+        assert_eq!((delivery(&st, slug).state.as_str(), woken(&st, &dev).len()), ("stalled", wakes));
+
+        // GitHub doesn't answer: refused too.
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 502, json!({ "message": "Bad Gateway" }));
+        let err = resume_card(&st, &spec).await.err().unwrap().1;
+        assert!(err.starts_with("Nothing was resumed: couldn't read the Owner of spec #40 on GitHub: ") && err.ends_with("Resume tries again."), "{err}");
+        assert_eq!((delivery(&st, slug).state.as_str(), woken(&st, &dev).len()), ("stalled", wakes));
+
+        // The user's again: resumed.
+        listed_with_owner(&fake, slug, "octo-me", "2026-11-03T00:00:00Z");
+        let v = resume_card(&st, &spec).await.unwrap();
+        assert_eq!(v["message"], "Resumed spec #40. Builder is building #41 again.");
+        assert_eq!(woken(&st, &dev).len(), wakes + 1);
+    }
+
+    #[tokio::test]
     async fn a_stalled_delivery_paused_by_a_new_owner_resumes_as_the_stall_it_was() {
         let st = state();
         let fake = own_fake(&st);
