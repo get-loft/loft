@@ -3361,7 +3361,7 @@ pub(crate) mod tests {
 
         start_ui_grill(State(st.clone()), Path((a.id.clone(), summary(&st, &a).id)), axum::extract::Query(UiGrillQuery { entry: 0 })).await.unwrap();
         assert_eq!(crate::delivery::delivery_json(&st, &d_of())["ui_grill"]["agent_name"], "Iris");
-        let err = crate::delivery::start(&st, &d_of().repo, d_of().spec, "").await.err().unwrap();
+        let err = crate::delivery::start(&st, &d_of().repo, d_of().spec, "", None).await.err().unwrap();
         assert_eq!(err, "The Delivery didn't start: the UI grill of spec \"Offline mode\" is still running with Iris. Start it once that grill ends, or stop the grill first.");
         // A UI grill on another spec, or on the same number in another repo, is none of its business.
         assert!(crate::grill::ui_grill_on(&st, "", 0, "some-other-issue").is_none());
@@ -7299,7 +7299,7 @@ pub(crate) mod tests {
         busy(&st, "Builder", "sneaky", "dev");
         let d = crate::delivery::local_of(&st, "sneaky", "spec-id").unwrap();
 
-        let Err(err) = crate::delivery::start(&st, &d.repo, d.spec, "").await else { panic!("started in an agent's workspace") };
+        let Err(err) = crate::delivery::start(&st, &d.repo, d.spec, "", None).await else { panic!("started in an agent's workspace") };
         assert_eq!(err, "The Delivery didn't start: the project folder of sneaky isn't a git repo of its own in the projects folder, so Loft won't run git there.");
         assert!(git_in(&inside, &["branch", "--list", "spec/*"]).is_empty(), "no branch was made there");
         crate::delivery::update(&st, &d.repo, d.spec, |d| (d.state, d.base) = ("ready".into(), "main".into()));
@@ -8671,6 +8671,55 @@ pub(crate) mod tests {
         assert!(label.is_some() && owners.iter().all(|o| Some(*o) < label), "Owner before the first in-progress: {owners:?} {label:?}");
         assert_eq!(delivery(&st, slug).state, "running");
         assert!(woken(&st, &dev)[0].contains("build ticket #41"));
+    }
+
+    #[tokio::test]
+    async fn a_start_refused_after_the_owner_check_claims_nothing() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/own-refused";
+        planner_on(&st, "own-refused", Some("git@github.com:octo/own-refused.git"));
+        spec_pr_on(&fake, slug);
+        // No Dev, and the spec has no planner: nobody can build its tickets. #41 is a teammate's.
+        let mut mates = gh_ticket(slug, 41, "open", "x");
+        mates["assignees"] = json!([{ "login": "octo-mate" }]);
+        let spec = spec_40_on(&st, &fake, "own-refused", slug, json!([mates, gh_ticket(slug, 42, "open", "x")]));
+        owned_by(&fake, slug, &[]);
+        for n in [40, 41, 42] {
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, json!({ "number": n, "assignees": [{ "login": "octo-me" }] }));
+        }
+
+        let err = crate::delivery::start_from_issue(State(st.clone()), Path(spec.id.clone())).await.unwrap_err();
+        assert!(err.1.starts_with("Nobody can build the tickets"), "{}", err.1);
+        assert!(owner_writes(&fake, slug).is_empty(), "the spec and its tickets stay as they were: {:?}", owner_writes(&fake, slug));
+        assert!(posts(&fake, slug, "issues/41/labels").is_empty() && posts(&fake, slug, "issues/42/labels").is_empty());
+
+        // With a Dev it starts, and claims them then.
+        let dev = busy(&st, "Builder", "own-refused", "dev");
+        crate::delivery::start_from_issue(State(st.clone()), Path(spec.id.clone())).await.unwrap();
+        let claimed: Vec<String> = owner_writes(&fake, slug).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(claimed, ["41", "42", "40"]);
+        assert!(woken(&st, &dev)[0].contains("build ticket #41"));
+    }
+
+    #[tokio::test]
+    async fn the_cards_start_refused_after_the_owner_check_claims_nothing() {
+        let (fake, st) = (fake_github(), state());
+        let slug = "octo/own-card-refused";
+        let (a, m) = planned(&st, &fake, "own-card-refused", vec![ticket("Store", &[]), ticket("API", &[])]).await;
+        let dev = busy(&st, "Builder", "own-card-refused", "dev");
+        // Both tickets are built by another Loft already: none is ready, so Start refuses.
+        subs_now(&fake, slug, &[(41, "open", &["ready-for-agent", "in-progress"]), (42, "open", &["ready-for-agent", "in-progress"])]);
+        owned_by(&fake, slug, &[]);
+        for n in [40, 41, 42] {
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, json!({ "number": n, "assignees": [{ "login": "octo-me" }] }));
+        }
+
+        let err = press(&st, &a, &m).await.unwrap_err();
+        assert!(err.1.contains("has no ticket ready to start"), "{}", err.1);
+        assert!(owner_writes(&fake, slug).is_empty(), "{:?}", owner_writes(&fake, slug));
+        assert_eq!(delivery(&st, slug).state, "planned");
+        assert!(woken(&st, &dev).is_empty());
     }
 
     #[tokio::test]
@@ -13099,7 +13148,7 @@ pub(crate) mod tests {
 
         // Its Start delivery waits, on the issue page and for the Lead alike.
         assert_eq!(ui_grill_of(&st, slug, 41).unwrap()["agent_name"], "Iris");
-        let e = crate::delivery::start(&st, slug, 41, "").await.err().unwrap();
+        let e = crate::delivery::start(&st, slug, 41, "", None).await.err().unwrap();
         assert_eq!(e, "The Delivery didn't start: the UI grill of ticket #41 is still running with Iris. Start it once that grill ends, or stop the grill first.");
         assert_eq!(st.db.get_delivery(slug, 41).unwrap().unwrap().state, "planned");
 

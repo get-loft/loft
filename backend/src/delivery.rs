@@ -1417,8 +1417,9 @@ pub struct Started {
 
 /// Starts the Delivery of spec #spec on `repo`: labels the first unblocked ticket `in-progress` and wakes
 /// the team's Dev (or `fallback`, the agent that planned it, with no Dev) with the Dev brief. A Delivery
-/// already started starts nothing.
-pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str) -> Result<Started, String> {
+/// already started starts nothing. With `claim` (a spec with no Owner), Loft's user becomes its Owner once
+/// nothing else can refuse the Start, just before the first ticket goes out: a refused Start claims nothing.
+pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, claim: Option<&Claim>) -> Result<Started, String> {
     let _held = state.publish_locks.of(repo).lock_owned().await;
     let d = state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.ok_or_else(|| format!("Spec #{spec} on {repo} has no Delivery."))?;
     let agent = builder(state, &d, fallback).ok_or_else(|| format!("Nobody can build the tickets: {} has no Dev, and the agent that planned it is gone or doesn't work in it.", d.project.trim()))?;
@@ -1475,6 +1476,9 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str) -> R
         let by = if waits.is_empty() { String::new() } else { format!(" It waits on {}: start the Delivery that owns {} first.", list_of(&waits), if waits.len() == 1 { "it" } else { "them" }) };
         format!("Spec #{spec} has no ticket ready to start: every open ticket is blocked, or none was published.{by}")
     })?;
+    if let Some(c) = claim {
+        claim_spec(state, repo, spec, c).await.map_err(|e| format!("The Delivery didn't start: {e}."))?;
+    }
     if let Some(lead) = lead_of(state, &d) {
         // The Lead hands the tickets out (`assign`); the Delivery keeps the bookkeeping.
         let d = update(state, repo, spec, |d| d.state = "running".into()).ok_or("The Delivery record couldn't be saved.")?;
@@ -4551,7 +4555,7 @@ pub async fn start_from_issue(State(state): State<AppState>, Path(id): Path<Stri
         let planner = if t.created_by != "user" { t.created_by.as_str() } else { "" };
         record_standalone(&state, &repo, n, i["title"].as_str().unwrap_or(&t.title), &t.project, planner);
     }
-    let s = start(&state, &repo, n, "").await.map_err(bad)?;
+    let s = start(&state, &repo, n, "", None).await.map_err(bad)?;
     // The Delivery as the card shows it, like Pause and Resume answer, with who started it.
     let mut v = delivery_json(&state, &state.db.get_delivery(&repo, n)?.ok_or_else(not_found)?);
     v["ok"] = json!(true);
@@ -4586,7 +4590,7 @@ async fn start_loft_issue(state: &AppState, t: &crate::db::Task) -> ApiResult<Va
         record_local_standalone(state, project, &t.id, &t.title, planner);
     }
     let d = local_of_issue(state, &t.id).ok_or("The Delivery record couldn't be saved.").map_err(bad)?;
-    let s = match start(state, &d.repo, d.spec, "").await {
+    let s = match start(state, &d.repo, d.spec, "", None).await {
         Ok(s) => s,
         Err(e) => {
             // A refused first start leaves no record, so the card offers Start again only for what can start.
@@ -4627,6 +4631,7 @@ async fn forget_unstarted(state: &AppState, repo: &str, spec: i64) -> Result<(),
 /// Loft delivers it), and one with no Owner becomes Loft's user's, with its open tickets, before a ticket goes out.
 async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64) -> ApiResult<Value> {
     let planned = |d: &Delivery| d.state == "planned" && !d.local;
+    let mut claim = None;
     // Refused before it is read again from GitHub: nothing changes while the spec's UI grill runs.
     if let Some(why) = state.db.get_delivery(repo, spec)?.filter(|d| d.state == "planned").and_then(|d| ui_grill_refusal(state, &d)) {
         return Err(bad(why));
@@ -4698,11 +4703,11 @@ async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64
         if state.db.get_delivery(repo, spec)?.is_some_and(|d| d.pr.is_none()) {
             crate::planning::branch_and_pr(state, repo, spec, &title, "spec", None).await.map_err(|e| bad(format!("The Delivery didn't start: {e}.")))?;
         }
-        if let Owner::Nobody(me) = &owner {
-            claim_spec(state, repo, spec, me, &subs).await.map_err(|e| bad(format!("The Delivery didn't start: {e}.")))?;
+        if let Owner::Nobody(login) = owner {
+            claim = Some(Claim { login, subs });
         }
     }
-    let s = start(state, repo, spec, "").await.map_err(bad)?;
+    let s = start(state, repo, spec, "", claim.as_ref()).await.map_err(bad)?;
     let mut v = delivery_json(state, &state.db.get_delivery(repo, spec)?.ok_or_else(not_found)?);
     v["ok"] = json!(true);
     v["duplicate"] = json!(s.already);
@@ -4777,11 +4782,19 @@ fn owned_elsewhere(spec: i64, who: &str) -> String {
     format!("Spec #{spec} is delivered by @{who}: they are its Owner on GitHub, so their Loft delivers it. To deliver it from this Loft, take it over on the spec's page first (Take over).")
 }
 
-/// Start on spec #spec, which has no Owner: Loft's user (`login`) becomes the Owner of its open tickets in `repo`
-/// (`subs`, its sub-issues as GitHub lists them) and then of the spec, before its first ticket goes out. The spec
-/// last, so a write that fails leaves it open and the next Start claims it all again.
-async fn claim_spec(state: &AppState, repo: &str, spec: i64, login: &str, subs: &[Value]) -> Result<(), String> {
-    let open = subs.iter().filter(|x| x["state"] == "open" && crate::planning::repo_of(x, repo).eq_ignore_ascii_case(repo)).filter_map(|x| x["number"].as_i64());
+/// What Start claims on a spec with no Owner: Loft's user (`login`) and the spec's sub-issues as GitHub lists them
+/// (`subs`).
+pub struct Claim {
+    login: String,
+    subs: Vec<Value>,
+}
+
+/// Start on spec #spec, which has no Owner: Loft's user becomes the Owner of its open tickets in `repo` and then
+/// of the spec, once [`start`] can't refuse any more, before its first ticket goes out. The spec last, so a write
+/// that fails leaves it open and the next Start claims it all again.
+async fn claim_spec(state: &AppState, repo: &str, spec: i64, c: &Claim) -> Result<(), String> {
+    let login = c.login.as_str();
+    let open = c.subs.iter().filter(|x| x["state"] == "open" && crate::planning::repo_of(x, repo).eq_ignore_ascii_case(repo)).filter_map(|x| x["number"].as_i64());
     for n in open.chain([spec]) {
         crate::mirror::write_owner(state, repo, n, login).await.map_err(|e| format!("Couldn't make {login} the Owner of #{n} on {repo}: {e}"))?;
     }
@@ -4791,11 +4804,11 @@ async fn claim_spec(state: &AppState, repo: &str, spec: i64, login: &str, subs: 
 /// The end-of-planning card's Start reads spec #spec's tickets on GitHub again first, as Start on the spec's page
 /// does: one closed since it was published counts as done, and one labelled `in-progress` (another Loft builds it)
 /// or with an open PR of its own is built elsewhere, so it's never handed out. Its blockers stay as published. It
-/// reads the spec's Owner too: refused when it's someone else, claimed when it has none. For a spec on GitHub whose
-/// Delivery hasn't started; the rest start as they are.
-async fn reread_tickets(state: &AppState, repo: &str, spec: i64) -> Result<(), String> {
+/// reads the spec's Owner too: refused when it's someone else, and when it has none, what [`start`] claims. For a
+/// spec on GitHub whose Delivery hasn't started; the rest start as they are.
+async fn reread_tickets(state: &AppState, repo: &str, spec: i64) -> Result<Option<Claim>, String> {
     if !state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.is_some_and(|d| d.state == "planned" && !d.local && !d.standalone) {
-        return Ok(());
+        return Ok(None);
     }
     let i = crate::github::get(state, &format!("/repos/{repo}/issues/{spec}")).await.map_err(|e| format!("Couldn't read spec #{spec} on {repo}: {e}"))?;
     let owner = owner_of(state, &i).await?;
@@ -4819,10 +4832,10 @@ async fn reread_tickets(state: &AppState, repo: &str, spec: i64) -> Result<(), S
         }
     });
     drop(_held);
-    if let Owner::Nobody(me) = &owner {
-        claim_spec(state, repo, spec, me, &subs).await?;
-    }
-    Ok(())
+    Ok(match owner {
+        Owner::Nobody(login) => Some(Claim { login, subs }),
+        _ => None,
+    })
 }
 
 /// Why ticket #n of `other`, a sub-issue of a spec in `repo`, is never handed out: the Delivery builds and
@@ -5168,8 +5181,8 @@ pub async fn start_from_card(State(state): State<AppState>, Path((id, mid)): Pat
         }
         crate::greenfield::init_folder(&dir).await.map_err(bad)?;
     }
-    reread_tickets(&state, repo, spec).await.map_err(|e| bad(format!("The Delivery didn't start: {e}")))?;
-    let s = start(&state, repo, spec, &id).await.map_err(bad)?;
+    let claim = reread_tickets(&state, repo, spec).await.map_err(|e| bad(format!("The Delivery didn't start: {e}")))?;
+    let s = start(&state, repo, spec, &id, claim.as_ref()).await.map_err(bad)?;
     if s.ticket > 0 || s.agent.role == "lead" {
         let title = state.db.get_delivery(repo, spec)?.and_then(|d| d.ticket(s.ticket).map(|t| t.title.clone())).unwrap_or_default();
         let started = json!({ "ticket": s.ticket, "title": title, "agent_id": s.agent.id, "agent_name": s.agent.name, "at": crate::db::now() });
