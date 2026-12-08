@@ -239,7 +239,7 @@ The one pull request from a spec branch to the base branch, opened as a draft wi
 _Avoid_: Feature PR, epic PR
 
 **Owner**:
-The GitHub user an issue is assigned to, shown with their GitHub profile picture. Always a person, never an agent: agents act on GitHub as the user who runs Loft. A spec's Owner is the person whose Loft delivers it: handing a spec to someone else on the team is changing its Owner.
+The GitHub user an issue is assigned to, shown with their GitHub profile picture. Always a person, never an agent: agents act on GitHub as the user who runs Loft. A spec's Owner is the person whose Loft delivers it: handing a spec to someone else on the team is changing its Owner. A spec with no Owner is open: whoever starts its Delivery becomes its Owner. In another Loft, Take over makes that Loft's user the Owner (ADR 0008).
 _Avoid_: Assignee (GitHub's field name; the concept is ownership), claimer
 
 ## Autonomy
