@@ -181,10 +181,13 @@ export function proposalRows(now: FlowStep[], proposed: FlowStep[]): GraphRow[] 
       continue;
     }
     const was = now.find((x) => x.kind === s.kind);
-    const mark: Mark | undefined = s.kind === "design" && was && was.on !== s.on ? "changed" : s.kind === "final_review" && !was ? "new" : undefined;
+    const mark: Mark | undefined = !was && s.kind !== "build" ? "new" : s.kind === "design" && was && was.on !== s.on ? "changed" : undefined;
     rows.push({ kind: s.kind, n: 0, on: s.on, roles: s.roles.map((r) => ({ ...r, mark })) });
   }
   if (!pushed) rows.splice(rows.findIndex((r) => r.kind === "final_review") < 0 ? rows.length : rows.findIndex((r) => r.kind === "final_review"), 0, ...checks);
+  // A dropped Design step stays in its place, marked removed.
+  const design = now.find((s) => s.kind === "design");
+  if (design && !proposed.some((s) => s.kind === "design")) rows.unshift({ kind: "design", n: 0, on: design.on, roles: design.roles.map((r) => ({ ...r, mark: "removed" })) });
   if (!proposed.some((s) => s.kind === "final_review")) {
     const was = now.find((s) => s.kind === "final_review");
     rows.push(was ? { kind: "final_review", n: 0, on: true, roles: was.roles.map((r) => ({ ...r, mark: "removed" })) } : { kind: "final_review", n: 0, on: false, roles: CODE_REVIEW.roles });

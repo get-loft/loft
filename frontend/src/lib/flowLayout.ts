@@ -40,10 +40,12 @@ function sizes(w: number): Sizes {
  *  narrowest a node in a frame gets: under 64 a name like "Designer" breaks, so the frame wraps instead. */
 const STACKED = 80;
 const STACKED_LABEL = 94;
-const MAX_IN_FRAME = 180;
+const MAX_IN_FRAME = 200;
 const MIN_IN_FRAME = 64;
-/** A mark pill's half height plus the caption's: a frame with marks keeps its nodes this far under its top border. */
-const MARK_CLEAR = 18;
+/** A frame's nodes sit this far under its top border: its caption, a mark pill and the arrowheads into them all clear. */
+const FRAME_TOP = 20;
+/** An edge into a wrapped frame stops this far above its border, so its arrowhead clears the caption. */
+const INTO_FRAME = 10;
 const TOP = 12;
 /** A label pill's width: Geist Mono 10.5 is about 6.3 px a character, plus its padding and border. */
 const tagWidth = (label: string) => Math.ceil(labelWords(label).length * 6.3 + 16);
@@ -97,8 +99,7 @@ export function layout(rows: GraphRow[], width: number, add = false): Layout {
       const w = Math.min(MAX_IN_FRAME, fit(per));
       const stacked = w < 150;
       const h = stacked ? (wrapped && row.roles.some((r) => r.label) ? STACKED_LABEL : STACKED) : S.node;
-      // A mark pill sits on its node's top border: clear of the frame's caption.
-      const pad = row.roles.some((r) => r.mark) ? Math.max(S.pad, MARK_CLEAR) : S.pad;
+      const pad = FRAME_TOP;
       const at = row.roles.map((_, i) => {
         const line = Math.floor(i / per);
         const inLine = Math.min(per, n - line * per);
@@ -120,7 +121,9 @@ export function layout(rows: GraphRow[], width: number, add = false): Layout {
       const touch = (i: number, j: number) => Math.abs(mid[i].x - mid[j].x) < (tw[i] + tw[j]) / 2 + 4 && Math.abs(mid[i].y - mid[j].y) < 22;
       const covers = (i: number) => mid[i].x - tw[i] / 2 < caption.x2 + 4 && mid[i].x + tw[i] / 2 > caption.x1 - 4 && Math.abs(mid[i].y - caption.y) < 22;
       const tagIdx = tw.flatMap((t, i) => (t ? [i] : []));
-      const raised = tagIdx.some((i) => covers(i) || tagIdx.some((j) => j > i && touch(i, j)));
+      // A pill crossing the frame's top border goes to the band too.
+      const crosses = (i: number) => mid[i].y + 9 + 2 > y1;
+      const raised = tagIdx.some((i) => covers(i) || crosses(i) || tagIdx.some((j) => j > i && touch(i, j)));
       const bandRow: number[] = [];
       if (raised) {
         const placed: { x: number; w: number; k: number }[] = [];
@@ -145,7 +148,7 @@ export function layout(rows: GraphRow[], width: number, add = false): Layout {
         tag: !tw[i] ? null : raised ? { x: clampX(at[i].x, tw[i]), y: y1 - 19 - TAG_ROW * bandRow[i], w: tw[i], h: 18 } : { ...mid[i], w: tw[i], h: 18 },
       }));
       if (wrapped) {
-        for (const f of from) edges.push({ d: vb(f.x, f.y, S.spine, y1), arrow: true });
+        for (const f of from) edges.push({ d: vb(f.x, f.y, S.spine, y1 - INTO_FRAME), arrow: true });
         from = [{ x: S.spine, y: y2 }];
       } else {
         const meet = lastFrame && from.length > 1 ? srcAt(y1) : null;
@@ -180,7 +183,7 @@ export function layout(rows: GraphRow[], width: number, add = false): Layout {
 
   // The fail loop: each check frame from its right side, the Code reviewer from its right side, up into the Dev.
   const dev = laid.find((r) => r.kind === "build")?.nodes[0];
-  const joins = laid.flatMap((r) => (r.frame ? [{ x: r.frame[2], y: (r.frame[1] + r.frame[3]) / 2 }] : r.kind === "final_review" && r.on ? [{ x: r.nodes[0].x + r.nodes[0].w / 2, y: r.nodes[0].y }] : []));
+  const joins = laid.flatMap((r) => (r.frame ? [{ x: r.frame[2], y: Math.round((r.frame[1] + r.frame[3]) / 2) }] : r.kind === "final_review" && r.on ? [{ x: r.nodes[0].x + r.nodes[0].w / 2, y: r.nodes[0].y }] : []));
   const loop: string[] = [];
   if (dev && joins.length) {
     const { col, r } = S;

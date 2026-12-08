@@ -108,6 +108,10 @@ test("a proposal's rows: a role New, Removed or Changed, a moved step Changed on
   // A check step dropped: drawn Removed where it was; no Code Review now or proposed: its ghost.
   assert.deepEqual(marks(removeStep(two, 4), removeStep(DEFAULT, 3)).slice(2), ["check: qa security designer", "check[removed]: security", "final_review(off): code_reviewer"]);
   assert.deepEqual(marks(removeStep(DEFAULT, 3), DEFAULT).at(-1), "final_review: code_reviewer:new");
+  // The Design step dropped: Removed in its place; added: New.
+  const noDesign = DEFAULT.filter((s) => s.kind !== "design");
+  assert.deepEqual(marks(DEFAULT, noDesign).slice(0, 2), ["design(off): designer:removed", "build: dev"]);
+  assert.deepEqual(marks(noDesign, DEFAULT)[0], "design(off): designer:new");
 });
 
 test("the layout: the 1280 frame's numbers when wide, scaled when compact; frames meet halfway, two pills that touch move along, a ghost Code Review", () => {
@@ -116,7 +120,7 @@ test("the layout: the 1280 frame's numbers when wide, scaled when compact; frame
   assert.deepEqual(box(wide.start), [330, 124, 28]);
   assert.deepEqual(wide.rows.map((r) => r.nodes.map(box)), [[[330, 214, 48]], [[330, 214, 50]], [[125, 180, 50], [330, 180, 50], [535, 180, 50]], [[330, 214, 50]]]);
   const frame = wide.rows[2].frame!;
-  assert.deepEqual([frame[0], frame[2], frame[3] - frame[1]], [22, 638, 76], "the frame: 616 wide from x 22");
+  assert.deepEqual([frame[0], frame[2], frame[3] - frame[1]], [22, 638, 83], "the frame: 616 wide from x 22, its nodes 20 under its top border");
   assert.match(wide.loop[0], /^M638 \d+H662A14 14 0 0 0 676 \d+V\d+A14 14 0 0 0 662 \d+H440$/, "from the frame up the loop column into the Dev");
   assert.match(wide.loop[1], /^M437 /, "the Code reviewer joins it");
   assert.deepEqual(wide.note && wide.note.x, 690, "the caption beside the loop from 850");
@@ -179,9 +183,18 @@ test("the layout: the 1280 frame's numbers when wide, scaled when compact; frame
     assert.ok(r.nodes.every((n) => n.y + n.h / 2 <= r.frame![3]), "inside the frame");
   }
   const wrapped = layout(graphRows(four), 358);
-  assert.equal(wrapped.edges.filter((e) => new RegExp(`[ V]${wrapped.rows[2].frame![1]}$`).test(e.d)).length, 1, "one edge into the frame");
+  assert.equal(wrapped.edges.filter((e) => new RegExp(`[ V]${wrapped.rows[2].frame![1] - 10}$`).test(e.d)).length, 1, "one edge into the frame, its arrowhead 10 above the border, clear of the caption");
   assert.equal(layout(graphRows(four), 880).rows[2].wrapped, false, "side by side when wide");
   assert.equal(layout(graphRows(DEFAULT), 288).rows[2].wrapped, false, "three still fit at 320");
+
+  // Every frame keeps its nodes 20 under its top border, so the caption clears the arrowheads into them.
+  assert.ok([880, 358].every((W) => layout(graphRows(DEFAULT), W).rows[2].nodes.every((n) => n.y - n.h / 2 === layout(graphRows(DEFAULT), W).rows[2].frame![1] + 20)));
+  // A pill that would cross a frame's top border goes to the band above it.
+  const second = setLabel(addCheckStep(DEFAULT, "security"), 3, "security", "security:findings");
+  const sec2 = layout(graphRows(second), 880).rows[3];
+  assert.equal(sec2.nodes[0].tag!.y, sec2.frame![1] - 19);
+  // Up to 200 wide: one or two roles get room for "Reads the whole change"; three still get 180.
+  assert.deepEqual(layout(graphRows(addRole(addCheckStep(DEFAULT, "code_reviewer"), 3, "security")), 880).rows[3].nodes.map((n) => n.w), [200, 200]);
 
   // A proposal's marks: its nodes sit low enough that a mark pill clears the frame's caption.
   const marked = layout(proposalRows(DEFAULT, four), 358).rows[2];
@@ -261,11 +274,14 @@ test("the card draws the flow as the agent graph: a skeleton canvas first, Try a
   assert.deepEqual(steps(div), [
     "design: DesignerOff · sketch first",
     "build: DevBuilds it",
-    "check: Check · all at onceQASecurityui tickets onlyDesigner+ Add a check",
+    "check: Check · all at onceQASecuritySkippedui tickets onlyDesigner+ Add a check",
     "final_review: Code reviewerReads the whole change",
   ]);
   assert.match(text(div), /^LoftFlow.*Ticket ready.*Ready to merge.*\+ Add a check step/);
   assert.equal(node("check:0:security").getAttribute("aria-label"), "Security, no one on the team, skipped");
+  assert.ok(!div.innerHTML.includes("outline-info"), "focus rings in the accent");
+  assert.ok(all("[data-pick]").filter((b) => b.className.includes("flex-col")).every((b) => b.className.includes("text-center") && !b.className.includes("text-left")), "stacked nodes centred");
+  assert.ok(button("+ Add a check").closest("span[class*='has-']")?.className.includes("z-30"), "its menu over the nodes after it");
   assert.equal(node("design:0:designer").getAttribute("aria-label"), "Designer, off");
   assert.ok(button("Designer checks ui tickets only. Change."), "the edge's words are a button");
   assert.equal(button("Check step 1 of 1. Change.").textContent, "Check · all at once");
@@ -301,6 +317,7 @@ test("a role's panel (the sheet below xl): Checks picks a label in one tap with 
   await click(button("Remove from Check"));
   assert.deepEqual(sent[2][2].roles.map((r) => r.role), ["security", "designer"]);
   assert.equal(sheet(), null, "its node is gone: the panel closes");
+  assert.equal(document.activeElement, node("check:0:"), "focus on its step's caption");
   assert.match(text(document.body), /Removed QA from Check/);
   await unmount();
 });
@@ -358,6 +375,7 @@ test("a frame's panel: its agents and + Add a check, Move earlier and later amon
   await click(button("Remove this step"));
   assert.deepEqual(kinds(sent[2]), ["design", "build", "qa+security+designer", "final_review"]);
   assert.equal(sheet(), null);
+  assert.equal(document.activeElement?.textContent, "+ Add a check step", "the step is gone: focus on + Add a check step");
 
   // + Add a check step, on the spine.
   await click(button("+ Add a check step"));

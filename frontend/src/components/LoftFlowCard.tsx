@@ -172,10 +172,19 @@ export function LoftFlowCard({ project }: { project: string }) {
     setToChecks(checks);
     setPicked(q);
   };
-  const close = useCallback(() => {
+  // Where focus goes once a removal has drawn: what opened the panel is gone.
+  const [focusTo, setFocusTo] = useState<string | null>(null);
+  useEffect(() => {
+    if (!focusTo) return;
+    (document.querySelector<HTMLElement>(focusTo) ?? document.querySelector<HTMLElement>("[data-add-step] button"))?.focus();
+    setFocusTo(null);
+  }, [focusTo]);
+  /** `to`: where focus goes when what opened the panel is gone (a removed role or step), else back to it. */
+  const close = useCallback((to?: string) => {
+    if (to) setFocusTo(to);
     setPicked((was) => {
       // Back to what opened it (the sheet's dialog does this itself).
-      if (was && xl) requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-pick="${pickKey(was)}"]`)?.focus());
+      if (!to && was && xl) requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-pick="${pickKey(was)}"]`)?.focus());
       return null;
     });
   }, [xl]);
@@ -243,7 +252,7 @@ export function LoftFlowCard({ project }: { project: string }) {
           {fail && !open && <FailLine why={fail} />}
           {view && <Changes view={view} name={name} />}
           {!xl && panel && (
-            <Dialog title={open.role ? role(open.role).label : "Check"} size="sheet" onClose={close} className="px-[18px] pb-[max(26px,env(safe-area-inset-bottom))] pt-2">
+            <Dialog title={open.role ? role(open.role).label : "Check"} size="sheet" onClose={() => close()} className="px-[18px] pb-[max(26px,env(safe-area-inset-bottom))] pt-2">
               <div aria-hidden className="mx-auto mb-3 h-1 w-[38px] rounded-full bg-ink-600" />
               {panel}
             </Dialog>
@@ -321,7 +330,7 @@ function Graph({ laid, role, steps, picked, editable, onPick, onAdd, onAddRole }
           return (
             <li key={i} data-kind={r.kind} className={cx("absolute rounded-2xl border border-dashed bg-white/[0.018]", mark ? mark.border : "border-line-strong", r.mark === "removed" && "opacity-55")} style={{ left: x1, top: y1, width: x2 - x1, height: y2 - y1 }}>
               {editable ? (
-                <button type="button" data-pick={pickKey(q)} aria-expanded={!!picked && pickKey(picked) === pickKey(q)} aria-label={`Check step ${r.n + 1} of ${checks}. Change.`} onClick={() => onPick(q)} className="hit-44 absolute left-3.5 top-0 -translate-y-1/2 whitespace-nowrap bg-ink-900 px-[7px] font-mono text-[10.5px] text-fg focus-visible:outline-2 focus-visible:outline-info">
+                <button type="button" data-pick={pickKey(q)} aria-expanded={!!picked && pickKey(picked) === pickKey(q)} aria-label={`Check step ${r.n + 1} of ${checks}. Change.`} onClick={() => onPick(q)} className="hit-44 absolute left-3.5 top-0 -translate-y-1/2 whitespace-nowrap bg-ink-900 px-[7px] font-mono text-[10.5px] text-fg focus-visible:outline-2 focus-visible:outline-accent">
                   {caption}
                 </button>
               ) : (
@@ -332,7 +341,7 @@ function Graph({ laid, role, steps, picked, editable, onPick, onAdd, onAddRole }
               )}
               <ul aria-label={mark ? `${caption}, ${mark.word.toLowerCase()}` : caption}>{r.nodes.map((n) => <li key={n.role}>{node(n, { x: x1, y: y1 })}</li>)}</ul>
               {editable && step >= 0 && missingRoles(steps[step]).length > 0 && (
-                <span className="absolute bottom-0 right-3.5 translate-y-1/2">
+                <span className="absolute bottom-0 right-3.5 translate-y-1/2 has-[[aria-expanded=true]]:z-30">
                   <RoleMenuButton roles={missingRoles(steps[step]).map(role)} onPick={(x) => onAddRole(step, x)} label="+ Add a check" className={ADD} />
                 </span>
               )}
@@ -342,7 +351,7 @@ function Graph({ laid, role, steps, picked, editable, onPick, onAdd, onAddRole }
       </ol>
       <span className={PILL} style={place(laid.end)}>Ready to merge</span>
       {laid.add && (
-        <span className="absolute -translate-x-1/2 -translate-y-1/2" style={{ left: laid.add.x, top: laid.add.y }}>
+        <span data-add-step className="absolute -translate-x-1/2 -translate-y-1/2 has-[[aria-expanded=true]]:z-30" style={{ left: laid.add.x, top: laid.add.y }}>
           <RoleMenuButton roles={missingRoles(null).map(role)} onPick={onAdd} label="+ Add a check step" className={ADD} />
         </span>
       )}
@@ -371,11 +380,13 @@ function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick }: {
   const words = node.label ? labelWords(node.label) : "";
   // In a wrapped frame no edge reaches the node, so its label is its line.
   const asLine = !!row.wrapped && !!words;
-  const line = asLine ? words : ghost ? (row.kind === "design" ? "Off · sketch first" : "Off · final read") : nobody ? "No one on the team · skipped" : lineOf(row.kind, node.role);
+  // Skipped never rests on the dimmed look alone: its words show even in a node too narrow for other lines.
+  const skipped = !asLine && !ghost && nobody;
+  const line = asLine ? words : ghost ? (row.kind === "design" ? "Off · sketch first" : "Off · final read") : skipped ? (node.stacked ? "Skipped" : "No agent · skipped") : lineOf(row.kind, node.role);
   const size = node.stacked ? 28 : ghost ? 26 : 32;
   const look = cx(
-    "absolute flex items-center rounded-xl border-[1.5px] text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-info",
-    node.stacked ? "flex-col justify-center gap-0.5 px-1 py-1.5 text-center" : "gap-[9px] px-2.5",
+    "absolute flex items-center rounded-xl border-[1.5px] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
+    node.stacked ? "flex-col justify-center gap-0.5 px-1 py-1.5 text-center" : "gap-[9px] px-2.5 text-left",
     ghost ? "border-dashed bg-ink-900" : "bg-ink-800",
     picked ? "border-accent ring-4 ring-accent/15" : mark ? mark.border : "border-line-strong",
     (ghost || nobody || node.mark === "removed") && "opacity-55",
@@ -385,7 +396,7 @@ function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick }: {
       {role.agent ? <Sticker avatar={role.agent.avatar} size={size} /> : <span className="shrink-0 rounded-full border border-dashed border-fg-3/60" style={{ width: size, height: size }} />}
       <span className={cx("min-w-0", node.stacked ? "w-full" : "flex-1")}>
         <b className={cx("block font-medium leading-tight text-fg", node.stacked ? "text-[12.5px]" : "text-[13.5px]", node.bare ? "line-clamp-2 [overflow-wrap:break-word]" : "truncate", node.mark === "removed" && "line-through decoration-fg-3")}>{role.label}</b>
-        {(asLine || !node.bare) && line && <span className={cx("block leading-snug", asLine ? "line-clamp-2 font-mono text-fg-2" : "truncate text-fg-3", node.stacked ? "text-[10.5px]" : "text-[11.5px]")}>{line}</span>}
+        {(asLine || skipped || !node.bare) && line && <span className={cx("block leading-snug", asLine ? "line-clamp-2 font-mono text-fg-2" : "truncate text-fg-3", node.stacked ? "text-[10.5px]" : "text-[11.5px]")}>{line}</span>}
       </span>
       {ghost && <span aria-hidden className="relative h-[18px] w-[30px] shrink-0 rounded-full bg-ink-600 after:absolute after:left-0.5 after:top-0.5 after:size-3.5 after:rounded-full after:bg-fg-2 after:content-['']" />}
       {mark && <span className={cx("absolute right-2 top-0 -translate-y-1/2 rounded-full border bg-ink-950 px-1.5 font-mono text-[10px] leading-4", mark.text)}>{mark.word}</span>}
@@ -396,7 +407,7 @@ function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick }: {
   const TAG = "absolute -translate-x-1/2 whitespace-nowrap rounded-full border bg-ink-900 px-[7px] font-mono text-[10.5px] leading-4";
   const tag = at && (
     onPick && row.kind === "check" ? (
-      <button type="button" aria-label={`${role.label} checks ${words}. Change.`} title={words} onClick={() => onPick(true)} className={cx(TAG, "hit-44 border-line-strong text-fg focus-visible:outline-2 focus-visible:outline-info")} style={at}>
+      <button type="button" aria-label={`${role.label} checks ${words}. Change.`} title={words} onClick={() => onPick(true)} className={cx(TAG, "hit-44 border-line-strong text-fg focus-visible:outline-2 focus-visible:outline-accent")} style={at}>
         {words}
       </button>
     ) : (
@@ -428,7 +439,7 @@ function Panel({ steps, picked, role, project, fail, focusChecks, save, onMove, 
   focusChecks: boolean;
   save: (next: FlowStep[]) => void;
   onMove: (n: number) => void;
-  onClose: () => void;
+  onClose: (to?: string) => void;
 }) {
   const i = stepOf(steps, picked);
   const s: FlowStep | undefined = steps[i];
@@ -465,8 +476,9 @@ function Panel({ steps, picked, role, project, fail, focusChecks, save, onMove, 
     </div>
   );
   const fails = row("If it doesn't pass", <span className="flex items-baseline gap-2"><span className="size-[7px] shrink-0 rounded-full bg-bad" />{FAILS}</span>);
-  const remove = (text: string, next: FlowStep[]) => (
-    <button type="button" className="mt-[18px] w-full border-t border-line pt-3 text-left text-[13px] text-bad hover:underline" onClick={() => (save(next), onClose())}>{text}</button>
+  // Focus goes to the step's caption, or to "+ Add a check step" when the whole step went.
+  const remove = (text: string, next: FlowStep[], to: string) => (
+    <button type="button" className="mt-[18px] w-full border-t border-line pt-3 text-left text-[13px] text-bad hover:underline" onClick={() => (save(next), onClose(to))}>{text}</button>
   );
   const toggle = (label: string, on: boolean, text: string, next: FlowStep[]) => (
     <span className="flex items-center gap-2.5">
@@ -486,7 +498,7 @@ function Panel({ steps, picked, role, project, fail, focusChecks, save, onMove, 
           <h2 ref={heading} tabIndex={-1} className="truncate text-[16px] font-medium leading-tight outline-none">{title}</h2>
           <div className="text-[12.5px] text-fg-3">{sub}</div>
         </div>
-        <button type="button" aria-label="Close" onClick={onClose} className="hit-44 -mr-1 ml-auto self-start rounded-full p-1 text-fg-3 hover:text-fg"><X className="size-4" /></button>
+        <button type="button" aria-label="Close" onClick={() => onClose()} className="hit-44 -mr-1 ml-auto self-start rounded-full p-1 text-fg-3 hover:text-fg"><X className="size-4" /></button>
       </div>
 
       {picked.kind === "build" && (
@@ -519,7 +531,7 @@ function Panel({ steps, picked, role, project, fail, focusChecks, save, onMove, 
             <Checks project={project} role={r} label={here?.label} onPick={(l) => save(setLabel(steps, i, r.role, l))} />
           </div>
           {fails}
-          {remove("Remove from Check", removeRole(steps, i, r.role))}
+          {remove("Remove from Check", removeRole(steps, i, r.role), `[data-pick="${pickKey({ kind: "check", n: picked.n, role: null })}"]`)}
         </>
       )}
 
@@ -538,7 +550,7 @@ function Panel({ steps, picked, role, project, fail, focusChecks, save, onMove, 
               ))}
             </div>
           )}
-          {remove("Remove this step", removeStep(steps, i))}
+          {remove("Remove this step", removeStep(steps, i), "[data-add-step] button")}
         </>
       )}
     </section>
@@ -555,7 +567,7 @@ function Checks({ project, role, label, onPick }: { project: string; role: FlowR
   const radio = (on: boolean, text: ReactNode, l: string | null) => (
     <label key={l ?? ""} className="flex cursor-pointer items-center gap-2 py-1 text-[13.5px] text-fg-2">
       <input type="radio" name={`checks-${role.role}`} checked={on} onChange={() => onPick(l)} className="peer sr-only" />
-      <span aria-hidden className={cx("size-3.5 shrink-0 rounded-full peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-info", on ? "border-4 border-accent" : "border-[1.5px] border-fg-3")} />
+      <span aria-hidden className={cx("size-3.5 shrink-0 rounded-full peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent", on ? "border-4 border-accent" : "border-[1.5px] border-fg-3")} />
       {text}
     </label>
   );
