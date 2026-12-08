@@ -25,15 +25,16 @@ final class PermissionRequestTests: XCTestCase {
         XCTAssertEqual(empty.said, "")
     }
 
-    /// The card shows a probe's, a kill's and a checkout change's command whole (#629): the user approves what they see.
-    func testAKillAndACheckoutShowTheirCommandWhole() {
-        let long = "cd ~/dev/loft && git switch -C release origin/develop && " + String(repeating: "git cherry-pick abc && ", count: 20) + "git push"
-        for tool in ["Kill", "Checkout", "Probe"] {
+    /// The card shows every command whole, Bash included (#629): the user approves what they see, so a long command
+    /// ending in `rm -rf` is never cut off above Allow once.
+    func testEveryCommandShowsWhole() {
+        let long = "cd ~/dev/loft && " + String(repeating: "x", count: 400) + " && rm -rf ~/dev/loft"
+        for tool in ["Bash", "Kill", "Checkout", "Probe"] {
             let r = request(tool, ["command": .string(long)])
             XCTAssertTrue(r.showsWholeCommand, tool)
             XCTAssertTrue(r.summary.hasSuffix(long), tool)
         }
-        XCTAssertFalse(request("Bash", ["command": .string(long)]).showsWholeCommand)
+        XCTAssertFalse(request("Read", ["file_path": "/Users/me/notes.md"]).showsWholeCommand)
     }
 
     /// A kill shows Loft's list of the processes it stops under its command (#629); nothing else does.
