@@ -10418,8 +10418,19 @@ pub(crate) mod tests {
         let other = team.iter().find(|a| a.id != gone.id).unwrap();
         assert_eq!(delivery(&st, slug).ticket(41).unwrap().reviewers["designer"], gone.id);
 
-        // The Designer it was sent to is deleted: the other one's verdict is posted, and it's now #41's reviewer.
+        // The Designer it was sent to is deleted. A Designer of another project folder with the same GitHub origin
+        // finds the Delivery too, but isn't on its team: refused, and nothing is recorded or posted.
         st.db.delete_agent(&gone.id).unwrap();
+        planner_on(&st, "rv-designer-left-copy", Some(&format!("git@github.com:{slug}.git")));
+        let outside = busy(&st, "Outside designer", "rv-designer-left-copy", "designer");
+        let comments = posts(&fake, slug, "issues/500/comments").len();
+        let err = tool(&st, &outside, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "x" })).await.unwrap_err();
+        assert_eq!(err, "#41 is reviewed by the Designer agents of the project rv-designer-left, and you aren't one: nothing was posted.");
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().reviewers["designer"], gone.id);
+        assert_eq!(posts(&fake, slug, "issues/500/comments").len(), comments);
+        assert_eq!(standing(&st, slug, 41).0, "review");
+
+        // The other Designer of the team: its verdict is posted, and it's now #41's reviewer.
         tool(&st, other, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "The list overflows." })).await.unwrap();
         assert_eq!(delivery(&st, slug).ticket(41).unwrap().reviewers["designer"], other.id);
         tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["1234567abc"] })).await.unwrap();
