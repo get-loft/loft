@@ -122,45 +122,75 @@ export type FlowProposal = { id: number; project: string; now: { steps: FlowStep
 /** The steps a read-only list shows: those that run (the Design step only when it's on). */
 export const runningSteps = (steps: FlowStep[]) => steps.filter((s) => s.on);
 
-// ---- The agent graph (#1032): the flow drawn top to bottom, one node per role. ----
+// ---- The agent graph (#1032): the flow as rows top to bottom, one node per role. ----
 
-/** Beside a Lead's proposal: what it does to a node. */
+/** Beside a Lead's proposal: what it does to a node or a whole step. */
 export type Mark = "new" | "changed" | "removed";
-/** One agent's node: a role of the step at `step` (-1: a step the proposal removes), its label and its mark. */
-export type GraphNode = { step: number; role: string; label?: string; mark?: Mark };
-/** A row of the graph: one step. A check step with several roles is drawn as a frame, "Check · all at once". */
-export type GraphRow = { step: number; kind: StepKind; on: boolean; nodes: GraphNode[] };
+export type GraphRole = { role: string; label?: string; mark?: Mark };
+/** A row of the graph: one step. `on` false: a ghost node (the Design step off, or no Code Review). `n` counts the
+ *  check steps (0 for the others); `mark` is a whole step's, on a check frame or a single node. */
+export type GraphRow = { kind: StepKind; n: number; on: boolean; roles: GraphRole[]; mark?: Mark };
 
-export const graphRows = (steps: FlowStep[]): GraphRow[] =>
-  steps.map((s, i) => ({ step: i, kind: s.kind, on: s.on, nodes: s.roles.map((r) => ({ step: i, role: r.role, label: r.label })) }));
+const CODE_REVIEW: FlowStep = { kind: "final_review", roles: [{ role: "code_reviewer" }], on: false };
 
-/** The proposed flow's rows, each node marked against the flow now: New, Changed (another label) or Removed (kept in
- *  its row, or in a row of its own when its step goes). Check steps compare in order; the Design step's switch reads
- *  as its node being New (on) or Removed (off). */
+/** The rows of a flow: its steps in order, and a ghost Code Review when it has none. */
+export function graphRows(steps: FlowStep[]): GraphRow[] {
+  let n = 0;
+  const rows = steps.map((s): GraphRow => ({ kind: s.kind, n: s.kind === "check" ? n++ : 0, on: s.on, roles: s.roles.map((r) => ({ ...r })) }));
+  return steps.some((s) => s.kind === "final_review") ? rows : [...rows, { kind: "final_review", n: 0, on: false, roles: CODE_REVIEW.roles }];
+}
+
+/** The proposed flow's rows marked against the flow now. A check step is matched to one now with the same roles (it
+ *  moved: Changed on the frame), else to the next one left in order (its roles New, Removed or, with another label,
+ *  Changed); a step with no match is New, and a step the proposal drops is drawn Removed in its old place. The Design
+ *  step turned on or off is Changed; the Code Review added is New, dropped Removed. */
 export function proposalRows(now: FlowStep[], proposed: FlowStep[]): GraphRow[] {
-  const nowChecks = now.filter((s) => s.kind === "check");
-  let k = 0;
-  const gone = (row: GraphRow): GraphRow => ({ ...row, step: -1, nodes: row.nodes.map((n) => ({ ...n, step: -1, mark: "removed" })) });
-  const rows = graphRows(proposed).map((row): GraphRow => {
-    const s = proposed[row.step];
-    const was = s.kind === "check" ? nowChecks[k++] : now.find((x) => x.kind === s.kind);
-    if (s.kind === "design") return !!was?.on === s.on ? row : { ...row, nodes: row.nodes.map((n) => ({ ...n, mark: s.on ? "new" : "removed" })) };
-    if (!was) return { ...row, nodes: row.nodes.map((n) => ({ ...n, mark: "new" })) };
-    const nodes = row.nodes.map((n): GraphNode => {
-      const r = was.roles.find((x) => x.role === n.role);
-      return !r ? { ...n, mark: "new" } : r.label !== n.label ? { ...n, mark: "changed" } : n;
-    });
-    const removed = was.roles.filter((r) => !s.roles.some((x) => x.role === r.role)).map((r): GraphNode => ({ step: row.step, role: r.role, label: r.label, mark: "removed" }));
-    return { ...row, nodes: [...nodes, ...removed] };
+  const set = (s: FlowStep) => s.roles.map((r) => r.role).sort().join();
+  const before = now.filter((s) => s.kind === "check");
+  const after = proposed.filter((s) => s.kind === "check");
+  const pair = new Map<number, number>();
+  after.forEach((s, i) => {
+    const j = before.findIndex((b, k) => ![...pair.values()].includes(k) && set(b) === set(s));
+    if (j >= 0) pair.set(i, j);
   });
-  // Steps the proposal drops: its extra check steps after the others, a dropped Code Review last.
-  const extra = graphRows(nowChecks.slice(k)).map(gone);
-  const end = rows[rows.length - 1]?.kind === "final_review" ? rows.length - 1 : rows.length;
-  rows.splice(end, 0, ...extra);
-  const review = now.findIndex((s) => s.kind === "final_review");
-  if (review >= 0 && !proposed.some((s) => s.kind === "final_review")) rows.push(gone(graphRows(now)[review]));
+  after.forEach((_, i) => {
+    if (pair.has(i)) return;
+    const j = before.findIndex((_, k) => ![...pair.values()].includes(k));
+    if (j >= 0) pair.set(i, j);
+  });
+  const checks: GraphRow[] = after.map((s, i) => {
+    const j = pair.get(i);
+    if (j === undefined) return { kind: "check", n: i, on: true, roles: s.roles.map((r) => ({ ...r })), mark: "new" };
+    const was = before[j];
+    const roles = s.roles.map((r): GraphRole => {
+      const old = was.roles.find((x) => x.role === r.role);
+      return { ...r, mark: !old ? "new" : old.label !== r.label ? "changed" : undefined };
+    });
+    const gone = was.roles.filter((r) => !s.roles.some((x) => x.role === r.role)).map((r): GraphRole => ({ ...r, mark: "removed" }));
+    return { kind: "check", n: i, on: true, roles: [...roles, ...gone], mark: set(was) === set(s) && i !== j ? "changed" : undefined };
+  });
+  before.forEach((s, j) => {
+    if (![...pair.values()].includes(j)) checks.splice(Math.min(j, checks.length), 0, { kind: "check", n: -1, on: true, roles: s.roles.map((r) => ({ ...r })), mark: "removed" });
+  });
+  const rows: GraphRow[] = [];
+  let pushed = false;
+  for (const s of proposed) {
+    if (s.kind === "check") {
+      if (!pushed) rows.push(...checks);
+      pushed = true;
+      continue;
+    }
+    const was = now.find((x) => x.kind === s.kind);
+    const mark: Mark | undefined = s.kind === "design" && was && was.on !== s.on ? "changed" : s.kind === "final_review" && !was ? "new" : undefined;
+    rows.push({ kind: s.kind, n: 0, on: s.on, roles: s.roles.map((r) => ({ ...r, mark })) });
+  }
+  if (!pushed) rows.splice(rows.findIndex((r) => r.kind === "final_review") < 0 ? rows.length : rows.findIndex((r) => r.kind === "final_review"), 0, ...checks);
+  if (!proposed.some((s) => s.kind === "final_review")) {
+    const was = now.find((s) => s.kind === "final_review");
+    rows.push(was ? { kind: "final_review", n: 0, on: true, roles: was.roles.map((r) => ({ ...r, mark: "removed" })) } : { kind: "final_review", n: 0, on: false, roles: CODE_REVIEW.roles });
+  }
   return rows;
 }
 
-/** A label condition in plain words, as its edge says it: "UI tickets only". */
-export const labelWords = (label: string) => `${label.length <= 3 ? label.toUpperCase() : label[0].toUpperCase() + label.slice(1)} tickets only`;
+/** A label condition in words, as its edge says it: "ui tickets only", the label as the repo spells it. */
+export const labelWords = (label: string) => `${label} tickets only`;

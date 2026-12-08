@@ -1,19 +1,28 @@
 // The LoftFlow editor in Project settings (#990, #1032): its list operations keep the fixed shape, each change reads as
-// one log line, a proposal's marks come from the two flows, and the card (in jsdom, `api` stubbed) draws the agent graph,
-// saves every edit from a node's panel or an edge at once, offers Undo and puts back a failed one.
+// one log line, a proposal's marks come from the two flows, the graph's layout follows the canvas width, and the card
+// (in jsdom, `api` stubbed) draws the agent graph, saves every edit from a panel at once with Undo and puts back a
+// failed one, and shows a waiting proposal with its marks.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import { createServer, type ViteDevServer } from "vite";
 import { act, createElement as h, type ReactNode } from "react";
 import {
-  addCheckStep, addFinalReview, addRole, changeLine, describeChange, labelWords, missingRoles, moveStep, proposalRows, removeRole, removeStep, setDesign, setLabel,
+  addCheckStep, addFinalReview, addRole, changeLine, describeChange, graphRows, missingRoles, moveStep, proposalRows, removeRole, removeStep, setDesign, setLabel,
   type FlowStep, type LoftFlowView,
 } from "../src/lib/loftflow.ts";
+import { layout } from "../src/lib/flowLayout.ts";
 
 const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/projects/loft", pretendToBeVisual: true });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
-for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "KeyboardEvent"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
+for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "KeyboardEvent", "requestAnimationFrame"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
+// jsdom has no layout: the canvas is `width` wide, and xl (the side panel) is `xl`.
+let width = 390;
+let xl = false;
+Object.defineProperty(dom.window.HTMLElement.prototype, "clientWidth", { get: () => width });
+const matchMedia = (q: string) => ({ matches: q.includes("80rem") ? xl : false, media: q, addEventListener() {}, removeEventListener() {} });
+Object.assign(dom.window, { matchMedia });
+Object.assign(globalThis, { matchMedia, ResizeObserver: class { observe() {} unobserve() {} disconnect() {} } });
 
 const DEFAULT: FlowStep[] = [
   { kind: "design", roles: [{ role: "designer", label: "ui" }], on: false },
@@ -81,21 +90,73 @@ test("each change reads as one line of the log", () => {
   assert.equal(changeLine(lead), `Lead's proposal, approved by you: "Security fails often."`);
 });
 
-test("a proposal's nodes are marked against the flow now: New, Changed, Removed, and a dropped step kept as Removed", () => {
-  const marks = (now: FlowStep[], proposed: FlowStep[]) => proposalRows(now, proposed).map((r) => [r.kind, r.nodes.map((n) => `${n.role}${n.mark ? `:${n.mark}` : ""}`).join(" ")]);
-  // Design on, QA labelled, Security gone, a second check step and no Code Review.
-  const proposed = addCheckStep(removeStep(removeRole(setLabel(setDesign(DEFAULT, true), 2, "qa", "backend"), 2, "security"), 3), "code_reviewer");
+test("a proposal's rows: a role New, Removed or Changed, a moved step Changed on its frame, a dropped step Removed in its old place", () => {
+  const marks = (now: FlowStep[], proposed: FlowStep[]) =>
+    proposalRows(now, proposed).map((r) => `${r.kind}${r.on ? "" : "(off)"}${r.mark ? `[${r.mark}]` : ""}: ${r.roles.map((x) => `${x.role}${x.mark ? `:${x.mark}` : ""}`).join(" ")}`);
+  // Design on, QA labelled, Security out of the first step into a new one after it, no Code Review.
+  const proposed = addCheckStep(removeStep(removeRole(setLabel(setDesign(DEFAULT, true), 2, "qa", "backend"), 2, "security"), 3), "security");
   assert.deepEqual(marks(DEFAULT, proposed), [
-    ["design", "designer:new"],
-    ["build", "dev"],
-    ["check", "qa:changed designer security:removed"],
-    ["check", "code_reviewer:new"],
-    ["final_review", "code_reviewer:removed"],
+    "design: designer:changed",
+    "build: dev",
+    "check: qa:changed designer security:removed",
+    "check[new]: security",
+    "final_review: code_reviewer:removed",
   ]);
-  assert.deepEqual(marks(proposed, DEFAULT).map((r) => r[1]), ["designer:removed", "dev", "qa:changed security:new designer", "code_reviewer:removed", "code_reviewer:new"], "a dropped check step sits before the Code Review");
-  assert.ok(proposalRows(proposed, DEFAULT).filter((r) => r.nodes.every((n) => n.mark === "removed")).every((r) => r.step === -1 || r.kind === "design"), "a removed step can't be edited");
-  assert.equal(labelWords("ui"), "UI tickets only");
-  assert.equal(labelWords("backend"), "Backend tickets only");
+  // Two check steps swapped: same roles, so each frame moved, nothing else.
+  const two = addCheckStep(DEFAULT, "security");
+  assert.deepEqual(marks(two, moveStep(two, 3, 2)).slice(2, 4), ["check[changed]: security", "check[changed]: qa security designer"]);
+  // A check step dropped: drawn Removed where it was; no Code Review now or proposed: its ghost.
+  assert.deepEqual(marks(removeStep(two, 4), removeStep(DEFAULT, 3)).slice(2), ["check: qa security designer", "check[removed]: security", "final_review(off): code_reviewer"]);
+  assert.deepEqual(marks(removeStep(DEFAULT, 3), DEFAULT).at(-1), "final_review: code_reviewer:new");
+});
+
+test("the layout: the 1280 frame's numbers when wide, scaled when compact; frames meet halfway, two pills that touch move along, a ghost Code Review", () => {
+  const wide = layout(graphRows(DEFAULT), 880);
+  const box = (b: { x: number; y: number; w: number; h: number }) => [b.x, b.w, b.h];
+  assert.deepEqual(box(wide.start), [330, 124, 28]);
+  assert.deepEqual(wide.rows.map((r) => r.nodes.map(box)), [[[330, 214, 48]], [[330, 214, 50]], [[125, 180, 50], [330, 180, 50], [535, 180, 50]], [[330, 214, 50]]]);
+  const frame = wide.rows[2].frame!;
+  assert.deepEqual([frame[0], frame[2], frame[3] - frame[1]], [22, 638, 76], "the frame: 616 wide from x 22");
+  assert.match(wide.loop[0], /^M638 \d+H662A14 14 0 0 0 676 \d+V\d+A14 14 0 0 0 662 \d+H440$/, "from the frame up the loop column into the Dev");
+  assert.match(wide.loop[1], /^M437 /, "the Code reviewer joins it");
+  assert.deepEqual(wide.note && wide.note.x, 690, "the caption beside the loop from 850");
+  assert.equal(layout(graphRows(DEFAULT), 700).note, null, "else the legend under the canvas says it");
+  assert.equal(wide.rows[0].nodes[0].tag, null, "the Design step off: no label pill");
+  assert.ok(layout(graphRows(setDesign(DEFAULT, true)), 880).rows[0].nodes[0].tag, "on: its label in words");
+  const dc = wide.rows[2].nodes[2].tag!;
+  assert.deepEqual([Math.round(dc.x), Math.round(dc.y)], [433, Math.round((wide.rows[1].nodes[0].y + 25 + wide.rows[2].nodes[2].y - 25) / 2)], "the middle of its edge");
+  assert.equal(wide.add, null, "read-only: no + Add a check step");
+  assert.ok(layout(graphRows(DEFAULT), 880, true).add, "editable: + Add a check step");
+
+  // At 390 the canvas is 358: the frame from 24 to 318, its nodes stacked and, under 90 wide, without their line.
+  const phone = layout(graphRows(DEFAULT), 358);
+  assert.deepEqual([phone.rows[2].frame![0], phone.rows[2].frame![2]], [24, 318]);
+  assert.ok(phone.rows[2].nodes.every((n) => n.stacked && n.bare && n.w < 90));
+  assert.deepEqual(box(phone.rows[1].nodes[0]), [171, 236, 46]);
+  assert.equal(layout(graphRows(DEFAULT), 288).rows[2].frame![0], 12, "under 340 the frame starts at 12");
+  assert.ok(layout(graphRows(DEFAULT), 288).rows.every((r) => r.nodes.every((n) => n.x - n.w / 2 >= 0 && n.x + n.w / 2 <= 288)), "nothing leaves a 320 phone's canvas");
+
+  // Two check steps: their edges meet halfway between the frames. Two labelled roles side by side would touch at the
+  // middle, so the gap grows by a band and each pill sits in it, above the frame, over its node, clear of the caption.
+  const labelled = setLabel(setLabel(addCheckStep(DEFAULT, "security"), 2, "qa", "backend"), 2, "security", "ui");
+  const two = layout(graphRows(labelled), 880);
+  assert.equal(two.edges.filter((e) => !e.arrow).length, 3, "three edges into the meeting point, no arrowhead");
+  const [qa, sec] = two.rows[2].nodes;
+  const top = two.rows[2].frame![1];
+  assert.equal(top - (two.rows[1].nodes[0].y + 25), 53 + 24, "the band");
+  assert.deepEqual([qa.tag!.x, qa.tag!.y, sec.tag!.x, sec.tag!.y], [qa.x, top - 19, sec.x, top - 19]);
+  assert.ok(Math.abs(qa.tag!.x - sec.tag!.x) >= (qa.tag!.w + sec.tag!.w) / 2, "so they don't touch");
+  assert.ok(qa.tag!.y + 9 < top - 8, "above the caption on the frame's border");
+  assert.equal(two.loop.length, 3, "both frames and the Code reviewer join the loop");
+  const one = layout(graphRows(setLabel(DEFAULT, 2, "qa", "backend")), 358).rows[2];
+  assert.equal(one.nodes[0].tag!.y, one.frame![1] - 19, "on a phone a lone pill would cover the caption: the band too");
+  const design = layout(graphRows(setLabel(setDesign(DEFAULT, true), 0, "designer", "ui")), 358).rows[0].nodes[0];
+  assert.equal(design.y - design.h / 2 - (12 + 26), 20 + 24, "the Design step's pill gets its band");
+
+  // No Code Review: its ghost, which doesn't join the loop.
+  const none = layout(graphRows(removeStep(DEFAULT, 3)), 880);
+  assert.deepEqual([none.rows[3].kind, none.rows[3].on], ["final_review", false]);
+  assert.equal(none.loop.length, 1);
 });
 
 // The card, rendered.
@@ -124,8 +185,8 @@ const ROLES: LoftFlowView["roles"] = [
   { role: "dev", label: "Dev", agent: { id: "d", name: "Forge", avatar: { svg: "<svg/>" } } },
   { role: "qa", label: "QA", agent: { id: "q", name: "Probe", avatar: { svg: "<svg/>" } } },
   { role: "security", label: "Security", agent: null },
-  { role: "designer", label: "Designer", agent: null },
-  { role: "code_reviewer", label: "Code reviewer", agent: null },
+  { role: "designer", label: "Designer", agent: { id: "s", name: "Sketch", avatar: { svg: "<svg/>" } } },
+  { role: "code_reviewer", label: "Code reviewer", agent: { id: "r", name: "Reader", avatar: { svg: "<svg/>" } } },
 ];
 const view = (steps: FlowStep[], log: LoftFlowView["log"] = []): LoftFlowView => ({ project: "loft", flow: { steps }, default: log.length === 0, log, roles: ROLES });
 
@@ -137,144 +198,200 @@ async function render(el: ReactNode) {
 }
 const all = (sel: string) => [...document.body.querySelectorAll(sel)];
 const button = (label: string) => all("button").find((b) => (b.getAttribute("aria-label") ?? b.textContent!.trim()) === label)!;
-const node = (label: string) => all("[data-node]").find((b) => b.getAttribute("aria-label")?.startsWith(`${label},`))!;
+const node = (pick: string) => document.body.querySelector(`[data-pick="${pick}"]`)!;
 const click = (el: Element) => act(async () => void el.dispatchEvent(new MouseEvent("click", { bubbles: true })));
-const text = (el: Element) => el.textContent!.replace(/\s+/g, " ");
-const panel = () => document.body.querySelector('[role="dialog"]');
-// Each row of the graph: its kind and its nodes' text, a frame's eyebrow and an edge's words first.
-const rows = (div: Element) => [...div.querySelectorAll('ol[aria-label="LoftFlow"] > li')].map((li) => `${li.getAttribute("data-kind")}: ${text(li)}`);
+const text = (el: Element) => el.textContent!.replace(/\s+/g, " ").trim();
+const sheet = () => document.body.querySelector('[role="dialog"]');
+const panel = () => document.body.querySelector("section[aria-label]:not([data-wide])");
+// Each step of the flow, as its list item reads.
+const steps = (div: Element) => [...div.querySelectorAll('ol[aria-label="LoftFlow"] > li')].map((li) => `${li.getAttribute("data-kind")}: ${text(li)}`);
 const noProposal = () => (api.needsYouList = async () => ({ items: [] }));
+const labels = () => (api.projectLabels = async () => ({ repo: "o/loft", labels: ["backend", "ui"] }));
+const radio = (name: string) => all('input[type="radio"]').find((r) => text(r.parentElement!) === name) as HTMLInputElement;
 
-test("the card draws the flow as the agent graph: skeletons first, Try again after a failed load, then a node per role, the check frame, edge words and the fail loop", async () => {
+test("the card draws the flow as the agent graph: a skeleton canvas first, Try again after a failed load, then a node per role, the frame, the edge's words and the loop", async () => {
   noProposal();
+  width = 358;
   let load = later<LoftFlowView>();
   api.loftflow = () => load.promise;
   const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
-  assert.equal(div.querySelectorAll('[aria-label="Loading the LoftFlow"] .skeleton').length, 3, "a skeleton canvas");
+  const busy = div.querySelector('[aria-busy="true"]')!;
+  assert.equal(busy.getAttribute("aria-label"), "Loading the LoftFlow");
+  assert.equal(busy.querySelectorAll(".skeleton").length, 8, "pill, node, node, three in the frame, node, pill");
+  assert.equal(busy.querySelectorAll("path").length, 0, "no edges while loading");
   await act(async () => load.reject(new Error("the server didn't answer")));
   assert.match(text(div), /Couldn't load the LoftFlow: the server didn't answer\./);
   load = later();
   await click(button("Try again"));
   await act(async () => load.resolve(view(DEFAULT)));
-  assert.deepEqual(rows(div), [
-    "design: DesignerDesign · off",
-    "build: DevForge",
-    "check: Check · all at onceQAProbeSecurityNo one: skippedUI tickets onlyDesignerNo one: skipped",
-    "final_review: Code reviewerNo one: skipped",
+  assert.deepEqual(steps(div), [
+    "design: DesignerOff · sketch first",
+    "build: DevBuilds it",
+    "check: Check · all at onceQASecurityui tickets onlyDesigner+ Add a check",
+    "final_review: Code reviewerReads the whole change",
   ]);
-  assert.equal(div.querySelectorAll("[data-node]").length, 6, "one node per role");
-  assert.ok(div.querySelector("[data-loop]"), "the red loop from the checks back to the Dev");
-  assert.match(text(div), /A failed check goes back to the Dev, then every check runs again\./);
-  assert.match(text(div), /ChangesMade from the Ticket reviewers setting$/, "never edited: the first line only");
-  await unmount();
-
-  // No check step: no loop, no legend.
-  api.loftflow = async () => view(removeStep(DEFAULT, 2));
-  const second = await render(h(LoftFlowCard, { project: "loft" }));
-  assert.equal(second.div.querySelector("[data-loop]"), null);
-  assert.doesNotMatch(text(second.div), /A failed check/);
-  await second.unmount();
-});
-
-test("a node opens its panel; removing its role saves at once with Undo, and a failed save puts it back with one line", async () => {
-  noProposal();
-  api.loftflow = async () => view(DEFAULT);
-  const sent: FlowStep[][] = [];
-  let save = later<LoftFlowView>();
-  api.setLoftflow = (_p: string, steps: FlowStep[]) => (sent.push(steps), save.promise);
-  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
-
-  await click(node("QA"));
-  assert.equal(panel()?.getAttribute("aria-label"), "QA: Check");
-  assert.match(text(panel()!), /Check · step 3 of 4QAProbe.*Runs onEvery ticket.*In this step, all at onceQA.*Security.*Designer/);
-  assert.equal(button("Remove the Build step"), undefined);
-  await click(button("Remove Security"));
-  assert.deepEqual(sent[0][2].roles.map((r) => r.role), ["qa", "designer"]);
-  assert.doesNotMatch(rows(div)[2], /Security/, "shown at once");
-  await act(async () => save.reject(new Error("the server didn't answer")));
-  assert.match(rows(div)[2], /Security/, "put back");
-  assert.match(text(div), /Couldn't save: the server didn't answer\. Your change was undone\./);
-
-  save = later();
-  await click(button("Remove Security"));
-  await act(async () => save.resolve(view(sent[1])));
-  assert.match(text(document.body), /Removed Security from Check/);
-  assert.doesNotMatch(text(div), /Couldn't save/);
-  save = later();
-  await click(button("Undo"));
-  assert.deepEqual(sent[2], DEFAULT, "Undo saves the flow back");
+  assert.match(text(div), /^LoftFlow.*Ticket ready.*Ready to merge.*\+ Add a check step/);
+  assert.equal(node("check:0:security").getAttribute("aria-label"), "Security, no one on the team, skipped");
+  assert.equal(node("design:0:designer").getAttribute("aria-label"), "Designer, off");
+  assert.ok(button("Designer checks ui tickets only. Change."), "the edge's words are a button");
+  assert.equal(button("Check step 1 of 1. Change.").textContent, "Check · all at once");
+  assert.equal(div.querySelectorAll("[data-loop]").length, 2, "the frame and the Code reviewer on the loop");
+  assert.equal(div.querySelector("svg")!.getAttribute("aria-hidden"), "true");
+  assert.match(text(div), /Didn't pass\? Back to the Dev\. Then every check runs again\.Changes/, "the legend, under the canvas below 850");
+  assert.match(text(div), /ChangesMade from the Ticket reviewers setting$/);
   await unmount();
 });
 
-test("the panel: the Design switch, Move up and down among the checks, + Role, and removing a step closes it", async () => {
+test("a role's panel (the sheet below xl): Checks picks a label in one tap with Undo, and Remove from Check closes it", async () => {
   noProposal();
-  const two = addCheckStep(DEFAULT, "security");
-  let shown = view(two);
+  labels();
+  width = 358;
+  let shown = view(DEFAULT);
   api.loftflow = async () => shown;
-  const sent: FlowStep[][] = [];
-  api.setLoftflow = async (_p: string, steps: FlowStep[]) => (sent.push(steps), (shown = view(steps, [{ at: new Date().toISOString(), by: "user", before: { steps: two }, after: { steps } }])));
-  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
-
-  await click(node("Designer"));
-  assert.equal(panel()?.getAttribute("aria-label"), "Designer: Design");
-  await click(panel()!.querySelector('[role="switch"]')!);
-  assert.equal(sent[0][0].on, true);
-  assert.match(text(div), /ChangesYou turned the Design step onjust now/);
-  await click(button("Close"));
-  assert.equal(panel(), null);
-
-  // The lone Security step (step 4): up only.
-  const lone = all("[data-node]").filter((b) => b.getAttribute("aria-label")?.startsWith("Security,"))[1];
-  await click(lone);
-  assert.match(text(panel()!), /step 4 of 5/);
-  assert.equal(button("Move down").hasAttribute("disabled"), true, "the Code Review stays last");
-  await click(button("Move up"));
-  assert.deepEqual(kinds(sent[1]), ["design", "build", "security", "qa+security+designer", "final_review"]);
-  assert.match(text(panel()!), /step 3 of 5/, "the panel follows its step");
-  assert.equal(button("Move up").hasAttribute("disabled"), true, "never above the Build");
-
-  await click(button("+ Role"));
-  assert.deepEqual(all('[role="menuitem"]').map((b) => b.textContent), ["QAProbe", "DesignerNo one on the team: the step skips it", "Code reviewerNo one on the team: the step skips it"]);
-  await click(all('[role="menuitem"]')[0]);
-  assert.deepEqual(sent[2][2].roles, [{ role: "security" }, { role: "qa" }]);
-
-  await click(button("Remove the Check step"));
-  assert.deepEqual(kinds(sent[3]), ["design", "build", "qa+security+designer", "final_review"]);
-  assert.equal(panel(), null, "its node is gone: the panel closes");
-  await unmount();
-});
-
-test("an edge's words change which tickets a role runs on; Add a check step and Add Code Review stay under the graph", async () => {
-  noProposal();
-  let shown = view(removeStep(DEFAULT, 3));
-  api.loftflow = async () => shown;
-  api.projectLabels = async () => ({ repo: "o/loft", labels: ["backend", "ui"] });
   const sent: FlowStep[][] = [];
   api.setLoftflow = async (_p: string, steps: FlowStep[]) => (sent.push(steps), (shown = view(steps)));
   const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
 
-  await click(button("Designer runs on: UI tickets only. Change"));
-  await act(async () => {});
-  assert.deepEqual(all('[role="menuitemradio"]').map((b) => [b.textContent, b.getAttribute("aria-checked")]), [["Every ticket", "false"], ["backend", "false"], ["ui", "true"]]);
-  await click(all('[role="menuitemradio"]')[1]);
-  assert.deepEqual(sent[0][2].roles[2], { role: "designer", label: "backend" });
-  assert.match(rows(div)[2], /Backend tickets only/);
-  assert.match(text(document.body), /Put Designer in Check only on backend tickets/, "with Undo");
-  await click(button("Designer runs on: Backend tickets only. Change"));
-  await click(all('[role="menuitemradio"]')[0]);
-  assert.deepEqual(sent[1][2].roles[2], { role: "designer" }, "Every ticket clears it");
-  assert.equal(button("Designer runs on: every ticket. Change"), undefined, "no words on an edge to every ticket");
+  await click(node("check:0:qa"));
+  assert.equal(sheet()?.getAttribute("aria-label"), "QA");
+  assert.equal(node("check:0:qa").getAttribute("aria-expanded"), "true");
+  assert.match(text(sheet()!), /QACheck step, with Security and DesignerDoesTries the change like a user would\.ChecksEvery ticketOnly tickets labelledbackenduiIf it doesn't passBack to the Dev\. Then every check runs again\.Remove from Check/);
+  assert.equal(radio("Every ticket").checked, true);
+  await act(async () => void radio("backend").click());
+  assert.deepEqual(sent[0][2].roles[0], { role: "qa", label: "backend" });
+  assert.match(text(document.body), /Put QA in Check only on backend tickets.*Undo/);
+  assert.ok(button("QA checks backend tickets only. Change."), "its words on its edge");
+  await click(button("Undo"));
+  assert.deepEqual(sent[1], DEFAULT, "Undo saves the flow back");
 
-  await click(button("Add Code Review"));
-  assert.deepEqual(kinds(sent[2]), ["design", "build", "qa+security+designer", "final_review"]);
-  await click(button("Add a check step"));
-  await click(all('[role="menuitem"]')[0]);
-  assert.deepEqual(kinds(sent[3]), ["design", "build", "qa+security+designer", "qa", "final_review"]);
+  await click(button("Remove from Check"));
+  assert.deepEqual(sent[2][2].roles.map((r) => r.role), ["security", "designer"]);
+  assert.equal(sheet(), null, "its node is gone: the panel closes");
+  assert.match(text(document.body), /Removed QA from Check/);
   await unmount();
+});
+
+test("an edge's words open their role's panel on Checks; a failed save puts the flow back and says so at the top of the open panel", async () => {
+  noProposal();
+  labels();
+  width = 358;
+  api.loftflow = async () => view(DEFAULT);
+  let save = later<LoftFlowView>();
+  const sent: FlowStep[][] = [];
+  api.setLoftflow = (_p: string, steps: FlowStep[]) => (sent.push(steps), save.promise);
+  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+
+  await click(button("Designer checks ui tickets only. Change."));
+  await act(async () => {});
+  assert.equal(sheet()?.getAttribute("aria-label"), "Designer");
+  assert.equal(document.activeElement, radio("ui"), "focus on its label in Checks");
+  await act(async () => void radio("Every ticket").click());
+  assert.deepEqual(sent[0][2].roles[2], { role: "designer" });
+  await act(async () => save.reject(new Error("the server didn't answer")));
+  assert.equal(radio("ui").checked, true, "put back");
+  assert.match(text(sheet()!), /^Couldn't save: the server didn't answer\. Your change was undone\./, "at the top of the panel, which stays open");
+  assert.equal(div.querySelectorAll('[role="alert"]').length, 0, "once: not under the canvas too");
+  await act(async () => void sheet()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+  assert.equal(sheet(), null);
+  assert.match(text(div), /Couldn't save: the server didn't answer\./, "with the panel closed, under the canvas");
+  await unmount();
+});
+
+test("a frame's panel: its agents and + Add a check, Move earlier and later among two check steps, Remove this step", async () => {
+  noProposal();
+  width = 358;
+  const two = addCheckStep(DEFAULT, "security");
+  let shown = view(two);
+  api.loftflow = async () => shown;
+  const sent: FlowStep[][] = [];
+  api.setLoftflow = async (_p: string, steps: FlowStep[]) => (sent.push(steps), (shown = view(steps)));
+  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+
+  await click(button("Check step 2 of 2. Change."));
+  assert.match(text(sheet()!), /^CheckCheck step 2 of 2AgentsSecurity\+ Add a check/);
+  assert.equal(button("Move later").hasAttribute("disabled"), true);
+  await click(button("Move earlier"));
+  assert.deepEqual(kinds(sent[0]), ["design", "build", "security", "qa+security+designer", "final_review"]);
+  assert.match(text(sheet()!), /Check step 1 of 2/, "the panel follows its step");
+  assert.match(text(div), /Check moved to step 3 of 5\./);
+  assert.equal(button("Move earlier").hasAttribute("disabled"), true);
+
+  await click(sheet()!.querySelector('[aria-haspopup="menu"]')!);
+  assert.deepEqual(all('[role="menuitem"]').map((b) => b.textContent), ["QAProbe", "DesignerSketch", "Code reviewerReader"]);
+  await click(all('[role="menuitem"]')[0]);
+  assert.deepEqual(sent[1][2].roles, [{ role: "security" }, { role: "qa" }]);
+
+  await click(button("Remove this step"));
+  assert.deepEqual(kinds(sent[2]), ["design", "build", "qa+security+designer", "final_review"]);
+  assert.equal(sheet(), null);
+
+  // + Add a check step, on the spine.
+  await click(button("+ Add a check step"));
+  await click(all('[role="menuitem"]')[1]);
+  assert.deepEqual(kinds(sent[3]), ["design", "build", "qa+security+designer", "security", "final_review"]);
+  await unmount();
+});
+
+test("the Design and Code Review switches: a ghost node opens its panel, the switch saves, and no Code Review is a ghost", async () => {
+  noProposal();
+  width = 358;
+  let shown = view(DEFAULT);
+  api.loftflow = async () => shown;
+  const sent: FlowStep[][] = [];
+  api.setLoftflow = async (_p: string, steps: FlowStep[]) => (sent.push(steps), (shown = view(steps, [{ at: new Date().toISOString(), by: "user", before: { steps: DEFAULT }, after: { steps } }])));
+  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+
+  await click(node("design:0:designer"));
+  assert.match(text(sheet()!), /DesignerDesign stepDoesSketches the screens before anything is built\.Design stepSketch UI tickets before the Dev builds them\./);
+  await click(sheet()!.querySelector('[role="switch"]')!);
+  assert.equal(sent[0][0].on, true);
+  assert.match(steps(div)[0], /^design: ui tickets onlyDesignerSketches it first/);
+  assert.match(text(div), /ChangesYou turned the Design step onjust now/);
+  await click(button("Close"));
+
+  await click(node("final_review:0:code_reviewer"));
+  await click(sheet()!.querySelector('[role="switch"]')!);
+  assert.deepEqual(kinds(sent[1]), ["design", "build", "qa+security+designer"]);
+  assert.equal(steps(div)[3], "final_review: Code reviewerOff · final read");
+  assert.equal(sheet()!.querySelector('[role="switch"]')!.getAttribute("aria-checked"), "false", "the panel stays on its ghost");
+  await click(sheet()!.querySelector('[role="switch"]')!);
+  assert.deepEqual(kinds(sent[2]), kinds(DEFAULT));
+
+  await click(button("Close"));
+  await click(node("build:0:dev"));
+  assert.match(text(sheet()!), /DevBuild stepDoesWrites the code and opens the pull request\.When a check failsThe ticket comes back here\..*Always in the flow\.$/);
+  await unmount();
+});
+
+test("at xl the panel sits beside the canvas: a hint with nothing picked, a region named by the role, Esc closes it", async () => {
+  noProposal();
+  labels();
+  width = 880;
+  xl = true;
+  api.loftflow = async () => view(DEFAULT);
+  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+  try {
+    assert.match(text(div), /Tap anything on the flow to change itAn agent, a Check frame, or a label on an arrow\./);
+    assert.match(text(div), /Didn't pass\? Back to the Dev\. Then every check runs again\./, "the caption beside the loop");
+    assert.equal(text(div).split("Didn't pass?").length, 2, "once: not as the legend under the canvas too");
+    assert.match(text(div), /Didn't pass\?.*Tap anything/, "in the canvas, before the panel");
+    await click(node("check:0:security"));
+    assert.equal(sheet(), null, "no modal");
+    assert.equal(panel()?.getAttribute("aria-label"), "Security");
+    assert.equal(document.activeElement?.textContent, "Security", "focus on its heading");
+    await act(async () => void panel()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    assert.equal(panel(), null);
+    assert.match(text(div), /Tap anything on the flow to change it/);
+  } finally {
+    xl = false;
+    await unmount();
+  }
 });
 
 test("an edit made while a save runs shows at once and saves right after it, never dropped; a failed save takes it too", async () => {
   noProposal();
+  labels();
+  width = 358;
   api.loftflow = async () => view(DEFAULT);
   const sent: FlowStep[][] = [];
   const answers: ReturnType<typeof later<LoftFlowView>>[] = [];
@@ -286,55 +403,65 @@ test("an edit made while a save runs shows at once and saves right after it, nev
   };
   const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
 
-  await click(node("QA"));
-  await click(button("Remove Security"));
-  await click(button("Remove Designer"));
+  await click(node("design:0:designer"));
+  await click(sheet()!.querySelector('[role="switch"]')!);
+  await click(button("Close"));
+  await click(node("check:0:qa"));
+  await click(button("Remove from Check"));
   assert.equal(sent.length, 1, "one save at a time");
-  assert.doesNotMatch(rows(div)[2], /Designer/, "the second edit shows at once");
+  assert.doesNotMatch(steps(div)[2], /QA/, "the second edit shows at once");
   await act(async () => answers[0].resolve(view(sent[0])));
-  assert.doesNotMatch(rows(div)[2], /Designer/, "the first answer doesn't put Designer back");
+  assert.doesNotMatch(steps(div)[2], /QA/, "the first answer doesn't put QA back");
   assert.equal(sent.length, 2, "the waiting edit saves next");
-  assert.deepEqual(sent[1][2].roles.map((r) => r.role), ["qa"]);
+  assert.equal(sent[1][0].on, true, "with the first edit in it");
+  assert.deepEqual(sent[1][2].roles.map((r) => r.role), ["security", "designer"]);
   await act(async () => answers[1].resolve(view(sent[1])));
-  assert.match(text(document.body), /Removed Designer from Check.*Undo/);
+  assert.match(text(document.body), /Removed QA from Check.*Undo/);
 
-  await click(button("Remove QA"));
-  await click(node("Designer"));
-  await click(panel()!.querySelector('[role="switch"]')!);
+  await click(node("check:0:security"));
+  await click(button("Remove from Check"));
+  await click(node("design:0:designer"));
+  await click(sheet()!.querySelector('[role="switch"]')!);
   await act(async () => answers[2].reject(new Error("the server didn't answer")));
   assert.equal(sent.length, 3, "the waiting edit isn't sent");
-  assert.equal(panel()!.querySelector('[role="switch"]')!.getAttribute("aria-checked"), "false", "Design is back off");
-  assert.match(rows(div)[2], /QA/);
-  assert.match(text(div), /Couldn't save: the server didn't answer\./);
+  assert.equal(sheet()!.querySelector('[role="switch"]')!.getAttribute("aria-checked"), "true", "Design is back on");
+  assert.match(steps(div)[2], /Security/);
   await unmount();
 });
 
-test("a Lead's proposal waiting in Needs you shows on the graph with its marks; Now shows the flow to edit", async () => {
-  const proposed = removeStep(setDesign(DEFAULT, true), 3);
+test("a Lead's proposal waiting in Needs you takes the graph's place, read-only with its marks, until it's approved here", async () => {
+  width = 880;
+  const proposed = addCheckStep(removeStep(removeRole(setLabel(setDesign(DEFAULT, true), 2, "qa", "backend"), 2, "security"), 3), "security");
+  let waiting = true;
   api.needsYouList = async () => ({
-    items: [
-      { id: "loftflow:7", type: "loftflow", title: "Design UI tickets first", agent: { id: "lead", name: "Loft Lead" }, loftflow: { id: 7, project: "loft", now: { steps: DEFAULT }, proposed: { steps: proposed }, stale: false, roles: ROLES, lead_avatar: null } },
-      { id: "loftflow:8", type: "loftflow", title: "Another project", agent: null, loftflow: { id: 8, project: "acme", now: { steps: DEFAULT }, proposed: { steps: DEFAULT }, stale: false, roles: ROLES, lead_avatar: null } },
-    ],
+    items: waiting
+      ? [
+          { id: "loftflow:7", type: "loftflow", title: "Security after QA", text: "Security fails less when QA has passed.", reason: "", agent: { id: "lead", name: "Loft Lead" }, loftflow: { id: 7, project: "loft", now: { steps: DEFAULT }, proposed: { steps: proposed }, stale: true, roles: ROLES, lead_avatar: null } },
+          { id: "loftflow:8", type: "loftflow", title: "Another project", agent: null, loftflow: { id: 8, project: "acme", now: { steps: DEFAULT }, proposed: { steps: DEFAULT }, stale: false, roles: ROLES, lead_avatar: null } },
+        ]
+      : [],
   });
-  api.loftflow = async () => view(DEFAULT);
+  let shown = view(DEFAULT);
+  api.loftflow = async () => shown;
+  const decided: unknown[] = [];
+  api.decideLoftflow = async (id: number, d: string) => (decided.push([id, d]), (waiting = false), (shown = view(proposed)));
   const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
   await act(async () => {});
-  const strip = div.querySelector("[data-loftflow-proposal]")!;
-  assert.match(text(strip), /Loft Lead proposes a change: Design UI tickets first/);
-  assert.equal(strip.querySelector("a")!.getAttribute("href"), "/needs-you?item=loftflow%3A7");
-  assert.deepEqual(rows(div), [
-    "design: DesignerNo one: skippedNew",
-    "build: DevForge",
-    "check: Check · all at onceQAProbeSecurityNo one: skippedUI tickets onlyDesignerNo one: skipped",
-    "final_review: Code reviewerNo one: skippedRemoved",
-  ]);
-  assert.equal(div.querySelector("button[data-node]"), null, "read-only: approve or reject it in Needs you");
-  assert.equal(button("Add a check step"), undefined);
+  const banner = div.querySelector("[data-loftflow-proposal]")!;
+  assert.match(text(banner), /Loft LeadLoftFlow changeSecurity after QASecurity fails less when QA has passed\.You changed the LoftFlow after the Lead proposed this\./);
+  assert.deepEqual(
+    all('ol[aria-label="LoftFlow"] [role="group"], ol[aria-label="LoftFlow"] ul').map((g) => g.getAttribute("aria-label")),
+    ["Designer, Sketch, changed", "Dev, Forge", "Check · all at once", "QA, Probe, changed", "Designer, Sketch", "Security, no one on the team, skipped, removed", "Check, new", "Security, no one on the team, skipped", "Code reviewer, Reader, removed"],
+  );
+  assert.match(steps(div)[2], /backend tickets only/, "the new label on its edge");
+  assert.equal(div.querySelector("[data-pick]"), null, "nothing to tap");
+  assert.equal(button("+ Add a check step"), undefined);
 
-  await click(button("Now"));
-  assert.match(rows(div)[0], /Design · off/);
-  assert.ok(node("QA"), "the flow now, to edit");
-  assert.ok(button("Add a check step"));
+  await click(button("Approve"));
+  await act(async () => {});
+  assert.deepEqual(decided, [[7, "approve"]]);
+  assert.match(text(document.body), /LoftFlow updated/);
+  assert.equal(div.querySelector("[data-loftflow-proposal]"), null, "the marks go");
+  assert.ok(node("check:1:security"), "and the flow is editable again");
   await unmount();
 });

@@ -70,7 +70,7 @@ export default function ProjectPage() {
         </header>
 
         {settings ? (
-          <div className="max-w-[900px]">
+          <div className="max-w-[900px] xl:max-w-[1240px]">
             <ProjectSettings project={name} />
           </div>
         ) : r ? (

@@ -22,7 +22,8 @@ export function ProjectSettings({ project }: { project: string }) {
   }, [project]);
 
   return (
-    <div className="space-y-5">
+    // The column is 900 wide; at xl the LoftFlow's card may grow to 1240, for its graph beside its panel.
+    <div className="space-y-5 xl:[&>:not([data-wide])]:max-w-[900px]">
       {err && <ErrorLine error={err} />}
       {!view && !err && <div className="skeleton h-60 rounded-2xl" />}
       {view?.settings.map((s) =>
