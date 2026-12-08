@@ -160,6 +160,25 @@ test("The inspector's Clean workspace button opens Clean filtered to that agent"
   unmount();
 });
 
+test("a refused Restart says why in a toast, not in the navbar (#1052, #1067)", async () => {
+  api.update = async () => ({ phase: "restart", current: "abc", latest: null, running_agents: 0, error: null, why: null, branch: "develop" });
+  api.restart = async () => {
+    throw new Error("2 agents are running");
+  };
+  const { UpdateStatus } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
+  const { Toaster } = await vite.ssrLoadModule("/src/components/FloatingBar.tsx");
+  const { div, unmount } = await render(h("div", {}, h(UpdateStatus, { live: true }), h(Toaster)));
+  await flush();
+  const bar = div.firstElementChild!.firstElementChild!;
+  const restart = [...bar.querySelectorAll("button")].find((b) => b.textContent === "Restart")!;
+  await act(async () => void restart.click());
+  assert.equal(div.querySelector("[role=status]")!.textContent, "Couldn't restart: 2 agents are running");
+  assert.ok(!bar.contains(div.querySelector("[role=status]")), "the toast isn't in the bar");
+  assert.doesNotMatch(bar.textContent!, /Couldn't restart/);
+  assert.equal(bar.querySelector("[role=alert]"), null);
+  unmount();
+});
+
 const sweepLog = { at: new Date().toISOString(), what: "Sweep before update", title: "Sweep before update…", running: true, ended_at: null, sweep: true, lines: [], skipped: [], freed_bytes: 0, removed: 0, failed: 0 };
 
 test("while a restart sweeps, the navbar says so with the run indicator and links to the sweep's log; no Restart button", async () => {
@@ -202,7 +221,7 @@ test("in a tight navbar the branch, then the label, is left out whole, never cut
   unmount();
 });
 
-test("in a tight navbar a status keeps its full sentence in the tooltip; a held restart's line is cut with an ellipsis (#1011)", async () => {
+test("in a tight navbar a status keeps its full sentence in the tooltip; without a button its label stays, cut with an ellipsis (#1011, #1059)", async () => {
   const { UpdateStatus } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
   const since = new Date().toISOString();
   const cases = [
@@ -223,9 +242,16 @@ test("in a tight navbar a status keeps its full sentence in the tooltip; a held 
     assert.ok(root.getAttribute("title")!.length > 0, "the tooltip has it in full");
     if (label.getAttribute("role") === "status") {
       for (const c of ["min-w-0", "truncate"]) assert.ok(label.classList.contains(c), `${text}: ${c}`);
-    } else {
+    } else if (over.phase === "restart") {
+      // A button says the state: the label may leave whole, like the branch.
       const branch = div.querySelector("[data-branch]");
       assert.ok(branch?.parentElement === label.parentElement, `${text}: label and branch share the wrapping box`);
+      assert.ok(!label.classList.contains("truncate"), `${text}: never cut`);
+    } else {
+      // No button: the label is the state, so it stays beside the dot, cut as the last resort (#1059).
+      for (const c of ["min-w-0", "truncate"]) assert.ok(label.classList.contains(c), `${text}: ${c}`);
+      assert.ok(label.previousElementSibling?.classList.contains("rounded-full"), `${text}: beside its dot`);
+      assert.ok(div.querySelector("[data-branch]")?.parentElement === label.parentElement!.parentElement, `${text}: the branch still leaves whole`);
     }
     unmount();
   }
