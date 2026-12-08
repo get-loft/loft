@@ -195,6 +195,9 @@ struct NeedsYouRow: View {
                 Spacer(minLength: 0)
                 if let age = item.createdAt { Text(age.shortAgo).font(.caption).foregroundStyle(.secondary) }
             }
+            if let by = item.proposedBy {
+                Text(by).font(.footnote.weight(.medium)).accessibilityIdentifier("needsYouProposedBy")
+            }
             if let s = assist?.summary {
                 Label(s, systemImage: "sparkles").font(.footnote).accessibilityLabel("Summary: \(s)")
             } else if !item.asksQuestions(store.permissions) {

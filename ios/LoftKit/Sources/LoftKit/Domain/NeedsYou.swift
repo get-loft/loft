@@ -65,6 +65,14 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     /// A PR that changes CI workflows (`pr_workflows`): shown with the warning, never folded into its project.
     public var changesWorkflows: Bool { type == "pr_workflows" }
 
+    /// A Lead's proposed LoftFlow: "Proposed by Loft Lead for loft", as the web card names both; nil on other items.
+    public var proposedBy: String? {
+        guard type == "loftflow" else { return nil }
+        let by = "Proposed by \(agent?.name ?? "the Lead")"
+        guard let p = project, !p.isEmpty else { return by }
+        return "\(by) for \(p)"
+    }
+
     /// Answerable by typing (a reply, an interview answer, a task comment).
     public var answerAction: NeedsYouAction? { actions.first { $0.kind == "answer" } }
     public var openAction: NeedsYouAction? { actions.first { $0.kind == "open" } }

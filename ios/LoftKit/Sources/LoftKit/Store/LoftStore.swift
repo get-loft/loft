@@ -1150,6 +1150,14 @@ public final class LoftStore {
         try await requireWrite().needsYouRequest(method: "DELETE", path: "/api/agents/\(agentId)/schedules/\(id)", body: nil)
     }
 
+    /// Removes a probe or watch command the user allowed for the agent, so it asks again next time; probes and watches
+    /// already running with it keep running. The server emits the agent; it leaves the list here at once anyway.
+    public func forgetCommand(_ agentId: String, command: String) async throws {
+        try await requireWrite().needsYouRequest(method: "DELETE", path: "/api/agents/\(agentId)/approved-commands",
+                                                 body: .object(["command": .string(command)]))
+        if let i = agents.firstIndex(where: { $0.id == agentId }) { agents[i].heartbeat?.approvedCommands?.removeAll { $0 == command } }
+    }
+
     public func pastSessions(_ agentId: String) async throws -> PastSessions {
         guard let api else { throw APIError.notConfigured }
         return try await api.sessions(agentId: agentId)

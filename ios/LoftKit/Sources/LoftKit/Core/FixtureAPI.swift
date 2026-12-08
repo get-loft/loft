@@ -142,6 +142,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         agentList[3].intervalMinutes = 30
         agentList[3].nextRunAt = now.addingTimeInterval(12 * 60)
         agentList[3].quietHours = [QuietWindow(days: [0, 1, 2, 3, 4], start: "22:00", end: "07:00")]
+        // `-fixture-agent-wake`: QA Agent set its own wake in 5 minutes, before its heartbeat (#1042).
+        if args.contains("-fixture-agent-wake") {
+            agentList[3].wakes = [AgentWake(id: "w1", at: now.addingTimeInterval(5 * 60))]
+        }
         // `-fixture-loop`: QA Agent also repeats a prompt every 2 hours (the chat's loop bar).
         if args.contains("-fixture-loop") {
             agentList[3].loop = AgentLoop(prompt: "Run the smoke tests", intervalMinutes: 120, nextAt: now.addingTimeInterval(45 * 60))
@@ -197,6 +201,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                 DeliverySummary(state: "ready", agentName: nil, repo: "octo/loft", spec: 51, specId: nil, local: false, pr: 55, current: nil,
                                 tickets: [ticket(60, "Gallery grid", "closed"), ticket(61, "Gallery detail", "closed"), ticket(62, "Gallery tests", "closed")]),
             ]
+            // `-fixture-local-planned`: Garden notes, kept in Loft, hasn't started (its card says Not started once, #1042).
+            if ProcessInfo.processInfo.arguments.contains("-fixture-local-planned"), let i = deliveryList.firstIndex(where: { $0.specId == "s6" }) {
+                deliveryList[i].state = "planned"
+                deliveryList[i].tickets = [ticket(1, "Notes list", "open")]
+            }
             // Offline mode (#50) and the end card's Pricing page (octo/site#40), not started, each with a ticket waiting
             // on an open ticket of octo/api's Billing API spec (#7), which hasn't started either.
             let waits = [WaitsOn(blocker: "octo/api#8", delivery: .init(repo: "octo/api", spec: 7, started: false, issueId: "api7"))]
@@ -334,6 +343,8 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                                            input: ["command": "gh pr checks 619 --repo get-loft/loft --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name'", "description": "watch, every 5 min until its wake"],
                                            reason: "Allow remembers this exact command for Backend Agent; remove it in its Autonomy tab. Backend Agent wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.",
                                            said: "Wake me when CI on #619 settles.", title: "Backend Agent wants to watch a command", rule: "", status: "pending", createdAt: ago(1)))
+            // Its place in the chat: once allowed, the card stays there as Allowed (#1042).
+            msgs["be", default: []].append(m(40, "be", "system", "permission", "Probe", 1, meta: ["request_id": "pr1"]))
         }
         if args.contains("-fixture-said-permission") {
             // A group change: Loft's sentence, with the agent's own words quoted under it (#629).
@@ -1112,6 +1123,16 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                              project: q.project, pr: nil)
             list.items.insert(q, at: 0)
         }
+        // `-fixture-loftflow`: a Lead's proposed LoftFlow, reviewed on the web (#1042 names its project and Lead).
+        if ProcessInfo.processInfo.arguments.contains("-fixture-loftflow") {
+            list.items.insert(NeedsYouItem(id: "loftflow:1", type: "loftflow", urgency: 2, agent: .init(id: "orch", name: "Orchestrator"), taskId: nil,
+                                           title: "Add a Security review before the final review",
+                                           reason: "Two of the last five PRs needed a security fix after merge.",
+                                           text: "Two of the last five PRs needed a security fix after merge.", createdAt: Date().addingTimeInterval(-300),
+                                           ageSeconds: 300, links: [], actions: [
+                                            NeedsYouAction(kind: "open", label: "Review in Loft", target: .init(url: "http://loft.local:7777/needs-you"))],
+                                           project: "loft", pr: nil), at: 0)
+        }
         // `-fixture-probe-permission`: the probe's item, with its command in its own field (#620).
         if ProcessInfo.processInfo.arguments.contains("-fixture-probe-permission"), let p = list.items.first(where: { $0.id == "permission:p1" }) {
             let cmd = "gh pr checks 619 --repo get-loft/loft --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name'"
@@ -1151,6 +1172,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     /// Any action resolves its item, as the real server's next list would show.
     public func needsYouRequest(method: String, path: String, body: JSONValue?) async throws {
         try check()
+        if path.hasSuffix("/approved-commands"), let cmd = body?["command"]?.stringValue {
+            locked { for i in agentList.indices where path == "/api/agents/\(agentList[i].id)/approved-commands" { agentList[i].heartbeat?.approvedCommands?.removeAll { $0 == cmd } } }
+            return
+        }
         if path == "/api/backups" { _ = try await backUpNow(); return }
         if path == "/api/needs-you/seen" {
             guard case .array(let a)? = body?["ids"] else { return }
@@ -1379,7 +1404,14 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
 
     public func decidePermission(id: String, decision: String, answers: [String: String]?) async throws {
         try check()
-        locked { if let i = perms.firstIndex(where: { $0.id == id }) { perms[i].status = decision == "deny" ? "denied" : "allowed_once" } }
+        locked {
+            guard let i = perms.firstIndex(where: { $0.id == id }) else { return }
+            perms[i].status = decision == "deny" ? "denied" : "allowed_once"
+            // An allowed probe or watch command is remembered for the agent, as on the server.
+            guard decision != "deny", perms[i].remembersAllow, let cmd = perms[i].input?["command"]?.stringValue,
+                  let a = agentList.firstIndex(where: { $0.id == perms[i].agentId }) else { return }
+            agentList[a].heartbeat = AgentHeartbeat(approvedCommands: (agentList[a].heartbeat?.approvedCommands ?? []) + [cmd])
+        }
     }
 
     public func pullRequests() async throws -> [PullRequest] {
