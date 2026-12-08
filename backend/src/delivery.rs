@@ -974,7 +974,7 @@ pub fn ticket_closed(state: &AppState, repo: &str, number: i64) -> Option<Delive
 fn sweep_ended(state: &AppState, d: &Delivery, n: i64) {
     let Some(t) = d.ticket(n) else { return };
     let mut agents = vec![builder_id(d, t).to_string()];
-    agents.extend(t.verdicts.keys().filter(|role| *role != "ci").filter_map(|role| with_role(state, d, role)).map(|a| a.id));
+    agents.extend(t.verdicts.keys().filter(|role| *role != "ci").filter_map(|role| team_role(state, d, role)).map(|a| a.id));
     crate::sweep::ticket_ended(state, &tag(d, t), &agents);
 }
 
@@ -1109,7 +1109,9 @@ fn role_on(agents: &[crate::db::Agent], group: &str, project: &str, role: &str) 
     agents.iter().find(|a| a.role == role && on_team(agents, group, project, a)).cloned()
 }
 
-/// The first agent (in list order) with `role` on `d`'s team: its group's, or its project's ([`on_team`]).
+/// The first agent (in list order) with `role` (the Lead, a Dev, QA, Security, Code reviewer, Designer) on `d`'s team,
+/// if any: its group's ([`on_team`]). A group without that role skips it rather than take another group's; an agent
+/// with no group that works in the project fills it in, and with no group the rule is by project.
 fn team_role(state: &AppState, d: &Delivery, role: &str) -> Option<crate::db::Agent> {
     let agents = state.db.list_agents().ok()?;
     role_on(&agents, &team_group(&agents, d), &d.project, role)
@@ -1934,13 +1936,6 @@ async fn send_back(state: &AppState, d: &Delivery, n: i64, rounds: u32, notes: &
     Ok(format!(" The Dev is fixing {name} (round {rounds} of {limit})."))
 }
 
-/// The reviewer with `role` (QA, Security, Code reviewer, Designer) on the Delivery's team, if any: its group's
-/// ([`team_role`]). A group without that role skips it rather than take another group's; an agent with no group that
-/// works in the project fills it in, and with no group the rule is by project.
-fn with_role(state: &AppState, d: &Delivery, role: &str) -> Option<crate::db::Agent> {
-    team_role(state, d, role)
-}
-
 /// Refuses the verdict of a reviewer that isn't on `d`'s team ([`on_team`]): the same project in another group
 /// reviews that group's Deliveries, not this one.
 fn refuse_outsider(state: &AppState, d: &Delivery, me: &crate::db::Agent) -> Result<(), String> {
@@ -2516,7 +2511,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let reviewers: Vec<(&str, crate::db::Agent)> = crate::project_settings::ticket_reviewers(state, &d.project)
         .into_iter()
         .filter(|r| *r != "designer" || ui)
-        .filter_map(|r| with_role(state, &d, r).map(|a| (r, a)))
+        .filter_map(|r| team_role(state, &d, r).map(|a| (r, a)))
         .collect();
     // A plan kept in Loft has no GitHub CI to follow, and with the CI mode `at the end` it's followed once the PR is ready.
     let ci = ci_per_ticket(state, &d);
@@ -4452,7 +4447,7 @@ async fn resume_held(state: &AppState, repo: &str, spec: i64, d: Delivery, resum
     };
     let line = match d.resume_to.as_str() {
         "final_review" => {
-            let cr = with_role(state, &d, "code_reviewer").ok_or("Nothing was resumed: the team has no Code reviewer any more, so nobody can do the final review.")?;
+            let cr = team_role(state, &d, "code_reviewer").ok_or("Nothing was resumed: the team has no Code reviewer any more, so nobody can do the final review.")?;
             let d = unstall(&|_| {})?;
             let brief = format!("{}{}", final_brief(state, &d), resume_section(&stalled, &[]));
             crate::agents::resume_on_ticket(state, &cr.id, &ticket_key(&d, None), brief, wake_for(&d, Step::FinalReview { round: d.final_rounds }));
@@ -4575,7 +4570,7 @@ async fn resume_ticket(state: &AppState, repo: &str, spec: i64, t: &DeliveryTick
                 let pending: Vec<&str> = crate::project_settings::REVIEWER_ROLES.iter().map(|(r, _)| *r).filter(|r| t.verdicts.get(*r).is_some_and(|v| v == "pending")).collect();
                 let reviewers = pending
                     .iter()
-                    .map(|r| with_role(state, &d, r).map(|a| (*r, a)).ok_or_else(|| format!("Nothing was resumed: {} waits for a {} verdict, and the team has no {0} any more.", tag(&d, &t), crate::planning::role_label(r))))
+                    .map(|r| team_role(state, &d, r).map(|a| (*r, a)).ok_or_else(|| format!("Nothing was resumed: {} waits for a {} verdict, and the team has no {0} any more.", tag(&d, &t), crate::planning::role_label(r))))
                     .collect::<Result<Vec<_>, _>>()?;
                 let d = unstall(&|_| {})?;
                 if reviewers.is_empty() && t.verdicts.get("ci").is_some_and(|v| v != "pass") {
@@ -5762,7 +5757,7 @@ pub async fn start_from_card(State(state): State<AppState>, Path((id, mid)): Pat
 /// Every ticket of a Delivery Loft ran is closed: wakes the team's Code reviewer to review the whole spec
 /// PR once. None when the team has no Code reviewer (the PR is then marked ready right away).
 pub(crate) fn begin_final_review(state: &AppState, d: &Delivery) -> Option<String> {
-    let cr = with_role(state, d, "code_reviewer")?;
+    let cr = team_role(state, d, "code_reviewer")?;
     // A ready call that failed before is moot: the Code reviewer's pass makes it again.
     let d = update(state, &d.repo, d.spec, |d| (d.state, d.ready_retry) = ("final_review".into(), false))?;
     crate::agents::wake_on_ticket(state, &cr.id, &ticket_key(&d, None), false, final_brief(state, &d), wake_for(&d, Step::FinalReview { round: d.final_rounds }));
@@ -6022,7 +6017,7 @@ async fn final_submit(state: &AppState, me: &crate::db::Agent, args: &Value, com
         let followed = follow_ready_ci_or(state, &d).await;
         return Some(Ok(format!("Submitted the CI fixes for the ready {}: {shas}. Loft follows its CI again, and tells the user it can be merged once it's green.{followed}", final_tag(&d))));
     }
-    let Some(cr) = with_role(state, &d, "code_reviewer") else {
+    let Some(cr) = team_role(state, &d, "code_reviewer") else {
         return Some(Err("The team has no Code reviewer any more: ask the user to look at the spec PR.".into()));
     };
     let Some(d) = update(state, &slug, d.spec, |d| {
