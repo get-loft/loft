@@ -847,6 +847,8 @@ pub struct Task {
     pub updated_at: String,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
+    /// It was linked to a GitHub issue once: it may hold text edited there, even after the link is gone.
+    pub was_on_github: bool,
 }
 
 fn read_agent(c: &Connection, id: &str) -> Result<Option<Agent>> {
@@ -922,7 +924,7 @@ impl Task {
 impl Serialize for Task {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut m = s.serialize_struct("Task", 26)?;
+        let mut m = s.serialize_struct("Task", 27)?;
         m.serialize_field("id", &self.id)?;
         m.serialize_field("title", &self.title)?;
         m.serialize_field("description", &self.description)?;
@@ -946,6 +948,7 @@ impl Serialize for Task {
         m.serialize_field("updated_at", &self.updated_at)?;
         m.serialize_field("started_at", &self.started_at)?;
         m.serialize_field("completed_at", &self.completed_at)?;
+        m.serialize_field("was_on_github", &self.was_on_github)?;
         m.end()
     }
 }

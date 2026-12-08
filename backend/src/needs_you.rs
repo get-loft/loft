@@ -236,6 +236,8 @@ pub(crate) fn permission_command(p: &PermissionRequest) -> Option<(String, Optio
         crate::heartbeat::PROBE_TOOL => Some((s("command"), None)),
         // A kill is decided by what it stops: Loft's reading of the processes is its description line.
         "Kill" => Some((s("command"), Some(s("processes")).filter(|p| !p.is_empty()))),
+        // A change to the user's checkout: the sentence names the folder, so the box holds the command alone.
+        "Checkout" => Some((s("command"), None)),
         _ => None,
     }
 }
@@ -1521,14 +1523,28 @@ mod tests {
         st.db.save_permission(&PermissionRequest {
             id: "k1".into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: "Kill".into(),
             input: json!({ "command": "kill 4242", "pids": [4242], "processes": "4242 (Reviewer's: claude --print)" }),
-            reason: "Stops 1 process Dev didn't start and that run outside its workspace.".into(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+            reason: "Stops 1 process Dev didn't start and that runs outside its workspace.".into(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
         }).unwrap();
         let items = collect(&st).unwrap();
         let k = items.iter().find(|i| i.id == "permission:k1").unwrap();
         assert_eq!(k.text, "$ kill 4242\n4242 (Reviewer's: claude --print)");
         // Shown open above Allow, like a Bash command: the command in its box, the processes on the line under it.
         assert_eq!(k.command, Some(("kill 4242".into(), Some("4242 (Reviewer's: claude --print)".into()))));
-        assert_eq!(k.reason, "Stops 1 process Dev didn't start and that run outside its workspace.");
+        assert_eq!(k.reason, "Stops 1 process Dev didn't start and that runs outside its workspace.");
+    }
+
+    #[tokio::test]
+    async fn a_change_to_a_checkout_shows_its_command_above_allow() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        st.db.save_permission(&PermissionRequest {
+            id: "c1".into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: "Checkout".into(),
+            input: json!({ "command": "git -C /d/loft reset --hard", "folder": "/d/loft" }),
+            reason: "Dev wants to change your checkout at /d/loft, not its own clone.".into(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+        }).unwrap();
+        let items = collect(&st).unwrap();
+        let c = items.iter().find(|i| i.id == "permission:c1").unwrap();
+        assert_eq!(c.command, Some(("git -C /d/loft reset --hard".into(), None)));
     }
 
     #[tokio::test]

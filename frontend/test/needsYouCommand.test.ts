@@ -62,3 +62,18 @@ test("a command with lines below a scroll fold shows whole, with Allow after it"
   assert.ok(box!.compareDocumentPosition(allow) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, "Allow comes after the whole command");
   unmount();
 });
+
+test("a Kill's processes, Loft's reading of them, are a second line in the command box; a Bash description stays out", () => {
+  const processes = "4242 (Reviewer's: claude --print)";
+  const kill = render(permission("Kill", "kill 4242", processes));
+  const line = kill.box?.querySelector("span");
+  assert.equal(line?.textContent, processes);
+  assert.equal(kill.box?.textContent, `$ kill 4242${processes}`);
+  assert.ok(line!.classList.contains("break-words") && line!.classList.contains("text-fg-3"), line!.className);
+  assert.equal(kill.div.textContent!.split(processes).length - 1, 1, "shown once, inside the box");
+  kill.unmount();
+  // An agent named to end like a Kill still has its Bash description outside the box.
+  const bash = render({ ...permission("Bash", "ls", "kill 1"), title: "Dev wants to use Kill wants to use Bash" });
+  assert.equal(bash.box?.textContent, "$ ls");
+  bash.unmount();
+});

@@ -12,8 +12,7 @@ import { ASK_TOOL, answerFor, answersOf, questionsOf, toggle, typeOther, type Pi
 function describeInput(p: PermissionRequest) {
   const i = p.input ?? {};
   if (p.tool_name === ASK_TOOL) return questionsOf(i).map((q) => q.question).join("\n");
-  // A Kill's processes are Loft's reading of what it would stop: shown under the command.
-  if (typeof i.command === "string") return p.tool_name === "Kill" && typeof i.processes === "string" ? `${i.command}\n${i.processes}` : i.command;
+  if (typeof i.command === "string") return i.command;
   if (typeof i.file_path === "string") return i.file_path;
   if (typeof i.url === "string") return i.url;
   const s = JSON.stringify(i);
@@ -151,6 +150,8 @@ function ToolCard({ req, compact }: { req: PermissionRequest; compact: boolean }
   const [choice, setChoice] = useState<Decision | null>(null);
   const pending = req.status === "pending";
   const detail = describeInput(req);
+  // A Kill's processes are Loft's reading of what it would stop: a second line in the command's box.
+  const processes = req.tool_name === "Kill" && typeof req.input?.processes === "string" ? req.input.processes : "";
 
   const act = (d: Decision) => {
     if (decide.busy) return;
@@ -180,7 +181,10 @@ function ToolCard({ req, compact }: { req: PermissionRequest; compact: boolean }
       {req.said && <p className="mt-1 whitespace-pre-line text-[13px] text-fg-2">“{req.said}”</p>}
       {/* A Kill's or Checkout's command shows only here, not in Loft's sentence, so the compact history keeps it too. */}
       {detail && (!compact || req.tool_name === "Kill" || req.tool_name === "Checkout") && (
-        <pre className="mt-2 whitespace-pre-wrap break-all rounded-lg border border-line bg-ink-950 px-3 py-2 font-mono text-[12px] text-fg-2">{detail}</pre>
+        <pre className="mt-2 whitespace-pre-wrap break-all rounded-lg border border-line bg-ink-950 px-3 py-2 font-mono text-[12px] text-fg-2">
+          {detail}
+          {processes && <span className="block break-words text-fg-3">{processes}</span>}
+        </pre>
       )}
       {pending ? (
         <div className="mt-3 space-y-2.5">

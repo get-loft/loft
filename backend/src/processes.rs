@@ -655,7 +655,7 @@ async fn kill(state: &AppState, a: &Agent, req: KillRequest) -> Output {
     let n = foreign.len();
     let es = if n == 1 { "" } else { "es" };
     let reason = if inside {
-        format!("Stops {n} process{es} {} didn't start and that run outside its workspace.", a.name)
+        stops_reason(n, &a.name)
     } else {
         format!("A command outside {}'s runs (PID {caller}) asks to stop {n} process{es}.", a.name)
     };
@@ -742,6 +742,15 @@ mod started_tests {
 /// one visible line and can't add a line that reads as Loft's.
 fn shown_process(pid: i32, whose: &str, command: &str) -> String {
     format!("{pid} ({whose}: {})", crate::agents::card_line(command, 80))
+}
+
+/// The card's sentence for a kill from the agent's own run of processes it didn't start.
+fn stops_reason(n: usize, name: &str) -> String {
+    if n == 1 {
+        format!("Stops 1 process {name} didn't start and that runs outside its workspace.")
+    } else {
+        format!("Stops {n} processes {name} didn't start and that run outside its workspace.")
+    }
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -1135,6 +1144,12 @@ mod tests {
         assert!(!is_test_browser("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
         assert!(!is_test_browser("/Applications/Google Chrome.app/Contents/Frameworks/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)"));
         assert!(!is_test_browser("/usr/local/bin/node"));
+    }
+
+    #[test]
+    fn a_kill_s_sentence_agrees_with_its_count() {
+        assert_eq!(stops_reason(1, "Dev"), "Stops 1 process Dev didn't start and that runs outside its workspace.");
+        assert_eq!(stops_reason(3, "Dev"), "Stops 3 processes Dev didn't start and that run outside its workspace.");
     }
 
     #[test]

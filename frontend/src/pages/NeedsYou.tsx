@@ -19,6 +19,9 @@ const TAG = { bad: "border-bad/40 text-bad", warn: "border-warn/40 text-warn", i
  * prominent; its Done check takes it out of the list. */
 export function ItemCard({ item, fresh, onDone }: { item: NeedsYouItem; fresh: boolean; onDone: () => void }) {
   const view = itemView(item, window.location.hostname);
+  // A Kill's description is Loft's reading of the processes it stops (needs_you.rs permission_command), not the
+  // agent's words: a second line in the command's box, as on the chat card. The tool is the title's last word.
+  const processes = item.type === "permission" && item.title.endsWith(" wants to use Kill") ? item.description : null;
   const urgency = urgencyOf(item.urgency);
   const tag = kindTag(item.type);
   const title = shortTitle(item.title, item.project);
@@ -69,9 +72,10 @@ export function ItemCard({ item, fresh, onDone }: { item: NeedsYouItem; fresh: b
           // Whole, never scrolled: what's allowed is all on screen, above the buttons.
           <div role="group" aria-label="Command" className="whitespace-pre-wrap rounded-lg border border-line bg-white/[0.03] px-3 py-2 font-mono text-[12px] text-fg [overflow-wrap:anywhere]" data-needs-you-command>
             $ {view.command}
+            {processes && <span className="block break-words text-fg-3">{processes}</span>}
           </div>
         )}
-        {view.command && item.description && <p className="whitespace-pre-wrap text-[13px] text-fg-2 [overflow-wrap:anywhere]">{item.description}</p>}
+        {view.command && item.description && !processes && <p className="whitespace-pre-wrap text-[13px] text-fg-2 [overflow-wrap:anywhere]">{item.description}</p>}
         {item.text && !view.command && (
           <details className="group">
             <summary className="cursor-pointer select-none font-mono text-[11px] text-fg-3 hover:text-fg">Details</summary>

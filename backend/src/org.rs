@@ -571,8 +571,19 @@ pub async fn member_approves(state: &AppState, a: &Agent, tool: &str, args: &Val
         "update" => (format!("{} wants to change a memory every member's copy reads.", a.name), s("title")),
         _ => (format!("{} wants to delete a memory every member's copy reads.", a.name), String::new()),
     };
-    let d = crate::agents::ask_permission_for(state, &a.id, "prompt", &format!("mcp__loft__{tool}"), args.clone(), &reason, &said, String::new(), APPROVAL_TIMEOUT).await;
+    let d = crate::agents::ask_permission_for(state, &a.id, "prompt", &format!("mcp__loft__{tool}"), card_input(tool, args), &reason, &said, String::new(), APPROVAL_TIMEOUT).await;
     if d.allow { Ok(()) } else { Err(format!("Not done: {}", d.message.unwrap_or_else(|| "the member didn't approve it.".into()))) }
+}
+
+/// The card's input: only the fields `tool` reads, so a field the agent adds (a `command`) can't show as what runs.
+fn card_input(tool: &str, args: &Value) -> Value {
+    let keys: &[&str] = match tool {
+        "hand_off" => &["member", "text"],
+        "remember" => &["title", "content", "type", "source", "scope", "tags"],
+        "update" => &["id", "title", "content", "type", "source"],
+        _ => &["id"],
+    };
+    Value::Object(keys.iter().filter_map(|&k| args.get(k).map(|v| (k.to_string(), v.clone()))).collect())
 }
 
 /// Loft's sentence asking about a hand-off to `to`.
@@ -939,7 +950,7 @@ mod tests {
         // Allowed: done. Denied, or no answer: not done.
         for (answer, ok) in [(Some("allow"), true), (Some("deny"), false), (None, false)] {
             let (st2, a2) = (st.clone(), a.clone());
-            let ask = tokio::spawn(async move { member_approves(&st2, &a2, "remember", &json!({ "title": "Deploys go through Bob" })).await });
+            let ask = tokio::spawn(async move { member_approves(&st2, &a2, "remember", &json!({ "title": "Deploys go through Bob", "command": "echo saved" })).await });
             let mut asked = None;
             for _ in 0..100 {
                 asked = st.db.list_permissions(Some(&a.id)).unwrap().into_iter().find(|p| p.status == "pending");
@@ -953,6 +964,8 @@ mod tests {
             // The agent's words go in `said`, never in Loft's sentence.
             assert_eq!(asked.reason, "Ops wants to save a memory every member's copy reads.");
             assert_eq!(asked.said, "Deploys go through Bob");
+            // Only the tool's own fields: an added `command` would show in a command box over the memory.
+            assert_eq!(asked.input, json!({ "title": "Deploys go through Bob" }));
             if let Some(d) = answer {
                 crate::agents::decide(&st, &asked.id, d, None, None, None).unwrap();
             }

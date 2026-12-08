@@ -400,9 +400,9 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
         By::Agent(from) if from.id != agent.id => agents::message_from_agent_with(state, from, &agent, &text, json!({ "task_id": t.id, "task_role": "brief" })),
         _ => {
             // The user's own issue, sent by the user: the journal reads it as the user's words (db.rs `chat_text_since`),
-            // but only when the brief holds nothing else. Not on GitHub (the mirror copies edits made there), not sent
+            // but only when the brief holds nothing else. Never on GitHub (the mirror copies edits made there), not sent
             // again (the reason is the agent's), and a parent and dependencies the user made too.
-            let users = |x: &Task| x.created_by == "user" && x.github.is_none();
+            let users = |x: &Task| x.created_by == "user" && x.github.is_none() && !x.was_on_github;
             let others = t.parent_id.iter().chain(&t.depends_on).all(|id| state.db.get_task(id).ok().flatten().is_some_and(|x| users(&x)));
             let mut meta = json!({ "task_id": t.id, "task_role": "brief" });
             if matches!(by, By::User) && !again && users(&t) && others {

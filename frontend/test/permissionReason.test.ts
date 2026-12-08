@@ -66,7 +66,11 @@ test("a Kill's processes, Loft's reading of them, show under its command and nev
   const processes = "4242 (Reviewer's: claude --print), 77 (Loft: loft serve)";
   const reason = "Stops 2 processes Dev didn't start and that run outside its workspace.";
   const { div, unmount } = render(h(PermissionCard as any, { req: { ...req, tool_name: "Kill", reason, said: "", input: { command: "kill 4242 77", pids: [4242, 77], processes } } }));
-  assert.equal(div.querySelector("pre")?.textContent, `kill 4242 77\n${processes}`);
+  const line = div.querySelector("pre > span");
+  assert.equal(line?.textContent, processes, "the processes are a second line in the command's box");
+  assert.equal(div.querySelector("pre")?.textContent, `kill 4242 77${processes}`);
+  // Quieter than the command, and wrapped between words: break-all split them at 390.
+  assert.deepEqual(["block", "break-words", "text-fg-3"].filter((c) => line!.classList.contains(c)), ["block", "break-words", "text-fg-3"]);
   assert.deepEqual(shown(div, "Stops"), [reason]);
   assert.equal([...div.querySelectorAll("p")].some((e) => e.textContent?.startsWith("“")), false);
   unmount();
