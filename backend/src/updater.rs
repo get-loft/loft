@@ -290,7 +290,8 @@ async fn on_branch(root: &Path) -> Option<String> {
 
 /// Whether Loft's checkout can switch to `to`, a branch of origin, and the commit it would then run. `Err` says why
 /// not, for Settings and the Update status: a name git doesn't take, a branch origin hasn't got, changes that
-/// aren't committed, or commits that aren't on origin (here or on a local `to`, which the switch resets). `to` only
+/// aren't committed, or commits that aren't on origin (here or on a local `to`, which the switch resets), or a branch
+/// from before this setting existed. `to` only
 /// ever goes to git as an argument, once git accepts it as a branch name.
 pub async fn can_switch(root: &Path, to: &str) -> Result<String, String> {
     let local = format!("refs/heads/{to}");
@@ -303,9 +304,18 @@ pub async fn can_switch(root: &Path, to: &str) -> Result<String, String> {
         Ok(Err(e)) => return Err(format!("Couldn't fetch updates: {e}")),
         Err(_) => return Err(format!("Couldn't fetch updates: origin didn't answer in {} seconds.", FETCH_TIMEOUT.as_secs())),
     }
-    let Ok(tip) = run(root, "git", &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{to}^{{commit}}")]).await else {
+    // The exact name: on a case-insensitive disk `Develop` would resolve to the ref `develop`, and every pull after
+    // the switch would then fail.
+    let remote = format!("refs/remotes/origin/{to}");
+    let refs = run(root, "git", &["for-each-ref", "--format=%(refname)", &remote]).await.map_err(|e| e.to_string())?;
+    if !refs.lines().any(|r| r == remote) {
         return Err(format!("There's no branch {to} on origin."));
-    };
+    }
+    let tip = run(root, "git", &["rev-parse", "--verify", "--quiet", &format!("{remote}^{{commit}}")]).await.map_err(|e| e.to_string())?;
+    // A branch from before Update from builds a Loft without it: Settings couldn't switch back.
+    if run(root, "git", &["grep", "-q", "update_from", &remote, "--", "backend/src/settings.rs"]).await.is_err() {
+        return Err(format!("{to} is older than Update from: Loft couldn't switch back from it."));
+    }
     let changes = run(root, "git", &["status", "--porcelain", "--untracked-files=no"]).await.map_err(|e| e.to_string())?;
     if !changes.is_empty() {
         return Err(format!("Loft's checkout has changes that aren't committed. Commit or drop them to switch to {to}."));
@@ -1609,7 +1619,11 @@ mod tests {
         let (origin, clone) = (tmp.join("origin.git"), tmp.join("loft"));
         git(&tmp, &["init", "-q", "--bare", origin.to_str().unwrap()]);
         git(&tmp, &["clone", "-q", origin.to_str().unwrap(), clone.to_str().unwrap()]);
-        git(&clone, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        // Loft's settings with Update from, which a branch must have to be switched to.
+        std::fs::create_dir_all(clone.join("backend/src")).unwrap();
+        std::fs::write(clone.join("backend/src/settings.rs"), "pub update_from: String,\n").unwrap();
+        git(&clone, &["add", "."]);
+        git(&clone, &["commit", "-q", "-m", "one"]);
         git(&clone, &["push", "-q", "-u", "origin", "main"]);
         git(&clone, &["remote", "set-head", "origin", "main"]);
         let head = git(&clone, &["rev-parse", "HEAD"]);
@@ -1843,5 +1857,27 @@ mod tests {
         let err = super::can_switch(&clone, "develop").await.unwrap_err();
         assert_eq!(err, "Couldn't fetch updates: origin didn't answer in 2 seconds.");
         assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_in_the_wrong_case_isnt_origins_branch() {
+        let (_tmp, clone, _head, _other, _dev) = two_branches();
+        // On a Mac's disk `Develop` resolves to the ref `develop`; only the exact name is a branch of origin.
+        assert_eq!(super::can_switch(&clone, "Develop").await.unwrap_err(), "There's no branch Develop on origin.");
+        assert!(super::can_switch(&clone, "develop").await.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_from_before_update_from_is_refused() {
+        let (_tmp, clone, head, other, _dev) = two_branches();
+        git(&other, &["switch", "-q", "-c", "old", "origin/main"]);
+        git(&other, &["rm", "-q", "backend/src/settings.rs"]);
+        git(&other, &["commit", "-q", "-m", "before update_from"]);
+        git(&other, &["push", "-q", "-u", "origin", "old"]);
+        let why = "old is older than Update from: Loft couldn't switch back from it.";
+        assert_eq!(super::can_switch(&clone, "old").await.unwrap_err(), why);
+        let s = from_in(&crate::tasks::tests::state(), &clone, &head, "old", None).await;
+        assert_eq!((&s["phase"], &s["why"]), (&"blocked".into(), &why.into()), "{s}");
+        assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]), "main", "not switched");
     }
 }
