@@ -2265,12 +2265,14 @@ async fn ticket_of(state: &AppState, me: &crate::db::Agent, args: &Value, tool: 
             return Ok((slug, n, d, held));
         }
     };
-    // GitHub numbers repeat across repos: first the Delivery whose #n `me` builds (in its main project, then in its
-    // team's), then any with #n (main project first), so a reviewer or another Dev is told whose ticket it is.
+    // GitHub numbers repeat across repos: first the Delivery whose #n `me` builds now (in its main project, then in
+    // its team's), then one whose #n it built before (passed review, or in a Delivery that ended), then any with #n
+    // (main project first), so a reviewer or another Dev is told whose ticket it is.
     let home = crate::planning::github_home(state, me).await;
     let token = crate::github::token(state).is_some();
-    for mine in [true, false] {
-        let want = |d: &Delivery| d.ticket(n).is_some_and(|t| !mine || builder_id(d, t) == me.id);
+    let now = |d: &Delivery, t: &crate::db::DeliveryTicket| t.state != "closed" && !matches!(d.state.as_str(), "settled" | "merged");
+    for (mine, live) in [(true, true), (true, false), (false, false)] {
+        let want = |d: &Delivery| d.ticket(n).is_some_and(|t| !mine || (builder_id(d, t) == me.id && (!live || now(d, t))));
         if let Ok(slug) = &home {
             let held = state.publish_locks.of(slug).lock_owned().await;
             if let Some(d) = state.db.deliveries(slug, false).ok().and_then(|ds| ds.into_iter().find(|d| want(d))) {

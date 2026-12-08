@@ -8404,6 +8404,22 @@ pub(crate) mod tests {
         (a, m)
     }
 
+    /// The Dev's main project `home` on GitHub (octo/`home`), with a Delivery of its own (spec 30, in `state`, made
+    /// from the group's on octo/`group`) whose #41 `builder` builds, in `ticket` state.
+    fn home_41(st: &AppState, group: &str, home: &str, builder: &crate::db::Agent, state: &str, ticket: &str) {
+        let dir = st.settings.boot().projects_dir.join(home);
+        assert!(dir.starts_with(std::env::temp_dir()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", &format!("git@github.com:octo/{home}.git")]] {
+            assert!(crate::sys::command("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
+        }
+        let mut d = delivery(st, &format!("octo/{group}"));
+        (d.repo, d.spec, d.project, d.group, d.planner, d.pr, d.state) = (format!("octo/{home}"), 30, home.into(), String::new(), builder.id.clone(), None, state.into());
+        d.tickets.retain(|t| t.number == 41);
+        (d.tickets[0].state, d.tickets[0].agent) = (ticket.into(), builder.id.clone());
+        st.db.save_delivery(&d).unwrap();
+    }
+
     #[tokio::test]
     async fn a_groups_dev_hands_in_the_groups_ticket_when_its_main_project_has_a_ticket_with_the_same_number() {
         let (fake, st) = (fake_github(), state());
@@ -8413,25 +8429,32 @@ pub(crate) mod tests {
         press(&st, &a, &m).await.unwrap();
         tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "builder" })).await.unwrap();
 
-        // The Dev's main project is on GitHub, and runs a Delivery of its own whose #41 another Dev builds.
-        let dir = st.settings.boot().projects_dir.join("dev-home");
-        assert!(dir.starts_with(std::env::temp_dir()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for args in [&["init", "-q"][..], &["remote", "add", "origin", "git@github.com:octo/dev-home.git"]] {
-            assert!(crate::sys::command("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
-        }
+        // The Dev's main project runs a Delivery of its own whose #41 another Dev builds.
         let other = busy(&st, "Other", "dev-home", "dev");
-        let mut home = delivery(&st, "octo/grp-same");
-        (home.repo, home.spec, home.project, home.group, home.planner, home.pr) = ("octo/dev-home".into(), 30, "dev-home".into(), String::new(), other.id.clone(), None);
-        home.tickets.retain(|t| t.number == 41);
-        (home.tickets[0].state, home.tickets[0].agent) = ("started".into(), other.id.clone());
-        st.db.save_delivery(&home).unwrap();
+        home_41(&st, "grp-same", "dev-home", &other, "running", "started");
 
         // Its own #41 goes to the group's Delivery; the other Dev's #41 stays in the main project's.
         let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         assert!(out.contains("#41"), "{out}");
         assert_ne!(delivery(&st, "octo/grp-same").tickets[0].state, "started");
         assert_eq!(st.db.get_delivery("octo/dev-home", 30).unwrap().unwrap().tickets[0].state, "started");
+    }
+
+    #[tokio::test]
+    async fn a_groups_dev_hands_in_the_groups_ticket_when_it_built_a_ticket_with_the_same_number_in_its_main_project_before() {
+        let (fake, st) = (fake_github(), state());
+        let lead = grouped(&st, "Lofty", "grp-again", "lead-home", "lead");
+        let dev = grouped(&st, "Builder", "grp-again", "dev-again", "dev");
+        let (a, m) = grp_spec(&st, &fake, "grp-again").await;
+        press(&st, &a, &m).await.unwrap();
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "builder" })).await.unwrap();
+
+        // The Dev built #41 of its main project's settled Delivery: the #41 it builds now is the group's.
+        home_41(&st, "grp-again", "dev-again", &dev, "settled", "closed");
+        let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(out.contains("#41"), "{out}");
+        assert_ne!(delivery(&st, "octo/grp-again").tickets[0].state, "started");
+        assert_eq!(st.db.get_delivery("octo/dev-again", 30).unwrap().unwrap().tickets[0].state, "closed");
     }
 
     #[tokio::test]
