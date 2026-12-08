@@ -329,18 +329,29 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             "Checkout" | crate::heartbeat::PROBE_TOOL => false,
             _ => true,
         };
-        let mut actions = vec![action("approve", "Allow once", "POST", base.clone(), json!({ "decision": "allow_once" }))];
-        if always {
+        // Allow only allows what the card shows: a command cut or with a part redacted is allowed from the chat,
+        // where it shows whole.
+        let command = permission_command(&p);
+        let exact = command.as_ref().is_none_or(|(c, _)| p.input["command"].as_str() == Some(c.as_str()));
+        let mut actions = Vec::new();
+        if exact {
+            actions.push(action("approve", "Allow once", "POST", base.clone(), json!({ "decision": "allow_once" })));
+        }
+        if exact && always {
             actions.push(action("approve_always", "Always allow", "POST", base.clone(), json!({ "decision": "allow_always", "rule": p.rule })));
         }
         actions.push(action("deny", "Deny", "POST", base, json!({ "decision": "deny" })));
         actions.push(open_chat(&p.agent_id));
+        let mut reason = text(&permission_reason(&p), MAX_REASON);
+        if !exact {
+            reason.push_str("\nThe command isn't shown here exactly: open the chat to allow it.");
+        }
         items.push(Item {
             id: format!("permission:{}", p.id),
             kind: "permission",
             urgency: 3,
             title: text(&format!("{} wants to use {}", who.as_ref().map_or("An agent", |w| w.1.as_str()), p.tool_name), MAX_TITLE),
-            reason: text(&permission_reason(&p), MAX_REASON),
+            reason,
             text: text(&permission_text(&p.tool_name, &p.input), MAX_TEXT),
             agent: who,
             task_id: None,
@@ -350,7 +361,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: (format!("{} needs your approval", who_name(&p.agent_id)), format!("Wants to use {}", p.tool_name)),
             project: agent_project(&p.agent_id),
             pr: None,
-            command: permission_command(&p),
+            command,
             tool: Some(p.tool_name.clone()),
         });
     }
@@ -1585,6 +1596,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn needs_you_allows_only_a_command_it_shows_exactly() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        // Security's form: a Checkout whose end, past what the card shows, removes the checkout's sources.
+        let long = format!("cd /d/loft && echo {} && rm -rf /d/loft/src", "x".repeat(2750));
+        for (id, tool, command) in [("c1", "Checkout", long.as_str()), ("b1", "Bash", "curl -H 'Authorization: Bearer abc.def-123' x"), ("k1", "Kill", "kill 4242"), ("b2", "Bash", "ls")] {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(), input: json!({ "command": command }),
+                reason: "Dev wants it.".into(), said: String::new(), rule: "Kill(/d/*/App)".into(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        }
+        let items = collect(&st).unwrap();
+        let item = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap();
+        let kinds = |id: &str| item(id).actions.iter().map(|a| a["kind"].as_str().unwrap()).collect::<Vec<_>>();
+        assert!(!item("c1").command.as_ref().unwrap().0.contains("rm -rf"), "the card can't show the end");
+        // Cut, or with a part redacted: no Allow here, only Deny and the chat, and the sentence says why.
+        for id in ["c1", "b1"] {
+            assert_eq!(kinds(id), ["deny", "open"], "{id}");
+            assert_eq!(item(id).reason, "Dev wants it.\nThe command isn't shown here exactly: open the chat to allow it.");
+        }
+        assert_eq!(kinds("k1"), ["approve", "approve_always", "deny", "open"]);
+        assert_eq!(kinds("b2"), ["approve", "approve_always", "deny", "open"]);
+        assert_eq!(item("b2").reason, "Dev wants it.");
+    }
+
+    #[tokio::test]
     async fn the_counter_counts_only_what_the_user_has_not_seen_on_any_client() {
         let st = state();
         let qa = agent(&st, "QA");
@@ -1803,7 +1840,8 @@ mod tests {
         assert_eq!(p["text"], json!("$ git push https://x:[redacted]@github.com/o/r\nPush the fix"), "the command comes first");
         assert_eq!((p["command"].clone(), p["description"].clone()), (json!("git push https://x:[redacted]@github.com/o/r"), json!("Push the fix")), "apart");
         assert_eq!((item(&v, "question")["command"].clone(), item(&v, "question")["description"].clone()), (Value::Null, Value::Null));
-        assert_eq!((p["agent"]["name"].clone(), p["actions"][0]["path"].clone(), p["actions"][0]["body"].clone()), (json!("Dev"), json!("/api/permissions/p1"), json!({ "decision": "allow_once" })));
+        // Redacted, so it isn't shown as asked: no Allow here, Deny comes first.
+        assert_eq!((p["agent"]["name"].clone(), p["actions"][0]["path"].clone(), p["actions"][0]["body"].clone()), (json!("Dev"), json!("/api/permissions/p1"), json!({ "decision": "deny" })));
         assert_eq!(item(&v, "question")["reason"], json!("Should I use B2 or S3?"));
         assert_eq!(item(&v, "task_failed")["reason"], json!("Failed: Xcode 27 missing"));
         assert_eq!(item(&v, "task_done")["reason"], json!("Done: 15 GB after cleanup."));
