@@ -10165,6 +10165,47 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_delivery_the_user_paused_frees_its_tickets_when_the_spec_gets_another_owner() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ow-paused";
+        let (dev, _) = building(&st, &fake, "ow-paused", &["qa"]).await;
+        let spec = crate::mirror::bring_in(&st, "ow-paused", slug, &listed_with_owner(&fake, slug, "octo-me", "2026-11-01T00:00:00Z")).unwrap().0;
+        fake.route("DELETE", &format!("/repos/{slug}/issues/41/labels/in-progress"), 200, json!([]));
+        run_starts(&st, &dev);
+        pause_card(&st, &spec).await.unwrap();
+        assert_eq!(delivery(&st, slug).state, "paused");
+
+        // Paused by the user: still theirs, so the poll changes nothing.
+        crate::mirror::sync_project(&st, "ow-paused", true).await.unwrap();
+        assert!(unlabelled(&fake, slug).is_empty() && delivery(&st, slug).taken_by.is_empty());
+
+        // A teammate is the Owner now: it stays paused as it was, and its ticket is freed for them, once.
+        listed_with_owner(&fake, slug, "octo-mate", "2026-11-02T00:00:00Z");
+        crate::mirror::sync_project(&st, "ow-paused", true).await.unwrap();
+        crate::mirror::sync_project(&st, "ow-paused", true).await.unwrap();
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.resume_to.as_str(), d.taken_by.as_str(), d.tickets[0].state.as_str()), ("paused", "running", "octo-mate", "started"));
+        assert_eq!(unlabelled(&fake, slug), [format!("/repos/{slug}/issues/41/labels/in-progress")]);
+        assert_eq!(took_over(&st, &spec), ["@octo-mate took over spec #40: they are its Owner on GitHub now, so their Loft delivers it. The Delivery here was paused already and stays paused; its commits stay on the spec branch. #41 lost `in-progress`, so their Loft can hand it out. Resume carries it on here if the spec comes back to you."]);
+        let shown = crate::delivery::issue_delivery(State(st.clone()), Path(spec.id.clone())).await.unwrap().0;
+        assert_eq!(shown["can_resume"], false, "no Resume while it's theirs");
+        assert_eq!(shown["state_line"]["text"], "Paused: @octo-mate is the spec's Owner now, so their Loft delivers it.");
+        assert!(resume_card(&st, &spec).await.err().unwrap().1.contains("is delivered by @octo-mate"));
+
+        // Back to the user: Resume puts `in-progress` back on #41.
+        listed_with_owner(&fake, slug, "octo-me", "2026-11-03T00:00:00Z");
+        crate::mirror::sync_project(&st, "ow-paused", true).await.unwrap();
+        subs_on_github(&fake, slug, &["open", "open"]);
+        fake.route("GET", &format!("/repos/{slug}/commits"), 200, json!([]));
+        st.rt.lock().unwrap().fresh_before.remove(&dev.id);
+        let before = labelled_in_progress(&fake, slug).len();
+        assert_eq!(resume_card(&st, &spec).await.unwrap()["state"], "running");
+        assert_eq!(labelled_in_progress(&fake, slug)[before..], [format!("/repos/{slug}/issues/41/labels")]);
+        assert!(delivery(&st, slug).taken_by.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_ticket_github_fails_to_free_is_named_in_the_thread_and_freed_on_a_later_poll() {
         let st = state();
         let fake = own_fake(&st);

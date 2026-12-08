@@ -4691,20 +4691,26 @@ fn owner_elsewhere(state: &AppState, d: &Delivery, me: &str) -> Option<String> {
 /// A stalled one, or one waiting for the user, keeps that to go back to on Resume. A planned one is left as it is
 /// (its page shows the mirrored Owner), and so is a spec with no Owner. Nothing while Loft's user isn't known. The
 /// caller holds the repo's publish lock.
-/// One paused so earlier whose tickets kept `in-progress` (GitHub failed to take it off) tries again, while the spec is
-/// still someone else's.
+/// One the user paused is held for the new Owner the same way ([`paused_owner_lost`]): it stays paused as it was, its
+/// tickets freed. One paused so earlier whose tickets kept `in-progress` (GitHub failed to take it off) tries again,
+/// while the spec is still someone else's.
 pub(crate) async fn pause_if_owner_lost(state: &AppState, repo: &str) {
     let here = |d: &Delivery| !d.local && !d.standalone && d.repo.eq_ignore_ascii_case(repo);
     let ours: Vec<Delivery> = OWNER_PAUSES.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()).filter(here).collect();
-    let kept: Vec<Delivery> = state.db.deliveries_in_state("paused").unwrap_or_default().into_iter().filter(|d| here(d) && !d.kept_label.is_empty()).collect();
+    let (held, kept): (Vec<Delivery>, Vec<Delivery>) = state.db.deliveries_in_state("paused").unwrap_or_default().into_iter().filter(|d| here(d) && (d.taken_by.is_empty() || !d.kept_label.is_empty())).partition(|d| d.taken_by.is_empty());
     // Loft's user is read (once per token) only when a Delivery here has an Owner to compare.
-    if !ours.iter().chain(&kept).any(|d| delivery_task(state, d).is_some_and(|t| !t.owner.trim().is_empty())) {
+    if !ours.iter().chain(&held).chain(&kept).any(|d| delivery_task(state, d).is_some_and(|t| !t.owner.trim().is_empty())) {
         return;
     }
     let Ok(me) = crate::planning::login(state).await else { return };
     for d in ours {
         if let Some(owner) = owner_elsewhere(state, &d, &me) {
             owner_lost(state, d, &owner).await;
+        }
+    }
+    for d in held {
+        if let Some(owner) = owner_elsewhere(state, &d, &me) {
+            paused_owner_lost(state, d, &owner).await;
         }
     }
     for d in kept {
@@ -4807,6 +4813,20 @@ async fn owner_lost(state: &AppState, d: Delivery, owner: &str) {
     let Some(t) = delivery_task(state, &d) else { return };
     let freed = freed_line(&freed, &kept, &why);
     let text = format!("@{owner} took over {}: they are its Owner on GitHub now, so their Loft delivers it. Loft paused the Delivery here and stopped the work on its step; its commits stay on the {}.{freed} Resume carries it on here if the spec comes back to you.", subject(&d), branch_name(&d));
+    crate::tasks::log_status(state, &t, "loft", &text);
+}
+
+/// [`pause_if_owner_lost`] of `d`, which the user paused, whose spec's Owner is now `owner`: it stays paused, with the
+/// state it goes back to on Resume, and is held for them as [`owner_lost`] holds one (`taken_by`, so Resume is refused
+/// while it's theirs); its tickets lose `in-progress`, so their Loft can hand them out.
+async fn paused_owner_lost(state: &AppState, d: Delivery, owner: &str) {
+    let Some(d) = update(state, &d.repo, d.spec, |d| d.taken_by = owner.into()) else { return };
+    tracing::info!("delivery {}#{}: held (paused): @{owner} is the spec's Owner now", d.repo, d.spec);
+    let out: Vec<i64> = d.tickets.iter().filter(|t| held_out(t)).map(|t| t.number).collect();
+    let (freed, kept, why) = free_tickets(state, &d, &out).await;
+    let Some(t) = delivery_task(state, &d) else { return };
+    let freed = freed_line(&freed, &kept, &why);
+    let text = format!("@{owner} took over {}: they are its Owner on GitHub now, so their Loft delivers it. The Delivery here was paused already and stays paused; its commits stay on the {}.{freed} Resume carries it on here if the spec comes back to you.", subject(&d), branch_name(&d));
     crate::tasks::log_status(state, &t, "loft", &text);
 }
 
