@@ -25,7 +25,7 @@ const permission = (tool: string, command: string, description: string | null) =
   id: `permission:${tool}`, type: "permission", urgency: 3, agent: { id: "a1", name: "Dev" }, task_id: null, title: `Dev wants to use ${tool}`,
   reason: "Waiting for your approval.", text: `$ ${command}\n${description ?? ""}`, created_at: new Date().toISOString(), age_seconds: 0, links: [],
   actions: [{ kind: "approve", label: "Allow once", method: "POST", path: "/api/permissions/p1", body: { decision: "allow_once" } }], project: null,
-  command, description,
+  command, description, tool,
 });
 function render(item: object) {
   const div = document.body.appendChild(document.createElement("div"));
@@ -76,4 +76,8 @@ test("a Kill's processes, Loft's reading of them, are a second line in the comma
   const bash = render({ ...permission("Bash", "ls", "kill 1"), title: "Dev wants to use Kill wants to use Bash" });
   assert.equal(bash.box?.textContent, "$ ls");
   bash.unmount();
+  // A name long enough that the server clips the title (120 characters): the tool still says Kill.
+  const clipped = render({ ...permission("Kill", "kill 4242", processes), title: `${"D".repeat(119)}…` });
+  assert.equal(clipped.box?.querySelector("span")?.textContent, processes);
+  clipped.unmount();
 });

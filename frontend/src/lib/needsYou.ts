@@ -33,6 +33,8 @@ export type NeedsYouItem = {
   /** Permission items for a shell command: the exact command, and apart from it the agent's description (Bash only). */
   command?: string | null;
   description?: string | null;
+  /** Permission items: the tool asked about (the title may be clipped). */
+  tool?: string | null;
   /** Seen on some client (the list was opened there). Seen items stay listed, less prominent. */
   seen?: boolean;
 };

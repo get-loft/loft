@@ -49,6 +49,8 @@ pub(crate) struct Item {
     /// Permission items for a shell command: the command, and the agent's description of it, as separate fields, so
     /// text the agent wrote never reads as part of what runs.
     command: Option<(String, Option<String>)>,
+    /// Permission items: the tool asked about, apart from the title, which is clipped.
+    tool: Option<String>,
 }
 
 fn age_secs(ts: &str) -> i64 {
@@ -268,6 +270,7 @@ fn questions_item(p: &PermissionRequest, who: Option<(String, String)>, project:
         project,
         pr: None,
         command: None,
+        tool: None,
     }
 }
 
@@ -307,6 +310,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             project: agent_project(&h.agent_id),
             pr: None,
             command: None,
+            tool: None,
         });
     }
 
@@ -347,6 +351,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             project: agent_project(&p.agent_id),
             pr: None,
             command: permission_command(&p),
+            tool: Some(p.tool_name.clone()),
         });
     }
 
@@ -407,6 +412,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
             command: None,
+            tool: None,
         });
     }
 
@@ -434,6 +440,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
             command: None,
+            tool: None,
         });
     }
 
@@ -465,6 +472,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
             command: None,
+            tool: None,
         });
     }
 
@@ -490,6 +498,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
             command: None,
+            tool: None,
             id,
         });
     }
@@ -521,6 +530,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 project: agent_project(&a.id),
                 pr: None,
                 command: None,
+                tool: None,
             });
         }
 
@@ -566,6 +576,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     project: agent_project(&a.id),
                     pr: None,
                     command: None,
+                    tool: None,
                     id,
                 });
             }
@@ -608,6 +619,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     project: agent_project(&a.id),
                     pr: None,
                     command: None,
+                    tool: None,
                     id,
                 });
             }
@@ -680,6 +692,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
             command: None,
+            tool: None,
             id,
         });
     }
@@ -731,6 +744,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
             command: None,
+            tool: None,
             id,
         });
     }
@@ -765,6 +779,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
             command: None,
+            tool: None,
             id,
         });
     }
@@ -791,6 +806,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
             command: None,
+            tool: None,
             id,
         });
     }
@@ -831,6 +847,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             project: Some(repo_name.clone()),
             pr: Some(pr_fields(&p.slug, &repo_name, p.number, &p.title, &p.url, &p.author, if n("total") > 0 { "passing" } else { "none" }, false)),
             command: None,
+            tool: None,
             id,
         });
     }
@@ -854,6 +871,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             project: Some(p.slug.rsplit('/').next().unwrap_or(&p.slug).to_string()),
             pr: None,
             command: None,
+            tool: None,
             id,
         });
     }
@@ -877,6 +895,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             project: Some(repo_name.clone()),
             pr: Some(pr_fields(&g.repo, &repo_name, g.number, &g.title, &g.url, &g.author, checks, g.review_requested)),
             command: None,
+            tool: None,
             id,
         });
     }
@@ -911,6 +930,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             project: None,
             pr: None,
             command: None,
+            tool: None,
             id,
         });
     }
@@ -947,6 +967,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             project: None,
             pr: None,
             command: None,
+            tool: None,
             id,
         });
     }
@@ -985,6 +1006,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             project: None,
             pr: None,
             command: None,
+            tool: None,
             id,
         });
     }
@@ -1046,6 +1068,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             project: None,
             pr: None,
             command: None,
+            tool: None,
             id,
         });
     }
@@ -1085,6 +1108,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             project: None,
             pr: None,
             command: None,
+            tool: None,
             id,
         });
     }
@@ -1116,6 +1140,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             project: agent_project(&agent_id),
             pr: None,
             command: None,
+            tool: None,
             agent: Some((agent_id, agent_name)),
             id: item_id,
         });
@@ -1140,6 +1165,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             project: None,
             pr: None,
             command: None,
+            tool: None,
             id: "workspaces_not_moved".to_string(),
         });
     }
@@ -1161,6 +1187,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             project: None,
             pr: None,
             command: None,
+            tool: None,
             id: "old_workspaces_reappeared".to_string(),
         });
     }
@@ -1202,6 +1229,7 @@ fn to_json(i: &Item) -> Value {
         "pr": i.pr,
         "command": i.command.as_ref().map(|c| &c.0),
         "description": i.command.as_ref().and_then(|c| c.1.as_ref()),
+        "tool": i.tool,
     })
 }
 
@@ -1531,6 +1559,15 @@ mod tests {
         // Shown open above Allow, like a Bash command: the command in its box, the processes on the line under it.
         assert_eq!(k.command, Some(("kill 4242".into(), Some("4242 (Reviewer's: claude --print)".into()))));
         assert_eq!(k.reason, "Stops 1 process Dev didn't start and that runs outside its workspace.");
+        assert_eq!(k.tool.as_deref(), Some("Kill"));
+
+        // A name long enough to clip the title still leaves the tool for clients to read.
+        let long = agent(&st, &"D".repeat(130));
+        st.db.save_permission(&PermissionRequest { id: "k2".into(), agent_id: long.id.clone(), ..st.db.get_permission("k1").unwrap().unwrap() }).unwrap();
+        let v = snapshot(&st).unwrap();
+        let k2 = v["items"].as_array().unwrap().iter().find(|i| i["id"] == "permission:k2").unwrap().clone();
+        assert!(!k2["title"].as_str().unwrap().ends_with("Kill"), "{}", k2["title"]);
+        assert_eq!(k2["tool"], "Kill");
     }
 
     #[tokio::test]

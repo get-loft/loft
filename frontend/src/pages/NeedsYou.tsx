@@ -20,8 +20,8 @@ const TAG = { bad: "border-bad/40 text-bad", warn: "border-warn/40 text-warn", i
 export function ItemCard({ item, fresh, onDone }: { item: NeedsYouItem; fresh: boolean; onDone: () => void }) {
   const view = itemView(item, window.location.hostname);
   // A Kill's description is Loft's reading of the processes it stops (needs_you.rs permission_command), not the
-  // agent's words: a second line in the command's box, as on the chat card. The tool is the title's last word.
-  const processes = item.type === "permission" && item.title.endsWith(" wants to use Kill") ? item.description : null;
+  // agent's words: a second line in the command's box, as on the chat card.
+  const processes = item.type === "permission" && item.tool === "Kill" ? item.description : null;
   const urgency = urgencyOf(item.urgency);
   const tag = kindTag(item.type);
   const title = shortTitle(item.title, item.project);
