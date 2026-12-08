@@ -14,7 +14,7 @@ struct SuggestedReplies: View {
         if Self.stacks(replies) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Suggested").font(.caption2).foregroundStyle(.secondary)
-                // Scrolls only once the stack is taller than about 40% of the screen.
+                // Scrolls only once the stack is taller than about 40% of the window (not the screen: iPad split view).
                 ViewThatFits(in: .vertical) {
                     stack.fixedSize(horizontal: false, vertical: true)
                     ScrollView { stack }.frame(height: Self.maxStackHeight)
@@ -66,6 +66,7 @@ struct SuggestedReplies: View {
 
     private static let dash = StrokeStyle(lineWidth: 1, dash: [4, 3])
     private static var maxStackHeight: CGFloat {
-        ((UIApplication.shared.connectedScenes.first as? UIWindowScene)?.screen.bounds.height ?? 800) * 0.4
+        let scene = UIApplication.shared.connectedScenes.first { $0.activationState == .foregroundActive } as? UIWindowScene
+        return (scene?.keyWindow?.bounds.height ?? 800) * 0.4
     }
 }
