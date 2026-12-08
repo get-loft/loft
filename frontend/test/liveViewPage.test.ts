@@ -58,6 +58,9 @@ test("one team: the Lead as the hub and a card in each state, in order, Idle dim
     const hub = div.querySelector('a[aria-label^="Lead, Lead"]')!;
     assert.ok(hub, "the Lead is the hub");
     assert.equal(hub.getAttribute("href"), "/agents/Lead");
+    // From sm up the hub is a column: its text takes the card's width, so a long Lead name truncates and the status
+    // line clamps inside the card instead of sizing the block to its text (min-w-0 does nothing on a column's cross axis).
+    assert.match(hub.querySelector(".eyebrow")!.parentElement!.className, /(^| )sm:w-full( |$)/);
     const cards = [...div.querySelectorAll("li a")];
     assert.deepEqual(cards.map((c) => c.getAttribute("data-state")), ["needs_you", "working", "waiting", "idle"]);
     assert.deepEqual(cards.map((c) => c.getAttribute("href")), ["/agents/Asker", "/agents/Builder", "/agents/Waiter", "/agents/Idler"]);
@@ -95,6 +98,7 @@ test("one team: the Lead as the hub and a card in each state, in order, Idle dim
     // then truncates inside the hub and the cards instead of scrolling the page sideways (jsdom has no layout).
     const grid = div.querySelector('section[aria-label="Team"]')!.parentElement!;
     assert.match(grid.className, /(^| )grid-cols-\[minmax\(0,1fr\)\]( |$)/);
+    assert.match(div.querySelector('section[aria-label="Team"] .eyebrow')!.parentElement!.className, /(^| )sm:w-full( |$)/, "the no-Lead hub's name too");
   } finally {
     done();
   }

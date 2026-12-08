@@ -152,7 +152,7 @@ function Hub({ hub, count, now }: { hub: ReturnType<typeof liveTeam>["hub"]; cou
         <span className="grid size-24 shrink-0 place-items-center rounded-full border border-dashed border-line-strong bg-ink-800 text-fg-2 max-sm:size-12">
           <Users className="size-8 max-sm:size-5" aria-hidden />
         </span>
-        <div className="min-w-0">
+        <div className="min-w-0 sm:w-full">
           <div className="eyebrow">Team</div>
           <div className="truncate text-[16px] font-medium tracking-[-0.01em]">{hub.name}</div>
           <div className="font-mono text-[11px] text-fg-3">No Lead · {count} agent{count === 1 ? "" : "s"}</div>
@@ -165,7 +165,7 @@ function Hub({ hub, count, now }: { hub: ReturnType<typeof liveTeam>["hub"]; cou
     <Link to={c.href} className="panel flex flex-col items-center gap-3 px-5 py-8 text-center transition-colors hover:bg-ink-800 max-sm:flex-row max-sm:py-4 max-sm:text-left" aria-label={`${c.agent.name}, Lead: ${c.label}`}>
       <Sticker avatar={c.agent.avatar} lead size={88} className="max-sm:hidden" />
       <Sticker avatar={c.agent.avatar} lead size={48} className="sm:hidden" />
-      <div className="min-w-0 flex-1 space-y-1.5">
+      <div className="min-w-0 flex-1 space-y-1.5 sm:w-full">
         <div className="eyebrow">Lead</div>
         <div className="truncate text-[16px] font-medium tracking-[-0.01em]">{c.agent.name}</div>
         <div className="flex items-center justify-center gap-2 max-sm:justify-start">
