@@ -1241,6 +1241,11 @@ pub(crate) fn pr_name(d: &Delivery) -> &'static str {
     if d.standalone { "PR" } else { "spec PR" }
 }
 
+/// The number the final round's calls take: the spec PR's, or the spec's Loft issue in a plan kept in Loft.
+fn final_number(d: &Delivery) -> String {
+    if d.local { format!("\"{}\"", d.spec_id) } else { format!("#{}", d.pr.unwrap_or_default()) }
+}
+
 /// How replies name what the final Code Review looks at: "spec PR #500", or the spec branch.
 fn final_tag(d: &Delivery) -> String {
     if d.local { format!("the {} `{}`", branch_name(d), d.branch) } else { format!("{} #{}", pr_name(d), d.pr.unwrap_or_default()) }
@@ -2280,11 +2285,12 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let name = tag(&d, t);
     if t.state != "started" {
         let why = match t.state.as_str() {
-            "review" => "it's already submitted and waiting for its reviewers",
-            "changes" => "it has changes waiting, and Loft sends them to you once you submit the ticket you're building",
-            "closed" | "closing" => "it has passed review already",
-            "needs_human" => "it's waiting for the user after too many changes rounds",
-            _ => "it isn't the ticket being built",
+            "review" => "it's already submitted and waiting for its reviewers".into(),
+            "changes" => "it has changes waiting, and Loft sends them to you once you submit the ticket you're building".into(),
+            "closed" | "closing" if d.step_state() == "final_fixes" => format!("it has passed review already, and it's in the final review: submit the fixes with {}", final_number(&d)),
+            "closed" | "closing" => "it has passed review already".into(),
+            "needs_human" => "it's waiting for the user after too many changes rounds".into(),
+            _ => "it isn't the ticket being built".into(),
         };
         return Err(format!("{name} can't be submitted: {why}."));
     }
@@ -2587,6 +2593,9 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let role = me.role.as_str();
     let t = d.ticket(n).expect("of_ticket found it").clone();
     let name = tag(&d, &t);
+    if role == "code_reviewer" && ["closed", "closing"].contains(&t.state.as_str()) && d.step_state() == "final_review" {
+        return Err(format!("{name} can't be reviewed: it has passed review already, and it's in the final review: review the whole {} with {}.", if d.local { branch_name(&d) } else { pr_name(&d) }, final_number(&d)));
+    }
     if role == "code_reviewer" && !t.verdicts.contains_key(role) {
         return Err(format!("{name} isn't waiting for your review: the Code reviewer reviews the whole spec PR once every ticket is closed, and each ticket only when the project's Project settings have it."));
     }
@@ -5160,7 +5169,8 @@ pub async fn reopen_route(State(state): State<AppState>, Json(w): Json<Which>) -
 }
 
 /// The Delivery whose spec PR (or spec) is #n on `slug`, or in a plan kept in Loft whose spec is the Loft
-/// issue named, with the repo's publish lock held. The name to use in replies.
+/// issue named, with the repo's publish lock held. The name to use in replies. A standalone ticket's own number
+/// counts in its final review and fixes, as its PR's does: the Dev and the Code reviewer know it by that number.
 async fn final_of(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result<(String, String, Option<Delivery>, tokio::sync::OwnedMutexGuard<()>), String> {
     let n = match number_of(&args["number"]).ok_or("number is required")? {
         TicketNumber::GitHub(n) => n,
@@ -5173,7 +5183,8 @@ async fn final_of(state: &AppState, me: &crate::db::Agent, args: &Value) -> Resu
     };
     let slug = crate::planning::github_home(state, me).await?;
     let held = state.publish_locks.of(&slug).lock_owned().await;
-    let d = state.db.deliveries(&slug, false).map_err(|e| e.to_string())?.into_iter().find(|d| d.pr == Some(n) || d.spec == n).filter(|d| d.tickets.iter().all(|t| t.number != n) || d.pr == Some(n));
+    let d = state.db.deliveries(&slug, false).map_err(|e| e.to_string())?.into_iter().find(|d| d.pr == Some(n) || d.spec == n)
+        .filter(|d| d.tickets.iter().all(|t| t.number != n) || d.pr == Some(n) || (d.standalone && ["final_review", "final_fixes"].contains(&d.step_state())));
     Ok((slug, format!("#{n}"), d, held))
 }
 
