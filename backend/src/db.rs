@@ -90,6 +90,10 @@ pub struct Delivery {
     /// the spec is someone else's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_label: Vec<i64>,
+    /// While paused because its spec lost its Owner, so it's open to the team (`delivery::pause_if_owner_lost`): Resume
+    /// makes Loft's user its Owner again, as Start does on a spec with no Owner, and puts `in-progress` back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opened: bool,
     /// When Loft marked its spec PR ready, or set a plan kept in Loft to ready (RFC 3339): the Delivery done
     /// item and the planner's wake, once. Empty before.
     #[serde(default)]
@@ -253,6 +257,7 @@ impl Delivery {
         self.quiet = false;
         self.taken_by.clear();
         self.kept_label.clear();
+        self.opened = false;
     }
 
     /// Ticket #n's step went ahead (its call came, or it moved to another Dev): a stall goes only when no
@@ -2285,6 +2290,7 @@ impl Db {
                 quiet: false,
                 taken_by: String::new(),
                 kept_label: vec![],
+                opened: false,
                 done_at: String::new(),
                 ready_retry: has(&retry),
                 merge_closed: false,

@@ -73,7 +73,7 @@ GitHub refused to start a Delivery's CI jobs because the account's payments fail
 _Avoid_: CI failure, quota error
 
 **Paused**:
-A Delivery the user paused, or that Loft paused because its spec got another **Owner** (their Loft delivers it now): Loft stopped the run in flight and sends no more wakes until the user resumes it, or until its PR is merged or closed (Loft then ends it, settled, without waking anyone). A paused one whose spec gets another Owner frees its tickets the same way. One paused for another Owner can't be resumed until the spec is the user's again; Resume then labels its tickets `in-progress` again. Unlike a stalled one, it sends no push and adds nothing to Needs you.
+A Delivery the user paused, or that Loft paused because its spec got another **Owner** (their Loft delivers it now) or was left with none (open to the team): Loft stopped the run in flight and sends no more wakes until the user resumes it, or until its PR is merged or closed (Loft then ends it, settled, without waking anyone). A paused one whose spec gets another Owner frees its tickets the same way. One paused for another Owner can't be resumed until the spec is the user's again; Resume then labels its tickets `in-progress` again. One paused because the spec was opened to the team resumes at once: Resume (or Start delivery) makes the user its Owner again, as starting any spec with no Owner does. Unlike a stalled one, it sends no push and adds nothing to Needs you.
 _Avoid_: Stopped, cancelled, on hold
 
 **Resume**:
