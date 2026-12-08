@@ -198,7 +198,18 @@ export type IssueDelivery = {
   no_ci?: string[];
   /** On a private repo: what the workflow check found, until the Delivery is done; null when there's nothing to warn about. An older server doesn't send it. */
   workflows?: WorkflowCheck | null;
+  /** An open spec on GitHub: its Owner, whose Loft delivers it (ADR 0008); null when it has none (open to the team). Only a spec's, and only once Loft knows its user. An older server doesn't send it. */
+  owner?: string | null;
+  /** The Owner is Loft's user: this Loft delivers it. Sent with `owner`. */
+  owner_is_you?: boolean;
+  /** A spec someone else owns: its tickets as GitHub has them now (`in_progress`: labelled `in-progress`, built in the Owner's Loft). */
+  github_tickets?: GithubTicket[];
+  /** A spec someone else owns whose tickets GitHub didn't give: why. */
+  github_error?: string;
 };
+
+/** A spec's ticket as GitHub has it, on the page of a spec someone else delivers. */
+export type GithubTicket = { number: number; title: string; state: "closed" | "in_progress" | "open" };
 
 /** The workflow check of a private repo: each workflow's way of spending more Actions minutes than it needs to on the
  *  draft spec PR ("push_and_pull_request", "no_cancel_in_progress", "heavy_in_draft"), with the minutes each ticket will

@@ -8696,6 +8696,99 @@ pub(crate) mod tests {
         assert!(woken(&st, &dev)[0].contains("build ticket #41"));
     }
 
+    /// What the page of spec issue `spec` reads of its Delivery.
+    async fn spec_page(st: &AppState, spec: &crate::db::Task) -> Value {
+        crate::delivery::issue_delivery(State(st.clone()), Path(spec.id.clone())).await.unwrap().0
+    }
+
+    /// Spec #40 on `slug` mirrored again, newer, with these Owners.
+    fn mirror_owned_by(st: &AppState, fake: &Fake, project: &str, slug: &str, owners: &[&str], at: &str) {
+        let mut spec = owned_by(fake, slug, owners);
+        spec["updated_at"] = json!(at);
+        crate::mirror::bring_in(st, project, slug, &spec).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_page_of_a_spec_someone_else_owns_shows_its_owner_and_its_tickets_as_github_has_them() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/page-other";
+        // 14 tickets: #41 to #43 closed, #44 labelled in-progress by the Owner's Loft, the rest open.
+        let subs: Vec<Value> = (41..=54)
+            .map(|n| {
+                let mut x = gh_ticket(slug, n, if n <= 43 { "closed" } else { "open" }, "x");
+                if n == 44 {
+                    x["labels"] = json!([{ "name": "ready-for-agent" }, { "name": "In-Progress" }]);
+                }
+                x
+            })
+            .collect();
+        let (spec, _, _) = startable(&st, &fake, "page-other", json!(subs));
+        // Published here (a planned Delivery with its own tickets), then handed to a mate on GitHub.
+        crate::delivery::record_spec(&st, slug, 40, "page-other", "", "spec/40-rounds");
+        for n in 41..=54 {
+            crate::delivery::record_ticket(&st, slug, 40, n, &format!("Ticket {n}"), vec![]);
+        }
+        mirror_owned_by(&st, &fake, "page-other", slug, &["octo-mate", "octo-me"], "2026-11-02T00:00:00Z");
+
+        let v = spec_page(&st, &spec).await;
+        assert_eq!((&v["owner"], &v["owner_is_you"], &v["started"]), (&json!("octo-mate"), &json!(false), &json!(false)));
+        let on_github: Vec<(i64, &str)> = v["github_tickets"].as_array().unwrap().iter().map(|t| (t["number"].as_i64().unwrap(), t["state"].as_str().unwrap())).collect();
+        assert_eq!(on_github.len(), 14);
+        assert_eq!(on_github.iter().filter(|(_, s)| *s == "closed").count(), 3, "3 of 14 done: {on_github:?}");
+        assert_eq!(on_github.iter().filter(|(_, s)| *s == "in_progress").map(|(n, _)| *n).collect::<Vec<_>>(), [44]);
+        assert_eq!(v["github_tickets"][3]["title"], "Ticket 44");
+        assert_eq!(v["tickets"].as_array().unwrap().iter().filter(|t| t["state"] == "closed").count(), 0, "the local record still says none, the page reads GitHub's");
+
+        // With no Delivery in this Loft at all, the page says the same.
+        st.db.delete_delivery(slug, 40).unwrap();
+        let v = spec_page(&st, &spec).await;
+        assert_eq!((&v["owner"], &v["owner_is_you"], &v["started"], &v["state"]), (&json!("octo-mate"), &json!(false), &json!(false), &json!("planned")));
+        assert_eq!(v["github_tickets"].as_array().unwrap().len(), 14);
+
+        // GitHub failing: the page says so instead of a progress it doesn't know.
+        fake.route("GET", &format!("/repos/{slug}/issues/40/sub_issues"), 502, json!({ "message": "Server Error" }));
+        let v = spec_page(&st, &spec).await;
+        assert!(v["github_error"].as_str().unwrap().starts_with("Couldn't read spec #40's tickets on octo/page-other"), "{v}");
+        assert!(v.get("github_tickets").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_page_of_a_spec_with_no_owner_is_open_and_one_of_your_own_stays_as_it_was() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/page-open";
+        let (spec, _, _) = startable(&st, &fake, "page-open", json!([gh_ticket(slug, 41, "open", "x"), gh_ticket(slug, 42, "closed", "x")]));
+        let reads = || fake.seen(&format!("/repos/{slug}/issues/40/sub_issues")).len();
+
+        // Yours (as published), with no Delivery here: no Owner line to show, no GitHub read.
+        let v = spec_page(&st, &spec).await;
+        assert_eq!((&v["owner"], &v["owner_is_you"], &v["started"]), (&json!("octo-me"), &json!(true), &json!(false)));
+        assert!(v.get("github_tickets").is_none() && reads() == 0);
+
+        // With its Delivery: what the page showed before, plus who owns it.
+        crate::delivery::record_spec(&st, slug, 40, "page-open", "", "spec/40-rounds");
+        crate::delivery::record_ticket(&st, slug, 40, 41, "Ticket 41", vec![]);
+        let mut v = spec_page(&st, &spec).await;
+        let before = crate::delivery::delivery_json(&st, &st.db.get_delivery(slug, 40).unwrap().unwrap());
+        let (owner, mine) = (v.as_object_mut().unwrap().remove("owner").unwrap(), v.as_object_mut().unwrap().remove("owner_is_you").unwrap());
+        assert_eq!((v, owner, mine), (before, json!("octo-me"), json!(true)));
+
+        // Its Owner let it go: open to the team, and Start stays (`started` false, nobody else's).
+        mirror_owned_by(&st, &fake, "page-open", slug, &[], "2026-11-02T00:00:00Z");
+        let v = spec_page(&st, &spec).await;
+        assert_eq!((&v["owner"], &v["owner_is_you"], &v["started"]), (&Value::Null, &json!(false), &json!(false)));
+        assert!(v.get("github_tickets").is_none() && reads() == 0);
+
+        // A ticket, or a closed spec, says nothing of an Owner.
+        let ticket = crate::mirror::bring_in(&st, "page-open", slug, &gh_ticket(slug, 41, "open", "x")).unwrap().0;
+        assert!(spec_page(&st, &ticket).await.get("owner").is_none());
+        let mut closed = owned_by(&fake, slug, &["octo-mate"]);
+        (closed["state"], closed["updated_at"]) = (json!("closed"), json!("2026-11-03T00:00:00Z"));
+        crate::mirror::bring_in(&st, "page-open", slug, &closed).unwrap();
+        assert!(spec_page(&st, &spec).await.get("owner").is_none());
+    }
+
     #[tokio::test]
     async fn a_start_refused_after_the_owner_check_claims_nothing() {
         let st = state();

@@ -1,5 +1,5 @@
 /** The Issues page's spec views: which Delivery a spec (or a standalone ticket) has and where it stands. Pure, so the board, its URL options and a spec's own page agree. */
-import type { IssueDelivery, Task, TaskStatus } from "./api";
+import type { GithubTicket, IssueDelivery, Task, TaskStatus } from "./api";
 import { NEEDS_YOU_LABEL } from "./taskStatus.ts";
 import { deliveryHeader, deliveryStateLine } from "./deliveryState.ts";
 
@@ -73,6 +73,28 @@ export function panelBadge(stage: Stage, d: Parameters<typeof deliveryStateLine>
   const line = deliveryStateLine(d) ?? { tone: "running" as const, text: "" };
   const tone = ({ running: "accent", ci: "accent", final: "accent", stalled: "bad", paused: "muted", needs_you: "warn", done: "good" } as const)[line.tone];
   return { text: deliveryHeader(line).title, tone, live: line.tone === "running" };
+}
+
+/** Who delivers a spec, from its page's Delivery read (ADR 0008): you, as before; nobody, so it's open to the team and
+ *  Start delivery makes you its Owner; or someone else, whose Loft delivers it, so this one offers no Start. Null while
+ *  that isn't known (not read yet, an older server, or Loft doesn't know its user). */
+export type SpecOwner = { kind: "yours" } | { kind: "open" } | { kind: "other"; login: string };
+export function specOwner(d: Pick<IssueDelivery, "owner" | "owner_is_you"> | null | undefined): SpecOwner | null {
+  if (!d || d.owner_is_you === undefined) return null;
+  if (d.owner_is_you) return { kind: "yours" };
+  return d.owner ? { kind: "other", login: d.owner } : { kind: "open" };
+}
+
+/** The panel of a spec someone else delivers: its progress and a row per ticket as GitHub has them, not this Loft's
+ *  record. A closed ticket is done; one labelled `in-progress` is in progress with the Owner. */
+export function githubProgress(login: string, tickets: GithubTicket[]): { done: number; total: number; segments: ("done" | "active" | "todo")[]; rows: (GithubTicket & { text: string; tone: "good" | "accent" | "muted" })[] } {
+  const rows = tickets.map((t) => ({ ...t, ...(t.state === "closed" ? { text: "done", tone: "good" as const } : t.state === "in_progress" ? { text: `in progress with @${login}`, tone: "accent" as const } : { text: "open", tone: "muted" as const }) }));
+  return {
+    done: tickets.filter((t) => t.state === "closed").length,
+    total: tickets.length,
+    segments: tickets.map((t) => (t.state === "closed" ? "done" : t.state === "in_progress" ? "active" : "todo")),
+    rows,
+  };
 }
 
 /** A ticket built elsewhere, under its row on the spec panel: why it was skipped, sentence-cased. */

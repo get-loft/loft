@@ -1,11 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import { Check, CircleDot, ExternalLink, GitPullRequest, Play } from "lucide-react";
-import { api, type Agent, type Task } from "../lib/api";
+import { api, type Agent, type IssueDelivery, type Task } from "../lib/api";
 import { cx } from "../lib/format";
 import { Sticker } from "../components/Sticker";
+import { GithubUser } from "../components/GithubUser";
 import { specProgress } from "../lib/issueOrder";
-import { badgeText, deliveryWaits, deliveryOf, elsewhereNote, panelBadge, stageOf, ticketState, ticketsOf, waitsForYou, type DeliverySummary, type Stage } from "../lib/specViews";
+import { badgeText, deliveryWaits, deliveryOf, elsewhereNote, githubProgress, panelBadge, specOwner, stageOf, ticketState, ticketsOf, waitsForYou, type BoardTicket, type DeliverySummary, type Stage } from "../lib/specViews";
 import { barSegments, deliveryHeader, deliveryStateLine, ticketRows, type Segment } from "../lib/deliveryState";
 import { isDeliverableSpec } from "../lib/standaloneTicket";
 import { startDeliveryLabel } from "../lib/startDelivery";
@@ -99,13 +100,41 @@ const BADGE = { accent: "bg-accent/15 text-accent", bad: "bg-bad/15 text-bad", w
 const DOT = { accent: "bg-accent", bad: "bg-bad", warn: "bg-warn", good: "bg-good", muted: "bg-fg-3" } as const;
 const SEGMENT: Record<Segment, string> = { done: "bg-good", active: "bg-accent", ci: "bg-accent/45", you: "bg-warn", todo: "bg-ink-600" };
 
+/** The page's read of open spec `spec`'s Delivery, for who delivers it and, when that's someone else, its tickets on
+ *  GitHub; undefined until it answers. Read again when `key` changes (its Owner, its Delivery or its tickets moved). */
+function useSpecOwner(spec: Task, key: string, on: boolean) {
+  const [v, setV] = useState<IssueDelivery | null | undefined>(undefined);
+  useEffect(() => {
+    if (!on) return;
+    let live = true;
+    api.issueDelivery(spec.id).then((x) => live && setV(x)).catch(() => live && setV(null));
+    return () => {
+      live = false;
+    };
+  }, [spec.id, key, on]);
+  return v;
+}
+
 /** A spec's Delivery on its own page: where it stands, its buttons, a segment per ticket, then every ticket with its
  *  verdicts, its state and who has it, and the workflows warning. Pause, Resume, Reopen and Start delivery show on an
- *  open spec on GitHub, as the server allows them. */
+ *  open spec on GitHub, as the server allows them. A spec someone else owns shows "Delivered by @x" and its progress
+ *  on GitHub instead, with no Start (their Loft delivers it); one with no Owner says it's open to the team. */
 export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task; openTicket: (id: string) => void; reload: () => void }) {
-  const d = deliveryOf(spec, c.deliveries), stage = stageOf(spec, d), p = progressOf(spec, d, c.tasks), url = prUrl(spec, d);
-  const own = ticketsOf(spec, d, c.tasks); // d.tickets' order when it has them, else the spec's sub-issues
+  const d = deliveryOf(spec, c.deliveries), stage = stageOf(spec, d), url = prUrl(spec, d);
   const controls = isDeliverableSpec(spec);
+  const children = c.tasks.filter((x) => x.parent_id === spec.id).map((x) => `${x.id}:${x.state}:${x.labels.join(",")}`).join(" ");
+  const info = useSpecOwner(spec, `${spec.owner}|${spec.updated_at}|${d?.state}|${children}`, controls);
+  const owner = controls ? specOwner(info) : null;
+  const other = owner?.kind === "other" ? owner : null;
+  const gh = other && info?.github_tickets ? githubProgress(other.login, info.github_tickets) : null;
+  // Someone else's spec counts GitHub's tickets, never this Loft's record of it.
+  const p = gh ? { done: gh.done, total: gh.total } : other ? null : progressOf(spec, d, c.tasks);
+  const own: BoardTicket[] = gh
+    ? gh.rows.map((t) => {
+        const task = c.tasks.find((x) => !!spec.github && x.github?.repo === spec.github.repo && x.github.number === t.number);
+        return { key: `${t.number}`, number: t.number, title: t.title, state: t.state === "closed" ? "closed" : t.state === "in_progress" ? "started" : "open", taskId: task?.id ?? null, verdicts: {}, current: t.state === "in_progress", agentId: null };
+      })
+    : other ? [] : ticketsOf(spec, d, c.tasks); // d.tickets' order when it has them, else the spec's sub-issues
   const a = useDeliveryActions(spec, reload);
   const starting = useAction();
   const [warn, setWarn] = useState(false);
@@ -124,29 +153,40 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
   const line = deliveryStateLine(d);
   // A running Delivery's rows say what each ticket waits on: no reason line.
   const reason = line && line.tone !== "ci" && line.tone !== "running" && stage === "delivery" ? deliveryHeader(line).reason : "";
-  const segments: Segment[] = d?.tickets.length ? barSegments(d) : p ? Array.from({ length: p.total }, (_, i) => (i < p.done ? "done" : "todo")) : [];
+  const segments: Segment[] = gh ? gh.segments : other ? [] : d?.tickets.length ? barSegments(d) : p ? Array.from({ length: p.total }, (_, i) => (i < p.done ? "done" : "todo")) : [];
   // Paused or stalled, the tickets in play don't move.
   const still = ["paused", "stalled"].includes(d?.state_line?.tone ?? d?.state ?? "");
   const who = new Map(ticketRows(d).map((r) => [r.ticket.number, r.who]));
-  const rows = own.map((x, i) => ({ x, who: d?.tickets[i] ? who.get(d.tickets[i].number) ?? null : null }));
+  const rows = own.map((x, i) => ({ x, who: !gh && d?.tickets[i] ? who.get(d.tickets[i].number) ?? null : null, l: gh?.rows[i] }));
   return (
     <section className="panel @container grid min-w-0 gap-3.5 p-4" aria-label="Delivery">
       <div className="flex items-start gap-2">
         <div className="flex min-h-[30px] min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1.5">
           <div className="eyebrow">Delivery</div>
-          <span className={cx("inline-flex items-center gap-1.5 rounded-full py-0.5 pr-2.5 pl-2 text-[12px] font-medium whitespace-nowrap", BADGE[badge.tone])} data-delivery-badge={badge.tone}>
-            <span className={cx("size-[7px] rounded-full", DOT[badge.tone], badge.live && "motion-safe:animate-[pulse-soft_1.8s_ease-in-out_infinite]")} />
-            {badge.text}
-          </span>
+          {other ? (
+            <span className="inline-flex min-w-0 items-center gap-1.5 text-[12.5px] whitespace-nowrap text-fg-2" data-spec-owner="other">
+              Delivered by
+              <GithubUser login={other.login} size={18} bare title={`Owner: ${other.login}`} fallback={<></>} />
+              <span className="truncate font-mono text-fg">@{other.login}</span>
+            </span>
+          ) : (
+            <span className={cx("inline-flex items-center gap-1.5 rounded-full py-0.5 pr-2.5 pl-2 text-[12px] font-medium whitespace-nowrap", BADGE[badge.tone])} data-delivery-badge={badge.tone}>
+              <span className={cx("size-[7px] rounded-full", DOT[badge.tone], badge.live && "motion-safe:animate-[pulse-soft_1.8s_ease-in-out_infinite]")} />
+              {badge.text}
+            </span>
+          )}
           {url && <a href={url} target="_blank" rel="noreferrer" className="chip gap-1 text-[11px] whitespace-nowrap hover:text-fg"><GitPullRequest className="size-3" /> Spec PR #{d!.pr} <ExternalLink className="size-3" /></a>}
         </div>
-        {controls && (d?.started ? <DeliveryButtons d={d} a={a} /> : (
+        {controls && (d?.started ? <DeliveryButtons d={d} a={a} /> : other ? null : info === undefined ? <div className="skeleton h-[30px] w-[120px] shrink-0 rounded-full" aria-label="Reading who delivers this spec" /> : (
           <ActionButton icon={<Play className="size-3.5" />} pending={starting.busy} pendingLabel={startDeliveryLabel(true)} disabled={!!hold} title={hold?.title} onClick={d?.waits_on?.length ? () => setWarn(true) : start}>
             {startDeliveryLabel(false)}
           </ActionButton>
         ))}
       </div>
-      {stage === "planned" && !hold && <div className="-mt-1.5 text-[12.5px] text-fg-3">Not started: no ticket has been handed to an agent yet.</div>}
+      {other && <div className="-mt-1.5 text-[12.5px] text-fg-3" data-spec-owner-line>@{other.login}'s Loft delivers this spec: its progress is read from GitHub.</div>}
+      {other && info?.github_error && <div className="text-[12.5px] text-warn">{info.github_error}. Its progress shows once GitHub answers.</div>}
+      {stage === "planned" && !hold && !other && owner?.kind === "open" && <div className="-mt-1.5 text-[12.5px] text-fg-3" data-spec-owner-line>Open to the team: it has no Owner on GitHub. Start delivery makes you its Owner.</div>}
+      {stage === "planned" && !hold && !other && owner?.kind !== "open" && <div className="-mt-1.5 text-[12.5px] text-fg-3">Not started: no ticket has been handed to an agent yet.</div>}
       {controls && hold && (
         <Link to={`/agents/${hold.agent_id}`} title={hold.title} className="-mt-1.5 text-[12.5px] text-accent hover:underline" data-ui-grill-hold>
           {hold.label}
@@ -175,8 +215,8 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
       )}
       {rows.length > 0 && (
         <ol className="ml-2 grid border-l border-line pl-4">
-          {rows.map(({ x, who }) => {
-            const l = ticketState(x);
+          {rows.map(({ x, who, l: onGithub }) => {
+            const l = onGithub ?? ticketState(x);
             const verdicts = Object.entries(x.verdicts);
             return (
               <li key={x.key} className="relative -ml-[25px] grid grid-cols-[16px_46px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 rounded-md px-1.5 py-1 text-[12.5px] hover:bg-white/[0.04] @min-[521px]:grid-cols-[16px_46px_minmax(0,1fr)_auto_auto_150px]">

@@ -4987,9 +4987,11 @@ fn waits_on(state: &AppState, d: &Delivery) -> Vec<Value> {
 
 /// `GET /api/issues/{id}/delivery`: the Delivery of a standalone ticket's or a spec's Loft issue, for its
 /// page: whether it started, who has it and its PR, and a spec's tickets. `null` when it has none, or for a Loft
-/// issue whose project can't hold one, `started: false` with `cannot_start` saying why.
+/// issue whose project can't hold one, `started: false` with `cannot_start` saying why. An open spec on GitHub
+/// also says who delivers it ([`spec_owner`]), with or without a Delivery here.
 pub async fn issue_delivery(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
     let t = state.db.get_task(&id)?.ok_or_else(not_found)?;
+    let owner = spec_owner(&state, &t).await;
     let Some(d) = delivery_of_task(&state, &t) else {
         // A Loft issue whose project can't hold its Delivery says why up front, so the card offers no Start.
         if t.github.is_none()
@@ -4998,9 +5000,56 @@ pub async fn issue_delivery(State(state): State<AppState>, Path(id): Path<String
         {
             return Ok(Json(json!({ "state": "planned", "started": false, "agent_id": null, "agent_name": null, "pr": null, "cannot_start": format!("Start delivery can't run here: {why}.") })));
         }
-        return Ok(Json(Value::Null));
+        let Some(owner) = owner else { return Ok(Json(Value::Null)) };
+        let mut v = json!({ "state": "planned", "started": false, "under_way": false, "agent_id": null, "agent_name": null, "pr": null, "spec": true });
+        set_fields(&mut v, owner);
+        return Ok(Json(v));
     };
-    Ok(Json(delivery_json(&state, &d)))
+    let mut v = delivery_json(&state, &d);
+    if let Some(owner) = owner {
+        set_fields(&mut v, owner);
+    }
+    Ok(Json(v))
+}
+
+/// `v` with `more`'s fields set on it.
+fn set_fields(v: &mut Value, more: Value) {
+    if let (Some(v), Value::Object(more)) = (v.as_object_mut(), more) {
+        v.extend(more);
+    }
+}
+
+/// Who delivers open spec `t` on GitHub, for its page (ADR 0008): `owner`, its Owner as mirrored (null when it has
+/// none: open to the team), and `owner_is_you`, whether that's Loft's user. Outside the Owner's Loft, its tickets as
+/// GitHub has them now, `github_tickets` (each `closed`, `in_progress` when labelled `in-progress`, or `open`), or
+/// `github_error` when they couldn't be read. None for any other issue, or while Loft's user isn't known.
+async fn spec_owner(state: &AppState, t: &crate::db::Task) -> Option<Value> {
+    let g = t.github.as_ref()?;
+    if g.state != "open" || !t.labels.iter().any(|l| l.eq_ignore_ascii_case("spec")) {
+        return None;
+    }
+    let me = crate::planning::login(state).await.ok()?;
+    let owner = t.owner.trim();
+    let mine = owner.eq_ignore_ascii_case(&me);
+    let mut v = json!({ "owner": (!owner.is_empty()).then_some(owner), "owner_is_you": mine });
+    if owner.is_empty() || mine {
+        return Some(v);
+    }
+    match crate::github::get(state, &format!("/repos/{}/issues/{}/sub_issues?per_page=100", g.repo, g.number)).await {
+        Ok(subs) => {
+            let labelled = |x: &Value| x["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("in-progress")));
+            let tickets: Vec<Value> = subs
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|x| x.get("pull_request").is_none() && x["number"].is_i64())
+                .map(|x| json!({ "number": x["number"], "title": x["title"], "state": if x["state"] != "open" { "closed" } else if labelled(x) { "in_progress" } else { "open" } }))
+                .collect();
+            v["github_tickets"] = json!(tickets);
+        }
+        Err(e) => v["github_error"] = json!(format!("Couldn't read spec #{}'s tickets on {}: {e}", g.number, g.repo)),
+    }
+    Some(v)
 }
 
 /// `GET /api/deliveries/summary`: every Delivery in one read, a spec's or a standalone ticket's (`standalone`), for

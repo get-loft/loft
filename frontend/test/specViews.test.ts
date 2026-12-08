@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { arrange, badgeText, elsewhereNote, panelBadge, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
-import type { Task } from "../src/lib/api.ts";
+import { arrange, badgeText, elsewhereNote, githubProgress, panelBadge, specOwner, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
+import type { GithubTicket, Task } from "../src/lib/api.ts";
 import { specProgress } from "../src/lib/issueOrder.ts";
 
 const spec = (o: Partial<Task> & { gh?: [string, number] }): Task =>
@@ -247,4 +247,24 @@ test("a ticket built elsewhere says why under its row, and carries its reason fr
   const s = spec({ gh: ["o/r", 9] });
   const d = del({ tickets: [{ number: 5, title: "b", state: "elsewhere", skipped: "is labelled in-progress" }] });
   assert.equal(ticketsOf(s, d, [s])[0].skipped, "is labelled in-progress");
+});
+
+test("who delivers a spec: you as before, nobody (open, Start makes you its Owner), or someone else, whose Loft delivers it", () => {
+  assert.deepEqual(specOwner({ owner: "octo-me", owner_is_you: true }), { kind: "yours" });
+  assert.deepEqual(specOwner({ owner: null, owner_is_you: false }), { kind: "open" });
+  assert.deepEqual(specOwner({ owner: "octo-mate", owner_is_you: false }), { kind: "other", login: "octo-mate" });
+  // Not known yet (not read, or an older server): the panel stays as it was.
+  assert.equal(specOwner(undefined), null);
+  assert.equal(specOwner(null), null);
+  assert.equal(specOwner({}), null);
+});
+
+test("a spec someone else owns counts its tickets on GitHub: closed is done, in-progress is in progress with its Owner", () => {
+  // 14 tickets, 3 closed on GitHub and #44 being built in the Owner's Loft.
+  const tickets: GithubTicket[] = Array.from({ length: 14 }, (_, i) => ({ number: 41 + i, title: `Ticket ${41 + i}`, state: i < 3 ? "closed" : i === 3 ? "in_progress" : "open" }));
+  const g = githubProgress("octo-mate", tickets);
+  assert.deepEqual([g.done, g.total], [3, 14]);
+  assert.deepEqual(g.segments.slice(0, 5), ["done", "done", "done", "active", "todo"]);
+  assert.deepEqual(g.rows.slice(2, 5).map((r) => [r.number, r.text, r.tone]), [[43, "done", "good"], [44, "in progress with @octo-mate", "accent"], [45, "open", "muted"]]);
+  assert.deepEqual(githubProgress("octo-mate", []), { done: 0, total: 0, segments: [], rows: [] });
 });
