@@ -2305,23 +2305,87 @@ fn number_of(number: &Value) -> Option<TicketNumber> {
     Some(TicketNumber::Loft(s.to_string()))
 }
 
-/// The repo, number and Delivery of the ticket a Delivery tool names, with the repo's publish lock held.
+/// The projects `me` works in, main first: where its Delivery tools look for a ticket, the same projects
+/// `agents_with_role` wakes it for (#1073).
+fn my_projects(me: &crate::db::Agent) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for p in std::iter::once(&me.project).chain(&me.projects).map(|p| p.trim()) {
+        if !p.is_empty() && !out.iter().any(|o| o == p) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
+
+/// The GitHub repos of `me`'s projects, main first; none without a token.
+async fn github_homes(state: &AppState, me: &crate::db::Agent) -> Vec<String> {
+    if crate::github::token(state).is_none() {
+        return vec![];
+    }
+    let mut out: Vec<String> = vec![];
+    for p in my_projects(me) {
+        if let Ok(slug) = crate::repos::github_repo(state, &p).await
+            && !out.contains(&slug)
+        {
+            out.push(slug);
+        }
+    }
+    out
+}
+
+/// Whether `me` builds or reviews a ticket of `d`, or is its Dev.
+fn is_on(d: &Delivery, me: &crate::db::Agent) -> bool {
+    d.dev == me.id || d.tickets.iter().any(|t| builder_id(d, t) == me.id || t.reviewers.values().any(|r| *r == me.id))
+}
+
+/// Of the Deliveries `name` points at in `me`'s projects, the one to use: the only one, else the only one `me` is
+/// on. Err names them when that doesn't settle it.
+fn one_of(found: Vec<Delivery>, me: &crate::db::Agent, name: &str) -> Result<Option<Delivery>, String> {
+    if found.len() < 2 {
+        return Ok(found.into_iter().next());
+    }
+    let mut mine = found.iter().filter(|d| is_on(d, me));
+    if let (Some(d), None) = (mine.next(), mine.next()) {
+        return Ok(Some(d.clone()));
+    }
+    let all = found.iter().map(|d| format!("{} in project {}", subject(d), d.project.trim())).collect::<Vec<_>>().join(", ");
+    Err(format!("{name} names a Delivery in more than one of your projects ({all}), and Loft can't tell which one you mean. Ask the Lead or the user which one, then call again from an agent with only that project."))
+}
+
+/// The repo, number and Delivery of the ticket a Delivery tool names, with the repo's publish lock held. Looked
+/// up in every project `me` works in.
 async fn ticket_of(state: &AppState, me: &crate::db::Agent, args: &Value, tool: &str) -> Result<(String, i64, Delivery, tokio::sync::OwnedMutexGuard<()>), String> {
     let n = match number_of(&args["number"]).ok_or("number is required: the ticket's GitHub issue number (85), or a Loft issue id in a plan kept in Loft")? {
         TicketNumber::GitHub(n) => n,
         TicketNumber::Loft(id) => {
             // A plan kept in Loft names its tickets by their Loft issue ids.
-            let slug = local_repo(&me.project);
-            let held = state.publish_locks.of(&slug).lock_owned().await;
-            let d = state.db.deliveries(&slug, false).map_err(|e| e.to_string())?.into_iter().find(|d| d.tickets.iter().any(|t| t.id == id));
-            let d = d.ok_or_else(|| format!("Loft issue {id} isn't a ticket of a Delivery in project {} (read as a Loft issue id: a GitHub issue number is only digits): only tickets started with Start delivery go through {tool}. {}", me.project.trim(), in_progress(state, &slug)))?;
+            let has = |d: &Delivery| d.tickets.iter().any(|t| t.id == id);
+            let found = my_projects(me).iter().flat_map(|p| state.db.deliveries(&local_repo(p), false).unwrap_or_default()).filter(has).collect();
+            let Some(d) = one_of(found, me, &format!("Loft issue {id}"))? else {
+                let projects = my_projects(me).join(", ");
+                let now = my_projects(me).iter().map(|p| in_progress(state, &local_repo(p))).collect::<Vec<_>>().join(" ");
+                return Err(format!("Loft issue {id} isn't a ticket of a Delivery in project {projects} (read as a Loft issue id: a GitHub issue number is only digits): only tickets started with Start delivery go through {tool}. {now}"));
+            };
+            let held = state.publish_locks.of(&d.repo).lock_owned().await;
+            // Read again with the lock held.
+            let d = state.db.deliveries(&d.repo, false).map_err(|e| e.to_string())?.into_iter().find(has).ok_or("The Delivery changed meanwhile: call again.")?;
             let n = d.tickets.iter().find(|t| t.id == id).map(|t| t.number).expect("just found");
-            return Ok((slug, n, d, held));
+            return Ok((d.repo.clone(), n, d, held));
         }
     };
-    let slug = crate::planning::github_home(state, me).await.map_err(|why| format!("{tool} works on tickets on GitHub, and {why}."))?;
+    let homes = github_homes(state, me).await;
+    let found = homes.iter().filter_map(|slug| of_ticket(state, slug, n)).collect();
+    let Some(d) = one_of(found, me, &format!("#{n}"))? else {
+        if homes.is_empty() {
+            let why = crate::planning::github_home(state, me).await.err().unwrap_or_else(|| "none of your projects is on GitHub".into());
+            return Err(format!("{tool} works on tickets on GitHub, and {why}."));
+        }
+        let now = homes.iter().map(|slug| in_progress(state, slug)).collect::<Vec<_>>().join(" ");
+        return Err(format!("#{n} on {} isn't a ticket of a Delivery (read as a GitHub issue number): only tickets started with Start delivery go through {tool}. {now}", homes.join(" or ")));
+    };
+    let slug = d.repo;
     let held = state.publish_locks.of(&slug).lock_owned().await;
-    let d = of_ticket(state, &slug, n).ok_or_else(|| format!("#{n} on {slug} isn't a ticket of a Delivery (read as a GitHub issue number): only tickets started with Start delivery go through {tool}. {}", in_progress(state, &slug)))?;
+    let d = of_ticket(state, &slug, n).ok_or("The Delivery changed meanwhile: call again.")?;
     Ok((slug, n, d, held))
 }
 
@@ -5431,17 +5495,28 @@ async fn final_of(state: &AppState, me: &crate::db::Agent, args: &Value) -> Resu
     let n = match number_of(&args["number"]).ok_or("number is required")? {
         TicketNumber::GitHub(n) => n,
         TicketNumber::Loft(id) => {
-            let slug = local_repo(&me.project);
+            let name = format!("Loft issue {id}");
+            let repos: Vec<String> = my_projects(me).iter().map(|p| local_repo(p)).collect();
+            let found = repos.iter().flat_map(|r| state.db.deliveries(r, false).unwrap_or_default()).filter(|d| d.spec_id == id).collect();
+            let slug = one_of(found, me, &name)?.map_or_else(|| local_repo(&me.project), |d| d.repo);
             let held = state.publish_locks.of(&slug).lock_owned().await;
             let d = state.db.deliveries(&slug, false).map_err(|e| e.to_string())?.into_iter().find(|d| d.spec_id == id);
-            return Ok((slug, format!("Loft issue {id}"), d, held));
+            return Ok((slug, name, d, held));
         }
     };
-    let slug = crate::planning::github_home(state, me).await?;
+    let of = |slug: &str| {
+        state.db.deliveries(slug, false).unwrap_or_default().into_iter().find(|d| d.pr == Some(n) || d.spec == n)
+            .filter(|d| d.tickets.iter().all(|t| t.number != n) || d.pr == Some(n) || (d.standalone && ["final_review", "final_fixes"].contains(&d.step_state())))
+    };
+    let homes = github_homes(state, me).await;
+    let found = homes.iter().filter_map(|slug| of(slug)).collect();
+    let slug = match one_of(found, me, &format!("#{n}"))? {
+        Some(d) => d.repo,
+        None if homes.is_empty() => return Err(crate::planning::github_home(state, me).await.err().unwrap_or_else(|| "none of your projects is on GitHub".into())),
+        None => homes[0].clone(),
+    };
     let held = state.publish_locks.of(&slug).lock_owned().await;
-    let d = state.db.deliveries(&slug, false).map_err(|e| e.to_string())?.into_iter().find(|d| d.pr == Some(n) || d.spec == n)
-        .filter(|d| d.tickets.iter().all(|t| t.number != n) || d.pr == Some(n) || (d.standalone && ["final_review", "final_fixes"].contains(&d.step_state())));
-    Ok((slug, format!("#{n}"), d, held))
+    Ok((slug.clone(), format!("#{n}"), of(&slug), held))
 }
 
 /// `submit_ticket` for fixes asked for in the final Code Review: wakes the Code reviewer to look again. Fixes for

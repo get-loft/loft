@@ -6242,6 +6242,60 @@ pub(crate) mod tests {
         assert_eq!((woken(&st, cr).len(), fake.seen("/graphql").len()), (1, 0));
     }
 
+    /// `a` moved to main project `main`, with `projects` as its other projects.
+    fn moved(st: &AppState, a: &Agent, main: &str, projects: &[&str]) -> Agent {
+        st.db.update_agent(&a.id, |a| (a.project, a.projects) = (main.into(), projects.iter().map(|p| p.to_string()).collect())).unwrap();
+        st.db.get_agent(&a.id).unwrap().unwrap()
+    }
+
+    /// #1073: a team whose main project is another one, with the Delivery's project in its `projects`, submits,
+    /// reviews and final-reviews its tickets; an agent without the project is still refused.
+    #[tokio::test]
+    async fn a_team_with_the_project_only_in_its_projects_runs_the_delivery() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/side";
+        let (dev, team) = building_both(&st, &fake, "side", &["qa", "code_reviewer"]).await;
+        planner_on(&st, "home", Some("git@github.com:octo/home.git"));
+        let dev = moved(&st, &dev, "home", &["side"]);
+        let (qa, cr) = (moved(&st, &team[0], "home", &["side"]), moved(&st, &team[1], "home", &["side"]));
+
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(woken(&st, &qa).last().unwrap().contains("#41"), "{:?}", woken(&st, &qa));
+        let stranger = busy(&st, "Stranger", "home", "qa");
+        let err = tool(&st, &stranger, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "x" })).await.unwrap_err();
+        assert!(err.starts_with("#41 on octo/home isn't a ticket of a Delivery"), "{err}");
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        tool(&st, &qa, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().state, "final_review");
+
+        let out = tool(&st, &cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "store.rs:12 drops the error." })).await.unwrap();
+        assert!(out.ends_with("The Dev is fixing them (round 1 of 3); the spec PR stays a draft."), "{out}");
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 500, "commits": ["feed1234"] })).await.unwrap();
+        assert_eq!(out, "Submitted the fixes for spec PR #500: code_reviewer agent (Code reviewer) is looking again.");
+    }
+
+    /// #1073: the same ticket number in two of an agent's projects is the one the agent is on, and refused naming
+    /// both while it's on neither.
+    #[tokio::test]
+    async fn the_same_ticket_number_in_two_projects_is_the_one_the_agent_is_on() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (dev_a, _) = building(&st, &fake, "twin-a", &[]).await;
+        building(&st, &fake, "twin-b", &[]).await;
+        planner_on(&st, "home", Some("git@github.com:octo/home.git"));
+        let qa = moved(&st, &busy(&st, "Twin QA", "home", "qa"), "home", &["twin-a", "twin-b"]);
+
+        let err = tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "x" })).await.unwrap_err();
+        assert!(err.starts_with("#41 names a Delivery in more than one of your projects (spec #40 in project twin-a, spec #40 in project twin-b)"), "{err}");
+
+        tool(&st, &dev_a, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        let state_of = |slug: &str| st.db.get_delivery(slug, 40).unwrap().unwrap().ticket(41).unwrap().state.clone();
+        assert_eq!((state_of("octo/twin-a"), state_of("octo/twin-b")), ("closed".to_string(), "started".to_string()));
+    }
+
     #[tokio::test]
     async fn blocking_findings_go_to_the_dev_and_a_pass_marks_the_pr_ready_and_tells_the_user() {
         let st = state();
