@@ -672,14 +672,14 @@ pub async fn updater(state: AppState, root: PathBuf) {
         // A voice rebuild builds, waits for agents and restarts on its own: not the loop's to touch.
         let owned = voice_owns(&state);
         if voice_busy(&state) {
-            tokio::time::sleep(IDLE_POLL).await;
+            nap(IDLE_POLL).await;
             continue;
         }
         if !state.settings.get().auto_update {
             if !owned {
                 set(&state, |s| *s = UpdateStatus::default());
             }
-            tokio::time::sleep(OFF_POLL).await;
+            nap(OFF_POLL).await;
             continue;
         }
         let head = match &built {
@@ -689,7 +689,7 @@ pub async fn updater(state: AppState, root: PathBuf) {
                     s.phase = Phase::Error;
                     s.error = Some(e.clone());
                 });
-                tokio::time::sleep(CHECK_EVERY).await;
+                nap(CHECK_EVERY).await;
                 continue;
             }
         };
@@ -700,7 +700,7 @@ pub async fn updater(state: AppState, root: PathBuf) {
             if should_restart(n, std::time::Instant::now(), retry_at) {
                 attempt_restart(&state, &mut retry_at, &mut backoff, restart).await;
             }
-            tokio::time::sleep(IDLE_POLL).await;
+            nap(IDLE_POLL).await;
             continue;
         }
         let from = state.settings.get().update_from;
@@ -737,7 +737,7 @@ pub async fn updater(state: AppState, root: PathBuf) {
     }
 }
 
-/// Wakes the loop out of its wait between checks: Update from changed, so the status says so now, not in a minute.
+/// Wakes the loop out of any of its waits: Update from changed, so the status says so now, not in a minute.
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 pub fn wake() {
@@ -1845,10 +1845,14 @@ mod tests {
         let err = put(serde_json::json!({ "update_from": "nope" })).await.unwrap_err();
         assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "There's no branch nope on origin."));
         assert_eq!(st.settings.get().update_from, "");
+        // No wake is pending before the save: one left by another test is used up here, so it can't pass the check below.
+        let wait = |ms| tokio::time::timeout(Duration::from_millis(ms), super::nap(Duration::from_secs(60)));
+        let _ = wait(0).await;
+        assert!(wait(100).await.is_err(), "no wake pending");
         let Json(v) = put(serde_json::json!({ "update_from": " develop " })).await.ok().unwrap();
         assert_eq!(v["settings"]["update_from"], "develop");
-        // The update loop's wait between checks ends at once, so the status follows the save.
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), super::nap(std::time::Duration::from_secs(60))).await.is_ok(), "woken");
+        // The update loop's wait ends at once, so the status follows the save.
+        assert!(wait(1000).await.is_ok(), "woken");
         assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]), "main", "the updater switches, not the save");
     }
 
