@@ -27,7 +27,7 @@ export function UpdateFrom(p: { value: string; saved: string; onChange: (v: stri
 export function UpdateFromView({ value, saved, status, onChange }: { value: string; saved: string; status: UpdateStatus | null; onChange: (v: string) => void }) {
   const following = saved || status?.branch || "";
   const view = status && updateView(status);
-  const stays = staysOn(value, status?.branch);
+  const stays = staysOn(value, status);
   return (
     <div className="space-y-2">
       <SettingsField label="Update from" hint="The branch of origin Loft follows. Pick one or type its name." help="Switching fetches the branch, checks it out, rebuilds Loft and restarts once no agent runs. Refused while Loft's checkout has changes or commits that aren't on origin.">
@@ -59,7 +59,8 @@ export function UpdateFromView({ value, saved, status, onChange }: { value: stri
         </div>
       )}
       {status?.phase === "available" && (
-        <div data-update-to className="flex flex-wrap items-baseline gap-x-2 text-[12.5px]">
+        // The subject, then the button, which goes under it when the row wraps.
+        <div data-update-to className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[12.5px]">
           {status.subject && <span className="min-w-0 text-fg-2 [overflow-wrap:anywhere]">{status.subject}</span>}
           <UpdateToButton s={status} />
         </div>

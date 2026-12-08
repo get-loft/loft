@@ -9,6 +9,7 @@ import { usePoll } from "../hooks/usePoll";
 import { useAction } from "../lib/useAction";
 import { ActionButton } from "./ActionButton";
 import { ErrorLine } from "./Callout";
+import { toast } from "./FloatingBar";
 import { RunTimer } from "./RunTimer";
 
 /** Navbar light for auto-update (LOFT_AUTO_UPDATE); hidden when it's off. */
@@ -32,6 +33,10 @@ export function UpdateStatus({ live }: { live: boolean }) {
       if (e.type === "update") setS(e.status);
     }, []),
   );
+  // In the bar an error is a toast: a sentence there would run over the meters and the clock.
+  useEffect(() => {
+    if (ask.error) toast(`Couldn't restart: ${ask.error}`);
+  }, [ask.error]);
   if (!s) return null;
 
   // Hidden when disabled, and for anything unexpected (e.g. an older backend without /api/update).
@@ -57,45 +62,64 @@ export function UpdateStatus({ live }: { live: boolean }) {
     setSent(true);
   });
   const working = ask.busy || (sent && !s.why?.startsWith("restart failed"));
+  // A grid, so only the first column gives way when the bar is tight (down to the dot): the button is always whole,
+  // and never runs over the meter beside it.
   return (
-    <span className="flex min-w-0 items-center gap-1.5 whitespace-nowrap font-mono text-[11px] text-fg-3" title={`${title} Loft ${runningOn(s)}.`}>
-      <span className={cx("size-1.5 shrink-0 rounded-full", dot)} />
-      {/* The branch gives way first when the bar is tight, then the label, cut with an ellipsis; the tooltip has both
-          in full. They share one wrapping box: a branch that doesn't fit wraps whole onto a line the box hides, rather
-          than shrinking to "·…", and only then is the label, alone on its line, cut. */}
-      <span className="flex h-[1lh] min-w-0 flex-wrap gap-x-1.5 overflow-hidden">
-        <span data-update-label className="min-w-0 truncate">{label}</span>
-        {s.branch && <span data-branch className="max-w-[22ch] truncate text-fg-2">· {s.branch}</span>}
+    <span className="grid grid-flow-col grid-cols-[minmax(0.375rem,max-content)] items-center gap-x-1.5 whitespace-nowrap font-mono text-[11px] text-fg-3" title={`${title} Loft ${runningOn(s)}.`}>
+      {/* The branch gives way first, then the label; the tooltip has both. Each shows whole or not at all: in this
+          wrapping box one that doesn't fit wraps onto a line the box hides. The dot keeps line one, at its right end
+          when the label is gone, so it stays beside the button. */}
+      <span className="flex h-[1lh] flex-wrap justify-end gap-x-1.5 overflow-hidden">
+        <span className="flex h-[1lh] items-center" aria-hidden="true">
+          <span className={cx("size-1.5 rounded-full", dot)} />
+        </span>
+        <span data-update-label>{label}</span>
+        {s.branch && <span data-branch className="text-fg-2">· {s.branch}</span>}
       </span>
-      {s.phase === "available" && <UpdateToButton s={s} />}
+      {s.phase === "available" && <UpdateToButton s={s} bar />}
       {s.phase === "restart" && (
         <ActionButton type="button" variant="link" pending={working} pendingLabel="Restarting…" disabled={restartDisabled(s, working)} onClick={restart}>
           Restart
         </ActionButton>
       )}
-      <ErrorLine error={ask.error && `Couldn't restart: ${ask.error}`} className="text-[11px]" />
     </span>
   );
 }
 
 /** "Update to <sha>": an update from a branch other than the default one waits for this click, and installs the commit it
- * names. Busy until the status moves on; if the branch moved since, it says so and the status offers the new commit. */
-export function UpdateToButton({ s }: { s: Status }) {
+ * names. Busy until the status moves on; if the branch moved since, it says so and the status offers the new commit.
+ * In the top `bar` it's a link and its error a toast; in Settings a secondary button with its error under it. */
+export function UpdateToButton({ s, bar = false }: { s: Status; bar?: boolean }) {
   const ask = useAction();
   const [sent, setSent] = useState<string | null>(null);
   const sha = s.latest ?? "";
   // The server installs only the exact commit it offers: the full sha, never a 7-character prefix.
-  const full = s.latest_sha ?? sha;
+  const full = s.latest_sha ?? "";
   const update = () => ask.run(async () => {
     await api.installUpdate(full);
     setSent(full);
   });
+  // The server's refusals are whole sentences ("Not installed: develop moved on. …").
+  useEffect(() => {
+    if (bar && ask.error) toast(ask.error);
+  }, [bar, ask.error]);
+  const title = s.subject ? `${full}\n${s.subject}` : full;
+  // Without the full sha (an older server) a click could only be refused.
+  if (!full) return null;
   return (
     <>
-      <ActionButton type="button" variant="link" title={full} pending={ask.busy || sent === full} pendingLabel="Updating…" onClick={update}>
-        Update to {sha}
+      <ActionButton
+        type="button"
+        variant={bar ? "link" : "secondary"}
+        className={bar ? undefined : "hit-44 shrink-0 text-[12px]"}
+        title={title}
+        pending={ask.busy || sent === full}
+        pendingLabel="Updating…"
+        onClick={update}
+      >
+        Update to <span className="font-mono">{sha}</span>
       </ActionButton>
-      <ErrorLine error={ask.error && `Couldn't update: ${ask.error}`} className="text-[11px]" />
+      {!bar && <ErrorLine error={ask.error} className="basis-full text-[12px]" />}
     </>
   );
 }
