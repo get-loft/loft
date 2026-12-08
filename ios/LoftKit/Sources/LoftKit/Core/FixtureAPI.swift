@@ -312,7 +312,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                                            reason: "A command outside Backend Agent's runs (PID 4100) asks to stop 1 process.", rule: "", status: "pending", createdAt: ago(1)))
         }
         if args.contains("-fixture-long-commands") {
-            // A kill and a checkout change whose commands run past four lines: both show whole (#629).
+            // A Bash, a kill and a checkout change whose commands run past four lines: all show whole (#629).
+            perms.append(PermissionRequest(id: "b1", agentId: "be", source: "prompt", toolName: "Bash",
+                                           input: ["command": .string("cd ~/dev/loft && " + String(repeating: "x", count: 300) + " && rm -rf ~/dev/loft/backend/target")],
+                                           reason: nil, rule: "Bash(cd *)", status: "pending", createdAt: ago(3)))
             perms.append(PermissionRequest(id: "k3", agentId: "be", source: "prompt", toolName: "Kill",
                                            input: ["command": "for p in $(pgrep -f 'cargo test --bin loft'); do echo stopping $p; kill -TERM $p; done; sleep 2; pkill -KILL -f 'target/debug/deps/loft-' && echo done; rm -rf /tmp/loft-test-*",
                                                    "processes": "4242 (Reviewer's: cargo test --bin loft), 4250 (not an agent's: target/debug/deps/loft-3f2a)"],

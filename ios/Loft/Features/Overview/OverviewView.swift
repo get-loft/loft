@@ -463,7 +463,7 @@ struct ApprovalCard: View {
                 }
             }
             if !request.isQuestions {
-                // A probe's, a kill's and a checkout change's command is shown whole: what is approved is what is seen.
+                // A command is shown whole, whatever the tool: what is approved is what is seen.
                 // A kill lists what it stops.
                 VStack(alignment: .leading, spacing: 4) {
                     Text(request.probeCommand ?? request.summary)
