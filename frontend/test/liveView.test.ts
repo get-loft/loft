@@ -91,11 +91,16 @@ test("in a Delivery: the card shows the ticket, its title and step, since that s
     ] as LiveDelivery[],
   });
   const c = cardOf(agent("qa", { running: true, status_text: "Reading the diff", last_run_at: "2026-12-07T09:00:00Z" }), new Map(), work.get("qa"));
-  assert.deepEqual([c.state, c.line, c.since], ["working", "#977 Quiet fold · QA + Security", "2026-12-07T11:30:00Z"], "its first step, not its status line");
-  assert.equal(cardOf(agent("lead", { running: true }), new Map(), work.get("lead")).line, "handing out tickets", "a step with no ticket says what it does");
+  // The step apart from the ticket, so a long title is cut and the step still shows.
+  assert.deepEqual([c.state, c.line, c.step, c.since], ["working", "#977 Quiet fold", "QA + Security", "2026-12-07T11:30:00Z"], "its first step, not its status line");
+  // A step with no ticket says what it does, as a line of its own: it starts with a capital.
+  const lead = cardOf(agent("lead", { running: true }), new Map(), work.get("lead"));
+  assert.deepEqual([lead.line, lead.step], ["Handing out tickets", null]);
+  const final = deliveryWork({ deliveries: [delivery({ steps: [step("rev", { ticket: null, title: null, what: "the final review", step: null })] })] as LiveDelivery[] });
+  assert.equal(final.get("rev")!.line, "The final review");
   // Not in a Delivery: its status line and its run's start, as before.
   const out = cardOf(agent("dev", { running: true, status_text: "Fixing CI" }), new Map(), work.get("dev"));
-  assert.deepEqual([out.line, out.since], ["Fixing CI", "2026-12-07T10:00:00Z"]);
+  assert.deepEqual([out.line, out.step, out.since], ["Fixing CI", null, "2026-12-07T10:00:00Z"]);
   // A Stalled Delivery names an agent that isn't running: it's Idle, with its status line.
   const stalled = cardOf(agent("qa", { status_text: "Done" }), new Map(), work.get("qa"));
   assert.deepEqual([stalled.state, stalled.line], ["idle", "Done"]);
@@ -104,9 +109,10 @@ test("in a Delivery: the card shows the ticket, its title and step, since that s
 test("waiting on a review or CI: Waiting, with the ticket and what it waits on, since the wait", () => {
   const work = deliveryWork({ deliveries: [delivery({ steps: [step("busy")], waiting: [wait("dev", "review"), wait("dev2", "ci", { ticket: 981, title: "Map", since: "2026-12-07T11:50:00Z" }), wait("busy", "review")] })] as LiveDelivery[] });
   const dev = cardOf(agent("dev", { status_text: "Submitted #979" }), new Map(), work.get("dev"));
-  assert.deepEqual([dev.state, dev.label, dev.line, dev.since, dev.dim], ["waiting", "Waiting", "#979 Export agent · Waiting for review", "2026-12-07T11:10:00Z", false]);
+  assert.deepEqual([dev.state, dev.label, dev.line, dev.since, dev.dim], ["waiting", "Waiting", "#979 Export agent", "2026-12-07T11:10:00Z", false]);
+  assert.equal(dev.step, "Waiting for review");
   const ci = cardOf(agent("dev2"), new Map(), work.get("dev2"));
-  assert.deepEqual([ci.line, ci.since], ["#981 Map · Waiting for CI", "2026-12-07T11:50:00Z"]);
+  assert.deepEqual([ci.line, ci.step, ci.since], ["#981 Map", "Waiting for CI", "2026-12-07T11:50:00Z"]);
   // A run on a step comes first: it's Working on that one, not Waiting on the other.
   assert.deepEqual([work.get("busy")!.waits, cardOf(agent("busy", { running: true }), new Map(), work.get("busy")).state], [false, "working"]);
   // A server before `waiting`: nobody waits.

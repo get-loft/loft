@@ -221,14 +221,14 @@ function Hub({ hub, count, now }: { hub: ReturnType<typeof liveTeam>["hub"]; cou
           <StateChip card={c} />
           <Since card={c} now={now} />
         </div>
-        {c.line && <div className="line-clamp-2 text-[12.5px] text-fg-2">{c.line}</div>}
+        {c.line && <div className="line-clamp-2 text-[12.5px] text-fg-2">{c.step ? `${c.line} · ${c.step}` : c.line}</div>}
       </div>
     </Link>
   );
 }
 
-/** An agent's card: sticker, name, state, its Delivery ticket and step or its status line, and since when. It opens its
- *  Needs you item, or the agent's chat. Idle is dimmed. */
+/** An agent's card: sticker, name, state, its Delivery ticket and step (a long title is cut, never the step) or its status
+ *  line, and since when. It opens its Needs you item, or the agent's chat. Idle is dimmed. */
 function Card({ card: c, now }: { card: LiveCard; now: number }) {
   return (
     <Link
@@ -250,7 +250,12 @@ function Card({ card: c, now }: { card: LiveCard; now: number }) {
             <Since card={c} now={now} />
           </span>
         </div>
-        {c.line && <div className="truncate text-[12.5px] text-fg-2">{c.line}</div>}
+        {c.line && (
+          <div className="flex text-[12.5px] text-fg-2">
+            <span className="min-w-0 truncate">{c.line}</span>
+            {c.step && <span className="shrink-0 whitespace-pre"> · {c.step}</span>}
+          </div>
+        )}
       </div>
     </Link>
   );

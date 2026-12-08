@@ -1,6 +1,6 @@
 /** The Live view without React: which team it shows, its hub, and each agent's card (state, text, since, order, link). */
 import type { Agent, PermissionRequest } from "./api";
-import { stepText, type LiveWork } from "./liveWork.ts";
+import type { LiveStep, LiveWork } from "./liveWork.ts";
 import { NEEDS_YOU_LABEL } from "./taskStatus.ts";
 import { groupByTeam, teamOf } from "./team.ts";
 
@@ -19,19 +19,30 @@ export const STATE_LABEL: Record<LiveState, string> = { needs_you: NEEDS_YOU_LAB
 /** Needs you (and Error) first, then Working, Waiting, and Idle last. */
 const RANK: Record<LiveState, number> = { needs_you: 0, error: 0, working: 1, waiting: 2, idle: 3 };
 
-/** What an agent is on in a Delivery, from Live work: the step its run is on ("#977 Quiet fold · Review", since that
- *  run started), or the submitted ticket whose review or CI it waits on (`waits`). */
-export type DeliveryWork = { line: string; since: string | null; waits: boolean };
+/** What an agent is on in a Delivery, from Live work: the step its run is on ("#977 Quiet fold" and "Review", since that
+ *  run started), or the submitted ticket whose review or CI it waits on (`waits`). The step is apart from the ticket so a
+ *  card can cut a long title and still show it; with no ticket, `line` says what it does and there is no step. */
+export type DeliveryWork = { line: string; step: string | null; since: string | null; waits: boolean };
+
+/** A step's line and step. Live work's "what" ("handing out tickets") is written to follow a name on Home; on a card it
+ *  stands alone, so it starts with a capital. */
+function workOf(s: Pick<LiveStep, "ticket" | "title" | "what" | "step">, since: string | null, waits: boolean): DeliveryWork {
+  if (s.ticket === null) {
+    const what = (s.what ?? "").trim();
+    return { line: what.charAt(0).toUpperCase() + what.slice(1), step: null, since, waits };
+  }
+  return { line: s.title ? `#${s.ticket} ${s.title}` : `#${s.ticket}`, step: s.step || null, since, waits };
+}
 
 /** Each agent's Delivery work, by agent id: a step its run is on before a ticket it waits on, the first of each. */
 export function deliveryWork(work: Pick<LiveWork, "deliveries"> | null): Map<string, DeliveryWork> {
   const m = new Map<string, DeliveryWork>();
   for (const d of work?.deliveries ?? []) {
-    for (const s of d.steps) if (!m.has(s.agent_id)) m.set(s.agent_id, { line: stepText(s), since: s.since, waits: false });
+    for (const s of d.steps) if (!m.has(s.agent_id)) m.set(s.agent_id, workOf(s, s.since, false));
   }
   for (const d of work?.deliveries ?? []) {
     for (const w of d.waiting ?? []) {
-      if (!m.has(w.agent_id)) m.set(w.agent_id, { line: stepText({ ...w, what: null, step: w.on === "ci" ? "Waiting for CI" : "Waiting for review" }), since: w.since, waits: true });
+      if (!m.has(w.agent_id)) m.set(w.agent_id, workOf({ ...w, what: null, step: w.on === "ci" ? "Waiting for CI" : "Waiting for review" }, w.since, true));
     }
   }
   return m;
@@ -80,7 +91,7 @@ export function hrefOf(a: LiveAgent, state: LiveState, asks: Map<string, Ask> = 
   return ask ? `/needs-you?item=${encodeURIComponent(`permission:${ask.id}`)}` : "/needs-you";
 }
 
-export type LiveCard = { agent: LiveAgent; state: LiveState; label: string; line: string; since: string | null; dim: boolean; href: string };
+export type LiveCard = { agent: LiveAgent; state: LiveState; label: string; line: string; step: string | null; since: string | null; dim: boolean; href: string };
 
 /** An agent's card. Its second line is its Delivery ticket and step while it works on one or waits on its review or
  *  CI, else its status line. */
@@ -92,6 +103,7 @@ export function cardOf(a: LiveAgent, asks: Map<string, Ask> = new Map(), work?: 
     state,
     label: STATE_LABEL[state],
     line: onDelivery ? work.line : a.status_text.trim(),
+    step: onDelivery ? work.step : null,
     since: sinceOf(a, state, asks, work),
     dim: state === "idle",
     href: hrefOf(a, state, asks),

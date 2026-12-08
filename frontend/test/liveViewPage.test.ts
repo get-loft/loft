@@ -87,6 +87,9 @@ test("one team: the Lead as the hub and a card in each state, in order, Idle dim
     assert.doesNotMatch(cards[1].textContent!, /\d+m/, "when the run failed isn't known");
     assert.match(cards[2].textContent!, /Working.*3m.*#977 Quiet fold · Build/, "its Delivery step, since that step");
     assert.match(cards[3].textContent!, /Waiting.*8m.*#979 Export agent · Waiting for CI/);
+    // The step keeps its place and the title is what gets cut: they are two spans, the title's truncating, the step's not.
+    const [title, stepSpan] = [...cards[2].querySelectorAll("div > span")].slice(-2);
+    assert.deepEqual([title.textContent, title.className, stepSpan.textContent, stepSpan.className], ["#977 Quiet fold", "min-w-0 truncate", " · Build", "shrink-0 whitespace-pre"]);
     assert.match(cards[4].textContent!, /Waiting/);
     assert.doesNotMatch(cards[5].textContent!, /\d+m/, "an Idle card has no since: when its run ended isn't known");
     assert.ok(cards[5].className.includes("opacity-50") && !cards[0].className.includes("opacity-50"), "only Idle is dimmed");
