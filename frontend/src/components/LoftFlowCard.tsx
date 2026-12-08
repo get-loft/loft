@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { X } from "lucide-react";
 import { api } from "../lib/api";
 import { errorText, useAction } from "../lib/useAction";
 import { cx } from "../lib/format";
@@ -18,6 +17,11 @@ import { Dialog } from "./Dialog";
 import { ErrorLine } from "./Callout";
 import { clearToast, toast } from "./FloatingBar";
 import { menuShift } from "../lib/tipPosition";
+import { ArrowLeft, X } from "lucide-react";
+import { chipsByRole, eventWords, nodeStates, type NodeState, type Tone } from "../lib/loftflowLive";
+import { LivePane, roleOfAgent, tookText, useFlowLive } from "./LoftFlowLive";
+import { ElasticPill } from "./ElasticPill";
+import { RunTimer } from "./RunTimer";
 
 /** How many change lines show before Show all. */
 const SHOWN_CHANGES = 5;
@@ -44,6 +48,7 @@ const DOES: Record<string, string> = {
   dev: "Writes the code and opens the pull request.",
 };
 const FAILS = "Back to the Dev. Then every check runs again.";
+const SENT = "on this ticket. Every check ran again.";
 const DONE = { approve: "LoftFlow updated", reject: "Proposal rejected" };
 
 /** What's tapped: a role's node (`role`) or a check frame's caption (`role` null), by its step's kind and, for a check
@@ -53,16 +58,18 @@ const pickKey = (p: Picked) => `${p.kind}:${p.n}:${p.role ?? ""}`;
 const sentence = (s: string) => s[0].toUpperCase() + s.slice(1);
 const listed = (names: string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`);
 
-// Tailwind's xl: the panel sits beside the canvas at or above it, as a sheet below it.
+// Tailwind's xl: the panel sits beside the canvas at or above it, as a sheet below it. Under md (a phone), Live opens
+// on the list of tickets.
 const XL = "(min-width: 80rem)";
-function useXl() {
+const MD = "(min-width: 48rem)";
+function useMedia(q: string) {
   return useSyncExternalStore(
     (cb) => {
-      const m = window.matchMedia(XL);
+      const m = window.matchMedia(q);
       m.addEventListener("change", cb);
       return () => m.removeEventListener("change", cb);
     },
-    () => window.matchMedia(XL).matches,
+    () => window.matchMedia(q).matches,
   );
 }
 
@@ -89,7 +96,9 @@ export function LoftFlowCard({ project }: { project: string }) {
   const [toChecks, setToChecks] = useState(false);
   const [proposal, setProposal] = useState<NeedsYouItem | null>(null);
   const [said, setSaid] = useState("");
-  const xl = useXl();
+  const xl = useMedia(XL);
+  const phone = !useMedia(MD);
+  const [mode, setMode] = useState<"edit" | "live">("edit");
   const canvas = useWidth<HTMLDivElement>();
   const shown = useRef<FlowStep[]>([]);
   shown.current = steps;
@@ -156,9 +165,10 @@ export function LoftFlowCard({ project }: { project: string }) {
   const saveRef = useRef(save);
   saveRef.current = save;
 
-  const p = proposal?.loftflow ?? null;
+  const live = mode === "live";
+  const p = live ? null : (proposal?.loftflow ?? null);
   const rows = p ? proposalRows(p.now.steps, p.proposed.steps) : graphRows(view ? steps : DEFAULT_FLOW);
-  const editable = !!view && !p;
+  const editable = !!view && !p && !live;
   const laid = canvas.width ? layout(rows, canvas.width, editable) : null;
 
   // A pick whose role or step is gone closes the panel.
@@ -204,7 +214,21 @@ export function LoftFlowCard({ project }: { project: string }) {
   );
 
   return (
-    <SettingsCard wide title="LoftFlow" description={`How every ticket travels on this project.${p ? "" : " Tap anything to change it."}`}>
+    <SettingsCard
+      wide
+      title="LoftFlow"
+      description={`How every ticket travels on this project.${p || live ? "" : " Tap anything to change it."}`}
+      action={view && (
+        <div role="group" aria-label="LoftFlow view" className="relative inline-flex shrink-0 items-center rounded-full border border-line bg-ink-900 p-0.5">
+          <ElasticPill className="inset-y-0.5 bg-white/10" />
+          {(["edit", "live"] as const).map((m) => (
+            <button key={m} type="button" data-tab aria-pressed={mode === m} onClick={() => (setMode(m), setPicked(null))} className={cx("hit-44 rounded-full px-[13px] py-[3px] text-[12.5px] transition-colors", mode === m ? "text-fg" : "text-fg-3 hover:text-fg")}>
+              {m === "edit" ? "Edit" : "Live"}
+            </button>
+          ))}
+        </div>
+      )}
+    >
       {loadErr ? (
         <div className="flex flex-wrap items-center gap-3">
           <p role="alert" className="min-w-0 flex-1 text-[13.5px] text-bad [overflow-wrap:anywhere]">Couldn't load the LoftFlow: {loadErr}.</p>
@@ -212,6 +236,10 @@ export function LoftFlowCard({ project }: { project: string }) {
         </div>
       ) : (
         <>
+          {live && view ? (
+            <Live project={project} steps={steps} role={role} xl={xl} phone={phone} />
+          ) : (
+          <>
           {p && proposal && <ProposalBanner item={proposal} onDone={load} />}
           <div className="border-line max-sm:-mx-5 max-sm:border-y sm:rounded-xl sm:border xl:grid xl:grid-cols-[minmax(0,1fr)_320px]">
             <div
@@ -243,12 +271,7 @@ export function LoftFlowCard({ project }: { project: string }) {
               </div>
             )}
           </div>
-          {view && laid && !laid.note && laid.loop.length > 0 && (
-            <p className="flex items-center gap-2 text-[12px] text-fg-2">
-              <span aria-hidden className="w-[18px] shrink-0 border-t-2 border-dashed border-bad" />
-              <span><span className="text-bad">Didn't pass?</span> {FAILS}</span>
-            </p>
-          )}
+          {view && laid && !laid.note && laid.loop.length > 0 && <Legend />}
           {fail && !open && <FailLine why={fail} />}
           {view && <Changes view={view} name={name} />}
           {!xl && panel && (
@@ -257,10 +280,69 @@ export function LoftFlowCard({ project }: { project: string }) {
               {panel}
             </Dialog>
           )}
+          </>
+          )}
           <p aria-live="polite" className="sr-only">{said}</p>
         </>
       )}
     </SettingsCard>
+  );
+}
+
+/** The fail loop's words under the canvas, when the canvas is too narrow for them beside it. */
+function Legend({ loops = 0 }: { loops?: number }) {
+  return (
+    <p className="flex items-center gap-2 text-[12px] text-fg-2">
+      <span aria-hidden className="w-[18px] shrink-0 border-t-2 border-dashed border-bad" />
+      <span>{loops ? <><span className="text-bad">Sent back {loops}×</span> {SENT}</> : <><span className="text-bad">Didn't pass?</span> {FAILS}</>}</span>
+    </p>
+  );
+}
+
+/** Live (#1034): the same graph, each node saying what its agent does on the picked ticket, with a running clock (with
+ *  every ticket, which tickets it's on), beside the list of tickets in Delivery or the picked ticket's thread. Tapping
+ *  a line of the thread shows the flow at that moment, its node lit. On a phone it opens on the list; a ticket shows
+ *  its graph and its thread under it. */
+function Live({ project, steps, role, xl, phone }: { project: string; steps: FlowStep[]; role: (r: string) => FlowRole; xl: boolean; phone: boolean }) {
+  const { tickets, err, load } = useFlowLive(project);
+  const [selN, setSel] = useState<number | null>(null);
+  const [at, setAt] = useState<number | null>(null);
+  const canvas = useWidth<HTMLDivElement>();
+  const sel = (tickets && [...tickets.moving, ...tickets.finished].find((t) => t.number === selN)) || null;
+  const roleOf = roleOfAgent(role);
+  const pick = (n: number | null) => (setSel(n), setAt(null));
+  const states = sel && nodeStates(sel, roleOf, at);
+  const chips = !sel && tickets ? chipsByRole(tickets.moving, roleOf) : null;
+  const lit = sel && at !== null ? sel.log[at]?.by : null;
+  const live = (kind: StepKind, r: string): NodeLive | undefined => {
+    // The Designer's sketch before the build isn't a round of the ticket's.
+    if (kind === "design") return undefined;
+    if (chips) return chips.has(r) ? { chips: chips.get(r) } : undefined;
+    return { state: states?.get(r), lit: lit === r };
+  };
+  const loops = sel ? sel.log.slice(0, (at ?? sel.log.length - 1) + 1).filter((e) => e.what === "changes").length : 0;
+  const laid = canvas.width ? layout(graphRows(steps), canvas.width) : null;
+  const graph = !phone || !!sel;
+  const pane = <LivePane tickets={tickets} err={err} onRetry={load} sel={sel} onSel={pick} at={at} onAt={setAt} role={role} phone={phone} />;
+  return (
+    <>
+      {phone && sel && (
+        <button type="button" className="btn-ghost -ml-2.5 inline-flex items-center gap-1.5" onClick={() => pick(null)}>
+          <ArrowLeft className="size-3.5" aria-hidden />
+          All tickets
+        </button>
+      )}
+      {graph && (
+        <div className="border-line max-sm:-mx-5 max-sm:border-y sm:rounded-xl sm:border xl:grid xl:grid-cols-[minmax(0,1fr)_320px]">
+          <div ref={canvas.ref} className="relative bg-ink-900 bg-[radial-gradient(rgba(255,255,255,.08)_1px,transparent_1.3px)] bg-[length:22px_22px] sm:rounded-xl xl:rounded-r-none" style={{ height: laid?.height ?? 480 }}>
+            {laid && <Graph laid={laid} role={role} steps={steps} picked={null} editable={false} onPick={() => {}} onAdd={() => {}} onAddRole={() => {}} live={live} loops={loops} />}
+          </div>
+          {xl && <div className="border-l border-line bg-ink-850 p-[18px] xl:rounded-r-xl">{pane}</div>}
+        </div>
+      )}
+      {graph && laid && !laid.note && laid.loop.length > 0 && <Legend loops={loops} />}
+      {!xl && pane}
+    </>
   );
 }
 
@@ -293,8 +375,12 @@ function Skeleton({ laid }: { laid: Layout }) {
 
 /** The graph over the canvas: the edges and the loop (decoration), and the flow as an ordered list, one item per
  *  step, a frame's roles a list inside it, in reading and Tab order. */
-function Graph({ laid, role, steps, picked, editable, onPick, onAdd, onAddRole }: {
+function Graph({ laid, role, steps, picked, editable, onPick, onAdd, onAddRole, live, loops = 0 }: {
   laid: Layout;
+  /** In Live, what each node says. */
+  live?: (kind: StepKind, role: string) => NodeLive | undefined;
+  /** In Live, how many times the picked ticket was sent back: the loop's caption says so. */
+  loops?: number;
   role: (r: string) => FlowRole;
   steps: FlowStep[];
   picked: Picked | null;
@@ -319,7 +405,7 @@ function Graph({ laid, role, steps, picked, editable, onPick, onAdd, onAddRole }
         {laid.rows.map((r, i) => {
           const node = (n: LaidNode, o?: { x: number; y: number }) => {
             const q = { kind: r.kind, n: r.n, role: n.role };
-            return <Node key={n.role} node={n} row={r} role={role(n.role)} origin={o} picked={!!picked && pickKey(picked) === pickKey(q)} onPick={editable ? (checks) => onPick(q, checks) : undefined} />;
+            return <Node key={n.role} node={n} row={r} role={role(n.role)} origin={o} picked={!!picked && pickKey(picked) === pickKey(q)} onPick={editable ? (checks) => onPick(q, checks) : undefined} live={r.on ? live?.(r.kind, n.role) : undefined} />;
           };
           if (!r.frame) return <li key={i} data-kind={r.kind}>{node(r.nodes[0])}</li>;
           const [x1, y1, x2, y2] = r.frame;
@@ -357,7 +443,7 @@ function Graph({ laid, role, steps, picked, editable, onPick, onAdd, onAddRole }
       )}
       {laid.note && (
         <p className="absolute w-40 text-[12.5px] leading-[1.4] text-fg-2" style={{ left: laid.note.x, top: laid.note.y }}>
-          <span className="font-medium text-bad">Didn't pass?</span> {FAILS}
+          {loops ? <><span className="font-medium text-bad">Sent back {loops}×</span> {SENT}</> : <><span className="font-medium text-bad">Didn't pass?</span> {FAILS}</>}
         </p>
       )}
     </>
@@ -366,13 +452,14 @@ function Graph({ laid, role, steps, picked, editable, onPick, onAdd, onAddRole }
 
 /** One role's node: its sticker, its name and what it does, a proposal's mark, and the label pill on the edge into it.
  *  A button opening its panel when the flow is editable. A ghost (an optional step that's off) shows its switch off. */
-function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick }: {
+function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick, live }: {
   node: LaidNode;
   row: LaidRow;
   role: FlowRole;
   origin?: { x: number; y: number };
   picked: boolean;
   onPick?: (checks?: boolean) => void;
+  live?: NodeLive;
 }) {
   const ghost = !row.on;
   const nobody = !role.agent;
@@ -384,11 +471,16 @@ function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick }: {
   const skipped = !asLine && !ghost && nobody;
   const line = asLine ? words : ghost ? (row.kind === "design" ? "Off · sketch first" : "Off · final read") : skipped ? (node.stacked ? "Skipped" : "No agent · skipped") : lineOf(row.kind, node.role);
   const size = node.stacked ? 28 : ghost ? 26 : 32;
+  const tone = live?.chips ? "run" : live?.state?.tone;
+  const liveLine = live?.chips ? (
+    <span className="flex flex-wrap gap-1">{live.chips.map((n) => <span key={n} className="rounded-full bg-accent px-1.5 font-mono text-[10.5px] font-medium text-ink-950">#{n}</span>)}</span>
+  ) : live?.state && <StateLine role={node.role} state={live.state} short={node.stacked} />;
   const look = cx(
     "absolute flex items-center rounded-xl border-[1.5px] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
     node.stacked ? "flex-col justify-center gap-0.5 px-1 py-1.5 text-center" : "gap-[9px] px-2.5 text-left",
     ghost ? "border-dashed bg-ink-900" : "bg-ink-800",
-    picked ? "border-accent ring-4 ring-accent/15" : mark ? mark.border : "border-line-strong",
+    picked ? "border-accent ring-4 ring-accent/15" : mark ? mark.border : tone ? TONE[tone] : "border-line-strong",
+    live?.lit && "ring-4 ring-accent/15",
     (ghost || nobody || node.mark === "removed") && "opacity-55",
   );
   const body = (
@@ -396,13 +488,15 @@ function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick }: {
       {role.agent ? <Sticker avatar={role.agent.avatar} size={size} /> : <span className="shrink-0 rounded-full border border-dashed border-fg-3/60" style={{ width: size, height: size }} />}
       <span className={cx("min-w-0", node.stacked ? "w-full" : "flex-1")}>
         <b className={cx("block font-medium leading-tight text-fg", node.stacked ? "text-[12.5px]" : "text-[13.5px]", node.bare ? "line-clamp-2 [overflow-wrap:break-word]" : "truncate", node.mark === "removed" && "line-through decoration-fg-3")}>{role.label}</b>
-        {(asLine || skipped || !node.bare) && line && <span className={cx("block leading-snug", asLine ? "line-clamp-2 font-mono text-fg-2" : "truncate text-fg-3", node.stacked ? "text-[10.5px]" : "text-[11.5px]")}>{line}</span>}
+        {liveLine && !skipped ? <span className={cx("block truncate leading-snug", node.stacked ? "text-[10.5px]" : "text-[11.5px]")}>{liveLine}</span>
+        : (asLine || skipped || !node.bare) && line && <span className={cx("block leading-snug", asLine ? "line-clamp-2 font-mono text-fg-2" : "truncate text-fg-3", node.stacked ? "text-[10.5px]" : "text-[11.5px]")}>{line}</span>}
       </span>
       {ghost && <span aria-hidden className="relative h-[18px] w-[30px] shrink-0 rounded-full bg-ink-600 after:absolute after:left-0.5 after:top-0.5 after:size-3.5 after:rounded-full after:bg-fg-2 after:content-['']" />}
       {mark && <span className={cx("absolute right-2 top-0 -translate-y-1/2 rounded-full border bg-ink-950 px-1.5 font-mono text-[10px] leading-4", mark.text)}>{mark.word}</span>}
     </>
   );
-  const label = [role.label, ghost ? "off" : nobody ? "no one on the team, skipped" : role.agent?.name, asLine && words, mark?.word.toLowerCase()].filter(Boolean).join(", ");
+  const now = live?.chips ? `on ${live.chips.map((n) => `#${n}`).join(", ")}` : live?.state && eventWords(node.role, live.state.what).toLowerCase();
+  const label = [role.label, ghost ? "off" : nobody ? "no one on the team, skipped" : role.agent?.name, asLine && words, mark?.word.toLowerCase(), now].filter(Boolean).join(", ");
   const at = node.tag && { left: node.tag.x - origin.x, top: node.tag.y - node.tag.h / 2 - origin.y };
   const TAG = "absolute -translate-x-1/2 whitespace-nowrap rounded-full border bg-ink-900 px-[7px] font-mono text-[10.5px] leading-4";
   const tag = at && (
@@ -426,6 +520,22 @@ function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick }: {
       )}
     </>
   );
+}
+
+/** What a node says in Live: the tickets its agent is on now (every ticket), or what it did on the picked one. `lit`:
+ *  the thread's picked line is its. */
+type NodeLive = { chips?: number[]; state?: NodeState; lit?: boolean };
+const TONE: Record<Tone, string> = { run: "border-accent", ok: "border-good", fail: "border-bad" };
+
+/** A node's live line: "Working · 2m 14s" with its clock, "Passed · 4m", "Asked for changes"; on a narrow node, shorter. */
+function StateLine({ role, state, short }: { role: string; state: NodeState; short: boolean }) {
+  if (state.tone === "run") {
+    return <span className="text-accent">{!short && "Working · "}<RunTimer startedAt={state.since} /></span>;
+  }
+  const words = short ? (state.tone === "fail" ? "Changes" : role === "dev" ? "Built" : "Passed") : eventWords(role, state.what);
+  // A changes verdict's words fill the line: no time after them.
+  const t = !short && state.tone !== "fail" && tookText(state.took);
+  return <span className={state.tone === "fail" ? "text-bad" : "text-good"}>{words}{t && ` · ${t}`}</span>;
 }
 
 /** A node's or a frame's panel: what the step does and its edits, by what was tapped. Beside the canvas at xl, in the
