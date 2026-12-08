@@ -6,7 +6,7 @@ import { useTasks } from "../../hooks/lists";
 import { issueIds } from "../../lib/issueLinks";
 import { isDeliverableSpec } from "../../lib/standaloneTicket";
 import { isSpec, specProgress } from "../../lib/issueOrder";
-import { githubProgress, specOwner } from "../../lib/specViews";
+import { githubProgress, ownerFact, specOwner } from "../../lib/specViews";
 import { startDeliveryLabel } from "../../lib/startDelivery";
 import { taskStatus, toneText } from "../../lib/taskStatus";
 import { useAction } from "../../lib/useAction";
@@ -32,7 +32,7 @@ function LinkedIssues({ ids, className }: { ids: string[]; className?: string })
 
 /** A Loft issue as a card, like pull request cards: status, spec or ticket, title, project, a spec's ticket count or a
  *  ticket's parent, and Start delivery on a spec waiting for one (the issue page's action). A spec someone else owns
- *  says who delivers it and counts its tickets on GitHub, with no Start. The card opens the issue. */
+ *  says who delivers it and counts its tickets on GitHub, with no Start; one with no Owner says it's open to the team. The card opens the issue. */
 export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
   const spec = isSpec(t);
   const deliverable = isDeliverableSpec(t);
@@ -52,7 +52,7 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
   const progress = !spec ? null : onGithub ? { done: onGithub.done, total: onGithub.total } : tickets ? { done: tickets.filter((x) => x.state === "closed").length, total: tickets.length } : specProgress(t, all);
   const parent = !spec && t.parent_id ? all.find((x) => x.id === t.parent_id) : undefined;
   const relation = progress?.total ? `${progress.done} of ${progress.total} ticket${progress.total === 1 ? "" : "s"} done` : parent ? `Part of ${parent.title}` : null;
-  const facts = [t.project || null, other ? `Delivered by @${other.login}` : null, relation].filter(Boolean).join(" · ");
+  const facts = [t.project || null, ownerFact(owner), relation].filter(Boolean).join(" · ");
   const waiting = deliverable && d !== undefined && !d?.started && !other;
   const go = () => {
     setWarn(false);

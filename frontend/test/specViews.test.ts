@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { arrange, badgeText, elsewhereNote, githubProgress, panelBadge, specOwner, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
+import { arrange, badgeText, elsewhereNote, githubProgress, ownerFact, panelBadge, specOwner, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { GithubTicket, Task } from "../src/lib/api.ts";
 import { specProgress } from "../src/lib/issueOrder.ts";
 
@@ -257,14 +257,20 @@ test("who delivers a spec: you as before, nobody (open, Start makes you its Owne
   assert.equal(specOwner(undefined), null);
   assert.equal(specOwner(null), null);
   assert.equal(specOwner({}), null);
+  // The chat's issue card says the same as the panel.
+  assert.equal(ownerFact({ kind: "other", login: "octo-mate" }), "Delivered by @octo-mate");
+  assert.equal(ownerFact({ kind: "open" }), "Open to the team");
+  assert.equal(ownerFact({ kind: "yours" }), null);
+  assert.equal(ownerFact(null), null);
 });
 
-test("a spec someone else owns counts its tickets on GitHub: closed is done, in-progress is in progress with its Owner", () => {
+test("a spec someone else owns counts its tickets on GitHub: closed is done, in-progress is in progress, with its Owner in the who column", () => {
   // 14 tickets, 3 closed on GitHub and #44 being built in the Owner's Loft.
   const tickets: GithubTicket[] = Array.from({ length: 14 }, (_, i) => ({ number: 41 + i, title: `Ticket ${41 + i}`, state: i < 3 ? "closed" : i === 3 ? "in_progress" : "open" }));
   const g = githubProgress("octo-mate", tickets);
   assert.deepEqual([g.done, g.total], [3, 14]);
   assert.deepEqual(g.segments.slice(0, 5), ["done", "done", "done", "active", "todo"]);
-  assert.deepEqual(g.rows.slice(2, 5).map((r) => [r.number, r.text, r.tone]), [[43, "done", "good"], [44, "in progress with @octo-mate", "accent"], [45, "open", "muted"]]);
+  // The state stays short, so a long login can't push the row past a phone's panel; the login has its own column.
+  assert.deepEqual(g.rows.slice(2, 5).map((r) => [r.number, r.text, r.tone, r.owner]), [[43, "done", "good", null], [44, "in progress", "accent", "octo-mate"], [45, "open", "muted", null]]);
   assert.deepEqual(githubProgress("octo-mate", []), { done: 0, total: 0, segments: [], rows: [] });
 });

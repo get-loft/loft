@@ -86,9 +86,10 @@ export function specOwner(d: Pick<IssueDelivery, "owner" | "owner_is_you"> | nul
 }
 
 /** The panel of a spec someone else delivers: its progress and a row per ticket as GitHub has them, not this Loft's
- *  record. A closed ticket is done; one labelled `in-progress` is in progress with the Owner. */
-export function githubProgress(login: string, tickets: GithubTicket[]): { done: number; total: number; segments: ("done" | "active" | "todo")[]; rows: (GithubTicket & { text: string; tone: "good" | "accent" | "muted" })[] } {
-  const rows = tickets.map((t) => ({ ...t, ...(t.state === "closed" ? { text: "done", tone: "good" as const } : t.state === "in_progress" ? { text: `in progress with @${login}`, tone: "accent" as const } : { text: "open", tone: "muted" as const }) }));
+ *  record. A closed ticket is done; one labelled `in-progress` is in progress, and its row's `owner` (the Owner's login)
+ *  goes in the who column, as an agent does on your own Delivery's rows. */
+export function githubProgress(login: string, tickets: GithubTicket[]): { done: number; total: number; segments: ("done" | "active" | "todo")[]; rows: (GithubTicket & { text: string; tone: "good" | "accent" | "muted"; owner: string | null })[] } {
+  const rows = tickets.map((t) => ({ ...t, owner: t.state === "in_progress" ? login : null, ...(t.state === "closed" ? { text: "done", tone: "good" as const } : t.state === "in_progress" ? { text: "in progress", tone: "accent" as const } : { text: "open", tone: "muted" as const }) }));
   return {
     done: tickets.filter((t) => t.state === "closed").length,
     total: tickets.length,
@@ -96,6 +97,10 @@ export function githubProgress(login: string, tickets: GithubTicket[]): { done: 
     rows,
   };
 }
+
+/** What the chat's issue card says about who delivers a spec: "Delivered by @x" for someone else's, "Open to the team"
+ *  for one with no Owner, as the spec panel does; nothing for yours or while it isn't known. */
+export const ownerFact = (o: SpecOwner | null) => (o?.kind === "other" ? `Delivered by @${o.login}` : o?.kind === "open" ? "Open to the team" : null);
 
 /** A ticket built elsewhere, under its row on the spec panel: why it was skipped, sentence-cased. */
 export const elsewhereNote = (skipped: string) => `${skipped.charAt(0).toUpperCase()}${skipped.slice(1)}: it counts as done when it closes.`;
