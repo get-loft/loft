@@ -615,6 +615,18 @@ pub(crate) async fn write_body(state: &AppState, repo: &str, n: i64, body: &str)
     Ok(())
 }
 
+/// Makes `login` the Owner (only assignee) of GitHub issue #n of `repo`, and of the Loft issue that mirrors it, if
+/// one does (a spec's Start claiming it, ADR 0008). Held like a write-through, as [`write_body`] is.
+pub(crate) async fn write_owner(state: &AppState, repo: &str, n: i64, login: &str) -> anyhow::Result<()> {
+    let cursor = state.mirror.cursor(repo);
+    let _held = cursor.lock().await;
+    let v = crate::github::request(state, reqwest::Method::PATCH, &format!("/repos/{repo}/issues/{n}"), Some(json!({ "assignees": [login] }))).await?;
+    if let Some(t) = linked(state, repo).into_iter().find(|t| t.github.as_ref().is_some_and(|g| g.number == n)) {
+        apply(state, &t.project, repo, &v, &mut Report::default());
+    }
+    Ok(())
+}
+
 /// Publish to GitHub: creates the GitHub issue for a Loft-only issue in a project with a repo, and
 /// links them. A retry (or a second click) finds the one already published, through the published-issue
 /// memory, and creates no other. `by` is "user" or the agent's id, for the thread.

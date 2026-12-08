@@ -1779,6 +1779,13 @@ pub(crate) mod tests {
         })
     }
 
+    /// Spec #n on `slug` titled `title`, as GitHub gives it once published: its Owner is Loft's user, `octo-me`.
+    fn gh_spec(slug: &str, n: i64, title: &str) -> Value {
+        let mut spec = gh_ticket(slug, n, "open", "## Problem Statement\n\nIt hurts.");
+        (spec["title"], spec["labels"], spec["assignees"]) = (json!(title), json!([{ "name": "spec" }]), json!([{ "login": "octo-me" }]));
+        spec
+    }
+
     /// What closing a ticket whose reviewers all passed does, as `a`'s work.
     async fn close(st: &AppState, a: &Agent, n: i64, commits: &[&str]) -> Result<String, String> {
         let slug = github_home(st, a).await?;
@@ -3578,6 +3585,8 @@ pub(crate) mod tests {
         let a = planner_on(st, name, Some(&format!("git@github.com:{slug}.git")));
         let numbers: Vec<i64> = (0..tickets.len() as i64).map(|i| 41 + i).collect();
         tickets_repo(fake, &slug, 40, &[&[40][..], &numbers].concat());
+        // The spec as Start reads it on GitHub.
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_spec(&slug, 40, "Rounds"));
         setup(fake, &slug);
         // The mirror's catch-up after publishing finds the spec PR still a draft. Its mergeability is known, so
         // tracking it starts no background re-read that could take a reply a test queued for later.
@@ -3750,6 +3759,8 @@ pub(crate) mod tests {
         for n in [41, 51] {
             fake.route("POST", &format!("/repos/{slug}/issues/{n}/labels"), 200, json!([{ "name": "in-progress" }]));
         }
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_spec(slug, 40, "First"));
+        fake.route("GET", &format!("/repos/{slug}/issues/50"), 200, gh_spec(slug, 50, "Second"));
         crate::grill::tests::round(&st, &a, &["Spec?"]).unwrap();
         crate::grill::tests::send(&st, &a).unwrap();
         publish(&st, &a, "First").await.unwrap();
@@ -3800,11 +3811,13 @@ pub(crate) mod tests {
         let (fake, st) = (fake_github(), state());
         let a = planner_on(&st, "same-no", None);
         let dev = busy(&st, "Builder", "same-no", "dev");
+        fake.route("GET", "/user", 200, json!({ "login": "octo-me" }));
         for repo in ["octo/one", "octo/two"] {
             crate::delivery::record_spec(&st, repo, 1, "same-no", &a.id, "spec/1-x");
             crate::delivery::record_ticket(&st, repo, 1, 2, "Store", vec![]);
             fake.route("POST", &format!("/repos/{repo}/issues/2/labels"), 200, json!([{ "name": "in-progress" }]));
-            // Start reads the spec's tickets on GitHub again first.
+            // Start reads the spec and its tickets on GitHub again first.
+            fake.route("GET", &format!("/repos/{repo}/issues/1"), 200, gh_spec(repo, 1, repo));
             fake.route("GET", &format!("/repos/{repo}/issues/1/sub_issues"), 200, json!([gh_ticket(repo, 2, "open", "x")]));
             fake.route("GET", &format!("/repos/{repo}/pulls"), 200, json!([]));
         }
@@ -6683,10 +6696,10 @@ pub(crate) mod tests {
         assert!(start(t45.id).await.unwrap_err().1.starts_with("#45 is part of a spec on GitHub"));
     }
 
-    /// Spec #40 on GitHub as `sub_issues` lists it and its Loft issue, with no Delivery yet.
+    /// Spec #40 on GitHub as `sub_issues` lists it and its Loft issue, with no Delivery yet. Its Owner is Loft's user.
     fn spec_40_on(st: &AppState, fake: &Fake, project: &str, slug: &str, subs: Value) -> crate::db::Task {
-        let mut spec = gh_ticket(slug, 40, "open", "## Problem Statement\n\nIt hurts.");
-        (spec["title"], spec["labels"]) = (json!("Rounds"), json!([{ "name": "spec" }]));
+        let spec = gh_spec(slug, 40, "Rounds");
+        fake.route("GET", "/user", 200, json!({ "login": "octo-me" }));
         fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, spec.clone());
         fake.route("GET", &format!("/repos/{slug}/issues/40/sub_issues"), 200, subs);
         fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
@@ -8476,6 +8489,120 @@ pub(crate) mod tests {
         let err = tool(&st, &lead, "start_delivery", json!({ "ticket": 40 })).await.unwrap_err();
         assert!(err.contains("already started") && err.contains("running"), "{err}");
         assert_eq!(start_lines(&st, &spec).len(), 1);
+    }
+
+    /// Spec #40 on `slug` as Start reads it on GitHub now, with these Owners (its assignees).
+    fn owned_by(fake: &Fake, slug: &str, owners: &[&str]) -> Value {
+        let mut spec = gh_spec(slug, 40, "Rounds");
+        spec["assignees"] = json!(owners.iter().map(|o| json!({ "login": o })).collect::<Vec<_>>());
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, spec.clone());
+        spec
+    }
+
+    /// The issues of `slug` whose Owner Loft changed, oldest first, each `(number, assignees)`.
+    fn owner_writes(fake: &Fake, slug: &str) -> Vec<(String, Value)> {
+        let at = format!("/repos/{slug}/issues/");
+        fake.seen(&at).into_iter().filter(|s| s.method == "PATCH" && s.body.get("assignees").is_some()).map(|s| (s.path[at.len()..].to_string(), s.body["assignees"].clone())).collect()
+    }
+
+    /// Where in the requests to `slug`'s issues the first `in-progress` label went, and each Owner change.
+    fn order_of_writes(fake: &Fake, slug: &str) -> (Option<usize>, Vec<usize>) {
+        let seen = fake.seen(&format!("/repos/{slug}/issues/"));
+        let label = seen.iter().position(|s| s.method == "POST" && s.path.ends_with("/labels") && s.body["labels"] == json!(["in-progress"]));
+        let owners = seen.iter().enumerate().filter(|(_, s)| s.method == "PATCH" && s.body.get("assignees").is_some()).map(|(i, _)| i).collect();
+        (label, owners)
+    }
+
+    #[tokio::test]
+    async fn start_on_a_spec_someone_else_owns_is_refused_from_the_page_and_the_lead_and_labels_nothing() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/own-other";
+        let (spec, dev, lead) = startable(&st, &fake, "own-other", json!([gh_ticket(slug, 41, "open", "x"), gh_ticket(slug, 42, "open", "x")]));
+        lead_may_resume(&st, "own-other", true).await;
+        // A teammate took it over on GitHub since it was published; Loft's user is its second assignee only.
+        owned_by(&fake, slug, &["octo-mate", "octo-me"]);
+        let why = "Spec #40 is delivered by @octo-mate: they are its Owner on GitHub, so their Loft delivers it. To deliver it from this Loft, take it over on the spec's page first (Take over).";
+
+        let err = crate::delivery::start_from_issue(State(st.clone()), Path(spec.id.clone())).await.unwrap_err();
+        assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, why));
+        let err = tool(&st, &lead, "start_delivery", json!({ "ticket": 40 })).await.unwrap_err();
+        assert_eq!(err, why, "the Lead's start follows the same rule");
+        assert!(posts(&fake, slug, "issues/41/labels").is_empty() && posts(&fake, slug, "issues/42/labels").is_empty(), "no ticket gets in-progress");
+        assert!(posts(&fake, slug, "git/refs").is_empty() && posts(&fake, slug, "pulls").is_empty(), "no spec branch or PR");
+        assert!(owner_writes(&fake, slug).is_empty());
+        assert!(st.db.get_delivery(slug, 40).unwrap().is_none(), "no Delivery recorded");
+        assert!(woken(&st, &dev).is_empty() && !woken(&st, &lead).iter().any(|w| w.contains("hand out")));
+
+        // Back with Loft's user (GitHub logins ignore case): it starts as before, and no Owner changes.
+        owned_by(&fake, slug, &["Octo-Me"]);
+        let v = crate::delivery::start_from_issue(State(st.clone()), Path(spec.id.clone())).await.unwrap().0;
+        assert_eq!((&v["duplicate"], &v["pr"]), (&json!(false), &json!(500)));
+        assert_eq!(delivery(&st, slug).state, "running");
+        assert!(owner_writes(&fake, slug).is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_on_a_spec_with_no_owner_makes_the_user_its_owner_and_its_open_tickets_first() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/own-none";
+        let mut cross = gh_ticket("octo/agent", 43, "open", "x");
+        cross["repository_url"] = json!(format!("{}/repos/octo/agent", crate::github::api_base()));
+        planner_on(&st, "own-none", Some("git@github.com:octo/own-none.git"));
+        spec_pr_on(&fake, slug);
+        // No Lead: the Dev gets the first ticket, labelled `in-progress`, as the Delivery starts.
+        let dev = busy(&st, "Builder", "own-none", "dev");
+        let spec = spec_40_on(&st, &fake, "own-none", slug, json!([gh_ticket(slug, 41, "open", "x"), gh_ticket(slug, 42, "closed", "x"), cross]));
+        // Mirrored with no Owner too.
+        let mut unowned = owned_by(&fake, slug, &[]);
+        unowned["updated_at"] = json!("2026-11-01T00:00:00Z");
+        crate::mirror::bring_in(&st, "own-none", slug, &unowned).unwrap();
+        assert_eq!(st.db.get_task(&spec.id).unwrap().unwrap().owner, "");
+        for n in [40, 41] {
+            let mut now = if n == 40 { gh_spec(slug, 40, "Rounds") } else { gh_ticket(slug, n, "open", "x") };
+            now["assignees"] = json!([{ "login": "octo-me" }]);
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, now);
+        }
+
+        let v = crate::delivery::start_from_issue(State(st.clone()), Path(spec.id.clone())).await.unwrap().0;
+        assert_eq!((&v["duplicate"], &v["ticket"]), (&json!(false), &json!(41)));
+        // The open ticket first and then the spec; not the closed ticket, nor the one in another repo.
+        assert_eq!(owner_writes(&fake, slug), [("41".to_string(), json!(["octo-me"])), ("40".to_string(), json!(["octo-me"]))]);
+        assert!(fake.seen("/repos/octo/agent").is_empty());
+        let (label, owners) = order_of_writes(&fake, slug);
+        assert!(label.is_some() && owners.iter().all(|o| Some(*o) < label), "Owner before the first in-progress: {owners:?} {label:?}");
+        assert_eq!(st.db.get_task(&spec.id).unwrap().unwrap().owner, "octo-me", "the Loft issue shows its Owner right away");
+        assert!(woken(&st, &dev)[0].contains("build ticket #41"));
+    }
+
+    #[tokio::test]
+    async fn the_cards_start_is_refused_on_a_spec_someone_else_owns_and_claims_one_with_no_owner() {
+        let (fake, st) = (fake_github(), state());
+        let slug = "octo/own-card";
+        let (a, m) = planned(&st, &fake, "own-card", vec![ticket("Store", &[]), ticket("API", &[])]).await;
+        let dev = busy(&st, "Builder", "own-card", "dev");
+        subs_now(&fake, slug, &[(41, "open", &["ready-for-agent"]), (42, "open", &["ready-for-agent"])]);
+        owned_by(&fake, slug, &["octo-mate"]);
+
+        let err = press(&st, &a, &m).await.unwrap_err();
+        assert_eq!(err.1, "The Delivery didn't start: Spec #40 is delivered by @octo-mate: they are its Owner on GitHub, so their Loft delivers it. To deliver it from this Loft, take it over on the spec's page first (Take over).");
+        assert!(posts(&fake, slug, "issues/41/labels").is_empty() && posts(&fake, slug, "issues/42/labels").is_empty(), "no ticket gets in-progress");
+        assert_eq!(delivery(&st, slug).state, "planned");
+        assert!(woken(&st, &dev).is_empty() && owner_writes(&fake, slug).is_empty());
+
+        // The mate let it go: open to the team, and this start claims it with both open tickets.
+        owned_by(&fake, slug, &[]);
+        for n in [40, 41, 42] {
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, json!({ "number": n, "assignees": [{ "login": "octo-me" }] }));
+        }
+        press(&st, &a, &m).await.unwrap();
+        let claimed: Vec<String> = owner_writes(&fake, slug).into_iter().map(|(n, who)| format!("{n} {who}")).collect();
+        assert_eq!(claimed, ["41 [\"octo-me\"]", "42 [\"octo-me\"]", "40 [\"octo-me\"]"]);
+        let (label, owners) = order_of_writes(&fake, slug);
+        assert!(label.is_some() && owners.iter().all(|o| Some(*o) < label), "Owner before the first in-progress: {owners:?} {label:?}");
+        assert_eq!(delivery(&st, slug).state, "running");
+        assert!(woken(&st, &dev)[0].contains("build ticket #41"));
     }
 
     #[tokio::test]
