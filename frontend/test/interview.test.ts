@@ -1,7 +1,7 @@
 // Run with `npm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { interviewOpen, interviewPath, interviewShows, nextQuestion, questionAnchor, roundWait, STOPPED_GRACE_MS, stopPageOverscroll } from "../src/lib/interview.ts";
+import { hopTo, interviewOpen, interviewPath, interviewShows, nextQuestion, questionAnchor, roundWait, STOPPED_GRACE_MS, stopPageOverscroll } from "../src/lib/interview.ts";
 import type { GrillQuestion, GrillSession } from "../src/lib/api.ts";
 
 const session = (over: Partial<GrillSession>): GrillSession => ({
@@ -86,4 +86,16 @@ test("while the modal is open the page doesn't overscroll, and closing it puts t
   restore();
   assert.equal(doc.documentElement.style.overscrollBehaviorY, "");
   assert.equal(doc.body.style.overscrollBehaviorY, "auto");
+});
+
+test("Safari's arrows hop from the field just left to the next or previous answer, then stay at either end", () => {
+  const fields = ["q1", "q2", "q3", "note"];
+  assert.equal(hopTo(fields, "q2", 1), "q3");
+  assert.equal(hopTo(fields, "q3", 1), "note", "the Round note comes after the answers");
+  assert.equal(hopTo(fields, "q2", -1), "q1");
+  assert.equal(hopTo(fields, "note", 1), "note", "past the end, focus stays");
+  assert.equal(hopTo(fields, "q1", -1), "q1", "before the start, focus stays");
+  assert.equal(hopTo(fields, "close", 1), "q1", "from outside the fields, the first one");
+  assert.equal(hopTo(fields, null, -1), "note", "from nowhere, going back, the last one");
+  assert.equal(hopTo([], null, 1), null);
 });

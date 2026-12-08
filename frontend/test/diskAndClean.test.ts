@@ -176,6 +176,23 @@ test("while a restart sweeps, the navbar says so with the run indicator and link
   unmount();
 });
 
+test("in a tight navbar the branch is left out whole, with its dot, not shrunk to '·…'", async () => {
+  api.update = async () => ({ phase: "waiting", current: "abc", latest: "def", running_agents: 1, error: null, why: null, branch: "develop" });
+  const { UpdateStatus } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
+  const { div, unmount } = await render(h(UpdateStatus, { live: true }));
+  await flush();
+  const branch = div.querySelector("[data-branch]")!;
+  assert.equal(branch.textContent, "· develop");
+  // jsdom has no layout: the classes that do it. A one-line box that wraps and hides its second line, after a zero-width
+  // first item, so a branch that doesn't fit wraps out of sight; the branch itself can't shrink below its width.
+  const box = branch.parentElement!;
+  for (const c of ["flex", "flex-wrap", "h-[1lh]", "overflow-hidden", "min-w-0"]) assert.ok(box.classList.contains(c), c);
+  assert.equal(box.firstElementChild!.textContent, "\u200b", "a zero-width space gives the first line its height");
+  assert.notEqual(box.firstElementChild, branch);
+  assert.ok(!branch.classList.contains("min-w-0"), "the branch wraps rather than shrinks");
+  unmount();
+});
+
 test("Settings → Disk opens the run's live log from ?log=, on load and from a link while it's already open", async () => {
   const asked: unknown[] = [];
   api.workspaces = async () => sizes();
