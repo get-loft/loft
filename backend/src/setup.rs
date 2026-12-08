@@ -910,6 +910,16 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
     if !rename.is_empty() {
         state.db.rename_team_memories(rename, &group).map_err(|e| e.to_string())?;
     }
+    // A team whose agents all move goes with them, as in a rename: moved first, so no mover leaves its own rows
+    // behind ownerless for the others to carry.
+    let mut emptied: Vec<&str> = moving.iter().filter(|a| a.shared_by.is_none()).map(|a| a.team()).filter(|t| !t.is_empty() && *t != group).collect();
+    emptied.sort();
+    emptied.dedup();
+    for team in emptied {
+        if all.iter().filter(|a| a.shared_by.is_none() && a.team() == team).all(|a| moving.iter().any(|m| m.id == a.id)) {
+            state.db.rename_team_memories(team, &group).map_err(|e| e.to_string())?;
+        }
+    }
     let mut lead: Option<Agent> = None;
     for a in &moving {
         let saved = state.db.update_agent(&a.id, |a| a.group = group.clone()).map_err(|e| e.to_string())?;
@@ -1589,6 +1599,32 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         let out = set_group(&st, &me, &json!({ "group": "Den", "agents": ["lofty"] })).await.unwrap();
         assert_eq!(out, "Put lofty in the group Den (a new group).");
         assert_eq!(titles(&me.id, "Den"), Vec::<String>::new(), "a new Den inherits nothing");
+    }
+
+    #[tokio::test]
+    async fn agents_moved_together_keep_their_own_team_memories() {
+        let st = state();
+        let me = grouped(&st, &[("A", "Den", "dev"), ("B", "Den", "qa"), ("C", "Shop", "dev"), ("D", "Shop", "qa")]);
+        let id = |name: &str| st.db.list_agents().unwrap().into_iter().find(|a| a.name == name).unwrap().id;
+        let team = |name: &str, team: &str| {
+            let m = crate::db::Memory { agent_id: id(name), title: format!("{name}'s note"), content: "x".into(), scope: "team".into(), team: team.into(), ..Default::default() };
+            st.db.add_memory_with(&m).unwrap();
+        };
+        for (name, t) in [("A", "Den"), ("B", "Den"), ("C", "Shop"), ("D", "Shop")] {
+            team(name, t);
+        }
+        let owners = |team: &str| {
+            let mut o = st.db.list_visible(&id("A"), team).unwrap().into_iter().map(|m| (m.title, m.agent_id)).collect::<Vec<_>>();
+            o.sort();
+            o
+        };
+        // All of Den moves to Garden: each keeps its own.
+        set_group(&st, &me, &json!({ "group": "Garden", "agents": ["A", "B"] })).await.unwrap();
+        assert_eq!(owners("Garden"), [("A's note".to_string(), id("A")), ("B's note".to_string(), id("B"))]);
+        // Only C leaves Shop: its note stays with D, ownerless, as before.
+        set_group(&st, &me, &json!({ "group": "Garden", "agents": ["C"] })).await.unwrap();
+        let shop: Vec<(String, String)> = st.db.list_visible(&id("D"), "Shop").unwrap().into_iter().map(|m| (m.title, m.agent_id)).collect();
+        assert!(shop.contains(&("C's note".into(), String::new())) && shop.contains(&("D's note".into(), id("D"))), "{shop:?}");
     }
 
     #[tokio::test]
