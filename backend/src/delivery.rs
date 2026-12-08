@@ -1670,6 +1670,7 @@ async fn assign(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         let t = d.ticket(n).ok_or("The ticket left the Delivery record.")?;
         if d.local {
             note(state, &t.id, &dev.id, &format!("Reassigned to {} by the Lead.", dev.name));
+            with_dev(state, &t.id, dev);
         }
         if let Some(old) = agents.iter().find(|a| a.id == old) {
             crate::agents::fyi_from_agent(state, me, old, &format!("{name} is now with {}: the Lead moved it. Don't submit it; your commits stay on the spec branch.", dev.name));
@@ -1714,6 +1715,17 @@ async fn local_branch(dir: &std::path::Path, branch: &str) -> Result<String, Str
     Ok(base)
 }
 
+/// A plan kept in Loft: ticket `id`'s Loft issue is in progress with Dev `agent`, as a GitHub ticket labelled
+/// `in-progress` is, so the Issues list and Active work show who builds it. One blocked (it needs the user) stays so.
+fn with_dev(state: &AppState, id: &str, agent: &crate::db::Agent) {
+    if let Ok(Some(mut x)) = state.db.get_task(id).map(|x| x.filter(|x| x.state() == "open")) {
+        x.agent_id = Some(agent.id.clone());
+        x.started_at.get_or_insert_with(crate::db::now);
+        let status = if crate::tasks::is_active(&x) { x.status.clone() } else { "in_progress".into() };
+        crate::tasks::set_status(state, &mut x, &status, &agent.id, None);
+    }
+}
+
 /// Adds a note to Loft issue `id` as `author`'s.
 fn note(state: &AppState, id: &str, author: &str, text: &str) {
     if let Ok(Some(t)) = state.db.get_task(id) {
@@ -1738,6 +1750,7 @@ async fn begin(state: &AppState, d: &Delivery, n: i64, agent: &crate::db::Agent)
             .ok_or("The Delivery record couldn't be saved.")?;
         }
         note(state, &t.id, &agent.id, &format!("Started by Loft's Delivery: with {} on the {} `{}`.", agent.name, branch_name(d), d.branch));
+        with_dev(state, &t.id, agent);
     } else {
         crate::github::request(state, reqwest::Method::POST, &format!("/repos/{}/issues/{n}/labels", d.repo), Some(json!({ "labels": ["in-progress"] })))
             .await
