@@ -274,6 +274,10 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
         return "$ \(cmd)"
     }
 
+    /// Whether the card shows the command whole rather than cut at a few lines: a probe (it runs on every heartbeat), a
+    /// kill and a change to the user's checkout, since what is approved is what can be seen.
+    public var showsWholeCommand: Bool { ["Probe", "Kill", "Checkout"].contains(toolName) }
+
     /// A kill's processes as Loft listed them ("4242 (Reviewer's: …), 77 (Loft: …)"), shown under its command; nil for
     /// anything else.
     public var killProcesses: String? {

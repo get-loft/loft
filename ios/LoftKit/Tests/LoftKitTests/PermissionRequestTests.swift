@@ -25,6 +25,17 @@ final class PermissionRequestTests: XCTestCase {
         XCTAssertEqual(empty.said, "")
     }
 
+    /// The card shows a probe's, a kill's and a checkout change's command whole (#629): the user approves what they see.
+    func testAKillAndACheckoutShowTheirCommandWhole() {
+        let long = "cd ~/dev/loft && git switch -C release origin/develop && " + String(repeating: "git cherry-pick abc && ", count: 20) + "git push"
+        for tool in ["Kill", "Checkout", "Probe"] {
+            let r = request(tool, ["command": .string(long)])
+            XCTAssertTrue(r.showsWholeCommand, tool)
+            XCTAssertTrue(r.summary.hasSuffix(long), tool)
+        }
+        XCTAssertFalse(request("Bash", ["command": .string(long)]).showsWholeCommand)
+    }
+
     /// A kill shows Loft's list of the processes it stops under its command (#629); nothing else does.
     func testAKillListsItsProcesses() {
         let list = "4242 (Reviewer's: claude --print), 77 (Loft: loft serve)"
