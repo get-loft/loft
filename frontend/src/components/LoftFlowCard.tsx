@@ -400,7 +400,7 @@ function Live({ project, steps, role, xl, phone }: { project: string; steps: Flo
   const sel = (tickets && [...tickets.moving, ...tickets.finished].find((t) => t.number === selN)) || null;
   const roleOf = roleOfAgent(role);
   const pick = (n: number | null) => (setSel(n), setAt(null));
-  const states = sel && nodeStates(sel, roleOf, at);
+  const states = sel && nodeStates(sel, roleOf, at, steps.filter((s) => s.kind === "check").flatMap((s) => s.roles.map((r) => r.role)));
   const chips = !sel && tickets ? chipsByRole(tickets.moving, roleOf) : null;
   const lit = sel && at !== null ? sel.log[at]?.by : null;
   const live = (kind: StepKind, r: string): NodeLive | undefined => {
@@ -411,15 +411,19 @@ function Live({ project, steps, role, xl, phone }: { project: string; steps: Flo
   };
   const loops = sel ? sel.log.slice(0, (at ?? sel.log.length - 1) + 1).filter((e) => e.what === "changes").length : 0;
   const toYou = !!sel && sentToYou(sel) && (at === null || at === sel.log.length - 1);
-  // On a phone the graph sits above the thread, off screen: a tapped line brings its node (or the graph) into view.
+  // Below xl the thread sits under the graph: a tapped line brings its node (or the graph) into view when it's off
+  // screen.
   const box = useRef<HTMLDivElement>(null);
   const show = (a: number | null) => {
     setAt(a);
-    if (!phone) return;
+    if (xl) return;
     requestAnimationFrame(() => {
-      const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       const lit = box.current?.querySelector("[data-lit]");
-      (lit ?? box.current)?.scrollIntoView?.({ behavior: smooth ? "smooth" : "auto", block: lit ? "center" : "start" });
+      const to = lit ?? box.current;
+      const r = to?.getBoundingClientRect();
+      if (!to || !r || (r.top >= 0 && r.bottom <= window.innerHeight)) return;
+      const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      to.scrollIntoView?.({ behavior: smooth ? "smooth" : "auto", block: lit ? "center" : "start" });
     });
   };
   const laid = canvas.width ? layout(graphRows(steps), canvas.width) : null;

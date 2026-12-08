@@ -4293,6 +4293,7 @@ pub(crate) mod tests {
         let live = crate::delivery::live_route(axum::extract::State(st.clone())).await.unwrap().0;
         let t = live["deliveries"][0]["tickets"].as_array().unwrap().iter().find(|t| t["number"] == 41).unwrap().clone();
         assert_eq!((t["rounds"].clone(), t["log"][1]["note"].clone()), (json!(1), json!("Off by one.")));
+        assert_eq!(t["reviewers"], json!(["qa"]), "the roles its submit fixed");
     }
 
     /// The pipeline limit holds whatever the Lead asks: a Dev building a ticket takes no second one, and one
@@ -6762,7 +6763,7 @@ pub(crate) mod tests {
         let shape: Vec<(i64, &str, Vec<i64>, Vec<String>)> = d.tickets.iter().map(|t| (t.number, t.state.as_str(), t.blocked_by.clone(), t.waiting_on.clone())).collect();
         assert_eq!(shape, vec![(41, "closed", vec![], vec![]), (42, "elsewhere", vec![], vec![]), (43, "open", vec![42], vec![]), (45, "started", vec![41], vec![]), (46, "open", vec![], vec!["octo/elsewhere#98".to_string()])]);
         assert_eq!(d.tickets.iter().filter(|t| t.ui).map(|t| t.number).collect::<Vec<_>>(), [43], "labelled `ui`: the Designer reviews it");
-        assert_eq!(v["tickets"][1], json!({ "number": 42, "title": "Ticket 42", "state": "elsewhere", "skipped": "is labelled in-progress", "waiting_on": [], "agent_id": null, "agent_name": null, "waiting": null, "waiting_for_ci": false, "ci_since": null, "step": null, "rounds": 0, "ui": false, "log": [] }));
+        assert_eq!(v["tickets"][1], json!({ "number": 42, "title": "Ticket 42", "state": "elsewhere", "skipped": "is labelled in-progress", "waiting_on": [], "agent_id": null, "agent_name": null, "waiting": null, "waiting_for_ci": false, "ci_since": null, "step": null, "rounds": 0, "reviewers": [], "log": [] }));
         assert_eq!(v["current"], json!({ "number": 45, "title": "Ticket 45" }));
 
         // Again, or on another device: who has it, and nothing started twice.

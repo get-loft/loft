@@ -58,7 +58,7 @@ const run = (id: string, ticket: number, since: string) => ({ agent_id: id, agen
 // #35 in its second round: QA asked for changes, the Dev fixed it, QA and Security check it again now. #41 is being
 // built. #38 passed in one round. #44 isn't started.
 const T35 = {
-  number: 35, title: "Login redirect", state: "review", skipped: "", step: "QA + Security", rounds: 1,
+  number: 35, title: "Login redirect", state: "review", skipped: "", step: "QA + Security", rounds: 1, reviewers: ["qa", "security"],
   log: [
     { at: ago(70), by: "dev", what: "built" },
     { at: ago(66), by: "security", what: "pass" },
@@ -105,11 +105,17 @@ test("a ticket's thread: its log in rounds, the loop back to the Dev after chang
 });
 
 test("each node's state: now, the runs at work and the round's verdicts; at a line of the thread, that moment", () => {
-  const now = nodeStates(ticket(35), roleOf);
+  const CHECKS = ["qa", "security", "designer"];
+  const now = nodeStates(ticket(35), roleOf, null, CHECKS);
   assert.deepEqual(Object.fromEntries([...now].map(([r, s]) => [r, `${s.tone} ${s.what}`])), { dev: "ok fixed", security: "run working", qa: "run working", designer: "skip skipped" });
-  const then = nodeStates(ticket(35), roleOf, 2);
+  const then = nodeStates(ticket(35), roleOf, 2, CHECKS);
   assert.deepEqual(Object.fromEntries([...then].map(([r, s]) => [r, `${s.tone} ${s.what}`])), { dev: "ok built", security: "ok pass", qa: "fail changes", designer: "skip skipped" });
-  assert.equal(nodeStates({ ...ticket(35), ui: true }, roleOf).get("designer"), undefined, "a UI ticket: the Designer is to come");
+  // Skipped follows who checks the ticket, not the role: a Designer that checks it is to come, a Security that doesn't is skipped.
+  const states = (reviewers: string[] | null) => Object.fromEntries([...nodeStates({ ...ticket(35), runs: [], reviewers }, roleOf, null, CHECKS)].filter(([, s]) => s.tone === "skip").map(([r]) => [r, true]));
+  assert.deepEqual(states(["qa", "security", "designer"]), {}, "a Designer that checks it isn't skipped");
+  assert.deepEqual(states(["qa"]), { security: true, designer: true }, "only QA checks it");
+  assert.deepEqual(Object.keys(Object.fromEntries([...nodeStates({ ...ticket(41), runs: [], reviewers: ["qa", "designer"] }, roleOf, null, CHECKS)].filter(([, s]) => s.tone === "skip"))), ["security"], "Security on a label this ticket lacks");
+  assert.deepEqual(states(null), {}, "not sent: nothing reads skipped");
   assert.deepEqual(Object.fromEntries(chipsByRole([ticket(35), ticket(41)], roleOf)), { qa: [35], security: [35], dev: [41] });
 });
 
@@ -182,7 +188,7 @@ test("Live at xl: nodes say which tickets their agent is on, a ticket's nodes sa
   assert.equal(text(node("Dev")), "DevFixed it · 9m");
   assert.ok(node("Dev").className.includes("border-good"));
   assert.equal(text(node("Code reviewer")), "Code reviewerReads the whole change", "not reached yet");
-  assert.equal(text(node("Designer, Sketch")), "DesignerSkipped", "not a UI ticket");
+  assert.equal(text(node("Designer, Sketch")), "DesignerSkipped", "the Designer doesn't check this ticket");
   assert.ok(node("Designer, Sketch").className.includes("opacity-55"));
   const rounds = div.querySelector('ol[aria-label="Rounds"]')!;
   assert.deepEqual([...rounds.children].map(text).map((l) => l.replace(/\d+m \d+s$/, "<clock>")), [
@@ -234,15 +240,47 @@ test("Live on a phone opens on the ticket list; a ticket shows its graph and thr
   const right = all('ol[aria-label="LoftFlow"] [role="group"]').map((n) => Number.parseFloat((n as HTMLElement).style.left) + Number.parseFloat((n as HTMLElement).style.width));
   assert.ok(Math.max(...right) <= 320, "every node inside 320");
   // The graph is above the thread, off screen: a tapped line scrolls its lit node into view.
-  const shown: Element[] = [];
-  (dom.window.HTMLElement.prototype as any).scrollIntoView = function (this: Element) { shown.push(this); };
+  const shown = watchScroll(-600);
   await click(all("button").find((b) => text(b).startsWith("✗QA"))!);
   assert.equal(shown.at(-1)?.getAttribute("aria-label")?.startsWith("QA"), true, "QA's node, lit");
   assert.ok(shown.at(-1)!.hasAttribute("data-lit"));
-  delete (dom.window.HTMLElement.prototype as any).scrollIntoView;
+  unwatchScroll();
   await click(button("All tickets"));
   assert.equal(div.querySelector('ol[aria-label="LoftFlow"]'), null);
   } finally {
+    await unmount();
+  }
+});
+
+// Records what scrolls into view, every element `top` px from the top of the window (jsdom has no layout).
+function watchScroll(top: number) {
+  const shown: Element[] = [];
+  const proto = dom.window.HTMLElement.prototype as any;
+  proto.scrollIntoView = function (this: Element) { shown.push(this); };
+  proto.getBoundingClientRect = () => ({ top, bottom: top + 80, left: 0, right: 100, width: 100, height: 80 });
+  return shown;
+}
+const unwatchScroll = () => {
+  const proto = dom.window.HTMLElement.prototype as any;
+  delete proto.scrollIntoView;
+  delete proto.getBoundingClientRect;
+};
+
+test("on a tablet the thread is under the graph too: a tapped line scrolls its node into view only when it's off screen", async () => {
+  (width = 900), (md = true), (xl = false);
+  work = { deliveries: [DELIVERY()], outside: [], idle: [] };
+  const { unmount } = await render();
+  try {
+  await click(button("Live"));
+  await click(button("#35 Login redirect"));
+  let shown = watchScroll(-450);
+  await click(all("button").find((b) => text(b).startsWith("✗QA"))!);
+  assert.ok(shown.at(-1)?.hasAttribute("data-lit"), "the lit node, off screen above");
+  shown = watchScroll(200);
+  await click(all("button").find((b) => text(b).startsWith("✓Security"))!);
+  assert.equal(shown.length, 0, "already in view: no jump");
+  } finally {
+    unwatchScroll();
     await unmount();
   }
 });

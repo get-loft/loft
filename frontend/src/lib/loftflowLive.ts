@@ -18,8 +18,8 @@ export type LiveTicket = {
   /** Only its CI is left, since then. */
   ci: string | null;
   done: boolean;
-  /** A UI ticket: the Designer checks it too. */
-  ui: boolean;
+  /** The roles that check it (a role with a label only on a ticket that carries it); null when not sent. */
+  reviewers: string[] | null;
 };
 
 const MOVING = ["started", "review", "changes", "closing", "needs_human"];
@@ -40,7 +40,7 @@ export function liveTickets(deliveries: LiveDelivery[], project: string): { movi
         runs: d.steps.filter((s) => s.ticket === t.number),
         ci: t.waiting_for_ci ? (t.ci_since ?? null) : null,
         done: t.state === "closed",
-        ui: !!t.ui,
+        reviewers: t.reviewers ?? null,
       })),
     );
   const last = (t: LiveTicket) => t.log[t.log.length - 1]?.at ?? "";
@@ -129,10 +129,10 @@ export type Tone = "run" | "ok" | "fail" | "skip";
 export type NodeState = { tone: Tone; what: string; since?: string | null; took?: number | null };
 
 /** What each role's node says about ticket `t` at log line `at` (its whole log and the runs on it now when null): each
- *  role's last line in that round, a changes verdict lit red, the runs now working, and the Designer skipped on a
- *  ticket that isn't UI. A new round starts with the
+ *  role's last line in that round, a changes verdict lit red, the runs now working, and each of the flow's `checks`
+ *  roles that doesn't check this ticket skipped. A new round starts with the
  *  Dev's fix, so the checks of the round before clear then. */
-export function nodeStates(t: LiveTicket, roleOf: RoleOf, at: number | null = null): Map<string, NodeState> {
+export function nodeStates(t: LiveTicket, roleOf: RoleOf, at: number | null = null, checks: string[] = []): Map<string, NodeState> {
   const m = new Map<string, NodeState>();
   const end = at ?? t.log.length - 1;
   let from: string | null = null;
@@ -146,8 +146,8 @@ export function nodeStates(t: LiveTicket, roleOf: RoleOf, at: number | null = nu
     const role = roleOf(r.agent_id);
     if (role) m.set(role, { tone: "run", what: "working", since: r.since });
   }
-  // The Designer checks UI tickets only.
-  if (!t.ui && !m.has("designer")) m.set("designer", { tone: "skip", what: "skipped" });
+  // A check role of the flow that doesn't check this ticket (by its label) is skipped.
+  if (t.reviewers) for (const r of checks) if (!t.reviewers.includes(r) && !m.has(r)) m.set(r, { tone: "skip", what: "skipped" });
   return m;
 }
 
