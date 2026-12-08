@@ -1052,6 +1052,12 @@ public final class LoftStore {
         if let i = permissions.firstIndex(where: { $0.id == p.id }), permissions[i].isPending {
             permissions[i].status = decision == "deny" ? "denied" : (decision == "allow_always" ? "allowed_always" : "allowed_once")
         }
+        // An allowed probe or watch command joins the agent's Allowed commands (the server emits the agent too), so
+        // its chat card reads Allowed at once.
+        if p.remembersAllow, decision != "deny", let cmd = p.input?["command"]?.stringValue,
+           let i = agents.firstIndex(where: { $0.id == p.agentId }), agents[i].heartbeat?.approvedCommands?.contains(cmd) != true {
+            agents[i].heartbeat = AgentHeartbeat(approvedCommands: (agents[i].heartbeat?.approvedCommands ?? []) + [cmd])
+        }
     }
 
     public func stopRun(_ agentId: String) async throws { try await requireWrite().stopRun(agentId: agentId) }
