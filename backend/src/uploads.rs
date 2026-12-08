@@ -145,6 +145,7 @@ pub fn read_image(state: &AppState, agent_id: &str, path: &str) -> Result<(Vec<u
     let bytes = read_file(state, agent_id, path, MAX_BYTES as u64).map_err(|e| match e {
         ReadError::Missing => format!("no file at {path}"),
         ReadError::TooBig(_) => format!("{path} is over 3.75 MB"),
+        ReadError::Outside => format!("{path} isn't in your workspace: Loft reads files only there"),
         ReadError::Io(e) => format!("can't read {path}: {e}"),
     })?;
     let ext = sniff(&bytes[..bytes.len().min(64)])
@@ -157,13 +158,24 @@ pub fn read_image(state: &AppState, agent_id: &str, path: &str) -> Result<(Vec<u
 pub enum ReadError {
     Missing,
     TooBig(u64),
+    /// Outside the agent's workspace (through `..` or a link too), or on a network share.
+    Outside,
     Io(std::io::Error),
 }
 
-/// Reads a file the agent gave by path, at most `max_bytes` long. A relative path is taken from the agent's workspace.
+/// Reads a file the agent gave by path, at most `max_bytes` long: one in its workspace, where a relative path is
+/// taken from. A path out of it, or to a network share (which Windows would open before it's looked at), is refused.
 pub fn read_file(state: &AppState, agent_id: &str, path: &str, max_bytes: u64) -> Result<Vec<u8>, ReadError> {
-    let given = FsPath::new(path.trim());
-    let src = if given.is_absolute() { given.to_path_buf() } else { workspace(state, agent_id).join(given) };
+    use crate::sys::Canonical;
+    let path = path.trim();
+    if crate::sys::remote_or_device(path) {
+        return Err(ReadError::Outside);
+    }
+    let ws = workspace(state, agent_id);
+    let src = ws.join(path).canonical().map_err(|_| ReadError::Missing)?;
+    if !ws.canonical().is_ok_and(|ws| crate::sys::within(&src, &ws)) {
+        return Err(ReadError::Outside);
+    }
     let meta = std::fs::metadata(&src).ok().filter(|m| m.is_file()).ok_or(ReadError::Missing)?;
     if meta.len() > max_bytes {
         return Err(ReadError::TooBig(meta.len()));
@@ -284,9 +296,10 @@ pub async fn stdin_line(state: &AppState, agent_id: &str, prompt: &str) -> Optio
     let mut text = String::new();
     let mut rest = prompt;
     while let Some(i) = rest.find(MARK) {
-        text.push_str(&rest[..i]);
         let after = &rest[i + MARK.len()..];
+        // A marker with no `]` is text, left as it is with what follows.
         let Some(end) = after.find(']') else { break };
+        text.push_str(&rest[..i]);
         let file = &after[..end];
         let path = dir(state, agent_id).join(file);
         let bytes = match media_type(file) {
@@ -555,6 +568,47 @@ mod tests {
         assert_eq!(frames.len(), MAX_FRAMES);
         for (i, (t, _)) in frames.iter().enumerate() {
             assert!((t - i as f64 * length / MAX_FRAMES as f64).abs() < 1e-6, "frame {i} at {t}");
+        }
+    }
+
+    /// A marker with no `]` stays as text, once: the text before it isn't sent twice.
+    #[tokio::test]
+    async fn a_marker_that_never_closes_is_text() {
+        let (st, a) = crate::agents::tests::fake_claude_state();
+        let line = stdin_line(&st, &a.id, "a [loft-image:x.png] b [loft-image:abc").await.unwrap();
+        let msg: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(msg["message"]["content"], json!([{ "type": "text", "text": "a [An image was attached but has since been deleted.] b [loft-image:abc" }]));
+    }
+
+    /// `attach_design` and grill previews read files by a path the agent gives: only from its workspace, never
+    /// through `..` or a link out of it, nor from a network share.
+    #[cfg(unix)]
+    #[test]
+    fn read_file_reads_only_from_the_agents_workspace() {
+        let (st, a) = crate::agents::tests::fake_claude_state();
+        let ws = workspace(&st, &a.id);
+        std::fs::create_dir_all(ws.join("docs")).unwrap();
+        std::fs::write(ws.join("docs/DESIGN.md"), "mine").unwrap();
+        let outside = st.cfg.root.join("secret.md");
+        std::fs::write(&outside, "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("link.md")).unwrap();
+        let read = |p: &str| read_file(&st, &a.id, p, 100);
+        assert_eq!(read("docs/DESIGN.md").ok(), Some(b"mine".to_vec()));
+        assert_eq!(read(&ws.join("docs/DESIGN.md").to_string_lossy()).ok(), Some(b"mine".to_vec()));
+        // Another agent's files are out of it too.
+        std::fs::write(st.cfg.storage_dir.join("other.md"), "theirs").unwrap();
+        for p in [outside.to_string_lossy().as_ref(), "link.md", "../other.md"] {
+            assert!(matches!(read(p), Err(ReadError::Outside)), "{p}");
+        }
+        assert!(matches!(read("docs/none.md"), Err(ReadError::Missing)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_file_refuses_a_network_share() {
+        let (st, a) = crate::agents::tests::fake_claude_state();
+        for p in [r"\\host\share\DESIGN.md", "//host/share/DESIGN.md"] {
+            assert!(matches!(read_file(&st, &a.id, p, 100), Err(ReadError::Outside)), "{p}");
         }
     }
 

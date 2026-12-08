@@ -22,6 +22,9 @@ pub struct Settings {
     pub github_token: String,
     /// Pull, rebuild and restart when the upstream branch moves (see updater.rs).
     pub auto_update: bool,
+    /// The branch of origin auto-update follows. Empty: whatever branch the checkout tracks, as before. Saving
+    /// another switches the checkout to it (see `updater::can_switch`).
+    pub update_from: String,
     /// Show the Simulator tab in the web navbar. Off by default: only useful for iOS work on this Mac.
     pub show_simulator: bool,
     /// Show the Live view (one team at a glance) in the web navbar, and offer its route. Off by default.
@@ -97,6 +100,7 @@ impl Default for Settings {
             ssh_host: String::new(),
             github_token: String::new(),
             auto_update: false,
+            update_from: String::new(),
             show_simulator: false,
             show_live_view: false,
             auto_publish_all: None,

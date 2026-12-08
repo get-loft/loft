@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { FileUp, X } from "lucide-react";
+import { FileUp, TriangleAlert, X } from "lucide-react";
 import { api, roleLabel, type Agent } from "../../lib/api";
 import { importPayload, MAX_AGENT_FILE, parseAgentFile, type AgentFile } from "../../lib/agentFile";
 import { withTyped } from "../../lib/team";
@@ -8,7 +8,7 @@ import { GroupInput, ProjectsField } from "./ProjectsField";
 import { Sticker } from "../../components/Sticker";
 import { Dialog } from "../../components/Dialog";
 import { ActionButton } from "../../components/ActionButton";
-import { ErrorLine } from "../../components/Callout";
+import { Callout, ErrorLine } from "../../components/Callout";
 import { useAction } from "../../lib/useAction";
 
 /**
@@ -19,6 +19,8 @@ import { useAction } from "../../lib/useAction";
 export function ImportAgentDialog({ agents, groups, projects, onClose, onCreated }: { agents: Agent[]; groups: string[]; projects: string[]; onClose: () => void; onCreated: (a: Agent) => void }) {
   const [file, setFile] = useState<AgentFile | null>(null);
   const [refused, setRefused] = useState<string | null>(null);
+  // What reading the file changed: hidden characters removed, a long name cut.
+  const [cleaned, setCleaned] = useState<string[]>([]);
   const [group, setGroup] = useState("");
   const [picked, setPicked] = useState<string[]>([]);
   const [typed, setTyped] = useState("");
@@ -28,11 +30,17 @@ export function ImportAgentDialog({ agents, groups, projects, onClose, onCreated
   const read = async (f: File | undefined) => {
     if (!f) return;
     setFile(null);
-    const r = parseAgentFile(f.size > MAX_AGENT_FILE ? "" : await f.text(), f.size);
+    let r: ReturnType<typeof parseAgentFile>;
+    try {
+      r = parseAgentFile(f.size > MAX_AGENT_FILE ? "" : await f.text(), f.size);
+    } catch {
+      r = { error: "Loft couldn't read this file as an agent file." };
+    }
     if ("error" in r) setRefused(r.error);
     else {
       setRefused(null);
       setFile(r.file);
+      setCleaned(r.notes);
     }
   };
   const plan = file && importPayload(file, group, withTyped({ projects: picked }, typed).projects, agents.map((a) => a.name));
@@ -65,13 +73,13 @@ export function ImportAgentDialog({ agents, groups, projects, onClose, onCreated
               <div className="min-w-0">
                 <div className="truncate text-[16px] text-fg">{plan.payload.name}</div>
                 <div className="mt-0.5 font-mono text-[11.5px] text-fg-3">{roleLabel(plan.payload.role)} · {file.model}</div>
-                {plan.payload.name !== file.name && <div className="mt-1 text-[11.5px] text-fg-3">An agent is already named {file.name}: this one becomes {plan.payload.name}.</div>}
-                {plan.notes.map((n) => <div key={n} className="mt-1 text-[11.5px] text-fg-3">{n}</div>)}
+                {plan.payload.name !== file.name && <div className="mt-1 break-words text-[11.5px] text-fg-3">An agent is already named {file.name}: this one becomes {plan.payload.name}.</div>}
+                {[...cleaned, ...plan.notes].map((n) => <div key={n} className="mt-1 break-words text-[11.5px] text-fg-3">{n}</div>)}
               </div>
             </div>
             <div className="space-y-1.5">
               <span className="eyebrow">Standing instructions and personality</span>
-              <p className="text-[12px] text-warn">It will act on these instructions on this Mac. Import only from someone you trust.</p>
+              <Callout tone="warn" icon={<TriangleAlert />}>It will act on these instructions on this Mac. Import only from someone you trust.</Callout>
               <div tabIndex={0} role="region" aria-label="Instructions" className="max-h-72 space-y-3 overflow-y-auto rounded-2xl border border-line px-4 py-3 text-[12.5px] leading-relaxed text-fg-2">
                 <p className="whitespace-pre-wrap break-words">{file.prompt || "None."}</p>
                 {file.personality && <p className="whitespace-pre-wrap break-words text-fg-3">{file.personality}</p>}

@@ -275,14 +275,16 @@ body::after {
   /* A message footer's action: a 28px ghost pill, with a 44px hit area on touch. */
   .msg-act {
     @apply relative inline-flex h-7 items-center gap-1.5 rounded-full px-2 font-sans text-[12px] text-fg-3 transition-colors hover:bg-white/[0.08] hover:text-fg focus-visible:text-fg focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-50;
-    @media (pointer: coarse) {
+    @media (width < 48rem) {
       &::after {
         content: "";
         @apply absolute -inset-y-2 inset-x-0;
       }
     }
   }
-  /* A small button with a 44px hit area on a phone: an invisible 44px box centered on it (the chat header's). */
+  /* A small button with a 44px hit area on a phone: an invisible 44px box centered on it (the chat header's). The box
+     can reach past the button, so it must not reach another control: give a control narrower than 44px a 44px slot
+     (or neighbours 44px apart, centre to centre), as DESIGN.md says. */
   .hit-44 {
     @apply relative;
     @media (width < 48rem) {

@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlarmClock, AlertTriangle, Bot, Check, ChevronRight, Clock, Eye, Loader2, Moon, RefreshCw, Save, ScanSearch, X, Zap } from "lucide-react";
+import { AlarmClock, AlertTriangle, Bot, Check, ChevronRight, Clock, Eye, Loader2, Moon, RefreshCw, Save, ScanSearch, ShieldCheck, Trash2, X, Zap } from "lucide-react";
 import { api, type Agent, type Beat, type Probe } from "../../lib/api";
 import { useServerEvents, type ServerEvent } from "../../lib/events";
 import { cx, fmtInterval } from "../../lib/format";
 import { fmtClock, fmtDayTime, nextRunText, relTime } from "../../lib/time";
 import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
-import { useAction } from "../../lib/useAction";
+import { errorText, useAction } from "../../lib/useAction";
+import { approvalNote } from "../../lib/permission";
 import { QuietHours } from "./QuietHours";
 import { INTERVALS } from "./Inspector";
 
@@ -32,7 +33,11 @@ export function AutonomyTab({ agent }: { agent: Agent }) {
   const save = () => saving.run(() => api.updateAgent(agent.id, draft));
 
   const [beats, setBeats] = useState<Beat[] | null>(null);
-  const load = useCallback(() => { api.heartbeats(agent.id).then((r) => setBeats(r.beats)).catch(() => setBeats([])); }, [agent.id]);
+  const [failed, setFailed] = useState<string | null>(null);
+  const load = useCallback(() => {
+    setFailed(null);
+    api.heartbeats(agent.id).then((r) => setBeats(r.beats)).catch((e) => setFailed(`Couldn't load the heartbeat's activity: ${errorText(e)}`));
+  }, [agent.id]);
   useEffect(load, [load]);
   useServerEvents(useCallback((e: ServerEvent) => { if (e.type === "heartbeat" && e.agent_id === agent.id) load(); }, [agent.id, load]));
 
@@ -41,6 +46,7 @@ export function AutonomyTab({ agent }: { agent: Agent }) {
       <Overview agent={agent} beats={beats} />
       <Upcoming agent={agent} />
       <Probes agent={agent} />
+      <AllowedCommands agent={agent} />
       <Cadence agent={agent} draft={draft} set={(k, v) => setDraft((d) => ({ ...d, [k]: v }))} />
       {(dirty || saving.error) && (
         <div className="sticky bottom-0 -mx-5 flex flex-wrap items-center gap-2 border-t border-line bg-ink-900/95 px-5 py-3 backdrop-blur">
@@ -51,7 +57,7 @@ export function AutonomyTab({ agent }: { agent: Agent }) {
           <ErrorLine error={saving.error} className="min-w-0 basis-full break-words" />
         </div>
       )}
-      <Activity beats={beats} agent={agent} />
+      <Activity beats={beats} failed={failed} onRetry={load} agent={agent} />
     </div>
   );
 }
@@ -91,8 +97,8 @@ function Switch({ on, busy, label, onChange }: { on: boolean; busy?: boolean; la
 function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="min-w-0 rounded-xl border border-line bg-ink-850/60 px-3 py-2">
-      <div className="truncate font-mono text-[15px] text-fg">{value}</div>
-      <div className="truncate text-[11px] text-fg-3">{label}</div>
+      <div className="break-words font-mono text-[15px] leading-tight text-fg">{value}</div>
+      <div className="text-[11px] leading-tight text-fg-3">{label}</div>
     </div>
   );
 }
@@ -114,7 +120,7 @@ function Overview({ agent, beats }: { agent: Agent; beats: Beat[] | null }) {
   );
 }
 
-type Item = { key: string; at: string; title: string; sub: string; icon: React.ReactNode; on?: boolean; toggle?: (on: boolean) => Promise<unknown>; cancel?: () => Promise<unknown> };
+type Item = { key: string; at: string; title: string; sub: string; note?: string | null; icon: React.ReactNode; on?: boolean; toggle?: (on: boolean) => Promise<unknown>; cancel?: () => Promise<unknown> };
 
 /** Everything that will wake it, soonest first: the next heartbeat check, its own wakes, /loop and /schedule. */
 function Upcoming({ agent }: { agent: Agent }) {
@@ -133,11 +139,13 @@ function Upcoming({ agent }: { agent: Agent }) {
     });
   }
   for (const w of agent.wakes ?? []) {
+    const note = w.watch ? approvalNote(w) : null;
     items.push({
       key: w.id,
       at: w.at,
       title: w.reason,
-      sub: w.watch ? `Set by ${agent.name} · sooner if \`${w.watch}\` changes` : `Set by ${agent.name}`,
+      sub: (w.watch ? `Set by ${agent.name} · sooner if \`${w.watch}\` changes` : `Set by ${agent.name}`) + (agent.interval_minutes > 0 ? "" : " · held while the heartbeat is off"),
+      note: note && `watch ${note}`,
       icon: w.watch ? <Eye className="size-3.5" /> : <AlarmClock className="size-3.5" />,
       on: w.enabled !== false,
       toggle: (v) => api.wakeToggle(agent.id, w.id, v),
@@ -168,13 +176,13 @@ function Upcoming({ agent }: { agent: Agent }) {
                     {off ? "off" : agent.running && it.key === "hb" && new Date(it.at).getTime() <= Date.now() ? "after this run" : nextRunText(it.at).replace(/^next /, "")}
                   </span>
                 </div>
-                <div className="break-words font-mono text-[10.5px] text-fg-3">{it.sub} · {fmtDayTime(it.at)}</div>
+                <div className="break-words font-mono text-[10.5px] text-fg-3">{it.sub} · {it.note && <><span className={cx(it.on !== false && "text-warn")}>{it.note}</span> · </>}{fmtDayTime(it.at)}</div>
               </div>
               {it.toggle && <Switch on={!off} busy={act.busy && which === it.key} label={it.title} onChange={(v) => run(it.key, () => it.toggle!(v))} />}
               {it.cancel && (
                 <ActionButton
                   variant="bare"
-                  className="mt-0.5 shrink-0 text-fg-3 hover:text-bad"
+                  className="hit-44 mt-0.5 shrink-0 text-fg-3 hover:text-bad"
                   icon={<X className="size-3.5" />}
                   pending={act.busy && which === it.key}
                   disabled={act.busy}
@@ -213,10 +221,10 @@ function Probes({ agent }: { agent: Agent }) {
             icon={<RefreshCw className="size-3" />}
             pending={checking.busy}
             pendingLabel="Checking…"
-            title="Run the probes now, without waking the agent"
+            title="Run the probes now; the agent wakes only if one changed"
             onClick={() => checking.run(async () => {
               const r = await api.heartbeatCheck(agent.id);
-              setResult(r.changed.length ? `Changed: ${r.changed.join(", ")}. It wakes on its next check.` : "No change.");
+              setResult(r.changed.length ? `Changed: ${r.changed.join(", ")}. ${agent.name} is waking up to look.` : "No change.");
             })}
           >
             Check now
@@ -248,13 +256,15 @@ function Probes({ agent }: { agent: Agent }) {
                     <span className="truncate">{p.name}</span>
                   </div>
                   {p.why && <div className="mt-0.5 pl-5 text-[11.5px] leading-snug text-fg-2">{p.why}</div>}
-                  <div className="mt-1 flex items-center gap-1.5 pl-5 font-mono text-[10.5px] text-fg-3">
-                    {!p.enabled ? (
+                  <div className="mt-1 flex items-start gap-1.5 pl-5 font-mono text-[10.5px] leading-4 text-fg-3">
+                    {approvalNote(p) ? (
+                      <span className={cx(p.enabled && "text-warn")}>{approvalNote(p)} · not run</span>
+                    ) : !p.enabled ? (
                       <span>off · not run</span>
                     ) : last ? (
                       <>
-                        <span className={cx("size-1.5 shrink-0 rounded-full", last.error ? "bg-bad" : last.exit_code ? "bg-warn" : "bg-good")} />
-                        <span className="truncate">{last.error ?? `changed ${relTime(last.changed_at)} · checked ${relTime(last.checked_at)}`}</span>
+                        <span className={cx("mt-[5px] size-1.5 shrink-0 rounded-full", last.error ? "bg-bad" : last.exit_code ? "bg-warn" : "bg-good")} />
+                        <span className="min-w-0 break-words">{last.error ?? (last.changed_at ? `changed ${relTime(last.changed_at)} · ` : "") + `checked ${relTime(last.checked_at)}`}</span>
                       </>
                     ) : (
                       <span>not checked yet</span>
@@ -277,10 +287,43 @@ function Probes({ agent }: { agent: Agent }) {
   );
 }
 
+/** The probe and watch commands the user allowed for the agent: the same one runs again without asking. Each can be
+ * removed, so it asks again; probes and watches already set keep running. */
+export function AllowedCommands({ agent }: { agent: Agent }) {
+  const commands = agent.heartbeat?.approved_commands ?? [];
+  const removing = useAction();
+  const [which, setWhich] = useState<string | null>(null);
+  // Only once there's one: the card that asks points here.
+  if (commands.length === 0) return null;
+  return (
+    <Section title="Allowed commands" icon={<ShieldCheck className="size-3.5" />} hint={`Probe and watch commands you allowed for ${agent.name}. The exact same command runs again without asking; remove one and it asks next time.`}>
+      <ErrorLine error={removing.error} />
+      <ul className="space-y-1.5">
+        {commands.map((c) => (
+          // 38px tall with a 6px gap: the remove buttons' 44px hit areas don't reach into each other.
+          <li key={c} className="flex min-h-[38px] items-center gap-2 rounded-xl border border-line bg-ink-850/60 py-1.5 pl-3 pr-2">
+            <code className="min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-[11px] leading-[18px] text-fg-2">$ {c}</code>
+            <ActionButton
+              variant="bare"
+              className="hit-44 shrink-0 text-fg-3 hover:text-bad"
+              icon={<Trash2 className="size-3.5" />}
+              pending={removing.busy && which === c}
+              disabled={removing.busy}
+              aria-label={`Remove allowed command: ${c}`}
+              title="Remove: it asks again next time"
+              onClick={() => { setWhich(c); removing.run(() => api.forgetCommand(agent.id, c)); }}
+            />
+          </li>
+        ))}
+      </ul>
+    </Section>
+  );
+}
+
 /** What the chosen interval does for this agent, in one line: it depends on its probes. */
 function cadenceLine(agent: Agent, interval: number): string {
   const probes = probesOf(agent).filter((p) => p.enabled).length;
-  if (!interval) return `${agent.name} wakes only for your messages and for wakes it sets itself.`;
+  if (!interval) return `${agent.name} wakes only for your messages. It can't set its own wakes, and those it set wait until the heartbeat is back on.`;
   if (probes) return `Each check runs its ${plural(probes, "probe")}; ${agent.name} is woken only when one changed.`;
   return `Each check wakes ${agent.name}, unless it set its own next wake.`;
 }
@@ -312,7 +355,7 @@ function Cadence({ agent, draft, set }: { agent: Agent; draft: Draft; set: <K ex
 const OUTCOME: Record<string, { label: string; icon: React.ReactNode; node: string; text: string }> = {
   acted: { label: "Acted", icon: <Zap className="size-3" />, node: "bg-good text-ink-950", text: "text-good" },
   ack: { label: "Nothing to do", icon: <Moon className="size-3" />, node: "bg-ink-700 text-fg-2", text: "text-fg-2" },
-  woke: { label: "Working", icon: <Loader2 className="size-3 animate-spin" />, node: "bg-accent text-ink-950", text: "text-accent" },
+  woke: { label: "Working", icon: <Loader2 className="size-3 animate-spin" />, node: "bg-info text-ink-950", text: "text-info" },
   error: { label: "Failed", icon: <AlertTriangle className="size-3" />, node: "bg-bad text-fg", text: "text-bad" },
 };
 
@@ -340,7 +383,7 @@ function DayStrip({ beats }: { beats: Beat[] }) {
     if (b.outcome === "skipped") s.quiet++;
     else s.wakes.push(b.outcome);
   }
-  const color = (w: string[]) => (w.includes("error") ? "bg-bad" : w.includes("acted") ? "bg-good" : w.includes("woke") ? "bg-accent" : "bg-fg-3");
+  const color = (w: string[]) => (w.includes("error") ? "bg-bad" : w.includes("acted") ? "bg-good" : w.includes("woke") ? "bg-info" : "bg-fg-3");
   return (
     <div className="rounded-xl border border-line bg-ink-850/40 px-3 pb-2 pt-3">
       <div className="flex h-9 items-end gap-[2px]">
@@ -366,7 +409,7 @@ function DayStrip({ beats }: { beats: Beat[] }) {
 }
 
 /** The heartbeat's story: a day strip, then a timeline where wakes stand out and quiet checks fold away. */
-function Activity({ beats, agent }: { beats: Beat[] | null; agent: Agent }) {
+function Activity({ beats, failed, onRetry, agent }: { beats: Beat[] | null; failed: string | null; onRetry: () => void; agent: Agent }) {
   const [more, setMore] = useState(false);
   const [open, setOpen] = useState<Set<number>>(new Set());
   const list = entries(beats ?? []);
@@ -374,7 +417,7 @@ function Activity({ beats, agent }: { beats: Beat[] | null; agent: Agent }) {
   const toggle = (id: number) => setOpen((o) => { const n = new Set(o); if (!n.delete(id)) n.add(id); return n; });
   return (
     <Section title="Activity" icon={<Bot className="size-3.5" />}>
-      {!beats && <div className="skeleton h-24 rounded-xl" />}
+      {!beats && (failed ? <ErrorLine error={failed} onRetry={onRetry} /> : <div className="skeleton h-24 rounded-xl" />)}
       {beats && beats.length === 0 && <div className="py-3 text-center text-[12.5px] text-fg-3">No checks yet.</div>}
       {beats && beats.length > 0 && (
         <>

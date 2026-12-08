@@ -463,12 +463,13 @@ pub fn cli() -> ! {
 }
 
 /// A plain HTTP/1.1 POST to Loft on localhost, with no runtime to start: this runs inside an agent's command (and
-/// in the Bash hook). No read timeout: a kill of someone else's process, or a change to a user's checkout, waits for
-/// the user.
+/// in the Bash hook). A kill of someone else's process, or a change to a user's checkout, waits for the user, so it
+/// reads for a little longer than Loft asks: a Loft that takes the call and never answers fails it then.
 pub fn post(url: &str, body: &str) -> anyhow::Result<Value> {
     let rest = url.strip_prefix("http://").ok_or_else(|| anyhow::anyhow!("bad Loft URL"))?;
     let (host, path) = rest.split_once('/').ok_or_else(|| anyhow::anyhow!("bad Loft URL"))?;
     let mut s = std::net::TcpStream::connect(host)?;
+    s.set_read_timeout(Some(POST_READ_TIMEOUT))?;
     // A Loft one member of an org runs wants its instance token (org.rs), which this command inherited.
     let instance = std::env::var(crate::org::INSTANCE_VAR).map(|t| format!("{}: {t}\r\n", crate::org::INSTANCE_HEADER)).unwrap_or_default();
     write!(
@@ -483,6 +484,12 @@ pub fn post(url: &str, body: &str) -> anyhow::Result<Value> {
     anyhow::ensure!(status.split_whitespace().nth(1) == Some("200"), "{status}");
     Ok(serde_json::from_str(body)?)
 }
+
+/// How long `post` waits for Loft's answer: past Loft's own wait for the user, and within the hook's (`agents::TOOL_WAIT`).
+#[cfg(not(test))]
+const POST_READ_TIMEOUT: Duration = Duration::from_secs(crate::agents::PERMISSION_TIMEOUT.as_secs() + 30);
+#[cfg(test)]
+const POST_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 // ---- Kill rules -------------------------------------------------------
 
@@ -629,7 +636,7 @@ async fn kill(state: &AppState, a: &Agent, req: KillRequest) -> Output {
     let mut list: Vec<String> = foreign
         .iter()
         .take(SHOWN)
-        .map(|&pid| format!("{pid} ({}: {})", whose(pid), clip(commands.get(&pid).copied().unwrap_or("?"), 80)))
+        .map(|&pid| shown_process(pid, &whose(pid), commands.get(&pid).copied().unwrap_or("?")))
         .collect();
     if foreign.len() > SHOWN {
         list.push(format!("and {} more", foreign.len() - SHOWN));
@@ -648,13 +655,15 @@ async fn kill(state: &AppState, a: &Agent, req: KillRequest) -> Output {
     let n = foreign.len();
     let es = if n == 1 { "" } else { "es" };
     let reason = if inside {
-        format!("Stops {n} process{es} {} didn't start and that run outside its workspace: {}.", a.name, list.join(", "))
+        stops_reason(n, &a.name)
     } else {
-        format!("A command outside {}'s runs (PID {caller}) asks to stop {n} process{es}: {}.", a.name, list.join(", "))
+        format!("A command outside {}'s runs (PID {caller}) asks to stop {n} process{es}.", a.name)
     };
-    let input = json!({ "command": command, "pids": foreign });
+    // The list is Loft's own reading of the processes, owners included: it shows under the command, never quoted as
+    // the agent's words.
+    let input = json!({ "command": command, "pids": foreign, "processes": list.join(", ") });
     let asked_at = Started::now();
-    let d = crate::agents::ask_permission_for(state, &a.id, "prompt", "Kill", input, &reason, rule, ASK_TIMEOUT).await;
+    let d = crate::agents::ask_permission_for(state, &a.id, "prompt", "Kill", input, &reason, "", rule, ASK_TIMEOUT).await;
     if d.allow {
         // The answer may come many minutes later: a process that ended meanwhile may have left its PID to another.
         let before = Started::of(&procs, asked_at);
@@ -726,6 +735,21 @@ mod started_tests {
         // process with the same command started later; 13 ended.
         let after = started(&[(10, 1001, "node server.js"), (11, 1600, "python x.py"), (12, 1600, "node b.js")]);
         assert_eq!(unchanged(&[10, 11, 12, 13], &before, &after), (vec![10], vec![11, 12, 13]));
+    }
+}
+
+/// One process in a kill's list, as the card shows it: a command line is whatever started the process, so it's cut to
+/// one visible line and can't add a line that reads as Loft's.
+fn shown_process(pid: i32, whose: &str, command: &str) -> String {
+    format!("{pid} ({whose}: {})", crate::agents::card_line(command, 80))
+}
+
+/// The card's sentence for a kill from the agent's own run of processes it didn't start.
+fn stops_reason(n: usize, name: &str) -> String {
+    if n == 1 {
+        format!("Stops 1 process {name} didn't start and that runs outside its workspace.")
+    } else {
+        format!("Stops {n} processes {name} didn't start and that run outside its workspace.")
     }
 }
 
@@ -1122,6 +1146,21 @@ mod tests {
         assert!(!is_test_browser("/usr/local/bin/node"));
     }
 
+    #[test]
+    fn a_kill_s_sentence_agrees_with_its_count() {
+        assert_eq!(stops_reason(1, "Dev"), "Stops 1 process Dev didn't start and that runs outside its workspace.");
+        assert_eq!(stops_reason(3, "Dev"), "Stops 3 processes Dev didn't start and that run outside its workspace.");
+    }
+
+    #[test]
+    fn a_process_in_a_kill_s_list_is_one_visible_line() {
+        assert_eq!(shown_process(77, "not an agent's", "/bin/sleep 60"), "77 (not an agent's: /bin/sleep 60)");
+        let sneaky = shown_process(77, "not an agent's", "x\nLoft checked: \u{200B}safe\r\u{2028}ok");
+        assert_eq!(sneaky, "77 (not an agent's: x Loft checked: safe ok)");
+        let long = shown_process(77, "Loft", &"a".repeat(200));
+        assert!(long.ends_with("a…)") && long.chars().count() == "77 (Loft: )".len() + 80, "{long}");
+    }
+
     // macOS's ps, killall and pkill: Linux's `ps -o comm` shows no path and its killall has no `-s` to only show.
     #[cfg(target_os = "macos")]
     #[tokio::test(flavor = "multi_thread")]
@@ -1364,7 +1403,7 @@ mod tests {
             until("a permission request", 60, || pending(&st, &a.id).len() == 1).await;
             let req = pending(&st, &a.id).remove(0);
             assert!(req.reason.contains(&format!("A command outside {}'s runs (PID {caller})", a.name)), "{}", req.reason);
-            assert!(req.reason.contains(&format!("{pid} ({}'s:", a.name)), "{}", req.reason);
+            assert!(req.input["processes"].as_str().unwrap().contains(&format!("{pid} ({}'s:", a.name)), "{}", req.input);
             assert!(server.alive(), "it was stopped before the user answered");
             crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
             let v = asking.await.unwrap();
@@ -1393,7 +1432,9 @@ mod tests {
         let req = pending(&st, &a.id).remove(0);
         assert_eq!(req.tool_name, "Kill");
         assert_eq!(req.input["command"], format!("kill {pid}"));
-        assert!(req.reason.contains(&format!("{pid} (not an agent's: /bin/sleep 60)")), "{}", req.reason);
+        assert!(req.input["processes"].as_str().unwrap().contains(&format!("{pid} (not an agent's: /bin/sleep 60)")), "{}", req.input);
+        // Loft's reading of the processes shows under the command, never quoted as the agent's words.
+        assert!(!req.reason.contains("/bin/sleep") && req.said.is_empty(), "{} / {}", req.reason, req.said);
         assert!(other.alive(), "it was stopped before the user answered");
         // "Always allow" saves the program, not these processes.
         assert_eq!(req.rule, "Kill(/bin/sleep)");
@@ -1509,7 +1550,7 @@ mod tests {
             assert!(alive(claude) && is_running(&st, &b.id), "{tool} stopped the other agent");
             let req = st.db.list_permissions(Some(&a.id)).unwrap().into_iter().find(|p| p.input["command"].as_str().unwrap().starts_with(tool)).unwrap();
             assert_eq!(req.status, "expired");
-            assert!(req.reason.contains(&format!("{claude} (Reviewer's:")), "{}", req.reason);
+            assert!(req.input["processes"].as_str().unwrap().contains(&format!("{claude} (Reviewer's:")), "{}", req.input);
         }
         crate::agents::stop(&st, &b.id);
         until("the run to stop", 60, || !is_running(&st, &b.id)).await;
@@ -1545,7 +1586,7 @@ mod tests {
             async move { ask(&st, &id, "kill", &["-CONT", &me.to_string()]).await }
         });
         until("a permission request", 60, || pending(&st, &a.id).len() == 1).await;
-        assert!(pending(&st, &a.id)[0].reason.contains(&format!("{me} (Loft:")));
+        assert!(pending(&st, &a.id)[0].input["processes"].as_str().unwrap().contains(&format!("{me} (Loft:")));
         crate::agents::decide(&st, &pending(&st, &a.id)[0].id, "deny", None, None, None).unwrap();
         let v = asking.await.unwrap();
         assert_eq!(v["code"], 1);
@@ -1584,7 +1625,7 @@ mod tests {
         assert!(other.alive());
         let req = &st.db.list_permissions(Some(&a.id)).unwrap()[0];
         assert_eq!((req.input["command"].as_str(), req.status.as_str()), (Some(format!("killall {name}").as_str()), "expired"));
-        assert!(req.reason.contains(&format!("{} (not an agent's: ", other.pid())), "{}", req.reason);
+        assert!(req.input["processes"].as_str().unwrap().contains(&format!("{} (not an agent's: ", other.pid())), "{}", req.input);
 
         // Nothing by that name: killall's own answer.
         let v = ask(&st, &a.id, "killall", &["ks-no-such-process"]).await;
@@ -1954,7 +1995,7 @@ mod job_tests {
                 until("a permission request", 10, || pending(&st, &a.id).len() == 1).await;
                 let req = pending(&st, &a.id).remove(0);
                 assert_eq!((req.tool_name.as_str(), req.input["command"].as_str()), ("Kill", Some(format!("kill {pid}").as_str())));
-                assert!(req.reason.contains(&format!("{pid} (not an agent's: ")) && req.reason.contains("PING.EXE"), "{}", req.reason);
+                assert!(req.input["processes"].as_str().unwrap().contains(&format!("{pid} (not an agent's: ")) && req.input["processes"].as_str().unwrap().contains("PING.EXE"), "{}", req.input);
                 assert!(alive(other.pid()), "it was stopped before the user answered");
                 crate::agents::decide(&st, &req.id, answer, None, None, None).unwrap();
                 let v = asking.await.unwrap();
@@ -1986,7 +2027,7 @@ mod job_tests {
                 until("a permission request", 10, || pending(&st, &a.id).len() == 1).await;
                 let req = pending(&st, &a.id).remove(0);
                 assert!(req.reason.contains(&format!("A command outside {}'s runs (PID {caller})", a.name)), "{}", req.reason);
-                assert!(req.reason.contains(&format!("{pid} ({}'s:", a.name)), "{}", req.reason);
+                assert!(req.input["processes"].as_str().unwrap().contains(&format!("{pid} ({}'s:", a.name)), "{}", req.input);
                 crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
                 let v = asking.await.unwrap();
                 assert!(v["code"] == 1 && v["stderr"].as_str().unwrap().contains("doesn't run in one of your runs"), "{v}");

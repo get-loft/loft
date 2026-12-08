@@ -18,7 +18,7 @@ import { ErrorLine } from "../../components/Callout";
 import { Sticker } from "../../components/Sticker";
 import { toast } from "../../components/FloatingBar";
 
-const SEGMENT: Record<Segment, string> = { done: "bg-good", active: "bg-accent", ci: "bg-accent/45", you: "bg-warn", todo: "bg-ink-600" };
+const SEGMENT: Record<Segment, string> = { done: "bg-good", active: "bg-accent", ci: "bg-info", you: "bg-warn", todo: "bg-ink-600" };
 
 /** Live work: each Delivery under way in every project (Stalled first, then Waiting for CI and Paused, then running),
  *  who is on which ticket and since when; below, the agents running outside a Delivery and the idle ones, folded.

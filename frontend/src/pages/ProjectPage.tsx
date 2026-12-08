@@ -99,7 +99,7 @@ function PageTabs({ tabs, active }: { tabs: { to: string; label: string }[]; act
           to={t.to}
           data-tab
           aria-current={i === active ? "page" : undefined}
-          className={cx("relative rounded-full px-3 py-1.5 text-[12.5px] transition-colors", i === active ? "text-fg" : "text-fg-3 hover:text-fg")}
+          className={cx("hit-44 rounded-full px-3 py-1.5 text-[12.5px] transition-colors", i === active ? "text-fg" : "text-fg-3 hover:text-fg")}
         >
           {t.label}
         </Link>
@@ -112,7 +112,7 @@ function OverviewSkeleton() {
   return (
     <div className="space-y-6" aria-busy="true" aria-label="Loading the project">
       <div className="skeleton h-[200px] rounded-2xl" />
-      <div className="grid gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         <div className="space-y-6">{[120, 140, 260].map((h) => <div key={h} className="skeleton rounded-2xl" style={{ height: h }} />)}</div>
         <div className="space-y-6">{[140, 160, 220].map((h) => <div key={h} className="skeleton rounded-2xl" style={{ height: h }} />)}</div>
       </div>
@@ -157,7 +157,7 @@ function Overview({ r, github }: { r: Repo; github: ReturnType<typeof useGithubI
   return (
     <div className="space-y-6">
       <Panel index={next()} className="p-5">
-        <div className="grid items-center gap-6 lg:grid-cols-[auto_minmax(0,1fr)]">
+        <div className="grid grid-cols-1 items-center gap-6 lg:grid-cols-[auto_minmax(0,1fr)]">
           <div className="min-w-0">
             <div className="eyebrow mb-3">Activity · last 26 weeks</div>
             <div ref={heatScroll} className="overflow-x-auto pb-1">
@@ -173,7 +173,7 @@ function Overview({ r, github }: { r: Repo; github: ReturnType<typeof useGithubI
         </div>
       </Panel>
 
-      <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         <div className="space-y-6">
           <Panel index={next()} title="Deliveries">
             <Body busy="Loading the Deliveries" loading={!mine && !deliveries.failed} failed={deliveries.failed && `Couldn't read the Deliveries: ${deliveries.failed}`} onRetry={deliveries.retry} empty={mine?.length === 0 && "No Delivery is running."}>
@@ -237,7 +237,7 @@ function Overview({ r, github }: { r: Repo; github: ReturnType<typeof useGithubI
                   {r.sites.map((s) => (
                     <li key={s.url}>
                       <a href={s.url} target="_blank" rel="noreferrer" className="group inline-flex max-w-full items-center gap-1.5 text-[13.5px] text-accent hover:underline" title={s.description ?? s.url}>
-                        {s.private ? <Lock className="size-3.5 shrink-0 text-warn" aria-label="this machine only" /> : <Globe className="size-3.5 shrink-0 text-fg-3" />}
+                        {s.private ? <Lock className="size-3.5 shrink-0 text-fg-3" aria-label="this machine only" /> : <Globe className="size-3.5 shrink-0 text-fg-3" />}
                         <span className="truncate">{s.name}</span>
                         <span className="truncate font-mono text-[11px] text-fg-3">{s.url.replace(/^https?:\/\//, "")}</span>
                         <ArrowUpRight className="size-3 shrink-0" />

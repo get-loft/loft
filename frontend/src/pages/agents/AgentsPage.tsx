@@ -7,7 +7,7 @@ import { useServerEvents, type ServerEvent } from "../../lib/events";
 import { cx, fmtNum } from "../../lib/format";
 import { relTime } from "../../lib/time";
 import { contextWarns, listedContext } from "../../lib/context";
-import { groupByTeam, projectsOf, teamOf } from "../../lib/team";
+import { groupByTeam, lastOfTeam, projectsOf, teamOf } from "../../lib/team";
 import { ProjectHeader, useCollapsed } from "../../components/ProjectGroup";
 import { Sticker } from "../../components/Sticker";
 import { RunTimer } from "../../components/RunTimer";
@@ -361,7 +361,7 @@ export default function AgentsPage() {
       >
         {/* Fixed width so the content is clipped, not reflowed, while the column animates. */}
         <div className="h-full w-[380px] max-xl:w-full">
-          {selected && <Inspector key={selected.id} agent={selected} groups={teams} projects={projects} perms={agentPerms} onCleared={() => setMessages([])} />}
+          {selected && <Inspector key={selected.id} agent={selected} groups={teams} projects={projects} perms={agentPerms} lastOfTeam={lastOfTeam(selected, agents ?? [])} onCleared={() => setMessages([])} />}
         </div>
       </aside>
 

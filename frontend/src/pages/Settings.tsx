@@ -22,6 +22,7 @@ import { Meter } from "../components/Meter";
 import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
 import { LeadDeliveryOption } from "./LeadDeliveryOption";
+import { UpdateFrom } from "./UpdateFrom";
 import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, buildOutputDaysError, cx, idleCloneDaysError, notesWarnMbError } from "../lib/format";
 import { DiskSettings } from "./DiskSettings";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
@@ -624,14 +625,16 @@ export default function SettingsPage() {
 
         <SettingsCard id="preferences" title="Preferences">
           <div className="divide-y divide-line border-t border-line">
-            <div className="py-3">
+            <div className="space-y-3 py-3">
               <Toggle
                 on={draft.auto_update}
-                onChange={(v) => set("auto_update", v)}
+                // Off hides Update from, so a branch typed there goes back to the saved one: none is saved unseen.
+                onChange={(v) => setDraft({ ...draft, auto_update: v, update_from: v ? draft.update_from : view.settings.update_from })}
                 label="Install updates automatically"
                 help="Checks for new commits every minute. Installs once no agent is running, then restarts."
                 end
               />
+              {draft.auto_update && <UpdateFrom value={draft.update_from ?? ""} saved={view.settings.update_from ?? ""} onChange={(v) => set("update_from", v)} />}
             </div>
             <div className="py-3">
               <Toggle

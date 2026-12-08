@@ -217,32 +217,10 @@ fn names(given: &Value, t: &GrillTicket, target: &Target) -> bool {
 /// fenced code block, where specs and tickets quote `## UI` or `## Branch`; and the fence left open, if any: its
 /// character and length.
 fn headings(text: &str) -> (Vec<(&str, bool)>, Option<(char, usize)>) {
-    let mut fence: Option<(char, usize)> = None;
-    let mut out = vec![];
-    for line in text.lines() {
-        let indent = line.len() - line.trim_start_matches(' ').len();
-        let t = (indent <= 3).then(|| &line[indent..]);
-        // A run of three or more ` or ~, and what follows it; a backtick fence's info string has no backtick.
-        let marker = t.and_then(|t| {
-            let c = t.chars().next().filter(|c| "`~".contains(*c))?;
-            let n = t.chars().take_while(|&x| x == c).count();
-            (n >= 3 && !(c == '`' && t[n..].contains('`'))).then(|| (c, n, &t[n..]))
-        });
-        let heading = match (fence, marker) {
-            (None, Some((c, n, _))) => {
-                fence = Some((c, n));
-                false
-            }
-            (Some((c, n)), Some((c2, n2, rest))) if c2 == c && n2 >= n && rest.trim().is_empty() => {
-                fence = None;
-                false
-            }
-            (Some(_), _) => false,
-            (None, None) => t.is_some_and(|t| t.starts_with("## ")),
-        };
-        out.push((line, heading));
-    }
-    (out, fence)
+    use crate::design_md::{Fenced, Fences};
+    let mut fences = Fences::default();
+    let out = text.lines().map(|line| (line, matches!(fences.line(line), Fenced::Text(Some(t)) if t.starts_with("## ")))).collect();
+    (out, fences.open)
 }
 
 /// The UI section the agent wrote, without a `## UI` heading of its own. Refused when empty, when it has a `##`
@@ -322,7 +300,7 @@ fn mockup_name(path: &str, ext: &str) -> String {
 /// Whether `c` is a Unicode format character (General Category Cf), invisible, such as a zero-width space, or
 /// reordering the text around it, such as a bidi override; or another character that shows nothing: Hangul fillers,
 /// the grapheme joiner and variation selectors. A name holding one doesn't read as what it is.
-fn is_invisible(c: char) -> bool {
+pub(crate) fn is_invisible(c: char) -> bool {
     const CF: &[(u32, u32)] = &[
         (0xAD, 0xAD), (0x600, 0x605), (0x61C, 0x61C), (0x6DD, 0x6DD), (0x70F, 0x70F), (0x890, 0x891), (0x8E2, 0x8E2),
         (0x180E, 0x180E), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0x2066, 0x206F), (0xFEFF, 0xFEFF),
@@ -650,7 +628,11 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
     }
     let branch_made = (d.standalone && committed.is_some()) || d.design.as_ref().is_some_and(|g| g.branch_made);
     let design = Design { dir: dir.display().to_string(), mockups: kept_names.clone(), tickets, by: me.id.clone(), attached_at: crate::db::now(), grill: Some(s.id.clone()), before: taken, branch_made };
-    crate::delivery::update(state, &d.repo, d.spec, |d| d.design = Some(design)).ok_or("The Delivery record couldn't be saved.")?;
+    let saved = crate::delivery::update(state, &d.repo, d.spec, |d| d.design = Some(design)).ok_or("The Delivery record couldn't be saved.")?;
+    // It ended while the sections were written: `update` kept no design and took the mockups away.
+    if saved.design.is_none() {
+        return Err(format!("{} ended while the design was being attached, so it keeps no design and no mockups (the UI sections were written: {}).", spec_shown, written.join(", ")));
+    }
     let kept = if kept_names.is_empty() { "No mockups are attached.".to_string() } else { format!("{} mockup(s) are in `{}`: {}.", kept_names.len(), dir.display(), kept_names.join(", ")) };
     let md = match (&committed, given_md) {
         (Some(Some(sha)), _) if d.standalone => format!(" DESIGN.md is committed at the root of the ticket branch `{}` ({}): the ticket's Delivery builds on it, and it goes in the ticket's PR.", d.branch, &sha[..sha.len().min(7)]),
