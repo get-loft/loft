@@ -73,7 +73,8 @@ export function pendingAsks(asks: Pick<PermissionRequest, "id" | "agent_id" | "s
   return m;
 }
 
-/** Since when it has been in that state: its oldest pending ask for Needs you; for Waiting, the ticket's wait or its
+/** Since when it has been in that state: its oldest pending permission for Needs you (none for a grill or LoftFlow
+ *  ask); for Waiting, the ticket's wait or its
  *  own; for Working, its Delivery step's run, else its run's start. Error and Idle have none: an agent doesn't say
  *  when its last run ended. */
 export function sinceOf(a: LiveAgent, state = stateOf(a), asks: Map<string, Ask> = new Map(), work?: DeliveryWork): string | null {
@@ -83,8 +84,8 @@ export function sinceOf(a: LiveAgent, state = stateOf(a), asks: Map<string, Ask>
   return null;
 }
 
-/** Where a card leads: a Needs you card to its Needs you item (the permission or the questions it waits on), every
- *  other card to the agent's chat, where an Error card's failed run shows. */
+/** Where a card leads: a Needs you card to its pending permission's Needs you item, else to the Needs you list (a
+ *  grill or LoftFlow ask); every other card to the agent's chat, where an Error card's failed run shows. */
 export function hrefOf(a: LiveAgent, state: LiveState, asks: Map<string, Ask> = new Map()): string {
   if (state !== "needs_you") return `/agents/${encodeURIComponent(a.id)}`;
   const ask = asks.get(a.id);
