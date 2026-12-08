@@ -225,12 +225,12 @@ export default function App() {
   const showLiveView = useNavSetting("show_live_view");
   // Six tabs (both optional ones on) need more room: their labels wait for lg, as six labelled tabs don't fit beside the
   // meters from 768 to about 850 px, and the bar tightens from 27rem, as six icons don't fit a 390 px phone's bar with a
-  // permission pending.
+  // permission pending (and once more below 24rem, for a 320-380 px phone).
   const six = showLiveView && showSimulator;
   const tab = ({ isActive }: { isActive: boolean }) =>
     cx(
       "relative flex items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[13px] transition-colors max-lg:px-2",
-      six ? "max-[27rem]:px-1.5" : "max-[24rem]:px-1.5",
+      six ? "max-[27rem]:px-1.5 max-[24rem]:px-1" : "max-[24rem]:px-1.5",
       isActive ? "text-fg" : "text-fg-3 hover:text-fg",
     );
   const label = six ? "max-lg:hidden" : "max-md:hidden";

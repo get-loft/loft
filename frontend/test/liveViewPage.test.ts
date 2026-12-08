@@ -134,14 +134,14 @@ test("with Live view and Simulator both on, the tab labels hide below lg and the
     try {
       const tabs = [...div.querySelectorAll("header nav a[data-tab]")];
       // And the bar tightens at 27rem instead of 24rem, so six icons fit a 390 px phone with a permission pending.
-      const tight = (c: string) => c.match(/max-\[(\d+)rem\]:px-1\.5/)?.[1];
+      const tight = (c: string) => [...c.matchAll(/max-\[(\d+)rem\]:px-1(\.5)?( |$)/g)].map((m) => m[1]).join(",");
       return [tabs.map((t) => t.getAttribute("aria-label")), [...new Set(tabs.map((t) => t.querySelector("span:last-child")!.className))], [...new Set(tabs.map((t) => tight(t.className)))], div.querySelector("header nav")!.className.match(/max-\[(\d+)rem\]:gap-0/)?.[1]];
     } finally {
       done();
       showSimulator = false;
     }
   };
-  assert.deepEqual(await labels(true), [["Projects", "Agents", "Issues", "Saved", "Live view", "Simulator"], ["max-lg:hidden"], ["27"], "27"]);
+  assert.deepEqual(await labels(true), [["Projects", "Agents", "Issues", "Saved", "Live view", "Simulator"], ["max-lg:hidden"], ["27,24"], "27"]);
   assert.deepEqual(await labels(false), [["Projects", "Agents", "Issues", "Saved", "Live view"], ["max-md:hidden"], ["24"], "24"], "five tabs keep main's breakpoints");
 });
 
