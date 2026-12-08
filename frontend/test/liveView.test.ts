@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cardOf, deliveryWork, hrefOf, liveTeam, loadTeam, pendingAsks, pickTeam, saveTeam, sinceOf, stateOf, teamsOf, type LiveAgent } from "../src/lib/liveView.ts";
+import { cardOf, deliveryWork, hrefOf, LINE_TONE, linePath, liveTeam, loadTeam, pendingAsks, pickTeam, saveTeam, sinceOf, stateOf, teamsOf, type LiveAgent } from "../src/lib/liveView.ts";
 import type { LiveDelivery } from "../src/lib/liveWork.ts";
 
 const agent = (id: string, over: Partial<LiveAgent> = {}): LiveAgent => ({
@@ -129,4 +129,18 @@ test("a Needs you card opens its Needs you item; every other card opens the chat
   assert.equal(hrefOf(agent("ask2", { status: "waiting" }), "needs_you", asks), "/needs-you", "its ask not loaded yet: the list");
   assert.equal(cardOf(agent("bad", { status: "error" }), asks).href, "/agents/bad", "the failed run shows in the chat");
   for (const a of [agent("run", { running: true }), agent("idle")]) assert.equal(cardOf(a, asks).href, `/agents/${a.id}`);
+});
+
+test("lines: Working in the line colour, Needs you in the attention colour, Error in the bad one; none for Waiting or Idle", () => {
+  assert.deepEqual(
+    (["needs_you", "error", "working", "waiting", "idle"] as const).map((s) => LINE_TONE[s] ?? null),
+    ["warn", "bad", "line", null, null],
+  );
+});
+
+test("a line leaves the hub and reaches the card level, and never goes past either edge", () => {
+  const d = linePath(260, 76, 520.04, 300);
+  assert.equal(d, "M260 76 C403 76 377 300 520 300");
+  const xs = [...d.matchAll(/(-?[\d.]+) (-?[\d.]+)/g)].map((m) => Number(m[1]));
+  assert.ok(xs.every((x) => x >= 260 && x <= 520), "every point sits between the hub's edge and the card's");
 });

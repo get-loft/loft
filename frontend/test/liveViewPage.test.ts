@@ -128,6 +128,53 @@ test("one team: the Lead as the hub and a card in each state, in order, Idle dim
   }
 });
 
+test("lines from the hub: one to each Working and Needs you card in its colour, none to Waiting or Idle, redrawn live, hidden from screen readers and phones", async () => {
+  localStorage.clear();
+  liveWork = LIVE_WORK;
+  // jsdom has no layout: the hub is 260 wide with its sticker 32–120 down, and each card is 52 tall, 60 apart, from x 500.
+  const proto = dom.window.Element.prototype;
+  const real = proto.getBoundingClientRect;
+  const rect = (left: number, top: number, width: number, height: number) => ({ left, top, width, height, right: left + width, bottom: top + height, x: left, y: top, toJSON() {} }) as DOMRect;
+  proto.getBoundingClientRect = function (this: Element) {
+    if (this.hasAttribute("data-hub")) return rect(0, 0, 260, 240);
+    if (this.parentElement?.hasAttribute("data-hub") && this === this.parentElement.firstElementChild) return rect(86, 32, 88, 88);
+    const li = this.closest("li");
+    if (li && this.hasAttribute("data-state")) return rect(500, [...li.parentElement!.children].indexOf(li) * 60, 600, 52);
+    return rect(0, 0, 0, 0);
+  };
+  const { agentsList } = await mod("/src/hooks/lists.ts");
+  agentsList.set(() => AGENTS); // the first test started Idler's run
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  const { div, done } = await render((R) => h(R, null, h(LiveViewPage)));
+  try {
+    const svg = div.querySelector("ul")!.parentElement!.querySelector(":scope > svg")!;
+    assert.equal(svg.getAttribute("aria-hidden"), "true", "decoration: screen readers skip it");
+    assert.match(svg.getAttribute("class")!, /(^| )max-sm:hidden( |$)/, "no lines below 640px");
+    assert.match(svg.getAttribute("class")!, /(^| )-z-10( |$)/, "under the hub and the cards");
+    const lines = () => [...svg.querySelectorAll("path")].map((p) => [p.getAttribute("data-tone"), p.getAttribute("class"), p.getAttribute("d")]);
+    // Cards: Needs you, Error, Working, Waiting, Waiting, Idle. From the hub's right edge, level with its sticker, to each card's left edge.
+    assert.deepEqual(lines(), [
+      ["warn", "stroke-warn", "M260 76 C392 76 368 26 500 26"],
+      ["bad", "stroke-bad", "M260 76 C392 76 368 86 500 86"],
+      ["line", "stroke-line-strong", "M260 76 C392 76 368 146 500 146"],
+    ]);
+
+    // Live: Idler starts a run and moves up to the Working cards; Asker gets its answer and goes Idle.
+    act(() => agentsList.set((as: any[]) => as.map((a) => (a.id === "Idler" ? { ...a, running: true, status: "running" } : a.id === "Asker" ? { ...a, status: "idle" } : a))));
+    await settle();
+    assert.deepEqual([...div.querySelectorAll("li a")].map((c) => c.getAttribute("data-state")), ["error", "working", "working", "waiting", "waiting", "idle"]);
+    assert.deepEqual(lines(), [
+      ["bad", "stroke-bad", "M260 76 C392 76 368 26 500 26"],
+      ["line", "stroke-line-strong", "M260 76 C392 76 368 86 500 86"],
+      ["line", "stroke-line-strong", "M260 76 C392 76 368 146 500 146"],
+    ]);
+  } finally {
+    proto.getBoundingClientRect = real;
+    done();
+    liveWork = null;
+  }
+});
+
 test("a Needs you card's link opens Needs you on its item: scrolled to and ringed", async () => {
   const { default: NeedsYouPage } = await mod("/src/pages/NeedsYou.tsx");
   const { div, done } = await render((R) => h(R, { initialEntries: ["/needs-you?item=permission%3Ap1"] }, h(NeedsYouPage)));

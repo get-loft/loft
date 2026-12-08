@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import { Check, ChevronDown, Users } from "lucide-react";
 import { useAgents, usePermissions } from "../hooks/lists";
@@ -6,7 +6,7 @@ import { useLiveWork } from "../hooks/useLiveWork";
 import { cx } from "../lib/format";
 import { fmtDateTime, relTimeShort } from "../lib/time";
 import { useNow } from "../lib/useNow";
-import { deliveryWork, liveTeam, loadTeam, pendingAsks, pickTeam, saveTeam, teamsOf, type LiveCard, type LiveState } from "../lib/liveView";
+import { deliveryWork, LINE_TONE, linePath, liveTeam, loadTeam, pendingAsks, pickTeam, saveTeam, teamsOf, type LineTone, type LiveCard, type LiveState } from "../lib/liveView";
 import { teamOf } from "../lib/team";
 import { Sticker } from "../components/Sticker";
 
@@ -23,8 +23,8 @@ const TONE: Record<LiveState, { chip: string; dot: string | null }> = {
 /**
  * The Live view: one team at a glance. Its hub (the Lead, or the team's name) and a card per agent, Needs you first and
  * Idle last, dimmed; an agent in a Delivery shows its ticket and step from Live work. The agents list and Live work
- * follow the event stream, so the page never needs a reload. Below 640px the hub sits on top and the cards are a list
- * under it.
+ * follow the event stream, so the page never needs a reload. From 640px a line joins the hub to each Working or Needs you
+ * card; below it the hub sits on top and the cards are a list under it, with no lines.
  */
 export default function LiveViewPage() {
   const agents = useAgents().items;
@@ -68,10 +68,11 @@ export default function LiveViewPage() {
       )}
 
       {view && (
-        <div className="mt-6 grid grid-cols-[minmax(0,1fr)] items-start gap-6 sm:grid-cols-[260px_minmax(0,1fr)]">
+        <div className="relative isolate mt-6 grid grid-cols-[minmax(0,1fr)] items-start gap-6 sm:grid-cols-[260px_0px_minmax(0,1fr)] lg:grid-cols-[260px_minmax(0,1fr)_minmax(0,4fr)]">
+          <HubLines cards={view.cards} />
           <Hub hub={view.hub} count={view.cards.length} now={now} />
           {view.cards.length ? (
-            <ul className="space-y-2" aria-label={`${view.team}'s agents`}>
+            <ul className="space-y-2 sm:col-start-3" aria-label={`${view.team}'s agents`}>
               {view.cards.map((c) => (
                 <li key={c.agent.id}>
                   <Card card={c} now={now} />
@@ -79,11 +80,54 @@ export default function LiveViewPage() {
               ))}
             </ul>
           ) : (
-            <p className="panel px-5 py-6 text-[13px] text-fg-3">No agents in this team yet.</p>
+            <p className="panel px-5 py-6 text-[13px] text-fg-3 sm:col-start-3">No agents in this team yet.</p>
           )}
         </div>
       )}
     </div>
+  );
+}
+
+const STROKE: Record<LineTone, string> = { line: "stroke-line-strong", warn: "stroke-warn", bad: "stroke-bad" };
+
+/** The lines from the hub to each Working or Needs you card (`data-line`), measured from the grid they sit in: from the
+ *  hub's right edge, level with its sticker (its first child), to the card's left edge. They lie in the gap between the
+ *  two columns, under everything, so they never cover text; they are redrawn when the cards change state or order and
+ *  when the grid resizes. Decoration only: screen readers skip them and the chips carry the meaning. None below 640px. */
+function HubLines({ cards }: { cards: LiveCard[] }) {
+  const svg = useRef<SVGSVGElement>(null);
+  const [lines, setLines] = useState<{ d: string; tone: LineTone }[]>([]);
+  const order = cards.map((c) => `${c.agent.id}:${c.state}`).join(" ");
+  useLayoutEffect(() => {
+    const grid = svg.current?.parentElement;
+    if (!grid) return;
+    const draw = () => {
+      const box = grid.getBoundingClientRect();
+      const hub = grid.querySelector("[data-hub]");
+      const anchor = hub?.firstElementChild;
+      if (!hub || !anchor) return setLines([]);
+      const h = hub.getBoundingClientRect();
+      const a = anchor.getBoundingClientRect();
+      const x0 = h.right - box.left;
+      const y0 = a.top + a.height / 2 - box.top;
+      setLines(
+        [...grid.querySelectorAll<HTMLElement>("[data-line]")].map((el) => {
+          const r = el.getBoundingClientRect();
+          return { d: linePath(x0, y0, r.left - box.left, r.top + r.height / 2 - box.top), tone: el.dataset.line as LineTone };
+        }),
+      );
+    };
+    draw();
+    const ro = new ResizeObserver(draw);
+    ro.observe(grid);
+    return () => ro.disconnect();
+  }, [order]);
+  return (
+    <svg ref={svg} aria-hidden="true" focusable="false" className="pointer-events-none absolute inset-0 -z-10 size-full overflow-visible max-sm:hidden">
+      {lines.map((l, i) => (
+        <path key={i} d={l.d} fill="none" strokeWidth={1.5} className={STROKE[l.tone]} data-tone={l.tone} />
+      ))}
+    </svg>
   );
 }
 
@@ -153,7 +197,7 @@ function Since({ card, now }: { card: LiveCard; now: number }) {
 function Hub({ hub, count, now }: { hub: ReturnType<typeof liveTeam>["hub"]; count: number; now: number }) {
   if ("name" in hub) {
     return (
-      <section className="panel flex flex-col items-center gap-2 px-5 py-8 text-center max-sm:flex-row max-sm:py-4 max-sm:text-left" aria-label="Team">
+      <section data-hub className="panel flex flex-col items-center gap-2 px-5 py-8 text-center max-sm:flex-row max-sm:py-4 max-sm:text-left" aria-label="Team">
         <span className="grid size-24 shrink-0 place-items-center rounded-full border border-dashed border-line-strong bg-ink-800 text-fg-2 max-sm:size-12">
           <Users className="size-8 max-sm:size-5" aria-hidden />
         </span>
@@ -167,7 +211,7 @@ function Hub({ hub, count, now }: { hub: ReturnType<typeof liveTeam>["hub"]; cou
   }
   const c = hub.lead;
   return (
-    <Link to={c.href} className="panel flex flex-col items-center gap-3 px-5 py-8 text-center transition-colors hover:bg-ink-800 max-sm:flex-row max-sm:py-4 max-sm:text-left" aria-label={`${c.agent.name}, Lead: ${c.label}`}>
+    <Link to={c.href} data-hub className="panel flex flex-col items-center gap-3 px-5 py-8 text-center transition-colors hover:bg-ink-800 max-sm:flex-row max-sm:py-4 max-sm:text-left" aria-label={`${c.agent.name}, Lead: ${c.label}`}>
       <Sticker avatar={c.agent.avatar} lead size={88} className="max-sm:hidden" />
       <Sticker avatar={c.agent.avatar} lead size={48} className="sm:hidden" />
       <div className="min-w-0 flex-1 space-y-1.5 sm:w-full">
@@ -190,6 +234,7 @@ function Card({ card: c, now }: { card: LiveCard; now: number }) {
     <Link
       to={c.href}
       data-state={c.state}
+      data-line={LINE_TONE[c.state]}
       className={cx(
         "group flex items-center gap-3 rounded-xl border bg-ink-850 py-2.5 pl-2.5 pr-3.5 transition-colors hover:bg-ink-800",
         c.state === "needs_you" ? "border-warn/35" : c.state === "error" ? "border-bad/35" : "border-line-strong",

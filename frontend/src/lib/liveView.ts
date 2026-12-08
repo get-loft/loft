@@ -98,6 +98,19 @@ export function cardOf(a: LiveAgent, asks: Map<string, Ask> = new Map(), work?: 
   };
 }
 
+/** The line from the hub to a card, on wide screens: Working in the plain line colour, Needs you in the attention colour,
+ *  Error in the bad one. Waiting and Idle cards get none. */
+export type LineTone = "line" | "warn" | "bad";
+export const LINE_TONE: Partial<Record<LiveState, LineTone>> = { working: "line", needs_you: "warn", error: "bad" };
+
+/** A curve from the hub's edge (x0, y0) to a card's left edge (x1, y1). It leaves and arrives level, and every point
+ *  stays between x0 and x1, so it never reaches into the hub or a card. */
+export function linePath(x0: number, y0: number, x1: number, y1: number): string {
+  const k = (x1 - x0) * 0.55;
+  const r = (n: number) => Math.round(n * 10) / 10;
+  return `M${r(x0)} ${r(y0)} C${r(x0 + k)} ${r(y0)} ${r(x1 - k)} ${r(y1)} ${r(x1)} ${r(y1)}`;
+}
+
 /** Every team (a named group), A–Z. Agents with no group make no team. */
 export const teamsOf = (agents: LiveAgent[]): string[] => groupByTeam(agents).map((g) => g.team).filter(Boolean);
 
