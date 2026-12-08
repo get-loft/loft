@@ -909,13 +909,11 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
         };
         // Loft's own sentence, so a merge never reads as a rename, with the agent's reason quoted under it (`said`).
         // Moved into a group with agents, a team's last agents bring its memories, and every agent there reads them:
-        // said first, so a long list of agents can't push it past where Needs you cuts the reason.
+        // said first and short, with no names, so no list of agents can push it past where Needs you cuts the reason.
         let mut reason = String::new();
         if rename.is_empty() && !new_group {
             for team in &emptied(&all) {
-                let last: Vec<&str> = moving.iter().filter(|a| a.shared_by.is_none() && a.team() == team.as_str()).map(|a| a.name.as_str()).collect();
-                let (them, are) = if last.len() == 1 { (last[0].to_string(), "is") } else { (last.join(", "), "are") };
-                reason += &format!("{them} {are} the last of {team}, so {team}'s memories join {group}'s. ");
+                reason += &format!("{team}'s memories join {group}'s. ");
             }
         }
         reason += &format!("{} wants to {what}.", me.name);
@@ -1734,8 +1732,8 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
                 req.reason
             }
         };
-        assert_eq!(reason(json!({ "group": "Home", "agents": ["Keeper"] })).await, "Keeper is the last of Den, so Den's memories join Home's. Dev wants to put Keeper in the group Home.");
-        assert_eq!(reason(json!({ "group": "Home", "agents": ["Al", "Bo", "Cy"] })).await, "Al, Bo are the last of Shop, so Shop's memories join Home's. Dev wants to put Al, Bo, Cy in the group Home.");
+        assert_eq!(reason(json!({ "group": "Home", "agents": ["Keeper"] })).await, "Den's memories join Home's. Dev wants to put Keeper in the group Home.");
+        assert_eq!(reason(json!({ "group": "Home", "agents": ["Al", "Bo", "Cy"] })).await, "Shop's memories join Home's. Dev wants to put Al, Bo, Cy in the group Home.");
         // Into a new group, nobody else reads them; leaving teammates behind, they stay.
         assert_eq!(reason(json!({ "group": "Attic", "agents": ["Keeper"] })).await, "Dev wants to put Keeper in the group Attic.");
         assert_eq!(reason(json!({ "group": "Home", "agents": ["Cy"] })).await, "Dev wants to put Cy in the group Home.");
@@ -1746,8 +1744,9 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         let st = state();
         let me = agent(&st, "Dev");
         let mut names: Vec<String> = (1..=12).map(|n| format!("Home helper number {n}")).collect();
-        names.push("Keeper".into());
-        let list: Vec<(&str, &str, &str)> = names.iter().map(|n| (n.as_str(), if n == "Keeper" { "Den" } else { "Home" }, "dev")).collect();
+        // and all ten of Den, moving together.
+        names.extend((1..=10).map(|n| format!("Den keeper number {n}")));
+        let list: Vec<(&str, &str, &str)> = names.iter().map(|n| (n.as_str(), if n.starts_with("Den") { "Den" } else { "Home" }, "dev")).collect();
         grouped(&st, &list);
         let call = {
             let (st, me) = (st.clone(), me.clone());
@@ -1759,12 +1758,13 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
-        // The 12 already in Home don't move, so they aren't named; the memories come first either way.
-        assert_eq!(req.reason, "Keeper is the last of Den, so Den's memories join Home's. Dev wants to put Keeper in the group Home.");
+        // The 12 already in Home don't move, so they aren't named; the memories come first, with no names.
+        let movers = (1..=10).map(|n| format!("Den keeper number {n}")).collect::<Vec<_>>().join(", ");
+        assert_eq!(req.reason, format!("Den's memories join Home's. Dev wants to put {movers} in the group Home."));
         // As Needs you shows it, cut at 160 characters, the memories are still there.
         let v = crate::needs_you::snapshot(&st).unwrap();
         let shown = v["items"].as_array().unwrap().iter().find(|i| i["type"] == "permission").unwrap()["reason"].as_str().unwrap().to_string();
-        assert!(shown.contains("so Den's memories join Home's"), "{shown}");
+        assert!(shown.starts_with("Den's memories join Home's."), "{shown}");
         crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
         let _ = call.await;
     }
