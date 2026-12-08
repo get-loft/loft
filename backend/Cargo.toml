@@ -53,7 +53,9 @@ whisper = ["dep:whisper-rs"]
 embeddings = ["dep:fastembed", "dep:tokenizers"]
 
 [profile.dev]
-debug = "line-tables-only"
+# No debug info: on macOS it lives in every build's object files, which pile up in debug/deps (#1015).
+# Panics still print file:line; only backtraces lose line numbers.
+debug = false
 
 # whisper.cpp unoptimized is far slower than real time.
 [profile.dev.package.whisper-rs-sys]
