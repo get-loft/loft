@@ -13,7 +13,7 @@ A label that keeps agents together, such as Dineout or Loft. It owns no projects
 _Avoid_: Workspace, organisation
 
 **Team**:
-The agents of one group. A team has at most one Lead.
+The agents of one group. A team has at most one Lead. A Delivery's team is the group's: its Lead hands out the tickets of any project the group's agents work in, and any of its Devs can build them. Agents with no group keep the old rule: the team of a project is the agents that have it.
 _Avoid_: Squad, crew
 
 **Project**:
@@ -45,7 +45,7 @@ The starting point for a new agent: a role with ready-made instructions, schedul
 _Avoid_: Preset, start from, blueprint
 
 **Delivery**:
-Loft running a spec's tickets, or one standalone ticket, from published to merged: it starts each unblocked ticket on the Dev, hands its commits to the reviewers while it follows their CI on GitHub and the Dev starts the next unblocked ticket (with at most one of its tickets in review; a fix waits for the ticket being built and comes before any new one), closes it when they pass and the CI is green, and tells the user when a ticket needs them or the spec PR is ready and its CI green: Loft keeps following the CI after it marks the PR ready, and a red one sends the Dev a final round, like the final Code Review's. No agent coordinates it.
+Loft running a spec's tickets, or one standalone ticket, from published to merged: it starts each unblocked ticket on the Dev, hands its commits to the reviewers while it follows their CI on GitHub and the Dev starts the next unblocked ticket (with at most one of its tickets in review; a fix waits for the ticket being built and comes before any new one), closes it when they pass and the CI is green, and tells the user when a ticket needs them or the spec PR is ready and its CI green: Loft keeps following the CI after it marks the PR ready, and a red one sends the Dev a final round, like the final Code Review's. When the spec PR merges, into any base branch, Loft closes the spec and any ticket still open and ends the Delivery, even one never started. No agent coordinates it.
 _Avoid_: Build, run, pipeline
 
 **Stalled**:
@@ -239,7 +239,7 @@ The one pull request from a spec branch to the base branch, opened as a draft wi
 _Avoid_: Feature PR, epic PR
 
 **Owner**:
-The GitHub user an issue is assigned to, shown with their GitHub profile picture. Always a person, never an agent: agents act on GitHub as the user who runs Loft.
+The GitHub user an issue is assigned to, shown with their GitHub profile picture. Always a person, never an agent: agents act on GitHub as the user who runs Loft. A spec's Owner is the person whose Loft delivers it: handing a spec to someone else on the team is changing its Owner.
 _Avoid_: Assignee (GitHub's field name; the concept is ownership), claimer
 
 ## Autonomy
