@@ -223,11 +223,17 @@ export default function App() {
   const offers = useOffered();
   const showSimulator = useNavSetting("show_simulator") && offers.simulator;
   const showLiveView = useNavSetting("show_live_view");
+  // Six tabs (both optional ones on) need more room: their labels wait for lg, as six labelled tabs don't fit beside the
+  // meters from 768 to about 850 px, and the bar tightens from 27rem, as six icons don't fit a 390 px phone's bar with a
+  // permission pending.
+  const six = showLiveView && showSimulator;
   const tab = ({ isActive }: { isActive: boolean }) =>
     cx(
-      "relative flex items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[13px] transition-colors max-lg:px-2 max-[24rem]:px-1.5",
+      "relative flex items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[13px] transition-colors max-lg:px-2",
+      six ? "max-[27rem]:px-1.5" : "max-[24rem]:px-1.5",
       isActive ? "text-fg" : "text-fg-3 hover:text-fg",
     );
+  const label = six ? "max-lg:hidden" : "max-md:hidden";
   return (
     <div className="flex h-full flex-col">
       <header className="sticky top-0 z-40 border-b border-line bg-ink-950/80 backdrop-blur-xl">
@@ -236,12 +242,12 @@ export default function App() {
             <Logo />
             <span className="text-[15px] font-medium tracking-tight max-sm:hidden">loft</span>
           </NavLink>
-          <nav className="relative flex items-center gap-1 rounded-full border border-line bg-ink-900 p-1 max-[24rem]:gap-0 max-[24rem]:p-0.5">
+          <nav className={cx("relative flex items-center gap-1 rounded-full border border-line bg-ink-900 p-1", six ? "max-[27rem]:gap-0 max-[27rem]:p-0.5" : "max-[24rem]:gap-0 max-[24rem]:p-0.5")}>
             {/* Off any tab's route (the Home), the pill fades out. */}
-            <ElasticPill className="inset-y-1 bg-white/[0.08] max-[24rem]:inset-y-0.5" />
+            <ElasticPill className={cx("inset-y-1 bg-white/[0.08]", six ? "max-[27rem]:inset-y-0.5" : "max-[24rem]:inset-y-0.5")} />
             <Tip left name="Projects" keys={goKeys("/projects")}>
               <NavLink to="/projects" className={tab} data-tab aria-label="Projects">
-                <FolderGit2 className="size-3.5" /> <span className="max-md:hidden">Projects</span>
+                <FolderGit2 className="size-3.5" /> <span className={label}>Projects</span>
               </NavLink>
             </Tip>
             <Tip left name="Agents" keys={goKeys("/agents")}>
@@ -251,30 +257,30 @@ export default function App() {
                   <Bot className="size-3.5" />
                   <UnreadDot />
                 </span>{" "}
-                <span className="max-md:hidden">Agents</span>
+                <span className={label}>Agents</span>
               </NavLink>
             </Tip>
             <Tip left name="Issues" keys={goKeys("/issues")}>
               <NavLink to={issuesLink(location.pathname)} className={tab} data-tab aria-label="Issues">
-                <ListTodo className="size-3.5" /> <span className="max-md:hidden">Issues</span>
+                <ListTodo className="size-3.5" /> <span className={label}>Issues</span>
               </NavLink>
             </Tip>
             <Tip left name="Saved">
               <NavLink to="/saved" className={tab} data-tab aria-label="Saved">
-                <Bookmark className="size-3.5" /> <span className="max-md:hidden">Saved</span>
+                <Bookmark className="size-3.5" /> <span className={label}>Saved</span>
               </NavLink>
             </Tip>
             {showLiveView && (
               <Tip left name="Live view">
-                <NavLink to="/live" className={tab} aria-label="Live view">
-                  <Waypoints className="size-3.5" /> <span className="max-md:hidden">Live view</span>
+                <NavLink to="/live" className={tab} data-tab aria-label="Live view">
+                  <Waypoints className="size-3.5" /> <span className={label}>Live view</span>
                 </NavLink>
               </Tip>
             )}
             {showSimulator && (
               <Tip left name="Simulator" keys={goKeys("/simulator")}>
                 <NavLink to="/simulator" className={tab} data-tab aria-label="Simulator">
-                  <Smartphone className="size-3.5" /> <span className="max-md:hidden">Simulator</span>
+                  <Smartphone className="size-3.5" /> <span className={label}>Simulator</span>
                 </NavLink>
               </Tip>
             )}
