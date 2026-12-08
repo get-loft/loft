@@ -202,6 +202,16 @@ fn urlencode(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c.to_string() } else { format!("%{:02X}", c as u32) }).collect()
 }
 
+/// What a flagged push changed against the branch it was compared with, as GitHub shows it; just the commit for a
+/// push checked before its base was kept.
+fn change_url(repo: &str, f: &crate::workflow_pushes::Flagged) -> String {
+    if f.checked.base.is_empty() {
+        format!("https://github.com/{repo}/commit/{}", f.sha)
+    } else {
+        format!("https://github.com/{repo}/compare/{}...{}", f.checked.base, f.sha)
+    }
+}
+
 /// What a permission prompt is asking to run, in words a person can check. A command comes before the agent's own
 /// description of it, so a long description can't push it out of sight or past MAX_TEXT.
 fn permission_text(tool: &str, input: &Value) -> String {
@@ -969,7 +979,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         } else {
             json!({ "label": "Actions run", "url": f.checked.run_url })
         };
-        [json!({ "label": "Commit", "url": format!("https://github.com/{repo}/commit/{}", f.sha) }), run]
+        [json!({ "label": "Commit", "url": change_url(repo, f) }), run]
     };
     let open_prs: Vec<_> = prs.iter().filter(|p| p.state == "open" && !p.gone && p.changes_workflows == Some(true)).collect();
     for p in &open_prs {
@@ -999,11 +1009,12 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         });
     }
     // Pushes by agents that changed a workflow or action, on a branch with no PR or on a head since replaced (#708):
-    // one item per repo and change, unless an open PR's item already shows that change.
-    for f in pushed.iter().filter(|f| !open_prs.iter().any(|p| p.slug.eq_ignore_ascii_case(&f.repo) && p.workflows_key == f.checked.key)) {
+    // one item per repo and change, unless a PR's item shows or showed that change (merged or closed since, its
+    // dismissal still holds).
+    for f in pushed.iter().filter(|f| !prs.iter().any(|p| p.slug.eq_ignore_ascii_case(&f.repo) && p.workflows_key == f.checked.key)) {
         let id = format!("push_workflows:{}:{}", f.repo, f.checked.key);
         let changed = f.checked.files.join(", ");
-        let commit = format!("https://github.com/{}/commit/{}", f.repo, f.sha);
+        let commit = change_url(&f.repo, f);
         items.push(Item {
             kind: "push_workflows",
             urgency: 2,

@@ -1195,9 +1195,18 @@ mod tests {
         let i = v["items"].as_array().unwrap().iter().find(|i| i["type"] == "pr_workflows").unwrap();
         assert_eq!(i["links"], json!([
             { "label": "Pull request", "url": pr.url },
-            { "label": "Commit", "url": format!("https://github.com/octo/wf-pushed/commit/{sha}") },
+            { "label": "Commit", "url": format!("https://github.com/octo/wf-pushed/compare/develop...{sha}") },
             { "label": "Actions run", "url": "https://github.com/octo/wf-pushed/actions/runs/9" },
         ]));
+
+        // #1069: dismissed, then merged: the push doesn't come back as an item of its own.
+        let id = i["id"].as_str().unwrap().to_string();
+        let _ = crate::needs_you::dismiss_item(axum::extract::State(st.clone()), axum::extract::Path(id)).await.unwrap();
+        let mut merged = st.db.get_pull_request(&pr.id).unwrap().unwrap();
+        merged.state = "merged".into();
+        st.db.save_pull_request(&merged).unwrap();
+        let v = crate::needs_you::snapshot(&st).unwrap();
+        assert!(v["items"].as_array().unwrap().iter().all(|i| i["type"] != "push_workflows" && i["type"] != "pr_workflows"), "{v}");
     }
 
     /// #701: a PR stored before `changes_workflows` existed has its files read once more, so it's flagged too; and a
