@@ -2813,6 +2813,8 @@ async fn finish(state: &AppState, d: &Delivery, n: i64) -> Result<String, String
         // Closed by an earlier try whose answer was lost, or by hand.
         Err(e) if e.contains("is already closed") => {
             ticket_closed(state, &d.repo, n);
+            // An earlier try's close went through before it could take `in-progress` off.
+            let _ = unlabel_issue(state, &d.repo, n, "in-progress").await;
             format!("#{n} was already closed.")
         }
         Err(e) => return Ok(format!("\n#{n} passed, but {e}")),
@@ -3973,7 +3975,7 @@ pub(crate) fn blocked_by_rounds(d: &Delivery, t: &crate::db::Task) -> bool {
 }
 
 /// Takes label `name` off issue or PR #n; one that's gone already is fine.
-async fn unlabel_issue(state: &AppState, slug: &str, n: i64, name: &str) -> Result<(), String> {
+pub(crate) async fn unlabel_issue(state: &AppState, slug: &str, n: i64, name: &str) -> Result<(), String> {
     match crate::github::request(state, reqwest::Method::DELETE, &format!("/repos/{slug}/issues/{n}/labels/{name}"), None).await {
         Err(e) if !crate::github::is_gone(&e) => Err(format!("couldn't take `{name}` off #{n}: {e}")),
         _ => Ok(()),
@@ -4539,21 +4541,8 @@ async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64
             let out: Vec<String> = all.iter().filter(|b| b["state"] != "closed" && !(ours(b) && b["number"].as_i64().is_some_and(|b| numbers.contains(&b)))).filter_map(|b| Some(blocker_name(&crate::planning::repo_of(b, repo), b["number"].as_i64()?))).collect();
             blockers.insert(n, (by, out));
         }
-        let mut prs: Vec<Value> = vec![];
-        for page in 1..=10 {
-            let got = read(format!("/pulls?state=open&per_page=100&page={page}")).await?.as_array().cloned().unwrap_or_default();
-            let last = got.len() < 100;
-            prs.extend(got);
-            if last {
-                break;
-            }
-        }
-        // Only PRs from the repo itself: a public repo's fork PRs are anyone's, so one must never become the
-        // spec PR (agents would build and push to its head) nor mark a ticket built elsewhere.
-        prs.retain(|p| p["head"]["repo"]["full_name"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(repo)));
-        let closes = |p: &Value, n: i64| closes_issue(p["body"].as_str().unwrap_or(""), n);
-        let spec_pr = prs.iter().find(|p| closes(p, spec) && p["head"]["ref"].as_str().is_some_and(|r| r.starts_with(&format!("spec/{spec}-"))));
-        let own_pr = |n: i64| prs.iter().find(|p| closes(p, n) || p["head"]["ref"].as_str().is_some_and(|r| r.starts_with(&format!("ticket/{n}-")))).and_then(|p| p["number"].as_i64());
+        let prs = own_open_prs(state, repo, spec).await.map_err(bad)?;
+        let spec_pr = prs.iter().find(|p| closes_issue(p["body"].as_str().unwrap_or(""), spec) && p["head"]["ref"].as_str().is_some_and(|r| r.starts_with(&format!("spec/{spec}-"))));
 
         let title = i["title"].as_str().unwrap_or(&t.title).to_string();
         let planner = if t.created_by != "user" { t.created_by.as_str() } else { "" };
@@ -4570,20 +4559,7 @@ async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64
             for x in &subs {
                 let n = x["number"].as_i64().unwrap_or_default();
                 let elsewhere = other(x).unwrap_or_default();
-                let skipped = if x["state"] != "open" {
-                    None
-                } else if !elsewhere.is_empty() {
-                    Some(elsewhere_in(&elsewhere, n, repo))
-                } else if x["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("in-progress"))) {
-                    Some("is labelled in-progress".to_string())
-                } else {
-                    own_pr(n).map(|pr| format!("has its own open PR #{pr}"))
-                };
-                let state = match (&skipped, x["state"] == "open") {
-                    (_, false) => "closed",
-                    (Some(_), _) => "elsewhere",
-                    (None, _) => "open",
-                };
+                let (state, skipped) = standing_on_github(x, repo, &prs);
                 // Read for the spec repo's tickets only: another repo's ticket with the same number has none here.
                 let (blocked_by, waiting_on) = if elsewhere.is_empty() { blockers.remove(&n).unwrap_or_default() } else { Default::default() };
                 let title = x["title"].as_str().unwrap_or_default().to_string();
@@ -4609,6 +4585,75 @@ async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64
     v["duplicate"] = json!(s.already);
     v["ticket"] = json!(s.ticket);
     Ok(Json(v))
+}
+
+/// The open PRs of `repo` made from the repo itself, read for spec #spec's Start. Only those: a public repo's fork
+/// PRs are anyone's, so one must never become the spec PR (agents would build and push to its head) nor mark a
+/// ticket built elsewhere.
+async fn own_open_prs(state: &AppState, repo: &str, spec: i64) -> Result<Vec<Value>, String> {
+    let mut prs: Vec<Value> = vec![];
+    for page in 1..=10 {
+        let got = crate::github::get(state, &format!("/repos/{repo}/pulls?state=open&per_page=100&page={page}")).await.map_err(|e| format!("Couldn't read spec #{spec} on {repo}: {e}"))?;
+        let got = got.as_array().cloned().unwrap_or_default();
+        let last = got.len() < 100;
+        prs.extend(got);
+        if last {
+            break;
+        }
+    }
+    prs.retain(|p| p["head"]["repo"]["full_name"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(repo)));
+    Ok(prs)
+}
+
+/// What sub-issue `x` of a spec in `repo` is to its Delivery as GitHub has it now, with `prs` the repo's own open
+/// PRs: "closed" (done), "elsewhere" with why (in another repo, labelled `in-progress` by another Loft's Delivery,
+/// or with an open PR of its own: never handed out), or "open".
+fn standing_on_github(x: &Value, repo: &str, prs: &[Value]) -> (&'static str, Option<String>) {
+    if x["state"] != "open" {
+        return ("closed", None);
+    }
+    let n = x["number"].as_i64().unwrap_or_default();
+    let other = crate::planning::repo_of(x, repo);
+    let own_pr = || {
+        prs.iter()
+            .find(|p| closes_issue(p["body"].as_str().unwrap_or(""), n) || p["head"]["ref"].as_str().is_some_and(|r| r.starts_with(&format!("ticket/{n}-"))))
+            .and_then(|p| p["number"].as_i64())
+    };
+    let skipped = if !other.eq_ignore_ascii_case(repo) {
+        Some(elsewhere_in(&other, n, repo))
+    } else if x["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("in-progress"))) {
+        Some("is labelled in-progress".to_string())
+    } else {
+        own_pr().map(|pr| format!("has its own open PR #{pr}"))
+    };
+    (if skipped.is_some() { "elsewhere" } else { "open" }, skipped)
+}
+
+/// The end-of-planning card's Start reads spec #spec's tickets on GitHub again first, as Start on the spec's page
+/// does: one closed since it was published counts as done, and one labelled `in-progress` (another Loft builds it)
+/// or with an open PR of its own is built elsewhere, so it's never handed out. Its blockers stay as published. For
+/// a spec on GitHub whose Delivery hasn't started; the rest start as they are.
+async fn reread_tickets(state: &AppState, repo: &str, spec: i64) -> Result<(), String> {
+    if !state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.is_some_and(|d| d.state == "planned" && !d.local && !d.standalone) {
+        return Ok(());
+    }
+    let subs = crate::github::get(state, &format!("/repos/{repo}/issues/{spec}/sub_issues?per_page=100")).await.map_err(|e| format!("Couldn't read spec #{spec} on {repo}: {e}"))?;
+    let subs: Vec<Value> = subs.as_array().into_iter().flatten().filter(|x| x.get("pull_request").is_none() && x["number"].is_i64()).cloned().collect();
+    let prs = own_open_prs(state, repo, spec).await?;
+    let _held = state.publish_locks.of(repo).lock_owned().await;
+    update(state, repo, spec, |d| {
+        if d.state != "planned" {
+            return;
+        }
+        for x in &subs {
+            let other = crate::planning::repo_of(x, repo);
+            let elsewhere = if other.eq_ignore_ascii_case(repo) { "" } else { other.as_str() };
+            let Some(k) = d.tickets.iter_mut().find(|k| Some(k.number) == x["number"].as_i64() && k.repo.eq_ignore_ascii_case(elsewhere)) else { continue };
+            let (now, skipped) = standing_on_github(x, repo, &prs);
+            (k.state, k.skipped) = (now.into(), skipped.unwrap_or_default());
+        }
+    });
+    Ok(())
 }
 
 /// Why ticket #n of `other`, a sub-issue of a spec in `repo`, is never handed out: the Delivery builds and
@@ -4954,6 +4999,7 @@ pub async fn start_from_card(State(state): State<AppState>, Path((id, mid)): Pat
         }
         crate::greenfield::init_folder(&dir).await.map_err(bad)?;
     }
+    reread_tickets(&state, repo, spec).await.map_err(|e| bad(format!("The Delivery didn't start: {e}")))?;
     let s = start(&state, repo, spec, &id).await.map_err(bad)?;
     if s.ticket > 0 || s.agent.role == "lead" {
         let title = state.db.get_delivery(repo, spec)?.and_then(|d| d.ticket(s.ticket).map(|t| t.title.clone())).unwrap_or_default();

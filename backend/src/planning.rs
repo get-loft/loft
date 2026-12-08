@@ -817,6 +817,9 @@ pub(crate) async fn close_ticket(state: &AppState, project: &str, by: &Agent, sl
         .map_err(|e| format!("Commented on #{n} but couldn't close it: {e}. Loft tries the close again on its next poll."))?;
     // Closed: a close after a reopen comments again, whichever comments the failed tries left.
     let _ = state.db.forget_published_issues_of(&slug, "close_comment", n);
+    // `in-progress` tells other Lofts the ticket is being built: a closed one isn't.
+    let in_progress = i["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|l| l.eq_ignore_ascii_case("in-progress")));
+    let unlabelled = if in_progress { crate::delivery::unlabel_issue(state, &slug, n, "in-progress").await.err().map(|e| format!("\nThe ticket is closed, but Loft {e}.")) } else { None };
     // The mirror leaves an issue someone is working on open when GitHub closes it; this close is the work's end.
     if let Some((mut t, _)) = crate::mirror::bring_in(state, project.trim(), &slug, &closed)
         && t.status != "done"
@@ -828,7 +831,7 @@ pub(crate) async fn close_ticket(state: &AppState, project: &str, by: &Agent, sl
         Ok(line) => line.unwrap_or_default(),
         Err(e) => format!("\nThe ticket is closed, but {e}."),
     };
-    Ok(format!("Closed #{n} as completed with the comment \"{comment}\": https://github.com/{slug}/issues/{n}{ready}"))
+    Ok(format!("Closed #{n} as completed with the comment \"{comment}\": https://github.com/{slug}/issues/{n}{}{ready}", unlabelled.unwrap_or_default()))
 }
 
 /// After ticket #number closed: notes it on its Delivery (found by the ticket, or for a ticket the
@@ -3801,6 +3804,9 @@ pub(crate) mod tests {
             crate::delivery::record_spec(&st, repo, 1, "same-no", &a.id, "spec/1-x");
             crate::delivery::record_ticket(&st, repo, 1, 2, "Store", vec![]);
             fake.route("POST", &format!("/repos/{repo}/issues/2/labels"), 200, json!([{ "name": "in-progress" }]));
+            // Start reads the spec's tickets on GitHub again first.
+            fake.route("GET", &format!("/repos/{repo}/issues/1/sub_issues"), 200, json!([gh_ticket(repo, 2, "open", "x")]));
+            fake.route("GET", &format!("/repos/{repo}/pulls"), 200, json!([]));
         }
         let entry = |repo: &str| json!({ "repo": repo, "spec": { "number": 1, "title": repo, "url": "" }, "tickets": [], "delivery": { "repo": repo, "spec": 1 } });
         let mut card = entry("octo/one");
@@ -4030,6 +4036,53 @@ pub(crate) mod tests {
         crate::delivery::retry(&st, "octo/dl-dots").await;
         assert_eq!(delivery(&st, "octo/dl-dots").tickets[0].waiting_on, ["../..#987654"]);
         assert_eq!(reads(), before, "none for the dot-segment name");
+    }
+
+    /// Spec #40's tickets as GitHub lists them now, each `(number, state, labels)`.
+    fn subs_now(fake: &Fake, slug: &str, tickets: &[(i64, &str, &[&str])]) {
+        let subs: Vec<Value> = tickets
+            .iter()
+            .map(|(n, state, labels)| {
+                let mut x = gh_ticket(slug, *n, state, "x");
+                x["labels"] = json!(labels.iter().map(|l| json!({ "name": l })).collect::<Vec<_>>());
+                x
+            })
+            .collect();
+        fake.route("GET", &format!("/repos/{slug}/issues/40/sub_issues"), 200, json!(subs));
+    }
+
+    #[tokio::test]
+    async fn the_cards_start_never_hands_out_a_ticket_labelled_in_progress_on_github() {
+        let (fake, st) = (fake_github(), state());
+        let slug = "octo/dl-card-busy";
+        let (a, m) = planned(&st, &fake, "dl-card-busy", vec![ticket("Store", &[]), ticket("API", &[])]).await;
+        let dev = busy(&st, "Builder", "dl-card-busy", "dev");
+        // Another Loft's Delivery took #41 since it was published.
+        subs_now(&fake, slug, &[(41, "open", &["ready-for-agent", "in-progress"]), (42, "open", &["ready-for-agent"])]);
+
+        press(&st, &a, &m).await.unwrap();
+        assert!(posts(&fake, slug, "issues/41/labels").is_empty(), "#41 is built elsewhere");
+        assert_eq!(posts(&fake, slug, "issues/42/labels"), [json!({ "labels": ["in-progress"] })]);
+        assert!(woken(&st, &dev)[0].contains("build ticket #42 \"API\""));
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        let t = d.ticket(41).unwrap();
+        assert_eq!((t.state.as_str(), t.skipped.as_str(), d.current), ("elsewhere", "is labelled in-progress", Some(42)));
+    }
+
+    #[tokio::test]
+    async fn the_cards_start_counts_a_ticket_closed_on_github_since_it_was_published_as_done() {
+        let (fake, st) = (fake_github(), state());
+        let slug = "octo/dl-card-closed";
+        let (a, m) = planned(&st, &fake, "dl-card-closed", vec![ticket("Store", &[]), ticket("API", &["Store"])]).await;
+        let dev = busy(&st, "Builder", "dl-card-closed", "dev");
+        subs_now(&fake, slug, &[(41, "closed", &["ready-for-agent"]), (42, "open", &["ready-for-agent"])]);
+
+        press(&st, &a, &m).await.unwrap();
+        // #41 is done, so #42, which it blocked, goes first.
+        assert!(posts(&fake, slug, "issues/41/labels").is_empty());
+        assert_eq!(posts(&fake, slug, "issues/42/labels"), [json!({ "labels": ["in-progress"] })]);
+        assert!(woken(&st, &dev)[0].contains("build ticket #42 \"API\""));
+        assert_eq!(standing(&st, slug, 41), ("closed".into(), Some(42), None));
     }
 
     #[tokio::test]
@@ -5242,6 +5295,25 @@ pub(crate) mod tests {
         let w = woken(&st, &dev);
         assert_eq!(w.len(), dev_wakes + 1);
         assert!(w.last().unwrap().contains("build ticket #42 \"API\""), "{w:?}");
+    }
+
+    #[tokio::test]
+    async fn a_ticket_the_delivery_closes_loses_in_progress() {
+        let (fake, st) = (fake_github(), state());
+        let slug = "octo/rv-unlabel";
+        let (dev, team) = building(&st, &fake, "rv-unlabel", &["qa"]).await;
+        let mut open = gh_ticket(slug, 41, "open", "## What to build\n\nStore.");
+        open["labels"] = json!([{ "name": "ready-for-agent" }, { "name": "in-progress" }]);
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, open);
+        let label = format!("/repos/{slug}/issues/41/labels/in-progress");
+        fake.route("DELETE", &label, 200, json!([{ "name": "ready-for-agent" }]));
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(fake.seen(&label).is_empty(), "still being built");
+
+        let out = tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert!(out.contains("Closed #41 as completed") && !out.contains("in-progress"), "{out}");
+        assert_eq!(fake.seen(&label).iter().map(|s| s.method.as_str()).collect::<Vec<_>>(), ["DELETE"]);
+        assert_eq!(standing(&st, slug, 41), ("closed".into(), Some(42), None));
     }
 
     #[tokio::test]
