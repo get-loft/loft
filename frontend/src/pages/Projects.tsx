@@ -7,7 +7,7 @@ import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { ProjectCard } from "../components/ProjectCard";
 import { ElasticPill } from "../components/ElasticPill";
-import { useRepos } from "../hooks/lists";
+import { reposList, useRepos } from "../hooks/lists";
 import { useInfo } from "../hooks/useOffered";
 import { useGithubInfo, useRefresh } from "../hooks/useGithubInfo";
 import { NewProjectDialog } from "./NewProjectDialog";
@@ -20,7 +20,7 @@ function lastActivity(r: Repo) {
 
 /** Every project in the projects folder, searchable and sorted; a card opens its Project page. */
 export default function ProjectsPage() {
-  const repos = useRepos().items;
+  const { items: repos, failed } = useRepos();
   const github = useGithubInfo();
   const { gh } = github;
   const info = useInfo();
@@ -49,7 +49,7 @@ export default function ProjectsPage() {
   const ghErrors = Object.values(gh).filter((g) => g.error).length;
 
   return (
-    <div className="h-full overflow-y-auto">
+    <div className="motion-calm h-full overflow-y-auto">
       <div className="mx-auto max-w-[1600px] space-y-6 px-4 py-8 sm:px-5">
         <div className="flex flex-wrap items-center gap-3">
           <div className="mr-auto flex items-baseline gap-3">
@@ -69,7 +69,7 @@ export default function ProjectsPage() {
                 data-tab
                 aria-pressed={sort === s}
                 onClick={() => setSort(s)}
-                className={cx("relative rounded-full px-3 py-1 text-[12px] capitalize", sort === s ? "text-fg" : "text-fg-3 hover:text-fg")}
+                className={cx("hit-44 rounded-full px-3 py-1 text-[12px] capitalize", sort === s ? "text-fg" : "text-fg-3 hover:text-fg")}
               >
                 {s}
               </button>
@@ -92,8 +92,9 @@ export default function ProjectsPage() {
           </Callout>
         )}
 
-        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-          {!repos && Array.from({ length: 6 }).map((_, i) => <div key={i} className="skeleton h-[230px] rounded-2xl" />)}
+        {!repos && failed && <ErrorLine error={`Couldn't read the projects folder: ${failed}`} onRetry={() => reposList.reload()} />}
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+          {!repos && !failed && Array.from({ length: 6 }).map((_, i) => <div key={i} className="skeleton h-[230px] rounded-2xl" />)}
           {visible.map((r, i) => (
             <ProjectCard key={r.name} repo={r} gh={gh[r.name]} index={i} />
           ))}

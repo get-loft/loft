@@ -463,15 +463,26 @@ struct ApprovalCard: View {
                 }
             }
             if !request.isQuestions {
-                Text(request.summary)
+                // What is asked is shown whole, whatever the tool: what is approved is what is seen.
+                // A kill lists what it stops.
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(request.approvalText)
+                    if let processes = request.killProcesses {
+                        Text(processes).foregroundStyle(.secondary)
+                    }
+                }
                     .font(.footnote.monospaced())
-                    .lineLimit(4)
+                    .textSelection(.enabled)
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
             }
+            // Loft's sentence plain, and only the agent's own words in quotes: all of a `request`, or `said` under Loft's.
             if let reason = request.reason, !reason.isEmpty {
-                Text(reason).font(.footnote).foregroundStyle(.secondary)
+                Text(request.source == "request" ? "“\(reason)”" : reason).font(.footnote).foregroundStyle(.secondary)
+            }
+            if let said = request.said, !said.isEmpty {
+                Text("“\(said)”").font(.footnote).foregroundStyle(.secondary)
             }
             let risks = request.risks
             if !risks.isEmpty {
@@ -511,7 +522,7 @@ struct ApprovalCard: View {
                         .buttonStyle(.bordered).failureInkWhenEnabled()
                     Button { decide("allow_once") } label: { Text("Allow once").frame(maxWidth: .infinity) }
                         .buttonStyle(.accent)
-                    // A kill with no program to name has no rule to save.
+                    // A kill with no program to name, a change to the checkout and a probe have no rule to save.
                     if request.canAlwaysAllow {
                         Menu {
                             Button("Always allow \(request.rule ?? request.toolName)") { confirmAlways = true }

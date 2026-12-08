@@ -17,8 +17,11 @@ const TAG = { bad: "border-bad/40 text-bad", warn: "border-warn/40 text-warn", i
 
 /** One item: why it waits, its text, where to act and what can be sent from here. One seen before this visit is less
  * prominent; its Done check takes it out of the list. */
-function ItemCard({ item, fresh, onDone }: { item: NeedsYouItem; fresh: boolean; onDone: () => void }) {
+export function ItemCard({ item, fresh, onDone }: { item: NeedsYouItem; fresh: boolean; onDone: () => void }) {
   const view = itemView(item, window.location.hostname);
+  // A Kill's description is Loft's reading of the processes it stops (needs_you.rs permission_command), not the
+  // agent's words: a second line in the command's box, as on the chat card.
+  const processes = item.type === "permission" && item.tool === "Kill" ? item.description : null;
   const urgency = urgencyOf(item.urgency);
   const tag = kindTag(item.type);
   const title = shortTitle(item.title, item.project);
@@ -64,8 +67,16 @@ function ItemCard({ item, fresh, onDone }: { item: NeedsYouItem; fresh: boolean;
             <span className="whitespace-nowrap">{relTime(item.created_at)}</span>
           </span>
         </div>
-        <p className="text-[13px] text-fg-2 [overflow-wrap:anywhere]">{item.reason}</p>
-        {item.text && (
+        <p className="whitespace-pre-line text-[13px] text-fg-2 [overflow-wrap:anywhere]">{item.reason}</p>
+        {view.command && (
+          // Whole, never scrolled: what's allowed is all on screen, above the buttons.
+          <div role="group" aria-label="Command" className="whitespace-pre-wrap rounded-lg border border-line bg-white/[0.03] px-3 py-2 font-mono text-[12px] text-fg [overflow-wrap:anywhere]" data-needs-you-command>
+            $ {view.command}
+            {processes && <span className="block break-words text-fg-3">{processes}</span>}
+          </div>
+        )}
+        {view.command && item.description && !processes && <p className="whitespace-pre-wrap text-[13px] text-fg-2 [overflow-wrap:anywhere]">{item.description}</p>}
+        {item.text && !view.command && (
           <details className="group">
             <summary className="cursor-pointer select-none font-mono text-[11px] text-fg-3 hover:text-fg">Details</summary>
             <div className="mt-2 max-h-72 overflow-y-auto whitespace-pre-wrap rounded-lg border border-line bg-white/[0.03] px-3 py-2 text-[12.5px] text-fg-2 [overflow-wrap:anywhere]">{item.text}</div>

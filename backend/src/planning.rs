@@ -182,7 +182,8 @@ pub async fn send_team_setup(State(state): State<AppState>, Path((id, mid)): Pat
     if !state.db.mark_team_setup_sent(&id, mid, at)? {
         return Ok(Json(json!({ "ok": true, "duplicate": true, "message": m })));
     }
-    crate::agents::enqueue_with(&state, to, Some(text.to_string()), json!({}), "user");
+    // The grilling agent wrote it, so it isn't the user's words (db.rs `chat_text_since`).
+    crate::agents::enqueue_with(&state, to, Some(text.to_string()), json!({ "from_loft": true }), "user");
     let m = state.db.get_message(&id, mid)?.ok_or_else(not_found)?;
     state.emit(crate::state::Event::Message { message: json!(m) });
     Ok(Json(json!({ "ok": true, "message": m })))
@@ -2943,6 +2944,9 @@ pub(crate) mod tests {
         let setup = card.meta["grill"]["end_card"]["setup"]["message"].as_str().unwrap();
         let to_loft = st.db.list_messages(crate::setup::LOFT_ID, 50, None).unwrap().into_iter().filter(|m| m.role == "user" && m.content == setup).count();
         assert_eq!(to_loft, 1);
+        // The grilling agent wrote it: loft's journal doesn't read it as the user's words.
+        let from: Vec<String> = st.db.chat_text_since(crate::setup::LOFT_ID, "", 50).unwrap().into_iter().filter(|(_, c, _)| c == setup).map(|(f, _, _)| f).collect();
+        assert_eq!(from, ["Loft"]);
 
         // A card without a setup, or another agent's message, sends nothing.
         let plain = crate::tasks::tests::agent(&st, "card-setup-other");
@@ -4372,6 +4376,29 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn resume_says_nobody_was_woken_when_the_ticket_it_stalled_on_was_closed_by_hand() {
+        let (fake, st) = (fake_github(), state());
+        let slug = "octo/dl-stall-closed";
+        let (a, m) = planned(&st, &fake, "dl-stall-closed", vec![ticket("Store", &[]), ticket("API", &[])]).await;
+        let lead = busy(&st, "Lofty", "dl-stall-closed", "lead");
+        let first = busy(&st, "First", "dl-stall-closed", "dev");
+        let second = busy(&st, "Second", "dl-stall-closed", "dev");
+        press(&st, &a, &m).await.unwrap();
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "First" })).await.unwrap();
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 42, "dev": "Second" })).await.unwrap();
+        run_starts(&st, &first);
+        crate::delivery::run_ended(&st, &first.id, false).await;
+        assert_eq!(delivery(&st, slug).stalled_on, vec![41]);
+        // The user closed #41 on GitHub meanwhile; #42's step never stopped.
+        subs_on_github(&fake, slug, &["closed", "open"]);
+        let before = (woken(&st, &first).len(), woken(&st, &second).len());
+        let line = crate::delivery::resume(&st, slug, 40).await.unwrap();
+        assert_eq!(line, "Resumed spec #40. Closed by hand meanwhile, so marked closed: #41. Nobody needed waking: #42 kept going.");
+        assert_eq!((woken(&st, &first).len(), woken(&st, &second).len()), before);
+        assert_eq!(delivery(&st, slug).state, "running");
+    }
+
+    #[tokio::test]
     async fn a_lead_whose_main_project_is_another_one_assigns_the_specs_tickets() {
         let (fake, st) = (fake_github(), state());
         let (a, m) = planned(&st, &fake, "dl-lead-multi", vec![ticket("Store", &[])]).await;
@@ -4677,7 +4704,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_start_up_resume_that_fails_part_way_stalls_the_delivery_again_and_says_so() {
-        let (st, slug, lead, _) = auto_resume_team("dl-auto-partial").await;
+        let (st, slug, lead, first) = auto_resume_team("dl-auto-partial").await;
         // #42 waits for a QA verdict, and the team has no QA: its resume fails after #41's.
         crate::delivery::update(&st, &slug, 40, |d| {
             let t = d.ticket_mut(42).unwrap();
@@ -4688,10 +4715,42 @@ pub(crate) mod tests {
         assert_eq!(lost.len(), 1);
         crate::delivery::resume_after_restart(&st, lost).await;
         let d = delivery(&st, &slug);
-        assert!(d.state == "stalled" && !d.quiet && d.stall_reason == "restart" && d.stalled_on.contains(&42), "{d:?}");
+        assert!(d.state == "stalled" && !d.quiet && d.stall_reason == "restart", "{d:?}");
+        assert_eq!(d.stalled_on, [42], "#41 was just resumed: it doesn't stall it");
         assert_eq!(d.auto_resumes.len(), 1, "#41's Dev was woken: the attempt counts");
         assert!(st.rt.lock().unwrap().news_at_start.contains(&crate::delivery::stalled_item_id(&d)));
-        assert!(woken(&st, &lead).last().is_some_and(|p| p.contains("The Delivery stalled")));
+        let w = woken(&st, &lead);
+        assert!(w.last().is_some_and(|p| p.contains("The Delivery stalled at #42:")), "{w:?}");
+
+        // The team gets its QA, and the user resumes it: QA reviews #42, and #41's Dev isn't woken a second time.
+        let qa = busy(&st, "Quinn", "dl-auto-partial", "qa");
+        let first_wakes = woken(&st, &first).len();
+        let line = crate::delivery::resume(&st, &slug, 40).await.unwrap();
+        assert!(line.contains("Quinn (QA) is reviewing #42 again.") && !line.contains("#41"), "{line}");
+        assert_eq!(woken(&st, &first).len(), first_wakes);
+        assert!(woken(&st, &qa).last().is_some_and(|p| p.contains("This is a resume")));
+        assert_eq!(delivery(&st, &slug).state, "running");
+    }
+
+    #[tokio::test]
+    async fn a_start_up_resume_asks_github_and_settles_a_delivery_whose_pr_ended_while_loft_was_down() {
+        for (how, pr) in [("merged", json!({ "number": 500, "state": "closed", "merged": true, "merged_at": "2026-12-07T08:00:00Z" })), ("closed", json!({ "number": 500, "state": "closed", "merged": false, "merged_at": null }))] {
+            let (st, slug, lead, first) = auto_resume_team(&format!("dl-auto-pr-{how}")).await;
+            assert_eq!(delivery(&st, &slug).pr, Some(500));
+            let lost = crate::delivery::stall_lost_runs(&st);
+            assert_eq!(lost, [(slug.clone(), 40)], "{how}: no card read since the start says so");
+            // GitHub knows: the PR ended while Loft was down.
+            fake_github().route("GET", &format!("/repos/{slug}/pulls/500"), 200, pr);
+            let subs = format!("/repos/{slug}/issues/40/sub_issues");
+            let read = fake_github().seen(&subs).len();
+            crate::delivery::resume_after_restart(&st, lost).await;
+            let d = delivery(&st, &slug);
+            assert!(d.state == "settled" && d.stall_reason.is_empty() && d.auto_resumes.is_empty(), "{how}: {d:?}");
+            // Nobody woken, and the Delivery wakes still queued from before the restart are dropped, as a settle does.
+            assert_eq!((woken(&st, &lead), woken(&st, &first)), (vec![], vec![]), "{how}");
+            assert!(st.rt.lock().unwrap().news_at_start.is_empty(), "{how}: nothing pushed");
+            assert_eq!(fake_github().seen(&subs).len(), read, "{how}: settled before reading its tickets");
+        }
     }
 
     #[tokio::test]
@@ -10877,9 +10936,11 @@ pub(crate) mod tests {
         let w = woken(&st, &dev);
         assert!(w.len() == 1 && w[0].contains("build ticket #41") && w[0].contains(&line), "{w:?}");
 
-        // The ticket ends: its mockups go, as a spec's do.
+        // The ticket ends: its mockups go, as a spec's do, and the design that names them.
+        assert!(st.db.get_delivery(slug, 41).unwrap().unwrap().design.is_some());
         crate::delivery::update(&st, slug, 41, |d| d.state = "settled".into()).unwrap();
         assert!(!dir.exists());
+        assert_eq!(st.db.get_delivery(slug, 41).unwrap().unwrap().design, None);
     }
 
     #[tokio::test]
@@ -12470,6 +12531,29 @@ pub(crate) mod tests {
         let e = grill_ui(&st, &local, "#40", "c4").await.unwrap_err();
         assert_eq!(e.1, "/grill-ui #40 names an issue on the project's GitHub repo, and hash-local has none. Start a UI grill on a free topic instead: /grill-ui <what to change>.");
         assert!(crate::grill::active(&st, &local.id).is_none(), "nothing started");
+    }
+
+    #[tokio::test]
+    async fn grill_ui_on_a_spec_names_a_ticket_of_another_repo_by_its_own_repo() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug, other) = ("hash-elsewhere", "octo/hash-elsewhere", "octo/hash-elsewhere-api");
+        let mut screen = ticket("Screen", &[]);
+        screen["ui"] = json!(true);
+        let (lead, _, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
+        let d = team_designer(&st, name);
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_issue(slug, 40, "Rounds", &["spec"]));
+        // A sub-issue of the spec in another repo, labelled `ui` there: its Loft issue mirrors that repo's #7.
+        crate::delivery::update(&st, slug, 40, |d| d.tickets.push(crate::db::DeliveryTicket { repo: other.into(), ..crate::db::DeliveryTicket::new(7, "Api screen", vec![], "elsewhere") })).unwrap();
+        let mirror = |repo: &str, labels: Vec<String>| crate::db::Task { id: format!("mirror-{repo}-7"), created_at: crate::db::now(), labels, github: Some(crate::db::GithubLink { repo: repo.into(), number: 7, ..Default::default() }), ..Default::default() };
+        st.db.save_task(&mirror(other, vec!["ui".into()])).unwrap();
+        st.db.save_task(&mirror(slug, vec![])).unwrap();
+
+        grill_ui(&st, &lead, "#40", "c1").await.unwrap();
+        let tickets = crate::grill::active(&st, &d.id).unwrap().spec.unwrap().tickets;
+        assert_eq!(tickets, [
+            crate::grill::GrillTicket { number: 41, title: "Screen".into(), url: format!("https://github.com/{slug}/issues/41") },
+            crate::grill::GrillTicket { number: 7, title: "Api screen".into(), url: format!("https://github.com/{other}/issues/7") },
+        ]);
     }
 
     #[tokio::test]

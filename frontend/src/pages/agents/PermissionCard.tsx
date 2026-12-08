@@ -150,6 +150,8 @@ function ToolCard({ req, compact }: { req: PermissionRequest; compact: boolean }
   const [choice, setChoice] = useState<Decision | null>(null);
   const pending = req.status === "pending";
   const detail = describeInput(req);
+  // A Kill's processes are Loft's reading of what it would stop: a second line in the command's box.
+  const processes = req.tool_name === "Kill" && typeof req.input?.processes === "string" ? req.input.processes : "";
 
   const act = (d: Decision) => {
     if (decide.busy) return;
@@ -174,9 +176,16 @@ function ToolCard({ req, compact }: { req: PermissionRequest; compact: boolean }
         </span>
         <span className="ml-auto font-mono text-[11px] text-fg-3">{relTime(req.created_at)}</span>
       </div>
-      {req.reason && <p className="mt-2 text-[13px] text-fg-2">“{req.reason}”</p>}
-      {detail && !compact && (
-        <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-line bg-ink-950 px-3 py-2 font-mono text-[12px] text-fg-2">{detail}</pre>
+      {/* Loft's sentence plain, and only the agent's own words in quotes: all of a `request`, or `said` under Loft's. */}
+      {req.reason && <p className="mt-2 whitespace-pre-line text-[13px] text-fg-2">{req.source === "request" ? `“${req.reason}”` : req.reason}</p>}
+      {req.said && <p className="mt-1 whitespace-pre-line text-[13px] text-fg-2">“{req.said}”</p>}
+      {/* A Kill's or Checkout's command shows only here, not in Loft's sentence, so the compact history keeps it too. */}
+      {detail && (!compact || req.tool_name === "Kill" || req.tool_name === "Checkout") && (
+        <pre className="mt-2 whitespace-pre-wrap break-all rounded-lg border border-line bg-ink-950 px-3 py-2 font-mono text-[12px] text-fg-2">
+          {detail}
+          {/* The box breaks the command anywhere; the list wraps between words. */}
+          {processes && <span className="block break-words text-fg-3 [word-break:normal]">{processes}</span>}
+        </pre>
       )}
       {pending ? (
         <div className="mt-3 space-y-2.5">

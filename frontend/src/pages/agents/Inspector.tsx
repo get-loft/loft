@@ -56,7 +56,7 @@ const MCP_TEMPLATES: Record<string, unknown> = {
   filesystem: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "~/projects"] },
 };
 
-export function Inspector({ agent, groups, projects, perms, onCleared }: { agent: Agent; groups: string[]; projects: string[]; perms: PermissionRequest[]; onCleared: () => void }) {
+export function Inspector({ agent, groups, projects, perms, lastOfTeam, onCleared }: { agent: Agent; groups: string[]; projects: string[]; perms: PermissionRequest[]; lastOfTeam: boolean; onCleared: () => void }) {
   const [tab, setTab] = useState<Tab>("config");
   const pending = perms.filter((p) => p.status === "pending").length;
   const tabs: { id: Tab; label: string; icon: React.ReactNode; badge?: number }[] = [
@@ -69,28 +69,34 @@ export function Inspector({ agent, groups, projects, perms, onCleared }: { agent
   ];
   return (
     <div className="flex h-full flex-col">
-      <div className="flex gap-1 border-b border-line px-3 py-2.5">
+      {/* On a phone the tabs are icons spread with no gap, the badge on its icon, so all six fit at 320px in every state.
+          They spread below md, where hit-44 turns on, so up to 767px their 44px boxes don't reach into each other. */}
+      <div role="tablist" className="flex gap-1 border-b border-line px-3 py-2.5 max-md:justify-between max-md:gap-0 max-md:px-1.5">
         {tabs.map((t, i) => (
           // The last tabs' tooltips open leftwards, so they stay inside the panel.
           <Tip key={t.id} name={t.label} left={i < 4}>
             <button
               onClick={() => setTab(t.id)}
-              aria-label={t.label}
+              role="tab"
+              aria-selected={tab === t.id}
+              // The badge is only colour and a number, so its count is in the name too.
+              aria-label={t.badge ? `${t.label}, ${t.badge} pending` : t.label}
+              // hit-44: the tabs are 22px tall, and below md they sit over 44px apart, so the boxes don't touch.
               className={cx(
-                "relative flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12.5px] transition",
+                "hit-44 flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12.5px] transition",
                 tab === t.id ? "bg-white/[0.08] text-fg" : "text-fg-3 hover:text-fg",
               )}
             >
               {t.icon}
-              {/* Only the open tab keeps its name: five names don't fit the panel. */}
-              {tab === t.id && t.label}
-              {!!t.badge && <span className="ml-0.5 rounded-full bg-warn px-1.5 font-mono text-[10px] text-ink-950">{t.badge}</span>}
+              {/* Only the open tab keeps its name: five names don't fit the panel, and on a phone none does. */}
+              {tab === t.id && <span className="max-sm:hidden">{t.label}</span>}
+              {!!t.badge && <span className="ml-0.5 rounded-full bg-warn px-1.5 font-mono text-[10px] text-ink-950 max-sm:absolute max-sm:-right-0.5 max-sm:-top-1 max-sm:ml-0 max-sm:px-1 max-sm:text-[9px]">{t.badge}</span>}
             </button>
           </Tip>
         ))}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {tab === "config" && <ConfigTab key={agent.id} agent={agent} groups={groups} projects={projects} onCleared={onCleared} />}
+        {tab === "config" && <ConfigTab key={agent.id} agent={agent} groups={groups} projects={projects} lastOfTeam={lastOfTeam} onCleared={onCleared} />}
         {tab === "autonomy" && <AutonomyTab key={agent.id} agent={agent} />}
         {tab === "permissions" && <AccessTab agent={agent} perms={perms} />}
         {tab === "memory" && <MemoryTab key={agent.id} agent={agent} />}
@@ -127,7 +133,7 @@ export const FRESH_CONTEXT_HINT =
 
 type Draft = { group: string; projects: string[] } & Pick<Agent, "name" | "personality" | "prompt" | "model" | "effort" | "subagent_model" | "max_subagents" | "role" | "fresh_context" | "permission_mode">;
 
-function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; groups: string[]; projects: string[]; onCleared: () => void }) {
+function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: Agent; groups: string[]; projects: string[]; lastOfTeam: boolean; onCleared: () => void }) {
   const initial = useMemo<Draft>(
     () => ({
       name: agent.name, group: agent.group ?? "", projects: projectsOf(agent), personality: agent.personality, prompt: agent.prompt,
@@ -311,7 +317,7 @@ function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; group
         <p className="text-[11.5px] text-fg-3">Its definition only: no memories, chat, files, projects or permissions.</p>
       </div>
 
-      <DangerZone agent={agent} onCleared={onCleared} />
+      <DangerZone agent={agent} lastOfTeam={lastOfTeam} onCleared={onCleared} />
     </div>
   );
 }
@@ -326,19 +332,26 @@ function exportAgent(a: Agent) {
 /** How much disk the agent's workspace takes, and a link to Clean showing only its items. */
 export function WorkspaceSize({ id }: { id: string }) {
   const [bytes, setBytes] = useState<number | null>(null);
-  useEffect(() => {
+  const [failed, setFailed] = useState<string | null>(null);
+  const load = useCallback(() => {
     setBytes(null);
-    api.workspaceSize(id).then((r) => setBytes(r.bytes)).catch(() => {});
+    setFailed(null);
+    api.workspaceSize(id).then((r) => setBytes(r.bytes)).catch((e) => setFailed(`Couldn't load the workspace size: ${errorText(e)}`));
   }, [id]);
+  useEffect(load, [load]);
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-      <span className="text-[12.5px] text-fg-3">Workspace {bytes === null ? "…" : fmtBytes(bytes)}</span>
+      {failed ? (
+        <ErrorLine error={failed} onRetry={load} className="min-w-0" />
+      ) : (
+        <span className="text-[12.5px] text-fg-3">Workspace {bytes === null ? "…" : fmtBytes(bytes)}</span>
+      )}
       <Link to={`/settings/clean?agent=${encodeURIComponent(id)}`} className="btn shrink-0 text-[12.5px]">Clean workspace</Link>
     </div>
   );
 }
 
-export function DangerZone({ agent, onCleared }: { agent: Agent; onCleared: () => void }) {
+export function DangerZone({ agent, lastOfTeam = false, onCleared }: { agent: Agent; lastOfTeam?: boolean; onCleared: () => void }) {
   const [confirm, setConfirm] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [purge, setPurge] = useState(true);
@@ -372,6 +385,7 @@ export function DangerZone({ agent, onCleared }: { agent: Agent; onCleared: () =
               <input type="checkbox" checked={purge} onChange={(e) => setPurge(e.target.checked)} />
               Also delete its workspace{size !== null && ` (frees ${fmtBytes(size)})`}
             </label>
+            {lastOfTeam && <p className="text-[12.5px] text-fg-2">It's the last agent of {agent.group?.trim()}: the team's memories are deleted with it, for good.</p>}
             <div className="flex gap-2">
               <ActionButton variant="danger" pending={remove.busy} pendingLabel="Deleting…" onClick={() => remove.run(() => api.deleteAgent(agent.id, purge))}>Delete {agent.name}</ActionButton>
               <button className="btn-ghost" disabled={remove.busy} onClick={() => { remove.setError(null); setConfirm(false); }}>Cancel</button>
@@ -574,10 +588,14 @@ function ShareCard({ agent }: { agent: Agent }) {
   );
 }
 
-function FilesTab({ agent }: { agent: Agent }) {
+export function FilesTab({ agent }: { agent: Agent }) {
   const [files, setFiles] = useState<FileEntry[] | null>(null);
   const opening = useAction();
-  const load = useCallback(() => { api.files(agent.id).then(setFiles); }, [agent.id]);
+  const [failed, setFailed] = useState<string | null>(null);
+  const load = useCallback(() => {
+    setFailed(null);
+    api.files(agent.id).then(setFiles).catch((e) => setFailed(`Couldn't list the workspace: ${errorText(e)}`));
+  }, [agent.id]);
   useEffect(load, [load]);
   // refresh when a run finishes
   useEffect(() => { if (!agent.running) load(); }, [agent.running, load]);
@@ -606,7 +624,7 @@ function FilesTab({ agent }: { agent: Agent }) {
         </ActionButton>
         <ErrorLine error={opening.error} className="mt-1.5" />
       </div>
-      {!files && <div className="skeleton h-40 rounded-xl" />}
+      {!files && (failed ? <ErrorLine error={failed} onRetry={load} /> : <div className="skeleton h-40 rounded-xl" />)}
       <ul className="font-mono text-[12px]">
         {files?.map((f) => (
           <li key={f.path} className="flex items-center gap-2 rounded-md py-1 hover:bg-white/[0.03]" style={{ paddingLeft: f.depth * 16 + 4 }}>

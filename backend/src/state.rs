@@ -92,6 +92,9 @@ pub struct RunInfo {
     pub subagents: Vec<Subagent>,
     /// The run answers the user, so a Restart carries that over to the run it starts.
     pub for_user: bool,
+    /// A user's message was sent into the run (Send now, or handed to it while it waited): a heartbeat run that took
+    /// one never ends quietly.
+    pub took_user: bool,
     /// Tool calls (ids) whose result hasn't come back yet.
     pub tools_open: Vec<String>,
     /// Send now: the way into the run's claude (message id, prompt) while its stdin is open and takes the user's
@@ -148,6 +151,8 @@ pub struct Runtime {
     /// agents whose queued work includes the user's own message or a schedule: the run it starts counts
     /// for an Unread reply
     pub queued_for_user: std::collections::HashSet<String>,
+    /// agent id -> the heartbeat prompts Loft queued in `queued`: a queue of only these runs as a heartbeat
+    pub queued_heartbeats: HashMap<String, Vec<String>>,
     /// agent id -> grill prompts waiting for the current run; run quietly after user work
     pub grill_queued: HashMap<String, Vec<String>>,
     /// agents whose Redraw waits for the current run; it runs after the rest of the queue
