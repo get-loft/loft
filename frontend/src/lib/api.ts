@@ -211,7 +211,9 @@ export type IssueDelivery = {
 };
 
 /** A spec's ticket as GitHub has it, on the page of a spec someone else delivers. */
-export type GithubTicket = { number: number; title: string; state: "closed" | "in_progress" | "open" };
+/** A spec's ticket as GitHub has it, on someone else's spec. `repo`: set when it isn't in the spec's repo (Take over
+ *  leaves its Owner as it is). */
+export type GithubTicket = { number: number; title: string; state: "closed" | "in_progress" | "open"; repo?: string };
 
 /** The workflow check of a private repo: each workflow's way of spending more Actions minutes than it needs to on the
  *  draft spec PR ("push_and_pull_request", "no_cancel_in_progress", "heavy_in_draft"), with the minutes each ticket will

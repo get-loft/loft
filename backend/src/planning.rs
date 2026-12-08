@@ -8944,10 +8944,13 @@ pub(crate) mod tests {
         mirror_owned_by(&st, &fake, "take-over", slug, &["octo-mate"], "2026-11-02T00:00:00Z");
         owner_patches(&fake, slug, &[40, 41, 43]);
         assert_eq!((&spec_page(&st, &spec).await["owner"], &spec_page(&st, &spec).await["mockups_elsewhere"]), (&json!("octo-mate"), &json!(false)));
+        // The confirmation's tickets: only the other repo's carries its repo, so it isn't counted among those that move.
+        let repos: Vec<(i64, Value)> = spec_page(&st, &spec).await["github_tickets"].as_array().unwrap().iter().map(|t| (t["number"].as_i64().unwrap(), t.get("repo").cloned().unwrap_or(Value::Null))).collect();
+        assert_eq!(repos, [(41, Value::Null), (42, Value::Null), (43, Value::Null), (44, json!("octo/agent"))]);
 
         let v = take_over(&st, &spec).await.unwrap();
         assert_eq!((&v["ok"], &v["already"], &v["owner"], &v["previous"], &v["mockups_elsewhere"]), (&json!(true), &json!(false), &json!("octo-me"), &json!("octo-mate"), &json!(false)));
-        assert_eq!(v["message"], "You took over spec #40 from @octo-mate: you are the Owner of the spec and its 2 open tickets on GitHub now, so this Loft delivers it.");
+        assert_eq!(v["message"], "You took over spec #40 from @octo-mate: you are the Owner of the spec and its 2 open tickets on GitHub now, so this Loft delivers it. octo/agent#44 is in another repo, so it keeps its Owner.");
         // The open tickets of the spec's repo (the mate's in-progress one too), then the spec; not the closed one, nor the other repo's.
         assert_eq!(owner_writes(&fake, slug), [("41".to_string(), json!(["octo-me"])), ("43".to_string(), json!(["octo-me"])), ("40".to_string(), json!(["octo-me"]))]);
         assert!(fake.seen("/repos/octo/agent").is_empty());

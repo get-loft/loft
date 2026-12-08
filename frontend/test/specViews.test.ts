@@ -286,6 +286,22 @@ test("Take over's confirmation says who delivers the spec today and that only it
   assert.match(takeOverConfirm("octo-mate", undefined, undefined).text, /, and of its open tickets, so this Loft delivers it and theirs pauses its Delivery\.$/);
 });
 
+test("Take over's confirmation counts only the open tickets in the spec's repo and names those in another repo, which keep their Owner", () => {
+  const tickets: GithubTicket[] = [
+    { number: 81, title: "Done", state: "closed" },
+    { number: 82, title: "Here", state: "open" },
+    { number: 83, title: "Agent", state: "open", repo: "octo/agent" },
+  ];
+  assert.equal(takeOverConfirm("octo-mate", tickets, false).text, "@octo-mate delivers this spec today. Take over makes you its Owner on GitHub, and of its open ticket, so this Loft delivers it and theirs pauses its Delivery. octo/agent#83 is in another repo, so it keeps its Owner. The done ticket stays as it is.");
+  // Several elsewhere, none here; a closed one elsewhere is just done.
+  const away: GithubTicket[] = [
+    { number: 83, title: "Agent", state: "in_progress", repo: "octo/agent" },
+    { number: 9, title: "Docs", state: "open", repo: "octo/docs" },
+    { number: 84, title: "Old", state: "closed", repo: "octo/agent" },
+  ];
+  assert.equal(takeOverConfirm("octo-mate", away, false).text, "@octo-mate delivers this spec today. Take over makes you its Owner on GitHub, so this Loft delivers it and theirs pauses its Delivery. octo/agent#83 and octo/docs#9 are in other repos, so they keep their Owner. The done ticket stays as it is.");
+});
+
 test("Take over's confirmation warns when the spec's UI grill left its mockups in another Loft", () => {
   const c = takeOverConfirm("octo-mate", [], true);
   assert.equal(c.mockups, "Its UI grill ran in another Loft, which keeps its spec mockups: the Designer and the Dev here get its UI section as text only.");

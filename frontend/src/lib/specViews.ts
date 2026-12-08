@@ -99,16 +99,19 @@ export function githubProgress(login: string, tickets: GithubTicket[]): { done: 
 }
 
 /** Take over's confirmation on the panel of a spec `login` delivers today, before anything changes: who that is and
- *  what moves (the spec and its open tickets on GitHub; closed ones stay as they are), from its tickets as GitHub has
- *  them (undefined when they couldn't be read). `mockups`: the warning when its UI grill's spec mockups are in another
- *  Loft (`mockups_elsewhere`), null otherwise. */
+ *  what moves (the spec and its open tickets in the spec's repo on GitHub; open ones in another repo keep their Owner
+ *  and closed ones stay as they are), from its tickets as GitHub has them (undefined when they couldn't be read).
+ *  `mockups`: the warning when its UI grill's spec mockups are in another Loft (`mockups_elsewhere`), null otherwise. */
 export function takeOverConfirm(login: string, tickets: GithubTicket[] | undefined, mockupsElsewhere: boolean | undefined): { text: string; mockups: string | null } {
-  const open = tickets?.filter((t) => t.state !== "closed").length ?? null;
-  const done = tickets ? tickets.length - (open ?? 0) : 0;
+  const opened = tickets?.filter((t) => t.state !== "closed");
+  const open = opened ? opened.filter((t) => !t.repo).length : null;
+  const kept = (opened ?? []).filter((t) => t.repo).map((t) => `${t.repo}#${t.number}`);
+  const done = tickets ? tickets.length - (opened?.length ?? 0) : 0;
   const moving = open === null ? ", and of its open tickets" : open === 0 ? "" : open === 1 ? ", and of its open ticket" : `, and of its ${open} open tickets`;
+  const elsewhere = kept.length === 0 ? "" : kept.length === 1 ? ` ${kept[0]} is in another repo, so it keeps its Owner.` : ` ${kept.slice(0, -1).join(", ")} and ${kept.at(-1)} are in other repos, so they keep their Owner.`;
   const staying = done === 0 ? "" : done === 1 ? " The done ticket stays as it is." : ` The ${done} done tickets stay as they are.`;
   return {
-    text: `@${login} delivers this spec today. Take over makes you its Owner on GitHub${moving}, so this Loft delivers it and theirs pauses its Delivery.${staying}`,
+    text: `@${login} delivers this spec today. Take over makes you its Owner on GitHub${moving}, so this Loft delivers it and theirs pauses its Delivery.${elsewhere}${staying}`,
     mockups: mockupsElsewhere ? "Its UI grill ran in another Loft, which keeps its spec mockups: the Designer and the Dev here get its UI section as text only." : null,
   };
 }

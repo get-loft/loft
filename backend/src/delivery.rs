@@ -5020,6 +5020,7 @@ pub async fn take_over_from_issue(State(state): State<AppState>, Path(id): Path<
     };
     let subs: Vec<Value> = read(format!("/issues/{spec}/sub_issues?per_page=100")).await?.as_array().into_iter().flatten().filter(|x| x.get("pull_request").is_none() && x["number"].is_i64()).cloned().collect();
     let open = subs.iter().filter(|x| x["state"] == "open" && crate::planning::repo_of(x, repo).eq_ignore_ascii_case(repo)).count();
+    let kept = elsewhere_open(&subs, repo);
     claim_spec(&state, repo, spec, &Claim { login: me.clone(), subs }).await.map_err(bad)?;
     let elsewhere = mockups_elsewhere(&state, repo, spec, i["body"].as_str().unwrap_or(""));
     let tickets = match open {
@@ -5029,11 +5030,32 @@ pub async fn take_over_from_issue(State(state): State<AppState>, Path(id): Path<
     };
     let from = previous.as_ref().map_or_else(String::new, |w| format!(" from @{w}"));
     let mockups = if elsewhere { " Its spec mockups stayed in the Loft that ran its UI grill: the Designer and the Dev get its UI section as text only." } else { "" };
-    let message = format!("You took over spec #{spec}{from}: you are the Owner of the spec{tickets} on GitHub now, so this Loft delivers it.{mockups}");
+    let message = format!("You took over spec #{spec}{from}: you are the Owner of the spec{tickets} on GitHub now, so this Loft delivers it.{}{mockups}", kept_owner(&kept));
     if let Some(t) = state.db.get_task(&id)? {
         crate::tasks::log_status(&state, &t, "user", &message);
     }
     Ok(Json(json!({ "ok": true, "already": false, "owner": me, "previous": previous, "mockups_elsewhere": elsewhere, "message": message })))
+}
+
+/// The open tickets among a spec's sub-issues `subs` that are in another repo than the spec's `repo`, as `owner/repo#N`:
+/// Take over leaves their Owner as it is, as [`claim_spec`] does.
+fn elsewhere_open(subs: &[Value], repo: &str) -> Vec<String> {
+    subs.iter()
+        .filter(|x| x["state"] == "open")
+        .filter_map(|x| {
+            let r = crate::planning::repo_of(x, repo);
+            (!r.eq_ignore_ascii_case(repo)).then(|| format!("{r}#{}", x["number"]))
+        })
+        .collect()
+}
+
+/// What Take over says about the open tickets `kept` in other repos, whose Owner it doesn't change (empty for none).
+fn kept_owner(kept: &[String]) -> String {
+    match kept {
+        [] => String::new(),
+        [one] => format!(" {one} is in another repo, so it keeps its Owner."),
+        many => format!(" {} are in other repos, so they keep their Owner.", list_of(many)),
+    }
 }
 
 /// Whether spec #spec on `repo`, whose body is `body`, had a UI grill (its `## UI` section) whose spec mockups this Loft
@@ -5268,7 +5290,8 @@ fn set_fields(v: &mut Value, more: Value) {
 
 /// Who delivers open spec `t` on GitHub, for its page (ADR 0008): `owner`, its Owner as mirrored (null when it has
 /// none: open to the team), and `owner_is_you`, whether that's Loft's user. Outside the Owner's Loft, its tickets as
-/// GitHub has them now, `github_tickets` (each `closed`, `in_progress` when labelled `in-progress`, or `open`), or
+/// GitHub has them now, `github_tickets` (each `closed`, `in_progress` when labelled `in-progress`, or `open`, with
+/// its `repo` when that isn't the spec's: Take over leaves its Owner as it is), or
 /// `github_error` when they couldn't be read, and `mockups_elsewhere` ([`mockups_elsewhere`]) for Take over's
 /// confirmation. None for any other issue, or while Loft's user isn't known.
 async fn spec_owner(state: &AppState, t: &crate::db::Task) -> Option<Value> {
@@ -5293,7 +5316,15 @@ async fn spec_owner(state: &AppState, t: &crate::db::Task) -> Option<Value> {
                 .into_iter()
                 .flatten()
                 .filter(|x| x.get("pull_request").is_none() && x["number"].is_i64())
-                .map(|x| json!({ "number": x["number"], "title": x["title"], "state": if x["state"] != "open" { "closed" } else if labelled(x) { "in_progress" } else { "open" } }))
+                .map(|x| {
+                    let mut t = json!({ "number": x["number"], "title": x["title"], "state": if x["state"] != "open" { "closed" } else if labelled(x) { "in_progress" } else { "open" } });
+                    // One in another repo: Take over doesn't change its Owner.
+                    let r = crate::planning::repo_of(x, &g.repo);
+                    if !r.eq_ignore_ascii_case(&g.repo) {
+                        t["repo"] = json!(r);
+                    }
+                    t
+                })
                 .collect();
             v["github_tickets"] = json!(tickets);
         }
