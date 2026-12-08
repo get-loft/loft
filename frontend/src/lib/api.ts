@@ -930,7 +930,10 @@ type ProjectSettingBase = {
   changed: { at: string; agent: { id: string; name: string } | null } | null;
 };
 /** One role that can review each ticket: the project's agent in it (none when the team has none) and whether it does. */
-export type ReviewerRow = { role: string; label: string; note: string; agent: { id: string; name: string; avatar: Avatar } | null; on: boolean };
+export type ReviewerAgent = { id: string; name: string; avatar: Avatar };
+/** A reviewer role in Project settings: the agent a Delivery of the project wakes in it, or, when that depends on the
+ *  group delivering (the project is in more than one group), `groups` with each group's agent and no `agent`. */
+export type ReviewerRow = { role: string; label: string; note: string; agent: ReviewerAgent | null; groups: { group: string; agent: ReviewerAgent | null }[] | null; on: boolean };
 export type ProjectSetting =
   | (ProjectSettingBase & { kind: "choice" | "branch" | "merge_method"; default: string; value: string })
   | (ProjectSettingBase & { kind: "reviewers"; default: string[]; value: string[]; reviewers: ReviewerRow[] })

@@ -1089,14 +1089,35 @@ fn team_group(agents: &[crate::db::Agent], d: &Delivery) -> String {
 }
 
 /// Whether `a` is on the team of a Delivery of `project` delivered by `group`: an agent of that group, in any of its
-/// projects. When the Delivery has no group, the rule is by project: any agent that works in the project. An agent
-/// with no group that works in the project fills in only a role the group lacks: a group with a Lead leads its
-/// Deliveries itself.
+/// projects. When the Delivery has no group, the rule is by project: any agent that works in the project. A role the
+/// group lacks is filled from the project only: a reviewer role by the project's agent in it ([`outside_reviewer`]),
+/// the Lead or a Dev by an agent with no group that works in the project. Another group's Lead or Dev never is.
 fn on_team(agents: &[crate::db::Agent], group: &str, project: &str, a: &crate::db::Agent) -> bool {
     if group.is_empty() {
         return works_in(a, project);
     }
-    a.team() == group || (a.team().is_empty() && works_in(a, project) && !agents.iter().any(|b| b.team() == group && b.role == a.role))
+    if a.team() == group {
+        return true;
+    }
+    if agents.iter().any(|b| b.team() == group && b.role == a.role) {
+        return false;
+    }
+    if reviews(&a.role) {
+        return outside_reviewer(agents, project, &a.role).is_some_and(|o| o.id == a.id);
+    }
+    a.team().is_empty() && works_in(a, project)
+}
+
+/// Whether `role` reviews a Delivery's work: QA, Security, the Code reviewer or the Designer.
+fn reviews(role: &str) -> bool {
+    crate::project_settings::REVIEWER_ROLES.iter().any(|(r, _)| *r == role)
+}
+
+/// The agent a group without reviewer `role` borrows for its Deliveries of `project`: the first (in list order) with
+/// that role that works in the project and has no group, or else of another group. None when nobody in the project has it.
+fn outside_reviewer<'a>(agents: &'a [crate::db::Agent], project: &str, role: &str) -> Option<&'a crate::db::Agent> {
+    let has = |a: &&crate::db::Agent| a.role == role && works_in(a, project);
+    agents.iter().filter(has).find(|a| a.team().is_empty()).or_else(|| agents.iter().find(has))
 }
 
 /// Whether `a` is on `d`'s team ([`on_team`]).
@@ -1110,17 +1131,57 @@ fn role_on(agents: &[crate::db::Agent], group: &str, project: &str, role: &str) 
 }
 
 /// The first agent (in list order) with `role` (the Lead, a Dev, QA, Security, Code reviewer, Designer) on `d`'s team,
-/// if any: its group's ([`on_team`]). A group without that role skips it rather than take another group's; an agent
-/// with no group that works in the project fills it in, and with no group the rule is by project.
+/// if any: its group's ([`on_team`]). A group without a reviewer role borrows the project's; without the Lead or a
+/// Dev, only an agent with no group that works in the project fills it in. With no group the rule is by project.
 fn team_role(state: &AppState, d: &Delivery, role: &str) -> Option<crate::db::Agent> {
     let agents = state.db.list_agents().ok()?;
     role_on(&agents, &team_group(&agents, d), &d.project, role)
 }
 
-/// The agent with `role` that `project`'s Deliveries get by the team rule, when nobody planned them: the only group
-/// working in it ([`group_for`]), or its agents when that's none or several ([`on_team`]). Project settings show it.
-pub(crate) fn project_role(agents: &[crate::db::Agent], project: &str, role: &str) -> Option<crate::db::Agent> {
-    role_on(agents, &group_for(agents, project, ""), project, role)
+/// The agent with `role` that `project`'s Deliveries get by the team rule ([`on_team`]), when nobody planned them, as
+/// Project settings show it. With agents of more than one group in the project, Start asks which group delivers, so
+/// it's the agent every one of those groups gets; Err with each group's agent when that depends on the group.
+pub(crate) fn project_role(agents: &[crate::db::Agent], project: &str, role: &str) -> Result<Option<crate::db::Agent>, Vec<(String, Option<crate::db::Agent>)>> {
+    let groups = groups_in(agents, project);
+    if groups.len() < 2 {
+        return Ok(role_on(agents, &group_for(agents, project, ""), project, role));
+    }
+    let each: Vec<(String, Option<crate::db::Agent>)> = groups.iter().map(|g| (g.clone(), role_on(agents, g, project, role))).collect();
+    let id = |a: &Option<crate::db::Agent>| a.as_ref().map(|a| a.id.clone());
+    if each.iter().all(|(_, a)| id(a) == id(&each[0].1)) {
+        return Ok(each.into_iter().next().and_then(|(_, a)| a));
+    }
+    Err(each)
+}
+
+/// The spec thread's lines for the reviewer roles a Delivery delivered by a group uses and the group has no one in:
+/// the agent the project lends it and its group, or, when nobody in the project has the role, that it's skipped. The
+/// roles are the ticket reviewers Project settings turn on (the Designer only when a ticket is a UI one) and the Code
+/// reviewer, who always does the final review. None for a Delivery with no group: its team is the project's agents.
+fn outside_reviewer_lines(state: &AppState, d: &Delivery) -> Vec<String> {
+    let agents = state.db.list_agents().unwrap_or_default();
+    let group = team_group(&agents, d);
+    if group.is_empty() {
+        return vec![];
+    }
+    let on = crate::project_settings::ticket_reviewers(state, &d.project);
+    let mut roles: Vec<&str> = on.iter().copied().filter(|r| *r != "designer" || d.tickets.iter().any(|t| is_ui(state, d, t))).collect();
+    if !roles.contains(&"code_reviewer") {
+        roles.push("code_reviewer");
+    }
+    let what = |role: &str| if on.contains(&role) { "reviews its tickets" } else { "does its final review" };
+    roles
+        .into_iter()
+        .filter(|r| !agents.iter().any(|a| a.team() == group && a.role == *r))
+        .map(|r| {
+            let label = crate::planning::role_label(r);
+            match outside_reviewer(&agents, &d.project, r) {
+                Some(a) if a.team().is_empty() => format!("The {group} group has no {label}, so {} ({label}, with no group) {} for {}.", a.name, what(r), subject(d)),
+                Some(a) => format!("The {group} group has no {label}, so {} ({label} of the {} group) {} for {}.", a.name, a.team(), what(r), subject(d)),
+                None => format!("The {group} group has no {label}, and nobody in {} has one either, so {} goes without a {label}.", d.project.trim(), subject(d)),
+            }
+        })
+        .collect()
 }
 
 /// A Dev of the Delivery's team: an agent with the Dev role on it ([`on_team`]), even one that doesn't have the
@@ -1557,6 +1618,11 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
     }
     if let Some(g) = picked {
         d = update(state, repo, spec, |d| d.group = g).ok_or("The Delivery record couldn't be saved.")?;
+    }
+    if let Some(t) = delivery_task(state, &d) {
+        for line in outside_reviewer_lines(state, &d) {
+            crate::tasks::log_status(state, &t, "loft", &line);
+        }
     }
     if let Some(lead) = lead_of(state, &d) {
         // The Lead hands the tickets out (`assign`); the Delivery keeps the bookkeeping.

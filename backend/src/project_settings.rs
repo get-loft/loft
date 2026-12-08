@@ -292,16 +292,21 @@ pub fn ticket_reviewers(state: &AppState, project: &str) -> Vec<&'static str> {
     saved.and_then(|s| reviewers_in(&s.value).ok()).unwrap_or_else(|| DEFAULT_REVIEWERS.to_vec())
 }
 
-/// The reviewers setting as the page shows it: one row per role, with the project's agent in it (none when the
-/// team has none, so the page offers to create one) and whether it reviews each ticket.
+/// The reviewers setting as the page shows it: one row per role, with the agent a Delivery of the project wakes in
+/// it (none when the team has none, so the page offers to create one) and whether it reviews each ticket. When that
+/// depends on the group delivering (the project is in more than one group), `groups` has each group's agent instead.
 fn reviewer_rows(state: &AppState, project: &str) -> Vec<Value> {
     let on = ticket_reviewers(state, project);
     let agents = state.db.list_agents().unwrap_or_default();
+    let shown = |a: &crate::db::Agent| json!({ "id": a.id, "name": a.name, "avatar": a.avatar });
     REVIEWER_ROLES
         .iter()
         .map(|(role, note)| {
-            let agent = crate::delivery::project_role(&agents, project, role).map(|a| json!({ "id": a.id, "name": a.name, "avatar": a.avatar }));
-            json!({ "role": role, "label": crate::planning::role_label(role), "note": note, "agent": agent, "on": on.contains(role) })
+            let (agent, groups) = match crate::delivery::project_role(&agents, project, role) {
+                Ok(a) => (a.as_ref().map(shown), None),
+                Err(each) => (None, Some(each.iter().map(|(g, a)| json!({ "group": g, "agent": a.as_ref().map(shown) })).collect::<Vec<_>>())),
+            };
+            json!({ "role": role, "label": crate::planning::role_label(role), "note": note, "agent": agent, "groups": groups, "on": on.contains(role) })
         })
         .collect()
 }
@@ -663,8 +668,10 @@ pub async fn create_reviewer(State(state): State<AppState>, Json(r): Json<NewRev
     let role = REVIEWER_ROLES.iter().map(|(k, _)| *k).find(|k| *k == r.role.trim()).ok_or_else(|| bad(format!("`{}` isn't a role that reviews tickets.", r.role.trim())))?;
     let label = crate::planning::role_label(role);
     let agents = state.db.list_agents()?;
-    if let Some(a) = crate::delivery::project_role(&agents, &project, role) {
-        return Err(bad(format!("{project} already has a {label}: {}.", a.name)));
+    match crate::delivery::project_role(&agents, &project, role) {
+        Ok(Some(a)) => return Err(bad(format!("{project} already has a {label}: {}.", a.name))),
+        Err(each) if each.iter().all(|(_, a)| a.is_some()) => return Err(bad(format!("Every group in {project} already has a {label}."))),
+        _ => {}
     }
     let loft = state.db.get_agent(crate::setup::LOFT_ID)?.ok_or_else(|| bad("Loft's own agent `loft` isn't there to set it up."))?;
     let group = agents.into_iter().filter(|a| a.project.trim() == project || a.has_project(&project)).map(|a| a.team().to_string()).find(|g| !g.is_empty());

@@ -359,7 +359,8 @@ function BranchPicker({ project, setting: s, busy, onChoose }: { project: string
 }
 
 /** The ticket reviewers: one compact row per role, its agent's sticker, name and role with a switch, or, when the team
- *  has no one in it, a dimmed row whose Create asks Loft's own agent to set one up. */
+ *  has no one in it, a dimmed row whose Create asks Loft's own agent to set one up. When the agent depends on the group
+ *  delivering, the row names each group's instead. */
 function Reviewers({ project, rows, value, busy, onChoose }: { project: string; rows: ReviewerRow[]; value: string[]; busy: boolean; onChoose: (v: string[]) => void }) {
   const flip = (role: string, on: boolean) => onChoose(on ? [...value, role] : value.filter((r) => r !== role));
   return (
@@ -376,25 +377,72 @@ function Reviewers({ project, rows, value, busy, onChoose }: { project: string; 
                 </div>
                 <p className="mt-0.5 text-[11.5px] text-fg-3">{r.note}</p>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={r.on}
-                aria-label={`${r.agent.name} reviews each ticket`}
-                title={r.on ? "Reviews each ticket" : "Doesn't review each ticket"}
-                disabled={busy}
-                onClick={() => flip(r.role, !r.on)}
-                className={cx("flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors disabled:opacity-60", r.on ? "bg-accent" : "bg-ink-700")}
-              >
-                <span className={cx("size-4 rounded-full bg-ink-950 transition-transform", r.on && "translate-x-4")} />
-              </button>
+              <ReviewSwitch who={r.agent.name} on={r.on} busy={busy} onFlip={() => flip(r.role, !r.on)} />
             </>
+          ) : r.groups?.length ? (
+            <ByGroup row={r} busy={busy} onFlip={() => flip(r.role, !r.on)} />
           ) : (
             <MissingRole project={project} row={r} />
           )}
         </li>
       ))}
     </ul>
+  );
+}
+
+/** Whether a reviewer role reviews each ticket. */
+function ReviewSwitch({ who, on, busy, onFlip }: { who: string; on: boolean; busy: boolean; onFlip: () => void }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={on}
+      aria-label={`${who} reviews each ticket`}
+      title={on ? "Reviews each ticket" : "Doesn't review each ticket"}
+      disabled={busy}
+      onClick={onFlip}
+      className={cx("flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors disabled:opacity-60", on ? "bg-accent" : "bg-ink-700")}
+    >
+      <span className={cx("size-4 rounded-full bg-ink-950 transition-transform", on && "translate-x-4")} />
+    </button>
+  );
+}
+
+/** A reviewer role whose agent depends on the group delivering: each group's agent (or no one), as Start asks which
+ *  group delivers. */
+function ByGroup({ row: r, busy, onFlip }: { row: ReviewerRow; busy: boolean; onFlip: () => void }) {
+  const groups = r.groups ?? [];
+  return (
+    <>
+      <div className="flex shrink-0 -space-x-3">
+        {groups.slice(0, 2).map((g) =>
+          g.agent ? <Sticker key={g.group} avatar={g.agent.avatar} size={30} /> : <span key={g.group} className="size-[30px] rounded-full border border-dashed border-fg-3/50 bg-ink-900" />,
+        )}
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+          <span className="text-[13.5px] text-fg-2">Depends on the group</span>
+          <span className="chip py-0 text-[10px]">{r.label}</span>
+        </div>
+        <p className="mt-0.5 text-[11.5px] text-fg-2 [overflow-wrap:anywhere]">
+          {groups.map((g, i) => (
+            <span key={g.group}>
+              {i > 0 && " · "}
+              {g.group}:{" "}
+              {g.agent ? (
+                <Link to={`/agents/${g.agent.id}`} className="text-fg hover:underline">
+                  {g.agent.name}
+                </Link>
+              ) : (
+                <span className="text-fg-3">no {r.label}</span>
+              )}
+            </span>
+          ))}
+        </p>
+        <p className="mt-0.5 text-[11.5px] text-fg-3">{r.note}</p>
+      </div>
+      <ReviewSwitch who={r.label} on={r.on} busy={busy} onFlip={onFlip} />
+    </>
   );
 }
 
