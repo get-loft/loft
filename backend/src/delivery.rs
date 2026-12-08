@@ -2765,9 +2765,14 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         None => return Err(format!("{name} isn't waiting for a {} review: only the project's ticket reviewers review tickets.", crate::planning::role_label(role))),
     }
     // The review stays with the agent it was sent to while it's still of the role on the team; once it's gone, any
-    // other agent of the role may give the verdict, and the ticket's later rounds go to that one.
-    if let Some(who) = t.reviewers.get(role).filter(|id| **id != me.id).and_then(|id| agents_in_role(state, &d, role).into_iter().find(|a| &a.id == id)) {
+    // other agent of the role on the Delivery's project may give the verdict, and the ticket's later rounds go to
+    // that one. The Delivery was found by the caller's GitHub repo, which another project folder can share.
+    let team = agents_in_role(state, &d, role);
+    if let Some(who) = t.reviewers.get(role).filter(|id| **id != me.id).and_then(|id| team.iter().find(|a| &a.id == id)) {
         return Err(format!("{name}'s {} review is with {}: only the agent it was sent to reviews it. Nothing was posted.", crate::planning::role_label(role), who.name));
+    }
+    if !team.iter().any(|a| a.id == me.id) {
+        return Err(format!("{name} is reviewed by the {} agents of the project {}, and you aren't one: nothing was posted.", crate::planning::role_label(role), d.project.trim()));
     }
     // A run woken for an earlier round reviewed that round's commits: a red CI or another reviewer may have
     // sent the ticket back since, and its verdict isn't on the fixes. A run with no Delivery wake (a user's
