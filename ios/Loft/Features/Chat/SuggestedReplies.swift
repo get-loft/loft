@@ -7,28 +7,65 @@ struct SuggestedReplies: View {
     let replies: [String]
     let pick: (String) -> Void
 
+    /// A long listed option is stacked one per row, full width, instead of a cut-off chip in a sideways row.
+    static func stacks(_ replies: [String]) -> Bool { replies.contains { $0.count > 34 } }
+
     var body: some View {
-        HStack(spacing: 6) {
-            Text("Suggested").font(.caption2).foregroundStyle(.secondary)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(replies, id: \.self) { r in
-                        Button { pick(r) } label: {
-                            // A long listed option wraps to two lines instead of one very wide chip; VoiceOver reads it whole.
-                            Text(r).font(.footnote).lineLimit(2).multilineTextAlignment(.leading)
-                                .frame(width: r.count > 34 ? 220 : nil, alignment: .leading)
-                                .padding(.horizontal, 10).padding(.vertical, 5)
-                                .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.5), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
+        if Self.stacks(replies) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Suggested").font(.caption2).foregroundStyle(.secondary)
+                // Scrolls only once the stack is taller than about 40% of the screen.
+                ViewThatFits(in: .vertical) {
+                    stack.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { stack }.frame(height: Self.maxStackHeight)
+                }
+                .frame(maxHeight: Self.maxStackHeight)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            HStack(spacing: 6) {
+                Text("Suggested").font(.caption2).foregroundStyle(.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(replies, id: \.self) { r in
+                            button(r) {
+                                Text(r).font(.footnote).lineLimit(2)
+                                    .padding(.horizontal, 10).padding(.vertical, 5)
+                                    .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.5), style: Self.dash))
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(Theme.accent)
-                        .accessibilityLabel("Suggested reply: \(r)")
-                        .accessibilityHint("Fills in the reply; you send it")
                     }
                 }
             }
         }
+    }
+
+    private var stack: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(replies, id: \.self) { r in
+                button(r) {
+                    Text(r).font(.footnote).lineLimit(3).multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Theme.accent.opacity(0.5), style: Self.dash))
+                }
+            }
+        }
+    }
+
+    private func button(_ r: String, @ViewBuilder label: () -> some View) -> some View {
+        Button { pick(r) } label: {
+            label().frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Theme.accent)
+        .accessibilityLabel("Suggested reply: \(r)")
+        .accessibilityHint("Fills in the reply; you send it")
+    }
+
+    private static let dash = StrokeStyle(lineWidth: 1, dash: [4, 3])
+    private static var maxStackHeight: CGFloat {
+        ((UIApplication.shared.connectedScenes.first as? UIWindowScene)?.screen.bounds.height ?? 800) * 0.4
     }
 }

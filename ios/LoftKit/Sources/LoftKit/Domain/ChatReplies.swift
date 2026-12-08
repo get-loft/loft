@@ -59,7 +59,7 @@ public enum ChatReplies {
             let line = lines[i]
             i -= 1
             // A nested item or an item's second line belongs to the item above it.
-            if line.trimmingCharacters(in: .whitespaces).isEmpty || line.hasPrefix("  ") { continue }
+            if line.trimmingCharacters(in: .whitespaces).isEmpty || line.hasPrefix("\t") || line.prefix(2).filter(\.isWhitespace).count == 2 { continue }
             guard let item = listItem(line) else { break }
             let clean = item.replacingOccurrences(of: #"\*\*|__|`"#, with: "", options: .regularExpression)
                 .replacingOccurrences(of: #"\s+or$"#, with: "", options: [.regularExpression, .caseInsensitive])
@@ -76,17 +76,29 @@ public enum ChatReplies {
     /// The question's last sentence starts like a yes/no question: not "what…", "which…", nor an either/or.
     public static func asksYesOrNo(_ q: String) -> Bool {
         if offersAChoice(q) { return false }
-        let sentence = q.replacingOccurrences(of: #"([.!?])\s+"#, with: "$1\n", options: .regularExpression)
-            .split(separator: "\n").last.map(String.init) ?? ""
-        let n = VoiceText.normalize(sentence)
+        let n = VoiceText.normalize(lastSentence(q))
         guard let first = n.split(separator: " ").first.map(String.init) else { return false }
         return !openWords.contains(first) && !n.hasPrefix("o que") && !n.hasPrefix("por que")
     }
 
-    /// The options the agent listed right before a question that isn't yes/no ("Which do you prefer?", "Merge now or
-    /// wait?"): 2 to 6 of them, or none. The web's answer card offers the same ones (`lib/answerCard.ts`).
+    /// The question asks you to pick one: an either/or, or its last sentence starts with "which" ("qual") or says
+    /// "prefer" ("Which do you prefer?", "Qual preferes?").
+    public static func picksOne(_ q: String) -> Bool {
+        if offersAChoice(q) { return true }
+        let n = VoiceText.normalize(lastSentence(q))
+        let first = n.split(separator: " ").first.map(String.init) ?? ""
+        return ["which", "qual", "quais"].contains(first) || n.range(of: #"(^| )prefer"#, options: .regularExpression) != nil
+    }
+
+    private static func lastSentence(_ q: String) -> String {
+        q.replacingOccurrences(of: #"([.!?])\s+"#, with: "$1\n", options: .regularExpression).split(separator: "\n").last.map(String.init) ?? ""
+    }
+
+    /// The options the agent listed right before a question that picks one ("Which do you prefer?", "Merge now or
+    /// wait?"): 2 to 6 of them, or none. "What do you think?" after a list of changes gets none. The web's answer card offers the same ones (`lib/answerCard.ts`).
     public static func listedReplies(_ text: String) -> [String] {
-        guard !asksYesOrNo(question(text)) else { return [] }
+        let q = question(text)
+        guard !asksYesOrNo(q), picksOne(q) else { return [] }
         let options = listedOptions(text)
         return (2...6).contains(options.count) ? options : []
     }
