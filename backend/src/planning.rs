@@ -6159,7 +6159,7 @@ pub(crate) mod tests {
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
         let debt = json!([{ "title": "Split delivery.rs", "body": "It grew past 600 lines." }]);
-        assert_eq!(tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "x" })).await.unwrap_err(), "#41 isn't waiting for your review: the Code reviewer reviews the whole spec PR once every ticket is closed, and each ticket only when the project's Project settings have it.");
+        assert_eq!(tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "x" })).await.unwrap_err(), "#41 can't be reviewed: it has passed review already, and it's in the final review: review the whole spec PR with #500.");
 
         // tech_debt is refused, with nothing posted or filed, and the review still waits.
         let issues = posts(&fake, slug, "issues").len();
@@ -8557,7 +8557,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_standalone_tickets_final_fixes_can_be_submitted_with_the_tickets_own_number() {
+    async fn a_standalone_tickets_final_round_takes_the_tickets_own_number() {
         let st = state();
         let fake = own_fake(&st);
         let slug = "octo/solo-fix";
@@ -8567,7 +8567,14 @@ pub(crate) mod tests {
         ci_on(&fake, slug, "ticket/41-store", json!([]));
         tool(&st, dev, "submit_ticket", submit_41()).await.unwrap();
         assert_eq!(st.db.get_delivery(slug, 41).unwrap().unwrap().state, "final_review");
-        tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "store.rs:12 drops the error." })).await.unwrap();
+        // The Code reviewer's run ends without its verdict, then it reviews with the ticket's number, as it knows it.
+        run_starts(&st, cr);
+        crate::delivery::run_ended(&st, &cr.id, false).await;
+        let d = st.db.get_delivery(slug, 41).unwrap().unwrap();
+        assert_eq!((d.state.as_str(), d.resume_to.as_str()), ("stalled", "final_review"));
+        let out = tool(&st, cr, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "store.rs:12 drops the error." })).await.unwrap();
+        assert!(out.starts_with("Posted your changes on #500."), "{out}");
+        assert_eq!(st.db.get_delivery(slug, 41).unwrap().unwrap().state, "final_fixes");
         // The Dev's fixes run ends without its submit, then it submits them with the ticket's number, as it knows it.
         run_starts(&st, dev);
         crate::delivery::run_ended(&st, &dev.id, false).await;
@@ -8581,7 +8588,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_passed_ticket_submitted_in_the_specs_final_fixes_is_told_the_pr_number() {
+    async fn a_passed_ticket_in_the_specs_final_round_is_told_the_pr_number() {
         let st = state();
         let fake = own_fake(&st);
         let slug = "octo/spec-fix";
@@ -8589,6 +8596,9 @@ pub(crate) mod tests {
         let cr = &team[0];
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        assert_eq!(delivery(&st, slug).state, "final_review");
+        let err = tool(&st, cr, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "Clean." })).await.unwrap_err();
+        assert!(err.ends_with("can't be reviewed: it has passed review already, and it's in the final review: review the whole spec PR with #500."), "{err}");
         tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "store.rs:12 drops the error." })).await.unwrap();
         assert_eq!(delivery(&st, slug).state, "final_fixes");
         let err = tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["feed1234"] })).await.unwrap_err();
