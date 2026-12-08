@@ -52,6 +52,8 @@ export function StartWarning({ waits, onStart, startPending, onCancel, onStarted
             project={choosing.project}
             groups={choosing.groups}
             what="spec"
+            named={`${choosing.repo}#${choosing.spec}`}
+            plain
             picked={group}
             pending={starting.busy}
             onPick={(g) => startFirst(choosing, g)}

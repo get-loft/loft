@@ -27,4 +27,6 @@ test("Start asks which group delivers it only when agents of more than one group
   assert.equal(startStep({ waits_on: [{}] }, null), "warn");
   assert.equal(groupChoiceText("loft", ["far", "near"], "spec"), "Agents of 2 groups work in loft. Which one delivers this spec? Its Lead and Devs build the tickets and its reviewers check them.");
   assert.equal(groupChoiceText("loft", ["a", "b", "c"], "ticket"), "Agents of 3 groups work in loft. Which one delivers this ticket? Its Lead and Devs build it and its reviewers check it.");
+  // Start … first in the waits-on warning names the other spec: "this spec" would be the one on screen.
+  assert.equal(groupChoiceText("passora", ["core", "mobile"], "spec", "get-loft/passora#156"), "Agents of 2 groups work in passora. Which one delivers get-loft/passora#156? Its Lead and Devs build its tickets and its reviewers check them.");
 });

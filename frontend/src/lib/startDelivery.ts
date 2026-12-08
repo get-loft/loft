@@ -24,7 +24,9 @@ export function startStep(d: { groups?: string[]; waits_on?: unknown[] } | null 
   return d?.waits_on?.length ? "warn" : "start";
 }
 
-/** The group choice's question, for a spec or a standalone ticket of `project`. */
-export function groupChoiceText(project: string, groups: string[], what: "spec" | "ticket"): string {
-  return `Agents of ${groups.length} groups work in ${project}. Which one delivers this ${what}? Its Lead and Devs build ${what === "spec" ? "the tickets" : "it"} and its reviewers check ${what === "spec" ? "them" : "it"}.`;
+/** The group choice's question, for a spec or a standalone ticket of `project`. `named` (like `owner/repo#156`) names
+ *  it when it isn't the one on screen, as for Start … first in the waits-on warning. */
+export function groupChoiceText(project: string, groups: string[], what: "spec" | "ticket", named?: string): string {
+  const it = named ?? `this ${what}`;
+  return `Agents of ${groups.length} groups work in ${project}. Which one delivers ${it}? Its Lead and Devs build ${what === "spec" ? (named ? "its tickets" : "the tickets") : "it"} and its reviewers check ${what === "spec" ? "them" : "it"}.`;
 }
