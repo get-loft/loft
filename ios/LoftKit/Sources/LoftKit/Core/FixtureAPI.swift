@@ -1173,7 +1173,12 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     public func needsYouRequest(method: String, path: String, body: JSONValue?) async throws {
         try check()
         if path.hasSuffix("/approved-commands"), let cmd = body?["command"]?.stringValue {
-            locked { for i in agentList.indices where path == "/api/agents/\(agentList[i].id)/approved-commands" { agentList[i].heartbeat?.approvedCommands?.removeAll { $0 == cmd } } }
+            // As on the server: a command the agent doesn't have (any more) is a 404.
+            try locked {
+                guard let i = agentList.firstIndex(where: { path == "/api/agents/\($0.id)/approved-commands" }),
+                      agentList[i].heartbeat?.approvedCommands?.contains(cmd) == true else { throw APIError.server(status: 404, message: "not found") }
+                agentList[i].heartbeat?.approvedCommands?.removeAll { $0 == cmd }
+            }
             return
         }
         if path == "/api/backups" { _ = try await backUpNow(); return }

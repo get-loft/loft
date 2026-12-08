@@ -1158,9 +1158,12 @@ public final class LoftStore {
 
     /// Removes a probe or watch command the user allowed for the agent, so it asks again next time; probes and watches
     /// already running with it keep running. The server emits the agent; it leaves the list here at once anyway.
+    /// A 404 means the command is already gone on the server, so it leaves the list too, without an error.
     public func forgetCommand(_ agentId: String, command: String) async throws {
-        try await requireWrite().needsYouRequest(method: "DELETE", path: "/api/agents/\(agentId)/approved-commands",
-                                                 body: .object(["command": .string(command)]))
+        do {
+            try await requireWrite().needsYouRequest(method: "DELETE", path: "/api/agents/\(agentId)/approved-commands",
+                                                     body: .object(["command": .string(command)]))
+        } catch APIError.server(status: 404, _) {}
         if let i = agents.firstIndex(where: { $0.id == agentId }) { agents[i].heartbeat?.approvedCommands?.removeAll { $0 == command } }
     }
 
