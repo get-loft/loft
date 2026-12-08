@@ -247,9 +247,10 @@ pub(crate) fn permission_command(p: &PermissionRequest) -> Option<(String, Optio
 }
 
 /// What a `Probe` ask is, in the user's words: a watch (its `description` is heartbeat's "watch, every …") or a
-/// heartbeat probe. The tool name means nothing to the user; any other ask keeps "wants to use <tool>".
+/// heartbeat probe. The tool name means nothing to the user; any other ask keeps "wants to use <tool>". Only Loft's
+/// own ask counts: an agent's request_permission names its tool freely ("Probe" too), and must not get Loft's title.
 fn permission_asks(p: &PermissionRequest) -> Option<&'static str> {
-    (p.tool_name == crate::heartbeat::PROBE_TOOL)
+    (p.tool_name == crate::heartbeat::PROBE_TOOL && p.source == "prompt" && p.input["command"].is_string())
         .then(|| if p.input["description"].as_str().is_some_and(|d| d.starts_with("watch")) { "watch a command" } else { "add a heartbeat probe" })
 }
 
@@ -1592,6 +1593,15 @@ mod tests {
         assert_eq!(json("w")["title"], "Dev wants to watch a command");
         assert_eq!(json("p")["title"], "Dev wants to add a heartbeat probe");
         assert_eq!(json("b").get("title"), None);
+
+        // An agent's request_permission naming "Probe" isn't Loft's ask: no title of Loft's.
+        st.db.save_permission(&PermissionRequest {
+            id: "r".into(), agent_id: dev.id.clone(), source: "request".into(), tool_name: crate::heartbeat::PROBE_TOOL.into(), input: json!({}),
+            reason: "I need it.".into(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+        }).unwrap();
+        let items = collect(&st).unwrap();
+        assert_eq!(items.iter().find(|i| i.id == "permission:r").unwrap().title, "Dev wants to use Probe");
+        assert_eq!(json("r").get("title"), None);
     }
 
     #[tokio::test]

@@ -17,4 +17,10 @@ final class PermissionTitleTests: XCTestCase {
     func testOthersHaveNone() throws {
         XCTAssertNil(try decode("").title)
     }
+
+    func testTheApprovalCardShowsLoftsTitleElseWhoNeedsApproval() throws {
+        XCTAssertEqual(try decode(#", "title": "Dev wants to watch a command""#).cardTitle(agentName: "Dev"), "Dev wants to watch a command")
+        XCTAssertEqual(try decode("").cardTitle(agentName: "Dev"), "Dev needs approval")
+        XCTAssertEqual(try decode("").cardTitle(agentName: nil), "An agent needs approval")
+    }
 }

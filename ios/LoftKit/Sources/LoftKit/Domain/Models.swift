@@ -256,6 +256,11 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
 
     public var isPending: Bool { status == "pending" }
 
+    /// The approval card's title: Loft's own when it has one (a watch, a heartbeat probe), else who asks and how.
+    public func cardTitle(agentName: String?) -> String {
+        title ?? "\(agentName ?? "An agent") \(isQuestions ? "has questions for you" : "needs approval")"
+    }
+
     /// An agent's multiple-choice questions: answered in the web chat, where the options show; here only skipped.
     public var isQuestions: Bool { source == "questions" }
 
