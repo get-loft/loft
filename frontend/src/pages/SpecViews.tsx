@@ -9,13 +9,14 @@ import { specProgress } from "../lib/issueOrder";
 import { badgeText, deliveryWaits, deliveryOf, elsewhereNote, githubProgress, panelBadge, specOwner, stageOf, takeOverConfirm, ticketState, ticketsOf, waitsForYou, type BoardTicket, type DeliverySummary, type Stage } from "../lib/specViews";
 import { barSegments, deliveryHeader, deliveryStateLine, ticketRows, type Segment, type Who } from "../lib/deliveryState";
 import { isDeliverableSpec } from "../lib/standaloneTicket";
-import { startDeliveryLabel } from "../lib/startDelivery";
+import { startDeliveryLabel, startGroups, startStep } from "../lib/startDelivery";
 import { uiGrillHold } from "../lib/uiGrill";
 import { useAction } from "../lib/useAction";
 import { DeliveryLine } from "../components/DeliveryLine";
 import { ActionButton } from "../components/ActionButton";
 import { Callout, ErrorLine } from "../components/Callout";
 import { StartWarning } from "../components/StartWarning";
+import { GroupChoice } from "../components/GroupChoice";
 import { WorkflowLine } from "../components/WorkflowWarnings";
 import { AgentLink, DeliveryButtons, SaidLine, useDeliveryActions } from "./TaskActions";
 
@@ -122,7 +123,8 @@ function useSpecOwner(spec: Task, key: string, on: boolean) {
  *  open spec on GitHub, as the server allows them. A spec someone else owns shows "Delivered by @x" and its progress
  *  on GitHub instead, with Take over in place of Start (their Loft delivers it): after a confirmation saying who
  *  delivers it and what moves, it makes you the Owner, and Start delivery shows. One with no Owner says it's open to
- *  the team. */
+ *  the team. When agents of more than one group work in its project and nobody planned it, Start delivery first asks
+ *  which group delivers it. */
 export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task; openTicket: (id: string) => void; reload: () => void }) {
   const d = deliveryOf(spec, c.deliveries), stage = stageOf(spec, d), url = prUrl(spec, d);
   const controls = isDeliverableSpec(spec);
@@ -147,16 +149,27 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
     : other ? [] : ticketsOf(spec, d, c.tasks); // d.tickets' order when it has them, else the spec's sub-issues
   const a = useDeliveryActions(spec, reload);
   const starting = useAction();
-  const [warn, setWarn] = useState(false);
-  const start = () => {
-    setWarn(false);
+  // What Start asks before it starts: which group delivers it, then whether to start with tickets that wait.
+  const [ask, setAsk] = useState<"group" | "warn" | null>(null);
+  const [group, setGroup] = useState<string | null>(null);
+  const groups = startGroups(info);
+  const start = (g = group) => {
+    // The group choice stays open while it starts, its group breathing.
+    setAsk((was) => (was === "group" ? was : null));
     starting.run(async () => {
       try {
-        await api.startIssueDelivery(spec.id);
+        await api.startIssueDelivery(spec.id, g ?? undefined);
       } finally {
+        setAsk(null);
         reload();
       }
     });
+  };
+  const next = (g: string | null) => {
+    setGroup(g);
+    const step = startStep({ groups: info?.groups, waits_on: d?.waits_on }, g);
+    if (step === "start") start(g);
+    else setAsk(step);
   };
   // Take over: a confirmation first; Cancel changes nothing.
   const taking = useAction();
@@ -168,10 +181,11 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
   const cancelRef = useRef<HTMLButtonElement>(null);
   const takeRef = useRef<HTMLButtonElement>(null);
   const saidRef = useRef<HTMLDivElement>(null);
-  const focusNext = useRef<"cancel" | "take" | "said" | null>(null);
+  const startRef = useRef<HTMLButtonElement>(null);
+  const focusNext = useRef<"cancel" | "take" | "said" | "start" | null>(null);
   useEffect(() => {
     if (!focusNext.current) return;
-    const el = { cancel: cancelRef, take: takeRef, said: saidRef }[focusNext.current].current;
+    const el = { cancel: cancelRef, take: takeRef, said: saidRef, start: startRef }[focusNext.current].current;
     if (el) {
       el.focus();
       focusNext.current = null;
@@ -239,8 +253,9 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
             Take over
           </ActionButton>
         )}
-        {controls && (d?.started ? <DeliveryButtons d={d} a={a} /> : other ? null : reading ? <div className="skeleton h-[30px] w-[120px] shrink-0 rounded-full" aria-hidden /> : (
-          <ActionButton icon={<Play className="size-3.5" />} pending={starting.busy} pendingLabel={startDeliveryLabel(true)} disabled={!!hold} title={hold?.title} onClick={d?.waits_on?.length ? () => setWarn(true) : start}>
+        {/* The group choice holds the section's buttons while it's open. */}
+        {controls && (d?.started ? <DeliveryButtons d={d} a={a} /> : other || ask === "group" ? null : reading ? <div className="skeleton h-[30px] w-[120px] shrink-0 rounded-full" aria-hidden /> : (
+          <ActionButton ref={startRef} icon={<Play className="size-3.5" />} pending={starting.busy} pendingLabel={startDeliveryLabel(true)} disabled={!!hold} title={hold?.title} onClick={() => next(null)}>
             {startDeliveryLabel(false)}
           </ActionButton>
         ))}
@@ -285,7 +300,21 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
           <SaidLine said={took} />
         </div>
       )}
-      {warn && !!d?.waits_on?.length && <StartWarning waits={d.waits_on} onStart={start} startPending={starting.busy} onCancel={() => setWarn(false)} onStarted={reload} />}
+      {ask === "group" && groups && !other && (
+        <GroupChoice
+          project={spec.project}
+          groups={groups}
+          what="spec"
+          picked={group}
+          pending={starting.busy}
+          onPick={next}
+          onCancel={() => {
+            focusNext.current = "start";
+            setAsk(null);
+          }}
+        />
+      )}
+      {ask === "warn" && !!d?.waits_on?.length && <StartWarning waits={d.waits_on} onStart={() => start()} startPending={starting.busy} onCancel={() => setAsk(null)} onStarted={reload} />}
       <SaidLine said={a.said} />
       <ErrorLine error={a.error ?? starting.error} />
       {d?.behind && <div className="text-[12.5px] text-warn" data-delivery-behind>{d.behind.count} behind {d.behind.base}: the Dev merges it in before submitting.</div>}

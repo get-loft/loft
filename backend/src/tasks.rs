@@ -451,7 +451,7 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/{id}/publish", post(crate::mirror::publish_route))
         .route("/{id}/keep-working", post(crate::mirror::keep_working))
         .route("/{id}/opened", post(crate::needs_you::issue_opened))
-        .route("/{id}/start-delivery", post(crate::delivery::start_from_issue))
+        .route("/{id}/start-delivery", post(crate::delivery::start_from_issue_route))
         .route("/{id}/resume-delivery", post(crate::delivery::resume_from_issue))
         .route("/{id}/pause-delivery", post(crate::delivery::pause_from_issue))
         .route("/{id}/reopen-delivery", post(crate::delivery::reopen_from_issue))

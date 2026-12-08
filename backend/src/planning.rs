@@ -3367,7 +3367,7 @@ pub(crate) mod tests {
 
         start_ui_grill(State(st.clone()), Path((a.id.clone(), summary(&st, &a).id)), axum::extract::Query(UiGrillQuery { entry: 0 })).await.unwrap();
         assert_eq!(crate::delivery::delivery_json(&st, &d_of())["ui_grill"]["agent_name"], "Iris");
-        let err = crate::delivery::start(&st, &d_of().repo, d_of().spec, "", None).await.err().unwrap();
+        let err = crate::delivery::start(&st, &d_of().repo, d_of().spec, "", None, None).await.err().unwrap();
         assert_eq!(err, "The Delivery didn't start: the UI grill of spec \"Offline mode\" is still running with Iris. Start it once that grill ends, or stop the grill first.");
         // A UI grill on another spec, or on the same number in another repo, is none of its business.
         assert!(crate::grill::ui_grill_on(&st, "", 0, "some-other-issue").is_none());
@@ -7305,7 +7305,7 @@ pub(crate) mod tests {
         busy(&st, "Builder", "sneaky", "dev");
         let d = crate::delivery::local_of(&st, "sneaky", "spec-id").unwrap();
 
-        let Err(err) = crate::delivery::start(&st, &d.repo, d.spec, "", None).await else { panic!("started in an agent's workspace") };
+        let Err(err) = crate::delivery::start(&st, &d.repo, d.spec, "", None, None).await else { panic!("started in an agent's workspace") };
         assert_eq!(err, "The Delivery didn't start: the project folder of sneaky isn't a git repo of its own in the projects folder, so Loft won't run git there.");
         assert!(git_in(&inside, &["branch", "--list", "spec/*"]).is_empty(), "no branch was made there");
         crate::delivery::update(&st, &d.repo, d.spec, |d| (d.state, d.base) = ("ready".into(), "main".into()));
@@ -8584,6 +8584,84 @@ pub(crate) mod tests {
         assert!(tool(&st, &far_qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap_err().contains("you aren't on it"));
         tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
         assert_eq!(standing(&st, slug, 41).0, "closed");
+    }
+
+    // ---- Start asks for the group when the project is in more than one (#655) ----
+
+    /// Start delivery on issue `id` with `?group=`.
+    async fn start_as(st: &AppState, id: &str, group: Option<&str>) -> Result<Value, crate::api::ApiError> {
+        let q = axum::extract::Query(serde_json::from_value(json!({ "group": group })).unwrap());
+        crate::delivery::start_from_issue_route(State(st.clone()), Path(id.into()), q).await.map(|j| j.0)
+    }
+
+    #[tokio::test]
+    async fn start_on_a_spec_nobody_planned_in_a_project_of_two_groups_asks_which_group_and_its_dev_gets_the_first_ticket() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/grp-pick";
+        // Group grp-pick (the planner_on agent and its Dev) and group far both work in the project.
+        planner_on(&st, "grp-pick", Some(&format!("git@github.com:{slug}.git")));
+        spec_pr_on(&fake, slug);
+        let near = grouped(&st, "Near Dev", "grp-pick", "grp-pick", "dev");
+        let far = grouped(&st, "Far Dev", "far", "grp-pick", "dev");
+        let spec = spec_40_on(&st, &fake, "grp-pick", slug, json!([gh_ticket(slug, 41, "open", "x")]));
+        let shown = crate::delivery::issue_delivery(State(st.clone()), Path(spec.id.clone())).await.unwrap().0;
+        assert_eq!(shown["groups"], json!(["far", "grp-pick"]), "{shown}");
+
+        // Without a group, or with one that doesn't work in it, nothing starts and nothing is made on GitHub.
+        let err = start_as(&st, &spec.id, None).await.unwrap_err().1;
+        assert_eq!(err, "The Delivery didn't start: agents of more than one group work in grp-pick (far and grp-pick), so the user picks the group that delivers this spec.");
+        assert!(start_as(&st, &spec.id, Some("nope")).await.unwrap_err().1.contains("nope isn't one of the groups that work in grp-pick"));
+        assert!(st.db.get_delivery(slug, 40).unwrap().is_none());
+        assert!(posts(&fake, slug, "pulls").is_empty() && posts(&fake, slug, "issues/41/labels").is_empty());
+
+        // The group picked delivers it: its Dev builds the first ticket, the other group's isn't woken.
+        let v = start_as(&st, &spec.id, Some("far")).await.unwrap();
+        assert_eq!(v["ticket"], 41);
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.group.as_str(), d.dev.as_str()), ("running", "far", far.id.as_str()));
+        assert!(woken(&st, &far).last().is_some_and(|w| w.contains("build ticket #41")), "{:?}", woken(&st, &far));
+        assert!(woken(&st, &near).is_empty());
+        // Recorded: the page asks no more.
+        let shown = crate::delivery::issue_delivery(State(st.clone()), Path(spec.id.clone())).await.unwrap().0;
+        assert!(shown.get("groups").is_none(), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn start_on_a_spec_nobody_planned_in_a_project_of_one_group_asks_nothing() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/grp-one";
+        planner_on(&st, "grp-one", Some(&format!("git@github.com:{slug}.git")));
+        spec_pr_on(&fake, slug);
+        let dev = grouped(&st, "Builder", "grp-one", "grp-one", "dev");
+        // An agent with no group in the project doesn't make it a second group.
+        busy(&st, "Loner", "grp-one", "qa");
+        let spec = spec_40_on(&st, &fake, "grp-one", slug, json!([gh_ticket(slug, 41, "open", "x")]));
+        let shown = crate::delivery::issue_delivery(State(st.clone()), Path(spec.id.clone())).await.unwrap().0;
+        assert!(shown.get("groups").is_none(), "{shown}");
+        start_as(&st, &spec.id, None).await.unwrap();
+        assert_eq!(delivery(&st, slug).group, "grp-one");
+        assert!(woken(&st, &dev).last().is_some_and(|w| w.contains("build ticket #41")));
+    }
+
+    #[tokio::test]
+    async fn the_lead_is_refused_a_delivery_whose_group_the_user_picks() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/grp-lead";
+        planner_on(&st, "grp-lead", Some(&format!("git@github.com:{slug}.git")));
+        spec_pr_on(&fake, slug);
+        grouped(&st, "Near Dev", "grp-lead", "grp-lead", "dev");
+        let far_dev = grouped(&st, "Far Dev", "far", "grp-lead", "dev");
+        // The far group's Lead doesn't have the project itself: its group does.
+        let lead = grouped(&st, "Far Lead", "far", "far-home", "lead");
+        spec_40_on(&st, &fake, "grp-lead", slug, json!([gh_ticket(slug, 41, "open", "x")]));
+        lead_may_resume(&st, "grp-lead", true).await;
+        let err = tool(&st, &lead, "start_delivery", json!({ "ticket": 40 })).await.unwrap_err();
+        assert_eq!(err, "The Delivery didn't start: agents of more than one group work in grp-lead (far and grp-lead), so the user picks the group that delivers this spec. You can't start it: ask the user to pick the group with Start delivery on its page.");
+        assert!(st.db.get_delivery(slug, 40).unwrap().is_none() && woken(&st, &far_dev).is_empty());
+        assert!(posts(&fake, slug, "pulls").is_empty());
     }
 
     /// The start thread lines of the issue.
@@ -13696,7 +13774,7 @@ pub(crate) mod tests {
 
         // Its Start delivery waits, on the issue page and for the Lead alike.
         assert_eq!(ui_grill_of(&st, slug, 41).unwrap()["agent_name"], "Iris");
-        let e = crate::delivery::start(&st, slug, 41, "", None).await.err().unwrap();
+        let e = crate::delivery::start(&st, slug, 41, "", None, None).await.err().unwrap();
         assert_eq!(e, "The Delivery didn't start: the UI grill of ticket #41 is still running with Iris. Start it once that grill ends, or stop the grill first.");
         assert_eq!(st.db.get_delivery(slug, 41).unwrap().unwrap().state, "planned");
 

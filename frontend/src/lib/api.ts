@@ -208,6 +208,9 @@ export type IssueDelivery = {
   github_error?: string;
   /** A spec someone else owns whose UI grill (its `## UI` section) left its spec mockups in another Loft: Take over's confirmation warns. */
   mockups_elsewhere?: boolean;
+  /** Not started, nobody planned it, and agents of more than one group work in its project: the groups Start delivery
+   *  asks the user to pick from. An older server doesn't send it. */
+  groups?: string[];
 };
 
 /** A spec's ticket as GitHub has it, on the page of a spec someone else delivers. */
@@ -1176,8 +1179,9 @@ export const api = {
   /** The Home's Live work: the Deliveries under way in every project, the agents running outside one, the idle ones. */
   liveWork: () => req<import("./liveWork").LiveWork>("GET", "/deliveries/live"),
   issueDelivery: (id: string) => req<IssueDelivery | null>("GET", `/issues/${id}/delivery`),
-  /** "Start delivery" on a standalone ticket or a spec: its branch, its draft PR and the team's Dev, once. */
-  startIssueDelivery: (id: string) => req<IssueDelivery & { ok: boolean; duplicate: boolean; ticket: number }>("POST", `/issues/${id}/start-delivery`),
+  /** "Start delivery" on a standalone ticket or a spec: its branch, its draft PR and the team's Dev, once. `group`: the
+   *  group picked to deliver it, when the Delivery's read lists `groups`. */
+  startIssueDelivery: (id: string, group?: string) => req<IssueDelivery & { ok: boolean; duplicate: boolean; ticket: number }>("POST", `/issues/${id}/start-delivery${group ? `?group=${encodeURIComponent(group)}` : ""}`),
   /** Resume on a stalled or paused Delivery: Loft checks what was done meanwhile, then wakes only the agent its step waits on. */
   resumeIssueDelivery: (id: string) => req<IssueDelivery & { ok: boolean; message: string }>("POST", `/issues/${id}/resume-delivery`),
   /** Take over on a spec someone else owns: you become the Owner of the spec and its open tickets on GitHub, so this Loft delivers it. */
