@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useLocation, useNavigate } from "react-router";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { Check, ExternalLink, Inbox, Send } from "lucide-react";
 import { api } from "../lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "../lib/events";
@@ -17,8 +17,13 @@ const TONE = { bad: "bg-bad", warn: "bg-warn", accent: "bg-accent", muted: "bg-f
 const TAG = { bad: "border-bad/40 text-bad", warn: "border-warn/40 text-warn", info: "border-info/40 text-info", good: "border-good/40 text-good" } as const;
 
 /** One item: why it waits, its text, where to act and what can be sent from here. One seen before this visit is less
- * prominent; its Done check takes it out of the list. */
-export function ItemCard({ item, fresh, onDone }: { item: NeedsYouItem; fresh: boolean; onDone: () => void }) {
+ * prominent; its Done check takes it out of the list. `picked`: the item a link opened (`?item=<id>`), scrolled to and
+ * ringed. */
+export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsYouItem; fresh: boolean; onDone: () => void; picked?: boolean }) {
+  const ref = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (picked) ref.current?.scrollIntoView?.({ block: "center" });
+  }, [picked]);
   const view = itemView(item, window.location.hostname);
   // A Kill's description is Loft's reading of the processes it stops (needs_you.rs permission_command), not the
   // agent's words: a second line in the command's box, as on the chat card.
@@ -52,8 +57,10 @@ export function ItemCard({ item, fresh, onDone }: { item: NeedsYouItem; fresh: b
 
   return (
     <li
-      className={cx("panel flex gap-3 p-4 transition-opacity", !fresh && "opacity-60 hover:opacity-100 focus-within:opacity-100")}
+      ref={ref}
+      className={cx("panel flex gap-3 p-4 transition-opacity", !fresh && !picked && "opacity-60 hover:opacity-100 focus-within:opacity-100", picked && "ring-1 ring-fg-3")}
       data-needs-you={item.type}
+      data-picked={picked || undefined}
       data-seen={!fresh}
     >
       <span className={cx("mt-1.5 size-2 shrink-0 rounded-full", TONE[urgency.tone])} title={urgency.label} />
@@ -167,6 +174,7 @@ export function useCloseNeedsYou(): () => void {
 /** Needs you: everything waiting on the user, the same list the iPhone gets, kept live. */
 export default function NeedsYouPage() {
   const live = useLiveConnection();
+  const picked = useSearchParams()[0].get("item");
   const close = useCloseNeedsYou();
   const closeRef = useRef(close);
   closeRef.current = close;
@@ -281,7 +289,7 @@ export default function NeedsYouPage() {
         {list && list.items.length > 0 && (
           <ul className="flex flex-col gap-2.5">
             {list.items.map((i) =>
-              i.type === "loftflow" && i.loftflow ? <LoftFlowProposal key={i.id} item={i} onDone={load} /> : <ItemCard key={i.id} item={i} fresh={fresh.has(i.id)} onDone={load} />,
+              i.type === "loftflow" && i.loftflow ? <LoftFlowProposal key={i.id} item={i} onDone={load} /> : <ItemCard key={i.id} item={i} fresh={fresh.has(i.id)} onDone={load} picked={i.id === picked} />,
             )}
           </ul>
         )}

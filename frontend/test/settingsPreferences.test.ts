@@ -1,4 +1,4 @@
-// Settings → Preferences (#901), in jsdom with `api` stubbed: its four toggles, Show Simulator only where the server
+// Settings → Preferences (#901), in jsdom with `api` stubbed: its toggles, Show Simulator only where the server
 // offers it, and "On this page" lists Preferences, and Hand-offs only in an org.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
@@ -45,7 +45,7 @@ const onThisPage = (div: Element) => [...div.querySelectorAll("nav[aria-label='O
 test("Preferences shows its toggles, Show Simulator only where the server offers it, and comes after General", async () => {
   const { reloadInfo } = await vite.ssrLoadModule("/src/hooks/useOffered.ts");
   let { div, unmount } = await render();
-  assert.deepEqual(switches(div), ["Install updates automatically", "Messaging rules for agents", "Lead starts and resumes Deliveries"]);
+  assert.deepEqual(switches(div), ["Install updates automatically", "Messaging rules for agents", "Lead starts and resumes Deliveries", "Show Live view"]);
   assert.equal((div.querySelector("#preferences [role=switch]") as HTMLElement).getAttribute("aria-checked"), "true");
   assert.deepEqual(onThisPage(div).slice(0, 2), ["#general", "#preferences"]);
   assert.ok(!onThisPage(div).includes("#handoffs"), "no Hand-offs outside an org");
@@ -54,7 +54,7 @@ test("Preferences shows its toggles, Show Simulator only where the server offers
   features = ["simulator"];
   await act(async () => void (await reloadInfo()));
   ({ div, unmount } = await render());
-  assert.deepEqual(switches(div), ["Install updates automatically", "Messaging rules for agents", "Lead starts and resumes Deliveries", "Show Simulator"]);
+  assert.deepEqual(switches(div), ["Install updates automatically", "Messaging rules for agents", "Lead starts and resumes Deliveries", "Show Simulator", "Show Live view"]);
   unmount();
 });
 

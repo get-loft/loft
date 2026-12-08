@@ -27,6 +27,8 @@ pub struct Settings {
     pub update_from: String,
     /// Show the Simulator tab in the web navbar. Off by default: only useful for iOS work on this Mac.
     pub show_simulator: bool,
+    /// Show the Live view (one team at a glance) in the web navbar, and offer its route. Off by default.
+    pub show_live_view: bool,
     /// Give every agent Loft's messaging rules (see `agents::MESSAGING_RULES`). On by default.
     pub messaging_rules: bool,
     /// GitHub publishing as Settings kept it before it moved to each project's Project settings (#467): read from
@@ -100,6 +102,7 @@ impl Default for Settings {
             auto_update: false,
             update_from: String::new(),
             show_simulator: false,
+            show_live_view: false,
             auto_publish_all: None,
             messaging_rules: true,
             auto_publish: vec![],

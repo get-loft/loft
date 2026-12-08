@@ -5021,7 +5021,8 @@ fn step_what(step: &Step) -> Option<&'static str> {
 /// card shows (`delivery_json`, a standalone ticket's one ticket included) plus its `title`, its spec's Loft issue
 /// (`issue_id`, which Pause and Resume take), its `project`, and `steps`: each agent whose run is on one of its steps
 /// now, with the ticket (or what it does without one) and `since` when that run started. A Stalled one with no run on
-/// it names the Dev of each ticket it stalled on, since it stalled. Ordered Stalled, then Waiting for CI and Paused,
+/// it names the Dev of each ticket it stalled on, since it stalled. `waiting`: the Dev of each submitted ticket, when
+/// it isn't running, with what it waits `on` ("review", or "ci" once its reviewers passed) since when. Ordered Stalled, then Waiting for CI and Paused,
 /// then the rest, oldest first in each. `outside`: the agents running with no Delivery step, with their status line;
 /// `idle`: the ids of the agents not running.
 pub async fn live_route(State(state): State<AppState>) -> ApiResult<Value> {
@@ -5064,10 +5065,23 @@ pub async fn live_route(State(state): State<AppState>) -> ApiResult<Value> {
                     }
                 }
             }
+            // A submitted ticket's Dev, not running, waits on its review or, once its reviewers passed, its CI.
+            let waiting: Vec<Value> = d
+                .tickets
+                .iter()
+                .filter(|t| t.state == "review")
+                .filter_map(|t| named(builder_id(d, t)).filter(|a| !running.contains(&a.id)).map(|a| (t, a)))
+                .map(|(t, a)| {
+                    let ci = waiting_for_ci(t);
+                    let since = if ci { ci_since(t) } else { Some(t.submitted_at.as_str()).filter(|s| !s.is_empty()) };
+                    json!({ "agent_id": a.id, "agent_name": a.name, "ticket": t.number, "title": t.title, "on": if ci { "ci" } else { "review" }, "since": since })
+                })
+                .collect();
             v["repo"] = json!(d.repo);
             v["spec"] = json!(d.spec);
             v["standalone"] = json!(d.standalone);
             v["title"] = json!(title);
+            v["waiting"] = json!(waiting);
             v["issue_id"] = json!(issue.map(|t| t.id));
             v["project"] = json!(project);
             v["created_at"] = json!(d.created_at);
@@ -6139,13 +6153,14 @@ mod tests {
             t
         };
         let running = make(1, "running", "2026-12-01T10:00:00+00:00", vec![ticket(2, "", "closed"), DeliveryTicket { agent: dev.id.clone(), ..ticket(3, "", "started") }, ticket(4, "", "open")]);
-        let mut standalone = make(30, "running", "2026-11-30T10:00:00+00:00", vec![ticket(30, "", "review")]);
+        let mut standalone = make(30, "running", "2026-11-30T10:00:00+00:00", vec![DeliveryTicket { agent: dev.id.clone(), ..ticket(30, "", "review") }]);
         standalone.standalone = true;
         let mut stalled = make(20, "stalled", "2026-12-02T10:00:00+00:00", vec![DeliveryTicket { agent: quiet_dev.id.clone(), ..ticket(21, "", "started") }]);
         (stalled.resume_to, stalled.stall_reason, stalled.stalled_at, stalled.stalled_on) = ("running".into(), "no_call".into(), "2026-12-03T08:18:00+00:00".into(), vec![21]);
-        let mut paused = make(40, "paused", "2026-11-29T10:00:00+00:00", vec![ticket(41, "", "closed"), ticket(42, "", "open")]);
+        let in_review = DeliveryTicket { agent: quiet_dev.id.clone(), submitted_at: "2026-12-03T07:00:00+00:00".into(), ..ticket(43, "", "review") };
+        let mut paused = make(40, "paused", "2026-11-29T10:00:00+00:00", vec![ticket(41, "", "closed"), ticket(42, "", "open"), in_review]);
         paused.resume_to = "running".into();
-        let ci = make(50, "running", "2026-12-02T12:00:00+00:00", vec![on_ci(51), ticket(52, "", "open")]);
+        let ci = make(50, "running", "2026-12-02T12:00:00+00:00", vec![DeliveryTicket { agent: idle.id.clone(), ..on_ci(51) }, ticket(52, "", "open")]);
         let mut ready_ci = make(60, "ready", "2026-11-28T10:00:00+00:00", vec![ticket(61, "", "closed")]);
         (ready_ci.final_ci, ready_ci.pr) = ("following".into(), Some(7));
         let mut done = make(70, "ready", "2026-11-27T10:00:00+00:00", vec![ticket(71, "", "closed")]);
@@ -6184,6 +6199,10 @@ mod tests {
         assert_eq!((ds[0]["can_resume"].clone(), ds[0]["title"].clone(), ds[0]["issue_id"].clone()), (serde_json::json!(true), serde_json::json!("#20"), Value::Null));
         assert_eq!((ds[2]["steps"].clone(), ds[2]["can_resume"].clone()), (serde_json::json!([]), serde_json::json!(true)), "paused: nobody on it");
         assert_eq!(ds[3]["ci_since"], "2026-12-03T08:00:00+00:00");
+        // A submitted ticket's Dev waits on its review, or on its CI once its reviewers passed; not while it runs.
+        assert_eq!(ds[2]["waiting"], serde_json::json!([{ "agent_id": quiet_dev.id, "agent_name": "Dev 2", "ticket": 43, "title": "T43", "on": "review", "since": "2026-12-03T07:00:00+00:00" }]));
+        assert_eq!(ds[3]["waiting"], serde_json::json!([{ "agent_id": idle.id, "agent_name": "Idle", "ticket": 51, "title": "T51", "on": "ci", "since": "2026-12-03T08:00:00+00:00" }]));
+        assert_eq!((ds[4]["waiting"].clone(), ds[5]["waiting"].clone()), (serde_json::json!([]), serde_json::json!([])), "its Dev runs: on a step, not waiting");
         // A standalone ticket's Delivery shows its one ticket, named after it.
         assert_eq!((ds[4]["title"].as_str(), ds[4]["tickets"].as_array().map(Vec::len)), (Some("T30"), Some(1)));
 

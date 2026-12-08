@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
-import { Bookmark, Bot, FolderGit2, Inbox, ListTodo, Settings as SettingsIcon, ShieldAlert, Smartphone } from "lucide-react";
-import { api, type Settings } from "./lib/api";
+import { Bookmark, Bot, FolderGit2, Inbox, ListTodo, Settings as SettingsIcon, ShieldAlert, Smartphone, Waypoints } from "lucide-react";
+import { api } from "./lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "./lib/events";
 import { cx } from "./lib/format";
 import { oldTasksTarget } from "./lib/oldTasks";
@@ -13,7 +13,8 @@ import HomePage from "./pages/Home";
 import ProjectsPage from "./pages/Projects";
 import ProjectPage from "./pages/ProjectPage";
 import AgentsPage from "./pages/agents/AgentsPage";
-import SettingsPage, { SETTINGS_SAVED } from "./pages/Settings";
+import SettingsPage from "./pages/Settings";
+import LiveViewPage from "./pages/LiveView";
 import CleanPage from "./pages/Clean";
 import SimulatorPage from "./pages/Simulator";
 import TasksPage from "./pages/Tasks";
@@ -33,6 +34,7 @@ import { Tip } from "./components/HoverTip";
 import { goKeys } from "./lib/shortcuts";
 import { interviewPath } from "./lib/interview";
 import { useOffered, useSimulatorPage } from "./hooks/useOffered";
+import { useNavSetting } from "./hooks/useNavSetting";
 import { fmtClock } from "./lib/time";
 import { useNow } from "./lib/useNow";
 
@@ -180,18 +182,6 @@ function UnreadDot() {
   );
 }
 
-/** Whether the Simulator tab is on (Settings → Navigation). Off until the settings load. */
-function useShowSimulator() {
-  const [show, setShow] = useState(false);
-  useEffect(() => {
-    api.settings().then((v) => setShow(v.settings.show_simulator)).catch(() => {});
-    const onSaved = (e: Event) => setShow((e as CustomEvent<Settings>).detail.show_simulator);
-    window.addEventListener(SETTINGS_SAVED, onSaved);
-    return () => window.removeEventListener(SETTINGS_SAVED, onSaved);
-  }, []);
-  return show;
-}
-
 /** `/issues/:project/:number` from the old Issues tab: the list, searched for `#number` in that project. */
 function OldIssue() {
   const { project = "", number = "" } = useParams();
@@ -231,12 +221,19 @@ export default function App() {
   const location = useLocation();
   const live = useLiveConnection();
   const offers = useOffered();
-  const showSimulator = useShowSimulator() && offers.simulator;
+  const showSimulator = useNavSetting("show_simulator") && offers.simulator;
+  const showLiveView = useNavSetting("show_live_view");
+  // Six tabs (both optional ones on) need more room: their labels wait for lg, as six labelled tabs don't fit beside the
+  // meters from 768 to about 850 px, and the bar tightens from 27rem, as six icons don't fit a 390 px phone's bar with a
+  // permission pending (and once more below 24rem, for a 320-380 px phone).
+  const six = showLiveView && showSimulator;
   const tab = ({ isActive }: { isActive: boolean }) =>
     cx(
-      "relative flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] transition-colors max-lg:px-2 max-[24rem]:px-1.5",
+      "relative flex items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[13px] transition-colors max-lg:px-2",
+      six ? "max-[27rem]:px-1.5 max-[24rem]:px-1" : "max-[24rem]:px-1.5",
       isActive ? "text-fg" : "text-fg-3 hover:text-fg",
     );
+  const label = six ? "max-lg:hidden" : "max-md:hidden";
   return (
     <div className="flex h-full flex-col">
       <header className="sticky top-0 z-40 border-b border-line bg-ink-950/80 backdrop-blur-xl">
@@ -245,12 +242,12 @@ export default function App() {
             <Logo />
             <span className="text-[15px] font-medium tracking-tight max-sm:hidden">loft</span>
           </NavLink>
-          <nav className="relative flex items-center gap-1 rounded-full border border-line bg-ink-900 p-1 max-[24rem]:gap-0 max-[24rem]:p-0.5">
+          <nav className={cx("relative flex items-center gap-1 rounded-full border border-line bg-ink-900 p-1", six ? "max-[27rem]:gap-0 max-[27rem]:p-0.5" : "max-[24rem]:gap-0 max-[24rem]:p-0.5")}>
             {/* Off any tab's route (the Home), the pill fades out. */}
-            <ElasticPill className="inset-y-1 bg-white/[0.08] max-[24rem]:inset-y-0.5" />
+            <ElasticPill className={cx("inset-y-1 bg-white/[0.08]", six ? "max-[27rem]:inset-y-0.5" : "max-[24rem]:inset-y-0.5")} />
             <Tip left name="Projects" keys={goKeys("/projects")}>
               <NavLink to="/projects" className={tab} data-tab aria-label="Projects">
-                <FolderGit2 className="size-3.5" /> <span className="max-md:hidden">Projects</span>
+                <FolderGit2 className="size-3.5" /> <span className={label}>Projects</span>
               </NavLink>
             </Tip>
             <Tip left name="Agents" keys={goKeys("/agents")}>
@@ -260,23 +257,30 @@ export default function App() {
                   <Bot className="size-3.5" />
                   <UnreadDot />
                 </span>{" "}
-                <span className="max-md:hidden">Agents</span>
+                <span className={label}>Agents</span>
               </NavLink>
             </Tip>
             <Tip left name="Issues" keys={goKeys("/issues")}>
               <NavLink to={issuesLink(location.pathname)} className={tab} data-tab aria-label="Issues">
-                <ListTodo className="size-3.5" /> <span className="max-md:hidden">Issues</span>
+                <ListTodo className="size-3.5" /> <span className={label}>Issues</span>
               </NavLink>
             </Tip>
             <Tip left name="Saved">
               <NavLink to="/saved" className={tab} data-tab aria-label="Saved">
-                <Bookmark className="size-3.5" /> <span className="max-md:hidden">Saved</span>
+                <Bookmark className="size-3.5" /> <span className={label}>Saved</span>
               </NavLink>
             </Tip>
+            {showLiveView && (
+              <Tip left name="Live view">
+                <NavLink to="/live" className={tab} data-tab aria-label="Live view">
+                  <Waypoints className="size-3.5" /> <span className={label}>Live view</span>
+                </NavLink>
+              </Tip>
+            )}
             {showSimulator && (
               <Tip left name="Simulator" keys={goKeys("/simulator")}>
                 <NavLink to="/simulator" className={tab} data-tab aria-label="Simulator">
-                  <Smartphone className="size-3.5" /> <span className="max-md:hidden">Simulator</span>
+                  <Smartphone className="size-3.5" /> <span className={label}>Simulator</span>
                 </NavLink>
               </Tip>
             )}
@@ -333,6 +337,8 @@ export default function App() {
           <Route path="/saved" element={<SavedPage />} />
           <Route path="/saved/:id" element={<SavedPage />} />
           <Route path="/simulator" element={<SimulatorRoute />} />
+          {/* Offered only while Settings → Navigation's "Show Live view" is on; otherwise it goes Home. */}
+          {showLiveView !== null && <Route path="/live" element={showLiveView ? <LiveViewPage /> : <Navigate to="/" replace />} />}
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/settings/clean" element={<CleanPage />} />
         </Routes>

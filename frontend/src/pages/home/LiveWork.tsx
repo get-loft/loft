@@ -1,14 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import { Link } from "react-router";
 import { Activity } from "lucide-react";
 import { api, type Agent } from "../../lib/api";
-import { useLiveConnection, useServerEvents, type ServerEvent } from "../../lib/events";
 import { cx } from "../../lib/format";
 import { relTimeShort } from "../../lib/time";
 import { useAgents } from "../../hooks/lists";
+import { useNavSetting } from "../../hooks/useNavSetting";
+import { useLiveWork } from "../../hooks/useLiveWork";
 import { useNow } from "../../lib/useNow";
 import { useAction } from "../../lib/useAction";
-import { loadError } from "../../lib/forYou";
 import { barSegments, firstSentence, type Segment } from "../../lib/deliveryState";
 import { progress, stepText, swapped, type LiveDelivery, type LiveWork as Work } from "../../lib/liveWork";
 import { DeliveryButtons } from "../TaskActions";
@@ -21,48 +21,11 @@ const SEGMENT: Record<Segment, string> = { done: "bg-good", active: "bg-accent",
 
 /** Live work: each Delivery under way in every project (Stalled first, then Waiting for CI and Paused, then running),
  *  who is on which ticket and since when; below, the agents running outside a Delivery and the idle ones, folded.
- *  Read again (debounced) on a Delivery event, when an agent starts or ends a run, and on each (re)connect. */
+ *  Kept live by `useLiveWork`. */
 export function LiveWork({ className, style }: { className?: string; style?: CSSProperties }) {
-  const live = useLiveConnection();
+  const showLiveView = useNavSetting("show_live_view");
   const agents = useAgents().items;
-  const [work, setWork] = useState<Work | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const load = useCallback(() => {
-    api
-      .liveWork()
-      .then((w) => {
-        setWork(w);
-        setErr(null);
-      })
-      .catch((e) => setErr(loadError(e)));
-  }, []);
-  const later = useCallback(() => {
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(load, 400);
-  }, [load]);
-  useEffect(() => {
-    if (live) load();
-  }, [live, load]);
-  useEffect(() => () => {
-    if (timer.current) clearTimeout(timer.current);
-  }, []);
-  useServerEvents(
-    useCallback(
-      (e: ServerEvent) => {
-        if (e.type === "delivery" || e.type === "resync") later();
-      },
-      [later],
-    ),
-  );
-  // An agent starting or ending a run moves it in or out of a Delivery's steps: not every status line.
-  const runningKey = (agents ?? []).filter((a) => a.running).map((a) => a.id).sort().join(",");
-  const seen = useRef<string | null>(null);
-  useEffect(() => {
-    if (seen.current !== null && seen.current !== runningKey) later();
-    seen.current = runningKey;
-  }, [runningKey, later]);
-
+  const { work, err, load } = useLiveWork(agents);
   const agentById = useMemo(() => new Map((agents ?? []).map((a) => [a.id, a])), [agents]);
   const now = useNow(30_000);
   const count = work?.deliveries.length ?? 0;
@@ -70,11 +33,14 @@ export function LiveWork({ className, style }: { className?: string; style?: CSS
     <section className={cx("panel animate-rise overflow-hidden", className)} style={style} aria-label="Live work">
       <div className="flex items-center justify-between gap-3 border-b border-line px-5 py-3.5">
         <h2 className="text-[16px] font-medium tracking-[-0.01em]">Live work</h2>
-        {work && count > 0 && (
-          <span className="font-mono text-[11px] text-fg-3 tabular-nums">
-            {count} {count === 1 ? "Delivery" : "Deliveries"}
-          </span>
-        )}
+        <span className="flex items-center gap-2">
+          {work && count > 0 && (
+            <span className="font-mono text-[11px] text-fg-3 tabular-nums">
+              {count} {count === 1 ? "Delivery" : "Deliveries"}
+            </span>
+          )}
+          {showLiveView && <Link to="/live" className="btn-ghost -my-1.5 text-[12.5px]">Open live view</Link>}
+        </span>
       </div>
       {!work && !err && (
         <div className="space-y-3 p-5" aria-busy="true" aria-label="Loading Live work">
