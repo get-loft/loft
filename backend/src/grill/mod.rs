@@ -668,8 +668,20 @@ fn save(state: &AppState, s: &mut Session) -> Result<(), String> {
     state.emit(Event::Grill { session: view(s) });
     if s.is_ui() && was_open != (s.status != "ended") {
         delivery_changed(state, s);
+        if s.status == "ended" {
+            design_settled(state, s);
+        }
     }
     Ok(())
+}
+
+/// UI grill `s` ended: its spec's running Delivery starts the UI tickets that waited for the design (the LoftFlow's
+/// Design step), once `attach_design` gave it one.
+fn design_settled(state: &AppState, s: &Session) {
+    let Some(d) = s.spec.as_ref().and_then(|sp| sp.delivery(state)).filter(|d| d.state == "running") else { return };
+    let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+    let state = state.clone();
+    rt.spawn(async move { crate::delivery::design_settled(&state, &d.repo, d.spec).await });
 }
 
 /// Tells the clients showing the Delivery of UI grill `s`'s spec that it changed.
@@ -1171,7 +1183,7 @@ async fn ui_issue(state: &AppState, repo: &str, n: i64) -> Result<(GrillSpec, &'
     let closed = |what: &str| bad(format!("{what} is closed, so there is nothing left to design. For a new UI change, start one on a free topic: /grill-ui <what to change>."));
     if let Some(d) = state.db.get_delivery(repo, n)? {
         let what = if d.standalone { format!("Ticket #{n}") } else { format!("Spec #{n}") };
-        if d.state != "planned" {
+        if d.state != "planned" && !crate::delivery::designable(state, &d, None) {
             return Err(started(what));
         }
         let i = read(n).await?;
@@ -1201,7 +1213,7 @@ async fn ui_issue(state: &AppState, repo: &str, n: i64) -> Result<(GrillSpec, &'
         return Err(closed(&what));
     }
     // Its spec's Delivery started: the spec branch is being built, and the ticket may be handed out at any moment.
-    if d.state != "planned" || ticket_state != ("open".to_string(), true) {
+    if (d.state != "planned" && !crate::delivery::designable(state, &d, Some(n))) || ticket_state != ("open".to_string(), true) {
         return Err(started(format!("{what}, of spec #{},", d.spec)));
     }
     let i = read(n).await?;

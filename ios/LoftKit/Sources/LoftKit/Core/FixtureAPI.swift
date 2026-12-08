@@ -345,6 +345,22 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             // The Orchestrator's last word is a question: suggested replies show under it.
             msgs["orch"]?.append(m(20, "orch", "assistant", "text", "Tests are green on the settings PR. Should I merge it now or wait for QA?", 1))
         }
+        if args.contains("-fixture-agent-lists") {
+            // The Orchestrator lists two long options, then asks which (#1014): they're its suggested replies.
+            msgs["orch"]?.append(m(90, "orch", "assistant", "text", """
+                You can either:
+                - allow serving the admin app against a mocked API, so I take the screenshots myself; or
+                - take the two screenshots yourself: the gift card list and its edit dialog.
+
+                Which do you prefer?
+                """, 1))
+        }
+        if args.contains("-fixture-agent-lists-many") {
+            // Six long options (#1017): the stacked suggestions stop at about 40% of the screen and scroll.
+            msgs["orch"]?.append(m(91, "orch", "assistant", "text", (1...6).map {
+                "- option \($0): serve the admin app against a mocked API and take the screenshots of the gift card list"
+            }.joined(separator: "\n") + "\n\nWhich do you prefer?", 1))
+        }
         if args.contains("-fixture-issue-links") {
             // Loft issue links (#798): a spec waiting for its Delivery (with `-fixture-specs`), a ticket, and one that doesn't exist.
             msgs["orch"]?.append(m(22, "orch", "assistant", "text",

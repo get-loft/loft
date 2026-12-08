@@ -50,3 +50,14 @@ export function stopPageOverscroll(doc: { documentElement: Styled; body: Styled 
   for (const e of els) e.style.overscrollBehaviorY = "none";
   return () => els.forEach((e, i) => (e.style.overscrollBehaviorY = before[i]));
 }
+
+/**
+ * The answer field to go to from `from` (the field just left), a `step` of 1 (next) or -1 (previous) in `fields` (the
+ * round's answers, then its Round note). From somewhere else, the first or the last field; past either end, `from`
+ * itself, so focus stays put. Null with no fields.
+ */
+export function hopTo<T>(fields: T[], from: T | null, step: 1 | -1): T | null {
+  const at = from == null ? -1 : fields.indexOf(from);
+  if (at < 0) return (step > 0 ? fields[0] : fields.at(-1)) ?? null;
+  return fields[at + step] ?? fields[at];
+}

@@ -31,4 +31,33 @@ final class ChatRepliesTests: XCTestCase {
         XCTAssertEqual(ChatReplies.shown(["Yes", "No"], for: "Should I retry the failed run?"), ["Yes", "No"])
         XCTAssertEqual(ChatReplies.shown(["Sim", "Não", "Depois"], for: "Faço o merge agora ou espero?"), [])
     }
+
+    /// Dineout Lead's chat, 2026-12-08 (#1014): an open "which" question after a list picks from it.
+    func testAnOpenQuestionAfterAListOffersItsOptions() {
+        let twoWays = "You can either:\n- allow serving the admin app against a mocked API …; or\n- take the two screenshots yourself: …\n\nWhich do you prefer?"
+        XCTAssertEqual(ChatReplies.listedReplies(twoWays), ["allow serving the admin app against a mocked API …", "take the two screenshots yourself: …"])
+        XCTAssertEqual(ChatReplies.listedReplies("1. **Merge now**\n2. Wait for `QA`\n\nMerge now or wait for QA?"), ["Merge now", "Wait for QA"])
+        XCTAssertEqual(ChatReplies.listedReplies("Tickets:\n\n- #1 API\n- #2 Web\n\nPublish these 2 tickets?"), [], "yes/no is about the whole list")
+        XCTAssertEqual(ChatReplies.listedReplies("Which do you prefer?"), [], "no list")
+        let many = (0..<7).map { "- Option \($0)" }.joined(separator: "\n")
+        XCTAssertEqual(ChatReplies.listedReplies(many + "\n\nWhich do you prefer?"), [], "too many for buttons")
+        XCTAssertEqual(ChatReplies.listedReplies("- A\n- B\n\nThat's all.\n\nWhich one?"), [], "a paragraph between the list and the question")
+    }
+
+    /// A list that isn't the options (a status, the files changed) isn't offered for an open question.
+    func testAnOpenQuestionThatDoesNotPickGetsNoListedReplies() {
+        XCTAssertEqual(ChatReplies.listedReplies("Status:\n- Tests pass\n- CI green\n- Docs updated\n\nWhat do you think?"), [])
+        XCTAssertEqual(ChatReplies.listedReplies("I changed:\n- store.rs\n- db.rs\n\nHow should I proceed?"), [])
+        XCTAssertEqual(ChatReplies.listedReplies("- Rebase\n- Merge\n\nQual preferes?"), ["Rebase", "Merge"])
+        XCTAssertEqual(ChatReplies.listedReplies("- Rebase\n \t- squashed\n- Merge\n\nWhich one?"), ["Rebase", "Merge"], "two whitespace characters of any kind nest an item, as on the web")
+        XCTAssertEqual(ChatReplies.listedReplies("- Rebase on main\n\t- squashed into one commit\n- Merge main in\n\nWhich one?"), ["Rebase on main", "Merge main in"], "a tab nests an item")
+        XCTAssertTrue(ChatReplies.picksOne("Do you prefer the first?"))
+        XCTAssertFalse(ChatReplies.picksOne("Which is fine. What now?"))
+    }
+
+    /// A long option stacks the replies one per row instead of cutting it off in a sideways chip (#1017).
+    func testALongReplyStacksTheSuggestions() {
+        XCTAssertFalse(SuggestedReplies.stacks(["Merge now", "Wait for QA"]))
+        XCTAssertTrue(SuggestedReplies.stacks(["Merge now", "take the two screenshots yourself: the gift card list"]))
+    }
 }
