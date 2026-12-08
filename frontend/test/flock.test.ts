@@ -6,6 +6,7 @@ import {
   BOUNCE,
   FLOCK_MAX,
   INSET,
+  flockAgent,
   flockCast,
   flockSize,
   flockSpots,
@@ -162,6 +163,8 @@ test("tooltips name the ticket an agent is on in a running Delivery", () => {
   assert.equal(flockTip("Dev", true, "#604 Filter chips"), "Dev · on #604 Filter chips");
   assert.equal(flockTip("Scout", true, null), "Scout · working");
   assert.equal(flockTip("QA", false, null), "QA · idle");
+  // The red Stalled dot has its word.
+  assert.equal(flockTip("Dev", true, "#604 Filter chips", true), "Dev · Stalled · on #604 Filter chips");
 });
 
 test("an agent on a Stalled Delivery is marked", () => {
@@ -170,6 +173,18 @@ test("an agent on a Stalled Delivery is marked", () => {
   assert.equal(onStalled("lead", ds), true);
   assert.equal(onStalled("qa", ds), false);
   assert.equal(onStalled("dev", [{ ...ds[0], state: "running" }]), false);
+});
+
+test("Home's sticker for an agent on a Stalled Delivery has the red dot and says Stalled", () => {
+  const dev = { id: "dev", name: "Dev", running: true, avatar: { svg: "<svg/>" } } as Parameters<typeof flockAgent>[0];
+  const stalled = [{ state: "stalled", agent_id: "lead", tickets: [ticket(604, "open", "dev")] }];
+  assert.deepEqual(flockAgent(dev, stalled), { id: "dev", svg: "<svg/>", lead: false, working: true, dot: "bad", tip: "Dev · Stalled · on #604 T604" });
+  // Running: the accent dot, no Stalled.
+  const running = [{ ...stalled[0], state: "running" }];
+  assert.deepEqual([flockAgent(dev, running).dot, flockAgent(dev, running).tip], ["accent", "Dev · on #604 T604"]);
+  // Idle on a Stalled Delivery: no dot, no Stalled.
+  assert.deepEqual([flockAgent({ ...dev, running: false }, stalled).dot, flockAgent({ ...dev, running: false }, stalled).tip], [null, "Dev · on #604 T604"]);
+  assert.equal(flockAgent({ ...dev, role: "lead" }, []).lead, true);
 });
 
 /** Runs a bounce for `seconds` at 60 frames a second in a box `height` pixels tall; returns its largest |y| on the way. */

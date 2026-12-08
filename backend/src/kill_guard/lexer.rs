@@ -220,6 +220,9 @@ pub(super) struct Cmd {
     pub(super) scope: Vec<usize>,
     /// `NAME()` follows it: it is a function's name.
     pub(super) defines: bool,
+    /// It may not run, or runs in the background: it comes after `&&` or `||`, before `&`, or in an `if`, a loop, a
+    /// `case` or a function's body. A `cd` there may leave the shell where it was.
+    pub(super) maybe: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -240,6 +243,13 @@ pub(super) struct Frame {
     pub(super) pattern: Option<bool>,
     /// `end` closes it (zsh `foreach`).
     pub(super) foreach: bool,
+    /// Its commands may not run: an `if`, a loop, a `case`, or a `{` group that may not (after `&&`, a function's body).
+    pub(super) maybe: bool,
+    /// A `{` group: the command it begins, the first of those in it.
+    pub(super) group: Option<usize>,
+    /// The first command of the list being lexed in it, since its last `;`, newline or `&`: a `&` runs the whole list in
+    /// the background (bash; zsh only its last pipeline).
+    pub(super) list: usize,
 }
 
 #[derive(Default)]
@@ -291,11 +301,14 @@ pub(super) struct Level {
     pub(super) case_pending: bool,
     /// The command the last `(` ended: `()` right after it makes it a function's name.
     pub(super) paren_cmd: Option<usize>,
+    /// A `&&` or `||`, or a function's `()`, came before the next command: it may not run.
+    pub(super) chained: bool,
 }
 
 impl Level {
-    pub(super) fn new() -> Self {
-        Level { cur: None, word: String::new(), in_word: false, live: false, redirect: None, frames: vec![Frame::default()], heredocs: vec![], quoted: false, closed: false, paren_cmd: None, case_pending: false }
+    /// `list`: the next command's index, where its first list starts.
+    pub(super) fn new(list: usize) -> Self {
+        Level { cur: None, word: String::new(), in_word: false, live: false, redirect: None, frames: vec![Frame { list, ..Default::default() }], heredocs: vec![], quoted: false, closed: false, paren_cmd: None, case_pending: false, chained: false }
     }
 
     pub(super) fn frame(&mut self) -> &mut Frame {
@@ -305,7 +318,7 @@ impl Level {
     /// The command being lexed, started if need be.
     pub(super) fn cmd(&mut self, p: &mut Parse) -> usize {
         *self.cur.get_or_insert_with(|| {
-            p.cmds.push(Cmd { scope: p.scope.clone(), ..Default::default() });
+            p.cmds.push(Cmd { scope: p.scope.clone(), maybe: self.chained, ..Default::default() });
             p.cmds.len() - 1
         })
     }
@@ -346,9 +359,15 @@ impl Level {
         let first = keyword && command_position(&p.cmds[id].words, &p.cmds[id].quoted);
         if first {
             match word.as_str() {
-                // The command the `{` begins (`{ cd x; }`) is in the group.
-                "{" | "while" | "until" | "if" | "for" | "select" | "repeat" => self.frames.push(Frame::default()),
-                "foreach" => self.frames.push(Frame { foreach: true, ..Default::default() }),
+                // The command the `{` begins (`{ cd x; }`) is in the group. A group after `&&` or `||`, or a function's
+                // body (`function f { cd x; }`), may not run.
+                "{" => {
+                    let cmd = &mut p.cmds[id];
+                    cmd.maybe |= cmd.words.iter().zip(&cmd.quoted).any(|(w, q)| w == "function" && !q);
+                    self.frames.push(Frame { maybe: cmd.maybe, group: Some(id), list: id, ..Default::default() });
+                }
+                "while" | "until" | "if" | "for" | "select" | "repeat" => self.frames.push(Frame { maybe: true, list: id, ..Default::default() }),
+                "foreach" => self.frames.push(Frame { foreach: true, maybe: true, list: id, ..Default::default() }),
                 "case" => self.case_pending = true,
                 "}" | "done" | "fi" | "esac" if self.frames.len() > 1 => self.pop(),
                 "end" if self.frames.len() > 1 && self.frame().foreach => self.pop(),
@@ -373,7 +392,7 @@ impl Level {
         if opens_case {
             self.case_pending = false;
             self.end(p);
-            self.frames.push(Frame { pattern: Some(true), ..Default::default() });
+            self.frames.push(Frame { pattern: Some(true), maybe: true, list: p.cmds.len(), ..Default::default() });
         }
     }
 
@@ -386,6 +405,7 @@ impl Level {
     pub(super) fn end(&mut self, p: &mut Parse) {
         self.end_word(p);
         if let Some(id) = self.cur.take() {
+            p.cmds[id].maybe |= self.frames.iter().any(|f| f.maybe);
             for f in &mut self.frames {
                 let pipe = *f.pipe.get_or_insert_with(|| {
                     p.pipes += 1;
@@ -398,6 +418,11 @@ impl Level {
 
     /// `;`, `&&`, `||`, `&` or a newline: the next command starts a new pipeline.
     pub(super) fn separate(&mut self, p: &mut Parse) {
+        self.end_word(p);
+        // A `&&` or `||` at the end of a line (or before a comment) still holds for the command on the next one.
+        if self.cur.is_some() {
+            self.chained = false;
+        }
         self.end(p);
         // `always` after a `;` is a command's name, not the keyword.
         self.closed = false;
@@ -418,7 +443,7 @@ impl Level {
 /// Lexes from `i` to the end, or past the `stop` (`)`, or NUL for the text of a backtick command, which `backtick_body` has cut out) that closes a substitution, adding the
 /// commands it finds to `p`. Returns the index it stopped at.
 pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -> usize {
-    let mut l = Level::new();
+    let mut l = Level::new(p.cmds.len());
     let scope = p.scope.len();
     if stop.is_some() {
         // Deeper would only run the stack out: nothing past here is read.
@@ -604,7 +629,7 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                 let named = if l.in_word { Some(l.cmd(p)) } else { l.cur };
                 l.end(p);
                 l.paren_cmd = named;
-                l.frames.push(Frame::default());
+                l.frames.push(Frame { list: p.cmds.len(), ..Default::default() });
                 p.open_scope();
             }
             ')' if stop == Some(')') && depth == 0 => break,
@@ -619,6 +644,8 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                     && let Some(id) = l.paren_cmd.take()
                 {
                     p.cmds[id].defines = true;
+                    // Its body runs only when the function is called.
+                    l.chained = true;
                 }
                 if l.frames.len() > 1 {
                     l.frames.pop();
@@ -629,6 +656,7 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
             }
             ';' => {
                 l.separate(p);
+                l.frame().list = p.cmds.len();
                 // `;;`, `;&`, `;;&` end a `case` branch: a pattern comes next.
                 if matches!(next, Some(';' | '&')) {
                     i += 1;
@@ -645,15 +673,28 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                 i = redirect(&mut l, c, i + 1, '>');
             }
             '&' => {
-                // `&&` goes on with the list, `&` ends it.
+                // `&&` goes on with the list, `&` ends it and runs the command before it in the background.
                 if next == Some('&') {
                     i += 1;
+                } else {
+                    // `{ cd x; }&`: the `}` closes the group first.
+                    l.end_word(p);
+                    // bash runs the whole list in the background (`cd x && make &`, `{ cd x; } &`), not only its last command.
+                    let from = l.frame().list;
+                    for c in &mut p.cmds[from..] {
+                        c.maybe = true;
+                    }
                 }
                 l.separate(p);
+                l.chained = next == Some('&');
+                if !l.chained {
+                    l.frame().list = p.cmds.len();
+                }
             }
             '|' if next == Some('|') => {
                 i += 1;
                 l.separate(p);
+                l.chained = true;
             }
             '|' => {
                 if next == Some('&') {
@@ -662,10 +703,21 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                 l.pipe(p);
             }
             '\n' => {
+                // `function f` + newline: the `{` on the next line is its body, which runs only when it is called.
+                l.end_word(p);
+                let body_next = l.cur.is_some_and(|id| {
+                    let c = &p.cmds[id];
+                    c.words.iter().zip(&c.quoted).any(|(w, q)| w == "function" && !q) && command_position(&c.words, &c.quoted)
+                });
                 // `case x` + newline + `in` goes on.
                 let case_pending = l.case_pending;
                 l.separate(p);
                 l.case_pending = case_pending;
+                // A `&&` or `||` at the end of the line goes on with the list on the next one.
+                if !l.chained {
+                    l.frame().list = p.cmds.len();
+                }
+                l.chained |= body_next;
                 i = read_heredocs(p, c, i, &mut l.heredocs);
             }
             '<' | '>' => {

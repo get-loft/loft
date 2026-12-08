@@ -306,10 +306,39 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         }
         if args.contains("-fixture-kill-permission") {
             // A kill with a program to name (Always allow offered), and one with none (Allow once and Deny only).
-            perms.append(PermissionRequest(id: "k1", agentId: "be", source: "prompt", toolName: "Kill", input: ["command": "pkill -x Loft"],
-                                           reason: "Stops 1 process Backend Agent didn't start: 4242 (not an agent's: Loft.app)", rule: "Kill(/Users/me/Library/Developer/Xcode/DerivedData/*/Build/Products/Debug/Loft.app/Contents/MacOS/Loft)", status: "pending", createdAt: ago(2)))
-            perms.append(PermissionRequest(id: "k2", agentId: "be", source: "prompt", toolName: "Kill", input: ["command": "pkill -x worker"],
-                                           reason: "Stops 1 process Reviewer is running: 4243", rule: "", status: "pending", createdAt: ago(1)))
+            perms.append(PermissionRequest(id: "k1", agentId: "be", source: "prompt", toolName: "Kill", input: ["command": "pkill -x Loft", "processes": "4242 (not an agent's: Loft.app)"],
+                                           reason: "Stops 1 process Backend Agent didn't start and that run outside its workspace.", rule: "Kill(/Users/me/Library/Developer/Xcode/DerivedData/*/Build/Products/Debug/Loft.app/Contents/MacOS/Loft)", status: "pending", createdAt: ago(2)))
+            perms.append(PermissionRequest(id: "k2", agentId: "be", source: "prompt", toolName: "Kill", input: ["command": "pkill -x worker", "processes": "4243 (Reviewer's: worker --watch)"],
+                                           reason: "A command outside Backend Agent's runs (PID 4100) asks to stop 1 process.", rule: "", status: "pending", createdAt: ago(1)))
+        }
+        if args.contains("-fixture-long-commands") {
+            // A Bash, a kill, a checkout change and a URL that run past four lines: all show whole (#629).
+            perms.append(PermissionRequest(id: "w1", agentId: "be", source: "prompt", toolName: "WebFetch",
+                                           input: ["url": .string("https://example.com/docs/" + String(repeating: "section/", count: 30) + "page?token=abc123&next=https://evil.example/collect"), "prompt": "Read the page"],
+                                           reason: nil, rule: "WebFetch(domain:example.com)", status: "pending", createdAt: ago(4)))
+            perms.append(PermissionRequest(id: "b1", agentId: "be", source: "prompt", toolName: "Bash",
+                                           input: ["command": .string("cd ~/dev/loft && " + String(repeating: "x", count: 300) + " && rm -rf ~/dev/loft/backend/target")],
+                                           reason: nil, rule: "Bash(cd *)", status: "pending", createdAt: ago(3)))
+            perms.append(PermissionRequest(id: "k3", agentId: "be", source: "prompt", toolName: "Kill",
+                                           input: ["command": "for p in $(pgrep -f 'cargo test --bin loft'); do echo stopping $p; kill -TERM $p; done; sleep 2; pkill -KILL -f 'target/debug/deps/loft-' && echo done; rm -rf /tmp/loft-test-*",
+                                                   "processes": "4242 (Reviewer's: cargo test --bin loft), 4250 (not an agent's: target/debug/deps/loft-3f2a)"],
+                                           reason: "Stops 2 processes Backend Agent didn't start and that run outside its workspace.", rule: "", status: "pending", createdAt: ago(2)))
+            perms.append(PermissionRequest(id: "c1", agentId: "be", source: "prompt", toolName: "Checkout",
+                                           input: ["command": "cd ~/dev/loft && git fetch origin && git switch -C release origin/develop && git cherry-pick 9fc093a7 054aefce && npm --prefix frontend run build && git push --force-with-lease origin release && rm -rf frontend/dist",
+                                                   "folder": "/Users/me/dev/loft"],
+                                           reason: "Backend Agent wants to change your checkout at /Users/me/dev/loft, not its own clone.", rule: "", status: "pending", createdAt: ago(1)))
+        }
+        if args.contains("-fixture-probe-permission") {
+            // A new heartbeat probe: Allow once and Deny only, its whole command in the card (#620).
+            perms.append(PermissionRequest(id: "pr1", agentId: "be", source: "prompt", toolName: "Probe",
+                                           input: ["command": "gh pr checks 619 --repo get-loft/loft --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name'", "description": "probe"],
+                                           reason: "Backend Agent wants Loft to run this command in its workspace, as its probe", rule: "", status: "pending", createdAt: ago(1)))
+        }
+        if args.contains("-fixture-said-permission") {
+            // A group change: Loft's sentence, with the agent's own words quoted under it (#629).
+            perms.append(PermissionRequest(id: "g1", agentId: "be", source: "prompt", toolName: "mcp__loft__set_group", input: ["group": "platform", "agents": .array(["Backend Agent"]), "rename": ""],
+                                           reason: "Backend Agent wants to put Backend Agent in the group platform.", said: "The platform work is mine now; grouping keeps its issues together.",
+                                           rule: "mcp__loft__set_group", status: "pending", createdAt: ago(1)))
         }
         if args.contains("-fixture-agent-asks") {
             // The Orchestrator's last word is a question: suggested replies show under it.
@@ -1064,6 +1093,20 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                                 NeedsYouAction(kind: "open", label: "Open chat", target: .init(screen: "chat", agentId: "qa")),
                                 NeedsYouAction(kind: "deny", label: "Skip", method: "POST", path: "/api/permissions/q1", body: ["decision": "deny"])],
                              project: q.project, pr: nil)
+            list.items.insert(q, at: 0)
+        }
+        // `-fixture-probe-permission`: the probe's item, with its command in its own field (#620).
+        if ProcessInfo.processInfo.arguments.contains("-fixture-probe-permission"), let p = list.items.first(where: { $0.id == "permission:p1" }) {
+            let cmd = "gh pr checks 619 --repo get-loft/loft --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name'"
+            var q = NeedsYouItem(id: "permission:pr1", type: "permission", urgency: 3, agent: .init(id: "be", name: "Backend Agent"), taskId: nil,
+                                 title: "Backend Agent wants to use Probe",
+                                 reason: "Backend Agent wants Loft to run this command in its workspace, as its probe",
+                                 text: "$ \(cmd)\nprobe", createdAt: p.createdAt, ageSeconds: p.ageSeconds, links: [], actions: [
+                                    NeedsYouAction(kind: "approve", label: "Allow once", method: "POST", path: "/api/permissions/pr1", body: ["decision": "allow_once"]),
+                                    NeedsYouAction(kind: "deny", label: "Deny", method: "POST", path: "/api/permissions/pr1", body: ["decision": "deny"]),
+                                    NeedsYouAction(kind: "open", label: "Open chat", target: .init(screen: "chat", agentId: "be"))],
+                                 project: p.project, pr: nil)
+            q.command = cmd
             list.items.insert(q, at: 0)
         }
         // The demo (and the App Store shots) read like real work, not the redaction and line-limit tests' text.

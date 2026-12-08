@@ -87,11 +87,12 @@ export type Agent = {
   queued_messages?: number[];
 };
 
-export type ProbeRun = { fingerprint: string; output: string; exit_code: number | null; checked_at: string; changed_at: string; error?: string | null };
-/** A probe the agent added (only it adds or removes them); the user can turn it off. */
-export type Probe = { id: string; name: string; command: string; why?: string; enabled: boolean; created_at?: string; last?: ProbeRun | null };
+export type ProbeRun = { fingerprint: string; output: string; exit_code: number | null; checked_at: string; changed_at: string | null; error?: string | null };
+/** A probe the agent added (only it adds or removes them); the user can turn it off. `approved`: the user allowed its
+ * command; `refused`: why Loft turned it off when it asked ("denied", "no answer"). */
+export type Probe = { id: string; name: string; command: string; why?: string; enabled: boolean; approved?: boolean; refused?: string | null; created_at?: string; last?: ProbeRun | null };
 export type Heartbeat = { probes: Probe[] };
-export type AgentWake = { id: string; at: string; reason: string; created_at: string; enabled?: boolean; watch?: string | null; watch_output?: string | null; watch_checked_at?: string | null };
+export type AgentWake = { id: string; at: string; reason: string; created_at: string; enabled?: boolean; watch?: string | null; approved?: boolean; refused?: string | null; watch_output?: string | null; watch_checked_at?: string | null };
 /** One line of the heartbeat log. `skipped` cost no model call. */
 export type Beat = { id: number; at: string; outcome: "skipped" | "woke" | "ack" | "acted" | "error" | string; reason: string; detail: string };
 
@@ -439,7 +440,10 @@ export type PermissionRequest = {
   source: "prompt" | "request" | "questions";
   tool_name: string;
   input: Record<string, any>;
+  /** Loft's sentence (for `request`, the agent's own words). */
   reason: string;
+  /** The agent's own words under Loft's sentence (set_group, create_agent, set_schedule); empty when none. */
+  said?: string;
   rule: string;
   status: "pending" | "allowed_once" | "allowed_always" | "denied" | "expired";
   created_at: string;
@@ -653,7 +657,7 @@ export type UpdateStatus = {
   /** A voice rebuild: when its build, then its restart, began. */
   since?: string | null;
   /** For "restart": the sweep or clean the restart waits for, with its build on disk, and since when. */
-  before_restart?: { what: "sweeping" | "sweep" | "clean"; since: string } | null;
+  before_restart?: { what: "sweeping" | "sweep" | "clean" | "runs"; since: string } | null;
 };
 
 export type Settings = {

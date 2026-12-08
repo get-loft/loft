@@ -876,7 +876,7 @@ pub struct MemoryQuery {
 fn memory_json(state: &AppState, agent_id: &str, m: &crate::db::Memory) -> Value {
     let mut v = json!(m);
     v["own"] = json!(m.agent_id == agent_id);
-    if m.source == "agent_run" || (m.source == "user" && !m.source_ref.is_empty()) {
+    if m.source == "agent_run" {
         v["source_msg"] = json!(state.db.run_first_message(&m.agent_id, &m.source_ref).ok().flatten());
     }
     if m.agent_id != agent_id {
@@ -892,17 +892,11 @@ pub async fn list_memories(State(state): State<AppState>, Path(id): Path<String>
     let ms: Vec<crate::db::Memory> = if q.q.trim().is_empty() {
         db.list_visible(&id, &team)?.into_iter().filter(|m| kind.is_none_or(|k| m.kind == k)).collect()
     } else {
-        let text = q.q.trim().to_string();
-        let (db2, team2, id2) = (db.clone(), team.clone(), id.clone());
-        let kind2 = kind.map(String::from);
-        tokio::task::spawn_blocking(move || {
-            crate::memory::search(&db2, &id2, &team2, &crate::memory::Query { text: &text, kind: kind2.as_deref(), limit: 50, ..Default::default() })
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!(e))??
-        .into_iter()
-        .map(|h| h.m)
-        .collect()
+        crate::memory::search(&db, &id, &team, &crate::memory::Query { text: q.q.trim(), kind, limit: 50, ..Default::default() })
+            .await?
+            .into_iter()
+            .map(|h| h.m)
+            .collect()
     };
     Ok(Json(json!(ms.iter().map(|m| memory_json(&state, &id, m)).collect::<Vec<_>>())))
 }
@@ -1684,6 +1678,32 @@ pub(crate) mod tests {
     async fn patch(st: &crate::state::AppState, id: &str, p: serde_json::Value) -> Result<serde_json::Value, super::ApiError> {
         use axum::extract::{Path, State};
         super::update_agent(State(st.clone()), Path(id.into()), axum::Json(p)).await.map(|j| j.0)
+    }
+
+    #[tokio::test]
+    async fn the_last_agent_leaving_its_group_takes_the_teams_memories_with_the_team() {
+        let st = crate::tasks::tests::state();
+        let (mut a, mut b) = (crate::tasks::tests::agent(&st, "A"), crate::tasks::tests::agent(&st, "B"));
+        for x in [&mut a, &mut b] {
+            x.group = "Loftroom".into();
+            st.db.save_agent(x).unwrap();
+        }
+        let note = |who: &str, title: &str| crate::db::Memory { agent_id: who.into(), title: title.into(), content: title.into(), scope: "team".into(), team: "Loftroom".into(), ..Default::default() };
+        st.db.add_memory_with(&note(&a.id, "A's note")).unwrap();
+        st.db.add_memory_with(&note(&b.id, "B's note")).unwrap();
+        // A leaves from its settings: its team memory stays the team's, B still sees both.
+        patch(&st, &a.id, serde_json::json!({ "group": "" })).await.unwrap();
+        let titles = |agent: &str, team: &str| {
+            let mut t: Vec<String> = st.db.list_visible(agent, team).unwrap().into_iter().map(|m| m.title).collect();
+            t.sort();
+            t
+        };
+        assert_eq!(titles(&b.id, "Loftroom"), ["A's note", "B's note"]);
+        assert_eq!(titles(&a.id, ""), Vec::<String>::new());
+        // B, the last, leaves too: nothing is left under Loftroom for a later group of that name.
+        patch(&st, &b.id, serde_json::json!({ "group": "" })).await.unwrap();
+        let c = crate::tasks::tests::agent(&st, "C");
+        assert_eq!(titles(&c.id, "Loftroom"), Vec::<String>::new());
     }
 
     #[tokio::test]

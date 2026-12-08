@@ -638,29 +638,180 @@ fn cd_dash_pushd_and_popd_follow_the_folder() {
 
 #[test]
 fn a_cd_to_a_folder_named_by_a_variable_asks() {
-    // Where it can't tell, it asks about the checkout around where the command was last known to be (on Windows,
-    // that checkout gets a drive letter).
-    let user = Some(PathBuf::from(USER));
+    // Where it can't tell, it asks about the checkout around where the command was last known to be, and the literal
+    // start of the folder (on Windows, those get a drive letter).
     for (cmd, cwd) in [("cd $X && git commit -m x", USER), ("cd /nowhere/dev/loft && cd \"$X\" && git commit -m x", CLONE), ("cd /nowhere/dev/loft; cd ../$X; pnpm install", CLONE)] {
-        assert!(asks(cmd, cwd).is_some(), "should ask: {cmd} (in {cwd})");
+        let all = asks_all(cmd, cwd);
+        assert!(!all.is_empty(), "should ask: {cmd} (in {cwd})");
         #[cfg(unix)]
-        assert_eq!(asks(cmd, cwd), user, "should ask: {cmd} (in {cwd})");
+        assert!(all.contains(&PathBuf::from(USER)), "should ask: {cmd} (in {cwd}): {all:?}");
     }
-    // From the agent's own clone, that is the clone: it runs.
-    for cmd in [
-        "D=/nowhere/dev/loft; cd $D && git reset --hard",
-        "cd \"$(git rev-parse --show-toplevel)\" && git reset --hard",
-        "cd `pwd` && git reset --hard",
-        "pushd $X && git reset --hard",
-        "cd ${D}/sub && git reset --hard",
-        "cd -P $D && git reset --hard",
-        "popd $X; git reset --hard",
+    // From the agent's own clone too: a folder with no literal start may be any checkout, so a change there asks as
+    // too complex to check, naming the `cd`. The folder is the hook's, as Windows reads it (with a drive letter).
+    let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
+    let clone = outermost_checkout(Path::new(&*crate::sys::from_bash_path(CLONE).unwrap()));
+    for (cmd, cd) in [
+        ("cd $VAR && git pull", "cd $VAR"),
+        ("D=/nowhere/dev/loft; cd $D && git reset --hard", "cd $D"),
+        ("cd \"$(git rev-parse --show-toplevel)\" && git reset --hard", "cd $(…)"),
+        ("cd `pwd` && git reset --hard", "cd $(…)"),
+        ("pushd $X && git reset --hard", "pushd $X"),
+        ("cd ${D}/sub && git reset --hard", "cd ${D}/sub"),
+        ("cd -P $D && git reset --hard", "cd -P $D"),
+        ("D=/nowhere/dev/loft; chdir $D && pnpm install", "chdir $D"),
+        ("cd $X; cd ~+; pnpm install", "cd $X"),
+        // A later `cd` to an absolute path that may not run, or a `cd -` back, leaves it unknown.
+        ("cd $X; false && cd /nowhere/dev/loft/agent-local-storage/abc/loft; git reset --hard", "cd $X"),
+        ("cd $X; cd /nowhere/dev/loft/agent-local-storage/abc/loft; cd -; git reset --hard", "cd $X"),
+        // Only a `cd` that surely runs in this shell clears: not in a function's body, a group after `&&`, text `eval`
+        // runs after `&&`, or a pipeline.
+        ("cd $X; f() { cd /nowhere/dev/loft/agent-local-storage/abc/loft; }; git reset --hard", "cd $X"),
+        ("cd $X; function f { cd /nowhere/dev/loft/agent-local-storage/abc/loft; }; git reset --hard", "cd $X"),
+        ("cd $X; [ -d x ] && { echo ok; cd /nowhere/dev/loft/agent-local-storage/abc/loft; }; git reset --hard", "cd $X"),
+        ("cd $X; false && eval 'cd /nowhere/dev/loft/agent-local-storage/abc/loft'; git reset --hard", "cd $X"),
+        ("cd $X; cd /nowhere/dev/loft/agent-local-storage/abc/loft | cat; git reset --hard", "cd $X"),
+        // A function's `{` on the next line, and a group in the background (Security's round 3, N1).
+        ("cd $X; function f\n{\n  cd /nowhere/dev/loft/agent-local-storage/abc/loft\n}\ngit reset --hard", "cd $X"),
+        ("cd $X; function f\n{ cd /nowhere/dev/loft/agent-local-storage/abc/loft; }; git reset --hard", "cd $X"),
+        ("cd $X; { cd /nowhere/dev/loft/agent-local-storage/abc/loft; } & git reset --hard", "cd $X"),
+        ("cd $X; { cd /nowhere/dev/loft/agent-local-storage/abc/loft; } &\ngit reset --hard", "cd $X"),
+        ("cd $X; { echo a; cd /nowhere/dev/loft/agent-local-storage/abc/loft; } & wait; git reset --hard", "cd $X"),
     ] {
-        assert!(asks_all(cmd, CLONE).is_empty(), "should run: {cmd}");
+        assert_eq!(outside_changes(&input(cmd), &[storage()]), vec![Change { folder: clone.clone(), command: format!("{TOO_COMPLEX}: {cd}") }], "should ask: {cmd}");
     }
-    for cmd in ["cd -; git pull", "cd /nowhere/dev/loft/agent-local-storage/abc/loft && git pull", "cd loft && git pull"] {
+    // A move that may not run, between the absolute `cd` and `cd -`, keeps the way back (Security's R1).
+    for cmd in [
+        "cd $X; cd /nowhere/dev/loft/agent-local-storage/abc/loft; [ -d build ] && cd build; cd -; git reset --hard",
+        "cd $X; cd /nowhere/dev/loft/agent-local-storage/abc/loft; true || cd /tmp; cd -; git reset --hard",
+        "cd $X; cd /nowhere/dev/loft/agent-local-storage/abc/loft; if [ -d b ]; then cd b; fi; cd -; git reset --hard",
+    ] {
+        assert!(outside_changes(&input(cmd), &[storage()]).contains(&Change { folder: clone.clone(), command: format!("{TOO_COMPLEX}: cd $X") }), "should ask: {cmd}");
+    }
+    for cmd in [
+        "cd $X && git status",
+        "popd $X; git reset --hard",
+        "cd -; git pull",
+        "cd /nowhere/dev/loft/agent-local-storage/abc/loft && git pull",
+        "cd loft && git pull",
+        // A later `cd` to an absolute path puts the shell there, wherever it was.
+        "cd $X; cd /nowhere/dev/loft/agent-local-storage/abc/loft; git reset --hard",
+    ] {
         assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
     }
+}
+
+/// A move that may not run leaves `old` where it was: a `cd -` after it may go back to where the shell was before the
+/// last sure move, and a change there asks (Security's round 3, R5). A sure move after it drops that.
+#[cfg(unix)]
+#[test]
+fn a_cd_back_after_a_move_that_may_not_run_may_land_before_the_last_sure_one() {
+    let (c, g, user) = (CLONE, "git reset --hard", PathBuf::from(USER));
+    for cmd in [
+        format!("cd {c}; [ -d b ] && cd b; cd -; {g}"),
+        format!("cd {c}; if [ -d b ]; then cd b; fi; cd -; {g}"),
+        format!("cd {c}; true || cd /tmp; cd -; {g}"),
+        format!("cd {c}; [ -d b ] && pushd b; cd -; {g}"),
+        format!("cd {c} && {{ [ -d b ] && cd b; make; cd -; }}; {g}"),
+        format!("cd {c}; cd b | cat; cd -; {g}"),
+        format!("cd {c}; f() {{ cd b; }}; cd -; {g}"),
+        format!("cd {c}; [ -d b ] && cd b; cd \"$OLDPWD\"; {g}"),
+        format!("cd {c}; [ -d b ] && cd b; cd -; cd -; {g}"),
+    ] {
+        assert!(asks_all(&cmd, USER).contains(&user), "should ask about the checkout: {cmd}");
+    }
+    for cmd in [format!("cd /nowhere/dev/loft; git status; cd {c}; [ -d b ] && cd b; cd -; {g}"), format!("cd /nowhere/dev/loft; cd {c}; if [ -d b ]; then cd b; fi; cd -; {g}"), format!("pushd /nowhere/dev/loft; cd {c}; [ -d b ] && cd b; cd -; {g}")] {
+        assert!(asks_all(&cmd, CLONE).contains(&user), "should ask about the checkout: {cmd}");
+    }
+    for (cmd, cwd) in [
+        (format!("cd {c}; cd b; cd -; {g}"), USER),
+        (format!("cd {c}; [ -d b ] && cd b; {g}"), USER),
+        (format!("cd {c}; [ -d b ] && cd b; cd {c}; cd -; {g}"), USER),
+        (format!("cd /nowhere/dev/loft; cd {c}; cd b; cd -; {g}"), CLONE),
+    ] {
+        assert_eq!(asks_all(&cmd, cwd), Vec::<PathBuf>::new(), "should run: {cmd}");
+    }
+}
+
+/// A glob or braces in a `cd`'s folder: the shell lands somewhere in the folder its literal part names, which asks.
+#[cfg(unix)]
+#[test]
+fn a_cd_to_a_glob_or_braces_asks_about_its_literal_folder() {
+    let dev = Some(PathBuf::from("/nowhere/dev"));
+    for cmd in ["cd /nowhere/dev/lo*/ && git reset --hard", "cd /nowhere/dev/{loft,x} && git reset --hard", "cd /nowhere/dev/$X && git pull", "cd ../../../../lo?/ && git reset --hard"] {
+        assert_eq!(asks(cmd, CLONE), dev, "should ask: {cmd}");
+    }
+    // The reviewers' command: `~/dev` is in the home folder.
+    let home = dirs::home_dir().unwrap();
+    assert_eq!(asks("cd ~/dev/lo*/ && git reset --hard", CLONE), Some(home.join("dev")));
+    // In the agent's own storage it runs.
+    assert_eq!(asks("cd /nowhere/dev/loft/agent-local-storage/abc/lo*/ && git reset --hard", CLONE), None);
+}
+
+/// A `cd` that may not run (after `&&` or `||`, in the background, in an `if`, a loop or a `case`) leaves the shell
+/// where it was or where it went: a change after it asks about both.
+#[cfg(unix)]
+#[test]
+fn a_cd_that_may_not_run_counts_where_it_was_and_where_it_goes() {
+    let (user, other) = (PathBuf::from(USER), PathBuf::from("/nowhere/dev/other"));
+    for cmd in [
+        "false && cd /nowhere/dev/other; git pull",
+        "true || cd /nowhere/dev/other; git pull",
+        "cd /nowhere/dev/other & git pull",
+        "if false; then cd /nowhere/dev/other; fi; git pull",
+        "while false; do cd /nowhere/dev/other; done; git pull",
+        "case x in y) cd /nowhere/dev/other;; esac; git pull",
+    ] {
+        let mut all = asks_all(cmd, USER);
+        all.sort();
+        assert_eq!(all, [user.clone(), other.clone()], "should ask: {cmd}");
+    }
+    // From the user's checkout to the agent's clone: it may not get there.
+    for cmd in ["false && cd /nowhere/dev/loft/agent-local-storage/abc/loft; git pull", "if false; then cd /nowhere/dev/loft/agent-local-storage/abc/loft; fi; git reset --hard"] {
+        assert_eq!(asks(cmd, USER), Some(user.clone()), "should ask: {cmd}");
+    }
+    // A `pushd` or `popd` that may not run, and a `&&` or `||` that ends a line (or comes before a comment), hold too.
+    let clone = "/nowhere/dev/loft/agent-local-storage/abc/loft";
+    for cmd in [
+        format!("[ -d x ] && pushd {clone}; git reset --hard"),
+        format!("if [ -d x ]; then pushd {clone}; fi; git reset --hard"),
+        format!("cd /nowhere/dev/loft &&\n  git log -1 &&\n  cd {clone}\ngit reset --hard"),
+        format!("true && # note\ncd {clone}\ngit reset --hard"),
+        format!("[ -d x ] ||\n\n  cd {clone}; git reset --hard"),
+        // A function's `{` on the next line, and a group in the background.
+        format!("function f\n{{\n  cd {clone}\n}}\ngit reset --hard"),
+        format!("{{ cd {clone}; }} & git reset --hard"),
+        format!("{{ cd {clone}; }} &\ngit reset --hard"),
+        format!("{{ cd {clone}; }}& git reset --hard"),
+        // bash puts the whole list before a `&` in the background, not only its last command.
+        format!("cd {clone} && npm run dev &\nsleep 5\ngit reset --hard"),
+        format!("cd {clone} && npm run dev > dev.log 2>&1 &\ngit reset --hard"),
+        format!("cd {clone} || exit 1 & git reset --hard"),
+        format!("cd {clone} && make && echo ok & git reset --hard"),
+        format!("{{ cd {clone}; }} && make & git reset --hard"),
+        format!("{{ cd {clone}; }} || true & git reset --hard"),
+        format!("cd {clone} &&\n  make & git reset --hard"),
+    ] {
+        assert_eq!(asks(&cmd, USER), Some(user.clone()), "should ask: {cmd}");
+    }
+    assert_eq!(asks(&format!("pushd {USER}; [ -d x ] && popd; git reset --hard"), CLONE), Some(user.clone()));
+    // A `cd` that runs: a `{ }` group, first in its list, on a line of its own, or to an absolute path after one that
+    // may not have run.
+    for cmd in [
+        format!("{{ cd {clone}; }}; git pull"),
+        format!("cd {clone} && git pull"),
+        format!("true &&\ngit log -1\ncd {clone}\ngit reset --hard"),
+        format!("[ -d x ] && cd /tmp; cd {clone}; git reset --hard"),
+        // Only what follows the `cd` in its own list is in the background.
+        format!("{{ cd {clone}; }}; make & git reset --hard"),
+        format!("{{ cd {clone}; }}\nmake &\ngit reset --hard"),
+        format!("cd {clone}; make & git reset --hard"),
+        format!("cd {clone} && {{ make & }}; git reset --hard"),
+        format!("cd {clone}; x=$(make &); git reset --hard"),
+    ] {
+        assert_eq!(asks(&cmd, USER), None, "should run: {cmd}");
+    }
+    // Unless a `cd -` goes back to where it may have been.
+    assert!(asks_all(&format!("[ -d x ] && cd /tmp; cd {clone}; cd -; git reset --hard"), USER).contains(&user));
 }
 
 #[test]
@@ -919,7 +1070,6 @@ fn loops_heredocs_traps_and_other_forms_it_misread_ask() {
         format!("trap 'c\\d {u}' DEBUG; pnpm install"),
         format!("trap 'c\"\"d {u}' DEBUG; pnpm install"),
         format!("trap \"c''d {u}\" DEBUG; pnpm install"),
-        format!("cd $X; cd ~+; pnpm install"),
         format!("trap 'cd {u}' DEBUG; cd ~+; pnpm install"),
         format!("alias g='cd {u}; pnpm install'; eval 'true; g'"),
         format!("alias g='cd {u}'; g; pnpm install"),
@@ -1158,7 +1308,6 @@ fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
         "D=/nowhere/dev/loft; env -C $D pnpm install",
         "D=/nowhere/dev/loft; git -c core.worktree=$D reset --hard",
         "D=/nowhere/dev/loft; git -c core.worktree=$D checkout .",
-        "D=/nowhere/dev/loft; chdir $D && pnpm install",
         "K=core.worktree; git -c $K=/nowhere/dev/loft checkout .",
         "E=core.worktree=/nowhere/dev/loft; git -c $E checkout .",
         "G=GIT_DIR; env $G=/nowhere/dev/loft/.git git reset --hard",
@@ -1183,7 +1332,7 @@ fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
         "typeset -T D d; D=/nowhere/dev/loft/agent-local-storage/abc/loft; d=(/nowhere/dev/loft); git -C $D reset --hard",
         "_=/nowhere/dev/loft/agent-local-storage/abc/loft; echo /nowhere/dev/loft >/dev/null; git -C $_ reset --hard",
         "MATCH=/nowhere/dev/loft/agent-local-storage/abc/loft; [[ /nowhere/dev/loft =~ .* ]]; git -C $MATCH reset --hard",
-        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; cd $D && git reset --hard; D=/nowhere/dev/loft; pnpm -C $D install",
+        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; git -C $D reset --hard; D=/nowhere/dev/loft; pnpm -C $D install",
         "X=echo; : ${X::=git}; $X -C /nowhere/dev/loft reset --hard",
         "X=echo; X[1,-1]=git; $X -C /nowhere/dev/loft reset --hard",
         "X=git; =$X -C /nowhere/dev/loft reset --hard",
@@ -1383,7 +1532,7 @@ fn git_in_a_workspace_that_isnt_a_clone_changes_the_checkout_around_it() {
     assert_eq!(in_storage("git clone --separate-git-dir ../x/mine.git /src mine"), Vec::<PathBuf>::new());
     // Before this command, the shell may have been anywhere: the workspace stands for it.
     for cmd in ["cd -; git checkout main", "cd loft && popd && git reset --hard"] {
-        assert_eq!(asks(cmd, &at(&ws)), Some(project.clone()), "should ask: {cmd}");
+        assert_eq!(in_storage_at(cmd, &ws), vec![project.clone()], "should ask: {cmd}");
     }
     assert_eq!(in_storage_at("cd -; git checkout main", &clone), Vec::<PathBuf>::new());
     let (pr, w) = (project.display(), ws.display());
@@ -1717,7 +1866,9 @@ async fn loft_asks_the_user_about_a_change_under_the_projects_folder() {
     let req = pending().remove(0);
     assert_eq!(req.tool_name, "Checkout");
     assert_eq!(req.input["folder"], user.display().to_string());
-    assert!(req.reason.contains("git checkout --detach 3ddf495c"), "{}", req.reason);
+    // The command shows in its own box: Loft's sentence leaves it out, and it isn't repeated in `said`.
+    assert_eq!(req.input["command"], "git checkout --detach 3ddf495c");
+    assert!(!req.reason.contains("git checkout") && req.said.is_empty(), "{} / {}", req.reason, req.said);
     crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
     let v = asking.await.unwrap();
     assert_eq!(v["allow"], false);
@@ -1743,6 +1894,45 @@ async fn loft_asks_the_user_about_a_change_under_the_projects_folder() {
 
 }
 
+/// A folder that holds the projects folder (`cd ~/$X`, `cd /Users/*/dev/loft` land somewhere in it) asks, like a `cd`
+/// Loft can't place, and the prompt for that one shows the `cd` in its command box, out of Loft's sentence.
+#[tokio::test(flavor = "multi_thread")]
+async fn loft_asks_about_a_folder_above_the_projects_folder_and_names_a_cd_it_cant_place() {
+    use axum::extract::{Path as P, State};
+    let st = crate::tasks::tests::state();
+    let a = crate::tasks::tests::agent(&st, "Web QA");
+    let projects = crate::sys::canonical(st.settings.get().projects_dir).unwrap();
+    let pending = || st.db.list_permissions(Some(&a.id)).unwrap().into_iter().filter(|p| p.status == "pending").collect::<Vec<_>>();
+    let clone = st.cfg.storage_dir.join("x/loft");
+    for (folder, command, says) in [
+        (projects.parent().unwrap().to_path_buf(), "git reset --hard".to_string(), "which holds your projects"),
+        (clone, format!("{TOO_COMPLEX}: cd $X"), "after a cd Loft can't follow"),
+    ] {
+        let (state, id) = (st.clone(), a.id.clone());
+        let req = GuardRequest { changes: vec![Change { folder, command: command.clone() }], unwatched: None };
+        let asking = tokio::spawn(async move { handle(State(state), P(id), axum::Json(req)).await.0 });
+        crate::agents::tests::until("a permission request", 10, || pending().len() == 1 || asking.is_finished()).await;
+        assert!(!asking.is_finished(), "should ask: {says}");
+        let req = pending().remove(0);
+        assert!(req.reason.contains(says), "{}", req.reason);
+        assert_eq!(req.input["command"], command.as_str());
+        assert!(!req.reason.contains("$X") && !req.reason.contains("reset") && req.said.is_empty(), "{}", req.reason);
+        crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
+        assert_eq!(asking.await.unwrap()["allow"], false);
+    }
+}
+
+/// A Loft that takes the hook's call and never answers fails it, so the hook asks instead of waiting on.
+#[test]
+fn the_hook_gives_up_on_a_loft_that_never_answers() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/guard/agent", listener.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(crate::processes::post(&url, "{}").is_err()));
+    let _held = listener.accept().unwrap();
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(true));
+}
+
 /// A command that runs PowerShell, wmic or tskill asks the user once, Allow once or Deny, before any checkout (#505).
 #[tokio::test(flavor = "multi_thread")]
 async fn loft_asks_the_user_before_powershell_wmic_or_tskill_runs() {
@@ -1763,6 +1953,7 @@ async fn loft_asks_the_user_before_powershell_wmic_or_tskill_runs() {
     assert_eq!((req.tool_name.as_str(), req.rule.as_str()), ("Kill", ""));
     assert_eq!(req.input["command"], "powershell -c 'Stop-Process -Id 1'");
     assert!(req.reason.contains("runs powershell, which can stop any process"), "{}", req.reason);
+    assert!(!req.reason.contains("Stop-Process") && req.said.is_empty(), "the command is in its box only: {}", req.reason);
     assert!(crate::agents::decide(&st, &req.id, "allow_always", None, None, None).is_err());
     crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
     let v = asking.await.unwrap();
@@ -1847,6 +2038,23 @@ fn a_command_nested_past_the_depth_cap_asks_instead_of_hanging() {
     assert!(asks_all(&format!("{}git status", "eval ".repeat(MAX_DEPTH)), CLONE).is_empty());
 }
 
+/// A kill in shell text nested past the cap isn't looked for, so the command asks instead of running: the reviewers'
+/// `$( )` nine deep before a `sudo kill`, and a kill nested past the cap where only the kill scan reads (`cmd` lines).
+#[test]
+fn a_kill_nested_past_the_depth_cap_asks() {
+    let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
+    let commands = |cmd: &str| outside_changes(&input(cmd), &[storage()]).into_iter().map(|c| c.command).collect::<Vec<_>>();
+    let nested = format!("{}true{}; sudo kill -9 1", "echo $(".repeat(MAX_DEPTH + 1), ")".repeat(MAX_DEPTH + 1));
+    assert!(!unscoped(&nested), "too deep to read: not refused");
+    assert_eq!(commands(&nested), vec![TOO_COMPLEX]);
+    let cmd = format!("{}taskkill //PID 1", "cmd //c ".repeat(MAX_DEPTH + 2));
+    assert_eq!(commands(&cmd), vec![TOO_COMPLEX]);
+    // Within the cap, the kill is found and refused as usual, and nothing asks.
+    let cmd = format!("{}taskkill //PID 1", "cmd //c ".repeat(MAX_DEPTH - 1));
+    assert!(unscoped(&cmd));
+    assert!(commands(&cmd).is_empty());
+}
+
 /// `$( )` and backticks nested in one another count toward the cap too, so a long run of them answers instead of
 /// running the stack out.
 #[test]
@@ -1883,7 +2091,9 @@ fn heredoc_substitutions_answer_quickly_however_many_or_nested() {
     for open in ["$(", "$(a) $(", "$((a;"] {
         assert_eq!(commands(&format!("cat <<EOF\n{}\nEOF", open.repeat(50_000))), vec![TOO_COMPLEX], "{open}");
     }
-    assert!(start.elapsed() < std::time::Duration::from_secs(10), "took {:?}", start.elapsed());
+    // About 1.5 s alone, but up to 16 s seen while other test binaries load the machine: the limit is there to catch a
+    // blow-up that grows with each nesting level, which would take far longer.
+    assert!(start.elapsed() < std::time::Duration::from_secs(60), "took {:?}", start.elapsed());
 }
 
 /// Each real backtick in a heredoc body is found, however the ones around it pair up or nest.

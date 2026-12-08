@@ -6,13 +6,14 @@ export function restartDisabled(s: Pick<UpdateStatus, "running_agents" | "why">,
   return (busy && !failed) || s.running_agents > 0;
 }
 
-/** What a restart held by a sweep or a clean says, and the Settings → Disk link that opens that run's live log. */
-export function heldRestart(what: NonNullable<UpdateStatus["before_restart"]>["what"]): { text: string; log: string } {
+/** What a held restart says, and for a sweep or a clean the Settings → Disk link that opens that run's live log. */
+export function heldRestart(what: NonNullable<UpdateStatus["before_restart"]>["what"], runs = 0): { text: string; log: string | null } {
+  if (what === "runs") return { text: `Waiting for ${runs} run${runs === 1 ? "" : "s"} to finish before restarting`, log: null };
   const text = { sweeping: "Sweeping workspaces before the restart", sweep: "Waiting for a sweep before the restart", clean: "Waiting for a clean before the restart" }[what];
   return { text, log: `/settings?log=${what === "clean" ? "clean" : "sweep"}#workspaces` };
 }
 
 /** The wait to show in the navbar, in any phase: after a normal update it is still `updating` while the restart waits. */
-export function restartHeld(s: Pick<UpdateStatus, "before_restart">): { text: string; log: string; since: string } | null {
-  return s.before_restart ? { ...heldRestart(s.before_restart.what), since: s.before_restart.since } : null;
+export function restartHeld(s: Pick<UpdateStatus, "before_restart"> & Partial<Pick<UpdateStatus, "running_agents">>): { text: string; log: string | null; since: string } | null {
+  return s.before_restart ? { ...heldRestart(s.before_restart.what, s.running_agents), since: s.before_restart.since } : null;
 }

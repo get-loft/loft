@@ -198,7 +198,7 @@ mod tests {
         st.db.save_permission(&PermissionRequest {
             id: id.into(), agent_id: agent_id.into(), source: "prompt".into(), tool_name: "Bash".into(),
             input: serde_json::json!({ "command": "git push https://x:ghp_abcdefghijklmnopqrstuvwxyz123456@github.com/o/r" }),
-            reason: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+            reason: String::new(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
         }).unwrap();
     }
 
