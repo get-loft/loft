@@ -1565,7 +1565,7 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
     }
 
     #[tokio::test]
-    async fn a_team_its_last_agent_leaves_loses_its_memories() {
+    async fn a_team_s_memories_go_with_its_last_agent_and_a_new_group_of_its_name_starts_empty() {
         let st = state();
         let me = grouped(&st, &[("A", "Den", "dev"), ("B", "Den", "qa")]);
         let id = |name: &str| st.db.list_agents().unwrap().into_iter().find(|a| a.name == name).unwrap().id;
@@ -1578,10 +1578,14 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         let own = crate::db::Memory { agent_id: id("B"), title: "B's own".into(), content: "Mine.".into(), ..Default::default() };
         st.db.add_memory_with(&own).unwrap();
         st.db.delete_agent(&id("A")).unwrap();
-        // B moves away, the last of Den: its team memory doesn't follow it, and Den's go.
+        // B moves away, the last of Den: Den's memories go with it, its own and the one A left.
         set_group(&st, &me, &json!({ "group": "Garden", "agents": ["B"] })).await.unwrap();
-        let titles = |agent: &str, team: &str| st.db.list_visible(agent, team).unwrap().into_iter().map(|m| m.title).collect::<Vec<_>>();
-        assert_eq!(titles(&id("B"), "Garden"), ["B's own"]);
+        let titles = |agent: &str, team: &str| {
+            let mut t = st.db.list_visible(agent, team).unwrap().into_iter().map(|m| m.title).collect::<Vec<_>>();
+            t.sort();
+            t
+        };
+        assert_eq!(titles(&id("B"), "Garden"), ["A's Den note", "B's Den note", "B's own"]);
         let out = set_group(&st, &me, &json!({ "group": "Den", "agents": ["lofty"] })).await.unwrap();
         assert_eq!(out, "Put lofty in the group Den (a new group).");
         assert_eq!(titles(&me.id, "Den"), Vec::<String>::new(), "a new Den inherits nothing");

@@ -871,12 +871,23 @@ fn write_agent(c: &Connection, a: &Agent) -> Result<()> {
          ON CONFLICT(id) DO UPDATE SET data = excluded.data",
         params![a.id, serde_json::to_string(a)?, a.created_at],
     )?;
-    // It left its team: the team memories it wrote stay the team's, with no owner, and don't follow it.
     if let Some(team) = was.filter(|t| !t.is_empty() && t != a.team()) {
-        c.execute("UPDATE memories SET agent_id = '' WHERE agent_id = ?1 AND ?1 <> '' AND scope = 'team' AND team = ?2", params![a.id, team])?;
-        forget_empty_team(c, &team)?;
+        let to = if a.shared_by.is_none() { a.team() } else { "" };
+        if !to.is_empty() && !team_has_agents(c, &team)? {
+            // The team's last agent moved: the team's memories go with it, joining the new group's when it has some.
+            c.execute("UPDATE memories SET team = ?2 WHERE scope = 'team' AND team = ?1", params![team, to])?;
+        } else {
+            // It left its team: the team memories it wrote stay the team's, with no owner, and don't follow it.
+            c.execute("UPDATE memories SET agent_id = '' WHERE agent_id = ?1 AND ?1 <> '' AND scope = 'team' AND team = ?2", params![a.id, team])?;
+            forget_empty_team(c, &team)?;
+        }
     }
     Ok(())
+}
+
+/// Whether a non-shared agent is in `team`.
+fn team_has_agents(c: &Connection, team: &str) -> Result<bool> {
+    Ok(c.query_row(&format!("SELECT EXISTS (SELECT 1 FROM agents WHERE {AGENT_TEAM} = ?1 AND {NOT_SHARED})"), [team], |r| r.get(0))?)
 }
 
 /// With no agent of its own left in `team`, nobody can see or delete its ownerless memories, and a group given that
@@ -885,8 +896,7 @@ fn forget_empty_team(c: &Connection, team: &str) -> Result<()> {
     if team.is_empty() {
         return Ok(());
     }
-    let left: bool = c.query_row(&format!("SELECT EXISTS (SELECT 1 FROM agents WHERE {AGENT_TEAM} = ?1 AND {NOT_SHARED})"), [team], |r| r.get(0))?;
-    if !left {
+    if !team_has_agents(c, team)? {
         c.execute("DELETE FROM memories WHERE agent_id = '' AND scope = 'team' AND team = ?1", [team])?;
     }
     Ok(())
@@ -3740,6 +3750,81 @@ mod tests {
         let rows: i64 = db.0.lock().unwrap().query_row("SELECT count(*) FROM memories WHERE team = 'Home'", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0, "with their history");
         assert_eq!(ids("c", "Garden"), [garden]);
+    }
+
+    fn team_memory(db: &Db, agent: &str, team: &str, title: &str) -> i64 {
+        let m = Memory { agent_id: agent.into(), title: title.into(), content: title.into(), kind: "project".into(), scope: "team".into(), team: team.into(), ..Default::default() };
+        db.add_memory_with(&m).unwrap().id
+    }
+
+    fn team_ids(db: &Db, agent: &str, team: &str) -> Vec<i64> {
+        db.list_visible(agent, team).unwrap().into_iter().map(|m| m.id).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    }
+
+    fn regroup(db: &Db, id: &str, group: &str) {
+        db.update_agent(id, |a| a.group = group.into()).unwrap().unwrap();
+    }
+
+    fn team_rows(db: &Db, team: &str) -> i64 {
+        db.0.lock().unwrap().query_row("SELECT count(*) FROM memories WHERE team = ?1", [team], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_team_s_memories_move_with_its_last_agent_to_a_new_group() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        for id in ["a", "b"] {
+            db.save_agent(&Agent { group: "Acme".into(), ..agent(id) }).unwrap();
+        }
+        // Its own team memory (with an old version) and one an agent that's gone left ownerless.
+        let (mine, theirs) = (team_memory(&db, "a", "Acme", "Deploys go through staging"), team_memory(&db, "b", "Acme", "Releases on Friday"));
+        db.edit_memory("a", "Acme", mine, &MemoryEdit { content: Some("Every deploy goes through staging.".into()), ..Default::default() }, "updated").unwrap().unwrap();
+        db.delete_agent("b").unwrap();
+        regroup(&db, "a", "Acme Inc");
+        assert_eq!(team_ids(&db, "a", "Acme Inc"), [mine, theirs]);
+        assert_eq!(db.get_memory("a", "Acme Inc", mine).unwrap().unwrap().agent_id, "a", "still its own");
+        assert_eq!(db.memory_history("a", "Acme Inc", mine).unwrap().len(), 1, "with its history");
+        assert_eq!(team_rows(&db, "Acme"), 0);
+    }
+
+    #[test]
+    fn a_team_s_memories_move_when_only_the_group_s_case_changes() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        db.save_agent(&Agent { group: "beta".into(), ..agent("c") }).unwrap();
+        let m = team_memory(&db, "c", "beta", "Ship on green");
+        regroup(&db, "c", "Beta");
+        assert_eq!(team_ids(&db, "c", "Beta"), [m]);
+    }
+
+    #[test]
+    fn a_team_s_last_agent_moving_into_a_group_with_agents_merges_their_memories() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        db.save_agent(&Agent { group: "Beta".into(), ..agent("c") }).unwrap();
+        db.save_agent(&Agent { group: "Ops".into(), ..agent("d") }).unwrap();
+        let (beta, ops) = (team_memory(&db, "c", "Beta", "Ship on green"), team_memory(&db, "d", "Ops", "Pager on weekends"));
+        regroup(&db, "c", "Ops");
+        assert_eq!(team_ids(&db, "d", "Ops"), [beta, ops]);
+        assert_eq!(team_ids(&db, "c", "Ops"), [beta, ops]);
+    }
+
+    #[test]
+    fn a_team_s_memories_stay_or_go_as_before_when_no_last_agent_moves_to_a_group() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        for (id, group) in [("a", "Ops"), ("d", "Ops"), ("e", "Lab")] {
+            db.save_agent(&Agent { group: group.into(), ..agent(id) }).unwrap();
+        }
+        let ops = team_memory(&db, "d", "Ops", "Pager on weekends");
+        // Leaving while a teammate stays: its team memories stay, ownerless, and don't follow it.
+        regroup(&db, "d", "Solo");
+        assert_eq!(team_ids(&db, "a", "Ops"), [ops]);
+        assert!(team_ids(&db, "d", "Solo").is_empty());
+        assert_eq!(db.get_memory("a", "Ops", ops).unwrap().unwrap().agent_id, "");
+        // Out of every group: no team to go to, so they're cleaned up.
+        team_memory(&db, "e", "Lab", "Gloves on");
+        regroup(&db, "e", "");
+        assert_eq!(team_rows(&db, "Lab"), 0);
+        // Deleting the last agent still deletes them.
+        db.delete_agent("a").unwrap();
+        assert_eq!(team_rows(&db, "Ops"), 0);
     }
 
     #[test]
