@@ -61,6 +61,16 @@ test("an either/or question gets no Yes/No: its listed options, or only Reply…
   assert.deepEqual(answerCard([m(1, "assistant", "Which port should it use?")], false)?.answers, [], "an open question: Reply… only");
 });
 
+// Dineout Lead's chat, 2026-12-08 (#1014): an open "which" question after a list picks from it.
+const twoWays = "You can either:\n- allow serving the admin app against a mocked API …; or\n- take the two screenshots yourself: …\n\nWhich do you prefer?";
+
+test("an open question after a list of 2–6 options offers them; without a list, or with more, Reply… only", () => {
+  assert.deepEqual(answerCard([m(1, "assistant", twoWays)], false)?.answers, ["allow serving the admin app against a mocked API …", "take the two screenshots yourself: …"]);
+  assert.deepEqual(answerCard([m(1, "assistant", "Which do you prefer?")], false)?.answers, []);
+  const many = Array.from({ length: 7 }, (_, i) => `- Option ${i}`).join("\n");
+  assert.deepEqual(answerCard([m(1, "assistant", `${many}\n\nWhich do you prefer?`)], false)?.answers, []);
+});
+
 test("no card when the question is in code or followed by more text, after the user's message, or while something else waits on the user", () => {
   assert.equal(answerCard([m(1, "assistant", "```\nok?\n```")], false), null);
   assert.equal(answerCard([m(1, "assistant", "Should I merge?\n\nNever mind, I merged it.")], false), null);
