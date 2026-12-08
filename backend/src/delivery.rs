@@ -5028,7 +5028,7 @@ pub async fn take_over_from_issue(State(state): State<AppState>, Path(id): Path<
         n => format!(" and its {n} open tickets"),
     };
     let from = previous.as_ref().map_or_else(String::new, |w| format!(" from @{w}"));
-    let mockups = if elsewhere { " Its spec mockups stayed in the Loft that ran its UI grill: the Designer and the Dev get its `## UI` section in text only." } else { "" };
+    let mockups = if elsewhere { " Its spec mockups stayed in the Loft that ran its UI grill: the Designer and the Dev get its UI section as text only." } else { "" };
     let message = format!("You took over spec #{spec}{from}: you are the Owner of the spec{tickets} on GitHub now, so this Loft delivers it.{mockups}");
     if let Some(t) = state.db.get_task(&id)? {
         crate::tasks::log_status(&state, &t, "user", &message);

@@ -248,11 +248,16 @@ export function SaidLine({ said }: { said: string | null }) {
   if (!said) return null;
   const { head, rest } = firstSentence(said);
   return (
-    <div role="status" className="flex flex-wrap items-baseline gap-1.5 text-[12.5px] text-fg-2">
-      <Check className="size-3 shrink-0 self-center text-good" />
-      <span>{head}</span>
-      {rest && <Disclosure open={open} onToggle={() => setOpen(!open)} controls={id}>More</Disclosure>}
-      {rest && <span id={id} hidden={!open} className="basis-full pl-[18px] text-[12px] text-fg-3 [overflow-wrap:anywhere]">{rest}</span>}
+    <div role="status" className="grid gap-1 text-[12.5px] text-fg-2">
+      {/* The check stays beside the sentence however long it is; More follows the sentence, on its last line. */}
+      <div className="flex items-baseline gap-1.5">
+        <Check className="size-3 shrink-0 translate-y-[1px] text-good" />
+        <span className="min-w-0 flex-1">
+          {head}
+          {rest && <span className="ml-1.5 inline-block"><Disclosure open={open} onToggle={() => setOpen(!open)} controls={id}>More</Disclosure></span>}
+        </span>
+      </div>
+      {rest && <span id={id} hidden={!open} className="pl-[18px] text-[12px] text-fg-3 [overflow-wrap:anywhere]">{rest}</span>}
     </div>
   );
 }

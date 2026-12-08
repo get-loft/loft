@@ -9015,7 +9015,7 @@ pub(crate) mod tests {
         assert_eq!(spec_page(&st, &spec).await["mockups_elsewhere"], true, "the confirmation warns before anything changes");
         let v = take_over(&st, &spec).await.unwrap();
         assert_eq!(v["mockups_elsewhere"], true);
-        assert!(v["message"].as_str().unwrap().ends_with("Its spec mockups stayed in the Loft that ran its UI grill: the Designer and the Dev get its `## UI` section in text only."), "{v}");
+        assert!(v["message"].as_str().unwrap().ends_with("Its spec mockups stayed in the Loft that ran its UI grill: the Designer and the Dev get its UI section as text only."), "{v}");
 
         // This Loft ran the grill and keeps its mockups: nothing to warn about.
         crate::delivery::record_spec(&st, slug, 40, "take-ui", "", "spec/40-rounds");

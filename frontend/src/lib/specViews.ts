@@ -106,10 +106,10 @@ export function takeOverConfirm(login: string, tickets: GithubTicket[] | undefin
   const open = tickets?.filter((t) => t.state !== "closed").length ?? null;
   const done = tickets ? tickets.length - (open ?? 0) : 0;
   const moving = open === null ? ", and of its open tickets" : open === 0 ? "" : open === 1 ? ", and of its open ticket" : `, and of its ${open} open tickets`;
-  const staying = done === 0 ? "" : done === 1 ? " The done one stays as it is." : ` The ${done} done stay as they are.`;
+  const staying = done === 0 ? "" : done === 1 ? " The done ticket stays as it is." : ` The ${done} done tickets stay as they are.`;
   return {
-    text: `@${login} delivers this spec today: their Loft hands out its tickets. Take over makes you its Owner on GitHub${moving}, so this Loft delivers it and theirs pauses its Delivery.${staying}`,
-    mockups: mockupsElsewhere ? "Its UI grill ran in another Loft, which keeps its spec mockups: the Designer and the Dev here get its `## UI` section in text only." : null,
+    text: `@${login} delivers this spec today. Take over makes you its Owner on GitHub${moving}, so this Loft delivers it and theirs pauses its Delivery.${staying}`,
+    mockups: mockupsElsewhere ? "Its UI grill ran in another Loft, which keeps its spec mockups: the Designer and the Dev here get its UI section as text only." : null,
   };
 }
 

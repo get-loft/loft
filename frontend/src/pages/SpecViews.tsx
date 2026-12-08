@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { Check, CircleDot, ExternalLink, GitPullRequest, Play, TriangleAlert, UserCheck } from "lucide-react";
 import { api, type Agent, type IssueDelivery, type Task } from "../lib/api";
@@ -163,10 +163,33 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
   const [confirm, setConfirm] = useState(false);
   // What Take over said: shown once the page reads the spec as yours.
   const [took, setTook] = useState<string | null>(null);
+  // Keyboard focus follows the buttons that replace each other: into the confirmation (its Cancel) when it opens, back
+  // to the header's Take over after Cancel, and to what Take over said once it worked.
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const takeRef = useRef<HTMLButtonElement>(null);
+  const saidRef = useRef<HTMLDivElement>(null);
+  const focusNext = useRef<"cancel" | "take" | "said" | null>(null);
+  useEffect(() => {
+    if (!focusNext.current) return;
+    const el = { cancel: cancelRef, take: takeRef, said: saidRef }[focusNext.current].current;
+    if (el) {
+      el.focus();
+      focusNext.current = null;
+    }
+  });
+  const openConfirm = () => {
+    focusNext.current = "cancel";
+    setConfirm(true);
+  };
+  const cancelConfirm = () => {
+    focusNext.current = "take";
+    setConfirm(false);
+  };
   const takeOver = () =>
     taking.run(async () => {
       try {
         const r = await api.takeOverSpec(spec.id);
+        focusNext.current = "said";
         setConfirm(false);
         setTook(r.message);
       } finally {
@@ -212,7 +235,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
         </div>
         {/* One primary action: hidden while its confirmation is open, and once taken until the page reads it as yours. */}
         {controls && other && !confirm && !took && (
-          <ActionButton icon={<UserCheck className="size-3.5" />} onClick={() => setConfirm(true)} data-take-over>
+          <ActionButton ref={takeRef} icon={<UserCheck className="size-3.5" />} onClick={openConfirm} data-take-over>
             Take over
           </ActionButton>
         )}
@@ -251,13 +274,17 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
             )}
             <div className="flex flex-wrap gap-2">
               <ActionButton className="text-[12px]" pending={taking.busy} pendingLabel="Taking over…" onClick={takeOver}>Take over</ActionButton>
-              <button className="btn text-[12px]" disabled={taking.busy} onClick={() => setConfirm(false)}>Cancel</button>
+              <button ref={cancelRef} className="btn text-[12px]" disabled={taking.busy} onClick={cancelConfirm}>Cancel</button>
             </div>
             <ErrorLine error={taking.error} />
           </div>
         </Callout>
       )}
-      {!other && <SaidLine said={took} />}
+      {!other && took && (
+        <div ref={saidRef} tabIndex={-1} className="outline-none">
+          <SaidLine said={took} />
+        </div>
+      )}
       {warn && !!d?.waits_on?.length && <StartWarning waits={d.waits_on} onStart={start} startPending={starting.busy} onCancel={() => setWarn(false)} onStarted={reload} />}
       <SaidLine said={a.said} />
       <ErrorLine error={a.error ?? starting.error} />
