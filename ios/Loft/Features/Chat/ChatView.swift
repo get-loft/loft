@@ -967,13 +967,16 @@ private struct AllowedApprovalCard: View {
     let agent: Agent
 
     var body: some View {
+        // Allowed only while it's still in the agent's Allowed commands; removed since, Loft asks again.
+        let allowed = request.isStillAllowed(by: agent)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: "checkmark.shield.fill").foregroundStyle(Theme.workingInk)
-                Text(request.cardTitle(agentName: agent.name)).font(.subheadline.weight(.semibold))
+                if allowed { Image(systemName: "checkmark.shield.fill").foregroundStyle(Theme.workingInk) }
+                Text(request.decidedTitle(agentName: agent.name)).font(.subheadline.weight(.semibold))
                 Spacer(minLength: 0)
-                Text("Allowed").font(.caption.weight(.semibold)).foregroundStyle(Theme.workingInk)
-                    .accessibilityIdentifier("approvalAllowed")
+                Text(allowed ? "Allowed" : "Removed").font(.caption.weight(.semibold))
+                    .foregroundStyle(allowed ? Theme.workingInk : .secondary)
+                    .accessibilityIdentifier(allowed ? "approvalAllowed" : "approvalRemoved")
             }
             Text(request.approvalText)
                 .font(.footnote.monospaced())
@@ -981,7 +984,8 @@ private struct AllowedApprovalCard: View {
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-            Text("It runs again without asking. Remove it from Allowed commands in \(agent.name)'s details.")
+            Text(allowed ? "It runs again without asking. Remove it from \(agent.name)'s Allowed commands."
+                         : "Removed from Allowed commands. It asks next time.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
         .padding(12)

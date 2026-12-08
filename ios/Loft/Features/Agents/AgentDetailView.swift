@@ -9,6 +9,8 @@ struct AgentDetailView: View {
     @State private var confirmStop = false
     @State private var error: APIError?
     @State private var busy = false
+    /// The allowed command whose Remove is running: its trash shows progress.
+    @State private var removing: String?
     @State private var showAllActivity = false
     @State private var confirmDelete = false
     /// The workspace's size, fetched when the screen opens and again when Delete agent is tapped; nil when the server couldn't say.
@@ -144,7 +146,10 @@ struct AgentDetailView: View {
                             Text("$ \(c)").font(.footnote.monospaced()).textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Button(role: .destructive) { forget(c, of: agent) } label: {
-                                Image(systemName: "trash").frame(minWidth: 44, minHeight: 44)
+                                Group {
+                                    if removing == c { ProgressView() } else { Image(systemName: "trash") }
+                                }
+                                .frame(minWidth: 44, minHeight: 44)
                             }
                             .buttonStyle(.borderless)
                             .failureInkWhenEnabled()
@@ -213,8 +218,9 @@ struct AgentDetailView: View {
 
     private func forget(_ command: String, of agent: Agent) {
         busy = true
+        removing = command
         Task {
-            defer { busy = false }
+            defer { busy = false; removing = nil }
             do { try await store.forgetCommand(agent.id, command: command) } catch { self.error = APIError.from(error) }
         }
     }

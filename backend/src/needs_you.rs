@@ -2010,7 +2010,7 @@ mod tests {
         assert_eq!(labels("p"), ["Allow", "Deny", "Open chat"]);
         assert_eq!(labels("b")[0], "Allow once");
         // Its whole sentence and the agent's words fit on the card.
-        let sentence = "Allow remembers this exact command for Loft Lead; remove it in its Autonomy tab. Loft Lead wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.";
+        let sentence = "Allow remembers this exact command for Loft Lead; remove it from its Allowed commands. Loft Lead wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.";
         st.db.save_permission(&PermissionRequest { reason: sentence.into(), said: "Look at CI on #1003 and fix it if it fails".into(), ..st.db.get_permission("p").unwrap().unwrap() }).unwrap();
         let item = collect(&st).unwrap().into_iter().find(|i| i.id == "permission:p").unwrap();
         assert_eq!(item.reason, format!("{sentence}\n“Look at CI on #1003 and fix it if it fails”"));
@@ -2020,7 +2020,7 @@ mod tests {
     async fn an_agents_words_cut_on_needs_you_still_close_their_quote() {
         let st = state();
         let dev = agent(&st, "Dev");
-        let sentence = "Allow remembers this exact command for Dev; remove it in its Autonomy tab. Dev wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.";
+        let sentence = "Allow remembers this exact command for Dev; remove it from its Allowed commands. Dev wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.";
         let said = format!("Look at CI on #1003 {}", "and fix what fails ".repeat(25));
         for (id, source, reason, said) in [("long", "prompt", sentence.to_string(), said.clone()), ("asked", "request", format!("I need it: {}", "really ".repeat(80)), String::new()), ("short", "prompt", sentence.to_string(), "Look at CI".to_string())] {
             st.db.save_permission(&PermissionRequest {

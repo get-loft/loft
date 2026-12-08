@@ -341,7 +341,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             // A new watch: Allow (remembered for the agent, #1003) and Deny only, its whole command in the card (#620), titled by Loft (#1002).
             perms.append(PermissionRequest(id: "pr1", agentId: "be", source: "prompt", toolName: "Probe",
                                            input: ["command": "gh pr checks 619 --repo get-loft/loft --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name'", "description": "watch, every 5 min until its wake"],
-                                           reason: "Allow remembers this exact command for Backend Agent; remove it in its Autonomy tab. Backend Agent wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.",
+                                           reason: "Allow remembers this exact command for Backend Agent; remove it from its Allowed commands. Backend Agent wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.",
                                            said: "Wake me when CI on #619 settles.", title: "Backend Agent wants to watch a command", rule: "", status: "pending", createdAt: ago(1)))
             // Its place in the chat: once allowed, the card stays there as Allowed (#1042).
             msgs["be", default: []].append(m(40, "be", "system", "permission", "Probe", 1, meta: ["request_id": "pr1"]))
@@ -1138,7 +1138,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             let cmd = "gh pr checks 619 --repo get-loft/loft --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name'"
             var q = NeedsYouItem(id: "permission:pr1", type: "permission", urgency: 3, agent: .init(id: "be", name: "Backend Agent"), taskId: nil,
                                  title: "Backend Agent wants to watch a command",
-                                 reason: "Allow remembers this exact command for Backend Agent; remove it in its Autonomy tab. Backend Agent wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.\n“Wake me when CI on #619 settles.”",
+                                 reason: "Allow remembers this exact command for Backend Agent; remove it from its Allowed commands. Backend Agent wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.\n“Wake me when CI on #619 settles.”",
                                  text: "$ \(cmd)", createdAt: p.createdAt, ageSeconds: p.ageSeconds, links: [], actions: [
                                     NeedsYouAction(kind: "approve", label: "Allow", method: "POST", path: "/api/permissions/pr1", body: ["decision": "allow_once"]),
                                     NeedsYouAction(kind: "deny", label: "Deny", method: "POST", path: "/api/permissions/pr1", body: ["decision": "deny"]),

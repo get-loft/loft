@@ -298,6 +298,20 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
     /// remembered for the agent until removed from its Allowed commands).
     public var isRememberedAllow: Bool { remembersAllow && (status == "allowed_once" || status == "allowed_always") }
 
+    /// Whether an allowed probe or watch command still runs without asking: only while it's in the agent's Allowed
+    /// commands (the user can remove it, turning its probe or watch off drops it, and only the newest 50 are kept).
+    public func isStillAllowed(by agent: Agent) -> Bool {
+        guard isRememberedAllow, let cmd = input?["command"]?.stringValue else { return false }
+        return agent.heartbeat?.approvedCommands?.contains(cmd) == true
+    }
+
+    /// The card's title once decided: "Dev watches a command", not "wants to".
+    public func decidedTitle(agentName: String?) -> String {
+        cardTitle(agentName: agentName)
+            .replacingOccurrences(of: " wants to watch a command", with: " watches a command")
+            .replacingOccurrences(of: " wants to add a heartbeat probe", with: " runs a heartbeat probe")
+    }
+
     /// A new heartbeat probe or watch command, shown in full as `$ command` so you see exactly what will run; nil for
     /// anything else.
     public var probeCommand: String? {
