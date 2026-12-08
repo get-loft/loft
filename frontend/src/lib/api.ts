@@ -652,6 +652,8 @@ type HerdrStatus = {
 export type UpdateStatus = {
   phase: "disabled" | "up_to_date" | "waiting" | "updating" | "restart" | "error" | "blocked";
   current: string;
+  /** The branch Loft follows: Update from in Settings, else the checkout's; null when detached (older servers omit it). */
+  branch?: string | null;
   latest: string | null;
   running_agents: number;
   error: string | null;
@@ -670,6 +672,8 @@ export type Settings = {
   /** Always "" from the server; see SettingsView.github_token_set. */
   github_token: string;
   auto_update: boolean;
+  /** The branch of origin auto-update follows; "" follows the checkout's own, as before. Saving another switches to it. */
+  update_from?: string;
   show_simulator: boolean;
   messaging_rules: boolean;
   /** Where the daily backups go; "" is Loft/backups in the system's data folder (~/Library/Application Support on a Mac, %APPDATA% on Windows). */

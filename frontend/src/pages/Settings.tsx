@@ -22,6 +22,7 @@ import { Meter } from "../components/Meter";
 import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
 import { LeadDeliveryOption } from "./LeadDeliveryOption";
+import { UpdateFrom } from "./UpdateFrom";
 import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, buildOutputDaysError, cx, idleCloneDaysError, notesWarnMbError } from "../lib/format";
 import { DiskSettings } from "./DiskSettings";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
@@ -633,6 +634,7 @@ export default function SettingsPage() {
                 end
               />
             </div>
+            {draft.auto_update && <UpdateFrom saved={view.settings.update_from ?? ""} onChange={(v) => set("update_from", v)} />}
             <div className="py-3">
               <Toggle
                 on={draft.messaging_rules}
