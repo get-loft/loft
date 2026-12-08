@@ -52,10 +52,12 @@ struct SettingsSection: View {
                              cloneDays: draft["idle_clone_days"]?.numberValue.map { Int($0) })
                 GithubBudgetSettings()
                 SpendSettings()
-                Section("Updates") {
-                    Toggle("Update automatically", isOn: bool("auto_update"))
-                    note("Checks for new commits every minute. Installs once no agent is running, then restarts.")
-                }
+                UpdatesSettings(auto: Binding(get: { draft["auto_update"]?.boolValue ?? false }, set: { on in
+                                    draft["auto_update"] = .bool(on)
+                                    // Off hides Update from, so a branch typed there goes back to the saved one: none is saved unseen.
+                                    if !on { draft["update_from"] = saved?["update_from"] }
+                                }),
+                                from: binding("update_from", ""), saved: saved?["update_from"]?.stringValue ?? "")
                 Section("Agents") {
                     Toggle("Messaging rules", isOn: bool("messaging_rules")).accessibilityIdentifier("messagingRulesToggle")
                     note("Tells every agent to message other agents only with a finding, report, verdict or request, never thanks or waiting notes.")
@@ -227,6 +229,131 @@ struct SettingsSection: View {
             await load(resetDraft: false)
             if pendingRestart.isEmpty, error == nil { break }
         }
+    }
+}
+
+/// Updates: Update automatically, Loft's update status (the branch and commit it runs, or why it can't update) with
+/// Restart or Update to, and Update from with the warning before a switch, as the web's Settings → Preferences.
+/// `from` is the draft, `saved` the setting in effect; "" follows the checkout's own branch, shown as the placeholder.
+struct UpdatesSettings: View {
+    @Environment(LoftStore.self) private var store
+    @Binding var auto: Bool
+    @Binding var from: String
+    let saved: String
+    @State private var status: LoftUpdate?
+    /// Restart or Update to was sent: busy until the phase changes (the request returns before the restart happens).
+    @State private var sent: String?
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        Section("Updates") {
+            Toggle("Update automatically", isOn: $auto).accessibilityIdentifier("autoUpdateToggle")
+            Text("Checks for new commits every minute. Installs once no agent is running, then restarts.").font(.caption).foregroundStyle(.secondary)
+            if let status, let view = status.view { statusRow(status, view) }
+            if auto { updateFrom }
+        }
+        .task {
+            while !Task.isCancelled {
+                if let s = try? await store.update() {
+                    if s.phase != status?.phase { sent = nil }
+                    status = s
+                }
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
+    }
+
+    @ViewBuilder private func statusRow(_ s: LoftUpdate, _ view: (tone: LoftUpdate.Tone, label: String, title: String)) -> some View {
+        HStack(spacing: 6) {
+            Circle().fill(color(view.tone)).frame(width: 7, height: 7)
+            Text(view.label)
+            Text("·").foregroundStyle(.secondary)
+            Text(s.runningOn).foregroundStyle(.secondary).textSelection(.enabled)
+            Spacer()
+            if s.phase == "restart" {
+                Button(sent == "restart" ? "Restarting…" : "Restart") { Task { await act("restart") { try await store.restart() } } }
+                    .disabled(s.restartDisabled(busy: busy || sent == "restart") || !store.canWrite)
+                    .accessibilityIdentifier("updateRestart")
+            }
+        }
+        .font(.callout.monospaced())
+        .help(view.title)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Update: \(view.label), \(s.runningOn)")
+        .accessibilityIdentifier("updateStatus")
+        if s.phase == "blocked" || s.phase == "error" {
+            Text(view.title).font(s.phase == "error" ? .caption.monospaced() : .caption).foregroundStyle(s.phase == "error" ? Theme.failureInk : .secondary)
+                .textSelection(.enabled).accessibilityIdentifier("updateWhy")
+        }
+        if let held = s.held { Text(held).font(.caption).foregroundStyle(.secondary) }
+        if s.phase == "available", let full = s.latestSha, !full.isEmpty {
+            HStack {
+                if let subject = s.subject { Text(subject).foregroundStyle(.secondary) }
+                Spacer()
+                Button(sent == full ? "Updating…" : "Update to \(s.latest ?? "")") { Task { await act(full) { try await store.installUpdate(sha: full) } } }
+                    .disabled(busy || sent == full || !store.canWrite)
+                    .help(s.subject.map { "\(full)\n\($0)" } ?? full)
+                    .accessibilityIdentifier("updateTo")
+            }
+        }
+        if let error { Text(error).font(.caption).foregroundStyle(Theme.failureInk).accessibilityIdentifier("updateError") }
+    }
+
+    private var updateFrom: some View {
+        let following = saved.isEmpty ? status?.branch ?? "" : saved
+        return Group {
+            LabeledContent {
+                HStack(spacing: 4) {
+                    TextField("Update from", text: $from, prompt: Text(following)).labelsHidden().font(.body.monospaced())
+                        .autocorrectionDisabled()
+                        .accessibilityIdentifier("updateFromField")
+                    Menu {
+                        ForEach(LoftUpdate.branches, id: \.self) { b in Button(b) { from = b } }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .accessibilityLabel("Branches")
+                }
+            } label: {
+                Text("Update from")
+                Text("The branch of origin Loft follows. Pick one or type its name.")
+            }
+            Text("Switching fetches the branch, checks it out, rebuilds Loft and restarts once no agent runs. Refused while Loft's checkout has changes or commits that aren't on origin.")
+                .font(.caption).foregroundStyle(.secondary)
+            if let stays = status?.staysOn(from) { Text(stays).font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("updateStays") }
+            if LoftUpdate.switches(from, following: following) {
+                Label(LoftUpdate.switchWarning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(Theme.attentionInk)
+                    .accessibilityIdentifier("updateSwitchWarning")
+            }
+        }
+    }
+
+    private func color(_ tone: LoftUpdate.Tone) -> Color {
+        switch tone {
+        case .good: Theme.working
+        case .waiting: Theme.attention
+        case .offer: Theme.accent
+        case .bad: Theme.failure
+        }
+    }
+
+    /// Restart or Update to; its refusal (a whole sentence from the server) shows under the row.
+    private func act(_ what: String, _ f: () async throws -> Void) async {
+        busy = true
+        defer { busy = false }
+        do {
+            try await f()
+            sent = what
+            error = nil
+        } catch {
+            self.error = APIError.from(error).title
+        }
+        status = (try? await store.update()) ?? status
     }
 }
 

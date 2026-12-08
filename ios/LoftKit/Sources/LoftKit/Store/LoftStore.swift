@@ -1284,6 +1284,8 @@ public final class LoftStore {
     /// Saves only `changes`: the server keeps every key left out, and an absent `github_token` keeps the saved one.
     public func saveSettings(_ changes: [String: JSONValue]) async throws { _ = try await requireWrite().putServerSettings(.object(changes)) }
     public func restart() async throws { try await requireWrite().restart() }
+    public func update() async throws -> LoftUpdate { try await requireWrite().update() }
+    public func installUpdate(sha: String) async throws { try await requireWrite().installUpdate(sha: sha) }
     public func githubBudget() async throws -> JSONValue { try await requireWrite().githubBudget() }
     public func macAccess() async throws -> JSONValue { try await requireWrite().macAccess() }
     public func repoCommits(name: String) async throws -> [RepoCommit] { try await requireWrite().repoCommits(name: name) }

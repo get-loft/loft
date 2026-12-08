@@ -535,6 +535,28 @@ func renderWindow(store: LoftStore, nav: MacNav, focus: FocusController, to fold
         try? await Task.sleep(for: .seconds(1))
         png("settings-refused")
         HotKeyFailures.shared.refused[LoftShortcut.openLoft.rawValue] = nil
+        // Settings → Updates (#1044) in each phase, in a window of its own so it loads the status as in Settings.
+        if let fixture = store.api as? FixtureAPI {
+            for (phase, from) in [("up_to_date", ""), ("up_to_date", "develop"), ("waiting", ""), ("available", ""), ("updating", ""),
+                                  ("restart", ""), ("error", ""), ("blocked", "")] {
+                fixture.updateStatus = FixtureAPI.update(phase)
+                let host = NSHostingView(rootView: Form { UpdatesSettings(auto: .constant(true), from: .constant(from), saved: "") }
+                    .formStyle(.grouped).frame(width: 720).fixedSize(horizontal: false, vertical: true)
+                    .environment(store).background(WebTheme.canvas))
+                let window = NSWindow(contentRect: NSRect(x: -4000, y: 0, width: 720, height: 600), styleMask: .borderless, backing: .buffered, defer: false)
+                window.contentView = host
+                window.orderFront(nil)
+                try? await Task.sleep(for: .seconds(1.5))
+                window.setContentSize(host.fittingSize)
+                host.layoutSubtreeIfNeeded()
+                if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                    host.cacheDisplay(in: host.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?
+                        .write(to: URL(fileURLWithPath: folder).appendingPathComponent("updates-\(phase)\(from.isEmpty ? "" : "-switch").png"))
+                }
+                window.orderOut(nil)
+            }
+        }
         // A focus session (#609; this one hides nothing): only Agents and Issues, and the time left under the sidebar.
         nav.section = .agents
         try? await Task.sleep(for: .seconds(1))
