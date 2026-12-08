@@ -206,6 +206,8 @@ export type IssueDelivery = {
   github_tickets?: GithubTicket[];
   /** A spec someone else owns whose tickets GitHub didn't give: why. */
   github_error?: string;
+  /** A spec someone else owns whose UI grill (its `## UI` section) left its spec mockups in another Loft: Take over's confirmation warns. */
+  mockups_elsewhere?: boolean;
 };
 
 /** A spec's ticket as GitHub has it, on the page of a spec someone else delivers. */
@@ -1176,6 +1178,8 @@ export const api = {
   startIssueDelivery: (id: string) => req<IssueDelivery & { ok: boolean; duplicate: boolean; ticket: number }>("POST", `/issues/${id}/start-delivery`),
   /** Resume on a stalled or paused Delivery: Loft checks what was done meanwhile, then wakes only the agent its step waits on. */
   resumeIssueDelivery: (id: string) => req<IssueDelivery & { ok: boolean; message: string }>("POST", `/issues/${id}/resume-delivery`),
+  /** Take over on a spec someone else owns: you become the Owner of the spec and its open tickets on GitHub, so this Loft delivers it. */
+  takeOverSpec: (id: string) => req<{ ok: boolean; already: boolean; owner: string; previous: string | null; mockups_elsewhere: boolean; message: string }>("POST", `/issues/${id}/take-over`, {}),
   /** Pause on a running Delivery: Loft stops the run working on it and sends no more wakes until Resume. */
   pauseIssueDelivery: (id: string) => req<IssueDelivery & { ok: boolean; message: string }>("POST", `/issues/${id}/pause-delivery`),
   /** Reopen a done Delivery for tickets published since: its spec PR goes back to draft, and the Lead (or Dev) is woken. */

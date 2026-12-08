@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
-import { Check, CircleDot, ExternalLink, GitPullRequest, Play } from "lucide-react";
+import { Check, CircleDot, ExternalLink, GitPullRequest, Play, TriangleAlert, UserCheck } from "lucide-react";
 import { api, type Agent, type IssueDelivery, type Task } from "../lib/api";
 import { cx } from "../lib/format";
 import { Sticker } from "../components/Sticker";
 import { GithubUser } from "../components/GithubUser";
 import { specProgress } from "../lib/issueOrder";
-import { badgeText, deliveryWaits, deliveryOf, elsewhereNote, githubProgress, panelBadge, specOwner, stageOf, ticketState, ticketsOf, waitsForYou, type BoardTicket, type DeliverySummary, type Stage } from "../lib/specViews";
+import { badgeText, deliveryWaits, deliveryOf, elsewhereNote, githubProgress, panelBadge, specOwner, stageOf, takeOverConfirm, ticketState, ticketsOf, waitsForYou, type BoardTicket, type DeliverySummary, type Stage } from "../lib/specViews";
 import { barSegments, deliveryHeader, deliveryStateLine, ticketRows, type Segment, type Who } from "../lib/deliveryState";
 import { isDeliverableSpec } from "../lib/standaloneTicket";
 import { startDeliveryLabel } from "../lib/startDelivery";
@@ -14,7 +14,7 @@ import { uiGrillHold } from "../lib/uiGrill";
 import { useAction } from "../lib/useAction";
 import { DeliveryLine } from "../components/DeliveryLine";
 import { ActionButton } from "../components/ActionButton";
-import { ErrorLine } from "../components/Callout";
+import { Callout, ErrorLine } from "../components/Callout";
 import { StartWarning } from "../components/StartWarning";
 import { WorkflowLine } from "../components/WorkflowWarnings";
 import { AgentLink, DeliveryButtons, SaidLine, useDeliveryActions } from "./TaskActions";
@@ -120,12 +120,16 @@ function useSpecOwner(spec: Task, key: string, on: boolean) {
 /** A spec's Delivery on its own page: where it stands, its buttons, a segment per ticket, then every ticket with its
  *  verdicts, its state and who has it, and the workflows warning. Pause, Resume, Reopen and Start delivery show on an
  *  open spec on GitHub, as the server allows them. A spec someone else owns shows "Delivered by @x" and its progress
- *  on GitHub instead, with no Start (their Loft delivers it); one with no Owner says it's open to the team. */
+ *  on GitHub instead, with Take over in place of Start (their Loft delivers it): after a confirmation saying who
+ *  delivers it and what moves, it makes you the Owner, and Start delivery shows. One with no Owner says it's open to
+ *  the team. */
 export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task; openTicket: (id: string) => void; reload: () => void }) {
   const d = deliveryOf(spec, c.deliveries), stage = stageOf(spec, d), url = prUrl(spec, d);
   const controls = isDeliverableSpec(spec);
   const children = c.tasks.filter((x) => x.parent_id === spec.id).map((x) => `${x.id}:${x.state}:${x.labels.join(",")}`).join(" ");
-  const info = useSpecOwner(spec, `${spec.owner}|${spec.updated_at}|${d?.state}|${children}`, controls);
+  // Take over reads it again: the issue list may not have heard of the new Owner yet.
+  const [readAgain, setReadAgain] = useState(0);
+  const info = useSpecOwner(spec, `${spec.owner}|${spec.updated_at}|${d?.state}|${children}|${readAgain}`, controls);
   const owner = controls ? specOwner(info) : null;
   const other = owner?.kind === "other" ? owner : null;
   const gh = other && info?.github_tickets ? githubProgress(other.login, info.github_tickets) : null;
@@ -154,6 +158,23 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
       }
     });
   };
+  // Take over: a confirmation first; Cancel changes nothing.
+  const taking = useAction();
+  const [confirm, setConfirm] = useState(false);
+  // What Take over said: shown once the page reads the spec as yours.
+  const [took, setTook] = useState<string | null>(null);
+  const takeOver = () =>
+    taking.run(async () => {
+      try {
+        const r = await api.takeOverSpec(spec.id);
+        setConfirm(false);
+        setTook(r.message);
+      } finally {
+        setReadAgain((n) => n + 1);
+        reload();
+      }
+    });
+  const asked = other && confirm ? takeOverConfirm(other.login, info?.github_tickets, info?.mockups_elsewhere) : null;
   const hold = uiGrillHold(d);
   const badge = panelBadge(stage, d);
   const line = deliveryStateLine(d);
@@ -189,6 +210,12 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
           )}
           {url && <a href={url} target="_blank" rel="noreferrer" className="chip gap-1 text-[11px] whitespace-nowrap hover:text-fg"><GitPullRequest className="size-3" /> Spec PR #{d!.pr} <ExternalLink className="size-3" /></a>}
         </div>
+        {/* One primary action: hidden while its confirmation is open, and once taken until the page reads it as yours. */}
+        {controls && other && !confirm && !took && (
+          <ActionButton icon={<UserCheck className="size-3.5" />} onClick={() => setConfirm(true)} data-take-over>
+            Take over
+          </ActionButton>
+        )}
         {controls && (d?.started ? <DeliveryButtons d={d} a={a} /> : other ? null : reading ? <div className="skeleton h-[30px] w-[120px] shrink-0 rounded-full" aria-hidden /> : (
           <ActionButton icon={<Play className="size-3.5" />} pending={starting.busy} pendingLabel={startDeliveryLabel(true)} disabled={!!hold} title={hold?.title} onClick={d?.waits_on?.length ? () => setWarn(true) : start}>
             {startDeliveryLabel(false)}
@@ -212,6 +239,25 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
         </div>
       )}
       {stage === "ready" && <div className="-mt-1.5 text-[12.5px] text-warn">{d?.can_reopen ? "Done, but tickets published since are open: Reopen delivery builds them." : "Marked ready: waiting for you to merge."}</div>}
+      {asked && (
+        <Callout tone="accent" icon={<UserCheck />} className="-mt-0.5">
+          <div className="space-y-2" data-take-over-confirm>
+            <div>{asked.text}</div>
+            {asked.mockups && (
+              <div className="flex items-start gap-1.5 text-warn" data-take-over-mockups>
+                <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
+                <span>{asked.mockups}</span>
+              </div>
+            )}
+            <div className="flex flex-wrap gap-2">
+              <ActionButton className="text-[12px]" pending={taking.busy} pendingLabel="Taking over…" onClick={takeOver}>Take over</ActionButton>
+              <button className="btn text-[12px]" disabled={taking.busy} onClick={() => setConfirm(false)}>Cancel</button>
+            </div>
+            <ErrorLine error={taking.error} />
+          </div>
+        </Callout>
+      )}
+      {!other && <SaidLine said={took} />}
       {warn && !!d?.waits_on?.length && <StartWarning waits={d.waits_on} onStart={start} startPending={starting.busy} onCancel={() => setWarn(false)} onStarted={reload} />}
       <SaidLine said={a.said} />
       <ErrorLine error={a.error ?? starting.error} />

@@ -8844,6 +8844,158 @@ pub(crate) mod tests {
         assert!(woken(&st, &dev).is_empty());
     }
 
+    /// Take over on spec issue `spec`'s page.
+    async fn take_over(st: &AppState, spec: &crate::db::Task) -> Result<Value, (axum::http::StatusCode, String)> {
+        crate::delivery::take_over_from_issue(State(st.clone()), Path(spec.id.clone())).await.map(|v| v.0).map_err(|e| (e.0, e.1))
+    }
+
+    /// GitHub answering Loft's Owner change on each of these issues of `slug`: Loft's user owns it now.
+    fn owner_patches(fake: &Fake, slug: &str, ns: &[i64]) {
+        for &n in ns {
+            let mut now = if n == 40 { gh_spec(slug, 40, "Rounds") } else { gh_ticket(slug, n, "open", "x") };
+            now["assignees"] = json!([{ "login": "octo-me" }]);
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, now);
+        }
+    }
+
+    #[tokio::test]
+    async fn take_over_makes_the_user_the_owner_of_the_spec_and_its_open_tickets_and_start_follows() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/take-over";
+        let mut cross = gh_ticket("octo/agent", 44, "open", "x");
+        cross["repository_url"] = json!(format!("{}/repos/octo/agent", crate::github::api_base()));
+        let mut mates = gh_ticket(slug, 43, "open", "x");
+        (mates["labels"], mates["assignees"]) = (json!([{ "name": "ready-for-agent" }, { "name": "in-progress" }]), json!([{ "login": "octo-mate" }]));
+        let (spec, dev, lead) = startable(&st, &fake, "take-over", json!([gh_ticket(slug, 41, "open", "x"), gh_ticket(slug, 42, "closed", "x"), mates, cross]));
+        mirror_owned_by(&st, &fake, "take-over", slug, &["octo-mate"], "2026-11-02T00:00:00Z");
+        owner_patches(&fake, slug, &[40, 41, 43]);
+        assert_eq!((&spec_page(&st, &spec).await["owner"], &spec_page(&st, &spec).await["mockups_elsewhere"]), (&json!("octo-mate"), &json!(false)));
+
+        let v = take_over(&st, &spec).await.unwrap();
+        assert_eq!((&v["ok"], &v["already"], &v["owner"], &v["previous"], &v["mockups_elsewhere"]), (&json!(true), &json!(false), &json!("octo-me"), &json!("octo-mate"), &json!(false)));
+        assert_eq!(v["message"], "You took over spec #40 from @octo-mate: you are the Owner of the spec and its 2 open tickets on GitHub now, so this Loft delivers it.");
+        // The open tickets of the spec's repo (the mate's in-progress one too), then the spec; not the closed one, nor the other repo's.
+        assert_eq!(owner_writes(&fake, slug), [("41".to_string(), json!(["octo-me"])), ("43".to_string(), json!(["octo-me"])), ("40".to_string(), json!(["octo-me"]))]);
+        assert!(fake.seen("/repos/octo/agent").is_empty());
+        assert!(posts(&fake, slug, "issues/41/labels").is_empty() && posts(&fake, slug, "pulls").is_empty(), "Take over starts nothing");
+        assert!(st.db.get_delivery(slug, 40).unwrap().is_none() && woken(&st, &dev).is_empty() && woken(&st, &lead).is_empty());
+        // The page offers Start delivery now: the spec is the user's, right away.
+        let page = spec_page(&st, &spec).await;
+        assert_eq!((&page["owner"], &page["owner_is_you"], &page["started"]), (&json!("octo-me"), &json!(true), &json!(false)));
+        assert!(page.get("github_tickets").is_none());
+        let lines: Vec<String> = st.db.list_task_comments(&spec.id, 100, None).unwrap().into_iter().filter(|c| c.kind == "status").map(|c| c.text).collect();
+        assert!(lines.iter().any(|l| l.starts_with("You took over spec #40 from @octo-mate")), "{lines:?}");
+
+        // GitHub has it as the user's now: Start starts it, with no Owner to claim.
+        owned_by(&fake, slug, &["octo-me"]);
+        crate::delivery::start_from_issue(State(st.clone()), Path(spec.id.clone())).await.unwrap();
+        assert_eq!(owner_writes(&fake, slug).len(), 3);
+        assert_eq!(delivery(&st, slug).state, "running");
+        assert!(woken(&st, &lead).iter().any(|w| w.contains("hand out its tickets")), "{:?}", woken(&st, &lead));
+    }
+
+    #[tokio::test]
+    async fn take_over_reads_github_again_and_changes_nothing_on_a_spec_already_yours_or_on_a_ticket() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/take-mine";
+        let (spec, _, _) = startable(&st, &fake, "take-mine", json!([gh_ticket(slug, 41, "open", "x")]));
+        // Mirrored as a mate's, but GitHub has it back with Loft's user (logins ignore case).
+        mirror_owned_by(&st, &fake, "take-mine", slug, &["octo-mate"], "2026-11-02T00:00:00Z");
+        owned_by(&fake, slug, &["Octo-Me"]);
+        let v = take_over(&st, &spec).await.unwrap();
+        assert_eq!((&v["already"], &v["previous"]), (&json!(true), &Value::Null));
+        assert!(owner_writes(&fake, slug).is_empty());
+
+        // No Owner: open to the team, and Take over claims it like Start would.
+        owned_by(&fake, slug, &[]);
+        owner_patches(&fake, slug, &[40, 41]);
+        let v = take_over(&st, &spec).await.unwrap();
+        assert_eq!((&v["already"], &v["previous"]), (&json!(false), &Value::Null));
+        assert_eq!(v["message"], "You took over spec #40: you are the Owner of the spec and its open ticket on GitHub now, so this Loft delivers it.");
+        assert_eq!(owner_writes(&fake, slug).into_iter().map(|(n, _)| n).collect::<Vec<_>>(), ["41", "40"]);
+
+        // A ticket has no Owner to take over, and a spec closed on GitHub neither.
+        let ticket = crate::mirror::bring_in(&st, "take-mine", slug, &gh_ticket(slug, 41, "open", "x")).unwrap().0;
+        assert_eq!(take_over(&st, &ticket).await.unwrap_err(), (axum::http::StatusCode::BAD_REQUEST, "Only a spec on GitHub has an Owner to take over.".to_string()));
+        let mut closed = owned_by(&fake, slug, &["octo-mate"]);
+        closed["state"] = json!("closed");
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, closed);
+        assert!(take_over(&st, &spec).await.unwrap_err().1.starts_with("#40 isn't an open spec on GitHub"));
+        assert_eq!(owner_writes(&fake, slug).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn take_over_warns_when_the_specs_ui_grill_left_its_mockups_in_another_loft() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/take-ui";
+        let (spec, _, _) = startable(&st, &fake, "take-ui", json!([gh_ticket(slug, 41, "open", "x")]));
+        // A mate's spec whose UI grill wrote its `## UI` section (in their Loft).
+        let mut theirs = owned_by(&fake, slug, &["octo-mate"]);
+        (theirs["body"], theirs["updated_at"]) = (json!("## Problem Statement\n\nIt hurts.\n\n## UI\n\nThe empty state: `home-empty.png`.\n\n## Branch\n\nspec"), json!("2026-11-02T00:00:00Z"));
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, theirs.clone());
+        crate::mirror::bring_in(&st, "take-ui", slug, &theirs).unwrap();
+        owner_patches(&fake, slug, &[40, 41]);
+
+        assert_eq!(spec_page(&st, &spec).await["mockups_elsewhere"], true, "the confirmation warns before anything changes");
+        let v = take_over(&st, &spec).await.unwrap();
+        assert_eq!(v["mockups_elsewhere"], true);
+        assert!(v["message"].as_str().unwrap().ends_with("Its spec mockups stayed in the Loft that ran its UI grill: the Designer and the Dev get its `## UI` section in text only."), "{v}");
+
+        // This Loft ran the grill and keeps its mockups: nothing to warn about.
+        crate::delivery::record_spec(&st, slug, 40, "take-ui", "", "spec/40-rounds");
+        let dir = crate::design::mockups_dir(&st, slug, 40);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("home-empty.png"), b"png").unwrap();
+        let design = crate::db::Design { dir: dir.to_string_lossy().into(), mockups: vec!["home-empty.png".into()], tickets: vec![41], by: "designer".into(), attached_at: "2026-11-01T00:00:00Z".into(), grill: None, before: vec![], branch_made: false };
+        crate::delivery::update(&st, slug, 40, |d| d.design = Some(design));
+        mirror_owned_by(&st, &fake, "take-ui", slug, &["octo-mate"], "2026-11-03T00:00:00Z");
+        let mut again = owned_by(&fake, slug, &["octo-mate"]);
+        (again["body"], again["updated_at"]) = (theirs["body"].clone(), json!("2026-11-04T00:00:00Z"));
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, again.clone());
+        crate::mirror::bring_in(&st, "take-ui", slug, &again).unwrap();
+        assert_eq!(spec_page(&st, &spec).await["mockups_elsewhere"], false);
+        assert_eq!(take_over(&st, &spec).await.unwrap()["mockups_elsewhere"], false);
+
+        // Its mockups gone from disk: the warning is back.
+        std::fs::remove_file(dir.join("home-empty.png")).unwrap();
+        assert_eq!(take_over(&st, &spec).await.unwrap()["mockups_elsewhere"], true);
+
+        // A spec with no `## UI` section (one quoted in a code block isn't one) had no UI grill.
+        let mut plain = owned_by(&fake, slug, &["octo-mate"]);
+        (plain["body"], plain["updated_at"]) = (json!("## Problem Statement\n\n```\n## UI\n```"), json!("2026-11-05T00:00:00Z"));
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, plain.clone());
+        crate::mirror::bring_in(&st, "take-ui", slug, &plain).unwrap();
+        st.db.delete_delivery(slug, 40).unwrap();
+        assert_eq!(spec_page(&st, &spec).await["mockups_elsewhere"], false);
+        assert_eq!(take_over(&st, &spec).await.unwrap()["mockups_elsewhere"], false);
+    }
+
+    #[tokio::test]
+    async fn no_agent_can_take_a_spec_over_through_mcp() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/take-mcp";
+        let (_spec, dev, lead) = startable(&st, &fake, "take-mcp", json!([gh_ticket(slug, 41, "open", "x")]));
+        lead_may_resume(&st, "take-mcp", true).await;
+        owned_by(&fake, slug, &["octo-mate"]);
+        owner_patches(&fake, slug, &[40, 41]);
+        let designer = busy(&st, "Iris", "take-mcp", "designer");
+        for a in [&lead, &dev, &designer] {
+            let names = lead_tool_names(&st, a);
+            assert!(!names.iter().any(|n| n.contains("take") || n.contains("owner") || n.contains("claim")), "{}: {names:?}", a.name);
+            for name in ["take_over", "take_over_spec"] {
+                let out = crate::mcp::call_tool(&st, &a.id, name, json!({ "ticket": 40, "spec": 40 })).await;
+                assert!(out.to_string().contains(&format!("unknown tool {name}")), "{out}");
+            }
+        }
+        // Nor through the tools that start it: the Lead's start is refused on a mate's spec.
+        assert!(tool(&st, &lead, "start_delivery", json!({ "ticket": 40 })).await.unwrap_err().contains("delivered by @octo-mate"));
+        assert!(owner_writes(&fake, slug).is_empty());
+    }
+
     #[tokio::test]
     async fn the_lead_starts_a_standalone_ticket_delivery() {
         let st = state();

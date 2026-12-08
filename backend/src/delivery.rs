@@ -4977,6 +4977,56 @@ async fn claim_spec(state: &AppState, repo: &str, spec: i64, c: &Claim) -> Resul
     Ok(())
 }
 
+/// `POST /api/issues/{id}/take-over`: Take over on the page of a spec someone else owns (ADR 0008). Read again on
+/// GitHub first, Loft's user becomes the Owner of its open tickets in the spec's repo and then of the spec, as
+/// [`claim_spec`] does; closed tickets stay as they are. Its page then offers Start delivery (Resume, on a Delivery
+/// paused here when the spec went to someone else). One that is already the user's changes nothing (`already`).
+/// `previous`: who delivered it until now (null when it had no Owner). `mockups_elsewhere`: see [`mockups_elsewhere`].
+/// A user endpoint (ADR 0004): no MCP tool takes a spec over.
+pub async fn take_over_from_issue(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let t = state.db.get_task(&id)?.ok_or_else(not_found)?;
+    let Some(g) = t.github.clone().filter(|_| t.labels.iter().any(|l| l.eq_ignore_ascii_case("spec"))) else {
+        return Err(bad("Only a spec on GitHub has an Owner to take over."));
+    };
+    let (repo, spec, st) = (g.repo.as_str(), g.number, &state);
+    let read = |path: String| async move { crate::github::get(st, &format!("/repos/{repo}{path}")).await.map_err(|e| bad(format!("Couldn't read spec #{spec} on {repo}: {e}"))) };
+    let i = read(format!("/issues/{spec}")).await?;
+    let is_spec = i["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("spec")));
+    if !is_spec || i["state"] != "open" || i.get("pull_request").is_some() {
+        return Err(bad(format!("#{spec} isn't an open spec on GitHub (an issue labelled `spec`), so there's nothing to take over.")));
+    }
+    let me = crate::planning::login(&state).await.map_err(bad)?;
+    let previous = match owner_of(&state, &i).await.map_err(bad)? {
+        Owner::Mine => return Ok(Json(json!({ "ok": true, "already": true, "owner": me, "previous": null, "mockups_elsewhere": false, "message": format!("Spec #{spec} is already yours: this Loft delivers it.") }))),
+        Owner::Nobody(_) => None,
+        Owner::Other(who) => Some(who),
+    };
+    let subs: Vec<Value> = read(format!("/issues/{spec}/sub_issues?per_page=100")).await?.as_array().into_iter().flatten().filter(|x| x.get("pull_request").is_none() && x["number"].is_i64()).cloned().collect();
+    let open = subs.iter().filter(|x| x["state"] == "open" && crate::planning::repo_of(x, repo).eq_ignore_ascii_case(repo)).count();
+    claim_spec(&state, repo, spec, &Claim { login: me.clone(), subs }).await.map_err(bad)?;
+    let elsewhere = mockups_elsewhere(&state, repo, spec, i["body"].as_str().unwrap_or(""));
+    let tickets = match open {
+        0 => String::new(),
+        1 => " and its open ticket".into(),
+        n => format!(" and its {n} open tickets"),
+    };
+    let from = previous.as_ref().map_or_else(String::new, |w| format!(" from @{w}"));
+    let mockups = if elsewhere { " Its spec mockups stayed in the Loft that ran its UI grill: the Designer and the Dev get its `## UI` section in text only." } else { "" };
+    let message = format!("You took over spec #{spec}{from}: you are the Owner of the spec{tickets} on GitHub now, so this Loft delivers it.{mockups}");
+    if let Some(t) = state.db.get_task(&id)? {
+        crate::tasks::log_status(&state, &t, "user", &message);
+    }
+    Ok(Json(json!({ "ok": true, "already": false, "owner": me, "previous": previous, "mockups_elsewhere": elsewhere, "message": message })))
+}
+
+/// Whether spec #spec on `repo`, whose body is `body`, had a UI grill (its `## UI` section) whose spec mockups this Loft
+/// doesn't have: the grill ran in another Loft, so its Designer and Dev here get the section in text only. A design
+/// attached here with no mockups lacks none.
+fn mockups_elsewhere(state: &AppState, repo: &str, spec: i64, body: &str) -> bool {
+    let here = state.db.get_delivery(repo, spec).ok().flatten().and_then(|d| d.design).is_some_and(|g| g.mockups.iter().all(|m| std::path::Path::new(&g.dir).join(m).is_file()));
+    crate::design::has_section(body) && !here
+}
+
 /// The end-of-planning card's Start reads spec #spec's tickets on GitHub again first, as Start on the spec's page
 /// does: one closed since it was published counts as done, and one labelled `in-progress` (another Loft builds it)
 /// or with an open PR of its own is built elsewhere, so it's never handed out. Its blockers stay as published. It
@@ -5202,7 +5252,8 @@ fn set_fields(v: &mut Value, more: Value) {
 /// Who delivers open spec `t` on GitHub, for its page (ADR 0008): `owner`, its Owner as mirrored (null when it has
 /// none: open to the team), and `owner_is_you`, whether that's Loft's user. Outside the Owner's Loft, its tickets as
 /// GitHub has them now, `github_tickets` (each `closed`, `in_progress` when labelled `in-progress`, or `open`), or
-/// `github_error` when they couldn't be read. None for any other issue, or while Loft's user isn't known.
+/// `github_error` when they couldn't be read, and `mockups_elsewhere` ([`mockups_elsewhere`]) for Take over's
+/// confirmation. None for any other issue, or while Loft's user isn't known.
 async fn spec_owner(state: &AppState, t: &crate::db::Task) -> Option<Value> {
     let g = t.github.as_ref()?;
     if g.state != "open" || !t.labels.iter().any(|l| l.eq_ignore_ascii_case("spec")) {
@@ -5215,6 +5266,8 @@ async fn spec_owner(state: &AppState, t: &crate::db::Task) -> Option<Value> {
     if owner.is_empty() || mine {
         return Some(v);
     }
+    // For Take over's confirmation to warn before anything changes.
+    v["mockups_elsewhere"] = json!(mockups_elsewhere(state, &g.repo, g.number, &t.description));
     match crate::github::get(state, &format!("/repos/{}/issues/{}/sub_issues?per_page=100", g.repo, g.number)).await {
         Ok(subs) => {
             let labelled = |x: &Value| x["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("in-progress")));

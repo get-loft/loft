@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { arrange, badgeText, elsewhereNote, githubProgress, ownerFact, panelBadge, specOwner, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
+import { arrange, badgeText, elsewhereNote, githubProgress, ownerFact, panelBadge, specOwner, takeOverConfirm, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { GithubTicket, Task } from "../src/lib/api.ts";
 import { specProgress } from "../src/lib/issueOrder.ts";
 
@@ -273,4 +273,20 @@ test("a spec someone else owns counts its tickets on GitHub: closed is done, in-
   // The state stays short, so a long login can't push the row past a phone's panel; the login has its own column.
   assert.deepEqual(g.rows.slice(2, 5).map((r) => [r.number, r.text, r.tone, r.owner]), [[43, "done", "good", null], [44, "in progress", "accent", "octo-mate"], [45, "open", "muted", null]]);
   assert.deepEqual(githubProgress("octo-mate", []), { done: 0, total: 0, segments: [], rows: [] });
+});
+
+test("Take over's confirmation says who delivers the spec today and that only its open tickets move", () => {
+  const tickets: GithubTicket[] = Array.from({ length: 14 }, (_, i) => ({ number: 41 + i, title: `Ticket ${41 + i}`, state: i < 3 ? "closed" : i === 3 ? "in_progress" : "open" }));
+  const c = takeOverConfirm("octo-mate", tickets, false);
+  assert.equal(c.text, "@octo-mate delivers this spec today: their Loft hands out its tickets. Take over makes you its Owner on GitHub, and of its 11 open tickets, so this Loft delivers it and theirs pauses its Delivery. The 3 done stay as they are.");
+  assert.equal(c.mockups, null);
+  // One of each, none, or tickets GitHub didn't give.
+  assert.match(takeOverConfirm("octo-mate", [tickets[0], tickets[5]], undefined).text, /, and of its open ticket, so .* The done one stays as it is\.$/);
+  assert.match(takeOverConfirm("octo-mate", [], undefined).text, /Owner on GitHub, so this Loft/);
+  assert.match(takeOverConfirm("octo-mate", undefined, undefined).text, /, and of its open tickets, so this Loft delivers it and theirs pauses its Delivery\.$/);
+});
+
+test("Take over's confirmation warns when the spec's UI grill left its mockups in another Loft", () => {
+  const c = takeOverConfirm("octo-mate", [], true);
+  assert.equal(c.mockups, "Its UI grill ran in another Loft, which keeps its spec mockups: the Designer and the Dev here get its `## UI` section in text only.");
 });
