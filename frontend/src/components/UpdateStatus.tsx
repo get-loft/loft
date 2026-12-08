@@ -60,18 +60,13 @@ export function UpdateStatus({ live }: { live: boolean }) {
   return (
     <span className="flex min-w-0 items-center gap-1.5 whitespace-nowrap font-mono text-[11px] text-fg-3" title={`${title} Loft ${runningOn(s)}.`}>
       <span className={cx("size-1.5 shrink-0 rounded-full", dot)} />
-      {/* The label gives way next, cut with an ellipsis; the tooltip has the full sentence. */}
-      <span data-update-label className="min-w-0 truncate">{label}</span>
-      {/* The branch gives way first when the bar is tight, with its dot; the tooltip has it in full. When it doesn't fit,
-          it wraps past a zero-width space (which gives the first line its height) onto a line the box hides, rather
-          than shrinking to "·…". Its box shrinks before the label does, and carries its own gap (-ml-1.5, then ml-1.5),
-          so a hidden branch keeps no room. */}
-      {s.branch && (
-        <span className="-ml-1.5 flex h-[1lh] min-w-0 shrink-[999] flex-wrap overflow-hidden">
-          <span aria-hidden="true">{"\u200b"}</span>
-          <span data-branch className="ml-1.5 max-w-[22ch] truncate text-fg-2">· {s.branch}</span>
-        </span>
-      )}
+      {/* The branch gives way first when the bar is tight, then the label, cut with an ellipsis; the tooltip has both
+          in full. They share one wrapping box: a branch that doesn't fit wraps whole onto a line the box hides, rather
+          than shrinking to "·…", and only then is the label, alone on its line, cut. */}
+      <span className="flex h-[1lh] min-w-0 flex-wrap gap-x-1.5 overflow-hidden">
+        <span data-update-label className="min-w-0 truncate">{label}</span>
+        {s.branch && <span data-branch className="max-w-[22ch] truncate text-fg-2">· {s.branch}</span>}
+      </span>
       {s.phase === "restart" && (
         <ActionButton type="button" variant="link" pending={working} pendingLabel="Restarting…" disabled={restartDisabled(s, working)} onClick={restart}>
           Restart
