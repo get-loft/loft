@@ -10216,7 +10216,7 @@ pub(crate) mod tests {
         assert_eq!(ticket_reviewers(&st, name), ["qa", "code_reviewer"], "nothing refused was saved");
         assert_eq!(revs(&change(json!([])).await.unwrap().0)["value"], json!([]), "none at all");
 
-        // The Lead reads them, but only the user changes them: they shape the LoftFlow (ADR 0008).
+        // The Lead reads them, but only the user changes them: they shape the LoftFlow (ADR 0009).
         change(json!(["qa"])).await.unwrap();
         let lead = busy(&st, "Lead", name, "lead");
         let out = settings_tool(&st, &lead, "project_settings", json!({})).await.unwrap();

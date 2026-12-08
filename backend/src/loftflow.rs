@@ -1,4 +1,4 @@
-//! A project's LoftFlow (ADR 0008): the ordered steps its Deliveries run. A project the user never changed reads
+//! A project's LoftFlow (ADR 0009): the ordered steps its Deliveries run. A project the user never changed reads
 //! the default made from its Ticket reviewers setting. Only the user changes it, through `PUT /api/projects/loftflow`
 //! (a user endpoint, ADR 0004); no MCP tool does. The Lead can only propose one (`propose_loftflow`): it waits in Needs
 //! you and applies on the user's Approve. Every change is logged: who, when, and the flow before and after.
