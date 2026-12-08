@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { ArrowLeft, X } from "lucide-react";
 import type { Agent, GrillSession } from "../../lib/api";
-import { interviewShows, roundWait, stopPageOverscroll } from "../../lib/interview";
+import { hopTo, interviewShows, roundWait, stopPageOverscroll } from "../../lib/interview";
 import { useNow } from "../../lib/useNow";
 import { Dialog } from "../../components/Dialog";
 import { GrillBar } from "./GrillBar";
@@ -27,6 +27,7 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
   const close = () => (fromChat ? navigate(-1) : navigate(`/agents/${agent.id}`, { replace: true }));
   const closeRef = useRef(close);
   closeRef.current = close;
+  const fields = useRef<HTMLDivElement>(null);
 
   // Only an interview seen open here closes the modal: on a direct load the session is still on its way.
   const seen = useRef(false);
@@ -56,9 +57,10 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
             <X className="size-4" />
           </button>
         </div>
+        <Hop step={-1} fields={fields} />
       </div>
 
-      <div className="mx-auto w-full max-w-3xl flex-1 space-y-3 px-4 py-4">
+      <div ref={fields} className="mx-auto w-full max-w-3xl flex-1 space-y-3 px-4 py-4">
         {shows === "round" && session ? (
           <>
             {(session.questions ?? []).map((q, i) => (
@@ -98,6 +100,7 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
           <div className="mx-auto max-w-3xl px-4 py-3">
             <GrillBar agent={agent} session={session} fullScreen />
           </div>
+          <Hop step={1} fields={fields} />
         </div>
       )}
     </Dialog>
@@ -105,6 +108,27 @@ export function InterviewView({ agent, session }: { agent: Agent; session: Grill
 }
 
 const BOX = "interview-modal";
+
+/**
+ * iPhone Safari's ↑ and ↓ above the keyboard skip a field whose middle is hidden (behind the header or footer, or
+ * scrolled out of the box: WebKit hit-tests it), so they stopped at the first answer off screen. The header and the
+ * footer each hold an invisible field that is always on screen, so ↑ (header) or ↓ (footer) always reach one: it passes
+ * focus on to the answer field before or after the one just left. Touch screens only: Tab on a desktop never stops here.
+ */
+function Hop({ step, fields }: { step: 1 | -1; fields: RefObject<HTMLDivElement | null> }) {
+  return (
+    <input
+      aria-hidden
+      className="absolute left-0 top-0 hidden size-px text-base opacity-0 [@media(pointer:coarse)]:block"
+      onFocus={(e) => {
+        const all = [...(fields.current?.querySelectorAll("textarea") ?? [])];
+        const to = hopTo(all, e.relatedTarget as HTMLTextAreaElement | null, step);
+        if (to) to.focus();
+        else e.currentTarget.blur();
+      }}
+    />
+  );
+}
 
 /**
  * At phone width, where the modal is the whole screen: the box fits the visible part of the screen (the visual
