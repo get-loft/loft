@@ -8610,7 +8610,7 @@ pub(crate) mod tests {
 
         // Without a group, or with one that doesn't work in it, nothing starts and nothing is made on GitHub.
         let err = start_as(&st, &spec.id, None).await.unwrap_err().1;
-        assert_eq!(err, "The Delivery didn't start: agents of more than one group work in grp-pick (far and grp-pick), so the user picks the group that delivers this spec.");
+        assert_eq!(err, "The Delivery didn't start: agents of more than one group work in grp-pick (far and grp-pick), so the user picks the group that delivers this spec. Start it from its page in Loft on the web, which asks which one.");
         assert!(start_as(&st, &spec.id, Some("nope")).await.unwrap_err().1.contains("nope isn't one of the groups that work in grp-pick"));
         assert!(st.db.get_delivery(slug, 40).unwrap().is_none());
         assert!(posts(&fake, slug, "pulls").is_empty() && posts(&fake, slug, "issues/41/labels").is_empty());
@@ -8643,6 +8643,32 @@ pub(crate) mod tests {
         start_as(&st, &spec.id, None).await.unwrap();
         assert_eq!(delivery(&st, slug).group, "grp-one");
         assert!(woken(&st, &dev).last().is_some_and(|w| w.contains("build ticket #41")));
+    }
+
+    #[tokio::test]
+    async fn a_spec_waiting_on_one_whose_group_the_user_picks_lists_those_groups_so_start_it_first_asks_too() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/grp-first";
+        planner_on(&st, "grp-first", Some(&format!("git@github.com:{slug}.git")));
+        grouped(&st, "Near Dev", "grp-first", "grp-first", "dev");
+        grouped(&st, "Far Dev", "far", "grp-first", "dev");
+        let first = spec_40_on(&st, &fake, "grp-first", slug, json!([gh_ticket(slug, 41, "open", "x")]));
+        // Spec #40's Delivery, planned by nobody, and a spec elsewhere whose ticket waits on its #41.
+        let planned = |repo: &str, spec: i64, project: &str, ticket: crate::db::DeliveryTicket| {
+            let mut d: crate::db::Delivery = serde_json::from_value(json!({ "repo": repo, "spec": spec, "project": project, "state": "planned", "created_at": "2026-12-08T10:00:00+00:00" })).unwrap();
+            d.tickets = vec![ticket];
+            st.db.save_delivery(&d).unwrap();
+            d
+        };
+        planned(slug, 40, "grp-first", crate::db::DeliveryTicket::new(41, "x", vec![], "open"));
+        let waiting = planned("octo/elsewhere", 7, "elsewhere", crate::db::DeliveryTicket { waiting_on: vec![format!("{slug}#41")], ..crate::db::DeliveryTicket::new(8, "y", vec![], "open") });
+
+        let shown = crate::delivery::delivery_json(&st, &waiting);
+        assert_eq!(shown["waits_on"][0]["delivery"], json!({ "repo": slug, "spec": 40, "project": "grp-first", "started": false, "issue_id": first.id, "groups": ["far", "grp-first"] }), "{shown}");
+        // Once its group is picked, it asks no more.
+        crate::delivery::update(&st, slug, 40, |d| d.group = "far".into()).unwrap();
+        assert!(crate::delivery::delivery_json(&st, &waiting)["waits_on"][0]["delivery"].get("groups").is_none());
     }
 
     #[tokio::test]

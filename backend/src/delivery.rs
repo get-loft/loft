@@ -4898,7 +4898,8 @@ async fn start_issue(state: &AppState, id: &str, group: Option<&str>) -> ApiResu
         let what = if t.labels.iter().any(|l| l.eq_ignore_ascii_case("spec")) { "this spec" } else { "this ticket" };
         return Err(bad(match group {
             Some(g) => format!("The Delivery didn't start: {} isn't one of the groups that work in {} ({}).", g.trim(), t.project.trim(), list_of(&choices)),
-            None => pick_group(what, &t.project, &choices),
+            // Only a client that doesn't ask sends none: the iPhone app, or an older page.
+            None => format!("{} Start it from its page in Loft on the web, which asks which one.", pick_group(what, &t.project, &choices)),
         }));
     }
     let state = state.clone();
@@ -5420,17 +5421,30 @@ fn tickets_json(state: &AppState, d: &Delivery) -> Value {
 }
 
 /// The open blockers outside `d`'s spec that its tickets wait on, each with the Delivery it belongs to
-/// (null when it has none), so the user can start that one first.
+/// (null when it has none), so the user can start that one first: its project, and the groups its Start asks the
+/// user to pick from ([`start_choices`]) when it asks.
 fn waits_on(state: &AppState, d: &Delivery) -> Vec<Value> {
     let mut all: Vec<&String> = d.tickets.iter().filter(|t| t.state != "closed").flat_map(|t| &t.waiting_on).collect();
     all.dedup();
+    if all.is_empty() {
+        return vec![];
+    }
     let others = state.db.all_deliveries().unwrap_or_default();
+    let agents = state.db.list_agents().unwrap_or_default();
     all.iter()
         .map(|w| {
             let of = parse_blocker(w).and_then(|(repo, n)| others.iter().find(|o| o.repo.eq_ignore_ascii_case(repo) && o.ticket(n).is_some()));
             // `issue_id`: the spec's Loft issue, to start its Delivery from here.
             let issue = of.and_then(|o| state.db.task_of_issue(&o.repo, o.spec).ok().flatten());
-            json!({ "blocker": w, "delivery": of.map(|o| json!({ "repo": o.repo, "spec": o.spec, "started": o.state != "planned", "issue_id": issue.map(|t| t.id.clone()) })) })
+            let delivery = of.map(|o| {
+                let mut v = json!({ "repo": o.repo, "spec": o.spec, "project": o.project, "started": o.state != "planned", "issue_id": issue.as_ref().map(|t| t.id.clone()) });
+                let groups = issue.as_ref().map(|t| start_choices(state, &agents, t)).unwrap_or_default();
+                if !groups.is_empty() {
+                    v["groups"] = json!(groups);
+                }
+                v
+            });
+            json!({ "blocker": w, "delivery": delivery })
         })
         .collect()
 }

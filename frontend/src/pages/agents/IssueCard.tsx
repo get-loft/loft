@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { CircleDot, Play } from "lucide-react";
 import { api, type IssueDelivery, type Task } from "../../lib/api";
@@ -7,7 +7,7 @@ import { issueIds } from "../../lib/issueLinks";
 import { isDeliverableSpec } from "../../lib/standaloneTicket";
 import { isSpec, specProgress } from "../../lib/issueOrder";
 import { githubProgress, ownerFact, specOwner } from "../../lib/specViews";
-import { startDeliveryLabel } from "../../lib/startDelivery";
+import { startDeliveryLabel, startGroups, startStep } from "../../lib/startDelivery";
 import { taskStatus, toneText } from "../../lib/taskStatus";
 import { useAction } from "../../lib/useAction";
 import { useIssueClick } from "../../lib/openIssue";
@@ -15,6 +15,7 @@ import { cx } from "../../lib/format";
 import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
 import { StartWarning } from "../../components/StartWarning";
+import { GroupChoice } from "../../components/GroupChoice";
 import { TaskStatus } from "../../components/TaskStatus";
 
 /** The cards for the Loft issues `text` links to (`/issues/<id>`); a link to an issue Loft doesn't list gets none. */
@@ -31,13 +32,22 @@ function LinkedIssues({ ids, className }: { ids: string[]; className?: string })
 }
 
 /** A Loft issue as a card, like pull request cards: status, spec or ticket, title, project, a spec's ticket count or a
- *  ticket's parent, and Start delivery on a spec waiting for one (the issue page's action). A spec someone else owns
+ *  ticket's parent, and Start delivery on a spec waiting for one (the issue page's action: it asks which group delivers
+ *  it when agents of more than one group work in the project, then warns of tickets that wait). A spec someone else owns
  *  says who delivers it and counts its tickets on GitHub, with no Start; one with no Owner says it's open to the team. The card opens the issue. */
 export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
   const spec = isSpec(t);
   const deliverable = isDeliverableSpec(t);
   const [d, setD] = useState<IssueDelivery | null | undefined>(undefined);
-  const [warn, setWarn] = useState(false);
+  // What Start asks before it starts: which group delivers it, then whether to start with tickets that wait.
+  const [ask, setAsk] = useState<"group" | "warn" | null>(null);
+  const [group, setGroup] = useState<string | null>(null);
+  // Cancel on the group choice hands focus back to Start delivery.
+  const startRef = useRef<HTMLButtonElement>(null);
+  const [refocus, setRefocus] = useState(0);
+  useEffect(() => {
+    if (refocus) startRef.current?.focus();
+  }, [refocus]);
   const start = useAction();
   const onClick = useIssueClick(t.id);
   useEffect(() => {
@@ -54,9 +64,23 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
   const relation = progress?.total ? `${progress.done} of ${progress.total} ticket${progress.total === 1 ? "" : "s"} done` : parent ? `Part of ${parent.title}` : null;
   const facts = [t.project || null, ownerFact(owner), relation].filter(Boolean).join(" · ");
   const waiting = deliverable && d !== undefined && !d?.started && !other;
-  const go = () => {
-    setWarn(false);
-    start.run(async () => setD(await api.startIssueDelivery(t.id)));
+  const groups = startGroups(d);
+  const go = (g = group) => {
+    // The group choice stays open while it starts, its group breathing.
+    setAsk((was) => (was === "group" ? was : null));
+    start.run(async () => {
+      try {
+        setD(await api.startIssueDelivery(t.id, g ?? undefined));
+      } finally {
+        setAsk(null);
+      }
+    });
+  };
+  const next = (g: string | null) => {
+    setGroup(g);
+    const step = startStep(d, g);
+    if (step === "start") go(g);
+    else setAsk(step);
   };
   return (
     <div className="relative rounded-2xl border border-line-strong bg-ink-900/80 px-4 py-3" data-issue-card={t.id}>
@@ -70,20 +94,37 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
         {t.title || "Untitled"}
       </Link>
       {facts && <div className="mt-0.5 text-[12.5px] text-fg-3">{facts}</div>}
-      {waiting && !warn && (
+      {waiting && !ask && (
         <ActionButton
+          ref={startRef}
           className="relative z-10 mt-2.5"
           icon={<Play className="size-3.5" />}
           pending={start.busy}
           pendingLabel={startDeliveryLabel(true)}
-          onClick={d?.waits_on?.length ? () => setWarn(true) : go}
+          onClick={() => next(null)}
         >
           {startDeliveryLabel(false)}
         </ActionButton>
       )}
-      {waiting && warn && !!d?.waits_on?.length && (
+      {waiting && ask === "group" && groups && (
+        <div className="relative z-10 mt-2.5">
+          <GroupChoice
+            project={t.project}
+            groups={groups}
+            what={spec ? "spec" : "ticket"}
+            picked={group}
+            pending={start.busy}
+            onPick={next}
+            onCancel={() => {
+              setAsk(null);
+              setRefocus((n) => n + 1);
+            }}
+          />
+        </div>
+      )}
+      {waiting && ask === "warn" && !!d?.waits_on?.length && (
         <div className="relative z-10">
-          <StartWarning waits={d.waits_on} onStart={go} startPending={start.busy} onCancel={() => setWarn(false)} onStarted={() => api.issueDelivery(t.id).then(setD).catch(() => {})} />
+          <StartWarning waits={d.waits_on} onStart={() => go()} startPending={start.busy} onCancel={() => setAsk(null)} onStarted={() => api.issueDelivery(t.id).then(setD).catch(() => {})} />
         </div>
       )}
       {start.error && <div className="relative z-10"><ErrorLine error={start.error} /></div>}
