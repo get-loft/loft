@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { UpdateStatus } from "../src/lib/api.ts";
-import { runningOn, switchWarning, updateView } from "../src/lib/updateFrom.ts";
+import { SWITCH_WARNING, runningOn, switches, updateView } from "../src/lib/updateFrom.ts";
 
 const status = (s: Partial<UpdateStatus>): UpdateStatus => ({ phase: "up_to_date", current: "abc1234", latest: null, running_agents: 0, error: null, why: null, ...s });
 
@@ -19,9 +19,16 @@ test("a refused switch or a failed build says why", () => {
   assert.equal(updateView(status({ phase: "disabled" })), null);
 });
 
-test("a switch is warned about before it's saved, also going back", () => {
-  assert.equal(switchWarning("main", "main"), null, "the branch it follows");
-  assert.equal(switchWarning(" ", "main"), null, "empty follows the checkout");
-  assert.match(switchWarning("develop", "main") ?? "", /^Saving switches Loft to develop: it rebuilds from it and restarts once no agent runs\./);
-  assert.match(switchWarning(" main ", "develop") ?? "", /Data the newer build wrote may not read on it\.$/);
+test("a switch is warned about before it's saved, also going back, without naming the branch", () => {
+  assert.equal(switches("main", "main"), false, "the branch it follows");
+  assert.equal(switches(" ", "main"), false, "empty follows the checkout");
+  assert.equal(switches("develop", "main"), true);
+  assert.equal(switches(" main ", "develop"), true);
+  assert.equal(switches("main", ""), true, "detached: any branch is a switch");
+  // An alert: the same words on every keystroke, so a screen reader doesn't read it again.
+  assert.equal(SWITCH_WARNING, "Saving switches Loft to this branch: it rebuilds and restarts once no agent runs. An older branch may not read data a newer build wrote.");
+});
+
+test("the waiting label is short enough for the navbar", () => {
+  assert.equal(updateView(status({ phase: "waiting", latest: "def5678" }))?.label, "update waiting for agents");
 });

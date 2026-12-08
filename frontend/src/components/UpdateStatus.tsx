@@ -58,10 +58,11 @@ export function UpdateStatus({ live }: { live: boolean }) {
   });
   const working = ask.busy || (sent && !s.why?.startsWith("restart failed"));
   return (
-    <span className="flex items-center gap-1.5 whitespace-nowrap font-mono text-[11px] text-fg-3" title={`${title} Loft ${runningOn(s)}.`}>
-      <span className={cx("size-1.5 rounded-full", dot)} />
+    <span className="flex min-w-0 items-center gap-1.5 whitespace-nowrap font-mono text-[11px] text-fg-3" title={`${title} Loft ${runningOn(s)}.`}>
+      <span className={cx("size-1.5 shrink-0 rounded-full", dot)} />
       {label}
-      {s.branch && <span className="text-fg-2">· {s.branch}</span>}
+      {/* The branch gives way first when the bar is tight, with its dot; the tooltip has it in full. */}
+      {s.branch && <span data-branch className="min-w-0 max-w-[22ch] truncate text-fg-2">· {s.branch}</span>}
       {s.phase === "restart" && (
         <ActionButton type="button" variant="link" pending={working} pendingLabel="Restarting…" disabled={restartDisabled(s, working)} onClick={restart}>
           Restart

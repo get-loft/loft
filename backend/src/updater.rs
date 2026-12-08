@@ -27,6 +27,8 @@ const RESTART_BACKOFF: Duration = Duration::from_secs(30);
 const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(600);
 /// The exit code asking whatever runs Loft to start it again. Keep in step with scripts/run-backend.sh.
 pub const RESTART_CODE: i32 = 75;
+/// How long a switch's fetch may take before it's given up on.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// How soon turning auto-update on in Settings takes effect.
 const OFF_POLL: Duration = Duration::from_secs(5);
 
@@ -220,7 +222,8 @@ async fn run(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
 /// Runs `file`, the program `program` names.
 async fn run_file(dir: &Path, program: &str, file: &Path, args: &[&str]) -> Result<String> {
     let mut cmd = crate::sys::async_command(file);
-    cmd.args(args).current_dir(dir).env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0");
+    // Killed when its caller gives up on it (a fetch's timeout, a request the client left).
+    cmd.args(args).current_dir(dir).env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0").kill_on_drop(true);
     if cfg!(windows) {
         cmd.env("PATH", with_voice_tools(std::env::var_os("PATH").unwrap_or_default()));
     }
@@ -242,7 +245,14 @@ async fn run_file(dir: &Path, program: &str, file: &Path, args: &[&str]) -> Resu
 async fn check(root: &Path, running: &str, from: &str) -> Result<Option<String>, String> {
     let branch = on_branch(root).await;
     if !from.is_empty() && branch.as_deref() != Some(from) {
-        return can_switch(root, from).await.map(Some);
+        let tip = can_switch(root, from).await?;
+        if tip != running {
+            return Ok(Some(tip));
+        }
+        // origin's tip is the running build: only the branch name changes, so the checkout switches now (its files
+        // stay the same), with no build or restart.
+        switch_to(root, from).await.map_err(|e| e.to_string())?;
+        return Ok(None);
     }
     let Some(branch) = branch else {
         let at = run(root, "git", &["rev-parse", "--short=8", "HEAD"]).await.unwrap_or_default();
@@ -287,8 +297,11 @@ pub async fn can_switch(root: &Path, to: &str) -> Result<String, String> {
     if to.starts_with('-') || to == "HEAD" || run(root, "git", &["check-ref-format", &local]).await.is_err() {
         return Err(format!("{to:?} isn't a branch name git accepts."));
     }
-    if let Err(e) = run(root, "git", &["fetch", "--quiet", "--prune", "origin"]).await {
-        return Err(format!("Couldn't fetch updates: {e}"));
+    // Bounded: Settings waits on it while saving, and an origin that doesn't answer would hold the save.
+    match tokio::time::timeout(FETCH_TIMEOUT, run(root, "git", &["fetch", "--quiet", "--prune", "origin"])).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return Err(format!("Couldn't fetch updates: {e}")),
+        Err(_) => return Err(format!("Couldn't fetch updates: origin didn't answer in {} seconds.", FETCH_TIMEOUT.as_secs())),
     }
     let Ok(tip) = run(root, "git", &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{to}^{{commit}}")]).await else {
         return Err(format!("There's no branch {to} on origin."));
@@ -315,10 +328,14 @@ async fn pull(root: &Path, from: &str) -> Result<()> {
     if !from.is_empty() && on_branch(root).await.as_deref() != Some(from) {
         // Checked again: the checkout may have changed while the update waited for agents.
         can_switch(root, from).await.map_err(anyhow::Error::msg)?;
-        run(root, "git", &["switch", "--quiet", "--track", "-C", from, &format!("origin/{from}")]).await?;
-        return Ok(());
+        return switch_to(root, from).await;
     }
     run(root, "git", &["pull", "--ff-only", "--quiet"]).await.map(drop)
+}
+
+/// Checks out `to` at origin's tip, tracking it; only after `can_switch` passed.
+async fn switch_to(root: &Path, to: &str) -> Result<()> {
+    run(root, "git", &["switch", "--quiet", "--track", "-C", to, &format!("origin/{to}")]).await.map(drop)
 }
 
 /// The status while the checkout can't be updated. It clears on the first check that passes.
@@ -1805,5 +1822,26 @@ mod tests {
         let Json(v) = put(serde_json::json!({ "update_from": " develop " })).await.ok().unwrap();
         assert_eq!(v["settings"]["update_from"], "develop");
         assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]), "main", "the updater switches, not the save");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_at_the_running_commit_switches_without_a_build() {
+        let (_tmp, clone, head, _other, _dev) = two_branches();
+        git(&clone, &["push", "-q", "origin", "main:refs/heads/same"]);
+        let s = from_in(&crate::tasks::tests::state(), &clone, &head, "same", None).await;
+        assert_eq!((&s["phase"], &s["branch"], &s["latest"]), (&"up_to_date".into(), &"same".into(), &serde_json::Value::Null), "{s}");
+        assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD", "@{u}"]), "same\norigin/same");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_switch_gives_up_on_an_origin_that_doesnt_answer() {
+        let (_tmp, clone, _head, _other, _dev) = two_branches();
+        // Takes the connection and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        git(&clone, &["remote", "set-url", "origin", &format!("git://{}/loft", silent.local_addr().unwrap())]);
+        let t = std::time::Instant::now();
+        let err = super::can_switch(&clone, "develop").await.unwrap_err();
+        assert_eq!(err, "Couldn't fetch updates: origin didn't answer in 2 seconds.");
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
     }
 }

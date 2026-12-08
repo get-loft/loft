@@ -1,0 +1,61 @@
+// Update from in jsdom: the Settings draft drives the field, so Discard (the draft back to what's saved) clears it
+// and its warning, and an empty setting shows the branch Loft follows only as a placeholder.
+import { after, afterEach, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { JSDOM } from "jsdom";
+import { createServer, type ViteDevServer } from "vite";
+import { act, createElement as h, type ReactNode } from "react";
+
+const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/", pretendToBeVisual: true });
+Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
+for (const k of ["HTMLElement", "Node", "Event", "KeyboardEvent"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
+
+let vite: ViteDevServer;
+let UpdateFromView: (p: object) => ReactNode;
+let createRoot: typeof import("react-dom/client").createRoot;
+before(async () => {
+  ({ createRoot } = await import("react-dom/client"));
+  vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
+  ({ UpdateFromView } = await vite.ssrLoadModule("/src/pages/UpdateFrom.tsx"));
+});
+const mounted: (() => void)[] = [];
+afterEach(() => mounted.splice(0).forEach((u) => u()));
+after(() => vite.close());
+
+const status = (branch: string | null) => ({ phase: "up_to_date", current: "abc1234", branch, latest: null, running_agents: 0, error: null, why: null });
+function mount(p: object) {
+  const root = createRoot(document.body.appendChild(document.createElement("div")));
+  const render = (q: object) => act(() => root.render(h(UpdateFromView, { saved: "", status: status("main"), onChange: () => {}, ...q })));
+  render(p);
+  mounted.push(() => act(() => root.unmount()));
+  return render;
+}
+const input = () => document.querySelector("input") as HTMLInputElement;
+const alert = () => document.querySelector('[role="alert"]');
+
+test("an empty setting shows the followed branch as a placeholder, and no warning", () => {
+  mount({ value: "" });
+  assert.equal(input().value, "");
+  assert.equal(input().placeholder, "main");
+  assert.equal(alert(), null);
+});
+
+test("a detached checkout has no placeholder", () => {
+  mount({ value: "", status: status(null) });
+  assert.equal(input().placeholder, "");
+});
+
+test("a typed branch warns; the draft back to the saved one (Discard) clears the field and the warning", () => {
+  const render = mount({ value: "develop" });
+  assert.equal(input().value, "develop");
+  assert.match(alert()?.textContent ?? "", /^Saving switches Loft to this branch/);
+  render({ value: "" });
+  assert.equal(input().value, "");
+  assert.equal(alert(), null);
+});
+
+test("the saved branch is followed: the field shows it with no warning", () => {
+  mount({ value: "develop", saved: "develop", status: status("develop") });
+  assert.equal(input().placeholder, "develop");
+  assert.equal(alert(), null);
+});

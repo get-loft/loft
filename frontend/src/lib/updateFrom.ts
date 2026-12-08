@@ -15,7 +15,7 @@ export function updateView(s: UpdateStatus): { dot: string; label: string; title
   const from = s.branch ? ` from ${s.branch}` : "";
   const views: Partial<Record<string, [string, string, string]>> = {
     up_to_date: ["bg-good", "up to date", `Running ${s.current}${from}, the latest commit.`],
-    waiting: ["bg-warn animate-pulse-soft", "update available, waiting for agents", `${s.latest}${from} is available. Installs once ${agents} finish.`],
+    waiting: ["bg-warn animate-pulse-soft", "update waiting for agents", `${s.latest}${from} is available. Installs once ${agents} finish.`],
     updating: ["bg-warn animate-pulse-soft", "updating…", `Building ${s.latest}${from}; loft restarts when done.`],
     restart: ["bg-warn animate-pulse-soft", "restart to update", s.why ?? "A newer build is on disk than the one running."],
     error: ["bg-bad", "update failed", s.error ?? "Update failed."],
@@ -25,9 +25,11 @@ export function updateView(s: UpdateStatus): { dot: string; label: string; title
   return v ? { dot: v[0], label: v[1], title: v[2] } : null;
 }
 
-/** The warning before a switch, while the field names a branch other than the one Loft follows (`following`). */
-export function switchWarning(typed: string, following: string | null | undefined): string | null {
-  const to = typed.trim();
-  if (!to || to === following) return null;
-  return `Saving switches Loft to ${to}: it rebuilds from it and restarts once no agent runs. Going back to an older branch? Data the newer build wrote may not read on it.`;
+/** Shown before a switch is saved. It names no branch: it is an alert, and would be read again on each keystroke. */
+export const SWITCH_WARNING = "Saving switches Loft to this branch: it rebuilds and restarts once no agent runs. An older branch may not read data a newer build wrote.";
+
+/** Whether saving `value` (the draft) switches Loft off the branch it follows now (`following`). */
+export function switches(value: string, following: string): boolean {
+  const to = value.trim();
+  return !!to && to !== following;
 }
