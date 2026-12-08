@@ -8513,6 +8513,79 @@ pub(crate) mod tests {
         assert!(woken(&st, &stranger).is_empty());
     }
 
+    // ---- A Delivery's reviewers are its group's (#654) ----
+
+    #[tokio::test]
+    async fn a_groups_delivery_is_reviewed_by_its_groups_reviewers_and_skips_a_role_the_group_lacks() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("rv-group", "octo/rv-group");
+        // The project is another group's too: its reviewers come first in the list, and have the project.
+        let far_qa = grouped(&st, "Far QA", "far", name, "qa");
+        let far_sec = grouped(&st, "Far Shield", "far", name, "security");
+        let far_cr = grouped(&st, "Far Reviewer", "far", name, "code_reviewer");
+        // The planner's group has a QA and a Code reviewer, which don't have the project, and no Security.
+        let qa = grouped(&st, "Tester", name, "qa-home", "qa");
+        let cr = grouped(&st, "Checker", name, "cr-home", "code_reviewer");
+        let (dev, _) = building_both(&st, &fake, name, &[]).await;
+        assert_eq!(delivery(&st, slug).group, name);
+
+        // The ticket waits for the group's QA alone: Security is skipped, not taken from the other group.
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert_eq!(serde_json::to_value(&delivery(&st, slug).tickets[0].verdicts).unwrap(), json!({ "ci": "pending", "qa": "pending" }));
+        assert!(woken(&st, &qa).last().is_some_and(|w| w.contains("You are QA on this Delivery: review ticket #41")), "{:?}", woken(&st, &qa));
+        assert!(woken(&st, &far_qa).is_empty() && woken(&st, &far_sec).is_empty());
+
+        // Its run fails: Resume wakes the group's QA again.
+        run_starts(&st, &qa);
+        run_starts(&st, &dev);
+        crate::delivery::run_ended(&st, &qa.id, false).await;
+        assert_eq!(delivery(&st, slug).state, "stalled");
+        let v = resume_from_needs_you(&st).await.unwrap();
+        assert_eq!(v["message"], "Resumed spec #40. Tester (QA) is reviewing #41 again.");
+        assert_eq!(woken(&st, &qa).len(), 1);
+        assert!(woken(&st, &far_qa).is_empty());
+
+        // The other group's QA has the project, but its verdict isn't taken.
+        let posted = posts(&fake, slug, "issues/500/comments").len();
+        let err = tool(&st, &far_qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap_err();
+        assert_eq!(err, "The Delivery of spec #40 is delivered by the rv-group group, and you aren't on it: its own QA reviews it. Nothing was posted.");
+        assert_eq!(posts(&fake, slug, "issues/500/comments").len(), posted);
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+
+        // Every ticket closed: the group's Code reviewer does the final review of the spec PR.
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        tool(&st, &qa, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(delivery(&st, slug).step_state(), "final_review");
+        assert!(woken(&st, &cr).last().is_some_and(|w| w.contains("review the whole spec PR")), "{:?}", woken(&st, &cr));
+        assert!(woken(&st, &far_cr).is_empty());
+        let err = tool(&st, &far_cr, "review_ticket", json!({ "number": 500, "verdict": "pass", "notes": "ok" })).await.unwrap_err();
+        assert!(err.contains("you aren't on it: its own Code reviewer reviews it"), "{err}");
+        assert_eq!(delivery(&st, slug).state, "final_review");
+        tool(&st, &cr, "review_ticket", json!({ "number": 500, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(delivery(&st, slug).state, "ready");
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_role_the_group_lacks_goes_to_an_agent_with_no_group_in_the_project_not_to_another_group() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("rv-fill", "octo/rv-fill");
+        // Another group's QA has the project and comes first in the list.
+        let far_qa = grouped(&st, "Far QA", "far", name, "qa");
+        // The planner's group has no QA: an agent with no group that works in the project fills in.
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        let qa = &team[0];
+        assert_eq!((delivery(&st, slug).group.as_str(), qa.group.as_str()), (name, ""));
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(woken(&st, qa).last().is_some_and(|w| w.contains("review ticket #41")), "{:?}", woken(&st, qa));
+        assert!(woken(&st, &far_qa).is_empty());
+        assert!(tool(&st, &far_qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap_err().contains("you aren't on it"));
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+    }
+
     /// The start thread lines of the issue.
     fn start_lines(st: &AppState, issue: &crate::db::Task) -> Vec<String> {
         st.db.list_task_comments(&issue.id, 100, None).unwrap().into_iter().filter(|c| c.kind == "status" && c.text.starts_with("Delivery started by")).map(|c| c.text).collect()

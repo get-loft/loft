@@ -13,7 +13,7 @@ A label that keeps agents together, such as Dineout or Loft. It owns no projects
 _Avoid_: Workspace, organisation
 
 **Team**:
-The agents of one group. A team has at most one Lead. A Delivery's team is the group's: its Lead hands out the tickets of any project the group's agents work in, and any of its Devs can build them. Agents with no group keep the old rule: the team of a project is the agents that have it. On a group's Delivery they fill in only a role the group lacks.
+The agents of one group. A team has at most one Lead. A Delivery's team is the group's: its Lead hands out the tickets of any project the group's agents work in, any of its Devs can build them, and its reviewers review them. A role the group lacks is never taken from another group. Agents with no group keep the old rule: the team of a project is the agents that have it. On a group's Delivery they fill in only a role the group lacks.
 _Avoid_: Squad, crew
 
 **Project**:

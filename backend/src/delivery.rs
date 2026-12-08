@@ -1859,9 +1859,25 @@ async fn send_back(state: &AppState, d: &Delivery, n: i64, rounds: u32, notes: &
     Ok(format!(" The Dev is fixing {name} (round {rounds} of {limit})."))
 }
 
-/// The agent with `role` that works in the Delivery's project (its main project or one of its projects), if any.
+/// The reviewer with `role` (QA, Security, Code reviewer, Designer) on the Delivery's team, if any: its group's
+/// ([`team_role`]). A group without that role skips it rather than take another group's; an agent with no group that
+/// works in the project fills it in, and with no group the rule is by project.
 fn with_role(state: &AppState, d: &Delivery, role: &str) -> Option<crate::db::Agent> {
-    state.db.agent_with_role(&d.project, role).ok()?
+    team_role(state, d, role)
+}
+
+/// Refuses the verdict of a reviewer that isn't on `d`'s team ([`on_team`]): the same project in another group
+/// reviews that group's Deliveries, not this one.
+fn refuse_outsider(state: &AppState, d: &Delivery, me: &crate::db::Agent) -> Result<(), String> {
+    let agents = state.db.list_agents().map_err(|e| e.to_string())?;
+    if in_team(&agents, d, me) {
+        return Ok(());
+    }
+    let whose = match team_group(&agents, d) {
+        g if g.is_empty() => format!("{}'s team", d.project.trim()),
+        g => format!("the {g} group"),
+    };
+    Err(format!("The Delivery of {} is delivered by {whose}, and you aren't on it: its own {} reviews it. Nothing was posted.", subject(d), crate::planning::role_label(&me.role)))
 }
 
 fn short(sha: &str) -> &str {
@@ -2704,6 +2720,7 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     }
     let (slug, n, d, _held) = ticket_of(state, me, args, "review_ticket").await?;
     refuse_paused(&d)?;
+    refuse_outsider(state, &d, me)?;
     let role = me.role.as_str();
     let t = d.ticket(n).expect("of_ticket found it").clone();
     let name = tag(&d, &t);
@@ -5763,6 +5780,7 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
     let (slug, n, d, _held) = final_of(state, me, args).await?;
     let d = d.filter(|d| d.step_state() == "final_review").ok_or_else(|| format!("{n} isn't a spec PR waiting for its Code Review: the Code reviewer reviews the whole spec PR once every ticket is closed."))?;
     refuse_paused(&d)?;
+    refuse_outsider(state, &d, me)?;
     let pr = d.pr.unwrap_or_default();
     if !d.local && pr == 0 {
         return Err("The Delivery has no spec PR.".into());
