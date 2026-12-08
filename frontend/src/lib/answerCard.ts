@@ -1,5 +1,6 @@
-/** The answer card above the composer when the agent's latest message asks you something. The asks and either/or
- * rules are the iPhone's (`ChatReplies.asksSomething` / `offersAChoice`), so both apps offer a card for the same messages. */
+/** The answer card above the composer when the agent's latest message asks you something. The asks, either/or and
+ * listed-options rules are the iPhone's (`ChatReplies.asksSomething` / `offersAChoice` / `listedReplies`), so both
+ * apps offer the same answers for the same messages. */
 
 /** The text outside ``` code blocks. */
 const prose = (text: string) => text.split("```").filter((_, i) => i % 2 === 0).join("\n");
@@ -46,7 +47,7 @@ export function listedOptions(text: string): string[] {
     if (/^\s{2,}/.test(line)) continue;
     const m = LIST_ITEM.exec(line.trim());
     if (!m) break;
-    items.unshift(m[1].replace(/\*\*|__|`/g, "").replace(/[\s,;.]+$/, "").replace(/\s+or$/i, "").trim());
+    items.unshift(m[1].replace(/\*\*|__|`/g, "").replace(/\s+or$/i, "").replace(/[\s,;.]+$/, "").trim());
   }
   return items.filter(Boolean);
 }
@@ -78,6 +79,9 @@ export function answerCard<M extends Msg>(messages: M[], waitingOnYou: boolean):
   if (!m || m.role !== "assistant" || m.kind !== "text" || m.meta?.question || !asksSomething(m.content)) return null;
   const q = question(m.content);
   const options = listedOptions(m.content);
-  const answers = offersAChoice(q) ? (options.length >= 2 && options.length <= MAX_OPTIONS ? options : []) : yesNo(q) ? ["Yes", "No"] : [];
+  const listed = options.length >= 2 && options.length <= MAX_OPTIONS ? options : [];
+  // A yes/no question after a list (the Lead's tickets, "Publish these?") is about the whole list; any other one
+  // ("Which do you prefer?", "Merge now or wait?") picks from it.
+  const answers = yesNo(q) ? ["Yes", "No"] : listed;
   return { message: m, question: q, answers };
 }

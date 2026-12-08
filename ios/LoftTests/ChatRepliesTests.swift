@@ -31,4 +31,16 @@ final class ChatRepliesTests: XCTestCase {
         XCTAssertEqual(ChatReplies.shown(["Yes", "No"], for: "Should I retry the failed run?"), ["Yes", "No"])
         XCTAssertEqual(ChatReplies.shown(["Sim", "Não", "Depois"], for: "Faço o merge agora ou espero?"), [])
     }
+
+    /// Dineout Lead's chat, 2026-12-08 (#1014): an open "which" question after a list picks from it.
+    func testAnOpenQuestionAfterAListOffersItsOptions() {
+        let twoWays = "You can either:\n- allow serving the admin app against a mocked API …; or\n- take the two screenshots yourself: …\n\nWhich do you prefer?"
+        XCTAssertEqual(ChatReplies.listedReplies(twoWays), ["allow serving the admin app against a mocked API …", "take the two screenshots yourself: …"])
+        XCTAssertEqual(ChatReplies.listedReplies("1. **Merge now**\n2. Wait for `QA`\n\nMerge now or wait for QA?"), ["Merge now", "Wait for QA"])
+        XCTAssertEqual(ChatReplies.listedReplies("Tickets:\n\n- #1 API\n- #2 Web\n\nPublish these 2 tickets?"), [], "yes/no is about the whole list")
+        XCTAssertEqual(ChatReplies.listedReplies("Which do you prefer?"), [], "no list")
+        let many = (0..<7).map { "- Option \($0)" }.joined(separator: "\n")
+        XCTAssertEqual(ChatReplies.listedReplies(many + "\n\nWhich do you prefer?"), [], "too many for buttons")
+        XCTAssertEqual(ChatReplies.listedReplies("- A\n- B\n\nThat's all.\n\nWhich one?"), [], "a paragraph between the list and the question")
+    }
 }

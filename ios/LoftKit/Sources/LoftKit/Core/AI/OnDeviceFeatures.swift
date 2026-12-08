@@ -95,9 +95,13 @@ public enum OnDeviceFeatures {
         #endif
     }
 
-    /// Two or three one-tap replies to an agent's message that ends on a question, or none. Measured on 40 chat
+    /// The options the agent listed before its question, or two or three one-tap replies to a message that ends on a
+    /// question, or none. Measured on 40 chat
     /// messages (ios/Evaluations/cases/chat_replies.json): 82%, and the misses show no replies rather than wrong ones.
     public static func chatReplies(to text: String) async -> [String] {
+        // The options the agent listed itself, with or without the model.
+        let listed = ChatReplies.asksSomething(text) ? ChatReplies.listedReplies(text) : []
+        if !listed.isEmpty { return listed }
         #if DEBUG
         // `-fixture-chat-replies "Merge it now|Wait for QA"`: these instead of the model (UI tests, screenshots).
         if let f = FixtureAPI.launchText("fixture-chat-replies") {
