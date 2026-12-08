@@ -214,7 +214,6 @@ export type IssueDelivery = {
   groups?: string[];
 };
 
-/** A spec's ticket as GitHub has it, on the page of a spec someone else delivers. */
 /** A spec's ticket as GitHub has it, on someone else's spec. `repo`: set when it isn't in the spec's repo (Take over
  *  leaves its Owner as it is). */
 export type GithubTicket = { number: number; title: string; state: "closed" | "in_progress" | "open"; repo?: string };
