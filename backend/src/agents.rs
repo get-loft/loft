@@ -364,7 +364,7 @@ impl Drop for Unanswered<'_> {
                 && r.status == "pending" {
                     r.status = "expired".into();
                     let _ = self.state.db.save_permission(&r);
-                    self.state.emit(Event::Permission { request: serde_json::to_value(&r).unwrap() });
+                    self.state.emit(Event::Permission { request: crate::needs_you::permission_json(self.state, &r) });
                 }
         }
         asked(self.state, &self.agent_id);
@@ -422,7 +422,7 @@ pub async fn ask_permission_for(
         return Decision { allow: false, message: Some(format!("loft error: {e}")), input: None };
     }
     add_msg(state, agent_id, None, "system", "permission", &req.tool_name, json!({ "request_id": req.id }));
-    state.emit(Event::Permission { request: serde_json::to_value(&req).unwrap() });
+    state.emit(Event::Permission { request: crate::needs_you::permission_json(state, &req) });
     {
         // The text to bring back is the one from before the first of overlapping asks.
         let mut rt = state.rt.lock().unwrap();
@@ -550,7 +550,7 @@ pub fn decide(state: &AppState, id: &str, decision: &str, rule: Option<String>, 
         }
     }
     state.db.save_permission(&req)?;
-    state.emit(Event::Permission { request: serde_json::to_value(&req).unwrap() });
+    state.emit(Event::Permission { request: crate::needs_you::permission_json(state, &req) });
     let waiter = state.rt.lock().unwrap().waiters.remove(id);
     if let Some(tx) = waiter {
         let _ = tx.send(Decision { allow, message: note, input });

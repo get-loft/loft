@@ -257,6 +257,33 @@ pub(crate) fn permission_command(p: &PermissionRequest) -> Option<(String, Optio
     }
 }
 
+/// What a `Probe` ask is, in the user's words: a watch (its `description` is heartbeat's "watch, every …") or a
+/// heartbeat probe. The tool name means nothing to the user; any other ask keeps "wants to use <tool>". Only Loft's
+/// own ask counts: an agent's request_permission names its tool freely ("Probe" too), and must not get Loft's title.
+fn permission_asks(p: &PermissionRequest) -> Option<&'static str> {
+    (p.tool_name == crate::heartbeat::PROBE_TOOL && p.source == "prompt" && p.input["command"].is_string())
+        .then(|| if p.input["description"].as_str().is_some_and(|d| d.starts_with("watch")) { "watch a command" } else { "add a heartbeat probe" })
+}
+
+/// A permission card's title: "Dev wants to watch a command", or "Dev wants to use Bash".
+fn permission_title(agent: &str, p: &PermissionRequest) -> String {
+    match permission_asks(p) {
+        Some(what) => format!("{agent} wants to {what}"),
+        None => format!("{agent} wants to use {}", p.tool_name),
+    }
+}
+
+/// A permission as the clients get it (list, events, a decision), with Loft's `title` when the tool name alone
+/// wouldn't say what's asked, so the cards show it as is.
+pub(crate) fn permission_json(state: &AppState, p: &PermissionRequest) -> Value {
+    let mut v = json!(p);
+    if permission_asks(p).is_some() {
+        let agent = state.db.get_agent(&p.agent_id).ok().flatten().map_or("An agent".to_string(), |a| a.name);
+        v["title"] = json!(permission_title(&agent, p));
+    }
+    v
+}
+
 /// What an `AskUserQuestion` call asks, one line per question.
 fn question_texts(input: &Value) -> Vec<String> {
     input["questions"].as_array().into_iter().flatten().filter_map(|q| q["question"].as_str().map(String::from)).collect()
@@ -373,7 +400,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             id: format!("permission:{}", p.id),
             kind: "permission",
             urgency: 3,
-            title: text(&format!("{} wants to use {}", who.as_ref().map_or("An agent", |w| w.1.as_str()), p.tool_name), MAX_TITLE),
+            title: text(&permission_title(who.as_ref().map_or("An agent", |w| w.1.as_str()), &p), MAX_TITLE),
             reason,
             text: shown,
             agent: who,
@@ -381,7 +408,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             created_at: p.created_at.clone(),
             links: vec![],
             actions,
-            push: (format!("{} needs your approval", who_name(&p.agent_id)), format!("Wants to use {}", p.tool_name)),
+            push: (format!("{} needs your approval", who_name(&p.agent_id)), permission_asks(&p).map_or(format!("Wants to use {}", p.tool_name), |what| format!("Wants to {what}"))),
             project: agent_project(&p.agent_id),
             pr: None,
             command,
@@ -1552,6 +1579,42 @@ mod tests {
         assert_eq!(kinds("p1"), vec!["approve", "deny", "open"]);
         let p1 = items.iter().find(|i| i.id == "permission:p1").unwrap();
         assert!(p1.text.starts_with("$ pkill sleep"), "the exact command shows: {}", p1.text);
+    }
+
+    #[tokio::test]
+    async fn a_watch_or_probe_card_names_what_it_is_not_probe() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        // `description` as heartbeat writes it for each.
+        for (id, tool, what) in [("w", crate::heartbeat::PROBE_TOOL, "watch, every 5 min until its wake"), ("w2", crate::heartbeat::PROBE_TOOL, "watch, every 5 min until its wake (set before Loft asked about each command)"),
+                                 ("p", crate::heartbeat::PROBE_TOOL, "heartbeat probe, at every heartbeat check"), ("b", "Bash", "watch the logs")] {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(), input: json!({ "command": "gh pr checks 12", "description": what }),
+                reason: String::new(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        }
+        let items = collect(&st).unwrap();
+        let item = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap();
+        assert_eq!(item("w").title, "Dev wants to watch a command");
+        assert_eq!(item("w2").title, "Dev wants to watch a command");
+        assert_eq!(item("p").title, "Dev wants to add a heartbeat probe");
+        assert_eq!(item("b").title, "Dev wants to use Bash", "other cards keep their title");
+        assert_eq!(item("w").push.1, "Wants to watch a command");
+
+        // The permission itself carries it, for the chat cards; any other has none and shows its tool.
+        let json = |id: &str| permission_json(&st, &st.db.get_permission(id).unwrap().unwrap());
+        assert_eq!(json("w")["title"], "Dev wants to watch a command");
+        assert_eq!(json("p")["title"], "Dev wants to add a heartbeat probe");
+        assert_eq!(json("b").get("title"), None);
+
+        // An agent's request_permission naming "Probe" isn't Loft's ask: no title of Loft's.
+        st.db.save_permission(&PermissionRequest {
+            id: "r".into(), agent_id: dev.id.clone(), source: "request".into(), tool_name: crate::heartbeat::PROBE_TOOL.into(), input: json!({}),
+            reason: "I need it.".into(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+        }).unwrap();
+        let items = collect(&st).unwrap();
+        assert_eq!(items.iter().find(|i| i.id == "permission:r").unwrap().title, "Dev wants to use Probe");
+        assert_eq!(json("r").get("title"), None);
     }
 
     #[tokio::test]

@@ -1040,7 +1040,7 @@ pub struct PermQuery {
 }
 
 pub async fn list_permissions(State(state): State<AppState>, Query(q): Query<PermQuery>) -> ApiResult<Value> {
-    Ok(Json(json!(state.db.list_permissions(q.agent_id.as_deref())?)))
+    Ok(Json(json!(state.db.list_permissions(q.agent_id.as_deref())?.iter().map(|p| crate::needs_you::permission_json(&state, p)).collect::<Vec<_>>())))
 }
 
 #[derive(Deserialize)]
@@ -1057,7 +1057,7 @@ pub async fn decide_permission(State(state): State<AppState>, Path(id): Path<Str
         return Err(bad("decision must be allow_once | allow_always | deny"));
     }
     let r = agents::decide(&state, &id, &b.decision, b.rule, b.note, b.answers).map_err(|e| bad(e.to_string()))?;
-    Ok(Json(json!(r)))
+    Ok(Json(crate::needs_you::permission_json(&state, &r)))
 }
 
 // ---- workspace files --------------------------------------------------
