@@ -888,6 +888,11 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
     // A rename onto a group that has agents puts both groups' agents and team memories together.
     let merge = !rename.is_empty() && !new_group;
     let who = moving.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+    // The teams this move leaves with no agent of their own: their memories go to `group` with their agents.
+    let mut emptied: Vec<&str> = moving.iter().filter(|a| a.shared_by.is_none()).map(|a| a.team()).filter(|t| !t.is_empty() && *t != group).collect();
+    emptied.sort();
+    emptied.dedup();
+    emptied.retain(|&team| all.iter().filter(|a| a.shared_by.is_none() && a.team() == team).all(|a| moving.iter().any(|m| m.id == a.id)));
     let patch = json!({ "group": group, "agents": moving.iter().map(|a| a.name.clone()).collect::<Vec<_>>(), "rename": rename });
 
     let allowed = me.builtin || me.allowed_tools.iter().any(|r| crate::agents::rule_matches(r, GROUP_RULE, &patch));
@@ -898,7 +903,15 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
             (false, false) => format!("rename the group {rename} to {group}"),
         };
         // Loft's own sentence, so a merge never reads as a rename, with the agent's reason quoted under it (`said`).
-        let reason = format!("{} wants to {what}.", me.name);
+        let mut reason = format!("{} wants to {what}.", me.name);
+        // Moved into a group with agents, a team's last agents bring its memories, and every agent there reads them.
+        if rename.is_empty() && !new_group {
+            for team in &emptied {
+                let last: Vec<&str> = moving.iter().filter(|a| a.shared_by.is_none() && a.team() == *team).map(|a| a.name.as_str()).collect();
+                let (them, are) = if last.len() == 1 { (last[0].to_string(), "is") } else { (last.join(", "), "are") };
+                reason += &format!(" {them} {are} the last of {team}, so {team}'s memories join {group}'s.");
+            }
+        }
         let said = args["reason"].as_str().unwrap_or("").trim();
         let d = crate::agents::ask_permission(state, &me.id, "prompt", GROUP_RULE, patch.clone(), &reason, said, GROUP_RULE.into()).await;
         if !d.allow {
@@ -912,13 +925,8 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
     }
     // A team whose agents all move goes with them, as in a rename: moved first, so no mover leaves its own rows
     // behind ownerless for the others to carry.
-    let mut emptied: Vec<&str> = moving.iter().filter(|a| a.shared_by.is_none()).map(|a| a.team()).filter(|t| !t.is_empty() && *t != group).collect();
-    emptied.sort();
-    emptied.dedup();
-    for team in emptied {
-        if all.iter().filter(|a| a.shared_by.is_none() && a.team() == team).all(|a| moving.iter().any(|m| m.id == a.id)) {
-            state.db.rename_team_memories(team, &group).map_err(|e| e.to_string())?;
-        }
+    for team in &emptied {
+        state.db.rename_team_memories(team, &group).map_err(|e| e.to_string())?;
     }
     let mut lead: Option<Agent> = None;
     for a in &moving {
@@ -1692,6 +1700,36 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         crate::agents::decide(&st, &req.id, "allow", None, None, None).unwrap();
         assert_eq!(call.await.unwrap().unwrap(), "Put QA in the group Home (a new group).");
         assert_eq!(group_of(&st, "QA").0, "Home");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn moving_a_team_s_last_agent_into_a_group_with_agents_says_its_memories_join() {
+        let st = state();
+        let me = agent(&st, "Dev");
+        grouped(&st, &[("Keeper", "Den", "dev"), ("Ops", "Home", "dev"), ("Al", "Shop", "dev"), ("Bo", "Shop", "qa"), ("Cy", "Lab", "dev"), ("Di", "Lab", "qa")]);
+        let reason = |args: Value| {
+            let (st, me) = (st.clone(), me.clone());
+            async move {
+                let call = tokio::spawn({
+                    let (st, me) = (st.clone(), me.clone());
+                    async move { set_group(&st, &me, &args).await }
+                });
+                let req = loop {
+                    if let Some(p) = st.db.list_permissions(None).unwrap().into_iter().find(|p| p.status == "pending") {
+                        break p;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                };
+                crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
+                let _ = call.await;
+                req.reason
+            }
+        };
+        assert_eq!(reason(json!({ "group": "Home", "agents": ["Keeper"] })).await, "Dev wants to put Keeper in the group Home. Keeper is the last of Den, so Den's memories join Home's.");
+        assert_eq!(reason(json!({ "group": "Home", "agents": ["Al", "Bo", "Cy"] })).await, "Dev wants to put Al, Bo, Cy in the group Home. Al, Bo are the last of Shop, so Shop's memories join Home's.");
+        // Into a new group, nobody else reads them; leaving teammates behind, they stay.
+        assert_eq!(reason(json!({ "group": "Attic", "agents": ["Keeper"] })).await, "Dev wants to put Keeper in the group Attic.");
+        assert_eq!(reason(json!({ "group": "Home", "agents": ["Cy"] })).await, "Dev wants to put Cy in the group Home.");
     }
 
     #[tokio::test(flavor = "multi_thread")]

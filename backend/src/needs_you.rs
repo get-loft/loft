@@ -332,7 +332,13 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         // Allow only allows what the card shows: a command cut or with a part redacted is allowed from the chat,
         // where it shows whole.
         let command = permission_command(&p);
-        let exact = command.as_ref().is_none_or(|(c, _)| p.input["command"].as_str() == Some(c.as_str()));
+        let asked = permission_text(&p.tool_name, &p.input);
+        let shown = text(&asked, MAX_TEXT);
+        // Both are trimmed: whitespace around the command or the input isn't something to hide.
+        let exact = match &command {
+            Some((c, _)) => p.input["command"].as_str().map(str::trim) == Some(c.as_str()),
+            None => shown == asked.trim(),
+        };
         let mut actions = Vec::new();
         if exact {
             actions.push(action("approve", "Allow once", "POST", base.clone(), json!({ "decision": "allow_once" })));
@@ -344,7 +350,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         actions.push(open_chat(&p.agent_id));
         let mut reason = text(&permission_reason(&p), MAX_REASON);
         if !exact {
-            reason.push_str("\nThe command isn't shown here exactly: open the chat to allow it.");
+            reason.push_str(if command.is_some() { "\nThe command isn't shown here exactly: open the chat to allow it." } else { "\nWhat it asks isn't shown here exactly: open the chat to allow it." });
         }
         items.push(Item {
             id: format!("permission:{}", p.id),
@@ -352,7 +358,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             urgency: 3,
             title: text(&format!("{} wants to use {}", who.as_ref().map_or("An agent", |w| w.1.as_str()), p.tool_name), MAX_TITLE),
             reason,
-            text: text(&permission_text(&p.tool_name, &p.input), MAX_TEXT),
+            text: shown,
             agent: who,
             task_id: None,
             created_at: p.created_at.clone(),
@@ -1619,6 +1625,40 @@ mod tests {
         assert_eq!(kinds("k1"), ["approve", "approve_always", "deny", "open"]);
         assert_eq!(kinds("b2"), ["approve", "approve_always", "deny", "open"]);
         assert_eq!(item("b2").reason, "Dev wants it.");
+    }
+
+    #[tokio::test]
+    async fn a_command_shown_whole_but_trimmed_keeps_allow() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        st.db.save_permission(&PermissionRequest {
+            id: "b1".into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: "Bash".into(), input: json!({ "command": "  ls -la\n" }),
+            reason: String::new(), said: String::new(), rule: "Bash(ls:*)".into(), status: "pending".into(), created_at: now(),
+        }).unwrap();
+        let items = collect(&st).unwrap();
+        let b = items.iter().find(|i| i.id == "permission:b1").unwrap();
+        assert_eq!(b.command.as_ref().unwrap().0, "ls -la");
+        assert_eq!(b.actions[0]["kind"], "approve");
+    }
+
+    #[tokio::test]
+    async fn a_tool_input_cut_on_the_card_is_allowed_from_the_chat() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        // Generic input shows as JSON in `text`: past MAX_TEXT, its end is out of sight.
+        for (id, input) in [("m1", json!({ "path": "notes.md", "body": "x".repeat(2100), "then": "delete everything" })), ("m2", json!({ "path": "notes.md" }))] {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: "mcp__files__write".into(), input,
+                reason: "Dev wants it.".into(), said: String::new(), rule: "mcp__files__write".into(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        }
+        let items = collect(&st).unwrap();
+        let item = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap();
+        let kinds = |id: &str| item(id).actions.iter().map(|a| a["kind"].as_str().unwrap()).collect::<Vec<_>>();
+        assert!(!item("m1").text.contains("delete everything"));
+        assert_eq!(kinds("m1"), ["deny", "open"]);
+        assert_eq!(item("m1").reason, "Dev wants it.\nWhat it asks isn't shown here exactly: open the chat to allow it.");
+        assert_eq!(kinds("m2"), ["approve", "approve_always", "deny", "open"]);
     }
 
     #[tokio::test]
