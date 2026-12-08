@@ -111,6 +111,8 @@ for (const on of [false, true]) {
     const { div, done } = await render((R) => h(R, { initialEntries: ["/live"] }, h(App)));
     try {
       assert.equal(!!div.querySelector('header a[aria-label="Live view"]'), on);
+      // The only two-word tab: it never wraps to "Live / view" when the bar is tight (jsdom has no layout).
+      if (on) assert.match(div.querySelector('header a[aria-label="Live view"]')!.className, /(^| )whitespace-nowrap( |$)/);
       assert.equal(!!div.querySelector("main h1")?.textContent?.includes("Live view"), on);
       if (!on) assert.ok(!div.querySelector("main h1")?.textContent?.includes("Live view") && div.querySelector('[aria-label="Live work"]'), "/live goes Home");
     } finally {

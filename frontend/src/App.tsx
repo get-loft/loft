@@ -225,7 +225,7 @@ export default function App() {
   const showLiveView = useNavSetting("show_live_view");
   const tab = ({ isActive }: { isActive: boolean }) =>
     cx(
-      "relative flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] transition-colors max-lg:px-2 max-[24rem]:px-1.5",
+      "relative flex items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[13px] transition-colors max-lg:px-2 max-[24rem]:px-1.5",
       isActive ? "text-fg" : "text-fg-3 hover:text-fg",
     );
   return (
