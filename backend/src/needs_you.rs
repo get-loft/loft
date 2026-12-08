@@ -26,6 +26,8 @@ const QUESTION_DAYS: i64 = 7;
 const MAX_TITLE: usize = 120;
 const MAX_REASON: usize = 160;
 const MAX_TEXT: usize = 2000;
+/// A command or tool input Needs you can't show exactly: allowed from the chat, so the card keeps a few lines.
+const MAX_INEXACT: usize = 300;
 
 pub(crate) struct Item {
     id: String,
@@ -349,6 +351,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         actions.push(action("deny", "Deny", "POST", base, json!({ "decision": "deny" })));
         actions.push(open_chat(&p.agent_id));
         let mut reason = text(&permission_reason(&p), MAX_REASON);
+        // Not allowed here, the box only points to the chat: a few lines, not screens of it.
+        let (command, shown) = if exact { (command, shown) } else { (command.map(|(c, d)| (clip(&c, MAX_INEXACT), d)), clip(&shown, MAX_INEXACT)) };
         if !exact {
             reason.push_str(if command.is_some() { "\nThe command isn't shown here exactly: open the chat to allow it." } else { "\nWhat it asks isn't shown here exactly: open the chat to allow it." });
         }
@@ -1617,6 +1621,10 @@ mod tests {
         let item = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap();
         let kinds = |id: &str| item(id).actions.iter().map(|a| a["kind"].as_str().unwrap()).collect::<Vec<_>>();
         assert!(!item("c1").command.as_ref().unwrap().0.contains("rm -rf"), "the card can't show the end");
+        // It only points to the chat: a few lines, not two phone screens.
+        for (id, c) in [("c1", item("c1").command.as_ref().unwrap().0.clone()), ("c1 text", item("c1").text.clone())] {
+            assert!(c.chars().count() <= MAX_INEXACT && c.ends_with('…'), "{id}: {} characters", c.chars().count());
+        }
         // Cut, or with a part redacted: no Allow here, only Deny and the chat, and the sentence says why.
         for id in ["c1", "b1"] {
             assert_eq!(kinds(id), ["deny", "open"], "{id}");
@@ -1656,6 +1664,7 @@ mod tests {
         let item = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap();
         let kinds = |id: &str| item(id).actions.iter().map(|a| a["kind"].as_str().unwrap()).collect::<Vec<_>>();
         assert!(!item("m1").text.contains("delete everything"));
+        assert!(item("m1").text.chars().count() <= MAX_INEXACT, "a few lines");
         assert_eq!(kinds("m1"), ["deny", "open"]);
         assert_eq!(item("m1").reason, "Dev wants it.\nWhat it asks isn't shown here exactly: open the chat to allow it.");
         assert_eq!(kinds("m2"), ["approve", "approve_always", "deny", "open"]);

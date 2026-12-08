@@ -889,10 +889,13 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
     let merge = !rename.is_empty() && !new_group;
     let who = moving.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
     // The teams this move leaves with no agent of their own: their memories go to `group` with their agents.
-    let mut emptied: Vec<&str> = moving.iter().filter(|a| a.shared_by.is_none()).map(|a| a.team()).filter(|t| !t.is_empty() && *t != group).collect();
-    emptied.sort();
-    emptied.dedup();
-    emptied.retain(|&team| all.iter().filter(|a| a.shared_by.is_none() && a.team() == team).all(|a| moving.iter().any(|m| m.id == a.id)));
+    let emptied = |all: &[Agent]| -> Vec<String> {
+        let mut out: Vec<String> = moving.iter().filter(|a| a.shared_by.is_none()).map(|a| a.team().to_string()).filter(|t| !t.is_empty() && *t != group).collect();
+        out.sort();
+        out.dedup();
+        out.retain(|team| all.iter().filter(|a| a.shared_by.is_none() && a.team() == team.as_str()).all(|a| moving.iter().any(|m| m.id == a.id)));
+        out
+    };
     let patch = json!({ "group": group, "agents": moving.iter().map(|a| a.name.clone()).collect::<Vec<_>>(), "rename": rename });
 
     let allowed = me.builtin || me.allowed_tools.iter().any(|r| crate::agents::rule_matches(r, GROUP_RULE, &patch));
@@ -906,8 +909,8 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
         let mut reason = format!("{} wants to {what}.", me.name);
         // Moved into a group with agents, a team's last agents bring its memories, and every agent there reads them.
         if rename.is_empty() && !new_group {
-            for team in &emptied {
-                let last: Vec<&str> = moving.iter().filter(|a| a.shared_by.is_none() && a.team() == *team).map(|a| a.name.as_str()).collect();
+            for team in &emptied(&all) {
+                let last: Vec<&str> = moving.iter().filter(|a| a.shared_by.is_none() && a.team() == team.as_str()).map(|a| a.name.as_str()).collect();
                 let (them, are) = if last.len() == 1 { (last[0].to_string(), "is") } else { (last.join(", "), "are") };
                 reason += &format!(" {them} {are} the last of {team}, so {team}'s memories join {group}'s.");
             }
@@ -925,7 +928,9 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
     }
     // A team whose agents all move goes with them, as in a rename: moved first, so no mover leaves its own rows
     // behind ownerless for the others to carry.
-    for team in &emptied {
+    // Read again: the ask may have waited while an agent joined one of the teams, which then isn't emptied.
+    let now = state.db.list_agents().map_err(|e| e.to_string())?;
+    for team in &emptied(&now) {
         state.db.rename_team_memories(team, &group).map_err(|e| e.to_string())?;
     }
     let mut lead: Option<Agent> = None;
@@ -1730,6 +1735,35 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         // Into a new group, nobody else reads them; leaving teammates behind, they stay.
         assert_eq!(reason(json!({ "group": "Attic", "agents": ["Keeper"] })).await, "Dev wants to put Keeper in the group Attic.");
         assert_eq!(reason(json!({ "group": "Home", "agents": ["Cy"] })).await, "Dev wants to put Cy in the group Home.");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_joining_a_moving_team_during_the_ask_keeps_its_memories() {
+        let st = state();
+        let me = agent(&st, "Dev");
+        grouped(&st, &[("Keeper", "Den", "dev"), ("Ops", "Home", "dev")]);
+        let id = |name: &str| st.db.list_agents().unwrap().into_iter().find(|a| a.name == name).unwrap().id;
+        let m = crate::db::Memory { agent_id: id("Keeper"), title: "Den's note".into(), content: "x".into(), scope: "team".into(), team: "Den".into(), ..Default::default() };
+        st.db.add_memory_with(&m).unwrap();
+        let call = {
+            let (st, me) = (st.clone(), me.clone());
+            tokio::spawn(async move { set_group(&st, &me, &json!({ "group": "Home", "agents": ["Keeper"] })).await })
+        };
+        let req = loop {
+            if let Some(p) = st.db.list_permissions(None).unwrap().into_iter().find(|p| p.status == "pending") {
+                break p;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        // While the user reads the card, an agent joins Den: Den isn't left empty, so its memories stay.
+        let mut newbie = agent(&st, "Newbie");
+        newbie.group = "Den".into();
+        st.db.save_agent(&newbie).unwrap();
+        crate::agents::decide(&st, &req.id, "allow", None, None, None).unwrap();
+        call.await.unwrap().unwrap();
+        let den: Vec<String> = st.db.list_visible(&newbie.id, "Den").unwrap().into_iter().map(|m| m.title).collect();
+        assert_eq!(den, ["Den's note"]);
+        assert!(st.db.list_visible(&id("Ops"), "Home").unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
