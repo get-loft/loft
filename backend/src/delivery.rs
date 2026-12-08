@@ -51,6 +51,7 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
                 }
                 if d.project.is_empty() {
                     (d.project, d.planner) = (project.into(), planner.into());
+                    d.group = group_for(&state.db.list_agents().unwrap_or_default(), project, planner);
                 }
                 d
             }
@@ -59,6 +60,7 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
                 spec,
                 project: project.into(),
                 planner: planner.into(),
+                group: group_for(&state.db.list_agents().unwrap_or_default(), project, planner),
                 branch: branch.into(),
                 pr: None,
                 state: "planned".into(),
@@ -492,7 +494,7 @@ fn mark_stalled(d: &mut Delivery, reason: &str, resets_at: Option<DateTime<Utc>>
 /// A needs-action wake to the team's Lead that `d` stalled, naming the tickets and why: it can't resume it (only
 /// the user can), but it answers the question or tells the user. Not when the run that stalled it was the Lead's own.
 fn tell_lead(state: &AppState, d: &Delivery, tickets: &[i64], who: Option<&str>) {
-    let Some(lead) = with_role(state, d, "lead") else { return };
+    let Some(lead) = team_role(state, d, "lead") else { return };
     if who == Some(lead.id.as_str()) {
         return;
     }
@@ -1011,15 +1013,61 @@ fn builder_id<'a>(d: &'a Delivery, t: &'a DeliveryTicket) -> &'a str {
     if t.agent.is_empty() { &d.dev } else { &t.agent }
 }
 
-/// A Dev of the Delivery's team: its project's Dev role, in its main project or one of its projects.
-fn is_team_dev(d: &Delivery, a: &crate::db::Agent) -> bool {
-    let project = d.project.trim();
-    !project.is_empty() && a.role == "dev" && (a.project.trim() == project || a.has_project(project))
+/// Whether `a` works in `project`: its main project or one of its projects. An empty project has nobody.
+fn works_in(a: &crate::db::Agent, project: &str) -> bool {
+    let project = project.trim();
+    !project.is_empty() && (a.project.trim() == project || a.has_project(project))
+}
+
+/// The group delivering a Delivery of `project` that `planner` planned: the planner's group or, with no planner (or
+/// one gone), the only group whose agents work in the project. Empty when there's none, or several: the team is then
+/// the project's agents, as for agents with no group.
+pub(crate) fn group_for(agents: &[crate::db::Agent], project: &str, planner: &str) -> String {
+    if let Some(p) = agents.iter().find(|a| !planner.is_empty() && a.id == planner) {
+        return p.team().to_string();
+    }
+    let mut groups: Vec<&str> = agents.iter().filter(|a| works_in(a, project)).map(|a| a.team()).filter(|g| !g.is_empty()).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    if let [one] = groups[..] { one.to_string() } else { String::new() }
+}
+
+/// The group delivering `d`: the one it recorded or, for a record from before groups, [`group_for`] now.
+fn team_group(agents: &[crate::db::Agent], d: &Delivery) -> String {
+    if !d.group.is_empty() {
+        return d.group.clone();
+    }
+    group_for(agents, &d.project, &d.planner)
+}
+
+/// Whether `a` is on the team of a Delivery of `project` delivered by `group`: an agent of that group, in any of its
+/// projects. An agent with no group, or any agent when the Delivery has no group, keeps the rule by project: it's on
+/// the team when it works in the project.
+fn on_team(group: &str, project: &str, a: &crate::db::Agent) -> bool {
+    if group.is_empty() || a.team().is_empty() { works_in(a, project) } else { a.team() == group }
+}
+
+/// Whether `a` is on `d`'s team ([`on_team`]).
+fn in_team(agents: &[crate::db::Agent], d: &Delivery, a: &crate::db::Agent) -> bool {
+    on_team(&team_group(agents, d), &d.project, a)
+}
+
+/// The first agent (in list order) with `role` on `d`'s team: its group's, or its project's ([`on_team`]).
+fn team_role(state: &AppState, d: &Delivery, role: &str) -> Option<crate::db::Agent> {
+    let agents = state.db.list_agents().ok()?;
+    let group = team_group(&agents, d);
+    agents.into_iter().find(|a| a.role == role && on_team(&group, &d.project, a))
+}
+
+/// A Dev of the Delivery's team: an agent with the Dev role on it ([`on_team`]), even one that doesn't have the
+/// project yet (it clones the repo).
+fn is_team_dev(agents: &[crate::db::Agent], d: &Delivery, a: &crate::db::Agent) -> bool {
+    !d.project.trim().is_empty() && a.role == "dev" && in_team(agents, d, a)
 }
 
 /// The team's Lead, when the team also has a Dev: then the Lead hands the tickets out (`assign_ticket`).
 fn lead_of(state: &AppState, d: &Delivery) -> Option<crate::db::Agent> {
-    with_role(state, d, "lead").filter(|_| with_role(state, d, "dev").is_some())
+    team_role(state, d, "lead").filter(|_| team_role(state, d, "dev").is_some())
 }
 
 /// How `Agent::delivery_ticket` names ticket #n of `d`, or with None the final review of its spec PR. A
@@ -1331,11 +1379,12 @@ fn ci_per_ticket(state: &AppState, d: &Delivery) -> bool {
 }
 
 /// Who builds the tickets: the team's Dev, or the agent that planned the spec when the team has none, as long
-/// as it works in the project (or it can't hand the ticket in).
+/// as it's on the team (or it can't hand the ticket in): see [`on_team`].
 fn builder(state: &AppState, d: &Delivery, fallback: &str) -> Option<crate::db::Agent> {
     let all = state.db.list_agents().ok()?;
     let project = d.project.trim();
-    let works_here = |a: &&crate::db::Agent| project.is_empty() || a.project.trim() == project || a.has_project(project);
+    let group = team_group(&all, d);
+    let works_here = |a: &&crate::db::Agent| project.is_empty() || on_team(&group, project, a);
     let dev = all.iter().find(|a| !project.is_empty() && a.role == "dev" && works_here(a));
     let planner = || all.iter().find(|a| a.id == d.planner).filter(works_here).or_else(|| all.iter().find(|a| a.id == fallback).filter(works_here));
     dev.or_else(planner).cloned()
@@ -1454,7 +1503,7 @@ fn lead_brief(state: &AppState, d: &Delivery, why: &str) -> String {
         .collect();
     let devs: Vec<String> = agents
         .iter()
-        .filter(|a| is_team_dev(d, a))
+        .filter(|a| is_team_dev(&agents, d, a))
         .map(|a| {
             let mine = d.tickets.iter().filter(|t| t.agent == a.id);
             // A ticket whose Dev reported waiting (`wait_ticket`) isn't work: that Dev is free.
@@ -1484,18 +1533,28 @@ fn wake_lead(state: &AppState, d: &Delivery, lead: &crate::db::Agent, why: &str)
     crate::agents::wake_on_ticket(state, &lead.id, &key, false, lead_brief(state, d, why), wake_for(d, step));
 }
 
+/// Whether Lead `me` leads `d`: it's on its team ([`on_team`]). A Delivery from before Deliveries had projects
+/// matches a Lead with no main project either, so the Lead tools can say why it isn't theirs.
+fn leads(agents: &[crate::db::Agent], me: &crate::db::Agent, d: &Delivery) -> bool {
+    if d.project.trim().is_empty() {
+        return me.project.trim().is_empty();
+    }
+    in_team(agents, d, me)
+}
+
 /// `assign_ticket`: the Lead hands ready ticket `ticket` to Dev `dev`; Loft wakes the Dev with its brief.
 async fn assign(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result<String, String> {
     if me.role != "lead" {
         return Err("Only the team's Lead hands out the tickets of a Delivery.".into());
     }
-    // The Delivery of any of the Lead's projects (not only its main one) that has the ticket.
+    // The Delivery of the Lead's team (any project its group works in, or any of its projects) that has the ticket.
     let want = number_of(&args["ticket"]).ok_or("ticket is required: the ticket's GitHub issue number or its Loft issue id")?;
     let has = |d: &Delivery| d.tickets.iter().any(|t| match &want {
         TicketNumber::GitHub(n) => !d.local && t.number == *n && t.repo.is_empty(),
         TicketNumber::Loft(id) => d.local && t.id == *id,
     });
-    let mut found: Vec<Delivery> = state.db.all_deliveries().map_err(|e| e.to_string())?.into_iter().filter(|d| (me.project.trim() == d.project.trim() || me.has_project(&d.project)) && has(d)).collect();
+    let agents = state.db.list_agents().map_err(|e| e.to_string())?;
+    let mut found: Vec<Delivery> = state.db.all_deliveries().map_err(|e| e.to_string())?.into_iter().filter(|d| leads(&agents, me, d) && has(d)).collect();
     if found.len() > 1 {
         return Err("That ticket number is on more than one of your projects' Deliveries: name the ticket by its Loft issue id.".into());
     }
@@ -1534,8 +1593,7 @@ async fn assign(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         return Err(format!("{name} is blocked by {}: assign it once they close.", open.join(", ")));
     }
     let key = args["dev"].as_str().unwrap_or("").trim();
-    let agents = state.db.list_agents().map_err(|e| e.to_string())?;
-    let dev = agents.iter().find(|a| a.id == key || a.name.eq_ignore_ascii_case(key)).filter(|a| is_team_dev(&d, a));
+    let dev = agents.iter().find(|a| a.id == key || a.name.eq_ignore_ascii_case(key)).filter(|a| is_team_dev(&agents, &d, a));
     let dev = dev.ok_or_else(|| format!("{key:?} isn't a Dev on your team."))?;
     // The pipeline: a Dev builds one ticket at a time, and takes the next only with at most one in review.
     if !free(&d, &dev.id) {
@@ -1699,7 +1757,7 @@ async fn advance(state: &AppState, repo: &str, spec: i64) -> String {
             return format!("{out}\nThe {} has no ticket ready to hand out.", subject(&d));
         }
         let agents = state.db.list_agents().unwrap_or_default();
-        if !agents.iter().any(|a| is_team_dev(&d, a) && free(&d, &a.id)) {
+        if !agents.iter().any(|a| is_team_dev(&agents, &d, a) && free(&d, &a.id)) {
             return out;
         }
         wake_lead(state, &d, &lead, &format!("Ready to hand out now: {}.", ready.join(", ")));
@@ -1896,10 +1954,15 @@ pub fn lead_mcp_tools() -> Vec<Value> {
     })]
 }
 
-/// Whether `me` is the Lead of a project whose option lets the Lead start and resume Deliveries.
+/// Whether `me` is the Lead of a project whose option lets the Lead start and resume Deliveries: one of its own, or
+/// one its group's agents work in.
 pub fn lead_has_tools(state: &AppState, me: &crate::db::Agent) -> bool {
-    me.role == "lead"
-        && std::iter::once(me.project.trim()).chain(me.projects.iter().map(|p| p.trim())).any(|p| !p.is_empty() && crate::lead_delivery::options(state, p).enabled)
+    if me.role != "lead" {
+        return false;
+    }
+    let agents = if me.team().is_empty() { vec![] } else { state.db.list_agents().unwrap_or_default() };
+    let group = agents.iter().filter(|a| a.team() == me.team()).flat_map(|a| std::iter::once(&a.project).chain(&a.projects));
+    std::iter::once(&me.project).chain(&me.projects).chain(group).map(|p| p.trim()).any(|p| !p.is_empty() && crate::lead_delivery::options(state, p).enabled)
 }
 
 /// Whether the Lead may resume stalled `d` at `now`, or why not, and from when for a usage limit.
@@ -1984,7 +2047,8 @@ pub(crate) async fn resume_by_lead(state: &AppState, me: &crate::db::Agent, args
         return Err("Only the team's Lead resumes a Delivery this way.".into());
     }
     let want = number_of(&args["ticket"]).ok_or("ticket is required: the spec's GitHub issue number or its Loft issue id")?;
-    let mine = |d: &Delivery| me.project.trim() == d.project.trim() || me.has_project(&d.project);
+    let agents = state.db.list_agents().map_err(|e| e.to_string())?;
+    let mine = |d: &Delivery| leads(&agents, me, d);
     let mut found: Vec<Delivery> = state
         .db
         .all_deliveries()
@@ -2049,10 +2113,23 @@ async fn start_by_lead(state: &AppState, me: &crate::db::Agent, args: &Value, no
         return Err("Only the team's Lead starts a Delivery this way.".into());
     }
     let want = number_of(&args["ticket"]).ok_or("ticket is required: the spec's GitHub issue number or its Loft issue id")?;
-    let mine = |project: &str| !project.trim().is_empty() && (me.project.trim() == project.trim() || me.has_project(project));
+    // An issue of the Lead's team: its Delivery's, or for one with no Delivery yet, the group that would deliver it.
+    let agents = state.db.list_agents().map_err(|e| e.to_string())?;
+    let mine = |t: &crate::db::Task| {
+        let project = t.project.trim();
+        let recorded = match &t.github {
+            Some(g) if local_of_issue(state, &t.id).is_none() => state.db.get_delivery(&g.repo, g.number).ok().flatten(),
+            _ => local_of_issue(state, &t.id),
+        };
+        let group = match recorded.filter(|d| d.project.trim() == project) {
+            Some(d) => team_group(&agents, &d),
+            None => group_for(&agents, project, if t.created_by != "user" { &t.created_by } else { "" }),
+        };
+        !project.is_empty() && on_team(&group, project, me)
+    };
     let mut found: Vec<crate::db::Task> = match &want {
-        TicketNumber::GitHub(n) => state.db.list_tasks().map_err(|e| e.to_string())?.into_iter().filter(|t| mine(&t.project) && t.github.as_ref().is_some_and(|g| g.number == *n)).collect(),
-        TicketNumber::Loft(id) => state.db.get_task(id).map_err(|e| e.to_string())?.into_iter().filter(|t| mine(&t.project)).collect(),
+        TicketNumber::GitHub(n) => state.db.list_tasks().map_err(|e| e.to_string())?.into_iter().filter(|t| t.github.as_ref().is_some_and(|g| g.number == *n) && mine(t)).collect(),
+        TicketNumber::Loft(id) => state.db.get_task(id).map_err(|e| e.to_string())?.into_iter().filter(|t| mine(t)).collect(),
     };
     if found.len() > 1 {
         return Err("That number is on more than one of your projects' issues: name it by its Loft issue id.".into());
@@ -2168,16 +2245,45 @@ async fn ticket_of(state: &AppState, me: &crate::db::Agent, args: &Value, tool: 
             // A plan kept in Loft names its tickets by their Loft issue ids.
             let slug = local_repo(&me.project);
             let held = state.publish_locks.of(&slug).lock_owned().await;
-            let d = state.db.deliveries(&slug, false).map_err(|e| e.to_string())?.into_iter().find(|d| d.tickets.iter().any(|t| t.id == id));
-            let d = d.ok_or_else(|| format!("Loft issue {id} isn't a ticket of a Delivery in project {} (read as a Loft issue id: a GitHub issue number is only digits): only tickets started with Start delivery go through {tool}. {}", me.project.trim(), in_progress(state, &slug)))?;
+            let has = |d: &Delivery| d.tickets.iter().any(|t| t.id == id);
+            let (slug, d, held) = match state.db.deliveries(&slug, false).map_err(|e| e.to_string())?.into_iter().find(has) {
+                Some(d) => (slug, d, held),
+                None => {
+                    drop(held);
+                    team_delivery(state, me, true, has).await.ok_or_else(|| format!("Loft issue {id} isn't a ticket of a Delivery in project {} (read as a Loft issue id: a GitHub issue number is only digits): only tickets started with Start delivery go through {tool}. {}", me.project.trim(), in_progress(state, &slug)))?
+                }
+            };
             let n = d.tickets.iter().find(|t| t.id == id).map(|t| t.number).expect("just found");
             return Ok((slug, n, d, held));
         }
     };
-    let slug = crate::planning::github_home(state, me).await.map_err(|why| format!("{tool} works on tickets on GitHub, and {why}."))?;
-    let held = state.publish_locks.of(&slug).lock_owned().await;
-    let d = of_ticket(state, &slug, n).ok_or_else(|| format!("#{n} on {slug} isn't a ticket of a Delivery (read as a GitHub issue number): only tickets started with Start delivery go through {tool}. {}", in_progress(state, &slug)))?;
-    Ok((slug, n, d, held))
+    let home = crate::planning::github_home(state, me).await;
+    if let Ok(slug) = &home {
+        let held = state.publish_locks.of(slug).lock_owned().await;
+        if let Some(d) = of_ticket(state, slug, n) {
+            return Ok((slug.clone(), n, d, held));
+        }
+    }
+    if crate::github::token(state).is_some()
+        && let Some((slug, d, held)) = team_delivery(state, me, false, |d| d.ticket(n).is_some()).await
+    {
+        return Ok((slug, n, d, held));
+    }
+    let slug = home.map_err(|why| format!("{tool} works on tickets on GitHub, and {why}."))?;
+    Err(format!("#{n} on {slug} isn't a ticket of a Delivery (read as a GitHub issue number): only tickets started with Start delivery go through {tool}. {}", in_progress(state, &slug)))
+}
+
+/// The one Delivery of `me`'s team ([`on_team`]) outside its main project that `want` matches, kept in Loft or on
+/// GitHub (`local`), with its repo's publish lock held: its group works in projects it doesn't have, and a Dev of the
+/// group builds their tickets. None when no Delivery, or more than one, matches.
+async fn team_delivery(state: &AppState, me: &crate::db::Agent, local: bool, want: impl Fn(&Delivery) -> bool) -> Option<(String, Delivery, tokio::sync::OwnedMutexGuard<()>)> {
+    let agents = state.db.list_agents().ok()?;
+    let home = if local { local_repo(&me.project) } else { String::new() };
+    let mut found: Vec<Delivery> = state.db.all_deliveries().ok()?.into_iter().filter(|d| d.local == local && d.repo != home && !d.project.trim().is_empty() && in_team(&agents, d, me) && want(d)).collect();
+    let d = found.pop().filter(|_| found.is_empty())?;
+    let held = state.publish_locks.of(&d.repo).lock_owned().await;
+    let d = state.db.get_delivery(&d.repo, d.spec).ok().flatten().filter(|d| want(d))?;
+    Some((d.repo.clone(), d, held))
 }
 
 /// A paused Delivery takes no call: the user paused it, so it moves on, and wakes anyone, only once they
@@ -2835,7 +2941,8 @@ fn tell_closed(state: &AppState, repo: &str, spec: i64, n: i64) {
     }
     // `advance` wakes the Lead with the ready tickets when a Dev is free to take them.
     let ready = ready_tickets(&d);
-    if !ready.is_empty() && state.db.list_agents().unwrap_or_default().iter().any(|a| is_team_dev(&d, a) && free(&d, &a.id)) {
+    let agents = state.db.list_agents().unwrap_or_default();
+    if !ready.is_empty() && agents.iter().any(|a| is_team_dev(&agents, &d, a) && free(&d, &a.id)) {
         return;
     }
     let ready = match ready.iter().map(|t| tag(&d, t)).collect::<Vec<_>>() {
@@ -5214,13 +5321,33 @@ async fn final_of(state: &AppState, me: &crate::db::Agent, args: &Value) -> Resu
             let slug = local_repo(&me.project);
             let held = state.publish_locks.of(&slug).lock_owned().await;
             let d = state.db.deliveries(&slug, false).map_err(|e| e.to_string())?.into_iter().find(|d| d.spec_id == id);
+            if d.is_none() {
+                drop(held);
+                if let Some((slug, d, held)) = team_delivery(state, me, true, |d| d.spec_id == id).await {
+                    return Ok((slug, format!("Loft issue {id}"), Some(d), held));
+                }
+                let held = state.publish_locks.of(&slug).lock_owned().await;
+                return Ok((slug, format!("Loft issue {id}"), None, held));
+            }
             return Ok((slug, format!("Loft issue {id}"), d, held));
         }
     };
-    let slug = crate::planning::github_home(state, me).await?;
+    let final_of_n = |d: &Delivery| (d.pr == Some(n) || d.spec == n) && (d.tickets.iter().all(|t| t.number != n) || d.pr == Some(n));
+    let home = crate::planning::github_home(state, me).await;
+    if let Ok(slug) = &home {
+        let held = state.publish_locks.of(slug).lock_owned().await;
+        if let Some(d) = state.db.deliveries(slug, false).map_err(|e| e.to_string())?.into_iter().find(|d| d.pr == Some(n) || d.spec == n).filter(final_of_n) {
+            return Ok((slug.clone(), format!("#{n}"), Some(d), held));
+        }
+    }
+    if crate::github::token(state).is_some()
+        && let Some((slug, d, held)) = team_delivery(state, me, false, final_of_n).await
+    {
+        return Ok((slug, format!("#{n}"), Some(d), held));
+    }
+    let slug = home?;
     let held = state.publish_locks.of(&slug).lock_owned().await;
-    let d = state.db.deliveries(&slug, false).map_err(|e| e.to_string())?.into_iter().find(|d| d.pr == Some(n) || d.spec == n).filter(|d| d.tickets.iter().all(|t| t.number != n) || d.pr == Some(n));
-    Ok((slug, format!("#{n}"), d, held))
+    Ok((slug, format!("#{n}"), None, held))
 }
 
 /// `submit_ticket` for fixes asked for in the final Code Review: wakes the Code reviewer to look again. Fixes for
@@ -5378,7 +5505,7 @@ pub(crate) fn done(state: &AppState, repo: &str, spec: i64) {
         return;
     }
     let planner = Some(d.planner.as_str()).filter(|p| !p.is_empty()).and_then(|p| state.db.get_agent(p).ok().flatten());
-    let lead = with_role(state, &d, "lead");
+    let lead = team_role(state, &d, "lead");
     if planner.is_none() && lead.is_none() {
         return tracing::info!("delivery {repo}#{spec}: done, with nobody to tell but the user");
     }

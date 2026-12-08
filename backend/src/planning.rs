@@ -8285,6 +8285,124 @@ pub(crate) mod tests {
         assert!(stalled_items(&st).is_empty(), "no stall item, so no push");
     }
 
+    // ---- A Delivery's team is the group (#653) ----
+
+    /// An agent with `role` in `group`, whose only project is `project`, with a run going so Loft's wakes queue.
+    fn grouped(st: &AppState, name: &str, group: &str, project: &str, role: &str) -> Agent {
+        let mut x = busy(st, name, project, role);
+        (x.group, x.projects) = (group.into(), vec![project.into()]);
+        st.db.save_agent(&x).unwrap();
+        x
+    }
+
+    #[tokio::test]
+    async fn the_groups_lead_hands_a_ticket_to_a_dev_of_the_group_without_the_project_and_refuses_another_groups() {
+        let (fake, st) = (fake_github(), state());
+        let slug = "octo/grp-hand";
+        // The project is another group's too: its Lead and Dev come first in the list, and have the project.
+        let far_lead = grouped(&st, "Far Lead", "far", "grp-hand", "lead");
+        let far_dev = grouped(&st, "Far Dev", "far", "grp-hand", "dev");
+        // The publishing planner's group: its Lead and Dev don't have the project.
+        let lead = grouped(&st, "Lofty", "grp-hand", "lead-home", "lead");
+        let dev = grouped(&st, "Builder", "grp-hand", "dev-home", "dev");
+        let (a, m) = planned(&st, &fake, "grp-hand", vec![ticket("Store", &[]), ticket("API", &[])]).await;
+        assert_eq!(a.group, "grp-hand");
+        assert_eq!(delivery(&st, slug).group, "grp-hand", "the spec stays with the group of the agent that published it");
+        for n in [41, 42] {
+            fake.route("POST", &format!("/repos/{slug}/issues/{n}/comments"), 201, json!({}));
+            fake.route("GET", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "## What to build\n\nX."));
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "closed", "## What to build\n\nX."));
+        }
+        ci_on(&fake, slug, "spec/40-rounds", json!([]));
+
+        // Start delivery wakes the group's Lead, with the group's Devs only.
+        let v = press(&st, &a, &m).await.unwrap();
+        assert_eq!(v["message"]["meta"]["grill"]["end_card"]["delivery"]["started"]["agent_name"], "Lofty");
+        let w = woken(&st, &lead);
+        assert!(w.len() == 1 && w[0].contains("Builder: free") && !w[0].contains("Far Dev"), "{w:?}");
+        assert!(woken(&st, &far_lead).is_empty() && woken(&st, &far_dev).is_empty());
+
+        // Another group's Dev is refused, and another group's Lead has no say, project or not.
+        let assign = |n: i64, dev: &str| json!({ "ticket": n, "dev": dev });
+        assert_eq!(tool(&st, &lead, "assign_ticket", assign(41, "Far Dev")).await.unwrap_err(), "\"Far Dev\" isn't a Dev on your team.");
+        assert!(tool(&st, &far_lead, "assign_ticket", assign(41, "Far Dev")).await.unwrap_err().contains("isn't a ticket of a Delivery on your team"));
+        assert!(woken(&st, &far_dev).is_empty());
+
+        // The group's Dev takes it without the project, and hands it in from there.
+        tool(&st, &lead, "assign_ticket", assign(41, "builder")).await.unwrap();
+        assert!(woken(&st, &dev).last().is_some_and(|p| p.contains("build ticket #41 \"Store\"")), "{:?}", woken(&st, &dev));
+        let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(out.contains("#41"), "{out}");
+        assert_ne!(delivery(&st, slug).tickets[0].state, "started");
+        assert!(tool(&st, &far_dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_groups_lead_starts_and_resumes_a_delivery_of_a_project_only_its_group_has() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/grp-start";
+        let planner = planner_on(&st, "grp-start", Some(&format!("git@github.com:{slug}.git")));
+        spec_pr_on(&fake, slug);
+        let lead = grouped(&st, "Lofty", "grp-start", "lead-home", "lead");
+        let dev = grouped(&st, "Builder", "grp-start", "dev-home", "dev");
+        let far = grouped(&st, "Far Lead", "far", "far-home", "lead");
+        let spec = spec_40_on(&st, &fake, "grp-start", slug, json!([gh_ticket(slug, 41, "open", "x")]));
+        // The option stays per project: the Delivery's, not the Lead's.
+        lead_may_resume(&st, "far-home", true).await;
+        assert!(!lead_tool_names(&st, &lead).contains(&"start_delivery".into()));
+        assert!(tool(&st, &lead, "start_delivery", json!({ "ticket": 40 })).await.unwrap_err().contains("off"));
+        lead_may_resume(&st, "grp-start", true).await;
+        assert!(lead_tool_names(&st, &lead).contains(&"start_delivery".into()) && lead_tool_names(&st, &lead).contains(&"resume_delivery".into()));
+
+        assert!(tool(&st, &far, "start_delivery", json!({ "ticket": 40 })).await.unwrap_err().contains("project you lead"));
+        let out = tool(&st, &lead, "start_delivery", json!({ "ticket": 40, "reason": "the user approved it" })).await.unwrap();
+        assert!(out.starts_with("Started the Delivery of spec \"Rounds\""), "{out}");
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.group.as_str()), ("running", "grp-start"), "no planner: the only group whose agents have the project");
+        assert_eq!(start_lines(&st, &spec).len(), 1);
+        assert!(woken(&st, &lead).iter().any(|w| w.contains("hand out its tickets") && w.contains("Builder: free")), "{:?}", woken(&st, &lead));
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "Builder" })).await.unwrap();
+        assert!(woken(&st, &dev).last().is_some_and(|p| p.contains("build ticket #41")));
+        assert!(woken(&st, &planner).is_empty());
+
+        // The Dev's run fails: the group's Lead resumes it; another group's Lead can't.
+        run_starts(&st, &dev);
+        crate::delivery::run_ended_with(&st, &dev.id, Some("boom")).await;
+        assert_eq!(delivery(&st, slug).state, "stalled");
+        lead_may_resume(&st, "far-home", true).await;
+        assert!(tool(&st, &far, "resume_delivery", json!({ "ticket": 40 })).await.unwrap_err().contains("on your team"));
+        tool(&st, &lead, "resume_delivery", json!({ "ticket": 40 })).await.unwrap();
+        assert_eq!(delivery(&st, slug).state, "running");
+        assert_eq!(thread(&st, &spec).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn agents_with_no_group_keep_the_team_of_the_project() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/grp-none";
+        let planner = planner_on(&st, "grp-none", Some(&format!("git@github.com:{slug}.git")));
+        st.db.update_agent(&planner.id, |a| a.group.clear()).unwrap();
+        spec_pr_on(&fake, slug);
+        let lead = busy(&st, "Lofty", "grp-none", "lead");
+        let dev = busy(&st, "Builder", "grp-none", "dev");
+        let stranger = busy(&st, "Stranger", "elsewhere", "dev");
+        let homeless = busy(&st, "Other Lead", "elsewhere", "lead");
+        spec_40_on(&st, &fake, "grp-none", slug, json!([gh_ticket(slug, 41, "open", "x")]));
+        lead_may_resume(&st, "grp-none", true).await;
+        lead_may_resume(&st, "elsewhere", true).await;
+
+        assert!(tool(&st, &homeless, "start_delivery", json!({ "ticket": 40 })).await.unwrap_err().contains("project you lead"));
+        tool(&st, &lead, "start_delivery", json!({ "ticket": 40 })).await.unwrap();
+        assert_eq!(delivery(&st, slug).group, "", "no group: the team is the project's agents");
+        assert_eq!(tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "Stranger" })).await.unwrap_err(), "\"Stranger\" isn't a Dev on your team.");
+        assert!(tool(&st, &homeless, "assign_ticket", json!({ "ticket": 41, "dev": "Builder" })).await.is_err());
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "Builder" })).await.unwrap();
+        assert!(woken(&st, &dev).last().is_some_and(|p| p.contains("build ticket #41")));
+        assert!(woken(&st, &stranger).is_empty());
+    }
+
     /// The start thread lines of the issue.
     fn start_lines(st: &AppState, issue: &crate::db::Task) -> Vec<String> {
         st.db.list_task_comments(&issue.id, 100, None).unwrap().into_iter().filter(|c| c.kind == "status" && c.text.starts_with("Delivery started by")).map(|c| c.text).collect()

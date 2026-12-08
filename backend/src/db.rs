@@ -26,6 +26,11 @@ pub struct Delivery {
     /// The agent that published the spec: it builds the tickets when the team has no Dev.
     #[serde(default)]
     pub planner: String,
+    /// The group that delivers it (its team): the planner's group or, with no planner, the only group whose agents
+    /// work in the project. Empty when there's none: the team is then the project's agents. A record from before
+    /// groups resolves it when read (`delivery::team_group`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
     /// The spec branch; empty for one migrated from before Deliveries, until a GitHub read fills it in.
     #[serde(default)]
     pub branch: String,
@@ -2274,6 +2279,7 @@ impl Db {
                 spec,
                 project: String::new(),
                 planner: String::new(),
+                group: String::new(),
                 branch: String::new(),
                 pr: Some(pr),
                 state: if has(&settled) { "settled" } else { "planned" }.into(),
