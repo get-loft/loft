@@ -27,6 +27,8 @@ const RESTART_BACKOFF: Duration = Duration::from_secs(30);
 const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(600);
 /// The exit code asking whatever runs Loft to start it again. Keep in step with scripts/run-backend.sh.
 pub const RESTART_CODE: i32 = 75;
+/// How long a switch's fetch may take before it's given up on.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// How soon turning auto-update on in Settings takes effect.
 const OFF_POLL: Duration = Duration::from_secs(5);
 
@@ -51,6 +53,8 @@ pub struct UpdateStatus {
     pub phase: Phase,
     /// Short sha of the running checkout.
     pub current: String,
+    /// The branch Loft follows: Update from in Settings, else the one the checkout is on (none when detached).
+    pub branch: Option<String>,
     /// Short sha of the upstream commit, when it is ahead.
     pub latest: Option<String>,
     pub running_agents: usize,
@@ -218,7 +222,8 @@ async fn run(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
 /// Runs `file`, the program `program` names.
 async fn run_file(dir: &Path, program: &str, file: &Path, args: &[&str]) -> Result<String> {
     let mut cmd = crate::sys::async_command(file);
-    cmd.args(args).current_dir(dir).env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0");
+    // Killed when its caller gives up on it (a fetch's timeout, a request the client left).
+    cmd.args(args).current_dir(dir).env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0").kill_on_drop(true);
     if cfg!(windows) {
         cmd.env("PATH", with_voice_tools(std::env::var_os("PATH").unwrap_or_default()));
     }
@@ -236,8 +241,20 @@ async fn run_file(dir: &Path, program: &str, file: &Path, args: &[&str]) -> Resu
 /// Upstream commit when it is strictly ahead of the running build and fast-forwardable.
 /// Compares against `running` rather than HEAD: a failed build leaves HEAD pulled but the old binary live.
 /// `Err` is why the checkout can't be updated, worded for the Update status.
-async fn check(root: &Path, running: &str) -> Result<Option<String>, String> {
-    let Ok(branch) = run(root, "git", &["symbolic-ref", "--quiet", "--short", "HEAD"]).await else {
+/// `from` is Update from in Settings: while the checkout is on another branch, the update is the switch to it.
+async fn check(root: &Path, running: &str, from: &str) -> Result<Option<String>, String> {
+    let branch = on_branch(root).await;
+    if !from.is_empty() && branch.as_deref() != Some(from) {
+        let tip = can_switch(root, from).await?;
+        if tip != running {
+            return Ok(Some(tip));
+        }
+        // origin's tip is the running build: only the branch name changes, so the checkout switches now (its files
+        // stay the same), with no build or restart.
+        switch_to(root, from).await.map_err(|e| e.to_string())?;
+        return Ok(None);
+    }
+    let Some(branch) = branch else {
         let at = run(root, "git", &["rev-parse", "--short=8", "HEAD"]).await.unwrap_or_default();
         let main = run(root, "git", &["rev-parse", "--abbrev-ref", "origin/HEAD"]).await;
         let main = main.as_deref().ok().and_then(|m| m.strip_prefix("origin/")).unwrap_or("main");
@@ -259,15 +276,81 @@ async fn check(root: &Path, running: &str) -> Result<Option<String>, String> {
         return Ok(None);
     }
     if run(root, "git", &["merge-base", "--is-ancestor", running, &upstream]).await.is_err() {
-        // The running build isn't on the upstream: nothing to fast-forward to.
-        return Ok(None);
+        // The running build isn't on the upstream: nothing to fast-forward to. Unless the user chose this branch: the
+        // switch went back to an older build, or its build failed (whose error then shows again).
+        return Ok((branch == from).then_some(upstream));
     }
     Ok(Some(upstream))
 }
 
+/// The branch the checkout is on; none when detached.
+async fn on_branch(root: &Path) -> Option<String> {
+    run(root, "git", &["symbolic-ref", "--quiet", "--short", "HEAD"]).await.ok()
+}
+
+/// Whether Loft's checkout can switch to `to`, a branch of origin, and the commit it would then run. `Err` says why
+/// not, for Settings and the Update status: a name git doesn't take, a branch origin hasn't got, changes that
+/// aren't committed, or commits that aren't on origin (here or on a local `to`, which the switch resets), or a branch
+/// from before this setting existed. `to` only
+/// ever goes to git as an argument, once git accepts it as a branch name.
+pub async fn can_switch(root: &Path, to: &str) -> Result<String, String> {
+    let local = format!("refs/heads/{to}");
+    if to.starts_with('-') || to == "HEAD" || run(root, "git", &["check-ref-format", &local]).await.is_err() {
+        return Err(format!("{to:?} isn't a branch name git accepts."));
+    }
+    // Bounded: Settings waits on it while saving, and an origin that doesn't answer would hold the save.
+    match tokio::time::timeout(FETCH_TIMEOUT, run(root, "git", &["fetch", "--quiet", "--prune", "origin"])).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return Err(format!("Couldn't fetch updates: {e}")),
+        Err(_) => return Err(format!("Couldn't fetch updates: origin didn't answer in {} seconds.", FETCH_TIMEOUT.as_secs())),
+    }
+    // The exact name: on a case-insensitive disk `Develop` would resolve to the ref `develop`, and every pull after
+    // the switch would then fail.
+    let remote = format!("refs/remotes/origin/{to}");
+    let refs = run(root, "git", &["for-each-ref", "--format=%(refname)", &remote]).await.map_err(|e| e.to_string())?;
+    if !refs.lines().any(|r| r == remote) {
+        return Err(format!("There's no branch {to} on origin."));
+    }
+    let tip = run(root, "git", &["rev-parse", "--verify", "--quiet", &format!("{remote}^{{commit}}")]).await.map_err(|e| e.to_string())?;
+    // A branch from before Update from builds a Loft without it: Settings couldn't switch back.
+    if run(root, "git", &["grep", "-q", "update_from", &remote, "--", "backend/src/settings.rs"]).await.is_err() {
+        return Err(format!("{to} is older than Update from: Loft couldn't switch back from it."));
+    }
+    let changes = run(root, "git", &["status", "--porcelain", "--untracked-files=no"]).await.map_err(|e| e.to_string())?;
+    if !changes.is_empty() {
+        return Err(format!("Loft's checkout has changes that aren't committed. Commit or drop them to switch to {to}."));
+    }
+    let mut ours = vec!["rev-list", "--count", "HEAD"];
+    if run(root, "git", &["rev-parse", "--verify", "--quiet", &local]).await.is_ok() {
+        ours.push(&local);
+    }
+    let n = run(root, "git", &[&ours[..], &["--not", "--remotes=origin"]].concat()).await.map_err(|e| e.to_string())?;
+    if n != "0" {
+        let (s, are) = if n == "1" { ("", "isn't") } else { ("s", "aren't") };
+        return Err(format!("Loft's checkout has {n} commit{s} that {are} on origin. Push or drop them to switch to {to}."));
+    }
+    Ok(tip)
+}
+
+/// Brings the checkout to the commit to build: switches to `from` (Update from) when it is on another branch,
+/// tracking origin's, else fast-forwards it.
+async fn pull(root: &Path, from: &str) -> Result<()> {
+    if !from.is_empty() && on_branch(root).await.as_deref() != Some(from) {
+        // Checked again: the checkout may have changed while the update waited for agents.
+        can_switch(root, from).await.map_err(anyhow::Error::msg)?;
+        return switch_to(root, from).await;
+    }
+    run(root, "git", &["pull", "--ff-only", "--quiet"]).await.map(drop)
+}
+
+/// Checks out `to` at origin's tip, tracking it; only after `can_switch` passed.
+async fn switch_to(root: &Path, to: &str) -> Result<()> {
+    run(root, "git", &["switch", "--quiet", "--track", "-C", to, &format!("origin/{to}")]).await.map(drop)
+}
+
 /// The status while the checkout can't be updated. It clears on the first check that passes.
-fn blocked(state: &AppState, head: &str, why: String) {
-    set(state, |s| *s = UpdateStatus { phase: Phase::Blocked, current: short(head), why: Some(why), ..Default::default() });
+fn blocked(state: &AppState, head: &str, branch: Option<String>, why: String) {
+    set(state, |s| *s = UpdateStatus { phase: Phase::Blocked, current: short(head), branch, why: Some(why), ..Default::default() });
 }
 
 /// The pinned pnpm (`packageManager` in frontend/package.json): an installed pnpm, else corepack's, else fetched
@@ -360,8 +443,8 @@ pub fn rebuild(state: AppState, root: PathBuf, undo: impl FnOnce(&AppState) + Se
     });
 }
 
-async fn install(root: &Path) -> Result<()> {
-    run(root, "git", &["pull", "--ff-only", "--quiet"]).await?;
+async fn install(root: &Path, from: &str) -> Result<()> {
+    pull(root, from).await?;
     // Backend first: if it fails, the live frontend bundle stays in step with the running binary.
     build_backend(root, false).await?;
     build_frontend(&root.join("frontend"), &tool).await?;
@@ -612,7 +695,7 @@ pub async fn updater(state: AppState, root: PathBuf) {
         };
         if newer_build_on_disk(started) {
             let n = running_agents(&state);
-            set(&state, |s| *s = restart_status(&head, n, s.why.take()));
+            set(&state, |s| *s = UpdateStatus { branch: s.branch.take(), ..restart_status(&head, n, s.why.take()) });
             // Restart by itself once agents are idle, as an update does; `restart` only returns when exec failed.
             if should_restart(n, std::time::Instant::now(), retry_at) {
                 attempt_restart(&state, &mut retry_at, &mut backoff, restart).await;
@@ -620,13 +703,15 @@ pub async fn updater(state: AppState, root: PathBuf) {
             tokio::time::sleep(IDLE_POLL).await;
             continue;
         }
-        let result = check(&root, &head).await;
+        let from = state.settings.get().update_from;
+        let branch = if from.is_empty() { on_branch(&root).await } else { Some(from.clone()) };
+        let result = check(&root, &head, &from).await;
         // A failed voice build's error stays until a check actually starts an update (which replaces it).
         if voice_owns(&state) && !would_update(&result, failed.as_ref()) {
             tokio::time::sleep(CHECK_EVERY).await;
             continue;
         }
-        if let Some(up) = checked(&state, &head, result, failed.as_ref()) {
+        if let Some(up) = checked(&state, &head, branch, result, failed.as_ref()) {
             if !wait_for_idle(&state).await {
                 continue;
             }
@@ -635,7 +720,7 @@ pub async fn updater(state: AppState, root: PathBuf) {
                 continue;
             }
             tracing::info!("updating {} -> {}", short(&head), short(&up));
-            match install(&root).await {
+            match install(&root, &state.settings.get().update_from).await {
                 // Only returns when exec failed: the build is on disk now, so the branch above retries it.
                 Ok(()) => attempt_restart(&state, &mut retry_at, &mut backoff, restart).await,
                 Err(e) => {
@@ -659,20 +744,20 @@ fn would_update(result: &Result<Option<String>, String>, failed: Option<&(String
 
 /// Sets the status for one check's result, and returns the commit to install. A commit whose build failed isn't
 /// installed again: its error shows again, also after the checkout was blocked meanwhile.
-fn checked(state: &AppState, head: &str, result: Result<Option<String>, String>, failed: Option<&(String, String)>) -> Option<String> {
+fn checked(state: &AppState, head: &str, branch: Option<String>, result: Result<Option<String>, String>, failed: Option<&(String, String)>) -> Option<String> {
     // A voice rebuild claimed the build while the check ran (a fetch takes a while): its status stays.
     if voice_busy(state) {
         return None;
     }
     match result {
-        Err(why) => blocked(state, head, why),
-        Ok(None) => set(state, |s| *s = UpdateStatus { phase: Phase::UpToDate, current: short(head), ..Default::default() }),
+        Err(why) => blocked(state, head, branch, why),
+        Ok(None) => set(state, |s| *s = UpdateStatus { phase: Phase::UpToDate, current: short(head), branch, ..Default::default() }),
         Ok(Some(up)) => match failed.filter(|(f, _)| *f == up) {
             Some((_, error)) => set(state, |s| {
-                *s = UpdateStatus { phase: Phase::Error, current: short(head), latest: Some(short(&up)), error: Some(error.clone()), ..Default::default() }
+                *s = UpdateStatus { phase: Phase::Error, current: short(head), branch, latest: Some(short(&up)), error: Some(error.clone()), ..Default::default() }
             }),
             None => {
-                set(state, |s| *s = UpdateStatus { phase: Phase::Waiting, current: short(head), latest: Some(short(&up)), ..Default::default() });
+                set(state, |s| *s = UpdateStatus { phase: Phase::Waiting, current: short(head), branch, latest: Some(short(&up)), ..Default::default() });
                 return Some(up);
             }
         },
@@ -809,7 +894,7 @@ mod tests {
         let st = crate::tasks::tests::state();
         let _claim = super::claim(&st, true).unwrap();
         // A commit is ahead, and the check finishes after the claim.
-        assert_eq!(super::checked(&st, "abc1234", Ok(Some("def5678".into())), None), None);
+        assert_eq!(super::checked(&st, "abc1234", None, Ok(Some("def5678".into())), None), None);
         let s = st.update.lock().unwrap().clone();
         assert_eq!((s.phase, s.why.as_deref()), (super::Phase::Updating, Some(super::VOICE_WHY)));
     }
@@ -1534,7 +1619,11 @@ mod tests {
         let (origin, clone) = (tmp.join("origin.git"), tmp.join("loft"));
         git(&tmp, &["init", "-q", "--bare", origin.to_str().unwrap()]);
         git(&tmp, &["clone", "-q", origin.to_str().unwrap(), clone.to_str().unwrap()]);
-        git(&clone, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        // Loft's settings with Update from, which a branch must have to be switched to.
+        std::fs::create_dir_all(clone.join("backend/src")).unwrap();
+        std::fs::write(clone.join("backend/src/settings.rs"), "pub update_from: String,\n").unwrap();
+        git(&clone, &["add", "."]);
+        git(&clone, &["commit", "-q", "-m", "one"]);
         git(&clone, &["push", "-q", "-u", "origin", "main"]);
         git(&clone, &["remote", "set-head", "origin", "main"]);
         let head = git(&clone, &["rev-parse", "HEAD"]);
@@ -1548,7 +1637,13 @@ mod tests {
     }
 
     async fn status_in(st: &crate::state::AppState, clone: &std::path::Path, head: &str, failed: Option<&(String, String)>) -> serde_json::Value {
-        super::checked(st, head, super::check(clone, head).await, failed);
+        from_in(st, clone, head, "", failed).await
+    }
+
+    /// One check with Update from set to `from`, applied as the loop applies it.
+    async fn from_in(st: &crate::state::AppState, clone: &std::path::Path, head: &str, from: &str, failed: Option<&(String, String)>) -> serde_json::Value {
+        let branch = if from.is_empty() { super::on_branch(clone).await } else { Some(from.to_string()) };
+        super::checked(st, head, branch, super::check(clone, head, from).await, failed);
         crate::api::update_status(axum::extract::State(st.clone())).await.0
     }
 
@@ -1623,5 +1718,166 @@ mod tests {
         let s = status(&clone, &head).await;
         assert_eq!(s["phase"], "waiting");
         assert_eq!(s["latest"], git(&other, &["rev-parse", "--short=7", "HEAD"]));
+    }
+
+    /// `checkout()` plus a `develop` on origin one commit ahead of main, pushed from another clone; returns
+    /// (tempdir, clone, main's sha, the other clone, develop's sha).
+    fn two_branches() -> (crate::testdir::TempDir, std::path::PathBuf, String, std::path::PathBuf, String) {
+        let (tmp, clone, head) = checkout();
+        let other = tmp.join("other");
+        git(&tmp, &["clone", "-q", tmp.join("origin.git").to_str().unwrap(), other.to_str().unwrap()]);
+        git(&other, &["switch", "-q", "-c", "develop"]);
+        git(&other, &["commit", "-q", "--allow-empty", "-m", "dev"]);
+        git(&other, &["push", "-q", "-u", "origin", "develop"]);
+        let dev = git(&other, &["rev-parse", "HEAD"]);
+        (tmp, clone, head, other, dev)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_from_switches_the_checkout_to_the_branch_and_then_follows_it() {
+        let (_tmp, clone, head, other, dev) = two_branches();
+        let st = crate::tasks::tests::state();
+        let s = from_in(&st, &clone, &head, "develop", None).await;
+        assert_eq!((&s["phase"], &s["branch"], &s["current"], &s["latest"]), (&"waiting".into(), &"develop".into(), &head[..7].into(), &dev[..7].into()), "{s}");
+        super::pull(&clone, "develop").await.unwrap();
+        assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD", "@{u}"]), "develop\norigin/develop");
+        assert_eq!(git(&clone, &["rev-parse", "HEAD"]), dev);
+        // Restarted into develop's build: up to date, until develop moves on.
+        assert_eq!(from_in(&st, &clone, &dev, "develop", None).await["phase"], "up_to_date");
+        git(&other, &["commit", "-q", "--allow-empty", "-m", "dev 2"]);
+        git(&other, &["push", "-q"]);
+        let next = git(&other, &["rev-parse", "HEAD"]);
+        let s = from_in(&st, &clone, &dev, "develop", None).await;
+        assert_eq!((&s["phase"], &s["latest"]), (&"waiting".into(), &next[..7].into()), "{s}");
+        super::pull(&clone, "develop").await.unwrap();
+        assert_eq!(git(&clone, &["rev-parse", "HEAD"]), next);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_git_refuses_or_origin_hasnt_got_is_refused_and_never_runs_in_a_shell() {
+        let (tmp, clone, head, _other, _dev) = two_branches();
+        for bad in ["-x", "--help", "HEAD", "a..b", "a b", "x~1", "a@{-1}", "main.lock", "a\nb"] {
+            let err = super::can_switch(&clone, bad).await.unwrap_err();
+            assert_eq!(err, format!("{bad:?} isn't a branch name git accepts."));
+        }
+        for missing in ["nope", "$(touch${IFS}pwned)", "`touch${IFS}pwned`", "x;touch${IFS}pwned"] {
+            assert_eq!(super::can_switch(&clone, missing).await.unwrap_err(), format!("There's no branch {missing} on origin."));
+        }
+        assert!(!clone.join("pwned").exists() && !tmp.join("pwned").exists());
+        // The loop says so too, and the checkout stays where it was.
+        let s = from_in(&crate::tasks::tests::state(), &clone, &head, "nope", None).await;
+        assert_eq!((&s["phase"], &s["why"], &s["branch"]), (&"blocked".into(), &"There's no branch nope on origin.".into(), &"nope".into()), "{s}");
+        assert!(super::pull(&clone, "nope").await.is_err());
+        assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+        assert_eq!(git(&clone, &["rev-parse", "HEAD"]), head);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changes_or_commits_not_on_origin_refuse_the_switch() {
+        let (_tmp, clone, _head, _other, _dev) = two_branches();
+        std::fs::write(clone.join("a"), "1").unwrap();
+        git(&clone, &["add", "a"]);
+        git(&clone, &["commit", "-q", "-m", "a"]);
+        git(&clone, &["push", "-q"]);
+        let head = git(&clone, &["rev-parse", "HEAD"]);
+        std::fs::write(clone.join("a"), "2").unwrap();
+        let changes = "Loft's checkout has changes that aren't committed. Commit or drop them to switch to develop.";
+        assert_eq!(super::can_switch(&clone, "develop").await.unwrap_err(), changes);
+        let s = from_in(&crate::tasks::tests::state(), &clone, &head, "develop", None).await;
+        assert_eq!((&s["phase"], &s["why"]), (&"blocked".into(), &changes.into()), "{s}");
+        // Untracked files don't count.
+        git(&clone, &["checkout", "-q", "--", "a"]);
+        std::fs::write(clone.join("untracked"), "").unwrap();
+        assert!(super::can_switch(&clone, "develop").await.is_ok());
+        git(&clone, &["commit", "-q", "--allow-empty", "-m", "local"]);
+        assert_eq!(super::can_switch(&clone, "develop").await.unwrap_err(), "Loft's checkout has 1 commit that isn't on origin. Push or drop them to switch to develop.");
+        assert!(super::pull(&clone, "develop").await.is_err());
+        assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]), "main", "not switched");
+        // A local develop with commits of its own, which the switch would reset, refuses it too.
+        git(&clone, &["reset", "-q", "--hard", "origin/main"]);
+        git(&clone, &["switch", "-q", "-c", "develop", "origin/develop"]);
+        git(&clone, &["commit", "-q", "--allow-empty", "-m", "local dev"]);
+        git(&clone, &["switch", "-q", "main"]);
+        assert!(super::can_switch(&clone, "develop").await.unwrap_err().starts_with("Loft's checkout has 1 commit that isn't on origin."));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn switching_back_to_an_older_branch_works_and_a_failed_build_shows_its_error() {
+        let (_tmp, clone, head, _other, dev) = two_branches();
+        super::pull(&clone, "develop").await.unwrap();
+        // Running develop's build, back to main, which is behind it.
+        let st = crate::tasks::tests::state();
+        let s = from_in(&st, &clone, &dev, "main", None).await;
+        assert_eq!((&s["phase"], &s["branch"], &s["latest"]), (&"waiting".into(), &"main".into(), &head[..7].into()), "{s}");
+        super::pull(&clone, "main").await.unwrap();
+        assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD", "@{u}"]), "main\norigin/main");
+        assert_eq!(git(&clone, &["rev-parse", "HEAD"]), head);
+        // Its build failed: develop's build still runs, and the error shows until the user picks again.
+        let failed = (head.clone(), "`cargo build` failed: error[E0425]".to_string());
+        let s = from_in(&st, &clone, &dev, "main", Some(&failed)).await;
+        assert_eq!((&s["phase"], &s["error"], &s["branch"], &s["current"]), (&"error".into(), &failed.1.clone().into(), &"main".into(), &dev[..7].into()), "{s}");
+        // Restarted into main's build.
+        assert_eq!(from_in(&st, &clone, &head, "main", None).await["phase"], "up_to_date");
+        // Never set (empty), an older branch the checkout is on isn't built, as before.
+        assert_eq!(from_in(&st, &clone, &dev, "", None).await["phase"], "up_to_date");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_refuse_a_branch_loft_cant_switch_to_and_save_one_it_can() {
+        use axum::{Json, extract::State};
+        let (_tmp, clone, _head, _other, _dev) = two_branches();
+        let mut st = crate::tasks::tests::state();
+        let c = &st.cfg;
+        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: clone.clone(), storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone() });
+        let put = |body: serde_json::Value| crate::api::put_settings(State(st.clone()), Json(body));
+        let err = put(serde_json::json!({ "update_from": "nope" })).await.unwrap_err();
+        assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "There's no branch nope on origin."));
+        assert_eq!(st.settings.get().update_from, "");
+        let Json(v) = put(serde_json::json!({ "update_from": " develop " })).await.ok().unwrap();
+        assert_eq!(v["settings"]["update_from"], "develop");
+        assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]), "main", "the updater switches, not the save");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_at_the_running_commit_switches_without_a_build() {
+        let (_tmp, clone, head, _other, _dev) = two_branches();
+        git(&clone, &["push", "-q", "origin", "main:refs/heads/same"]);
+        let s = from_in(&crate::tasks::tests::state(), &clone, &head, "same", None).await;
+        assert_eq!((&s["phase"], &s["branch"], &s["latest"]), (&"up_to_date".into(), &"same".into(), &serde_json::Value::Null), "{s}");
+        assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD", "@{u}"]), "same\norigin/same");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_switch_gives_up_on_an_origin_that_doesnt_answer() {
+        let (_tmp, clone, _head, _other, _dev) = two_branches();
+        // Takes the connection and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        git(&clone, &["remote", "set-url", "origin", &format!("git://{}/loft", silent.local_addr().unwrap())]);
+        let t = std::time::Instant::now();
+        let err = super::can_switch(&clone, "develop").await.unwrap_err();
+        assert_eq!(err, "Couldn't fetch updates: origin didn't answer in 2 seconds.");
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_in_the_wrong_case_isnt_origins_branch() {
+        let (_tmp, clone, _head, _other, _dev) = two_branches();
+        // On a Mac's disk `Develop` resolves to the ref `develop`; only the exact name is a branch of origin.
+        assert_eq!(super::can_switch(&clone, "Develop").await.unwrap_err(), "There's no branch Develop on origin.");
+        assert!(super::can_switch(&clone, "develop").await.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_from_before_update_from_is_refused() {
+        let (_tmp, clone, head, other, _dev) = two_branches();
+        git(&other, &["switch", "-q", "-c", "old", "origin/main"]);
+        git(&other, &["rm", "-q", "backend/src/settings.rs"]);
+        git(&other, &["commit", "-q", "-m", "before update_from"]);
+        git(&other, &["push", "-q", "-u", "origin", "old"]);
+        let why = "old is older than Update from: Loft couldn't switch back from it.";
+        assert_eq!(super::can_switch(&clone, "old").await.unwrap_err(), why);
+        let s = from_in(&crate::tasks::tests::state(), &clone, &head, "old", None).await;
+        assert_eq!((&s["phase"], &s["why"]), (&"blocked".into(), &why.into()), "{s}");
+        assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]), "main", "not switched");
     }
 }

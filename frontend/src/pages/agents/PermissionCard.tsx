@@ -1,4 +1,4 @@
-import { canAlwaysAllow } from "../../lib/permission";
+import { canAlwaysAllow, remembersAllow } from "../../lib/permission";
 import { useState } from "react";
 import { Check, CheckCheck, MessageCircleQuestion, ShieldAlert, ShieldCheck, ShieldX, X } from "lucide-react";
 import { api, type PermissionRequest } from "../../lib/api";
@@ -63,7 +63,7 @@ function QuestionsCard({ req, compact }: { req: PermissionRequest; compact: bool
       <div className="flex items-center gap-2 text-[13px]">
         <MessageCircleQuestion className={cx("size-4", pending ? "text-warn" : "text-fg-3")} />
         <span className="text-fg">{qs.length === 1 ? "Has a question for you" : "Has questions for you"}</span>
-        <span className="ml-auto font-mono text-[11px] text-fg-3">{relTime(req.created_at)}</span>
+        <span className="ml-auto shrink-0 whitespace-nowrap font-mono text-[11px] text-fg-3">{relTime(req.created_at)}</span>
       </div>
       <div className="mt-3 space-y-4">
         {qs.map((q, i) => {
@@ -160,7 +160,8 @@ function ToolCard({ req, compact }: { req: PermissionRequest; compact: boolean }
   };
   const pendingOn = (d: Decision) => decide.busy && choice === d;
 
-  const res = RESOLVED[req.status];
+  // An allowed probe or watch command is remembered: "Allowed", not "Allowed once".
+  const res = req.status === "allowed_once" && remembersAllow(req) ? { ...RESOLVED.allowed_once, label: "Allowed" } : RESOLVED[req.status];
   return (
     <div
       id={`perm-${req.id}`}
@@ -171,10 +172,14 @@ function ToolCard({ req, compact }: { req: PermissionRequest; compact: boolean }
     >
       <div className="flex items-center gap-2 text-[13px]">
         <ShieldAlert className={cx("size-4", pending ? "text-warn" : "text-fg-3")} />
-        <span className="text-fg">
-          {req.source === "request" ? "Requests permission" : "Wants to use"} <code className="font-mono text-[12.5px] text-accent">{req.tool_name}</code>
+        <span className="min-w-0 text-fg">
+          {req.title ?? (
+            <>
+              {req.source === "request" ? "Requests permission" : "Wants to use"} <code className="font-mono text-[12.5px] text-accent">{req.tool_name}</code>
+            </>
+          )}
         </span>
-        <span className="ml-auto font-mono text-[11px] text-fg-3">{relTime(req.created_at)}</span>
+        <span className="ml-auto shrink-0 whitespace-nowrap font-mono text-[11px] text-fg-3">{relTime(req.created_at)}</span>
       </div>
       {/* Loft's sentence plain, and only the agent's own words in quotes: all of a `request`, or `said` under Loft's. */}
       {req.reason && <p className="mt-2 whitespace-pre-line text-[13px] text-fg-2">{req.source === "request" ? `“${req.reason}”` : req.reason}</p>}
@@ -198,7 +203,7 @@ function ToolCard({ req, compact }: { req: PermissionRequest; compact: boolean }
           <div className="flex flex-wrap gap-2">
             {req.source === "prompt" && (
               <ActionButton variant="secondary" icon={<Check className="size-3.5" />} pending={pendingOn("allow_once")} pendingLabel="Allowing…" disabled={decide.busy} onClick={() => act("allow_once")}>
-                Allow once
+                {remembersAllow(req) ? "Allow" : "Allow once"}
               </ActionButton>
             )}
             {!noRule && (

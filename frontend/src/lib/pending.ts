@@ -1,7 +1,7 @@
 import type { Agent, PermissionRequest } from "./api";
 
 /** A pending permission request in the top bar: whose it is, what for, and the link to its card in that agent's chat. */
-export type PendingItem = { id: string; agent: string; tool: string; href: string; title: string };
+export type PendingItem = { id: string; agent: string; tool: string; href: string; title: string; titled?: boolean };
 
 /** The pending requests, oldest first: the badge opens the first. An agent that's gone keeps the request, unnamed. */
 export function pendingItems(perms: PermissionRequest[], agents: Pick<Agent, "id" | "name">[]): PendingItem[] {
@@ -11,7 +11,7 @@ export function pendingItems(perms: PermissionRequest[], agents: Pick<Agent, "id
     .sort((a, b) => a.created_at.localeCompare(b.created_at))
     .map((p) => {
       const agent = names.get(p.agent_id) ?? "An agent";
-      return { id: p.id, agent, tool: p.tool_name, href: `/agents/${p.agent_id}#perm-${p.id}`, title: `${agent} wants to use ${p.tool_name}` };
+      return { id: p.id, agent, tool: p.tool_name, href: `/agents/${p.agent_id}#perm-${p.id}`, title: p.title ?? `${agent} wants to use ${p.tool_name}`, ...(p.title && { titled: true }) };
     });
 }
 

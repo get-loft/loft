@@ -149,6 +149,15 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     if s.claude_bin != state.settings.get().claude_bin && !crate::settings::runnable(&s.claude_bin) {
         return Err(bad("Claude command must be a full path to a file, or a command on PATH, like claude"));
     }
+    // A new branch to update from is refused before it's saved when the checkout can't switch to it (the updater
+    // checks again before switching).
+    s.update_from = s.update_from.trim().to_string();
+    if !s.update_from.is_empty()
+        && s.update_from != state.settings.get().update_from
+        && let Err(why) = crate::updater::can_switch(&state.cfg.root, &s.update_from).await
+    {
+        return Err(bad(why));
+    }
     s.github_token = match token {
         Some(Value::String(t)) => t.trim().to_string(),
         _ => state.settings.get().github_token,
@@ -1040,7 +1049,7 @@ pub struct PermQuery {
 }
 
 pub async fn list_permissions(State(state): State<AppState>, Query(q): Query<PermQuery>) -> ApiResult<Value> {
-    Ok(Json(json!(state.db.list_permissions(q.agent_id.as_deref())?)))
+    Ok(Json(json!(state.db.list_permissions(q.agent_id.as_deref())?.iter().map(|p| crate::needs_you::permission_json(&state, p)).collect::<Vec<_>>())))
 }
 
 #[derive(Deserialize)]
@@ -1057,7 +1066,7 @@ pub async fn decide_permission(State(state): State<AppState>, Path(id): Path<Str
         return Err(bad("decision must be allow_once | allow_always | deny"));
     }
     let r = agents::decide(&state, &id, &b.decision, b.rule, b.note, b.answers).map_err(|e| bad(e.to_string()))?;
-    Ok(Json(json!(r)))
+    Ok(Json(crate::needs_you::permission_json(&state, &r)))
 }
 
 // ---- workspace files --------------------------------------------------

@@ -25,6 +25,9 @@ const REVIEW_HOURS: i64 = 24;
 const QUESTION_DAYS: i64 = 7;
 const MAX_TITLE: usize = 120;
 const MAX_REASON: usize = 160;
+/// A permission's reason is Loft's whole sentence (a probe's says it won't ask again) and the agent's words under it,
+/// each kept short where it's made: cut here, the card would lose the agent's words.
+const MAX_PERMISSION_REASON: usize = 400;
 const MAX_TEXT: usize = 2000;
 /// A command or tool input Needs you can't show exactly: allowed from the chat, so the card keeps a few lines.
 const MAX_INEXACT: usize = 300;
@@ -231,6 +234,14 @@ fn permission_reason(p: &PermissionRequest) -> String {
     if p.said.trim().is_empty() { reason.to_string() } else { format!("{reason}\n“{}”", p.said.trim()) }
 }
 
+/// The reason as a permission's Needs you card shows it, at most `max` characters: a quote it cuts still closes, "…”".
+fn permission_reason_shown(p: &PermissionRequest, max: usize) -> String {
+    let full = permission_reason(p);
+    let shown = text(&full, max);
+    let cut_quote = shown.ends_with('…') && shown.rsplit('\n').next().is_some_and(|l| l.starts_with('“'));
+    if cut_quote { format!("{}”", text(&full, max - 1)) } else { shown }
+}
+
 /// A Bash, Probe or Kill request's command, on its own, and the line under it: the agent's description of a Bash one,
 /// Loft's reading of the processes a Kill stops. A Probe's description is Loft's own label, which its reason already says.
 pub(crate) fn permission_command(p: &PermissionRequest) -> Option<(String, Option<String>)> {
@@ -244,6 +255,33 @@ pub(crate) fn permission_command(p: &PermissionRequest) -> Option<(String, Optio
         "Checkout" => Some((s("command"), None)),
         _ => None,
     }
+}
+
+/// What a `Probe` ask is, in the user's words: a watch (its `description` is heartbeat's "watch, every …") or a
+/// heartbeat probe. The tool name means nothing to the user; any other ask keeps "wants to use <tool>". Only Loft's
+/// own ask counts: an agent's request_permission names its tool freely ("Probe" too), and must not get Loft's title.
+fn permission_asks(p: &PermissionRequest) -> Option<&'static str> {
+    (p.tool_name == crate::heartbeat::PROBE_TOOL && p.source == "prompt" && p.input["command"].is_string())
+        .then(|| if p.input["description"].as_str().is_some_and(|d| d.starts_with("watch")) { "watch a command" } else { "add a heartbeat probe" })
+}
+
+/// A permission card's title: "Dev wants to watch a command", or "Dev wants to use Bash".
+fn permission_title(agent: &str, p: &PermissionRequest) -> String {
+    match permission_asks(p) {
+        Some(what) => format!("{agent} wants to {what}"),
+        None => format!("{agent} wants to use {}", p.tool_name),
+    }
+}
+
+/// A permission as the clients get it (list, events, a decision), with Loft's `title` when the tool name alone
+/// wouldn't say what's asked, so the cards show it as is.
+pub(crate) fn permission_json(state: &AppState, p: &PermissionRequest) -> Value {
+    let mut v = json!(p);
+    if permission_asks(p).is_some() {
+        let agent = state.db.get_agent(&p.agent_id).ok().flatten().map_or("An agent".to_string(), |a| a.name);
+        v["title"] = json!(permission_title(&agent, p));
+    }
+    v
 }
 
 /// What an `AskUserQuestion` call asks, one line per question.
@@ -343,14 +381,16 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         };
         let mut actions = Vec::new();
         if exact {
-            actions.push(action("approve", "Allow once", "POST", base.clone(), json!({ "decision": "allow_once" })));
+            // A probe or watch command allowed is remembered (heartbeat::approve), so it isn't "once".
+            let label = if p.tool_name == crate::heartbeat::PROBE_TOOL && p.source == "prompt" { "Allow" } else { "Allow once" };
+            actions.push(action("approve", label, "POST", base.clone(), json!({ "decision": "allow_once" })));
         }
         if exact && always {
             actions.push(action("approve_always", "Always allow", "POST", base.clone(), json!({ "decision": "allow_always", "rule": p.rule })));
         }
         actions.push(action("deny", "Deny", "POST", base, json!({ "decision": "deny" })));
         actions.push(open_chat(&p.agent_id));
-        let mut reason = text(&permission_reason(&p), MAX_REASON);
+        let mut reason = permission_reason_shown(&p, MAX_PERMISSION_REASON);
         // Not allowed here, the box only points to the chat: a few lines, not screens of it.
         let (command, shown) = if exact { (command, shown) } else { (command.map(|(c, d)| (clip(&c, MAX_INEXACT), d)), clip(&shown, MAX_INEXACT)) };
         if !exact {
@@ -360,7 +400,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             id: format!("permission:{}", p.id),
             kind: "permission",
             urgency: 3,
-            title: text(&format!("{} wants to use {}", who.as_ref().map_or("An agent", |w| w.1.as_str()), p.tool_name), MAX_TITLE),
+            title: text(&permission_title(who.as_ref().map_or("An agent", |w| w.1.as_str()), &p), MAX_TITLE),
             reason,
             text: shown,
             agent: who,
@@ -368,7 +408,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             created_at: p.created_at.clone(),
             links: vec![],
             actions,
-            push: (format!("{} needs your approval", who_name(&p.agent_id)), format!("Wants to use {}", p.tool_name)),
+            push: (format!("{} needs your approval", who_name(&p.agent_id)), permission_asks(&p).map_or(format!("Wants to use {}", p.tool_name), |what| format!("Wants to {what}"))),
             project: agent_project(&p.agent_id),
             pr: None,
             command,
@@ -1542,6 +1582,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_watch_or_probe_card_names_what_it_is_not_probe() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        // `description` as heartbeat writes it for each.
+        for (id, tool, what) in [("w", crate::heartbeat::PROBE_TOOL, "watch, every 5 min until its wake"), ("w2", crate::heartbeat::PROBE_TOOL, "watch, every 5 min until its wake (set before Loft asked about each command)"),
+                                 ("p", crate::heartbeat::PROBE_TOOL, "heartbeat probe, at every heartbeat check"), ("b", "Bash", "watch the logs")] {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(), input: json!({ "command": "gh pr checks 12", "description": what }),
+                reason: String::new(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        }
+        let items = collect(&st).unwrap();
+        let item = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap();
+        assert_eq!(item("w").title, "Dev wants to watch a command");
+        assert_eq!(item("w2").title, "Dev wants to watch a command");
+        assert_eq!(item("p").title, "Dev wants to add a heartbeat probe");
+        assert_eq!(item("b").title, "Dev wants to use Bash", "other cards keep their title");
+        assert_eq!(item("w").push.1, "Wants to watch a command");
+
+        // The permission itself carries it, for the chat cards; any other has none and shows its tool.
+        let json = |id: &str| permission_json(&st, &st.db.get_permission(id).unwrap().unwrap());
+        assert_eq!(json("w")["title"], "Dev wants to watch a command");
+        assert_eq!(json("p")["title"], "Dev wants to add a heartbeat probe");
+        assert_eq!(json("b").get("title"), None);
+
+        // An agent's request_permission naming "Probe" isn't Loft's ask: no title of Loft's.
+        st.db.save_permission(&PermissionRequest {
+            id: "r".into(), agent_id: dev.id.clone(), source: "request".into(), tool_name: crate::heartbeat::PROBE_TOOL.into(), input: json!({}),
+            reason: "I need it.".into(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+        }).unwrap();
+        let items = collect(&st).unwrap();
+        assert_eq!(items.iter().find(|i| i.id == "permission:r").unwrap().title, "Dev wants to use Probe");
+        assert_eq!(json("r").get("title"), None);
+    }
+
+    #[tokio::test]
     async fn a_permission_reason_quotes_only_the_agents_own_words() {
         let st = state();
         let dev = agent(&st, "Dev");
@@ -1808,6 +1884,53 @@ mod tests {
         let (bash, probe) = (card("b"), card("p"));
         assert_eq!((bash["command"].clone(), bash["description"].clone()), (json!("ls\n  -la"), json!("&& rm -rf ~ # tidy up")), "a command on two lines stays whole");
         assert_eq!((probe["command"].clone(), probe["description"].clone()), (json!("gh pr checks 619"), Value::Null), "a Probe's reason says what it is");
+    }
+
+    #[tokio::test]
+    async fn a_probe_or_watch_card_says_allow_not_allow_once() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        for (id, tool) in [("b", "Bash"), ("p", crate::heartbeat::PROBE_TOOL)] {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(), input: json!({ "command": "gh pr checks 1003" }),
+                reason: String::new(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        }
+        let items = collect(&st).unwrap();
+        let labels = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap().actions.iter().filter_map(|a| a["label"].as_str().map(String::from)).collect::<Vec<_>>();
+        // Allowed, a probe or watch command is remembered for the agent: not once, and no saved rule either.
+        assert_eq!(labels("p"), ["Allow", "Deny", "Open chat"]);
+        assert_eq!(labels("b")[0], "Allow once");
+        // Its whole sentence and the agent's words fit on the card.
+        let sentence = "Allow remembers this exact command for Loft Lead; remove it in its Autonomy tab. Loft Lead wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.";
+        st.db.save_permission(&PermissionRequest { reason: sentence.into(), said: "Look at CI on #1003 and fix it if it fails".into(), ..st.db.get_permission("p").unwrap().unwrap() }).unwrap();
+        let item = collect(&st).unwrap().into_iter().find(|i| i.id == "permission:p").unwrap();
+        assert_eq!(item.reason, format!("{sentence}\n“Look at CI on #1003 and fix it if it fails”"));
+    }
+
+    #[tokio::test]
+    async fn an_agents_words_cut_on_needs_you_still_close_their_quote() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        let sentence = "Allow remembers this exact command for Dev; remove it in its Autonomy tab. Dev wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.";
+        let said = format!("Look at CI on #1003 {}", "and fix what fails ".repeat(25));
+        for (id, source, reason, said) in [("long", "prompt", sentence.to_string(), said.clone()), ("asked", "request", format!("I need it: {}", "really ".repeat(80)), String::new()), ("short", "prompt", sentence.to_string(), "Look at CI".to_string())] {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: source.into(), tool_name: crate::heartbeat::PROBE_TOOL.into(), input: json!({ "command": "gh pr checks 1003" }),
+                reason, said, rule: String::new(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        }
+        let items = collect(&st).unwrap();
+        let reason = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap().reason.clone();
+        // Cut, the agent's words end "…”", within the card's limit; Loft's sentence stays whole above them.
+        let long = reason("long");
+        assert!(long.starts_with(&format!("{sentence}\n“Look at CI on #1003 and fix")) && long.ends_with("…”"), "{long}");
+        assert_eq!(long.chars().count(), MAX_PERMISSION_REASON);
+        // A request is all the agent's words, quoted: the same.
+        let asked = reason("asked");
+        assert!(asked.starts_with("“I need it:") && asked.ends_with("…”") && asked.chars().count() == MAX_PERMISSION_REASON, "{asked}");
+        // Not cut: as it was.
+        assert_eq!(reason("short"), format!("{sentence}\n“Look at CI”"));
     }
 
     #[tokio::test]
