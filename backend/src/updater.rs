@@ -708,7 +708,7 @@ pub async fn updater(state: AppState, root: PathBuf) {
         let result = check(&root, &head, &from).await;
         // A failed voice build's error stays until a check actually starts an update (which replaces it).
         if voice_owns(&state) && !would_update(&result, failed.as_ref()) {
-            tokio::time::sleep(CHECK_EVERY).await;
+            nap(CHECK_EVERY).await;
             continue;
         }
         if let Some(up) = checked(&state, &head, branch, result, failed.as_ref()) {
@@ -733,8 +733,20 @@ pub async fn updater(state: AppState, root: PathBuf) {
                 }
             }
         }
-        tokio::time::sleep(CHECK_EVERY).await;
+        nap(CHECK_EVERY).await;
     }
+}
+
+/// Wakes the loop out of its wait between checks: Update from changed, so the status says so now, not in a minute.
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub fn wake() {
+    WAKE.notify_one();
+}
+
+/// Waits `d`, or less once `wake` is called (also when it was called before the wait began).
+async fn nap(d: Duration) {
+    let _ = tokio::time::timeout(d, WAKE.notified()).await;
 }
 
 /// Whether this check's result starts an update: a commit ahead that hasn't failed to build already.
@@ -1835,6 +1847,8 @@ mod tests {
         assert_eq!(st.settings.get().update_from, "");
         let Json(v) = put(serde_json::json!({ "update_from": " develop " })).await.ok().unwrap();
         assert_eq!(v["settings"]["update_from"], "develop");
+        // The update loop's wait between checks ends at once, so the status follows the save.
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), super::nap(std::time::Duration::from_secs(60))).await.is_ok(), "woken");
         assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]), "main", "the updater switches, not the save");
     }
 

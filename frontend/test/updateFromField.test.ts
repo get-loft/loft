@@ -59,3 +59,11 @@ test("the saved branch is followed: the field shows it with no warning", () => {
   assert.equal(input().placeholder, "develop");
   assert.equal(alert(), null);
 });
+
+test("a failed build's error keeps its lines", () => {
+  const error = "`cargo build` failed: error[E0425]: cannot find value `relay_key`\n  --> src/push.rs:12:5\n   |\n12 |     relay_key";
+  mount({ value: "", status: { ...status("develop"), phase: "error", error } });
+  const why = document.querySelector("[data-why]") as HTMLElement;
+  assert.equal(why.textContent, error);
+  assert.match(why.className, /\bwhitespace-pre-wrap\b/);
+});

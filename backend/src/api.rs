@@ -158,11 +158,15 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     {
         return Err(bad(why));
     }
+    let wake_updater = s.update_from != state.settings.get().update_from;
     s.github_token = match token {
         Some(Value::String(t)) => t.trim().to_string(),
         _ => state.settings.get().github_token,
     };
     state.settings.save(s).map_err(|e| bad(e.to_string()))?;
+    if wake_updater {
+        crate::updater::wake();
+    }
     Ok(Json(settings_view(&state)))
 }
 
