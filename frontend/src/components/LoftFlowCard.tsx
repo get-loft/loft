@@ -189,13 +189,13 @@ export function LoftFlowCard({ project }: { project: string }) {
       fail={fail}
       focusChecks={toChecks}
       save={save}
-      onMove={(n, to) => (setPicked({ ...open, n }), setSaid(`Check moved to step ${to + 1} of ${steps.length}.`))}
+      onMove={(n) => (setPicked({ ...open, n }), setSaid(`Check moved to step ${n + 1} of ${steps.filter((s) => s.kind === "check").length}.`))}
       onClose={close}
     />
   );
 
   return (
-    <SettingsCard wide title="LoftFlow" description="How every ticket travels on this project. Tap anything to change it.">
+    <SettingsCard wide title="LoftFlow" description={`How every ticket travels on this project.${p ? "" : " Tap anything to change it."}`}>
       {loadErr ? (
         <div className="flex flex-wrap items-center gap-3">
           <p role="alert" className="min-w-0 flex-1 text-[13.5px] text-bad [overflow-wrap:anywhere]">Couldn't load the LoftFlow: {loadErr}.</p>
@@ -220,12 +220,17 @@ export function LoftFlowCard({ project }: { project: string }) {
             </div>
             {xl && view && (
               <div className="border-l border-line bg-ink-850 p-[18px] xl:rounded-r-xl">
-                {panel || (
+                {panel || (p ? (
+                  <div>
+                    <div className="text-[16px] font-medium leading-tight">A change is waiting</div>
+                    <p className="mt-1.5 text-[12.5px] text-fg-3">This is the flow the Lead proposes. Approve or reject it above, then tap anything to change the flow.</p>
+                  </div>
+                ) : (
                   <div>
                     <div className="text-[16px] font-medium leading-tight">Tap anything on the flow to change it</div>
                     <p className="mt-1.5 text-[12.5px] text-fg-3">An agent, a Check frame, or a label on an arrow.</p>
                   </div>
-                )}
+                ))}
               </div>
             )}
           </div>
@@ -363,7 +368,10 @@ function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick }: {
   const ghost = !row.on;
   const nobody = !role.agent;
   const mark = node.mark && MARK[node.mark];
-  const line = ghost ? (row.kind === "design" ? "Off · sketch first" : "Off · final read") : nobody ? "No one on the team · skipped" : lineOf(row.kind, node.role);
+  const words = node.label ? labelWords(node.label) : "";
+  // In a wrapped frame no edge reaches the node, so its label is its line.
+  const asLine = !!row.wrapped && !!words;
+  const line = asLine ? words : ghost ? (row.kind === "design" ? "Off · sketch first" : "Off · final read") : nobody ? "No one on the team · skipped" : lineOf(row.kind, node.role);
   const size = node.stacked ? 28 : ghost ? 26 : 32;
   const look = cx(
     "absolute flex items-center rounded-xl border-[1.5px] text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-info",
@@ -376,17 +384,16 @@ function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick }: {
     <>
       {role.agent ? <Sticker avatar={role.agent.avatar} size={size} /> : <span className="shrink-0 rounded-full border border-dashed border-fg-3/60" style={{ width: size, height: size }} />}
       <span className={cx("min-w-0", node.stacked ? "w-full" : "flex-1")}>
-        <b className={cx("block font-medium leading-tight text-fg", node.stacked ? "text-[12.5px]" : "text-[13.5px]", node.bare ? "line-clamp-2 [overflow-wrap:anywhere]" : "truncate", node.mark === "removed" && "line-through decoration-fg-3")}>{role.label}</b>
-        {!node.bare && line && <span className={cx("block truncate leading-snug text-fg-3", node.stacked ? "text-[10.5px]" : "text-[11.5px]")}>{line}</span>}
+        <b className={cx("block font-medium leading-tight text-fg", node.stacked ? "text-[12.5px]" : "text-[13.5px]", node.bare ? "line-clamp-2 [overflow-wrap:break-word]" : "truncate", node.mark === "removed" && "line-through decoration-fg-3")}>{role.label}</b>
+        {(asLine || !node.bare) && line && <span className={cx("block leading-snug", asLine ? "line-clamp-2 font-mono text-fg-2" : "truncate text-fg-3", node.stacked ? "text-[10.5px]" : "text-[11.5px]")}>{line}</span>}
       </span>
       {ghost && <span aria-hidden className="relative h-[18px] w-[30px] shrink-0 rounded-full bg-ink-600 after:absolute after:left-0.5 after:top-0.5 after:size-3.5 after:rounded-full after:bg-fg-2 after:content-['']" />}
       {mark && <span className={cx("absolute right-2 top-0 -translate-y-1/2 rounded-full border bg-ink-950 px-1.5 font-mono text-[10px] leading-4", mark.text)}>{mark.word}</span>}
     </>
   );
-  const label = [role.label, ghost ? "off" : nobody ? "no one on the team, skipped" : role.agent?.name, mark?.word.toLowerCase()].filter(Boolean).join(", ");
-  const words = node.label ? labelWords(node.label) : "";
-  const at = node.tag && { left: node.tag.x - origin.x, top: node.tag.y - node.tag.h / 2 - origin.y, maxWidth: node.tag.w };
-  const TAG = "absolute -translate-x-1/2 truncate rounded-full border bg-ink-900 px-[7px] font-mono text-[10.5px] leading-4";
+  const label = [role.label, ghost ? "off" : nobody ? "no one on the team, skipped" : role.agent?.name, asLine && words, mark?.word.toLowerCase()].filter(Boolean).join(", ");
+  const at = node.tag && { left: node.tag.x - origin.x, top: node.tag.y - node.tag.h / 2 - origin.y };
+  const TAG = "absolute -translate-x-1/2 whitespace-nowrap rounded-full border bg-ink-900 px-[7px] font-mono text-[10.5px] leading-4";
   const tag = at && (
     onPick && row.kind === "check" ? (
       <button type="button" aria-label={`${role.label} checks ${words}. Change.`} title={words} onClick={() => onPick(true)} className={cx(TAG, "hit-44 border-line-strong text-fg focus-visible:outline-2 focus-visible:outline-info")} style={at}>
@@ -420,7 +427,7 @@ function Panel({ steps, picked, role, project, fail, focusChecks, save, onMove, 
   fail: string | null;
   focusChecks: boolean;
   save: (next: FlowStep[]) => void;
-  onMove: (n: number, to: number) => void;
+  onMove: (n: number) => void;
   onClose: () => void;
 }) {
   const i = stepOf(steps, picked);
@@ -527,7 +534,7 @@ function Panel({ steps, picked, role, project, fail, focusChecks, save, onMove, 
           {checks > 1 && (
             <div className="mt-4 flex flex-wrap gap-2">
               {([["Move earlier", -1], ["Move later", 1]] as const).map(([text, by]) => (
-                <button key={text} type="button" className="btn" disabled={by < 0 ? picked.n === 0 : picked.n === checks - 1} onClick={() => (save(moveStep(steps, i, i + by)), onMove(picked.n + by, i + by))}>{text}</button>
+                <button key={text} type="button" className="btn" disabled={by < 0 ? picked.n === 0 : picked.n === checks - 1} onClick={() => (save(moveStep(steps, i, i + by)), onMove(picked.n + by))}>{text}</button>
               ))}
             </div>
           )}

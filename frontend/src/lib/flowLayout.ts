@@ -4,10 +4,11 @@ import { labelWords, type GraphRole, type GraphRow } from "./loftflow.ts";
 
 export type Box = { x: number; y: number; w: number; h: number };
 /** A role's node. `stacked`: its sticker above its name (narrow); `bare`: too narrow for the line under the name. `tag`:
- *  its label pill on the edge into it, at most the node's width. */
+ *  its label pill on the edge into it, in full words (none in a wrapped frame: its line says the label). */
 export type LaidNode = GraphRole & Box & { stacked: boolean; bare: boolean; tag: Box | null };
-/** A row: a single node, or a check step's frame `[x1, y1, x2, y2]` around its nodes. */
-export type LaidRow = GraphRow & { nodes: LaidNode[]; frame: [number, number, number, number] | null };
+/** A row: a single node, or a check step's frame `[x1, y1, x2, y2]` around its nodes; `wrapped` when they take more
+ *  than one line in it. */
+export type LaidRow = GraphRow & { nodes: LaidNode[]; frame: [number, number, number, number] | null; wrapped?: boolean };
 export type Edge = { d: string; arrow: boolean };
 export type Layout = {
   width: number;
@@ -35,9 +36,14 @@ function sizes(w: number): Sizes {
   return { spine: (fx1 + fx2) / 2, fx1, fx2, col: w - 20, r: 12, pill: 26, startW: 112, endW: 144, node: 46, ghost: 44, single: Math.min(236, fx2 - fx1), gap: 20, into: 35, out: 27, between: 44, pad: 10, ng: 10, nm: 6 };
 }
 
-/** A stacked node's height, and the widest a node in a frame gets. */
+/** A stacked node's height (with a label's two lines under its name when its frame wraps), and the widest and the
+ *  narrowest a node in a frame gets: under 64 a name like "Designer" breaks, so the frame wraps instead. */
 const STACKED = 80;
+const STACKED_LABEL = 94;
 const MAX_IN_FRAME = 180;
+const MIN_IN_FRAME = 64;
+/** A mark pill's half height plus the caption's: a frame with marks keeps its nodes this far under its top border. */
+const MARK_CLEAR = 18;
 const TOP = 12;
 /** A label pill's width: Geist Mono 10.5 is about 6.3 px a character, plus its padding and border. */
 const tagWidth = (label: string) => Math.ceil(labelWords(label).length * 6.3 + 16);
@@ -52,6 +58,7 @@ function along(a: number, b: number, c: number, d: number, t: number) {
 
 /** The band a label pill gets when it can't sit on the middle of its edge. */
 const TAG_BAND = 24;
+const TAG_ROW = 22;
 /** A check frame's caption on its top border, with its mark pill: Geist Mono 10.5 plus 7 px padding each side. */
 const captionWidth = (row: GraphRow) => (row.roles.length > 1 ? 19 : 5) * 6.3 + 14 + (row.mark ? 64 : 0);
 
@@ -79,35 +86,78 @@ export function layout(rows: GraphRow[], width: number, add = false): Layout {
       let y1 = bottom + (lastFrame ? S.between : S.into) + band;
       const n = row.roles.length;
       const inner = S.fx2 - S.fx1 - 2 * S.nm;
-      const w = Math.min(MAX_IN_FRAME, (inner - (n - 1) * S.ng) / n);
+      const fit = (k: number) => (inner - (k - 1) * S.ng) / k;
+      // Too many agents to sit side by side (a phone, 4 or more): the frame wraps them in even rows. One edge then goes
+      // into the frame and one out of it, and each label is its node's line, since an edge can't reach a lower row.
+      let cols = n;
+      while (cols > 1 && fit(cols) < MIN_IN_FRAME) cols--;
+      const lines = Math.ceil(n / cols);
+      const per = Math.ceil(n / lines);
+      const wrapped = lines > 1;
+      const w = Math.min(MAX_IN_FRAME, fit(per));
       const stacked = w < 150;
-      const h = stacked ? STACKED : S.node;
-      const xs = row.roles.map((_, i) => S.spine + (i - (n - 1) / 2) * (w + S.ng));
-      const tw = row.roles.map((r) => (r.label ? Math.min(w, tagWidth(r.label)) : 0));
+      const h = stacked ? (wrapped && row.roles.some((r) => r.label) ? STACKED_LABEL : STACKED) : S.node;
+      // A mark pill sits on its node's top border: clear of the frame's caption.
+      const pad = row.roles.some((r) => r.mark) ? Math.max(S.pad, MARK_CLEAR) : S.pad;
+      const at = row.roles.map((_, i) => {
+        const line = Math.floor(i / per);
+        const inLine = Math.min(per, n - line * per);
+        return { x: S.spine + ((i % per) - (inLine - 1) / 2) * (w + S.ng), line };
+      });
+      const tw = row.roles.map((r) => (r.label && !wrapped ? tagWidth(r.label) : 0));
+      const clampX = (x: number, pw: number) => Math.min(Math.max(x, pw / 2 + 4), S.col - pw / 2 - 6);
       // Out of a frame into a frame: the edges meet halfway down the gap, then fan again.
       const srcAt = (top: number) => (lastFrame && from.length > 1 ? { x: S.spine, y: (lastFrame[3] + top) / 2 } : from[0]);
-      // Label pills at the middle of their edges. When two would touch, or one would cover the frame's caption, the
-      // gap grows by a band and each pill sits in it, just above the frame, on its edge's end.
+      // Label pills at the middle of their edges, in full words. When two would touch, or one would cover the frame's
+      // caption, the gap grows and the pills sit in a band above the frame, over their nodes, in as many rows as keep
+      // them apart.
       const src = srcAt(y1);
-      const mid = row.roles.map((_, i) => along(src.x, src.y, xs[i], y1 + S.pad, 0.5));
+      const mid = at.map((a, i) => {
+        const m = along(src.x, src.y, a.x, y1 + pad, 0.5);
+        return { x: clampX(m.x, tw[i]), y: m.y };
+      });
       const caption = { x1: S.fx1 + 14, x2: S.fx1 + 14 + captionWidth(row), y: y1 };
       const touch = (i: number, j: number) => Math.abs(mid[i].x - mid[j].x) < (tw[i] + tw[j]) / 2 + 4 && Math.abs(mid[i].y - mid[j].y) < 22;
       const covers = (i: number) => mid[i].x - tw[i] / 2 < caption.x2 + 4 && mid[i].x + tw[i] / 2 > caption.x1 - 4 && Math.abs(mid[i].y - caption.y) < 22;
-      const tagIdx = row.roles.flatMap((r, i) => (r.label ? [i] : []));
+      const tagIdx = tw.flatMap((t, i) => (t ? [i] : []));
       const raised = tagIdx.some((i) => covers(i) || tagIdx.some((j) => j > i && touch(i, j)));
-      if (raised) y1 += TAG_BAND;
-      const y = y1 + S.pad + h / 2;
-      const y2 = y + h / 2 + S.pad;
-      const nodes: LaidNode[] = row.roles.map((r, i) => ({ ...r, x: xs[i], y, w, h, stacked, bare: w < 90, tag: r.label ? { x: raised ? xs[i] : mid[i].x, y: raised ? y1 - 19 : mid[i].y, w: tw[i], h: 18 } : null }));
-      const meet = lastFrame && from.length > 1 ? srcAt(y1) : null;
-      if (meet) for (const f of from) edges.push({ d: vb(f.x, f.y, meet.x, meet.y), arrow: false });
-      const into = meet ?? from[0];
-      for (const nd of nodes) edges.push({ d: vb(into.x, into.y, nd.x, nd.y - h / 2), arrow: true });
-      from = nodes.map((nd) => ({ x: nd.x, y: nd.y + h / 2 }));
+      const bandRow: number[] = [];
+      if (raised) {
+        const placed: { x: number; w: number; k: number }[] = [];
+        for (const i of tagIdx) {
+          const x = clampX(at[i].x, tw[i]);
+          let k = 0;
+          while (placed.some((p) => p.k === k && Math.abs(p.x - x) < (p.w + tw[i]) / 2 + 4)) k++;
+          placed.push({ x, w: tw[i], k });
+          bandRow[i] = k;
+        }
+        y1 += TAG_BAND + TAG_ROW * Math.max(...placed.map((p) => p.k));
+      }
+      const y2 = y1 + pad + lines * h + (lines - 1) * S.ng + S.pad;
+      const nodes: LaidNode[] = row.roles.map((r, i) => ({
+        ...r,
+        x: at[i].x,
+        y: y1 + pad + at[i].line * (h + S.ng) + h / 2,
+        w,
+        h,
+        stacked,
+        bare: w < 90,
+        tag: !tw[i] ? null : raised ? { x: clampX(at[i].x, tw[i]), y: y1 - 19 - TAG_ROW * bandRow[i], w: tw[i], h: 18 } : { ...mid[i], w: tw[i], h: 18 },
+      }));
+      if (wrapped) {
+        for (const f of from) edges.push({ d: vb(f.x, f.y, S.spine, y1), arrow: true });
+        from = [{ x: S.spine, y: y2 }];
+      } else {
+        const meet = lastFrame && from.length > 1 ? srcAt(y1) : null;
+        if (meet) for (const f of from) edges.push({ d: vb(f.x, f.y, meet.x, meet.y), arrow: false });
+        const into = meet ?? from[0];
+        for (const nd of nodes) edges.push({ d: vb(into.x, into.y, nd.x, nd.y - h / 2), arrow: true });
+        from = nodes.map((nd) => ({ x: nd.x, y: nd.y + h / 2 }));
+      }
       lastFrame = [S.fx1, y1, S.fx2, y2];
       bottom = y2;
       afterFrame = y2;
-      return { ...row, nodes, frame: lastFrame };
+      return { ...row, nodes, frame: lastFrame, wrapped };
     }
     const h = row.on ? S.node : S.ghost;
     const r = row.roles[0] ?? { role: "" };
@@ -117,7 +167,7 @@ export function layout(rows: GraphRow[], width: number, add = false): Layout {
     const nd: LaidNode = { ...r, x: S.spine, y: top + h / 2, w: S.single, h, stacked: false, bare: false, tag: null };
     for (const f of from) edges.push({ d: vb(f.x, f.y, nd.x, top), arrow: true });
     // The Design step's label, while it's on: plain words on the edge into it.
-    if (designTag && r.label) nd.tag = { x: S.spine, y: (from[0].y + top) / 2, w: Math.min(nd.w, tagWidth(r.label)), h: 18 };
+    if (designTag && r.label) nd.tag = { x: S.spine, y: (from[0].y + top) / 2, w: tagWidth(r.label), h: 18 };
     if (row.kind === "build") afterDev = top + h;
     from = [{ x: nd.x, y: top + h }];
     lastFrame = null;
@@ -130,7 +180,7 @@ export function layout(rows: GraphRow[], width: number, add = false): Layout {
 
   // The fail loop: each check frame from its right side, the Code reviewer from its right side, up into the Dev.
   const dev = laid.find((r) => r.kind === "build")?.nodes[0];
-  const joins = laid.flatMap((r) => (r.frame ? [{ x: r.frame[2], y: r.nodes[0].y }] : r.kind === "final_review" && r.on ? [{ x: r.nodes[0].x + r.nodes[0].w / 2, y: r.nodes[0].y }] : []));
+  const joins = laid.flatMap((r) => (r.frame ? [{ x: r.frame[2], y: (r.frame[1] + r.frame[3]) / 2 }] : r.kind === "final_review" && r.on ? [{ x: r.nodes[0].x + r.nodes[0].w / 2, y: r.nodes[0].y }] : []));
   const loop: string[] = [];
   if (dev && joins.length) {
     const { col, r } = S;

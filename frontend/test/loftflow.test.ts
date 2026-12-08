@@ -153,6 +153,40 @@ test("the layout: the 1280 frame's numbers when wide, scaled when compact; frame
   const design = layout(graphRows(setLabel(setDesign(DEFAULT, true), 0, "designer", "ui")), 358).rows[0].nodes[0];
   assert.equal(design.y - design.h / 2 - (12 + 26), 20 + 24, "the Design step's pill gets its band");
 
+  // A label pill always says its words in full, inside the canvas; in a band, pills never overlap.
+  const inBand = (rows: ReturnType<typeof layout>["rows"], W: number) => {
+    const tags = rows.flatMap((r) => r.nodes.flatMap((n) => (n.tag ? [n.tag] : [])));
+    for (const t of tags) assert.ok(t.x - t.w / 2 >= 0 && t.x + t.w / 2 <= W - 20 - 6, "inside the canvas, clear of the loop");
+    tags.forEach((a, i) => tags.slice(i + 1).forEach((b) => assert.ok(Math.abs(a.y - b.y) >= 18 || Math.abs(a.x - b.x) >= (a.w + b.w) / 2, "no two overlap")));
+    return tags;
+  };
+  const three = setLabel(setLabel(setLabel(DEFAULT, 2, "qa", "backend"), 2, "security", "backend"), 2, "designer", "backend");
+  for (const [W, rows] of [[358, 2], [288, 3]]) {
+    const tags = inBand(layout(graphRows(three), W).rows, W);
+    assert.ok(tags.length === 3 && tags.every((t) => t.w === Math.ceil("backend tickets only".length * 6.3 + 16)), `full words at ${W}`);
+    assert.equal(new Set(tags.map((t) => t.y)).size, rows, `in ${rows} rows at ${W}`);
+  }
+  assert.equal(layout(graphRows(three), 880).rows[2].nodes[0].tag!.w, 142, "wide too");
+
+  // Four agents on a phone: two lines of two in the frame, none under 64 wide, one edge in and one out, the labels
+  // as their nodes' lines.
+  const four = addRole(three, 2, "code_reviewer");
+  for (const W of [358, 288]) {
+    const r = layout(graphRows(four), W).rows[2];
+    assert.ok(r.wrapped);
+    assert.deepEqual(r.nodes.map((n) => Math.round(n.y) > Math.round(r.nodes[0].y)), [false, false, true, true]);
+    assert.ok(r.nodes.every((n) => n.w >= 64 && !n.tag && n.x - n.w / 2 >= r.frame![0] && n.x + n.w / 2 <= r.frame![2]));
+    assert.ok(r.nodes.every((n) => n.y + n.h / 2 <= r.frame![3]), "inside the frame");
+  }
+  const wrapped = layout(graphRows(four), 358);
+  assert.equal(wrapped.edges.filter((e) => new RegExp(`[ V]${wrapped.rows[2].frame![1]}$`).test(e.d)).length, 1, "one edge into the frame");
+  assert.equal(layout(graphRows(four), 880).rows[2].wrapped, false, "side by side when wide");
+  assert.equal(layout(graphRows(DEFAULT), 288).rows[2].wrapped, false, "three still fit at 320");
+
+  // A proposal's marks: its nodes sit low enough that a mark pill clears the frame's caption.
+  const marked = layout(proposalRows(DEFAULT, four), 358).rows[2];
+  assert.ok(marked.nodes[0].y - marked.nodes[0].h / 2 - 9 >= marked.frame![1] + 8);
+
   // No Code Review: its ghost, which doesn't join the loop.
   const none = layout(graphRows(removeStep(DEFAULT, 3)), 880);
   assert.deepEqual([none.rows[3].kind, none.rows[3].on], ["final_review", false]);
@@ -313,7 +347,7 @@ test("a frame's panel: its agents and + Add a check, Move earlier and later amon
   await click(button("Move earlier"));
   assert.deepEqual(kinds(sent[0]), ["design", "build", "security", "qa+security+designer", "final_review"]);
   assert.match(text(sheet()!), /Check step 1 of 2/, "the panel follows its step");
-  assert.match(text(div), /Check moved to step 3 of 5\./);
+  assert.match(text(div), /Check moved to step 1 of 2\./);
   assert.equal(button("Move earlier").hasAttribute("disabled"), true);
 
   await click(sheet()!.querySelector('[aria-haspopup="menu"]')!);
@@ -445,7 +479,9 @@ test("a Lead's proposal waiting in Needs you takes the graph's place, read-only 
   api.loftflow = async () => shown;
   const decided: unknown[] = [];
   api.decideLoftflow = async (id: number, d: string) => (decided.push([id, d]), (waiting = false), (shown = view(proposed)));
+  xl = true;
   const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+  xl = false;
   await act(async () => {});
   const banner = div.querySelector("[data-loftflow-proposal]")!;
   assert.match(text(banner), /Loft LeadLoftFlow changeSecurity after QASecurity fails less when QA has passed\.You changed the LoftFlow after the Lead proposed this\./);
@@ -455,6 +491,8 @@ test("a Lead's proposal waiting in Needs you takes the graph's place, read-only 
   );
   assert.match(steps(div)[2], /backend tickets only/, "the new label on its edge");
   assert.equal(div.querySelector("[data-pick]"), null, "nothing to tap");
+  assert.doesNotMatch(text(div), /Tap anything/, "and nothing says to");
+  assert.match(text(div), /A change is waitingThis is the flow the Lead proposes\. Approve or reject it above, then tap anything to change the flow\./, "the pane at xl");
   assert.equal(button("+ Add a check step"), undefined);
 
   await click(button("Approve"));
