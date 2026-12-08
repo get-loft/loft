@@ -122,13 +122,23 @@ fn show_waiting(state: &AppState, agent_id: &str, bg: &[(String, String)], shell
 
 /// A run the user started has ended with a reply or an error: the agent has an Unread reply.
 fn mark_replied(state: &AppState, agent_id: &str) {
+    let _emit = READ_EMIT.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(Some(a)) = state.db.update_agent(agent_id, |a| a.replied_at = Some(now())) {
+        #[cfg(test)]
+        if a.name.contains("loft-test-slow-reply") {
+            std::thread::sleep(Duration::from_secs(1));
+        }
         emit_agent(state, &a);
     }
 }
 
+/// Held from reading an agent to emitting it by a run's last event, `mark_replied` and `mark_read`, so neither event
+/// can read the agent before `mark_read` and land after it: the browser would show the reply as unread again.
+static READ_EMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The user has seen the agent's chat: clear its Unread reply in every client.
 pub fn mark_read(state: &AppState, agent_id: &str) -> Result<Option<Agent>> {
+    let _emit = READ_EMIT.lock().unwrap_or_else(|e| e.into_inner());
     let a = state.db.update_agent(agent_id, |a| a.read_at = Some(now()))?;
     if let Some(a) = &a {
         emit_agent(state, a);
@@ -1117,6 +1127,8 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
         let mut trigger = trigger;
         let mut for_user = for_user;
         let mut throwaway = throwaway;
+        #[cfg(test)]
+        let slow_end = prompt.contains("loft-test-slow-end");
         loop {
             #[cfg(test)]
             if prompt.contains("loft-test-panic") {
@@ -1244,7 +1256,12 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
         }
         // Out of its run: what it wrote to notes/ and scratch/ is measured, and its queued Sweep can run.
         crate::sweep::run_left(&state, &agent_id);
+        let _emit = READ_EMIT.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(Some(a)) = state.db.get_agent(&agent_id) {
+            #[cfg(test)]
+            if slow_end {
+                std::thread::sleep(Duration::from_secs(1));
+            }
             emit_agent(&state, &a);
         }
     });
@@ -5395,6 +5412,52 @@ esac
         let ev = serde_json::to_value(events.try_recv().unwrap()).unwrap();
         assert_eq!((ev["type"].clone(), ev["agent"]["id"].clone(), ev["agent"]["unread_reply"].clone()), (json!("agent_updated"), json!(a.id), json!(false)), "other browsers hear about it");
         assert!(crate::api::mark_read(axum::extract::State(st.clone()), axum::extract::Path("nope".into())).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_runs_last_event_doesnt_undo_mark_read() {
+        let (st, a) = fake_claude_state();
+        // The run's task waits 1s between reading the agent and emitting its last event: mark_read lands in between.
+        let _ = send(&st, &a.id, "hello loft-test-slow-end").await.ok().unwrap();
+        idle(&st, &a.id).await;
+        assert!(unread(&st, &a.id));
+        let mut events = st.events.subscribe();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = crate::api::mark_read(axum::extract::State(st.clone()), axum::extract::Path(a.id.clone())).await.ok().unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut last = None;
+        while let Ok(ev) = events.try_recv() {
+            let ev = serde_json::to_value(ev).unwrap();
+            if ev["type"] == "agent_updated" && ev["agent"]["id"] == json!(a.id) {
+                last = Some(ev["agent"]["unread_reply"].clone());
+            }
+        }
+        assert_eq!(last, Some(json!(false)), "the last event a browser gets after mark_read says read");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reply_marked_doesnt_undo_mark_read() {
+        let (st, a) = fake_claude_state();
+        // mark_replied waits 1s between saving the reply and emitting it: mark_read lands in between.
+        st.db.update_agent(&a.id, |a| a.name = "loft-test-slow-reply".into()).unwrap();
+        let mut events = st.events.subscribe();
+        let replied = tokio::task::spawn_blocking({
+            let (st, id) = (st.clone(), a.id.clone());
+            move || mark_replied(&st, &id)
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = crate::api::mark_read(axum::extract::State(st.clone()), axum::extract::Path(a.id.clone())).await.ok().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), replied).await.unwrap().unwrap();
+        let mut last = None;
+        while let Ok(ev) = events.try_recv() {
+            let ev = serde_json::to_value(ev).unwrap();
+            if ev["type"] == "agent_updated" && ev["agent"]["id"] == json!(a.id) {
+                last = Some(ev["agent"]["unread_reply"].clone());
+            }
+        }
+        assert!(!unread(&st, &a.id));
+        assert_eq!(last, Some(json!(false)), "the last event a browser gets after mark_read says read");
     }
 
     #[cfg(unix)]
