@@ -9,7 +9,8 @@ export type FlowStep = { kind: StepKind; roles: StepRole[]; on: boolean };
 export type FlowRole = { role: string; label: string; agent: { id: string; name: string; avatar: Avatar } | null };
 /** `note`: an approved Lead's proposal's reason (`by` is "lead"). */
 export type FlowLogEntry = { at: string; by: string; before: { steps: FlowStep[] } | null; after: { steps: FlowStep[] } | null; note?: string };
-export type LoftFlowView = { project: string; flow: { steps: FlowStep[] }; default: boolean; log: FlowLogEntry[]; roles: FlowRole[] };
+/** `lead`: the project's Lead, who drafts a flow from a description (none: the describe box says so). */
+export type LoftFlowView = { project: string; flow: { steps: FlowStep[] }; default: boolean; log: FlowLogEntry[]; roles: FlowRole[]; lead?: { id: string; name: string; avatar: Avatar } | null };
 
 /** The roles a check step takes. */
 export const CHECK_ROLES = ["qa", "security", "designer", "code_reviewer"];
@@ -197,3 +198,24 @@ export function proposalRows(now: FlowStep[], proposed: FlowStep[]): GraphRow[] 
 
 /** A label condition in words, as its edge says it: "ui tickets only", the label as the repo spells it. */
 export const labelWords = (label: string) => `${label} tickets only`;
+
+// ---- Starting a flow (#1033): a template, or a description the Lead drafts from. ----
+
+/** A ready-made flow the start screen offers. `badge`: the chip beside its name. */
+export type Template = { name: string; does: string; badge?: string; steps: FlowStep[] };
+const design = (on: boolean): FlowStep => ({ kind: "design", roles: [{ role: "designer", label: "ui" }], on });
+const BUILD: FlowStep = { kind: "build", roles: [{ role: "dev" }], on: true };
+const CHECKS: FlowStep = { kind: "check", roles: [{ role: "qa" }, { role: "security" }, { role: "designer", label: "ui" }], on: true };
+const REVIEW: FlowStep = { kind: "final_review", roles: [{ role: "code_reviewer" }], on: true };
+
+export const TEMPLATES: Template[] = [
+  { name: "Quick", does: "The Dev builds, one reviewer looks.", steps: [design(false), BUILD, REVIEW] },
+  { name: "Careful", does: "Three checks at once, then a final look.", badge: "Most teams", steps: [design(false), BUILD, CHECKS, REVIEW] },
+  { name: "Full team", does: "Design first, then everyone checks.", steps: [design(true), BUILD, CHECKS, REVIEW] },
+];
+
+/** The template `steps` is, if it is one. */
+export const templateOf = (steps: FlowStep[]) => TEMPLATES.find((t) => same(t.steps, steps)) ?? null;
+
+/** Whether a template would replace work of the user's: a flow they saved that isn't a template. */
+export const asksFirst = (view: LoftFlowView, steps: FlowStep[]) => !view.default && !templateOf(steps);

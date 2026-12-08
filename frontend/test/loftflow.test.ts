@@ -23,6 +23,9 @@ Object.defineProperty(dom.window.HTMLElement.prototype, "clientWidth", { get: ()
 const matchMedia = (q: string) => ({ matches: q.includes("80rem") ? xl : false, media: q, addEventListener() {}, removeEventListener() {} });
 Object.assign(dom.window, { matchMedia });
 Object.assign(globalThis, { matchMedia, ResizeObserver: class { observe() {} unobserve() {} disconnect() {} } });
+// The live event stream: `emit` sends the card an event.
+let stream: { onmessage?: (m: { data: string }) => void } | null = null;
+Object.assign(globalThis, { EventSource: class { constructor() { stream = this; } addEventListener() {} removeEventListener() {} close() {} } });
 
 const DEFAULT: FlowStep[] = [
   { kind: "design", roles: [{ role: "designer", label: "ui" }], on: false },
@@ -519,5 +522,162 @@ test("a Lead's proposal waiting in Needs you takes the graph's place, read-only 
   assert.match(text(document.body), /LoftFlow updated/);
   assert.equal(div.querySelector("[data-loftflow-proposal]"), null, "the marks go");
   assert.ok(node("check:1:security"), "and the flow is editable again");
+  await unmount();
+});
+
+// ---- Start from a template or a description (#1033) ----
+const LEAD = { id: "lead", name: "Loft Lead", avatar: { svg: "<svg/>" } };
+const typeIn = (el: Element, v: string) =>
+  act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value")!.set!.call(el, v);
+    el.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+const emit = (e: object) => act(async () => stream!.onmessage!({ data: JSON.stringify(e) }));
+const cards = (div: Element) => [...div.querySelectorAll("[data-start] li > button")];
+const templates = (div: Element) => cards(div).map((b) => `${text(b)}${b.getAttribute("aria-pressed") === "true" ? " (now)" : ""}`);
+
+test("a flow never changed opens on the templates; one tap applies a template with Undo and closes them", async () => {
+  noProposal();
+  width = 358;
+  let shown = view(DEFAULT);
+  api.loftflow = async () => shown;
+  const saved: FlowStep[][] = [];
+  api.setLoftflow = async (_: string, s: FlowStep[]) => (saved.push(s), (shown = view(s, [{ at: "2026-12-08T10:00:00Z", by: "user", before: { steps: DEFAULT }, after: { steps: s } }])));
+  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+  await act(async () => {});
+  assert.match(text(div.querySelector("[data-start]")!), /^How should tickets travel\?Pick a flow to start from\./);
+  assert.deepEqual(templates(div), [
+    "→↩ back to the Dev↩ back to the Dev if a check failsQuickThe Dev builds, one reviewer looks.",
+    "→→↩ back to the Dev↩ back to the Dev if a check failsCarefulMost teamsThree checks at once, then a final look. (now)",
+    "→→→↩ back to the Dev↩ back to the Dev if a check failsFull teamDesign first, then everyone checks.",
+  ]);
+  // Each drawn small: a column of stickers per step that runs (the Security role has no agent: a dashed circle).
+  const mini = (i: number) => [...cards(div)[i].querySelectorAll("span[aria-hidden] > span > span.flex-col")].map((c) => c.children.length);
+  assert.deepEqual([mini(0), mini(1), mini(2)], [[1, 1], [1, 3, 1], [1, 1, 3, 1]]);
+  assert.equal(button("Careful").getAttribute("aria-expanded"), "true", "the card's button says which template it is");
+  assert.match(text(div), /no Lead to draft a flow from your words\. Pick a template to change it\./, "no Lead: it says so, the templates stay");
+
+  await click(cards(div)[0]);
+  await act(async () => {});
+  assert.deepEqual(saved, [[DEFAULT[0], DEFAULT[1], DEFAULT[3]]], "no question over a flow never changed");
+  assert.equal(div.querySelector("[data-start]"), null, "the templates close");
+  assert.match(text(document.body), /Used the Quick template/);
+  assert.equal(button("Quick").getAttribute("aria-expanded"), "false");
+  await click(button("Undo"));
+  await act(async () => {});
+  assert.deepEqual(saved[1], DEFAULT);
+  await unmount();
+});
+
+test("over a flow the user changed, a template asks first; Cancel keeps the flow, and a template's own flow doesn't ask", async () => {
+  noProposal();
+  width = 880;
+  const mine = removeRole(DEFAULT, 2, "qa");
+  let shown = view(mine, [{ at: "2026-12-08T10:00:00Z", by: "user", before: { steps: DEFAULT }, after: { steps: mine } }]);
+  api.loftflow = async () => shown;
+  const saved: FlowStep[][] = [];
+  api.setLoftflow = async (_: string, s: FlowStep[]) => (saved.push(s), (shown = { ...shown, flow: { steps: s } }));
+  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+  await act(async () => {});
+  assert.equal(div.querySelector("[data-start]"), null, "closed on a changed flow");
+  await click(button("Templates"));
+  await click(cards(div)[2]);
+  const dialog = sheet()!;
+  assert.equal(dialog.getAttribute("aria-label"), "Use the Full team template?");
+  assert.match(text(dialog), /It replaces the flow you changed\. You can undo it right after\./);
+  await click(button("Cancel"));
+  assert.deepEqual(saved, [], "Cancel keeps the flow");
+  assert.ok(div.querySelector("[data-start]"), "and the templates");
+  await click(cards(div)[2]);
+  await click(button("Use Full team"));
+  await act(async () => {});
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0][0].on, true, "the Design step on");
+  // Now the flow is a template: another one replaces nothing of the user's.
+  await click(button("Full team"));
+  await click(cards(div)[1]);
+  await act(async () => {});
+  assert.equal(sheet(), null);
+  assert.deepEqual(saved[1], DEFAULT);
+  await unmount();
+});
+
+test("a description reaches the Lead: the graph says it's drafting, then shows the draft marked, and Approve saves it", async () => {
+  width = 880;
+  let waiting: any[] = [];
+  api.needsYouList = async () => ({ items: waiting });
+  const mine = removeRole(DEFAULT, 2, "qa");
+  let shown: LoftFlowView = { ...view(mine, [{ at: "2026-12-08T10:00:00Z", by: "user", before: { steps: DEFAULT }, after: { steps: mine } }]), lead: LEAD };
+  api.loftflow = async () => shown;
+  const sent: unknown[] = [];
+  let answer = later<{ lead: typeof LEAD }>();
+  api.draftLoftflow = (project: string, words: string) => (sent.push([project, words]), answer.promise);
+  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+  await act(async () => {});
+  const box = div.querySelector("textarea")!;
+  assert.equal(box.getAttribute("placeholder"), "Describe a change, like “Security only for login tickets”", "under the graph");
+  assert.equal((button("Draft my flow") as HTMLButtonElement).disabled, true, "nothing to send yet");
+
+  // A failed send says so in one line and keeps the words.
+  await typeIn(box, "Security only on login tickets");
+  await click(button("Draft my flow"));
+  await act(async () => answer.reject(new Error("the server didn't answer")));
+  assert.match(text(div), /Couldn't send it to Loft Lead: the server didn't answer/);
+  assert.equal((div.querySelector("textarea") as HTMLTextAreaElement).value, "Security only on login tickets");
+
+  answer = later();
+  await click(button("Draft my flow"));
+  assert.equal(button("Draft my flow").getAttribute("aria-busy"), "true", "the button breathes until the server answers");
+  await act(async () => answer.resolve({ lead: LEAD }));
+  assert.deepEqual(sent, [["loft", "Security only on login tickets"], ["loft", "Security only on login tickets"]]);
+  const line = div.querySelector("[data-drafting]")!;
+  assert.match(text(line), /✻.*Loft Lead is drafting your flow…/);
+  assert.ok(line.querySelector(".animate-star, [class*='animate-star']"), "the ✻ turns: never a frozen screen");
+  assert.equal((div.querySelector("textarea") as HTMLTextAreaElement).disabled, true, "one draft at a time");
+
+  // The Lead's proposal comes back: marked on the graph, approved here.
+  const proposed = addCheckStep(mine, "qa");
+  waiting = [{ id: "loftflow:9", type: "loftflow", title: "QA after Security", text: "You asked for it.", agent: { id: "lead", name: "Loft Lead" }, loftflow: { id: 9, project: "loft", now: { steps: mine }, proposed: { steps: proposed }, stale: false, roles: ROLES, lead_avatar: null } }];
+  await emit({ type: "needs_you", count: 1, urgent: 0, new: 1, new_urgent: 0, ids: ["loftflow:9"] });
+  await act(async () => {});
+  assert.equal(div.querySelector("[data-drafting]"), null);
+  assert.match(text(div.querySelector("[data-loftflow-proposal]")!), /QA after Security/);
+  assert.ok(all('ol[aria-label="LoftFlow"] ul').some((u) => u.getAttribute("aria-label") === "Check, new"), "the new step marked");
+  const decided: unknown[] = [];
+  api.decideLoftflow = async (id: number, d: string) => (decided.push([id, d]), (waiting = []), (shown = { ...shown, flow: { steps: proposed } }));
+  await click(button("Approve"));
+  await act(async () => {});
+  assert.deepEqual(decided, [[9, "approve"]]);
+  assert.equal(div.querySelector("[data-loftflow-proposal]"), null);
+  assert.equal(div.querySelectorAll('ol[aria-label="LoftFlow"] > li[data-kind="check"]').length, 2, "the draft is the flow now");
+  await unmount();
+});
+
+test("a Lead's run that ends without a draft says so in one line, with its chat", async () => {
+  width = 880;
+  api.needsYouList = async () => ({ items: [] });
+  api.loftflow = async () => ({ ...view(DEFAULT), lead: LEAD });
+  api.draftLoftflow = async () => ({ lead: LEAD });
+  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+  await act(async () => {});
+  assert.equal(div.querySelector("textarea")!.getAttribute("placeholder"), "e.g. Check the design first, and have Security look only at login and payments.", "in the start screen");
+  assert.match(text(div.querySelector("[data-start]")!), /or describe it/);
+  await typeIn(div.querySelector("textarea")!, "Design first");
+  await click(button("Draft my flow"));
+  await act(async () => {});
+  assert.equal(div.querySelector("[data-start]"), null, "the graph shows the wait");
+  await emit({ type: "agent_updated", agent: { id: "lead", running: true } });
+  await emit({ type: "agent_updated", agent: { id: "lead", running: false } });
+  // Another run of the Lead's starting right after isn't an end.
+  await emit({ type: "agent_updated", agent: { id: "lead", running: true } });
+  await act(() => new Promise((r) => setTimeout(r, 2100)));
+  assert.ok(div.querySelector("[data-drafting]"));
+  await emit({ type: "agent_updated", agent: { id: "lead", running: false } });
+  await act(() => new Promise((r) => setTimeout(r, 2100)));
+  assert.equal(div.querySelector("[data-drafting]"), null);
+  const fail = all('[role="alert"]').find((a) => /stopped/.test(text(a)))!;
+  assert.equal(text(fail), "Loft Lead stopped without a draft. Open Loft Lead's chat");
+  assert.equal(fail.querySelector("a")!.getAttribute("href"), "/agents/lead");
+  assert.equal((div.querySelector("textarea") as HTMLTextAreaElement).disabled, false, "it can be sent again");
   await unmount();
 });
