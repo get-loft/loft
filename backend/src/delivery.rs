@@ -1861,10 +1861,12 @@ fn fix(state: &AppState, d: &Delivery, n: i64) -> String {
 }
 
 /// Changes round `rounds` on ticket `t` is the last: the ticket waits for the user, with `notes` (what a
-/// reassigned Dev starts from) and `why` on its Loft issue. The note for the reply, from [`needs_human`].
-async fn to_user(state: &AppState, d: &Delivery, t: &DeliveryTicket, rounds: u32, notes: &str, why: &str) -> Result<String, String> {
+/// reassigned Dev starts from) and `why` on its Loft issue and in its log, asked for by `by` (a role, or "ci"). The note
+/// for the reply, from [`needs_human`].
+async fn to_user(state: &AppState, d: &Delivery, t: &DeliveryTicket, by: &str, rounds: u32, notes: &str, why: &str) -> Result<String, String> {
     update(state, &d.repo, d.spec, |d| {
         if let Some(t) = d.ticket_mut(t.number) {
+            t.logged(by, "changes", why);
             (t.rounds, t.state) = (rounds, "needs_human".into());
             t.notes = notes.into();
             t.verdicts.clear();
@@ -1878,11 +1880,12 @@ async fn to_user(state: &AppState, d: &Delivery, t: &DeliveryTicket, rounds: u32
 
 /// Sends ticket #n back to its Dev with `brief` and `notes` (what a reassigned Dev starts from), for changes
 /// round `rounds`: at once when that Dev isn't building another ticket, otherwise once it submits that one,
-/// before any new ticket. The line for the reply.
-async fn send_back(state: &AppState, d: &Delivery, n: i64, rounds: u32, notes: &str, brief: String) -> Result<String, String> {
+/// before any new ticket. `by` (a role, or "ci") asked for it, and `why` is the line its log keeps. The line for the reply.
+async fn send_back(state: &AppState, d: &Delivery, n: i64, (by, why): (&str, &str), rounds: u32, notes: &str, brief: String) -> Result<String, String> {
     let limit = max_rounds(state, &d);
     let d = update(state, &d.repo, d.spec, |d| {
         if let Some(t) = d.ticket_mut(n) {
+            t.logged(by, "changes", why);
             (t.rounds, t.notes) = (rounds, notes.into());
             t.verdicts.clear();
             t.ci_since.clear();
@@ -2413,6 +2416,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
             t.state = "review".into();
             (t.wait_for, t.wait_reason) = (String::new(), String::new());
             t.commits = commits.clone();
+            t.logged("dev", if t.rounds > 0 { "fixed" } else { "built" }, "");
             t.verdicts = reviewers.iter().map(|(r, _)| (r.to_string(), "pending".to_string())).collect();
             t.step = 0;
             t.checks = steps.iter().map(|s| s.iter().map(|(r, _)| r.clone()).collect()).collect();
@@ -2789,6 +2793,7 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         let d = update(state, &slug, d.spec, |d| {
             if let Some(t) = d.ticket_mut(n) {
                 t.verdicts.insert(role.into(), "pass".into());
+                t.logged(role, "pass", "");
                 if let Some((i, next)) = next.as_ref().filter(|_| t.verdicts.iter().all(|(r, v)| r == "ci" || v == "pass")) {
                     t.step = *i;
                     t.verdicts.extend(next.iter().map(|(r, _)| (r.clone(), "pending".to_string())));
@@ -2830,11 +2835,11 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let d = unstalled(state, d, n);
     let (rounds, limit) = (t.rounds + 1, max_rounds(state, &d));
     if rounds >= limit {
-        let why = to_user(state, &d, &t, rounds, notes, notes).await?;
+        let why = to_user(state, &d, &t, role, rounds, notes, notes).await?;
         return Ok(format!("Posted your changes on {on}.{labelled} That's round {rounds} of changes on {name}, so it waits for the user now{why}."));
     }
     let brief = changes_brief(state, &d, &t, rounds, &format!("{} ({label})", me.name), notes);
-    let back = send_back(state, &d, n, rounds, notes, brief).await?;
+    let back = send_back(state, &d, n, (role, notes), rounds, notes, brief).await?;
     Ok(format!("Posted your changes on {on}.{labelled}{back}"))
 }
 
@@ -3606,6 +3611,7 @@ async fn ci_passed(state: &AppState, repo: &str, spec: i64, n: i64, why: &str) -
         if let Some(t) = d.ticket_mut(n) {
             t.verdicts.insert("ci".into(), "pass".into());
             t.ci_since.clear();
+            t.logged("ci", "pass", "");
         }
         d.infra = None;
     })
@@ -3636,10 +3642,10 @@ async fn ci_failed(state: &AppState, d: &Delivery, t: &DeliveryTicket, head: &st
     let rounds = t.rounds + 1;
     let notes = format!("The CI failed on `{}`, the newest commit of the {} `{}`, which includes the ticket. Failed: {checks}.\n\n{log}", short(head), branch_name(d), d.branch);
     if rounds >= limit {
-        let why = to_user(state, d, t, rounds, &notes, &format!("the CI failed: {checks}")).await?;
+        let why = to_user(state, d, t, "ci", rounds, &notes, &format!("the CI failed: {checks}")).await?;
         return Ok(format!("\nThe CI failed on {name} ({checks}).{posted} That's round {rounds} of changes, so it waits for the user now{why}."));
     }
-    let back = send_back(state, d, n, rounds, &notes, changes_brief(state, d, t, rounds, "The CI", &notes)).await?;
+    let back = send_back(state, d, n, ("ci", &format!("Failed: {checks}")), rounds, &notes, changes_brief(state, d, t, rounds, "The CI", &notes)).await?;
     Ok(format!("\nThe CI failed on {name} ({checks}).{posted}{back}"))
 }
 
@@ -4921,7 +4927,7 @@ pub(crate) fn ticket_step(state: &AppState, d: &Delivery, t: &DeliveryTicket) ->
 /// its CI is left), what a waiting one waits on, and since when one waits for CI.
 fn tickets_json(state: &AppState, d: &Delivery) -> Value {
     let agent = |t: &DeliveryTicket| state.db.get_agent(builder_id(d, t)).ok().flatten().filter(|_| matches!(t.state.as_str(), "started" | "review" | "changes" | "closing") && !waiting_for_ci(t));
-    json!(d.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "state": t.state, "skipped": t.skipped, "waiting_on": t.waiting_on, "agent_id": agent(t).map(|a| a.id), "agent_name": agent(t).map(|a| a.name), "waiting": (t.state == "started" && !t.wait_for.is_empty()).then(|| waiting_text(state, d, t)), "waiting_for_ci": waiting_for_ci(t), "ci_since": ci_since(t), "step": ticket_step(state, d, t) })).collect::<Vec<_>>())
+    json!(d.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "state": t.state, "skipped": t.skipped, "waiting_on": t.waiting_on, "agent_id": agent(t).map(|a| a.id), "agent_name": agent(t).map(|a| a.name), "waiting": (t.state == "started" && !t.wait_for.is_empty()).then(|| waiting_text(state, d, t)), "waiting_for_ci": waiting_for_ci(t), "ci_since": ci_since(t), "step": ticket_step(state, d, t), "rounds": t.rounds, "log": t.log })).collect::<Vec<_>>())
 }
 
 /// The open blockers outside `d`'s spec that its tickets wait on, each with the Delivery it belongs to
