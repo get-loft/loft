@@ -46,10 +46,13 @@ let liveWork: object | null = null;
 const nyItem = (id: string) => ({ id, type: "permission", urgency: 3, agent: { id: "Asker", name: "Asker" }, task_id: null, title: `Asker asks (${id})`, reason: "", text: "", created_at: asked, age_seconds: 0, links: [], actions: [], project: null, seen: true });
 let showLiveView = false;
 let showSimulator = false;
+let settingsFail = false;
+let settingsReads = 0;
 globalThis.fetch = (async (url: string) => {
   if (url.includes("/api/agents")) return new Response(JSON.stringify(AGENTS));
   if (url.includes("/api/permissions")) return new Response(JSON.stringify([{ id: "p1", agent_id: "Asker", source: "prompt", tool_name: "Bash", input: {}, reason: "", rule: "", status: "pending", created_at: asked }]));
-  if (url.includes("/api/settings")) return new Response(JSON.stringify({ settings: { show_live_view: showLiveView, show_simulator: showSimulator } }));
+  if (url.includes("/api/settings") && settingsFail) throw new Error("offline");
+  if (url.includes("/api/settings") && ++settingsReads) return new Response(JSON.stringify({ settings: { show_live_view: showLiveView, show_simulator: showSimulator } }));
   if (url.includes("/api/info")) return new Response(JSON.stringify({ platform: "macos", features: ["simulator"] }));
   if (url.includes("/api/deliveries/live") && liveWork) return new Response(JSON.stringify(liveWork));
   if (url.includes("/api/needs-you/seen")) return new Response("{}");
@@ -234,6 +237,29 @@ for (const on of [false, true]) {
     }
   });
 }
+
+test("/live with the settings unreadable goes Home instead of a blank page; Home and the navbar read them once", async () => {
+  settingsFail = true;
+  const { default: App } = await mod("/src/App.tsx");
+  const first = await render((R) => h(R, { initialEntries: ["/live"] }, h(App)));
+  try {
+    assert.ok(first.div.querySelector('[aria-label="Live work"]'), "Home, not an empty page");
+    assert.equal(first.div.querySelector('header a[aria-label="Live view"]'), null, "and no tab");
+  } finally {
+    first.done();
+    settingsFail = false;
+  }
+  showLiveView = true;
+  const before = settingsReads;
+  const home = await render((R) => h(R, { initialEntries: ["/"] }, h(App)));
+  try {
+    assert.equal(home.div.querySelector('section[aria-label="Live work"] a[href="/live"]')?.textContent, "Open live view");
+    assert.equal(settingsReads - before, 1, "one settings request for the navbar's two switches and Home's link");
+  } finally {
+    home.done();
+    showLiveView = false;
+  }
+});
 
 test("with Live view and Simulator both on, the tab labels hide below lg and the bar tightens below 27rem, so six tabs fit a tablet's and a phone's bar", async () => {
   const labels = async (sim: boolean) => {
