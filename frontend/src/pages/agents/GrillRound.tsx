@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, CornerDownLeft, Maximize2, MessageCircle, Send, Sparkles, Wand2 } from "lucide-react";
-import { CODE_BLOCKS } from "../../components/CodeBlock";
+import { MD_CODE } from "./Components";
 import { api, grillError, type GrillQuestion, type GrillSession, type Message } from "../../lib/api";
 import { cx } from "../../lib/format";
 import { NOTE_DRAFT, clearAnswerDrafts } from "../../lib/draft";
@@ -114,7 +114,7 @@ function PostedQuestion({ n, q, agentId }: { n: number; q: Posted; agentId: stri
   return (
     <div className="text-[13.5px]">
       <div className="prose-chat text-fg-2">
-        <Markdown remarkPlugins={[remarkGfm]} components={CODE_BLOCKS}>{`${n}. ${q.text}`}</Markdown>
+        <Markdown remarkPlugins={[remarkGfm]} components={MD_CODE}>{`${n}. ${q.text}`}</Markdown>
       </div>
       {q.preview && (
         <Thumb src={previews.src(q.preview)} label={`Open question ${n}'s preview full screen`} onOpen={() => previews.open(null)} className="rounded-lg border border-line hover:border-white/25 ml-4 mt-1.5 inline-block" imgClassName="max-h-32 max-w-full object-contain" />
@@ -180,7 +180,7 @@ export function QuestionCard({ n, q, agentId, sessionId, round }: { n: number; q
     >
       {q.from_round != null && <div className="mb-1 font-mono text-[10.5px] uppercase tracking-wider text-fg-3">Still open from round {q.from_round}</div>}
       <div className="prose-chat text-[14px]">
-        <Markdown remarkPlugins={[remarkGfm]} components={CODE_BLOCKS}>{`${n}. ${q.text}`}</Markdown>
+        <Markdown remarkPlugins={[remarkGfm]} components={MD_CODE}>{`${n}. ${q.text}`}</Markdown>
       </div>
       {q.preview && (
         <Thumb src={previews.src(q.preview)} label={`Open question ${n}'s preview full screen`} onOpen={() => previews.open(null)} className="rounded-lg border border-line hover:border-white/25 mt-2 inline-block" imgClassName="max-h-48 max-w-full object-contain" />

@@ -218,12 +218,6 @@ components:
     typography: "{typography.meta}"
     rounded: "{rounded.full}"
     padding: 3px
-  code-copy:
-    backgroundColor: "{colors.ink-850}"
-    borderColor: "{colors.line-strong}"
-    textColor: "{colors.fg-2}"
-    rounded: "{rounded.full}"
-    size: 28px
   scroll-thumb:
     backgroundColor: "{colors.ink-600}"
     rounded: "{rounded.full}"
@@ -409,21 +403,14 @@ skeletons and small boxes.
   cards: `{colors.ink-900}` at 80%, a `{colors.line-strong}` hairline, `{rounded.2xl}`. An
   optional head line (an icon in `{colors.fg-3}`, a 13px medium title, a mono count) sits above a
   `{colors.line}` rule. Long content is cut, with a "Show all" line at its foot that opens it in place.
-- `code-block`: code in a reply, from a fenced Markdown block or the code Component: a head line
-  with the file name and the language in mono and a Copy `msg-act` ("Copied" for a moment), then
-  the code in the `syntax` colours. It scrolls sideways and never wraps.
+- `code-block`: code in a reply, Saved, an issue and its comments or a grill question, from a fenced
+  Markdown block or the code Component: a head line with the file name and the language in mono and
+  a Copy `msg-act` ("Copied" for a moment), then the code in the `syntax` colours. It scrolls sideways and never wraps.
 - `hit-44`: a small control's 44px hit area on a phone, an invisible 44px box centered on it. Phone means
   width < 48rem (`max-md:`) everywhere, never `pointer-coarse:`, so every touch size changes at the same
   width. The box reaches past the control and must not reach another one: a control narrower or
   shorter than 44px gets a 44px slot, or its neighbours sit 44px apart centre to centre (the chat
   header's actions, a memory's actions, the (?) help's 32px slot plus a 6px gap).
-- `code-copy`: the copy button of a Markdown code block outside the chat and Saved, whose blocks are
-  the `code-block` with its own Copy (the issue page, comments and the grill cards): a 28px circle centred on the block's top-right corner, half outside
-  it, with the Copy icon (`{colors.fg}` on hover). Shown on hover or focus of the block on the
-  desktop, always on a phone (`hit-44`). A click copies the code and the icon turns into a
-  `{colors.good}` Check for 1.5s; its tooltip and label read "Copy code", then "Copied". No toast.
-  A block with it keeps 16px above it, so the circle covers no text, and it stays in the corner
-  while a wide block scrolls sideways. Inline code, tool-call boxes and the permission card get none.
 - `scroll-thumb`: the main scroll areas' own thumb on the desktop (see Motion).
 - `board-canvas`: the Live view's ground: `{colors.ink-900}` with a grid of 1px dots (white at
   8%, 22px apart at 100%, hidden under 40%) and a `{colors.line}` top border. Scroll or drag
