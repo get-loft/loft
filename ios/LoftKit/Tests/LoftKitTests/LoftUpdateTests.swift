@@ -89,7 +89,8 @@ final class LoftUpdateTests: XCTestCase {
     }
 
     func testOnlyTheFailureItselfIsInFailureInk() {
-        var s = FixtureAPI.update("restart_failed")
+        var s = FixtureAPI.update("restart")
+        s.why = "restart failed: No such file or directory (os error 2)"
         XCTAssertTrue(s.restartNoteFails, "the caption is the server's restart failed reason")
         s.runningAgents = 1
         XCTAssertEqual(s.restartNote, "Restart is off while 1 agent runs.")
