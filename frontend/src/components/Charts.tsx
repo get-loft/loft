@@ -49,11 +49,16 @@ export function Heatmap({ daily, cell = 11, gap = 3, reveal = false, highlight =
   return (
     <div className="relative">
       <svg width={w} height={h + 16} className="block overflow-visible" role="img" aria-label="Daily commit activity">
-        {monthLabels.map((m) => (
-          <text key={m.x} x={m.x} y={9} className="fill-fg-3 font-mono" fontSize={9.5}>
-            {m.label}
-          </text>
-        ))}
+        {/* A month that starts in the last columns ends its label at the grid's edge, past which it would be cut (a mono
+            character is about 0.6 em wide). */}
+        {monthLabels.map((m) => {
+          const end = m.x + m.label.length * 9.5 * 0.6 > w;
+          return (
+            <text key={m.x} x={end ? w : m.x} y={9} textAnchor={end ? "end" : undefined} className="fill-fg-3 font-mono" fontSize={9.5}>
+              {m.label}
+            </text>
+          );
+        })}
         <g transform="translate(0,16)">
           {cols.map((col, ci) =>
             col.map((v, ri) => {

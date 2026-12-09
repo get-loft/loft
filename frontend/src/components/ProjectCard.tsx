@@ -67,7 +67,7 @@ export function ProjectCard({ repo: r, gh, index }: { repo: Repo; gh?: GithubInf
         <div className="mb-1.5 flex items-baseline justify-between font-mono text-[10.5px] text-fg-3">
           <span>26 weeks</span>
           <span>
-            <span className="text-fg-2">{last30}</span> commits · 30d
+            <span className="text-fg-2">{last30}</span> {last30 === 1 ? "commit" : "commits"} · 30d
           </span>
         </div>
         <WeeklyBars daily={r.daily} height={40} />

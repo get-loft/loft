@@ -9,7 +9,7 @@ import { readingsOf, type Reading } from "../lib/readings";
 import { goKeys } from "../lib/shortcuts";
 import { fmtClock } from "../lib/time";
 import { unreadBadge, unreadCount, unreadTitle } from "../lib/unread";
-import { updateStep, updateView } from "../lib/updateFrom";
+import { updateNotice, updateView } from "../lib/updateFrom";
 import { useNow } from "../lib/useNow";
 import { useAgents } from "../hooks/lists";
 import { useNavSetting } from "../hooks/useNavSetting";
@@ -117,7 +117,7 @@ function Clock() {
 /** The status pill: live (or offline), the session's ring wherever the meters aren't, and the update's notice
  *  with its dot. It opens the "This Mac" menu: the time, Loft, Update, the readings unless they're in the bar, and a
  *  link to Settings. `inBar`: the readings are meters in the bar, which they are from 1280 px only. Below 1440 with them in
- *  the bar, and below 1280 always, the notice keeps only its dot. */
+ *  the bar, and below 1280 always, the notice keeps its dot and a word. */
 export function StatusPill({ live, update, readings, inBar }: { live: boolean; update: UpdateStatus | null; readings: Reading[]; inBar: boolean }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
@@ -140,13 +140,13 @@ export function StatusPill({ live, update, readings, inBar }: { live: boolean; u
   }, [open]);
   const view = update && updateView(update);
   // While it updates, the step it is on in place of "updating…" (its time is in the menu).
-  const step = update && updateStep(update);
-  const notice = update?.phase !== "up_to_date" && view ? { ...view, label: step?.text ?? view.label, title: step ? `${step.text}. ${view.title}` : view.title } : null;
+  const notice = update && updateNotice(update);
   const liveDot = cx("size-1.5 shrink-0 rounded-full", live ? "bg-good animate-pulse-soft" : "bg-bad");
   // The session's ring says at a glance when it's nearly used up, wherever the meters don't (all widths with the
   // readings in the menu, below 1280 with them in the bar).
   const session = readings.find((r): r is Reading & { pct: number } => r.key === "five_hour" && r.pct != null);
   const short = inBar ? "max-[90rem]:hidden" : "max-xl:hidden";
+  const narrow = inBar ? "min-[90rem]:hidden" : "xl:hidden";
   return (
     // A long step ("failed building voice transcriber") truncates rather than push the bar off screen: its
     // first words, which say the most, stay; the tooltip has it all.
@@ -169,9 +169,11 @@ export function StatusPill({ live, update, readings, inBar }: { live: boolean; u
         {session && <ReadingRing r={session} className={inBar ? "xl:hidden" : undefined} />}
         {notice && (
           <>
-            <span className={short} aria-hidden="true">·</span>
+            <span aria-hidden="true">·</span>
             <span className={cx("size-1.5 shrink-0 rounded-full", notice.dot)} />
             <span className={cx("min-w-0 truncate", short)} data-pill-label>{notice.label}</span>
+            {/* Where the label doesn't fit, a word for it: the aria-label and the title have it all. */}
+            <span className={narrow} aria-hidden="true" data-pill-word>{notice.word}</span>
           </>
         )}
       </button>

@@ -177,7 +177,7 @@ export default function AgentsPage() {
   // A phone has no roster: its counts and the Live view link sit in a line under the chat header.
   const phoneLine = (
     <div className="border-b border-line bg-ink-950 px-4 py-[7px] md:hidden" data-testid="phone-agent-counts">
-      <AgentCounts total={agents?.length ?? 0} working={working} phone />
+      <AgentCounts total={agents?.length ?? 0} working={working} team={selected ? teamOf(selected) : undefined} phone />
     </div>
   );
 
@@ -198,7 +198,7 @@ export default function AgentsPage() {
             </button>
           </div>
           <div className="mt-1.5">
-            <AgentCounts total={agents?.length ?? 0} working={working} />
+            <AgentCounts total={agents?.length ?? 0} working={working} team={selected ? teamOf(selected) : undefined} />
           </div>
         </div>
         <div className="min-h-0 flex-1 space-y-1 overflow-y-auto px-2 pb-4">
