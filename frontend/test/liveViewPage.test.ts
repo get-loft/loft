@@ -1,4 +1,4 @@
-// The Live view in jsdom (#982, #983, #1026, #1120): every team on one board with a card in each state, kept live, its zoom, and how it opens from Agents.
+// The Live view in jsdom (#982, #983, #1026, #1120, #1121): every team on one board with a card in each state, kept live, its zoom, and how it opens from Agents.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
@@ -220,6 +220,94 @@ test("a card that takes focus is brought into view, even after the browser scrol
     assert.equal(canvas.scrollTop, 0, "the canvas itself never stays scrolled");
   } finally {
     proto.getBoundingClientRect = real;
+    done();
+  }
+});
+
+const key = (k: string, n = 1) => { for (let i = 0; i < n; i++) act(() => void window.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: k }))); };
+const glided = () => act(() => new Promise((r) => setTimeout(r, 400))); // zoom to a team glides for 240 ms
+const caption = (div: Element) => div.querySelector('section[aria-label="loft"] button[data-caption]') as HTMLElement;
+
+// #1121: the caption never scales, and clicks it to zoom to its team.
+test("a caption keeps its size at 25%, 60% and 200%, drops its count words when narrow, and zooms to its team on click", async () => {
+  sessionStorage.clear();
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  const { div, done } = await render((R) => h(R, null, h(LiveViewPage)));
+  try {
+    assert.equal(scaleOf(div), 1, "this board fits at 100%");
+    assert.equal(caption(div).getAttribute("aria-label"), "Zoom to loft: 1 working, 1 needs you, 1 error");
+    assert.equal(caption(div).textContent, "loft1 working1 needs you1 error");
+    for (const [k, n] of [["=", 4], ["0", 1], ["-", 3], ["-", 3]] as const) {
+      key(k, n);
+      const z = scaleOf(div);
+      const s = caption(div).style;
+      assert.equal(s.transform, `scale(${1 / z})`, `unscaled at ${z}`);
+      assert.equal(s.width, `${600 * z}px`, "as wide as the frame on screen");
+      assert.equal(caption(div).textContent, 600 * z < 250 ? "loft111" : "loft1 working1 needs you1 error", `at ${z}`);
+    }
+    assert.ok(scaleOf(div) < 0.3);
+    assert.equal(caption(div).style.height, `${84 * scaleOf(div)}px`, "below a third it keeps to the gap above the frame");
+    act(() => caption(div).click());
+    await glided();
+    assert.equal(scaleOf(div), 1, "the whole team, at 100% at most");
+  } finally {
+    done();
+  }
+});
+
+test("under 60% cards are far: sticker, name and state mark, the whole line as their name; a click zooms to the team, near it opens", async () => {
+  sessionStorage.clear();
+  const { MemoryRouter, Routes, Route } = await mod("/test/withRouter.ts");
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  const { div, done } = await render(() => h(MemoryRouter, { initialEntries: ["/live"] }, h(Routes, null, h(Route, { path: "/live", element: h(LiveViewPage) }), h(Route, { path: "*", element: h("p", { id: "away" }) }))));
+  try {
+    key("-", 2);
+    assert.ok(Math.abs(scaleOf(div) - 0.64) < 1e-9);
+    const loft = () => div.querySelector('section[aria-label="loft"]')!;
+    assert.equal(loft().querySelectorAll("[data-far-card]").length, 0, "at 64% the cards are near");
+    assert.equal(loft().getAttribute("data-far"), null);
+    key("-");
+    assert.equal(loft().getAttribute("data-far"), "true");
+    assert.match(loft().className, /cursor-zoom-in/);
+    const cards = [...loft().querySelectorAll("li a")];
+    assert.ok(cards.every((c) => c.hasAttribute("data-far-card") && c.className.includes("h-[60px]")), "every card is a far card, 60px high");
+    assert.deepEqual(cards.map((c) => c.getAttribute("aria-label")), [
+      "Asker, Needs you: Needs Bash permission", "Failer, Error: Last run failed", "Builder, Working: Building #982", "Waiter, Waiting: Waiting on CI", "Idler, Idle: Done for now", "Submitter, Idle: Submitted #979",
+    ]);
+    assert.equal(cards[0].getAttribute("title"), cards[0].getAttribute("aria-label"));
+    assert.match(cards[0].className, /bg-warn/);
+    assert.match(cards[1].className, /bg-bad/);
+    assert.match(cards[2].className, /border-accent\/60/);
+    assert.match(cards[3].className, /text-fg-2/);
+    assert.match(cards[4].className, /opacity-50/);
+    assert.deepEqual(cards.map((c) => c.querySelectorAll("[aria-hidden]:not(img)").length > 0), [true, true, true, true, false, false], "a state mark for all but Idle");
+    assert.doesNotMatch(cards[2].textContent!, /Working|#982/, "no chip, time or second line");
+    assert.deepEqual([...loft().querySelectorAll("svg path[data-tone]")].map((p) => p.getAttribute("stroke-width")), ["3", "3", "3"], "hub lines are 3px");
+
+    act(() => (cards[2] as HTMLElement).click());
+    assert.equal(div.querySelector("#away"), null, "far, a click doesn't open the chat");
+    await glided();
+    assert.equal(scaleOf(div), 1, "it zooms to the team");
+    assert.equal(loft().getAttribute("data-far"), null);
+    act(() => (loft().querySelectorAll("li a")[2] as HTMLElement).click());
+    assert.ok(div.querySelector("#away"), "near, it opens");
+  } finally {
+    done();
+  }
+});
+
+test("tabbing to a card while far zooms its team first, then brings the card into view", async () => {
+  sessionStorage.clear();
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  const { div, done } = await render((R) => h(R, null, h(LiveViewPage)));
+  try {
+    key("-", 3);
+    assert.ok(scaleOf(div) < 0.6);
+    act(() => (div.querySelector('section[aria-label="acme"] li a') as HTMLElement).focus());
+    await glided();
+    assert.equal(scaleOf(div), 1, "the team zoomed in");
+    assert.equal(div.querySelector('section[aria-label="acme"]')!.getAttribute("data-far"), null);
+  } finally {
     done();
   }
 });

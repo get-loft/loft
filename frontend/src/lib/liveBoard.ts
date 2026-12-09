@@ -139,3 +139,26 @@ export function saveView(v: View, storage?: Store) {
     /* storage unavailable */
   }
 }
+
+/** Under this zoom the board is far: cards show their sticker, name and state mark, and a click zooms to a team. */
+export const FAR = 0.6;
+
+export type Rect = { x: number; y: number; w: number; h: number };
+
+/** The view that zooms to a team's frame (a board rect): all of it, centred, when that is 70% or more (100% at most);
+ *  else a taller team fits its width (100% at most), from its top. */
+export function teamView(f: Rect, canvas: Size, pad = FIT_PAD): View {
+  const all = Math.min(1, (canvas.w - 2 * pad) / f.w, (canvas.h - 2 * pad) / f.h);
+  if (all >= 0.7) return { x: (canvas.w - f.w * all) / 2 - f.x * all, y: (canvas.h - f.h * all) / 2 - f.y * all, z: all, fit: false };
+  const z = Math.min(1, (canvas.w - 2 * pad) / f.w);
+  return { x: (canvas.w - f.w * z) / 2 - f.x * z, y: pad - f.y * z, z, fit: false };
+}
+
+/** The view moved the least so the board rect `r` sits at least `m` px inside the canvas; the same view when it does. */
+export function intoView(v: View, r: Rect, canvas: Size, m = 16): View {
+  const [l, t] = [r.x * v.z + v.x, r.y * v.z + v.y];
+  const [rt, b] = [l + r.w * v.z, t + r.h * v.z];
+  const dx = l < m ? m - l : rt > canvas.w - m ? canvas.w - m - rt : 0;
+  const dy = t < m ? m - t : b > canvas.h - m ? canvas.h - m - b : 0;
+  return dx || dy ? { ...v, x: v.x + dx, y: v.y + dy, fit: false } : v;
+}

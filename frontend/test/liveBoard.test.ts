@@ -1,7 +1,7 @@
 // The Live view board's maths (#1120): its frames, where they sit, Fit, zoom, pan limits and the kept view.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bestLayout, boardTeams, clampPan, clampZoom, fitScale, fitView, frameHeight, loadView, minZoom, NO_TEAM, placeFrames, saveView, zoomAt } from "../src/lib/liveBoard.ts";
+import { bestLayout, boardTeams, clampPan, intoView, teamView, clampZoom, fitScale, fitView, frameHeight, loadView, minZoom, NO_TEAM, placeFrames, saveView, zoomAt } from "../src/lib/liveBoard.ts";
 import type { LiveAgent } from "../src/lib/liveView.ts";
 
 const agent = (id: string, over: Partial<LiveAgent> = {}): LiveAgent => ({
@@ -77,4 +77,24 @@ test("the view is kept for the tab's session; a bad or blocked one is no error",
   const blocked = { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); } };
   assert.equal(loadView(blocked), null);
   saveView({ x: 0, y: 0, z: 1, fit: true }, blocked);
+});
+
+test("zoom to a team: all of it centred at 70% or more (100% at most); a taller team fits its width from its top", () => {
+  const canvas = { w: 1440, h: 800 };
+  assert.deepEqual(teamView({ x: 100, y: 200, w: 600, h: 300 }, canvas), { x: 420 - 100, y: 250 - 200, z: 1, fit: false }, "a small team at 100%");
+  const mid = teamView({ x: 0, y: 0, w: 600, h: 900 }, canvas);
+  assert.ok(Math.abs(mid.z - 752 / 900) < 1e-9, "a team that fits at 84% shows whole");
+  assert.equal(mid.y, (800 - 900 * mid.z) / 2);
+  assert.deepEqual(teamView({ x: 656, y: 100, w: 600, h: 1400 }, canvas), { x: 420 - 656, y: 24 - 100, z: 1, fit: false }, "a tall team: its width at 100%, from its top");
+  const phone = teamView({ x: 0, y: 0, w: 372, h: 1000 }, { w: 390, h: 600 });
+  assert.ok(phone.z > 0.9 && phone.z < 1, "on a phone, about 100%");
+  assert.equal(phone.y, 24);
+});
+
+test("into view: the least move that puts a rect 16px inside the canvas, or the same view", () => {
+  const v = { x: 0, y: 0, z: 0.5, fit: true };
+  const canvas = { w: 1000, h: 800 };
+  assert.equal(intoView(v, { x: 100, y: 100, w: 200, h: 60 }, canvas), v);
+  assert.deepEqual(intoView(v, { x: 100, y: 1600, w: 200, h: 60 }, canvas), { x: 0, y: 800 - 16 - 830, z: 0.5, fit: false });
+  assert.deepEqual(intoView(v, { x: -100, y: 100, w: 200, h: 60 }, canvas), { x: 66, y: 0, z: 0.5, fit: false });
 });

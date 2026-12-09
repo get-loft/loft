@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { Link } from "react-router";
-import { Minus, Plus, Scan, TriangleAlert, Users } from "lucide-react";
+import { CircleAlert, Minus, Plus, Scan, TriangleAlert, Users } from "lucide-react";
 import { agentsList, useAgents, usePermissions } from "../hooks/lists";
 import { useLiveWork } from "../hooks/useLiveWork";
 import { useMedia } from "../hooks/useMedia";
@@ -10,8 +10,8 @@ import { useNow } from "../lib/useNow";
 import { isTyping } from "../lib/shortcuts";
 import { deliveryWork, LINE_TONE, linePath, pendingAsks, type LineTone, type LiveCard, type LiveState, type LiveTeam } from "../lib/liveView";
 import {
-  bestLayout, boardTeams, CAPTION, cardMid, clampPan, clampZoom, fitScale, fitView, FRAME, frameHeight, LEAD_SIZE, loadView, MAX_ZOOM, minZoom, saveView, zoomAt, ZOOM_STEP,
-  type Size, type View,
+  bestLayout, boardTeams, CAPTION, cardMid, clampPan, clampZoom, FAR, fitScale, fitView, FRAME, frameHeight, intoView, LEAD_SIZE, loadView, MAX_ZOOM, minZoom, saveView, teamView, zoomAt, ZOOM_STEP,
+  type Rect, type Size, type View,
 } from "../lib/liveBoard";
 import { Sticker } from "../components/Sticker";
 import { Count, PageHeader } from "../components/PageHeader";
@@ -120,6 +120,7 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
   const layout = useMemo(() => bestLayout(heights, canvas, spec.width, spec.gap), [heights, canvas, spec]);
   const board = layout.size;
   const fit = fitScale(board, canvas);
+  const frames = useMemo<Rect[]>(() => layout.at.map((p, i) => ({ ...p, w: spec.width, h: heights[i] })), [layout, heights, spec]);
 
   const [view, setViewState] = useState<View | null>(() => loadView());
   const viewRef = useRef(view);
@@ -130,8 +131,8 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
     setViewState(v);
   }, []);
   // The latest board, canvas and Fit, for the handlers that live across renders.
-  const geo = useRef({ board, canvas, fit });
-  geo.current = { board, canvas, fit };
+  const geo = useRef({ board, canvas, fit, frames });
+  geo.current = { board, canvas, fit, frames };
 
   /** Glides to `to` over 240 ms (ease-out), or jumps with reduced motion. */
   const glide = useCallback((to: View) => {
@@ -165,6 +166,7 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
     if (v) zoomBy(z / v.z);
   }, [zoomBy]);
   const fitAll = useCallback(() => glide(fitView(geo.current.board, geo.current.canvas)), [glide]);
+  const zoomToTeam = useCallback((i: number) => glide(teamView(geo.current.frames[i], geo.current.canvas)), [glide]);
 
   // The canvas's size, kept current.
   useLayoutEffect(() => {
@@ -273,9 +275,9 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
     window.addEventListener("pointercancel", up);
   };
 
-  // A card that takes keyboard focus is brought into view; the canvas itself never scrolls. The browser may already have
-  // scrolled the canvas to the card before this runs: that scroll is undone here and the card measured where it sits
-  // without it.
+  // A card that takes keyboard focus is brought into view; while far, its team is zoomed first. The canvas itself never
+  // scrolls: the browser may already have scrolled it to the card before this runs, so that scroll is undone here and the
+  // card measured where it sits without it.
   const onFocus = (e: FocusEvent) => {
     const el = canvasRef.current!;
     const v = viewRef.current;
@@ -285,10 +287,13 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
     const b = (e.target as HTMLElement).getBoundingClientRect();
     el.scrollLeft = 0;
     el.scrollTop = 0;
-    const r = { left: b.left + sx, right: b.right + sx, top: b.top + sy, bottom: b.bottom + sy };
-    const dx = r.left < c.left + 16 ? c.left + 16 - r.left : r.right > c.right - 16 ? c.right - 16 - r.right : 0;
-    const dy = r.top < c.top + 16 ? c.top + 16 - r.top : r.bottom > c.bottom - 16 ? c.bottom - 16 - r.bottom : 0;
-    if (dx || dy) move({ ...v, x: v.x + dx, y: v.y + dy, fit: false });
+    // The card on the board, in board pixels.
+    const r = { x: (b.left + sx - c.left - v.x) / v.z, y: (b.top + sy - c.top - v.y) / v.z, w: b.width / v.z, h: b.height / v.z };
+    const { canvas, frames } = geo.current;
+    const frame = (e.target as HTMLElement).closest("[data-frame]");
+    if (v.z < FAR && frame) return glide(intoView(teamView(frames[Number(frame.getAttribute("data-index"))], canvas), r, canvas));
+    const to = intoView(v, r, canvas);
+    if (to !== v) move(to);
   };
 
   const v = view ?? { x: 0, y: 0, z: 1, fit: true };
@@ -319,7 +324,7 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
       >
         <div data-board className="absolute left-0 top-0 origin-top-left" style={{ width: board.w, height: board.h, transform: `translate(${v.x}px, ${v.y}px) scale(${v.z})` }}>
           {teams.map((t, i) => (
-            <Frame key={t.team} team={t} at={layout.at[i]} phone={phone} now={now} />
+            <Frame key={t.team} team={t} index={i} at={layout.at[i]} phone={phone} now={now} z={v.z} onZoom={zoomToTeam} />
           ))}
         </div>
       </div>
@@ -350,50 +355,76 @@ function ZoomControl({ phone, z, disabled, atMin, atMax, onOut, onIn, onReset, o
   );
 }
 
-/** A team's caption: its name, then its counts, each after a dot. */
-function Caption({ team }: { team: LiveTeam }) {
+/** A team's caption, above its frame's top-left corner: its name, then its counts, each after a dot. It never scales with
+ *  the board (it is scaled back by 1/z) and is as wide as the frame on screen; narrower than 250px, the counts drop their
+ *  words and the name truncates first. Below a third, it takes the gap above the frame on screen, never the frame above.
+ *  A click zooms to the team. */
+function Caption({ team, z, width, gap, onZoom }: { team: LiveTeam; z: number; width: number; gap: number; onZoom: () => void }) {
   const all = everyone(team);
   const counts = [
     { n: countOf(all, "working"), word: "working", tone: "text-accent", dot: "bg-accent" },
     { n: countOf(all, "needs_you"), word: "needs you", tone: "text-warn", dot: "bg-warn" },
     { n: countOf(all, "error"), word: "error", tone: "text-bad", dot: "bg-bad" },
   ].filter((c) => c.n > 0);
+  const narrow = width * z < 250;
   return (
-    <div className="flex items-center gap-3 px-1" style={{ height: CAPTION }}>
-      <h2 className="min-w-0 truncate text-[13px] font-medium text-fg">{team.team}</h2>
+    <button
+      type="button"
+      data-caption
+      aria-label={`Zoom to ${team.team}${counts.length ? `: ${counts.map((c) => `${c.n} ${c.word}`).join(", ")}` : ""}`}
+      className="group absolute bottom-full left-0 flex origin-bottom-left cursor-pointer items-center gap-3 px-1 text-left"
+      style={{ width: width * z, height: Math.min(CAPTION, (CAPTION + gap) * z), transform: `scale(${1 / z})` }}
+      onClick={onZoom}
+    >
+      <span className="min-w-0 truncate text-[13px] font-medium text-fg transition-colors group-hover:text-accent">{team.team}</span>
       {counts.map((c) => (
-        <span key={c.word} className={cx("flex shrink-0 items-center gap-1.5 font-mono text-[11px]", c.tone)}>
-          <span className={cx("size-1.5 rounded-full", c.dot)} aria-hidden />
-          {c.n} {c.word}
+        <span key={c.word} className={cx("flex shrink-0 items-center gap-1.5 font-mono text-[11px]", c.tone)} aria-hidden>
+          <span className={cx("size-1.5 rounded-full", c.dot)} />
+          {narrow ? c.n : `${c.n} ${c.word}`}
         </span>
       ))}
-    </div>
+    </button>
   );
 }
 
 const STROKE: Record<LineTone, string> = { line: "stroke-line-strong", warn: "stroke-warn", bad: "stroke-bad" };
 
 /** A `board-frame`: the caption above it, then the Lead's sticker and its lines to the cards that work, need you or
- *  failed; on a phone the Lead is a row on top and there are no lines. A team with no Lead has the cards alone. */
-function Frame({ team: t, at, phone, now }: { team: LiveTeam; at: { x: number; y: number }; phone: boolean; now: number }) {
+ *  failed; on a phone the Lead is a row on top and there are no lines. A team with no Lead has the cards alone. While far
+ *  (under 60%) its cards are `far-card`s, its lines 3px, and a click anywhere in it zooms to it instead of opening. */
+function Frame({ team: t, index, at, phone, now, z, onZoom }: { team: LiveTeam; index: number; at: { x: number; y: number }; phone: boolean; now: number; z: number; onZoom: (i: number) => void }) {
   const spec = phone ? FRAME.phone : FRAME.desktop;
+  const far = z < FAR;
   const lead = "lead" in t.hub ? t.hub.lead : null;
   const cards = t.cards.length > 0 && (
     <ul className={cx("space-y-2", lead && !phone && "w-[448px] shrink-0")} aria-label={`${t.team}'s agents`}>
       {t.cards.map((c) => (
         <li key={c.agent.id}>
-          <Card card={c} now={now} />
+          {far ? <FarCard card={c} /> : <Card card={c} now={now} />}
         </li>
       ))}
     </ul>
   );
   return (
-    <section aria-label={t.team} data-frame className="absolute" style={{ left: at.x, top: at.y, width: spec.width }}>
-      <Caption team={t} />
-      <div className="rounded-2xl border border-line bg-ink-950/72" style={{ padding: spec.pad }}>
+    <section
+      aria-label={t.team}
+      data-frame
+      data-index={index}
+      data-far={far || undefined}
+      className={cx("absolute", far && "cursor-zoom-in [&_a]:cursor-zoom-in")}
+      style={{ left: at.x, top: at.y, width: spec.width, paddingTop: CAPTION }}
+      onClickCapture={(e) => {
+        if (!far) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onZoom(index);
+      }}
+    >
+      <div className="relative rounded-2xl border border-line bg-ink-950/72" style={{ padding: spec.pad }}>
+        <Caption team={t} z={z} width={spec.width} gap={spec.gap} onZoom={() => onZoom(index)} />
         {phone ? (
           <>
-            {lead && <PhoneLead card={lead} now={now} />}
+            {lead && <PhoneLead card={lead} now={now} far={far} />}
             {lead && cards ? <div className="mt-3">{cards}</div> : cards}
           </>
         ) : lead ? (
@@ -401,10 +432,10 @@ function Frame({ team: t, at, phone, now }: { team: LiveTeam; at: { x: number; y
             <svg aria-hidden="true" focusable="false" className="pointer-events-none absolute inset-0 size-full overflow-visible">
               {t.cards.map((c, i) => {
                 const tone = LINE_TONE[c.state];
-                return tone ? <path key={c.agent.id} d={linePath(LEAD_SIZE, LEAD_SIZE / 2, LEAD_SIZE + 40, cardMid(i))} fill="none" strokeWidth={1.5} className={STROKE[tone]} data-tone={tone} /> : null;
+                return tone ? <path key={c.agent.id} d={linePath(LEAD_SIZE, LEAD_SIZE / 2, LEAD_SIZE + 40, cardMid(i))} fill="none" strokeWidth={far ? 3 : 1.5} className={STROKE[tone]} data-tone={tone} /> : null;
               })}
             </svg>
-            <LeadSticker card={lead} />
+            <LeadSticker card={lead} far={far} />
             {cards}
           </div>
         ) : (
@@ -417,12 +448,13 @@ function Frame({ team: t, at, phone, now }: { team: LiveTeam; at: { x: number; y
 
 /** "Loft Lead, Working: Handing out tickets · Build". */
 const whatOf = (c: LiveCard) => (c.line ? `: ${c.step ? `${c.line} · ${c.step}` : c.line}` : "");
+const wholeLine = (c: LiveCard) => `${c.agent.name}, ${c.label}${whatOf(c)}`;
 
 /** The Lead's `state-mark` badge, on its sticker's top-right corner: a disc of the state's colour with its glyph, ringed
- *  in the frame's ink; Idle has none. */
-function StateBadge({ state }: { state: LiveState }) {
+ *  in the frame's ink, 1.5 times larger while far; Idle has none. */
+function StateBadge({ state, far }: { state: LiveState; far?: boolean }) {
   if (state === "idle") return null;
-  const ring = "absolute -right-1 -top-1 grid place-items-center rounded-full ring-[3px] ring-ink-950";
+  const ring = cx("absolute -right-1 -top-1 grid place-items-center rounded-full ring-[3px] ring-ink-950", far && "scale-150");
   if (state === "needs_you") return <span className={cx(ring, "size-[22px] bg-warn text-[13px] font-bold leading-none text-ink-950")} aria-hidden>!</span>;
   if (state === "error") return <span className={cx(ring, "size-[22px] bg-bad text-ink-950")} aria-hidden><TriangleAlert className="size-3" strokeWidth={2.5} /></span>;
   if (state === "working") return <span className={cx(ring, "size-3 bg-accent animate-pulse-soft")} aria-hidden />;
@@ -430,7 +462,7 @@ function StateBadge({ state }: { state: LiveState }) {
 }
 
 /** The Lead on a desktop: its sticker alone, with its state mark, its name and activity in the tooltip. */
-function LeadSticker({ card: c }: { card: LiveCard }) {
+function LeadSticker({ card: c, far }: { card: LiveCard; far: boolean }) {
   return (
     <Link
       to={c.href}
@@ -438,27 +470,72 @@ function LeadSticker({ card: c }: { card: LiveCard }) {
       data-state={c.state}
       className={cx("relative block shrink-0", c.dim && "opacity-50 hover:opacity-100")}
       style={{ width: LEAD_SIZE, height: LEAD_SIZE }}
-      title={`${c.agent.name}, ${c.label}${whatOf(c)}`}
+      title={wholeLine(c)}
       aria-label={`${c.agent.name}, Lead, ${c.label}${whatOf(c)}`}
     >
       <Sticker avatar={c.agent.avatar} lead size={LEAD_SIZE} />
-      <StateBadge state={c.state} />
+      <StateBadge state={c.state} far={far} />
     </Link>
   );
 }
 
-/** The Lead on a phone, where nothing hovers: its sticker, its name and its state chip and time beside it. */
-function PhoneLead({ card: c, now }: { card: LiveCard; now: number }) {
+/** The Lead on a phone, where nothing hovers: its sticker, its name and its state chip and time beside it; while far, its
+ *  sticker with its state mark and its name. */
+function PhoneLead({ card: c, now, far }: { card: LiveCard; now: number; far: boolean }) {
   return (
-    <Link to={c.href} data-hub data-state={c.state} className={cx("flex items-center gap-3", c.dim && "opacity-50")} aria-label={`${c.agent.name}, Lead, ${c.label}${whatOf(c)}`}>
-      <Sticker avatar={c.agent.avatar} lead size={56} />
-      <div className="min-w-0 space-y-1">
-        <div className="truncate text-[13.5px] text-fg">{c.agent.name}</div>
-        <div className="flex items-center gap-2">
-          <StateChip card={c} />
-          <Since card={c} now={now} />
+    <Link to={c.href} data-hub data-state={c.state} className={cx("flex items-center gap-3", c.dim && "opacity-50")} title={far ? wholeLine(c) : undefined} aria-label={`${c.agent.name}, Lead, ${c.label}${whatOf(c)}`}>
+      <span className="relative shrink-0">
+        <Sticker avatar={c.agent.avatar} lead size={56} />
+        {far && <StateBadge state={c.state} far />}
+      </span>
+      {far ? (
+        <span className="min-w-0 truncate text-[20px] font-medium tracking-[-0.01em] text-fg">{c.agent.name}</span>
+      ) : (
+        <div className="min-w-0 space-y-1">
+          <div className="truncate text-[13.5px] text-fg">{c.agent.name}</div>
+          <div className="flex items-center gap-2">
+            <StateChip card={c} />
+            <Since card={c} now={now} />
+          </div>
         </div>
-      </div>
+      )}
+    </Link>
+  );
+}
+
+/** A `far-card`'s look by state: the state is the card itself. */
+const FAR_CARD: Record<LiveState, string> = {
+  needs_you: "border-warn bg-warn text-ink-950",
+  error: "border-bad bg-bad text-ink-950",
+  working: "border-2 border-accent/60 bg-ink-850 text-fg",
+  waiting: "border-line-strong bg-ink-850 text-fg-2",
+  idle: "border-line-strong bg-ink-850 text-fg opacity-50",
+};
+
+/** A card's `state-mark` at its right end while far: the glyph that pairs the state's colour. */
+function StateMark({ state }: { state: LiveState }) {
+  if (state === "needs_you") return <CircleAlert className="size-[22px] shrink-0" strokeWidth={2.25} aria-hidden />;
+  if (state === "error") return <TriangleAlert className="size-[22px] shrink-0" strokeWidth={2.25} aria-hidden />;
+  if (state === "working") return <span className="size-3.5 shrink-0 rounded-full bg-accent animate-pulse-soft" aria-hidden />;
+  if (state === "waiting") return <span className="size-3.5 shrink-0 rounded-full border-2 border-fg-3" aria-hidden />;
+  return null;
+}
+
+/** An agent's `far-card`, in the near card's size and place: its sticker at 46px, its name and its state mark; the whole
+ *  line in its tooltip and accessible name. */
+function FarCard({ card: c }: { card: LiveCard }) {
+  return (
+    <Link
+      to={c.href}
+      data-state={c.state}
+      data-far-card
+      title={wholeLine(c)}
+      aria-label={wholeLine(c)}
+      className={cx("flex h-[60px] items-center gap-3 rounded-xl border pl-2 pr-4", FAR_CARD[c.state])}
+    >
+      <Sticker avatar={c.agent.avatar} size={46} />
+      <span className="min-w-0 flex-1 truncate text-[20px] font-medium tracking-[-0.01em]">{c.agent.name}</span>
+      <StateMark state={c.state} />
     </Link>
   );
 }
