@@ -278,8 +278,9 @@ struct NeedsYouRow: View {
                         if let s = t.url {
                             if let u = PushDestination.needsYouLink(s, loftHost: store.api?.baseURL.host(), tailnetHost: store.info?.host) {
                                 Link(destination: u) {
-                                    // ↗: it leaves the app for a web page.
+                                    // ↗: it leaves the app for a web page. One line: the flow moves the whole button to the next row.
                                     HStack(spacing: 3) { Text(a.label); Image(systemName: "arrow.up.right").imageScale(.small).accessibilityHidden(true) }
+                                        .lineLimit(1).fixedSize()
                                 }
                                 .buttonStyle(.bordered).controlSize(.small)
                             }
