@@ -51,9 +51,51 @@ final class LoftUpdateTests: XCTestCase {
         XCTAssertFalse(s.restartDisabled(busy: false))
         XCTAssertTrue(s.restartDisabled(busy: true))
         s.why = "restart failed: no binary"
-        XCTAssertFalse(s.restartDisabled(busy: true))
+        XCTAssertTrue(s.restartDisabled(busy: true), "a failed one is off again while the next is under way")
         s.runningAgents = 1
         XCTAssertTrue(s.restartDisabled(busy: false))
+    }
+
+    func testOnlyAPollAfterTheRequestEndsRestartingEvenWhenTheFailureRepeats() {
+        let sentAt = Date(timeIntervalSince1970: 1000)
+        let later = sentAt.addingTimeInterval(3)
+        let pending = FixtureAPI.update("restart")
+        XCTAssertFalse(pending.endsSent(after: pending, sentAt: sentAt, readAt: later), "still on its way: Restarting… stays")
+        var failed = pending
+        failed.why = "restart failed: no binary"
+        XCTAssertTrue(failed.endsSent(after: pending, sentAt: sentAt, readAt: later), "the first failure changes the status")
+        for attempt in 1...2 {
+            // Sent again: Restart stays off until a poll, so a double click in the ~300 ms before the exec sends nothing.
+            XCTAssertTrue(failed.restartDisabled(busy: true), "attempt \(attempt): off until the next poll")
+            // That poll reads the same why as before the click: it still ends Restarting… (#1093).
+            XCTAssertTrue(failed.endsSent(after: failed, sentAt: sentAt, readAt: later), "attempt \(attempt): the repeated failure ends it")
+            XCTAssertFalse(failed.restartDisabled(busy: false), "attempt \(attempt): Restart usable")
+        }
+        XCTAssertTrue(failed.restartFailed)
+        XCTAssertFalse(pending.restartFailed)
+    }
+
+    func testAReadInFlightAtTheClickOrRightAfterTheRequestDoesNotEndRestarting() {
+        let sentAt = Date(timeIntervalSince1970: 1000)
+        var failed = FixtureAPI.update("restart")
+        failed.why = "restart failed: no binary"
+        // Began before the click, answered after the POST returned: it holds the status from before the exec ran.
+        XCTAssertFalse(failed.endsSent(after: failed, sentAt: sentAt, readAt: sentAt.addingTimeInterval(-0.5)))
+        // Began in the ~300 ms between the POST's answer and the exec failing.
+        XCTAssertFalse(failed.endsSent(after: failed, sentAt: sentAt, readAt: sentAt.addingTimeInterval(0.3)))
+        // Even a changed status doesn't count from such a read.
+        XCTAssertFalse(failed.endsSent(after: FixtureAPI.update("restart"), sentAt: sentAt, readAt: sentAt))
+        XCTAssertTrue(failed.endsSent(after: failed, sentAt: sentAt, readAt: sentAt.addingTimeInterval(1)))
+    }
+
+    func testOnlyTheFailureItselfIsInFailureInk() {
+        var s = FixtureAPI.update("restart")
+        s.why = "restart failed: No such file or directory (os error 2)"
+        XCTAssertTrue(s.restartNoteFails, "the caption is the server's restart failed reason")
+        s.runningAgents = 1
+        XCTAssertEqual(s.restartNote, "Restart is off while 1 agent runs.")
+        XCTAssertFalse(s.restartNoteFails, "the agents note stays secondary ink after a failure")
+        XCTAssertFalse(FixtureAPI.update("restart").restartNoteFails)
     }
 
     func testAHeldRestartSaysWhatItWaitsFor() {

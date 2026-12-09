@@ -14,6 +14,7 @@ import { useIssueClick } from "../../lib/openIssue";
 import { cx } from "../../lib/format";
 import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
+import { DesignWait } from "../../components/DesignWait";
 import { StartWarning } from "../../components/StartWarning";
 import { GroupChoice } from "../../components/GroupChoice";
 import { TaskStatus } from "../../components/TaskStatus";
@@ -105,6 +106,11 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
         >
           {startDeliveryLabel(false)}
         </ActionButton>
+      )}
+      {d?.design_wait && !other && (
+        <div className="relative z-10 mt-2.5">
+          <DesignWait wait={d.design_wait} spec={t.github?.number} started={!!d.started} />
+        </div>
       )}
       {waiting && ask === "group" && groups && (
         <div className="relative z-10 mt-2.5">

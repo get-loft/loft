@@ -1,5 +1,6 @@
 import type { NeedsYouAction, NeedsYouList } from "./needsYou";
 import { errorText } from "./useAction.ts";
+import { newId } from "./id.ts";
 import type { AgentTemplate } from "./newAgent";
 import type { PlanName } from "./includedUsage";
 import type { UiGrill } from "./uiGrill";
@@ -86,6 +87,8 @@ export type Agent = {
   unread_reply?: boolean;
   /** Agent messages in its chat (their ids) waiting for its current run to end. */
   queued_messages?: number[];
+  /** Of `queued_messages`, the ones held for Loft's restart into an update: no run takes them before it (older servers omit it). */
+  held_messages?: number[];
 };
 
 export type ProbeRun = { fingerprint: string; output: string; exit_code: number | null; checked_at: string; changed_at: string | null; error?: string | null };
@@ -171,6 +174,8 @@ export type IssueDelivery = {
   cannot_start?: string;
   /** The spec's UI grill is running on this Designer: Start delivery waits until it ends or is stopped. Only before it started; an older server doesn't send it. */
   ui_grill?: { agent_id: string; agent_name: string } | null;
+  /** UI tickets that only wait for the design (the LoftFlow's Design step), and the Designer whose UI grill the card offers until it starts. An older server doesn't send it. */
+  design_wait?: DesignWait | null;
   agent_id: string | null;
   agent_name: string | null;
   pr: number | null;
@@ -370,7 +375,11 @@ export type EndCard = CardSpec & {
   setup: { agent_id: string; message: string; sent_at?: string } | null;
 };
 
-export type DeliveryStarted = { ticket: number; title?: string; agent_id: string; agent_name: string; at: string };
+/** UI tickets waiting for the design (`#41`, or a plan kept in Loft's titles in quotes), and the project's Designer, null once its UI grill started or with no Designer. */
+export type DesignWait = { tickets: string[]; designer: { agent_id: string; agent_name: string } | null };
+
+/** `design`: started with only UI tickets waiting for the design (`ticket` is then 0). */
+export type DeliveryStarted = { ticket: number; title?: string; agent_id: string; agent_name: string; at: string; design?: string[] };
 
 /** A phone registered for push (`/api/devices`). */
 export type PushDevice = {
@@ -694,6 +703,8 @@ export type UpdateStatus = {
   /** For "updating": the step it is on ("Pulling develop", "Building backend") and since when (older servers omit them). */
   step?: string | null;
   step_since?: string | null;
+  /** New runs held while the built update waits for the running ones to end; they start after the restart (older servers omit it). */
+  held_runs?: number;
 };
 
 export type Settings = {
@@ -1186,10 +1197,10 @@ export const api = {
   commentTask: (id: string, text: string, opts: { send: boolean; github: boolean; reopen: boolean; agent_id?: string }) =>
     req<{ comment: TaskComment | null; queued?: boolean; delivered_to?: string | null; task?: Task }>("POST", `/issues/${id}/comments`, {
       text,
-      client_id: crypto.randomUUID(),
+      client_id: newId(),
       ...opts,
     }),
-  createTask: (t: Partial<Task> & { title: string }) => req<Task>("POST", "/issues", { ...t, id: crypto.randomUUID() }),
+  createTask: (t: Partial<Task> & { title: string }) => req<Task>("POST", "/issues", { ...t, id: newId() }),
   updateTask: (id: string, p: Partial<Omit<Task, "owner">> & { owner?: string | null }) => req<Task>("PATCH", `/issues/${id}`, p),
   runTask: (id: string, agentId?: string, note = "") => req<{ task: Task; queued: boolean }>("POST", `/issues/${id}/execute`, { agent_id: agentId, note }),
   cancelTask: (id: string, stopRun: boolean) => req<{ task: Task; stopped: boolean }>("POST", `/issues/${id}/cancel`, { stop_run: stopRun }),
@@ -1224,19 +1235,19 @@ export const api = {
   grill: (id: string) => req<GrillSession>("GET", `/agents/${id}/grill`).catch(() => null),
   /** `note`, with "send": the Round note that goes with the round. */
   grillCommand: (sessionId: string, command: "send" | "decide" | "pause" | "resume" | "end", questionId?: string, note?: { text: string; images: string[] }) =>
-    req<{ ok: boolean; session: GrillSession }>("POST", `/grill/${sessionId}/command`, { command, question_id: questionId, client_id: crypto.randomUUID(), note }),
+    req<{ ok: boolean; session: GrillSession }>("POST", `/grill/${sessionId}/command`, { command, question_id: questionId, client_id: newId(), note }),
   /** Holds an answer to a round question (Loft doesn't run the agent until the round is sent). "Yes" accepts the recommendation. */
   /** Holds an answer to one question of the open round; with `discuss`, it is a comment for the agent instead of a decision. */
   grillAnswer: (agentId: string, sessionId: string, questionId: string, text: string, discuss = false, images: string[] = []) =>
     req<{ ok: boolean }>("POST", `/agents/${agentId}/messages`, { text, images, meta: { grill: { role: "answer", session_id: sessionId, question_id: questionId, discuss } } }),
   /** Asks a Planning agent for a grill; the backend opens the session. */
   grillStart: (agentId: string, text: string, images: string[] = []) =>
-    req<{ ok: boolean }>("POST", `/agents/${agentId}/messages`, { text, images, client_id: crypto.randomUUID(), meta: { grill: { role: "start_request" } } }),
+    req<{ ok: boolean }>("POST", `/agents/${agentId}/messages`, { text, images, client_id: newId(), meta: { grill: { role: "start_request" } } }),
   /** `/grill-ui <topic>`: starts a UI grill on that free topic in this agent's chat, or on the team's Designer; `busy`
    *  when that Designer is in another grill and nothing started. The backend opens the session; `images` go with its
    *  start to whichever agent runs it. */
   uiGrillStart: (agentId: string, topic: string, images: string[] = []) =>
-    req<{ ok: boolean; duplicate?: boolean; busy?: boolean; agent_id?: string }>("POST", `/agents/${agentId}/ui-grill`, { topic, images, client_id: crypto.randomUUID() }),
+    req<{ ok: boolean; duplicate?: boolean; busy?: boolean; agent_id?: string }>("POST", `/agents/${agentId}/ui-grill`, { topic, images, client_id: newId() }),
   restartRun: (id: string) => req("POST", `/agents/${id}/restart`),
   resetSession: (id: string) => req<Agent>("POST", `/agents/${id}/reset-session`),
   loopStart: (id: string, interval: string, prompt: string) => req<{ ok: boolean }>("POST", `/agents/${id}/loop`, { interval, prompt }),

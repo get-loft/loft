@@ -10,8 +10,9 @@ import { endCardHeading, uiGrillHold, uiGrillStartedLabel, uiGrillState } from "
 import { useServerEvents, type ServerEvent } from "../../lib/events";
 import { errorText, useAction } from "../../lib/useAction";
 import { StartWarning } from "../../components/StartWarning";
+import { DesignWait, designWaiting } from "../../components/DesignWait";
 import { WorkflowWarnings } from "../../components/WorkflowWarnings";
-import { api, type WaitsOn, type DeliveryStarted, type EndCard as Card, type CardSpec, type PlannedIssue } from "../../lib/api";
+import { api, type DesignWait as DesignWaitType, type WaitsOn, type DeliveryStarted, type EndCard as Card, type CardSpec, type PlannedIssue } from "../../lib/api";
 
 /** A published spec or ticket: a GitHub issue, or (no repo) a Loft issue, which opens here and has no number. */
 function Issue({ i, icon, inLoft }: { i: PlannedIssue; icon: React.ReactNode; inLoft: boolean }) {
@@ -54,6 +55,7 @@ function SpecBlock({ agentId, messageId, entry, item, busy, run, starting, mergi
   // whether its UI grill is running: Start delivery waits for it.
   const [waits, setWaits] = useState<WaitsOn[]>([]);
   const [hold, setHold] = useState<ReturnType<typeof uiGrillHold>>(null);
+  const [designWait, setDesignWait] = useState<DesignWaitType | null>(null);
   const [warn, setWarn] = useState(false);
   // Started somewhere else (the issue page, the Designer's card, another device): the summary says so, and the card
   // stops reading it.
@@ -65,6 +67,7 @@ function SpecBlock({ agentId, messageId, entry, item, busy, run, starting, mergi
       const d = all.find((d) => d.repo === delivery.repo && d.spec === delivery.spec);
       setWaits(d?.waits_on ?? []);
       setHold(uiGrillHold(d));
+      setDesignWait(d?.design_wait ?? null);
       if (d?.started) setUnderWay(true);
     }).catch(() => {});
   }, [delivery?.repo, delivery?.spec]);
@@ -121,6 +124,7 @@ function SpecBlock({ agentId, messageId, entry, item, busy, run, starting, mergi
       {declined && !askGit && !startedOn && <div className="mt-3 text-[12px] text-fg-3">Nothing was set up: the plan stays as Loft issues.</div>}
       {item.workflows && <WorkflowWarnings check={item.workflows} className="mt-3" />}
       {note}
+      {delivery && !startedOn && designWait && <DesignWait wait={designWait} spec={item.repo ? delivery.spec : null} started={false} showButton={!uiGrill} className="mt-3" />}
       {warn && !startedOn && waits.length > 0 && <StartWarning waits={waits} onStart={() => start(false)} startPending={starting.busy} onCancel={() => setWarn(false)} onStarted={reloadWaits} />}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         {delivery && !startedOn && !askGit && (
@@ -143,7 +147,7 @@ function SpecBlock({ agentId, messageId, entry, item, busy, run, starting, mergi
         )}
         {delivery && startedOn && (
           <Link to={`/agents/${startedOn.agent_id}`} className="font-mono text-[11.5px] text-accent hover:underline">
-            {startedOn.ticket === 0 ? `Delivery started · ${startedOn.agent_name} hands out the tickets` : `Delivery started · ${delivery.local ? `“${startedOn.title ?? ""}”` : `#${startedOn.ticket}`} with ${startedOn.agent_name}`}
+            {startedOn.design?.length ? `Delivery started · ${designWaiting(startedOn.design, true)}` : startedOn.ticket === 0 ? `Delivery started · ${startedOn.agent_name} hands out the tickets` : `Delivery started · ${delivery.local ? `“${startedOn.title ?? ""}”` : `#${startedOn.ticket}`} with ${startedOn.agent_name}`}
           </Link>
         )}
         {delivery?.local && stage?.state === "ready" && !merged && (

@@ -74,10 +74,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     /// The demo's answers come from `demoReply` instead of one fixed line.
     private let scripted: Bool
 
-    /// `grillEnded`, `setupSent` and `moreSpecs` are `-fixture-grill-ended`, `-fixture-setup-sent` and `-fixture-more-specs` for unit tests.
+    /// `grillEnded`, `setupSent`, `moreSpecs`, `queued` and `held` are `-fixture-grill-ended`, `-fixture-setup-sent`, `-fixture-more-specs`,
+    /// `-fixture-queued` and `-fixture-held` for unit tests.
     /// `designer` (`-fixture-designer`) adds Iris, the Loft group's Designer, for `/grill-ui`.
     public init(mode: Mode = .normal, grill: Bool = false, replies: Bool = false, scripted: Bool = false, grillEnded: Bool = false, setupSent: Bool = false,
-         moreSpecs: Bool = false, designer: Bool = false) {
+         moreSpecs: Bool = false, designer: Bool = false, queued: Bool = false, held: Bool = false) {
         self.mode = mode
         self.replies = replies || scripted
         self.scripted = scripted
@@ -169,6 +170,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         taskList[0].github = .init(repo: "octo/loft", number: 42, url: "https://github.com/octo/loft/issues/42", state: "open", subTotal: 4, subDone: 1)
         taskList[1].labels = ["ready-for-agent"]
         taskList[1].github = .init(repo: "octo/loft", number: 43, url: "https://github.com/octo/loft/issues/43", state: "closed")
+        // `-fixture-design-wait`: t2 is an open standalone ticket whose Delivery hasn't started and waits for the design (#1126).
+        if args.contains("-fixture-design-wait") {
+            taskList[1].github?.state = "open"
+            taskList[1].parentId = nil
+        }
         // `-fixture-specs`: a spec in each stage of the Specs view (t1 is the one in Delivery), one only in Loft, one dropped.
         if ProcessInfo.processInfo.arguments.contains("-fixture-specs") {
             func spec(_ id: String, _ title: String, _ status: String, _ number: Int?, project: String = "loft", minutes: Double) -> HBTask {
@@ -269,7 +275,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             ],
         ]
         // `-fixture-queued`: two messages typed while the Orchestrator's run goes on, one still queued, one cancelled (#668).
-        if args.contains("-fixture-queued") {
+        if queued || args.contains("-fixture-queued") {
             msgs["orch", default: []] += [
                 m(14, "orch", "user", "text", "Skip the iPad layout for now.", 3, meta: ["cancelled": true]),
                 m(15, "orch", "user", "text", "Also add a dark mode toggle to the settings screen.", 1),
@@ -282,6 +288,8 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                                                meta: ["from_agent": ["id": "be", "name": "Backend Agent"]]))
             agentList[0].queuedMessages = (agentList[0].queuedMessages ?? []) + [16]
         }
+        // `-fixture-held`: the queue waits for Loft's restart into a built update (#1135).
+        if held || args.contains("-fixture-held") { agentList[0].heldMessages = agentList[0].queuedMessages }
         perms = [
             PermissionRequest(id: "p1", agentId: "ios", source: "prompt", toolName: "Bash", input: ["command": "xcodebuild test -scheme Loft"],
                               reason: nil, rule: "Bash(xcodebuild *)", status: "pending", createdAt: ago(4)),
@@ -1436,13 +1444,19 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     public func issueDelivery(taskId: String) async throws -> IssueDelivery? {
         try check()
         return locked {
-            guard let g = taskList.first(where: { $0.id == taskId })?.github,
-                  let d = deliveryList.first(where: { !$0.local && $0.repo == g.repo && $0.spec == g.number }) else { return nil }
+            guard let t = taskList.first(where: { $0.id == taskId }), let g = t.github else { return nil }
+            let designWait = ProcessInfo.processInfo.arguments.contains("-fixture-design-wait")
+            guard let d = deliveryList.first(where: { !$0.local && $0.repo == g.repo && $0.spec == g.number }) else {
+                guard designWait, t.isStandaloneTicket else { return nil }
+                return IssueDelivery(state: "planned", started: false, agentId: nil, agentName: nil, pr: nil, designWait: .init(tickets: ["#\(g.number)"]))
+            }
             return IssueDelivery(state: d.state, stateLine: d.stateLine, canPause: d.state == "running", started: d.state != "planned", agentId: nil,
                                  agentName: d.agentName, pr: d.pr, checksUrl: d.checksUrl, ciSince: d.ciSince, spec: true, current: d.current.map { .init(number: $0.number, title: $0.title) },
                                  tickets: d.tickets.map { .init(number: $0.number, title: $0.title, state: $0.state, skipped: "", agentName: $0.agentName, waitingOn: $0.waitingOn,
                                                                 waitingForCi: $0.waitingForCi, ciSince: $0.ciSince) },
-                                 waitingForLead: d.waitingForLead, waitingOnYou: d.waitingOnYou, waitsOn: d.waitsOn)
+                                 // `-fixture-design-wait`: #44 iOS screen waits for Iris's design (#1126), not for the Lead.
+                                 waitingForLead: designWait ? nil : d.waitingForLead, waitingOnYou: d.waitingOnYou, waitsOn: d.waitsOn,
+                                 designWait: designWait ? .init(tickets: ["#44"], designer: .init(agentId: "designer", agentName: "Iris")) : nil)
         }
     }
     /// Start delivery on an open spec without a started Delivery (none, or a planned one): it starts on the Backend Agent
