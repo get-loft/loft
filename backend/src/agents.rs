@@ -1332,7 +1332,7 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
 /// The status of an idle agent whose new work waits for Loft's restart.
 const HELD_STATUS: &str = "Waiting for Loft to restart into its update";
 
-/// The triggers a held run can come back with from `held-runs.json`; anything else runs as the user's.
+/// The triggers a held run can come back with from `held-runs.json`; one with any other is dropped.
 const TRIGGERS: &[&str] = &["user", "agent", "avatar", "compact", "delivery", "grill", "loop", "manual", "schedule", "scheduled", "setup"];
 
 /// Work `start_with` held while a built update waited for the runs to end (#1131): its arguments, to start it with
@@ -1352,7 +1352,10 @@ pub struct HeldRun {
 }
 
 fn start_held(state: &AppState, h: HeldRun) {
-    let trigger = TRIGGERS.iter().find(|t| **t == h.trigger).copied().unwrap_or("user");
+    let Some(trigger) = TRIGGERS.iter().find(|t| **t == h.trigger).copied() else {
+        tracing::warn!("agent {}: dropped a held run with an unknown trigger {:?}", h.agent_id, h.trigger);
+        return;
+    };
     start_with(state, &h.agent_id, Some(h.prompt), trigger, h.for_user, h.fresh, h.delivery, h.msg, h.throwaway);
 }
 
@@ -1382,11 +1385,18 @@ pub fn save_held(state: &AppState) -> std::sync::MutexGuard<'_, crate::state::Ru
     let rt = state.rt.lock().unwrap_or_else(|e| e.into_inner());
     let kept: Vec<&HeldRun> = rt.held.iter().filter(|h| h.delivery.is_none()).collect();
     if !kept.is_empty()
-        && let Err(e) = std::fs::write(held_path(state), serde_json::to_vec(&kept).unwrap_or_default())
+        && let Err(e) = write_held(&held_path(state), &serde_json::to_vec(&kept).unwrap_or_default())
     {
         tracing::warn!("saving the held runs: {e}");
     }
     rt
+}
+
+/// Writes the held runs' file owner-only (0600 on Unix), like settings.json: it holds the user's messages. A file left
+/// over is removed first, since the mode only applies to a new one.
+fn write_held(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(path);
+    std::io::Write::write_all(&mut crate::owner_only::options().write(true).create_new(true).open(path)?, bytes)
 }
 
 /// The restart failed: this process starts its held runs itself.
@@ -6088,6 +6098,37 @@ esac
         drop(save_held(&st));
         unsave_held(&st);
         assert!(!held_path(&st).exists());
+    }
+
+    /// The held runs' file holds the user's messages: only its owner can read it, also over a file left behind.
+    #[cfg(unix)]
+    #[test]
+    fn the_held_runs_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        std::fs::write(held_path(&st), "[]").unwrap();
+        std::fs::set_permissions(held_path(&st), std::fs::Permissions::from_mode(0o644)).unwrap();
+        hold_runs(&st, true);
+        enqueue_chat(&st, &a.id, "hello".into(), json!({})).unwrap();
+        drop(save_held(&st));
+        assert_eq!(std::fs::metadata(held_path(&st)).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(std::fs::read_to_string(held_path(&st)).unwrap().contains("hello"));
+    }
+
+    /// A held run whose trigger Loft doesn't know (a file edited, or written by another build) is dropped, not run as
+    /// the user's; the others in the file still start.
+    #[test]
+    fn a_held_run_with_an_unknown_trigger_is_dropped() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        let run = |trigger: &str| json!({ "agent_id": a.id, "prompt": trigger, "trigger": trigger, "for_user": true, "fresh": false, "msg": null, "throwaway": false });
+        std::fs::write(held_path(&st), json!([run("sudo"), run("user")]).to_string()).unwrap();
+        // Still holding, so what starts is held again, where the test can see it.
+        hold_runs(&st, true);
+        start_held_after_restart(&st);
+        let held = st.rt.lock().unwrap().held.clone();
+        assert_eq!(held.iter().map(|h| h.trigger.as_str()).collect::<Vec<_>>(), vec!["user"]);
     }
 
     /// The hold ends without a restart (exec failed, auto-update turned off): the held work runs in order.
