@@ -207,7 +207,16 @@ async fn dream_inner(state: &AppState, agent_id: &str) -> Result<Outcome> {
     out.staled = db.mark_stale(&a.id, &team, &before)?;
     let ms = looked_after(&db, &a, &team);
     if ms.len() >= MIN_MEMORIES {
-        let ended = pr_candidates(&in_dream(&ms), &state.db.list_pull_requests(None)?);
+        // Each memory owner's main project's repo, where a PR named without a repo is looked up.
+        let mut home = HashMap::new();
+        for id in in_dream(&ms).iter().map(|m| &m.agent_id).collect::<HashSet<_>>() {
+            if let Some(o) = agents.iter().find(|x| &x.id == id) {
+                if let Ok(slug) = crate::repos::github_repo(state, &o.project).await {
+                    home.insert(id.clone(), slug.to_lowercase());
+                }
+            }
+        }
+        let ended = pr_candidates(&in_dream(&ms), &state.db.list_pull_requests(None)?, &home);
         let prompt = dream_prompt(&db, &a, &ms, &ended);
         let (text, cost) = ask_model(state, &prompt).await?;
         let _ = state.db.add_unsaved_run_end(&a.id, &json!({ "cost_usd": cost, "dream": true }));
@@ -259,7 +268,7 @@ fn duplicate_pairs(db: &Db, ms: &[Memory]) -> Vec<(i64, i64)> {
 // ---- pull request status ------------------------------------------------------
 
 /// The pull requests `text` names, as (lowercase `owner/repo`, number, surely a PR). `PR #N`, `PR owner/repo#N` and
-/// a GitHub pull link are surely PRs; a plain `owner/repo#N` may be an issue. A bare `#N` names nothing.
+/// a GitHub pull link are surely PRs; a plain `owner/repo#N` or a bare `#N` may be an issue.
 fn pr_refs(text: &str) -> Vec<(Option<String>, i64, bool)> {
     let mut out = vec![];
     for (i, _) in text.match_indices('#') {
@@ -276,9 +285,7 @@ fn pr_refs(text: &str) -> Vec<(Option<String>, i64, bool)> {
         };
         let w = before[..start].trim_end();
         let pr = w.len() >= 2 && w.get(w.len() - 2..).is_some_and(|t| t.eq_ignore_ascii_case("pr")) && !w[..w.len() - 2].ends_with(|c: char| c.is_alphanumeric());
-        if slug.is_some() || pr {
-            out.push((slug, digits.parse().unwrap_or(0), pr));
-        }
+        out.push((slug, digits.parse().unwrap_or(0), pr));
     }
     for (i, m) in text.match_indices("github.com/") {
         let mut parts = text[i + m.len()..].splitn(4, '/');
@@ -295,9 +302,10 @@ fn pr_refs(text: &str) -> Vec<(Option<String>, i64, bool)> {
 /// The memories of `ms` a dream may end because their pull requests ended, with how they ended ("merged" when all
 /// merged, else "closed"): an `episode` or `project` the user neither wrote nor pinned, naming at least one PR, every
 /// one tracked by Loft (`prs`) and merged or closed. Whether one only records status is the dream's call. A PR it
-/// surely names that Loft doesn't track, or tracks in two repos, keeps it out; a bare `PR #N` is looked up in the repos
-/// the memory names, when it names any.
-fn pr_candidates(ms: &[&Memory], prs: &[PullRequest]) -> HashMap<i64, &'static str> {
+/// surely names that Loft doesn't track, or tracks in two repos, keeps it out. A PR named without a repo (`PR #N`, or a
+/// bare `#N`, which counts only when tracked) is looked up in the repos the memory names or, when it names none, in
+/// its owner's main project's repo (`home`, by agent id); with neither, a `PR #N` keeps it out.
+fn pr_candidates(ms: &[&Memory], prs: &[PullRequest], home: &HashMap<String, String>) -> HashMap<i64, &'static str> {
     let mut out = HashMap::new();
     'memories: for m in ms {
         if !matches!(m.kind.as_str(), "episode" | "project") || m.pinned || m.source == "user" || m.valid_to.is_some() {
@@ -309,7 +317,8 @@ fn pr_candidates(ms: &[&Memory], prs: &[PullRequest]) -> HashMap<i64, &'static s
         for (slug, n, surely) in refs {
             let in_repo = |p: &PullRequest| match &slug {
                 Some(s) => p.slug.eq_ignore_ascii_case(s),
-                None => named.is_empty() || named.contains(&p.slug.to_lowercase()),
+                None if named.is_empty() => home.get(&m.agent_id).is_some_and(|h| p.slug.eq_ignore_ascii_case(h)),
+                None => named.contains(&p.slug.to_lowercase()),
             };
             let mut hits: Vec<&PullRequest> = prs.iter().filter(|p| p.number == n && in_repo(p)).collect();
             if hits.iter().any(|p| !p.slug.eq_ignore_ascii_case(&hits[0].slug)) {
@@ -1056,12 +1065,18 @@ mod tests {
     fn a_pr_named_by_tag_link_or_pr_number() {
         let refs = pr_refs("octo/loft#998 → PR #1000 ready (PR octo/api#7), see https://github.com/Octo/Loft/pull/1001#issuecomment-1. Also #12, a/b/c#4, abc#5, #6x");
         let some = |s: &str| Some(s.to_string());
-        assert_eq!(refs, vec![(some("octo/loft"), 998, false), (None, 1000, true), (some("octo/api"), 7, true), (some("octo/loft"), 1001, true)]);
+        assert_eq!(refs, vec![(some("octo/loft"), 998, false), (None, 1000, true), (some("octo/api"), 7, true), (None, 12, false), (some("octo/loft"), 1001, true)]);
     }
 
+    // Agent "a" works in octo/loft.
     fn candidates(db: &Db, prs: &[PullRequest]) -> HashMap<i64, &'static str> {
+        candidates_at(db, prs, Some("octo/loft"))
+    }
+
+    fn candidates_at(db: &Db, prs: &[PullRequest], home: Option<&str>) -> HashMap<i64, &'static str> {
         let ms = db.list_memories("a").unwrap();
-        pr_candidates(&ms.iter().collect::<Vec<_>>(), prs)
+        let home: HashMap<String, String> = home.map(|h| ("a".to_string(), h.to_string())).into_iter().collect();
+        pr_candidates(&ms.iter().collect::<Vec<_>>(), prs, &home)
     }
 
     #[test]
@@ -1072,6 +1087,8 @@ mod tests {
         let closed = add(&db, "octo/loft#11 review: fail at c9b792c0", "One bug in the parser.", "project", "run");
         let both = add(&db, "PR octo/loft#10 and octo/loft#11 passed", "", "episode", "run");
         let in_its_repo = add(&db, "octo/api#1 → PR #3 passed", "", "episode", "run");
+        let at_home = add(&db, "Reported: PR #10 passed at 781a0907", "", "episode", "run");
+        add(&db, "PR #10 merged; #12 still open, waits for QA", "", "episode", "run");
         add(&db, "octo/loft#12 QA pass at 70aabc57", "", "episode", "run");
         add(&db, "PR #10 merged, octo/loft#12 waits", "", "project", "run");
         add(&db, "PR #10 passed, PR #99 still waits", "", "episode", "run");
@@ -1086,8 +1103,13 @@ mod tests {
         let pinned = add(&db, "PR #10 passed", "", "episode", "run");
         db.edit_memory("a", "", pinned.id, &MemoryEdit { pinned: Some(true), ..Default::default() }, "").unwrap().unwrap();
         let c = candidates(&db, &prs);
-        let want: HashMap<i64, &str> = [(merged.id, "merged"), (closed.id, "closed"), (both.id, "closed"), (in_its_repo.id, "merged")].into();
-        assert_eq!(c, want, "open, untracked, ambiguous, another repo's #619, kept types, pinned and user-written stay out");
+        let want: HashMap<i64, &str> = [(merged.id, "merged"), (closed.id, "closed"), (both.id, "closed"), (in_its_repo.id, "merged"), (at_home.id, "merged")].into();
+        assert_eq!(c, want, "open (also a bare #12), untracked, #3 not at home, another repo's #619, kept types, pinned and user-written stay out");
+        // A PR named without a repo is looked up only in the owner's main project's repo.
+        let elsewhere = candidates_at(&db, &prs, Some("octo/web"));
+        assert!(!elsewhere.contains_key(&at_home.id));
+        assert!(!candidates_at(&db, &prs, None).contains_key(&at_home.id));
+        assert!(elsewhere.contains_key(&merged.id), "a named repo needs no home");
     }
 
     #[test]
