@@ -107,6 +107,29 @@ pub fn all() -> Vec<Component> {
             text: checklist_text,
         },
         Component {
+            name: "code",
+            title: "Code",
+            purpose: "Code to read or reuse, highlighted, with its language, its file name and a Copy button.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string", "maxLength": 200000, "description": "The code, as is." },
+                    "language": { "type": "string", "maxLength": 40, "description": "Its language, as people write it: TypeScript, rust, bash. It labels the block and picks the highlighting." },
+                    "file": { "type": "string", "maxLength": 300, "description": "The file it comes from, like src/lib/retry.ts." }
+                },
+                "required": ["code", "language"],
+                "additionalProperties": false
+            }),
+            example: json!({
+                "file": "src/lib/retry.ts",
+                "language": "TypeScript",
+                "code": "// Retry a request with a growing delay.\nexport async function retry<T>(run: () => Promise<T>, tries = 3) {\n  for (let i = 0; i < tries; i++) {\n    try {\n      return await run();\n    } catch (err) {\n      if (i === tries - 1) throw err;\n      await sleep(250 * 2 ** i);\n    }\n  }\n  throw new Error(\"unreachable\");\n}"
+            }),
+            agents: true,
+            check: fine,
+            text: code_text,
+        },
+        Component {
             name: "html",
             title: "HTML",
             purpose: "The agent's own HTML, styles and scripts, in a sealed frame that can't reach Loft.",
@@ -233,6 +256,15 @@ fn table_text(d: &Value) -> String {
     table.extend(rows.iter().map(|r| format!("| {} |", r.as_array().into_iter().flatten().map(cell).collect::<Vec<_>>().join(" | "))));
     out.push(table.join("\n"));
     out.join("\n\n")
+}
+
+/// The code itself, as a fenced Markdown block in its language: a fence longer than any run of backticks in it.
+fn code_text(d: &Value) -> String {
+    let code = d["code"].as_str().unwrap_or_default().trim_end_matches('\n');
+    let longest = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    let lang = d["language"].as_str().unwrap_or_default().split_whitespace().next().unwrap_or_default();
+    format!("{fence}{lang}\n{code}\n{fence}")
 }
 
 /// Checks `v` against the subset of JSON Schema the registry uses: type, properties, required,
@@ -410,9 +442,23 @@ mod tests {
     }
 
     #[test]
+    fn code_is_placed_with_the_code_itself_as_its_text_version() {
+        let p = place("code", &json!({ "code": "pnpm db:migrate\n", "language": "bash", "file": "run.sh" })).unwrap();
+        assert_eq!(p.text, "```bash\npnpm db:migrate\n```");
+        // The fence takes the language as the agent wrote it, its first word.
+        assert_eq!(place("code", &json!({ "code": "let x = 1;", "language": "TypeScript" })).unwrap().text, "```TypeScript\nlet x = 1;\n```");
+        // A fence in the code doesn't close the block early.
+        assert_eq!(place("code", &json!({ "code": "```ts\nx\n```", "language": "markdown" })).unwrap().text, "````markdown\n```ts\nx\n```\n````");
+        let err = |d: Value| place("code", &d).unwrap_err();
+        assert_eq!(err(json!({ "code": "x" })), "Bad data for \"code\": data.language is missing.");
+        assert_eq!(err(json!({ "code": 3, "language": "ts" })), "Bad data for \"code\": data.code must be a string.");
+        assert_eq!(err(json!({ "code": "x", "language": "ts", "lines": true })), "Bad data for \"code\": data.lines isn't a field of this Component.");
+    }
+
+    #[test]
     fn unknown_loft_only_and_bad_data_are_refused_with_what_to_fix() {
         let err = |n: &str, d: Value| place(n, &d).unwrap_err();
-        assert_eq!(err("chart", json!({})), "There is no Component named \"chart\". You can show: table, checklist, html.");
+        assert_eq!(err("chart", json!({})), "There is no Component named \"chart\". You can show: table, checklist, code, html.");
         assert_eq!(err("permission", json!({})), "\"permission\" is placed by Loft only: agents can't show it.");
         assert_eq!(err("table", json!({ "rows": [] })), "Bad data for \"table\": data.columns is missing.");
         assert_eq!(err("table", json!({ "columns": [], "rows": [] })), "Bad data for \"table\": data.columns needs at least 1 item.");
@@ -435,7 +481,7 @@ mod tests {
         let d = t["description"].as_str().unwrap();
         assert!(d.contains("- `table`: Rows and columns of facts") && d.contains("\"columns\""), "{d}");
         assert!(!d.contains("permission"), "{d}");
-        assert_eq!(t["inputSchema"]["properties"]["component"]["enum"], json!(["table", "checklist", "html"]));
+        assert_eq!(t["inputSchema"]["properties"]["component"]["enum"], json!(["table", "checklist", "code", "html"]));
     }
 
     #[tokio::test]

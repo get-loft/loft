@@ -592,7 +592,8 @@ mod tests {
         let a = crate::tasks::tests::agent(&st, "Worker");
         let show = |c: &str, d: Value| call_tool(&st, &a.id, "show", json!({ "component": c, "data": d }));
         assert_eq!(said(&show("table", json!({ "columns": ["A"], "rows": [["x"]] })).await), ("Placed the table in your reply.", false));
-        assert_eq!(said(&show("chart", json!({})).await), ("There is no Component named \"chart\". You can show: table, checklist, html.", true));
+        assert_eq!(said(&show("code", json!({ "code": "pnpm db:migrate", "language": "bash" })).await), ("Placed the code in your reply.", false));
+        assert_eq!(said(&show("chart", json!({})).await), ("There is no Component named \"chart\". You can show: table, checklist, code, html.", true));
         assert_eq!(said(&show("question", json!({})).await), ("\"question\" is placed by Loft only: agents can't show it.", true));
         assert_eq!(said(&show("table", json!({ "columns": "A", "rows": [] })).await), ("Bad data for \"table\": data.columns must be an array.", true));
         assert_eq!(said(&show("checklist", json!({ "items": [{ "text": "Tests pass", "done": true }] })).await), ("Placed the checklist in your reply.", false));
