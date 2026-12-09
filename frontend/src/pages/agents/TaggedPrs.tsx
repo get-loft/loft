@@ -81,18 +81,23 @@ function Row({ row: { pr, after }, position, label }: { row: MergeRow; position:
 
   return (
     <div className="px-4 py-2.5">
-      <button
-        className="flex w-full min-w-0 items-center gap-2 text-left"
-        onClick={() => setOpen((o) => !o)}
-        aria-expanded={open}
-        aria-label={`${open ? "Hide" : "Show"} pull request ${label}${position ? `, ${ordinal(position)} to merge` : ""}`}
-      >
-        <span className="w-3.5 shrink-0 text-right font-mono text-[11px] tabular-nums text-fg-2">{position}</span>
-        <ChevronRight className={cx("size-3.5 shrink-0 text-fg-3 transition", open && "rotate-90")} />
-        <span className="shrink-0"><StateBadge pr={pr} /></span>
-        <span className={cx("shrink-0 font-mono text-[11px]", live ? "text-fg-3" : "text-fg-2")}>{label}</span>
-        <span className={cx("min-w-0 truncate text-[13px]", !live && "text-fg-2")}>{pr.title || `Pull request #${pr.number}`}</span>
-      </button>
+      <div className="flex min-w-0 items-center gap-2">
+        <button
+          className="flex shrink-0 items-center gap-2 text-left"
+          onClick={() => setOpen((o) => !o)}
+          aria-expanded={open}
+          aria-label={`${open ? "Hide" : "Show"} pull request ${label}${position ? `, ${ordinal(position)} to merge` : ""}`}
+        >
+          <span className="w-3.5 shrink-0 text-right font-mono text-[11px] tabular-nums text-fg-2">{position}</span>
+          <ChevronRight className={cx("size-3.5 shrink-0 text-fg-3 transition", open && "rotate-90")} />
+          <span className="shrink-0"><StateBadge pr={pr} /></span>
+        </button>
+        {/* #1159: `#number title` is the link to the pull request. */}
+        <a href={pr.url} target="_blank" rel="noopener noreferrer" className="group flex min-w-0 items-center gap-2 hover:underline">
+          <span className={cx("shrink-0 font-mono text-[11px]", live ? "text-fg-3" : "text-fg-2")}>{label}</span>{" "}
+          <span className={cx("min-w-0 truncate text-[13px]", !live && "text-fg-2")}>{pr.title || `Pull request #${pr.number}`}</span>
+        </a>
+      </div>
       {live && (
         <div className="mt-1.5 flex flex-wrap items-center gap-2.5 pl-11">
           {after && m.icon !== "stacked" && <span className="text-[12.5px] text-fg-2">After #{after}</span>}
@@ -136,9 +141,7 @@ function Row({ row: { pr, after }, position, label }: { row: MergeRow; position:
             </div>
           )}
           {pr.state === "closed" && pr.closed_at && <div className="font-mono text-[11px] text-fg-2">Closed {relTime(pr.closed_at)}</div>}
-          <MetaLine pr={pr} wrap>
-            <a href={pr.url} target="_blank" rel="noopener noreferrer" className="text-accent hover:underline">Open on GitHub ↗</a>
-          </MetaLine>
+          <MetaLine pr={pr} wrap />
           {detail && <div className="text-[11.5px] text-fg-3">{detail}</div>}
           {live && pr.changes_workflows && <WorkflowsCallout />}
           {pr.error && <Callout tone="bad" icon={<AlertTriangle />}>{pr.error}</Callout>}

@@ -250,7 +250,7 @@ struct IssuePage: View {
                         .foregroundStyle(.secondary)
                     }
                     if let g = t.github, let url = PushDestination.link(g.url, loftHost: store.api?.baseURL.host()) {
-                        Link("Open on GitHub", destination: url).foregroundStyle(Theme.accent).accessibilityIdentifier("issueGitHubLink")
+                        Link(OpenLabel.issue, destination: url).foregroundStyle(Theme.accent).accessibilityIdentifier("issueGitHubLink")
                     }
                     if !t.description.isEmpty {
                         Text(t.description).textSelection(.enabled).font(.callout)

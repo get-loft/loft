@@ -38,10 +38,11 @@ struct IssueCard: View {
                     HStack(spacing: 6) {
                         Label(task.state.label, systemImage: task.state.symbol).foregroundStyle(task.state.color)
                         Text(isSpec ? "Spec" : "Ticket").foregroundStyle(.secondary)
-                        if let n = task.github?.shortName { Text(n).foregroundStyle(.secondary) }
+                        if let r = task.github?.repo { Text(r).foregroundStyle(.secondary) }
                     }
                     .font(.caption.weight(.semibold))
-                    Text(task.title.isEmpty ? "Untitled" : task.title)
+                    // #1159: `#number title`, as on the web's issue and pull request cards.
+                    Text([task.github.map { "#\($0.number)" }, task.title.isEmpty ? "Untitled" : task.title].compactMap { $0 }.joined(separator: " "))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.leading)

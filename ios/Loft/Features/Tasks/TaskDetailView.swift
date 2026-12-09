@@ -89,7 +89,7 @@ struct TaskDetailView: View {
                             LabeledContent("On GitHub") { IssueOriginMark(link: g) }
                         }
                         .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("Open \(g.shortName) on GitHub")
+                        .accessibilityLabel("\(OpenLabel.issue) \(g.shortName)")
                         .accessibilityAddTraits(.isLink)
                         .accessibilityIdentifier("issueGitHubLink")
                     }
