@@ -6,16 +6,16 @@
 //! and keeps the result. One that changed `.github/workflows/` or `.github/actions/`, or more files than GitHub lists,
 //! goes to Needs you with its commit and the Actions run, until the user dismisses it. A push that updates no
 //! remote-tracking ref (`git push <url>`, a branch a single-branch clone doesn't track) isn't seen: the claim is the
-//! agents' honest pushes, since an agent owns the files read (#1071). Nor is a force-push of unrelated history to the
-//! default branch: GitHub has no compare between the two (404), and against the branch itself it changes nothing, so
-//! it's kept as changing nothing.
+//! agents' honest pushes, since an agent owns the files read (#1071). A force-push of unrelated history to the default
+//! branch has no compare on GitHub (404): the two commits' `.github` trees are compared instead (#1097). A dismissed
+//! `many-<branch>` item hides that branch's later pushes of more files than GitHub lists for up to 30 days.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::state::AppState;
 
@@ -64,7 +64,8 @@ pub(crate) struct Checked {
     pub base: String,
     /// The workflow and action files it changes.
     pub files: Vec<String>,
-    /// It changes more files than GitHub lists ([`COMPARE_MAX_FILES`]), so a workflow may have changed unseen: flagged.
+    /// It changes more files than GitHub lists ([`COMPARE_MAX_FILES`]), or a tree read in its place was cut short, so
+    /// a workflow may have changed unseen: flagged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub many: bool,
     /// The Actions run of the pushed commit that ran a changed workflow (else its first run), once GitHub lists one.
@@ -156,7 +157,8 @@ fn all_pushes(root: &Path, since: DateTime<Utc>) -> Vec<Push> {
 }
 
 /// Checks the agents' new pushes, and looks for the Actions run of flagged ones that have none yet. One GitHub
-/// compare per new push, at most [`COMPARES_PER_POLL`] per poll, the ones never tried first (newest first), so pushes
+/// compare per new push (and four tree reads more when it has none, see [`ci_changes`]: five GETs at most), at most
+/// [`COMPARES_PER_POLL`] pushes per poll, the ones never tried first (newest first), so pushes
 /// that keep failing can't hold up the others; nothing is read again for a push already checked.
 pub async fn check(state: &AppState) {
     if crate::github::token(state).is_none() {
@@ -202,14 +204,22 @@ pub async fn check(state: &AppState) {
         }
         // A push to the default branch is compared with the commit it replaced: against the branch it changes nothing.
         let from = if p.branch == p.base && p.old != "0".repeat(40) { p.old.clone() } else { p.base.clone() };
-        let files = match crate::github::get(state, &format!("/repos/{}/compare/{from}...{}", p.repo, p.sha)).await {
-            Ok(v) => v["files"].as_array().cloned().unwrap_or_default(),
+        let (files, cut) = match crate::github::get(state, &format!("/repos/{}/compare/{from}...{}", p.repo, p.sha)).await.map_err(|e| e.to_string()) {
+            Ok(v) => (v["files"].as_array().cloned().unwrap_or_default(), false),
+            // Unrelated history force-pushed over the default branch has no compare: its workflow folders are compared.
+            Err(e) if from == p.old && e.contains("GitHub 404:") => match ci_changes(state, &p.repo, &p.old, &p.sha).await {
+                Ok(files) => files,
+                Err(e) => {
+                    failed(state, &p, &e);
+                    continue;
+                }
+            },
             Err(e) => {
-                failed(state, &p, &e.to_string());
+                failed(state, &p, &e);
                 continue;
             }
         };
-        let many = files.len() >= COMPARE_MAX_FILES;
+        let many = cut || files.len() >= COMPARE_MAX_FILES;
         let key = crate::prs::workflows_key(&files).or_else(|| many.then(|| format!("many-{}", p.branch))).unwrap_or_default();
         let ci = |n: &str| n.starts_with(".github/workflows/") || n.starts_with(".github/actions/");
         let files = files.iter().flat_map(|f| [&f["filename"], &f["previous_filename"]]).filter_map(Value::as_str).filter(|n| ci(n)).map(String::from).collect();
@@ -227,6 +237,38 @@ pub async fn check(state: &AppState) {
             }
         }
     }
+}
+
+/// The files under `.github/workflows/` and `.github/actions/` that differ between commits `old` and `new`, as a
+/// compare lists them (filename, status, sha), read from the two commits' `.github` trees: four GETs at most. True
+/// with them when GitHub cut a listing short (100,000 entries or 7 MB), so a workflow may be missing from it.
+async fn ci_changes(state: &AppState, repo: &str, old: &str, new: &str) -> Result<(Vec<Value>, bool), String> {
+    let ((a, a_cut), (b, b_cut)) = (ci_blobs(state, repo, old).await?, ci_blobs(state, repo, new).await?);
+    let mut out = vec![];
+    for (path, sha) in &b {
+        match a.get(path) {
+            Some(was) if was == sha => {}
+            was => out.push(json!({ "filename": path, "status": if was.is_some() { "modified" } else { "added" }, "sha": sha })),
+        }
+    }
+    out.extend(a.iter().filter(|(path, _)| !b.contains_key(*path)).map(|(path, sha)| json!({ "filename": path, "status": "removed", "sha": sha })));
+    Ok((out, a_cut || b_cut))
+}
+
+/// The files under `.github/workflows/` and `.github/actions/` at `commit`, by path, with their blob shas, and
+/// whether either listing read for them was cut short.
+async fn ci_blobs(state: &AppState, repo: &str, commit: &str) -> Result<(std::collections::BTreeMap<String, String>, bool), String> {
+    let get = |path: String| async move { crate::github::get(state, &path).await.map_err(|e| e.to_string()) };
+    let root = get(format!("/repos/{repo}/git/trees/{commit}")).await?;
+    let root_cut = root["truncated"] == true;
+    let Some(dot) = root["tree"].as_array().into_iter().flatten().find(|e| e["path"] == ".github" && e["type"] == "tree").and_then(|e| e["sha"].as_str()) else {
+        return Ok((Default::default(), root_cut));
+    };
+    let tree = get(format!("/repos/{repo}/git/trees/{dot}?recursive=1")).await?;
+    let cut = root_cut || tree["truncated"] == true;
+    let blobs = tree["tree"].as_array().into_iter().flatten().filter(|e| e["type"] == "blob");
+    let ci = blobs.filter_map(|e| Some((format!(".github/{}", e["path"].as_str()?), e["sha"].as_str()?.to_string())));
+    Ok((ci.filter(|(p, _)| p.starts_with(".github/workflows/") || p.starts_with(".github/actions/")).collect(), cut))
 }
 
 /// A push whose compare failed: one that won't go away (a commit or repo that's gone: 404, 422) is kept as changing
@@ -624,6 +666,70 @@ pub(crate) mod tests {
         let id = String::from_utf8(bytes).unwrap();
         let _ = crate::needs_you::dismiss_item(axum::extract::State(st.clone()), axum::extract::Path(id)).await.unwrap();
         assert!(crate::needs_you::snapshot(&st).unwrap()["items"].as_array().unwrap().iter().all(|i| i["type"] != "push_workflows"));
+    }
+
+    /// A force-push of `new` over `old` on the default branch, which GitHub can't compare (the compare 404s): the two
+    /// commits' `.github` trees, with `ci.yml` at blob `old_ci` and `new_ci`.
+    fn unrelated_trees(fake: &crate::github::tests::Fake, old: &str, new: &str, old_ci: &str, new_ci: &str) {
+        for (commit, dot, ci, owners) in [(old, "g1", old_ci, "c1"), (new, "g2", new_ci, "c2")] {
+            fake.route("GET", &format!("/repos/octo/web/git/trees/{commit}"), 200, json!({ "tree": [{ "path": "src", "type": "tree", "sha": "s1" }, { "path": ".github", "type": "tree", "sha": dot }] }));
+            fake.route("GET", &format!("/repos/octo/web/git/trees/{dot}?recursive=1"), 200, json!({ "tree": [
+                { "path": "workflows", "type": "tree", "sha": format!("t-{ci}") },
+                { "path": "workflows/ci.yml", "type": "blob", "sha": ci },
+                { "path": "CODEOWNERS", "type": "blob", "sha": owners },
+            ] }));
+        }
+        fake.route("GET", &format!("/repos/octo/web/actions/runs?head_sha={new}&per_page=30"), 200, json!({ "workflow_runs": [] }));
+    }
+
+    /// #1097: a force-push of unrelated history to the default branch that changes a workflow is flagged, by its
+    /// `.github` trees.
+    #[tokio::test]
+    async fn a_force_push_of_unrelated_history_to_the_default_branch_is_flagged_by_its_trees() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let (old, new) = (sha('a'), sha('b'));
+        clone_with(&st, "web", "octo/web", &[("develop", &pushed(&old, &new, 5))]);
+        unrelated_trees(&fake, &old, &new, "w1", "w2");
+        check(&st).await;
+        assert_eq!(fake.seen(&format!("/repos/octo/web/compare/{old}...{new}")).len(), 1, "compared first");
+        let f = flagged(&st);
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].checked.files.clone(), f[0].checked.base.as_str()), (vec![".github/workflows/ci.yml".to_string()], old.as_str()));
+    }
+
+    /// #1097: one that changes no workflow (only CODEOWNERS in `.github`) isn't flagged, and isn't read again.
+    #[tokio::test]
+    async fn a_force_push_of_unrelated_history_that_changes_no_workflow_isnt_flagged() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let (old, new) = (sha('a'), sha('b'));
+        clone_with(&st, "web", "octo/web", &[("develop", &pushed(&old, &new, 5))]);
+        unrelated_trees(&fake, &old, &new, "w1", "w1");
+        check(&st).await;
+        check(&st).await;
+        assert!(flagged(&st).is_empty());
+        assert!(st.db.has_workflow_push("octo/web", &new).unwrap());
+        assert_eq!(fake.seen("/repos/octo/web/git/trees/g2?recursive=1").len(), 1, "its trees were read, once");
+    }
+
+    /// #1097 (Security L1 on #1102): a `.github` listing GitHub cut short may hide a workflow, so the push is
+    /// flagged like one with more files than a compare lists, though the part read changes none.
+    #[tokio::test]
+    async fn a_force_push_whose_tree_listing_is_cut_short_is_flagged() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let (old, new) = (sha('a'), sha('b'));
+        clone_with(&st, "web", "octo/web", &[("develop", &pushed(&old, &new, 5))]);
+        unrelated_trees(&fake, &old, &new, "w1", "w1");
+        fake.route("GET", "/repos/octo/web/git/trees/g2?recursive=1", 200, json!({ "truncated": true, "tree": [
+            { "path": "workflows/ci.yml", "type": "blob", "sha": "w1" },
+            { "path": "CODEOWNERS", "type": "blob", "sha": "c2" },
+        ] }));
+        check(&st).await;
+        let f = flagged(&st);
+        assert!(f.len() == 1 && f[0].checked.many, "flagged");
+        assert_eq!(f[0].checked.key, "many-develop");
     }
 
     /// #1071 (Reviewer and Security on #1091): a remote named `.` would read every remote's reflogs: left out.
