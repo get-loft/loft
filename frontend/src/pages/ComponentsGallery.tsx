@@ -62,10 +62,10 @@ export function ComponentsGallery() {
               <span className="eyebrow block pb-1.5">Data</span>
               <dl className="divide-y divide-line border-t border-line">
                 {c.fields.map((f) => (
-                  <div key={f.name} className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 py-2 md:grid-cols-[150px_130px_minmax(0,1fr)]">
+                  <div key={f.name} className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 py-2 lg:grid-cols-[150px_130px_minmax(0,1fr)]">
                     <dt className="min-w-0 font-mono text-[12px] text-fg [overflow-wrap:anywhere]">{f.name}</dt>
-                    <dd className="font-mono text-[11px] text-fg-3 max-md:text-right">{f.type}{f.optional && ", optional"}</dd>
-                    {f.description && <dd className="col-span-2 text-[12.5px] leading-[1.45] text-fg-2 md:col-span-1">{f.description}</dd>}
+                    <dd className="font-mono text-[11px] text-fg-3 max-lg:text-right">{f.type}{f.optional && ", optional"}</dd>
+                    {f.description && <dd className="col-span-2 text-[12.5px] leading-[1.45] text-fg-2 lg:col-span-1">{f.description}</dd>}
                   </div>
                 ))}
               </dl>
