@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link, Navigate, useLocation, useParams } from "react-router";
-import { CircleUser, Download, Keyboard, Monitor, RotateCw, SlidersHorizontal, Smartphone, TriangleAlert, type LucideIcon } from "lucide-react";
+import { Blocks, CircleUser, Download, Keyboard, Monitor, RotateCw, SlidersHorizontal, Smartphone, TriangleAlert, type LucideIcon } from "lucide-react";
 import { api, type ActionsAccount, type ActionsAccounts, type AgentsSummary, type BackupStatus, type GithubBudget, type Settings, type SettingsView } from "../lib/api";
 import { ESTIMATE_COMMAND, limitLine, monthName, parseMinutes, planLabel, percentText, resetLine, usageLine, usagePercent, usageTone, type PlanName } from "../lib/includedUsage";
 import { exactDollars } from "../lib/usage";
@@ -36,6 +36,7 @@ import { useInfo, useMachine, useOffered } from "../hooks/useOffered";
 import { useOrg, type RiskLimit } from "../lib/org";
 import { RiskSlider } from "../components/RiskSlider";
 import { PageHeader } from "../components/PageHeader";
+import { ComponentsGallery } from "./ComponentsGallery";
 
 const LABELS: Record<string, string> = { projects_dir: "Projects folder" };
 
@@ -425,7 +426,7 @@ function Readings({ inBar, onChange }: { inBar: boolean; onChange: (inBar: boole
   );
 }
 
-const ICONS: Record<SettingsPageId, LucideIcon> = { general: SlidersHorizontal, updates: Download, accounts: CircleUser, mac: Monitor, devices: Smartphone, shortcuts: Keyboard };
+const ICONS: Record<SettingsPageId, LucideIcon> = { general: SlidersHorizontal, updates: Download, accounts: CircleUser, mac: Monitor, devices: Smartphone, shortcuts: Keyboard, components: Blocks };
 
 /** Under the list: where the settings Loft keeps per project and per agent live. */
 function Elsewhere() {
@@ -450,7 +451,7 @@ export function OldSettings() {
   return <Navigate to={{ pathname: settingsHref(settingsPageOf(hash.slice(1))), search, hash }} replace />;
 }
 
-/** `/settings/:page`: one of Settings' six pages. The draft and its Save bar span the pages, so a change on one is
+/** `/settings/:page`: one of Settings' seven pages. The draft and its Save bar span the pages, so a change on one is
  *  kept while another is open. A page it doesn't know opens General. */
 export default function SettingsPage() {
   const offers = useOffered();
@@ -493,6 +494,8 @@ export default function SettingsPage() {
   const named = (s: string) => s.replace("Mac", mac);
 
   const body = () => {
+    // A gallery to read: it doesn't wait for the settings.
+    if (page.id === "components") return <ComponentsGallery />;
     if (!view || !draft) return err ? <ErrorLine error={err} /> : <div className="skeleton h-96 rounded-2xl" />;
     const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setDraft({ ...draft, [k]: v });
     switch (page.id) {

@@ -1,4 +1,4 @@
-/** Settings' six pages, in list order, each with the cards it holds (each card's id is its `#hash`). */
+/** Settings' seven pages, in list order, each with the cards it holds (each card's id is its `#hash`). */
 export const SETTINGS_PAGES = [
   { id: "general", label: "General", about: "Where Loft finds your work and how its agents behave.", cards: ["general", "agents", "handoffs", "top-bar"] },
   { id: "updates", label: "Updates & backups", about: "How Loft updates itself, and where its backups go.", cards: ["updates", "backups"] },
@@ -6,6 +6,7 @@ export const SETTINGS_PAGES = [
   { id: "mac", label: "This Mac", about: "Disk, voice and macOS permissions on the Mac that runs Loft.", cards: ["workspaces", "voice", "mac-access"] },
   { id: "devices", label: "Other devices", about: "Reaching Loft from your iPhone, another browser or a terminal.", cards: ["https", "push", "herdr"] },
   { id: "shortcuts", label: "Shortcuts", about: "Keyboard shortcuts in this browser.", cards: ["shortcuts"] },
+  { id: "components", label: "Components", about: "What agents can show in their replies. An agent places one with the show tool.", cards: [] },
 ] as const;
 export type SettingsPageId = (typeof SETTINGS_PAGES)[number]["id"];
 
