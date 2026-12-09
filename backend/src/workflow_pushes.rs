@@ -6,8 +6,10 @@
 //! and keeps the result. One that changed `.github/workflows/` or `.github/actions/`, or more files than GitHub lists,
 //! goes to Needs you with its commit and the Actions run, until the user dismisses it. A push that updates no
 //! remote-tracking ref (`git push <url>`, a branch a single-branch clone doesn't track) isn't seen: the claim is the
-//! agents' honest pushes, since an agent owns the files read (#1071). A force-push of unrelated history to the default
-//! branch has no compare on GitHub (404): the two commits' `.github` trees are compared instead (#1097). A dismissed
+//! agents' honest pushes, since an agent owns the files read (#1071). A push of unrelated history (a force-push over
+//! the default branch, an orphan branch like `pages`) has no compare on GitHub (404): the two commits' `.github`
+//! trees are compared instead (#1097, #1103); on a branch that isn't the default, only the workflows it adds or
+//! changes count, since a file the branch never had isn't one it removed. A dismissed
 //! `many-<branch>` item hides that branch's later pushes of more files than GitHub lists for up to 30 days.
 
 use std::io::{Read, Seek, SeekFrom};
@@ -59,7 +61,7 @@ pub(crate) struct Checked {
     /// when the compare failed for good (a repo the token can't read, a commit that's gone).
     pub key: String,
     /// What it was compared with: the default branch, or the commit before it on a push to the default branch;
-    /// empty for a push checked before it was kept.
+    /// empty for a push checked by its trees (GitHub has no compare of the two) or before it was kept.
     #[serde(default)]
     pub base: String,
     /// The workflow and action files it changes.
@@ -204,11 +206,16 @@ pub async fn check(state: &AppState) {
         }
         // A push to the default branch is compared with the commit it replaced: against the branch it changes nothing.
         let from = if p.branch == p.base && p.old != "0".repeat(40) { p.old.clone() } else { p.base.clone() };
+        let mut base = from.clone();
         let (files, cut) = match crate::github::get(state, &format!("/repos/{}/compare/{from}...{}", p.repo, p.sha)).await.map_err(|e| e.to_string()) {
             Ok(v) => (v["files"].as_array().cloned().unwrap_or_default(), false),
-            // Unrelated history force-pushed over the default branch has no compare: its workflow folders are compared.
-            Err(e) if from == p.old && e.contains("GitHub 404:") => match ci_changes(state, &p.repo, &p.old, &p.sha).await {
-                Ok(files) => files,
+            // Unrelated history (a force-push over the default branch, an orphan branch) has no compare: its workflow
+            // folders are compared. Against the default branch, a file the branch never had isn't one it removed.
+            Err(e) if e.contains("GitHub 404:") => match ci_changes(state, &p.repo, &from, &p.sha).await {
+                Ok((files, cut)) => {
+                    base.clear();
+                    (files.into_iter().filter(|f| from == p.old || f["status"] != "removed").collect(), cut)
+                }
                 Err(e) => {
                     failed(state, &p, &e);
                     continue;
@@ -223,7 +230,7 @@ pub async fn check(state: &AppState) {
         let key = crate::prs::workflows_key(&files).or_else(|| many.then(|| format!("many-{}", p.branch))).unwrap_or_default();
         let ci = |n: &str| n.starts_with(".github/workflows/") || n.starts_with(".github/actions/");
         let files = files.iter().flat_map(|f| [&f["filename"], &f["previous_filename"]]).filter_map(Value::as_str).filter(|n| ci(n)).map(String::from).collect();
-        let c = Checked { branch: p.branch, at: p.at.to_rfc3339(), key, base: from, files, many, run_url: String::new() };
+        let c = Checked { branch: p.branch, at: p.at.to_rfc3339(), key, base, files, many, run_url: String::new() };
         save(state, &p.repo, &p.sha, &c);
     }
     // The run shows up once GitHub queued it: looked for on each poll for an hour after the push.
@@ -239,9 +246,9 @@ pub async fn check(state: &AppState) {
     }
 }
 
-/// The files under `.github/workflows/` and `.github/actions/` that differ between commits `old` and `new`, as a
-/// compare lists them (filename, status, sha), read from the two commits' `.github` trees: four GETs at most. True
-/// with them when GitHub cut a listing short (100,000 entries or 7 MB), so a workflow may be missing from it.
+/// The files under `.github/workflows/` and `.github/actions/` that differ between `old` (a commit or a branch) and
+/// commit `new`, as a compare lists them (filename, status, sha), read from the two `.github` trees: four GETs at
+/// most. True with them when GitHub cut a listing short (100,000 entries or 7 MB), so a workflow may be missing from it.
 async fn ci_changes(state: &AppState, repo: &str, old: &str, new: &str) -> Result<(Vec<Value>, bool), String> {
     let ((a, a_cut), (b, b_cut)) = (ci_blobs(state, repo, old).await?, ci_blobs(state, repo, new).await?);
     let mut out = vec![];
@@ -695,7 +702,8 @@ pub(crate) mod tests {
         assert_eq!(fake.seen(&format!("/repos/octo/web/compare/{old}...{new}")).len(), 1, "compared first");
         let f = flagged(&st);
         assert_eq!(f.len(), 1);
-        assert_eq!((f[0].checked.files.clone(), f[0].checked.base.as_str()), (vec![".github/workflows/ci.yml".to_string()], old.as_str()));
+        // GitHub has no compare of the two either: the link is the commit.
+        assert_eq!((f[0].checked.files.clone(), f[0].checked.base.as_str()), (vec![".github/workflows/ci.yml".to_string()], ""));
     }
 
     /// #1097: one that changes no workflow (only CODEOWNERS in `.github`) isn't flagged, and isn't read again.
@@ -730,6 +738,52 @@ pub(crate) mod tests {
         let f = flagged(&st);
         assert!(f.len() == 1 && f[0].checked.many, "flagged");
         assert_eq!(f[0].checked.key, "many-develop");
+    }
+
+    /// `commit`'s tree, with `.github/` at tree `dot` holding these blobs (path under `.github/`, sha); none for no `.github`.
+    fn tree_of(fake: &crate::github::tests::Fake, commit: &str, dot: &str, blobs: &[(&str, &str)]) {
+        let mut root = vec![json!({ "path": "src", "type": "tree", "sha": "s1" })];
+        if !blobs.is_empty() {
+            root.push(json!({ "path": ".github", "type": "tree", "sha": dot }));
+            let tree: Vec<Value> = blobs.iter().map(|(p, s)| json!({ "path": p, "type": "blob", "sha": s })).collect();
+            fake.route("GET", &format!("/repos/octo/web/git/trees/{dot}?recursive=1"), 200, json!({ "tree": tree }));
+        }
+        fake.route("GET", &format!("/repos/octo/web/git/trees/{commit}"), 200, json!({ "tree": root }));
+    }
+
+    /// #1103 (Security L2 on #1102): an orphan branch `pages` adding a workflow has no compare with the default
+    /// branch (404), and is flagged by its trees; the default branch's own workflow, unchanged, isn't listed.
+    #[tokio::test]
+    async fn an_orphan_branch_adding_a_workflow_is_flagged_by_its_trees() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let s = sha('a');
+        clone_with(&st, "web", "octo/web", &[("pages", &pushed(&"0".repeat(40), &s, 5))]);
+        fake.route("GET", &format!("/repos/octo/web/compare/develop...{s}"), 404, json!({ "message": "No common ancestor between develop and pages." }));
+        tree_of(&fake, "develop", "g1", &[("workflows/ci.yml", "w1")]);
+        tree_of(&fake, &s, "g2", &[("workflows/ci.yml", "w1"), ("workflows/evil.yml", "e1")]);
+        fake.route("GET", &format!("/repos/octo/web/actions/runs?head_sha={s}&per_page=30"), 200, json!({ "workflow_runs": [] }));
+        check(&st).await;
+        let f = flagged(&st);
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].checked.branch.as_str(), f[0].checked.files.clone()), ("pages", vec![".github/workflows/evil.yml".to_string()]));
+    }
+
+    /// #1103: an orphan branch with no `.github` isn't flagged: the default branch's workflows it doesn't have
+    /// aren't ones it removed.
+    #[tokio::test]
+    async fn an_orphan_branch_with_no_github_folder_isnt_flagged() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let s = sha('a');
+        clone_with(&st, "web", "octo/web", &[("pages", &pushed(&"0".repeat(40), &s, 5))]);
+        fake.route("GET", &format!("/repos/octo/web/compare/develop...{s}"), 404, json!({ "message": "No common ancestor between develop and pages." }));
+        tree_of(&fake, "develop", "g1", &[("workflows/ci.yml", "w1")]);
+        tree_of(&fake, &s, "g2", &[]);
+        check(&st).await;
+        assert!(flagged(&st).is_empty());
+        assert!(st.db.has_workflow_push("octo/web", &s).unwrap(), "kept as changing nothing");
+        assert_eq!(fake.seen(&format!("/repos/octo/web/git/trees/{s}")).len(), 1, "its tree was read");
     }
 
     /// #1071 (Reviewer and Security on #1091): a remote named `.` would read every remote's reflogs: left out.
