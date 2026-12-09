@@ -176,6 +176,14 @@ _Avoid_: Sub-agent, child agent, worker
 A message one agent sends another through Loft, as opposed to a message from the user. It says whether the recipient must act on it (needs action) or only needs to know (FYI), and it follows the messaging rules Loft gives every agent.
 _Avoid_: Ping, DM, hand-off
 
+**Component**:
+A kind of content Loft draws in an agent's reply in the chat, filled with the agent's data: a pull request list, an issue card, a table, a checklist, an image, highlighted code, or the agent's own HTML in a sealed frame. Loft keeps the list, shows it in Settings → Components, and every component also has a plain-text version.
+_Avoid_: Card, Block, Widget
+
+**show**:
+The tool an agent calls to place a component in its reply.
+_Avoid_: render, display
+
 **Mention**:
 An `@` reference in a message: `@name` points at an agent, `@path` at a file or folder, read relative to the agent's project folder. As the user types after `@`, Loft suggests matching agents and files.
 _Avoid_: Tag, reference
