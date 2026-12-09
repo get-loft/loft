@@ -176,6 +176,65 @@ test("a refused Restart says why under the status menu's Update row (#1052, #106
   unmount();
 });
 
+test("after a failed restart, two quick clicks send one restart: Restart stays off until a status read that began a second after the request (#1106)", async () => {
+  const failed = { phase: "restart", current: "abc", latest: "def", running_agents: 0, error: null, why: "restart failed: exec: permission denied", branch: "develop" };
+  let reads = 0;
+  api.update = async () => (reads++, { ...failed });
+  let posts = 0;
+  let answer = later<{ ok: boolean }>();
+  api.restart = () => (posts++, answer.promise);
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  let page: Awaited<ReturnType<typeof render>> | undefined;
+  try {
+    const { UpdateRow, useUpdateStatus } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
+    // A read on each reconnect: going offline and back starts one at `now`.
+    let reconnect = async () => {};
+    function Row() {
+      const [live, setLive] = useState(true);
+      reconnect = async () => {
+        await act(async () => setLive(false));
+        await act(async () => setLive(true));
+        await flush();
+      };
+      const s = useUpdateStatus(live);
+      return s && h(UpdateRow, { s, live });
+    }
+    page = await render(h(Row));
+    await flush();
+    const div = page.div;
+    const button = () => div.querySelector<HTMLButtonElement>("[data-update] button")!;
+    assert.equal(button().disabled, false, "the old failure leaves Restart on");
+    await act(async () => void button().click());
+    await act(async () => void button().click());
+    // The request returns ~300 ms before the restart fails: the status still says the old failure.
+    await act(async () => answer.resolve({ ok: true }));
+    await flush();
+    assert.equal(button().disabled, true, "not freed by the old failure");
+    assert.equal(button().textContent, "Restarting…");
+    await act(async () => void button().click());
+    assert.equal(posts, 1, "one restart");
+    // A read that began half a second after the request: it may still hold the old status.
+    now += 500;
+    const before = reads;
+    await reconnect();
+    assert.ok(reads > before, "read again");
+    assert.equal(button().disabled, true);
+    // A read that began a second after it: it failed again, and Restart is on.
+    now += 600;
+    await reconnect();
+    assert.equal(button().disabled, false);
+    answer = later();
+    await act(async () => void button().click());
+    assert.equal(posts, 2);
+  } finally {
+    // Unmounted even when it fails: the restart poll would keep the test running.
+    await page?.unmount();
+    Date.now = realNow;
+  }
+});
+
 const sweepLog = { at: new Date().toISOString(), what: "Sweep before update", title: "Sweep before update…", running: true, ended_at: null, sweep: true, lines: [], skipped: [], freed_bytes: 0, removed: 0, failed: 0 };
 
 test("while a restart sweeps, the status menu's Update row says so with the run indicator and links to the sweep's log; no Restart button", async () => {

@@ -3,7 +3,7 @@ import { api, type UpdateStatus as Status } from "../lib/api";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
 import { Link } from "react-router";
-import { restartDisabled, restartHeld } from "../lib/restartButton";
+import { endsSent, restartDisabled, restartHeld } from "../lib/restartButton";
 import { updateStep, updateView } from "../lib/updateFrom";
 import { usePoll } from "../hooks/usePoll";
 import { useAction } from "../lib/useAction";
@@ -16,30 +16,37 @@ import { RunTimer } from "./RunTimer";
  *  event stream, then from `update` events. */
 export function useUpdateStatus(live: boolean): Status | null {
   const [s, setS] = useState<Status | null>(null);
+  const read = useCallback(() => {
+    const at = Date.now();
+    api.update().then((got) => (readAt.set(got, at), setS(got))).catch(() => {});
+  }, []);
   useEffect(() => {
-    if (live) api.update().then(setS).catch(() => {});
-  }, [live]);
+    if (live) read();
+  }, [live, read]);
   // While a restart is due (or after a restart on its own) the page can't be told: ask again until it changes.
-  usePoll(s?.phase === "restart" ? () => api.update().then(setS).catch(() => {}) : null, 3000);
+  usePoll(s?.phase === "restart" ? read : null, 3000);
   useServerEvents(
     useCallback((e: ServerEvent) => {
-      if (e.type === "update") setS(e.status);
+      if (e.type === "update") setS((readAt.set(e.status, Date.now()), e.status));
     }, []),
   );
   return s;
 }
+
+/** When the read of each status began: a sent restart ends only on a read that began after it (`endsSent`). */
+const readAt = new WeakMap<Status, number>();
 
 /** The status menu's Update row: its state, the commit's subject when it waits for Update to, and the branch it follows;
  *  Restart when a build waits, and while a sweep, a clean or runs hold the restart, the run indicator with a link to the
  *  sweep's or clean's log, or the step an update is on. Nothing when it's off. */
 export function UpdateRow({ s, live }: { s: Status; live: boolean }) {
   const ask = useAction();
-  // Asked, until the phase changes: the request returns before the restart happens.
-  const [sent, setSent] = useState(false);
+  // Asked, until a later status says how it went: the request returns before the restart happens.
+  const [sent, setSent] = useState<{ at: number; previous: Status } | null>(null);
   const restarting = s.phase === "restart";
   useEffect(() => {
-    if (!restarting) setSent(false);
-  }, [restarting]);
+    if (sent && endsSent(s, sent.previous, sent.at, readAt.get(s) ?? 0)) setSent(null);
+  }, [s, sent]);
   // Hidden when disabled, and for anything unexpected (e.g. an older backend without /api/update).
   const view = updateView(s);
   if (!view) return null;
@@ -50,10 +57,11 @@ export function UpdateRow({ s, live }: { s: Status; live: boolean }) {
   // An update's step only moves with the event stream: while it's down, no ticking time that may be stale.
   const stale = held === step && !live;
   const restart = () => ask.run(async () => {
+    const previous = s;
     await api.restart();
-    setSent(true);
+    setSent({ at: Date.now(), previous });
   });
-  const working = ask.busy || (sent && !s.why?.startsWith("restart failed"));
+  const working = ask.busy || !!sent;
   return (
     // The state gets the whole width and wraps rather than being cut (the timer, Restart and Update to stay whole, on a
     // line of their own when they don't fit beside it), and the branch goes on its own line under it: the menu is where
