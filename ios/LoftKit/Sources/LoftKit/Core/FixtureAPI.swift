@@ -74,10 +74,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     /// The demo's answers come from `demoReply` instead of one fixed line.
     private let scripted: Bool
 
-    /// `grillEnded`, `setupSent` and `moreSpecs` are `-fixture-grill-ended`, `-fixture-setup-sent` and `-fixture-more-specs` for unit tests.
+    /// `grillEnded`, `setupSent`, `moreSpecs` and `queued` are `-fixture-grill-ended`, `-fixture-setup-sent`, `-fixture-more-specs` and
+    /// `-fixture-queued` for unit tests.
     /// `designer` (`-fixture-designer`) adds Iris, the Loft group's Designer, for `/grill-ui`.
     public init(mode: Mode = .normal, grill: Bool = false, replies: Bool = false, scripted: Bool = false, grillEnded: Bool = false, setupSent: Bool = false,
-         moreSpecs: Bool = false, designer: Bool = false) {
+         moreSpecs: Bool = false, designer: Bool = false, queued: Bool = false) {
         self.mode = mode
         self.replies = replies || scripted
         self.scripted = scripted
@@ -269,7 +270,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             ],
         ]
         // `-fixture-queued`: two messages typed while the Orchestrator's run goes on, one still queued, one cancelled (#668).
-        if args.contains("-fixture-queued") {
+        if queued || args.contains("-fixture-queued") {
             msgs["orch", default: []] += [
                 m(14, "orch", "user", "text", "Skip the iPad layout for now.", 3, meta: ["cancelled": true]),
                 m(15, "orch", "user", "text", "Also add a dark mode toggle to the settings screen.", 1),
