@@ -1589,8 +1589,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     /// Settings as `GET /api/settings` sends them: a saved token, and nothing waiting for a restart until the projects
     /// folder changes.
     private var savedProjectsDir = "/Users/me/dev"
+    /// After Restart now, Loft is down for 2 s, like the real restart.
+    private var downUntil = Date.distantPast
     public func settingsView() async throws -> JSONValue {
         _ = try await serverSettings()
+        if locked({ Date() < downUntil }) { throw APIError.offline }
         return locked {
             let pending: [JSONValue] = settings["projects_dir"]?.stringValue == savedProjectsDir ? [] : ["projects_dir"]
             return ["settings": settings, "github_token_set": true, "restart_fields": .array(["projects_dir"]), "pending_restart": .array(pending),
@@ -1600,7 +1603,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
 
     public func restart() async throws {
         try check()
-        locked { savedProjectsDir = settings["projects_dir"]?.stringValue ?? savedProjectsDir }
+        locked {
+            savedProjectsDir = settings["projects_dir"]?.stringValue ?? savedProjectsDir
+            downUntil = Date(timeIntervalSinceNow: 2)
+        }
     }
 
     public func githubBudget() async throws -> JSONValue {
