@@ -600,8 +600,14 @@ export type PullRequest = {
   error: string | null;
   checked_at: string | null;
   created_at: string;
-  /** Label names, as GitHub has them (the verdicts are tests:green, qa:passed, security:passed and their failures). */
+  /** Label names, as GitHub has them (the verdicts are tests:green, qa:passed, security:passed, design:passed and
+   *  their failures). */
   labels?: string[];
+  /** The verdict kinds it needs passed on its head (tests, qa, security, design), from its project's LoftFlow. A kind
+   *  has passed on the head when its pass label is in `labels` and `passes_sha` is `head_sha`. An older server doesn't
+   *  send them. */
+  needs?: string[];
+  passes_sha?: string;
   /** Commits on the base the branch doesn't have; 0 when up to date. An older server doesn't send it. */
   behind_by?: number;
   /** Some head of it changed `.github/workflows/` or `.github/actions/`, which run with the repo's secrets; it stays
