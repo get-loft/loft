@@ -683,6 +683,8 @@ export type UpdateStatus = {
   /** For "updating": the step it is on ("Pulling develop", "Building backend") and since when (older servers omit them). */
   step?: string | null;
   step_since?: string | null;
+  /** New runs held while the built update waits for the running ones to end; they start after the restart (older servers omit it). */
+  held_runs?: number;
 };
 
 export type Settings = {

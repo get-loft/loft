@@ -157,6 +157,10 @@ pub struct Runtime {
     pub queued_for_user: std::collections::HashSet<String>,
     /// agent id -> the heartbeat prompts Loft queued in `queued`: a queue of only these runs as a heartbeat
     pub queued_heartbeats: HashMap<String, Vec<String>>,
+    /// A built update waits for the runs to end before it restarts: new work waits in `held`, so they drain (#1131)
+    pub update_hold: bool,
+    /// The work held for the update's restart, in the order it came (agents::hold_runs)
+    pub held: Vec<crate::agents::HeldRun>,
     /// agent id -> grill prompts waiting for the current run; run quietly after user work
     pub grill_queued: HashMap<String, Vec<String>>,
     /// agents whose Redraw waits for the current run; it runs after the rest of the queue

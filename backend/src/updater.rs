@@ -76,6 +76,8 @@ pub struct UpdateStatus {
     pub since: Option<String>,
     /// What the restart waits for once its build is on disk, while it sweeps or waits for a sweep or clean.
     pub before_restart: Option<Held>,
+    /// New runs held while the built update waits for the running ones to end: they start after the restart (#1131).
+    pub held_runs: usize,
     /// For "updating": the step the update is on ("Pulling develop", "Building backend"), and since when (RFC 3339).
     pub step: Option<String>,
     pub step_since: Option<String>,
@@ -531,6 +533,7 @@ pub fn rebuild(state: AppState, root: PathBuf, undo: impl FnOnce(&AppState) + Se
                 set(&state, |s| *s = UpdateStatus { phase: Phase::Restart, running_agents: n, why: Some(VOICE_WHY.into()), since: Some(now_rfc3339()), current: head.clone(), ..followed(s) });
                 let _clean = before_restart(&state, false).await;
                 restart(&state);
+                crate::agents::hold_runs(&state, false);
             }
             Err(e) => {
                 tracing::error!("voice rebuild failed: {e:#}");
@@ -701,6 +704,8 @@ async fn wait_for_idle(state: &AppState, from: &str) -> bool {
 /// Holding them, it checks for agents again: a run may have started during the sweep or while it waited. If one
 /// did, it lets both go, waits for the runs to end and starts over, so the user's clean and the sweeps go on meanwhile.
 async fn before_restart(state: &AppState, retry: bool) -> (tokio::sync::MutexGuard<'static, ()>, tokio::sync::MutexGuard<'static, ()>) {
+    // New work waits for the restart, so the runs drain: a busy team would hold it off for good.
+    crate::agents::hold_runs(state, true);
     until_idle(state).await;
     let since = now_rfc3339();
     let held = |what| set(state, |s| s.before_restart = Some(Held { what, since: since.clone() }));
@@ -732,6 +737,11 @@ async fn before_restart(state: &AppState, retry: bool) -> (tokio::sync::MutexGua
     }
 }
 
+/// How many new runs wait for the restart, for the status.
+pub fn set_held_runs(state: &AppState, n: usize) {
+    set(state, |s| s.held_runs = n);
+}
+
 /// Waits until no agent runs, and the status says how many it waits for meanwhile.
 async fn until_idle(state: &AppState) {
     let since = now_rfc3339();
@@ -760,6 +770,8 @@ fn swept_recently(log: &crate::sweep::Log, now: chrono::DateTime<chrono::Local>)
 async fn attempt_restart(state: &AppState, retry_at: &mut Option<std::time::Instant>, backoff: &mut Duration, restart: impl FnOnce(&AppState)) {
     let _clean = before_restart(state, retry_at.is_some()).await;
     restart(state);
+    // Exec failed: this process runs on, so does the work it held.
+    crate::agents::hold_runs(state, false);
     *retry_at = Some(std::time::Instant::now() + *backoff);
     *backoff = next_backoff(*backoff);
 }
@@ -786,6 +798,8 @@ pub async fn updater(state: AppState, root: PathBuf) {
             continue;
         }
         if !state.settings.get().auto_update {
+            // A build on disk no longer restarts by itself: nothing waits for its restart.
+            crate::agents::hold_runs(&state, false);
             if !owned {
                 set(&state, |s| *s = UpdateStatus::default());
             }
@@ -805,9 +819,12 @@ pub async fn updater(state: AppState, root: PathBuf) {
         };
         if newer_build_on_disk(started) {
             let n = running_agents(&state);
-            set(&state, |s| *s = UpdateStatus { branch: s.branch.take(), asks: s.asks, default_branch: s.default_branch.take(), ..restart_status(&head, n, s.why.take()) });
+            set(&state, |s| *s = UpdateStatus { branch: s.branch.take(), asks: s.asks, default_branch: s.default_branch.take(), held_runs: s.held_runs, ..restart_status(&head, n, s.why.take()) });
+            // New work waits for the restart, but not while a failed exec backs off: it may keep failing.
+            let now = std::time::Instant::now();
+            crate::agents::hold_runs(&state, retry_at.is_none_or(|t| now >= t));
             // Restart by itself once agents are idle, as an update does; `restart` only returns when exec failed.
-            if should_restart(n, std::time::Instant::now(), retry_at) {
+            if should_restart(n, now, retry_at) {
                 attempt_restart(&state, &mut retry_at, &mut backoff, restart).await;
             }
             nap(IDLE_POLL).await;
@@ -945,12 +962,16 @@ pub fn restart(state: &AppState) {
 
 /// `restart`, with how it runs the build (`exec`, which returns only its error) given, so a test can fail it.
 fn restart_with(state: &AppState, by_exit: bool, exec: impl FnOnce() -> std::io::Result<std::convert::Infallible>) {
+    // The work held for the restart goes to the next process; the lock keeps more from being held meanwhile.
+    let held = crate::agents::save_held(state);
     if by_exit {
         tracing::info!("restarting: exiting with code {RESTART_CODE}");
         std::process::exit(RESTART_CODE)
     }
     tracing::info!("restarting: replacing this process with the build on disk");
     let Err(err) = exec();
+    crate::agents::unsave_held(state);
+    drop(held);
     tracing::error!("restart failed: {err}");
     // Stay up on the running build and say why it didn't switch.
     set(state, |s| {
@@ -1921,6 +1942,43 @@ mod tests {
         assert_eq!(backoff, super::RESTART_BACKOFF * 8);
         assert!(retry_at.is_some());
         assert_eq!(st.update.lock().unwrap().why.as_deref(), Some("restart failed: boom"));
+    }
+
+    /// A restart that waits for runs holds new work, so a busy team doesn't put it off for good (#1131): the work
+    /// waits in a file for the next process. When exec fails, this process runs it after all.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_holds_new_work_until_it_happens() {
+        let _one = RESTARTS.lock().await;
+        let (st, a) = crate::agents::tests::fake_claude_state();
+        let busy = crate::tasks::tests::agent(&st, "Busy");
+        st.rt.lock().unwrap().running.insert(busy.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let restart = tokio::spawn({
+            let st = st.clone();
+            async move {
+                let (mut retry_at, mut backoff) = (Some(std::time::Instant::now()), super::RESTART_BACKOFF);
+                let fail = |st: &crate::state::AppState| {
+                    let file = st.settings.dir().join("held-runs.json");
+                    super::restart_with(st, false, || {
+                        let saved = std::fs::read_to_string(file).unwrap_or_default();
+                        assert!(saved.contains("held for the restart"), "saved for the next process: {saved}");
+                        Err(std::io::Error::other("boom"))
+                    })
+                };
+                super::attempt_restart(&st, &mut retry_at, &mut backoff, fail).await;
+            }
+        });
+        crate::agents::tests::until("the hold", 30, || st.rt.lock().unwrap().update_hold).await;
+        crate::agents::enqueue(&st, &a.id, Some("held for the restart".into()), "user");
+        assert!(!crate::agents::is_running(&st, &a.id));
+        assert_eq!(st.update.lock().unwrap().held_runs, 1);
+        st.rt.lock().unwrap().running.remove(&busy.id);
+        restart.await.unwrap();
+        assert!(!st.rt.lock().unwrap().update_hold);
+        assert!(!st.settings.dir().join("held-runs.json").exists());
+        let ws = crate::agents::workspace(&st, &a.id);
+        crate::agents::tests::until("the held run", 60, || std::fs::read_to_string(ws.join("prompts.log")).unwrap_or_default().contains("held for the restart")).await;
+        crate::agents::tests::until("its end", 60, || !crate::agents::is_running(&st, &a.id)).await;
     }
 
     fn held(st: &crate::state::AppState) -> Option<super::HeldBy> {

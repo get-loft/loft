@@ -365,6 +365,8 @@ async fn serve() -> anyhow::Result<()> {
         let state = state.clone();
         async move { delivery::resume_after_restart(&state, lost).await }
     });
+    // And the work the last process held for its restart.
+    agents::start_held_after_restart(&state);
     tokio::spawn(agents::backfill_context(state.clone()));
     tokio::spawn(updater::clear_set_aside());
     tokio::spawn(updater::find_older_build(root.clone()));
