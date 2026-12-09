@@ -461,6 +461,10 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
         }
         "approval_prompt" => {
             let tool = s("tool_name");
+            // Only Loft's own asks use these names, and their cards read as Loft's (#1074): an agent can't present one.
+            if [crate::heartbeat::PROBE_TOOL, "Kill", "Checkout"].contains(&tool.as_str()) {
+                return tool_error(format!("{tool} is Loft's own ask; an agent can't send it."));
+            }
             let input = args["input"].clone();
             // Rules granted mid-run are honored immediately, without re-prompting.
             let already = state
@@ -599,6 +603,20 @@ mod tests {
         }
         let r = call.await.unwrap();
         (serde_json::from_str(said(&r).0).unwrap(), seen)
+    }
+
+    /// #1074: Loft's own ask names are refused, so an agent can't present a card that reads as Loft's.
+    #[tokio::test]
+    async fn approval_prompt_refuses_lofts_own_ask_names() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        for tool in [crate::heartbeat::PROBE_TOOL, "Kill", "Checkout"] {
+            // Refused at once: an ask would wait for the user.
+            let r = tokio::time::timeout(Duration::from_secs(2), call_tool(&st, &a.id, "approval_prompt", json!({ "tool_name": tool, "input": { "command": "echo hi" } }))).await.expect("refused, not asked");
+            assert_eq!(r["isError"], true, "{tool}: {r}");
+            assert!(said(&r).0.contains("Loft's own ask"), "{tool}: {r}");
+        }
+        assert!(st.db.list_permissions(Some(&a.id)).unwrap().is_empty(), "no Needs you item");
     }
 
     #[tokio::test(flavor = "multi_thread")]
