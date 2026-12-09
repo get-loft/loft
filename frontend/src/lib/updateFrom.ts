@@ -19,16 +19,24 @@ export function updateView(s: UpdateStatus): { dot: string; label: string; title
     available: ["bg-accent", "update available", `${s.latest}${from} is available${s.subject ? `: ${s.subject}` : ""}. It installs only when you click Update to ${s.latest}.`],
     updating: ["bg-warn animate-pulse-soft", "updating…", `Building ${s.latest}${from}; loft restarts when done.`],
     restart: ["bg-warn animate-pulse-soft", "restart to update", s.why ?? "A newer build is on disk than the one running."],
-    error: ["bg-bad", "update failed", s.error ?? "Update failed."],
+    error: ["bg-bad", failedStep(s.error) ?? "update failed", s.error ?? "Update failed."],
     blocked: ["bg-warn", "can't update", s.why ?? "Loft's checkout can't be updated."],
   };
   const v = views[s.phase];
   return v ? { dot: v[0], label: v[1], title: v[2] } : null;
 }
 
-/** While it updates, the step it is on and since when, shown like a held restart (a run indicator); null otherwise. */
+/** While it updates, the step it is on and since when, shown like a held restart (a run indicator); null otherwise,
+ * also without its start (no time to show). */
 export function updateStep(s: UpdateStatus): { text: string; log: null; since: string } | null {
-  return s.phase === "updating" && s.step ? { text: s.step, log: null, since: s.step_since ?? "" } : null;
+  return s.phase === "updating" && s.step && s.step_since ? { text: s.step, log: null, since: s.step_since } : null;
+}
+
+/** "building web failed": the step a failed update names first in its error ("Building web failed: …"); null for
+ * another error. */
+function failedStep(error: string | null | undefined): string | null {
+  const m = error?.match(/^((?:Pulling|Building) [^:`\n]+) failed: /);
+  return m ? `${m[1][0].toLowerCase()}${m[1].slice(1)} failed` : null;
 }
 
 /** With Update from empty (the draft `value`), the branch Loft follows when it asks (the server says: it isn't

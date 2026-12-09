@@ -168,6 +168,21 @@ fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+/// No step: the update's install ended (built, failed, or its task panicked).
+fn clear_step(s: &mut UpdateStatus) {
+    s.step = None;
+    s.step_since = None;
+}
+
+/// Clears the step when dropped: after install returns, and also when it panics, so no step is left ticking.
+struct ClearStep(AppState);
+
+impl Drop for ClearStep {
+    fn drop(&mut self) {
+        set(&self.0, clear_step);
+    }
+}
+
 /// Gives a claimed build back: the status as it was.
 pub fn release(state: &AppState, before: UpdateStatus) {
     set(state, |s| *s = before);
@@ -243,7 +258,8 @@ async fn run_file(dir: &Path, program: &str, file: &Path, args: &[&str]) -> Resu
     }
     let out = cmd.output().await?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
+        // tsc and some others write their errors to stdout: that, when stderr says nothing.
+        let err = if out.stderr.trim_ascii().is_empty() { String::from_utf8_lossy(&out.stdout) } else { String::from_utf8_lossy(&out.stderr) };
         let lines: Vec<&str> = err.lines().collect();
         // Lead with the first error (cargo ends with hints); else show the tail.
         let start = lines.iter().position(|l| l.starts_with("error")).unwrap_or(lines.len().saturating_sub(6));
@@ -541,14 +557,14 @@ async fn install(root: &Path, from: &str, at: &str, tool: &(dyn Fn(&str) -> Path
     // The Herdr UI client, once it was set up: rebuilt so new chat tabs run the new version.
     let herdr = root.join("herdr");
     if herdr.join("target").join("release").join("loft-herdr").is_file() {
-        step("Building the Herdr client");
+        step("Building Herdr client");
         if let Err(e) = run_file(&herdr, "cargo", &tool("cargo"), &["build", "--release", "--quiet"]).await {
             tracing::warn!("herdr ui client: {e}");
         }
     }
     // The voice transcriber (spec #493), so `POST /api/voice/transcribe` runs the new version.
     if cfg!(target_os = "macos") {
-        step("Building the voice transcriber");
+        step("Building voice transcriber");
         if let Err(e) = run_file(&root.join("ios/LoftKit"), "swift", &tool("swift"), &["build", "-c", "release", "--product", "loft-transcribe"]).await {
             tracing::warn!("voice transcriber: {e}");
         }
@@ -822,20 +838,16 @@ pub async fn updater(state: AppState, root: PathBuf) {
                     s.step_since = Some(now_rfc3339());
                 })
             };
-            let done = |s: &mut UpdateStatus| {
-                s.step = None;
-                s.step_since = None;
+            let installed = {
+                let _clear = ClearStep(state.clone());
+                install(&root, &from, &up, &tool, &step).await
             };
-            match install(&root, &from, &up, &tool, &step).await {
+            match installed {
                 // Only returns when exec failed: the build is on disk now, so the branch above retries it.
-                Ok(()) => {
-                    set(&state, done);
-                    attempt_restart(&state, &mut retry_at, &mut backoff, restart).await
-                }
+                Ok(()) => attempt_restart(&state, &mut retry_at, &mut backoff, restart).await,
                 Err(e) => {
                     tracing::error!("update failed: {e:#}");
                     set(&state, |s| {
-                        done(s);
                         s.phase = Phase::Error;
                         s.error = Some(e.to_string());
                     });
@@ -1529,6 +1541,52 @@ mod tests {
         assert_eq!(log(), "npm exec --yes pnpm@9.1.0 -- install --frozen-lockfile --ignore-workspace\nnpm exec --yes pnpm@9.1.0 -- run build");
     }
 
+    /// The step is cleared once install ends, and also when the task running it panics.
+    #[tokio::test]
+    async fn the_update_step_clears_when_install_ends_or_panics() {
+        let st = crate::tasks::tests::state();
+        let step = |st: &crate::state::AppState| {
+            super::set(st, |s| {
+                s.step = Some("Building backend".into());
+                s.step_since = Some(super::now_rfc3339());
+            })
+        };
+        let cleared = |st: &crate::state::AppState| {
+            let s = st.update.lock().unwrap();
+            s.step.is_none() && s.step_since.is_none()
+        };
+        step(&st);
+        drop(super::ClearStep(st.clone()));
+        assert!(cleared(&st));
+
+        step(&st);
+        let st2 = st.clone();
+        let task = tokio::spawn(async move {
+            let _clear = super::ClearStep(st2);
+            panic!("the build panicked");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(cleared(&st), "a panic leaves no step ticking");
+    }
+
+    /// A program that fails with nothing on stderr (tsc writes its errors to stdout): the error has its stdout.
+    #[tokio::test]
+    async fn a_failed_program_with_nothing_on_stderr_shows_its_stdout() {
+        let tmp = crate::testdir::TempDir::new("updater-stdout");
+        let file = if cfg!(windows) {
+            let f = tmp.join("tsc.cmd");
+            std::fs::write(&f, "@echo off\r\necho src/App.tsx(3,1): error TS2304: Cannot find name 'x'.\r\nexit /b 2\r\n").unwrap();
+            f
+        } else {
+            let f = tmp.join("tsc");
+            std::fs::write(&f, "#!/bin/sh\necho \"src/App.tsx(3,1): error TS2304: Cannot find name 'x'.\"\nexit 2\n").unwrap();
+            crate::owner_only::executable(&f).unwrap();
+            f
+        };
+        let err = super::run_file(&tmp, "tsc", &file, &["-b"]).await.unwrap_err().to_string();
+        assert_eq!(err.trim_end(), "`tsc -b` failed: src/App.tsx(3,1): error TS2304: Cannot find name 'x'.");
+    }
+
     /// install() tells each step as it starts, in order, and a failed step's error names it; nothing after it runs.
     /// The build programs are fakes that log what they're run with, and cargo fails while `fail` is in its folder.
     #[tokio::test]
@@ -1556,7 +1614,7 @@ mod tests {
         super::install(&clone, "", &head, &tool, &step).await.unwrap();
         let mut want = vec!["Pulling main", "Building backend", "Building web"];
         if cfg!(target_os = "macos") {
-            want.push("Building the voice transcriber");
+            want.push("Building voice transcriber");
         }
         assert_eq!(*steps.lock().unwrap(), want);
         let mut ran = vec!["cargo build", "pnpm --version", "pnpm install", "pnpm run"];

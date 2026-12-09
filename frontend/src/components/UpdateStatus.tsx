@@ -46,12 +46,18 @@ export function UpdateStatus({ live }: { live: boolean }) {
 
   // Sweeping or waiting for a sweep, a clean or runs, with the build on disk, or an update's step: the run indicator,
   // and a link to a sweep's or clean's log.
-  const held = restartHeld(s) ?? updateStep(s);
+  const step = updateStep(s);
+  const held = restartHeld(s) ?? step;
   if (held) {
+    // An update's step only moves with the event stream: while it's down, no ticking time that may be stale.
+    const stale = held === step && !live;
     return (
-      <span className="flex min-w-0 items-center gap-1.5 whitespace-nowrap font-mono text-[11px] text-fg-3" title={held.text}>
-        <span className="text-[13px] leading-none text-accent motion-safe:animate-star" aria-hidden="true">✻</span>
-        <RunTimer startedAt={held.since} />
+      <span
+        className="flex min-w-0 items-center gap-1.5 whitespace-nowrap font-mono text-[11px] text-fg-3"
+        title={held === step ? `${held.text}. ${title} Loft ${runningOn(s)}.` : held.text}
+      >
+        <span className={cx("text-[13px] leading-none text-accent", !stale && "motion-safe:animate-star")} aria-hidden="true">✻</span>
+        {!stale && <RunTimer startedAt={held.since} />}
         <span role="status" className="min-w-0 truncate">{held.text}</span>
         {held.log && <Link to={held.log} className="text-accent hover:underline">log</Link>}
       </span>

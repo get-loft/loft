@@ -4,7 +4,7 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import { createServer, type ViteDevServer } from "vite";
-import { act, createElement as h, type ReactNode } from "react";
+import { act, createElement as h, useState, type ReactNode } from "react";
 
 const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/settings", pretendToBeVisual: true });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
@@ -205,7 +205,42 @@ test("while an update builds, the navbar names its step with the run indicator a
   assert.match(div.textContent!, /3m 5s/);
   assert.ok(div.querySelector(".motion-safe\\:animate-star"), "the run indicator's star turns");
   assert.doesNotMatch(div.textContent!, /updating…/);
+  // The tooltip keeps which commit and branch it builds.
+  assert.equal(div.firstElementChild!.getAttribute("title"), "Building backend. Building def5678 from develop; loft restarts when done. Loft follows develop · runs abc.");
   unmount();
+  // The event stream is down: the step stays, with no ticking time and no turning star, which may be stale.
+  let goOffline = () => {};
+  function Bar() {
+    const [live, setLive] = useState(true);
+    goOffline = () => setLive(false);
+    return h(UpdateStatus, { live });
+  }
+  const offline = await render(h(Bar));
+  await flush();
+  assert.match(offline.div.textContent!, /3m 5s/);
+  await act(async () => goOffline());
+  assert.equal(offline.div.querySelector("[role=status]")!.textContent, "Building backend");
+  assert.doesNotMatch(offline.div.textContent!, /\dm \d+s/);
+  assert.equal(offline.div.querySelector(".motion-safe\\:animate-star"), null);
+  offline.unmount();
+  // A step without its start: the label, not a wrong time.
+  api.update = async () => ({ phase: "updating", current: "abc", latest: "def5678", running_agents: 0, error: null, why: null, step: "Building backend" });
+  const nosince = await render(h(UpdateStatus, { live: true }));
+  await flush();
+  assert.match(nosince.div.querySelector("[data-update-label]")!.textContent!, /^updating…$/);
+  nosince.unmount();
+  // A failed step names itself in the label.
+  api.update = async () => ({ phase: "error", current: "abc", latest: "def5678", branch: "develop", running_agents: 0, error: "Building web failed: `pnpm run build` failed: error TS2304", why: null });
+  const failed = await render(h(UpdateStatus, { live: true }));
+  await flush();
+  assert.equal(failed.div.querySelector("[data-update-label]")!.textContent, "building web failed");
+  failed.unmount();
+  // Another error: "update failed" as before.
+  api.update = async () => ({ phase: "error", current: "abc", latest: "def5678", running_agents: 0, error: "`git fetch` failed: offline", why: null });
+  const other = await render(h(UpdateStatus, { live: true }));
+  await flush();
+  assert.equal(other.div.querySelector("[data-update-label]")!.textContent, "update failed");
+  other.unmount();
   // An older server sends no step: the label as before.
   api.update = async () => ({ phase: "updating", current: "abc", latest: "def5678", running_agents: 0, error: null, why: null });
   const old = await render(h(UpdateStatus, { live: true }));
