@@ -597,6 +597,35 @@ pub(crate) mod tests {
         assert_eq!(ids, ["push_workflows:octo/web:many-big"]);
     }
 
+    /// #1071 (Security on #1091): Done on the 300-file item of a non-ASCII branch posts to a URL that decodes back to
+    /// the item's id, so it dismisses it.
+    #[tokio::test]
+    async fn done_dismisses_the_item_of_a_non_ascii_branch() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let s = sha('a');
+        clone_with(&st, "web", "octo/web", &[("café/日本語", &pushed(&"0".repeat(40), &s, 5))]);
+        let files: Vec<Value> = (0..COMPARE_MAX_FILES).map(|i| json!({ "filename": format!("src/f{i}.rs") })).collect();
+        fake.route("GET", &format!("/repos/octo/web/compare/develop...{s}"), 200, json!({ "files": files }));
+        fake.route("GET", &format!("/repos/octo/web/actions/runs?head_sha={s}&per_page=30"), 200, json!({ "workflow_runs": [] }));
+        check(&st).await;
+        let v = crate::needs_you::snapshot(&st).unwrap();
+        let i = v["items"].as_array().unwrap().iter().find(|i| i["type"] == "push_workflows").unwrap().clone();
+        assert_eq!(i["id"], "push_workflows:octo/web:many-café/日本語");
+        let done = i["actions"].as_array().unwrap().iter().find(|a| a["kind"] == "dismiss").unwrap();
+        let path = done["path"].as_str().unwrap();
+        let seg = path.strip_prefix("/api/needs-you/").and_then(|p| p.strip_suffix("/dismiss")).unwrap();
+        // Decoded the way the router decodes a path segment: %XX bytes, then UTF-8.
+        let mut bytes = Vec::new();
+        let mut it = seg.bytes();
+        while let Some(b) = it.next() {
+            bytes.push(if b == b'%' { u8::from_str_radix(&format!("{}{}", it.next().unwrap() as char, it.next().unwrap() as char), 16).unwrap() } else { b });
+        }
+        let id = String::from_utf8(bytes).unwrap();
+        let _ = crate::needs_you::dismiss_item(axum::extract::State(st.clone()), axum::extract::Path(id)).await.unwrap();
+        assert!(crate::needs_you::snapshot(&st).unwrap()["items"].as_array().unwrap().iter().all(|i| i["type"] != "push_workflows"));
+    }
+
     /// #1071 (Reviewer and Security on #1091): a remote named `.` would read every remote's reflogs: left out.
     #[test]
     fn a_remote_named_dot_is_left_out() {

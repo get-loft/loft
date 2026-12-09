@@ -198,8 +198,9 @@ fn dismiss(id: &str) -> Value {
     action("dismiss", "Done", "POST", format!("/api/needs-you/{}/dismiss", urlencode(id)), json!({}))
 }
 
+/// Percent-encodes the UTF-8 bytes, so a non-ASCII branch in an id (`café`) decodes back to the same id (#1071).
 fn urlencode(s: &str) -> String {
-    s.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c.to_string() } else { format!("%{:02X}", c as u32) }).collect()
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// What a flagged push changed against the branch it was compared with, as GitHub shows it; just the commit for a
