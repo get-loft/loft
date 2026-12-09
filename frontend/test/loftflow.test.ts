@@ -54,6 +54,11 @@ test("steps and roles come and go; a step's last role takes the step with it", (
   assert.deepEqual(kinds(removeStep(DEFAULT, 3)), ["design", "build", "qa+security+designer"], "the Code Review can go");
   assert.equal(removeStep(DEFAULT, 1), DEFAULT, "the Build stays");
   assert.equal(removeStep(DEFAULT, 0), DEFAULT, "the Design step stays: it's switched off instead");
+  const dropped = DEFAULT.filter((s) => s.kind !== "design");
+  assert.deepEqual(setDesign(dropped, true), setDesign(DEFAULT, true), "turned on with none: back first");
+  assert.equal(setDesign(dropped, false), dropped);
+  assert.deepEqual(graphRows(dropped).map((r) => `${r.kind}${r.on ? "" : "(off)"}`), ["design(off)", "build", "check", "final_review"]);
+  assert.deepEqual(plain(dropped), plain(DEFAULT), "in plain words too, like a Design step that's off");
   assert.deepEqual(kinds(addFinalReview(removeStep(DEFAULT, 3))), kinds(DEFAULT));
   assert.equal(addFinalReview(DEFAULT), DEFAULT, "only one Code Review");
   const one = removeRole(removeRole(DEFAULT, 2, "qa"), 2, "designer");
@@ -496,6 +501,26 @@ test("the Design and Code Review switches: a ghost node opens its panel, the swi
   await click(button("Close"));
   await click(node("build:0:dev"));
   assert.match(text(sheet()!), /DevBuild stepDoesWrites the code and opens the pull request\.When a check failsThe ticket comes back here\..*Always in the flow\.$/);
+  await unmount();
+});
+
+test("a flow with no Design step (a proposal dropped it) shows its ghost; the switch puts it back before the Build", async () => {
+  noProposal();
+  width = 358;
+  const dropped = DEFAULT.filter((s) => s.kind !== "design");
+  let shown = view(dropped);
+  api.loftflow = async () => shown;
+  const sent: FlowStep[][] = [];
+  api.setLoftflow = async (_p: string, steps: FlowStep[]) => (sent.push(steps), (shown = view(steps, [{ at: new Date().toISOString(), by: "user", before: { steps: dropped }, after: { steps } }])));
+  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+
+  assert.equal(steps(div)[0], "design: DesignerOff · no mockups", "a ghost, like a Design step that's off");
+  await click(node("design:0:designer"));
+  assert.equal(sheet()!.querySelector('[role="switch"]')!.getAttribute("aria-checked"), "false");
+  await click(sheet()!.querySelector('[role="switch"]')!);
+  assert.deepEqual(sent, [setDesign(DEFAULT, true)], "first, before the Build");
+  assert.match(steps(div)[0], /^design: UI tickets onlyDesignerDraws the mockups/);
+  assert.match(text(div), /ChangesYou turned the Design step onjust now/);
   await unmount();
 });
 

@@ -57,7 +57,8 @@ const TO_YOU = <><span className="font-medium text-warn">Too many rounds.</span>
 const DONE = { approve: "LoftFlow updated", reject: "Proposal rejected" };
 
 /** What's tapped: a role's node (`role`) or a check frame's caption (`role` null), by its step's kind and, for a check
- *  step, which one (`n`), so it follows its step through a move. The Code Review's ghost is its `final_review`. */
+ *  step, which one (`n`), so it follows its step through a move. The ghosts of a Design step or Code Review the flow
+ *  doesn't have are their `design` and `final_review`. */
 type Picked = { kind: StepKind; n: number; role: string | null };
 const pickKey = (p: Picked) => `${p.kind}:${p.n}:${p.role ?? ""}`;
 const sentence = (s: string) => s[0].toUpperCase() + s.slice(1);
@@ -68,7 +69,7 @@ const listed = (names: string[]) => (names.length < 2 ? names.join("") : `${name
 const XL = "(min-width: 80rem)";
 const MD = "(min-width: 48rem)";
 
-/** The index in `steps` of the step a pick is about, or -1 (the Code Review's ghost, a step gone). */
+/** The index in `steps` of the step a pick is about, or -1 (the Design step's or the Code Review's ghost, a step gone). */
 function stepOf(steps: FlowStep[], p: Picked): number {
   if (p.kind !== "check") return steps.findIndex((s) => s.kind === p.kind);
   let n = -1;
@@ -177,7 +178,7 @@ export function LoftFlowCard({ project }: { project: string }) {
 
   // A pick whose role or step is gone closes the panel.
   const at = picked ? stepOf(steps, picked) : -1;
-  const open = editable && picked && (picked.kind === "final_review" || (at >= 0 && (picked.role === null || steps[at].roles.some((r) => r.role === picked.role)))) ? picked : null;
+  const open = editable && picked && (picked.kind === "final_review" || picked.kind === "design" || (at >= 0 && (picked.role === null || steps[at].roles.some((r) => r.role === picked.role)))) ? picked : null;
   useEffect(() => {
     if (picked && !open) setPicked(null);
   }, [picked, open]);
@@ -774,10 +775,10 @@ function Panel({ steps, picked, role, project, fail, focusChecks, save, onMove, 
         </>
       )}
 
-      {picked.kind === "design" && s && (
+      {picked.kind === "design" && (
         <>
           {does("Draws the mockups before anything is built.")}
-          {row("Design step", toggle("Design step", s.on, "Draw the mockups for UI tickets before the Dev builds them.", setDesign(steps, !s.on)))}
+          {row("Design step", toggle("Design step", !!s?.on, "Draw the mockups for UI tickets before the Dev builds them.", setDesign(steps, !s?.on)))}
         </>
       )}
 

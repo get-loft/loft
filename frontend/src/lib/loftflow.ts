@@ -28,8 +28,11 @@ export function checkRange(steps: FlowStep[]): [number, number] {
 }
 
 const at = (steps: FlowStep[], i: number, f: (s: FlowStep) => FlowStep) => steps.map((s, j) => (j === i ? f(s) : s));
+const DESIGN: FlowStep = { kind: "design", roles: [{ role: "designer", label: "ui" }], on: false };
 
-export const setDesign = (steps: FlowStep[], on: boolean) => steps.map((s) => (s.kind === "design" ? { ...s, on } : s));
+/** Turns the Design step on or off; turned on in a flow with none (a proposal dropped it), it goes back first. */
+export const setDesign = (steps: FlowStep[], on: boolean): FlowStep[] =>
+  steps.some((s) => s.kind === "design") ? steps.map((s) => (s.kind === "design" ? { ...s, on } : s)) : on ? [{ ...DESIGN, on }, ...steps] : steps;
 
 /** Moves the check step at `from` to `to`, kept among the check steps. */
 export function moveStep(steps: FlowStep[], from: number, to: number): FlowStep[] {
@@ -139,17 +142,19 @@ export const runningSteps = (steps: FlowStep[]) => steps.filter((s) => s.on);
 /** Beside a Lead's proposal: what it does to a node or a whole step. */
 export type Mark = "new" | "changed" | "removed";
 export type GraphRole = { role: string; label?: string; mark?: Mark };
-/** A row of the graph: one step. `on` false: a ghost node (the Design step off, or no Code Review). `n` counts the
+/** A row of the graph: one step. `on` false: a ghost node (the Design step off or gone, or no Code Review). `n` counts the
  *  check steps (0 for the others); `mark` is a whole step's, on a check frame or a single node. */
 export type GraphRow = { kind: StepKind; n: number; on: boolean; roles: GraphRole[]; mark?: Mark };
 
 const CODE_REVIEW: FlowStep = { kind: "final_review", roles: [{ role: "code_reviewer" }], on: false };
 
-/** The rows of a flow: its steps in order, and a ghost Code Review when it has none. */
+/** The rows of a flow: its steps in order, a ghost Design step first when it has none and a ghost Code Review last. */
 export function graphRows(steps: FlowStep[]): GraphRow[] {
   let n = 0;
   const rows = steps.map((s): GraphRow => ({ kind: s.kind, n: s.kind === "check" ? n++ : 0, on: s.on, roles: s.roles.map((r) => ({ ...r })) }));
-  return steps.some((s) => s.kind === "final_review") ? rows : [...rows, { kind: "final_review", n: 0, on: false, roles: CODE_REVIEW.roles }];
+  const design: GraphRow[] = steps.some((s) => s.kind === "design") ? [] : [{ kind: "design", n: 0, on: false, roles: DESIGN.roles }];
+  const review: GraphRow[] = steps.some((s) => s.kind === "final_review") ? [] : [{ kind: "final_review", n: 0, on: false, roles: CODE_REVIEW.roles }];
+  return [...design, ...rows, ...review];
 }
 
 /** The proposed flow's rows marked against the flow now. A check step is matched to one now with the same roles (it
@@ -234,9 +239,10 @@ export function plainWords(steps: FlowStep[], roles: FlowRole[]): PlainStep[] {
   const tickets = (label: string): PlainPart[] => (label === "ui" ? ["UI tickets"] : ["tickets labelled ", { label }]);
   const verb = (names: string[], one: string, many: string) => `${and(names)} ${names.length > 1 ? many : one}`;
 
-  const design = steps.find((s) => s.kind === "design");
+  // A flow with no Design step reads like one with it off, as the graph draws its ghost.
+  const design = steps.find((s) => s.kind === "design") ?? DESIGN;
   // Mockups only get drawn when the Design step is on and someone on the team has its role.
-  const mockups = !!design?.on && design.roles.some((r) => has(r.role));
+  const mockups = design.on && design.roles.some((r) => has(r.role));
   const checks = steps.filter((s) => s.kind === "check");
   const review = steps.find((s) => s.kind === "final_review");
   // A step only checks or reads when someone on the team has one of its roles: Build and the fail line go by those.
@@ -264,13 +270,11 @@ export function plainWords(steps: FlowStep[], roles: FlowRole[]): PlainStep[] {
   };
 
   const out: Omit<PlainStep, "n">[] = [];
-  if (design) {
-    const label = design.roles[0]?.label;
-    out.push({
-      kind: "design", name: stepName(design), on: design.on, skipped: design.on ? skippedOf(design) : [],
-      text: mockups ? ["The Designer draws the mockups for ", ...(label ? tickets(label) : ["every ticket"]), ". You approve them before the Dev builds."] : ["No mockups: the Dev builds from the ticket."],
-    });
-  }
+  const label = design.roles[0]?.label;
+  out.push({
+    kind: "design", name: stepName(design), on: design.on, skipped: design.on ? skippedOf(design) : [],
+    text: mockups ? ["The Designer draws the mockups for ", ...(label ? tickets(label) : ["every ticket"]), ". You approve them before the Dev builds."] : ["No mockups: the Dev builds from the ticket."],
+  });
   const build = steps.find((s) => s.kind === "build");
   if (build) {
     const then = checked ? "The Dev builds the ticket and opens it for review." : reads ? "The Dev builds the ticket. Nothing checks it before the Code Review." : "The Dev builds the ticket. Nothing checks it before it's ready to merge.";
