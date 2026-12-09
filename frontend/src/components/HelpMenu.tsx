@@ -14,7 +14,7 @@ import { ErrorLine } from "./Callout";
 import { errorText } from "../lib/useAction";
 import { Tip } from "./HoverTip";
 import { UpdateRow } from "./UpdateStatus";
-import { updateView } from "../lib/updateFrom";
+import { updateNotice } from "../lib/updateFrom";
 
 const REPO = "https://github.com/get-loft/loft";
 
@@ -42,7 +42,7 @@ export function HelpMenu({ live, update }: { live: boolean; update: UpdateStatus
     f();
   };
   // The pill's notice, which it can't show below 768 px.
-  const notice = update && update.phase !== "up_to_date" ? updateView(update) : null;
+  const notice = update && updateNotice(update);
   const row = "flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-[13px] text-fg hover:bg-white/5 focus-visible:bg-white/5 focus-visible:outline-none";
   // A row's own shortcut; hidden on touch, where keys mean nothing.
   const kbd = (k: string) => <kbd className="ml-auto rounded border border-b-2 border-line-strong bg-ink-850 px-1.5 font-mono text-[10.5px] text-fg-2 [@media(pointer:coarse)]:hidden">{k}</kbd>;

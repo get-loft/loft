@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { Check, ChevronDown, Users } from "lucide-react";
 import { useAgents, usePermissions } from "../hooks/lists";
 import { useLiveWork } from "../hooks/useLiveWork";
@@ -44,11 +44,14 @@ const TONE: Record<LiveState, { chip: string; dot: string | null }> = {
 export default function LiveViewPage() {
   const agents = useAgents().items;
   const permissions = usePermissions().items;
-  const [picked, setPicked] = useState<string | null>(() => loadTeam());
+  // A pick made here, then the team the link came from (`?team=`), then the last pick.
+  const [picked, setPicked] = useState<string | null>(null);
+  const [saved] = useState(loadTeam);
+  const from = useSearchParams()[0].get("team");
   const now = useNow(30_000);
   const teams = useMemo(() => teamsOf(agents ?? []), [agents]);
   const counts = useMemo(() => countByTeam(agents ?? []), [agents]);
-  const team = agents ? pickTeam(agents, picked) : null;
+  const team = agents ? pickTeam(agents, picked, from, saved) : null;
   const asks = useMemo(() => pendingAsks(permissions ?? []), [permissions]);
   const { work: live } = useLiveWork(agents);
   const work = useMemo(() => deliveryWork(live), [live]);

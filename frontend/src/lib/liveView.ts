@@ -138,12 +138,15 @@ export const teamsOf = (agents: LiveAgent[]): string[] => groupByTeam(agents).ma
 /** The team's Lead, or null when it has none. */
 export const leadOf = (agents: LiveAgent[], team: string): LiveAgent | null => agents.find((a) => teamOf(a) === team && a.role === "lead") ?? null;
 
-/** The team to show: the last pick while it still exists, else the first team with a Lead, else the first team. */
-export function pickTeam(agents: LiveAgent[], last: string | null): string | null {
+/** The team to show: the first of `wanted` (the pick made here, the team the link came from, the last pick) that still
+ *  exists, else the first team with a Lead, else the first team. */
+export function pickTeam(agents: LiveAgent[], ...wanted: (string | null)[]): string | null {
   const teams = teamsOf(agents);
-  if (last && teams.includes(last)) return last;
-  return teams.find((t) => leadOf(agents, t)) ?? teams[0] ?? null;
+  return wanted.find((t) => t && teams.includes(t)) ?? teams.find((t) => leadOf(agents, t)) ?? teams[0] ?? null;
 }
+
+/** The Live view's link, opening on `team` (the group of the agent or page it's on) when there is one. */
+export const liveHref = (team?: string | null) => (team ? `/live?team=${encodeURIComponent(team)}` : "/live");
 
 export type LiveTeam = { team: string; hub: { lead: LiveCard } | { name: string }; cards: LiveCard[] };
 

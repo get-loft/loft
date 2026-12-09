@@ -9,24 +9,34 @@ export function runningOn(s: Pick<UpdateStatus, "branch" | "current">): string {
   return [s.branch && `follows ${s.branch}`, `runs ${s.current}`].filter(Boolean).join(" · ");
 }
 
-/** The Update status as a dot, a short label (the top bar's pill), its state as the status menu says it, and the
- * sentence behind it; null when off, or for a phase this app doesn't know. */
-export function updateView(s: UpdateStatus): { dot: string; label: string; state: string; title: string } | null {
+/** The Update status as a dot, a short label (the top bar's pill), a word for where the label doesn't fit, its state as
+ * the status menu says it, and the sentence behind it; null when off, or for a phase this app doesn't know. */
+export function updateView(s: UpdateStatus): { dot: string; label: string; word: string; state: string; title: string } | null {
   const agents = `${s.running_agents} agent${s.running_agents === 1 ? "" : "s"}`;
   const from = s.branch ? ` from ${s.branch}` : "";
   const failed = failedStep(s.error);
-  const views: Partial<Record<string, [string, string, string, string]>> = {
-    up_to_date: ["bg-good", "up to date", "Up to date", `Running ${s.current}${from}, the latest commit.`],
-    waiting: ["bg-warn animate-pulse-soft", "update waiting", `Waiting for ${agents}`, `${s.latest}${from} is available. Installs once ${agents} finish.`],
-    available: ["bg-accent", "update available", "Available", `${s.latest}${from} is available${s.subject ? `: ${s.subject}` : ""}. It installs only when you click Update to ${s.latest}.`],
-    updating: ["bg-warn animate-pulse-soft", "updating…", "Updating…", `Building ${s.latest}${from}; loft restarts when done.`],
-    restart: ["bg-warn animate-pulse-soft", "restart to update", "Restart to update", s.why ?? "A newer build is on disk than the one running."],
-    error: ["bg-bad", failed ?? "update failed", failed ? `F${failed.slice(1)}` : "Failed", s.error ?? "Update failed."],
-    blocked: ["bg-warn", "can't update", "Can't update", s.why ?? "Loft's checkout can't be updated."],
+  const views: Partial<Record<string, [string, string, string, string, string]>> = {
+    up_to_date: ["bg-good", "up to date", "latest", "Up to date", `Running ${s.current}${from}, the latest commit.`],
+    waiting: ["bg-warn animate-pulse-soft", "update waiting", "waiting", `Waiting for ${agents}`, `${s.latest}${from} is available. Installs once ${agents} finish.`],
+    available: ["bg-accent", "update available", "update", "Available", `${s.latest}${from} is available${s.subject ? `: ${s.subject}` : ""}. It installs only when you click Update to ${s.latest}.`],
+    updating: ["bg-warn animate-pulse-soft", "updating…", "updating", "Updating…", `Building ${s.latest}${from}; loft restarts when done.`],
+    restart: ["bg-warn animate-pulse-soft", "restart to update", "restart", "Restart to update", s.why ? upper(s.why) : "A newer build is on disk than the one running."],
+    error: ["bg-bad", failed ?? "update failed", "failed", failed ? `F${failed.slice(1)}` : "Failed", s.error ?? "Update failed."],
+    blocked: ["bg-warn", "can't update", "blocked", "Can't update", s.why ?? "Loft's checkout can't be updated."],
   };
   const v = views[s.phase];
-  return v ? { dot: v[0], label: v[1], state: v[2], title: v[3] } : null;
+  return v ? { dot: v[0], label: v[1], word: v[2], state: v[3], title: v[4] } : null;
 }
+
+/** The top bar's update notice (the pill's, and Help's below 768 px): the view with, while it updates, the step it is
+ * on in place of "updating…"; null when up to date. */
+export function updateNotice(s: UpdateStatus): ReturnType<typeof updateView> {
+  const view = s.phase === "up_to_date" ? null : updateView(s);
+  const step = updateStep(s);
+  return view && { ...view, label: step?.text ?? view.label, title: step ? `${step.text}. ${view.title}` : view.title };
+}
+
+const upper = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
 
 /** While it updates, the step it is on and since when, shown like a held restart (a run indicator); null otherwise,
  * also without its start (no time to show). */

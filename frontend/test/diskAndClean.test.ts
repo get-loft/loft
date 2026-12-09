@@ -291,7 +291,7 @@ test("a failed restart says why under the status menu's Update row in failure in
   const base = { phase: "restart", current: "abc", latest: null, error: null, branch: "develop" };
   let { div, unmount } = await render(h(UpdateRow, { s: { ...base, running_agents: 0, why: "restart failed: exec: permission denied" }, live: true }));
   await flush();
-  assert.equal(note(div)!.textContent, "restart failed: exec: permission denied");
+  assert.equal(note(div)!.textContent, "Restart failed: exec: permission denied");
   assert.ok(note(div)!.classList.contains("text-bad") && note(div)!.classList.contains("line-clamp-2"));
   assert.ok(note(div)!.classList.contains("break-words"), "a 120-character token wraps, so the clamp ends in …");
   unmount();

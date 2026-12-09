@@ -230,6 +230,21 @@ test("a Needs you card's link opens Needs you on its item: scrolled to and ringe
   }
 });
 
+test("a link from a team's agent opens on that team, over the last pick; a team that's gone falls back to it", async () => {
+  localStorage.clear();
+  localStorage.setItem("loft:live-view-team", "loft");
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  for (const [entry, want] of [["/live?team=acme", "Team: acme"], ["/live?team=gone", "Team: loft"], ["/live", "Team: loft"]]) {
+    const { div, done } = await render((R) => h(R, { initialEntries: [entry] }, h(LiveViewPage)));
+    try {
+      assert.equal(div.querySelector('button[aria-label^="Team:"]')!.getAttribute("aria-label"), want, entry);
+    } finally {
+      done();
+    }
+  }
+  localStorage.clear();
+});
+
 // #1026: Live view has no tab or setting. A saved "Show Live view" either way is ignored; /live opens it with the Agents tab lit.
 for (const saved of [false, true]) {
   test(`with "Show Live view" saved ${saved ? "on" : "off"} from before, /live opens Live view under a lit Agents tab, with no Live view tab and a back link`, async () => {
@@ -297,7 +312,9 @@ test("the Agents header: its title, the total and working counts and the Live vi
     const working = aside.textContent!.match(/8 total · (\d) working/)![1];
     assert.ok(+working > 0);
     assert.equal([...aside.querySelectorAll("span")].find((s) => s.textContent === `${working} working`)!.className, "text-accent");
-    const link = aside.querySelector('a[href="/live"]')!;
+    // It opens on the open agent's team.
+    const link = aside.querySelector('a[href^="/live"]')!;
+    assert.match(link.getAttribute("href")!, /^\/live\?team=./);
     assert.equal(link.textContent!.trim(), "Live view");
     assert.ok(link.querySelector("svg"), "with the Live view icon");
     assert.match(link.parentElement!.className, /flex-wrap/, "it drops under the counts when the column is narrow");
@@ -308,7 +325,7 @@ test("the Agents header: its title, the total and working counts and the Live vi
     assert.match(phone.className, /(^| )md:hidden( |$)/, "only below 768 px");
     assert.ok(!phone.closest("aside"), "outside the roster a phone hides");
     assert.equal(phone.previousElementSibling?.querySelector('[data-testid="chat-header-actions"]') !== null, true, "right under the chat header");
-    assert.match(phone.querySelector('a[href="/live"]')!.className, /hit-44/, "with a 44px hit area");
+    assert.match(phone.querySelector('a[href^="/live"]')!.className, /hit-44/, "with a 44px hit area");
     assert.match(phone.textContent!, new RegExp(`8 total · ${working} working`));
   } finally {
     done();

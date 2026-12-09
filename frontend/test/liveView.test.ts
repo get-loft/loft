@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cardOf, deliveryWork, hrefOf, LINE_TONE, linePath, liveTeam, loadTeam, pendingAsks, pickTeam, saveTeam, sinceOf, stateOf, teamsOf, type LiveAgent } from "../src/lib/liveView.ts";
+import { cardOf, deliveryWork, hrefOf, LINE_TONE, linePath, liveTeam, liveHref, loadTeam, pendingAsks, pickTeam, saveTeam, sinceOf, stateOf, teamsOf, type LiveAgent } from "../src/lib/liveView.ts";
 import type { LiveDelivery } from "../src/lib/liveWork.ts";
 
 const agent = (id: string, over: Partial<LiveAgent> = {}): LiveAgent => ({
@@ -66,6 +66,13 @@ test("teams are the named groups A–Z; the pick is the last one, else the first
   assert.equal(pickTeam(as, "gone"), "Beta", "a team that's gone falls back");
   assert.equal(pickTeam([agent("x", { group: "solo" })], null), "solo");
   assert.equal(pickTeam([agent("x", { group: "" })], null), null);
+  // The pick made here, then the team the link came from, then the last pick.
+  assert.equal(pickTeam(as, null, "zeta", "alpha"), "zeta", "the team you came from");
+  assert.equal(pickTeam(as, "alpha", "zeta", "Beta"), "alpha", "a pick made on the page wins");
+  assert.equal(pickTeam(as, null, "gone", "alpha"), "alpha", "a link to a team that's gone falls back to the last pick");
+  assert.equal(pickTeam(as, null, null, null), "Beta", "no context: the default");
+  assert.equal(liveHref("my team"), "/live?team=my%20team");
+  assert.equal(liveHref(""), "/live", "an agent with no group");
 });
 
 test("the pick is remembered in the browser, and blocked storage is no error", () => {

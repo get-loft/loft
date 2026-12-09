@@ -87,6 +87,8 @@ async function render(at = "/") {
 }
 const needsYouButton = (div: Element) => div.querySelector<HTMLAnchorElement>('a[href="/needs-you"]')!;
 const pill = (div: Element) => div.querySelector<HTMLButtonElement>('button[aria-label^="This Mac"]')!;
+/** The pill's text as it reads from 1280 px, without the word that stands in for the label below it. */
+const wide = (p: Element) => [...p.childNodes].filter((n) => !(n as Element).matches?.("[data-pill-word]")).map((n) => n.textContent).join("");
 const menu = (div: Element) => div.querySelector('[role=dialog][aria-label="This Mac"]');
 const bar = (div: Element) => div.querySelector('[role=group][aria-label="Usage and this Mac"]');
 
@@ -148,10 +150,11 @@ test("the pill says live and the update's notice; its menu has the time, Loft, U
   const { div, done } = await render();
   try {
     const p = pill(div);
-    assert.equal(p.textContent, "live·update waiting");
+    assert.equal(wide(p), "live·update waiting");
     assert.equal(p.getAttribute("aria-label"), "This Mac: live, session 48% used, update waiting");
-    // Below 1280 the notice gives way to its dot (the readings are in the menu).
-    assert.deepEqual([...p.querySelectorAll(".max-xl\\:hidden")].map((s) => s.textContent), ["·", "update waiting"]);
+    // Below 1280 the notice gives way to its dot and a word (the readings are in the menu).
+    assert.deepEqual([...p.querySelectorAll(".max-xl\\:hidden")].map((s) => s.textContent), ["update waiting"]);
+    assert.deepEqual([...p.querySelectorAll(".xl\\:hidden")].map((s) => s.textContent), ["waiting"]);
     assert.equal(menu(div), null);
 
     await act(async () => p.click());
@@ -195,7 +198,8 @@ test("Bar puts the readings in the bar from 1280 px, and the menu then keeps onl
     await act(async () => window.dispatchEvent(new CustomEvent(SETTINGS_SAVED, { detail: { readings_in_bar: true, show_simulator: true } })));
     assert.deepEqual(barsHide("max-2xl:hidden"), [true, true, true], "a sixth tab: bars from 1536");
     // With the meters in the bar the notice gives way below 1440 already.
-    assert.equal(pill(div).querySelectorAll(".max-\\[90rem\\]\\:hidden").length, 2);
+    assert.equal(pill(div).querySelectorAll(".max-\\[90rem\\]\\:hidden").length, 1);
+    assert.equal(pill(div).querySelector(".min-\\[90rem\\]\\:hidden")!.textContent, "waiting", "and its word shows below 1440");
 
     await act(async () => pill(div).click());
     const rows = [...menu(div)!.querySelectorAll("[data-reading]")];
@@ -223,7 +227,7 @@ test("the pill has the session's ring in its tone, with its tooltip, wherever th
       assert.ok(!ring(div)!.classList.contains("xl:hidden"), "in the menu: at every width");
       assert.equal(circle(div).getAttribute("stroke-dasharray"), "48 100");
       assert.ok(circle(div).classList.contains("stroke-accent"));
-      assert.equal(pill(div).textContent, "live·update waiting", "it adds no text");
+      assert.equal(wide(pill(div)), "live·update waiting", "it adds no text");
       await act(async () => window.dispatchEvent(new CustomEvent(SETTINGS_SAVED, { detail: { readings_in_bar: true } })));
       assert.ok(ring(div)!.classList.contains("xl:hidden"), "in the bar: only below 1280, where the meters hide");
       assert.equal(pill(div).getAttribute("aria-label"), "This Mac: live, session 48% used, update waiting");
@@ -276,7 +280,7 @@ test("a failed or blocked update says why in the menu's foot, in place of the us
     let { div, done } = await render();
     try {
       await act(async () => pill(div).click());
-      assert.equal(menu(div)!.querySelector("[data-restart-note]")!.textContent, "restart failed: exec: permission denied");
+      assert.equal(menu(div)!.querySelector("[data-restart-note]")!.textContent, "Restart failed: exec: permission denied", "as a sentence");
       assert.match(menu(div)!.textContent!, /denied.*Settings$/);
       assert.doesNotMatch(menu(div)!.textContent!, /Updates install when the agents are idle/);
     } finally {
@@ -303,7 +307,9 @@ test("while an update builds, the pill names its step and the menu's Update row 
     let { div, done } = await render();
     try {
       const p = pill(div);
-      assert.equal(p.textContent, "live·Pulling develop");
+      assert.equal(wide(p), "live·Pulling develop");
+      assert.equal(p.querySelector("[data-pill-word]")!.textContent, "updating");
+      assert.equal(div.querySelector('button[aria-label^="Help"]')!.getAttribute("aria-label"), "Help: Pulling develop", "the phone's Help says the same step");
       assert.equal(p.getAttribute("aria-label"), "This Mac: live, session 48% used, Pulling develop");
       assert.equal(p.getAttribute("title"), "Pulling develop. Building def5678 from develop; loft restarts when done.");
       await act(async () => p.click());
@@ -314,7 +320,7 @@ test("while an update builds, the pill names its step and the menu's Update row 
     update = { ...waiting, phase: "error", error: "Building web failed: `pnpm run build` failed: error TS2304" };
     ({ div, done } = await render());
     try {
-      assert.equal(pill(div).textContent, "live·failed building web");
+      assert.equal(wide(pill(div)), "live·failed building web");
       // A long step truncates in place of pushing the bar off screen: the pill, its box and the label may shrink.
       const label = pill(div).querySelector("[data-pill-label]")!;
       assert.ok(label.classList.contains("truncate") && label.classList.contains("min-w-0"));
@@ -338,9 +344,10 @@ test("an update that waits for the click: the pill says so (its dot below 1280),
   const { div, done } = await render();
   try {
     const p = pill(div);
-    assert.equal(p.textContent, "live·update available");
+    assert.equal(wide(p), "live·update available");
     assert.equal(p.getAttribute("aria-label"), "This Mac: live, session 48% used, update available");
-    assert.deepEqual([...p.querySelectorAll(".max-xl\\:hidden")].map((s) => s.textContent), ["·", "update available"]);
+    assert.deepEqual([...p.querySelectorAll(".max-xl\\:hidden")].map((s) => s.textContent), ["update available"]);
+    assert.equal(p.querySelector(".xl\\:hidden[data-pill-word]")!.textContent, "update", "below 1280 a word stays beside the dot");
     assert.ok(!p.querySelector(".bg-accent")!.classList.contains("max-xl:hidden"), "its dot stays at every width");
 
     await act(async () => p.click());
