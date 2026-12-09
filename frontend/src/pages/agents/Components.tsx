@@ -1,5 +1,5 @@
 // The Components an agent placed in its reply with `show` (the message's meta.components), drawn under its text.
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ChevronDown, Table } from "lucide-react";
 
 /** One Component as the message keeps it: its name, its data and its plain-text version. */
@@ -72,6 +72,7 @@ function numericColumns(t: TableData): boolean[] {
  * rows. Wider than the frame, it scrolls sideways inside it; past 10 rows, Show all opens the rest in place. */
 export function TableComponent({ data }: { data: TableData }) {
   const [all, setAll] = useState(false);
+  const area = useRef<HTMLDivElement>(null);
   const title = data.title?.trim();
   const numeric = numericColumns(data);
   const rows = all ? data.rows : data.rows.slice(0, SHORT_ROWS);
@@ -87,7 +88,13 @@ export function TableComponent({ data }: { data: TableData }) {
       {data.rows.length === 0 ? (
         <p className="px-4 py-3.5 text-[13px] text-fg-3">No rows.</p>
       ) : (
-        <div className="overflow-x-auto" tabIndex={0} role="region" aria-label={title || "Table"}>
+        <div
+          ref={area}
+          className="overflow-x-auto focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
+          tabIndex={0}
+          role="region"
+          aria-label={title || "Table"}
+        >
           <table className="w-full border-collapse text-left">
             {title && <caption className="sr-only">{title}</caption>}
             <thead>
@@ -103,9 +110,9 @@ export function TableComponent({ data }: { data: TableData }) {
                   {data.columns.map((_, i) => (
                     <td
                       key={i}
-                      className={`px-4 py-2 align-top text-[13px] text-fg ${numeric[i] ? "whitespace-nowrap text-right font-mono tabular-nums" : ""}`}
+                      className={`px-4 py-2 align-top text-fg ${numeric[i] ? "whitespace-nowrap text-right font-mono text-[12px] tabular-nums" : "text-[13px]"}`}
                     >
-                      {numeric[i] ? r[i] : <span className="block w-max max-w-[280px]">{r[i]}</span>}
+                      {numeric[i] ? r[i] : <span className="block w-max max-w-[280px] [overflow-wrap:anywhere]">{r[i]}</span>}
                     </td>
                   ))}
                 </tr>
@@ -117,8 +124,12 @@ export function TableComponent({ data }: { data: TableData }) {
       {!all && data.rows.length > SHORT_ROWS && (
         <button
           type="button"
-          onClick={() => setAll(true)}
-          className="flex w-full items-center justify-center gap-1.5 border-t border-line px-4 py-2.5 text-[12.5px] leading-[1.45] text-fg-2 hover:text-fg"
+          onClick={() => {
+            // The button goes once the rows open: keep keyboard focus in the table, without moving the chat.
+            area.current?.focus({ preventScroll: true });
+            setAll(true);
+          }}
+          className="flex w-full items-center justify-center gap-1.5 border-t border-line px-4 py-2.5 text-[12.5px] leading-[1.45] text-fg-2 hover:text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent max-md:min-h-11"
         >
           <span>Show all {plural(data.rows.length, "row")}</span>
           <ChevronDown className="size-3.5" aria-hidden />

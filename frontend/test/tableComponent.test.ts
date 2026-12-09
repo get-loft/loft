@@ -55,8 +55,12 @@ test("a table is drawn under the reply's text, with its title as caption and the
   assert.ok(!heads[0].className.includes("text-right"));
   const cells = [...t.querySelectorAll("tbody tr")[0].querySelectorAll("td")];
   assert.ok(cells[2].className.includes("font-mono") && cells[2].className.includes("tabular-nums"));
-  assert.ok(!cells[1].className.includes("font-mono"));
-  assert.equal(div.querySelector("[role=region]")!.getAttribute("tabindex"), "0", "the scrolling area takes keyboard focus");
+  assert.ok(cells[2].className.includes("text-[12px]") && !cells[2].className.includes("text-[13px]"), "numbers are {typography.mono}, 12px");
+  assert.ok(!cells[1].className.includes("font-mono") && cells[1].className.includes("text-[13px]"));
+  assert.match(cells[1].firstElementChild!.className, /\[overflow-wrap:anywhere\]/, "a long unbroken word wraps at 280px");
+  const area = div.querySelector("[role=region]")!;
+  assert.equal(area.getAttribute("tabindex"), "0", "the scrolling area takes keyboard focus");
+  assert.match(area.className, /focus-visible:outline-accent/, "with the accent focus ring");
   assert.ok(!div.textContent!.includes("Show all"));
 });
 
@@ -65,8 +69,12 @@ test("a long table shows 10 rows and Show all opens the rest in place", () => {
   assert.equal(div.querySelectorAll("tbody tr").length, 10);
   assert.match(div.textContent!, /Errors24 rows/, "the head counts every row");
   const more = [...div.querySelectorAll("button")].find((b) => b.textContent === "Show all 24 rows")!;
+  assert.match(more.className, /focus-visible:outline-accent/);
+  assert.match(more.className, /max-md:min-h-11/, "44px to tap on a phone");
+  more.focus();
   act(() => more.dispatchEvent(new MouseEvent("click", { bubbles: true })));
   assert.equal(div.querySelectorAll("tbody tr").length, 24);
+  assert.equal(document.activeElement, div.querySelector("[role=region]"), "focus moves to the table, not the page");
   assert.ok(![...div.querySelectorAll("button")].some((b) => b.textContent!.startsWith("Show all")), "no Show less");
 });
 
