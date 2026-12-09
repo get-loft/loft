@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { actionsMinutes, barSegments, ciWait, codeParts, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, ticketRows } from "../src/lib/deliveryState.ts";
+import { actionsMinutes, barSegments, cardAction, ciWait, issueCardAction, codeParts, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, stateDot, ticketRows } from "../src/lib/deliveryState.ts";
 
 const at = (state: string, more: { stall_reason?: string | null; needs_human?: boolean; started?: boolean } = {}) =>
   deliveryStateLine({ state, started: more.started ?? true, stall_reason: more.stall_reason ?? null, needs_human: more.needs_human ?? false });
@@ -164,4 +164,50 @@ test("a warning's YAML is a block of its own; short code stays inline", () => {
     { kind: "text", text: ". Add " },
     { kind: "block", text: "concurrency: { group: x, cancel-in-progress: true }" },
   ]);
+});
+
+test("the grill's end card shows the button its spec's page would, from the live summary, never Pause", () => {
+  const live = (state: string, more: { can_pause?: boolean; can_resume?: boolean; can_reopen?: boolean } = {}) => ({ state, started: state !== "planned", ...more });
+  assert.equal(cardAction(live("planned"), false), "start", "not started");
+  assert.equal(cardAction(live("running", { can_pause: true }), false), null, "running: only the state line");
+  assert.equal(cardAction(live("final_review", { can_pause: true }), true), null);
+  for (const s of ["stalled", "paused", "needs_human"]) assert.equal(cardAction(live(s, { can_resume: true }), true), "resume", s);
+  assert.equal(cardAction(live("ready", { can_reopen: true }), true), "reopen", "done with tickets published since");
+  assert.equal(cardAction(live("ready"), true), null, "done with nothing new");
+  assert.equal(cardAction(live("settled"), true), null, "its spec PR merged");
+  // Started somewhere else: the summary wins over the card's frozen word.
+  assert.equal(cardAction(live("ready", { can_reopen: true }), false), "reopen");
+  // Before the summary is read (or with no record of it), the card's word.
+  assert.equal(cardAction(undefined, false), "start");
+  assert.equal(cardAction(undefined, true), null);
+  assert.equal(cardAction(null, true), null);
+});
+
+test("a spec's issue card in the chat shows the same button as the grill's end card, from the Delivery it read", () => {
+  const d = (state: string, more: { can_pause?: boolean; can_resume?: boolean; can_reopen?: boolean } = {}) => ({ state, started: state !== "planned", ...more });
+  assert.equal(issueCardAction(d("ready", { can_reopen: true }), false), "reopen", "done with tickets published since");
+  for (const s of ["stalled", "paused", "needs_human"]) assert.equal(issueCardAction(d(s, { can_resume: true }), false), "resume", s);
+  assert.equal(issueCardAction(d("planned"), false), "start", "not started");
+  assert.equal(issueCardAction(null, false), "start", "no Delivery yet: Start makes it");
+  assert.equal(issueCardAction(d("running", { can_pause: true }), false), null, "running: only the state line");
+  assert.equal(issueCardAction(d("ready"), false), null, "done with nothing new");
+  assert.equal(issueCardAction(d("merged"), false), null, "its spec PR merged");
+  // Not read yet: no button at all.
+  assert.equal(issueCardAction(undefined, false), null);
+  // Someone else owns the spec: no Start, as on its page; a started one still offers what carries it on.
+  assert.equal(issueCardAction(d("planned"), true), null);
+  assert.equal(issueCardAction(d("ready", { can_reopen: true }), true), "reopen");
+  // The same decision as the end card's for every Delivery it read.
+  for (const x of [d("planned"), d("running", { can_pause: true }), d("stalled", { can_resume: true }), d("ready", { can_reopen: true }), d("ready"), d("settled")]) assert.equal(issueCardAction(x, false), cardAction(x, false), x.state);
+});
+
+test("the card's state dot: the tone's colour, amber when Reopen delivery waits on you, violet once merged", () => {
+  assert.equal(stateDot({ state: "running" }, "running"), "accent");
+  assert.equal(stateDot({ state: "stalled" }, "stalled"), "bad");
+  assert.equal(stateDot({ state: "paused" }, "paused"), "muted");
+  assert.equal(stateDot({ state: "ready", can_reopen: true }, "done"), "warn");
+  assert.equal(stateDot({ state: "ready" }, "done"), "good");
+  assert.equal(stateDot({ state: "settled", pr_merged: true }, "done"), "merged");
+  assert.equal(stateDot({ state: "settled", pr_merged: false }, "done"), "good", "the server's wording doesn't decide it");
+  assert.equal(stateDot({ state: "merged" }, "done"), "merged");
 });

@@ -11,6 +11,8 @@ export type DeliverySummary = Omit<IssueDelivery, "tickets" | "spec"> & {
   local: boolean;
   /** A standalone ticket's Delivery. An older server sends none of those. */
   standalone?: boolean;
+  /** The spec's Loft issue (a standalone ticket's own), when Loft has it. An older server sends none. */
+  issue_id?: string | null;
   tickets: { number: number; id?: string; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; verdicts?: Record<string, string>; step?: string | null }[];
 };
 

@@ -96,6 +96,10 @@ _Avoid_: Stopped, cancelled, on hold
 The action that restarts a stalled or paused Delivery, or a ticket that needs the user after too many change rounds: Loft first checks GitHub for what is already done, then wakes only the agent the step still waits on. The user may always resume; the Lead may resume a transient stall, never a paused Delivery or one waiting on the user, and only within the project's limits (ADR 0006).
 _Avoid_: Retry, restart
 
+**Reopen** (Delivery):
+The action that restarts a done Delivery (ready or settled) to build the tickets published to its spec since: the spec PR goes back to draft and the next ticket starts. Only while the spec PR is not merged or closed; after that, new tickets go in a new spec. Every card that offers a spec's Delivery (the end-of-planning card, the issue card, the spec's page) offers Reopen in the same way.
+_Avoid_: Re-open, restart, start again
+
 **Role brief**:
 The fixed instructions Loft writes for a role and sends with that role's wake in a Delivery. An agent's standing instructions add to it but can't change how the Delivery works.
 _Avoid_: Role prompt, template

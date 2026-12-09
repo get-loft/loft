@@ -165,6 +165,8 @@ export type IssueDelivery = {
   can_resume?: boolean;
   /** Reopen delivery applies: it's done, and tickets published into the spec since are open. */
   can_reopen?: boolean;
+  /** Its spec PR merged, and Loft closed the spec and its tickets. An older server doesn't send it. */
+  pr_merged?: boolean;
   /** A ticket, or the final review, waits for the user after too many changes rounds. */
   needs_human?: boolean;
   started: boolean;
@@ -1168,12 +1170,16 @@ export const api = {
     req<{ ok: boolean; duplicate?: boolean; message: Message }>("POST", `/agents/${id}/messages/${messageId}/ui-grill?entry=${entry}`),
   /** "Start delivery" on an end-of-planning card: starts the spec's first ready ticket on the team's Dev, once. */
   startDelivery: (id: string, messageId: number, repo: string, spec: number, initGit = false) =>
-    req<{ ok: boolean; duplicate?: boolean; needs_git?: boolean; dir?: string; message: Message }>("POST", `/agents/${id}/messages/${messageId}/start-delivery?repo=${encodeURIComponent(repo)}&spec=${spec}${initGit ? "&init_git=true" : ""}`),
+    req<{ ok: boolean; needs_git?: boolean; dir?: string; message: Message }>("POST", `/agents/${id}/messages/${messageId}/start-delivery?repo=${encodeURIComponent(repo)}&spec=${spec}${initGit ? "&init_git=true" : ""}`),
   /** Where a Delivery stands: for a plan kept in Loft, "ready" means Merge can run. */
   deliveryState: (repo: string, spec: number) =>
     req<{ state: string; local: boolean; branch: string; base: string }>("GET", `/deliveries/state?repo=${encodeURIComponent(repo)}&spec=${spec}`),
   /** Merge for a plan kept in Loft: its spec branch into the project's checked-out base, when the tree is clean. */
   mergeDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/merge", { repo, spec }),
+  /** Resume on a chat card: a stalled or paused Delivery (or one waiting for the user) carries on. */
+  resumeDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/resume", { repo, spec }),
+  /** Reopen delivery on a chat card: a done Delivery builds the tickets published since; its spec PR goes back to draft. */
+  reopenDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/reopen", { repo, spec }),
   /** Stores a pasted image for the next message; send its `file` in `send`'s images. */
   upload: async (id: string, image: Blob) => {
     const res = await fetch(`/api/agents/${id}/uploads`, { method: "POST", body: image });

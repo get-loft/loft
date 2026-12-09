@@ -15,6 +15,7 @@ import { useAgents } from "../hooks/lists";
 import { useLiveWork } from "../hooks/useLiveWork";
 import { errorText, useAction } from "../lib/useAction";
 import { answerBody, beingLookedAt, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, reloadsOn, runningLine, unseenIds, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
+import { ThumbScroll } from "../components/ScrollThumb";
 
 
 /** One item: why it waits, its text, where to act and what can be sent from here. One seen before this visit is less
@@ -262,7 +263,7 @@ export default function NeedsYouPage() {
   );
 
   return (
-    <div className="h-full overflow-y-auto">
+    <ThumbScroll frame="h-full">
       <div className="mx-auto flex w-full max-w-[900px] flex-col gap-4 px-4 pb-5 sm:px-5">
         {/* The header keeps its own space under it: no gap after it. */}
         <div className="-mb-4">
@@ -305,6 +306,6 @@ export default function NeedsYouPage() {
           </ul>
         )}
       </div>
-    </div>
+    </ThumbScroll>
   );
 }

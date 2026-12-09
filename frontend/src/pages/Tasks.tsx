@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { Link, useLocation, useNavigate, type To, useParams, useSearchParams } from "react-router";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { MD_CODE } from "./agents/Components";
 import { ArrowLeft, ChevronRight, CircleCheck, CircleDot, ExternalLink, ListFilter, MessageSquare, NotebookPen, Plus, RefreshCw, Search, X } from "lucide-react";
 import { api, type MirrorSync, type Agent, type Task, type TaskComment } from "../lib/api";
 import { parseFilters, resolveFrom, withFilters, type IssueFilters, type Source } from "../lib/issueFilters";
@@ -214,7 +215,7 @@ export default function TasksPage() {
           <BoardPage filter={filterMenu} kept={kept} issues={issues} tasks={tasks} deliveries={deliveries} loaded={deliveriesLoaded} agentById={agentById} params={params} setParams={(n) => setParams(n)} openSpec={(id) => openOnBoard(id)} openTicket={(id) => openOnBoard(id)} />
         )}
       </div>
-      {openId && <Dialog title="Issue" size="page" onClose={() => openOnBoard(null)}>{detail}</Dialog>}
+      {openId && <Dialog title="Issue" size="page" thumb onClose={() => openOnBoard(null)}>{detail}</Dialog>}
       {creating && <NewTaskDialog agents={agents} projects={projects} onClose={() => setCreating(false)} />}
     </div>
   );
@@ -235,7 +236,7 @@ export function IssueModal({ id: first, onClose }: { id: string; onClose: () => 
   useEffect(loadDeliveries, [loadDeliveries]);
   const t = tasks?.find((x) => x.id === id);
   return (
-    <Dialog title="Issue" size="page" onClose={onClose}>
+    <Dialog title="Issue" size="page" thumb onClose={onClose}>
       <OpenIssue.Provider value={setId}>
         {t ? (
           <TaskDetail task={t} tasks={tasks ?? []} agents={agents} agentById={agentById} repos={repos} deliveries={deliveries} reloadDeliveries={loadDeliveries}
@@ -512,7 +513,7 @@ function Block({ title, text, tone }: { title: string; text: string; tone?: stri
     <section>
       <div className={cx("eyebrow mb-2", tone)}>{title}</div>
       <div className="prose-chat text-fg-2">
-        <Markdown remarkPlugins={[remarkGfm]}>{text}</Markdown>
+        <Markdown remarkPlugins={[remarkGfm]} components={MD_CODE}>{text}</Markdown>
       </div>
     </section>
   );
@@ -553,7 +554,7 @@ function ThreadEntry({ c, agent, agents }: { c: TaskComment; agent?: Agent; agen
           </div>
           {extra && (
             <div className={cx("prose-chat mt-1 text-[13px]", c.meta.error ? "text-bad" : "text-fg-2")}>
-              <Markdown remarkPlugins={[remarkGfm]}>{extra}</Markdown>
+              <Markdown remarkPlugins={[remarkGfm]} components={MD_CODE}>{extra}</Markdown>
             </div>
           )}
         </div>
@@ -582,7 +583,7 @@ function ThreadEntry({ c, agent, agents }: { c: TaskComment; agent?: Agent; agen
           <span>· {when}</span>
         </div>
         <div className="prose-chat text-[13.5px]">
-          <Markdown remarkPlugins={[remarkGfm]} components={{ a: (p) => <MentionChip {...p} agents={agents} /> }}>{linkMentions(c.text, agents)}</Markdown>
+          <Markdown remarkPlugins={[remarkGfm]} components={{ ...MD_CODE, a: (p) => <MentionChip {...p} agents={agents} /> }}>{linkMentions(c.text, agents)}</Markdown>
         </div>
         {gh === "pending" && !c.meta.github?.auto && <Approval c={c} />}
       </div>

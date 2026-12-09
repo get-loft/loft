@@ -218,6 +218,10 @@ components:
     typography: "{typography.meta}"
     rounded: "{rounded.full}"
     padding: 3px
+  scroll-thumb:
+    backgroundColor: "{colors.ink-600}"
+    rounded: "{rounded.full}"
+    width: 6px
   component-frame:
     backgroundColor: "{colors.ink-900}"
     borderColor: "{colors.line-strong}"
@@ -358,6 +362,12 @@ skeletons and small boxes.
   once the scroll stops.
 - On the `board-canvas`, Fit and zoom to a team glide for 240ms (ease-out); panning and
   zooming by hand follow the pointer with no easing.
+- The main scroll areas on the desktop (the chat, the agent list, the Home, the Project page,
+  Needs you, the issue page) draw their own `scroll-thumb`: 6px, no track, 3px from the edge,
+  shown while scrolling or hovered and gone 1s after. It never widens, hovered or dragged.
+  Hitting the top or the end, or pushing on past it, squashes it about 15% against that edge,
+  and it springs back in 420ms (`cubic-bezier(.34, 1.45, .5, 1)`). The scrolling itself stays
+  native. Phones, menus and dialogs keep the native bar.
 - Under `prefers-reduced-motion`, nothing animates: every element renders in its final state,
   the flock included, and the board jumps to its new view.
 
@@ -393,14 +403,15 @@ skeletons and small boxes.
   cards: `{colors.ink-900}` at 80%, a `{colors.line-strong}` hairline, `{rounded.2xl}`. An
   optional head line (an icon in `{colors.fg-3}`, a 13px medium title, a mono count) sits above a
   `{colors.line}` rule. Long content is cut, with a "Show all" line at its foot that opens it in place.
-- `code-block`: code in a reply, from a fenced Markdown block or the code Component: a head line
-  with the file name and the language in mono and a Copy `msg-act` ("Copied" for a moment), then
-  the code in the `syntax` colours. It scrolls sideways and never wraps.
+- `code-block`: code in a reply, Saved, an issue and its comments or a grill question, from a fenced
+  Markdown block or the code Component: a head line with the file name and the language in mono and
+  a Copy `msg-act` ("Copied" for a moment), then the code in the `syntax` colours. It scrolls sideways and never wraps.
 - `hit-44`: a small control's 44px hit area on a phone, an invisible 44px box centered on it. Phone means
   width < 48rem (`max-md:`) everywhere, never `pointer-coarse:`, so every touch size changes at the same
   width. The box reaches past the control and must not reach another one: a control narrower or
   shorter than 44px gets a 44px slot, or its neighbours sit 44px apart centre to centre (the chat
   header's actions, a memory's actions, the (?) help's 32px slot plus a 6px gap).
+- `scroll-thumb`: the main scroll areas' own thumb on the desktop (see Motion).
 - `board-canvas`: the Live view's ground: `{colors.ink-900}` with a grid of 1px dots (white at
   8%, 22px apart at 100%, hidden under 40%) and a `{colors.line}` top border. Scroll or drag
   moves what is on it; ⌘/Ctrl-scroll or pinch zooms around the pointer. Everything on it
