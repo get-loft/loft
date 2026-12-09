@@ -27,6 +27,20 @@ export function useSystem(live: boolean): SystemReading | null {
 // Whole class names, so Tailwind finds them.
 const fill = (r: Reading) => (r.tone === "bad" ? "bg-bad" : r.tone === "warn" ? "bg-warn" : "bg-accent");
 const text = (r: Reading) => (r.tone === "bad" ? "text-bad" : r.tone === "warn" ? "text-warn" : "text-fg-2");
+const stroke = (r: Reading) => (r.tone === "bad" ? "stroke-bad" : r.tone === "warn" ? "stroke-warn" : "stroke-accent");
+
+/** A reading as a 14 px ring filled to its percent in its tone, with its tooltip: the status pill's session wherever
+ *  the meters aren't. Hidden from screen readers: the pill's label says it. */
+export function ReadingRing({ r, className }: { r: Reading & { pct: number }; className?: string }) {
+  return (
+    <span title={r.tip.join(". ")} aria-hidden="true" data-ring={r.tone ?? "normal"} className={cx("flex shrink-0", className)}>
+      <svg viewBox="0 0 14 14" className="size-3.5 -rotate-90" aria-hidden="true">
+        <circle cx="7" cy="7" r="5.5" fill="none" strokeWidth="2" className="stroke-ink-700" />
+        <circle cx="7" cy="7" r="5.5" fill="none" strokeWidth="2" pathLength={100} strokeDasharray={`${Math.max(0, Math.min(100, r.pct))} 100`} className={stroke(r)} />
+      </svg>
+    </span>
+  );
+}
 
 /** The readings as compact meters in the top bar, each with its tooltip. `bars` hides the bars where they don't fit
  *  (below 1440 px with the five tabs, below 1536 px beside a Simulator or Live view tab), leaving the values. */
