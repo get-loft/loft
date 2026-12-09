@@ -165,6 +165,12 @@ test("a template that changes more than one part of the flow reads as using it; 
   const mine = setDesign(addCheckStep(DEFAULT, "security"), true);
   assert.equal(changeLine({ at: "", by: "user", before: { steps: mine }, after: { steps: TEMPLATES[0].steps } }), "You used the Quick template");
   assert.equal(describeChange(TEMPLATES[1].steps, TEMPLATES[2].steps), "turned the Design step on", "Careful to Full team is one switch");
+  const split = addCheckStep(removeRole(removeRole(LOFT, 2, "designer"), 2, "security"), "security");
+  assert.deepEqual(kinds(split), ["design", "build", "qa", "security", "final_review"]);
+  assert.equal(describeChange(split, TEMPLATES[2].steps), "used the Full team template", "only the checks differ, by more than one edit");
+  const labelled = setLabel(setLabel(addCheckStep(removeRole(DEFAULT, 2, "security"), "security"), 2, "designer", "ui"), 3, "security", "login");
+  assert.equal(describeChange(labelled, TEMPLATES[1].steps), "used the Careful template");
+  assert.equal(describeChange(split, removeStep(split, 3)), "removed the check step with security", "one edit still reads as itself");
 });
 
 test("a proposal's rows: a role New, Removed or Changed, a moved step Changed on its frame, a dropped step Removed in its old place", () => {

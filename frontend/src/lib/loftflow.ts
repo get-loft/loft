@@ -92,19 +92,20 @@ export function describeChange(before: FlowStep[], after: FlowStep[], roleName: 
   const b = before.filter((s) => s.kind === "check");
   const a = after.filter((s) => s.kind === "check");
   const differs = (i: number) => !same(b[i], a[i]);
+  const without = (f: FlowStep[], i: number) => f.filter((_, j) => j !== i);
   if (a.length === b.length + 1) {
     const i = a.findIndex((_, j) => differs(j));
-    return `added a check step with ${list(a[i])}`;
+    if (same(without(a, i), b)) return `added a check step with ${list(a[i])}`;
   }
   if (a.length === b.length - 1) {
     const i = b.findIndex((_, j) => differs(j));
-    return `removed the check step with ${list(b[i])}`;
+    if (same(without(b, i), a)) return `removed the check step with ${list(b[i])}`;
   }
   if (a.length === b.length) {
     const sorted = (f: FlowStep[]) => f.map(canon).sort();
     if (same(sorted(a), sorted(b)) && !same(a, b)) return "reordered the check steps";
     const i = a.findIndex((_, j) => differs(j));
-    if (i >= 0) {
+    if (i >= 0 && same(without(a, i), without(b, i))) {
       const added = a[i].roles.filter((r) => !b[i].roles.some((x) => x.role === r.role));
       const removed = b[i].roles.filter((r) => !a[i].roles.some((x) => x.role === r.role));
       if (added.length === 1 && !removed.length) return `added ${roleName(added[0].role)} to Check`;
