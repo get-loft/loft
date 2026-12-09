@@ -254,7 +254,7 @@ test("the pill has the session's ring in its tone, with its tooltip, wherever th
   }
 });
 
-test("a failed or blocked update says why in the menu's foot, in place of the usual line, and keeps the Settings link", async () => {
+test("a failed or blocked update says why in the menu's foot, in place of the usual line, and keeps the Settings link; a restart's note hides that line (#1109)", async () => {
   try {
     for (const [over, why] of [[{ phase: "error", error: "cargo build failed" }, "cargo build failed"], [{ phase: "blocked", why: "Loft's checkout has local changes." }, "Loft's checkout has local changes."]] as const) {
       update = { ...waiting, ...over };
@@ -271,8 +271,19 @@ test("a failed or blocked update says why in the menu's foot, in place of the us
         done();
       }
     }
+    // A restart's note under the Update row says why it hasn't happened: the usual line would contradict it.
+    update = { ...waiting, phase: "restart", latest: null, running_agents: 0, why: "restart failed: exec: permission denied" };
+    let { div, done } = await render();
+    try {
+      await act(async () => pill(div).click());
+      assert.equal(menu(div)!.querySelector("[data-restart-note]")!.textContent, "restart failed: exec: permission denied");
+      assert.match(menu(div)!.textContent!, /denied.*Settings$/);
+      assert.doesNotMatch(menu(div)!.textContent!, /Updates install when the agents are idle/);
+    } finally {
+      done();
+    }
     update = waiting;
-    const { div, done } = await render();
+    ({ div, done } = await render());
     try {
       await act(async () => pill(div).click());
       assert.match(menu(div)!.textContent!, /Updates install when the agents are idle\.Settings$/);

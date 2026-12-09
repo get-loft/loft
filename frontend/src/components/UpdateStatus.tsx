@@ -41,6 +41,10 @@ type Sent = { at: number; previous: Status };
  *  when the status menu closes, so reopening the menu doesn't turn Restart back on. */
 let sentRestart: Sent | null = null;
 
+/** Why a waiting build hasn't restarted, as the Mac's Settings says it; null while a held restart says what it waits
+ *  for instead. Shown under the status menu's Update row, in place of the menu foot's usual line. */
+export const restartNote = (s: Status) => (s.phase === "restart" && !restartHeld(s) && s.why) || null;
+
 /** The status menu's Update row: its state, the commit's subject when it waits for Update to, and the branch it follows;
  *  Restart when a build waits, and while a sweep, a clean or runs hold the restart, the run indicator with a link to the
  *  sweep's or clean's log, or the step an update is on. Nothing when it's off. */
@@ -60,6 +64,7 @@ export function UpdateRow({ s, live }: { s: Status; live: boolean }) {
   // Sweeping or waiting for a sweep, a clean or runs, with the build on disk, or an update's step: the run indicator.
   const step = updateStep(s);
   const held = restartHeld(s) ?? step;
+  const note = restartNote(s);
   // An update's step only moves with the event stream: while it's down, no ticking time that may be stale.
   const stale = held === step && !live;
   const restart = () => ask.run(async () => {
@@ -95,6 +100,12 @@ export function UpdateRow({ s, live }: { s: Status; live: boolean }) {
             </ActionButton>
           )}
         </span>
+      )}
+      {/* Why a waiting build hasn't restarted, as the Mac's Settings says it: a failed restart in failure ink, the agents
+          it waits for in the usual one. A held restart says what it waits for above. break-words: an unbroken token (a
+          path, a hash) wraps too, so the clamp ends in "…". */}
+      {note && (
+        <span data-restart-note className={cx("col-start-2 line-clamp-2 min-w-0 whitespace-normal break-words text-[11px]", note.startsWith("restart failed") ? "text-bad" : "text-fg-2")}>{note}</span>
       )}
       {/* Two lines, not one: it's what to read before the click, and a phone has no hover title. The top bar is nowrap. */}
       {s.phase === "available" && s.subject && <span data-subject className="col-start-2 line-clamp-2 min-w-0 whitespace-normal text-[11px] text-fg-2">{s.subject}</span>}
