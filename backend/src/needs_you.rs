@@ -656,7 +656,10 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             let quiet = age_secs(&last) / 60;
             let since = run["waiting_since"].as_str().map(String::from).unwrap_or(last.clone());
             let reason = if !waiting.is_empty() && age_secs(&since) / 60 >= QUIET_MINUTES {
-                Some(format!("Waiting on a background task for {} min: {}.", age_secs(&since) / 60, clip(&waiting.join(", "), 80)))
+                // A clipped list already ends in "…", so no full stop after it.
+                let list = clip(&waiting.join(", "), 80);
+                let stop = if list.ends_with('…') { "" } else { "." };
+                Some(format!("Waiting on a background task for {} min: {list}{stop}", age_secs(&since) / 60))
             } else if waiting.is_empty() && !last.is_empty() && quiet >= QUIET_MINUTES {
                 let restarts = state.rt.lock().unwrap().auto_restarts.get(&a.id).copied().unwrap_or(0);
                 Some(if restarts >= crate::agents::MAX_AUTO_RESTARTS {
@@ -1742,20 +1745,27 @@ mod tests {
     #[test]
     fn a_stuck_run_offers_restart_and_says_it_keeps_queued_messages() {
         let st = state();
-        let dev = agent(&st, "Dev");
         let ago = (chrono::Utc::now() - chrono::Duration::minutes(14)).to_rfc3339();
-        {
-            let mut rt = st.rt.lock().unwrap();
-            rt.running.insert(dev.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
-            rt.runs.insert(dev.id.clone(), crate::state::RunInfo {
-                last_output_at: ago.clone(), waiting_on: vec!["x".repeat(200)], waiting_since: Some(ago), ..Default::default()
-            });
-        }
-        let items = collect(&st).unwrap();
-        let stuck = items.iter().find(|i| i.kind == "stuck").expect("a stuck item");
-        assert_eq!(stuck.actions[0]["label"], "Restart");
-        assert!(stuck.reason.starts_with("Waiting on a background task for 14 min: xxx"), "{}", stuck.reason);
-        assert!(stuck.reason.ends_with("…. Restart keeps queued messages."), "{}", stuck.reason);
+        let stuck_reason = |name: &str, task: String| {
+            let a = agent(&st, name);
+            {
+                let mut rt = st.rt.lock().unwrap();
+                rt.running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+                rt.runs.insert(a.id.clone(), crate::state::RunInfo {
+                    last_output_at: ago.clone(), waiting_on: vec![task], waiting_since: Some(ago.clone()), ..Default::default()
+                });
+            }
+            let items = collect(&st).unwrap();
+            let stuck = items.iter().find(|i| i.kind == "stuck" && i.agent.as_ref().is_some_and(|(id, _)| *id == a.id)).expect("a stuck item");
+            assert_eq!(stuck.actions[0]["label"], "Restart");
+            stuck.reason.clone()
+        };
+        // A short list ends with a full stop.
+        assert_eq!(stuck_reason("Dev", "npm test".into()), "Waiting on a background task for 14 min: npm test. Restart keeps queued messages.");
+        // A clipped list ends with its "…", and no full stop after it.
+        let long = stuck_reason("Builder", "x".repeat(200));
+        assert!(long.starts_with("Waiting on a background task for 14 min: xxx"), "{long}");
+        assert!(long.ends_with("x… Restart keeps queued messages."), "{long}");
     }
 
     #[tokio::test]
