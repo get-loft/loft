@@ -6375,6 +6375,27 @@ pub(crate) mod tests {
         assert_eq!((state_of("octo/twin-a"), state_of("octo/twin-b")), ("closed".to_string(), "review".to_string()));
     }
 
+    /// #1095 (Security's N2 on #1100): with both same-number Deliveries paused, the call is refused as paused, not
+    /// as "pick one".
+    #[tokio::test]
+    async fn two_paused_same_number_deliveries_refuse_as_paused() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (dev_a, _) = building(&st, &fake, "twin-a", &[]).await;
+        let (dev_b, _) = building(&st, &fake, "twin-b", &[]).await;
+        planner_on(&st, "home", Some("git@github.com:octo/home.git"));
+        let qa = moved(&st, &busy(&st, "Twin QA", "home", "qa"), "home", &["twin-a", "twin-b"]);
+        tool(&st, &dev_a, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &dev_b, "submit_ticket", submit_41()).await.unwrap();
+        crate::delivery::pause(&st, "octo/twin-a", 40).await.unwrap();
+        crate::delivery::pause(&st, "octo/twin-b", 40).await.unwrap();
+
+        let err = tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap_err();
+        assert!(err.starts_with("The Delivery of spec #40 is paused"), "{err}");
+        let state_of = |slug: &str| st.db.get_delivery(slug, 40).unwrap().unwrap().ticket(41).unwrap().state.clone();
+        assert_eq!((state_of("octo/twin-a"), state_of("octo/twin-b")), ("review".to_string(), "review".to_string()));
+    }
+
     /// #1095 (Security on #1083): a Code reviewer the user nudges onto ticket #41 after its recorded one left is on
     /// that ticket, so another project's spec PR #41 in its final review doesn't take its verdict: the call is
     /// refused, and once the user pauses that Delivery it reviews the ticket.

@@ -2400,12 +2400,16 @@ fn is_on(state: &AppState, d: &Delivery, n: i64, fin: bool, me: &crate::db::Agen
 }
 
 /// Of what a number names in `me`'s projects, the one to use: of the ones waiting on a call (else of all), the only
-/// one, else the only one `me` is on. Err names them when that doesn't settle it.
+/// one, else the only one `me` is on. Err names them when that doesn't settle it, or says they're all paused.
 fn one_of(state: &AppState, found: Vec<Named>, me: &crate::db::Agent, name: &str) -> Result<Option<Named>, String> {
     let live: Vec<&Named> = found.iter().filter(|(d, n, fin)| waiting(d, *n, *fin)).collect();
     let pool = if live.is_empty() { found.iter().collect() } else { live };
     if pool.len() < 2 {
         return Ok(pool.first().map(|x| (*x).clone()));
+    }
+    // All paused: say so, not "pick one" (#1095).
+    if pool.iter().all(|(d, _, _)| d.state == "paused") {
+        refuse_paused(&pool[0].0)?;
     }
     let mine: Vec<&&Named> = pool.iter().filter(|(d, n, fin)| is_on(state, d, *n, *fin, me)).collect();
     if let [one] = mine[..] {
