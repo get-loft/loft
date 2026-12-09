@@ -13071,8 +13071,10 @@ pub(crate) mod tests {
 
         // The grill ends with the approved design: #41 starts with nobody pressing anything.
         crate::grill::mcp_call(&st, &iris, "grill_end", &json!({ "summary": "Done." })).unwrap().unwrap();
+        // The ticket starts, then the Dev is woken: wait for both.
+        let woken_on_41 = || woken(&st, &dev).last().is_some_and(|w| w.contains("build ticket #41"));
         for _ in 0..200 {
-            if states()[0] != "open" {
+            if states()[0] != "open" && woken_on_41() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
