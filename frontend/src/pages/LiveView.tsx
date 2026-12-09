@@ -236,10 +236,13 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
   // Drag pans and two fingers pinch. A press that moves under 5px stays a click; one that moved doesn't click.
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const dragged = useRef(false);
+  // Pointers down on the canvas: a press focuses a card, and that focus mustn't move or zoom the board under it.
+  const pressed = useRef(0);
   const onPointerDown = (e: ReactPointerEvent) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
     const ps = pointers.current;
     if (!ps.size) dragged.current = false;
+    pressed.current++;
     ps.set(e.pointerId, { x: e.clientX, y: e.clientY });
     const start = { x: e.clientX, y: e.clientY };
     const el = canvasRef.current!;
@@ -266,6 +269,7 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
     const up = (u: PointerEvent) => {
       if (u.pointerId !== e.pointerId) return;
       ps.delete(u.pointerId);
+      pressed.current--;
       window.removeEventListener("pointermove", moveP);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", up);
@@ -275,13 +279,14 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
     window.addEventListener("pointercancel", up);
   };
 
-  // A card that takes keyboard focus is brought into view; while far, its team is zoomed first. The canvas itself never
+  // A card that takes keyboard focus is brought into view; while far, its team is zoomed first. Focus from a press does
+  // neither, so a drag that starts on a card moves the board as it is. The canvas itself never
   // scrolls: the browser may already have scrolled it to the card before this runs, so that scroll is undone here and the
   // card measured where it sits without it.
   const onFocus = (e: FocusEvent) => {
     const el = canvasRef.current!;
     const v = viewRef.current;
-    if (!v || e.target === el) return;
+    if (!v || e.target === el || pressed.current > 0) return;
     const [sx, sy] = [el.scrollLeft, el.scrollTop];
     const c = el.getBoundingClientRect();
     const b = (e.target as HTMLElement).getBoundingClientRect();
@@ -400,7 +405,7 @@ function Frame({ team: t, index, at, phone, now, z, onZoom }: { team: LiveTeam; 
     <ul className={cx("space-y-2", lead && !phone && "w-[448px] shrink-0")} aria-label={`${t.team}'s agents`}>
       {t.cards.map((c) => (
         <li key={c.agent.id}>
-          {far ? <FarCard card={c} /> : <Card card={c} now={now} />}
+          <Card card={c} now={now} far={far} />
         </li>
       ))}
     </ul>
@@ -521,25 +526,6 @@ function StateMark({ state }: { state: LiveState }) {
   return null;
 }
 
-/** An agent's `far-card`, in the near card's size and place: its sticker at 46px, its name and its state mark; the whole
- *  line in its tooltip and accessible name. */
-function FarCard({ card: c }: { card: LiveCard }) {
-  return (
-    <Link
-      to={c.href}
-      data-state={c.state}
-      data-far-card
-      title={wholeLine(c)}
-      aria-label={wholeLine(c)}
-      className={cx("flex h-[60px] items-center gap-3 rounded-xl border pl-2 pr-4", FAR_CARD[c.state])}
-    >
-      <Sticker avatar={c.agent.avatar} size={46} />
-      <span className="min-w-0 flex-1 truncate text-[20px] font-medium tracking-[-0.01em]">{c.agent.name}</span>
-      <StateMark state={c.state} />
-    </Link>
-  );
-}
-
 function StateChip({ card }: { card: LiveCard }) {
   const tone = TONE[card.state];
   return (
@@ -557,8 +543,25 @@ function Since({ card, now }: { card: LiveCard; now: number }) {
 
 /** An agent's card, 60px high: sticker, name, state, its Delivery ticket and step or its status line, and since when.
  *  The title is cut first (never below its number), then the step, whole in its tooltip. It opens its Needs you item,
- *  or the agent's chat. Idle is dimmed. */
-function Card({ card: c, now }: { card: LiveCard; now: number }) {
+ *  or the agent's chat. Idle is dimmed.
+ *  While far it is a `far-card`, in the same size and place: its sticker at 46px, its name and its state mark, the whole
+ *  line in its tooltip and accessible name. Both are the same link, so one that has focus keeps it across the switch. */
+function Card({ card: c, now, far }: { card: LiveCard; now: number; far: boolean }) {
+  if (far)
+    return (
+      <Link
+        to={c.href}
+        data-state={c.state}
+        data-far-card
+        title={wholeLine(c)}
+        aria-label={wholeLine(c)}
+        className={cx("flex h-[60px] items-center gap-3 rounded-xl border pl-2 pr-4", FAR_CARD[c.state])}
+      >
+        <Sticker avatar={c.agent.avatar} size={46} />
+        <span className="min-w-0 flex-1 truncate text-[20px] font-medium tracking-[-0.01em]">{c.agent.name}</span>
+        <StateMark state={c.state} />
+      </Link>
+    );
   return (
     <Link
       to={c.href}

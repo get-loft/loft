@@ -303,10 +303,36 @@ test("tabbing to a card while far zooms its team first, then brings the card int
   try {
     key("-", 3);
     assert.ok(scaleOf(div) < 0.6);
-    act(() => (div.querySelector('section[aria-label="acme"] li a') as HTMLElement).focus());
+    const card = div.querySelector('section[aria-label="acme"] li a') as HTMLElement;
+    act(() => card.focus());
     await glided();
     assert.equal(scaleOf(div), 1, "the team zoomed in");
     assert.equal(div.querySelector('section[aria-label="acme"]')!.getAttribute("data-far"), null);
+    assert.equal(div.querySelector('section[aria-label="acme"] li a'), card, "the far card became the near one, the same link");
+    assert.equal(document.activeElement, card, "and it keeps focus");
+  } finally {
+    done();
+  }
+});
+
+test("a press on a far card doesn't zoom or move the board: the focus it gives is not the keyboard's", async () => {
+  sessionStorage.clear();
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  const { div, done } = await render((R) => h(R, null, h(LiveViewPage)));
+  try {
+    key("-", 3);
+    const board = div.querySelector("[data-board]") as HTMLElement;
+    const before = board.style.transform;
+    const card = div.querySelector('section[aria-label="acme"] li a') as HTMLElement;
+    act(() => void card.dispatchEvent(new dom.window.MouseEvent("pointerdown", { bubbles: true, button: 0 })));
+    act(() => card.focus());
+    await glided();
+    assert.equal(board.style.transform, before, "the board stays as it was while the button is down");
+    act(() => void window.dispatchEvent(new dom.window.MouseEvent("pointerup", { button: 0 })));
+    act(() => card.blur());
+    act(() => card.focus());
+    await glided();
+    assert.equal(scaleOf(div), 1, "after the release, keyboard focus zooms the team again");
   } finally {
     done();
   }
