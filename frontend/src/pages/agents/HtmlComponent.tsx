@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { AppWindow, Maximize2, X } from "lucide-react";
 import { Dialog } from "../../components/Dialog";
 import theme from "../../index.css?raw";
+import { ComponentFrame } from "./ComponentFrame";
 
 export type HtmlData = { title?: string; html: string; text: string };
 
@@ -37,10 +38,12 @@ export function frameDoc(html: string) {
 
 /** The frame's limit in the chat: 70% of the window's height, 560px at most. */
 const limit = () => Math.min(560, Math.round(window.innerHeight * 0.7));
+/** The tallest a frame grows: content sized with vh grows with the frame it sizes, until here. */
+const MAX_HEIGHT = 20_000;
 /** Without a height after this long, the frame shows at 240px. */
 const WAIT_MS = 2000;
 
-/** The sealed frame at the height its content reports (48px at least), up to `cap`; a skeleton until it reports. */
+/** The sealed frame at the height its content reports (48px to MAX_HEIGHT), shown up to `cap`; a skeleton until it reports. */
 function SealedFrame({ html, title, cap, onTaller }: { html: string; title: string; cap?: number; onTaller?: (taller: boolean) => void }) {
   const ref = useRef<HTMLIFrameElement>(null);
   const [height, setHeight] = useState<number | null>(null);
@@ -48,7 +51,7 @@ function SealedFrame({ html, title, cap, onTaller }: { html: string; title: stri
     // Only the frame's own messages, and only a height: nothing else in them is read.
     const on = (e: MessageEvent) => {
       const h = e.data?.height;
-      if (e.source === ref.current?.contentWindow && typeof h === "number" && Number.isFinite(h)) setHeight(Math.max(48, Math.min(h, 100_000)));
+      if (e.source === ref.current?.contentWindow && typeof h === "number" && Number.isFinite(h)) setHeight(Math.max(48, Math.min(h, MAX_HEIGHT)));
     };
     window.addEventListener("message", on);
     const t = setTimeout(() => setHeight((h) => h ?? 240), WAIT_MS);
@@ -89,7 +92,7 @@ export function HtmlComponent({ data, from }: { data: HtmlData; from?: string })
   const frameTitle = `${name}, HTML${from ? ` from ${from}` : ""}`;
   const [cap] = useState(limit);
   return (
-    <div className="overflow-hidden rounded-2xl border border-line-strong bg-ink-900/80">
+    <ComponentFrame>
       <div className="flex items-center gap-2 border-b border-line py-1.5 pr-2 pl-4">
         <AppWindow className="size-3.5 shrink-0 text-fg-3" aria-hidden />
         <span className="min-w-0 truncate text-[13px] font-medium text-fg">{name}</span>
@@ -124,6 +127,6 @@ export function HtmlComponent({ data, from }: { data: HtmlData; from?: string })
           </div>
         </Dialog>
       )}
-    </div>
+    </ComponentFrame>
   );
 }

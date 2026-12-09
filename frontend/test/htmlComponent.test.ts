@@ -82,6 +82,8 @@ test("the frame takes the height its content reports, 48px at least, and only fr
   assert.equal(div.querySelector("[data-fade]"), null, "under the limit: no fade");
   report(f, 0);
   assert.equal(box(div).style.height, "48px", "HTML that draws nothing keeps 48px");
+  report(f, 150_000);
+  assert.equal(f.style.height, "20000px", "content sized with vh grows with its frame: clamped at 20000px");
 });
 
 test("taller than the limit it's cut with a fade and Open full, which shows the whole frame in a page dialog", () => {
