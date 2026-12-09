@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { UpdateStatus } from "../src/lib/api.ts";
-import { SWITCH_WARNING, runningOn, switches, updateView } from "../src/lib/updateFrom.ts";
+import { SWITCH_WARNING, runningOn, switches, updateNotice, updateView } from "../src/lib/updateFrom.ts";
 
 const status = (s: Partial<UpdateStatus>): UpdateStatus => ({ phase: "up_to_date", current: "abc1234", latest: null, running_agents: 0, error: null, why: null, ...s });
 
@@ -33,4 +33,19 @@ test("the waiting label is short enough for the top bar's pill, and its menu say
   assert.equal(updateView(status({ phase: "waiting", latest: "def5678" }))?.label, "update waiting");
   assert.equal(updateView(status({ phase: "waiting", latest: "def5678", running_agents: 6 }))?.state, "Waiting for 6 agents");
   assert.equal(updateView(status({ phase: "waiting", latest: "def5678", running_agents: 1 }))?.state, "Waiting for 1 agent");
+});
+
+test("the top bar's notice says the step an update is on, the same in the pill and Help, with a word for narrow bars", () => {
+  const building = status({ phase: "updating", latest: "def5678", step: "Building backend", step_since: "2026-12-09T10:00:00Z" });
+  assert.equal(updateNotice(building)?.label, "Building backend");
+  assert.equal(updateNotice(building)?.title, "Building backend. Building def5678; loft restarts when done.");
+  assert.equal(updateNotice(status({ phase: "updating", latest: "def5678" }))?.label, "updating…", "no step yet");
+  assert.equal(updateNotice(status({})), null, "up to date: no notice");
+  assert.equal(updateNotice(building)?.word, "updating");
+  assert.equal(updateNotice(status({ phase: "available", latest: "def5678" }))?.word, "update");
+  assert.equal(updateNotice(status({ phase: "error", error: "Building web failed: boom" }))?.word, "failed");
+});
+
+test("a failed restart's reason reads as a sentence", () => {
+  assert.equal(updateView(status({ phase: "restart", why: "restart failed: no binary" }))?.title, "Restart failed: no binary");
 });

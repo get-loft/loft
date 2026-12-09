@@ -55,7 +55,7 @@ export default function ProjectPage() {
                 {r && <span dir="ltr">{shortPath(r.path)}</span>}
               </div>
               <h1 className="mt-2 font-serif text-[34px] leading-none tracking-[-0.02em] [overflow-wrap:anywhere]">{name}</h1>
-              {r?.github && <p className="mt-2 font-mono text-[11.5px] text-fg-3">{[r.github, gh?.default_branch].filter(Boolean).join(" · ")}</p>}
+              {r?.github && <p className="mt-2 font-mono text-[11.5px] text-fg-3 [overflow-wrap:anywhere]">{[r.github, gh?.default_branch].filter(Boolean).join(" · ")}</p>}
               {gh?.description && <p className="mt-2 text-[13.5px] text-fg-2">{gh.description}</p>}
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2">

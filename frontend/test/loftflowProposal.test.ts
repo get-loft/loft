@@ -66,7 +66,9 @@ const steps = (div: Element, column: string) => [...div.querySelectorAll(`sectio
 
 test("the item shows the Lead, the reason, and the steps Now and Proposed; the Design step only when it runs", async () => {
   const { div, unmount } = await render(h(LoftFlowProposal, { item: item(), onDone: () => {} }));
-  assert.match(text(div), /^LeadLoftFlow changeloft · .*Run Security before QASecurity fails often on secrets in config; running it first saves QA a run\./);
+  // The head every Needs you item has: the urgency dot, the kind tag, the title, New, and "agent · project · age".
+  assert.match(text(div), /^LoftFlowRun Security before QANewLead · loft · just nowSecurity fails often on secrets in config; running it first saves QA a run\./);
+  assert.equal(div.querySelector("span[title]")?.getAttribute("title"), "Needs you", "the urgency dot");
   assert.deepEqual(steps(div, "Now"), ["1BuildDev", "2CheckQASecurityDesignerui", "3Code ReviewCode reviewer"]);
   assert.deepEqual(steps(div, "Proposed"), ["1BuildDev", "2CheckSecurity", "3CheckQA", "4Code ReviewCode reviewer"]);
   assert.equal(div.querySelector("[data-loftflow-stale]"), null);

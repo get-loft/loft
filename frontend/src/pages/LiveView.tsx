@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { CircleAlert, Minus, Plus, Scan, TriangleAlert, Users } from "lucide-react";
 import { agentsList, useAgents, usePermissions } from "../hooks/lists";
 import { useLiveWork } from "../hooks/useLiveWork";
@@ -50,12 +50,14 @@ const reducedMotion = () => !!window.matchMedia?.("(prefers-reduced-motion: redu
  * header (`board-canvas`). Scroll or drag moves it, ⌘/Ctrl-scroll or pinch zooms around the pointer, and the
  * `zoom-control` and the keys + − 0 1 do the same. It opens at Fit, and its view is kept for the tab's session, so Back
  * from a chat returns to it. The agents list and Live work follow the event stream, so the page never needs a reload.
+ * `?team=` (the Live view link from an agent's chat) opens it on that team: the board glides to its frame and rings it.
  */
 export default function LiveViewPage() {
   const { items: agents, failed } = useAgents();
   const permissions = usePermissions().items;
   const now = useNow(30_000);
   const phone = useMedia("(max-width: 639px)");
+  const focus = useSearchParams()[0].get("team");
   const asks = useMemo(() => pendingAsks(permissions ?? []), [permissions]);
   const { work: live } = useLiveWork(agents);
   const work = useMemo(() => deliveryWork(live), [live]);
@@ -73,7 +75,7 @@ export default function LiveViewPage() {
         />
       </div>
       {ready ? (
-        <Board teams={teams} phone={phone} now={now} />
+        <Board teams={teams} phone={phone} now={now} focus={focus} />
       ) : (
         <div className="relative min-h-0 flex-1 overflow-hidden border-t border-line bg-ink-900">
           {failed && !agents ? (
@@ -112,7 +114,7 @@ function Centered({ children }: { children: ReactNode }) {
 }
 
 /** The canvas and the frames on it, placed in the columns that give the largest Fit, and its view. */
-function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: number }) {
+function Board({ teams, phone, now, focus }: { teams: LiveTeam[]; phone: boolean; now: number; focus: string | null }) {
   const canvasRef = useRef<HTMLDivElement>(null);
   const [canvas, setCanvas] = useState<Size>({ w: 0, h: 0 });
   const spec = phone ? FRAME.phone : FRAME.desktop;
@@ -193,6 +195,24 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
   useEffect(() => {
     if (view) saveView(view);
   }, [view]);
+
+  // `?team=`: once the canvas is measured, glide to that team (over a kept view) and ring its frame for 2 s. A team
+  // that's gone leaves the board as it opens.
+  const [lit, setLit] = useState<string | null>(null);
+  const focused = useRef<string | null>(null);
+  useEffect(() => {
+    if (!focus || focused.current === focus || !canvas.w || !canvas.h) return;
+    focused.current = focus;
+    const i = teams.findIndex((t) => t.team === focus);
+    if (i < 0) return;
+    zoomToTeam(i);
+    setLit(focus);
+  }, [focus, canvas.w, canvas.h, teams, zoomToTeam]);
+  useEffect(() => {
+    if (!lit) return;
+    const t = setTimeout(() => setLit(null), 2000);
+    return () => clearTimeout(t);
+  }, [lit]);
   useEffect(() => () => cancelAnimationFrame(anim.current), []);
 
   // Scroll pans; ⌘/Ctrl-scroll (and a trackpad's pinch, which arrives as one) zooms around the pointer.
@@ -331,7 +351,7 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
         <div data-board className="absolute left-0 top-0 origin-top-left" style={{ width: board.w, height: board.h, transform: `translate(${v.x}px, ${v.y}px) scale(${v.z})` }}>
           {teams.map((t, i) => (
             // The No team frame is keyed apart, so a real team named "No team" doesn't share its key.
-            <Frame key={"name" in t.hub && t.hub.name === NO_TEAM && i === teams.length - 1 ? "\0no-team" : t.team} team={t} index={i} at={layout.at[i]} phone={phone} now={now} z={v.z} onZoom={zoomToTeam} />
+            <Frame key={"name" in t.hub && t.hub.name === NO_TEAM && i === teams.length - 1 ? "\0no-team" : t.team} team={t} index={i} at={layout.at[i]} phone={phone} now={now} z={v.z} lit={lit === t.team} onZoom={zoomToTeam} />
           ))}
         </div>
       </div>
@@ -399,7 +419,7 @@ const STROKE: Record<LineTone, string> = { line: "stroke-line-strong", warn: "st
 /** A `board-frame`: the caption above it, then the Lead's sticker and its lines to the cards that work, need you or
  *  failed; on a phone the Lead is a row on top and there are no lines. A team with no Lead has the cards alone. While far
  *  (under 60%) its cards are `far-card`s, its lines 3px, and a click anywhere in it zooms to it instead of opening. */
-function Frame({ team: t, index, at, phone, now, z, onZoom }: { team: LiveTeam; index: number; at: { x: number; y: number }; phone: boolean; now: number; z: number; onZoom: (i: number) => void }) {
+function Frame({ team: t, index, at, phone, now, z, lit, onZoom }: { team: LiveTeam; index: number; at: { x: number; y: number }; phone: boolean; now: number; z: number; lit: boolean; onZoom: (i: number) => void }) {
   const spec = phone ? FRAME.phone : FRAME.desktop;
   const far = z < FAR;
   const lead = "lead" in t.hub ? t.hub.lead : null;
@@ -418,6 +438,7 @@ function Frame({ team: t, index, at, phone, now, z, onZoom }: { team: LiveTeam; 
       data-frame
       data-index={index}
       data-far={far || undefined}
+      data-lit={lit || undefined}
       className={cx("absolute", far && "cursor-zoom-in [&_a]:cursor-zoom-in")}
       style={{ left: at.x, top: at.y, width: spec.width, paddingTop: CAPTION }}
       onClickCapture={(e) => {
@@ -427,7 +448,7 @@ function Frame({ team: t, index, at, phone, now, z, onZoom }: { team: LiveTeam; 
         onZoom(index);
       }}
     >
-      <div className="relative rounded-2xl border border-line bg-ink-950/72" style={{ padding: spec.pad }}>
+      <div className={cx("relative rounded-2xl border border-line bg-ink-950/72 motion-safe:transition-shadow motion-safe:duration-500", lit && "ring-2 ring-accent")} style={{ padding: spec.pad }}>
         <Caption team={t} z={z} width={spec.width} gap={spec.gap} onZoom={() => onZoom(index)} />
         {phone ? (
           <>

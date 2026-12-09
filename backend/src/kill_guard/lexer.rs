@@ -245,8 +245,6 @@ pub(super) struct Frame {
     pub(super) foreach: bool,
     /// Its commands may not run: an `if`, a loop, a `case`, or a `{` group that may not (after `&&`, a function's body).
     pub(super) maybe: bool,
-    /// A `{` group: the command it begins, the first of those in it.
-    pub(super) group: Option<usize>,
     /// The first command of the list being lexed in it, since its last `;`, newline or `&`: a `&` runs the whole list in
     /// the background (bash; zsh only its last pipeline).
     pub(super) list: usize,
@@ -364,7 +362,7 @@ impl Level {
                 "{" => {
                     let cmd = &mut p.cmds[id];
                     cmd.maybe |= cmd.words.iter().zip(&cmd.quoted).any(|(w, q)| w == "function" && !q);
-                    self.frames.push(Frame { maybe: cmd.maybe, group: Some(id), list: id, ..Default::default() });
+                    self.frames.push(Frame { maybe: cmd.maybe, list: id, ..Default::default() });
                 }
                 "while" | "until" | "if" | "for" | "select" | "repeat" => self.frames.push(Frame { maybe: true, list: id, ..Default::default() }),
                 "foreach" => self.frames.push(Frame { foreach: true, maybe: true, list: id, ..Default::default() }),
