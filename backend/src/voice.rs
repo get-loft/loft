@@ -458,7 +458,7 @@ async fn cleanup_status() -> Result<String, String> {
         return match line {
             Some(l) if l.starts_with('✓') => Ok("Available".into()),
             Some(l) => Err(model_status(l.split_once('(').map_or("", |(_, r)| r.trim_end_matches(')')))),
-            None => Err(model_status(first_line(&models))),
+            None => Err("Unavailable (fm models lists no system model)".into()),
         };
     }
     match fm_output(&fm, "available").await {
@@ -484,7 +484,7 @@ fn first_line(s: &str) -> &str {
     l.char_indices().nth(200).map_or(l, |(i, _)| &l[..i])
 }
 
-/// `s` without terminal colour codes or other control characters, keeping its lines.
+/// `s` without terminal colour codes or other control characters, keeping its lines; a tab becomes a space.
 fn plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -494,6 +494,8 @@ fn plain(s: &str) -> String {
             if chars.next() == Some('[') {
                 while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
             }
+        } else if c == '\t' {
+            out.push(' ');
         } else if c == '\n' || !c.is_control() {
             out.push(c);
         }
@@ -501,10 +503,12 @@ fn plain(s: &str) -> String {
     out
 }
 
-/// The model's reason for being unavailable, as the Mac app's Settings › Apple Intelligence shows it.
+/// The model's reason for being unavailable, as the Mac app's Settings › Apple Intelligence shows it; an unknown
+/// reason at most 200 characters.
 fn model_status(reason: &str) -> String {
     let reason = plain(reason);
     let reason = reason.trim();
+    let reason = reason.char_indices().nth(200).map_or(reason, |(i, _)| &reason[..i]);
     let r = reason.to_lowercase().replace([' ', '_'], "");
     if r.contains("appleintelligencenotenabled") {
         "Turned off in System Settings › Apple Intelligence & Siri".into()
@@ -776,6 +780,15 @@ esac
         assert_eq!(status_call(&st).await["cleanup"], json!({ "on_device": true, "text": "Available" }), "warning");
         fake_fm(&st, &format!("{warn}\n[ \"$1\" = models ] && printf '  ✗ system (modelNotReady)\\n  ✓ pcc\\n'"));
         assert_eq!(status_call(&st).await["cleanup"]["text"], "Getting ready (downloading)");
+        // A tab after the mark still names the system model.
+        fake_fm(&st, r#"[ "$1" = models ] && printf '  Apple Foundation Models\n  \342\234\223\tsystem (AFM)\n'"#);
+        assert_eq!(status_call(&st).await["cleanup"], json!({ "on_device": true, "text": "Available" }), "tab");
+        // A list without the system model says so, never the list's heading.
+        fake_fm(&st, r#"[ "$1" = models ] && printf '  Apple Foundation Models\n  ✗ pcc (Not here)\n'"#);
+        assert_eq!(status_call(&st).await["cleanup"], json!({ "on_device": false, "text": "Unavailable (fm models lists no system model)" }), "no system");
+        // A long reason is cut to 200 characters.
+        fake_fm(&st, &format!("printf '  ✗ system ({})\\n'", "x".repeat(500)));
+        assert_eq!(status_call(&st).await["cleanup"]["text"], format!("Unavailable ({})", "x".repeat(200)), "long reason");
     }
 
     #[test]
@@ -783,6 +796,8 @@ esac
         assert_eq!(model_status("\x1b[38;2;255;107;128mnot today\x1b[0m\x07"), "Unavailable (not today)");
         assert_eq!(model_status("\x1b[1mmodel\x1b[0mNotReady"), "Getting ready (downloading)");
         assert_eq!(model_status("\x1b[0m \r"), "Unavailable");
+        assert_eq!(plain("✓\tsystem\x07"), "✓ system");
+        assert_eq!(model_status(&"é".repeat(300)), format!("Unavailable ({})", "é".repeat(200)));
         assert_eq!(first_line(&plain("\x1b[31mwarning: deprecated\n\x1b[0m\n  Error: Unknown command\n")), "Error: Unknown command");
     }
 
