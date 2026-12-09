@@ -165,6 +165,8 @@ test("a spec waiting for its Delivery shows its fields and Start delivery, which
   assert.ok(card, div.innerHTML);
   const text = card.textContent!;
   for (const s of ["Spec", "octo/loft#798", "Loft issue links", "loft", "0 of 4 tickets done", "Start delivery"]) assert.ok(text.includes(s), `${s} in ${text}`);
+  // #1159: `#number title` is the link, as on pull request cards.
+  assert.equal(card.querySelector('a[href="/issues/spec-1"]')!.textContent, "#798 Loft issue links");
   const startBtn = [...card.querySelectorAll("button")].find((b) => b.textContent === "Start delivery")!;
   act(() => startBtn.click());
   await settle();

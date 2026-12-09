@@ -1,13 +1,14 @@
 // The Components an agent placed in its reply with `show` (the message's meta.components), drawn under its text.
 import { useContext, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Link } from "react-router";
-import { ChevronDown, Circle, CircleCheck, CircleDot, Copy, ExternalLink, GitPullRequest, Image, ListChecks, Quote, Table } from "lucide-react";
+import { ArrowUpRight, ChevronDown, Circle, CircleCheck, CircleDot, Copy, GitPullRequest, Image, ListChecks, Quote, Table } from "lucide-react";
 import { ImageViewer } from "../../components/ImageViewer";
 import { Meter } from "../../components/Meter";
 import { highlight, type Kind } from "../../lib/syntax";
 import { useCopied } from "../../lib/useCopied";
 import { HtmlComponent, htmlData } from "./HtmlComponent";
 import { useTasks } from "../../hooks/lists";
+import { OPEN } from "../../lib/openLabels";
 import { mergeOrder, namedPrs, parseRefs, refLabel } from "../../lib/prRefs";
 import { PullRequestCard } from "./PullRequestCard";
 import { PrsContext, PrsFrame, Row, prKey } from "./TaggedPrs";
@@ -133,7 +134,7 @@ function SafeLink({ to, className, children }: { to: string; className: string; 
 }
 
 /** A pull request or issue Loft doesn't track: its reference and its link, nothing else. */
-function PlainRef({ icon, label, url }: { icon: ReactNode; label: string; url: string }) {
+function PlainRef({ icon, label, open, url }: { icon: ReactNode; label: string; open: string; url: string }) {
   return (
     // Wraps on a phone: the link drops under the reference rather than shrinking out of reach.
     <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-4 py-2.5">
@@ -142,8 +143,9 @@ function PlainRef({ icon, label, url }: { icon: ReactNode; label: string; url: s
         <span className="min-w-0 truncate font-mono text-[11px] text-fg-3">{label}</span>
       </span>
       <SafeLink to={url} className="inline-flex min-w-0 max-w-full items-center gap-1 text-[13px] text-accent hover:underline">
-        <span className="truncate">{url.replace(/^https?:\/\//, "")}</span>
-        <ExternalLink className="size-3 shrink-0" aria-hidden />
+        {/* #1159: one wording for opening it, whoever hosts it. */}
+        <span className="truncate">{open}</span>
+        <ArrowUpRight className="size-3 shrink-0" aria-hidden />
       </SafeLink>
     </div>
   );
@@ -167,7 +169,7 @@ function PullRequestsComponent({ urls, project }: { urls: string[]; project: str
         const row = x.pr && rows.find((r) => r.pr === x.pr);
         return row
           ? <Row key={x.url} row={row} position={null} numbered={false} label={refLabel(row.pr, tracked, project)} />
-          : <PlainRef key={x.url} icon={<GitPullRequest />} label={`${x.slug}#${x.number}`} url={x.url} />;
+          : <PlainRef key={x.url} icon={<GitPullRequest />} label={`${x.slug}#${x.number}`} open={OPEN.pullRequest} url={x.url} />;
       })}
     </PrsFrame>
   );
@@ -181,7 +183,7 @@ function IssueComponent({ url }: { url: string }) {
   const gh = githubIssue(url);
   return (
     <ComponentFrame>
-      <PlainRef icon={<CircleDot />} label={gh ? `${gh.repo}#${gh.number}` : "Issue"} url={url} />
+      <PlainRef icon={<CircleDot />} label={gh ? `${gh.repo}#${gh.number}` : "Issue"} open={OPEN.issue} url={url} />
     </ComponentFrame>
   );
 }

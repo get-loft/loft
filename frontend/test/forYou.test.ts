@@ -127,10 +127,10 @@ test("with nothing to send, the main button goes where the item is handled", () 
 
   const done = item("d", "delivery_done", {
     links: [{ label: "Issue", path: "/issues/spec" }],
-    actions: [{ kind: "open", label: "Open issue", target: { screen: "task", task_id: "spec" } }, { kind: "open", label: "Open PR", target: { url: "https://github.com/o/r/pull/9" } }],
+    actions: [{ kind: "open", label: "Open issue", target: { screen: "task", task_id: "spec" } }, { kind: "open", label: "Open pull request", target: { url: "https://github.com/o/r/pull/9" } }],
   });
   const r = rowActions(done, HOST);
-  assert.deepEqual(r.main, { kind: "open", place: { href: "https://github.com/o/r/pull/9" }, label: "Open PR" });
+  assert.deepEqual(r.main, { kind: "open", place: { href: "https://github.com/o/r/pull/9" }, label: "Open pull request" });
   assert.deepEqual(r.open, { to: "/issues/spec" });
 
   assert.equal(rowActions(item("x", "stuck"), HOST).main, null);

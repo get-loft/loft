@@ -106,9 +106,11 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
         <CircleDot className={cx("size-3.5", toneText(taskStatus(t.status).tone))} />
         <TaskStatus status={t.status} />
         <span className="text-fg-3">{spec ? "Spec" : "Ticket"}</span>
-        {t.github && <span className="text-fg-3">{t.github.repo}#{t.github.number}</span>}
+        {t.github && <span className="text-fg-3">{t.github.repo}</span>}
       </div>
       <Link to={`/issues/${t.id}`} onClick={onClick} className="mt-1 block text-[14px] font-medium text-fg after:absolute after:inset-0 after:content-[''] hover:underline">
+        {/* #1159: `#number title` is the link, as on pull request cards. */}
+        {t.github && <span className="font-mono text-fg-3">#{t.github.number} </span>}
         {t.title || "Untitled"}
       </Link>
       {facts && <div className="mt-0.5 text-[12.5px] text-fg-3">{facts}</div>}

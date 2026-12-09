@@ -78,8 +78,14 @@ test("pull requests are drawn in the agent's order, an untracked one as a plain 
   assert.match(div.textContent!, /Pull requests4/, "the head counts every row, the untracked one too");
   assert.deepEqual(toggles(div), ["Show pull request #43", "Show pull request #41", "Show pull request #42"], "the agent's order, not the merge order, and no position");
   assert.equal(div.querySelector("button[aria-expanded]")!.firstElementChild!.tagName.toLowerCase(), "svg", "no position column: the chevron comes first");
+  // #1159: a tracked row's `#number title` is its link, and there's no "Open on GitHub".
+  const titled = div.querySelector(`a[href="${link(41)}"]`)!;
+  assert.equal(titled.textContent, "#41 Title 41");
+  assert.equal(titled.getAttribute("target"), "_blank");
+  click(div.querySelector('[aria-label="Show pull request #41"]')!);
+  assert.ok(!div.textContent!.includes("Open on GitHub"));
   const plain = div.querySelector(`a[href="${link(9, "kiln/api")}"]`)!;
-  assert.equal(plain.textContent, "github.com/kiln/api/pull/9");
+  assert.equal(plain.textContent, "Open pull request", "#1159's wording, not the URL or \"Open on GitHub\"");
   assert.equal(plain.getAttribute("target"), "_blank");
   assert.match(plain.parentElement!.textContent!, /^kiln\/api#9/);
   // On a phone the link drops under the reference instead of shrinking out of reach.
@@ -99,7 +105,7 @@ test("one tracked pull request is its full card; one untracked is a plain row in
   assert.ok(one.querySelector('[aria-label="Refresh pull request status"]'), "the full card");
   assert.equal(toggles(one).length, 0, "not a list row");
   const none = draw(reply("Up:", [{ name: "pull_requests", data: { pull_requests: [link(9, "kiln/api")] } }]));
-  assert.match(none.textContent!, /Pull requests1kiln\/api#9github\.com\/kiln\/api\/pull\/9/);
+  assert.match(none.textContent!, /Pull requests1kiln\/api#9Open pull request/);
 });
 
 test("a pull request the reply places gets no guessed card too; one it only names still does", () => {
@@ -123,7 +129,7 @@ test("an issue is drawn as its card, by its Loft link or the GitHub link it mirr
     assert.ok(!div.textContent!.includes("TEXT VERSION"));
   }
   assert.equal(unknown.querySelector("[data-issue-card]"), null);
-  assert.match(unknown.textContent!, /kiln\/api#7github\.com\/kiln\/api\/issues\/7/);
+  assert.match(unknown.textContent!, /kiln\/api#7Open issue/);
   assert.equal(unknown.querySelector("a")!.getAttribute("href"), "https://github.com/kiln/api/issues/7");
 });
 
