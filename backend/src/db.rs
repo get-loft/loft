@@ -2708,6 +2708,12 @@ impl Db {
         Ok(ids)
     }
 
+    /// Replaces a message's text and meta, and returns it as it is now.
+    pub fn set_message_body(&self, agent_id: &str, id: i64, content: &str, meta: &Value) -> Result<Option<Message>> {
+        self.0.lock().unwrap().execute("UPDATE messages SET content = ?3, meta = ?4 WHERE agent_id = ?1 AND id = ?2", params![agent_id, id, content, meta.to_string()])?;
+        self.get_message(agent_id, id)
+    }
+
     /// Marks a message cancelled (an agent message taken back out of a queue).
     pub fn mark_cancelled(&self, agent_id: &str, id: i64) -> Result<()> {
         let c = self.0.lock().unwrap();

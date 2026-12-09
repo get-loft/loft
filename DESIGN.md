@@ -36,6 +36,12 @@ colors:
   chart-4: "#2ec4a6"
   chart-5: "#a78bfa"
   chart-other: "#4a4d54"
+  syntax-keyword: "#b99bff"
+  syntax-string: "#5fd4b8"
+  syntax-number: "#f2c46d"
+  syntax-name: "#8cb8ff"
+  syntax-comment: "#85857f"
+  syntax-punctuation: "#a9a8a3"
 typography:
   display:
     fontFamily: Instrument Serif
@@ -82,6 +88,10 @@ typography:
   mono:
     fontFamily: Geist Mono
     fontSize: 12px
+  code:
+    fontFamily: Geist Mono
+    fontSize: 12.5px
+    lineHeight: 1.6
   eyebrow:
     fontFamily: Geist Mono
     fontSize: 10.5px
@@ -208,6 +218,17 @@ components:
     typography: "{typography.meta}"
     rounded: "{rounded.full}"
     padding: 3px
+  component-frame:
+    backgroundColor: "{colors.ink-900}"
+    borderColor: "{colors.line-strong}"
+    rounded: "{rounded.2xl}"
+  code-block:
+    backgroundColor: "{colors.ink-950}"
+    borderColor: "{colors.line}"
+    textColor: "{colors.fg}"
+    typography: "{typography.code}"
+    rounded: "{rounded.xl}"
+    padding: 12px
 ---
 
 # Loft
@@ -246,6 +267,12 @@ here first.
   `{colors.chart-1}` to `{colors.chart-5}` in that fixed order, and the sixth and later fold into
   `{colors.chart-other}`. An entity keeps its colour when a filter changes the series. These
   are for chart marks only, never text or status.
+- Highlighted code uses the `syntax` colours and nothing else: `{colors.syntax-keyword}` for
+  keywords, `{colors.syntax-string}` for strings, `{colors.syntax-number}` for numbers and
+  constants, `{colors.syntax-name}` for function and type names, `{colors.syntax-comment}` for
+  comments, `{colors.syntax-punctuation}` for punctuation, and `{colors.fg}` for the rest. They
+  share their values with `{colors.merged}`, `{colors.good}`, `{colors.warn}` and
+  `{colors.info}`, but inside code they carry no status, and they are never used outside code.
 - The web is dark only. The iPhone and Mac add a light appearance with the same warm greys
   inverted; it follows the system.
 
@@ -257,6 +284,7 @@ here first.
   KPIs). Nowhere else.
 - Buttons are `{typography.label}` (13px); chat messages are `{typography.chat}`.
 - Section labels are `{typography.eyebrow}`: mono, uppercase, wide tracking, `{colors.fg-3}`.
+- Code is `{typography.code}`, in a reply's text and in the `code-block`.
 - Numbers use tabular figures.
 
 ## Layout
@@ -361,6 +389,13 @@ skeletons and small boxes.
 - `run-indicator`: the chat's live line while work runs: a turning `{colors.accent}` ✻, a
   ticking timer and what is happening ("✻ 1m 55s · Writing…"); "✻ Done in 2m 23s" after.
 - `msg-act`: a message's actions, 28px ghost pills with a 44px hit area on a phone.
+- `component-frame`: the frame of a Component in a reply, and of the pull request and issue
+  cards: `{colors.ink-900}` at 80%, a `{colors.line-strong}` hairline, `{rounded.2xl}`. An
+  optional head line (an icon in `{colors.fg-3}`, a 13px medium title, a mono count) sits above a
+  `{colors.line}` rule. Long content is cut, with a "Show all" line at its foot that opens it in place.
+- `code-block`: code in a reply, from a fenced Markdown block or the code Component: a head line
+  with the file name and the language in mono and a Copy `msg-act` ("Copied" for a moment), then
+  the code in the `syntax` colours. It scrolls sideways and never wraps.
 - `hit-44`: a small control's 44px hit area on a phone, an invisible 44px box centered on it. Phone means
   width < 48rem (`max-md:`) everywhere, never `pointer-coarse:`, so every touch size changes at the same
   width. The box reaches past the control and must not reach another one: a control narrower or
