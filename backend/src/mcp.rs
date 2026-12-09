@@ -277,7 +277,7 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             text("Status updated.")
         }
         // The runner adds the Component to the reply when this result comes back.
-        "show" => match crate::components::place(&s("component"), &args["data"]) {
+        "show" => match crate::components::place(&s("component"), &args["data"]).and_then(|p| crate::components::check_files(state, agent_id, &p).map(|_| p)) {
             Ok(p) => text(format!("Placed the {} in your reply.", p.name)),
             Err(e) => tool_error(e),
         },
@@ -593,7 +593,12 @@ mod tests {
         let show = |c: &str, d: Value| call_tool(&st, &a.id, "show", json!({ "component": c, "data": d }));
         assert_eq!(said(&show("table", json!({ "columns": ["A"], "rows": [["x"]] })).await), ("Placed the table in your reply.", false));
         assert_eq!(said(&show("code", json!({ "code": "pnpm db:migrate", "language": "bash" })).await), ("Placed the code in your reply.", false));
-        assert_eq!(said(&show("chart", json!({})).await), ("There is no Component named \"chart\". You can show: table, checklist, code, html.", true));
+        assert_eq!(said(&show("chart", json!({})).await), ("There is no Component named \"chart\". You can show: table, checklist, code, image, html.", true));
+        let ws = crate::agents::workspace(&st, &a.id);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.parent().unwrap().join("elsewhere.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let image = show("image", json!({ "path": "../elsewhere.png", "caption": "A" })).await;
+        assert!(said(&image).1 && said(&image).0.contains("isn't in your workspace"), "{image}");
         assert_eq!(said(&show("question", json!({})).await), ("\"question\" is placed by Loft only: agents can't show it.", true));
         assert_eq!(said(&show("table", json!({ "columns": "A", "rows": [] })).await), ("Bad data for \"table\": data.columns must be an array.", true));
         assert_eq!(said(&show("checklist", json!({ "items": [{ "text": "Tests pass", "done": true }] })).await), ("Placed the checklist in your reply.", false));

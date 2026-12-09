@@ -2827,6 +2827,7 @@ async fn run_process(
                             && name == SHOW_TOOL
                             && !quiet
                             && let Ok(p) = crate::components::place(input["component"].as_str().unwrap_or(""), &input["data"])
+                            && let Ok(p) = crate::components::store(state, agent_id, p).inspect_err(|e| tracing::warn!("show: {e}"))
                         {
                             let joined = if sub.is_none() { reply_msg } else { None };
                             reply_msg = add_component(state, agent_id, rid, joined, p, &sub).filter(|_| sub.is_none()).or(reply_msg);

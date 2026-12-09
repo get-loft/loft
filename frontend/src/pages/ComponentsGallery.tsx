@@ -5,7 +5,7 @@ import { Blocks, CircleHelp, ClipboardList, Flag, ListChecks, ShieldCheck, Trian
 import { api, type RegistryComponent } from "../lib/api";
 import { SettingsCard } from "../components/SettingsCard";
 import { Callout } from "../components/Callout";
-import { MessageComponents } from "./agents/Components";
+import { MessageComponents, draws } from "./agents/Components";
 
 /** Loft's own cards' icons; one Loft adds later gets the Components icon until it has its own. */
 const LOFTS_ICONS: Record<string, LucideIcon> = { permission: ShieldCheck, question: CircleHelp, plan: ClipboardList, grill_round: ListChecks, end_of_planning: Flag };
@@ -52,9 +52,11 @@ export function ComponentsGallery() {
           }
           description={c.purpose}
         >
-          <div className="rounded-xl border border-line bg-ink-950 p-3.5">
-            <MessageComponents list={[{ name: c.name, data: c.example, text: "" }]} />
-          </div>
+          {draws({ name: c.name, data: c.example, text: "" }) && (
+            <div className="rounded-xl border border-line bg-ink-950 p-3.5">
+              <MessageComponents list={[{ name: c.name, data: c.example, text: "" }]} />
+            </div>
+          )}
           {c.fields.length > 0 && (
             <div>
               <span className="eyebrow block pb-1.5">Data</span>

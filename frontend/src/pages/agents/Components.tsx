@@ -1,6 +1,7 @@
 // The Components an agent placed in its reply with `show` (the message's meta.components), drawn under its text.
 import { useRef, useState } from "react";
-import { ChevronDown, Circle, CircleCheck, Copy, ListChecks, Table } from "lucide-react";
+import { ChevronDown, Circle, CircleCheck, Copy, Image, ListChecks, Table } from "lucide-react";
+import { ImageViewer } from "../../components/ImageViewer";
 import { Meter } from "../../components/Meter";
 import { highlight, type Kind } from "../../lib/syntax";
 import { useCopied } from "../../lib/useCopied";
@@ -41,15 +42,25 @@ function codeData(d: any): CodeData | null {
   return d;
 }
 
+type ImageData = { url: string; caption: string };
+
+/** The image's data when the web can draw it: an https link, or the agent's upload Loft copied it into. */
+function imageData(d: any): ImageData | null {
+  if (!d || typeof d.caption !== "string" || typeof d.url !== "string") return null;
+  return /^https:\/\//.test(d.url) || /^\/api\/agents\/[\w-]+\/uploads\/[\w-]+\.\w+$/.test(d.url) ? d : null;
+}
+
 /** Each Component the web draws, and whether its data can be drawn. */
 const DRAWN: Record<string, (data: any) => boolean> = {
   table: (d) => tableData(d) !== null,
   checklist: (d) => checklistData(d) !== null,
   code: (d) => codeData(d) !== null,
+  image: (d) => imageData(d) !== null,
   html: (d) => htmlData(d) !== null,
 };
 
-const draws = (c: Placed) => !!DRAWN[c.name]?.(c.data);
+/** Whether the web can draw this Component with its data (an image given by workspace path can only once Loft copied it). */
+export const draws = (c: Placed) => !!DRAWN[c.name]?.(c.data);
 
 /** A message's text without the text versions of the Components the web draws (the backend appends each to the
  * text), and those Components. One it can't draw keeps its text version, as chat text. */
@@ -69,7 +80,8 @@ export function splitComponents(content: string, meta: any): { text: string; dra
 }
 
 /** The Components of a reply, in the order the agent placed them, 8px apart. */
-export function MessageComponents({ list, from, className }: { list: Placed[]; from?: string; className?: string }) {
+export function MessageComponents({ list: placed, from, className }: { list: Placed[]; from?: string; className?: string }) {
+  const list = placed.filter(draws);
   if (!list.length) return null;
   return (
     <div className={`space-y-2 ${className ?? ""}`}>
@@ -80,6 +92,7 @@ export function MessageComponents({ list, from, className }: { list: Placed[]; f
           const d = codeData(c.data)!;
           return <CodeBlock key={i} code={d.code} language={d.language} file={d.file} />;
         }
+        if (c.name === "image") return <ImageComponent key={i} data={imageData(c.data)!} />;
         if (c.name === "html") return <HtmlComponent key={i} data={htmlData(c.data)!} from={from} />;
         return null;
       })}
@@ -242,7 +255,7 @@ export function CodeBlock({ code, language, file }: { code: string; language?: s
     <div className="code-block overflow-hidden rounded-xl border border-line bg-ink-950">
       <div className="flex h-9 items-center gap-2 border-b border-line pr-1.5 pl-3">
         {file && <span className="min-w-0 truncate font-mono text-[12px] text-fg-2" title={file}>{file}</span>}
-        {lang && <span className="max-w-40 shrink-0 truncate font-mono text-[11px] text-fg-3">{lang}</span>}
+        {lang && <span className="max-w-24 shrink-0 md:max-w-40 truncate font-mono text-[11px] text-fg-3">{lang}</span>}
         <button type="button" className="msg-act ml-auto shrink-0" aria-label="Copy code" onClick={() => copy(code).catch(() => {})}>
           <Copy className="size-3.5" aria-hidden />
           <span aria-live="polite">{copied ? "Copied" : "Copy"}</span>
@@ -275,5 +288,43 @@ export function CodeBlock({ code, language, file }: { code: string; language?: s
         </button>
       )}
     </div>
+  );
+}
+
+/** The `image` Component: the image in its own shape (no frame), at most 320px high and never wider than the column,
+ * its caption under it. A click (or Enter) opens it in the ImageViewer. A skeleton holds its place while it loads;
+ * if it can't load, a line box says so with its link. */
+export function ImageComponent({ data }: { data: ImageData }) {
+  const [state, setState] = useState<"loading" | "loaded" | "failed">("loading");
+  const [open, setOpen] = useState(false);
+  const caption = data.caption.trim();
+  return (
+    <figure>
+      {state === "loading" && <div className="skeleton h-[200px] w-[320px] max-w-full rounded-xl" aria-hidden />}
+      {state === "failed" ? (
+        <div className="flex items-center gap-2 rounded-xl border border-line px-3 py-2.5 text-[12.5px] leading-[1.45] text-fg-2">
+          <Image className="size-3.5 shrink-0 text-fg-3" aria-hidden />
+          <span>Couldn't load this image.</span>
+          <a href={data.url} target="_blank" rel="noopener noreferrer" className="text-accent underline underline-offset-2">Open its link</a>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          aria-label={`Open image: ${caption}`}
+          className={`${state === "loaded" ? "block" : "hidden"} max-w-full cursor-zoom-in rounded-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent`}
+        >
+          <img
+            src={data.url}
+            alt={caption}
+            onLoad={() => setState("loaded")}
+            onError={() => setState("failed")}
+            className="block max-h-[320px] max-w-full rounded-xl border border-line object-contain"
+          />
+        </button>
+      )}
+      <figcaption className="mt-1.5 text-[12.5px] leading-[1.45] text-fg-2">{caption}</figcaption>
+      {open && <ImageViewer images={[{ src: data.url, caption }]} onClose={() => setOpen(false)} />}
+    </figure>
   );
 }
