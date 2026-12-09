@@ -9,7 +9,8 @@
 //!   all, reads its memories and its chat since the last dream and answers with a plan: merge near-duplicates,
 //!   supersede contradicted facts, make relative dates absolute, type untyped memories, promote repeated lessons,
 //!   write down procedures. Loft checks every step of the plan and applies it. Memories unused for months are marked
-//!   stale by Loft itself, without a model.
+//!   stale by Loft itself, without a model, and so are pull request status memories ended once their PRs merged or
+//!   closed ([`end_pr_status`]).
 //!
 //! Nothing is deleted: a merged or contradicted memory ends with a pointer to the one that replaced it, and a
 //! rewritten one keeps its old text as a version (memory.rs). There is no report and no message: the only trace is in
@@ -27,7 +28,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 
-use crate::db::{Agent, Db, Memory, MemoryEdit};
+use crate::db::{Agent, Db, Memory, MemoryEdit, PullRequest};
 use crate::memory::{TITLE_MAX, TYPES, UNTRUSTED, trust};
 use crate::state::AppState;
 
@@ -174,6 +175,8 @@ pub struct Outcome {
     pub rewritten: usize,
     pub added: usize,
     pub staled: usize,
+    /// Pull request status memories ended because their PRs merged or closed.
+    pub pr_ended: usize,
     /// Plan steps Loft refused (a memory that changed meanwhile, a lossy merge, an untrusted promotion…).
     pub refused: usize,
 }
@@ -202,6 +205,9 @@ async fn dream_inner(state: &AppState, agent_id: &str) -> Result<Outcome> {
     // (f) Unused for months: stale, by Loft itself.
     let before = (Utc::now() - Duration::days(STALE_AFTER_DAYS)).to_rfc3339();
     out.staled = db.mark_stale(&a.id, &team, &before)?;
+    // (g) Status of pull requests that have all merged or closed: ended by Loft itself.
+    let prs = state.db.list_pull_requests(None)?;
+    out.pr_ended = end_pr_status(&db, &a.id, &team, &looked_after(&db, &a, &team), &prs)?;
     let ms = looked_after(&db, &a, &team);
     if ms.len() >= MIN_MEMORIES {
         let prompt = dream_prompt(&db, &a, &ms);
@@ -210,7 +216,7 @@ async fn dream_inner(state: &AppState, agent_id: &str) -> Result<Outcome> {
         let plan = parse_plan(&text).ok_or_else(|| anyhow!("the dream's answer wasn't a plan: {}", text.chars().take(300).collect::<String>()))?;
         let snapshot: HashMap<i64, Memory> = ms.into_iter().map(|m| (m.id, m)).collect();
         let applied = apply_plan(&db, &a.id, &team, &snapshot, &plan)?;
-        out = Outcome { staled: out.staled, ..applied };
+        out = Outcome { staled: out.staled, pr_ended: out.pr_ended, ..applied };
     }
     if out != Outcome::default() {
         crate::memory::changed(state, &db, &a.id);
@@ -250,6 +256,98 @@ fn duplicate_pairs(db: &Db, ms: &[Memory]) -> Vec<(i64, i64)> {
     }
     pairs.truncate(40);
     pairs
+}
+
+// ---- pull request status ------------------------------------------------------
+
+/// Title words that say a memory records how a pull request stands. A commit hash says so too.
+const PR_STATUS: [&str; 19] = [
+    "pass", "passed", "passes", "fail", "failed", "fails", "ready", "merged", "closed", "draft", "head", "pushed", "submitted", "reviewed",
+    "verdict", "green", "confirmed", "approved", "pending",
+];
+/// Words (in the title or the body) that say a memory keeps more than a status: a decision or how things work.
+const KEEPS_MORE: [&str; 15] =
+    ["internals", "decision", "decided", "decides", "gotcha", "gotchas", "lesson", "lessons", "learned", "how", "why", "rule", "rules", "procedure", "facts"];
+
+fn lower_words(s: &str) -> impl Iterator<Item = String> + '_ {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase)
+}
+
+/// A short or full commit hash: hex, with a digit and a letter.
+fn is_sha(w: &str) -> bool {
+    (7..=40).contains(&w.len()) && w.chars().all(|c| c.is_ascii_hexdigit()) && w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// The pull requests `text` names, as (lowercase `owner/repo`, number, surely a PR). `PR #N`, `PR owner/repo#N` and
+/// a GitHub pull link are surely PRs; a plain `owner/repo#N` may be an issue. A bare `#N` names nothing.
+fn pr_refs(text: &str) -> Vec<(Option<String>, i64, bool)> {
+    let mut out = vec![];
+    for (i, _) in text.match_indices('#') {
+        let digits: String = text[i + 1..].chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() || digits.len() > 9 || text[i + 1 + digits.len()..].starts_with(|c: char| c.is_alphanumeric()) {
+            continue;
+        }
+        let before = &text[..i];
+        let start = before.char_indices().rev().find(|(_, c)| !(c.is_ascii_alphanumeric() || "._/-".contains(*c))).map_or(0, |(p, c)| p + c.len_utf8());
+        let slug = match before[start..].split_once('/') {
+            None if start == i => None,
+            Some((o, r)) if !o.is_empty() && !r.is_empty() && !r.contains('/') => Some(before[start..].to_lowercase()),
+            _ => continue,
+        };
+        let w = before[..start].trim_end();
+        let pr = w.len() >= 2 && w.get(w.len() - 2..).is_some_and(|t| t.eq_ignore_ascii_case("pr")) && !w[..w.len() - 2].ends_with(|c: char| c.is_alphanumeric());
+        if slug.is_some() || pr {
+            out.push((slug, digits.parse().unwrap_or(0), pr));
+        }
+    }
+    for (i, m) in text.match_indices("github.com/") {
+        let mut parts = text[i + m.len()..].splitn(4, '/');
+        if let (Some(o), Some(r), Some("pull"), Some(n)) = (parts.next(), parts.next(), parts.next(), parts.next()) {
+            let digits: String = n.chars().take_while(char::is_ascii_digit).collect();
+            if !o.is_empty() && !r.is_empty() && (1..=9).contains(&digits.len()) {
+                out.push((Some(format!("{o}/{r}").to_lowercase()), digits.parse().unwrap_or(0), true));
+            }
+        }
+    }
+    out
+}
+
+/// Ends, restorably, the memories of `ms` that only record how pull requests stand, once every PR they name has merged
+/// or closed (`prs`: the PRs Loft tracks). Such a memory is an `episode` or `project` the user neither wrote nor pinned,
+/// whose title names a PR with a status word or a commit, and which says nothing about a decision or how things work.
+/// A PR it surely names that Loft doesn't track (or tracks in two repos, for a bare `PR #N`) keeps it. Returns how many.
+pub fn end_pr_status(db: &Db, agent_id: &str, team: &str, ms: &[Memory], prs: &[PullRequest]) -> Result<usize> {
+    let mut ended = 0;
+    'memories: for m in ms {
+        if !matches!(m.kind.as_str(), "episode" | "project") || m.pinned || m.source == "user" || m.valid_to.is_some() {
+            continue;
+        }
+        let status = lower_words(&m.title).any(|w| PR_STATUS.contains(&w.as_str()) || is_sha(&w));
+        if !status || lower_words(&format!("{}\n{}", m.title, m.content)).any(|w| KEEPS_MORE.contains(&w.as_str())) {
+            continue;
+        }
+        let mut states = vec![];
+        for (slug, n, surely) in pr_refs(&format!("{}\n{}", m.title, m.content)) {
+            let mut hits: Vec<&PullRequest> = prs.iter().filter(|p| p.number == n && slug.as_ref().is_none_or(|s| p.slug.eq_ignore_ascii_case(s))).collect();
+            if hits.iter().any(|p| !p.slug.eq_ignore_ascii_case(&hits[0].slug)) {
+                hits.clear();
+            }
+            hits.sort_by(|x, y| y.checked_at.cmp(&x.checked_at));
+            match hits.first() {
+                Some(p) => states.push(p.state.as_str()),
+                None if surely => continue 'memories,
+                None => {}
+            }
+        }
+        if states.is_empty() || states.iter().any(|s| !matches!(*s, "merged" | "closed")) {
+            continue;
+        }
+        let reason = if states.iter().all(|s| *s == "merged") { "its pull request merged" } else { "its pull request closed" };
+        if db.forget_memory(agent_id, team, m.id, reason, None)?.is_ok() {
+            ended += 1;
+        }
+    }
+    Ok(ended)
 }
 
 /// The memories a dream is shown: the most recently changed first, when there are too many for one dream.
@@ -672,7 +770,7 @@ mod tests {
             "add": [{ "title": "Check staging before releasing", "body": "Releases wait for staging smoke tests.", "type": "procedure", "from": [a.id, b.id] }],
         }).to_string()).unwrap();
         let o = apply_plan(&db, "a", "", &snap, &plan).unwrap();
-        assert_eq!(o, Outcome { merged: 1, superseded: 1, rewritten: 1, added: 1, staled: 0, refused: 0 });
+        assert_eq!(o, Outcome { merged: 1, superseded: 1, rewritten: 1, added: 1, staled: 0, pr_ended: 0, refused: 0 });
         let now: Vec<String> = db.list_memories("a").unwrap().into_iter().map(|m| m.title).collect();
         assert!(now.contains(&"Deploys go through staging".to_string()) && !now.contains(&"Deploy through staging".to_string()));
         assert!(!now.contains(&"Release day".to_string()));
@@ -936,5 +1034,60 @@ mod tests {
         a.last_dream_at = Some(Utc::now().to_rfc3339());
         assert!(in_dream(&looked_after(&db, &a, "")).iter().any(|m| m.id == old.id));
         assert!(has_work(&db, &a, ""));
+    }
+
+    // PRs as the poller left them, standing in for GitHub.
+    fn tracked(prs: &[(&str, i64, &str)]) -> Vec<PullRequest> {
+        prs.iter().map(|(slug, n, st)| PullRequest { id: format!("{slug}#{n}"), slug: slug.to_string(), number: *n, state: st.to_string(), ..Default::default() }).collect()
+    }
+
+    #[test]
+    fn a_pr_named_by_tag_link_or_pr_number() {
+        let refs = pr_refs("octo/loft#998 → PR #1000 ready (PR octo/api#7), see https://github.com/Octo/Loft/pull/1001#issuecomment-1. Also #12, a/b/c#4, abc#5, #6x");
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(refs, vec![(some("octo/loft"), 998, false), (None, 1000, true), (some("octo/api"), 7, true), (some("octo/loft"), 1001, true)]);
+    }
+
+    #[test]
+    fn pr_status_ends_once_its_prs_merged_or_closed() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let prs = tracked(&[("octo/loft", 10, "merged"), ("octo/loft", 11, "closed"), ("octo/loft", 12, "open"), ("octo/api", 13, "merged")]);
+        let merged = add(&db, "octo/loft#9 → PR #10 ready, head 781a0907", "I built it and reported to the Lead.", "episode", "run");
+        let closed = add(&db, "octo/loft#11 review: fail at c9b792c0", "One bug in the parser.", "project", "run");
+        let both = add(&db, "PR octo/loft#10 and octo/loft#11 passed", "", "episode", "run");
+        let open = add(&db, "octo/loft#12 QA pass at 70aabc57", "", "episode", "run");
+        let one_open = add(&db, "PR #10 merged, octo/loft#12 waits", "head 70aabc57", "project", "run");
+        let ms = db.list_memories("a").unwrap();
+        assert_eq!(end_pr_status(&db, "a", "", &ms, &prs).unwrap(), 3);
+        let current: Vec<i64> = db.list_memories("a").unwrap().iter().map(|m| m.id).collect();
+        assert_eq!(current, vec![open.id, one_open.id], "an open PR keeps its status");
+        let ended = db.ended_memories("a", "", 10).unwrap();
+        let reason = |id: i64| ended.iter().find(|m| m.id == id).unwrap().end_reason.clone();
+        assert_eq!(reason(merged.id), "its pull request merged");
+        assert_eq!(reason(closed.id), "its pull request closed");
+        assert_eq!(reason(both.id), "its pull request closed");
+        db.restore_memory("a", "", merged.id, "restored").unwrap();
+        assert!(db.list_memories("a").unwrap().iter().any(|m| m.id == merged.id), "restorable");
+    }
+
+    #[test]
+    fn pr_memories_that_keep_more_than_status_stay() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let prs = tracked(&[("octo/loft", 10, "merged"), ("octo/loft", 10, "merged"), ("octo/api", 3, "merged"), ("octo/web", 3, "merged")]);
+        add(&db, "User: PR #10 passed, so merge only green PRs", "", "feedback", "run");
+        add(&db, "PR #10 passed", "", "procedure", "run");
+        add(&db, "PR #10 passed", "", "reference", "run");
+        add(&db, "PR #10 passed", "", "user", "run");
+        add(&db, "Loft internals found reviewing PR #10 at 781a0907", "acks, redact", "project", "run");
+        add(&db, "PR #10 passed at 781a0907", "We decided to keep the old index; why: it's smaller.", "project", "run");
+        add(&db, "PR #10: the parser and its callers", "", "project", "run");
+        add(&db, "PR #10 passed, PR #99 still waits", "", "episode", "run");
+        add(&db, "PR #3 passed", "two repos have a #3", "episode", "run");
+        add(&db, "Mine: PR #10 passed", "", "episode", "user");
+        let pinned = add(&db, "PR #10 passed", "", "episode", "run");
+        db.edit_memory("a", "", pinned.id, &MemoryEdit { pinned: Some(true), ..Default::default() }, "").unwrap().unwrap();
+        let ms = db.list_memories("a").unwrap();
+        assert_eq!(end_pr_status(&db, "a", "", &ms, &prs).unwrap(), 0);
+        assert_eq!(db.list_memories("a").unwrap().len(), 11);
     }
 }
