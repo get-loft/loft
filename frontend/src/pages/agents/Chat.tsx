@@ -1,7 +1,6 @@
 import { Fragment, type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { CodeBlock } from "../../components/CodeBlock";
 import { Link, useLocation } from "react-router";
 import { permCard } from "../../lib/pending";
 import { sendRoute, uiGrillCommand } from "../../lib/uiGrill";
@@ -21,6 +20,7 @@ import { memberLabel, useOrg } from "../../lib/org";
 import { PermissionCard } from "./PermissionCard";
 import { PullRequestCard } from "./PullRequestCard";
 import { MessagePrs, PrsContext } from "./TaggedPrs";
+import { CodeBlock, MessageComponents, placedRefs, splitComponents } from "./Components";
 import { MessageIssues } from "./IssueCard";
 import { useTasks } from "../../hooks/lists";
 import { issueIdFrom } from "../../lib/issueLinks";
@@ -128,7 +128,6 @@ function IssueAnchor({ id, href, children, ...rest }: { id: string; href?: strin
 
 /** How chat Markdown renders links: Loft issue links in the app, other issue links as chips, others reachable from the phone, external ones in a new tab. Code blocks get a copy button. */
 export const MD_COMPONENTS: Components = {
-  pre: CodeBlock,
   a: ({ node: _node, href: raw, children, ...rest }) => {
     const issue = issueIdFrom(raw);
     if (issue) return <IssueAnchor id={issue} href={reachable(raw)} {...rest}>{children}</IssueAnchor>;
@@ -141,6 +140,14 @@ export const MD_COMPONENTS: Components = {
         {children}
       </a>
     );
+  },
+  // A fenced block is a `code-block`: its language from the fence (`language-ts`), highlighted.
+  pre: ({ node, children }) => {
+    const code = node?.children[0];
+    if (code?.type !== "element" || code.tagName !== "code") return <pre>{children}</pre>;
+    const lang = ([] as unknown[]).concat(code.properties.className ?? []).map(String).find((c) => c.startsWith("language-"));
+    const text = code.children.map((c) => (c.type === "text" ? c.value : "")).join("");
+    return <CodeBlock code={text} language={lang?.slice("language-".length)} />;
   },
 };
 
@@ -1263,6 +1270,8 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
   // A mentioned agent's reply, copied into this chat.
   const replier = m.meta?.mention_reply ? findAgent(agents, m.meta.from_agent?.id) : undefined;
   const asked = askQuestion(m);
+  const split = splitComponents(m.content ?? "", m.meta);
+  const placed = placedRefs(split.drawn);
   return (
     <div id={messageAnchor(m.id)} className="flex gap-3 pt-1" {...press}>
       <Sticker avatar={(replier ?? agent).avatar} lead={(replier ?? agent).role === "lead"} shared={!!(replier ?? agent).shared_by} size={26} className="mt-0.5" />
@@ -1271,11 +1280,12 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
         {m.meta?.mention_reply && (
           <div className="mb-1 font-mono text-[10.5px] uppercase tracking-wider text-fg-3">{replier?.name ?? m.meta.from_agent?.name} · answering your mention</div>
         )}
-        <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>{m.content}</Markdown>
+        <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>{split.text}</Markdown>
       </div>
+      <MessageComponents list={split.drawn} project={agent.project} from={(replier ?? agent).name} className={split.text ? "mt-2" : ""} />
       {asked && onAnswer && <AskButtons q={asked} chosen={chosen} onAnswer={onAnswer} />}
-      <MessagePrs text={m.content ?? ""} project={agent.project} className="mt-2" />
-      <MessageIssues text={m.content ?? ""} className="mt-2" />
+      <MessagePrs text={split.text} project={agent.project} skip={placed.prs} className="mt-2" />
+      <MessageIssues text={split.text} skip={placed.issues} className="mt-2" />
       <MessageFooter m={m} side="left" reply={<>{reply}{save}</>} />
       </div>
     </div>

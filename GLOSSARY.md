@@ -129,7 +129,7 @@ Ending a memory, by the agent (`forget`) or the user (in its Memory tab), when i
 _Avoid_: Delete, remove
 
 **Consolidation**:
-Loft keeping an agent's memories tidy without the user: before a session is summarised, a quiet turn asks the agent to save what's worth keeping, and in its off hours, about once a day when its memory changed, a dream merges near-duplicates, supersedes contradicted facts and makes relative dates absolute. Its only trace is each memory's history.
+Loft keeping an agent's memories tidy without the user: before a session is summarised, a quiet turn asks the agent to save what's worth keeping, and in its off hours, about once a day when its memory changed, a dream merges near-duplicates, supersedes contradicted facts and makes relative dates absolute, and, once every pull request a memory names has merged or closed, ends it if it records only their status, or rewrites it without the status (Loft picks the memories, the dream's model makes the call). Its only trace is each memory's history.
 _Avoid_: Cleanup, compaction (that is the session's), pruning
 
 **Agent export**:
@@ -179,6 +179,14 @@ _Avoid_: Sub-agent, child agent, worker
 **Agent message**:
 A message one agent sends another through Loft, as opposed to a message from the user. It says whether the recipient must act on it (needs action) or only needs to know (FYI), and it follows the messaging rules Loft gives every agent.
 _Avoid_: Ping, DM, hand-off
+
+**Component**:
+A kind of content Loft draws in an agent's reply in the chat, filled with the agent's data: a pull request list, an issue card, a table, a checklist, an image, highlighted code, or the agent's own HTML in a sealed frame. Loft keeps the list, shows it in Settings → Components, and every component also has a plain-text version.
+_Avoid_: Card, Block, Widget
+
+**show**:
+The tool an agent calls to place a component in its reply.
+_Avoid_: render, display
 
 **Mention**:
 An `@` reference in a message: `@name` points at an agent, `@path` at a file or folder, read relative to the agent's project folder. As the user types after `@`, Loft suggests matching agents and files.

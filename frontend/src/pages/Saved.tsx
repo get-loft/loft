@@ -277,13 +277,13 @@ export function ExportDialog({ id, onDone, onClose }: { id: number; onDone: (pr:
         </label>
         {repos && !repos.length && <p className="text-[12.5px] text-fg-3">No projects yet.</p>}
         {chosen && !chosen.github && (
-          <p className="text-[12.5px] text-fg-3" role="note">{chosen.name} has no GitHub repo, so Loft can't open a pull request there. Pick another project, or push it to GitHub first.</p>
+          <p className="text-[12.5px] text-fg-3" role="note">{chosen.name} has no GitHub repo, so Loft can't create a pull request there. Pick another project, or push it to GitHub first.</p>
         )}
         <ErrorLine error={load.error ?? send.error} />
         <div className="flex justify-end gap-2">
           <button type="button" className="btn-ghost" onClick={onClose}>Cancel</button>
-          <ActionButton type="submit" pending={send.busy} pendingLabel="Opening PR…" disabled={!chosen?.github} icon={<FileUp className="size-3.5" />}>
-            Open PR
+          <ActionButton type="submit" pending={send.busy} pendingLabel="Creating pull request…" disabled={!chosen?.github} icon={<FileUp className="size-3.5" />}>
+            Create pull request
           </ActionButton>
         </div>
       </form>

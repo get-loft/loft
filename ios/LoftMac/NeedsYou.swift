@@ -167,13 +167,19 @@ struct NeedsYouRow: View {
         switch a.kind {
         case "open":
             if let t = a.target {
-                Button(a.label) {
+                Button {
                     if let s = t.url {
                         if let u = PushDestination.needsYouLink(s, loftHost: store.api?.baseURL.host(), tailnetHost: store.info?.host) { openURL(u) }
                     } else if t.screen == "task" {
                         nav.section = .issues
                     } else if let id = t.agentId {
                         nav.openChat(id)
+                    }
+                } label: {
+                    // ↗ when it leaves the app for a web page.
+                    HStack(spacing: 3) {
+                        Text(a.label)
+                        if t.url != nil { Image(systemName: "arrow.up.right").imageScale(.small).accessibilityHidden(true) }
                     }
                 }
             }

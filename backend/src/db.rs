@@ -856,13 +856,15 @@ pub struct PullRequest {
     pub gone: bool,
     /// The PR's label names, from the payload the poller already reads (the verdicts show from them).
     pub labels: Vec<String>,
-    /// The head commit the pass labels (tests:green, qa:passed, security:passed) were set for, so a new head clears them.
+    /// The head commit the pass labels (tests:green, qa:passed, security:passed, design:passed) were set for, so a new head clears them.
     pub passes_sha: String,
     /// GitHub's node id, which marking a draft ready (GraphQL) needs.
     pub node_id: String,
     /// What the files changed at `kind_sha` make this PR: ios | ui | backend | docs (it decides the verdicts it needs).
     pub kind: String,
     pub kind_sha: String,
+    /// The verdict kinds it needs passed on its head, from its project's LoftFlow (see `prs::needs`).
+    pub needs: Vec<String>,
     /// Some head of this PR touched `.github/workflows/` or `.github/actions/` (also renamed from there): on a branch of
     /// the repo those run with its secrets on push, so the card and Needs you flag it (#701). Sticky: a later head that
     /// reverts the change, or a files read that fails, never clears it. More files than one page lists counts as
@@ -1064,6 +1066,8 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_agent ON messages(agent_id, id);
+-- A run's first message (run_first_message), looked up once per agent_run memory on the Memory tab.
+CREATE INDEX IF NOT EXISTS messages_run ON messages(agent_id, run_id);
 CREATE TABLE IF NOT EXISTS memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     agent_id TEXT NOT NULL,
@@ -2704,6 +2708,12 @@ impl Db {
         Ok(ids)
     }
 
+    /// Replaces a message's text and meta, and returns it as it is now.
+    pub fn set_message_body(&self, agent_id: &str, id: i64, content: &str, meta: &Value) -> Result<Option<Message>> {
+        self.0.lock().unwrap().execute("UPDATE messages SET content = ?3, meta = ?4 WHERE agent_id = ?1 AND id = ?2", params![agent_id, id, content, meta.to_string()])?;
+        self.get_message(agent_id, id)
+    }
+
     /// Marks a message cancelled (an agent message taken back out of a queue).
     pub fn mark_cancelled(&self, agent_id: &str, id: i64) -> Result<()> {
         let c = self.0.lock().unwrap();
@@ -3436,6 +3446,15 @@ mod tests {
             "session_id": null, "last_run_at": null, "last_run_ended_at": null, "next_run_at": null, "total_cost_usd": 0.0, "created_at": now(),
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_runs_first_message_is_found_by_index_not_by_scanning_the_agents_chat() {
+        let db = Db::open(&crate::testdir::for_this_test("run-first-message").join("d.db")).unwrap();
+        let plan: String = db.0.lock().unwrap()
+            .query_row("EXPLAIN QUERY PLAN SELECT min(id) FROM messages WHERE agent_id = 'a' AND run_id = 'r'", [], |r| r.get(3))
+            .unwrap();
+        assert!(plan.contains("messages_run"), "{plan}");
     }
 
     #[test]

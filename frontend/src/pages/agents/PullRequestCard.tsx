@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import {
-  AlertTriangle, ArrowRight, Check, CircleDashed, ExternalLink, GitMerge, GitPullRequest, GitPullRequestClosed,
+  AlertTriangle, ArrowRight, Check, CircleDashed, Clock, ExternalLink, GitMerge, GitPullRequest, GitPullRequestClosed,
   GitPullRequestDraft, Loader2, RefreshCw, ShieldAlert, X,
 } from "lucide-react";
 import { api, type PullRequest } from "../../lib/api";
@@ -9,7 +9,7 @@ import { ActionButton } from "../../components/ActionButton";
 import { Callout } from "../../components/Callout";
 import { relTime } from "../../lib/time";
 import { verdicts } from "../../lib/verdicts";
-import { mergeability, type MergeIcon, type Tone } from "../../lib/mergeability";
+import { mergeIsPrimary, mergeability, type MergeIcon, type Tone } from "../../lib/mergeability";
 import { useAction } from "../../lib/useAction";
 
 export const METHOD_LABEL: Record<string, string> = { squash: "Squash and merge", merge: "Create merge commit", rebase: "Rebase and merge" };
@@ -17,6 +17,13 @@ export const METHOD_LABEL: Record<string, string> = { squash: "Squash and merge"
 /** The method a PR's Merge uses: its project's merge method, as Loft last read it, which the server merges with. */
 export function mergeMethod(pr: PullRequest): string {
   return pr.merge_method || pr.merge_methods[0] || "squash";
+}
+
+/** Merge's look: accent when it's the next thing to do, outlined while a verdict still holds the PR (it stays usable). */
+export function mergeButtonTone(icon: MergeIcon) {
+  return mergeIsPrimary(icon)
+    ? "bg-accent text-ink-950 hover:brightness-110 disabled:bg-ink-700 disabled:text-fg-3 disabled:opacity-50"
+    : "border border-line-strong text-fg-2 hover:bg-white/5 hover:text-fg";
 }
 
 /** What Merge does, for its tooltip. */
@@ -40,6 +47,8 @@ const ICON: Record<MergeIcon, React.ReactNode> = {
   conflict: <AlertTriangle className="size-4" />,
   checking: <Loader2 className="size-4 animate-spin" />,
   stacked: <GitPullRequest className="size-4" />,
+  changes: <X className="size-4" />,
+  waiting: <Clock className="size-4" />,
   blocked: <ShieldAlert className="size-4" />,
   warn: <AlertTriangle className="size-4" />,
   ready: <Check className="size-4" />,
@@ -90,7 +99,7 @@ export function useCatchUp(pr: PullRequest) {
 }
 
 /** A PR's branches and size, in one wrapping mono line; `children` follow on it. `wrap` lets a long branch name break. */
-export function MetaLine({ pr, wrap, className, children }: { pr: PullRequest; wrap?: boolean; className?: string; children?: React.ReactNode }) {
+export function MetaLine({ pr, wrap, className }: { pr: PullRequest; wrap?: boolean; className?: string }) {
   return (
     <div className={cx("flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-fg-3", className)}>
       {pr.head_ref && (
@@ -109,7 +118,6 @@ export function MetaLine({ pr, wrap, className, children }: { pr: PullRequest; w
       {pr.changed_files > 0 && <span>{pr.changed_files} file{pr.changed_files === 1 ? "" : "s"}</span>}
       {pr.commits > 0 && <span>{pr.commits} commit{pr.commits === 1 ? "" : "s"}</span>}
       {pr.comments > 0 && <span>{pr.comments} comment{pr.comments === 1 ? "" : "s"}</span>}
-      {children}
     </div>
   );
 }
@@ -160,9 +168,7 @@ export function PullRequestCard({ pr, after }: { pr: PullRequest; after?: number
       <div className="px-4 pb-3 pt-3.5">
         <div className="flex items-center gap-2">
           <StateBadge pr={pr} />
-          <span className="truncate font-mono text-[11px] text-fg-3">
-            {pr.slug} #{pr.number}
-          </span>
+          <span className="truncate font-mono text-[11px] text-fg-3">{pr.slug}</span>
           <button
             className="ml-auto rounded-full p-1 text-fg-3 transition hover:bg-white/5 hover:text-fg disabled:opacity-40"
             onClick={refresh}
@@ -180,7 +186,8 @@ export function PullRequestCard({ pr, after }: { pr: PullRequest; after?: number
           rel="noopener noreferrer"
           className="group mt-2 flex items-start gap-1.5 text-[15.5px] font-medium leading-snug tracking-tight text-fg hover:text-accent"
         >
-          <span>{pr.title || `Pull request #${pr.number}`}</span>
+          {/* #1159: `#number title` is the link to the pull request. */}
+          <span><span className="font-mono text-fg-3 group-hover:text-accent">#{pr.number}</span>{pr.title && ` ${pr.title}`}</span>
           <ExternalLink className="mt-1 size-3.5 shrink-0 opacity-40 transition group-hover:opacity-100" />
         </a>
         <MetaLine pr={pr} className="mt-2" />
@@ -228,7 +235,7 @@ export function PullRequestCard({ pr, after }: { pr: PullRequest; after?: number
           </div>
         ) : (
           <button
-            className="inline-flex h-[30px] shrink-0 items-center gap-1.5 rounded-full bg-accent px-3.5 text-[13px] font-medium text-ink-950 transition hover:brightness-110 disabled:bg-ink-700 disabled:text-fg-3 disabled:opacity-50"
+            className={cx("inline-flex h-[30px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium transition", mergeButtonTone(m.icon))}
             onClick={() => setConfirming(true)}
             disabled={!m.canMerge}
             title={m.canMerge ? mergeTitle(pr) : m.label}

@@ -9,6 +9,7 @@ mod ask;
 mod avatar;
 mod backup;
 mod commands;
+mod components;
 mod db;
 mod delivery;
 mod design;
@@ -122,6 +123,7 @@ fn api_routes() -> Router<AppState> {
         .route("/system/mac-access", post(mac_access::check))
         .route("/system/https", get(tailnet::https))
         .route("/settings", get(api::get_settings).put(api::put_settings))
+        .route("/components", get(components::route))
         .route("/folders/suggest", get(folders::suggest_route))
         .route("/backups", get(backup::get).post(backup::now))
         .route("/restart", post(api::restart))

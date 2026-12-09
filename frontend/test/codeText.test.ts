@@ -44,7 +44,7 @@ test("only fenced code blocks get the button, and a click copies the block and s
   const buttons = [...div.querySelectorAll<HTMLButtonElement>("button.code-copy")];
   assert.equal(buttons.length, 2, "one per fenced block, none for the inline `npm i`");
   // The button sits beside the `pre` that scrolls, not inside it.
-  assert.ok(buttons.every((b) => !b.closest("pre") && b.closest(".code-block")?.querySelector(":scope > pre")));
+  assert.ok(buttons.every((b) => !b.closest("pre") && b.closest(".copy-block")?.querySelector(":scope > pre")));
   assert.equal(buttons[0].getAttribute("aria-label"), "Copy code");
 
   await act(async () => buttons[0].click());
