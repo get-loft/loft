@@ -210,7 +210,7 @@ test("Bar puts the readings in the bar from 1280 px, and the menu then keeps onl
   }
 });
 
-test("with the readings in the menu, the pill has the session's ring in its tone, with its tooltip; none in the bar or without usage (#1110)", async () => {
+test("the pill has the session's ring in its tone, with its tooltip, wherever the meters aren't; none without usage (#1110)", async () => {
   const { SETTINGS_SAVED } = await vite.ssrLoadModule("/src/pages/Settings.tsx");
   const ring = (div: Element) => pill(div).querySelector<HTMLElement>("[data-ring]");
   const circle = (div: Element) => ring(div)!.querySelectorAll("circle")[1];
@@ -218,14 +218,15 @@ test("with the readings in the menu, the pill has the session's ring in its tone
     let { div, done } = await render();
     try {
       assert.equal(ring(div)!.dataset.ring, "normal");
-      assert.equal(ring(div)!.getAttribute("aria-label"), "Session: 48% used. Reset time unknown");
       assert.equal(ring(div)!.getAttribute("title"), "Session: 48% used. Reset time unknown");
+      assert.equal(ring(div)!.getAttribute("aria-hidden"), "true", "the pill's label says it");
+      assert.ok(!ring(div)!.classList.contains("xl:hidden"), "in the menu: at every width");
       assert.equal(circle(div).getAttribute("stroke-dasharray"), "48 100");
       assert.ok(circle(div).classList.contains("stroke-accent"));
       assert.equal(pill(div).textContent, "live·update waiting", "it adds no text");
       await act(async () => window.dispatchEvent(new CustomEvent(SETTINGS_SAVED, { detail: { readings_in_bar: true } })));
-      assert.equal(ring(div), null, "in the bar: the meter says it");
-      assert.equal(pill(div).getAttribute("aria-label"), "This Mac: live, update waiting");
+      assert.ok(ring(div)!.classList.contains("xl:hidden"), "in the bar: only below 1280, where the meters hide");
+      assert.equal(pill(div).getAttribute("aria-label"), "This Mac: live, session 48% used, update waiting");
       await act(async () => window.dispatchEvent(new CustomEvent(SETTINGS_SAVED, { detail: { readings_in_bar: false } })));
     } finally {
       done();

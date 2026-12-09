@@ -114,7 +114,7 @@ function Clock() {
   return <span className="font-mono text-[11px] tabular-nums tracking-normal">{fmtClock(new Date(now))}</span>;
 }
 
-/** The status pill: live (or offline), the session's ring when the readings are in the menu, and the update's notice
+/** The status pill: live (or offline), the session's ring wherever the meters aren't, and the update's notice
  *  with its dot. It opens the "This Mac" menu: the time, Loft, Update, the readings unless they're in the bar, and a
  *  link to Settings. `inBar`: the readings are meters in the bar, which they are from 1280 px only. Below 1440 with them in
  *  the bar, and below 1280 always, the notice keeps only its dot. */
@@ -143,8 +143,9 @@ export function StatusPill({ live, update, readings, inBar }: { live: boolean; u
   const step = update && updateStep(update);
   const notice = update?.phase !== "up_to_date" && view ? { ...view, label: step?.text ?? view.label, title: step ? `${step.text}. ${view.title}` : view.title } : null;
   const liveDot = cx("size-1.5 shrink-0 rounded-full", live ? "bg-good animate-pulse-soft" : "bg-bad");
-  // With the readings in the menu, the session's ring says at a glance when it's nearly used up.
-  const session = inBar ? undefined : readings.find((r): r is Reading & { pct: number } => r.key === "five_hour" && r.pct != null);
+  // The session's ring says at a glance when it's nearly used up, wherever the meters don't (all widths with the
+  // readings in the menu, below 1280 with them in the bar).
+  const session = readings.find((r): r is Reading & { pct: number } => r.key === "five_hour" && r.pct != null);
   const short = inBar ? "max-[90rem]:hidden" : "max-xl:hidden";
   return (
     // A long step ("failed building voice transcriber") truncates rather than push the bar off screen: its
@@ -165,7 +166,7 @@ export function StatusPill({ live, update, readings, inBar }: { live: boolean; u
       >
         <span className={liveDot} />
         {live ? "live" : "offline"}
-        {session && <ReadingRing r={session} />}
+        {session && <ReadingRing r={session} className={inBar ? "xl:hidden" : undefined} />}
         {notice && (
           <>
             <span className={short} aria-hidden="true">·</span>
