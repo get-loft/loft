@@ -171,6 +171,8 @@ export type IssueDelivery = {
   cannot_start?: string;
   /** The spec's UI grill is running on this Designer: Start delivery waits until it ends or is stopped. Only before it started; an older server doesn't send it. */
   ui_grill?: { agent_id: string; agent_name: string } | null;
+  /** UI tickets that only wait for the design (the LoftFlow's Design step), and the Designer whose UI grill the card offers until it starts. An older server doesn't send it. */
+  design_wait?: DesignWait | null;
   agent_id: string | null;
   agent_name: string | null;
   pr: number | null;
@@ -353,7 +355,11 @@ export type EndCard = CardSpec & {
   setup: { agent_id: string; message: string; sent_at?: string } | null;
 };
 
-export type DeliveryStarted = { ticket: number; title?: string; agent_id: string; agent_name: string; at: string };
+/** UI tickets waiting for the design (`#41`, or a plan kept in Loft's titles in quotes), and the project's Designer, null once its UI grill started or with no Designer. */
+export type DesignWait = { tickets: string[]; designer: { agent_id: string; agent_name: string } | null };
+
+/** `design`: started with only UI tickets waiting for the design (`ticket` is then 0). */
+export type DeliveryStarted = { ticket: number; title?: string; agent_id: string; agent_name: string; at: string; design?: string[] };
 
 /** A phone registered for push (`/api/devices`). */
 export type PushDevice = {

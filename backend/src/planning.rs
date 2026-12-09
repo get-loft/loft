@@ -5023,7 +5023,7 @@ pub(crate) mod tests {
 
         crate::delivery::update(&st, slug, 40, |d| d.tickets[0].blocked_by = vec![99]);
         let err = press(&st, &a, &m).await.unwrap_err();
-        assert!(err.1.contains("has no ticket ready to start"), "{}", err.1);
+        assert_eq!(err.1, "Spec #40 has no ticket ready to start: every open ticket is blocked by another.");
     }
 
     /// Where a Delivery stands on ticket #n: its state, the current ticket, and the next one to start.
@@ -13292,6 +13292,153 @@ pub(crate) mod tests {
         let w = woken(&st, &dev);
         assert!(w.last().unwrap().contains("build ticket #41 \"Screen\""), "{w:?}");
         assert_eq!(card_tickets()[0]["step"], "Build");
+    }
+
+    /// #1124: with the Design step on and only UI tickets, Start delivery starts the Delivery instead of refusing; its
+    /// cards and thread say the tickets wait for the design and offer the UI grill, and once it ends they start alone.
+    #[tokio::test]
+    async fn with_the_design_step_on_a_spec_of_ui_tickets_starts_and_its_tickets_wait_for_the_design() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("design-only", "octo/design-only");
+        let ui = |title: &str| {
+            let mut t = ticket(title, &[]);
+            t["ui"] = json!(true);
+            t
+        };
+        let (lead, card, _) = planned_with(&st, &fake, name, vec![ui("Screen"), ui("Empty state")], |_, _| {}).await;
+        let iris = team_designer(&st, name);
+        let dev = busy(&st, "Builder", name, "dev");
+        st.rt.lock().unwrap().running.insert(lead.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_issue(slug, 40, "Rounds", &["spec"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_issue(slug, 41, "Screen", &["ui"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/42"), 200, gh_issue(slug, 42, "Empty state", &["ui"]));
+        for n in [40, 41, 42] {
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "patched"));
+        }
+        let mut flow = serde_json::to_value(crate::loftflow::default_flow(&st, name)).unwrap();
+        flow["steps"][0]["on"] = json!(true);
+        crate::loftflow::put_route(State(st.clone()), Json(json!({ "project": name, "steps": flow["steps"] }))).await.ok().unwrap();
+        let d = || st.db.get_delivery(slug, 40).unwrap().unwrap();
+        let states = || d().tickets.iter().map(|t| t.state.clone()).collect::<Vec<_>>();
+
+        // Before the press, the card says which tickets wait and offers the UI grill on the Designer.
+        let wait = crate::delivery::delivery_json(&st, &d())["design_wait"].clone();
+        assert_eq!(wait, json!({ "tickets": ["#41", "#42"], "designer": { "agent_id": iris.id, "agent_name": "Iris" } }));
+
+        // The spec's Loft issue, mirrored from GitHub: the Delivery's thread.
+        let spec = crate::db::Task { id: "mirror-40".into(), created_at: crate::db::now(), labels: vec!["spec".into()], github: Some(crate::db::GithubLink { repo: slug.into(), number: 40, ..Default::default() }), ..Default::default() };
+        st.db.save_task(&spec).unwrap();
+
+        // Start delivery starts it: nothing is built, the card records it with the waiting tickets, the thread says so.
+        let v = press(&st, &lead, &card).await.unwrap();
+        assert_eq!((d().state.as_str(), states()), ("running", vec!["open".to_string(), "open".to_string()]));
+        assert!(woken(&st, &dev).is_empty());
+        assert_eq!(v["message"]["meta"]["grill"]["end_card"]["delivery"]["started"]["design"], json!(["#41", "#42"]));
+        let said: Vec<String> = st.db.list_task_comments(&spec.id, 100, None).unwrap().into_iter().map(|c| c.text).collect();
+        assert!(said.contains(&"Delivery started. #41 and #42 wait for your design approval: they start once you approve the mockups in the UI grill.".to_string()), "{said:?}");
+        assert_eq!(crate::delivery::delivery_json(&st, &d())["design_wait"]["designer"]["agent_name"], "Iris", "the button stays until the grill starts");
+
+        // The UI grill starts: the button goes, the tickets still wait.
+        grill_ui(&st, &iris, "#40", "c1").await.unwrap();
+        assert_eq!(crate::delivery::delivery_json(&st, &d())["design_wait"], json!({ "tickets": ["#41", "#42"], "designer": null }));
+        attach(&st, &iris, json!({ "spec": "### Home", "tickets": [{ "ticket": 41, "section": "### Home" }, { "ticket": 42, "section": "### Home" }] })).await.unwrap();
+        assert_eq!(states(), ["open", "open"], "not while the grill runs");
+
+        // It ends with the approved design: #41 starts with no second press.
+        crate::grill::mcp_call(&st, &iris, "grill_end", &json!({ "summary": "Done." })).unwrap().unwrap();
+        for _ in 0..200 {
+            if states()[0] != "open" && !woken(&st, &dev).is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(states(), ["started", "open"]);
+        assert!(woken(&st, &dev)[0].contains("build ticket #41 \"Screen\""), "{:?}", woken(&st, &dev));
+        assert!(crate::delivery::delivery_json(&st, &d()).get("design_wait").is_none());
+    }
+
+    /// `name`'s LoftFlow with its Design step on or off, as the user saves it in Project settings.
+    async fn design_step(st: &AppState, name: &str, on: bool) {
+        let mut flow = serde_json::to_value(crate::loftflow::default_flow(st, name)).unwrap();
+        flow["steps"][0]["on"] = json!(on);
+        crate::loftflow::put_route(State(st.clone()), Json(json!({ "project": name, "steps": flow["steps"] }))).await.ok().unwrap();
+    }
+
+    /// Waits for the background start `design_settled` spawns: until `done` holds, or 2 s.
+    async fn until(done: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// #1124 with a Lead: Start delivery on a spec of UI tickets wakes nobody, and the grill's end wakes the Lead to hand
+    /// the first one out.
+    #[tokio::test]
+    async fn with_a_lead_a_spec_of_ui_tickets_waits_for_the_design_and_its_end_wakes_the_lead() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("design-lead", "octo/design-lead");
+        let mut screen = ticket("Screen", &[]);
+        screen["ui"] = json!(true);
+        let (planner, card, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
+        let iris = team_designer(&st, name);
+        let lead = busy(&st, "Lofty", name, "lead");
+        let dev = busy(&st, "Builder", name, "dev");
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_issue(slug, 40, "Rounds", &["spec"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_issue(slug, 41, "Screen", &["ui"]));
+        for n in [40, 41] {
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "patched"));
+        }
+        design_step(&st, name, true).await;
+
+        let v = press(&st, &planner, &card).await.unwrap();
+        assert_eq!(v["message"]["meta"]["grill"]["end_card"]["delivery"]["started"]["agent_name"], "Lofty");
+        assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().state, "running");
+        assert!(woken(&st, &lead).is_empty() && woken(&st, &dev).is_empty(), "nothing to hand out yet");
+
+        grill_ui(&st, &iris, "#40", "c1").await.unwrap();
+        attach(&st, &iris, json!({ "spec": "### Home", "tickets": [{ "ticket": 41, "section": "### Home" }] })).await.unwrap();
+        crate::grill::mcp_call(&st, &iris, "grill_end", &json!({ "summary": "Done." })).unwrap().unwrap();
+        until(|| !woken(&st, &lead).is_empty()).await;
+        let w = woken(&st, &lead);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("Ready to hand out now: #41."), "{}", w[0]);
+        assert!(woken(&st, &dev).is_empty(), "the Lead hands it out");
+    }
+
+    /// #1124: with no Designer the design can't come, so Start delivery says so; and a running Delivery whose UI tickets
+    /// waited for the design goes on when the user turns the Design step off.
+    #[tokio::test]
+    async fn ui_tickets_waiting_for_the_design_need_a_designer_and_start_when_the_design_step_goes_off() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("design-off", "octo/design-off");
+        let mut screen = ticket("Screen", &[]);
+        screen["ui"] = json!(true);
+        let (planner, card, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
+        let lead = busy(&st, "Lofty", name, "lead");
+        busy(&st, "Builder", name, "dev");
+        design_step(&st, name, true).await;
+        let d = || st.db.get_delivery(slug, 40).unwrap().unwrap();
+
+        // No Designer: nothing to wait for, so no line on the card and a refusal that says what to do.
+        assert!(crate::delivery::delivery_json(&st, &d()).get("design_wait").is_none());
+        let e = press(&st, &planner, &card).await.unwrap_err();
+        assert_eq!(e.1, "The Delivery didn't start: #41 waits for the design (the LoftFlow's Design step), and design-off has no Designer to run its UI grill. Add a Designer to the team, or turn the Design step off in the LoftFlow.");
+        assert_eq!(d().state, "planned");
+
+        // With one it starts, and waits.
+        team_designer(&st, name);
+        press(&st, &planner, &card).await.unwrap();
+        assert_eq!(d().state, "running");
+        assert!(woken(&st, &lead).is_empty());
+
+        // The user turns the Design step off: the Lead is woken to hand #41 out.
+        design_step(&st, name, false).await;
+        let w = woken(&st, &lead);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("Ready to hand out now: #41."), "{}", w[0]);
     }
 
     #[tokio::test]

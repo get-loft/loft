@@ -14,6 +14,7 @@ import { useAction } from "../lib/useAction";
 import { DeliveryLine } from "../components/DeliveryLine";
 import { ActionButton } from "../components/ActionButton";
 import { ErrorLine } from "../components/Callout";
+import { DesignWait } from "../components/DesignWait";
 import { StartWarning } from "../components/StartWarning";
 import { WorkflowLine } from "../components/WorkflowWarnings";
 import { AgentLink, DeliveryButtons, SaidLine, useDeliveryActions } from "./TaskActions";
@@ -147,6 +148,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
         ))}
       </div>
       {stage === "planned" && !hold && <div className="-mt-1.5 text-[12.5px] text-fg-3">Not started: no ticket has been handed to an agent yet.</div>}
+      {d?.design_wait && <DesignWait wait={d.design_wait} spec={spec.github?.number} started={d.started} className="-mt-1.5" />}
       {controls && hold && (
         <Link to={`/agents/${hold.agent_id}`} title={hold.title} className="-mt-1.5 text-[12.5px] text-accent hover:underline" data-ui-grill-hold>
           {hold.label}
