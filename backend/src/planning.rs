@@ -13425,7 +13425,7 @@ pub(crate) mod tests {
         // No Designer: nothing to wait for, so no line on the card and a refusal that says what to do.
         assert!(crate::delivery::delivery_json(&st, &d()).get("design_wait").is_none());
         let e = press(&st, &planner, &card).await.unwrap_err();
-        assert_eq!(e.1, "The Delivery didn't start: its UI tickets wait for the design (the LoftFlow's Design step), and design-off has no Designer to run their UI grill. Add a Designer to the team, or turn the Design step off in the LoftFlow.");
+        assert_eq!(e.1, "The Delivery didn't start: #41 waits for the design (the LoftFlow's Design step), and design-off has no Designer to run its UI grill. Add a Designer to the team, or turn the Design step off in the LoftFlow.");
         assert_eq!(d().state, "planned");
 
         // With one it starts, and waits.

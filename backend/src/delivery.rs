@@ -1540,8 +1540,10 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str) -> R
         let design = waiting_for_design(state, &d);
         if !design.is_empty() {
             if !can_design(state, &d) {
+                let (waits, its) = if design.len() == 1 { ("waits", "its") } else { ("wait", "their") };
                 return Err(format!(
-                    "The Delivery didn't start: its UI tickets wait for the design (the LoftFlow's Design step), and {} has no Designer to run their UI grill. Add a Designer to the team, or turn the Design step off in the LoftFlow.",
+                    "The Delivery didn't start: {} {waits} for the design (the LoftFlow's Design step), and {} has no Designer to run {its} UI grill. Add a Designer to the team, or turn the Design step off in the LoftFlow.",
+                    list_of(&design),
                     d.project.trim()
                 ));
             }
