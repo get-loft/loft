@@ -1,18 +1,20 @@
 import { useState } from "react";
 import { Link } from "react-router";
-import { TEMPLATES, type FlowRole, type FlowStep, type LoftFlowView, type Template } from "../lib/loftflow";
+import { TEMPLATES, designWords, type FlowRole, type FlowStep, type LoftFlowView, type Template } from "../lib/loftflow";
 import { cx } from "../lib/format";
 import { errorText } from "../lib/useAction";
 import { Sticker } from "./Sticker";
 import { RunIndicator } from "./RunTimer";
 
-/** The start screen's templates (#1033): each with its flow drawn small. The one the flow is now is marked. */
+/** The start screen's templates (#1033): each with its flow drawn small and where design happens in it (#1049),
+ *  stacked picture over text at every width, side by side once the card is wide enough for three (by the card's
+ *  width, not the window's: beside Project settings' list it's narrower). The one the flow is now is marked. */
 export function Templates({ current, role, onPick }: { current: string | null; role: (r: string) => FlowRole; onPick: (t: Template) => void }) {
   return (
-    <div>
+    <div className="@container">
       <h3 className="text-[16px] font-medium leading-tight">How should tickets travel?</h3>
       <p className="mt-1 text-[12.5px] text-fg-3">Pick a flow to start from. You can change anything later by tapping it. It uses the agents already on your team.</p>
-      <ul className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+      <ul className="mt-3 grid grid-cols-1 gap-3 @2xl:grid-cols-3">
         {TEMPLATES.map((t) => (
           <li key={t.name}>
             <button
@@ -20,7 +22,7 @@ export function Templates({ current, role, onPick }: { current: string | null; r
               aria-pressed={current === t.name}
               onClick={() => onPick(t)}
               className={cx(
-                "flex size-full gap-2.5 rounded-2xl border bg-ink-850 p-3 text-left transition-colors hover:bg-ink-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent max-sm:items-center sm:flex-col sm:p-4",
+                "flex size-full flex-col gap-2.5 rounded-2xl border bg-ink-850 p-3 text-left transition-colors hover:bg-ink-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent sm:p-4",
                 current === t.name ? "border-accent" : "border-line",
               )}
             >
@@ -31,6 +33,10 @@ export function Templates({ current, role, onPick }: { current: string | null; r
                   {t.badge && <span className="chip shrink-0 whitespace-nowrap">{t.badge}</span>}
                 </span>
                 <span className="mt-0.5 block text-[13px] text-fg-2">{t.does}</span>
+                <span className="mt-3 flex items-baseline gap-2 border-t border-line pt-3 text-[12.5px] leading-[1.45] text-fg-2">
+                  <span className="eyebrow shrink-0">Design</span>
+                  <span className="min-w-0">{designWords(t.steps)}</span>
+                </span>
               </span>
             </button>
           </li>
@@ -43,7 +49,7 @@ export function Templates({ current, role, onPick }: { current: string | null; r
 /** A flow drawn small: the stickers of each step that runs, joined by arrows, and the loop back to the Dev. */
 function Mini({ steps, role }: { steps: FlowStep[]; role: (r: string) => FlowRole }) {
   return (
-    <span aria-hidden className="relative flex min-h-[92px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-ink-900 px-2.5 pb-6 pt-2 max-sm:w-[160px] sm:min-h-[112px]">
+    <span aria-hidden className="relative flex min-h-[92px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-ink-900 px-2.5 pb-6 pt-2 sm:min-h-[112px]">
       {steps.filter((s) => s.on).map((s, i) => (
         <span key={i} className="flex items-center gap-1.5">
           {i > 0 && <span className="text-[12px] text-fg-3">→</span>}
@@ -55,10 +61,7 @@ function Mini({ steps, role }: { steps: FlowStep[]; role: (r: string) => FlowRol
           </span>
         </span>
       ))}
-      <span className="absolute inset-x-1 bottom-1.5 whitespace-nowrap text-center font-mono text-[10px] text-bad">
-        <span className="sm:hidden">↩ back to the Dev</span>
-        <span className="max-sm:hidden">↩ back to the Dev if a check fails</span>
-      </span>
+      <span className="absolute inset-x-1 bottom-1.5 whitespace-nowrap text-center font-mono text-[10px] text-bad">↩ back to the Dev</span>
     </span>
   );
 }
@@ -98,7 +101,7 @@ export function Describe({ lead, start, drafting, onSend }: { lead: LoftFlowView
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && (e.metaKey || e.ctrlKey) && send()}
           placeholder={start ? "e.g. Check the design first, and have Security look only at login and payments." : "Describe a change, like “Security only for login tickets”"}
-          className="min-w-0 flex-1 resize-none bg-transparent text-[13.5px] leading-normal text-fg outline-none placeholder:text-fg-3 disabled:opacity-60"
+          className="min-w-0 flex-1 resize-none bg-transparent text-[13.5px] leading-normal text-fg outline-none placeholder:text-fg-3 disabled:opacity-60 max-sm:min-h-[3lh]"
         />
       </label>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -117,12 +120,13 @@ export function Describe({ lead, start, drafting, onSend }: { lead: LoftFlowView
   );
 }
 
-/** Over the graph while the Lead drafts: its sticker and the run line, so the wait never looks frozen. */
+/** Over the graph while the Lead drafts: its sticker and the run line, so the wait never looks frozen. On a phone the
+ *  sentence wraps under the clock instead of being cut. */
 export function DraftingLine({ drafting }: { drafting: Drafting }) {
   return (
     <div data-drafting className="flex items-center gap-2.5 rounded-2xl border border-line bg-ink-850 px-4 py-1.5">
       <Sticker avatar={drafting.lead.avatar} lead size={24} />
-      <RunIndicator running startedAt={drafting.since} status={`${drafting.lead.name} is drafting your flow…`} />
+      <RunIndicator running wrap startedAt={drafting.since} status={`${drafting.lead.name} is drafting your flow…`} />
     </div>
   );
 }

@@ -8,8 +8,9 @@ import { JSDOM } from "jsdom";
 import { createServer, type ViteDevServer } from "vite";
 import { act, createElement as h, type ReactNode } from "react";
 import {
-  addCheckStep, addFinalReview, addRole, changeLine, describeChange, graphRows, missingRoles, moveStep, proposalRows, removeRole, removeStep, setDesign, setLabel,
-  type FlowStep, type LoftFlowView,
+  addCheckStep, addFinalReview, addRole, changeLine, describeChange, designerJobs, designWords, graphRows, missingRoles, moveStep, plainWords, proposalRows, removeRole,
+  removeStep, setDesign, setLabel, TEMPLATES,
+  type FlowRole, type FlowStep, type LoftFlowView,
 } from "../src/lib/loftflow.ts";
 import { layout } from "../src/lib/flowLayout.ts";
 
@@ -91,6 +92,66 @@ test("each change reads as one line of the log", () => {
   assert.equal(changeLine({ at: "", by: "user", before: { steps: DEFAULT }, after: { steps: removeStep(DEFAULT, 3) } }), "You removed the Code Review");
   const lead = { at: "", by: "lead", note: "Security fails often.", before: { steps: DEFAULT }, after: { steps: removeStep(DEFAULT, 3) } };
   assert.equal(changeLine(lead), `Lead's proposal, approved by you: "Security fails often."`);
+});
+
+// ---- In plain words (#1049) ----
+const TEAM: FlowRole[] = [["dev", "Dev"], ["qa", "QA"], ["security", "Security"], ["designer", "Designer"], ["code_reviewer", "Code reviewer"]].map(
+  ([role, label]) => ({ role, label, agent: { id: role, name: role, avatar: { svg: "<svg/>" } } }),
+);
+// Each step as the list reads it: "2 Check: …", "- Design (off): …", a label as [label], a skipped role's line after "!".
+const plain = (steps: FlowStep[], roles = TEAM) =>
+  plainWords(steps, roles).map((s) => `${s.on ? s.n : "-"} ${s.name}: ${s.text.map((t) => (typeof t === "string" ? t : `[${t.label}]`)).join("")}${s.skipped.map((x) => ` ! ${x}`).join("")}`);
+const LOFT = setDesign(DEFAULT, true);
+const DESIGN_ON = "1 Design: The Designer draws the mockups for UI tickets. You approve them before the Dev builds.";
+const DESIGN_OFF = "- Design: No mockups: the Dev builds from the ticket.";
+const BUILT = "The Dev builds the ticket and opens it for review.";
+const READS = "The Code reviewer reads the whole change once every ticket is done.";
+
+test("in plain words: the loft project's flow, Design off with the Designer in Check, both, and neither", () => {
+  const designer = ", and the Designer reviews the built screens of UI tickets. A fail sends it back to the Dev.";
+  // The loft project's flow: Design on, Check with QA, Security and the Designer on UI tickets, the Code Review.
+  assert.deepEqual(plain(LOFT), [DESIGN_ON, `2 Build: ${BUILT}`, `3 Check: QA and Security review each ticket after it's built${designer}`, `4 Code Review: ${READS}`]);
+  // Design off, the Designer in Check: the same Check sentence; the off step has no number.
+  assert.deepEqual(plain(DEFAULT), [DESIGN_OFF, `1 Build: ${BUILT}`, `2 Check: QA and Security review each ticket after it's built${designer}`, `3 Code Review: ${READS}`]);
+  // Design on, no Designer in Check: QA checks against the mockups.
+  const noDesigner = removeRole(LOFT, 2, "designer");
+  assert.equal(plain(noDesigner)[2], "3 Check: QA and Security review each ticket after it's built. QA checks the screens against the approved mockups. A fail sends it back to the Dev.");
+  // Neither: nobody reviews the screens.
+  assert.equal(plain(removeRole(DEFAULT, 2, "designer"))[2], "2 Check: QA and Security review each ticket after it's built. Nobody reviews the screens. A fail sends it back to the Dev.");
+  // No Code Review: dimmed, unnumbered.
+  assert.equal(plain(removeStep(LOFT, 3))[3], "- Code Review: Nobody reads the whole change before it's ready to merge.");
+});
+
+test("in plain words, unusual flows: two check steps, a role nobody has, no check step, another label as a chip", () => {
+  const two = addCheckStep(setLabel(removeRole(DEFAULT, 2, "security"), 2, "designer", "ui"), "security");
+  assert.deepEqual(plain(setLabel(two, 3, "security", "login")).slice(2, 4), [
+    "2 Check: QA reviews each ticket after it's built, and the Designer reviews the built screens of UI tickets. A fail sends it back to the Dev.",
+    "3 Check: Then Security reviews tickets labelled [login]. A fail sends it back to the Dev.",
+  ]);
+  const noSecurity = TEAM.map((r) => (r.role === "security" ? { ...r, agent: null } : r));
+  assert.equal(
+    plain(removeRole(DEFAULT, 2, "designer"), noSecurity)[2],
+    "2 Check: QA reviews each ticket after it's built. Nobody reviews the screens. A fail sends it back to the Dev. ! Security is skipped: no agent on this team has that role.",
+  );
+  assert.deepEqual(plain(TEMPLATES[0].steps), [DESIGN_OFF, "1 Build: The Dev builds the ticket. Nothing checks it before the Code Review.", `2 Code Review: ${READS} A fail sends it back to the Dev.`]);
+  assert.equal(plain(setLabel(DEFAULT, 2, "qa", "backend"))[2], "2 Check: Security reviews each ticket after it's built, QA reviews tickets labelled [backend], and the Designer reviews the built screens of UI tickets. A fail sends it back to the Dev.");
+});
+
+test("the Designer's jobs in a flow, and each template's design line", () => {
+  assert.deepEqual(designerJobs(LOFT).map((j) => `${j.kind}: ${j.text} ${j.does}`), ["design: Before the build: draws the mockups for UI tickets.", "check: After the build: reviews the built screens of UI tickets."]);
+  assert.deepEqual(designerJobs(DEFAULT).map((j) => j.kind), ["check"], "the Design step off: only after the build");
+  assert.deepEqual(designerJobs(removeRole(LOFT, 2, "designer")).map((j) => j.kind), ["design"]);
+  assert.deepEqual(TEMPLATES.map((t) => designWords(t.steps)), [
+    "No mockups, and nobody reviews the screens.",
+    "The Designer reviews the built screens.",
+    "Mockups first, then the Designer reviews the built screens.",
+  ]);
+});
+
+test("a template that changes more than one part of the flow reads as using it; one change still reads as itself", () => {
+  const mine = setDesign(addCheckStep(DEFAULT, "security"), true);
+  assert.equal(changeLine({ at: "", by: "user", before: { steps: mine }, after: { steps: TEMPLATES[0].steps } }), "You used the Quick template");
+  assert.equal(describeChange(TEMPLATES[1].steps, TEMPLATES[2].steps), "turned the Design step on", "Careful to Full team is one switch");
 });
 
 test("a proposal's rows: a role New, Removed or Changed, a moved step Changed on its frame, a dropped step Removed in its old place", () => {
@@ -275,9 +336,9 @@ test("the card draws the flow as the agent graph: a skeleton canvas first, Try a
   await click(button("Try again"));
   await act(async () => load.resolve(view(DEFAULT)));
   assert.deepEqual(steps(div), [
-    "design: DesignerOff · sketch first",
+    "design: DesignerOff · no mockups",
     "build: DevBuilds it",
-    "check: Check · all at onceQASecuritySkippedui tickets onlyDesigner+ Add a check",
+    "check: Check · all at onceQASecuritySkippedUI tickets onlyDesigner+ Add a check",
     "final_review: Code reviewerReads the whole change",
   ]);
   assert.match(text(div), /^LoftFlow.*Ticket ready.*Ready to merge.*\+ Add a check step/);
@@ -286,11 +347,11 @@ test("the card draws the flow as the agent graph: a skeleton canvas first, Try a
   assert.ok(all("[data-pick]").filter((b) => b.className.includes("flex-col")).every((b) => b.className.includes("text-center") && !b.className.includes("text-left")), "stacked nodes centred");
   assert.ok(button("+ Add a check").closest("span[class*='has-']")?.className.includes("z-30"), "its menu over the nodes after it");
   assert.equal(node("design:0:designer").getAttribute("aria-label"), "Designer, off");
-  assert.ok(button("Designer checks ui tickets only. Change."), "the edge's words are a button");
+  assert.ok(button("Designer checks UI tickets only. Change."), "the edge's words are a button");
   assert.equal(button("Check step 1 of 1. Change.").textContent, "Check · all at once");
   assert.equal(div.querySelectorAll("[data-loop]").length, 2, "the frame and the Code reviewer on the loop");
   assert.equal(div.querySelector("svg")!.getAttribute("aria-hidden"), "true");
-  assert.match(text(div), /Didn't pass\? Back to the Dev\. Then every check runs again\.Changes/, "the legend, under the canvas below 850");
+  assert.match(text(div), /Didn't pass\? Back to the Dev\. Then every check runs again\.In plain words/, "the legend, under the canvas below 850, then the plain words");
   assert.match(text(div), /ChangesMade from the Ticket reviewers setting$/);
   await unmount();
 });
@@ -335,7 +396,7 @@ test("an edge's words open their role's panel on Checks; a failed save puts the 
   api.setLoftflow = (_p: string, steps: FlowStep[]) => (sent.push(steps), save.promise);
   const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
 
-  await click(button("Designer checks ui tickets only. Change."));
+  await click(button("Designer checks UI tickets only. Change."));
   await act(async () => {});
   assert.equal(sheet()?.getAttribute("aria-label"), "Designer");
   assert.equal(document.activeElement, radio("ui"), "focus on its label in Checks");
@@ -397,10 +458,11 @@ test("the Design and Code Review switches: a ghost node opens its panel, the swi
   const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
 
   await click(node("design:0:designer"));
-  assert.match(text(sheet()!), /DesignerDesign stepDoesSketches the screens before anything is built\.Design stepSketch UI tickets before the Dev builds them\./);
+  // The Designer's panel says where it works in this flow: with the Design step off, only after the build.
+  assert.match(text(sheet()!), /DesignerDesign stepIn this flowAfter the build: reviews the built screens of UI tickets\.Design stepDraw the mockups for UI tickets before the Dev builds them\./);
   await click(sheet()!.querySelector('[role="switch"]')!);
   assert.equal(sent[0][0].on, true);
-  assert.match(steps(div)[0], /^design: ui tickets onlyDesignerSketches it first/);
+  assert.match(steps(div)[0], /^design: UI tickets onlyDesignerDraws the mockups/);
   assert.match(text(div), /ChangesYou turned the Design step onjust now/);
   await click(button("Close"));
 
@@ -426,10 +488,10 @@ test("at xl the panel sits beside the canvas: a hint with nothing picked, a regi
   api.loftflow = async () => view(DEFAULT);
   const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
   try {
-    assert.match(text(div), /Tap anything on the flow to change itAn agent, a Check frame, or a label on an arrow\./);
+    assert.match(text(div), /In plain words.*Code Review.*Tap anything on the flow to change it\./, "the plain words fill the panel, the hint under them");
     assert.match(text(div), /Didn't pass\? Back to the Dev\. Then every check runs again\./, "the caption beside the loop");
     assert.equal(text(div).split("Didn't pass?").length, 2, "once: not as the legend under the canvas too");
-    assert.match(text(div), /Didn't pass\?.*Tap anything/, "in the canvas, before the panel");
+    assert.match(text(div), /Didn't pass\?.*In plain words/, "in the canvas, before the panel");
     await click(node("check:0:security"));
     assert.equal(sheet(), null, "no modal");
     assert.equal(panel()?.getAttribute("aria-label"), "Security");
@@ -441,6 +503,43 @@ test("at xl the panel sits beside the canvas: a hint with nothing picked, a regi
     xl = false;
     await unmount();
   }
+});
+
+test("In plain words: in the side panel at xl while nothing is picked, under the graph below it; the Designer's panel lights its job", async () => {
+  noProposal();
+  labels();
+  width = 880;
+  xl = true;
+  const log = [{ at: "2026-12-08T10:00:00Z", by: "user", before: { steps: DEFAULT }, after: { steps: setDesign(DEFAULT, true) } }];
+  api.loftflow = async () => view(setDesign(DEFAULT, true), log);
+  let r = await render(h(LoftFlowCard, { project: "loft" }));
+  try {
+    const list = () => r.div.querySelector("[data-plain]");
+    assert.ok(list()!.closest(".border-l"), "in the side panel");
+    assert.equal(r.div.querySelectorAll("[data-plain]").length, 1, "once");
+    assert.deepEqual([...list()!.querySelectorAll("ol > li")].map((li) => text(li).slice(0, 14)), ["1DesignThe Des", "2BuildThe Dev ", "3CheckQA revie", "4Code ReviewTh"]);
+    assert.match(text(list()!), /Security is skipped: no agent on this team has that role\./, "the team has no Security agent");
+    await click(node("check:0:designer"));
+    assert.equal(list(), null, "a pick swaps the list for its panel");
+    assert.match(text(panel()!), /In this flowBefore the build: draws the mockups for UI tickets\.After the build: reviews the built screens of UI tickets\./);
+    const lit = [...panel()!.querySelectorAll("li")].filter((li) => li.querySelector(".bg-accent")).map(text);
+    assert.deepEqual(lit, ["After the build: reviews the built screens of UI tickets."], "the tapped node's job is lit");
+    await act(async () => void panel()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    assert.ok(list(), "closing it brings the list back");
+  } finally {
+    xl = false;
+    await r.unmount();
+  }
+  width = 358;
+  api.loftflow = async () => view(DEFAULT, log);
+  r = await render(h(LoftFlowCard, { project: "loft" }));
+  const list = r.div.querySelector("[data-plain]")!;
+  assert.ok(list.parentElement!.className.includes("max-w-[560px]"), "under the graph, 560 wide at most");
+  assert.match(text(r.div), /Didn't pass\?.*In plain words.*no Lead to draft.*Changes/, "after the legend, before the describe box");
+  const off = list.querySelector("ol > li")!;
+  assert.equal(text(off), "DesignOffNo mockups: the Dev builds from the ticket.", "the Design step off: dimmed, no number");
+  assert.doesNotMatch(text(list), /Tap anything/, "no hint under the graph: the card's description says it");
+  await r.unmount();
 });
 
 test("an edit made while a save runs shows at once and saves right after it, never dropped; a failed save takes it too", async () => {
@@ -514,6 +613,8 @@ test("a Lead's proposal waiting in Needs you takes the graph's place, read-only 
   assert.equal(div.querySelector("[data-pick]"), null, "nothing to tap");
   assert.doesNotMatch(text(div), /Tap anything/, "and nothing says to");
   assert.match(text(div), /A change is waitingThis is the flow the Lead proposes\. Approve or reject it above, then tap anything to change the flow\./, "the pane at xl");
+  // The plain words under it describe the proposed flow: Design on, Security in a step of its own, no Code Review.
+  assert.match(text(div.querySelector("[data-plain]")!), /^In plain words1DesignThe Designer draws.*3CheckQA reviews tickets labelled backend.*4CheckNo agent on this team does this check\.Security is skipped.*Code ReviewOffNobody reads the whole change/);
   assert.equal(button("+ Add a check step"), undefined);
 
   await click(button("Approve"));
@@ -547,9 +648,9 @@ test("a flow never changed opens on the templates; one tap applies a template wi
   await act(async () => {});
   assert.match(text(div.querySelector("[data-start]")!), /^How should tickets travel\?Pick a flow to start from\./);
   assert.deepEqual(templates(div), [
-    "→↩ back to the Dev↩ back to the Dev if a check failsQuickThe Dev builds, one reviewer looks.",
-    "→→↩ back to the Dev↩ back to the Dev if a check failsCarefulMost teamsThree checks at once, then a final look. (now)",
-    "→→→↩ back to the Dev↩ back to the Dev if a check failsFull teamDesign first, then everyone checks.",
+    "→↩ back to the DevQuickThe Dev builds, one reviewer looks.DesignNo mockups, and nobody reviews the screens.",
+    "→→↩ back to the DevCarefulMost teamsThree checks at once, then a final look.DesignThe Designer reviews the built screens. (now)",
+    "→→→↩ back to the DevFull teamDesign first, then everyone checks.DesignMockups first, then the Designer reviews the built screens.",
   ]);
   // Each drawn small: a column of stickers per step that runs (the Security role has no agent: a dashed circle).
   const mini = (i: number) => [...cards(div)[i].querySelectorAll("span[aria-hidden] > span > span.flex-col")].map((c) => c.children.length);
@@ -660,6 +761,7 @@ test("a description reaches the Lead: the graph says it's drafting, then shows t
   assert.deepEqual(sent, [["loft", "Security only on login tickets"], ["loft", "Security only on login tickets"]]);
   const line = div.querySelector("[data-drafting]")!;
   assert.match(text(line), /✻.*Loft Lead is drafting your flow…/);
+  assert.equal(line.querySelector(".truncate"), null, "the whole sentence shows on a phone: it wraps under the clock");
   assert.ok(line.querySelector(".animate-star, [class*='animate-star']"), "the ✻ turns: never a frozen screen");
   assert.equal((div.querySelector("textarea") as HTMLTextAreaElement).disabled, true, "one draft at a time");
 

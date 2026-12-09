@@ -77,12 +77,17 @@ const canon = (v: unknown) =>
 /** Whether two flows (or steps) are the same, whatever order their keys come in. */
 export const same = (a: unknown, b: unknown) => canon(a) === canon(b);
 
-/** What one change did, as "added Designer to Check": the editor saves one change at a time. */
+/** What one change did, as "added Designer to Check": the editor saves one change at a time. A template that changes
+ *  more than one part of the flow (the Design step, the check steps, the Code Review) is "used the Quick template". */
 export function describeChange(before: FlowStep[], after: FlowStep[], roleName: (role: string) => string = (r) => r): string {
   const list = (s: FlowStep) => s.roles.map((r) => roleName(r.role)).join(", ");
   const design = (f: FlowStep[]) => f.find((s) => s.kind === "design")?.on ?? false;
-  if (design(before) !== design(after)) return `turned the Design step ${design(after) ? "on" : "off"}`;
   const review = (f: FlowStep[]) => f.some((s) => s.kind === "final_review");
+  const checks = (f: FlowStep[]) => f.filter((s) => s.kind === "check");
+  const template = templateOf(after);
+  const parts = [design(before) !== design(after), review(before) !== review(after), !same(checks(before), checks(after))].filter(Boolean).length;
+  if (template && parts > 1) return `used the ${template.name} template`;
+  if (design(before) !== design(after)) return `turned the Design step ${design(after) ? "on" : "off"}`;
   if (review(before) !== review(after)) return review(after) ? "added the Code Review" : "removed the Code Review";
   const b = before.filter((s) => s.kind === "check");
   const a = after.filter((s) => s.kind === "check");
@@ -110,7 +115,7 @@ export function describeChange(before: FlowStep[], after: FlowStep[], roleName: 
       }
     }
   }
-  return "changed the LoftFlow";
+  return template ? `used the ${template.name} template` : "changed the LoftFlow";
 }
 
 /** A line of the change log: who did what. */
@@ -200,8 +205,99 @@ export function proposalRows(now: FlowStep[], proposed: FlowStep[]): GraphRow[] 
   return rows;
 }
 
-/** A label condition in words, as its edge says it: "ui tickets only", the label as the repo spells it. */
-export const labelWords = (label: string) => `${label} tickets only`;
+/** A label condition in words, as its edge says it: "UI tickets only" for `ui`, else the label as the repo spells it. */
+export const labelWords = (label: string) => `${label === "ui" ? "UI" : label} tickets only`;
+
+// ---- The flow in plain words (#1049): one sentence per step, from the flow's data. ----
+
+/** A sentence's pieces: words, and a label shown as a chip. */
+export type PlainPart = string | { label: string };
+/** One step in plain words. `n`: its number among the steps that are on (0 when off). `skipped`: a line per role
+ *  nobody on the team has, left out of the sentence. */
+export type PlainStep = { kind: StepKind; name: string; on: boolean; n: number; text: PlainPart[]; skipped: string[] };
+
+/** Roles named as a person ("the Designer"); the others read as a team ("QA", "Security"). */
+const PERSON = ["dev", "designer", "code_reviewer"];
+const upper = (s: string) => s[0].toUpperCase() + s.slice(1);
+const and = (names: string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`);
+
+/** The flow as the "In plain words" list says it: every step in order, those switched off (the Design step, no Code
+ *  Review) dimmed with what that means, each check step saying who reviews what, and always who looks at the screens. */
+export function plainWords(steps: FlowStep[], roles: FlowRole[]): PlainStep[] {
+  const role = (r: string) => roles.find((x) => x.role === r);
+  const who = (r: string) => (PERSON.includes(r) ? "the " : "") + (role(r)?.label ?? r);
+  const has = (r: string) => !!role(r)?.agent;
+  const skippedOf = (s: FlowStep) => s.roles.filter((r) => !has(r.role)).map((r) => `${upper(who(r.role))} is skipped: no agent on this team has that role.`);
+  // "UI tickets", or "tickets labelled <chip>".
+  const tickets = (label: string): PlainPart[] => (label === "ui" ? ["UI tickets"] : ["tickets labelled ", { label }]);
+  const verb = (names: string[], one: string, many: string) => `${and(names)} ${names.length > 1 ? many : one}`;
+
+  const design = steps.find((s) => s.kind === "design");
+  const checks = steps.filter((s) => s.kind === "check");
+  const review = steps.find((s) => s.kind === "final_review");
+  const designerChecks = checks.some((s) => s.roles.some((r) => r.role === "designer" && has(r.role)));
+  const fail = " A fail sends it back to the Dev.";
+
+  const check = (s: FlowStep, k: number): PlainPart[] => {
+    const on = s.roles.filter((r) => has(r.role));
+    const clauses: PlainPart[][] = [];
+    const every = on.filter((r) => !r.label && r.role !== "designer").map((r) => who(r.role));
+    if (every.length) clauses.push([verb(every, "reviews", "review") + " each ticket after it's built"]);
+    const labels = [...new Set(on.filter((r) => r.label && r.role !== "designer").map((r) => r.label!))];
+    for (const l of labels) clauses.push([verb(on.filter((r) => r.label === l && r.role !== "designer").map((r) => who(r.role)), "reviews ", "review "), ...tickets(l)]);
+    const designer = on.find((r) => r.role === "designer");
+    if (designer) clauses.push(designer.label ? ["the Designer reviews the built screens of ", ...tickets(designer.label)] : ["the Designer reviews the built screens"]);
+    if (!clauses.length) return ["No agent on this team does this check."];
+    // Each clause starts with words: the first gets the capital, or "Then" after another check step.
+    const [[head, ...tail], ...rest] = clauses;
+    const parts: PlainPart[] = [k > 0 ? `Then ${head}` : upper(head as string), ...tail, ...rest.flatMap((c, i) => [i === rest.length - 1 ? ", and " : ", ", ...c])];
+    // Who looks at the screens, said once, on the first check step.
+    const screens = k > 0 || designerChecks ? "" : design?.on && checks.some((c) => c.roles.some((r) => r.role === "qa" && has("qa"))) ? ` ${upper(who("qa"))} checks the screens against the approved mockups.` : " Nobody reviews the screens.";
+    return [...parts, "." + screens + fail];
+  };
+
+  const out: Omit<PlainStep, "n">[] = [];
+  if (design) {
+    const label = design.roles[0]?.label;
+    out.push({
+      kind: "design", name: stepName(design), on: design.on, skipped: design.on ? skippedOf(design) : [],
+      text: design.on ? ["The Designer draws the mockups for ", ...(label ? tickets(label) : ["every ticket"]), ". You approve them before the Dev builds."] : ["No mockups: the Dev builds from the ticket."],
+    });
+  }
+  const build = steps.find((s) => s.kind === "build");
+  if (build) {
+    const then = checks.length ? "The Dev builds the ticket and opens it for review." : review ? "The Dev builds the ticket. Nothing checks it before the Code Review." : "The Dev builds the ticket. Nothing checks it before it's ready to merge.";
+    out.push({ kind: "build", name: stepName(build), on: true, skipped: skippedOf(build), text: [then] });
+  }
+  checks.forEach((s, k) => out.push({ kind: "check", name: stepName(s), on: true, skipped: skippedOf(s), text: check(s, k) }));
+  out.push(
+    review
+      ? { kind: "final_review", name: stepName(review), on: true, skipped: skippedOf(review), text: [`The Code reviewer reads the whole change once every ticket is done.${checks.length ? "" : fail}`] }
+      : { kind: "final_review", name: NAME.final_review, on: false, skipped: [], text: ["Nobody reads the whole change before it's ready to merge."] },
+  );
+  let n = 0;
+  return out.map((s) => ({ ...s, n: s.on ? ++n : 0 }));
+}
+
+/** Where the Designer works in a flow, one line per job it has: before the build (the Design step on) and after it
+ *  (in a check step). */
+export function designerJobs(steps: FlowStep[]): { kind: "design" | "check"; text: string; does: string }[] {
+  const of = (label?: string) => (label === "ui" ? " of UI tickets" : label ? ` of tickets labelled ${label}` : "");
+  const design = steps.find((s) => s.kind === "design" && s.on)?.roles.find((r) => r.role === "designer");
+  const check = steps.filter((s) => s.kind === "check").flatMap((s) => s.roles).find((r) => r.role === "designer");
+  return [
+    ...(design ? [{ kind: "design" as const, text: "Before the build:", does: `draws the mockups for ${design.label === "ui" ? "UI tickets" : design.label ? `tickets labelled ${design.label}` : "every ticket"}.` }] : []),
+    ...(check ? [{ kind: "check" as const, text: "After the build:", does: `reviews the built screens${of(check.label)}.` }] : []),
+  ];
+}
+
+/** Where design happens in a flow, in one line: a template card's "Design" line. */
+export function designWords(steps: FlowStep[]): string {
+  const mockups = steps.some((s) => s.kind === "design" && s.on);
+  const checks = steps.some((s) => s.kind === "check" && s.roles.some((r) => r.role === "designer"));
+  if (mockups) return checks ? "Mockups first, then the Designer reviews the built screens." : "Mockups first, then QA checks the screens against them.";
+  return checks ? "The Designer reviews the built screens." : "No mockups, and nobody reviews the screens.";
+}
 
 // ---- Starting a flow (#1033): a template, or a description the Lead drafts from. ----
 

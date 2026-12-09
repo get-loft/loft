@@ -5,9 +5,9 @@ import { cx } from "../lib/format";
 import { fmtDateTime, relTime } from "../lib/time";
 import { useWidth } from "../hooks/useWidth";
 import {
-  addCheckStep, addFinalReview, addRole, asksFirst, changeLine, describeChange, graphRows, labelWords, missingRoles, moveStep, proposalRows, removeRole,
-  removeStep, same, setDesign, setLabel, templateOf,
-  type FlowRole, type FlowStep, type LoftFlowView, type Mark, type StepKind, type Template,
+  addCheckStep, addFinalReview, addRole, asksFirst, changeLine, describeChange, designerJobs, graphRows, labelWords, missingRoles, moveStep, plainWords,
+  proposalRows, removeRole, removeStep, same, setDesign, setLabel, templateOf,
+  type FlowRole, type FlowStep, type LoftFlowView, type Mark, type PlainStep, type StepKind, type Template,
 } from "../lib/loftflow";
 import { layout, type Box, type LaidNode, type LaidRow, type Layout } from "../lib/flowLayout";
 import type { NeedsYouItem } from "../lib/needsYou";
@@ -39,9 +39,9 @@ const MARK: Record<Mark, { word: string; text: string; border: string }> = {
   changed: { word: "Changed", text: "text-warn border-warn/45", border: "border-warn" },
   removed: { word: "Removed", text: "text-bad border-bad/45", border: "border-bad border-dashed" },
 };
-/** The line under a node's name, by role (the Designer in the Design step sketches). */
-const LINE: Record<string, string> = { dev: "Builds it", qa: "Tests it like a user", security: "Looks for holes", designer: "Checks the look", code_reviewer: "Reads the whole change" };
-const lineOf = (kind: StepKind, role: string) => (kind === "design" ? "Sketches it first" : LINE[role]);
+/** The line under a node's name, by role (the Designer in the Design step draws the mockups). */
+const LINE: Record<string, string> = { dev: "Builds it", qa: "Tests it like a user", security: "Looks for holes", designer: "Reviews the screens", code_reviewer: "Reads the whole change" };
+const lineOf = (kind: StepKind, role: string) => (kind === "design" ? "Draws the mockups" : LINE[role]);
 const DOES: Record<string, string> = {
   qa: "Tries the change like a user would.",
   security: "Looks for ways the change could be misused.",
@@ -181,6 +181,8 @@ export function LoftFlowCard({ project }: { project: string }) {
   const rows = p ? proposalRows(p.now.steps, p.proposed.steps) : graphRows(view ? steps : DEFAULT_FLOW);
   const editable = !!view && !p && !live;
   const laid = canvas.width ? layout(rows, canvas.width, editable) : null;
+  // The flow drawn, in plain words: a proposal's when one shows.
+  const plain = view && <PlainWords steps={plainWords(p ? p.proposed.steps : steps, roles)} />;
 
   // A pick whose role or step is gone closes the panel.
   const at = picked ? stepOf(steps, picked) : -1;
@@ -326,7 +328,7 @@ export function LoftFlowCard({ project }: { project: string }) {
               aria-busy={!view || undefined}
               aria-label={!view ? "Loading the LoftFlow" : undefined}
               className="relative bg-ink-900 bg-[radial-gradient(rgba(255,255,255,.08)_1px,transparent_1.3px)] bg-[length:22px_22px] sm:rounded-xl xl:rounded-r-none"
-              style={{ height: laid?.height ?? 480 }}
+              style={{ minHeight: laid?.height ?? 480 }}
             >
               {laid && (view ? (
                 <Graph laid={laid} role={role} steps={steps} picked={open} editable={editable} onPick={pick} onAdd={(r) => save(addCheckStep(steps, r))} onAddRole={(i, r) => save(addRole(steps, i, r))} />
@@ -340,11 +342,12 @@ export function LoftFlowCard({ project }: { project: string }) {
                   <div>
                     <div className="text-[16px] font-medium leading-tight">A change is waiting</div>
                     <p className="mt-1.5 text-[12.5px] text-fg-3">This is the flow the Lead proposes. Approve or reject it above, then tap anything to change the flow.</p>
+                    <div className="mt-5">{plain}</div>
                   </div>
                 ) : (
                   <div>
-                    <div className="text-[16px] font-medium leading-tight">Tap anything on the flow to change it</div>
-                    <p className="mt-1.5 text-[12.5px] text-fg-3">An agent, a Check frame, or a label on an arrow.</p>
+                    {plain}
+                    <p className="mt-4 border-t border-line pt-3 text-[12px] text-fg-3">Tap anything on the flow to change it.</p>
                   </div>
                 ))}
               </div>
@@ -352,6 +355,7 @@ export function LoftFlowCard({ project }: { project: string }) {
           </div>
           {view && laid && !laid.note && laid.loop.length > 0 && <Legend />}
           {fail && !open && <FailLine why={fail} />}
+          {!xl && plain && <div className="max-w-[560px]">{plain}</div>}
           {!starting && describe}
           {view && <Changes view={view} name={name} />}
           {ask && (
@@ -375,6 +379,40 @@ export function LoftFlowCard({ project }: { project: string }) {
         </>
       )}
     </SettingsCard>
+  );
+}
+
+/** "In plain words" (#1049): the flow drawn, one numbered item per step in order, read only. A step that's off (the
+ *  Design step, no Code Review) stays, dimmed with an Off chip and no number. A role nobody on the team has is its
+ *  own line under its step. */
+function PlainWords({ steps }: { steps: PlainStep[] }) {
+  return (
+    <div data-plain>
+      <div className="eyebrow">In plain words</div>
+      <ol className="mt-3 space-y-3.5">
+        {steps.map((s, i) => (
+          <li key={i} className="relative flex gap-3">
+            {i < steps.length - 1 && <span aria-hidden className="absolute -bottom-3.5 left-[9.5px] top-5 w-px bg-line-strong" />}
+            <span aria-hidden className={cx("flex size-5 shrink-0 items-center justify-center rounded-full border border-line-strong font-mono text-[11px] text-fg-2", !s.on && "border-dashed")}>{s.on ? s.n : ""}</span>
+            <div className="min-w-0">
+              <div className={cx("flex items-center gap-2 text-[13.5px] font-medium leading-5", s.on ? "text-fg" : "text-fg-3")}>
+                {s.name}
+                {!s.on && <span className="chip py-0">Off</span>}
+              </div>
+              <p className={cx("mt-0.5 text-[12.5px] leading-[1.45]", s.on ? "text-fg-2" : "text-fg-3")}>
+                {s.text.map((t, j) => (typeof t === "string" ? t : <span key={j} className="chip py-0">{t.label}</span>))}
+              </p>
+              {s.skipped.map((x) => (
+                <p key={x} className="mt-1 flex items-baseline gap-2 text-[12.5px] leading-[1.45] text-fg-2">
+                  <span aria-hidden className="size-1.5 shrink-0 -translate-y-px rounded-full bg-warn" />
+                  {x}
+                </p>
+              ))}
+            </div>
+          </li>
+        ))}
+      </ol>
+    </div>
   );
 }
 
@@ -577,7 +615,7 @@ function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick, live }
   const asLine = !!row.wrapped && !!words;
   // Skipped never rests on the dimmed look alone: its words show even in a node too narrow for other lines.
   const skipped = !asLine && !ghost && nobody;
-  const line = asLine ? words : ghost ? (row.kind === "design" ? "Off · sketch first" : "Off · final read") : skipped ? (node.stacked ? "Skipped" : "No agent · skipped") : lineOf(row.kind, node.role);
+  const line = asLine ? words : ghost ? (row.kind === "design" ? "Off · no mockups" : "Off · final read") : skipped ? (node.stacked ? "Skipped" : "No agent · skipped") : lineOf(row.kind, node.role);
   const size = node.stacked ? 28 : ghost ? 26 : 32;
   const tone = live?.chips ? "run" : live?.state?.tone;
   const liveLine = live?.chips ? (
@@ -694,6 +732,22 @@ function Panel({ steps, picked, role, project, fail, focusChecks, save, onMove, 
       <div className="text-[13.5px] text-fg-2">{body}</div>
     </div>
   );
+  // The Designer's panel says where it works in this flow, the tapped node's job lit.
+  const jobs = r?.role === "designer" ? designerJobs(steps) : [];
+  const does = (text?: string) =>
+    jobs.length ? row("In this flow", (
+      <ul className="space-y-1.5">
+        {jobs.map((j) => {
+          const lit = j.kind === picked.kind;
+          return (
+            <li key={j.kind} className="flex items-baseline gap-2">
+              <span aria-hidden className={cx("size-[7px] shrink-0 rounded-full", lit ? "bg-accent" : "border border-fg-3")} />
+              <span>{j.text} <span className={lit ? "text-fg" : undefined}>{j.does}</span></span>
+            </li>
+          );
+        })}
+      </ul>
+    )) : text && row("Does", text);
   const fails = row("If it doesn't pass", <span className="flex items-baseline gap-2"><span className="size-[7px] shrink-0 rounded-full bg-bad" />{FAILS}</span>);
   // Focus goes to the step's caption, or to "+ Add a check step" when the whole step went.
   const remove = (text: string, next: FlowStep[], to: string) => (
@@ -730,8 +784,8 @@ function Panel({ steps, picked, role, project, fail, focusChecks, save, onMove, 
 
       {picked.kind === "design" && s && (
         <>
-          {row("Does", "Sketches the screens before anything is built.")}
-          {row("Design step", toggle("Design step", s.on, "Sketch UI tickets before the Dev builds them.", setDesign(steps, !s.on)))}
+          {does("Draws the mockups before anything is built.")}
+          {row("Design step", toggle("Design step", s.on, "Draw the mockups for UI tickets before the Dev builds them.", setDesign(steps, !s.on)))}
         </>
       )}
 
@@ -745,7 +799,7 @@ function Panel({ steps, picked, role, project, fail, focusChecks, save, onMove, 
 
       {picked.kind === "check" && s && r && (
         <>
-          {DOES[r.role] && row("Does", DOES[r.role])}
+          {does(DOES[r.role])}
           <div ref={checksBox}>
             <Checks project={project} role={r} label={here?.label} onPick={(l) => save(setLabel(steps, i, r.role, l))} />
           </div>
