@@ -109,7 +109,7 @@ pub fn all() -> Vec<Component> {
         Component {
             name: "code",
             title: "Code",
-            purpose: "Code to read or reuse, highlighted, with its language, its file name and a Copy button.",
+            purpose: "Highlighted code with its file name and a Copy button.",
             schema: json!({
                 "type": "object",
                 "properties": {
