@@ -9,6 +9,7 @@ mod ask;
 mod avatar;
 mod backup;
 mod commands;
+mod components;
 mod db;
 mod delivery;
 mod design;

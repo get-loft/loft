@@ -20,6 +20,7 @@ import { memberLabel, useOrg } from "../../lib/org";
 import { PermissionCard } from "./PermissionCard";
 import { PullRequestCard } from "./PullRequestCard";
 import { MessagePrs, PrsContext } from "./TaggedPrs";
+import { MessageComponents, splitComponents } from "./Components";
 import { MessageIssues } from "./IssueCard";
 import { useTasks } from "../../hooks/lists";
 import { issueIdFrom } from "../../lib/issueLinks";
@@ -1260,6 +1261,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
   // A mentioned agent's reply, copied into this chat.
   const replier = m.meta?.mention_reply ? findAgent(agents, m.meta.from_agent?.id) : undefined;
   const asked = askQuestion(m);
+  const split = splitComponents(m.content ?? "", m.meta);
   return (
     <div id={messageAnchor(m.id)} className="flex gap-3 pt-1" {...press}>
       <Sticker avatar={(replier ?? agent).avatar} lead={(replier ?? agent).role === "lead"} shared={!!(replier ?? agent).shared_by} size={26} className="mt-0.5" />
@@ -1268,11 +1270,12 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
         {m.meta?.mention_reply && (
           <div className="mb-1 font-mono text-[10.5px] uppercase tracking-wider text-fg-3">{replier?.name ?? m.meta.from_agent?.name} · answering your mention</div>
         )}
-        <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>{m.content}</Markdown>
+        <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>{split.text}</Markdown>
       </div>
+      <MessageComponents list={split.drawn} className={split.text ? "mt-2" : ""} />
       {asked && onAnswer && <AskButtons q={asked} chosen={chosen} onAnswer={onAnswer} />}
-      <MessagePrs text={m.content ?? ""} project={agent.project} className="mt-2" />
-      <MessageIssues text={m.content ?? ""} className="mt-2" />
+      <MessagePrs text={split.text} project={agent.project} className="mt-2" />
+      <MessageIssues text={split.text} className="mt-2" />
       <MessageFooter m={m} side="left" reply={<>{reply}{save}</>} />
       </div>
     </div>

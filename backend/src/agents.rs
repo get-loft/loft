@@ -967,6 +967,29 @@ const REDRAW_PROMPT: &str = "[Loft: redraw your sticker] This is not a message f
 
 /// `add_msg` for a run's output; quiet (grill) runs keep only errors. Their run still counts in the All-time spend.
 #[allow(clippy::too_many_arguments)]
+const SHOW_TOOL: &str = "mcp__loft__show";
+
+/// Adds a Component an agent placed to its reply `joined` (its meta's `components`, and its text version to the
+/// text), or as a message of its own when there is no reply to join. Returns the message it is on.
+fn add_component(state: &AppState, agent_id: &str, rid: Option<&str>, joined: Option<i64>, p: crate::components::Placed, sub: &Option<String>) -> Option<i64> {
+    let placed = serde_json::to_value(&p).unwrap();
+    if let Some(mut m) = joined.and_then(|id| state.db.get_message(agent_id, id).ok().flatten()) {
+        let mut list = m.meta["components"].as_array().cloned().unwrap_or_default();
+        list.push(placed.clone());
+        m.meta["components"] = json!(list);
+        let content = [m.content.trim_end(), p.text.as_str()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+        match state.db.set_message_body(agent_id, m.id, &content, &m.meta) {
+            Ok(Some(m)) => {
+                state.emit(Event::Message { message: serde_json::to_value(&m).unwrap() });
+                return Some(m.id);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!("add_component: {e}"),
+        }
+    }
+    add_msg(state, agent_id, rid, "assistant", "text", &p.text, json!({ "subagent": sub, "components": [placed] })).map(|m| m.id)
+}
+
 fn run_msg(quiet: bool, state: &AppState, agent_id: &str, rid: Option<&str>, role: &str, kind: &str, content: &str, meta: Value) -> Option<Message> {
     if quiet && kind != "error" {
         if kind == "run_end"
@@ -1852,6 +1875,7 @@ fn tool_summary(name: &str, input: &Value) -> String {
             "update" => "Updating a memory".into(),
             "forget" => "Forgetting a memory".into(),
             "set_avatar" => "Redrawing avatar".into(),
+            "show" => format!("Showing a {}", s("component")),
             "get_avatar" => "Looking in the mirror".into(),
             "set_status" => s("text"),
             "request_permission" => format!("Requesting {}", s("permission")),
@@ -2406,6 +2430,8 @@ async fn run_process(
     let mut run_error: Option<String> = None;
     // tool_use id -> (name, input), to recognise PR-opening calls when their results arrive
     let mut tool_calls: std::collections::HashMap<String, (String, Value)> = Default::default();
+    // The reply a Component placed with `show` joins: the last top-level text, while only `show` calls followed it.
+    let mut reply_msg: Option<i64> = None;
     let mut killed = false;
     // Loft sent claude a SIGTERM itself (stop, new work over background tasks, or a claude that wouldn't exit).
     let mut loft_stopped = false;
@@ -2675,7 +2701,10 @@ async fn run_process(
                                         *said = true;
                                     }
                                 }
-                                run_msg(quiet, state, agent_id, rid, "assistant", "text", t, meta_sub);
+                                let m = run_msg(quiet, state, agent_id, rid, "assistant", "text", t, meta_sub);
+                                if sub.is_none() {
+                                    reply_msg = m.map(|m| m.id);
+                                }
                                 if !replied {
                                     set_status_text(state, agent_id, "Writing…");
                                 }
@@ -2695,6 +2724,9 @@ async fn run_process(
                         }
                         Some("tool_use") => {
                             let name = b["name"].as_str().unwrap_or("tool");
+                            if sub.is_none() && name != SHOW_TOOL {
+                                reply_msg = None;
+                            }
                             let summary = tool_summary(name, &b["input"]);
                             if let Some(id) = b["id"].as_str() {
                                 tool_calls.insert(id.to_string(), (name.to_string(), b["input"].clone()));
@@ -2790,6 +2822,15 @@ async fn run_process(
                                     });
                                 }
                             }
+                        if let Some((name, input)) = tool_calls.get(&use_id)
+                            && ok
+                            && name == SHOW_TOOL
+                            && !quiet
+                            && let Ok(p) = crate::components::place(input["component"].as_str().unwrap_or(""), &input["data"])
+                        {
+                            let joined = if sub.is_none() { reply_msg } else { None };
+                            reply_msg = add_component(state, agent_id, rid, joined, p, &sub).filter(|_| sub.is_none()).or(reply_msg);
+                        }
                         let text = truncate(&full, 6000);
                         let hide = quiet || tool_calls.get(&use_id).is_some_and(|(n, _)| n.starts_with("mcp__loft__grill_"));
                         run_msg(hide, state, agent_id, rid, "tool", "tool_result", &text, json!({
@@ -3078,6 +3119,7 @@ pub(crate) mod tests {
     #[test]
     fn loft_tools_are_summed_up_by_their_whole_name() {
         assert_eq!(tool_summary("mcp__loft__remember", &json!({})), "Saving a memory");
+        assert_eq!(tool_summary("mcp__loft__show", &json!({ "component": "table" })), "Showing a table");
         assert_eq!(tool_summary("mcp__loft__heartbeat_ok", &json!({ "note": "CI green" })), "Nothing to do: CI green");
         assert_eq!(tool_summary("mcp__loft__schedule_wake", &json!({ "reason": "re-check CI" })), "Setting a wake: re-check CI");
         assert_eq!(tool_summary("mcp__loft__some_new_tool", &json!({})), "some new tool");
@@ -3707,6 +3749,19 @@ case "$prompt" in *sharepr*)
   echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"s1","name":"mcp__loft__share_pull_request","input":{"url":"https://github.com/octo/share-run/pull/84"}}]}}'
   echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"s1","content":[{"type":"text","text":"The user can now see a card for https://github.com/octo/share-run/pull/84."}]}]}}';;
 esac
+case "$prompt" in *showtable*)
+  t='{"component":"table","data":{"title":"Errors","columns":["Page","Sessions"],"rows":[["cart",388]]}}'
+  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Here they are:"},{"type":"tool_use","id":"w1","name":"mcp__loft__show","input":'"$t"'}]}}'
+  echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"w1","content":"Placed the table in your reply."}]}}'
+  echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"w2","name":"mcp__loft__show","input":{"component":"table","data":{"columns":["A"],"rows":[]}}}]}}'
+  echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"w2","content":"Placed the table in your reply."}]}}'
+  echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"w3","name":"mcp__loft__show","input":{"component":"permission","data":{}}}]}}'
+  echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"w3","is_error":true,"content":"placed by Loft only"}]}}'
+  echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"w4","name":"Bash","input":{"command":"ls"}}]}}'
+  echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"w4","content":"x"}]}}'
+  echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"w5","name":"mcp__loft__show","input":'"$t"'}]}}'
+  echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"w5","content":"Placed the table in your reply."}]}}';;
+esac
 case "$prompt" in *delegate*|*orphan*)
   echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a1","name":"Agent","input":{"description":"Find the parser","subagent_type":"Explore","prompt":"x"}}]}}'
   echo '{"type":"assistant","parent_tool_use_id":"a1","message":{"content":[{"type":"tool_use","id":"n1","name":"Agent","input":{"description":"Nested","subagent_type":"general-purpose","prompt":"y"}}]}}';;
@@ -4112,6 +4167,24 @@ esac
         until("the PR is tracked", 60, || st.db.find_pull_request(&a.id, "octo/share-run", 84).unwrap().is_some()).await;
         let pr = st.db.find_pull_request(&a.id, "octo/share-run", 84).unwrap().unwrap();
         assert_eq!(pr.tool_use_id.as_deref(), Some("s1"), "its card sits on the tool call");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn components_shown_join_the_reply_above_them_with_their_text_version() {
+        let (st, a) = fake_claude_state();
+        run(&st, &a.id, "showtable", 1).await;
+        let texts: Vec<_> = st.db.list_messages(&a.id, 50, None).unwrap().into_iter().filter(|m| m.kind == "text" && m.role == "assistant").collect();
+        let table = "**Errors**\n\n| Page | Sessions |\n| --- | --- |\n| cart | 388 |";
+        let names = |m: &Message| m.meta["components"].as_array().into_iter().flatten().map(|c| c["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        // Two shows right after the text join it, in order; the refused one adds nothing.
+        assert_eq!(texts[0].content, format!("Here they are:\n\n{table}\n\nNo rows."));
+        assert_eq!(names(&texts[0]), ["table", "table"]);
+        assert_eq!(texts[0].meta["components"][0]["data"]["rows"], json!([["cart", 388]]));
+        assert_eq!(texts[0].meta["components"][0]["text"], table);
+        // After another tool, a show has no reply to join: it is a message of its own.
+        assert_eq!(texts[1].content, table);
+        assert_eq!(names(&texts[1]), ["table"]);
     }
 
     #[cfg(unix)]
