@@ -38,6 +38,11 @@ const registry = [
       { name: "title", type: "text", optional: true, description: "A line above the table." },
     ],
   },
+  {
+    name: "image", title: "Image", purpose: "A picture with a caption: a screenshot, a chart, a photo.", agents: true,
+    example: { path: "scratch/checkout-after.png", caption: "Checkout after the fix" },
+    fields: [{ name: "caption", type: "text", optional: false, description: "What it shows." }],
+  },
   { name: "tally", title: "Tally", purpose: "A count.", agents: true, example: { n: 3 }, fields: [{ name: "n", type: "number", optional: false, description: null }] },
   { name: "permission", title: "Permission", purpose: "Asks you to allow a tool call, with Allow and Deny.", agents: false, example: null, fields: [] },
   { name: "end_of_planning", title: "End of planning", purpose: "The card that closes planning and starts a Delivery.", agents: false, example: null, fields: [] },
@@ -61,8 +66,8 @@ test("Components lists every Component of the registry with its example and data
   assert.equal(div.querySelector("#settings-page")!.textContent, "Components");
   assert.match(page(div).textContent!, /What agents can show in their replies\. An agent places one with the show tool\./);
   const cards = [...page(div).querySelectorAll("section[id]")];
-  assert.deepEqual(cards.map((c) => c.id), ["component-table", "component-tally", "placed-by-loft"], "in the registry's order; a new one needs no other change");
-  const [table, tally, lofts] = cards;
+  assert.deepEqual(cards.map((c) => c.id), ["component-table", "component-image", "component-tally", "placed-by-loft"], "in the registry's order; a new one needs no other change");
+  const [table, image, tally, lofts] = cards;
   assert.equal(table.querySelector("h3")!.textContent, "Tabletable", "the name in words, then the name agents pass");
   assert.equal(table.querySelector("h3 .chip")!.textContent, "table");
   assert.match(table.textContent!, /Rows and columns of facts/);
@@ -77,6 +82,11 @@ test("Components lists every Component of the registry with its example and data
     ["title", "text, optional", "A line above the table."],
   ]);
   assert.equal(table.querySelector(".eyebrow")!.textContent, "Data");
+  // The image's example is a workspace file, so the gallery draws a picture it ships, with the example's caption.
+  const img = image.querySelector(".bg-ink-950 figure img") as HTMLImageElement;
+  assert.match(img.src, /^data:image\/svg\+xml/);
+  assert.equal(img.alt, "Checkout after the fix");
+  assert.equal(image.querySelector("figcaption")!.textContent, "Checkout after the fix");
   assert.deepEqual([...tally.querySelectorAll("dl > div")].map((r) => r.textContent), ["nnumber"], "a field with no description");
   assert.equal(lofts.querySelector("h3")!.textContent, "Placed by Loft");
   assert.match(lofts.textContent!, /Loft's own tools place these\. Agents can't show them\./);
