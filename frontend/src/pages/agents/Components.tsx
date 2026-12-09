@@ -1,6 +1,8 @@
 // The Components an agent placed in its reply with `show` (the message's meta.components), drawn under its text.
 import { useRef, useState } from "react";
-import { ChevronDown, Table } from "lucide-react";
+import { ChevronDown, Copy, Table } from "lucide-react";
+import { highlight, type Kind } from "../../lib/syntax";
+import { useCopied } from "../../lib/useCopied";
 
 /** One Component as the message keeps it: its name, its data and its plain-text version. */
 export type Placed = { name: string; data: any; text: string };
@@ -18,9 +20,19 @@ function tableData(d: any): TableData | null {
   return d;
 }
 
+type CodeData = { code: string; language: string; file?: string };
+
+/** The code Component's data when the web can draw it. */
+function codeData(d: any): CodeData | null {
+  if (!d || typeof d.code !== "string" || typeof d.language !== "string") return null;
+  if (d.file !== undefined && typeof d.file !== "string") return null;
+  return d;
+}
+
 /** Each Component the web draws, and whether its data can be drawn. */
 const DRAWN: Record<string, (data: any) => boolean> = {
   table: (d) => tableData(d) !== null,
+  code: (d) => codeData(d) !== null,
 };
 
 const draws = (c: Placed) => !!DRAWN[c.name]?.(c.data);
@@ -47,7 +59,14 @@ export function MessageComponents({ list, className }: { list: Placed[]; classNa
   if (!list.length) return null;
   return (
     <div className={`space-y-2 ${className ?? ""}`}>
-      {list.map((c, i) => (c.name === "table" ? <TableComponent key={i} data={tableData(c.data)!} /> : null))}
+      {list.map((c, i) => {
+        if (c.name === "table") return <TableComponent key={i} data={tableData(c.data)!} />;
+        if (c.name === "code") {
+          const d = codeData(c.data)!;
+          return <CodeBlock key={i} code={d.code} language={d.language} file={d.file} />;
+        }
+        return null;
+      })}
     </div>
   );
 }
@@ -132,6 +151,71 @@ export function TableComponent({ data }: { data: TableData }) {
           className="flex w-full items-center justify-center gap-1.5 border-t border-line px-4 py-2.5 text-[12.5px] leading-[1.45] text-fg-2 hover:text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent max-md:min-h-11"
         >
           <span>Show all {plural(data.rows.length, "row")}</span>
+          <ChevronDown className="size-3.5" aria-hidden />
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** A code block shows this many lines until Show all. */
+const SHORT_LINES = 24;
+
+const SYNTAX: Record<Exclude<Kind, null>, string> = {
+  keyword: "text-syntax-keyword",
+  string: "text-syntax-string",
+  number: "text-syntax-number",
+  name: "text-syntax-name",
+  comment: "text-syntax-comment",
+  punctuation: "text-syntax-punctuation",
+};
+
+/** The `code-block`: the code Component and every fenced block in a message's Markdown. A head line with the file
+ * name, the language as the agent wrote it and Copy, then the code in the `syntax` colours (plain in a language the
+ * highlighter doesn't know). It never wraps: it scrolls sideways inside its frame. Past 24 lines the rest fades out
+ * and Show all opens it in place; Copy always copies the whole code. */
+export function CodeBlock({ code, language, file }: { code: string; language?: string; file?: string }) {
+  const [all, setAll] = useState(false);
+  const [copied, copy] = useCopied();
+  const area = useRef<HTMLPreElement>(null);
+  const lang = language?.trim();
+  const lines = code.replace(/\n$/, "").split("\n");
+  const cut = !all && lines.length > SHORT_LINES;
+  const shown = (cut ? lines.slice(0, SHORT_LINES) : lines).join("\n");
+  const tokens = highlight(shown, lang) ?? [{ text: shown, kind: null }];
+  return (
+    <div className="code-block overflow-hidden rounded-xl border border-line bg-ink-950">
+      <div className="flex h-9 items-center gap-2 border-b border-line pr-1.5 pl-3">
+        {file && <span className="min-w-0 truncate font-mono text-[12px] text-fg-2" title={file}>{file}</span>}
+        {lang && <span className="max-w-40 shrink-0 truncate font-mono text-[11px] text-fg-3">{lang}</span>}
+        <button type="button" className="msg-act ml-auto shrink-0" aria-label="Copy code" onClick={() => copy(code).catch(() => {})}>
+          <Copy className="size-3.5" aria-hidden />
+          <span aria-live="polite">{copied ? "Copied" : "Copy"}</span>
+        </button>
+      </div>
+      <div className="relative">
+        <pre
+          ref={area}
+          tabIndex={0}
+          role="region"
+          aria-label={file || (lang ? `${lang} code` : "Code")}
+          className="code-body overflow-x-auto p-3 font-mono text-[12.5px] leading-[1.6] whitespace-pre text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
+        >
+          <code>{tokens.map((t, i) => (t.kind ? <span key={i} className={SYNTAX[t.kind]}>{t.text}</span> : t.text))}</code>
+        </pre>
+        {cut && <div aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-linear-to-t from-ink-950" />}
+      </div>
+      {cut && (
+        <button
+          type="button"
+          onClick={() => {
+            // The button goes once the lines open: keep keyboard focus in the code, without moving the chat.
+            area.current?.focus({ preventScroll: true });
+            setAll(true);
+          }}
+          className="flex w-full items-center justify-center gap-1.5 border-t border-line px-4 py-2.5 text-[12.5px] leading-[1.45] text-fg-2 hover:text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent max-md:min-h-11"
+        >
+          <span>Show all {plural(lines.length, "line")}</span>
           <ChevronDown className="size-3.5" aria-hidden />
         </button>
       )}
