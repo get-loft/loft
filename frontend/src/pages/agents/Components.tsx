@@ -1,6 +1,9 @@
 // The Components an agent placed in its reply with `show` (the message's meta.components), drawn under its text.
 import { useContext, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronDown, CircleDot, ExternalLink, GitPullRequest, Quote, Table } from "lucide-react";
+import { ChevronDown, Circle, CircleCheck, CircleDot, Copy, ExternalLink, GitPullRequest, ListChecks, Quote, Table } from "lucide-react";
+import { Meter } from "../../components/Meter";
+import { highlight, type Kind } from "../../lib/syntax";
+import { useCopied } from "../../lib/useCopied";
 import { useTasks } from "../../hooks/lists";
 import { mergeOrder, namedPrs, parseRefs, refLabel } from "../../lib/prRefs";
 import { PullRequestCard } from "./PullRequestCard";
@@ -23,6 +26,25 @@ function tableData(d: any): TableData | null {
   return d;
 }
 
+type ChecklistData = { title?: string; items: { text: string; done: boolean }[] };
+
+/** The checklist's data when the web can draw it. */
+function checklistData(d: any): ChecklistData | null {
+  if (!d || !Array.isArray(d.items) || !d.items.length) return null;
+  if (!d.items.every((i: any) => i && typeof i.text === "string" && typeof i.done === "boolean")) return null;
+  if (d.title !== undefined && typeof d.title !== "string") return null;
+  return d;
+}
+
+type CodeData = { code: string; language: string; file?: string };
+
+/** The code Component's data when the web can draw it. */
+function codeData(d: any): CodeData | null {
+  if (!d || typeof d.code !== "string" || typeof d.language !== "string") return null;
+  if (d.file !== undefined && typeof d.file !== "string") return null;
+  return d;
+}
+
 const PR_LINK = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d{1,9}\/?$/;
 const text = (v: unknown) => typeof v === "string" && v.trim() !== "";
 
@@ -32,6 +54,8 @@ const safeLink = (u: unknown): u is string => typeof u === "string" && (/^https?
 /** Each Component the web draws, and whether its data can be drawn. */
 const DRAWN: Record<string, (data: any) => boolean> = {
   table: (d) => tableData(d) !== null,
+  checklist: (d) => checklistData(d) !== null,
+  code: (d) => codeData(d) !== null,
   pull_requests: (d) => Array.isArray(d?.pull_requests) && d.pull_requests.length > 0 && d.pull_requests.every((u: unknown) => typeof u === "string" && PR_LINK.test(u.trim())),
   issue: (d) => typeof d?.url === "string" && (!!githubIssue(d.url) || /^\/issues\/[\w-]+$/.test(d.url.trim())),
   quote: (d) => text(d?.text) && text(d?.by) && (d.where === undefined || typeof d.where === "string") && (d.link === undefined || typeof d.link === "string"),
@@ -71,6 +95,11 @@ export function MessageComponents({ list, project = "", className }: { list: Pla
   if (!list.length) return null;
   const one = (c: Placed, i: number) => {
     if (c.name === "table") return <TableComponent key={i} data={tableData(c.data)!} />;
+    if (c.name === "checklist") return <ChecklistComponent key={i} data={checklistData(c.data)!} />;
+    if (c.name === "code") {
+      const d = codeData(c.data)!;
+      return <CodeBlock key={i} code={d.code} language={d.language} file={d.file} />;
+    }
     if (c.name === "pull_requests") return <PullRequestsComponent key={i} urls={c.data.pull_requests} project={project.trim()} />;
     if (c.name === "issue") return <IssueComponent key={i} url={c.data.url.trim()} />;
     if (c.name === "quote") return <QuoteComponent key={i} data={c.data} />;
@@ -241,6 +270,110 @@ export function TableComponent({ data }: { data: TableData }) {
           className="flex w-full items-center justify-center gap-1.5 border-t border-line px-4 py-2.5 text-[12.5px] leading-[1.45] text-fg-2 hover:text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent max-md:min-h-11"
         >
           <span>Show all {plural(data.rows.length, "row")}</span>
+          <ChevronDown className="size-3.5" aria-hidden />
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** The `checklist` Component: a component-frame whose head line (icon, title, "3 of 5 done") has a meter filled to
+ * the share done, then the items. It shows state only: nothing in it is a control. */
+export function ChecklistComponent({ data }: { data: ChecklistData }) {
+  const title = data.title?.trim();
+  const done = data.items.filter((i) => i.done).length;
+  return (
+    <div className="overflow-hidden rounded-2xl border border-line-strong bg-ink-900/80">
+      <div className="border-b border-line">
+        <div className="flex items-center gap-2 px-4 py-2.5">
+          <ListChecks className="size-3.5 shrink-0 text-fg-3" aria-hidden />
+          {title && <span className="min-w-0 truncate text-[13px] font-medium text-fg">{title}</span>}
+          <span className="shrink-0 font-mono text-[11px] text-fg-3">
+            {done} of {data.items.length} done
+          </span>
+        </div>
+        {/* Decorative: the count says it. */}
+        <div className="px-4 pb-2.5" aria-hidden>
+          <Meter pct={(done / data.items.length) * 100} tone="bg-accent" />
+        </div>
+      </div>
+      <ul className="py-1.5" aria-label={title || "Checklist"}>
+        {data.items.map((item, i) => (
+          <li key={i} className="flex items-start gap-2.5 px-4 py-[5px] text-[13.5px] leading-normal [overflow-wrap:anywhere]">
+            {item.done ? (
+              <CircleCheck className="mt-0.5 size-4 shrink-0 text-good" aria-hidden />
+            ) : (
+              <Circle className="mt-0.5 size-4 shrink-0 text-fg-3" aria-hidden />
+            )}
+            <span className={item.done ? "text-fg-2" : "text-fg"}>
+              <span className="sr-only">{item.done ? "Done: " : "Not done: "}</span>
+              {item.text}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** A code block shows this many lines until Show all. */
+const SHORT_LINES = 24;
+
+const SYNTAX: Record<Exclude<Kind, null>, string> = {
+  keyword: "text-syntax-keyword",
+  string: "text-syntax-string",
+  number: "text-syntax-number",
+  name: "text-syntax-name",
+  comment: "text-syntax-comment",
+  punctuation: "text-syntax-punctuation",
+};
+
+/** The `code-block`: the code Component and every fenced block in a message's Markdown. A head line with the file
+ * name, the language as the agent wrote it and Copy, then the code in the `syntax` colours (plain in a language the
+ * highlighter doesn't know). It never wraps: it scrolls sideways inside its frame. Past 24 lines the rest fades out
+ * and Show all opens it in place; Copy always copies the whole code. */
+export function CodeBlock({ code, language, file }: { code: string; language?: string; file?: string }) {
+  const [all, setAll] = useState(false);
+  const [copied, copy] = useCopied();
+  const area = useRef<HTMLPreElement>(null);
+  const lang = language?.trim();
+  const lines = code.replace(/\n$/, "").split("\n");
+  const cut = !all && lines.length > SHORT_LINES;
+  const shown = (cut ? lines.slice(0, SHORT_LINES) : lines).join("\n");
+  const tokens = highlight(shown, lang) ?? [{ text: shown, kind: null }];
+  return (
+    <div className="code-block overflow-hidden rounded-xl border border-line bg-ink-950">
+      <div className="flex h-9 items-center gap-2 border-b border-line pr-1.5 pl-3">
+        {file && <span className="min-w-0 truncate font-mono text-[12px] text-fg-2" title={file}>{file}</span>}
+        {lang && <span className="max-w-40 shrink-0 truncate font-mono text-[11px] text-fg-3">{lang}</span>}
+        <button type="button" className="msg-act ml-auto shrink-0" aria-label="Copy code" onClick={() => copy(code).catch(() => {})}>
+          <Copy className="size-3.5" aria-hidden />
+          <span aria-live="polite">{copied ? "Copied" : "Copy"}</span>
+        </button>
+      </div>
+      <div className="relative">
+        <pre
+          ref={area}
+          tabIndex={0}
+          role="region"
+          aria-label={file || (lang ? `${lang} code` : "Code")}
+          className="code-body overflow-x-auto p-3 font-mono text-[12.5px] leading-[1.6] whitespace-pre text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
+        >
+          <code>{tokens.map((t, i) => (t.kind ? <span key={i} className={SYNTAX[t.kind]}>{t.text}</span> : t.text))}</code>
+        </pre>
+        {cut && <div aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-linear-to-t from-ink-950" />}
+      </div>
+      {cut && (
+        <button
+          type="button"
+          onClick={() => {
+            // The button goes once the lines open: keep keyboard focus in the code, without moving the chat.
+            area.current?.focus({ preventScroll: true });
+            setAll(true);
+          }}
+          className="flex w-full items-center justify-center gap-1.5 border-t border-line px-4 py-2.5 text-[12.5px] leading-[1.45] text-fg-2 hover:text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent max-md:min-h-11"
+        >
+          <span>Show all {plural(lines.length, "line")}</span>
           <ChevronDown className="size-3.5" aria-hidden />
         </button>
       )}

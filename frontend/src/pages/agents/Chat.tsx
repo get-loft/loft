@@ -20,7 +20,7 @@ import { memberLabel, useOrg } from "../../lib/org";
 import { PermissionCard } from "./PermissionCard";
 import { PullRequestCard } from "./PullRequestCard";
 import { MessagePrs, PrsContext } from "./TaggedPrs";
-import { MessageComponents, placedRefs, splitComponents } from "./Components";
+import { CodeBlock, MessageComponents, placedRefs, splitComponents } from "./Components";
 import { MessageIssues } from "./IssueCard";
 import { useTasks } from "../../hooks/lists";
 import { issueIdFrom } from "../../lib/issueLinks";
@@ -139,6 +139,14 @@ export const MD_COMPONENTS: Components = {
         {children}
       </a>
     );
+  },
+  // A fenced block is a `code-block`: its language from the fence (`language-ts`), highlighted.
+  pre: ({ node, children }) => {
+    const code = node?.children[0];
+    if (code?.type !== "element" || code.tagName !== "code") return <pre>{children}</pre>;
+    const lang = ([] as unknown[]).concat(code.properties.className ?? []).map(String).find((c) => c.startsWith("language-"));
+    const text = code.children.map((c) => (c.type === "text" ? c.value : "")).join("");
+    return <CodeBlock code={text} language={lang?.slice("language-".length)} />;
   },
 };
 
