@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { Link, useLocation, useNavigate, type To, useParams, useSearchParams } from "react-router";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { CODE_BLOCKS, CodeBlock } from "../components/CodeBlock";
 import { ArrowLeft, ChevronRight, CircleCheck, CircleDot, ExternalLink, ListFilter, MessageSquare, NotebookPen, Plus, RefreshCw, Search, X } from "lucide-react";
 import { api, type MirrorSync, type Agent, type Task, type TaskComment } from "../lib/api";
 import { parseFilters, resolveFrom, withFilters, type IssueFilters, type Source } from "../lib/issueFilters";
@@ -512,7 +513,7 @@ function Block({ title, text, tone }: { title: string; text: string; tone?: stri
     <section>
       <div className={cx("eyebrow mb-2", tone)}>{title}</div>
       <div className="prose-chat text-fg-2">
-        <Markdown remarkPlugins={[remarkGfm]}>{text}</Markdown>
+        <Markdown remarkPlugins={[remarkGfm]} components={CODE_BLOCKS}>{text}</Markdown>
       </div>
     </section>
   );
@@ -553,7 +554,7 @@ function ThreadEntry({ c, agent, agents }: { c: TaskComment; agent?: Agent; agen
           </div>
           {extra && (
             <div className={cx("prose-chat mt-1 text-[13px]", c.meta.error ? "text-bad" : "text-fg-2")}>
-              <Markdown remarkPlugins={[remarkGfm]}>{extra}</Markdown>
+              <Markdown remarkPlugins={[remarkGfm]} components={CODE_BLOCKS}>{extra}</Markdown>
             </div>
           )}
         </div>
@@ -582,7 +583,7 @@ function ThreadEntry({ c, agent, agents }: { c: TaskComment; agent?: Agent; agen
           <span>· {when}</span>
         </div>
         <div className="prose-chat text-[13.5px]">
-          <Markdown remarkPlugins={[remarkGfm]} components={{ a: (p) => <MentionChip {...p} agents={agents} /> }}>{linkMentions(c.text, agents)}</Markdown>
+          <Markdown remarkPlugins={[remarkGfm]} components={{ pre: CodeBlock, a: (p) => <MentionChip {...p} agents={agents} /> }}>{linkMentions(c.text, agents)}</Markdown>
         </div>
         {gh === "pending" && !c.meta.github?.auto && <Approval c={c} />}
       </div>

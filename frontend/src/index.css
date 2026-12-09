@@ -323,6 +323,18 @@ body::after {
 .prose-chat code { @apply rounded bg-white/[0.06] px-1 py-px font-mono text-[12.5px]; }
 .prose-chat pre { @apply my-2 overflow-x-auto rounded-xl border border-line bg-ink-950 p-3; }
 .prose-chat pre code { @apply bg-transparent p-0; }
+/* A code block (CodeBlock, #667): the `pre` scrolls inside, the `code-copy` circle sits centred on its top-right corner,
+   half outside, with 16px of room above so it covers no text. Hover or focus shows it on the desktop; a phone always does. */
+.code-block { @apply relative mt-4 mb-2; }
+.code-block > pre { @apply my-0; }
+.code-copy-slot { @apply absolute top-0 right-0 z-10 translate-x-1/2 -translate-y-1/2 transition-opacity; }
+.code-copy {
+  @apply flex size-7 items-center justify-center rounded-full border border-line-strong bg-ink-850 text-fg-2 transition-colors hover:text-fg focus-visible:text-fg focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent;
+}
+@media (width >= 48rem) {
+  .code-copy-slot { @apply opacity-0; }
+  .code-block:hover .code-copy-slot, .code-block:focus-within .code-copy-slot { @apply opacity-100; }
+}
 .prose-chat ul { @apply my-2 list-disc pl-5; }
 .prose-chat ol { @apply my-2 list-decimal pl-5; }
 .prose-chat li { @apply my-0.5; }
