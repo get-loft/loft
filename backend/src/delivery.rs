@@ -6339,6 +6339,10 @@ pub async fn start_from_card(State(state): State<AppState>, Path((id, mid)): Pat
     let (Some(repo), Some(spec)) = (card["repo"].as_str(), card["spec"].as_i64()) else {
         return Err(bad("This card has no Delivery."));
     };
+    // Started already (running, stopped, done): the card's Start has nothing to do, and says what does.
+    if let Some(d) = state.db.get_delivery(repo, spec)?.filter(|d| d.state != "planned") {
+        return Err(bad(already_started(&d)));
+    }
     // Refused before the git question: nothing is set up for a Delivery that can't start yet.
     if let Some(why) = state.db.get_delivery(repo, spec)?.filter(|d| d.state == "planned").and_then(|d| ui_grill_refusal(&state, &d)) {
         return Err(bad(why));
@@ -6359,6 +6363,11 @@ pub async fn start_from_card(State(state): State<AppState>, Path((id, mid)): Pat
     }
     let claim = reread_tickets(&state, repo, spec).await.map_err(|e| bad(format!("The Delivery didn't start: {e}")))?;
     let s = start(&state, repo, spec, &id, claim.as_ref(), None).await.map_err(bad)?;
+    // Another press started it meanwhile: refused the same way, and that press marks the card.
+    if s.already {
+        let d = state.db.get_delivery(repo, spec)?.ok_or_else(not_found)?;
+        return Err(bad(already_started(&d)));
+    }
     if s.ticket > 0 || s.agent.role == "lead" {
         let title = state.db.get_delivery(repo, spec)?.and_then(|d| d.ticket(s.ticket).map(|t| t.title.clone())).unwrap_or_default();
         let started = json!({ "ticket": s.ticket, "title": title, "agent_id": s.agent.id, "agent_name": s.agent.name, "at": crate::db::now() });
@@ -6369,6 +6378,18 @@ pub async fn start_from_card(State(state): State<AppState>, Path((id, mid)): Pat
     let m = state.db.get_message(&id, mid)?.ok_or_else(not_found)?;
     state.emit(crate::state::Event::Message { message: json!(m) });
     Ok(Json(json!({ "ok": true, "duplicate": s.already, "message": m })))
+}
+
+/// Why the end-of-planning card's Start refuses a Delivery that isn't `planned` any more: the state it is in, and
+/// what carries it on instead.
+fn already_started(d: &Delivery) -> String {
+    let now = match d.state.as_str() {
+        "final_review" | "final_fixes" => "in its final review",
+        "needs_human" => "waiting for you",
+        "ready" | "settled" => "done",
+        s => s,
+    };
+    format!("The Delivery of {} is already {now}: use Reopen or Resume.", subject(d))
 }
 
 /// Every ticket of a Delivery Loft ran is closed: wakes the team's Code reviewer to review the whole spec
@@ -7268,6 +7289,24 @@ mod tests {
     /// One read lists every spec's Delivery with its tickets and verdicts, and leaves out a standalone ticket's.
     /// #451 security L4: a refused Start forgets its record only while it's still planned, read under the publish
     /// lock, so a Start that got in meanwhile keeps its own.
+    #[tokio::test]
+    async fn the_cards_start_on_a_delivery_already_started_is_refused_and_marks_nothing() {
+        use crate::planning::tests::{planned, start_refused, summary, ticket};
+        let (fake, st) = (crate::github::tests::fake_github(), crate::planning::tests::state());
+        let slug = "octo/card-begun";
+        let (mut a, m) = planned(&st, &fake, "card-begun", vec![ticket("Store", &[])]).await;
+        // No Dev, planned by a Lead: Start used to mark the card "Delivery started" with nothing started.
+        a.role = "lead".into();
+        st.db.save_agent(&a).unwrap();
+        for (now, word) in [("ready", "done"), ("settled", "done"), ("running", "running"), ("paused", "paused"), ("stalled", "stalled"), ("final_review", "in its final review")] {
+            update(&st, slug, 40, |d| d.state = now.into()).unwrap();
+            assert_eq!(start_refused(&st, &a, &m, json!({})).await, format!("The Delivery of spec #40 is already {word}: use Reopen or Resume."));
+            assert_eq!(summary(&st, &a).meta["grill"]["end_card"]["delivery"]["started"], Value::Null, "{now}: the card isn't marked");
+            assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().state, now, "nothing changed");
+        }
+        assert!(fake.seen(&format!("/repos/{slug}/issues/41/labels")).is_empty(), "no ticket went out");
+    }
+
     #[tokio::test]
     async fn a_refused_start_forgets_only_an_unstarted_record() {
         let st = crate::planning::tests::state();

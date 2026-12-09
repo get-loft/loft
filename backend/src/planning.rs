@@ -2705,7 +2705,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn ticket(title: &str, blocked_by: &[&str]) -> Value {
+    pub(crate) fn ticket(title: &str, blocked_by: &[&str]) -> Value {
         json!({ "title": title, "body": format!("## What to build\n\n{title}."), "blocked_by": blocked_by })
     }
 
@@ -2997,7 +2997,7 @@ pub(crate) mod tests {
     }
 
     /// The summary message `grill_end` just posted.
-    fn summary(st: &AppState, a: &Agent) -> crate::db::Message {
+    pub(crate) fn summary(st: &AppState, a: &Agent) -> crate::db::Message {
         st.db.list_messages(&a.id, 50, None).unwrap().into_iter().rev().find(|m| m.meta["grill"]["final"] == true).unwrap()
     }
 
@@ -3689,7 +3689,7 @@ pub(crate) mod tests {
 
     /// A grill on `name` that published spec #40 (PR #500 on `spec/40-rounds`) and these tickets as #41,
     /// #42… in publishing order, ended with its card. The planner and the card's message.
-    async fn planned(st: &AppState, fake: &Fake, name: &str, tickets: Vec<Value>) -> (Agent, crate::db::Message) {
+    pub(crate) async fn planned(st: &AppState, fake: &Fake, name: &str, tickets: Vec<Value>) -> (Agent, crate::db::Message) {
         let (a, m, _) = planned_with(st, fake, name, tickets, |_, _| {}).await;
         (a, m)
     }
@@ -3841,8 +3841,15 @@ pub(crate) mod tests {
         press_with(st, a, m, json!({})).await
     }
 
+    /// Start delivery on a Delivery that started already: the refusal's text (it must be a 400).
+    pub(crate) async fn start_refused(st: &AppState, a: &Agent, m: &crate::db::Message, q: Value) -> String {
+        let e = press_with(st, a, m, q).await.err().expect("refused");
+        assert_eq!(e.0, axum::http::StatusCode::BAD_REQUEST, "{}", e.1);
+        e.1
+    }
+
     /// Start delivery with these query parameters (`init_git`).
-    async fn press_with(st: &AppState, a: &Agent, m: &crate::db::Message, q: Value) -> Result<Value, crate::api::ApiError> {
+    pub(crate) async fn press_with(st: &AppState, a: &Agent, m: &crate::db::Message, q: Value) -> Result<Value, crate::api::ApiError> {
         let q = axum::extract::Query(serde_json::from_value(q).unwrap());
         crate::delivery::start_from_card(State(st.clone()), Path((a.id.clone(), m.id)), q).await.map(|j| j.0)
     }
@@ -3905,11 +3912,10 @@ pub(crate) mod tests {
         assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().state, "planned");
         assert!(press_with(&st, &a, &m, json!({ "spec": 99 })).await.is_err());
 
-        // Start all presses each spec in turn: the started one is a duplicate and wakes nobody again, the other starts.
+        // Start all presses each spec in turn: the started one is refused and wakes nobody again, the other starts.
         let dev = st.db.list_agents().unwrap().into_iter().find(|x| x.name == "Builder").unwrap();
         let woke = woken(&st, &dev).len();
-        let again = press_with(&st, &a, &m, json!({ "spec": 50 })).await.unwrap();
-        assert_eq!(again["duplicate"], true);
+        assert_eq!(start_refused(&st, &a, &m, json!({ "spec": 50 })).await, "The Delivery of spec #50 is already running: use Reopen or Resume.");
         assert_eq!(woken(&st, &dev).len(), woke);
         let first = press_with(&st, &a, &m, json!({ "spec": 40 })).await.unwrap();
         assert_eq!(first["duplicate"], false);
@@ -3917,7 +3923,7 @@ pub(crate) mod tests {
         assert_eq!(woken(&st, &dev).len(), woke + 1);
         // Pressed again, nothing more starts on either spec.
         for spec in [40, 50] {
-            assert_eq!(press_with(&st, &a, &m, json!({ "spec": spec })).await.unwrap()["duplicate"], true);
+            assert!(start_refused(&st, &a, &m, json!({ "spec": spec })).await.contains("is already running"));
         }
         assert_eq!(woken(&st, &dev).len(), woke + 1);
     }
@@ -4247,12 +4253,11 @@ pub(crate) mod tests {
         let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
         assert_eq!((d.state.as_str(), d.current, d.tickets[0].state.as_str()), ("running", Some(41), "started"));
 
-        // Pressed again (or on another device): nothing new starts, and the card still says who has it.
-        let again = press(&st, &a, &m).await.unwrap();
-        assert_eq!(again["duplicate"], true);
+        // Pressed again (or on another device): refused, nothing new starts, and the card still says who has it.
+        assert_eq!(start_refused(&st, &a, &m, json!({})).await, "The Delivery of spec #40 is already running: use Reopen or Resume.");
         assert_eq!(woken(&st, &dev).len(), 1);
         assert_eq!(posts(&fake, slug, "issues/41/labels").len(), 1);
-        assert_eq!(again["message"]["meta"]["grill"]["end_card"]["delivery"]["started"], *started);
+        assert_eq!(summary(&st, &a).meta["grill"]["end_card"]["delivery"]["started"], *started);
     }
 
     #[tokio::test]
@@ -4303,7 +4308,7 @@ pub(crate) mod tests {
         assert!(w.len() == 1 && w[0].contains("#41") && w[0].contains("blocked by #41") && w[0].contains("First: free") && w[0].contains("`mcp__loft__assign_ticket`"), "{w:?}");
         assert!(woken(&st, &first).is_empty() && woken(&st, &second).is_empty());
         assert!(posts(&fake, slug, "issues/41/labels").is_empty());
-        assert_eq!(press(&st, &a, &m).await.unwrap()["duplicate"], true);
+        assert!(start_refused(&st, &a, &m, json!({})).await.contains("is already running"));
         assert_eq!(woken(&st, &lead).len(), 1, "a second press doesn't wake the Lead again");
         let shown = crate::delivery::delivery_json(&st, &delivery(&st, slug));
         assert_eq!(shown["waiting_for_lead"], json!([41, 42]));
@@ -6942,8 +6947,8 @@ pub(crate) mod tests {
         ] {
             assert!(w[0].contains(want), "missing {want:?} in {}", w[0]);
         }
-        // Pressed again: nothing new.
-        assert_eq!(press(&st, &a, &m).await.unwrap()["duplicate"], true);
+        // Pressed again: refused, nothing new.
+        assert_eq!(start_refused(&st, &a, &m, json!({})).await, "The Delivery of ticket #41 is already running: use Reopen or Resume.");
         assert_eq!(posts(&fake, slug, "pulls").len(), 1);
     }
 
@@ -7736,8 +7741,8 @@ pub(crate) mod tests {
         assert_eq!(d.state, "running");
         assert!(git_in(&dir, &["branch", "--list", "spec/1-offline-mode"]).contains("spec/1-offline-mode"));
         assert!(woken(&st, &dev)[0].contains("build ticket \"Store\""));
-        // Once it has git, Start delivery doesn't ask again.
-        assert_eq!(press(&st, &a, &m).await.unwrap()["duplicate"], true);
+        // Once it has git, Start delivery doesn't ask again: it started already.
+        assert!(start_refused(&st, &a, &m, json!({})).await.contains("is already running"));
     }
 
     #[tokio::test]
