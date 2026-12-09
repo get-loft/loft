@@ -552,8 +552,12 @@ async fn clear_stale_passes(state: &AppState, pr: &mut PullRequest) {
     pr.passes_sha.clear();
 }
 
-/// Merges an open PR with `method`, or with its project's merge method when None.
-pub async fn merge(state: &AppState, id: &str, method: Option<&str>) -> Result<PullRequest> {
+/// What a Merge of a head that moved on says.
+pub const MERGE_CHANGED: &str = "The pull request changed since you saw it: refresh it and check it again before merging.";
+
+/// Merges an open PR with `method`, or with its project's merge method when None. With `sha`, the head the user saw,
+/// only that head is merged: a PR whose head moved on since is refused here, or by GitHub (409) when it moves meanwhile.
+pub async fn merge(state: &AppState, id: &str, method: Option<&str>, sha: Option<&str>) -> Result<PullRequest> {
     let pr = refresh(state, id).await?;
     let method = method.or(Some(pr.merge_method.as_str()).filter(|m| !m.is_empty())).unwrap_or("squash");
     if pr.state != "open" {
@@ -562,14 +566,15 @@ pub async fn merge(state: &AppState, id: &str, method: Option<&str>) -> Result<P
     if pr.draft {
         bail!("draft pull requests can't be merged");
     }
-    let body = json!({ "merge_method": method, "sha": pr.head_sha });
-    github::request(
-        state,
-        reqwest::Method::PUT,
-        &format!("/repos/{}/pulls/{}/merge", pr.slug, pr.number),
-        Some(body),
-    )
-    .await?;
+    let sha = sha.filter(|s| !s.is_empty());
+    if sha.is_some_and(|s| s != pr.head_sha) {
+        bail!(MERGE_CHANGED);
+    }
+    let body = json!({ "merge_method": method, "sha": sha.unwrap_or(&pr.head_sha) });
+    match github::request(state, reqwest::Method::PUT, &format!("/repos/{}/pulls/{}/merge", pr.slug, pr.number), Some(body)).await {
+        Err(e) if e.to_string().starts_with("GitHub 409") => bail!(MERGE_CHANGED),
+        r => r?,
+    };
     refresh(state, id).await
 }
 
@@ -756,6 +761,35 @@ mod tests {
         json!({ "number": n, "title": "Retry cap", "state": "open", "draft": false, "mergeable": true, "mergeable_state": "clean",
                 "head": { "ref": "cap", "sha": sha }, "base": { "ref": "main", "repo": {} }, "user": { "login": "octo" },
                 "html_url": format!("https://github.com/{slug}/pull/{n}") })
+    }
+
+    /// Merge merges only the head the user saw (Security on #1170): a head that moved on is refused before GitHub is
+    /// asked, the sha seen goes to GitHub, and GitHub's 409 (it moved meanwhile) says the same.
+    #[tokio::test]
+    async fn merge_merges_only_the_head_the_user_saw() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let slug = "octo/pr-merge-sha";
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        fake.route("GET", "/repos/octo/pr-merge-sha/pulls/4", 200, pull(slug, 4, "new2222"));
+        fake.route("GET", "/repos/octo/pr-merge-sha/pulls/4/files", 200, json!([{ "filename": "backend/src/a.rs" }]));
+        settled_checks(&fake, slug, "new2222");
+        let pr = register(&st, &a.id, slug, 4, None).await.unwrap();
+        let puts = || fake.seen("/repos/octo/pr-merge-sha/pulls/4/merge");
+
+        let e = merge(&st, &pr.id, None, Some("old1111")).await.unwrap_err();
+        assert_eq!(e.to_string(), MERGE_CHANGED);
+        assert!(puts().is_empty(), "GitHub isn't asked to merge a head the user didn't see");
+
+        fake.route("PUT", "/repos/octo/pr-merge-sha/pulls/4/merge", 409, json!({ "message": "Head branch was modified. Review and try the merge again." }));
+        let e = merge(&st, &pr.id, None, Some("new2222")).await.unwrap_err();
+        assert_eq!(e.to_string(), MERGE_CHANGED);
+        assert_eq!(puts()[0].body["sha"], "new2222", "the head seen is what GitHub merges");
+
+        fake.route("PUT", "/repos/octo/pr-merge-sha/pulls/4/merge", 200, json!({ "merged": true }));
+        merge(&st, &pr.id, None, Some("new2222")).await.unwrap();
+        merge(&st, &pr.id, None, None).await.unwrap();
+        assert_eq!(puts().iter().map(|r| r.body["sha"].clone()).collect::<Vec<_>>(), [json!("new2222"), json!("new2222"), json!("new2222")], "no sha: the current head");
     }
 
     #[tokio::test]

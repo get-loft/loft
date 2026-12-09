@@ -6640,6 +6640,7 @@ pub(crate) mod tests {
             (200, json!({ "number": 500, "node_id": "PR_500", "state": "open", "draft": true })),
             (200, json!({ "number": 500, "node_id": "PR_500", "state": "open", "draft": false, "mergeable": true, "mergeable_state": "clean", "title": "Rounds", "head": { "ref": "spec/40-rounds", "sha": "feed1234" }, "base": { "ref": "main" }, "user": { "login": "octo-me" } })),
         ]);
+        fake.route("GET", &format!("/repos/{slug}/pulls/500/files"), 200, json!([{ "filename": "backend/src/a.rs" }]));
         let out = tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "pass", "notes": "Fixed." })).await.unwrap();
         assert!(out.ends_with("Spec PR #500 is ready for review now, and the user is told it can be merged once its CI is green."), "{out}");
         assert_eq!(fake.seen("/graphql").len(), 1);
@@ -13984,6 +13985,7 @@ pub(crate) mod tests {
         fake.route("GET", &format!("/repos/{slug}/pulls/5"), 200, pull(all.clone()));
         fake.route("GET", &format!("/repos/{slug}/commits/abc/check-runs"), 200, json!({ "check_runs": [{ "status": "completed", "conclusion": "success" }] }));
         fake.route("PUT", &format!("/repos/{slug}/pulls/5/merge"), 200, json!({ "merged": true }));
+        fake.route("GET", &format!("/repos/{slug}/pulls/5/files"), 200, json!([{ "filename": "backend/src/a.rs" }]));
         let pr = crate::prs::register(&st, &dev.id, slug, 5, None).await.unwrap();
         assert_eq!(pr.merge_method, "squash", "Loft's default");
         let merge = |method: Value| crate::api::merge_pull_request(State(st.clone()), axum::extract::Path(pr.id.clone()), Json(serde_json::from_value(json!({ "method": method })).unwrap()));
@@ -13995,7 +13997,7 @@ pub(crate) mod tests {
         assert_eq!(card(&st).merge_method, "rebase");
         let v = crate::needs_you::snapshot(&st).unwrap();
         let ready = v["items"].as_array().unwrap().iter().find(|i| i["type"] == "pr_ready").unwrap_or_else(|| panic!("{v:#}"));
-        assert_eq!(ready["actions"][0]["body"], json!({ "method": "rebase" }), "Needs you's Merge too");
+        assert_eq!(ready["actions"][0]["body"], json!({ "method": "rebase", "sha": "abc" }), "Needs you's Merge too");
         merge(Value::Null).await.unwrap();
         assert_eq!(merged_with(), "rebase");
 
