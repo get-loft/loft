@@ -1635,19 +1635,26 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
     if let Some(g) = picked {
         d = update(state, repo, spec, |d| d.group = g).ok_or("The Delivery record couldn't be saved.")?;
     }
-    if let Some(t) = delivery_task(state, &d) {
-        for line in outside_reviewer_lines(state, &d) {
-            crate::tasks::log_status(state, &t, "loft", &line);
-        }
-    }
     if let Some(lead) = lead_of(state, &d) {
         // The Lead hands the tickets out (`assign`); the Delivery keeps the bookkeeping.
         let d = update(state, repo, spec, |d| d.state = "running".into()).ok_or("The Delivery record couldn't be saved.")?;
+        log_outside_reviewers(state, &d);
         wake_lead(state, &d, &lead, "The user started this Delivery: hand out its tickets.");
         return Ok(Started { ticket: 0, agent: lead, already: false });
     }
     begin(state, &d, n, &agent).await.map_err(|e| format!("The Delivery didn't start. {e}"))?;
+    log_outside_reviewers(state, &d);
     Ok(Started { ticket: n, agent, already: false })
+}
+
+/// Logs [`outside_reviewer_lines`] on the spec's thread, once `d` has started: a Start that fails and is tried again
+/// doesn't post them twice.
+fn log_outside_reviewers(state: &AppState, d: &Delivery) {
+    if let Some(t) = delivery_task(state, d) {
+        for line in outside_reviewer_lines(state, d) {
+            crate::tasks::log_status(state, &t, "loft", &line);
+        }
+    }
 }
 
 /// The Lead's brief: the spec, its tickets with their state, blockers and agent, and what each Dev is doing.

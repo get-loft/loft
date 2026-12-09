@@ -5005,10 +5005,22 @@ pub(crate) mod tests {
         assert!(err.1.starts_with("The Delivery didn't start. Couldn't label #41 `in-progress`: GitHub 502"), "{}", err.1);
         assert!(woken(&st, &dev).is_empty());
         assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().state, "planned", "a later press can still start it");
+        // The group's reviewer roles nobody fills are said only once the Delivery starts.
+        assert_eq!(outside_lines(&st, slug), Vec::<String>::new());
 
         crate::delivery::update(&st, slug, 40, |d| d.tickets[0].blocked_by = vec![99]);
         let err = press(&st, &a, &m).await.unwrap_err();
         assert!(err.1.contains("has no ticket ready to start"), "{}", err.1);
+        assert_eq!(outside_lines(&st, slug), Vec::<String>::new());
+
+        // Pressed again once GitHub takes the label: it starts, and each line is there once.
+        crate::delivery::update(&st, slug, 40, |d| d.tickets[0].blocked_by = vec![]);
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([{ "name": "in-progress" }]));
+        press(&st, &a, &m).await.unwrap();
+        assert!(woken(&st, &dev).last().is_some_and(|w| w.contains("#41")), "{:?}", woken(&st, &dev));
+        let lines = outside_lines(&st, slug);
+        assert_eq!(lines.len(), 3, "QA, Security and the Code reviewer: {lines:?}");
+        assert!(lines.iter().all(|l| l.starts_with("The dl-fail group has no ") && l.contains("nobody in dl-fail has one either")), "{lines:?}");
     }
 
     /// Where a Delivery stands on ticket #n: its state, the current ticket, and the next one to start.
