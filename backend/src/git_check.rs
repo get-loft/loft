@@ -357,12 +357,13 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path, quick: bool) -> 
     // The refs with commits the remotes' tips this clone has don't hold: (name, how many, tip).
     let mut open = vec![];
     for (r, name) in refs.into_iter().filter(|_| unreachable.is_none()) {
-        let args: Vec<&str> = ["rev-list", "--count", &r].into_iter().chain(not.iter().map(String::as_str)).collect();
+        // The ref goes last, after `--end-of-options` (which no `--not` may follow): the tips to leave out come first.
+        let args: Vec<&str> = ["rev-list", "--count"].into_iter().chain(not.iter().map(String::as_str)).chain(["--not", "--end-of-options", &r]).collect();
         let Some(n) = git(repo, &dirs, &args).await else { return unknown("git failed") };
         match n.trim().parse::<usize>() {
             Ok(0) => {}
             Ok(n) => {
-                let Some(tip) = git(repo, &dirs, &["rev-parse", "--verify", &format!("{r}^{{commit}}")]).await else { return unknown("git failed") };
+                let Some(tip) = git(repo, &dirs, &["rev-parse", "--verify", "--end-of-options", &format!("{r}^{{commit}}")]).await else { return unknown("git failed") };
                 open.push((name, n, tip.trim().to_string()));
             }
             Err(_) => return unknown("git failed"),
@@ -1041,7 +1042,9 @@ fn local_refs(common: &Path, packed: &str) -> Result<Vec<String>, &'static str> 
     if out.len() > MAX_REFS {
         return Err("too many refs");
     }
-    let plain = |r: &str| !r.contains(|c: char| c.is_control() || " ~^:?*[\\".contains(c)) && !r.contains("..") && !r.contains("@{") && !r.split('/').any(|p| p.is_empty() || p.starts_with('.'));
+    // Every ref is under `refs/`: a packed-refs line naming anything else (`<sha> --output=<file>`) would reach git as
+    // an option.
+    let plain = |r: &str| r.starts_with("refs/") && !r.contains(|c: char| c.is_control() || " ~^:?*[\\".contains(c)) && !r.contains("..") && !r.contains("@{") && !r.split('/').any(|p| p.is_empty() || p.starts_with('.'));
     if !out.iter().all(|r| plain(r)) {
         return Err("a ref name git wouldn't write");
     }
@@ -1280,6 +1283,22 @@ mod tests {
         sh(&loft, &["reset", "-q", "--hard", "HEAD~1"]);
         fs::write(loft.join(".git/refs/heads").join(std::ffi::OsStr::from_bytes(b"caf\xe9")), head).unwrap();
         assert_eq!(run(&storage, "a", "loft", &[]).await, unknown("a ref name git wouldn't write"));
+    }
+
+    /// A packed-refs line naming an option instead of a ref never reaches git: the file it names is left alone.
+    #[tokio::test]
+    async fn a_packed_ref_that_reads_as_an_option_is_refused() {
+        let (storage, loft) = setup();
+        commit(&loft, "b.txt");
+        let victim = storage.join("victim");
+        fs::write(&victim, "keep me").unwrap();
+        let sha = sha(&loft, "HEAD");
+        for name in [format!("--output={}", victim.display()), "-x".to_string(), "heads/main".to_string()] {
+            fs::write(loft.join(".git/packed-refs"), format!("# pack-refs with: peeled fully-peeled sorted \n{sha} {name}\n")).unwrap();
+            let c = run(&storage, "a", "loft", &[]).await;
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me", "{name}");
+            assert_eq!(c, unknown("a ref name git wouldn't write"), "{name}");
+        }
     }
 
     #[tokio::test]
