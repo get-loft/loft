@@ -16,8 +16,13 @@ const SLOW_EVERY: Duration = Duration::from_secs(5 * 60);
 /// PRs with a mergeability retry already waiting, so refreshes don't stack more.
 static RETRYING: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
 
-/// The verdicts a checker can set: (kind, label for a pass, label for a failure).
-pub const VERDICTS: [(&str, &str, &str); 3] = [("tests", "tests:green", "tests:failing"), ("qa", "qa:passed", "qa:failed"), ("security", "security:passed", "security:findings")];
+/// The verdicts a checker can set: (kind, label for a pass, label for a failure). `design` is the Designer's.
+pub const VERDICTS: [(&str, &str, &str); 4] = [
+    ("tests", "tests:green", "tests:failing"),
+    ("qa", "qa:passed", "qa:failed"),
+    ("security", "security:passed", "security:findings"),
+    ("design", "design:passed", "design:changes"),
+];
 
 fn is_pass(label: &str) -> bool {
     VERDICTS.iter().any(|(_, pass, _)| *pass == label)
@@ -248,21 +253,27 @@ async fn checks(state: &AppState, slug: &str, sha: &str) -> Result<Value> {
     Ok(json!({ "total": passed + failed + pending, "passed": passed, "failed": failed, "pending": pending }))
 }
 
-/// A checker's verdict on a PR: sets the label for `kind` (tests, qa or security) and removes its opposite in one
-/// call, after creating the label if the repo doesn't have it. `sha` is the head commit the checker tested.
-/// Only a QA, Security or Code reviewer agent in the team of the agent that opened the PR may.
+/// A checker's verdict on a PR: sets the label for `kind` (tests, qa, security or design) and removes its opposite in
+/// one call, after creating the label if the repo doesn't have it. `sha` is the head commit the checker tested.
+/// Only a QA, Security or Code reviewer agent in the team of the agent that opened the PR may, and for `design` only
+/// its Designer.
 /// It wakes who acts on it: on a fail the PR's opener, and once every verdict the PR needs has passed on its
 /// head, the Lead of the opener's team. `comment` is the checker's comment on the PR, if it left one.
 pub async fn set_verdict(state: &AppState, me: &crate::db::Agent, url: &str, kind: &str, pass: bool, sha: &str, comment: &str) -> Result<String, String> {
     let (slug, number) = github::extract_pr_links(url).into_iter().next().ok_or("pr must look like https://github.com/<owner>/<repo>/pull/<number>")?;
-    let (_, good, bad) = *VERDICTS.iter().find(|(k, _, _)| *k == kind).ok_or("kind must be tests, qa or security")?;
+    let (_, good, bad) = *VERDICTS.iter().find(|(k, _, _)| *k == kind).ok_or("kind must be tests, qa, security or design")?;
     // The first agent that tracked it is its opener: a later share by another agent doesn't change whose team may.
     let known = state.db.list_pull_requests(None).map_err(|e| e.to_string())?.into_iter().filter(|p| p.slug == slug && p.number == number).min_by(|a, b| a.created_at.cmp(&b.created_at));
     let pr = known.ok_or_else(|| format!("Loft doesn't track {slug}#{number}: its opener shares it with share_pull_request first."))?;
     let opener = state.db.get_agent(&pr.agent_id).ok().flatten();
-    let checker = matches!(me.role.as_str(), "qa" | "security" | "code_reviewer");
+    let design = kind == "design";
+    let checker = if design { me.role == "designer" } else { matches!(me.role.as_str(), "qa" | "security" | "code_reviewer") };
     let Some(opener) = opener.filter(|o| checker && !me.team().is_empty() && o.team() == me.team()) else {
-        return Err("Only a QA, Security or Code reviewer agent of the team that opened this pull request can set its verdict.".into());
+        return Err(if design {
+            "Only a Designer of the team that opened this pull request can set its design verdict.".into()
+        } else {
+            "Only a QA, Security or Code reviewer agent of the team that opened this pull request can set its verdict.".into()
+        });
     };
     // Read it fresh (a 304 when unchanged): a verdict is about the head commit it was tested on.
     let pr = refresh(state, &pr.id).await.map_err(|e| e.to_string())?;
@@ -329,7 +340,7 @@ async fn lead_to_tell(state: &AppState, pr: &mut PullRequest, opener: &crate::db
         return None;
     }
     let have = |kind: &str| VERDICTS.iter().any(|(k, good, _)| *k == kind && pr.labels.iter().any(|l| l == good));
-    if !required(&pr.kind).iter().all(|k| have(k)) || opener.team().is_empty() {
+    if !required(state, pr).iter().all(|k| have(k)) || opener.team().is_empty() {
         return None;
     }
     let lead = state.db.list_agents().ok()?.into_iter().find(|a| a.role == "lead" && a.team() == opener.team())?;
@@ -360,14 +371,22 @@ fn kind_of(files: &[String]) -> &'static str {
     }
 }
 
-/// The verdict kinds a PR of this kind needs passed: backend tests and security; UI and iOS add QA (and the iOS
-/// tests are its `tests` verdict); docs only needs none.
-fn required(kind: &str) -> &'static [&'static str] {
-    match kind {
-        "docs" => &[],
-        "backend" => &["tests", "security"],
-        _ => &["tests", "qa", "security"],
+/// The verdict kinds a PR needs passed, by its kind: backend tests and security; UI and iOS add QA (and the iOS
+/// tests are its `tests` verdict), and design when its opener's team has a Designer; docs only needs none.
+fn required(state: &AppState, pr: &PullRequest) -> Vec<&'static str> {
+    match pr.kind.as_str() {
+        "docs" => vec![],
+        "backend" => vec!["tests", "security"],
+        _ if has_designer(state, pr) => vec!["tests", "qa", "security", "design"],
+        _ => vec!["tests", "qa", "security"],
     }
+}
+
+/// Whether the team of the agent that opened the PR has a Designer.
+fn has_designer(state: &AppState, pr: &PullRequest) -> bool {
+    let all = state.db.list_agents().unwrap_or_default();
+    let Some(team) = all.iter().find(|a| a.id == pr.agent_id).map(|a| a.team().to_string()).filter(|t| !t.is_empty()) else { return false };
+    all.iter().any(|a| a.role == "designer" && a.team() == team)
 }
 
 /// Marks an open draft ready for review once the verdicts its kind of change needs are on its current head,
@@ -384,7 +403,8 @@ async fn mark_ready_if_due(state: &AppState, pr: &mut PullRequest) {
         return;
     }
     let have = |kind: &str| VERDICTS.iter().any(|(k, good, _)| *k == kind && pr.labels.iter().any(|l| l == good));
-    if !required(&pr.kind).iter().all(|k| have(k)) || (!required(&pr.kind).is_empty() && pr.passes_sha != pr.head_sha) {
+    let required = required(state, pr);
+    if !required.iter().all(|k| have(k)) || (!required.is_empty() && pr.passes_sha != pr.head_sha) {
         return;
     }
     let query = format!("mutation {{ markPullRequestReadyForReview(input: {{ pullRequestId: {} }}) {{ pullRequest {{ isDraft }} }} }}", json!(pr.node_id));
@@ -481,7 +501,7 @@ async fn remove_label(state: &AppState, pr: &mut PullRequest, label: &str) -> Re
     Ok(())
 }
 
-/// When the head moved on from the commit the pass labels were set for, removes them (at most three, one call
+/// When the head moved on from the commit the pass labels were set for, removes them (at most four, one call
 /// each); failure labels stay until the next verdict. A pass first seen here (set by hand) is taken as for this head.
 async fn clear_stale_passes(state: &AppState, pr: &mut PullRequest) {
     if !pr.labels.iter().any(|l| is_pass(l)) {
@@ -886,6 +906,14 @@ mod tests {
         (dev, qa)
     }
 
+    /// A Designer in the team `team` makes.
+    fn designer(st: &AppState, project: &str) -> crate::db::Agent {
+        let mut d = crate::tasks::tests::agent(st, &format!("Designer {project}"));
+        (d.project, d.group, d.role) = (project.into(), project.into(), "designer".into());
+        st.db.save_agent(&d).unwrap();
+        d
+    }
+
     fn label_objects(names: &[&str]) -> Value {
         json!(names.iter().map(|n| json!({ "name": n })).collect::<Vec<_>>())
     }
@@ -1083,6 +1111,32 @@ mod tests {
         assert_eq!(ready_calls(&fake), 1);
     }
 
+    /// #1153: with a Designer in the team, a web or app PR waits for design:passed; backend, docs and a team
+    /// without a Designer don't.
+    #[tokio::test]
+    async fn a_ui_pr_of_a_team_with_a_designer_waits_for_design_passed() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let all = ["tests:green", "qa:passed", "security:passed"];
+        for p in ["dsn-ui", "dsn-ios", "dsn-back", "dsn-docs", "dsn-ui-ok"] {
+            designer(&st, p);
+        }
+        let ui = draft_pr(&st, &fake, "dsn-ui", 1, &all, &["frontend/src/a.tsx"]).await;
+        assert_eq!((ui.kind.as_str(), ui.draft), ("ui", true), "no design:passed: still a draft");
+        let ios = draft_pr(&st, &fake, "dsn-ios", 2, &all, &["ios/LoftMac/A.swift"]).await;
+        assert_eq!((ios.kind.as_str(), ios.draft), ("ios", true));
+        assert_eq!(ready_calls(&fake), 0);
+        let ui_ok = draft_pr(&st, &fake, "dsn-ui-ok", 3, &["tests:green", "qa:passed", "security:passed", "design:passed"], &["frontend/src/a.tsx"]).await;
+        assert!(!ui_ok.draft, "with design:passed it is ready");
+        let back = draft_pr(&st, &fake, "dsn-back", 4, &["tests:green", "security:passed"], &["backend/src/a.rs"]).await;
+        assert!(!back.draft, "a backend PR doesn't need the Designer");
+        let docs = draft_pr(&st, &fake, "dsn-docs", 5, &[], &["docs/a.md"]).await;
+        assert!(!docs.draft, "nor a docs PR");
+        let alone = draft_pr(&st, &fake, "dsn-none", 6, &all, &["frontend/src/a.tsx"]).await;
+        assert!(!alone.draft, "a team without a Designer works as before");
+        assert_eq!(ready_calls(&fake), 4);
+    }
+
     #[test]
     fn the_kind_of_a_change_comes_from_its_files() {
         let k = |f: &[&str]| kind_of(&f.iter().map(|s| s.to_string()).collect::<Vec<_>>());
@@ -1259,6 +1313,62 @@ mod tests {
         assert!(reasons.iter().any(|r| r.starts_with("Loft marked it ready")), "{reasons:?}");
     }
 
+
+    /// #1153: the Designer's design:passed is the last verdict a UI PR needs: it marks it ready and wakes the Lead.
+    /// Only the team's Designer may set it, and it may set no other kind.
+    #[tokio::test]
+    async fn the_designers_pass_marks_a_ui_pr_ready_and_only_the_designer_may_set_it() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let iris = designer(&st, "dsn-last");
+        let boss = lead(&st, "dsn-last");
+        let (_, far_designer) = (team(&st, "dsn-far"), designer(&st, "dsn-far"));
+        let pr = draft_pr(&st, &fake, "dsn-last", 9, &["tests:green", "qa:passed", "security:passed"], &["frontend/src/a.tsx"]).await;
+        assert!(pr.draft);
+        let qa = st.db.list_agents().unwrap().into_iter().find(|a| a.name == "Tester dsn-last").unwrap();
+        let url = "https://github.com/octo/dsn-last/pull/9";
+        for who in [&qa, &far_designer] {
+            let err = set_verdict(&st, who, url, "design", true, "abcdef1", "").await.unwrap_err();
+            assert!(err.starts_with("Only a Designer of the team"), "{err}");
+        }
+        assert!(set_verdict(&st, &iris, url, "qa", true, "abcdef1", "").await.unwrap_err().starts_with("Only a QA"), "a Designer sets only design");
+        assert_eq!(ready_calls(&fake), 0);
+
+        fake.route("POST", "/repos/octo/dsn-last/labels", 201, json!({}));
+        fake.route("POST", "/repos/octo/dsn-last/issues/9/labels", 200, label_objects(&["tests:green", "qa:passed", "security:passed", "design:passed"]));
+        fake.route("DELETE", "/repos/octo/dsn-last/issues/9/labels/design%3Achanges", 404, json!({ "message": "Label does not exist" }));
+        set_verdict(&st, &iris, url, "design", true, "abcdef1", "").await.unwrap();
+        let pr = st.db.get_pull_request(&pr.id).unwrap().unwrap();
+        assert!(!pr.draft && pr.ready_sha == "abcdef1234", "{pr:?}");
+        assert_eq!(ready_calls(&fake), 1);
+        let w = wakes(&st, &boss);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].2.contains("ready to merge") && w[0].2.contains("design:passed"), "{}", w[0].2);
+    }
+
+    /// #1153: design:changes keeps a UI PR a draft, tells the Lead nothing, and sends the opener the Designer's comment.
+    #[tokio::test]
+    async fn design_changes_keeps_the_pr_a_draft_and_wakes_the_opener() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let iris = designer(&st, "dsn-fail");
+        let boss = lead(&st, "dsn-fail");
+        let pr = draft_pr(&st, &fake, "dsn-fail", 10, &["tests:green", "qa:passed", "security:passed"], &["frontend/src/a.tsx"]).await;
+        let dev = st.db.get_agent(&pr.agent_id).unwrap().unwrap();
+        fake.route("POST", "/repos/octo/dsn-fail/labels", 201, json!({}));
+        fake.route("POST", "/repos/octo/dsn-fail/issues/10/labels", 200, label_objects(&["tests:green", "qa:passed", "security:passed", "design:changes"]));
+        fake.route("DELETE", "/repos/octo/dsn-fail/issues/10/labels/design%3Apassed", 404, json!({}));
+        let link = "https://github.com/octo/dsn-fail/pull/10#issuecomment-2";
+        set_verdict(&st, &iris, "https://github.com/octo/dsn-fail/pull/10", "design", false, "abcdef1", link).await.unwrap();
+
+        let pr = st.db.get_pull_request(&pr.id).unwrap().unwrap();
+        assert!(pr.draft);
+        assert_eq!(ready_calls(&fake), 0);
+        assert!(wakes(&st, &boss).is_empty(), "not ready: the Lead isn't told");
+        let w = wakes(&st, &dev);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].0 == "Designer dsn-fail" && w[0].2.contains("design:changes") && w[0].2.contains(link), "{w:?}");
+    }
 
     /// The messages agents sent `to` (their wakes), with their ticket, and no real Claude started for them.
     fn wakes(st: &AppState, to: &crate::db::Agent) -> Vec<(String, Option<String>, String)> {
