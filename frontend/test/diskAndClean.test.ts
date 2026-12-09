@@ -235,6 +235,54 @@ test("after a failed restart, two quick clicks send one restart: Restart stays o
   }
 });
 
+test("a sent restart survives the status menu closing: reopened within the hold, Restart stays off (#1106)", async () => {
+  const failed = { phase: "restart", current: "abc", latest: "def", running_agents: 0, error: null, why: "restart failed: exec: permission denied", branch: "develop" };
+  api.update = async () => ({ ...failed });
+  let posts = 0;
+  api.restart = async () => (posts++, { ok: true });
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  let page: Awaited<ReturnType<typeof render>> | undefined;
+  try {
+    const { UpdateRow, useUpdateStatus } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
+    // The menu: UpdateRow unmounts when it closes, as the status menu does on a click outside.
+    let setOpen: (v: boolean) => void = () => {};
+    let reconnect = async () => {};
+    function Menu() {
+      const [open, set] = useState(true);
+      const [live, setLive] = useState(true);
+      setOpen = set;
+      reconnect = async () => {
+        await act(async () => setLive(false));
+        await act(async () => setLive(true));
+        await flush();
+      };
+      const s = useUpdateStatus(live);
+      return s && open ? h(UpdateRow, { s, live }) : null;
+    }
+    page = await render(h(Menu));
+    await flush();
+    const div = page.div;
+    const button = () => div.querySelector<HTMLButtonElement>("[data-update] button")!;
+    await act(async () => void button().click());
+    await flush();
+    assert.equal(button().disabled, true);
+    await act(async () => setOpen(false));
+    await act(async () => setOpen(true));
+    assert.equal(button().disabled, true, "reopened within the hold: still off");
+    await act(async () => void button().click());
+    assert.equal(posts, 1, "one restart");
+    // A read that began a second after the request says it failed again: Restart is on.
+    now += 1100;
+    await reconnect();
+    assert.equal(button().disabled, false);
+  } finally {
+    await page?.unmount();
+    Date.now = realNow;
+  }
+});
+
 const sweepLog = { at: new Date().toISOString(), what: "Sweep before update", title: "Sweep before update…", running: true, ended_at: null, sweep: true, lines: [], skipped: [], freed_bytes: 0, removed: 0, failed: 0 };
 
 test("while a restart sweeps, the status menu's Update row says so with the run indicator and links to the sweep's log; no Restart button", async () => {

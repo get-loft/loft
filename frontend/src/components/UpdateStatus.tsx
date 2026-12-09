@@ -36,13 +36,19 @@ export function useUpdateStatus(live: boolean): Status | null {
 /** When the read of each status began: a sent restart ends only on a read that began after it (`endsSent`). */
 const readAt = new WeakMap<Status, number>();
 
+type Sent = { at: number; previous: Status };
+/** The restart asked for, until a later status says how it went: kept here rather than in UpdateRow, which unmounts
+ *  when the status menu closes, so reopening the menu doesn't turn Restart back on. */
+let sentRestart: Sent | null = null;
+
 /** The status menu's Update row: its state, the commit's subject when it waits for Update to, and the branch it follows;
  *  Restart when a build waits, and while a sweep, a clean or runs hold the restart, the run indicator with a link to the
  *  sweep's or clean's log, or the step an update is on. Nothing when it's off. */
 export function UpdateRow({ s, live }: { s: Status; live: boolean }) {
   const ask = useAction();
   // Asked, until a later status says how it went: the request returns before the restart happens.
-  const [sent, setSent] = useState<{ at: number; previous: Status } | null>(null);
+  const [sent, setSentState] = useState(sentRestart);
+  const setSent = (v: Sent | null) => setSentState((sentRestart = v));
   const restarting = s.phase === "restart";
   useEffect(() => {
     if (sent && endsSent(s, sent.previous, sent.at, readAt.get(s) ?? 0)) setSent(null);
