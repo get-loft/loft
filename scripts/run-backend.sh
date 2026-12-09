@@ -26,7 +26,16 @@ trap 'stop 129' HUP
 trap 'stop 130' INT
 trap 'stop 143' TERM
 
-cargo build "$@" $(voice_args) &
+# cargo's output also goes to a file, in a folder that lives no longer than the build: a release build that fails hands
+# its text to Loft (below), which shows its errors. `done` says tee wrote it all: macOS's bash 3.2 doesn't wait for tee.
+# On a terminal cargo still colors it and shows its progress bar, as it does writing to the terminal itself (Loft
+# takes those out); "always" progress needs a width.
+out=$(mktemp -d "${TMPDIR:-/tmp}/loft-build.XXXXXX")
+trap 'rm -rf "$out"' EXIT
+color=auto progress=auto width=80
+if [ -t 2 ]; then color=always progress=always width=$(tput cols 2>/dev/null || echo 80); fi
+CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-$color}" CARGO_TERM_PROGRESS_WHEN="${CARGO_TERM_PROGRESS_WHEN:-$progress}" \
+  CARGO_TERM_PROGRESS_WIDTH="${CARGO_TERM_PROGRESS_WIDTH:-$width}" cargo build "$@" $(voice_args) 2> >(tee "$out/log" >&2; : 2>/dev/null >"$out/done") &
 wait "$!"
 code=$?
 profile=debug
@@ -39,7 +48,13 @@ bin="${CARGO_TARGET_DIR:-target}/$profile/loft"
 if [ "$code" -ne 0 ]; then
   [ "$profile" = release ] && [ -f "$bin" ] || exit "$code"
   echo "loft: the build failed (see above), so this runs the build already on disk. If the error names whisper-rs-sys, voice needs CMake and LLVM: run ./setup.sh to check." >&2
+  # Up to 2 s for tee to write cargo's last lines.
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -e "$out/done" ] && break; sleep 0.1; done
+  # Loft says so in Settings and Needs you while the build it runs is older than the checkout (updater.rs). The text,
+  # not the file: nothing can rewrite it while Loft runs, and the file goes now.
+  export LOFT_BUILD_FAILED="$(tail -c 65536 "$out/log")"
 fi
+rm -rf "$out"
 
 while :; do
   "$bin" &
