@@ -549,7 +549,8 @@ pub fn stall_lost_runs(state: &AppState) -> Vec<(String, i64)> {
             if !lost {
                 continue;
             }
-            let brake = auto_resume_brake(&d, now);
+            // A restart Loft made on purpose (Restart, an update) isn't a crash loop: no brake (#1131).
+            let brake = if state.rt.lock().unwrap().planned_restart { None } else { auto_resume_brake(&d, now) };
             if let Some(why) = &brake {
                 tracing::info!("delivery {}#{}: not resumed after the restart: {why}", d.repo, d.spec);
             }
@@ -661,7 +662,9 @@ pub async fn resume_after_restart(state: &AppState, stalled: Vec<(String, i64)>)
         let Some(_) = state.db.get_delivery(&repo, spec).ok().flatten().filter(quiet_restart) else { continue };
         let now = Utc::now();
         let kept = |t: &&String| DateTime::parse_from_rfc3339(t).is_ok_and(|t| now - t.with_timezone(&Utc) < chrono::Duration::days(1));
-        let Some(d) = update(state, &repo, spec, |d| d.auto_resumes = d.auto_resumes.iter().filter(kept).cloned().chain([now.to_rfc3339()]).collect()) else { continue };
+        // A resume after a restart Loft made on purpose doesn't count against the brakes either.
+        let planned = state.rt.lock().unwrap().planned_restart;
+        let Some(d) = update(state, &repo, spec, |d| d.auto_resumes = d.auto_resumes.iter().filter(kept).cloned().chain((!planned).then(|| now.to_rfc3339())).collect()) else { continue };
         let mut resumed = vec![];
         match resume_held(state, &repo, spec, d, &mut resumed).await {
             Ok(line) => {
@@ -677,9 +680,11 @@ pub async fn resume_after_restart(state: &AppState, stalled: Vec<(String, i64)>)
                     // Refused, nothing resumed: the attempt doesn't count against the brakes. Announced once: a
                     // loud stall isn't read again by the next start, so it isn't pushed again until it changes.
                     Some(d) if d.state == "stalled" => {
-                        update(state, &repo, spec, |d| {
-                            d.auto_resumes.pop();
-                        });
+                        if !planned {
+                            update(state, &repo, spec, |d| {
+                                d.auto_resumes.pop();
+                            });
+                        }
                         announce(state, &repo, spec);
                     }
                     // Resumed in part: the tickets still waiting on a run stall it again, not the ones just resumed.

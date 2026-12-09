@@ -4617,6 +4617,21 @@ pub(crate) mod tests {
         assert!(woken(&st, &lead).last().is_some_and(|p| p.contains("The Delivery stalled")));
     }
 
+    /// After a restart Loft made on purpose (Restart, an update: #1131) the brakes don't hold the resume back, and it
+    /// doesn't count: updates close together aren't a crash loop.
+    #[tokio::test]
+    async fn a_planned_restart_is_resumed_past_the_brakes_and_not_counted() {
+        let (st, slug, _, first) = auto_resume_team("dl-auto-planned").await;
+        crate::delivery::update(&st, &slug, 40, |d| d.auto_resumes = vec![crate::db::now(), crate::db::now()]);
+        st.rt.lock().unwrap().planned_restart = true;
+        let lost = crate::delivery::stall_lost_runs(&st);
+        assert_eq!(lost, [(slug.clone(), 40)]);
+        crate::delivery::resume_after_restart(&st, lost).await;
+        let d = delivery(&st, &slug);
+        assert_eq!((d.state.as_str(), d.auto_resumes.len()), ("running", 2));
+        assert!(woken(&st, &first).last().is_some_and(|p| p.contains("This is a resume")));
+    }
+
     #[tokio::test]
     async fn the_start_up_resume_leaves_a_delivery_that_left_its_quiet_stall() {
         let ask = crate::db::StallAsk { agent: "x".into(), ticket: Some(41), question: "Which table?".into(), text: "Which table?".into() };

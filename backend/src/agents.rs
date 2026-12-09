@@ -1113,15 +1113,15 @@ fn start(state: &AppState, agent_id: &str, text: Option<String>, trigger: &'stat
 #[allow(clippy::too_many_arguments)]
 fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &'static str, for_user: bool, fresh: bool, delivery: Option<crate::delivery::Wake>, msg: Option<i64>, throwaway: bool) {
     let prompt = text.unwrap_or_else(crate::heartbeat::check_in_prompt);
-    let kill = {
+    {
         let mut rt = state.rt.lock().unwrap();
         // A built update waits for the runs to end: new work waits for its restart, so they drain (#1131).
         if rt.update_hold {
             let idle = !rt.running.contains_key(agent_id);
             rt.held.push(HeldRun { agent_id: agent_id.to_string(), prompt, trigger: trigger.to_string(), for_user, fresh, delivery, msg, throwaway });
-            let n = rt.held.len();
+            // Counted under the lock, so two holds at once can't leave the older count.
+            crate::updater::set_held_runs(state, rt.held.len());
             drop(rt);
-            crate::updater::set_held_runs(state, n);
             if idle {
                 set_status_text(state, agent_id, HELD_STATUS);
             }
@@ -1130,6 +1130,15 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
             }
             return;
         }
+    }
+    start_now(state, agent_id, prompt, trigger, for_user, fresh, delivery, msg, throwaway);
+}
+
+/// `start_with` past the update's hold: what `hold_runs` starts when it ends.
+#[allow(clippy::too_many_arguments)]
+fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static str, for_user: bool, fresh: bool, delivery: Option<crate::delivery::Wake>, msg: Option<i64>, throwaway: bool) {
+    let kill = {
+        let mut rt = state.rt.lock().unwrap();
         if fresh {
             rt.fresh_before.insert(agent_id.to_string());
         }
@@ -1351,27 +1360,41 @@ pub struct HeldRun {
     pub throwaway: bool,
 }
 
-fn start_held(state: &AppState, h: HeldRun) {
+/// Starts a held run: past the hold (`now`) when the hold ends, else as any new work.
+fn start_held(state: &AppState, h: HeldRun, now: bool) {
     let Some(trigger) = TRIGGERS.iter().find(|t| **t == h.trigger).copied() else {
         tracing::warn!("agent {}: dropped a held run with an unknown trigger {:?}", h.agent_id, h.trigger);
         return;
     };
-    start_with(state, &h.agent_id, Some(h.prompt), trigger, h.for_user, h.fresh, h.delivery, h.msg, h.throwaway);
+    if now {
+        start_now(state, &h.agent_id, h.prompt, trigger, h.for_user, h.fresh, h.delivery, h.msg, h.throwaway);
+    } else {
+        start_with(state, &h.agent_id, Some(h.prompt), trigger, h.for_user, h.fresh, h.delivery, h.msg, h.throwaway);
+    }
 }
 
-/// Holds new runs from now on (`on`), or ends the hold and starts what it held, in order: the restart didn't happen.
+/// Holds new runs from now on (`on`), or ends the hold, the restart didn't happen, and starts what it held, oldest
+/// first. The hold stays on until the last has started, so work that comes meanwhile waits behind it.
 pub fn hold_runs(state: &AppState, on: bool) {
-    let held = {
-        let mut rt = state.rt.lock().unwrap();
-        if rt.update_hold == on {
-            return;
+    if on {
+        state.rt.lock().unwrap().update_hold = true;
+        return;
+    }
+    loop {
+        let next = {
+            let mut rt = state.rt.lock().unwrap();
+            if !rt.update_hold {
+                return;
+            }
+            let next = (!rt.held.is_empty()).then(|| rt.held.remove(0));
+            rt.update_hold = next.is_some();
+            crate::updater::set_held_runs(state, rt.held.len());
+            next
+        };
+        match next {
+            Some(h) => start_held(state, h, true),
+            None => return,
         }
-        rt.update_hold = on;
-        std::mem::take(&mut rt.held)
-    };
-    crate::updater::set_held_runs(state, 0);
-    for h in held {
-        start_held(state, h);
     }
 }
 
@@ -1382,11 +1405,20 @@ fn held_path(state: &AppState) -> PathBuf {
 /// Just before Loft restarts: saves the held runs for the next process, and returns the lock that keeps any more from
 /// being held meanwhile. Removes the file again if the restart fails (`unsave_held`).
 pub fn save_held(state: &AppState) -> std::sync::MutexGuard<'_, crate::state::Runtime> {
+    // A held Delivery wake isn't saved (the Delivery resumes its run, never as a new ticket): an agent it would have
+    // started on a new ticket gets its Fresh context clear now. The hold drained it, so it is idle.
+    let fresh: Vec<String> = {
+        let rt = state.rt.lock().unwrap_or_else(|e| e.into_inner());
+        rt.held.iter().filter(|h| h.delivery.is_some() && h.fresh).map(|h| h.agent_id.clone()).collect()
+    };
+    for id in fresh.iter().enumerate().filter(|(i, id)| !fresh[..*i].contains(id)).map(|(_, id)| id) {
+        fresh_if_due(state, id);
+    }
     let rt = state.rt.lock().unwrap_or_else(|e| e.into_inner());
+    // Written also when empty: it tells the next process it restarted on purpose, which the Delivery's resume
+    // brakes don't count (delivery::stall_lost_runs).
     let kept: Vec<&HeldRun> = rt.held.iter().filter(|h| h.delivery.is_none()).collect();
-    if !kept.is_empty()
-        && let Err(e) = write_held(&held_path(state), &serde_json::to_vec(&kept).unwrap_or_default())
-    {
+    if let Err(e) = write_held(&held_path(state), &serde_json::to_vec(&kept).unwrap_or_default()) {
         tracing::warn!("saving the held runs: {e}");
     }
     rt
@@ -1404,18 +1436,30 @@ pub fn unsave_held(state: &AppState) {
     let _ = std::fs::remove_file(held_path(state));
 }
 
-/// At start-up, once agents can run: the runs the last process held for its restart start now.
-pub fn start_held_after_restart(state: &AppState) {
+/// At start-up, before any run: takes the runs the last process held for its restart, and says whether it restarted
+/// on purpose (Restart, or into an update) in `Runtime::planned_restart`. An agent left saying it waits for the
+/// restart doesn't any more.
+pub fn take_held(state: &AppState) -> Vec<HeldRun> {
+    for a in state.db.list_agents().unwrap_or_default().iter().filter(|a| a.status_text == HELD_STATUS) {
+        set_status_text(state, &a.id, "");
+    }
     let path = held_path(state);
-    let Ok(bytes) = std::fs::read(&path) else { return };
+    let Ok(bytes) = std::fs::read(&path) else { return vec![] };
     let _ = std::fs::remove_file(&path);
-    let held: Vec<HeldRun> = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+    state.rt.lock().unwrap().planned_restart = true;
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
         tracing::warn!("reading the held runs: {e}");
         vec![]
-    });
-    tracing::info!("starting {} runs held for the restart", held.len());
+    })
+}
+
+/// Once agents can run: the runs `take_held` took start, in order.
+pub fn start_held_after_restart(state: &AppState, held: Vec<HeldRun>) {
+    if !held.is_empty() {
+        tracing::info!("starting {} runs held for the restart", held.len());
+    }
     for h in held {
-        start_held(state, h);
+        start_held(state, h, false);
     }
 }
 
@@ -1506,6 +1550,11 @@ pub fn cancel_queued(state: &AppState, agent_id: &str, id: i64) -> Result<bool> 
     };
     if let Some(n) = held {
         crate::updater::set_held_runs(state, n);
+    }
+    // Its last held work cancelled: it no longer waits for the restart.
+    let more = state.rt.lock().unwrap().held.iter().any(|h| h.agent_id == agent_id);
+    if !more && state.db.get_agent(agent_id).ok().flatten().is_some_and(|a| a.status_text == HELD_STATUS) {
+        set_status_text(state, agent_id, "");
     }
     state.db.mark_cancelled(agent_id, id)?;
     emit_message(state, agent_id, id)?;
@@ -6085,14 +6134,15 @@ esac
         drop(save_held(&st));
         // The next process, still holding here, so nothing runs.
         st.rt.lock().unwrap().held.clear();
-        start_held_after_restart(&st);
+        let taken = take_held(&st);
+        assert!(st.rt.lock().unwrap().planned_restart, "the file says the restart was on purpose");
+        start_held_after_restart(&st, taken);
         let held = st.rt.lock().unwrap().held.clone();
         assert_eq!(held.len(), 2, "{held:?}");
         assert_eq!((held[0].prompt.as_str(), held[0].trigger.as_str(), held[0].for_user, held[0].msg.is_some()), ("hello", "user", true, true));
         assert_eq!(held[1].trigger, "compact");
         assert!(!held_path(&st).exists());
-        start_held_after_restart(&st);
-        assert_eq!(st.rt.lock().unwrap().held.len(), 2, "read once");
+        assert!(take_held(&st).is_empty(), "read once");
 
         // A restart that fails leaves no file behind.
         drop(save_held(&st));
@@ -6126,9 +6176,65 @@ esac
         std::fs::write(held_path(&st), json!([run("sudo"), run("user")]).to_string()).unwrap();
         // Still holding, so what starts is held again, where the test can see it.
         hold_runs(&st, true);
-        start_held_after_restart(&st);
+        let taken = take_held(&st);
+        start_held_after_restart(&st, taken);
         let held = st.rt.lock().unwrap().held.clone();
         assert_eq!(held.iter().map(|h| h.trigger.as_str()).collect::<Vec<_>>(), vec!["user"]);
+    }
+
+    /// A held Delivery wake on a new ticket isn't saved (the Delivery resumes it as the same ticket): its agent's
+    /// Fresh context clear happens when Loft saves the held work, not never (#1131 review).
+    #[test]
+    fn a_held_wake_on_a_new_ticket_clears_the_context_before_the_restart() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        st.db.update_agent(&a.id, |a| (a.session_id, a.fresh_context) = (Some("s1".into()), "always".into())).unwrap();
+        hold_runs(&st, true);
+        let w = crate::delivery::Wake { repo: "o/r".into(), spec: 1, step: crate::delivery::Step::Build { ticket: 3, round: 0 } };
+        wake_on_ticket(&st, &a.id, "o/r#3", true, "build #3".into(), w);
+        assert!(st.db.get_agent(&a.id).unwrap().unwrap().session_id.is_some(), "held, nothing cleared yet");
+        drop(save_held(&st));
+        assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().session_id, None);
+        unsave_held(&st);
+    }
+
+    /// Cancelling an idle agent's last held message: it no longer says it waits for the restart. A restart clears
+    /// what a held run that was never saved left.
+    #[test]
+    fn the_held_status_goes_with_the_last_held_work() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        hold_runs(&st, true);
+        let one = enqueue_chat(&st, &a.id, "one".into(), json!({})).unwrap();
+        let two = enqueue_chat(&st, &a.id, "two".into(), json!({})).unwrap();
+        let status = |st: &AppState| st.db.get_agent(&a.id).unwrap().unwrap().status_text;
+        cancel_queued(&st, &a.id, one.id).unwrap();
+        assert_eq!(status(&st), HELD_STATUS, "two still waits");
+        cancel_queued(&st, &a.id, two.id).unwrap();
+        assert_eq!(status(&st), "");
+
+        set_status_text(&st, &a.id, HELD_STATUS);
+        assert!(take_held(&st).is_empty());
+        assert_eq!(status(&st), "");
+    }
+
+    /// Ending the hold starts the held work oldest first; the hold stays on until the last has started.
+    #[test]
+    fn the_hold_ends_oldest_first() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        // Busy, so what starts queues behind its run, where the order shows.
+        st.rt.lock().unwrap().running.insert(a.id.clone(), Arc::new(Notify::new()));
+        hold_runs(&st, true);
+        for p in ["first", "second", "third"] {
+            enqueue(&st, &a.id, Some(p.into()), "user");
+        }
+        hold_runs(&st, false);
+        let rt = st.rt.lock().unwrap();
+        assert_eq!(rt.queued[&a.id], vec!["first", "second", "third"]);
+        assert!(!rt.update_hold && rt.held.is_empty());
+        drop(rt);
+        assert_eq!(st.update.lock().unwrap().held_runs, 0);
     }
 
     /// The hold ends without a restart (exec failed, auto-update turned off): the held work runs in order.

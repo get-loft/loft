@@ -161,6 +161,9 @@ pub struct Runtime {
     pub update_hold: bool,
     /// The work held for the update's restart, in the order it came (agents::hold_runs)
     pub held: Vec<crate::agents::HeldRun>,
+    /// This process started after a restart Loft made on purpose (Restart, or into an update), not a crash: the
+    /// Delivery's automatic resumes after it aren't braked or counted (agents::take_held)
+    pub planned_restart: bool,
     /// agent id -> grill prompts waiting for the current run; run quietly after user work
     pub grill_queued: HashMap<String, Vec<String>>,
     /// agents whose Redraw waits for the current run; it runs after the rest of the queue
