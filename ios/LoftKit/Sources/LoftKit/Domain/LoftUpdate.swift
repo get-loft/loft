@@ -78,11 +78,14 @@ public struct LoftUpdate: Decodable, Hashable {
         busy || runningAgents > 0
     }
 
-    /// Whether this poll ends "Restarting…" or "Updating…" sent before `previous` was fetched: the status changed, or it
-    /// says the restart failed. A second failure with the same reason changes nothing (#1093), and the server answers
-    /// the POST ~300 ms before its exec fails, so only a poll after that frees Restart: a double click sends one restart.
-    public func endsSent(after previous: LoftUpdate?) -> Bool {
-        (phase, why, error) != (previous?.phase, previous?.why, previous?.error) || restartFailed
+    /// Whether a status read that began at `readAt` ends "Restarting…" or "Updating…" whose request returned at
+    /// `sentAt`: the status changed since `previous`, or it says the restart failed. A second failure with the same
+    /// reason changes nothing (#1093), and the server answers the POST ~300 ms before its exec fails, so only a read
+    /// that began a second after the request returned counts: one in flight at the click, or right after the POST,
+    /// still holds the old status. Restart stays off until then, so a double click sends one restart.
+    public func endsSent(after previous: LoftUpdate?, sentAt: Date, readAt: Date) -> Bool {
+        guard readAt >= sentAt.addingTimeInterval(1) else { return false }
+        return (phase, why, error) != (previous?.phase, previous?.why, previous?.error) || restartFailed
     }
 
     /// The restart was tried and didn't happen: the caption says so in failure ink.

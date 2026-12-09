@@ -250,6 +250,8 @@ struct UpdatesSettings: View {
     @State private var status: LoftUpdate?
     /// Restart or Update to was sent: busy until a poll says how it went (the request returns before the restart happens).
     @State private var sent: String?
+    /// When the request behind `sent` returned: only a status read begun after that ends it.
+    @State private var sentAt = Date.distantPast
     @State private var busy = false
     @State private var error: String?
     /// The last poll failed: the status shown may be out of date.
@@ -266,8 +268,9 @@ struct UpdatesSettings: View {
         .task {
             while !Task.isCancelled {
                 do {
+                    let readAt = Date()
                     let s = try await store.update()
-                    if s.endsSent(after: status) { sent = nil }
+                    if s.endsSent(after: status, sentAt: sentAt, readAt: readAt) { sent = nil }
                     (status, stale) = (s, false)
                 } catch {
                     stale = true
@@ -365,7 +368,7 @@ struct UpdatesSettings: View {
         defer { busy = false }
         do {
             try await f()
-            sent = what
+            (sent, sentAt) = (what, Date())
             error = nil
         } catch {
             self.error = APIError.from(error).title
