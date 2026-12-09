@@ -18,7 +18,7 @@ const review: FlowStep = { kind: "final_review", roles: [{ role: "code_reviewer"
 const NOW: FlowStep[] = [{ kind: "design", roles: [{ role: "designer", label: "ui" }], on: false }, build, { kind: "check", roles: [{ role: "qa" }, { role: "security" }, { role: "designer", label: "ui" }], on: true }, review];
 const PROPOSED: FlowStep[] = [build, { kind: "check", roles: [{ role: "security" }], on: true }, { kind: "check", roles: [{ role: "qa" }], on: true }, review];
 const ROLES = [
-  { role: "dev", label: "Dev", agent: { id: "d", name: "Forge", avatar: { svg: "<svg/>" } } },
+  { role: "dev", label: "Dev", agent: { id: "d", ids: ["d"], name: "Forge", avatar: { svg: "<svg/>" } } },
   { role: "qa", label: "QA", agent: null },
   { role: "security", label: "Security", agent: null },
   { role: "designer", label: "Designer", agent: null },

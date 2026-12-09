@@ -96,7 +96,7 @@ test("each change reads as one line of the log", () => {
 
 // ---- In plain words (#1049) ----
 const TEAM: FlowRole[] = [["dev", "Dev"], ["qa", "QA"], ["security", "Security"], ["designer", "Designer"], ["code_reviewer", "Code reviewer"]].map(
-  ([role, label]) => ({ role, label, agent: { id: role, name: role, avatar: { svg: "<svg/>" } } }),
+  ([role, label]) => ({ role, label, agent: { id: role, ids: [role], name: role, avatar: { svg: "<svg/>" } } }),
 );
 // Each step as the list reads it: "2 Check: …", "- Design (off): …", a label as [label], a skipped role's line after "!".
 const plain = (steps: FlowStep[], roles = TEAM) =>
@@ -312,11 +312,11 @@ function later<T>() {
   return { promise, resolve, reject };
 }
 const ROLES: LoftFlowView["roles"] = [
-  { role: "dev", label: "Dev", agent: { id: "d", name: "Forge", avatar: { svg: "<svg/>" } } },
-  { role: "qa", label: "QA", agent: { id: "q", name: "Probe", avatar: { svg: "<svg/>" } } },
+  { role: "dev", label: "Dev", agent: { id: "d", ids: ["d"], name: "Forge", avatar: { svg: "<svg/>" } } },
+  { role: "qa", label: "QA", agent: { id: "q", ids: ["q"], name: "Probe", avatar: { svg: "<svg/>" } } },
   { role: "security", label: "Security", agent: null },
-  { role: "designer", label: "Designer", agent: { id: "s", name: "Sketch", avatar: { svg: "<svg/>" } } },
-  { role: "code_reviewer", label: "Code reviewer", agent: { id: "r", name: "Reader", avatar: { svg: "<svg/>" } } },
+  { role: "designer", label: "Designer", agent: { id: "s", ids: ["s"], name: "Sketch", avatar: { svg: "<svg/>" } } },
+  { role: "code_reviewer", label: "Code reviewer", agent: { id: "r", ids: ["r"], name: "Reader", avatar: { svg: "<svg/>" } } },
 ];
 const view = (steps: FlowStep[], log: LoftFlowView["log"] = []): LoftFlowView => ({ project: "loft", flow: { steps }, default: log.length === 0, log, roles: ROLES });
 

@@ -9330,6 +9330,9 @@ pub(crate) mod tests {
 
         // A fresh set of rounds: the first two go back to the Dev, the third to the user again.
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        // The log keeps its rounds across the resume: the submit after it fixes the last changes, it doesn't build anew.
+        let whats: Vec<String> = delivery(&st, slug).tickets[0].log.iter().map(|e| e.what.clone()).collect();
+        assert_eq!(whats, ["built", "changes", "fixed", "changes", "fixed", "changes", "fixed"]);
         let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Change 4." })).await.unwrap();
         assert!(out.ends_with("The Dev is fixing #41 (round 1 of 3)."), "{out}");
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();

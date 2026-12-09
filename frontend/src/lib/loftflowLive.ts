@@ -11,6 +11,7 @@ export type LiveTicket = {
   title: string;
   state: string;
   step: string | null;
+  /** Its rounds of changes, from its log. */
   rounds: number;
   log: TicketEvent[];
   /** The agents whose run is on it now. */
@@ -35,7 +36,8 @@ export function liveTickets(deliveries: LiveDelivery[], project: string): { movi
         title: t.title,
         state: t.state,
         step: t.step ?? null,
-        rounds: t.rounds ?? 0,
+        // Its changes rounds from its log, not the Delivery's count: a resume starts that over but keeps the log.
+        rounds: (t.log ?? []).filter((e) => e.what === "changes").length,
         log: t.log ?? [],
         runs: d.steps.filter((s) => s.ticket === t.number),
         ci: t.waiting_for_ci ? (t.ci_since ?? null) : null,
@@ -78,8 +80,12 @@ export function ticketTone(t: LiveTicket): "done" | "you" | "moving" | "waiting"
 /** Its last round went to the user, not back to the Dev: too many rounds. */
 export const sentToYou = (t: LiveTicket) => t.state === "needs_human" && t.log[t.log.length - 1]?.what === "changes";
 
-/** "Round 2", from its changes rounds. A ticket sent to the user stays on its last round: no next one started. */
-export const roundOf = (t: LiveTicket) => `Round ${sentToYou(t) ? t.rounds : t.rounds + 1}`;
+/** The round it's on, from its changes rounds: the thread's last. A ticket sent to the user stays on its last round:
+ *  no next one started. */
+export const roundNow = (t: LiveTicket) => (sentToYou(t) ? t.rounds : t.rounds + 1);
+
+/** "Round 2". */
+export const roundOf = (t: LiveTicket) => `Round ${roundNow(t)}`;
 
 /** A role an agent has on the team, by its agent's id: the graph's nodes are roles. */
 export type RoleOf = (agentId: string) => string | null;
@@ -90,7 +96,7 @@ export type ThreadLine =
   | { kind: "round"; n: number }
   | { kind: "event"; at: number; by: string; what: string; note?: string; took: number | null }
   | { kind: "loop"; at: number; toYou: boolean }
-  | { kind: "now"; by: string; since: string | null }
+  | { kind: "now"; by: string | null; since: string | null }
   | { kind: "ci"; since: string | null }
   | { kind: "wait"; word: string }
   | { kind: "done" };
@@ -118,7 +124,7 @@ export function thread(t: LiveTicket, roleOf: RoleOf): ThreadLine[] {
   });
   if (t.done) out.push({ kind: "done" });
   else if (t.ci) out.push({ kind: "ci", since: t.ci });
-  else if (t.runs.length) for (const r of t.runs) out.push({ kind: "now", by: roleOf(r.agent_id) ?? "dev", since: r.since });
+  else if (t.runs.length) for (const r of t.runs) out.push({ kind: "now", by: roleOf(r.agent_id), since: r.since });
   else if (!toYou) out.push({ kind: "wait", word: waitWord(t) });
   return out;
 }
@@ -130,14 +136,14 @@ export type NodeState = { tone: Tone; what: string; since?: string | null; took?
 
 /** What each role's node says about ticket `t` at log line `at` (its whole log and the runs on it now when null): each
  *  role's last line in that round, a changes verdict lit red, the runs now working, and each of the flow's `checks`
- *  roles that doesn't check this ticket skipped. A new round starts with the
- *  Dev's fix, so the checks of the round before clear then. */
+ *  roles that doesn't check this ticket skipped. A new round starts with the Dev's submit after a changes verdict
+ *  (logged "built" before a resume told it apart), so the checks of the round before clear then. */
 export function nodeStates(t: LiveTicket, roleOf: RoleOf, at: number | null = null, checks: string[] = []): Map<string, NodeState> {
   const m = new Map<string, NodeState>();
   const end = at ?? t.log.length - 1;
   let from: string | null = null;
   t.log.slice(0, end + 1).forEach((e) => {
-    if (e.what === "fixed") for (const k of [...m.keys()]) if (k !== "dev") m.delete(k);
+    if (e.by === "dev") for (const k of [...m.keys()]) if (k !== "dev") m.delete(k);
     const took = from && e.at ? Math.max(0, Date.parse(e.at) - Date.parse(from)) : null;
     m.set(e.by, { tone: e.what === "changes" ? "fail" : "ok", what: e.what, took });
     if (e.by === "dev" || e.what === "changes") from = e.at;

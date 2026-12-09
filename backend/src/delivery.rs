@@ -2600,7 +2600,9 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
             t.state = "review".into();
             (t.wait_for, t.wait_reason) = (String::new(), String::new());
             t.commits = commits.clone();
-            t.logged("dev", if t.rounds > 0 { "fixed" } else { "built" }, "");
+            // A resumed ticket starts its rounds over but keeps its log: a fix answers any changes asked before.
+            let fixes = t.log.iter().any(|e| e.what == "changes");
+            t.logged("dev", if fixes { "fixed" } else { "built" }, "");
             t.verdicts = reviewers.iter().map(|(r, _)| (r.to_string(), "pending".to_string())).collect();
             t.step = 0;
             t.checks = steps.iter().map(|s| s.iter().map(|(r, _)| r.clone()).collect()).collect();
@@ -5138,7 +5140,14 @@ fn reviewing_roles(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> Vec<St
     if !t.checks.is_empty() {
         return t.checks.concat();
     }
-    check_steps(state, d, t).into_iter().flatten().map(|(r, _)| r).collect()
+    // Only whether the team has an agent in the role: picking which one is for the submit.
+    crate::loftflow::checks(state, &d.project)
+        .into_iter()
+        .flatten()
+        .filter(|r| r.label.as_deref().is_none_or(|l| has_label(state, d, t, l)))
+        .filter(|r| !agents_in_role(state, d, &r.role).is_empty())
+        .map(|r| r.role)
+        .collect()
 }
 
 /// A Delivery's tickets as its card shows them: state, blockers, the agent at work on one in play (none while only

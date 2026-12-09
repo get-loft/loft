@@ -44,15 +44,16 @@ const STEPS: FlowStep[] = [
   { kind: "check", roles: [{ role: "qa" }, { role: "security" }, { role: "designer", label: "ui" }], on: true },
   { kind: "final_review", roles: [{ role: "code_reviewer" }], on: true },
 ];
-const agent = (id: string, name: string) => ({ id, name, avatar: { svg: "<svg/>" } });
+const agent = (id: string, name: string, ids = [id]) => ({ id, ids, name, avatar: { svg: "<svg/>" } });
 const ROLES: LoftFlowView["roles"] = [
   { role: "dev", label: "Dev", agent: agent("d", "Forge") },
-  { role: "qa", label: "QA", agent: agent("q", "Probe") },
+  // Two QA agents: Live finds a run's role by either.
+  { role: "qa", label: "QA", agent: agent("q", "Probe, Probe 2", ["q", "q2"]) },
   { role: "security", label: "Security", agent: agent("x", "Lock") },
   { role: "designer", label: "Designer", agent: agent("s", "Sketch") },
   { role: "code_reviewer", label: "Code reviewer", agent: agent("r", "Reader") },
 ];
-const roleOf = (id: string) => ROLES.find((r) => r.agent?.id === id)?.role ?? null;
+const roleOf = (id: string) => ROLES.find((r) => r.agent?.ids.includes(id))?.role ?? null;
 const run = (id: string, ticket: number, since: string) => ({ agent_id: id, agent_name: id, ticket, title: null, what: null, step: null, since });
 
 // #35 in its second round: QA asked for changes, the Dev fixed it, QA and Security check it again now. #41 is being
@@ -74,7 +75,8 @@ const DELIVERY = (over: Partial<LiveDelivery> = {}): LiveDelivery => ({
     { number: 38, title: "Export CSV", state: "closed", skipped: "", rounds: 0, log: [{ at: ago(80), by: "dev", what: "built" }, { at: ago(75), by: "qa", what: "pass" }, { at: ago(74), by: "ci", what: "pass" }] },
     { number: 44, title: "Later", state: "open", skipped: "" },
   ],
-  steps: [run("q", 35, ago(2)), run("x", 35, ago(1)), run("d", 41, ago(12))],
+  // QA's run is its second agent's.
+  steps: [run("q2", 35, ago(2)), run("x", 35, ago(1)), run("d", 41, ago(12))],
   ...over,
 });
 
@@ -88,7 +90,7 @@ test("the tickets in Delivery: moving now in order, finished last first, none no
   assert.deepEqual(t.moving.map((x) => x.number), [35, 41]);
   assert.deepEqual(t.finished.map((x) => x.number), [38]);
   assert.deepEqual([ticketWord(t.moving[0]), ticketWord(t.moving[1]), ticketWord(t.finished[0])], ["QA + Security", "Build", "Closed"]);
-  assert.deepEqual(ticket(35).runs.map((r) => r.agent_id), ["q", "x"]);
+  assert.deepEqual(ticket(35).runs.map((r) => r.agent_id), ["q2", "x"]);
 });
 
 test("a ticket's thread: its log in rounds, the loop back to the Dev after changes, then what runs on it now", () => {
@@ -139,6 +141,30 @@ test("a ticket nobody is on ends on what it waits for; one with too many rounds 
   assert.deepEqual([eventWords("ci", "pass"), eventWords("ci", "fail")], ["Passed", "Failed"], "the CI's tag names it");
 });
 
+test("a resumed ticket keeps its rounds from its log: the Dev's next submit starts a round and clears the old checks", () => {
+  // Resumed after 3 rounds of changes: the Delivery counts its rounds from 0 again, and before the fix it logged "built".
+  const log = [
+    { at: ago(60), by: "dev", what: "built" },
+    { at: ago(55), by: "qa", what: "changes" },
+    { at: ago(50), by: "dev", what: "fixed" },
+    { at: ago(45), by: "qa", what: "changes" },
+    { at: ago(40), by: "dev", what: "fixed" },
+    { at: ago(35), by: "qa", what: "changes" },
+    { at: ago(5), by: "dev", what: "built" },
+  ];
+  const [t] = liveTickets([DELIVERY({ tickets: [{ ...T35, rounds: 0, log }], steps: [] })], "loft").moving;
+  assert.equal(roundOf(t), "Round 4");
+  assert.deepEqual(thread(t, roleOf).filter((l) => l.kind === "round").map(said).at(-1), "Round 4", "the list and the thread agree");
+  assert.deepEqual(Object.fromEntries([...nodeStates(t, roleOf)].map(([r, s]) => [r, s.what])), { dev: "built" }, "QA's old changes cleared");
+});
+
+test("every agent of a role is that role on the graph; an agent in no role isn't called the Dev", () => {
+  const t = { ...ticket(35), runs: [run("q2", 35, ago(2)), run("stranger", 35, ago(1))] };
+  assert.deepEqual(thread(t, roleOf).filter((l) => l.kind === "now").map((l) => (l.kind === "now" ? l.by : "")), ["qa", null]);
+  assert.equal(nodeStates(t, roleOf).get("qa")?.tone, "run");
+  assert.deepEqual(Object.fromEntries(chipsByRole([t], roleOf)), { qa: [35] });
+});
+
 let vite: ViteDevServer;
 let api: any;
 let LoftFlowCard: (p: { project: string }) => ReactNode;
@@ -179,7 +205,7 @@ test("Live at xl: nodes say which tickets their agent is on, a ticket's nodes sa
   await click(button("Live"));
   assert.equal(button("Live").getAttribute("aria-pressed"), "true");
   assert.equal(text(node("Dev")).replace(/^Dev/, ""), "#41");
-  assert.equal(node("QA").getAttribute("aria-label"), "QA, Probe, on #35");
+  assert.equal(node("QA").getAttribute("aria-label"), "QA, Probe, Probe 2, on #35");
   assert.ok(node("Security").className.includes("border-accent"), "at work: the accent border");
   assert.match(text(div), /Moving now#35 Login redirectQA \+ Security· Round 2 · 1h#41 Dark mode toggleBuild· Round 1Finished#38 Export CSV✓Closed· 1 round · 1h/);
 

@@ -173,14 +173,14 @@ fn view(state: &AppState, project: &str) -> Value {
 }
 
 /// Every role a step can have, as the user sees it, with the team's agents in it (none: a step skips it): the
-/// first one's face and every one's name.
+/// first one's face, every one's name and every one's id (Live finds a run's role by its agent).
 fn roles(state: &AppState, project: &str) -> Vec<Value> {
     std::iter::once("dev")
         .chain(crate::project_settings::REVIEWER_ROLES.iter().map(|(k, _)| *k))
         .map(|r| {
             let all = state.db.agents_with_role(project, r).unwrap_or_default();
             let names = all.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
-            let agent = all.first().map(|a| json!({ "id": a.id, "name": names, "avatar": a.avatar }));
+            let agent = all.first().map(|a| json!({ "id": a.id, "ids": all.iter().map(|a| &a.id).collect::<Vec<_>>(), "name": names, "avatar": a.avatar }));
             json!({ "role": r, "label": crate::planning::role_label(r), "agent": agent })
         })
         .collect()
@@ -380,14 +380,17 @@ mod tests {
     #[tokio::test]
     async fn a_role_shows_every_agent_of_the_team_in_it() {
         let st = crate::tasks::tests::state();
+        let mut ids = vec![];
         for n in ["Loft Designer", "Loft Designer (2)"] {
             let mut a = crate::tasks::tests::agent(&st, n);
             (a.project, a.role) = ("two".into(), "designer".into());
             st.db.save_agent(&a).unwrap();
+            ids.push(a.id);
         }
         let v = get(&st, "two").await;
         let designer = v["roles"].as_array().unwrap().iter().find(|r| r["role"] == "designer").unwrap();
         assert_eq!(designer["agent"]["name"], "Loft Designer, Loft Designer (2)");
+        assert_eq!(designer["agent"]["ids"], json!(ids), "Live finds a run's role by any of them");
         let rows = crate::project_settings::reviewer_rows(&st, "two");
         assert_eq!(rows.iter().find(|r| r["role"] == "designer").unwrap()["agent"]["name"], "Loft Designer, Loft Designer (2)");
     }

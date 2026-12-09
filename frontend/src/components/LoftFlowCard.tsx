@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../lib/api";
 import { errorText, useAction } from "../lib/useAction";
 import { cx } from "../lib/format";
 import { fmtDateTime, relTime } from "../lib/time";
 import { useWidth } from "../hooks/useWidth";
+import { useMedia } from "../hooks/useMedia";
 import {
   addCheckStep, addFinalReview, addRole, asksFirst, changeLine, describeChange, designerJobs, graphRows, labelWords, missingRoles, moveStep, plainWords,
   proposalRows, removeRole, removeStep, same, setDesign, setLabel, templateOf,
@@ -66,16 +67,6 @@ const listed = (names: string[]) => (names.length < 2 ? names.join("") : `${name
 // on the list of tickets.
 const XL = "(min-width: 80rem)";
 const MD = "(min-width: 48rem)";
-function useMedia(q: string) {
-  return useSyncExternalStore(
-    (cb) => {
-      const m = window.matchMedia(q);
-      m.addEventListener("change", cb);
-      return () => m.removeEventListener("change", cb);
-    },
-    () => window.matchMedia(q).matches,
-  );
-}
 
 /** The index in `steps` of the step a pick is about, or -1 (the Code Review's ghost, a step gone). */
 function stepOf(steps: FlowStep[], p: Picked): number {

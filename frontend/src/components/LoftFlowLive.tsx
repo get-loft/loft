@@ -4,7 +4,7 @@ import { cx } from "../lib/format";
 import { fmtDuration, relTimeShort } from "../lib/time";
 import { useAgents } from "../hooks/lists";
 import { useLiveWork } from "../hooks/useLiveWork";
-import { eventWords, liveTickets, roundOf, thread, ticketTone, ticketWord, type LiveTicket, type ThreadLine } from "../lib/loftflowLive";
+import { eventWords, liveTickets, roundNow, roundOf, thread, ticketTone, ticketWord, type LiveTicket, type ThreadLine } from "../lib/loftflowLive";
 import { CHECK_ROLES, type FlowRole } from "../lib/loftflow";
 import { RunTimer } from "./RunTimer";
 import { Sticker } from "./Sticker";
@@ -15,8 +15,8 @@ export function useFlowLive(project: string) {
   return { tickets: work ? liveTickets(work.deliveries, project) : null, err, load };
 }
 
-/** The role an agent has on the team, by its id: the graph's nodes are roles. */
-export const roleOfAgent = (role: (r: string) => FlowRole) => (id: string) => ["dev", ...CHECK_ROLES].find((r) => role(r).agent?.id === id) ?? null;
+/** The role an agent has on the team, by its id (any of the role's agents): the graph's nodes are roles. */
+export const roleOfAgent = (role: (r: string) => FlowRole) => (id: string) => ["dev", ...CHECK_ROLES].find((r) => role(r).agent?.ids.includes(id)) ?? null;
 
 /** How long a line took, "6m" or "40s": minutes drop their seconds. */
 export const tookText = (ms: number | null | undefined) => (ms === null || ms === undefined ? "" : fmtDuration(ms).replace(/m \d+s$/, "m"));
@@ -143,7 +143,7 @@ function Thread({ t, at, onAt, role }: { t: LiveTicket; at: number | null; onAt:
   const line = (l: ThreadLine, i: number) => {
     switch (l.kind) {
       case "round":
-        return <li key={i} className="eyebrow mx-2 mb-[3px] mt-2.5">Round {l.n}{!t.done && l.n === t.rounds + 1 ? " · now" : ""}</li>;
+        return <li key={i} className="eyebrow mx-2 mb-[3px] mt-2.5">Round {l.n}{!t.done && l.n === roundNow(t) ? " · now" : ""}</li>;
       case "loop":
         return (
           <li key={i} className={cx("flex items-center gap-2 px-2 py-[5px] text-[12.5px]", l.toYou ? "text-warn" : "text-bad", at !== null && l.at > at && "opacity-40")}>
@@ -174,7 +174,7 @@ function Thread({ t, at, onAt, role }: { t: LiveTicket; at: number | null; onAt:
           <li key={i}>
             <button type="button" aria-current={at === null || undefined} onClick={() => onAt(null)} className={cx(LINE, at === null ? "bg-white/[0.07]" : "hover:bg-white/[0.025]")}>
               {ICON.run}
-              {l.kind === "now" ? <>{who(l.by)}{name(l.by)}</> : who("ci")}
+              {l.kind === "now" ? l.by && <>{who(l.by)}{name(l.by)}</> : who("ci")}
               <span className="min-w-0 text-fg-2">{l.kind === "now" ? "Working" : "Waiting"}</span>
               <span aria-hidden className="ml-auto shrink-0 font-mono text-[11.5px] text-fg-3">{l.since && <RunTimer startedAt={l.since} />}</span>
             </button>
