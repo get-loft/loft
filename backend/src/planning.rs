@@ -6354,6 +6354,68 @@ pub(crate) mod tests {
         assert_eq!(st.db.get_delivery(b, 40).unwrap().unwrap().state, "final_review");
     }
 
+    /// #1095: the same #41 waiting for one QA in two projects is refused, and pausing one Delivery sends the call to
+    /// the other.
+    #[tokio::test]
+    async fn pausing_one_of_two_same_number_deliveries_sends_the_call_to_the_other() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (dev_a, _) = building(&st, &fake, "twin-a", &[]).await;
+        let (dev_b, _) = building(&st, &fake, "twin-b", &[]).await;
+        planner_on(&st, "home", Some("git@github.com:octo/home.git"));
+        let qa = moved(&st, &busy(&st, "Twin QA", "home", "qa"), "home", &["twin-a", "twin-b"]);
+        tool(&st, &dev_a, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &dev_b, "submit_ticket", submit_41()).await.unwrap();
+        let err = tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap_err();
+        assert!(err.starts_with("#41 names more than one Delivery in your projects"), "{err}");
+
+        crate::delivery::pause(&st, "octo/twin-b", 40).await.unwrap();
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        let state_of = |slug: &str| st.db.get_delivery(slug, 40).unwrap().unwrap().ticket(41).unwrap().state.clone();
+        assert_eq!((state_of("octo/twin-a"), state_of("octo/twin-b")), ("closed".to_string(), "review".to_string()));
+    }
+
+    /// #1095 (Security on #1083): a Code reviewer the user nudges onto ticket #41 after its recorded one left is on
+    /// that ticket, so another project's spec PR #41 in its final review doesn't take its verdict: the call is
+    /// refused, and once the user pauses that Delivery it reviews the ticket.
+    #[tokio::test]
+    async fn a_code_reviewer_taking_over_a_ticket_isnt_sent_to_another_projects_final_review() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (a, b) = ("octo/shadow-a", "octo/shadow-b");
+        // B: every ticket closed, waiting for its final Code Review. Its spec PR is #41 on its own repo.
+        let (dev_b, team_b) = building_both(&st, &fake, "shadow-b", &["code_reviewer"]).await;
+        tool(&st, &dev_b, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &dev_b, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        crate::delivery::update(&st, b, 40, |d| {
+            d.pr = Some(41);
+            for (i, t) in d.tickets.iter_mut().enumerate() {
+                t.number = 61 + i as i64;
+            }
+        });
+        // A: its Code reviewer reviews each ticket; #41 goes to A's own one, which then leaves the project.
+        let (dev_a, team_a) = building(&st, &fake, "shadow-a", &["code_reviewer"]).await;
+        crate::project_settings::set(&st, "shadow-a", "ticket_reviewers", &json!(["code_reviewer"]), None).unwrap();
+        tool(&st, &dev_a, "submit_ticket", submit_41()).await.unwrap();
+        assert_eq!(st.db.get_delivery(a, 40).unwrap().unwrap().ticket(41).unwrap().reviewers.get("code_reviewer"), Some(&team_a[0].id));
+        planner_on(&st, "home", Some("git@github.com:octo/home.git"));
+        moved(&st, &team_a[0], "home", &[]);
+        // The user nudges B's Code reviewer, which now works in both projects, onto A's #41.
+        let cr = moved(&st, &team_b[0], "shadow-b", &["shadow-a"]);
+        let comments = posts(&fake, b, "issues/41/comments").len();
+
+        let err = tool(&st, &cr, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Ticket 41 of shadow-a is fine." })).await.unwrap_err();
+        assert_eq!(err, "#41 names more than one Delivery in your projects: the final review of spec #40 in project shadow-b, and ticket #41 of spec #40 in project shadow-a. Loft can't tell which one you mean, so nothing was done: tell the user, who must pick one.");
+        assert_eq!(st.db.get_delivery(b, 40).unwrap().unwrap().state, "final_review");
+        assert_eq!(posts(&fake, b, "issues/41/comments").len(), comments);
+
+        crate::delivery::pause(&st, b, 40).await.unwrap();
+        tool(&st, &cr, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Ticket 41 of shadow-a is fine." })).await.unwrap();
+        let t = st.db.get_delivery(a, 40).unwrap().unwrap().ticket(41).unwrap().clone();
+        assert_eq!((t.verdicts.get("code_reviewer").map(String::as_str), t.reviewers.get("code_reviewer")), (Some("pass"), Some(&cr.id)));
+        assert_eq!(posts(&fake, b, "issues/41/comments").len(), comments);
+    }
+
     #[tokio::test]
     async fn blocking_findings_go_to_the_dev_and_a_pass_marks_the_pr_ready_and_tells_the_user() {
         let st = state();

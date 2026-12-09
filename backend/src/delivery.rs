@@ -2366,22 +2366,36 @@ fn named_in(state: &AppState, repos: &[String], num: &TicketNumber) -> Result<Ve
 }
 
 /// Whether ticket #n of `d` (or, `fin`, its final review) waits on a call now: an open ticket of a Delivery not
-/// settled yet, or a final review or its fixes.
+/// settled yet, or a final review or its fixes. A paused Delivery takes no call, so pausing one is how the user
+/// picks the other of the same number (#1095).
 fn waiting(d: &Delivery, n: i64, fin: bool) -> bool {
+    if d.state == "paused" {
+        return false;
+    }
     if fin {
         return ["final_review", "final_fixes"].contains(&d.step_state());
     }
     !["ready", "settled", "merged"].contains(&d.step_state()) && d.ticket(n).is_some_and(|t| t.state != "closed")
 }
 
-/// Whether `me` is on ticket #n of `d`: its builder or one of its recorded reviewers. On a final (`fin`): one of the
-/// project's Code reviewers in the final review, or the Dev in its fixes.
+/// Whether `me` is on ticket #n of `d`: its builder or one of its recorded reviewers, or a teammate of the role that
+/// can take over a review whose recorded reviewer left (as `review_ticket` lets it, #1095). On a final (`fin`): one
+/// of the project's Code reviewers in the final review, or the Dev in its fixes.
 fn is_on(state: &AppState, d: &Delivery, n: i64, fin: bool, me: &crate::db::Agent) -> bool {
     match (fin, d.step_state()) {
         (true, "final_review") => agents_in_role(state, d, "code_reviewer").iter().any(|a| a.id == me.id),
         (true, "final_fixes") => d.dev == me.id,
         (true, _) => false,
-        (false, _) => d.ticket(n).is_some_and(|t| builder_id(d, t) == me.id || t.reviewers.values().any(|r| *r == me.id)),
+        (false, _) => d.ticket(n).is_some_and(|t| {
+            let takes_over = || {
+                let team = agents_in_role(state, d, &me.role);
+                t.state == "review"
+                    && t.verdicts.get(&me.role).is_some_and(|v| v == "pending")
+                    && team.iter().any(|a| a.id == me.id)
+                    && !t.reviewers.get(&me.role).is_some_and(|r| team.iter().any(|a| &a.id == r))
+            };
+            builder_id(d, t) == me.id || t.reviewers.values().any(|r| *r == me.id) || takes_over()
+        }),
     }
 }
 
