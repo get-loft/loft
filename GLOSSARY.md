@@ -125,7 +125,7 @@ Ending a memory, by the agent (`forget`) or the user (in its Memory tab), when i
 _Avoid_: Delete, remove
 
 **Consolidation**:
-Loft keeping an agent's memories tidy without the user: before a session is summarised, a quiet turn asks the agent to save what's worth keeping, and in its off hours, about once a day when its memory changed, a dream merges near-duplicates, supersedes contradicted facts and makes relative dates absolute, and Loft ends memories that only record a pull request's status once it merged or closed. Its only trace is each memory's history.
+Loft keeping an agent's memories tidy without the user: before a session is summarised, a quiet turn asks the agent to save what's worth keeping, and in its off hours, about once a day when its memory changed, a dream merges near-duplicates, supersedes contradicted facts and makes relative dates absolute, and, once every pull request a memory names has merged or closed, ends it if it records only their status, or rewrites it without the status (Loft picks the memories, the dream's model makes the call). Its only trace is each memory's history.
 _Avoid_: Cleanup, compaction (that is the session's), pruning
 
 **Agent export**:
