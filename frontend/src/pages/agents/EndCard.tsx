@@ -55,8 +55,8 @@ function StateLine({ live }: { live: DeliverySummary }) {
   const click = useIssueClick(live.issue_id ?? "");
   const line = deliveryStateLine(live, now);
   if (!line) return null;
-  // Beside the button, wrapping its own words; on its own row only when less than 15rem is left.
-  const cls = "flex min-w-0 flex-1 basis-60 items-start gap-1.5 text-[12.5px] text-fg-2";
+  // Right after the button (Clear context follows it, not pushed to the edge), on its own row when it doesn't fit.
+  const cls = "flex min-w-0 max-w-[30rem] items-start gap-1.5 text-[12.5px] text-fg-2";
   const inner = (
     <>
       <span className={cx("mt-[6px] size-1.5 shrink-0 rounded-full", DOT[stateDot(live, line.tone)])} />
@@ -108,6 +108,8 @@ function SpecBlock({ agentId, messageId, entry, item, live, busy, on, run, start
       // The button breathes until the state line has what it started.
       await reloadDeliverySummaries();
     }, key);
+  // Only this spec's own Start breathes; Start all breathes on every spec it starts.
+  const startPending = starting.busy && on === key;
   const startedOn = started ?? (typeof outcome === "object" ? outcome : null) ?? delivery?.started ?? null;
   // A summary read before this card saw it start is stale: the card's word stands until the next read.
   const action = delivery ? cardAction(live && !live.started && startedOn ? undefined : live, !!startedOn) : null;
@@ -149,7 +151,7 @@ function SpecBlock({ agentId, messageId, entry, item, live, busy, on, run, start
             <span className="break-all font-mono text-[11.5px] text-fg">{askGit}</span> has no git yet. Set it up? Loft runs <span className="font-mono">git init</span>, adds a <span className="font-mono">.gitignore</span> for junk and secret files like <span className="font-mono">.env</span> and keys, and commits the folder as it is. Then the Delivery starts.
           </div>
           <div className="flex flex-wrap gap-2">
-            <ActionButton className="text-[12px]" icon={<GitBranch className="size-3.5" />} pending={starting.busy} pendingLabel="Setting up git…" disabled={busy} onClick={() => start(true)}>
+            <ActionButton className="text-[12px]" icon={<GitBranch className="size-3.5" />} pending={startPending} pendingLabel="Setting up git…" disabled={busy} onClick={() => start(true)}>
               Set up git and start
             </ActionButton>
             <button className="btn text-[12px]" disabled={busy} onClick={() => { setAskGit(null); setDeclined(true); }}>
@@ -162,13 +164,13 @@ function SpecBlock({ agentId, messageId, entry, item, live, busy, on, run, start
       {item.workflows && <WorkflowWarnings check={item.workflows} className="mt-3" />}
       {note}
       {delivery && action === "start" && designWait && <DesignWait wait={designWait} spec={item.repo ? delivery.spec : null} started={false} showButton={!uiGrill} className="mt-3" />}
-      {warn && action === "start" && waits.length > 0 && <StartWarning waits={waits} onStart={() => start(false)} startPending={starting.busy} onCancel={() => setWarn(false)} onStarted={reloadDeliverySummaries} />}
+      {warn && action === "start" && waits.length > 0 && <StartWarning waits={waits} onStart={() => start(false)} startPending={startPending} onCancel={() => setWarn(false)} onStarted={reloadDeliverySummaries} />}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         {delivery && action === "start" && !askGit && (
           <ActionButton
             className="text-[12.5px]"
             icon={<Play className="size-3.5" />}
-            pending={starting.busy && (on === key || on === null)}
+            pending={startPending || (starting.busy && on === null)}
             pendingLabel={startDeliveryLabel(true)}
             disabled={busy || !!hold}
             title={hold?.title ?? startDeliveryTitle(delivery, item.tickets[0]?.title)}
@@ -342,7 +344,7 @@ export function EndCard({ agentId, messageId, card, onClear }: { agentId: string
             <ActionButton
               className="text-[12.5px]"
               icon={<Play className="size-3.5" />}
-              pending={starting.busy}
+              pending={starting.busy && on === null}
               pendingLabel={startDeliveryLabel(true)}
               disabled={busy}
               title={todo.length === 1 ? "Starts the spec that isn't started yet, on its own Lead." : `Starts the ${todo.length} specs that aren't started yet, each on its own Lead.`}
