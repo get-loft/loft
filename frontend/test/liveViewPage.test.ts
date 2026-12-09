@@ -102,15 +102,17 @@ test("one team: the Lead as the hub and a card in each state, in order, Idle dim
     assert.match(cards[1].textContent!, /Error.*Last run failed/);
     assert.doesNotMatch(cards[1].textContent!, /\d+m/, "when the run failed isn't known");
     assert.match(cards[2].textContent!, /Working.*3m.*#977 Quiet fold · Build/, "its Delivery step, since that step");
-    assert.match(cards[3].textContent!, /Waiting.*8m.*#979 Export agent · QA \+ Security \+ Designer \+ Code Review · waiting for CI/);
+    assert.match(cards[3].textContent!, /Waiting.*8m.*#979 Export agent · QA \+ Security \+ Designer \+ Code Review\u00a0· waiting for CI/);
     // A long step never pushes the ticket out (#1047): on a phone the step goes on its own line and wraps, without the
     // dot; from sm up the title is cut first but keeps its number (the step leaves it 6ch), then the step, whole in its
     // tooltip.
     const [title, stepSpan] = [...cards[3].querySelectorAll("div > span")].slice(-2);
     assert.match(title.parentElement!.className, /(^| )max-sm:flex-col( |$)/);
     assert.deepEqual([title.textContent, title.className], ["#979 Export agent", "truncate sm:min-w-[6ch]"]);
-    assert.deepEqual([stepSpan.textContent, stepSpan.className, stepSpan.getAttribute("title")], [" · QA + Security + Designer + Code Review · waiting for CI", "sm:max-w-[calc(100%-6ch)] sm:shrink-0 sm:truncate", "QA + Security + Designer + Code Review · waiting for CI"]);
+    assert.deepEqual([stepSpan.textContent, stepSpan.className, stepSpan.getAttribute("title")], [" · QA + Security + Designer + Code Review\u00a0· waiting for CI", "sm:max-w-[calc(100%-6ch)] sm:shrink-0 sm:truncate", "QA + Security + Designer + Code Review · waiting for CI"]);
     assert.equal(stepSpan.querySelector("span")!.className, "whitespace-pre max-sm:hidden", "the dot only on one line");
+    // and a wrapping step keeps its dots on the word before them, so no phone line starts with "·" (#1047 QA)
+    assert.doesNotMatch(stepSpan.textContent!.slice(3), / ·/);
     assert.match(cards[4].textContent!, /Waiting/);
     assert.doesNotMatch(cards[5].textContent!, /\d+m/, "an Idle card has no since: when its run ended isn't known");
     assert.ok(cards[5].className.includes("opacity-50") && !cards[0].className.includes("opacity-50"), "only Idle is dimmed");
