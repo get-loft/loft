@@ -85,11 +85,17 @@ struct TaskDetailView: View {
                 if let g = t.github {
                     // Only a trusted web link: a malformed stored value can't open another app's scheme or page.
                     if let url = PushDestination.link(g.url, loftHost: store.api?.baseURL.host()) {
+                        // The repo reference, then the action: no host named (#1159).
                         Link(destination: url) {
-                            LabeledContent("On GitHub") { IssueOriginMark(link: g) }
+                            LabeledContent {
+                                HStack(spacing: 3) { Text(OpenLabel.issue); Image(systemName: "arrow.up.right").imageScale(.small) }
+                                    .fontWeight(.semibold).foregroundStyle(Theme.accent)
+                            } label: {
+                                Text("\(g.repo)#\(g.number)").foregroundStyle(Color.primary)
+                            }
                         }
                         .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("\(OpenLabel.issue) \(g.shortName)")
+                        .accessibilityLabel("\(OpenLabel.issue) \(g.repo)#\(g.number)")
                         .accessibilityAddTraits(.isLink)
                         .accessibilityIdentifier("issueGitHubLink")
                     }

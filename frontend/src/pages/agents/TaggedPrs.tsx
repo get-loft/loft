@@ -93,9 +93,10 @@ function Row({ row: { pr, after }, position, label }: { row: MergeRow; position:
           <span className="shrink-0"><StateBadge pr={pr} /></span>
         </button>
         {/* #1159: `#number title` is the link to the pull request. */}
-        <a href={pr.url} target="_blank" rel="noopener noreferrer" className="group flex min-w-0 items-center gap-2 hover:underline">
-          <span className={cx("shrink-0 font-mono text-[11px]", live ? "text-fg-3" : "text-fg-2")}>{label}</span>{" "}
-          <span className={cx("min-w-0 truncate text-[13px]", !live && "text-fg-2")}>{pr.title || `Pull request #${pr.number}`}</span>
+        <a href={pr.url} target="_blank" rel="noopener noreferrer" className="flex min-w-0 items-center gap-2 hover:underline">
+          <span className={cx("shrink-0 font-mono text-[11px]", live ? "text-fg-3" : "text-fg-2")}>{label}</span>
+          {/* The space keeps the link's name "#12 Title" for a screen reader; the gap only spaces it visually. */}
+          {pr.title && <>{" "}<span className={cx("min-w-0 truncate text-[13px]", !live && "text-fg-2")}>{pr.title}</span></>}
         </a>
       </div>
       {live && (

@@ -187,7 +187,7 @@ export function PullRequestCard({ pr, after }: { pr: PullRequest; after?: number
           className="group mt-2 flex items-start gap-1.5 text-[15.5px] font-medium leading-snug tracking-tight text-fg hover:text-accent"
         >
           {/* #1159: `#number title` is the link to the pull request. */}
-          <span><span className="font-mono text-fg-3 group-hover:text-accent">#{pr.number}</span> {pr.title || `Pull request #${pr.number}`}</span>
+          <span><span className="font-mono text-fg-3 group-hover:text-accent">#{pr.number}</span>{pr.title && ` ${pr.title}`}</span>
           <ExternalLink className="mt-1 size-3.5 shrink-0 opacity-40 transition group-hover:opacity-100" />
         </a>
         <MetaLine pr={pr} className="mt-2" />

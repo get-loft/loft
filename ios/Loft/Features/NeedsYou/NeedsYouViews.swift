@@ -277,7 +277,11 @@ struct NeedsYouRow: View {
                     if let t = a.target {
                         if let s = t.url {
                             if let u = PushDestination.needsYouLink(s, loftHost: store.api?.baseURL.host(), tailnetHost: store.info?.host) {
-                                Link(a.label, destination: u).buttonStyle(.bordered).controlSize(.small)
+                                Link(destination: u) {
+                                    // ↗: it leaves the app for a web page.
+                                    HStack(spacing: 3) { Text(a.label); Image(systemName: "arrow.up.right").imageScale(.small).accessibilityHidden(true) }
+                                }
+                                .buttonStyle(.bordered).controlSize(.small)
                             }
                         } else if t.screen == "task", let id = t.taskId {
                             NavigationLink(a.label, value: TaskRoute(id: id)).buttonStyle(.bordered).controlSize(.small)

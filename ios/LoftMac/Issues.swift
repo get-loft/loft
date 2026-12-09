@@ -250,7 +250,11 @@ struct IssuePage: View {
                         .foregroundStyle(.secondary)
                     }
                     if let g = t.github, let url = PushDestination.link(g.url, loftHost: store.api?.baseURL.host()) {
-                        Link(OpenLabel.issue, destination: url).foregroundStyle(Theme.accent).accessibilityIdentifier("issueGitHubLink")
+                        Link(destination: url) {
+                            // ↗: it leaves Loft for the issue's host.
+                            HStack(spacing: 3) { Text(OpenLabel.issue); Image(systemName: "arrow.up.right").imageScale(.small).accessibilityHidden(true) }
+                        }
+                        .foregroundStyle(Theme.accent).accessibilityIdentifier("issueGitHubLink")
                     }
                     if !t.description.isEmpty {
                         Text(t.description).textSelection(.enabled).font(.callout)

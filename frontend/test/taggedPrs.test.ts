@@ -192,3 +192,14 @@ test("a verdict that holds the PR comes first, then GitHub's own warning", () =>
   assert.doesNotMatch(clean.host.textContent!, / · Branch| · Some| · Blocked/, "clean: the verdict alone");
   clean.done();
 });
+
+test("an empty title leaves just #number as the link, on the single card and in the merge-order rows", () => {
+  const one = render([pr(12, { title: "" })]);
+  const a = one.host.querySelector('a[href$="/pull/12"]')!;
+  assert.equal(a.textContent!.trim(), "#12");
+  one.done();
+  const rows = render([pr(12, { title: "" }), pr(13)]);
+  assert.doesNotMatch(rows.host.textContent!, /Pull request #12/);
+  assert.equal(rows.host.querySelector('a[href$="/pull/12"]')!.textContent!.trim(), "#12");
+  rows.done();
+});
