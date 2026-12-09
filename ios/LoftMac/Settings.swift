@@ -268,7 +268,7 @@ struct UpdatesSettings: View {
                 do {
                     let s = try await store.update()
                     // Any change ends "Restarting…" or "Updating…": a failed restart or build changes the status.
-                    if s != status { sent = nil }
+                    if (s.phase, s.why, s.error) != (status?.phase, status?.why, status?.error) { sent = nil }
                     (status, stale) = (s, false)
                 } catch {
                     stale = true

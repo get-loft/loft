@@ -77,9 +77,9 @@ public struct LoftUpdate: Decodable, Hashable {
         (busy && !(why?.hasPrefix("restart failed") ?? false)) || runningAgents > 0
     }
 
-    /// For "restart": why Restart is off, or why it didn't happen, as a caption under the row.
+    /// For "restart": why Restart is off, or why it didn't happen, as a caption under the row; nil when `held` says it.
     public var restartNote: String? {
-        guard phase == "restart" else { return nil }
+        guard phase == "restart", held == nil else { return nil }
         if runningAgents > 0 { return "Restart is off while \(runningAgents == 1 ? "1 agent runs" : "\(runningAgents) agents run")." }
         return why
     }

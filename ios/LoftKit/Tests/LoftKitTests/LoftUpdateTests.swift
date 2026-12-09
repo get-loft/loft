@@ -75,6 +75,8 @@ final class LoftUpdateTests: XCTestCase {
         XCTAssertEqual(s.restartNote, "Restart is off while 2 agents run.")
         (s.runningAgents, s.why) = (0, "restart failed: no binary")
         XCTAssertEqual(s.restartNote, "restart failed: no binary")
+        (s.runningAgents, s.beforeRestart) = (2, .init(what: "runs"))
+        XCTAssertNil(s.restartNote, "held says it alone")
         XCTAssertNil(FixtureAPI.update("blocked").restartNote)
     }
 
