@@ -339,8 +339,9 @@ async fn lead_to_tell(state: &AppState, pr: &mut PullRequest, opener: &crate::db
     if pr.labels.iter().any(|l| VERDICTS.iter().any(|(_, _, bad)| bad == l)) || !kind_known(state, pr).await {
         return None;
     }
+    let needs = needs(state, pr).await;
     let have = |kind: &str| VERDICTS.iter().any(|(k, good, _)| *k == kind && pr.labels.iter().any(|l| l == good));
-    if !required(state, pr).iter().all(|k| have(k)) || opener.team().is_empty() {
+    if (needs.is_empty() && pr.kind != "docs") || !needs.iter().all(|k| have(k)) || opener.team().is_empty() {
         return None;
     }
     let lead = state.db.list_agents().ok()?.into_iter().find(|a| a.role == "lead" && a.team() == opener.team())?;
@@ -371,22 +372,34 @@ fn kind_of(files: &[String]) -> &'static str {
     }
 }
 
-/// The verdict kinds a PR needs passed, by its kind: backend tests and security; UI and iOS add QA (and the iOS
-/// tests are its `tests` verdict), and design when its opener's team has a Designer; docs only needs none.
-fn required(state: &AppState, pr: &PullRequest) -> Vec<&'static str> {
-    match pr.kind.as_str() {
-        "docs" => vec![],
-        "backend" => vec!["tests", "security"],
-        _ if has_designer(state, pr) => vec!["tests", "qa", "security", "design"],
-        _ => vec!["tests", "qa", "security"],
-    }
-}
-
-/// Whether the team of the agent that opened the PR has a Designer.
-fn has_designer(state: &AppState, pr: &PullRequest) -> bool {
+/// The verdict kinds a PR needs passed on its head (and keeps them in `pr.needs` for its card): the roles of its
+/// project's LoftFlow check steps whose label it has (`ui`: it changes the web, iPhone or Mac app; another label: the
+/// PR carries it) and that its opener's team has an agent for. QA gives `tests` (and `qa` on a UI PR), the Code
+/// reviewer `tests`, Security `security` and the Designer `design`. A docs-only PR needs none.
+async fn needs(state: &AppState, pr: &mut PullRequest) -> Vec<&'static str> {
+    let ui = matches!(pr.kind.as_str(), "ui" | "ios");
     let all = state.db.list_agents().unwrap_or_default();
-    let Some(team) = all.iter().find(|a| a.id == pr.agent_id).map(|a| a.team().to_string()).filter(|t| !t.is_empty()) else { return false };
-    all.iter().any(|a| a.role == "designer" && a.team() == team)
+    let team = all.iter().find(|a| a.id == pr.agent_id).map(|a| a.team().to_string()).unwrap_or_default();
+    let mut roles: Vec<String> = vec![];
+    if pr.kind != "docs" && !team.is_empty() {
+        let opener_project = all.iter().find(|a| a.id == pr.agent_id).map(|a| a.project.clone()).unwrap_or_default();
+        let project = project_of(state, &pr.slug).await.unwrap_or(opener_project);
+        let labelled = |l: &str| if l == "ui" { ui } else { pr.labels.iter().any(|x| x == l) };
+        let staffed = |r: &str| all.iter().any(|a| a.role == r && a.team() == team);
+        roles = crate::loftflow::checks(state, &project).into_iter().flatten().filter(|r| r.label.as_deref().is_none_or(labelled) && staffed(&r.role)).map(|r| r.role).collect();
+    }
+    let gives = |kind: &str| {
+        roles.iter().any(|r| match r.as_str() {
+            "qa" => kind == "tests" || (kind == "qa" && ui),
+            "code_reviewer" => kind == "tests",
+            "security" => kind == "security",
+            "designer" => kind == "design",
+            _ => false,
+        })
+    };
+    let kinds: Vec<&'static str> = VERDICTS.iter().map(|(k, _, _)| *k).filter(|k| gives(k)).collect();
+    pr.needs = kinds.iter().map(|k| k.to_string()).collect();
+    kinds
 }
 
 /// Marks an open draft ready for review once the verdicts its kind of change needs are on its current head,
@@ -402,9 +415,10 @@ async fn mark_ready_if_due(state: &AppState, pr: &mut PullRequest) {
     if !kind_known(state, pr).await {
         return;
     }
+    // A PR no checker of its team reviews is left as its opener made it; a docs-only one needs none.
+    let needs = needs(state, pr).await;
     let have = |kind: &str| VERDICTS.iter().any(|(k, good, _)| *k == kind && pr.labels.iter().any(|l| l == good));
-    let required = required(state, pr);
-    if !required.iter().all(|k| have(k)) || (!required.is_empty() && pr.passes_sha != pr.head_sha) {
+    if (needs.is_empty() && pr.kind != "docs") || !needs.iter().all(|k| have(k)) || (!needs.is_empty() && pr.passes_sha != pr.head_sha) {
         return;
     }
     let query = format!("mutation {{ markPullRequestReadyForReview(input: {{ pullRequestId: {} }}) {{ pullRequest {{ isDraft }} }} }}", json!(pr.node_id));
@@ -435,10 +449,11 @@ pub(crate) fn workflows_key(files: &[Value]) -> Option<String> {
     Some(Sha256::digest(changed.join("\n").as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect())
 }
 
-/// Reads an open PR's files once per head, so a ready PR is flagged for changing workflows too, not only a draft.
+/// Reads an open PR's files once per head, so a ready PR is flagged for changing workflows too, not only a draft,
+/// and the verdicts it needs are on its card.
 async fn files_read_if_open(state: &AppState, pr: &mut PullRequest) {
-    if pr.state == "open" && !pr.gone && !pr.head_sha.is_empty() {
-        kind_known(state, pr).await;
+    if pr.state == "open" && !pr.gone && !pr.head_sha.is_empty() && kind_known(state, pr).await {
+        needs(state, pr).await;
     }
 }
 
@@ -903,6 +918,9 @@ mod tests {
         (qa.project, qa.group) = (project.into(), project.into());
         qa.role = "qa".into();
         st.db.save_agent(&qa).unwrap();
+        let mut sec = crate::tasks::tests::agent(st, &format!("Security {project}"));
+        (sec.project, sec.group, sec.role) = (project.into(), project.into(), "security".into());
+        st.db.save_agent(&sec).unwrap();
         (dev, qa)
     }
 
@@ -1135,6 +1153,53 @@ mod tests {
         let alone = draft_pr(&st, &fake, "dsn-none", 6, &all, &["frontend/src/a.tsx"]).await;
         assert!(!alone.draft, "a team without a Designer works as before");
         assert_eq!(ready_calls(&fake), 4);
+    }
+
+    /// Saves `project`'s LoftFlow with these check steps (each a list of `(role, label)`).
+    async fn flow_with(st: &AppState, project: &str, checks: &[&[(&str, Option<&str>)]]) {
+        let mut steps = vec![json!({ "kind": "build", "roles": [{ "role": "dev" }] })];
+        for roles in checks {
+            steps.push(json!({ "kind": "check", "roles": roles.iter().map(|(r, l)| json!({ "role": r, "label": l })).collect::<Vec<_>>() }));
+        }
+        steps.push(json!({ "kind": "final_review", "roles": [{ "role": "code_reviewer" }] }));
+        let _ = crate::loftflow::put_route(axum::extract::State(st.clone()), axum::Json(json!({ "project": project, "steps": steps }))).await.ok().unwrap();
+    }
+
+    /// #1153: the verdicts a PR needs are its project's LoftFlow check roles, with their labels, that its team has an
+    /// agent for; they're on the PR for its card. A role taken out of the flow isn't needed any more.
+    #[tokio::test]
+    async fn the_verdicts_a_pr_needs_follow_its_projects_loftflow() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let cr = |p: &str| {
+            let mut a = crate::tasks::tests::agent(&st, &format!("Reviewer {p}"));
+            (a.project, a.group, a.role) = (p.into(), p.into(), "code_reviewer".into());
+            st.db.save_agent(&a).unwrap();
+        };
+        // The Code reviewer and the Designer (on ui) check; QA and Security aren't in the flow.
+        for p in ["flow-back", "flow-ui"] {
+            designer(&st, p);
+            cr(p);
+            flow_with(&st, p, &[&[("code_reviewer", None)], &[("designer", Some("ui"))]]).await;
+        }
+        let back = draft_pr(&st, &fake, "flow-back", 1, &["tests:green"], &["backend/src/a.rs"]).await;
+        assert_eq!((back.needs.clone(), back.draft), (vec!["tests".to_string()], false), "the Code reviewer's tests is all it needs");
+        let ui = draft_pr(&st, &fake, "flow-ui", 2, &["tests:green"], &["frontend/src/a.tsx"]).await;
+        assert_eq!((ui.needs.clone(), ui.draft), (vec!["tests".to_string(), "design".to_string()], true));
+        assert_eq!(serde_json::to_value(&ui).unwrap()["needs"], json!(["tests", "design"]), "the card gets it");
+
+        // A role with another label counts only on a PR carrying it; a role no agent of the team has, never.
+        flow_with(&st, "flow-label", &[&[("qa", None), ("security", Some("risky")), ("code_reviewer", None)]]).await;
+        let plain = draft_pr(&st, &fake, "flow-label", 3, &["tests:green"], &["backend/src/a.rs"]).await;
+        assert_eq!((plain.needs.clone(), plain.draft), (vec!["tests".to_string()], false), "no Code reviewer in the team, no `risky`");
+        flow_with(&st, "flow-label2", &[&[("qa", None), ("security", Some("risky"))]]).await;
+        let risky = draft_pr(&st, &fake, "flow-label2", 4, &["tests:green", "risky"], &["backend/src/a.rs"]).await;
+        assert_eq!((risky.needs.clone(), risky.draft), (vec!["tests".to_string(), "security".to_string()], true));
+
+        // The Designer taken out of the flow: the UI PR no longer waits for it.
+        flow_with(&st, "flow-ui", &[&[("code_reviewer", None)]]).await;
+        let ui = refresh(&st, &ui.id).await.unwrap();
+        assert_eq!((ui.needs.clone(), ui.draft), (vec!["tests".to_string()], false));
     }
 
     #[test]
