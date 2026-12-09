@@ -38,7 +38,7 @@ const stepAt = new Date(Date.now() - 3 * 60_000).toISOString();
 const ciAt = new Date(Date.now() - 8 * 60_000).toISOString();
 // Live work: Builder's run is on #977's Build step; Submitter waits on #979's CI. Only the first test sends it.
 const LIVE_WORK = {
-  deliveries: [{ steps: [{ agent_id: "Builder", agent_name: "Builder", ticket: 977, title: "Quiet fold", what: null, step: "Build", since: stepAt }], waiting: [{ agent_id: "Submitter", agent_name: "Submitter", ticket: 979, title: "Export agent", on: "ci", since: ciAt }] }],
+  deliveries: [{ steps: [{ agent_id: "Builder", agent_name: "Builder", ticket: 977, title: "Quiet fold", what: null, step: "Build", since: stepAt }], waiting: [{ agent_id: "Submitter", agent_name: "Submitter", ticket: 979, title: "Export agent", on: "ci", step: "QA + Security", since: ciAt }] }],
   outside: [],
   idle: [],
 };
@@ -102,7 +102,7 @@ test("one team: the Lead as the hub and a card in each state, in order, Idle dim
     assert.match(cards[1].textContent!, /Error.*Last run failed/);
     assert.doesNotMatch(cards[1].textContent!, /\d+m/, "when the run failed isn't known");
     assert.match(cards[2].textContent!, /Working.*3m.*#977 Quiet fold · Build/, "its Delivery step, since that step");
-    assert.match(cards[3].textContent!, /Waiting.*8m.*#979 Export agent · Waiting for CI/);
+    assert.match(cards[3].textContent!, /Waiting.*8m.*#979 Export agent · QA \+ Security · waiting for CI/);
     // The step keeps its place and the title is what gets cut: they are two spans, the title's truncating, the step's not.
     const [title, stepSpan] = [...cards[2].querySelectorAll("div > span")].slice(-2);
     assert.deepEqual([title.textContent, title.className, stepSpan.textContent, stepSpan.className], ["#977 Quiet fold", "min-w-0 truncate", " · Build", "shrink-0 whitespace-pre"]);
