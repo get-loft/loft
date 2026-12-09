@@ -141,6 +141,11 @@ test("in plain words, unusual flows: two check steps, a role nobody has, no chec
     "3 Check: QA and Security review each ticket after it's built. Nobody reviews the screens. A fail sends it back to the Dev.",
   ]);
   assert.match(plain(LOFT, noDesigner)[2], /^3 Check: QA and Security review each ticket after it's built\. Nobody reviews the screens\./, "the Designer in Check skipped too");
+  // No Code reviewer agent: the Code Review reads nothing, so nobody does, and Build goes by that.
+  const noReader = TEAM.map((r) => (r.role === "code_reviewer" ? { ...r, agent: null } : r));
+  const SKIPPED = " ! The Code reviewer is skipped: no agent on this team has that role.";
+  assert.equal(plain(LOFT, noReader)[3], `4 Code Review: Nobody reads the whole change before it's ready to merge.${SKIPPED}`);
+  assert.deepEqual(plain(TEMPLATES[0].steps, noReader), [DESIGN_OFF, "1 Build: The Dev builds the ticket. Nothing checks it before it's ready to merge.", `2 Code Review: Nobody reads the whole change before it's ready to merge.${SKIPPED}`]);
   assert.deepEqual(plain(TEMPLATES[0].steps), [DESIGN_OFF, "1 Build: The Dev builds the ticket. Nothing checks it before the Code Review.", `2 Code Review: ${READS} A fail sends it back to the Dev.`]);
   assert.equal(plain(setLabel(DEFAULT, 2, "qa", "backend"))[2], "2 Check: Security reviews each ticket after it's built, QA reviews tickets labelled [backend], and the Designer reviews the built screens of UI tickets. A fail sends it back to the Dev.");
 });

@@ -237,6 +237,9 @@ export function plainWords(steps: FlowStep[], roles: FlowRole[]): PlainStep[] {
   const mockups = !!design?.on && design.roles.some((r) => has(r.role));
   const checks = steps.filter((s) => s.kind === "check");
   const review = steps.find((s) => s.kind === "final_review");
+  // A step only checks or reads when someone on the team has one of its roles: Build and the fail line go by those.
+  const checked = checks.some((s) => s.roles.some((r) => has(r.role)));
+  const reads = !!review && review.roles.some((r) => has(r.role));
   const designerChecks = checks.some((s) => s.roles.some((r) => r.role === "designer" && has(r.role)));
   const fail = " A fail sends it back to the Dev.";
 
@@ -268,13 +271,13 @@ export function plainWords(steps: FlowStep[], roles: FlowRole[]): PlainStep[] {
   }
   const build = steps.find((s) => s.kind === "build");
   if (build) {
-    const then = checks.length ? "The Dev builds the ticket and opens it for review." : review ? "The Dev builds the ticket. Nothing checks it before the Code Review." : "The Dev builds the ticket. Nothing checks it before it's ready to merge.";
+    const then = checked ? "The Dev builds the ticket and opens it for review." : reads ? "The Dev builds the ticket. Nothing checks it before the Code Review." : "The Dev builds the ticket. Nothing checks it before it's ready to merge.";
     out.push({ kind: "build", name: stepName(build), on: true, skipped: skippedOf(build), text: [then] });
   }
   checks.forEach((s, k) => out.push({ kind: "check", name: stepName(s), on: true, skipped: skippedOf(s), text: check(s, k) }));
   out.push(
     review
-      ? { kind: "final_review", name: stepName(review), on: true, skipped: skippedOf(review), text: [`The Code reviewer reads the whole change once every ticket is done.${checks.length ? "" : fail}`] }
+      ? { kind: "final_review", name: stepName(review), on: true, skipped: skippedOf(review), text: [reads ? `The Code reviewer reads the whole change once every ticket is done.${checked ? "" : fail}` : "Nobody reads the whole change before it's ready to merge."] }
       : { kind: "final_review", name: NAME.final_review, on: false, skipped: [], text: ["Nobody reads the whole change before it's ready to merge."] },
   );
   let n = 0;
