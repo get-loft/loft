@@ -12,11 +12,12 @@ for (const k of ["HTMLElement", "Node", "Event", "KeyboardEvent"]) Object.assign
 
 let vite: ViteDevServer;
 let UpdateFromView: (p: object) => ReactNode;
+let OlderBuildNotice: (p: object) => ReactNode;
 let createRoot: typeof import("react-dom/client").createRoot;
 before(async () => {
   ({ createRoot } = await import("react-dom/client"));
   vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
-  ({ UpdateFromView } = await vite.ssrLoadModule("/src/pages/UpdateFrom.tsx"));
+  ({ UpdateFromView, OlderBuildNotice } = await vite.ssrLoadModule("/src/pages/UpdateFrom.tsx"));
 });
 const mounted: (() => void)[] = [];
 afterEach(() => mounted.splice(0).forEach((u) => u()));
@@ -25,7 +26,7 @@ after(() => vite.close());
 const status = (branch: string | null) => ({ phase: "up_to_date", current: "abc1234", branch, latest: null, running_agents: 0, error: null, why: null });
 function mount(p: object) {
   const root = createRoot(document.body.appendChild(document.createElement("div")));
-  const render = (q: object) => act(() => root.render(h(UpdateFromView, { saved: "", status: status("main"), onChange: () => {}, ...q })));
+  const render = (q: object) => act(() => root.render(h(UpdateFromView, { saved: "", status: status("main"), live: true, onChange: () => {}, ...q })));
   render(p);
   mounted.push(() => act(() => root.unmount()));
   return render;
@@ -66,6 +67,21 @@ test("a failed build's error keeps its lines", () => {
   const why = document.querySelector("[data-why]") as HTMLElement;
   assert.equal(why.textContent, error);
   assert.match(why.className, /\bwhitespace-pre-wrap\b/);
+});
+
+test("while an update builds, Settings names its step and how long it has been on it; a failed step names itself (#1043)", () => {
+  const since = new Date(Date.now() - 125_000).toISOString();
+  const render = mount({ value: "", status: { ...status("develop"), phase: "updating", latest: "def5678", step: "Pulling develop", step_since: since } });
+  const step = document.querySelector("[data-step]") as HTMLElement;
+  assert.match(step.textContent!, /^Pulling develop · 2m 5s$/);
+  assert.equal(step.querySelector("[aria-hidden=true]")!.textContent, " · 2m 5s", "the ticking time is hidden from the live region");
+  // With the event stream down the step may be stale: no ticking time, as in the bar.
+  render({ value: "", live: false, status: { ...status("develop"), phase: "updating", latest: "def5678", step: "Pulling develop", step_since: since } });
+  assert.equal(document.querySelector("[data-step]")!.textContent, "Pulling develop");
+  const error = "Building web failed: `pnpm run build` failed: error TS2304";
+  render({ value: "", status: { ...status("develop"), phase: "error", error } });
+  assert.equal(document.querySelector("[data-step]"), null);
+  assert.equal(document.querySelector("[data-why]")!.textContent, error);
 });
 
 test("an update waiting for a click shows its commit's subject and 'Update to <sha>' beside Update from (#1038)", async () => {
@@ -131,4 +147,17 @@ test("an empty Update from on a branch that asks says Loft stays there, naming o
   assert.equal(stays(), null, "not on the default branch");
   render({ value: "", saved: "", status: status("develop") });
   assert.equal(stays(), null, "not when an older server doesn't say");
+});
+
+test("the older-build notice says why, which builds, the first error lines and the fix", () => {
+  const root = createRoot(document.body.appendChild(document.createElement("div")));
+  mounted.push(() => act(() => root.unmount()));
+  const error = "error: failed to run custom build command for `whisper-rs-sys v0.14.1`\nCaused by:\n  is `cmake` not installed?";
+  const fix = "Voice needs CMake and LLVM to build: run ./setup.sh to check, then start Loft again with ./start.sh.";
+  act(() => root.render(h(OlderBuildNotice, { build: { running: "abc1234", head: "def5678", error, fix, since: "2026-12-09T08:00:00Z" } })));
+  const notice = alert() as HTMLElement;
+  assert.match(notice.textContent ?? "", /^Loft is running an older build: the last build failed/);
+  assert.match(notice.textContent ?? "", /It runs abc1234; the checkout is at def5678\./);
+  assert.equal(notice.querySelector("[data-error]")?.textContent, error);
+  assert.ok(notice.textContent?.endsWith(fix));
 });

@@ -9,7 +9,7 @@ import { readingsOf, type Reading } from "../lib/readings";
 import { goKeys } from "../lib/shortcuts";
 import { fmtClock } from "../lib/time";
 import { unreadBadge, unreadCount, unreadTitle } from "../lib/unread";
-import { updateView } from "../lib/updateFrom";
+import { updateStep, updateView } from "../lib/updateFrom";
 import { useNow } from "../lib/useNow";
 import { useAgents } from "../hooks/lists";
 import { useNavSetting } from "../hooks/useNavSetting";
@@ -18,8 +18,8 @@ import { useCloseNeedsYou } from "../pages/NeedsYou";
 import { ElasticPill } from "./ElasticPill";
 import { HelpMenu } from "./HelpMenu";
 import { Tip } from "./HoverTip";
-import { BarReadings, ReadingRows, useSystem, useUsage } from "./Readings";
-import { UpdateRow, useUpdateStatus } from "./UpdateStatus";
+import { BarReadings, ReadingRing, ReadingRows, useSystem, useUsage } from "./Readings";
+import { restartNote, UpdateRow, useUpdateStatus } from "./UpdateStatus";
 
 function Logo() {
   // 8x8 pixel house
@@ -45,7 +45,7 @@ function UnreadDot() {
   const unread = useUnreadCount();
   if (!unread) return null;
   return (
-    <span className="absolute -right-2 -top-2 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent px-0.5 font-mono text-[9px] font-medium leading-none text-ink-950" title={`${unread} Unread repl${unread > 1 ? "ies" : "y"}`}>
+    <span className="absolute -right-1 -top-2 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent px-0.5 font-mono text-[9px] font-medium leading-none text-ink-950" title={`${unread} Unread repl${unread > 1 ? "ies" : "y"}`}>
       {unreadBadge(unread)}
     </span>
   );
@@ -114,10 +114,10 @@ function Clock() {
   return <span className="font-mono text-[11px] tabular-nums tracking-normal">{fmtClock(new Date(now))}</span>;
 }
 
-/** The status pill: live (or offline) and the update's notice, each with its dot. It opens the "This Mac" menu: the time,
- *  Loft, Update, the readings unless they're in the bar, and a link to Settings. `inBar`: the readings are meters in the
- *  bar, which they are from 1280 px only. Below 1440 with them in the bar, and below 1280 always, the notice keeps only
- *  its dot. */
+/** The status pill: live (or offline), the session's ring wherever the meters aren't, and the update's notice
+ *  with its dot. It opens the "This Mac" menu: the time, Loft, Update, the readings unless they're in the bar, and a
+ *  link to Settings. `inBar`: the readings are meters in the bar, which they are from 1280 px only. Below 1440 with them in
+ *  the bar, and below 1280 always, the notice keeps only its dot. */
 export function StatusPill({ live, update, readings, inBar }: { live: boolean; update: UpdateStatus | null; readings: Reading[]; inBar: boolean }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
@@ -139,31 +139,39 @@ export function StatusPill({ live, update, readings, inBar }: { live: boolean; u
     };
   }, [open]);
   const view = update && updateView(update);
-  const notice = update?.phase !== "up_to_date" ? view : null;
+  // While it updates, the step it is on in place of "updating…" (its time is in the menu).
+  const step = update && updateStep(update);
+  const notice = update?.phase !== "up_to_date" && view ? { ...view, label: step?.text ?? view.label, title: step ? `${step.text}. ${view.title}` : view.title } : null;
   const liveDot = cx("size-1.5 shrink-0 rounded-full", live ? "bg-good animate-pulse-soft" : "bg-bad");
+  // The session's ring says at a glance when it's nearly used up, wherever the meters don't (all widths with the
+  // readings in the menu, below 1280 with them in the bar).
+  const session = readings.find((r): r is Reading & { pct: number } => r.key === "five_hour" && r.pct != null);
   const short = inBar ? "max-[90rem]:hidden" : "max-xl:hidden";
   return (
-    <div ref={box} className="relative max-md:hidden">
+    // A long step ("failed building voice transcriber") truncates rather than push the bar off screen: its
+    // first words, which say the most, stay; the tooltip has it all.
+    <div ref={box} className="relative min-w-0 max-md:hidden">
       <button
         ref={btn}
         type="button"
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label={`This Mac: ${live ? "live" : "offline"}${notice ? `, ${notice.label}` : ""}`}
+        aria-label={`This Mac: ${live ? "live" : "offline"}${session ? `, session ${session.value} used` : ""}${notice ? `, ${notice.label}` : ""}`}
         title={notice?.title}
         onClick={() => setOpen(!open)}
         className={cx(
-          "flex h-[30px] items-center gap-[7px] whitespace-nowrap rounded-full border px-[11px] font-mono text-[11px] transition-colors hover:border-line-strong hover:bg-ink-900 hover:text-fg-2",
+          "flex h-[30px] min-w-0 max-w-full items-center gap-[7px] whitespace-nowrap rounded-full border px-[11px] font-mono text-[11px] transition-colors hover:border-line-strong hover:bg-ink-900 hover:text-fg-2",
           open ? "border-line-strong bg-ink-900 text-fg-2" : "border-line text-fg-3",
         )}
       >
         <span className={liveDot} />
         {live ? "live" : "offline"}
+        {session && <ReadingRing r={session} className={inBar ? "xl:hidden" : undefined} />}
         {notice && (
           <>
             <span className={short} aria-hidden="true">·</span>
             <span className={cx("size-1.5 shrink-0 rounded-full", notice.dot)} />
-            <span className={short}>{notice.label}</span>
+            <span className={cx("min-w-0 truncate", short)} data-pill-label>{notice.label}</span>
           </>
         )}
       </button>
@@ -180,7 +188,7 @@ export function StatusPill({ live, update, readings, inBar }: { live: boolean; u
             </span>
             <span className="font-mono text-[11px] text-fg-2">{update && `runs ${update.current}`}</span>
           </div>
-          {update && <UpdateRow s={update} />}
+          {update && <UpdateRow s={update} live={live} />}
           {/* In the bar they show from 1280 px: below it, here. */}
           <ReadingRows readings={readings} className={inBar ? "xl:hidden" : undefined} />
           <div className="flex items-baseline justify-between gap-3 px-3 pb-1.5 pt-2 text-[12px] text-fg-3">
@@ -188,8 +196,9 @@ export function StatusPill({ live, update, readings, inBar }: { live: boolean; u
             {update && view && (update.phase === "error" || update.phase === "blocked") ? (
               <span data-update-reason className="line-clamp-2 min-w-0 whitespace-normal text-fg-2">{view.title}</span>
             ) : (
-              // An available update installs only on the click, not when the agents are idle.
-              <span>{view && (update?.phase === "available" ? "This update waits for your click." : "Updates install when the agents are idle.")}</span>
+              // An available update installs only on the click, not when the agents are idle; a restart's note under the
+              // Update row says why it hasn't happened.
+              <span>{view && update && !restartNote(update) && (update.phase === "available" ? "This update waits for your click." : "Updates install when the agents are idle.")}</span>
             )}
             <Link to="/settings/updates" onClick={() => setOpen(false)} className="text-accent hover:underline">
               Settings
@@ -243,7 +252,7 @@ export function TopBar({ live }: { live: boolean }) {
           </Tip>
           <Tip left name="Agents" keys={goKeys("/agents")}>
             <Link to="/agents" className={tab({ isActive: agentsTab })} data-tab aria-label="Agents" aria-current={agentsTab ? "page" : undefined}>
-              {/* The dot sits on the icon so it still shows where the label hides. */}
+              {/* The dot sits on the icon so it still shows where the label hides; it reaches 4 px past the icon, inside the 6 px gap, so it never covers the label. */}
               <span className="relative">
                 <Bot className="size-3.5" />
                 <UnreadDot />

@@ -13,7 +13,8 @@ for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "KeyboardEvent", 
 Object.assign(globalThis, { EventSource: class { addEventListener() {} removeEventListener() {} close() {} }, ResizeObserver: class { observe() {} disconnect() {} }, IntersectionObserver: class { observe() {} disconnect() {} } });
 // Only /api/info goes out: which Mac-only features the server offers is up to the test.
 let features: string[] = [];
-globalThis.fetch = (async () => new Response(JSON.stringify({ platform: "macos", features }), { status: 200 })) as typeof fetch;
+let older_build: object | null = null;
+globalThis.fetch = (async () => new Response(JSON.stringify({ platform: "macos", features, older_build }), { status: 200 })) as typeof fetch;
 
 let vite: ViteDevServer;
 let api: any;
@@ -161,6 +162,25 @@ test("General's toggles, Show Simulator only where the server offers it; Updates
   unmount();
   features = [];
   await act(async () => void (await reloadInfo()));
+});
+
+test("an older build's notice is on Updates & backups, above auto-update (#740)", async () => {
+  const { reloadInfo } = await vite.ssrLoadModule("/src/hooks/useOffered.ts");
+  older_build = { running: "abc1234", head: "def5678", error: "error: could not compile `loft`", fix: "Fix the build, then start Loft again with ./start.sh.", since: "2026-12-09T08:00:00Z" };
+  try {
+    await act(async () => void (await reloadInfo()));
+    let { div, unmount } = await render("/settings/updates");
+    const notice = div.querySelector("#updates [role=alert]")!;
+    assert.match(notice.textContent!, /^Loft is running an older build: the last build failedIt runs abc1234; the checkout is at def5678\./);
+    assert.ok(notice.compareDocumentPosition(div.querySelector("#updates [role=switch]")!) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, "above auto-update");
+    unmount();
+    ({ div, unmount } = await render("/settings/general"));
+    assert.equal(div.querySelector("[role=alert]"), null, "only on Updates & backups");
+    unmount();
+  } finally {
+    older_build = null;
+    await act(async () => void (await reloadInfo()));
+  }
 });
 
 test("the readings' Bar/Menu control starts on Menu, and a change is kept on another page and saved from there", async () => {

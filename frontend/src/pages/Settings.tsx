@@ -25,14 +25,14 @@ import { ElasticPill } from "../components/ElasticPill";
 import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
 import { LeadDeliveryOption } from "./LeadDeliveryOption";
-import { UpdateFrom } from "./UpdateFrom";
+import { OlderBuildNotice, UpdateFrom } from "./UpdateFrom";
 import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, buildOutputDaysError, cx, idleCloneDaysError, notesWarnMbError } from "../lib/format";
 import { DiskSettings } from "./DiskSettings";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
 import { comboFromEvent, fixedShortcuts, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
 import { Keys } from "../components/Shortcuts";
 import { usePoll } from "../hooks/usePoll";
-import { useMachine, useOffered } from "../hooks/useOffered";
+import { useInfo, useMachine, useOffered } from "../hooks/useOffered";
 import { useOrg, type RiskLimit } from "../lib/org";
 import { RiskSlider } from "../components/RiskSlider";
 import { PageHeader } from "../components/PageHeader";
@@ -455,6 +455,7 @@ export function OldSettings() {
 export default function SettingsPage() {
   const offers = useOffered();
   const mac = useMachine();
+  const olderBuild = useInfo()?.older_build;
   const { page: id } = useParams();
   const page = SETTINGS_PAGES.find((p) => p.id === id);
   const [view, setView] = useState<SettingsView | null>(null);
@@ -547,6 +548,7 @@ export default function SettingsPage() {
           <>
             <SettingsCard id="updates" title="Updates">
               <div className="space-y-3 border-t border-line pt-3">
+                {olderBuild && <OlderBuildNotice build={olderBuild} />}
                 <Toggle
                   on={draft.auto_update}
                   // Off hides Update from, so a branch typed there goes back to the saved one: none is saved unseen.
