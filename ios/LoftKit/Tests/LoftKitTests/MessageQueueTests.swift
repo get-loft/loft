@@ -45,4 +45,28 @@ final class MessageQueueTests: XCTestCase {
         XCTAssertEqual(QueueMark.copiedToBox("  \n", msg()), "Add a dark mode toggle")
         XCTAssertEqual(QueueMark.copiedToBox("Also:", msg()), "Also:\n\nAdd a dark mode toggle")
     }
+
+    /// #668, was the Mac UI test testCancelAQueuedMessageThenCopyItToTheBox (#1122): Cancel on a queued message turns
+    /// it into a cancelled one, which offers Copy to box, and Copy to box puts its text in the message box.
+    @MainActor
+    func testCancellingAQueuedMessageMarksItCancelledForCopyToBox() async throws {
+        let store = LoftStore(api: FixtureAPI(queued: true), cache: SnapshotStore(url: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
+        store.activate()
+        for _ in 0..<50 where !store.canWrite { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertTrue(store.canWrite)
+        try await store.loadConversation("orch")
+        func mark(_ id: Int64) -> QueueMark? {
+            store.conversation("orch").first { $0.id == id }.flatMap { m in store.agent("orch").flatMap { QueueMark(m, in: $0) } }
+        }
+        XCTAssertEqual(mark(15), .queued)
+        XCTAssertEqual(mark(14), .cancelled, "only the already cancelled one offers Copy to box")
+
+        let cancelled = try await store.cancelQueued(agentId: "orch", messageId: 15)
+        XCTAssertTrue(cancelled)
+        XCTAssertEqual(mark(15), .cancelled, "Cancel goes; Copy to box shows")
+        let m = try XCTUnwrap(store.conversation("orch").first { $0.id == 15 })
+        XCTAssertEqual(QueueMark.copiedToBox("", m), "Also add a dark mode toggle to the settings screen.")
+        let again = try await store.cancelQueued(agentId: "orch", messageId: 15)
+        XCTAssertFalse(again, "no longer queued")
+    }
 }
