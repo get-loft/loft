@@ -99,7 +99,7 @@ struct TaskDetailView: View {
                         .accessibilityAddTraits(.isLink)
                         .accessibilityIdentifier("issueGitHubLink")
                     }
-                    LabeledContent("State on GitHub", value: g.state == "closed" ? "Closed" : "Open")
+                    LabeledContent("State", value: g.state == "closed" ? "Closed" : "Open")
                     if let sub = g.subIssues, !SpecViews.isSpec(t) { LabeledContent("Sub-issues", value: sub) }
                 } else {
                     LabeledContent("Only in Loft", value: t.project.isEmpty ? "No project" : t.project)
