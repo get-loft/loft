@@ -87,6 +87,8 @@ export type Agent = {
   unread_reply?: boolean;
   /** Agent messages in its chat (their ids) waiting for its current run to end. */
   queued_messages?: number[];
+  /** Of `queued_messages`, the ones held for Loft's restart into an update: no run takes them before it (older servers omit it). */
+  held_messages?: number[];
 };
 
 export type ProbeRun = { fingerprint: string; output: string; exit_code: number | null; checked_at: string; changed_at: string | null; error?: string | null };
@@ -701,6 +703,8 @@ export type UpdateStatus = {
   /** For "updating": the step it is on ("Pulling develop", "Building backend") and since when (older servers omit them). */
   step?: string | null;
   step_since?: string | null;
+  /** New runs held while the built update waits for the running ones to end; they start after the restart (older servers omit it). */
+  held_runs?: number;
 };
 
 export type Settings = {
