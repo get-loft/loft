@@ -87,6 +87,8 @@ export type Agent = {
   unread_reply?: boolean;
   /** Agent messages in its chat (their ids) waiting for its current run to end. */
   queued_messages?: number[];
+  /** Of `queued_messages`, the ones held for Loft's restart into an update: no run takes them before it (older servers omit it). */
+  held_messages?: number[];
 };
 
 export type ProbeRun = { fingerprint: string; output: string; exit_code: number | null; checked_at: string; changed_at: string | null; error?: string | null };

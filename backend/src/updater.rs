@@ -531,7 +531,8 @@ pub fn rebuild(state: AppState, root: PathBuf, undo: impl FnOnce(&AppState) + Se
                 // Built: the restart waits for running agents, and the status says so.
                 let n = running_agents(&state);
                 set(&state, |s| *s = UpdateStatus { phase: Phase::Restart, running_agents: n, why: Some(VOICE_WHY.into()), since: Some(now_rfc3339()), current: head.clone(), ..followed(s) });
-                let _clean = before_restart(&state, false).await;
+                // The user's own change: auto-update doesn't call it off.
+                let Some(_clean) = before_restart(&state, false, &|| false).await else { return };
                 restart(&state);
                 crate::agents::hold_runs(&state, false);
             }
@@ -703,10 +704,24 @@ async fn wait_for_idle(state: &AppState, from: &str) -> bool {
 /// held until the restart, so neither starts in between and is cut off midway. The status says what it waits for.
 /// Holding them, it checks for agents again: a run may have started during the sweep or while it waited. If one
 /// did, it lets both go, waits for the runs to end and starts over, so the user's clean and the sweeps go on meanwhile.
-async fn before_restart(state: &AppState, retry: bool) -> (tokio::sync::MutexGuard<'static, ()>, tokio::sync::MutexGuard<'static, ()>) {
+/// `give_up`: the restart is called off meanwhile (auto-update was turned off), checked while it waits: then it lets
+/// the held work go and returns None, and Loft doesn't restart.
+async fn before_restart(state: &AppState, retry: bool, give_up: &(dyn Fn() -> bool + Sync)) -> Option<(tokio::sync::MutexGuard<'static, ()>, tokio::sync::MutexGuard<'static, ()>)> {
     // New work waits for the restart, so the runs drain: a busy team would hold it off for good.
     crate::agents::hold_runs(state, true);
-    until_idle(state).await;
+    let ready = ready_to_restart(state, retry, give_up).await;
+    if ready.is_none() {
+        tracing::info!("restart called off: auto-update was turned off");
+        set(state, |s| s.before_restart = None);
+        crate::agents::hold_runs(state, false);
+    }
+    ready
+}
+
+async fn ready_to_restart(state: &AppState, retry: bool, give_up: &(dyn Fn() -> bool + Sync)) -> Option<(tokio::sync::MutexGuard<'static, ()>, tokio::sync::MutexGuard<'static, ()>)> {
+    if !until_idle(state, give_up).await {
+        return None;
+    }
     let since = now_rfc3339();
     let held = |what| set(state, |s| s.before_restart = Some(Held { what, since: since.clone() }));
     if !retry && !swept_recently(&state.rt.lock().unwrap().sweep, chrono::Local::now()) {
@@ -714,26 +729,43 @@ async fn before_restart(state: &AppState, retry: bool) -> (tokio::sync::MutexGua
         crate::sweep::run(state, Some("Sweep before update"), None, false).await;
     }
     loop {
+        if give_up() {
+            return None;
+        }
         let sweep = match crate::sweep::RUNNING.try_lock() {
             Ok(g) => g,
             Err(_) => {
                 held(HeldBy::Sweep);
-                crate::sweep::RUNNING.lock().await
+                lock_unless(&crate::sweep::RUNNING, give_up).await?
             }
         };
         let clean = match crate::sweep::CLEANING.try_lock() {
             Ok(g) => g,
             Err(_) => {
                 held(HeldBy::Clean);
-                crate::sweep::CLEANING.lock().await
+                lock_unless(&crate::sweep::CLEANING, give_up).await?
             }
         };
         set(state, |s| s.before_restart = None);
         if running_agents(state) == 0 {
-            return (sweep, clean);
+            return Some((sweep, clean));
         }
         drop((sweep, clean));
-        until_idle(state).await;
+        if !until_idle(state, give_up).await {
+            return None;
+        }
+    }
+}
+
+/// Waits for `m`, or None once `give_up` says so (checked every `IDLE_POLL`).
+async fn lock_unless(m: &'static tokio::sync::Mutex<()>, give_up: &(dyn Fn() -> bool + Sync)) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    loop {
+        if let Ok(g) = tokio::time::timeout(IDLE_POLL, m.lock()).await {
+            return Some(g);
+        }
+        if give_up() {
+            return None;
+        }
     }
 }
 
@@ -742,13 +774,16 @@ pub fn set_held_runs(state: &AppState, n: usize) {
     set(state, |s| s.held_runs = n);
 }
 
-/// Waits until no agent runs, and the status says how many it waits for meanwhile.
-async fn until_idle(state: &AppState) {
+/// Waits until no agent runs, and the status says how many it waits for meanwhile. False once `give_up` says so.
+async fn until_idle(state: &AppState, give_up: &(dyn Fn() -> bool + Sync)) -> bool {
     let since = now_rfc3339();
     loop {
         let n = running_agents(state);
         if n == 0 {
-            return;
+            return true;
+        }
+        if give_up() {
+            return false;
         }
         set(state, |s| {
             s.running_agents = n;
@@ -768,7 +803,8 @@ fn swept_recently(log: &crate::sweep::Log, now: chrono::DateTime<chrono::Local>)
 /// One restart attempt with the build on disk: `before_restart`, then `restart`, which only returns when exec
 /// failed; the next attempt then waits out the backoff, which doubles.
 async fn attempt_restart(state: &AppState, retry_at: &mut Option<std::time::Instant>, backoff: &mut Duration, restart: impl FnOnce(&AppState)) {
-    let _clean = before_restart(state, retry_at.is_some()).await;
+    // Turning auto-update off calls it off, also while it waits for runs, a sweep or a clean.
+    let Some(_clean) = before_restart(state, retry_at.is_some(), &|| !state.settings.get().auto_update).await else { return };
     restart(state);
     // Exec failed: this process runs on, so does the work it held.
     crate::agents::hold_runs(state, false);
@@ -1825,7 +1861,7 @@ mod tests {
         for p in ["loft/Cargo.toml", "loft/target/debug/app", "loft/target", "loft/.git", "loft"] {
             crate::testdir::set_modified(&ws.join(p), then);
         }
-        let _clean = super::before_restart(&st, false).await;
+        let _clean = super::before_restart(&st, false, &|| false).await;
         assert!(!ws.join("loft/target").exists(), "the update restarted with its build output");
         assert!(st.rt.lock().unwrap().sweep.at.is_some());
     }
@@ -1838,7 +1874,7 @@ mod tests {
         let cleaning = crate::sweep::CLEANING.lock().await;
         let st2 = st.clone();
         let restart = tokio::spawn(async move {
-            let _clean = super::before_restart(&st2, true).await;
+            let _clean = super::before_restart(&st2, true, &|| false).await;
             crate::sweep::CLEANING.try_lock().is_err()
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1857,7 +1893,7 @@ mod tests {
         let sweeping = crate::sweep::RUNNING.lock().await;
         let st2 = st.clone();
         let restart = tokio::spawn(async move {
-            let _both = super::before_restart(&st2, true).await;
+            let _both = super::before_restart(&st2, true, &|| false).await;
             crate::sweep::RUNNING.try_lock().is_err() && crate::sweep::CLEANING.try_lock().is_err()
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1873,7 +1909,7 @@ mod tests {
         let st = crate::tasks::tests::state();
         let sweeping = crate::sweep::RUNNING.lock().await;
         let st2 = st.clone();
-        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true).await) });
+        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true, &|| false).await) });
         assert!(holds(&st, super::HeldBy::Sweep).await);
         st.rt.lock().unwrap().running.insert("a".into(), std::sync::Arc::new(tokio::sync::Notify::new()));
         drop(sweeping);
@@ -1890,7 +1926,7 @@ mod tests {
         let st = crate::tasks::tests::state();
         let sweeping = crate::sweep::RUNNING.lock().await;
         let st2 = st.clone();
-        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true).await) });
+        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true, &|| false).await) });
         assert!(holds(&st, super::HeldBy::Sweep).await);
         for id in ["a", "b"] {
             st.rt.lock().unwrap().running.insert(id.into(), std::sync::Arc::new(tokio::sync::Notify::new()));
@@ -1911,7 +1947,7 @@ mod tests {
         let st = crate::tasks::tests::state();
         let sweeping = crate::sweep::RUNNING.lock().await;
         let st2 = st.clone();
-        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true).await) });
+        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true, &|| false).await) });
         assert!(holds(&st, super::HeldBy::Sweep).await);
         st.rt.lock().unwrap().running.insert("a".into(), std::sync::Arc::new(tokio::sync::Notify::new()));
         drop(sweeping);
@@ -1930,6 +1966,7 @@ mod tests {
     async fn a_retry_after_a_failed_exec_doesnt_sweep_again() {
         let _one = RESTARTS.lock().await;
         let st = crate::tasks::tests::state();
+        auto_update(&st, true);
         let (mut retry_at, mut backoff) = (None, super::RESTART_BACKOFF);
         let fail = |st: &crate::state::AppState| super::restart_with(st, false, || Err(std::io::Error::other("boom")));
         let mut sweeps = 0;
@@ -1951,6 +1988,7 @@ mod tests {
     async fn a_restart_holds_new_work_until_it_happens() {
         let _one = RESTARTS.lock().await;
         let (st, a) = crate::agents::tests::fake_claude_state();
+        auto_update(&st, true);
         let busy = crate::tasks::tests::agent(&st, "Busy");
         st.rt.lock().unwrap().running.insert(busy.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
         let restart = tokio::spawn({
@@ -1981,6 +2019,44 @@ mod tests {
         crate::agents::tests::until("its end", 60, || !crate::agents::is_running(&st, &a.id)).await;
     }
 
+    fn auto_update(st: &crate::state::AppState, on: bool) {
+        let mut s = st.settings.get();
+        s.auto_update = on;
+        st.settings.save(s).unwrap();
+    }
+
+    /// Turning auto-update off while the built update waits for runs calls the restart off: the held work runs now,
+    /// and Loft doesn't restart when the runs end (Web QA, PR #1134).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turning_auto_update_off_calls_off_a_restart_that_waits_for_runs() {
+        let _one = RESTARTS.lock().await;
+        let (st, a) = crate::agents::tests::fake_claude_state();
+        auto_update(&st, true);
+        let busy = crate::tasks::tests::agent(&st, "Busy");
+        st.rt.lock().unwrap().running.insert(busy.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let restarted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let restart = tokio::spawn({
+            let (st, restarted) = (st.clone(), restarted.clone());
+            async move {
+                let (mut retry_at, mut backoff) = (Some(std::time::Instant::now()), super::RESTART_BACKOFF);
+                super::attempt_restart(&st, &mut retry_at, &mut backoff, |_| restarted.store(true, std::sync::atomic::Ordering::SeqCst)).await;
+            }
+        });
+        crate::agents::tests::until("the hold", 30, || st.rt.lock().unwrap().update_hold).await;
+        crate::agents::enqueue(&st, &a.id, Some("held until auto-update goes off".into()), "user");
+        assert!(!crate::agents::is_running(&st, &a.id));
+        auto_update(&st, false);
+        tokio::time::timeout(Duration::from_secs(30), restart).await.expect("the wait ends while the run goes on").unwrap();
+        assert!(!restarted.load(std::sync::atomic::Ordering::SeqCst), "no restart");
+        assert!(st.update.lock().unwrap().before_restart.is_none());
+        assert!(!st.rt.lock().unwrap().update_hold);
+        let ws = crate::agents::workspace(&st, &a.id);
+        crate::agents::tests::until("the held run", 60, || std::fs::read_to_string(ws.join("prompts.log")).unwrap_or_default().contains("held until auto-update goes off")).await;
+        crate::agents::tests::until("its end", 60, || !crate::agents::is_running(&st, &a.id)).await;
+        st.rt.lock().unwrap().running.remove(&busy.id);
+    }
+
     fn held(st: &crate::state::AppState) -> Option<super::HeldBy> {
         st.update.lock().unwrap().before_restart.as_ref().map(|h| h.what)
     }
@@ -2003,7 +2079,7 @@ mod tests {
         let st = crate::tasks::tests::state();
         let other = crate::sweep::RUNNING.lock().await;
         let st2 = st.clone();
-        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, false).await) });
+        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, false, &|| false).await) });
         assert!(holds(&st, super::HeldBy::Sweeping).await);
         drop(other);
         restart.await.unwrap();
@@ -2017,7 +2093,7 @@ mod tests {
         let st = crate::tasks::tests::state();
         let cleaning = crate::sweep::CLEANING.lock().await;
         let st2 = st.clone();
-        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true).await) });
+        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true, &|| false).await) });
         assert!(holds(&st, super::HeldBy::Clean).await);
         drop(cleaning);
         restart.await.unwrap();
@@ -2025,7 +2101,7 @@ mod tests {
 
         let sweeping = crate::sweep::RUNNING.lock().await;
         let st2 = st.clone();
-        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true).await) });
+        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true, &|| false).await) });
         assert!(holds(&st, super::HeldBy::Sweep).await);
         drop(sweeping);
         restart.await.unwrap();
@@ -2040,7 +2116,7 @@ mod tests {
         assert!(super::claim(&st, false).is_some());
         let cleaning = crate::sweep::CLEANING.lock().await;
         let st2 = st.clone();
-        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true).await) });
+        let restart = tokio::spawn(async move { drop(super::before_restart(&st2, true, &|| false).await) });
         assert!(holds(&st, super::HeldBy::Clean).await);
         assert_eq!(st.update.lock().unwrap().phase, super::Phase::Updating);
         drop(cleaning);
@@ -2071,7 +2147,7 @@ mod tests {
         let st = crate::tasks::tests::state();
         let daily = sweep_log("Daily sweep", Some(1), false);
         st.rt.lock().unwrap().sweep = daily.clone();
-        let _clean = super::before_restart(&st, false).await;
+        let _clean = super::before_restart(&st, false, &|| false).await;
         let log = st.rt.lock().unwrap().sweep.clone();
         assert_eq!((log.what.as_str(), log.ended_at), ("Daily sweep", daily.ended_at));
     }
@@ -2082,7 +2158,7 @@ mod tests {
         let _one = RESTARTS.lock().await;
         let st = crate::tasks::tests::state();
         st.rt.lock().unwrap().sweep = sweep_log("Daily sweep", Some(48), false);
-        let _clean = super::before_restart(&st, false).await;
+        let _clean = super::before_restart(&st, false, &|| false).await;
         assert_eq!(st.rt.lock().unwrap().sweep.what, "Sweep before update");
     }
 

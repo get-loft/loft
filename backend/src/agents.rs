@@ -94,9 +94,10 @@ pub fn run_fields(state: &AppState, agent_id: &str, v: &mut Value) {
     v["waiting_on"] = json!(info.map_or(&vec![], |i| &i.waiting_on));
     v["waiting_since"] = json!(info.and_then(|i| i.waiting_since.as_ref()));
     v["subagents"] = json!(info.map_or(&vec![], |i| &i.subagents));
-    // Its messages held for Loft's restart wait too.
-    let held = rt.held.iter().filter(|h| h.agent_id == agent_id).filter_map(|h| h.msg);
-    v["queued_messages"] = json!(rt.queued_messages.get(agent_id).map_or(vec![], |q| q.iter().map(|(id, _)| *id).collect::<Vec<_>>()).into_iter().chain(held).collect::<Vec<_>>());
+    // Its messages held for Loft's restart wait too, and `held_messages` says which: no run takes them before it.
+    let held: Vec<i64> = rt.held.iter().filter(|h| h.agent_id == agent_id).filter_map(|h| h.msg).collect();
+    v["queued_messages"] = json!(rt.queued_messages.get(agent_id).map_or(vec![], |q| q.iter().map(|(id, _)| *id).collect::<Vec<_>>()).into_iter().chain(held.iter().copied()).collect::<Vec<_>>());
+    v["held_messages"] = json!(held);
     // A Redraw waiting behind the current run or drawing now: the Redraw button shows it's busy.
     v["redrawing"] = json!(rt.redraw_queued.contains(agent_id) || rt.redrawing.contains(agent_id));
 }
@@ -5265,7 +5266,7 @@ esac
         let r = crate::api::restart_agent(axum::extract::State(st.clone()), axum::extract::Path(a.id.clone())).await;
         assert!(r.is_ok());
         until("the restarted run to end", 60, || !is_running(&st, &a.id)).await;
-        assert_eq!(fields(&st, &a.id), json!({ "running": false, "last_output_at": null, "waiting_on": [], "waiting_since": null, "subagents": [], "queued_messages": [], "redrawing": false }));
+        assert_eq!(fields(&st, &a.id), json!({ "running": false, "last_output_at": null, "waiting_on": [], "waiting_since": null, "subagents": [], "queued_messages": [], "held_messages": [], "redrawing": false }));
         let log = std::fs::read_to_string(workspace(&st, &a.id).join("prompts.log")).unwrap();
         assert!(log.contains("restarted your last run (it was waiting on Run the QA suite)"), "{log}");
     }
@@ -6113,7 +6114,7 @@ esac
         assert_eq!(st.db.get_agent(&idle.id).unwrap().unwrap().status_text, HELD_STATUS);
         let mut v = json!({});
         run_fields(&st, &idle.id, &mut v);
-        assert_eq!(v["queued_messages"], json!([msg.id]));
+        assert_eq!((&v["queued_messages"], &v["held_messages"]), (&json!([msg.id]), &json!([msg.id])));
 
         assert!(cancel_queued(&st, &idle.id, msg.id).unwrap());
         assert_eq!(st.rt.lock().unwrap().held.len(), 1);
