@@ -154,3 +154,18 @@ test("the merge-order rows say what each waits for, and a PR Loft doesn't track 
   assert.deepEqual([1, 2, 3, 4].map((n) => [merge(n).disabled, accent(merge(n))]), [[false, false], [false, false], [false, true], [false, true]]);
   done();
 });
+
+test("a verdict that holds the PR comes first, then GitHub's own warning", () => {
+  const card = (p: PullRequest) => render([p]);
+  for (const [state, warning] of [["behind", "Branch is behind base"], ["unstable", "Some checks failed"], ["blocked", "Blocked by branch protection"]]) {
+    const waits = card(tracked(1, ["tests:green"], { mergeable_state: state }));
+    assert.match(waits.host.textContent!, new RegExp(`Waits for QA, Security, Design · ${warning}`));
+    waits.done();
+    const changes = card(tracked(2, ["qa:failed"], { mergeable_state: state }));
+    assert.match(changes.host.textContent!, new RegExp(`QA asked for changes · ${warning}`));
+    changes.done();
+  }
+  const clean = card(tracked(3, ["tests:green"]));
+  assert.doesNotMatch(clean.host.textContent!, / · Branch| · Some| · Blocked/, "clean: the verdict alone");
+  clean.done();
+});

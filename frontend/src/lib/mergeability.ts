@@ -49,10 +49,13 @@ export function mergeability(pr: PullRequest, after?: number | null): { tone: To
   if (after) return { tone: "muted", icon: "stacked", label: `After #${after}`, detail: `Stacked on #${after}: merge that one first.`, canMerge: false };
   const { failed, waiting } = pendingVerdicts(pr);
   const roles = (kinds: string[]) => kinds.map((k) => ROLE[k] ?? k).join(", ");
-  if (failed.length) return { tone: "bad", icon: "changes", label: `${roles(failed)} asked for changes`, detail: "A fix pushed to the branch goes back to review.", canMerge: true };
+  // GitHub's own warning, kept beside a verdict that holds the PR.
+  const gh = { blocked: "Blocked by branch protection", behind: "Branch is behind base", unstable: "Some checks failed" }[pr.mergeable_state ?? ""];
+  const withGh = (label: string) => (gh ? `${label} · ${gh}` : label);
+  if (failed.length) return { tone: "bad", icon: "changes", label: withGh(`${roles(failed)} asked for changes`), detail: "A fix pushed to the branch goes back to review.", canMerge: true };
   if (waiting.length) {
     const passed = (pr.needs ?? []).length - waiting.length;
-    return { tone: "muted", icon: "waiting", label: `Waits for ${roles(waiting)}`, detail: `No conflicts. ${passed} of ${(pr.needs ?? []).length} verdicts passed on this head.`, canMerge: true };
+    return { tone: "muted", icon: "waiting", label: withGh(`Waits for ${roles(waiting)}`), detail: `No conflicts. ${passed} of ${(pr.needs ?? []).length} verdicts passed on this head.`, canMerge: true };
   }
   switch (pr.mergeable_state) {
     case "blocked":
