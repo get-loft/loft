@@ -131,8 +131,8 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
     setViewState(v);
   }, []);
   // The latest board, canvas and Fit, for the handlers that live across renders.
-  const geo = useRef({ board, canvas, fit, frames });
-  geo.current = { board, canvas, fit, frames };
+  const geo = useRef({ board, canvas, fit, frames, pad: spec.zoomPad });
+  geo.current = { board, canvas, fit, frames, pad: spec.zoomPad };
 
   /** Glides to `to` over 240 ms (ease-out), or jumps with reduced motion. */
   const glide = useCallback((to: View) => {
@@ -166,7 +166,7 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
     if (v) zoomBy(z / v.z);
   }, [zoomBy]);
   const fitAll = useCallback(() => glide(fitView(geo.current.board, geo.current.canvas)), [glide]);
-  const zoomToTeam = useCallback((i: number) => glide(teamView(geo.current.frames[i], geo.current.canvas)), [glide]);
+  const zoomToTeam = useCallback((i: number) => glide(teamView(geo.current.frames[i], geo.current.canvas, geo.current.pad)), [glide]);
 
   // The canvas's size, kept current.
   useLayoutEffect(() => {
@@ -294,9 +294,9 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
     el.scrollTop = 0;
     // The card on the board, in board pixels.
     const r = { x: (b.left + sx - c.left - v.x) / v.z, y: (b.top + sy - c.top - v.y) / v.z, w: b.width / v.z, h: b.height / v.z };
-    const { canvas, frames } = geo.current;
+    const { canvas, frames, pad } = geo.current;
     const frame = (e.target as HTMLElement).closest("[data-frame]");
-    if (v.z < FAR && frame) return glide(intoView(teamView(frames[Number(frame.getAttribute("data-index"))], canvas), r, canvas));
+    if (v.z < FAR && frame) return glide(intoView(teamView(frames[Number(frame.getAttribute("data-index"))], canvas, pad), r, canvas));
     const to = intoView(v, r, canvas);
     if (to !== v) move(to);
   };

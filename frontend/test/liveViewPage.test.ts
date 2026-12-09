@@ -315,6 +315,21 @@ test("tabbing to a card while far zooms its team first, then brings the card int
   }
 });
 
+test("a focused near card keeps focus when − takes the board under 60%", async () => {
+  sessionStorage.clear();
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  const { div, done } = await render((R) => h(R, null, h(LiveViewPage)));
+  try {
+    const card = div.querySelector('section[aria-label="acme"] li a') as HTMLElement;
+    act(() => card.focus());
+    key("-", 3);
+    assert.ok(card.hasAttribute("data-far-card"), "far now");
+    assert.equal(document.activeElement, card);
+  } finally {
+    done();
+  }
+});
+
 test("a press on a far card doesn't zoom or move the board: the focus it gives is not the keyboard's", async () => {
   sessionStorage.clear();
   const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");

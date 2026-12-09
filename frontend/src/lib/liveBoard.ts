@@ -7,8 +7,9 @@ type Store = Pick<Storage, "getItem" | "setItem">;
 /** The frame of the agents with no team. */
 export const NO_TEAM = "No team";
 
-/** A frame's width and padding, and the gap between frames, in board pixels: 600 wide on a desktop, 372 on a phone. */
-export const FRAME = { desktop: { width: 600, pad: 20, gap: 56 }, phone: { width: 372, pad: 16, gap: 32 } } as const;
+/** A frame's width and padding, and the gap between frames, in board pixels: 600 wide on a desktop, 372 on a phone.
+ *  `zoomPad` is the margin left around a team zoomed to, on the canvas: 12px on a phone, so it shows at about 100%. */
+export const FRAME = { desktop: { width: 600, pad: 20, gap: 56, zoomPad: 24 }, phone: { width: 372, pad: 16, gap: 32, zoomPad: 12 } } as const;
 /** The caption above a frame, part of its height. */
 export const CAPTION = 28;
 export const CARD_H = 60;

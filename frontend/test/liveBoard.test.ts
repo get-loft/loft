@@ -1,7 +1,7 @@
 // The Live view board's maths (#1120): its frames, where they sit, Fit, zoom, pan limits and the kept view.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bestLayout, boardTeams, clampPan, intoView, teamView, clampZoom, fitScale, fitView, frameHeight, loadView, minZoom, NO_TEAM, placeFrames, saveView, zoomAt } from "../src/lib/liveBoard.ts";
+import { bestLayout, boardTeams, FRAME, clampPan, intoView, teamView, clampZoom, fitScale, fitView, frameHeight, loadView, minZoom, NO_TEAM, placeFrames, saveView, zoomAt } from "../src/lib/liveBoard.ts";
 import type { LiveAgent } from "../src/lib/liveView.ts";
 
 const agent = (id: string, over: Partial<LiveAgent> = {}): LiveAgent => ({
@@ -86,9 +86,9 @@ test("zoom to a team: all of it centred at 70% or more (100% at most); a taller 
   assert.ok(Math.abs(mid.z - 752 / 900) < 1e-9, "a team that fits at 84% shows whole");
   assert.equal(mid.y, (800 - 900 * mid.z) / 2);
   assert.deepEqual(teamView({ x: 656, y: 100, w: 600, h: 1400 }, canvas), { x: 420 - 656, y: 24 - 100, z: 1, fit: false }, "a tall team: its width at 100%, from its top");
-  const phone = teamView({ x: 0, y: 0, w: 372, h: 1000 }, { w: 390, h: 600 });
-  assert.ok(phone.z > 0.9 && phone.z < 1, "on a phone, about 100%");
-  assert.equal(phone.y, 24);
+  const phone = teamView({ x: 0, y: 0, w: 372, h: 1000 }, { w: 390, h: 600 }, FRAME.phone.zoomPad);
+  assert.equal(Math.round(phone.z * 100), 98, "on a phone, about 100%, 12px each side");
+  assert.equal(phone.y, 12);
 });
 
 test("into view: the least move that puts a rect 16px inside the canvas, or the same view", () => {
