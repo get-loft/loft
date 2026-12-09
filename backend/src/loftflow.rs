@@ -210,6 +210,7 @@ pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -
     let after: LoftFlow = serde_json::from_value(json!({ "steps": body["steps"] })).map_err(|e| bad(format!("steps aren't a LoftFlow: {e}")))?;
     let after = valid(after).map_err(bad)?;
     let before = flow(&state, &project);
+    let designed = design_on(&state, &project);
     if after != before {
         let (b, a) = (serde_json::to_string(&before).unwrap(), serde_json::to_string(&after).unwrap());
         state.db.save_loftflow(&project, "user", "", &b, &a)?;
@@ -217,7 +218,9 @@ pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -
         if state.db.loftflow_proposals()?.iter().any(|p| p.project == project) {
             crate::needs_you::changed(&state);
         }
-        crate::delivery::flow_changed(&state, &project).await;
+        if designed && !design_on(&state, &project) {
+            crate::delivery::flow_changed(&state, &project).await;
+        }
     }
     Ok(Json(view(&state, &project)))
 }
@@ -343,9 +346,12 @@ pub async fn decide_route(State(state): State<AppState>, Path(id): Path<i64>, Js
             let after: LoftFlow = serde_json::from_str(&p.after).map_err(|e| bad(format!("The proposal isn't a LoftFlow any more: {e}")))?;
             let after = valid(after).map_err(bad)?;
             let before = flow(&state, &p.project);
+            let designed = design_on(&state, &p.project);
             if after != before {
                 state.db.save_loftflow(&p.project, "lead", &p.reason, &serde_json::to_string(&before).unwrap(), &serde_json::to_string(&after).unwrap())?;
-                crate::delivery::flow_changed(&state, &p.project).await;
+                if designed && !design_on(&state, &p.project) {
+                    crate::delivery::flow_changed(&state, &p.project).await;
+                }
             }
             state.db.delete_loftflow_proposal(id)?;
             Ok(Json(view(&state, &p.project)))

@@ -148,12 +148,12 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
         ))}
       </div>
       {stage === "planned" && !hold && <div className="-mt-1.5 text-[12.5px] text-fg-3">Not started: no ticket has been handed to an agent yet.</div>}
+      {d?.design_wait && <DesignWait wait={d.design_wait} spec={spec.github?.number} started={d.started} className="-mt-1.5" />}
       {controls && hold && (
         <Link to={`/agents/${hold.agent_id}`} title={hold.title} className="-mt-1.5 text-[12.5px] text-accent hover:underline" data-ui-grill-hold>
           {hold.label}
         </Link>
       )}
-      {d?.design_wait && <DesignWait wait={d.design_wait} spec={spec.github?.number} started={d.started} className="-mt-1.5" />}
       {line?.tone === "ci" && stage === "delivery" && <DeliveryLine d={d} className="-mt-1.5" />}
       {reason && (
         <div className={cx("-mt-1.5 text-[12.5px]", line?.tone === "stalled" ? "text-bad" : line?.tone === "needs_you" ? "text-warn" : "text-fg-2")}>

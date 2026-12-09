@@ -385,7 +385,7 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
           </ActionButton>
         )}
       </div>
-      {d?.design_wait && <DesignWait wait={d.design_wait} spec={n} started={false} className="mt-2" />}
+      {d?.design_wait && <DesignWait wait={d.design_wait} spec={n} started={false} standalone className="mt-2" />}
       {hold && (
         <Link to={`/agents/${hold.agent_id}`} title={hold.title} className="mt-2 inline-block text-[12.5px] text-accent hover:underline" data-ui-grill-hold>
           {hold.label}

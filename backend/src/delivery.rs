@@ -796,8 +796,7 @@ pub async fn design_settled(state: &AppState, repo: &str, spec: i64) {
     tracing::info!("delivery {repo}#{spec}: the design is approved.{}", line.trim_end());
 }
 
-/// `project`'s LoftFlow changed: a running Delivery whose UI tickets waited for a Design step now off starts them
-/// (`design_settled` does nothing while the step is on).
+/// `project`'s LoftFlow turned its Design step off: a running Delivery whose UI tickets waited for the design starts them.
 pub async fn flow_changed(state: &AppState, project: &str) {
     let running: Vec<(String, i64)> = state.db.all_deliveries().unwrap_or_default().into_iter().filter(|d| d.state == "running" && d.project.trim() == project.trim()).map(|d| (d.repo, d.spec)).collect();
     for (repo, spec) in running {

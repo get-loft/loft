@@ -77,7 +77,7 @@ test("a UI ticket waiting for the design says so under Start delivery and offers
   const { div, unmount } = await render();
   assert.equal(startButton(div).disabled, false, "Start delivery still starts it");
   const line = div.querySelector("[data-design-wait]")!;
-  assert.match(line.textContent ?? "", /^1 UI ticket waits for your design approval\. It starts once you approve the mockup in the UI grill\./);
+  assert.match(line.textContent ?? "", /^This ticket waits for your design approval\. It starts once you approve the mockup in the UI grill\./);
   assert.doesNotMatch(div.textContent ?? "", /blocked|published/);
   const grill = [...line.querySelectorAll("button")].find((b) => b.textContent?.includes("UI grill"))!;
   await act(async () => grill.click());
@@ -86,6 +86,7 @@ test("a UI ticket waiting for the design says so under Start delivery and offers
   const link = [...line.querySelectorAll("a")].find((a) => a.textContent === "UI grill started · open Iris's chat")!;
   assert.equal(link.getAttribute("href"), "/agents/d1");
   assert.equal([...line.querySelectorAll("button")].length, 0, "the button goes once the grill started");
+  assert.equal(link.className, "text-[12.5px] text-accent hover:underline", "the hold link's look, so a refresh doesn't swap it");
   unmount();
 });
 
@@ -108,6 +109,8 @@ test("once the UI grill started, the line stays without the button", async () =>
 });
 
 test("the line counts the UI tickets before the press and names them after", () => {
+  assert.equal(designWaitText(["#41"], false), "1 UI ticket waits for your design approval. It starts once you approve the mockup in the UI grill.");
+  assert.equal(designWaitText(["#41"], false, true), "This ticket waits for your design approval. It starts once you approve the mockup in the UI grill.");
   assert.equal(designWaitText(["#41", "#42"], false), "2 UI tickets wait for your design approval. They start once you approve the mockups in the UI grill.");
   assert.equal(designWaitText(["#41", "#42", "#43"], true), "#41, #42 and #43 wait for your design approval. They start once you approve the mockups in the UI grill.");
   assert.equal(designWaitText(["#41"], true), "#41 waits for your design approval. It starts once you approve the mockup in the UI grill.");
