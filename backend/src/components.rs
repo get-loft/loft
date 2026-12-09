@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 
 pub struct Component {
     pub name: &'static str,
+    /// Its name in words, for people: "Table", "Question buttons".
+    pub title: &'static str,
     pub purpose: &'static str,
     /// The data it takes, as a JSON Schema (the subset `check_schema` reads); null for Loft's own cards.
     pub schema: Value,
@@ -32,19 +34,20 @@ fn no_text(_: &Value) -> String {
     String::new()
 }
 
-fn lofts(name: &'static str, purpose: &'static str) -> Component {
-    Component { name, purpose, schema: Value::Null, example: Value::Null, agents: false, check: fine, text: no_text }
+fn lofts(name: &'static str, title: &'static str, purpose: &'static str) -> Component {
+    Component { name, title, purpose, schema: Value::Null, example: Value::Null, agents: false, check: fine, text: no_text }
 }
 
 pub fn all() -> Vec<Component> {
     vec![
         Component {
             name: "table",
-            purpose: "Rows of values under column headers, to compare things side by side.",
+            title: "Table",
+            purpose: "Rows and columns of facts: results, comparisons, lists with numbers.",
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "title": { "type": "string", "maxLength": 200, "description": "Optional, shown above the table." },
+                    "title": { "type": "string", "maxLength": 200, "description": "A line above the table." },
                     "columns": { "type": "array", "minItems": 1, "maxItems": 30, "items": { "type": "string", "maxLength": 200 }, "description": "The column headers, left to right." },
                     "rows": {
                         "type": "array", "maxItems": 1000,
@@ -65,7 +68,47 @@ pub fn all() -> Vec<Component> {
             text: table_text,
         },
         Component {
+            name: "checklist",
+            title: "Checklist",
+            purpose: "Items that are done or not: a plan's steps, acceptance criteria, what is left.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "maxLength": 200, "description": "A line above the list." },
+                    "items": {
+                        "type": "array", "minItems": 1, "maxItems": 200,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": { "type": "string", "maxLength": 500, "description": "The item's text." },
+                                "done": { "type": "boolean", "description": "Whether it is done." }
+                            },
+                            "required": ["text", "done"],
+                            "additionalProperties": false
+                        },
+                        "description": "Each item's text, and whether it is done."
+                    }
+                },
+                "required": ["items"],
+                "additionalProperties": false
+            }),
+            example: json!({
+                "title": "Refund work",
+                "items": [
+                    { "text": "Webhook retries on a 5xx", "done": true },
+                    { "text": "Refund amount is checked against the order", "done": true },
+                    { "text": "Tests for partial refunds", "done": true },
+                    { "text": "Email the customer when a refund lands", "done": false },
+                    { "text": "Docs: the refund states", "done": false }
+                ]
+            }),
+            agents: true,
+            check: check_checklist,
+            text: checklist_text,
+        },
+        Component {
             name: "image",
+            title: "Image",
             purpose: "A picture (a screenshot, a chart you made) with its caption: drawn full width under your text, opened full size on a click.",
             schema: json!({
                 "type": "object",
@@ -82,11 +125,11 @@ pub fn all() -> Vec<Component> {
             check: check_image,
             text: image_text,
         },
-        lofts("permission", "A tool call waiting for the user's Allow or Deny."),
-        lofts("question", "The answer buttons under a question the agent asked."),
-        lofts("plan", "A plan the agent proposes, for the user to approve."),
-        lofts("grill_round", "A round of questions in a grill, each with a recommendation."),
-        lofts("end_of_planning", "The specs and tickets a grill ended with, and their Delivery."),
+        lofts("permission", "Permission", "Asks you to allow a tool call, with Allow and Deny."),
+        lofts("question", "Question buttons", "The answers under a question an agent asks you."),
+        lofts("plan", "Plan", "A plan an agent proposes, for you to approve."),
+        lofts("grill_round", "Grill round", "A round of questions in a grill."),
+        lofts("end_of_planning", "End of planning", "The card that closes planning and starts a Delivery."),
     ]
 }
 
@@ -100,6 +143,29 @@ fn check_table(d: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn check_checklist(d: &Value) -> Result<(), String> {
+    match d["items"].as_array().into_iter().flatten().position(|i| i["text"].as_str().is_some_and(|t| t.trim().is_empty())) {
+        Some(i) => Err(format!("data.items[{i}].text is empty")),
+        None => Ok(()),
+    }
+}
+
+/// A Markdown task list under the title and the count: "**Refund work**: 3 of 5 done", then "- [x] …".
+fn checklist_text(d: &Value) -> String {
+    let items = d["items"].as_array().cloned().unwrap_or_default();
+    let done = items.iter().filter(|i| i["done"] == true).count();
+    let count = format!("{done} of {} done", items.len());
+    let head = match d["title"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("**{t}**: {count}"),
+        None => count,
+    };
+    let list: Vec<String> = items
+        .iter()
+        .map(|i| format!("- [{}] {}", if i["done"] == true { "x" } else { " " }, i["text"].as_str().unwrap_or("").trim().replace('\n', " ")))
+        .collect();
+    format!("{head}\n\n{}", list.join("\n"))
 }
 
 fn check_image(d: &Value) -> Result<(), String> {
@@ -231,6 +297,39 @@ pub fn place(name: &str, data: &Value) -> Result<Placed, String> {
     Ok(Placed { name: name.to_string(), data: data.clone(), text: (c.text)(data) })
 }
 
+/// A schema's type in words: "text", "number", "list", "list of lists".
+fn type_words(s: &Value) -> String {
+    let types: Vec<&str> = s["type"].as_str().map(|t| vec![t]).unwrap_or_else(|| s["type"].as_array().into_iter().flatten().filter_map(Value::as_str).collect());
+    let word = |t: &str| match t {
+        "string" => "text".to_string(),
+        "boolean" => "yes or no".to_string(),
+        "array" if s["items"]["type"] == "array" => "list of lists".to_string(),
+        "array" => "list".to_string(),
+        t => t.to_string(),
+    };
+    types.iter().map(|t| word(t)).collect::<Vec<_>>().join(" or ")
+}
+
+/// `GET /api/components`: the registry, for Settings → Components. Each Component with its name, title, purpose,
+/// example, whether agents may show it, and its data's fields (required ones first) in words.
+pub async fn route() -> axum::Json<Value> {
+    let list = all()
+        .iter()
+        .map(|c| {
+            let required: Vec<&str> = c.schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let mut fields: Vec<Value> = c.schema["properties"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, f)| json!({ "name": k, "type": type_words(f), "optional": !required.contains(&k.as_str()), "description": f["description"] }))
+                .collect();
+            fields.sort_by_key(|f| f["optional"].as_bool());
+            json!({ "name": c.name, "title": c.title, "purpose": c.purpose, "agents": c.agents, "example": c.example, "fields": fields })
+        })
+        .collect();
+    axum::Json(Value::Array(list))
+}
+
 /// The `show` MCP tool, its description built from the registry.
 pub fn mcp_tools() -> Vec<Value> {
     let all = all();
@@ -267,9 +366,29 @@ mod tests {
     }
 
     #[test]
+    fn a_checklist_is_placed_with_its_items_and_their_state_as_text() {
+        let items = json!([{ "text": "Webhook retries", "done": true }, { "text": "Email the\ncustomer", "done": false }]);
+        let p = place("checklist", &json!({ "title": " Refund work ", "items": items })).unwrap();
+        assert_eq!(p.text, "**Refund work**: 1 of 2 done\n\n- [x] Webhook retries\n- [ ] Email the customer");
+        assert_eq!(place("checklist", &json!({ "items": [{ "text": "Lint passes", "done": true }] })).unwrap().text, "1 of 1 done\n\n- [x] Lint passes");
+    }
+
+    #[test]
+    fn bad_checklists_are_refused() {
+        let err = |d: Value| place("checklist", &d).unwrap_err();
+        assert_eq!(err(json!({ "items": [] })), "Bad data for \"checklist\": data.items needs at least 1 item.");
+        assert_eq!(err(json!({ "title": "x" })), "Bad data for \"checklist\": data.items is missing.");
+        assert_eq!(err(json!({ "items": [{ "text": "a" }] })), "Bad data for \"checklist\": data.items[0].done is missing.");
+        assert_eq!(err(json!({ "items": [{ "text": "a", "done": "yes" }] })), "Bad data for \"checklist\": data.items[0].done must be a boolean.");
+        assert_eq!(err(json!({ "items": ["a"] })), "Bad data for \"checklist\": data.items[0] must be an object.");
+        assert_eq!(err(json!({ "items": [{ "text": "a", "done": true, "url": "x" }] })), "Bad data for \"checklist\": data.items[0].url isn't a field of this Component.");
+        assert_eq!(err(json!({ "items": [{ "text": "a", "done": true }, { "text": " ", "done": false }] })), "Bad data for \"checklist\": data.items[1].text is empty.");
+    }
+
+    #[test]
     fn unknown_loft_only_and_bad_data_are_refused_with_what_to_fix() {
         let err = |n: &str, d: Value| place(n, &d).unwrap_err();
-        assert_eq!(err("chart", json!({})), "There is no Component named \"chart\". You can show: table, image.");
+        assert_eq!(err("chart", json!({})), "There is no Component named \"chart\". You can show: table, checklist, image.");
         assert_eq!(err("permission", json!({})), "\"permission\" is placed by Loft only: agents can't show it.");
         assert_eq!(err("table", json!({ "rows": [] })), "Bad data for \"table\": data.columns is missing.");
         assert_eq!(err("table", json!({ "columns": [], "rows": [] })), "Bad data for \"table\": data.columns needs at least 1 item.");
@@ -328,8 +447,24 @@ mod tests {
     fn the_show_tool_lists_what_agents_may_show_and_nothing_else() {
         let t = &mcp_tools()[0];
         let d = t["description"].as_str().unwrap();
-        assert!(d.contains("- `table`: Rows of values") && d.contains("\"columns\""), "{d}");
+        assert!(d.contains("- `table`: Rows and columns of facts") && d.contains("\"columns\""), "{d}");
         assert!(!d.contains("permission"), "{d}");
-        assert_eq!(t["inputSchema"]["properties"]["component"]["enum"], json!(["table", "image"]));
+        assert_eq!(t["inputSchema"]["properties"]["component"]["enum"], json!(["table", "checklist", "image"]));
+    }
+
+    #[tokio::test]
+    async fn the_endpoint_lists_every_component_with_its_fields_in_words() {
+        let list = route().await.0;
+        let names: Vec<&str> = list.as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert_eq!(names, all().iter().map(|c| c.name).collect::<Vec<_>>(), "every Component, in the registry's order");
+        let table = &list[0];
+        assert_eq!(table["title"], "Table");
+        assert_eq!(table["agents"], true);
+        assert_eq!(table["example"], all()[0].example);
+        let fields: Vec<(&str, &str, bool)> = table["fields"].as_array().unwrap().iter().map(|f| (f["name"].as_str().unwrap(), f["type"].as_str().unwrap(), f["optional"].as_bool().unwrap())).collect();
+        assert_eq!(fields, [("columns", "list", false), ("rows", "list of lists", false), ("title", "text", true)]);
+        assert_eq!(table["fields"][2]["description"], "A line above the table.");
+        let permission = list.as_array().unwrap().iter().find(|c| c["name"] == "permission").unwrap();
+        assert_eq!((permission["title"].as_str(), permission["agents"].as_bool(), permission["fields"].as_array().map(Vec::len)), (Some("Permission"), Some(false), Some(0)));
     }
 }
