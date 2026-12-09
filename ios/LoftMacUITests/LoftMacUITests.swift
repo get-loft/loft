@@ -137,7 +137,10 @@ final class LoftMacUITests: MacUITestCase {
         app.typeKey("6", modifierFlags: .command)
         let restart = app.buttons["updateRestart"]
         XCTAssertTrue(restart.waitForExistence(timeout: 10))
-        for _ in 0..<10 where !restart.isHittable { app.scrollViews.firstMatch.scroll(byDeltaX: 0, deltaY: -200) }
+        // Scroll the Settings form itself (scrollViews.firstMatch can be the sidebar), so click() never has to.
+        let form = app.scrollViews.containing(.button, identifier: "updateRestart").firstMatch
+        for _ in 0..<30 where !restart.isHittable { form.scroll(byDeltaX: 0, deltaY: -300) }
+        XCTAssertTrue(restart.isHittable, "Restart scrolled into view")
         // Selectable text: its words are the value, the label is empty.
         XCTAssertEqual(card("updateRestartWhy").value as? String, "restart failed: No such file or directory (os error 2)")
         shot("Restart failed")
