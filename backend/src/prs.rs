@@ -340,8 +340,7 @@ async fn lead_to_tell(state: &AppState, pr: &mut PullRequest, opener: &crate::db
         return None;
     }
     let needs = needs(state, pr).await;
-    let have = |kind: &str| VERDICTS.iter().any(|(k, good, _)| *k == kind && pr.labels.iter().any(|l| l == good));
-    if (needs.is_empty() && pr.kind != "docs") || !needs.iter().all(|k| have(k)) || opener.team().is_empty() {
+    if (needs.is_empty() && pr.kind != "docs") || verdicts_hold(pr) || opener.team().is_empty() {
         return None;
     }
     let lead = state.db.list_agents().ok()?.into_iter().find(|a| a.role == "lead" && a.team() == opener.team())?;
@@ -409,6 +408,14 @@ async fn needs(state: &AppState, pr: &mut PullRequest) -> Vec<&'static str> {
     kinds
 }
 
+/// Whether its verdicts hold a PR back: a failure label, or a kind in `pr.needs` whose pass label isn't on its current
+/// head (`passes_sha`). A PR that needs none is held only by a failure. The web's `pendingVerdicts` reads the same rule.
+pub(crate) fn verdicts_hold(pr: &PullRequest) -> bool {
+    let has = |label: &str| pr.labels.iter().any(|l| l == label);
+    let on_head = !pr.head_sha.is_empty() && pr.passes_sha == pr.head_sha;
+    VERDICTS.iter().any(|(_, _, bad)| has(bad)) || pr.needs.iter().any(|k| !(on_head && VERDICTS.iter().any(|(kind, good, _)| kind == k && has(good))))
+}
+
 /// Marks an open draft ready for review once the verdicts its kind of change needs are on its current head,
 /// and none is a failure. One files read per draft head (cached on the PR), one GraphQL call when it flips; done
 /// once per head. Loft never merges.
@@ -424,8 +431,7 @@ async fn mark_ready_if_due(state: &AppState, pr: &mut PullRequest) {
     }
     // A PR no checker of its team reviews is left as its opener made it; a docs-only one needs none.
     let needs = needs(state, pr).await;
-    let have = |kind: &str| VERDICTS.iter().any(|(k, good, _)| *k == kind && pr.labels.iter().any(|l| l == good));
-    if (needs.is_empty() && pr.kind != "docs") || !needs.iter().all(|k| have(k)) || (!needs.is_empty() && pr.passes_sha != pr.head_sha) {
+    if (needs.is_empty() && pr.kind != "docs") || verdicts_hold(pr) {
         return;
     }
     let query = format!("mutation {{ markPullRequestReadyForReview(input: {{ pullRequestId: {} }}) {{ pullRequest {{ isDraft }} }} }}", json!(pr.node_id));

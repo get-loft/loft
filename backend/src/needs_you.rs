@@ -940,19 +940,26 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         });
     }
 
-    // Pull requests ready to merge: open, not a draft, mergeable, checks green. First the ones agents
-    // opened here (they can be merged from the app), then the user's other ready PRs and review
-    // requests found on GitHub (github_inbox).
+    // Pull requests ready to merge: open, not a draft, mergeable, checks green, and no verdict its LoftFlow needs
+    // still waiting or failed (prs::verdicts_hold, as the PR card reads it). First the ones agents opened here (they
+    // can be merged from the app), then the user's other ready PRs and review requests found on GitHub
+    // (github_inbox); a tracked PR its verdicts hold isn't listed from there either.
     let mut seen_prs: HashSet<(String, i64)> = HashSet::new();
     for p in &prs {
         let checks = &p.checks;
         let n = |k: &str| checks[k].as_i64().unwrap_or(0);
-        let ready = p.state == "open" && !p.draft && p.mergeable == Some(true) && ["clean", "unstable", "has_hooks"].contains(&p.mergeable_state.as_str()) && n("failed") == 0 && n("pending") == 0;
+        let held = p.state == "open" && crate::prs::verdicts_hold(p);
+        if held {
+            seen_prs.insert((p.slug.to_lowercase(), p.number));
+        }
+        let ready = p.state == "open" && !p.draft && p.mergeable == Some(true) && ["clean", "unstable", "has_hooks"].contains(&p.mergeable_state.as_str()) && n("failed") == 0 && n("pending") == 0 && !held;
         if !ready {
             continue;
         }
         seen_prs.insert((p.slug.to_lowercase(), p.number));
         let id = format!("pr:{}:{}", p.id, p.head_sha);
+        // When it became ready: the first time this item (this PR at this head) was listed, which the pusher marks.
+        let ready_at = state.db.push_seen_at(&id).map_err(e)?.unwrap_or_else(crate::db::now);
         let who = name(&p.agent_id);
         // The project's merge method (#468), as the PR's last read set it.
         let method = Some(p.merge_method.clone()).filter(|m| !m.is_empty()).or_else(|| p.merge_methods.first().cloned()).unwrap_or_else(|| "squash".into());
@@ -965,7 +972,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             text: text(&format!("{} → {} · +{} −{} in {} files", p.head_ref, p.base_ref, p.additions, p.deletions, p.changed_files), MAX_TEXT),
             agent: who,
             task_id: None,
-            created_at: p.created_at.clone(),
+            created_at: ready_at,
             links: vec![json!({ "label": "Pull request", "url": p.url })],
             actions: vec![
                 action("merge", "Merge", "POST", format!("/api/pull-requests/{}/merge", p.id), json!({ "method": method })),
@@ -2153,6 +2160,43 @@ mod tests {
         assert_eq!(reason("short"), format!("{sentence}\n“Look at CI”"));
     }
 
+    /// A PR is ready to merge only once every verdict its LoftFlow needs passed on its head (#1170), as its card says;
+    /// the item's time is when it became ready, not when the PR was opened.
+    #[tokio::test]
+    async fn a_pr_is_ready_only_when_its_needed_verdicts_passed_on_its_head() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        let pr = |n: i64, needs: &[&str], labels: &[&str], passes_sha: &str| PullRequest {
+            id: format!("pr{n}"), agent_id: dev.id.clone(), slug: "o/r".into(), number: n, url: format!("https://github.com/o/r/pull/{n}"), title: format!("PR {n}"),
+            state: "open".into(), mergeable: Some(true), mergeable_state: "clean".into(), head_sha: "head1".into(), passes_sha: passes_sha.into(),
+            needs: needs.iter().map(|k| k.to_string()).collect(), labels: labels.iter().map(|l| l.to_string()).collect(),
+            checks: json!({ "total": 1, "passed": 1, "failed": 0, "pending": 0 }), created_at: "2026-01-01T00:00:00+00:00".into(), ..Default::default()
+        };
+        let both = ["tests", "security"];
+        st.db.save_pull_request(&pr(1, &both, &["tests:green"], "head1")).unwrap(); // waits for Security
+        st.db.save_pull_request(&pr(2, &both, &["tests:green", "security:passed"], "head0")).unwrap(); // passed on an older head
+        st.db.save_pull_request(&pr(3, &both, &["tests:green", "security:passed", "qa:failed"], "head1")).unwrap(); // a failure blocks
+        st.db.save_pull_request(&pr(4, &both, &["tests:green", "security:passed"], "head1")).unwrap(); // all passed on its head
+        st.db.save_pull_request(&pr(5, &[], &[], "")).unwrap(); // needs none: GitHub's terms decide
+        // GitHub's inbox also sees the waiting one as ready: a tracked PR's verdicts still hold it.
+        st.rt.lock().unwrap().github_inbox = vec![crate::github_inbox::GhPr {
+            repo: "o/r".into(), number: 1, title: "PR 1".into(), url: "https://github.com/o/r/pull/1".into(), author: "octocat".into(),
+            head_sha: "head1".into(), created_at: now(), checks: "SUCCESS".into(), review_requested: false,
+        }];
+        let ready = |v: &Value| v["items"].as_array().unwrap().iter().filter(|i| i["type"] == "pr_ready").map(|i| i["pr"]["number"].as_i64().unwrap()).collect::<Vec<_>>();
+        let v = snapshot(&st).unwrap();
+        let mut numbers = ready(&v);
+        numbers.sort();
+        assert_eq!(numbers, [4, 5], "{v:#}");
+        let at = |v: &Value, n: i64| v["items"].as_array().unwrap().iter().find(|i| i["pr"]["number"] == n).unwrap()["created_at"].as_str().unwrap().to_string();
+        assert_ne!(at(&v, 4), "2026-01-01T00:00:00+00:00", "listed for the first time now, not when it was opened");
+        // Once listed (the pusher marks it), it keeps the moment it became ready.
+        st.db.mark_push_seen("pr:pr4:head1").unwrap();
+        let since = st.db.push_seen_at("pr:pr4:head1").unwrap().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(at(&snapshot(&st).unwrap(), 4), since);
+    }
+
     #[tokio::test]
     async fn gathers_everything_waiting_on_the_user_in_order() {
         let st = state();
@@ -2243,7 +2287,9 @@ mod tests {
         assert_eq!((prs[0]["actions"][1]["label"].clone(), prs[2]["actions"][0]["label"].clone()), (json!("Open pull request"), json!("Open pull request")), "it opens the PR, so it says so");
         assert_eq!(prs[0]["links"][0]["url"], json!("https://github.com/o/r/pull/7"), "links are kept apart from the text");
 
-        // The watcher reads everything once per tick: its push items and snapshot match separate reads.
+        // The watcher reads everything once per tick: its push items and snapshot match separate reads. Its pusher has
+        // marked the ready PR listed, which fixes the item's time (when it became ready).
+        st.db.mark_push_seen("pr:pr1:abc").unwrap();
         let (push, once) = tick_lists(&st).unwrap();
         let shown = |p: &[PushItem]| p.iter().map(|i| json!([i.id, i.kind, i.urgency, i.agent_id, i.task_id, i.title, i.body, i.target])).collect::<Vec<_>>();
         assert_eq!(shown(&push), shown(&collect(&st).unwrap().iter().map(to_push).collect::<Vec<_>>()));

@@ -2126,6 +2126,12 @@ impl Db {
         Ok(rows.into_iter().collect())
     }
 
+    /// When this "needs you" item was first considered for push, i.e. first listed.
+    pub fn push_seen_at(&self, item_id: &str) -> Result<Option<String>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT seen_at FROM push_seen WHERE item_id = ?1", [item_id], |r| r.get(0)).optional()?)
+    }
+
     /// Forgets push marks older than 30 days; returns how many.
     pub fn prune_push_seen(&self) -> Result<usize> {
         let c = self.0.lock().unwrap();
