@@ -7,15 +7,14 @@ import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
 import { startAll, startDeliveryLabel, startDeliveryTitle } from "../../lib/startDelivery";
 import { endCardHeading, uiGrillHold, uiGrillStartedLabel, uiGrillState } from "../../lib/uiGrill";
-import { cardAction, deliveryStateLine, stateDot, type StateDot } from "../../lib/deliveryState";
+import { cardAction } from "../../lib/deliveryState";
 import type { DeliverySummary } from "../../lib/specViews";
-import { useIssueClick } from "../../lib/openIssue";
-import { useNow } from "../../lib/useNow";
 import { reloadDeliverySummaries, useDeliverySummaries } from "../../hooks/useDeliverySummaries";
 import { DeliveryButtons } from "../TaskActions";
 import { errorText, useAction } from "../../lib/useAction";
 import { StartWarning } from "../../components/StartWarning";
 import { DesignWait, designWaiting } from "../../components/DesignWait";
+import { DeliveryStateLine } from "../../components/DeliveryStateLine";
 import { WorkflowWarnings } from "../../components/WorkflowWarnings";
 import { api, type DeliveryStarted, type EndCard as Card, type CardSpec, type PlannedIssue } from "../../lib/api";
 
@@ -45,32 +44,6 @@ function startedOf(card: Card | undefined, d: { repo: string; spec: number }): D
 type Action = ReturnType<typeof useAction>;
 /** Runs `f` as action `a`, on the spec `on` (its key: only its button breathes), or on all of them (Start all). */
 type Run = (a: Action, f: () => Promise<unknown>, on?: string) => Promise<unknown>;
-
-const DOT: Record<StateDot, string> = { accent: "bg-accent", bad: "bg-bad", muted: "bg-fg-3", warn: "bg-warn", good: "bg-good", merged: "bg-merged" };
-
-/** A started Delivery's live state line, as on its spec's page: a dot of its state's colour and the server's words,
- *  opening the spec's issue (in the chat's modal, when there is one). */
-function StateLine({ live }: { live: DeliverySummary }) {
-  const now = useNow(30_000, live.state_line?.tone === "ci");
-  const click = useIssueClick(live.issue_id ?? "");
-  const line = deliveryStateLine(live, now);
-  if (!line) return null;
-  // Right after the button (Clear context follows it, not pushed to the edge), on its own row when it doesn't fit.
-  const cls = "flex min-w-0 max-w-[30rem] items-start gap-1.5 text-[12.5px] text-fg-2";
-  const inner = (
-    <>
-      <span className={cx("mt-[6px] size-1.5 shrink-0 rounded-full", DOT[stateDot(live, line.tone)])} />
-      <span className="min-w-0">{line.text}</span>
-    </>
-  );
-  return live.issue_id ? (
-    <Link to={`/issues/${live.issue_id}`} onClick={click} className={cx(cls, "hover:text-fg hover:underline")} data-delivery-state={line.tone} title="Open the spec">
-      {inner}
-    </Link>
-  ) : (
-    <span className={cls} data-delivery-state={line.tone}>{inner}</span>
-  );
-}
 
 /** One published spec (or standalone ticket) with its tickets, its own Start delivery and, with UI tickets and a
  *  Designer in the team, its UI grill. `entry` is its place on the card: 0 the top one, then `more`'s. */
@@ -186,7 +159,7 @@ function SpecBlock({ agentId, messageId, entry, item, live, busy, on, run, start
         )}
         {/* Started: the button that carries it on (Resume, Reopen delivery), then its live state line. */}
         {delivery && action !== "start" && live && <DeliveryButtons d={live} a={acts} pause={false} className="text-[12.5px]" />}
-        {delivery && action !== "start" && live?.started && <StateLine live={live} />}
+        {delivery && action !== "start" && live?.started && <DeliveryStateLine live={live} issueId={live.issue_id} />}
         {/* No summary of it yet (or an older server): what the card saw when it started. */}
         {delivery && action !== "start" && !live?.started && startedOn && (
           <Link to={`/agents/${startedOn.agent_id}`} className="font-mono text-[11.5px] text-accent hover:underline">

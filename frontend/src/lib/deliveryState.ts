@@ -79,6 +79,15 @@ export function cardAction(live: Pick<IssueDelivery, "started" | "can_pause" | "
   return show.reopen ? "reopen" : show.resume ? "resume" : null;
 }
 
+/** The action on a spec's issue card in the chat: [`cardAction`] from its Delivery as the card read it (`d`: undefined
+ *  until read, null when it has none yet, so Start makes it). Nothing until it's read, and no Start on a spec someone
+ *  else owns (`ownedElsewhere`), as on its page; once started, Resume or Reopen delivery whoever owns it. */
+export function issueCardAction(d: Pick<IssueDelivery, "started" | "can_pause" | "can_resume" | "can_reopen"> | null | undefined, ownedElsewhere: boolean): "start" | "resume" | "reopen" | null {
+  if (d === undefined) return null;
+  const action = cardAction(d, false);
+  return action === "start" && ownedElsewhere ? null : action;
+}
+
 /** The colour of the dot before a chat card's state line: its tone's, but `warn` when it's done with tickets to build
  *  (Reopen delivery waits on the user) and `merged` once its spec PR merged. */
 export type StateDot = "accent" | "bad" | "muted" | "warn" | "good" | "merged";
