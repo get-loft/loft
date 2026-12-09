@@ -166,6 +166,20 @@ test("the single card waits for the missing roles, names who asked for changes, 
   ready.done();
 });
 
+test("any failure label holds the card, needed or not and in any case, as Needs you does", () => {
+  const leftover = render([tracked(1, ["QA:Failed"], { needs: [] })]);
+  assert.match(leftover.host.textContent!, /QA asked for changes/);
+  assert.doesNotMatch(leftover.host.textContent!, /Ready to merge/);
+  leftover.done();
+  const unneeded = render([tracked(2, ["tests:green", "security:findings"], { needs: ["tests"] })]);
+  assert.match(unneeded.host.textContent!, /Security asked for changes/);
+  assert.doesNotMatch(unneeded.host.textContent!, /Ready to merge/);
+  unneeded.done();
+  const upper = render([tracked(3, ["TESTS:GREEN"], { needs: ["tests"] })]);
+  assert.match(upper.host.textContent!, /Ready to merge/, "a pass label in capitals still counts");
+  upper.done();
+});
+
 test("the merge-order rows say what each waits for, and a PR Loft doesn't track keeps today's labels", () => {
   const { host, done } = render([tracked(1, ["tests:green"], { needs: ["tests", "security"] }), tracked(2, ["qa:failed"], { needs: ["tests", "qa"] }), pr(3), tracked(4, ["tests:green", "security:passed"], { needs: ["tests", "security"] })]);
   const line2 = (n: number) => host.querySelector(`[aria-label="Merge #${n}"]`)!.parentElement!.textContent!;

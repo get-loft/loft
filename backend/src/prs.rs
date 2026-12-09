@@ -408,10 +408,11 @@ async fn needs(state: &AppState, pr: &mut PullRequest) -> Vec<&'static str> {
     kinds
 }
 
-/// Whether its verdicts hold a PR back: a failure label, or a kind in `pr.needs` whose pass label isn't on its current
-/// head (`passes_sha`). A PR that needs none is held only by a failure. The web's `pendingVerdicts` reads the same rule.
+/// Whether its verdicts hold a PR back: any failure label, of a kind it needs or not (a leftover one too), or a kind in
+/// `pr.needs` whose pass label isn't on its current head (`passes_sha`). Labels match ignoring case. A PR that needs
+/// none is held only by a failure. The web's `pendingVerdicts` reads the same rule.
 pub(crate) fn verdicts_hold(pr: &PullRequest) -> bool {
-    let has = |label: &str| pr.labels.iter().any(|l| l == label);
+    let has = |label: &str| pr.labels.iter().any(|l| l.eq_ignore_ascii_case(label));
     let on_head = !pr.head_sha.is_empty() && pr.passes_sha == pr.head_sha;
     VERDICTS.iter().any(|(_, _, bad)| has(bad)) || pr.needs.iter().any(|k| !(on_head && VERDICTS.iter().any(|(kind, good, _)| kind == k && has(good))))
 }
@@ -736,6 +737,20 @@ pub async fn backfill(state: AppState) {
 mod tests {
     use super::*;
     use crate::github::tests::{own_fake, state_with_token};
+
+    /// Any failure label holds a PR, needed or not, and labels match ignoring case: the rule the web card reads (#1170).
+    #[test]
+    fn any_failure_label_holds_a_pr_and_labels_match_ignoring_case() {
+        let pr = |needs: &[&str], labels: &[&str]| PullRequest {
+            head_sha: "head1".into(), passes_sha: "head1".into(),
+            needs: needs.iter().map(|k| k.to_string()).collect(), labels: labels.iter().map(|l| l.to_string()).collect(), ..Default::default()
+        };
+        assert!(!verdicts_hold(&pr(&[], &[])), "needs none, no failure");
+        assert!(verdicts_hold(&pr(&[], &["qa:failed"])), "a leftover failure with no needs");
+        assert!(verdicts_hold(&pr(&["tests"], &["tests:green", "QA:Failed"])), "a failure of a kind it doesn't need, in capitals");
+        assert!(!verdicts_hold(&pr(&["tests", "security"], &["TESTS:GREEN", "Security:Passed"])), "passes in capitals count");
+        assert!(verdicts_hold(&pr(&["tests", "security"], &["tests:green"])), "security still waits");
+    }
 
     fn pull(slug: &str, n: i64, sha: &str) -> Value {
         json!({ "number": n, "title": "Retry cap", "state": "open", "draft": false, "mergeable": true, "mergeable_state": "clean",
