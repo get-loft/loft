@@ -6288,12 +6288,70 @@ pub(crate) mod tests {
         let qa = moved(&st, &busy(&st, "Twin QA", "home", "qa"), "home", &["twin-a", "twin-b"]);
 
         let err = tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "x" })).await.unwrap_err();
-        assert!(err.starts_with("#41 names a Delivery in more than one of your projects (spec #40 in project twin-a, spec #40 in project twin-b)"), "{err}");
+        assert_eq!(err, "#41 names more than one Delivery in your projects: ticket #41 of spec #40 in project twin-a, and ticket #41 of spec #40 in project twin-b. Loft can't tell which one you mean, so nothing was done: tell the user, who must pick one.");
 
         tool(&st, &dev_a, "submit_ticket", submit_41()).await.unwrap();
         tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
         let state_of = |slug: &str| st.db.get_delivery(slug, 40).unwrap().unwrap().ticket(41).unwrap().state.clone();
         assert_eq!((state_of("octo/twin-a"), state_of("octo/twin-b")), ("closed".to_string(), "started".to_string()));
+    }
+
+    /// #1073: a ticket an agent reviewed in one project, now closed, doesn't hold up the same number waiting for it in
+    /// another.
+    #[tokio::test]
+    async fn a_closed_ticket_in_another_project_leaves_the_same_number_to_the_one_waiting() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (dev_a, team_a) = building(&st, &fake, "twin-a", &["qa"]).await;
+        tool(&st, &dev_a, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &team_a[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        let (dev_b, _) = building(&st, &fake, "twin-b", &[]).await;
+        let qa = moved(&st, &team_a[0], "twin-a", &["twin-b"]);
+        tool(&st, &dev_b, "submit_ticket", submit_41()).await.unwrap();
+        assert!(woken(&st, &qa).last().unwrap().contains("#41"), "{:?}", woken(&st, &qa));
+
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(st.db.get_delivery("octo/twin-b", 40).unwrap().unwrap().ticket(41).unwrap().state, "closed");
+    }
+
+    /// #1073: a ticket in one project and a spec PR in its final review in another with the same number are told apart
+    /// like two tickets: one Code reviewer waited on by both is refused, and nothing lands on the spec PR; a QA that
+    /// isn't on the final review reviews the ticket.
+    #[tokio::test]
+    async fn a_ticket_and_another_projects_spec_pr_with_the_same_number_are_told_apart() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (a, b) = ("octo/shadow-a", "octo/shadow-b");
+        // B: every ticket closed, waiting for its final Code Review. Its spec PR is #41 on its own repo.
+        let (dev_b, _) = building_both(&st, &fake, "shadow-b", &["code_reviewer"]).await;
+        tool(&st, &dev_b, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &dev_b, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        crate::delivery::update(&st, b, 40, |d| {
+            d.pr = Some(41);
+            for (i, t) in d.tickets.iter_mut().enumerate() {
+                t.number = 61 + i as i64;
+            }
+        });
+        assert_eq!(st.db.get_delivery(b, 40).unwrap().unwrap().step_state(), "final_review");
+        // A: the Code reviewer and QA review each ticket; its ticket #41 is submitted and waits for them.
+        let (dev_a, team_a) = building(&st, &fake, "shadow-a", &["code_reviewer", "qa"]).await;
+        crate::project_settings::set(&st, "shadow-a", "ticket_reviewers", &json!(["code_reviewer", "qa"]), None).unwrap();
+        // One Code reviewer and one QA work in both projects.
+        let cr = moved(&st, &team_a[0], "shadow-a", &["shadow-b"]);
+        let qa = moved(&st, &team_a[1], "shadow-a", &["shadow-b"]);
+        tool(&st, &dev_a, "submit_ticket", submit_41()).await.unwrap();
+        let comments = posts(&fake, b, "issues/41/comments").len();
+
+        let err = tool(&st, &cr, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Ticket 41 of shadow-a is fine." })).await.unwrap_err();
+        assert_eq!(err, "#41 names more than one Delivery in your projects: ticket #41 of spec #40 in project shadow-a, and the final review of spec #40 in project shadow-b. Loft can't tell which one you mean, so nothing was done: tell the user, who must pick one.");
+        assert_eq!(st.db.get_delivery(b, 40).unwrap().unwrap().state, "final_review");
+        assert_eq!(posts(&fake, b, "issues/41/comments").len(), comments);
+        let verdicts = || st.db.get_delivery(a, 40).unwrap().unwrap().ticket(41).unwrap().verdicts.clone();
+        assert_eq!(verdicts().get("code_reviewer").map(String::as_str), Some("pending"));
+
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(verdicts().get("qa").map(String::as_str), Some("pass"));
+        assert_eq!(st.db.get_delivery(b, 40).unwrap().unwrap().state, "final_review");
     }
 
     #[tokio::test]
