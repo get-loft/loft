@@ -72,6 +72,7 @@ import { AskButtons } from "./AskButtons";
 import { useOffered } from "../../hooks/useOffered";
 import { foldCost, foldQuiet, fmtRange, type Fold } from "../../lib/quietRuns";
 import { QUOTE_GONE_NOTE, jumpStep, messageAnchor, quotable, quoteGone, quoteOf, replyLabel, replyOf, copiedToBox } from "../../lib/reply";
+import { ThumbScroll } from "../../components/ScrollThumb";
 
 type Item =
   | { t: "msg"; m: Message }
@@ -700,9 +701,9 @@ export function Chat({
       )}
 
       {/* transcript */}
-      <div
+      <ThumbScroll
         ref={scroller}
-        className="min-h-0 flex-1 overflow-y-auto"
+        frame="min-h-0 flex-1"
         onScroll={(e) => {
           const el = e.currentTarget;
           stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
@@ -745,7 +746,7 @@ export function Chat({
             lastRun && <RunIndicator running={false} durationMs={lastRun.durationMs} endedAt={lastRun.endedAt} />
           )}
         </div>
-      </div>
+      </ThumbScroll>
 
       {/* composer */}
       <div className="border-t border-line px-6 py-4">

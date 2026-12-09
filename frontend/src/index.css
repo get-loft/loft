@@ -247,6 +247,46 @@ body::after {
   scrollbar-color: var(--color-ink-600) transparent;
 }
 
+/* The main scroll areas' own `scroll-thumb` (#671, components/ScrollThumb.tsx): on the desktop the native bar hides and
+   the thumb draws over the area, 6px, no track, 3px from the edge. It never widens; its hit area is wider than it looks.
+   A squash flattens it at once and it springs back on this transform transition. */
+@media (min-width: 48rem) {
+  .own-scroll {
+    scrollbar-width: none;
+  }
+  .own-scroll::-webkit-scrollbar {
+    display: none;
+  }
+}
+.scroll-thumb {
+  position: absolute;
+  right: 3px;
+  width: 6px;
+  border-radius: 9999px;
+  background: var(--color-ink-600);
+  opacity: 0;
+  pointer-events: none;
+  touch-action: none;
+  transition:
+    opacity 200ms,
+    transform 420ms cubic-bezier(0.34, 1.45, 0.5, 1);
+}
+.scroll-thumb::before {
+  content: "";
+  position: absolute;
+  inset: 0 -3px;
+}
+.scroll-thumb[data-shown]:not([data-fits]) {
+  opacity: 1;
+  pointer-events: auto;
+}
+@media (prefers-reduced-motion: reduce) {
+  .scroll-thumb {
+    transition: none !important;
+    transform: none !important;
+  }
+}
+
 @layer components {
   .eyebrow {
     @apply font-mono text-[10.5px] uppercase tracking-[0.14em] text-fg-3;

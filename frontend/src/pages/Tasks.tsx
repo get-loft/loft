@@ -215,7 +215,7 @@ export default function TasksPage() {
           <BoardPage filter={filterMenu} kept={kept} issues={issues} tasks={tasks} deliveries={deliveries} loaded={deliveriesLoaded} agentById={agentById} params={params} setParams={(n) => setParams(n)} openSpec={(id) => openOnBoard(id)} openTicket={(id) => openOnBoard(id)} />
         )}
       </div>
-      {openId && <Dialog title="Issue" size="page" onClose={() => openOnBoard(null)}>{detail}</Dialog>}
+      {openId && <Dialog title="Issue" size="page" thumb onClose={() => openOnBoard(null)}>{detail}</Dialog>}
       {creating && <NewTaskDialog agents={agents} projects={projects} onClose={() => setCreating(false)} />}
     </div>
   );
@@ -236,7 +236,7 @@ export function IssueModal({ id: first, onClose }: { id: string; onClose: () => 
   useEffect(loadDeliveries, [loadDeliveries]);
   const t = tasks?.find((x) => x.id === id);
   return (
-    <Dialog title="Issue" size="page" onClose={onClose}>
+    <Dialog title="Issue" size="page" thumb onClose={onClose}>
       <OpenIssue.Provider value={setId}>
         {t ? (
           <TaskDetail task={t} tasks={tasks ?? []} agents={agents} agentById={agentById} repos={repos} deliveries={deliveries} reloadDeliveries={loadDeliveries}
