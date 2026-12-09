@@ -22,6 +22,7 @@ import { latestOnly } from "../lib/latest";
 import { startDeliveryLabel } from "../lib/startDelivery";
 import { useAction } from "../lib/useAction";
 import { uiGrillHold } from "../lib/uiGrill";
+import { DesignWait } from "../components/DesignWait";
 
 const ACTIVE = ["in_progress", "blocked", "waiting_approval"];
 const FINISHED = ["done", "failed", "cancelled"];
@@ -347,7 +348,7 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
   if (d?.started) {
     const minutes = actionsMinutes(d);
     const parts = [
-      !d.agent_id && <span key="gone">The agent building it is gone</span>,
+      !d.agent_id && !d.design_wait && <span key="gone">The agent building it is gone</span>,
       d.agent_id && <span key="who" className="inline-flex items-center gap-1.5">with <AgentLink id={d.agent_id} name={d.agent_name ?? "An agent"} agentById={agentById} /></span>,
       d.pr && <PrLink key="pr" repo={t.github?.repo} pr={d.pr}>PR #{d.pr}</PrLink>,
       minutes && <span key="min" title={minutes.title} data-delivery-minutes>{minutes.text}</span>,
@@ -359,6 +360,7 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
             {parts.flatMap((x, i) => (i ? [<span key={`dot${i}`}>·</span>, x] : [x]))}
           </div>
         )}
+        {d.design_wait && <DesignWait wait={d.design_wait} spec={n} started />}
         {!n && <div className="text-[12.5px] text-fg-3">Done when you merge it from Loft.</div>}
       </StartedCard>
     );
@@ -383,6 +385,7 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
           </ActionButton>
         )}
       </div>
+      {d?.design_wait && <DesignWait wait={d.design_wait} spec={n} started={false} className="mt-2" />}
       {hold && (
         <Link to={`/agents/${hold.agent_id}`} title={hold.title} className="mt-2 inline-block text-[12.5px] text-accent hover:underline" data-ui-grill-hold>
           {hold.label}

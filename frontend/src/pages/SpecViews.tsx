@@ -14,6 +14,7 @@ import { useAction } from "../lib/useAction";
 import { DeliveryLine } from "../components/DeliveryLine";
 import { ActionButton } from "../components/ActionButton";
 import { ErrorLine } from "../components/Callout";
+import { DesignWait } from "../components/DesignWait";
 import { StartWarning } from "../components/StartWarning";
 import { WorkflowLine } from "../components/WorkflowWarnings";
 import { AgentLink, DeliveryButtons, SaidLine, useDeliveryActions } from "./TaskActions";
@@ -152,6 +153,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
           {hold.label}
         </Link>
       )}
+      {d?.design_wait && <DesignWait wait={d.design_wait} spec={spec.github?.number} started={d.started} className="-mt-1.5" />}
       {line?.tone === "ci" && stage === "delivery" && <DeliveryLine d={d} className="-mt-1.5" />}
       {reason && (
         <div className={cx("-mt-1.5 text-[12.5px]", line?.tone === "stalled" ? "text-bad" : line?.tone === "needs_you" ? "text-warn" : "text-fg-2")}>
