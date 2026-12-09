@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { TriangleAlert } from "lucide-react";
-import { api, type UpdateStatus } from "../lib/api";
+import { api, type OlderBuild, type UpdateStatus } from "../lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
 import { Callout } from "../components/Callout";
@@ -84,5 +84,20 @@ export function UpdateFromView({ value, saved, status, live, onChange }: { value
         </Callout>
       )}
     </div>
+  );
+}
+
+/** Settings → Updates & backups, above auto-update, whether it's on or off: start.sh's build failed and Loft runs the older
+ *  build on disk, until a build that works starts. */
+export function OlderBuildNotice({ build }: { build: OlderBuild }) {
+  return (
+    <Callout tone="warn" icon={<TriangleAlert />}>
+      <p className="font-medium text-fg">Loft is running an older build: the last build failed</p>
+      <p className="mt-0.5 text-fg-3">
+        It runs <span className="font-mono">{build.running}</span>; the checkout is at <span className="font-mono">{build.head}</span>.
+      </p>
+      <pre data-error className="mt-1.5 max-h-48 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] text-fg-2">{build.error}</pre>
+      <p className="mt-1.5">{build.fix}</p>
+    </Callout>
   );
 }

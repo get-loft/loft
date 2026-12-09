@@ -154,7 +154,7 @@ test("The inspector's Clean workspace button opens Clean filtered to that agent"
   const { WorkspaceSize } = await vite.ssrLoadModule("/src/pages/agents/Inspector.tsx");
   const { div, unmount } = await render(h(WorkspaceSize, { id: "agent 1" }));
   await flush();
-  assert.match(div.textContent!, /Workspace 21 GB/);
+  assert.match(div.textContent!, /Takes 21 GB on this Mac\./);
   const link = [...div.querySelectorAll("a")].find((a) => a.textContent === "Clean workspace")!;
   assert.equal(link.getAttribute("href"), "/settings/mac/clean?agent=agent%201");
   unmount();
@@ -176,7 +176,141 @@ test("a refused Restart says why under the status menu's Update row (#1052, #106
   unmount();
 });
 
+test("after a failed restart, two quick clicks send one restart: Restart stays off until a status read that began a second after the request (#1106)", async () => {
+  const failed = { phase: "restart", current: "abc", latest: "def", running_agents: 0, error: null, why: "restart failed: exec: permission denied", branch: "develop" };
+  let reads = 0;
+  api.update = async () => (reads++, { ...failed });
+  let posts = 0;
+  let answer = later<{ ok: boolean }>();
+  api.restart = () => (posts++, answer.promise);
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  let page: Awaited<ReturnType<typeof render>> | undefined;
+  try {
+    const { UpdateRow, useUpdateStatus } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
+    // A read on each reconnect: going offline and back starts one at `now`.
+    let reconnect = async () => {};
+    function Row() {
+      const [live, setLive] = useState(true);
+      reconnect = async () => {
+        await act(async () => setLive(false));
+        await act(async () => setLive(true));
+        await flush();
+      };
+      const s = useUpdateStatus(live);
+      return s && h(UpdateRow, { s, live });
+    }
+    page = await render(h(Row));
+    await flush();
+    const div = page.div;
+    const button = () => div.querySelector<HTMLButtonElement>("[data-update] button")!;
+    assert.equal(button().disabled, false, "the old failure leaves Restart on");
+    await act(async () => void button().click());
+    await act(async () => void button().click());
+    // The request returns ~300 ms before the restart fails: the status still says the old failure.
+    await act(async () => answer.resolve({ ok: true }));
+    await flush();
+    assert.equal(button().disabled, true, "not freed by the old failure");
+    assert.equal(button().textContent, "Restarting…");
+    await act(async () => void button().click());
+    assert.equal(posts, 1, "one restart");
+    // A read that began half a second after the request: it may still hold the old status.
+    now += 500;
+    const before = reads;
+    await reconnect();
+    assert.ok(reads > before, "read again");
+    assert.equal(button().disabled, true);
+    // A read that began a second after it: it failed again, and Restart is on.
+    now += 600;
+    await reconnect();
+    assert.equal(button().disabled, false);
+    answer = later();
+    await act(async () => void button().click());
+    assert.equal(posts, 2);
+  } finally {
+    // Unmounted even when it fails: the restart poll would keep the test running.
+    await page?.unmount();
+    Date.now = realNow;
+  }
+});
+
+test("a sent restart survives the status menu closing: reopened within the hold, Restart stays off (#1106)", async () => {
+  const failed = { phase: "restart", current: "abc", latest: "def", running_agents: 0, error: null, why: "restart failed: exec: permission denied", branch: "develop" };
+  api.update = async () => ({ ...failed });
+  let posts = 0;
+  api.restart = async () => (posts++, { ok: true });
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  let page: Awaited<ReturnType<typeof render>> | undefined;
+  try {
+    const { UpdateRow, useUpdateStatus } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
+    // The menu: UpdateRow unmounts when it closes, as the status menu does on a click outside.
+    let setOpen: (v: boolean) => void = () => {};
+    let reconnect = async () => {};
+    function Menu() {
+      const [open, set] = useState(true);
+      const [live, setLive] = useState(true);
+      setOpen = set;
+      reconnect = async () => {
+        await act(async () => setLive(false));
+        await act(async () => setLive(true));
+        await flush();
+      };
+      const s = useUpdateStatus(live);
+      return s && open ? h(UpdateRow, { s, live }) : null;
+    }
+    page = await render(h(Menu));
+    await flush();
+    const div = page.div;
+    const button = () => div.querySelector<HTMLButtonElement>("[data-update] button")!;
+    await act(async () => void button().click());
+    await flush();
+    assert.equal(button().disabled, true);
+    await act(async () => setOpen(false));
+    await act(async () => setOpen(true));
+    assert.equal(button().disabled, true, "reopened within the hold: still off");
+    await act(async () => void button().click());
+    assert.equal(posts, 1, "one restart");
+    // A read that began a second after the request says it failed again: Restart is on.
+    now += 1100;
+    await reconnect();
+    assert.equal(button().disabled, false);
+  } finally {
+    await page?.unmount();
+    Date.now = realNow;
+  }
+});
+
 const sweepLog = { at: new Date().toISOString(), what: "Sweep before update", title: "Sweep before update…", running: true, ended_at: null, sweep: true, lines: [], skipped: [], freed_bytes: 0, removed: 0, failed: 0 };
+
+test("a failed restart says why under the status menu's Update row in failure ink, two lines at most, an unbroken token wrapping too; the agents it waits for in the usual ink (#1109)", async () => {
+  const { UpdateRow } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
+  const note = (div: Element) => div.querySelector("[data-restart-note]");
+  const base = { phase: "restart", current: "abc", latest: null, error: null, branch: "develop" };
+  let { div, unmount } = await render(h(UpdateRow, { s: { ...base, running_agents: 0, why: "restart failed: exec: permission denied" }, live: true }));
+  await flush();
+  assert.equal(note(div)!.textContent, "restart failed: exec: permission denied");
+  assert.ok(note(div)!.classList.contains("text-bad") && note(div)!.classList.contains("line-clamp-2"));
+  assert.ok(note(div)!.classList.contains("break-words"), "a 120-character token wraps, so the clamp ends in …");
+  unmount();
+  ({ div, unmount } = await render(h(UpdateRow, { s: { ...base, running_agents: 2, why: "2 agents are running; restarts when they finish" }, live: true })));
+  await flush();
+  assert.equal(note(div)!.textContent, "2 agents are running; restarts when they finish");
+  assert.ok(note(div)!.classList.contains("text-fg-2") && !note(div)!.classList.contains("text-bad"));
+  unmount();
+  // Nothing to say, or a held restart says what it waits for: no note.
+  ({ div, unmount } = await render(h(UpdateRow, { s: { ...base, running_agents: 0, why: null }, live: true })));
+  await flush();
+  assert.equal(note(div), null);
+  unmount();
+  const held = { what: "sweeping", since: new Date().toISOString() };
+  ({ div, unmount } = await render(h(UpdateRow, { s: { ...base, running_agents: 0, why: "restart failed: boom", before_restart: held }, live: true })));
+  await flush();
+  assert.equal(note(div), null);
+  unmount();
+});
 
 test("while a restart sweeps, the status menu's Update row says so with the run indicator and links to the sweep's log; no Restart button", async () => {
   const since = new Date(Date.now() - 65_000).toISOString();
