@@ -321,9 +321,14 @@ fn pr_candidates(ms: &[&Memory], prs: &[PullRequest], home: &HashMap<String, Str
         let named: HashSet<String> = refs.iter().filter_map(|(slug, _, _)| slug.clone()).collect();
         let mut states = vec![];
         for (slug, n, surely) in refs {
+            // To keep a memory out, a PR named without a repo is open if it's open in a named repo or at home.
+            let at_home = |p: &PullRequest| home.get(&m.agent_id).is_some_and(|h| p.slug.eq_ignore_ascii_case(h));
+            if slug.is_none() && prs.iter().any(|p| p.number == n && p.state == "open" && (named.contains(&p.slug.to_lowercase()) || at_home(p))) {
+                continue 'memories;
+            }
             let in_repo = |p: &PullRequest| match &slug {
                 Some(s) => p.slug.eq_ignore_ascii_case(s),
-                None if named.is_empty() => home.get(&m.agent_id).is_some_and(|h| p.slug.eq_ignore_ascii_case(h)),
+                None if named.is_empty() => at_home(p),
                 None => named.contains(&p.slug.to_lowercase()),
             };
             let mut hits: Vec<&PullRequest> = prs.iter().filter(|p| p.number == n && in_repo(p)).collect();
@@ -1105,6 +1110,7 @@ mod tests {
         add(&db, "PR #10 passed; pull request #12 still waits", "", "episode", "run");
         add(&db, "PR #10 passed, PR#12 still waits", "", "episode", "run");
         add(&db, "PR #10 and #12 passed", "", "episode", "run");
+        add(&db, "octo/api#1 → PR #3 passed; #12 still open", "", "episode", "run");
         add(&db, "octo/loft#12 QA pass at 70aabc57", "", "episode", "run");
         add(&db, "PR #10 merged, octo/loft#12 waits", "", "project", "run");
         add(&db, "PR #10 passed, PR #99 still waits", "", "episode", "run");
