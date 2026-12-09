@@ -4285,6 +4285,17 @@ pub(crate) mod tests {
         let d = delivery(&st, slug);
         assert_eq!((d.ticket(41).unwrap().state.as_str(), d.ticket(41).unwrap().notes.as_str(), d.ticket(42).unwrap().state.as_str()), ("started", "Off by one.", "review"));
         assert!(woken(&st, &second).is_empty());
+
+        // The ticket's log keeps each round for the LoftFlow's Live thread, and Live work sends it.
+        tool(&st, &first, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass" })).await.unwrap();
+        let log = delivery(&st, slug).ticket(41).unwrap().log.clone();
+        let lines: Vec<(&str, &str, &str)> = log.iter().map(|e| (e.by.as_str(), e.what.as_str(), e.note.as_str())).collect();
+        assert_eq!(lines, vec![("dev", "built", ""), ("qa", "changes", "Off by one."), ("dev", "fixed", ""), ("qa", "pass", ""), ("ci", "pass", "")]);
+        let live = crate::delivery::live_route(axum::extract::State(st.clone())).await.unwrap().0;
+        let t = live["deliveries"][0]["tickets"].as_array().unwrap().iter().find(|t| t["number"] == 41).unwrap().clone();
+        assert_eq!((t["rounds"].clone(), t["log"][1]["note"].clone()), (json!(1), json!("Off by one.")));
+        assert_eq!(t["reviewers"], json!(["qa"]), "the roles its submit fixed");
     }
 
     /// The pipeline limit holds whatever the Lead asks: a Dev building a ticket takes no second one, and one
@@ -6960,7 +6971,7 @@ pub(crate) mod tests {
         let shape: Vec<(i64, &str, Vec<i64>, Vec<String>)> = d.tickets.iter().map(|t| (t.number, t.state.as_str(), t.blocked_by.clone(), t.waiting_on.clone())).collect();
         assert_eq!(shape, vec![(41, "closed", vec![], vec![]), (42, "elsewhere", vec![], vec![]), (43, "open", vec![42], vec![]), (45, "started", vec![41], vec![]), (46, "open", vec![], vec!["octo/elsewhere#98".to_string()])]);
         assert_eq!(d.tickets.iter().filter(|t| t.ui).map(|t| t.number).collect::<Vec<_>>(), [43], "labelled `ui`: the Designer reviews it");
-        assert_eq!(v["tickets"][1], json!({ "number": 42, "title": "Ticket 42", "state": "elsewhere", "skipped": "is labelled in-progress", "waiting_on": [], "agent_id": null, "agent_name": null, "waiting": null, "waiting_for_ci": false, "ci_since": null, "step": null }));
+        assert_eq!(v["tickets"][1], json!({ "number": 42, "title": "Ticket 42", "state": "elsewhere", "skipped": "is labelled in-progress", "waiting_on": [], "agent_id": null, "agent_name": null, "waiting": null, "waiting_for_ci": false, "ci_since": null, "step": null, "rounds": 0, "reviewers": [], "log": [] }));
         assert_eq!(v["current"], json!({ "number": 45, "title": "Ticket 45" }));
 
         // Again, or on another device: who has it, and nothing started twice.
@@ -9319,6 +9330,9 @@ pub(crate) mod tests {
 
         // A fresh set of rounds: the first two go back to the Dev, the third to the user again.
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        // The log keeps its rounds across the resume: the submit after it fixes the last changes, it doesn't build anew.
+        let whats: Vec<String> = delivery(&st, slug).tickets[0].log.iter().map(|e| e.what.clone()).collect();
+        assert_eq!(whats, ["built", "changes", "fixed", "changes", "fixed", "changes", "fixed"]);
         let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Change 4." })).await.unwrap();
         assert!(out.ends_with("The Dev is fixing #41 (round 1 of 3)."), "{out}");
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();

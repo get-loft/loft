@@ -21,6 +21,8 @@ const MAX_LABEL: usize = 50;
 /// A proposal's title and reason, at most.
 const MAX_TITLE: usize = 120;
 const MAX_REASON: usize = 500;
+/// The user's description of how work should be checked, at most.
+const MAX_DESCRIPTION: usize = 2000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,18 +167,20 @@ fn view(state: &AppState, project: &str) -> Value {
         })
         .collect();
     let edited = state.db.loftflow(project).ok().flatten().is_some();
-    json!({ "project": project, "flow": flow(state, project), "default": !edited, "log": log, "roles": roles(state, project) })
+    // The describe-it box needs a Lead to draft: without one it says so and keeps the templates.
+    let lead = state.db.agent_with_role(project, "lead").ok().flatten().map(|a| json!({ "id": a.id, "name": a.name, "avatar": a.avatar }));
+    json!({ "project": project, "flow": flow(state, project), "default": !edited, "log": log, "roles": roles(state, project), "lead": lead })
 }
 
 /// Every role a step can have, as the user sees it, with the team's agents in it (none: a step skips it): the
-/// first one's face and every one's name.
+/// first one's face, every one's name and every one's id (Live finds a run's role by its agent).
 fn roles(state: &AppState, project: &str) -> Vec<Value> {
     std::iter::once("dev")
         .chain(crate::project_settings::REVIEWER_ROLES.iter().map(|(k, _)| *k))
         .map(|r| {
             let all = state.db.agents_with_role(project, r).unwrap_or_default();
             let names = all.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
-            let agent = all.first().map(|a| json!({ "id": a.id, "name": names, "avatar": a.avatar }));
+            let agent = all.first().map(|a| json!({ "id": a.id, "ids": all.iter().map(|a| &a.id).collect::<Vec<_>>(), "name": names, "avatar": a.avatar }));
             json!({ "role": r, "label": crate::planning::role_label(r), "agent": agent })
         })
         .collect()
@@ -215,6 +219,46 @@ pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -
         }
     }
     Ok(Json(view(&state, &project)))
+}
+
+#[derive(Deserialize)]
+pub struct DraftBody {
+    project: String,
+    text: String,
+}
+
+/// `POST /api/projects/loftflow/draft` with `{ project, text }`: the user describes how work should be checked, and the
+/// project's Lead drafts a LoftFlow from it with `propose_loftflow`. The user's words show in the Lead's chat.
+pub async fn draft_route(State(state): State<AppState>, Json(body): Json<DraftBody>) -> ApiResult<Value> {
+    let project = project_of(&body.project)?;
+    let text = body.text.trim();
+    if text.is_empty() {
+        return Err(bad("Describe how you want work checked."));
+    }
+    if text.chars().count() > MAX_DESCRIPTION {
+        return Err(bad(format!("A description has at most {MAX_DESCRIPTION} characters.")));
+    }
+    let lead = state
+        .db
+        .agent_with_role(&project, "lead")?
+        .ok_or_else(|| crate::api::ApiError(axum::http::StatusCode::NOT_FOUND, format!("{project} has no Lead to draft a LoftFlow. Pick a template instead.")))?;
+    crate::agents::add_msg(&state, &lead.id, None, "user", "text", text, json!({ "loftflow_draft": project }));
+    crate::agents::wake_for_user(&state, &lead.id, draft_prompt(&state, &project, text));
+    Ok(Json(json!({ "lead": { "id": lead.id, "name": lead.name, "avatar": lead.avatar } })))
+}
+
+/// The Lead's wake for a description: the user's words, the flow now and the team's roles, and to answer with
+/// `propose_loftflow`.
+fn draft_prompt(state: &AppState, project: &str, text: &str) -> String {
+    let now = serde_json::to_string(&flow(state, project)).unwrap();
+    let team: Vec<String> = roles(state, project)
+        .iter()
+        .map(|r| format!("`{}` ({})", r["role"].as_str().unwrap_or(""), r["agent"]["name"].as_str().map_or("no one on the team: a step skips it", |n| n)))
+        .collect();
+    format!(
+        "[LoftFlow draft for {project}] The user describes how they want work on {project} checked:\n{text}\n\nDraft {project}'s LoftFlow from it and send it with `mcp__loft__propose_loftflow` (project `{project}`), a short title and your reason in one sentence. It shows on the user's graph with its changes marked and applies only if they approve it. If the description can't be a LoftFlow, say why in one or two lines instead.\nThe LoftFlow now: {now}\nThe roles: {}.",
+        team.join(", ")
+    )
 }
 
 // ---- the Lead's proposals --------------------------------------------------
@@ -336,14 +380,17 @@ mod tests {
     #[tokio::test]
     async fn a_role_shows_every_agent_of_the_team_in_it() {
         let st = crate::tasks::tests::state();
+        let mut ids = vec![];
         for n in ["Loft Designer", "Loft Designer (2)"] {
             let mut a = crate::tasks::tests::agent(&st, n);
             (a.project, a.role) = ("two".into(), "designer".into());
             st.db.save_agent(&a).unwrap();
+            ids.push(a.id);
         }
         let v = get(&st, "two").await;
         let designer = v["roles"].as_array().unwrap().iter().find(|r| r["role"] == "designer").unwrap();
         assert_eq!(designer["agent"]["name"], "Loft Designer, Loft Designer (2)");
+        assert_eq!(designer["agent"]["ids"], json!(ids), "Live finds a run's role by any of them");
         let rows = crate::project_settings::reviewer_rows(&st, "two");
         assert_eq!(rows.iter().find(|r| r["role"] == "designer").unwrap()["agent"]["name"], "Loft Designer, Loft Designer (2)");
     }
@@ -505,6 +552,31 @@ mod tests {
         // It can't be dismissed: Reject is how it goes.
         let dismissed = crate::needs_you::dismiss_item(State(st.clone()), Path(i["id"].as_str().unwrap().into())).await;
         assert!(dismissed.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_description_reaches_the_projects_lead_and_a_project_with_none_says_so() {
+        let st = crate::tasks::tests::state();
+        let draft = |text: &str| draft_route(State(st.clone()), Json(DraftBody { project: "loft".into(), text: text.into() }));
+        assert_eq!(get(&st, "loft").await["lead"], Value::Null);
+        let err = draft("Security only on login tickets").await.err().unwrap();
+        assert_eq!(err.0, axum::http::StatusCode::NOT_FOUND);
+        assert!(err.1.contains("no Lead"), "{}", err.1);
+        let lead = member(&st, "lead");
+        crate::tasks::tests::busy(&st, &lead);
+        assert_eq!(get(&st, "loft").await["lead"]["id"], json!(lead.id));
+        assert!(draft("  ").await.is_err(), "an empty description");
+        assert!(draft(&"x".repeat(MAX_DESCRIPTION + 1)).await.is_err(), "too long");
+        let Json(r) = draft(" Security only on login tickets ").await.ok().unwrap();
+        assert_eq!(r["lead"]["id"], json!(lead.id));
+        // The Lead's wake: the words, the flow now and the tool to answer with.
+        let q = st.rt.lock().unwrap().queued.get(&lead.id).map(|q| q.join("\n---\n")).unwrap_or_default();
+        assert!(q.starts_with("[LoftFlow draft for loft] The user describes how they want work on loft checked:\nSecurity only on login tickets\n"), "{q}");
+        assert!(q.contains("mcp__loft__propose_loftflow") && q.contains(&serde_json::to_string(&flow(&st, "loft")).unwrap()), "{q}");
+        // Its chat keeps what the user wrote, as the user's message.
+        let m = st.db.list_messages(&lead.id, 10, None).unwrap().pop().unwrap();
+        assert_eq!((m.role.as_str(), m.content.as_str(), m.meta["loftflow_draft"].clone()), ("user", "Security only on login tickets", json!("loft")));
+        assert_eq!(get(&st, "loft").await["default"], true, "nothing changes until the user approves a draft");
     }
 
     #[tokio::test]

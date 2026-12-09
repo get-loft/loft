@@ -10,6 +10,10 @@ const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/"
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
 for (const k of ["HTMLElement", "Node", "Event", "requestAnimationFrame", "cancelAnimationFrame"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
 Object.assign(globalThis, { EventSource: class { addEventListener() {} removeEventListener() {} close() {} } });
+// The LoftFlow card reads two media queries (md, xl), which jsdom lacks: neither matches, as on a phone.
+const matchMedia = (q: string) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} });
+Object.assign(dom.window, { matchMedia });
+Object.assign(globalThis, { matchMedia, ResizeObserver: class { observe() {} unobserve() {} disconnect() {} } });
 
 let vite: ViteDevServer;
 before(async () => {
