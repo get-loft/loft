@@ -9,7 +9,7 @@ import { readingsOf, type Reading } from "../lib/readings";
 import { goKeys } from "../lib/shortcuts";
 import { fmtClock } from "../lib/time";
 import { unreadBadge, unreadCount, unreadTitle } from "../lib/unread";
-import { updateView } from "../lib/updateFrom";
+import { updateStep, updateView } from "../lib/updateFrom";
 import { useNow } from "../lib/useNow";
 import { useAgents } from "../hooks/lists";
 import { useNavSetting } from "../hooks/useNavSetting";
@@ -139,7 +139,9 @@ export function StatusPill({ live, update, readings, inBar }: { live: boolean; u
     };
   }, [open]);
   const view = update && updateView(update);
-  const notice = update?.phase !== "up_to_date" ? view : null;
+  // While it updates, the step it is on in place of "updating…" (its time is in the menu).
+  const step = update && updateStep(update);
+  const notice = update?.phase !== "up_to_date" && view ? { ...view, label: step?.text ?? view.label, title: step ? `${step.text}. ${view.title}` : view.title } : null;
   const liveDot = cx("size-1.5 shrink-0 rounded-full", live ? "bg-good animate-pulse-soft" : "bg-bad");
   const short = inBar ? "max-[90rem]:hidden" : "max-xl:hidden";
   return (
@@ -180,7 +182,7 @@ export function StatusPill({ live, update, readings, inBar }: { live: boolean; u
             </span>
             <span className="font-mono text-[11px] text-fg-2">{update && `runs ${update.current}`}</span>
           </div>
-          {update && <UpdateRow s={update} />}
+          {update && <UpdateRow s={update} live={live} />}
           {/* In the bar they show from 1280 px: below it, here. */}
           <ReadingRows readings={readings} className={inBar ? "xl:hidden" : undefined} />
           <div className="flex items-baseline justify-between gap-3 px-3 pb-1.5 pt-2 text-[12px] text-fg-3">
