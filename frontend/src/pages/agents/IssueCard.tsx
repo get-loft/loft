@@ -93,7 +93,12 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
     setAsk((was) => (was === "group" ? was : null));
     run(start, async () => {
       try {
-        latest.set(await api.startIssueDelivery(t.id, g ?? undefined));
+        // Refused, the card may have read it before it started elsewhere: read it again, so the button that
+        // applies (Resume, Reopen delivery) shows beside the refusal, as Resume and Reopen do.
+        latest.set(await api.startIssueDelivery(t.id, g ?? undefined).catch((e) => {
+          reload();
+          throw e;
+        }));
       } finally {
         setAsk(null);
       }
