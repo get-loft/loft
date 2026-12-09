@@ -56,6 +56,20 @@ final class LoftUpdateTests: XCTestCase {
         XCTAssertTrue(s.restartDisabled(busy: false))
     }
 
+    func testTwoRestartFailuresWithTheSameReasonLeaveRestartUsableAfterEach() {
+        var s = FixtureAPI.update("restart")
+        XCTAssertTrue(s.restarting(busy: false, sent: true), "sent: Restarting… until the status says how it went")
+        XCTAssertTrue(s.restartDisabled(busy: s.restarting(busy: false, sent: true)))
+        s.why = "restart failed: no binary"
+        for attempt in 1...2 {
+            XCTAssertTrue(s.restarting(busy: true, sent: false), "attempt \(attempt): Restarting… while the request is out")
+            // The request returned and the restart failed again: the status is the same as before it was sent.
+            let working = s.restarting(busy: false, sent: true)
+            XCTAssertFalse(working, "attempt \(attempt): no longer Restarting…")
+            XCTAssertFalse(s.restartDisabled(busy: working), "attempt \(attempt): Restart usable")
+        }
+    }
+
     func testAHeldRestartSaysWhatItWaitsFor() {
         var s = FixtureAPI.update("restart")
         XCTAssertNil(s.held)

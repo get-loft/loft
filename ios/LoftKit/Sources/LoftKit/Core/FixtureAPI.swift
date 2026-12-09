@@ -1564,6 +1564,8 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     public func restart() async throws {
         try check()
         locked {
+            // `-fixture-update restart_failed`: the exec fails again, so Loft stays up and says the same why (#1093).
+            if updateStatus.why?.hasPrefix("restart failed") == true { return }
             savedProjectsDir = settings["projects_dir"]?.stringValue ?? savedProjectsDir
             downUntil = Date(timeIntervalSinceNow: 2)
         }
@@ -1581,6 +1583,8 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         case "waiting": LoftUpdate(phase: phase, current: "f576364", branch: "main", latest: "9c1e2a7", runningAgents: 2)
         case "updating": LoftUpdate(phase: phase, current: "f576364", branch: "main", latest: "9c1e2a7")
         case "restart": LoftUpdate(phase: phase, current: "f576364", branch: "main", latest: "9c1e2a7", why: "A newer build is on disk than the one running.")
+        case "restart_failed":
+            LoftUpdate(phase: "restart", current: "f576364", branch: "main", latest: "9c1e2a7", why: "restart failed: No such file or directory (os error 2)")
         case "error": LoftUpdate(phase: phase, current: "f576364", branch: "main", latest: "9c1e2a7", error: "cargo build failed:\nerror[E0425]: cannot find value `step` in this scope")
         case "blocked": LoftUpdate(phase: phase, current: "f576364", branch: "main", why: "Loft's checkout has changes that aren't committed: commit or discard them to update.")
         default: LoftUpdate(phase: phase, current: "f576364", branch: "main", asks: false, defaultBranch: "main")

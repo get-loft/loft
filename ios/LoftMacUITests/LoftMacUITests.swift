@@ -131,6 +131,24 @@ final class LoftMacUITests: MacUITestCase {
         shot("Sidebar Issues")
     }
 
+    /// #1093: a restart that fails twice with the same why leaves Restart usable after each, not stuck on "Restarting…".
+    func testRestartFailingTwiceWithTheSameWhyLeavesRestartUsable() {
+        launch(["-ui-testing", "-no-ai", "-fixture-update", "restart_failed"])
+        app.typeKey("6", modifierFlags: .command)
+        let restart = app.buttons["updateRestart"]
+        XCTAssertTrue(restart.waitForExistence(timeout: 10))
+        for _ in 0..<10 where !restart.isHittable { app.scrollViews.firstMatch.scroll(byDeltaX: 0, deltaY: -200) }
+        XCTAssertEqual(card("updateRestartWhy").label, "restart failed: No such file or directory (os error 2)")
+        shot("Restart failed")
+        for attempt in 1...2 {
+            restart.click()
+            let usable = NSPredicate(format: "title == 'Restart' AND isEnabled == true")
+            XCTAssertEqual(XCTWaiter.wait(for: [expectation(for: usable, evaluatedWith: restart)], timeout: 5), .completed,
+                           "attempt \(attempt): Restart is usable again")
+            shot("Restart failed again (\(attempt))")
+        }
+    }
+
     /// Quick search: the panel opens over the main window, typing finds an agent, and Return opens its chat there.
     /// The test's own shortcut, ⌃⌥⌘K, leaves ⌥Space to the Loft open on this Mac.
     func testQuickSearchOpensAnAgentsChat() {

@@ -248,7 +248,8 @@ struct UpdatesSettings: View {
     @Binding var from: String
     let saved: String
     @State private var status: LoftUpdate?
-    /// Restart or Update to was sent: busy until the phase changes (the request returns before the restart happens).
+    /// Restart or Update to was sent: busy until the status changes (the request returns before the restart happens),
+    /// or for Restart until the status says it failed.
     @State private var sent: String?
     @State private var busy = false
     @State private var error: String?
@@ -292,8 +293,9 @@ struct UpdatesSettings: View {
             .accessibilityIdentifier("updateStatus")
             Spacer()
             if s.phase == "restart" {
-                Button(sent == "restart" ? "Restarting…" : "Restart") { Task { await act("restart") { try await store.restart() } } }
-                    .disabled(s.restartDisabled(busy: busy || sent == "restart") || !store.canWrite)
+                let working = s.restarting(busy: busy, sent: sent == "restart")
+                Button(working ? "Restarting…" : "Restart") { Task { await act("restart") { try await store.restart() } } }
+                    .disabled(s.restartDisabled(busy: working) || !store.canWrite)
                     .accessibilityIdentifier("updateRestart")
             }
         }

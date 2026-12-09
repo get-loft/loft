@@ -74,8 +74,17 @@ public struct LoftUpdate: Decodable, Hashable {
 
     /// Restart is off while agents run, and while one is under way (`busy`); a failed one frees it.
     public func restartDisabled(busy: Bool) -> Bool {
-        (busy && !(why?.hasPrefix("restart failed") ?? false)) || runningAgents > 0
+        (busy && !restartFailed) || runningAgents > 0
     }
+
+    /// Restart reads "Restarting…": its request is out (`busy`), or it was `sent` and the status doesn't say it failed.
+    /// A second failure with the same reason changes nothing in the status, so the failure itself ends it (#1093), as
+    /// the web's UpdateStatus.tsx `working`.
+    public func restarting(busy: Bool, sent: Bool) -> Bool {
+        busy || (sent && !restartFailed)
+    }
+
+    private var restartFailed: Bool { why?.hasPrefix("restart failed") ?? false }
 
     /// For "restart": why Restart is off, or why it didn't happen, as a caption under the row; nil when `held` says it.
     public var restartNote: String? {
