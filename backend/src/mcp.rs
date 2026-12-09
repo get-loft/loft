@@ -658,6 +658,31 @@ mod tests {
         assert!(st.db.get_agent(&a.id).unwrap().unwrap().allowed_tools.is_empty(), "nothing granted");
     }
 
+    /// #1090: other rules still ask and, once allowed, are saved once; "Bash(kill *)" is a Bash rule, not Loft's Kill.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn request_permission_still_grants_other_rules() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        for perm in ["Bash(git *)", "mcp__x__y", "WebFetch", "Bash(kill *)"] {
+            let (st2, id) = (st.clone(), a.id.clone());
+            let call = tokio::spawn(async move { call_tool(&st2, &id, "request_permission", json!({ "permission": perm, "reason": "x" })).await });
+            let pending = || st.db.list_permissions(Some(&a.id)).unwrap().into_iter().find(|p| p.status == "pending");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !call.is_finished() {
+                    if let Some(p) = pending() {
+                        agents::decide(&st, &p.id, "allow_once", None, None, None).unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("asked and answered");
+            let r = call.await.unwrap();
+            assert!(said(&r).0.starts_with("Granted"), "{perm}: {r}");
+            assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().allowed_tools.iter().filter(|t| *t == perm).count(), 1, "{perm} saved once");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn questions_are_asked_once_the_user_allows_them_and_come_back_answered() {
         let st = crate::tasks::tests::state();
