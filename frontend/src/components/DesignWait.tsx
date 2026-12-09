@@ -7,14 +7,18 @@ import { useAction } from "../lib/useAction";
 import { ActionButton } from "./ActionButton";
 import { ErrorLine } from "./Callout";
 
-/** What a card says of UI tickets waiting for the design (the LoftFlow's Design step): how many before Start delivery,
- *  which ones once it started. */
-export function designWaitText(tickets: string[], started: boolean): string {
+/** Who waits for the design (the LoftFlow's Design step): how many UI tickets before Start delivery, which ones once it
+ *  started. "#41 and #42 wait for your design approval". */
+export function designWaiting(tickets: string[], started: boolean): string {
   const one = tickets.length === 1;
   const who = started ? (one ? tickets[0] : `${tickets.slice(0, -1).join(", ")} and ${tickets[tickets.length - 1]}`) : `${tickets.length} UI ticket${one ? "" : "s"}`;
-  return one
-    ? `${who} waits for your design approval. It starts once you approve the mockup in the UI grill.`
-    : `${who} wait for your design approval. They start once you approve the mockups in the UI grill.`;
+  return `${who} ${one ? "waits" : "wait"} for your design approval`;
+}
+
+/** What a card says of UI tickets waiting for the design: who, then when they start. */
+export function designWaitText(tickets: string[], started: boolean): string {
+  const then = tickets.length === 1 ? "It starts once you approve the mockup in the UI grill." : "They start once you approve the mockups in the UI grill.";
+  return `${designWaiting(tickets, started)}. ${then}`;
 }
 
 /** The line under Start delivery (or a started Delivery) while its UI tickets wait for the design, with a UI grill button

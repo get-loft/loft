@@ -217,6 +217,7 @@ pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -
         if state.db.loftflow_proposals()?.iter().any(|p| p.project == project) {
             crate::needs_you::changed(&state);
         }
+        crate::delivery::flow_changed(&state, &project).await;
     }
     Ok(Json(view(&state, &project)))
 }
@@ -344,6 +345,7 @@ pub async fn decide_route(State(state): State<AppState>, Path(id): Path<i64>, Js
             let before = flow(&state, &p.project);
             if after != before {
                 state.db.save_loftflow(&p.project, "lead", &p.reason, &serde_json::to_string(&before).unwrap(), &serde_json::to_string(&after).unwrap())?;
+                crate::delivery::flow_changed(&state, &p.project).await;
             }
             state.db.delete_loftflow_proposal(id)?;
             Ok(Json(view(&state, &p.project)))

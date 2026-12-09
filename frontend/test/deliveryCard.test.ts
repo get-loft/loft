@@ -24,6 +24,7 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
 let vite: ViteDevServer;
 let DeliveryCard: (p: object) => ReactNode;
 let designWaitText: (tickets: string[], started: boolean) => string;
+let designWaiting: (tickets: string[], started: boolean) => string;
 let MemoryRouter: (p: object) => ReactNode;
 let createRoot: typeof import("react-dom/client").createRoot;
 before(async () => {
@@ -31,7 +32,7 @@ before(async () => {
   vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
   ({ DeliveryCard } = await vite.ssrLoadModule("/src/pages/TaskActions.tsx"));
   ({ MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts"));
-  ({ designWaitText } = await vite.ssrLoadModule("/src/components/DesignWait.tsx"));
+  ({ designWaitText, designWaiting } = await vite.ssrLoadModule("/src/components/DesignWait.tsx"));
 });
 after(() => vite.close());
 
@@ -110,4 +111,6 @@ test("the line counts the UI tickets before the press and names them after", () 
   assert.equal(designWaitText(["#41", "#42"], false), "2 UI tickets wait for your design approval. They start once you approve the mockups in the UI grill.");
   assert.equal(designWaitText(["#41", "#42", "#43"], true), "#41, #42 and #43 wait for your design approval. They start once you approve the mockups in the UI grill.");
   assert.equal(designWaitText(["#41"], true), "#41 waits for your design approval. It starts once you approve the mockup in the UI grill.");
+  // The end card's started link takes only who waits: a title with a full stop in it stays whole.
+  assert.equal(designWaiting(["“Fix. Then ship”"], true), "“Fix. Then ship” waits for your design approval");
 });
