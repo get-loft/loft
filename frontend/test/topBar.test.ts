@@ -36,6 +36,8 @@ let needsYou = [item("question:q1", "question", false), item("permission:p1", "p
 let held: ((r: Response) => void)[] | null = null;
 const waiting = { phase: "waiting", current: "9d45796", latest: "abc1234", running_agents: 6, error: null, why: null, branch: "main" };
 let update: object = waiting;
+const usageAt = (session: number) => ({ windows: [{ key: "five_hour", label: "session", percent: session, resets_at: null }, { key: "seven_day", label: "week", percent: 48.4, resets_at: null }], error: null });
+let usage: object = usageAt(48);
 // Update to's clicks (the sha each one sends), and the server's refusal to answer them with, if any.
 const installs: string[] = [];
 let refuse: string | null = null;
@@ -53,7 +55,7 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
     return refuse ? new Response(JSON.stringify({ error: refuse }), { status: 409 }) : json({ ok: true });
   }
   if (url.includes("/api/update")) return json(update);
-  if (url.includes("/api/usage")) return json({ windows: [{ key: "five_hour", label: "session", percent: 48, resets_at: null }, { key: "seven_day", label: "week", percent: 48.4, resets_at: null }], error: null });
+  if (url.includes("/api/usage")) return json(usage);
   if (url.includes("/api/system")) return json({ cpu_temp_c: 78.2, level: "nominal", mem_used_bytes: 73 * 2 ** 30, mem_total_bytes: 100 * 2 ** 30, mem_level: "high", sampled_at: null });
   if (url.includes("/api/agents")) return json([]);
   return new Promise(() => {});
@@ -147,7 +149,7 @@ test("the pill says live and the update's notice; its menu has the time, Loft, U
   try {
     const p = pill(div);
     assert.equal(p.textContent, "live·update waiting");
-    assert.equal(p.getAttribute("aria-label"), "This Mac: live, update waiting");
+    assert.equal(p.getAttribute("aria-label"), "This Mac: live, session 48% used, update waiting");
     // Below 1280 the notice gives way to its dot (the readings are in the menu).
     assert.deepEqual([...p.querySelectorAll(".max-xl\\:hidden")].map((s) => s.textContent), ["·", "update waiting"]);
     assert.equal(menu(div), null);
@@ -208,6 +210,50 @@ test("Bar puts the readings in the bar from 1280 px, and the menu then keeps onl
   }
 });
 
+test("the pill has the session's ring in its tone, with its tooltip, wherever the meters aren't; none without usage (#1110)", async () => {
+  const { SETTINGS_SAVED } = await vite.ssrLoadModule("/src/pages/Settings.tsx");
+  const ring = (div: Element) => pill(div).querySelector<HTMLElement>("[data-ring]");
+  const circle = (div: Element) => ring(div)!.querySelectorAll("circle")[1];
+  try {
+    let { div, done } = await render();
+    try {
+      assert.equal(ring(div)!.dataset.ring, "normal");
+      assert.equal(ring(div)!.getAttribute("title"), "Session: 48% used. Reset time unknown");
+      assert.equal(ring(div)!.getAttribute("aria-hidden"), "true", "the pill's label says it");
+      assert.ok(!ring(div)!.classList.contains("xl:hidden"), "in the menu: at every width");
+      assert.equal(circle(div).getAttribute("stroke-dasharray"), "48 100");
+      assert.ok(circle(div).classList.contains("stroke-accent"));
+      assert.equal(pill(div).textContent, "live·update waiting", "it adds no text");
+      await act(async () => window.dispatchEvent(new CustomEvent(SETTINGS_SAVED, { detail: { readings_in_bar: true } })));
+      assert.ok(ring(div)!.classList.contains("xl:hidden"), "in the bar: only below 1280, where the meters hide");
+      assert.equal(pill(div).getAttribute("aria-label"), "This Mac: live, session 48% used, update waiting");
+      await act(async () => window.dispatchEvent(new CustomEvent(SETTINGS_SAVED, { detail: { readings_in_bar: false } })));
+    } finally {
+      done();
+    }
+    for (const [pct, tone, cls] of [[80, "warn", "stroke-warn"], [95, "bad", "stroke-bad"]] as const) {
+      usage = usageAt(pct);
+      ({ div, done } = await render());
+      try {
+        assert.equal(ring(div)!.dataset.ring, tone);
+        assert.ok(circle(div).classList.contains(cls));
+        assert.equal(circle(div).getAttribute("stroke-dasharray"), `${pct} 100`);
+      } finally {
+        done();
+      }
+    }
+    usage = { windows: [], error: "not signed in" };
+    ({ div, done } = await render());
+    try {
+      assert.equal(ring(div), null, "usage unavailable: no ring");
+    } finally {
+      done();
+    }
+  } finally {
+    usage = usageAt(48);
+  }
+});
+
 test("a failed or blocked update says why in the menu's foot, in place of the usual line, and keeps the Settings link; a restart's note hides that line (#1109)", async () => {
   try {
     for (const [over, why] of [[{ phase: "error", error: "cargo build failed" }, "cargo build failed"], [{ phase: "blocked", why: "Loft's checkout has local changes." }, "Loft's checkout has local changes."]] as const) {
@@ -258,7 +304,7 @@ test("while an update builds, the pill names its step and the menu's Update row 
     try {
       const p = pill(div);
       assert.equal(p.textContent, "live·Pulling develop");
-      assert.equal(p.getAttribute("aria-label"), "This Mac: live, Pulling develop");
+      assert.equal(p.getAttribute("aria-label"), "This Mac: live, session 48% used, Pulling develop");
       assert.equal(p.getAttribute("title"), "Pulling develop. Building def5678 from develop; loft restarts when done.");
       await act(async () => p.click());
       assert.match(menu(div)!.querySelector("[data-update]")!.textContent!, /^Update✻1m 5sPulling developdevelop$/);
@@ -269,6 +315,11 @@ test("while an update builds, the pill names its step and the menu's Update row 
     ({ div, done } = await render());
     try {
       assert.equal(pill(div).textContent, "live·failed building web");
+      // A long step truncates in place of pushing the bar off screen: the pill, its box and the label may shrink.
+      const label = pill(div).querySelector("[data-pill-label]")!;
+      assert.ok(label.classList.contains("truncate") && label.classList.contains("min-w-0"));
+      assert.ok(pill(div).classList.contains("min-w-0") && pill(div).classList.contains("max-w-full"));
+      assert.ok(pill(div).parentElement!.classList.contains("min-w-0"));
     } finally {
       done();
     }
@@ -288,7 +339,7 @@ test("an update that waits for the click: the pill says so (its dot below 1280),
   try {
     const p = pill(div);
     assert.equal(p.textContent, "live·update available");
-    assert.equal(p.getAttribute("aria-label"), "This Mac: live, update available");
+    assert.equal(p.getAttribute("aria-label"), "This Mac: live, session 48% used, update available");
     assert.deepEqual([...p.querySelectorAll(".max-xl\\:hidden")].map((s) => s.textContent), ["·", "update available"]);
     assert.ok(!p.querySelector(".bg-accent")!.classList.contains("max-xl:hidden"), "its dot stays at every width");
 

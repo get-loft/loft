@@ -18,7 +18,7 @@ import { useCloseNeedsYou } from "../pages/NeedsYou";
 import { ElasticPill } from "./ElasticPill";
 import { HelpMenu } from "./HelpMenu";
 import { Tip } from "./HoverTip";
-import { BarReadings, ReadingRows, useSystem, useUsage } from "./Readings";
+import { BarReadings, ReadingRing, ReadingRows, useSystem, useUsage } from "./Readings";
 import { restartNote, UpdateRow, useUpdateStatus } from "./UpdateStatus";
 
 function Logo() {
@@ -114,10 +114,10 @@ function Clock() {
   return <span className="font-mono text-[11px] tabular-nums tracking-normal">{fmtClock(new Date(now))}</span>;
 }
 
-/** The status pill: live (or offline) and the update's notice, each with its dot. It opens the "This Mac" menu: the time,
- *  Loft, Update, the readings unless they're in the bar, and a link to Settings. `inBar`: the readings are meters in the
- *  bar, which they are from 1280 px only. Below 1440 with them in the bar, and below 1280 always, the notice keeps only
- *  its dot. */
+/** The status pill: live (or offline), the session's ring wherever the meters aren't, and the update's notice
+ *  with its dot. It opens the "This Mac" menu: the time, Loft, Update, the readings unless they're in the bar, and a
+ *  link to Settings. `inBar`: the readings are meters in the bar, which they are from 1280 px only. Below 1440 with them in
+ *  the bar, and below 1280 always, the notice keeps only its dot. */
 export function StatusPill({ live, update, readings, inBar }: { live: boolean; update: UpdateStatus | null; readings: Reading[]; inBar: boolean }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
@@ -143,29 +143,35 @@ export function StatusPill({ live, update, readings, inBar }: { live: boolean; u
   const step = update && updateStep(update);
   const notice = update?.phase !== "up_to_date" && view ? { ...view, label: step?.text ?? view.label, title: step ? `${step.text}. ${view.title}` : view.title } : null;
   const liveDot = cx("size-1.5 shrink-0 rounded-full", live ? "bg-good animate-pulse-soft" : "bg-bad");
+  // The session's ring says at a glance when it's nearly used up, wherever the meters don't (all widths with the
+  // readings in the menu, below 1280 with them in the bar).
+  const session = readings.find((r): r is Reading & { pct: number } => r.key === "five_hour" && r.pct != null);
   const short = inBar ? "max-[90rem]:hidden" : "max-xl:hidden";
   return (
-    <div ref={box} className="relative max-md:hidden">
+    // A long step ("failed building voice transcriber") truncates rather than push the bar off screen: its
+    // first words, which say the most, stay; the tooltip has it all.
+    <div ref={box} className="relative min-w-0 max-md:hidden">
       <button
         ref={btn}
         type="button"
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label={`This Mac: ${live ? "live" : "offline"}${notice ? `, ${notice.label}` : ""}`}
+        aria-label={`This Mac: ${live ? "live" : "offline"}${session ? `, session ${session.value} used` : ""}${notice ? `, ${notice.label}` : ""}`}
         title={notice?.title}
         onClick={() => setOpen(!open)}
         className={cx(
-          "flex h-[30px] items-center gap-[7px] whitespace-nowrap rounded-full border px-[11px] font-mono text-[11px] transition-colors hover:border-line-strong hover:bg-ink-900 hover:text-fg-2",
+          "flex h-[30px] min-w-0 max-w-full items-center gap-[7px] whitespace-nowrap rounded-full border px-[11px] font-mono text-[11px] transition-colors hover:border-line-strong hover:bg-ink-900 hover:text-fg-2",
           open ? "border-line-strong bg-ink-900 text-fg-2" : "border-line text-fg-3",
         )}
       >
         <span className={liveDot} />
         {live ? "live" : "offline"}
+        {session && <ReadingRing r={session} className={inBar ? "xl:hidden" : undefined} />}
         {notice && (
           <>
             <span className={short} aria-hidden="true">·</span>
             <span className={cx("size-1.5 shrink-0 rounded-full", notice.dot)} />
-            <span className={short}>{notice.label}</span>
+            <span className={cx("min-w-0 truncate", short)} data-pill-label>{notice.label}</span>
           </>
         )}
       </button>
