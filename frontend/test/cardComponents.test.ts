@@ -144,6 +144,18 @@ test("a quote shows who said it and where, the where as its link; it isn't a but
   assert.equal(fig.querySelector("blockquote")!.textContent, "Retry three times.");
   assert.equal(fig.querySelector("button"), null, "nothing to click when it fits");
   assert.ok(fig.className.includes("w-full"));
+  // A Loft path goes through the router (no page load); an https link opens in a new tab.
+  const path = fig.querySelector("figcaption a")!;
+  assert.equal(path.getAttribute("target"), null);
+  assert.equal(path.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 })), false, "the router takes the click");
+  const web = draw(reply("", [{ name: "quote", data: { text: "x", by: "Lead", where: "on GitHub", link: "https://github.com/kiln/shop/issues/128" } }]));
+  assert.equal(web.querySelector("figcaption a")!.getAttribute("target"), "_blank");
+  assert.equal(web.querySelector("figcaption a")!.getAttribute("rel"), "noopener noreferrer");
+  // An issue Loft doesn't know, by its Loft path: its plain row's link goes through the router too.
+  const unknown = draw(reply("", [{ name: "issue", data: { url: "/issues/gone-1" } }]));
+  const row = unknown.querySelector('a[href="/issues/gone-1"]')!;
+  assert.equal(row.getAttribute("target"), null);
+  assert.equal(row.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 })), false);
   // A link Loft can't open safely leaves "where" as plain text.
   const bad = draw(reply("", [{ name: "quote", data: { text: "x", by: "Lead", where: "here", link: "javascript:alert(1)" } }]));
   assert.equal(bad.querySelector("figcaption a"), null);

@@ -1,5 +1,6 @@
 // The Components an agent placed in its reply with `show` (the message's meta.components), drawn under its text.
-import { useContext, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { Link } from "react-router";
 import { ChevronDown, Circle, CircleCheck, CircleDot, Copy, ExternalLink, GitPullRequest, Image, ListChecks, Quote, Table } from "lucide-react";
 import { ImageViewer } from "../../components/ImageViewer";
 import { Meter } from "../../components/Meter";
@@ -11,6 +12,7 @@ import { mergeOrder, namedPrs, parseRefs, refLabel } from "../../lib/prRefs";
 import { PullRequestCard } from "./PullRequestCard";
 import { PrsContext, PrsFrame, Row, prKey } from "./TaggedPrs";
 import { IssueCard, githubIssue, issueFor } from "./IssueCard";
+import { ComponentFrame } from "./ComponentFrame";
 
 /** One Component as the message keeps it: its name, its data and its plain-text version. */
 export type Placed = { name: string; data: any; text: string };
@@ -124,6 +126,12 @@ export function MessageComponents({ list: placed, project = "", from, className 
   return <div className={`space-y-2 ${className ?? ""}`}>{list.map(one)}</div>;
 }
 
+/** A link from a Component's data: a Loft path through the router, an http(s) link in a new tab. */
+function SafeLink({ to, className, children }: { to: string; className: string; children: ReactNode }) {
+  if (to.startsWith("/")) return <Link to={to} className={className}>{children}</Link>;
+  return <a href={to} target="_blank" rel="noopener noreferrer" className={className}>{children}</a>;
+}
+
 /** A pull request or issue Loft doesn't track: its reference and its link, nothing else. */
 function PlainRef({ icon, label, url }: { icon: ReactNode; label: string; url: string }) {
   return (
@@ -133,10 +141,10 @@ function PlainRef({ icon, label, url }: { icon: ReactNode; label: string; url: s
         <span className="shrink-0 text-fg-3 [&>svg]:size-3.5" aria-hidden>{icon}</span>
         <span className="min-w-0 truncate font-mono text-[11px] text-fg-3">{label}</span>
       </span>
-      <a href={url} target="_blank" rel="noopener noreferrer" className="inline-flex min-w-0 max-w-full items-center gap-1 text-[13px] text-accent hover:underline">
+      <SafeLink to={url} className="inline-flex min-w-0 max-w-full items-center gap-1 text-[13px] text-accent hover:underline">
         <span className="truncate">{url.replace(/^https?:\/\//, "")}</span>
         <ExternalLink className="size-3 shrink-0" aria-hidden />
-      </a>
+      </SafeLink>
     </div>
   );
 }
@@ -172,9 +180,9 @@ function IssueComponent({ url }: { url: string }) {
   if (task) return <IssueCard task={task} all={all} />;
   const gh = githubIssue(url);
   return (
-    <div className="overflow-hidden rounded-2xl border border-line-strong bg-ink-900/80">
+    <ComponentFrame>
       <PlainRef icon={<CircleDot />} label={gh ? `${gh.repo}#${gh.number}` : "Issue"} url={url} />
-    </div>
+    </ComponentFrame>
   );
 }
 
@@ -195,7 +203,7 @@ export function QuoteComponent({ data }: { data: { text: string; by: string; whe
         {/* Wraps instead of cutting: a phone has no hover to read the rest. */}
         <span className="min-w-0 [overflow-wrap:anywhere]">
           {data.by.trim()}
-          {where && <> · {safeLink(data.link) ? <a href={data.link} className="hover:text-fg hover:underline" {...(/^https?:/i.test(data.link) ? { target: "_blank", rel: "noopener noreferrer" } : {})}>{where}</a> : where}</>}
+          {where && <> · {safeLink(data.link) ? <SafeLink to={data.link} className="hover:text-fg hover:underline">{where}</SafeLink> : where}</>}
         </span>
       </figcaption>
       <blockquote ref={words} className={`whitespace-pre-wrap text-[13px] text-fg-2 [overflow-wrap:anywhere] ${all ? "" : "line-clamp-6"}`}>
@@ -207,6 +215,24 @@ export function QuoteComponent({ data }: { data: { text: string; by: string; whe
         </button>
       )}
     </figure>
+  );
+}
+
+/** The Show all bar under a cut table or code block. The bar goes once the rest opens: keyboard focus moves to
+ *  `area` first, without moving the chat. */
+function ShowAll({ label, area, onOpen }: { label: string; area: RefObject<HTMLElement | null>; onOpen: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        area.current?.focus({ preventScroll: true });
+        onOpen();
+      }}
+      className="flex w-full items-center justify-center gap-1.5 border-t border-line px-4 py-2.5 text-[12.5px] leading-[1.45] text-fg-2 hover:text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent max-md:min-h-11"
+    >
+      <span>{label}</span>
+      <ChevronDown className="size-3.5" aria-hidden />
+    </button>
   );
 }
 
@@ -235,7 +261,7 @@ export function TableComponent({ data }: { data: TableData }) {
   const numeric = numericColumns(data);
   const rows = all ? data.rows : data.rows.slice(0, SHORT_ROWS);
   return (
-    <div className="overflow-hidden rounded-2xl border border-line-strong bg-ink-900/80">
+    <ComponentFrame>
       {title && (
         <div className="flex items-center gap-2 border-b border-line px-4 py-2.5">
           <Table className="size-3.5 shrink-0 text-fg-3" aria-hidden />
@@ -279,21 +305,8 @@ export function TableComponent({ data }: { data: TableData }) {
           </table>
         </div>
       )}
-      {!all && data.rows.length > SHORT_ROWS && (
-        <button
-          type="button"
-          onClick={() => {
-            // The button goes once the rows open: keep keyboard focus in the table, without moving the chat.
-            area.current?.focus({ preventScroll: true });
-            setAll(true);
-          }}
-          className="flex w-full items-center justify-center gap-1.5 border-t border-line px-4 py-2.5 text-[12.5px] leading-[1.45] text-fg-2 hover:text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent max-md:min-h-11"
-        >
-          <span>Show all {plural(data.rows.length, "row")}</span>
-          <ChevronDown className="size-3.5" aria-hidden />
-        </button>
-      )}
-    </div>
+      {!all && data.rows.length > SHORT_ROWS && <ShowAll label={`Show all ${plural(data.rows.length, "row")}`} area={area} onOpen={() => setAll(true)} />}
+    </ComponentFrame>
   );
 }
 
@@ -303,7 +316,7 @@ export function ChecklistComponent({ data }: { data: ChecklistData }) {
   const title = data.title?.trim();
   const done = data.items.filter((i) => i.done).length;
   return (
-    <div className="overflow-hidden rounded-2xl border border-line-strong bg-ink-900/80">
+    <ComponentFrame>
       <div className="border-b border-line">
         <div className="flex items-center gap-2 px-4 py-2.5">
           <ListChecks className="size-3.5 shrink-0 text-fg-3" aria-hidden />
@@ -332,7 +345,7 @@ export function ChecklistComponent({ data }: { data: ChecklistData }) {
           </li>
         ))}
       </ul>
-    </div>
+    </ComponentFrame>
   );
 }
 
@@ -383,20 +396,7 @@ export function CodeBlock({ code, language, file }: { code: string; language?: s
         </pre>
         {cut && <div aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-linear-to-t from-ink-950" />}
       </div>
-      {cut && (
-        <button
-          type="button"
-          onClick={() => {
-            // The button goes once the lines open: keep keyboard focus in the code, without moving the chat.
-            area.current?.focus({ preventScroll: true });
-            setAll(true);
-          }}
-          className="flex w-full items-center justify-center gap-1.5 border-t border-line px-4 py-2.5 text-[12.5px] leading-[1.45] text-fg-2 hover:text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent max-md:min-h-11"
-        >
-          <span>Show all {plural(lines.length, "line")}</span>
-          <ChevronDown className="size-3.5" aria-hidden />
-        </button>
-      )}
+      {cut && <ShowAll label={`Show all ${plural(lines.length, "line")}`} area={area} onOpen={() => setAll(true)} />}
     </div>
   );
 }

@@ -8,6 +8,7 @@ import { relTime } from "../../lib/time";
 import { useAction } from "../../lib/useAction";
 import { ActionButton } from "../../components/ActionButton";
 import { Callout } from "../../components/Callout";
+import { ComponentFrame } from "./ComponentFrame";
 import { Checks, METHOD_LABEL, MetaLine, PullRequestCard, StateBadge, Verdicts, WorkflowsCallout, mergeMethod, mergeTitle, useCatchUp } from "./PullRequestCard";
 
 /** Every tracked pull request, live, for the messages that name them. */
@@ -20,7 +21,12 @@ export const prKey = (slug: string, number: number) => `${slug.toLowerCase()}#${
  *  (prKey) of the ones the message already places with `show`. */
 export function MessagePrs({ text, project, skip = [], className }: { text: string; project: string; skip?: string[]; className?: string }) {
   const all = useContext(PrsContext);
-  const prs = useMemo(() => namedPrs(text, project.trim(), all).filter((p) => !skip.includes(prKey(p.slug, p.number))), [text, project, all, skip]);
+  // Keyed by the keys themselves: the caller builds a new `skip` array on every render.
+  const skipped = skip.join(" ");
+  const prs = useMemo(() => {
+    const keys = new Set(skipped.split(" "));
+    return namedPrs(text, project.trim(), all).filter((p) => !keys.has(prKey(p.slug, p.number)));
+  }, [text, project, all, skipped]);
   return prs.length ? <div className={className}><TaggedPrs prs={prs} project={project.trim()} /></div> : null;
 }
 
@@ -49,13 +55,13 @@ export function TaggedPrs({ prs, project }: { prs: PullRequest[]; project: strin
 /** The list card of pull requests: a component-frame, head "Pull requests" with the count, then its rows. */
 export function PrsFrame({ count, children }: { count: number; children: ReactNode }) {
   return (
-    <div className="overflow-hidden rounded-2xl border border-line-strong bg-ink-900/80">
+    <ComponentFrame>
       <div className="flex items-center gap-2 px-4 py-2.5 text-[13px] font-medium">
         <GitPullRequest className="size-3.5 text-fg-3" /> Pull requests
         <span className="font-mono text-[11px] font-normal text-fg-3">{count}</span>
       </div>
       <div className="divide-y divide-line border-t border-line">{children}</div>
-    </div>
+    </ComponentFrame>
   );
 }
 

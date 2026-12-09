@@ -18,6 +18,7 @@ import { DesignWait } from "../../components/DesignWait";
 import { StartWarning } from "../../components/StartWarning";
 import { GroupChoice } from "../../components/GroupChoice";
 import { TaskStatus } from "../../components/TaskStatus";
+import { ComponentFrame } from "./ComponentFrame";
 
 /** The cards for the Loft issues `text` links to (`/issues/<id>`); a link to an issue Loft doesn't list gets none.
  *  `skip`: the links of the issues the message already places with `show`. */
@@ -100,7 +101,7 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
     else setAsk(step);
   };
   return (
-    <div className="relative rounded-2xl border border-line-strong bg-ink-900/80 px-4 py-3" data-issue-card={t.id}>
+    <ComponentFrame className="relative px-4 py-3" data-issue-card={t.id}>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px]">
         <CircleDot className={cx("size-3.5", toneText(taskStatus(t.status).tone))} />
         <TaskStatus status={t.status} />
@@ -150,6 +151,6 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
         </div>
       )}
       {start.error && <div className="relative z-10"><ErrorLine error={start.error} /></div>}
-    </div>
+    </ComponentFrame>
   );
 }
