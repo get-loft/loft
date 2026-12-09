@@ -45,7 +45,7 @@ export default function ProjectSettingsPage() {
           counts={slug && <Count>{slug}</Count>}
           subtitle="How Loft works on this project: its Deliveries, reviewers, GitHub and build."
         />
-        <div className="grid max-w-[1100px] grid-cols-1 items-start gap-8 max-md:gap-4 md:grid-cols-[210px_minmax(0,1fr)]">
+        <div className="grid max-w-[1100px] grid-cols-1 items-start gap-8 max-md:gap-4 md:grid-cols-[210px_minmax(0,1fr)] xl:max-w-[1482px]">
           <SettingsNav label="Project settings" items={PROJECT_SETTINGS_PAGES.map((p) => ({ to: projectSettingsHref(name, p.id), label: p.label, icon: ICONS[p.id] }))} />
           <section className="min-w-0" aria-labelledby="project-settings-page">
             <h2 id="project-settings-page" className="text-[16px] font-medium tracking-[-0.01em]">{page.label}</h2>
@@ -82,7 +82,8 @@ export function ProjectSettings({ project, page }: { project: string; page: Page
   const plain = shown.filter((s): s is Plain => s.kind !== "reviewers" && !TEAM_SETTINGS.includes(s.key));
   const team = shown.filter((s) => TEAM_SETTINGS.includes(s.key));
   return (
-    <div className="space-y-4">
+    // The column is 858 wide; at xl the LoftFlow's card may grow to 1240, for its graph beside its panel.
+    <div className="space-y-4 xl:[&>:not([data-wide])]:max-w-[858px]">
       {err && <ErrorLine error={err} />}
       {!view && !err && <div className="skeleton h-60 rounded-2xl" />}
       {plain.length > 0 && (

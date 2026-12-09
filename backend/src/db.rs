@@ -407,12 +407,33 @@ pub struct DeliveryTicket {
     /// A UI ticket (labelled `ui`): the team's Designer reviews it too, when the project has it review tickets.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ui: bool,
+    /// What happened to it, oldest first: each submit, verdict and CI result, for the LoftFlow's Live thread.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<TicketEvent>,
     /// The agent each reviewing role sent its reviews to (role → agent id): its later rounds go to the same one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub reviewers: std::collections::BTreeMap<String, String>,
 }
 
+/// A line of a ticket's [`DeliveryTicket::log`]: `by` a role ("dev", "qa", …, or "ci") did `what` ("built", "fixed",
+/// "pass" or "changes") at `at` (RFC 3339). `note`: the first line of a changes verdict's notes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TicketEvent {
+    pub at: String,
+    pub by: String,
+    pub what: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
 impl DeliveryTicket {
+    /// Adds a line to its log, now.
+    pub fn logged(&mut self, by: &str, what: &str, note: &str) {
+        let note = note.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        let note = if note.chars().count() > 160 { format!("{}…", note.chars().take(159).collect::<String>()) } else { note.to_string() };
+        self.log.push(TicketEvent { at: now(), by: by.into(), what: what.into(), note });
+    }
+
     /// A ticket in `state` with nothing submitted, reviewed or assigned yet.
     pub fn new(number: i64, title: impl Into<String>, blocked_by: Vec<i64>, state: &str) -> Self {
         DeliveryTicket { number, title: title.into(), blocked_by, state: state.into(), ..Default::default() }

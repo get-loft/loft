@@ -1,9 +1,10 @@
-import { lazy, Suspense, type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { api } from "../lib/api";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
 import { useAgents } from "../hooks/lists";
+import { useMedia } from "../hooks/useMedia";
 import { pickGreeting } from "../lib/greetings";
 import { flockAgent, flockCast, PHONE_TITLE } from "../lib/flock";
 import type { DeliverySummary } from "../lib/specViews";
@@ -19,16 +20,6 @@ const AgentFlock = lazy(() => import("../components/AgentFlock"));
 
 /** Under 700px the title is centred and the flock sits in two bands, above and below it. */
 const PHONE = "(max-width: 699.98px)";
-function usePhone() {
-  return useSyncExternalStore(
-    (cb) => {
-      const m = window.matchMedia(PHONE);
-      m.addEventListener("change", cb);
-      return () => m.removeEventListener("change", cb);
-    },
-    () => window.matchMedia(PHONE).matches,
-  );
-}
 
 /** The space between the title's text and the flock on a wide screen: `{spacing.3xl}`. */
 const TITLE_GAP = 32;
@@ -104,7 +95,7 @@ export default function HomePage() {
   const { pathname } = useLocation();
   const stats = pathname === "/stats";
   const navigate = useNavigate();
-  const phone = usePhone();
+  const phone = useMedia(PHONE);
   const agents = useAgents().items;
   const deliveries = useDeliveries();
   const [greeting] = useState(pickGreeting);
