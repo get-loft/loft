@@ -10,11 +10,11 @@ const REF = /(?<![\w/#])(?:([\w.-]+\/[\w.-]+))?#(\d{1,9})(?![\w/]|\.\w)|https?:\
 // What may stand between two refs of one list: "a/b#1, #2", "a/b#1 and #2", "a/b#1, #2 & #3".
 const LIST_GAP = /^(?:\s|,|&|\band\b|\bor\b)+$/i;
 
-// A numbered list item: "1. ", "2) ".
-const NUMBERED_ITEM = /^\s*\d+[.)]\s/;
+// A numbered list item marker, at a line start or after a space, so one-line lists count too: "1. ", "… 2) ".
+const NUMBERED_ITEM = /(?:^|\s)\d+[.)]\s/;
 
 /**
- * The pull requests `text` names, without repeats: those named in a numbered list (`1.` `2.` …) first, in list order,
+ * The pull requests `text` names, without repeats: those named in a numbered list (`1.` `2.` …, on its own lines or inline) first, in list order,
  * then the rest in the order it names them. Code isn't searched. A bare `#N` that continues a list started by
  * `owner/repo#M` is in that repo.
  */
@@ -29,8 +29,8 @@ export function parseRefs(text: string): Ref[] {
     const slug: string | null = own ?? (prevSlug && LIST_GAP.test(prose.slice(prevEnd, m.index)) ? prevSlug : null);
     prevEnd = m.index + m[0].length;
     prevSlug = slug;
-    const line = prose.slice(prose.lastIndexOf("\n", m.index) + 1);
-    (NUMBERED_ITEM.test(line) ? listed : rest).push({ slug, number: Number(m[2] ?? m[4]) });
+    const before = prose.slice(prose.lastIndexOf("\n", m.index) + 1, m.index);
+    (NUMBERED_ITEM.test(before) ? listed : rest).push({ slug, number: Number(m[2] ?? m[4]) });
   }
   const out: Ref[] = [];
   for (const r of [...listed, ...rest]) if (!out.some((o) => o.slug === r.slug && o.number === r.number)) out.push(r);
