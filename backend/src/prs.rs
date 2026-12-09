@@ -374,8 +374,9 @@ fn kind_of(files: &[String]) -> &'static str {
 
 /// The verdict kinds a PR needs passed on its head (and keeps them in `pr.needs` for its card): the roles of its
 /// project's LoftFlow check steps whose label it has (`ui`: it changes the web, iPhone or Mac app; another label: the
-/// PR carries it) and that its opener's team has an agent for. QA gives `tests` (and `qa` on a UI PR), the Code
-/// reviewer `tests`, Security `security` and the Designer `design`. A docs-only PR needs none.
+/// PR carries it) and that its opener's team has an agent for. A docs-only PR needs none.
+/// Role → verdict: QA → `tests` (plus `qa` on a UI PR), Code reviewer → `tests`, Security → `security`, Designer →
+/// `design`; so the default flow keeps backend at tests + security and UI at tests + qa + security (+ design).
 async fn needs(state: &AppState, pr: &mut PullRequest) -> Vec<&'static str> {
     let ui = matches!(pr.kind.as_str(), "ui" | "ios");
     let all = state.db.list_agents().unwrap_or_default();
@@ -1200,6 +1201,10 @@ mod tests {
         flow_with(&st, "flow-ui", &[&[("code_reviewer", None)]]).await;
         let ui = refresh(&st, &ui.id).await.unwrap();
         assert_eq!((ui.needs.clone(), ui.draft), (vec!["tests".to_string()], false));
+        // A role added to the flow is needed from the next read.
+        flow_with(&st, "flow-back", &[&[("code_reviewer", None), ("security", None)], &[("designer", Some("ui"))]]).await;
+        let back = refresh(&st, &back.id).await.unwrap();
+        assert_eq!(back.needs, ["tests", "security"], "Security added; the ui Designer still skips a backend PR");
     }
 
     #[test]
