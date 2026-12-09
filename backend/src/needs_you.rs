@@ -656,8 +656,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             let quiet = age_secs(&last) / 60;
             let since = run["waiting_since"].as_str().map(String::from).unwrap_or(last.clone());
             let reason = if !waiting.is_empty() && age_secs(&since) / 60 >= QUIET_MINUTES {
-                // A clipped list already ends in "…", so no full stop after it.
-                let list = clip(&waiting.join(", "), 80);
+                // Redact before the clip, or a secret cut in half slips past it. A clipped list already ends in "…", so no full stop after it.
+                let list = clip(&redact(&waiting.join(", ")), 80);
                 let stop = if list.ends_with('…') { "" } else { "." };
                 Some(format!("Waiting on a background task for {} min: {list}{stop}", age_secs(&since) / 60))
             } else if waiting.is_empty() && !last.is_empty() && quiet >= QUIET_MINUTES {
@@ -1766,6 +1766,9 @@ mod tests {
         let long = stuck_reason("Builder", "x".repeat(200));
         assert!(long.starts_with("Waiting on a background task for 14 min: xxx"), "{long}");
         assert!(long.ends_with("x… Restart keeps queued messages."), "{long}");
+        // A secret the clip would cut in half is still redacted.
+        let secret = stuck_reason("Tester", format!("{} GH=ghp_abcdefghijklmnopqrstuvwxyz123456", "a".repeat(65)));
+        assert!(!secret.contains("ghp_"), "{secret}");
     }
 
     #[tokio::test]
