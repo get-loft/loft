@@ -130,6 +130,25 @@ pub fn all() -> Vec<Component> {
             text: code_text,
         },
         Component {
+            name: "image",
+            title: "Image",
+            purpose: "A picture (a screenshot, a chart you made) with its caption: drawn full width under your text, opened full size on a click.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "maxLength": 2000, "description": "An https:// link to the image. Give this or path." },
+                    "path": { "type": "string", "maxLength": 1000, "description": "A PNG, JPEG, GIF or WebP file in your workspace (up to 3.75 MB), relative to it. Give this or url." },
+                    "caption": { "type": "string", "maxLength": 300, "description": "What it shows: the caption under it and its alt text." }
+                },
+                "required": ["caption"],
+                "additionalProperties": false
+            }),
+            example: json!({ "path": "scratch/checkout-after.png", "caption": "Checkout after the fix: the Pay button stays in view" }),
+            agents: true,
+            check: check_image,
+            text: image_text,
+        },
+        Component {
             name: "pull_requests",
             title: "Pull requests",
             purpose: "Pull requests, in the order you give: each tracked one with its state, checks and Merge.",
@@ -228,6 +247,43 @@ fn checklist_text(d: &Value) -> String {
         .map(|i| format!("- [{}] {}", if i["done"] == true { "x" } else { " " }, i["text"].as_str().unwrap_or("").trim().replace('\n', " ")))
         .collect();
     format!("{head}\n\n{}", list.join("\n"))
+}
+
+fn check_image(d: &Value) -> Result<(), String> {
+    let given = |k: &str| d[k].as_str().is_some_and(|v| !v.trim().is_empty());
+    if d["caption"].as_str().is_none_or(|c| c.trim().is_empty()) {
+        return Err("data.caption is empty".into());
+    }
+    match (given("url"), given("path")) {
+        (true, true) => Err("give data.url or data.path, not both".into()),
+        (false, false) => Err("data.url or data.path is missing".into()),
+        (true, _) if !d["url"].as_str().unwrap().trim().starts_with("https://") => Err("data.url must start with https://".into()),
+        _ => Ok(()),
+    }
+}
+
+/// The caption, then the link (or the workspace path).
+fn image_text(d: &Value) -> String {
+    let link = d["url"].as_str().or(d["path"].as_str()).unwrap_or("").trim();
+    format!("{}: {link}", d["caption"].as_str().unwrap_or("").trim())
+}
+
+/// What an agent's `show` needs from its workspace before it is placed: an image `path` must be an image file in it.
+pub fn check_files(state: &crate::state::AppState, agent_id: &str, p: &Placed) -> Result<(), String> {
+    match p.data["path"].as_str() {
+        Some(path) if p.name == "image" => crate::uploads::read_image(state, agent_id, path).map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+/// A Component as the chat keeps it: an image from the workspace is copied into the agent's uploads, which Loft
+/// serves, and its data gets that `url`. Only files in the workspace are copied.
+pub fn store(state: &crate::state::AppState, agent_id: &str, mut p: Placed) -> Result<Placed, String> {
+    if let Some(path) = p.data["path"].as_str().filter(|_| p.name == "image") {
+        let file = crate::uploads::import_image(state, agent_id, path)?;
+        p.data["url"] = json!(format!("/api/agents/{agent_id}/uploads/{file}"));
+    }
+    Ok(p)
 }
 
 fn cell(v: &Value) -> String {
@@ -500,7 +556,7 @@ mod tests {
     #[test]
     fn unknown_loft_only_and_bad_data_are_refused_with_what_to_fix() {
         let err = |n: &str, d: Value| place(n, &d).unwrap_err();
-        assert_eq!(err("chart", json!({})), "There is no Component named \"chart\". You can show: table, checklist, code, pull_requests, issue, quote.");
+        assert_eq!(err("chart", json!({})), "There is no Component named \"chart\". You can show: table, checklist, code, image, pull_requests, issue, quote.");
         assert_eq!(err("permission", json!({})), "\"permission\" is placed by Loft only: agents can't show it.");
         assert_eq!(err("table", json!({ "rows": [] })), "Bad data for \"table\": data.columns is missing.");
         assert_eq!(err("table", json!({ "columns": [], "rows": [] })), "Bad data for \"table\": data.columns needs at least 1 item.");
@@ -508,6 +564,44 @@ mod tests {
         assert_eq!(err("table", json!({ "columns": ["A"], "rows": [["x", "y"]] })), "Bad data for \"table\": data.rows[0] has 2 cells, but needs 1 cell, one per column.");
         assert_eq!(err("table", json!({ "columns": ["A", "B"], "rows": [["x"]] })), "Bad data for \"table\": data.rows[0] has 1 cell, but needs 2 cells, one per column.");
         assert_eq!(err("table", json!({ "columns": ["A"], "rows": [], "colour": "red" })), "Bad data for \"table\": data.colour isn't a field of this Component.");
+    }
+
+    #[test]
+    fn an_image_takes_an_https_url_or_a_path_and_its_text_is_the_caption_and_link() {
+        let p = place("image", &json!({ "url": "https://x.dev/a.png", "caption": " Checkout " })).unwrap();
+        assert_eq!(p.text, "Checkout: https://x.dev/a.png");
+        assert_eq!(place("image", &json!({ "path": "shots/a.png", "caption": "A" })).unwrap().text, "A: shots/a.png");
+        let err = |d: Value| place("image", &d).unwrap_err();
+        assert_eq!(err(json!({ "url": "http://x.dev/a.png", "caption": "A" })), "Bad data for \"image\": data.url must start with https://.");
+        assert_eq!(err(json!({ "url": "https://x.dev/a.png", "path": "a.png", "caption": "A" })), "Bad data for \"image\": give data.url or data.path, not both.");
+        assert_eq!(err(json!({ "caption": "A" })), "Bad data for \"image\": data.url or data.path is missing.");
+        assert_eq!(err(json!({ "url": "https://x.dev/a.png" })), "Bad data for \"image\": data.caption is missing.");
+        assert_eq!(err(json!({ "url": "https://x.dev/a.png", "caption": " " })), "Bad data for \"image\": data.caption is empty.");
+    }
+
+    #[test]
+    fn a_workspace_image_is_copied_into_uploads_and_a_path_out_of_the_workspace_is_refused() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        let ws = crate::agents::workspace(&st, &a.id);
+        std::fs::create_dir_all(ws.join("shots")).unwrap();
+        std::fs::write(ws.join("shots/a.png"), b"\x89PNG\r\n\x1a\n rest").unwrap();
+        let p = place("image", &json!({ "path": "shots/a.png", "caption": "A" })).unwrap();
+        check_files(&st, &a.id, &p).unwrap();
+        let url = store(&st, &a.id, p).unwrap().data["url"].as_str().unwrap().to_string();
+        let file = url.strip_prefix(&format!("/api/agents/{}/uploads/", a.id)).unwrap();
+        assert!(file.ends_with(".png") && crate::uploads::dir(&st, &a.id).join(file).is_file(), "{url}");
+        // Outside the workspace: refused, and nothing is copied.
+        let outside = ws.parent().unwrap().join("secret.png");
+        std::fs::write(&outside, b"\x89PNG\r\n\x1a\n").unwrap();
+        for path in ["../secret.png", outside.to_str().unwrap()] {
+            let p = place("image", &json!({ "path": path, "caption": "A" })).unwrap();
+            assert!(check_files(&st, &a.id, &p).unwrap_err().contains("isn't in your workspace"), "{path}");
+            assert!(store(&st, &a.id, p).is_err(), "{path}");
+        }
+        // An https image is placed as it is.
+        let p = place("image", &json!({ "url": "https://x.dev/a.png", "caption": "A" })).unwrap();
+        assert_eq!(store(&st, &a.id, p.clone()).unwrap(), p);
     }
 
     #[test]
@@ -547,7 +641,7 @@ mod tests {
         let d = t["description"].as_str().unwrap();
         assert!(d.contains("- `table`: Rows and columns of facts") && d.contains("\"columns\""), "{d}");
         assert!(!d.contains("permission"), "{d}");
-        assert_eq!(t["inputSchema"]["properties"]["component"]["enum"], json!(["table", "checklist", "code", "pull_requests", "issue", "quote"]));
+        assert_eq!(t["inputSchema"]["properties"]["component"]["enum"], json!(["table", "checklist", "code", "image", "pull_requests", "issue", "quote"]));
     }
 
     #[tokio::test]

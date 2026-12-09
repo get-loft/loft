@@ -1,6 +1,7 @@
 // The Components an agent placed in its reply with `show` (the message's meta.components), drawn under its text.
 import { useContext, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronDown, Circle, CircleCheck, CircleDot, Copy, ExternalLink, GitPullRequest, ListChecks, Quote, Table } from "lucide-react";
+import { ChevronDown, Circle, CircleCheck, CircleDot, Copy, ExternalLink, GitPullRequest, Image, ListChecks, Quote, Table } from "lucide-react";
+import { ImageViewer } from "../../components/ImageViewer";
 import { Meter } from "../../components/Meter";
 import { highlight, type Kind } from "../../lib/syntax";
 import { useCopied } from "../../lib/useCopied";
@@ -45,6 +46,14 @@ function codeData(d: any): CodeData | null {
   return d;
 }
 
+type ImageData = { url: string; caption: string };
+
+/** The image's data when the web can draw it: an https link, or the agent's upload Loft copied it into. */
+function imageData(d: any): ImageData | null {
+  if (!d || typeof d.caption !== "string" || typeof d.url !== "string") return null;
+  return /^https:\/\//.test(d.url) || /^\/api\/agents\/[\w-]+\/uploads\/[\w-]+\.\w+$/.test(d.url) ? d : null;
+}
+
 const PR_LINK = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d{1,9}\/?$/;
 const text = (v: unknown) => typeof v === "string" && v.trim() !== "";
 
@@ -56,12 +65,14 @@ const DRAWN: Record<string, (data: any) => boolean> = {
   table: (d) => tableData(d) !== null,
   checklist: (d) => checklistData(d) !== null,
   code: (d) => codeData(d) !== null,
+  image: (d) => imageData(d) !== null,
   pull_requests: (d) => Array.isArray(d?.pull_requests) && d.pull_requests.length > 0 && d.pull_requests.every((u: unknown) => typeof u === "string" && PR_LINK.test(u.trim())),
   issue: (d) => typeof d?.url === "string" && (!!githubIssue(d.url) || /^\/issues\/[\w-]+$/.test(d.url.trim())),
   quote: (d) => text(d?.text) && text(d?.by) && (d.where === undefined || typeof d.where === "string") && (d.link === undefined || typeof d.link === "string"),
 };
 
-const draws = (c: Placed) => !!DRAWN[c.name]?.(c.data);
+/** Whether the web can draw this Component with its data (an image given by workspace path can only once Loft copied it). */
+export const draws = (c: Placed) => !!DRAWN[c.name]?.(c.data);
 
 /** A message's text without the text versions of the Components the web draws (the backend appends each to the
  * text), and those Components. One it can't draw keeps its text version, as chat text. */
@@ -91,7 +102,8 @@ export function placedRefs(list: Placed[]): { prs: string[]; issues: string[] } 
 
 /** The Components of a reply, in the order the agent placed them, 8px apart. `project`: the agent's, for how a pull
  *  request is named. */
-export function MessageComponents({ list, project = "", className }: { list: Placed[]; project?: string; className?: string }) {
+export function MessageComponents({ list: placed, project = "", className }: { list: Placed[]; project?: string; className?: string }) {
+  const list = placed.filter(draws);
   if (!list.length) return null;
   const one = (c: Placed, i: number) => {
     if (c.name === "table") return <TableComponent key={i} data={tableData(c.data)!} />;
@@ -100,6 +112,7 @@ export function MessageComponents({ list, project = "", className }: { list: Pla
       const d = codeData(c.data)!;
       return <CodeBlock key={i} code={d.code} language={d.language} file={d.file} />;
     }
+    if (c.name === "image") return <ImageComponent key={i} data={imageData(c.data)!} />;
     if (c.name === "pull_requests") return <PullRequestsComponent key={i} urls={c.data.pull_requests} project={project.trim()} />;
     if (c.name === "issue") return <IssueComponent key={i} url={c.data.url.trim()} />;
     if (c.name === "quote") return <QuoteComponent key={i} data={c.data} />;
@@ -378,5 +391,43 @@ export function CodeBlock({ code, language, file }: { code: string; language?: s
         </button>
       )}
     </div>
+  );
+}
+
+/** The `image` Component: the image in its own shape (no frame), at most 320px high and never wider than the column,
+ * its caption under it. A click (or Enter) opens it in the ImageViewer. A skeleton holds its place while it loads;
+ * if it can't load, a line box says so with its link. */
+export function ImageComponent({ data }: { data: ImageData }) {
+  const [state, setState] = useState<"loading" | "loaded" | "failed">("loading");
+  const [open, setOpen] = useState(false);
+  const caption = data.caption.trim();
+  return (
+    <figure>
+      {state === "loading" && <div className="skeleton h-[200px] w-[320px] max-w-full rounded-xl" aria-hidden />}
+      {state === "failed" ? (
+        <div className="flex items-center gap-2 rounded-xl border border-line px-3 py-2.5 text-[12.5px] leading-[1.45] text-fg-2">
+          <Image className="size-3.5 shrink-0 text-fg-3" aria-hidden />
+          <span>Couldn't load this image.</span>
+          <a href={data.url} target="_blank" rel="noopener noreferrer" className="text-accent underline underline-offset-2">Open its link</a>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          aria-label={`Open image: ${caption}`}
+          className={`${state === "loaded" ? "block" : "hidden"} max-w-full cursor-zoom-in rounded-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent`}
+        >
+          <img
+            src={data.url}
+            alt={caption}
+            onLoad={() => setState("loaded")}
+            onError={() => setState("failed")}
+            className="block max-h-[320px] max-w-full rounded-xl border border-line object-contain"
+          />
+        </button>
+      )}
+      <figcaption className="mt-1.5 text-[12.5px] leading-[1.45] text-fg-2">{caption}</figcaption>
+      {open && <ImageViewer images={[{ src: data.url, caption }]} onClose={() => setOpen(false)} />}
+    </figure>
   );
 }
