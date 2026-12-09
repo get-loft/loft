@@ -1,11 +1,16 @@
 // The Components an agent placed in its reply with `show` (the message's meta.components), drawn under its text.
-import { useRef, useState } from "react";
-import { ChevronDown, Circle, CircleCheck, Copy, Image, ListChecks, Table } from "lucide-react";
+import { useContext, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { ChevronDown, Circle, CircleCheck, CircleDot, Copy, ExternalLink, GitPullRequest, Image, ListChecks, Quote, Table } from "lucide-react";
 import { ImageViewer } from "../../components/ImageViewer";
 import { Meter } from "../../components/Meter";
 import { highlight, type Kind } from "../../lib/syntax";
 import { useCopied } from "../../lib/useCopied";
 import { HtmlComponent, htmlData } from "./HtmlComponent";
+import { useTasks } from "../../hooks/lists";
+import { mergeOrder, namedPrs, parseRefs, refLabel } from "../../lib/prRefs";
+import { PullRequestCard } from "./PullRequestCard";
+import { PrsContext, PrsFrame, Row, prKey } from "./TaggedPrs";
+import { IssueCard, githubIssue, issueFor } from "./IssueCard";
 
 /** One Component as the message keeps it: its name, its data and its plain-text version. */
 export type Placed = { name: string; data: any; text: string };
@@ -50,6 +55,12 @@ function imageData(d: any): ImageData | null {
   return /^https:\/\//.test(d.url) || /^\/api\/agents\/[\w-]+\/uploads\/[\w-]+\.\w+$/.test(d.url) ? d : null;
 }
 
+const PR_LINK = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d{1,9}\/?$/;
+const text = (v: unknown) => typeof v === "string" && v.trim() !== "";
+
+/** A link the chat may open: http(s), or a path on this Loft. */
+const safeLink = (u: unknown): u is string => typeof u === "string" && (/^https?:\/\//i.test(u) || (u.startsWith("/") && !u.startsWith("//")));
+
 /** Each Component the web draws, and whether its data can be drawn. */
 const DRAWN: Record<string, (data: any) => boolean> = {
   table: (d) => tableData(d) !== null,
@@ -57,6 +68,9 @@ const DRAWN: Record<string, (data: any) => boolean> = {
   code: (d) => codeData(d) !== null,
   image: (d) => imageData(d) !== null,
   html: (d) => htmlData(d) !== null,
+  pull_requests: (d) => Array.isArray(d?.pull_requests) && d.pull_requests.length > 0 && d.pull_requests.every((u: unknown) => typeof u === "string" && PR_LINK.test(u.trim())),
+  issue: (d) => typeof d?.url === "string" && (!!githubIssue(d.url) || /^\/issues\/[\w-]+$/.test(d.url.trim())),
+  quote: (d) => text(d?.text) && text(d?.by) && (d.where === undefined || typeof d.where === "string") && (d.link === undefined || typeof d.link === "string"),
 };
 
 /** Whether the web can draw this Component with its data (an image given by workspace path can only once Loft copied it). */
@@ -79,24 +93,116 @@ export function splitComponents(content: string, meta: any): { text: string; dra
   return { text: [rest, ...kept].filter(Boolean).join("\n\n"), drawn };
 }
 
-/** The Components of a reply, in the order the agent placed them, 8px apart. */
-export function MessageComponents({ list: placed, from, className }: { list: Placed[]; from?: string; className?: string }) {
+/** The pull requests and issues a reply places (as prKey, and as their links), so their guessed cards are skipped. */
+export function placedRefs(list: Placed[]): { prs: string[]; issues: string[] } {
+  const prs = list.filter((c) => c.name === "pull_requests").flatMap((c) => c.data.pull_requests as string[]);
+  return {
+    prs: prs.flatMap((u) => parseRefs(u).map((r) => prKey(r.slug ?? "", r.number))),
+    issues: list.filter((c) => c.name === "issue").map((c) => c.data.url as string),
+  };
+}
+
+/** The Components of a reply, in the order the agent placed them, 8px apart. `project`: the agent's, for how a pull
+ *  request is named. */
+export function MessageComponents({ list: placed, project = "", from, className }: { list: Placed[]; project?: string; from?: string; className?: string }) {
   const list = placed.filter(draws);
   if (!list.length) return null;
+  const one = (c: Placed, i: number) => {
+    if (c.name === "table") return <TableComponent key={i} data={tableData(c.data)!} />;
+    if (c.name === "checklist") return <ChecklistComponent key={i} data={checklistData(c.data)!} />;
+    if (c.name === "code") {
+      const d = codeData(c.data)!;
+      return <CodeBlock key={i} code={d.code} language={d.language} file={d.file} />;
+    }
+    if (c.name === "image") return <ImageComponent key={i} data={imageData(c.data)!} />;
+    if (c.name === "html") return <HtmlComponent key={i} data={htmlData(c.data)!} from={from} />;
+    if (c.name === "pull_requests") return <PullRequestsComponent key={i} urls={c.data.pull_requests} project={project.trim()} />;
+    if (c.name === "issue") return <IssueComponent key={i} url={c.data.url.trim()} />;
+    if (c.name === "quote") return <QuoteComponent key={i} data={c.data} />;
+    return null;
+  };
+  return <div className={`space-y-2 ${className ?? ""}`}>{list.map(one)}</div>;
+}
+
+/** A pull request or issue Loft doesn't track: its reference and its link, nothing else. */
+function PlainRef({ icon, label, url }: { icon: ReactNode; label: string; url: string }) {
   return (
-    <div className={`space-y-2 ${className ?? ""}`}>
-      {list.map((c, i) => {
-        if (c.name === "table") return <TableComponent key={i} data={tableData(c.data)!} />;
-        if (c.name === "checklist") return <ChecklistComponent key={i} data={checklistData(c.data)!} />;
-        if (c.name === "code") {
-          const d = codeData(c.data)!;
-          return <CodeBlock key={i} code={d.code} language={d.language} file={d.file} />;
-        }
-        if (c.name === "image") return <ImageComponent key={i} data={imageData(c.data)!} />;
-        if (c.name === "html") return <HtmlComponent key={i} data={htmlData(c.data)!} from={from} />;
-        return null;
-      })}
+    <div className="flex min-w-0 items-center gap-2 px-4 py-2.5">
+      <span className="shrink-0 text-fg-3 [&>svg]:size-3.5" aria-hidden>{icon}</span>
+      <span className="shrink-0 font-mono text-[11px] text-fg-3">{label}</span>
+      <a href={url} target="_blank" rel="noopener noreferrer" className="inline-flex min-w-0 items-center gap-1 text-[13px] text-accent hover:underline">
+        <span className="truncate">{url.replace(/^https?:\/\//, "")}</span>
+        <ExternalLink className="size-3 shrink-0" aria-hidden />
+      </a>
     </div>
+  );
+}
+
+/** The `pull_requests` Component: one tracked pull request is its full card; more are the list card, in the order
+ *  the agent gave, each tracked one today's row with Merge, an untracked one a plain row. */
+function PullRequestsComponent({ urls, project }: { urls: string[]; project: string }) {
+  const all = useContext(PrsContext);
+  const items = urls.map((u) => {
+    const ref = parseRefs(u.trim())[0];
+    return { url: u.trim(), slug: ref.slug ?? "", number: ref.number, pr: namedPrs(u, project, all)[0] };
+  }).filter((x, i, list) => list.findIndex((y) => prKey(y.slug, y.number) === prKey(x.slug, x.number)) === i);
+  const tracked = items.flatMap((x) => (x.pr ? [x.pr] : []));
+  if (items.length === 1 && items[0].pr) return <PullRequestCard pr={items[0].pr} />;
+  // Stacking comes from the merge order; the rows keep the agent's order.
+  const rows = mergeOrder(tracked);
+  return (
+    <PrsFrame count={items.length}>
+      {items.map((x) => {
+        const row = x.pr && rows.find((r) => r.pr === x.pr);
+        return row
+          ? <Row key={x.url} row={row} position={null} numbered={false} label={refLabel(row.pr, tracked, project)} />
+          : <PlainRef key={x.url} icon={<GitPullRequest />} label={`${x.slug}#${x.number}`} url={x.url} />;
+      })}
+    </PrsFrame>
+  );
+}
+
+/** The `issue` Component: the issue's card, or a plain row in a component-frame for one Loft doesn't know. */
+function IssueComponent({ url }: { url: string }) {
+  const all = useTasks().items ?? [];
+  const task = issueFor(url, all);
+  if (task) return <IssueCard task={task} all={all} />;
+  const gh = githubIssue(url);
+  return (
+    <div className="overflow-hidden rounded-2xl border border-line-strong bg-ink-900/80">
+      <PlainRef icon={<CircleDot />} label={gh ? `${gh.repo}#${gh.number}` : "Issue"} url={url} />
+    </div>
+  );
+}
+
+/** The `quote` Component: who said it and where, then the words (6 lines, then Show all). Not a link to a message. */
+export function QuoteComponent({ data }: { data: { text: string; by: string; where?: string; link?: string } }) {
+  const [all, setAll] = useState(false);
+  const [long, setLong] = useState(false);
+  const words = useRef<HTMLQuoteElement>(null);
+  useLayoutEffect(() => {
+    const el = words.current;
+    if (el && !all) setLong(el.scrollHeight > el.clientHeight + 1);
+  }, [data.text, all]);
+  const where = data.where?.trim();
+  return (
+    <figure className="w-full rounded-xl border-l-2 border-accent/50 bg-white/[0.03] px-3 py-2">
+      <figcaption className="flex min-w-0 items-center gap-1 font-mono text-[10.5px] uppercase tracking-wider text-fg-3">
+        <Quote className="size-3 shrink-0" aria-hidden />
+        <span className="min-w-0 truncate">
+          {data.by.trim()}
+          {where && <> · {safeLink(data.link) ? <a href={data.link} className="hover:text-fg hover:underline" {...(/^https?:/i.test(data.link) ? { target: "_blank", rel: "noopener noreferrer" } : {})}>{where}</a> : where}</>}
+        </span>
+      </figcaption>
+      <blockquote ref={words} className={`whitespace-pre-wrap text-[13px] text-fg-2 [overflow-wrap:anywhere] ${all ? "" : "line-clamp-6"}`}>
+        {data.text.trim()}
+      </blockquote>
+      {long && !all && (
+        <button type="button" className="msg-act -ml-2 mt-0.5" onClick={() => setAll(true)}>
+          Show all
+        </button>
+      )}
+    </figure>
   );
 }
 

@@ -171,6 +171,64 @@ pub fn all() -> Vec<Component> {
             check: check_html,
             text: html_text,
         },
+        Component {
+            name: "pull_requests",
+            title: "Pull requests",
+            purpose: "Pull requests, in the order you give: each tracked one with its state, checks and Merge.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "pull_requests": {
+                        "type": "array", "minItems": 1, "maxItems": 30,
+                        "items": { "type": "string", "maxLength": 300 },
+                        "description": "Their GitHub links (https://github.com/owner/repo/pull/N), in the order to show them."
+                    }
+                },
+                "required": ["pull_requests"],
+                "additionalProperties": false
+            }),
+            example: json!({ "pull_requests": ["https://github.com/kiln/shop/pull/41", "https://github.com/kiln/shop/pull/42"] }),
+            agents: true,
+            check: check_prs,
+            text: prs_text,
+        },
+        Component {
+            name: "issue",
+            title: "Issue card",
+            purpose: "One issue as a card: its status, title and project. The card opens the issue.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "maxLength": 300, "description": "Its Loft link (/issues/<id>, the `link` the issue tools give) or its GitHub link." }
+                },
+                "required": ["url"],
+                "additionalProperties": false
+            }),
+            example: json!({ "url": "https://github.com/kiln/shop/issues/128" }),
+            agents: true,
+            check: check_issue,
+            text: issue_text,
+        },
+        Component {
+            name: "quote",
+            title: "Quote",
+            purpose: "Someone's words, quoted: who said them and where.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "maxLength": 5000, "description": "The words." },
+                    "by": { "type": "string", "maxLength": 100, "description": "Who said them." },
+                    "where": { "type": "string", "maxLength": 200, "description": "Where they said them: \"in #128\"." },
+                    "link": { "type": "string", "maxLength": 500, "description": "A link for where: an https link or a Loft path (/issues/<id>)." }
+                },
+                "required": ["text", "by"],
+                "additionalProperties": false
+            }),
+            example: json!({ "text": "Retry three times with a growing delay, then mark the refund as stuck and tell me.", "by": "Kiln Lead", "where": "in #128" }),
+            agents: true,
+            check: check_quote,
+            text: quote_text,
+        },
         lofts("permission", "Permission", "Asks you to allow a tool call, with Allow and Deny."),
         lofts("question", "Question buttons", "The answers under a question an agent asks you."),
         lofts("plan", "Plan", "A plan an agent proposes, for you to approve."),
@@ -321,6 +379,70 @@ fn code_text(d: &Value) -> String {
     let fence = "`".repeat(longest.max(2) + 1);
     let lang = d["language"].as_str().unwrap_or_default().split_whitespace().next().unwrap_or_default();
     format!("{fence}{lang}\n{code}\n{fence}")
+}
+
+/// A pull request's GitHub link as `(owner/repo, N)`, when `s` is one.
+fn pr_link(s: &str) -> Option<(String, i64)> {
+    let s = s.trim();
+    let links = crate::github::extract_pr_links(s);
+    (s.starts_with("https://github.com/") && links.len() == 1).then(|| links[0].clone())
+}
+
+fn check_prs(d: &Value) -> Result<(), String> {
+    for (i, u) in d["pull_requests"].as_array().into_iter().flatten().enumerate() {
+        if pr_link(u.as_str().unwrap_or("")).is_none() {
+            return Err(format!("data.pull_requests[{i}] isn't a pull request's GitHub link (https://github.com/owner/repo/pull/N)"));
+        }
+    }
+    Ok(())
+}
+
+fn prs_text(d: &Value) -> String {
+    let links = d["pull_requests"].as_array().into_iter().flatten().filter_map(|u| pr_link(u.as_str()?));
+    links.map(|(slug, n)| format!("- https://github.com/{slug}/pull/{n}")).collect::<Vec<_>>().join("\n")
+}
+
+/// An issue's Loft link (`/issues/<id>`) or GitHub link, trimmed, when `s` is one.
+fn issue_link(s: &str) -> Option<&str> {
+    let s = s.trim();
+    let id = s.strip_prefix("/issues/").filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    let gh = s.strip_prefix("https://github.com/").map(|r| r.split('/').collect::<Vec<_>>()).filter(|p| {
+        p.len() == 4 && !p[0].is_empty() && !p[1].is_empty() && p[2] == "issues" && !p[3].is_empty() && p[3].chars().all(|c| c.is_ascii_digit())
+    });
+    (id.is_some() || gh.is_some()).then_some(s)
+}
+
+fn check_issue(d: &Value) -> Result<(), String> {
+    match issue_link(d["url"].as_str().unwrap_or("")) {
+        Some(_) => Ok(()),
+        None => Err("data.url isn't an issue's Loft link (/issues/<id>) or GitHub link (https://github.com/owner/repo/issues/N)".into()),
+    }
+}
+
+fn issue_text(d: &Value) -> String {
+    issue_link(d["url"].as_str().unwrap_or("")).unwrap_or_default().to_string()
+}
+
+fn check_quote(d: &Value) -> Result<(), String> {
+    if d["text"].as_str().is_some_and(|t| t.trim().is_empty()) {
+        return Err("data.text is empty".into());
+    }
+    if d["by"].as_str().is_some_and(|t| t.trim().is_empty()) {
+        return Err("data.by is empty".into());
+    }
+    match d["link"].as_str() {
+        Some(l) if !(l.starts_with("https://") || l.starts_with("http://") || (l.starts_with('/') && !l.starts_with("//"))) => {
+            Err("data.link must be an http(s) link or a Loft path starting with /".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn quote_text(d: &Value) -> String {
+    let words = d["text"].as_str().unwrap_or("").trim().lines().map(|l| format!("> {l}").trim_end().to_string()).collect::<Vec<_>>().join("\n");
+    let place = d["where"].as_str().map(str::trim).filter(|w| !w.is_empty());
+    let by = d["by"].as_str().unwrap_or("").trim();
+    format!("{words}\n>\n> — {}", place.map_or(by.to_string(), |w| format!("{by}, {w}")))
 }
 
 /// Checks `v` against the subset of JSON Schema the registry uses: type, properties, required,
@@ -514,7 +636,7 @@ mod tests {
     #[test]
     fn unknown_loft_only_and_bad_data_are_refused_with_what_to_fix() {
         let err = |n: &str, d: Value| place(n, &d).unwrap_err();
-        assert_eq!(err("chart", json!({})), "There is no Component named \"chart\". You can show: table, checklist, image, code, html.");
+        assert_eq!(err("chart", json!({})), "There is no Component named \"chart\". You can show: table, checklist, image, code, html, pull_requests, issue, quote.");
         assert_eq!(err("permission", json!({})), "\"permission\" is placed by Loft only: agents can't show it.");
         assert_eq!(err("table", json!({ "rows": [] })), "Bad data for \"table\": data.columns is missing.");
         assert_eq!(err("table", json!({ "columns": [], "rows": [] })), "Bad data for \"table\": data.columns needs at least 1 item.");
@@ -563,6 +685,30 @@ mod tests {
     }
 
     #[test]
+    fn pull_requests_an_issue_and_a_quote_are_placed_with_their_text_versions() {
+        let prs = place("pull_requests", &json!({ "pull_requests": ["https://github.com/kiln/shop/pull/42", " https://github.com/kiln/api/pull/9 "] })).unwrap();
+        assert_eq!(prs.text, "- https://github.com/kiln/shop/pull/42\n- https://github.com/kiln/api/pull/9");
+        assert_eq!(place("issue", &json!({ "url": "/issues/3f2a-91" })).unwrap().text, "/issues/3f2a-91");
+        assert_eq!(place("issue", &json!({ "url": "https://github.com/kiln/shop/issues/128" })).unwrap().text, "https://github.com/kiln/shop/issues/128");
+        let q = place("quote", &json!({ "text": "Retry three times.\nThen stop.", "by": "Kiln Lead", "where": "in #128", "link": "/issues/3f2a" })).unwrap();
+        assert_eq!(q.text, "> Retry three times.\n> Then stop.\n>\n> — Kiln Lead, in #128");
+        assert_eq!(place("quote", &json!({ "text": "Ship it.", "by": "Gustavo" })).unwrap().text, "> Ship it.\n>\n> — Gustavo");
+    }
+
+    #[test]
+    fn bad_links_and_empty_lists_are_refused() {
+        let err = |n: &str, d: Value| place(n, &d).unwrap_err();
+        assert_eq!(err("pull_requests", json!({ "pull_requests": [] })), "Bad data for \"pull_requests\": data.pull_requests needs at least 1 item.");
+        assert!(err("pull_requests", json!({ "pull_requests": ["#41"] })).contains("data.pull_requests[0] isn't a pull request's GitHub link"));
+        assert!(err("pull_requests", json!({ "pull_requests": ["https://github.com/a/b/issues/3"] })).contains("isn't a pull request's"));
+        assert!(err("issue", json!({ "url": "https://evil.example/issues/1" })).contains("data.url isn't an issue's"));
+        assert!(err("issue", json!({ "url": "/issues/../api" })).contains("data.url isn't an issue's"));
+        assert!(err("quote", json!({ "text": "x", "by": "y", "link": "javascript:alert(1)" })).contains("data.link must be"));
+        assert!(err("quote", json!({ "text": "x", "by": "y", "link": "//evil.example" })).contains("data.link must be"));
+        assert!(err("quote", json!({ "text": " ", "by": "y" })).contains("data.text is empty"));
+    }
+
+    #[test]
     fn every_example_is_valid_data() {
         for c in all().iter().filter(|c| c.agents) {
             assert!(place(c.name, &c.example).is_ok(), "{}'s example", c.name);
@@ -575,7 +721,7 @@ mod tests {
         let d = t["description"].as_str().unwrap();
         assert!(d.contains("- `table`: Rows and columns of facts") && d.contains("\"columns\""), "{d}");
         assert!(!d.contains("permission"), "{d}");
-        assert_eq!(t["inputSchema"]["properties"]["component"]["enum"], json!(["table", "checklist", "image", "code", "html"]));
+        assert_eq!(t["inputSchema"]["properties"]["component"]["enum"], json!(["table", "checklist", "image", "code", "html", "pull_requests", "issue", "quote"]));
     }
 
     #[tokio::test]

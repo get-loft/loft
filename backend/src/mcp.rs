@@ -593,7 +593,7 @@ mod tests {
         let show = |c: &str, d: Value| call_tool(&st, &a.id, "show", json!({ "component": c, "data": d }));
         assert_eq!(said(&show("table", json!({ "columns": ["A"], "rows": [["x"]] })).await), ("Placed the table in your reply.", false));
         assert_eq!(said(&show("code", json!({ "code": "pnpm db:migrate", "language": "bash" })).await), ("Placed the code in your reply.", false));
-        assert_eq!(said(&show("chart", json!({})).await), ("There is no Component named \"chart\". You can show: table, checklist, image, code, html.", true));
+        assert_eq!(said(&show("chart", json!({})).await), ("There is no Component named \"chart\". You can show: table, checklist, image, code, html, pull_requests, issue, quote.", true));
         let ws = crate::agents::workspace(&st, &a.id);
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.parent().unwrap().join("elsewhere.png"), b"\x89PNG\r\n\x1a\n").unwrap();
