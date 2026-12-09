@@ -1539,17 +1539,17 @@ pub(crate) fn take_delivery_queue(rt: &mut crate::state::Runtime, agent_id: &str
 /// The queue is read and changed under one lock, the one the run takes it under when it ends: a message is either
 /// cancelled or delivered, never both. False when it isn't queued (a run already took it).
 pub fn cancel_queued(state: &AppState, agent_id: &str, id: i64) -> Result<bool> {
-    let held = {
+    {
         let mut rt = state.rt.lock().unwrap();
         if unqueue(state, &mut rt, agent_id, id).is_none() {
             return Ok(false);
         }
         // The ticket and context clear a hand-over set are left as they are: the worst case is one context clear
         // the agent didn't need on its next run.
-        rt.update_hold.then_some(rt.held.len())
-    };
-    if let Some(n) = held {
-        crate::updater::set_held_runs(state, n);
+        // Counted under the lock, as start_with does, so a hold meanwhile can't leave this older count.
+        if rt.update_hold {
+            crate::updater::set_held_runs(state, rt.held.len());
+        }
     }
     // Its last held work cancelled: it no longer waits for the restart.
     let more = state.rt.lock().unwrap().held.iter().any(|h| h.agent_id == agent_id);
