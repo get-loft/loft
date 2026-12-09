@@ -105,7 +105,7 @@ export function UpdateRow({ s, live }: { s: Status; live: boolean }) {
           it waits for in the usual one. A held restart says what it waits for above. break-words: an unbroken token (a
           path, a hash) wraps too, so the clamp ends in "…". */}
       {note && (
-        <span data-restart-note className={cx("col-start-2 line-clamp-2 min-w-0 whitespace-normal break-words text-[11px]", note.startsWith("restart failed") ? "text-bad" : "text-fg-2")}>{note}</span>
+        <span data-restart-note className={cx("col-start-2 line-clamp-3 min-w-0 whitespace-normal break-words text-[11px]", note.startsWith("restart failed") ? "text-bad" : "text-fg-2")}>{note}</span>
       )}
       {/* Two lines, not one: it's what to read before the click, and a phone has no hover title. The top bar is nowrap. */}
       {s.phase === "available" && s.subject && <span data-subject className="col-start-2 line-clamp-2 min-w-0 whitespace-normal text-[11px] text-fg-2">{s.subject}</span>}
