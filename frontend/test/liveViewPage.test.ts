@@ -1,4 +1,4 @@
-// The Live view in jsdom (#982, #983): one team with a card in each state, kept live, and the Settings switch that offers it.
+// The Live view in jsdom (#982, #983, #1026): one team with a card in each state, kept live, and how it opens from Agents.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
@@ -23,7 +23,7 @@ const resized = (el: Element) => observed.filter(([e]) => e === el).forEach(([, 
 
 const at = new Date(Date.now() - 12 * 60_000).toISOString();
 const asked = new Date(Date.now() - 5 * 60_000).toISOString();
-const agent = (id: string, over: object = {}) => ({ id, name: id, project: "loft", group: "loft", role: "dev", avatar: { svg: "<svg/>" }, status: "idle", status_text: "", last_run_at: at, interval_minutes: 0, ...over });
+const agent = (id: string, over: object = {}) => ({ id, name: id, project: "loft", group: "loft", role: "dev", avatar: { svg: "<svg/>" }, status: "idle", status_text: "", last_run_at: at, interval_minutes: 0, total_cost_usd: 0, quiet_hours: [], ...over });
 const AGENTS = [
   agent("Lead", { role: "lead", status_text: "Planning" }),
   agent("Idler", { status_text: "Done for now" }),
@@ -38,7 +38,7 @@ const stepAt = new Date(Date.now() - 3 * 60_000).toISOString();
 const ciAt = new Date(Date.now() - 8 * 60_000).toISOString();
 // Live work: Builder's run is on #977's Build step; Submitter waits on #979's CI. Only the first test sends it.
 const LIVE_WORK = {
-  deliveries: [{ steps: [{ agent_id: "Builder", agent_name: "Builder", ticket: 977, title: "Quiet fold", what: null, step: "Build", since: stepAt }], waiting: [{ agent_id: "Submitter", agent_name: "Submitter", ticket: 979, title: "Export agent", on: "ci", since: ciAt }] }],
+  deliveries: [{ steps: [{ agent_id: "Builder", agent_name: "Builder", ticket: 977, title: "Quiet fold", what: null, step: "Build", since: stepAt }], waiting: [{ agent_id: "Submitter", agent_name: "Submitter", ticket: 979, title: "Export agent", on: "ci", step: "QA + Security + Designer + Code Review", since: ciAt }] }],
   outside: [],
   idle: [],
 };
@@ -48,11 +48,15 @@ let showLiveView = false;
 let showSimulator = false;
 let settingsFail = false;
 let settingsReads = 0;
+// GET /api/system: null is a Mac with no reading yet. `systemReads` counts the readings the page has read.
+let system: object | null = null;
+let systemReads = 0;
 globalThis.fetch = (async (url: string) => {
   if (url.includes("/api/agents")) return new Response(JSON.stringify(AGENTS));
   if (url.includes("/api/permissions")) return new Response(JSON.stringify([{ id: "p1", agent_id: "Asker", source: "prompt", tool_name: "Bash", input: {}, reason: "", rule: "", status: "pending", created_at: asked }]));
   if (url.includes("/api/settings") && settingsFail) throw new Error("offline");
   if (url.includes("/api/settings") && ++settingsReads) return new Response(JSON.stringify({ settings: { show_live_view: showLiveView, show_simulator: showSimulator } }));
+  if (url.includes("/api/system") && system) return { ok: true, json: async () => (systemReads++, system) } as unknown as Response;
   if (url.includes("/api/info")) return new Response(JSON.stringify({ platform: "macos", features: ["simulator"] }));
   if (url.includes("/api/deliveries/live") && liveWork) return new Response(JSON.stringify(liveWork));
   if (url.includes("/api/needs-you/seen")) return new Response("{}");
@@ -98,10 +102,17 @@ test("one team: the Lead as the hub and a card in each state, in order, Idle dim
     assert.match(cards[1].textContent!, /Error.*Last run failed/);
     assert.doesNotMatch(cards[1].textContent!, /\d+m/, "when the run failed isn't known");
     assert.match(cards[2].textContent!, /Working.*3m.*#977 Quiet fold · Build/, "its Delivery step, since that step");
-    assert.match(cards[3].textContent!, /Waiting.*8m.*#979 Export agent · Waiting for CI/);
-    // The step keeps its place and the title is what gets cut: they are two spans, the title's truncating, the step's not.
-    const [title, stepSpan] = [...cards[2].querySelectorAll("div > span")].slice(-2);
-    assert.deepEqual([title.textContent, title.className, stepSpan.textContent, stepSpan.className], ["#977 Quiet fold", "min-w-0 truncate", " · Build", "shrink-0 whitespace-pre"]);
+    assert.match(cards[3].textContent!, /Waiting.*8m.*#979 Export agent · QA \+ Security \+ Designer \+ Code Review\u00a0· waiting for CI/);
+    // A long step never pushes the ticket out (#1047): on a phone the step goes on its own line and wraps, without the
+    // dot; from sm up the title is cut first but keeps its number (the step leaves it 6ch), then the step, whole in its
+    // tooltip.
+    const [title, stepSpan] = [...cards[3].querySelectorAll("div > span")].slice(-2);
+    assert.match(title.parentElement!.className, /(^| )max-sm:flex-col( |$)/);
+    assert.deepEqual([title.textContent, title.className], ["#979 Export agent", "truncate sm:min-w-[6ch]"]);
+    assert.deepEqual([stepSpan.textContent, stepSpan.className, stepSpan.getAttribute("title")], [" · QA + Security + Designer + Code Review\u00a0· waiting for CI", "sm:max-w-[calc(100%-6ch)] sm:shrink-0 sm:truncate", "QA + Security + Designer + Code Review · waiting for CI"]);
+    assert.equal(stepSpan.querySelector("span")!.className, "whitespace-pre max-sm:hidden", "the dot only on one line");
+    // and a wrapping step keeps its dots on the word before them, so no phone line starts with "·" (#1047 QA)
+    assert.doesNotMatch(stepSpan.textContent!.slice(3), / ·/);
     assert.match(cards[4].textContent!, /Waiting/);
     assert.doesNotMatch(cards[5].textContent!, /\d+m/, "an Idle card has no since: when its run ended isn't known");
     assert.ok(cards[5].className.includes("opacity-50") && !cards[0].className.includes("opacity-50"), "only Idle is dimmed");
@@ -219,102 +230,97 @@ test("a Needs you card's link opens Needs you on its item: scrolled to and ringe
   }
 });
 
-for (const on of [false, true]) {
-  test(`with the setting ${on ? "on" : "off"}, the navbar ${on ? "shows" : "has no"} Live view and /live ${on ? "opens it" : "isn't offered"}`, async () => {
-    showLiveView = on;
+// #1026: Live view has no tab or setting. A saved "Show Live view" either way is ignored; /live opens it with the Agents tab lit.
+for (const saved of [false, true]) {
+  test(`with "Show Live view" saved ${saved ? "on" : "off"} from before, /live opens Live view under a lit Agents tab, with no Live view tab and a back link`, async () => {
+    showLiveView = saved;
     const { default: App } = await mod("/src/App.tsx");
     const { div, done } = await render((R) => h(R, { initialEntries: ["/live"] }, h(App)));
     try {
-      assert.equal(!!div.querySelector('header a[aria-label="Live view"]'), on);
-      // The only two-word tab: it never wraps to "Live / view" when the bar is tight (jsdom has no layout).
-      if (on) assert.match(div.querySelector('header a[aria-label="Live view"]')!.className, /(^| )whitespace-nowrap( |$)/);
-      // Its page open, the tab is one the nav's sliding pill finds, as every other tab is.
-      if (on) assert.ok(div.querySelector('header a[aria-label="Live view"]')!.hasAttribute("data-tab"));
-      assert.equal(!!div.querySelector("main h1")?.textContent?.includes("Live view"), on);
-      if (!on) assert.ok(!div.querySelector("main h1")?.textContent?.includes("Live view") && div.querySelector('[aria-label="Live work"]'), "/live goes Home");
+      assert.equal(div.querySelector('header a[aria-label="Live view"]'), null, "no Live view tab");
+      assert.ok(div.querySelector("main h1")?.textContent?.includes("Live view"));
+      const agents = div.querySelector('header nav a[aria-label="Agents"]')!;
+      assert.equal(agents.getAttribute("aria-current"), "page", "the Agents tab is lit");
+      assert.ok(agents.hasAttribute("data-tab"), "and the nav's sliding pill finds it");
+      const back = div.querySelector('main a[href="/agents"]')!;
+      assert.match(back.textContent!, /Agents/);
     } finally {
       done();
+      showLiveView = false;
     }
   });
 }
 
-test("/live with the settings unreadable goes Home instead of a blank page; Home and the navbar read them once", async () => {
+test("/live opens Live view even with the settings unreadable, and Home's Open live view always shows", async () => {
   settingsFail = true;
   const { default: App } = await mod("/src/App.tsx");
-  const first = await render((R) => h(R, { initialEntries: ["/live"] }, h(App)));
+  const live = await render((R) => h(R, { initialEntries: ["/live"] }, h(App)));
   try {
-    assert.ok(first.div.querySelector('[aria-label="Live work"]'), "Home, not an empty page");
-    assert.equal(first.div.querySelector('header a[aria-label="Live view"]'), null, "and no tab");
+    assert.ok(live.div.querySelector("main h1")?.textContent?.includes("Live view"));
   } finally {
-    first.done();
-    settingsFail = false;
+    live.done();
   }
-  showLiveView = true;
-  const before = settingsReads;
   const home = await render((R) => h(R, { initialEntries: ["/"] }, h(App)));
   try {
     assert.equal(home.div.querySelector('section[aria-label="Live work"] a[href="/live"]')?.textContent, "Open live view");
-    assert.equal(settingsReads - before, 1, "one settings request for the navbar's two switches and Home's link");
   } finally {
     home.done();
-    showLiveView = false;
+    settingsFail = false;
   }
 });
 
-test("with Live view and Simulator both on, the tab labels hide below lg and the bar tightens below 27rem, so six tabs fit a tablet's and a phone's bar", async () => {
-  const labels = async (sim: boolean) => {
-    showLiveView = true;
+test("the tab labels hide below lg and the bar tightens below 24rem, with or without the Simulator tab", async () => {
+  const tabs = async (sim: boolean) => {
     showSimulator = sim;
     const { default: App } = await mod("/src/App.tsx");
-    const { div, done } = await render((R) => h(R, { initialEntries: ["/live"] }, h(App)));
+    const { div, done } = await render((R) => h(R, { initialEntries: ["/"] }, h(App)));
     try {
-      const tabs = [...div.querySelectorAll("header nav a[data-tab]")];
-      // And the bar tightens at 27rem instead of 24rem, so six icons fit a 390 px phone with a permission pending.
-      const tight = (c: string) => [...c.matchAll(/max-\[(\d+)rem\]:px-1(\.5)?( |$)/g)].map((m) => m[1]).join(",");
-      return [tabs.map((t) => t.getAttribute("aria-label")), [...new Set(tabs.map((t) => t.querySelector("span:last-child")!.className))], [...new Set(tabs.map((t) => tight(t.className)))], div.querySelector("header nav")!.className.match(/max-\[(\d+)rem\]:gap-0/)?.[1]];
+      const ts = [...div.querySelectorAll("header nav a[data-tab]")];
+      return [ts.map((t) => t.getAttribute("aria-label")), [...new Set(ts.map((t) => t.querySelector("span:last-child")!.className))], div.querySelector("header nav")!.className.match(/max-\[(\d+)rem\]:gap-0/)?.[1]];
     } finally {
       done();
       showSimulator = false;
     }
   };
-  assert.deepEqual(await labels(true), [["Projects", "Agents", "Issues", "Saved", "Live view", "Simulator"], ["max-lg:hidden"], ["27,24"], "27"]);
-  assert.deepEqual(await labels(false), [["Projects", "Agents", "Issues", "Saved", "Live view"], ["max-md:hidden"], ["24"], "24"], "five tabs keep main's breakpoints");
+  assert.deepEqual(await tabs(true), [["Home", "Projects", "Agents", "Issues", "Saved", "Simulator"], ["max-lg:hidden"], "24"]);
+  assert.deepEqual(await tabs(false), [["Home", "Projects", "Agents", "Issues", "Saved"], ["max-lg:hidden"], "24"]);
 });
 
-test("with six tabs the clock makes way below 1440 px, so the Update label and meters fit a 1280 bar; with five it shows from xl as before (#1011)", async () => {
-  const clock = async (sim: boolean) => {
-    showLiveView = true;
-    showSimulator = sim;
-    const { default: App } = await mod("/src/App.tsx");
-    const { div, done } = await render((R) => h(R, { initialEntries: ["/live"] }, h(App)));
-    try {
-      const time = [...div.querySelectorAll("header span.tabular-nums")].find((e) => /\d:\d\d:\d\d/.test(e.textContent!))!;
-      return [div.querySelectorAll("header nav a[data-tab]").length, time.parentElement!.className];
-    } finally {
-      done();
-      showSimulator = false;
-      showLiveView = false;
-    }
-  };
-  assert.deepEqual(await clock(true), [6, "max-[90rem]:hidden"]);
-  assert.deepEqual(await clock(false), [5, "max-xl:hidden"], "five tabs keep main's breakpoint");
-});
-
-test("the Settings switch shows and hides Home's Open live view link as it saves", async () => {
-  const { SETTINGS_SAVED } = await mod("/src/pages/Settings.tsx");
-  const { useNavSetting } = await mod("/src/hooks/useNavSetting.ts");
-  const { LiveWork } = await mod("/src/pages/home/LiveWork.tsx");
-  showLiveView = false;
-  function Probe() {
-    return h("span", { id: "probe" }, useNavSetting("show_live_view") ? "on" : "off");
-  }
-  const { div, done } = await render((R) => h(R, null, h(Probe), h(LiveWork)));
+test("the Agents header: its title, the total and working counts and the Live view link; on a phone the same line sits under the chat header", async () => {
+  const { default: App } = await mod("/src/App.tsx");
+  const { div, done } = await render((R) => h(R, { initialEntries: ["/agents"] }, h(App)));
   try {
-    assert.equal(div.querySelector("#probe")!.textContent, "off");
-    assert.equal(div.querySelector('a[href="/live"]'), null, "no Open live view while it's off");
-    act(() => window.dispatchEvent(new CustomEvent(SETTINGS_SAVED, { detail: { show_live_view: true } })));
-    assert.equal(div.querySelector("#probe")!.textContent, "on");
-    assert.equal(div.querySelector('a[href="/live"]')!.textContent, "Open live view");
+    const aside = div.querySelector("main aside")!;
+    assert.equal(aside.querySelector("h1")!.textContent, "Agents");
+    assert.ok(aside.querySelector('button[aria-label="New agent"]'), "New agent stays");
+    // 8 agents, some running (an earlier test starts one more): the working count is in the accent.
+    const working = aside.textContent!.match(/8 total · (\d) working/)![1];
+    assert.ok(+working > 0);
+    assert.equal([...aside.querySelectorAll("span")].find((s) => s.textContent === `${working} working`)!.className, "text-accent");
+    const link = aside.querySelector('a[href="/live"]')!;
+    assert.equal(link.textContent!.trim(), "Live view");
+    assert.ok(link.querySelector("svg"), "with the Live view icon");
+    assert.match(link.parentElement!.className, /flex-wrap/, "it drops under the counts when the column is narrow");
+    assert.equal(div.querySelector('header nav a[aria-label="Agents"]')!.getAttribute("aria-current"), "page");
+
+    const phone = div.querySelector('[data-testid="phone-agent-counts"]')!;
+    assert.ok(phone, "the phone's line");
+    assert.match(phone.className, /(^| )md:hidden( |$)/, "only below 768 px");
+    assert.ok(!phone.closest("aside"), "outside the roster a phone hides");
+    assert.equal(phone.previousElementSibling?.querySelector('[data-testid="chat-header-actions"]') !== null, true, "right under the chat header");
+    assert.match(phone.querySelector('a[href="/live"]')!.className, /hit-44/, "with a 44px hit area");
+    assert.match(phone.textContent!, new RegExp(`8 total · ${working} working`));
+  } finally {
+    done();
+  }
+});
+
+test("nobody working: the count isn't drawn in the accent", async () => {
+  const { AgentCounts } = await mod("/src/pages/agents/AgentCounts.tsx");
+  const { div, done } = await render((R) => h(R, null, h(AgentCounts, { total: 0, working: 0 })));
+  try {
+    assert.equal(div.textContent!.replace(/\s+/g, " ").trim(), "0 total · 0 working Live view");
+    assert.equal([...div.querySelectorAll("span")].find((s) => s.textContent === "0 working")!.className, "");
   } finally {
     done();
   }

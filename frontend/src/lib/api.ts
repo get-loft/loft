@@ -661,6 +661,10 @@ export type UpdateStatus = {
   latest_sha?: string | null;
   /** For "available": the subject line of the commit it offers (older servers omit it). */
   subject?: string | null;
+  /** Whether each new commit on `branch` waits for the Update click: it isn't origin's default branch (older servers omit it). */
+  asks?: boolean;
+  /** origin's default branch, which updates by itself (older servers omit it). */
+  default_branch?: string | null;
   running_agents: number;
   error: string | null;
   /** For "restart": why the restart hasn't happened. For "blocked": why the checkout can't update. */
@@ -681,8 +685,8 @@ export type Settings = {
   /** The branch of origin auto-update follows; "" follows the checkout's own, as before. Saving another switches to it. */
   update_from?: string;
   show_simulator: boolean;
-  /** Show the Live view tab and route (Settings → Navigation). Off by default; missing from older servers. */
-  show_live_view?: boolean;
+  /** Session, week, RAM and temperature as meters in the top bar; off (Menu, the default) puts them in its status menu. Missing from older servers. */
+  readings_in_bar?: boolean;
   messaging_rules: boolean;
   /** Where the daily backups go; "" is Loft/backups in the system's data folder (~/Library/Application Support on a Mac, %APPDATA% on Windows). */
   backup_dir: string;

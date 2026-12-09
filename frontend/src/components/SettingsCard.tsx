@@ -34,7 +34,7 @@ export function SettingsCard({ id, title, description, action, error, loading, w
     <section ref={card} id={id} data-wide={wide || undefined} className="panel scroll-mt-20 space-y-4 p-5">
       <div className={cx("flex items-start gap-3", stackAction && "max-sm:flex-col")}>
         <div className="min-w-0 flex-1">
-          <h2 className="text-[15px] font-medium tracking-tight">{title}</h2>
+          <h3 className="text-[16px] font-medium tracking-[-0.01em]">{title}</h3>
           {description && <p className="mt-1 text-[12.5px] text-fg-3">{description}</p>}
         </div>
         {action}

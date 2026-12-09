@@ -6,9 +6,24 @@ import { useLiveWork } from "../hooks/useLiveWork";
 import { cx } from "../lib/format";
 import { fmtDateTime, relTimeShort } from "../lib/time";
 import { useNow } from "../lib/useNow";
-import { deliveryWork, LINE_TONE, linePath, liveTeam, loadTeam, pendingAsks, pickTeam, saveTeam, teamsOf, type LineTone, type LiveCard, type LiveState } from "../lib/liveView";
+import { deliveryWork, LINE_TONE, linePath, liveTeam, loadTeam, pendingAsks, pickTeam, saveTeam, teamsOf, type LineTone, type LiveCard, type LiveState, type LiveTeam } from "../lib/liveView";
 import { teamOf } from "../lib/team";
 import { Sticker } from "../components/Sticker";
+import { Count, PageHeader } from "../components/PageHeader";
+
+/** The title's counts: who works, and who needs you when anyone does, the Lead (the hub) included. "0 working" isn't
+ *  drawn in the accent: it marks only the active thing. */
+export function LiveCounts({ view }: { view: LiveTeam }) {
+  const all = "lead" in view.hub ? [view.hub.lead, ...view.cards] : view.cards;
+  const working = all.filter((c) => c.state === "working").length;
+  const needs = all.filter((c) => c.state === "needs_you").length;
+  return (
+    <>
+      <Count tone={working > 0 ? "accent" : undefined}>{working} working</Count>
+      {needs > 0 && <Count tone="warn">{needs} needs you</Count>}
+    </>
+  );
+}
 
 /** Each state's chip. Only Needs you and Error carry a status colour, next to their word; Working's dot is the live dot;
  *  Waiting has a hollow dot and Idle none. */
@@ -44,14 +59,17 @@ export default function LiveViewPage() {
   };
 
   return (
-    <div className="mx-auto max-w-[1600px] px-5 py-6 max-sm:px-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-[20px] font-medium tracking-[-0.01em]">Live view</h1>
-        {teams.length > 0 && team !== null && <TeamSwitcher teams={teams} counts={counts} value={team} onChange={pick} />}
-      </div>
+    <div className="mx-auto max-w-[1600px] px-5 pb-6 max-sm:px-4">
+      <PageHeader
+        back={{ to: "/agents", label: "Agents" }}
+        title="Live view"
+        counts={view && <LiveCounts view={view} />}
+        subtitle="One team at a glance: who is working, who is waiting and who needs you. Open a card for that agent's chat."
+        actions={teams.length > 0 && team !== null && <TeamSwitcher teams={teams} counts={counts} value={team} onChange={pick} />}
+      />
 
       {!agents && (
-        <div className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-6 sm:grid-cols-[260px_minmax(0,1fr)]" aria-busy="true" aria-label="Loading the Live view">
+        <div className="grid grid-cols-[minmax(0,1fr)] gap-6 sm:grid-cols-[260px_minmax(0,1fr)]" aria-busy="true" aria-label="Loading the Live view">
           <div className="skeleton h-48 rounded-2xl" />
           <div className="space-y-2">
             {[0, 1, 2, 3].map((i) => <div key={i} className="skeleton h-16 rounded-2xl" />)}
@@ -60,7 +78,7 @@ export default function LiveViewPage() {
       )}
 
       {agents && !view && (
-        <div className="panel mt-6 flex flex-col items-center gap-1.5 px-5 py-10 text-center">
+        <div className="panel flex flex-col items-center gap-1.5 px-5 py-10 text-center">
           <Users className="mb-2 size-6 text-fg-2" aria-hidden />
           <p className="text-[13.5px] text-fg-2">No team yet.</p>
           <p className="text-[12.5px] text-fg-3">Give agents a group in their settings: each group shows here as a team.</p>
@@ -68,7 +86,7 @@ export default function LiveViewPage() {
       )}
 
       {view && (
-        <div className="relative isolate mt-6 grid grid-cols-[minmax(0,1fr)] items-start gap-6 sm:grid-cols-[260px_0px_minmax(0,1fr)] lg:grid-cols-[260px_minmax(0,1fr)_minmax(0,4fr)]">
+        <div className="relative isolate grid grid-cols-[minmax(0,1fr)] items-start gap-6 sm:grid-cols-[260px_0px_minmax(0,1fr)] lg:grid-cols-[260px_minmax(0,1fr)_minmax(0,4fr)]">
           <HubLines cards={view.cards} />
           <Hub hub={view.hub} count={view.cards.length} now={now} />
           {view.cards.length ? (
@@ -229,8 +247,10 @@ function Hub({ hub, count, now }: { hub: ReturnType<typeof liveTeam>["hub"]; cou
   );
 }
 
-/** An agent's card: sticker, name, state, its Delivery ticket and step (a long title is cut, never the step) or its status
- *  line, and since when. It opens its Needs you item, or the agent's chat. Idle is dimmed. */
+/** An agent's card: sticker, name, state, its Delivery ticket and step or its status line, and since when. On a phone the
+ *  step goes under the ticket and wraps; from sm up they share a line, the title cut first (never below its number),
+ *  then the step, whole in its tooltip; a wrapping step keeps each " · " on the word before it, so no line starts with
+ *  a dot. It opens its Needs you item, or the agent's chat. Idle is dimmed. */
 function Card({ card: c, now }: { card: LiveCard; now: number }) {
   return (
     <Link
@@ -253,9 +273,14 @@ function Card({ card: c, now }: { card: LiveCard; now: number }) {
           </span>
         </div>
         {c.line && (
-          <div className="flex text-[12.5px] text-fg-2">
-            <span className="min-w-0 truncate">{c.line}</span>
-            {c.step && <span className="shrink-0 whitespace-pre"> · {c.step}</span>}
+          <div className="flex text-[12.5px] text-fg-2 max-sm:flex-col">
+            <span className="truncate sm:min-w-[6ch]">{c.line}</span>
+            {c.step && (
+              <span className="sm:max-w-[calc(100%-6ch)] sm:shrink-0 sm:truncate" title={c.step}>
+                <span className="whitespace-pre max-sm:hidden"> · </span>
+                {c.step.replaceAll(" · ", "\u00a0· ")}
+              </span>
+            )}
           </div>
         )}
       </div>

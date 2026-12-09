@@ -1208,6 +1208,15 @@ CREATE TABLE IF NOT EXISTS actions_months (
     data TEXT NOT NULL,
     PRIMARY KEY(repo, month)
 );
+-- Pushes agents made from their clones, read from the clones' reflogs, and whether each changed GitHub Actions
+-- workflows (workflow_pushes.rs), as JSON. Kept so a warning survives a restart until the user dismisses it.
+CREATE TABLE IF NOT EXISTS workflow_pushes (
+    repo TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    at TEXT NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY(repo, sha)
+);
 -- Each GitHub owner's Actions quota and warnings (actions.rs), as JSON.
 CREATE TABLE IF NOT EXISTS actions_owners (
     owner TEXT PRIMARY KEY,
@@ -2172,10 +2181,20 @@ impl Db {
     }
 
 
-    /// "Needs you" items the user dismissed in the last 30 days (older ones are forgotten).
+    /// "Needs you" items the user dismissed in the last 30 days (older ones are forgotten). A flagged push
+    /// (workflow_pushes.rs) is kept until then, so it goes with the dismissal that hid it, of its own
+    /// `push_workflows:{repo}:{key}` item or of the `pr_workflows:{id}:{key}` one of a PR in its repo; else it would show
+    /// again (#1069). The key has no repo, so a PR's dismissal is matched through the stored PR's repo (#1071).
     pub fn dismissed_needs_you(&self) -> Result<Vec<String>> {
         let c = self.0.lock().unwrap();
         let cutoff = (Utc::now() - chrono::Duration::days(30)).to_rfc3339();
+        c.execute(
+            "DELETE FROM workflow_pushes AS w WHERE EXISTS (SELECT 1 FROM needs_you_dismissed AS d WHERE d.dismissed_at < ?1 AND (
+                d.item_id = 'push_workflows:' || w.repo || ':' || json_extract(w.data, '$.key')
+                OR d.item_id IN (SELECT 'pr_workflows:' || p.id || ':' || json_extract(w.data, '$.key') FROM pull_requests AS p WHERE lower(p.slug) = lower(w.repo))))
+             AND json_extract(w.data, '$.key') != ''",
+            [&cutoff],
+        )?;
         c.execute("DELETE FROM needs_you_dismissed WHERE dismissed_at < ?1", [&cutoff])?;
         let mut st = c.prepare("SELECT item_id FROM needs_you_dismissed")?;
         let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
@@ -2525,6 +2544,35 @@ impl Db {
             "INSERT OR REPLACE INTO project_settings (project, key, value, changed_by, changed_by_name, changed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![project.trim(), key, serde_json::to_string(&s.value)?, s.changed_by, s.changed_by_name, s.changed_at],
         )?;
+        Ok(())
+    }
+
+    // ---- Pushes that change workflows ------------------------------
+
+    /// Whether push `sha` to `repo` was checked already.
+    pub fn has_workflow_push(&self, repo: &str, sha: &str) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT 1 FROM workflow_pushes WHERE repo = ?1 AND sha = ?2", params![repo, sha], |_| Ok(())).optional()?.is_some())
+    }
+
+    /// Every checked push: (repo, sha, data as JSON), oldest first.
+    pub fn workflow_pushes(&self) -> Result<Vec<(String, String, String)>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT repo, sha, data FROM workflow_pushes ORDER BY at, repo, sha")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn save_workflow_push(&self, repo: &str, sha: &str, at: &str, data: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("INSERT OR REPLACE INTO workflow_pushes (repo, sha, at, data) VALUES (?1, ?2, ?3, ?4)", params![repo, sha, at, data])?;
+        Ok(())
+    }
+
+    /// Forgets the pushes made before `at` that changed no workflow.
+    pub fn forget_plain_pushes(&self, at: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("DELETE FROM workflow_pushes WHERE at < ?1 AND json_extract(data, '$.key') = ''", [at])?;
         Ok(())
     }
 
