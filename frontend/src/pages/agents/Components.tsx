@@ -1,6 +1,7 @@
 // The Components an agent placed in its reply with `show` (the message's meta.components), drawn under its text.
 import { useRef, useState } from "react";
-import { ChevronDown, Table } from "lucide-react";
+import { ChevronDown, Image, Table } from "lucide-react";
+import { ImageViewer } from "../../components/ImageViewer";
 
 /** One Component as the message keeps it: its name, its data and its plain-text version. */
 export type Placed = { name: string; data: any; text: string };
@@ -18,9 +19,18 @@ function tableData(d: any): TableData | null {
   return d;
 }
 
+type ImageData = { url: string; caption: string };
+
+/** The image's data when the web can draw it: an https link, or the agent's upload Loft copied it into. */
+function imageData(d: any): ImageData | null {
+  if (!d || typeof d.caption !== "string" || typeof d.url !== "string") return null;
+  return /^https:\/\//.test(d.url) || /^\/api\/agents\/[\w-]+\/uploads\/[\w-]+\.\w+$/.test(d.url) ? d : null;
+}
+
 /** Each Component the web draws, and whether its data can be drawn. */
 const DRAWN: Record<string, (data: any) => boolean> = {
   table: (d) => tableData(d) !== null,
+  image: (d) => imageData(d) !== null,
 };
 
 const draws = (c: Placed) => !!DRAWN[c.name]?.(c.data);
@@ -47,7 +57,9 @@ export function MessageComponents({ list, className }: { list: Placed[]; classNa
   if (!list.length) return null;
   return (
     <div className={`space-y-2 ${className ?? ""}`}>
-      {list.map((c, i) => (c.name === "table" ? <TableComponent key={i} data={tableData(c.data)!} /> : null))}
+      {list.map((c, i) =>
+        c.name === "table" ? <TableComponent key={i} data={tableData(c.data)!} /> : c.name === "image" ? <ImageComponent key={i} data={imageData(c.data)!} /> : null,
+      )}
     </div>
   );
 }
@@ -136,5 +148,43 @@ export function TableComponent({ data }: { data: TableData }) {
         </button>
       )}
     </div>
+  );
+}
+
+/** The `image` Component: the image in its own shape (no frame), at most 320px high and never wider than the column,
+ * its caption under it. A click (or Enter) opens it in the ImageViewer. A skeleton holds its place while it loads;
+ * if it can't load, a line box says so with its link. */
+export function ImageComponent({ data }: { data: ImageData }) {
+  const [state, setState] = useState<"loading" | "loaded" | "failed">("loading");
+  const [open, setOpen] = useState(false);
+  const caption = data.caption.trim();
+  return (
+    <figure>
+      {state === "loading" && <div className="skeleton h-[200px] w-[320px] max-w-full rounded-xl" aria-hidden />}
+      {state === "failed" ? (
+        <div className="flex items-center gap-2 rounded-xl border border-line px-3 py-2.5 text-[12.5px] leading-[1.45] text-fg-2">
+          <Image className="size-3.5 shrink-0 text-fg-3" aria-hidden />
+          <span>Couldn't load this image.</span>
+          <a href={data.url} target="_blank" rel="noopener noreferrer" className="text-accent underline underline-offset-2">Open its link</a>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          aria-label={`Open image: ${caption}`}
+          className={`${state === "loaded" ? "block" : "hidden"} max-w-full cursor-zoom-in rounded-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent`}
+        >
+          <img
+            src={data.url}
+            alt={caption}
+            onLoad={() => setState("loaded")}
+            onError={() => setState("failed")}
+            className="block max-h-[320px] max-w-full rounded-xl border border-line object-contain"
+          />
+        </button>
+      )}
+      <figcaption className="mt-1.5 text-[12.5px] leading-[1.45] text-fg-2">{caption}</figcaption>
+      {open && <ImageViewer images={[{ src: data.url, caption }]} onClose={() => setOpen(false)} />}
+    </figure>
   );
 }
