@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { TriangleAlert } from "lucide-react";
 import { api, type UpdateStatus } from "../lib/api";
-import { useServerEvents, type ServerEvent } from "../lib/events";
+import { useLiveConnection, useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
 import { Callout } from "../components/Callout";
 import { UpdateToButton } from "../components/UpdateStatus";
@@ -14,6 +14,7 @@ import { SWITCH_WARNING, UPDATE_BRANCHES, runningOn, staysOn, switches, updateSt
  * setting in effect; "" follows the checkout's own branch, shown as the placeholder. */
 export function UpdateFrom(p: { value: string; saved: string; onChange: (v: string) => void }) {
   const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const live = useLiveConnection();
   useEffect(() => {
     api.update().then(setStatus).catch(() => {});
   }, []);
@@ -22,10 +23,10 @@ export function UpdateFrom(p: { value: string; saved: string; onChange: (v: stri
       if (e.type === "update") setStatus(e.status);
     }, []),
   );
-  return <UpdateFromView {...p} status={status} />;
+  return <UpdateFromView {...p} status={status} live={live} />;
 }
 
-export function UpdateFromView({ value, saved, status, onChange }: { value: string; saved: string; status: UpdateStatus | null; onChange: (v: string) => void }) {
+export function UpdateFromView({ value, saved, status, live, onChange }: { value: string; saved: string; status: UpdateStatus | null; live: boolean; onChange: (v: string) => void }) {
   const following = saved || status?.branch || "";
   const view = status && updateView(status);
   const step = status && updateStep(status);
@@ -56,9 +57,10 @@ export function UpdateFromView({ value, saved, status, onChange }: { value: stri
           <span className={cx("size-1.5 shrink-0 self-center rounded-full", view.dot)} />
           {step ? (
             <span data-step className="text-fg-2">
-              {/* In a live region: the ticking time is hidden from screen readers, which read the step when it changes. */}
+              {/* In a live region: the ticking time is hidden from screen readers, which read the step when it changes.
+                  The step only moves with the event stream: while it's down, no ticking time that may be stale (as in the bar). */}
               {step.text}
-              <span aria-hidden="true"> · <RunTimer startedAt={step.since} /></span>
+              {live && <span aria-hidden="true"> · <RunTimer startedAt={step.since} /></span>}
             </span>
           ) : (
             <span>{view.label}</span>

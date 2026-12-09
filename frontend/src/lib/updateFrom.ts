@@ -36,7 +36,7 @@ export function updateStep(s: UpdateStatus): { text: string; log: null; since: s
  * another error. */
 function failedStep(error: string | null | undefined): string | null {
   const m = error?.match(/^((?:Pulling|Building) [^:`\n]+) failed: /);
-  return m ? `${m[1][0].toLowerCase()}${m[1].slice(1)} failed` : null;
+  return m ? `failed ${m[1][0].toLowerCase()}${m[1].slice(1)}` : null;
 }
 
 /** With Update from empty (the draft `value`), the branch Loft follows when it asks (the server says: it isn't

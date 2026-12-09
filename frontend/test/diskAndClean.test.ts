@@ -229,11 +229,11 @@ test("while an update builds, the navbar names its step with the run indicator a
   await flush();
   assert.match(nosince.div.querySelector("[data-update-label]")!.textContent!, /^updating…$/);
   nosince.unmount();
-  // A failed step names itself in the label.
+  // A failed step names itself in the label, state first: a cut label keeps "failed".
   api.update = async () => ({ phase: "error", current: "abc", latest: "def5678", branch: "develop", running_agents: 0, error: "Building web failed: `pnpm run build` failed: error TS2304", why: null });
   const failed = await render(h(UpdateStatus, { live: true }));
   await flush();
-  assert.equal(failed.div.querySelector("[data-update-label]")!.textContent, "building web failed");
+  assert.equal(failed.div.querySelector("[data-update-label]")!.textContent, "failed building web");
   failed.unmount();
   // Another error: "update failed" as before.
   api.update = async () => ({ phase: "error", current: "abc", latest: "def5678", running_agents: 0, error: "`git fetch` failed: offline", why: null });
