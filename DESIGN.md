@@ -208,6 +208,16 @@ components:
     typography: "{typography.meta}"
     rounded: "{rounded.full}"
     padding: 3px
+  code-copy:
+    backgroundColor: "{colors.ink-850}"
+    borderColor: "{colors.line-strong}"
+    textColor: "{colors.fg-2}"
+    rounded: "{rounded.full}"
+    size: 28px
+  scroll-thumb:
+    backgroundColor: "{colors.ink-600}"
+    rounded: "{rounded.full}"
+    width: 6px
 ---
 
 # Loft
@@ -330,6 +340,12 @@ skeletons and small boxes.
   once the scroll stops.
 - On the `board-canvas`, Fit and zoom to a team glide for 240ms (ease-out); panning and
   zooming by hand follow the pointer with no easing.
+- The main scroll areas on the desktop (the chat, the agent list, the Home, the Project page,
+  Needs you, the issue page) draw their own `scroll-thumb`: 6px, no track, 3px from the edge,
+  shown while scrolling or hovered and gone 1s after. It never widens, hovered or dragged.
+  Hitting the top or the end, or pushing on past it, squashes it about 15% against that edge,
+  and it springs back in 420ms (`cubic-bezier(.34, 1.45, .5, 1)`). The scrolling itself stays
+  native. Phones, menus and dialogs keep the native bar.
 - Under `prefers-reduced-motion`, nothing animates: every element renders in its final state,
   the flock included, and the board jumps to its new view.
 
@@ -366,6 +382,14 @@ skeletons and small boxes.
   width. The box reaches past the control and must not reach another one: a control narrower or
   shorter than 44px gets a 44px slot, or its neighbours sit 44px apart centre to centre (the chat
   header's actions, a memory's actions, the (?) help's 32px slot plus a 6px gap).
+- `code-copy`: the copy button of a Markdown code block (in the chat, the issue page, comments,
+  Saved and the grill cards): a 28px circle centred on the block's top-right corner, half outside
+  it, with the Copy icon (`{colors.fg}` on hover). Shown on hover or focus of the block on the
+  desktop, always on a phone (`hit-44`). A click copies the code and the icon turns into a
+  `{colors.good}` Check for 1.5s; its tooltip and label read "Copy code", then "Copied". No toast.
+  A block with it keeps 16px above it, so the circle covers no text, and it stays in the corner
+  while a wide block scrolls sideways. Inline code, tool-call boxes and the permission card get none.
+- `scroll-thumb`: the main scroll areas' own thumb on the desktop (see Motion).
 - `board-canvas`: the Live view's ground: `{colors.ink-900}` with a grid of 1px dots (white at
   8%, 22px apart at 100%, hidden under 40%) and a `{colors.line}` top border. Scroll or drag
   moves what is on it; ⌘/Ctrl-scroll or pinch zooms around the pointer. Everything on it
