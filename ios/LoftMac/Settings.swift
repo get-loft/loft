@@ -252,6 +252,8 @@ struct UpdatesSettings: View {
     @State private var sent: String?
     @State private var busy = false
     @State private var error: String?
+    /// The last poll failed: the status shown may be out of date.
+    @State private var stale = false
 
     var body: some View {
         Section("Updates") {
@@ -263,9 +265,13 @@ struct UpdatesSettings: View {
         }
         .task {
             while !Task.isCancelled {
-                if let s = try? await store.update() {
-                    if s.phase != status?.phase { sent = nil }
-                    status = s
+                do {
+                    let s = try await store.update()
+                    // Any change ends "Restarting…" or "Updating…": a failed restart or build changes the status.
+                    if s != status { sent = nil }
+                    (status, stale) = (s, false)
+                } catch {
+                    stale = true
                 }
                 try? await Task.sleep(for: .seconds(3))
             }
@@ -274,10 +280,16 @@ struct UpdatesSettings: View {
 
     @ViewBuilder private func statusRow(_ s: LoftUpdate, _ view: (tone: LoftUpdate.Tone, label: String, title: String)) -> some View {
         HStack(spacing: 6) {
-            Circle().fill(color(view.tone)).frame(width: 7, height: 7)
-            Text(view.label)
-            Text("·").foregroundStyle(.secondary)
-            Text(s.runningOn).foregroundStyle(.secondary).textSelection(.enabled)
+            HStack(spacing: 6) {
+                Circle().fill(color(view.tone)).frame(width: 7, height: 7)
+                Text(view.label)
+                Text("·").foregroundStyle(.secondary)
+                Text(s.runningOn).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            .help(view.title)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Update: \(view.label), \(s.runningOn)")
+            .accessibilityIdentifier("updateStatus")
             Spacer()
             if s.phase == "restart" {
                 Button(sent == "restart" ? "Restarting…" : "Restart") { Task { await act("restart") { try await store.restart() } } }
@@ -286,10 +298,8 @@ struct UpdatesSettings: View {
             }
         }
         .font(.callout.monospaced())
-        .help(view.title)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Update: \(view.label), \(s.runningOn)")
-        .accessibilityIdentifier("updateStatus")
+        if stale { Text("Can't reach Loft: this status may be out of date.").font(.caption).foregroundStyle(Theme.attentionInk).accessibilityIdentifier("updateStale") }
+        if let note = s.restartNote { Text(note).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).accessibilityIdentifier("updateRestartWhy") }
         if s.phase == "blocked" || s.phase == "error" {
             Text(view.title).font(s.phase == "error" ? .caption.monospaced() : .caption).foregroundStyle(s.phase == "error" ? Theme.failureInk : .secondary)
                 .textSelection(.enabled).accessibilityIdentifier("updateWhy")
@@ -330,8 +340,7 @@ struct UpdatesSettings: View {
                 Text("Update from")
                 Text("The branch of origin Loft follows. Pick one or type its name.")
             }
-            Text("Switching fetches the branch, checks it out, rebuilds Loft and restarts once no agent runs. Refused while Loft's checkout has changes or commits that aren't on origin.")
-                .font(.caption).foregroundStyle(.secondary)
+            .help("Switching fetches the branch, checks it out, rebuilds Loft and restarts once no agent runs. Refused while Loft's checkout has changes or commits that aren't on origin.")
             if let stays = status?.staysOn(from) { Text(stays).font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("updateStays") }
             if LoftUpdate.switches(from, following: following) {
                 Label(LoftUpdate.switchWarning, systemImage: "exclamationmark.triangle.fill")

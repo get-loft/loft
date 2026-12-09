@@ -1,7 +1,8 @@
 import Foundation
 
 /// `GET /api/update`: Loft's own auto-update, as Settings → Updates shows it. The same rules as the web's
-/// frontend/src/lib/updateFrom.ts and restartButton.ts. Fields an older server leaves out are nil.
+/// frontend/src/lib/updateFrom.ts and restartButton.ts. `phase`, `current` and `running_agents` are always sent; the
+/// optional fields are nil when an older server leaves them out.
 public struct LoftUpdate: Decodable, Hashable {
     /// "disabled", "up_to_date", "waiting", "available", "updating", "restart", "error" or "blocked".
     public var phase: String
@@ -74,6 +75,13 @@ public struct LoftUpdate: Decodable, Hashable {
     /// Restart is off while agents run, and while one is under way (`busy`); a failed one frees it.
     public func restartDisabled(busy: Bool) -> Bool {
         (busy && !(why?.hasPrefix("restart failed") ?? false)) || runningAgents > 0
+    }
+
+    /// For "restart": why Restart is off, or why it didn't happen, as a caption under the row.
+    public var restartNote: String? {
+        guard phase == "restart" else { return nil }
+        if runningAgents > 0 { return "Restart is off while \(runningAgents == 1 ? "1 agent runs" : "\(runningAgents) agents run")." }
+        return why
     }
 
     /// With Update from empty (`value`), the branch Loft stays on when it asks: each new commit there waits for a click.

@@ -66,6 +66,18 @@ final class LoftUpdateTests: XCTestCase {
         XCTAssertEqual(s.held, "Waiting for a clean before the restart")
     }
 
+    func testRestartNoteSaysWhyRestartIsOffOrFailed() {
+        var s = FixtureAPI.update("restart")
+        XCTAssertEqual(s.restartNote, "A newer build is on disk than the one running.")
+        s.runningAgents = 1
+        XCTAssertEqual(s.restartNote, "Restart is off while 1 agent runs.")
+        s.runningAgents = 2
+        XCTAssertEqual(s.restartNote, "Restart is off while 2 agents run.")
+        (s.runningAgents, s.why) = (0, "restart failed: no binary")
+        XCTAssertEqual(s.restartNote, "restart failed: no binary")
+        XCTAssertNil(FixtureAPI.update("blocked").restartNote)
+    }
+
     func testStaysOnABranchThatAsksOnlyWithUpdateFromEmpty() {
         let s = FixtureAPI.update("available")
         XCTAssertEqual(s.staysOn(" "), "Loft stays on develop: pick main to go back. Each new commit on develop waits for your click.")

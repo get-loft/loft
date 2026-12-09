@@ -559,8 +559,9 @@ func renderWindow(store: LoftStore, nav: MacNav, focus: FocusController, to fold
         // Settings → Updates (#1044) in each phase, in a window of its own so it loads the status as in Settings.
         if let fixture = store.api as? FixtureAPI {
             for (phase, from) in [("up_to_date", ""), ("up_to_date", "develop"), ("waiting", ""), ("available", ""), ("updating", ""),
-                                  ("restart", ""), ("error", ""), ("blocked", "")] {
-                fixture.updateStatus = FixtureAPI.update(phase)
+                                  ("restart", ""), ("restart-agents", ""), ("error", ""), ("blocked", "")] {
+                fixture.updateStatus = FixtureAPI.update(phase == "restart-agents" ? "restart" : phase)
+                if phase == "restart-agents" { fixture.updateStatus.runningAgents = 2 }
                 let host = NSHostingView(rootView: Form { UpdatesSettings(auto: .constant(true), from: .constant(from), saved: "") }
                     .formStyle(.grouped).frame(width: 720).fixedSize(horizontal: false, vertical: true)
                     .environment(store).background(WebTheme.canvas))
