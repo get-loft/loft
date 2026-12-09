@@ -454,6 +454,7 @@ public struct PullRequest: Codable, Identifiable, Hashable {
 /// The workflow-change warning (`pr_workflows` items, and PRs with `changes_workflows`).
 public enum WorkflowWarning {
     public static let text = "This PR changes CI workflows or actions, which run with your repo's secrets."
+    public static let pushText = "This push changes CI workflows or actions, which run with your repo's secrets."
 }
 
 public struct ServerInfo: Codable, Hashable {
