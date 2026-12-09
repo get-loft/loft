@@ -138,7 +138,8 @@ final class LoftMacUITests: MacUITestCase {
         let restart = app.buttons["updateRestart"]
         XCTAssertTrue(restart.waitForExistence(timeout: 10))
         for _ in 0..<10 where !restart.isHittable { app.scrollViews.firstMatch.scroll(byDeltaX: 0, deltaY: -200) }
-        XCTAssertEqual(card("updateRestartWhy").label, "restart failed: No such file or directory (os error 2)")
+        // Selectable text: its words are the value, the label is empty.
+        XCTAssertEqual(card("updateRestartWhy").value as? String, "restart failed: No such file or directory (os error 2)")
         shot("Restart failed")
         for attempt in 1...2 {
             restart.click()
