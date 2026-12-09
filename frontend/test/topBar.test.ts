@@ -359,6 +359,8 @@ test("an update that waits for the click: the pill says so (its dot below 1280),
     assert.equal(p.getAttribute("aria-label"), "This Mac: live, session 48% used, update available");
     assert.deepEqual([...p.querySelectorAll(".max-xl\\:hidden")].map((s) => s.textContent), ["update available"]);
     assert.equal(p.querySelector(".xl\\:hidden[data-pill-word]")!.textContent, "update", "below 1280 a word stays beside the dot");
+    // A narrow pill (the Simulator tab on at 1024, readings in the bar at 1280) truncates the word inside it, like the label.
+    for (const c of ["min-w-0", "truncate"]) assert.ok(p.querySelector("[data-pill-word]")!.classList.contains(c), `word: ${c}`);
     assert.ok(!p.querySelector(".bg-accent")!.classList.contains("max-xl:hidden"), "its dot stays at every width");
 
     await act(async () => p.click());
