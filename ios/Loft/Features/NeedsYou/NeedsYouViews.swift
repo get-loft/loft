@@ -200,7 +200,7 @@ struct NeedsYouRow: View {
             } else if !item.asksQuestions(store.permissions) {
                 Text(item.reason).font(.footnote).foregroundStyle(.secondary)
             }
-            if item.changesWorkflows { WorkflowWarningLabel() }
+            if item.changesWorkflows { WorkflowWarningLabel(text: item.workflowWarning) }
             if let cmd = item.shownCommand(store.permissions) {
                 // The command is shown whole, on every surface: Allow once runs exactly this.
                 Text(cmd).font(.footnote.monospaced()).textSelection(.enabled)
@@ -401,8 +401,10 @@ struct AnyButtonStyle: PrimitiveButtonStyle {
 
 /// A PR that changes CI workflows: on its Needs you item and its PR row.
 struct WorkflowWarningLabel: View {
+    var text = WorkflowWarning.text
+
     var body: some View {
-        Label(WorkflowWarning.text, systemImage: "exclamationmark.triangle.fill")
+        Label(text, systemImage: "exclamationmark.triangle.fill")
             .font(.footnote.weight(.medium))
             .foregroundStyle(Theme.attentionInk)
             .accessibilityIdentifier("workflowWarning")

@@ -62,8 +62,11 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     }
 
     public var isPullRequest: Bool { pr != nil || type.hasPrefix("pr_") }
-    /// A PR that changes CI workflows (`pr_workflows`): shown with the warning, never folded into its project.
-    public var changesWorkflows: Bool { type == "pr_workflows" }
+    /// A PR or a push that changes CI workflows (`pr_workflows`, `push_workflows`): shown with the warning, never folded
+    /// into its project.
+    public var changesWorkflows: Bool { type == "pr_workflows" || type == "push_workflows" }
+    /// The warning's words: a push has no PR.
+    public var workflowWarning: String { type == "push_workflows" ? WorkflowWarning.pushText : WorkflowWarning.text }
 
     /// Answerable by typing (a reply, an interview answer, a task comment).
     public var answerAction: NeedsYouAction? { actions.first { $0.kind == "answer" } }
