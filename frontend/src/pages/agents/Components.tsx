@@ -1,6 +1,7 @@
 // The Components an agent placed in its reply with `show` (the message's meta.components), drawn under its text.
 import { useRef, useState } from "react";
-import { ChevronDown, Copy, Table } from "lucide-react";
+import { ChevronDown, Circle, CircleCheck, Copy, ListChecks, Table } from "lucide-react";
+import { Meter } from "../../components/Meter";
 import { highlight, type Kind } from "../../lib/syntax";
 import { useCopied } from "../../lib/useCopied";
 
@@ -20,6 +21,16 @@ function tableData(d: any): TableData | null {
   return d;
 }
 
+type ChecklistData = { title?: string; items: { text: string; done: boolean }[] };
+
+/** The checklist's data when the web can draw it. */
+function checklistData(d: any): ChecklistData | null {
+  if (!d || !Array.isArray(d.items) || !d.items.length) return null;
+  if (!d.items.every((i: any) => i && typeof i.text === "string" && typeof i.done === "boolean")) return null;
+  if (d.title !== undefined && typeof d.title !== "string") return null;
+  return d;
+}
+
 type CodeData = { code: string; language: string; file?: string };
 
 /** The code Component's data when the web can draw it. */
@@ -32,6 +43,7 @@ function codeData(d: any): CodeData | null {
 /** Each Component the web draws, and whether its data can be drawn. */
 const DRAWN: Record<string, (data: any) => boolean> = {
   table: (d) => tableData(d) !== null,
+  checklist: (d) => checklistData(d) !== null,
   code: (d) => codeData(d) !== null,
 };
 
@@ -61,6 +73,7 @@ export function MessageComponents({ list, className }: { list: Placed[]; classNa
     <div className={`space-y-2 ${className ?? ""}`}>
       {list.map((c, i) => {
         if (c.name === "table") return <TableComponent key={i} data={tableData(c.data)!} />;
+        if (c.name === "checklist") return <ChecklistComponent key={i} data={checklistData(c.data)!} />;
         if (c.name === "code") {
           const d = codeData(c.data)!;
           return <CodeBlock key={i} code={d.code} language={d.language} file={d.file} />;
@@ -154,6 +167,45 @@ export function TableComponent({ data }: { data: TableData }) {
           <ChevronDown className="size-3.5" aria-hidden />
         </button>
       )}
+    </div>
+  );
+}
+
+/** The `checklist` Component: a component-frame whose head line (icon, title, "3 of 5 done") has a meter filled to
+ * the share done, then the items. It shows state only: nothing in it is a control. */
+export function ChecklistComponent({ data }: { data: ChecklistData }) {
+  const title = data.title?.trim();
+  const done = data.items.filter((i) => i.done).length;
+  return (
+    <div className="overflow-hidden rounded-2xl border border-line-strong bg-ink-900/80">
+      <div className="border-b border-line">
+        <div className="flex items-center gap-2 px-4 py-2.5">
+          <ListChecks className="size-3.5 shrink-0 text-fg-3" aria-hidden />
+          {title && <span className="min-w-0 truncate text-[13px] font-medium text-fg">{title}</span>}
+          <span className="shrink-0 font-mono text-[11px] text-fg-3">
+            {done} of {data.items.length} done
+          </span>
+        </div>
+        {/* Decorative: the count says it. */}
+        <div className="px-4 pb-2.5" aria-hidden>
+          <Meter pct={(done / data.items.length) * 100} tone="bg-accent" />
+        </div>
+      </div>
+      <ul className="py-1.5" aria-label={title || "Checklist"}>
+        {data.items.map((item, i) => (
+          <li key={i} className="flex items-start gap-2.5 px-4 py-[5px] text-[13.5px] leading-normal [overflow-wrap:anywhere]">
+            {item.done ? (
+              <CircleCheck className="mt-0.5 size-4 shrink-0 text-good" aria-hidden />
+            ) : (
+              <Circle className="mt-0.5 size-4 shrink-0 text-fg-3" aria-hidden />
+            )}
+            <span className={item.done ? "text-fg-2" : "text-fg"}>
+              <span className="sr-only">{item.done ? "Done: " : "Not done: "}</span>
+              {item.text}
+            </span>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
