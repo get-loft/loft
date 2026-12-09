@@ -8585,6 +8585,11 @@ pub(crate) mod tests {
         let err = tool(&st, &far_qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap_err();
         assert_eq!(err, "The Delivery of spec #40 is delivered by the rv-group group, and you aren't on it: its own QA reviews it. Nothing was posted.");
         assert_eq!(posts(&fake, slug, "issues/500/comments").len(), posted);
+        // A second Security with the project isn't the one lent: it's told which agent is.
+        let other_sec = grouped(&st, "Near Shield", "near", name, "security");
+        let err = tool(&st, &other_sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap_err();
+        assert_eq!(err, "The Delivery of spec #40 is delivered by the rv-group group, and you aren't on it: Far Shield (Security of the far group) reviews it. Nothing was posted.");
+        assert_eq!(posts(&fake, slug, "issues/500/comments").len(), posted);
         tool(&st, &far_sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
         tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
         assert_eq!(standing(&st, slug, 41).0, "closed");

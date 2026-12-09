@@ -2026,17 +2026,26 @@ async fn send_back(state: &AppState, d: &Delivery, n: i64, rounds: u32, notes: &
 }
 
 /// Refuses the verdict of a reviewer that isn't on `d`'s team ([`on_team`]): the same project in another group
-/// reviews that group's Deliveries, not this one.
+/// reviews that group's Deliveries, not this one. It names who does: the group's own, or the agent the project lends
+/// a group without the role ([`outside_reviewer`]).
 fn refuse_outsider(state: &AppState, d: &Delivery, me: &crate::db::Agent) -> Result<(), String> {
     let agents = state.db.list_agents().map_err(|e| e.to_string())?;
     if in_team(&agents, d, me) {
         return Ok(());
     }
-    let whose = match team_group(&agents, d) {
-        g if g.is_empty() => format!("{}'s team", d.project.trim()),
-        g => format!("the {g} group"),
+    let group = team_group(&agents, d);
+    let label = crate::planning::role_label(&me.role);
+    let whose = if group.is_empty() { format!("{}'s team", d.project.trim()) } else { format!("the {group} group") };
+    let who = if group.is_empty() || agents.iter().any(|a| a.team() == group && a.role == me.role) {
+        format!("its own {label} reviews it")
+    } else {
+        match outside_reviewer(&agents, &d.project, &me.role) {
+            Some(a) if a.team().is_empty() => format!("{} ({label}, with no group) reviews it", a.name),
+            Some(a) => format!("{} ({label} of the {} group) reviews it", a.name, a.team()),
+            None => format!("it goes without a {label}"),
+        }
     };
-    Err(format!("The Delivery of {} is delivered by {whose}, and you aren't on it: its own {} reviews it. Nothing was posted.", subject(d), crate::planning::role_label(&me.role)))
+    Err(format!("The Delivery of {} is delivered by {whose}, and you aren't on it: {who}. Nothing was posted.", subject(d)))
 }
 
 fn short(sha: &str) -> &str {
