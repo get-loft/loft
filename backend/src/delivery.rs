@@ -2642,15 +2642,17 @@ pub(crate) fn delivery_task(state: &AppState, d: &Delivery) -> Option<crate::db:
 
 /// Handle the Delivery tools. None when `name` isn't one of them.
 pub async fn mcp_call(state: &AppState, me: &crate::db::Agent, name: &str, args: &Value) -> Option<Result<String, String>> {
-    match name {
-        "assign_ticket" => Some(assign(state, me, args).await),
-        "submit_ticket" => Some(submit(state, me, args).await),
-        "wait_ticket" => Some(wait(state, me, args).await),
-        "review_ticket" => Some(review(state, me, args).await),
-        "start_delivery" => Some(start_by_lead(state, me, args, Utc::now()).await),
-        "resume_delivery" => Some(resume_by_lead(state, me, args, Utc::now()).await),
-        _ => None,
-    }
+    // Each tool boxed: held inline, the largest (Resume's, tens of KB in a debug build) sat in every caller's future,
+    // and a test awaiting many tool calls overflowed a Windows test thread's 2 MB before its first line.
+    Some(match name {
+        "assign_ticket" => Box::pin(assign(state, me, args)).await,
+        "submit_ticket" => Box::pin(submit(state, me, args)).await,
+        "wait_ticket" => Box::pin(wait(state, me, args)).await,
+        "review_ticket" => Box::pin(review(state, me, args)).await,
+        "start_delivery" => Box::pin(start_by_lead(state, me, args, Utc::now())).await,
+        "resume_delivery" => Box::pin(resume_by_lead(state, me, args, Utc::now())).await,
+        _ => return None,
+    })
 }
 
 /// What a Delivery tool's `number` names: a GitHub issue number, given as an integer or as a string of
