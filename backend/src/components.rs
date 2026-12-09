@@ -372,7 +372,7 @@ fn table_text(d: &Value) -> String {
     out.join("\n\n")
 }
 
-/// The code itself, as a fenced Markdown block in its language: a fence longer than any run of backticks in it.
+/// A code Component needs some code: a blank block is refused, like blank text in the other Components.
 fn check_code(d: &Value) -> Result<(), String> {
     if d["code"].as_str().is_some_and(|c| c.trim().is_empty()) {
         return Err("data.code is empty".into());
@@ -380,6 +380,7 @@ fn check_code(d: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// The code itself, as a fenced Markdown block in its language: a fence longer than any run of backticks in it.
 fn code_text(d: &Value) -> String {
     let code = d["code"].as_str().unwrap_or_default().trim_end_matches('\n');
     let longest = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
