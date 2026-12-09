@@ -445,7 +445,8 @@ fn check_quote(d: &Value) -> Result<(), String> {
     }
     match d["link"].as_str() {
         // A browser reads `\` as `/` and drops tabs and newlines, so `/\host` and `/\t/host` would be `//host`.
-        Some(l) if !(l.starts_with("https://") || l.starts_with("http://") || (l.starts_with('/') && !l.starts_with("//") && !l.chars().any(|c| c == '\\' || c.is_control()))) => {
+        // The scheme in any case, as the web reads it.
+        Some(l) if !(l.to_ascii_lowercase().starts_with("https://") || l.to_ascii_lowercase().starts_with("http://") || (l.starts_with('/') && !l.starts_with("//") && !l.chars().any(|c| c == '\\' || c.is_control()))) => {
             Err("data.link must be an http(s) link or a Loft path starting with /".into())
         }
         _ => Ok(()),
@@ -748,7 +749,7 @@ mod tests {
         for bad in ["/\\evil.example/x", "/\\/evil.example", "/\t/evil.example", "/\n/evil.example", "/issues/a\u{7f}"] {
             assert!(err("quote", json!({ "text": "x", "by": "y", "link": bad })).contains("data.link must be"), "{bad:?}");
         }
-        for good in ["/issues/3f2a", "https://github.com/kiln/shop/issues/128"] {
+        for good in ["/issues/3f2a", "https://github.com/kiln/shop/issues/128", "HTTPS://example.com", "Http://example.com"] {
             assert!(place("quote", &json!({ "text": "x", "by": "y", "link": good })).is_ok(), "{good}");
         }
         assert!(err("quote", json!({ "text": " ", "by": "y" })).contains("data.text is empty"));
