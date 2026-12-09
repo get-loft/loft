@@ -51,9 +51,10 @@ struct DeliveryCardSection: View {
                         }
                     }
                 }
-                // Its UI tickets wait for the design: say so, under a bare "Running." once it started.
+                // Its UI tickets wait for the design: say so, under a bare "Running." once it started, a little apart so
+                // it doesn't read as part of the paragraph above.
                 if let line = d?.designWaitLine {
-                    Text(line).font(.subheadline).foregroundStyle(.secondary).accessibilityIdentifier("deliveryDesignWait")
+                    Text(line).font(.subheadline).foregroundStyle(.secondary).padding(.top, 4).accessibilityIdentifier("deliveryDesignWait")
                 }
             }
             .padding(.vertical, 2)
