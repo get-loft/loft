@@ -84,6 +84,9 @@ struct SettingsSection: View {
         .safeAreaInset(edge: .bottom) { if dirty || (error != nil && saved != nil) { saveBar } }
         .navigationTitle("Settings")
         .task { await load(resetDraft: true) }
+        #if DEBUG
+        .onReceive(NotificationCenter.default.publisher(for: .renderRestart)) { _ in Task { await restart() } }
+        #endif
     }
 
     static let shortcuts = [("⌘1 … ⌘6", "Go to Overview, Agents, Issues, Needs you, Saved, Settings"), ("⌘N", "New message"),
@@ -180,17 +183,21 @@ struct SettingsSection: View {
 
     private func load(resetDraft: Bool) async {
         do {
-            let v = try await store.settingsView()
-            guard case .object(let s)? = v["settings"] else { throw APIError.unsupported("Server settings") }
-            saved = s
-            if resetDraft { draft = s }
-            tokenSet = v["github_token_set"]?.boolValue ?? false
-            if case .array(let a)? = v["pending_restart"] { pendingRestart = a.compactMap(\.stringValue) } else { pendingRestart = [] }
-            runningAgents = Int(v["running_agents"]?.numberValue ?? 0)
+            try await fetch(resetDraft: resetDraft)
             if resetDraft { error = nil }
         } catch {
             self.error = APIError.from(error).title
         }
+    }
+
+    private func fetch(resetDraft: Bool) async throws {
+        let v = try await store.settingsView()
+        guard case .object(let s)? = v["settings"] else { throw APIError.unsupported("Server settings") }
+        saved = s
+        if resetDraft { draft = s }
+        tokenSet = v["github_token_set"]?.boolValue ?? false
+        if case .array(let a)? = v["pending_restart"] { pendingRestart = a.compactMap(\.stringValue) } else { pendingRestart = [] }
+        runningAgents = Int(v["running_agents"]?.numberValue ?? 0)
     }
 
     /// Only what changed goes; the backups folder after the rest, so a folder Loft refuses fails only that field.
@@ -223,11 +230,11 @@ struct SettingsSection: View {
         do { try await store.restart() } catch { self.error = APIError.from(error).title; return }
         restarting = true
         defer { restarting = false }
-        // Wait for the new process to answer.
-        for _ in 0..<60 {
-            try? await Task.sleep(for: .seconds(1))
+        // Wait for the new process to answer: a poll while it's down isn't an error.
+        if await waitForRestart(poll: { try await fetch(resetDraft: false); return pendingRestart }) {
+            error = nil
+        } else {
             await load(resetDraft: false)
-            if pendingRestart.isEmpty, error == nil { break }
         }
     }
 }
@@ -248,7 +255,8 @@ struct UpdatesSettings: View {
 
     var body: some View {
         Section("Updates") {
-            Toggle("Update automatically", isOn: $auto).accessibilityIdentifier("autoUpdateToggle")
+            Toggle("Update automatically", isOn: $auto)
+                .accessibilityLabel("Update automatically").accessibilityIdentifier("autoUpdateToggle")
             Text("Checks for new commits every minute. Installs once no agent is running, then restarts.").font(.caption).foregroundStyle(.secondary)
             if let status, let view = status.view { statusRow(status, view) }
             if auto { updateFrom }
@@ -603,3 +611,10 @@ private struct MacAccessSettings: View {
         do { check = try await store.macAccess(); error = nil } catch { self.error = APIError.from(error).title }
     }
 }
+
+#if DEBUG
+extension Notification.Name {
+    /// `-render-restart`: presses Restart now.
+    static let renderRestart = Notification.Name("loft.renderRestart")
+}
+#endif
