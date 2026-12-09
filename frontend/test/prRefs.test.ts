@@ -52,6 +52,7 @@ test("a numbered merge list on one line sets the order too", () => {
   assert.deepEqual(parseRefs("See #3. Order: 1) #2 (base) 2) #3").map((r) => r.number), [2, 3]);
   assert.deepEqual(parseRefs("Causes: 1. flaky test (#3), see #2").map((r) => r.number), [3, 2], "any numbered item counts");
   assert.deepEqual(parseRefs("#4 then #12. #5 v1.2. #6").map((r) => r.number), [4, 12, 5, 6], "a ref or version ending in a dot isn't an item");
+  assert.deepEqual(parseRefs("#4 is green. Dev ran cargo 1734. #5 is red").map((r) => r.number), [4, 5], "a sentence ending in a count isn't an item");
 });
 
 test("a numbered list doesn't unstack: a stacked PR still follows its base", () => {

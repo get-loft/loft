@@ -11,7 +11,8 @@ const REF = /(?<![\w/#])(?:([\w.-]+\/[\w.-]+))?#(\d{1,9})(?![\w/]|\.\w)|https?:\
 const LIST_GAP = /^(?:\s|,|&|\band\b|\bor\b)+$/i;
 
 // A numbered list item marker, at a line start or after a space, so one-line lists count too: "1. ", "… 2) ".
-const NUMBERED_ITEM = /(?:^|\s)\d+[.)]\s/;
+// One or two digits, so a sentence ending in a count ("cargo ran 1734. #5 is red") isn't an item.
+const NUMBERED_ITEM = /(?:^|\s)\d{1,2}[.)]\s/;
 
 /**
  * The pull requests `text` names, without repeats: those named in a numbered list (`1.` `2.` …, on its own lines or inline) first, in list order,
