@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type HTMLAttributes, type Ref } from "react";
 import { cx } from "../lib/format";
 import { isTyping } from "../lib/shortcuts";
-import { dragScroll, edgeOf, FADE_AFTER_MS, pushSquash, scrollSquash, thumbRect, type Edge, type Metrics, type Squash } from "../lib/scrollThumb";
+import { dragScroll, edgeOf, FADE_AFTER_MS, INSET, pushSquash, scrollSquash, thumbRect, type Edge, type Metrics, type Squash } from "../lib/scrollThumb";
 
 // A scroll this soon after the user's wheel, key, touch or drag is theirs; others (the chat sticking to its end) are the
 // app's, and neither show nor squash the thumb.
@@ -30,8 +30,9 @@ export function ThumbScroll({ frame, className, ref, children, ...rest }: { fram
  * parent. Desktop only: on a phone the thumb is hidden and the native bar shows. The scrolling stays native; the thumb
  * shows the position and visible share, shows while scrolling or with the pointer moving over the area, fades 1s after,
  * and can be dragged. Reaching the top or the end, or pushing on past it with a wheel, squashes it against that edge.
+ * `ends`: its gap to the top and the end (wider in a rounded box, so the corners don't clip it).
  */
-export function ScrollThumb({ scroller }: { scroller: HTMLElement | null }) {
+export function ScrollThumb({ scroller, ends = INSET }: { scroller: HTMLElement | null; ends?: number }) {
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -46,7 +47,7 @@ export function ScrollThumb({ scroller }: { scroller: HTMLElement | null }) {
     let over = false;
 
     const place = () => {
-      const r = thumbRect(metrics());
+      const r = thumbRect(metrics(), ends);
       if (!r) {
         thumb.dataset.fits = "1";
         return;
@@ -114,7 +115,7 @@ export function ScrollThumb({ scroller }: { scroller: HTMLElement | null }) {
     const onThumbMove = (e: PointerEvent) => {
       if (drag?.id === e.pointerId) {
         mark();
-        scroller.scrollTop = dragScroll(drag.from, e.clientY - drag.y);
+        scroller.scrollTop = dragScroll(drag.from, e.clientY - drag.y, ends);
       }
       show();
     };
@@ -157,7 +158,7 @@ export function ScrollThumb({ scroller }: { scroller: HTMLElement | null }) {
       thumb.removeEventListener("pointerenter", onThumbOver);
       thumb.removeEventListener("pointerleave", onThumbOut);
     };
-  }, [scroller]);
+  }, [scroller, ends]);
 
   return <div ref={ref} aria-hidden className="scroll-thumb max-md:hidden" />;
 }

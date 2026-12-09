@@ -1,7 +1,7 @@
 // The main scroll areas' own `scroll-thumb` (#671): where it sits, how a drag scrolls, and when it squashes.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { dragScroll, edgeOf, INSET, MIN_THUMB, pushSquash, PUSH_GAP_MS, scrollSquash, SPRING_MS, SQUASH, thumbRect } from "../src/lib/scrollThumb.ts";
+import { CORNER_INSET, dragScroll, edgeOf, INSET, MIN_THUMB, pushSquash, PUSH_GAP_MS, scrollSquash, SPRING_MS, SQUASH, thumbRect } from "../src/lib/scrollThumb.ts";
 
 // 1000px of content in a 400px view.
 const at = (top: number) => ({ top, height: 1000, view: 400 });
@@ -34,6 +34,16 @@ test("dragging the thumb scrolls by the content's share, and stops at the ends",
   assert.equal(dragScroll(at(0), travel / 2), 300);
   assert.equal(dragScroll(at(300), -travel), 0);
   assert.equal(dragScroll(at(300), travel * 3), 600);
+});
+
+test("in a rounded box the thumb keeps clear of the corners at both ends, and drags the same way", () => {
+  assert.equal(CORNER_INSET, 16);
+  const track = 400 - 2 * CORNER_INSET;
+  assert.deepEqual(thumbRect(at(0), CORNER_INSET), { top: CORNER_INSET, height: (track * 400) / 1000 });
+  const end = thumbRect(at(600), CORNER_INSET)!;
+  assert.equal(end.top + end.height, 400 - CORNER_INSET);
+  const travel = track - (track * 400) / 1000;
+  assert.equal(dragScroll(at(0), travel / 2, CORNER_INSET), 300);
 });
 
 test("reaching the top or the end squashes the thumb about 15% against that edge", () => {

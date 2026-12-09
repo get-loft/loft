@@ -7,6 +7,9 @@ export const SPRING_MS = 420;
 export const FADE_AFTER_MS = 1000;
 /** Its gap to the scroller's edges, and its shortest length. */
 export const INSET = 3;
+/** Its gap to the top and the end inside a rounded box (the issue page's 16px `rounded-2xl`), so the box's corners never
+ *  clip it. */
+export const CORNER_INSET = 16;
 export const MIN_THUMB = 24;
 /** A wheel push against the limit squashes it again when it comes this long after the previous wheel event (a new
  *  push, not the same gesture or its momentum). */
@@ -29,21 +32,21 @@ export function edgeOf(m: Metrics): Edge | null {
 }
 
 /** The thumb's top and length, in px from the scroller's top, or null when nothing overflows. Its length is the visible
- *  share of the content. */
-export function thumbRect(m: Metrics): { top: number; height: number } | null {
+ *  share of the content. `ends` is its gap to the top and the end. */
+export function thumbRect(m: Metrics, ends = INSET): { top: number; height: number } | null {
   const range = m.height - m.view;
-  const track = m.view - 2 * INSET;
+  const track = m.view - 2 * ends;
   if (range <= SLACK || track <= 0) return null;
   const height = Math.min(track, Math.max(MIN_THUMB, (track * m.view) / m.height));
   const at = Math.min(1, Math.max(0, m.top / range));
-  return { top: INSET + (track - height) * at, height };
+  return { top: ends + (track - height) * at, height };
 }
 
 /** The `scrollTop` after dragging the thumb `dy` px from where the drag started (`m`). */
-export function dragScroll(m: Metrics, dy: number): number {
-  const rect = thumbRect(m);
+export function dragScroll(m: Metrics, dy: number, ends = INSET): number {
+  const rect = thumbRect(m, ends);
   if (!rect) return m.top;
-  const travel = m.view - 2 * INSET - rect.height;
+  const travel = m.view - 2 * ends - rect.height;
   const range = m.height - m.view;
   if (travel <= 0) return m.top;
   return Math.min(range, Math.max(0, m.top + (dy * range) / travel));
