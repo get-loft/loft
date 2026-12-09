@@ -6,7 +6,9 @@
 //! and keeps the result. One that changed `.github/workflows/` or `.github/actions/`, or more files than GitHub lists,
 //! goes to Needs you with its commit and the Actions run, until the user dismisses it. A push that updates no
 //! remote-tracking ref (`git push <url>`, a branch a single-branch clone doesn't track) isn't seen: the claim is the
-//! agents' honest pushes, since an agent owns the files read (#1071).
+//! agents' honest pushes, since an agent owns the files read (#1071). Nor is a force-push of unrelated history to the
+//! default branch: GitHub has no compare between the two (404), and against the branch itself it changes nothing, so
+//! it's kept as changing nothing.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -52,7 +54,8 @@ struct Push {
 pub(crate) struct Checked {
     pub branch: String,
     pub at: String,
-    /// [`crate::prs::workflows_key`] of what it changes against the default branch; empty when it changes none, or
+    /// [`crate::prs::workflows_key`] of what it changes against the default branch, or `many-<branch>` for one with
+    /// [`Checked::many`] and no workflow listed (one item per branch, not per push); empty when it changes none, or
     /// when the compare failed for good (a repo the token can't read, a commit that's gone).
     pub key: String,
     /// What it was compared with: the default branch, or the commit before it on a push to the default branch;
@@ -98,7 +101,7 @@ fn tail_of(path: &Path, max: u64) -> Option<String> {
 /// out, since it names the reflogs' folder.
 fn remotes_of(clone: &Path) -> Vec<(String, String)> {
     let Some(cfg) = tail_of(&clone.join(".git/config"), 1 << 16) else { return vec![] };
-    let plain = |n: &str| crate::planning::is_branch_name(n) && !n.contains('/');
+    let plain = |n: &str| crate::planning::is_branch_name(n) && !n.contains('/') && n != ".";
     crate::git_check::remote_urls(&cfg).into_iter().filter(|(name, _)| plain(name)).filter_map(|(name, url)| Some((name, crate::repos::github_slug(&url)?))).collect()
 }
 
@@ -146,9 +149,9 @@ fn pushes_of(clone: &Path, remote: &str, repo: &str, since: DateTime<Utc>) -> Ve
     out
 }
 
-/// Every push in the clones under `root`, to any of their remotes on GitHub, since `since`.
+/// Every push in the clones under `root`, to any of their remotes on GitHub (whether or not `origin` is), since `since`.
 fn all_pushes(root: &Path, since: DateTime<Utc>) -> Vec<Push> {
-    let clones = crate::github_inbox::workspace_clones(root);
+    let clones = crate::github_inbox::git_clones(root);
     clones.iter().flat_map(|(clone, _)| remotes_of(clone).into_iter().flat_map(move |(remote, repo)| pushes_of(clone, &remote, &repo, since))).collect()
 }
 
@@ -207,7 +210,7 @@ pub async fn check(state: &AppState) {
             }
         };
         let many = files.len() >= COMPARE_MAX_FILES;
-        let key = crate::prs::workflows_key(&files).or_else(|| many.then(|| format!("many-{}", &p.sha[..16]))).unwrap_or_default();
+        let key = crate::prs::workflows_key(&files).or_else(|| many.then(|| format!("many-{}", p.branch))).unwrap_or_default();
         let ci = |n: &str| n.starts_with(".github/workflows/") || n.starts_with(".github/actions/");
         let files = files.iter().flat_map(|f| [&f["filename"], &f["previous_filename"]]).filter_map(Value::as_str).filter(|n| ci(n)).map(String::from).collect();
         let c = Checked { branch: p.branch, at: p.at.to_rfc3339(), key, base: from, files, many, run_url: String::new() };
@@ -582,6 +585,41 @@ pub(crate) mod tests {
         let v = crate::needs_you::snapshot(&st).unwrap();
         let i = v["items"].as_array().unwrap().iter().find(|i| i["type"] == "push_workflows").unwrap().clone();
         assert!(i["reason"].as_str().unwrap().starts_with("A push changed more files than GitHub lists"), "{i}");
+        // Another push of that branch, still over 300 files: the same item, not a new one per commit.
+        let s2 = sha('b');
+        clone_with(&st, "web", "octo/web", &[("big", &format!("{}{}", pushed(&"0".repeat(40), &s, 5), pushed(&s, &s2, 2)))]);
+        fake.route("GET", &format!("/repos/octo/web/compare/develop...{s2}"), 200, json!({ "files": files }));
+        fake.route("GET", &format!("/repos/octo/web/actions/runs?head_sha={s2}&per_page=30"), 200, json!({ "workflow_runs": [] }));
+        check(&st).await;
+        assert!(st.db.has_workflow_push("octo/web", &s2).unwrap());
+        let v = crate::needs_you::snapshot(&st).unwrap();
+        let ids: Vec<&str> = v["items"].as_array().unwrap().iter().filter(|i| i["type"] == "push_workflows").filter_map(|i| i["id"].as_str()).collect();
+        assert_eq!(ids, ["push_workflows:octo/web:many-big"]);
+    }
+
+    /// #1071 (Reviewer and Security on #1091): a remote named `.` would read every remote's reflogs: left out.
+    #[test]
+    fn a_remote_named_dot_is_left_out() {
+        let st = crate::tasks::tests::state();
+        let clone = clone_with(&st, "web", "octo/web", &[]);
+        add_remote(&clone, ".", "octo/other", None, &[]);
+        add_remote(&clone, "..", "octo/other", None, &[]);
+        assert_eq!(remotes_of(&clone), [("origin".to_string(), "octo/web".to_string())]);
+    }
+
+    /// #1071 (Security on #1091): a clone whose `origin` isn't on GitHub is still read for its remotes that are.
+    #[tokio::test]
+    async fn a_clone_whose_origin_isnt_on_github_is_read_for_its_github_remotes() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let s = sha('a');
+        let clone = clone_with(&st, "web", "octo/web", &[]);
+        std::fs::write(clone.join(".git/config"), "[remote \"origin\"]\n\turl = https://gitlab.com/octo/web.git\n").unwrap();
+        add_remote(&clone, "gh", "octo/web", Some("main"), &[("feat/ci", &pushed(&"0".repeat(40), &s, 5))]);
+        fake.route("GET", &format!("/repos/octo/web/compare/main...{s}"), 200, workflow("ci.yml"));
+        fake.route("GET", &format!("/repos/octo/web/actions/runs?head_sha={s}&per_page=30"), 200, json!({ "workflow_runs": [] }));
+        check(&st).await;
+        assert_eq!(flagged(&st).into_iter().map(|f| (f.repo, f.checked.branch)).collect::<Vec<_>>(), [("octo/web".to_string(), "feat/ci".to_string())]);
     }
 
     /// #1071 (Reviewer on #1077): pushes whose compare keeps failing (a 403 that isn't a rate limit) are tried after the
