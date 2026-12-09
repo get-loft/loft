@@ -856,13 +856,15 @@ pub struct PullRequest {
     pub gone: bool,
     /// The PR's label names, from the payload the poller already reads (the verdicts show from them).
     pub labels: Vec<String>,
-    /// The head commit the pass labels (tests:green, qa:passed, security:passed) were set for, so a new head clears them.
+    /// The head commit the pass labels (tests:green, qa:passed, security:passed, design:passed) were set for, so a new head clears them.
     pub passes_sha: String,
     /// GitHub's node id, which marking a draft ready (GraphQL) needs.
     pub node_id: String,
     /// What the files changed at `kind_sha` make this PR: ios | ui | backend | docs (it decides the verdicts it needs).
     pub kind: String,
     pub kind_sha: String,
+    /// The verdict kinds it needs passed on its head, from its project's LoftFlow (see `prs::needs`).
+    pub needs: Vec<String>,
     /// Some head of this PR touched `.github/workflows/` or `.github/actions/` (also renamed from there): on a branch of
     /// the repo those run with its secrets on push, so the card and Needs you flag it (#701). Sticky: a later head that
     /// reverts the change, or a files read that fails, never clears it. More files than one page lists counts as
