@@ -7413,9 +7413,7 @@ mod tests {
             async move { press_with(&st, &a, &m, json!({})).await }
         });
         // Past the planned check: it re-reads the spec on GitHub, then waits for the lock.
-        while fake.seen(&format!("/repos/{slug}/issues/40")).len() == reads {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        crate::agents::tests::until("the press to re-read the spec", 10, || fake.seen(&format!("/repos/{slug}/issues/40")).len() > reads).await;
         update(&st, slug, 40, |d| d.state = "running".into()).unwrap();
         drop(held);
         let e = press.await.unwrap().err().expect("refused");
