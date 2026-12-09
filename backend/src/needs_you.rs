@@ -202,6 +202,16 @@ fn urlencode(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c.to_string() } else { format!("%{:02X}", c as u32) }).collect()
 }
 
+/// What a flagged push changed against the branch it was compared with, as GitHub shows it; just the commit for a
+/// push checked before its base was kept.
+fn change_url(repo: &str, f: &crate::workflow_pushes::Flagged) -> String {
+    if f.checked.base.is_empty() {
+        format!("https://github.com/{repo}/commit/{}", f.sha)
+    } else {
+        format!("https://github.com/{repo}/compare/{}...{}", f.checked.base, f.sha)
+    }
+}
+
 /// What a permission prompt is asking to run, in words a person can check. A command comes before the agent's own
 /// description of it, so a long description can't push it out of sight or past MAX_TEXT.
 fn permission_text(tool: &str, input: &Value) -> String {
@@ -960,6 +970,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     // Open PRs that changed a GitHub Actions workflow or action: pushed to a branch of the repo, it runs with the repo's
     // secrets, so the user checks it (#701). One item per PR and change: a later revert doesn't hide it, and a dismissed
     // one comes back when the workflows change again.
+    let dismissed: HashSet<String> = state.db.dismissed_needs_you().map_err(e)?.into_iter().collect();
     let pushed = crate::workflow_pushes::flagged(state);
     // A push's commit and Actions run (#708): read from the pushes Loft checked, since the PR's files only show its
     // current head.
@@ -969,7 +980,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         } else {
             json!({ "label": "Actions run", "url": f.checked.run_url })
         };
-        [json!({ "label": "Commit", "url": format!("https://github.com/{repo}/commit/{}", f.sha) }), run]
+        [json!({ "label": "Commit", "url": change_url(repo, f) }), run]
     };
     let open_prs: Vec<_> = prs.iter().filter(|p| p.state == "open" && !p.gone && p.changes_workflows == Some(true)).collect();
     for p in &open_prs {
@@ -999,11 +1010,17 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         });
     }
     // Pushes by agents that changed a workflow or action, on a branch with no PR or on a head since replaced (#708):
-    // one item per repo and change, unless an open PR's item already shows that change.
-    for f in pushed.iter().filter(|f| !open_prs.iter().any(|p| p.slug.eq_ignore_ascii_case(&f.repo) && p.workflows_key == f.checked.key)) {
+    // one item per repo and change, unless an open PR's item shows that change or the user dismissed a PR's item for
+    // it. A PR that closed or merged before the user saw its item leaves the push's item showing (#1069).
+    let shown_by_pr = |f: &crate::workflow_pushes::Flagged| {
+        prs.iter().filter(|p| p.slug.eq_ignore_ascii_case(&f.repo) && p.workflows_key == f.checked.key).any(|p| {
+            open_prs.iter().any(|o| o.id == p.id) || dismissed.contains(&format!("pr_workflows:{}:{}", p.id, p.workflows_key))
+        })
+    };
+    for f in pushed.iter().filter(|f| !shown_by_pr(f)) {
         let id = format!("push_workflows:{}:{}", f.repo, f.checked.key);
         let changed = f.checked.files.join(", ");
-        let commit = format!("https://github.com/{}/commit/{}", f.repo, f.sha);
+        let commit = change_url(&f.repo, f);
         items.push(Item {
             kind: "push_workflows",
             urgency: 2,
@@ -1350,7 +1367,6 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
         });
     }
 
-    let dismissed: HashSet<String> = state.db.dismissed_needs_you().map_err(e)?.into_iter().collect();
     items.retain(|i| !dismissed.contains(&i.id));
     // Most urgent first; within the same urgency, the newest first.
     items.sort_by(|a, b| b.urgency.cmp(&a.urgency).then_with(|| b.created_at.cmp(&a.created_at)));

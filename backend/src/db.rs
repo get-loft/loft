@@ -2160,10 +2160,19 @@ impl Db {
     }
 
 
-    /// "Needs you" items the user dismissed in the last 30 days (older ones are forgotten).
+    /// "Needs you" items the user dismissed in the last 30 days (older ones are forgotten). A flagged push
+    /// (workflow_pushes.rs) is kept until then, so it goes with the dismissal that hid it, of its own
+    /// `push_workflows:{repo}:{key}` item or of a PR's `pr_workflows:{id}:{key}` one; else it would show again (#1069).
     pub fn dismissed_needs_you(&self) -> Result<Vec<String>> {
         let c = self.0.lock().unwrap();
         let cutoff = (Utc::now() - chrono::Duration::days(30)).to_rfc3339();
+        c.execute(
+            "DELETE FROM workflow_pushes AS w WHERE EXISTS (SELECT 1 FROM needs_you_dismissed AS d WHERE d.dismissed_at < ?1 AND (
+                d.item_id = 'push_workflows:' || w.repo || ':' || json_extract(w.data, '$.key')
+                OR (d.item_id LIKE 'pr_workflows:%' AND substr(d.item_id, -length(json_extract(w.data, '$.key')) - 1) = ':' || json_extract(w.data, '$.key'))))
+             AND json_extract(w.data, '$.key') != ''",
+            [&cutoff],
+        )?;
         c.execute("DELETE FROM needs_you_dismissed WHERE dismissed_at < ?1", [&cutoff])?;
         let mut st = c.prepare("SELECT item_id FROM needs_you_dismissed")?;
         let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
