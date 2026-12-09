@@ -31,6 +31,9 @@ const MAX_PERMISSION_REASON: usize = 400;
 const MAX_TEXT: usize = 2000;
 /// A command or tool input Needs you can't show exactly: allowed from the chat, so the card keeps a few lines.
 const MAX_INEXACT: usize = 300;
+/// The one wording for opening a pull request, issue or repository, the same in every app (#1159): no host named.
+const OPEN_PULL_REQUEST: &str = "Open pull request";
+const OPEN_ISSUE: &str = "Open issue";
 
 pub(crate) struct Item {
     id: String,
@@ -180,14 +183,14 @@ fn open_chat(agent_id: &str) -> Value {
 }
 
 fn open_task(task_id: &str) -> Value {
-    json!({ "kind": "open", "label": "Open issue", "target": { "screen": "task", "task_id": task_id } })
+    json!({ "kind": "open", "label": OPEN_ISSUE, "target": { "screen": "task", "task_id": task_id } })
 }
 
 /// Opens a Delivery's spec (or standalone ticket): its Loft issue, else its issue on GitHub.
 fn open_delivery(d: &crate::db::Delivery, issue: Option<&Task>) -> Value {
     match issue {
         Some(t) => open_task(&t.id),
-        None if !d.local => json!({ "kind": "open", "label": "Open issue", "target": { "url": format!("https://github.com/{}/issues/{}", d.repo, d.spec) } }),
+        None if !d.local => json!({ "kind": "open", "label": OPEN_ISSUE, "target": { "url": format!("https://github.com/{}/issues/{}", d.repo, d.spec) } }),
         None => json!({ "kind": "open", "label": "Open Needs you", "target": { "screen": "needs_you" } }),
     }
 }
@@ -656,11 +659,14 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             let quiet = age_secs(&last) / 60;
             let since = run["waiting_since"].as_str().map(String::from).unwrap_or(last.clone());
             let reason = if !waiting.is_empty() && age_secs(&since) / 60 >= QUIET_MINUTES {
-                Some(format!("Waiting on a background task for {} min: {}", age_secs(&since) / 60, waiting.join(", ")))
+                // Redact before the clip, or a secret cut in half slips past it. A clipped list already ends in "…", so no full stop after it.
+                let list = clip(&redact(&waiting.join(", ")), 80);
+                let stop = if list.ends_with('…') { "" } else { "." };
+                Some(format!("Waiting on a background task for {} min: {list}{stop}", age_secs(&since) / 60))
             } else if waiting.is_empty() && !last.is_empty() && quiet >= QUIET_MINUTES {
                 let restarts = state.rt.lock().unwrap().auto_restarts.get(&a.id).copied().unwrap_or(0);
                 Some(if restarts >= crate::agents::MAX_AUTO_RESTARTS {
-                    format!("No activity for {quiet} min, after {restarts} automatic restarts. Loft won't restart it again.")
+                    format!("No activity for {quiet} min, after {restarts} automatic restarts. Loft won't restart it on its own again.")
                 } else {
                     format!("No activity for {quiet} min.")
                 })
@@ -668,6 +674,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 None
             };
             if let Some(reason) = reason {
+                // The button just says Restart (it fits on a phone); the reason says what it keeps.
+                let reason = format!("{reason} Restart keeps queued messages.");
                 let id = format!("stuck:{}:{}", a.id, a.last_run_at.clone().unwrap_or_default());
                 items.push(Item {
                     kind: "stuck",
@@ -680,7 +688,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     created_at: since,
                     links: vec![],
                     actions: vec![
-                        action("restart", "Restart (keeps queued messages)", "POST", format!("/api/agents/{}/restart", a.id), json!({})),
+                        action("restart", "Restart", "POST", format!("/api/agents/{}/restart", a.id), json!({})),
                         open_chat(&a.id),
                         dismiss(&id),
                     ],
@@ -831,7 +839,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         let (reason, act, link) = match &pr_url {
             Some(url) if !d.local => (
                 format!("Every ticket is closed and its reviews passed: {} #{} is ready for review.", if d.standalone { "PR" } else { "spec PR" }, d.pr.unwrap_or_default()),
-                json!({ "kind": "open", "label": "Open PR", "target": { "url": url } }),
+                json!({ "kind": "open", "label": OPEN_PULL_REQUEST, "target": { "url": url } }),
                 json!({ "label": "Pull request", "url": url }),
             ),
             _ => (
@@ -961,7 +969,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             links: vec![json!({ "label": "Pull request", "url": p.url })],
             actions: vec![
                 action("merge", "Merge", "POST", format!("/api/pull-requests/{}/merge", p.id), json!({ "method": method })),
-                json!({ "kind": "open", "label": "Open pull request", "target": { "url": p.url } }),
+                json!({ "kind": "open", "label": OPEN_PULL_REQUEST, "target": { "url": p.url } }),
                 dismiss(&id),
             ],
             push: ("Ready to merge".to_string(), format!("{}#{}: {}", p.slug, p.number, p.title)),
@@ -1066,7 +1074,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             task_id: None,
             created_at: g.created_at.clone(),
             links: vec![json!({ "label": "Pull request", "url": g.url })],
-            actions: vec![json!({ "kind": "open", "label": "Open pull request", "target": { "url": g.url } }), dismiss(&id)],
+            actions: vec![json!({ "kind": "open", "label": OPEN_PULL_REQUEST, "target": { "url": g.url } }), dismiss(&id)],
             push: (if g.review_requested { "Review requested" } else { "Ready to merge" }.to_string(), format!("{}#{}: {}", g.repo, g.number, g.title)),
             project: Some(repo_name.clone()),
             pr: Some(pr_fields(&g.repo, &repo_name, g.number, &g.title, &g.url, &g.author, checks, g.review_requested)),
@@ -1734,6 +1742,42 @@ mod tests {
         }
         assert!(r.contains("password=[redacted]") && r.contains("--api-key=[redacted]") && r.ends_with(" ok"), "{r}");
         assert_eq!(redact("Monthly pricing, 8 dollars? Yes."), "Monthly pricing, 8 dollars? Yes.");
+    }
+
+    /// The stuck item's button fits on a phone ("Restart"); its reason says what a restart keeps, even after a long task list.
+    #[test]
+    fn a_stuck_run_offers_restart_and_says_it_keeps_queued_messages() {
+        let st = state();
+        let ago = (chrono::Utc::now() - chrono::Duration::minutes(14)).to_rfc3339();
+        let stuck_reason = |name: &str, waiting_on: Vec<String>, restarts: u32| {
+            let a = agent(&st, name);
+            {
+                let mut rt = st.rt.lock().unwrap();
+                rt.running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+                rt.auto_restarts.insert(a.id.clone(), restarts);
+                rt.runs.insert(a.id.clone(), crate::state::RunInfo {
+                    last_output_at: ago.clone(), waiting_on, waiting_since: Some(ago.clone()), ..Default::default()
+                });
+            }
+            let items = collect(&st).unwrap();
+            let stuck = items.iter().find(|i| i.kind == "stuck" && i.agent.as_ref().is_some_and(|(id, _)| *id == a.id)).expect("a stuck item");
+            assert_eq!(stuck.actions[0]["label"], "Restart");
+            stuck.reason.clone()
+        };
+        // A short list ends with a full stop.
+        assert_eq!(stuck_reason("Dev", vec!["npm test".into()], 0), "Waiting on a background task for 14 min: npm test. Restart keeps queued messages.");
+        // A clipped list ends with its "…", and no full stop after it.
+        let long = stuck_reason("Builder", vec!["x".repeat(200)], 0);
+        assert!(long.starts_with("Waiting on a background task for 14 min: xxx"), "{long}");
+        assert!(long.ends_with("x… Restart keeps queued messages."), "{long}");
+        // A secret the clip would cut in half is still redacted.
+        let secret = stuck_reason("Tester", vec![format!("{} GH=ghp_abcdefghijklmnopqrstuvwxyz123456", "a".repeat(65))], 0);
+        assert!(!secret.contains("ghp_"), "{secret}");
+        // After its automatic restarts, it says Loft won't restart it on its own, so the Restart button still makes sense.
+        assert_eq!(
+            stuck_reason("Quiet", vec![], crate::agents::MAX_AUTO_RESTARTS),
+            "No activity for 14 min, after 2 automatic restarts. Loft won't restart it on its own again. Restart keeps queued messages."
+        );
     }
 
     #[tokio::test]

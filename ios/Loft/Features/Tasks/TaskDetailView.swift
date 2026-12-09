@@ -85,15 +85,20 @@ struct TaskDetailView: View {
                 if let g = t.github {
                     // Only a trusted web link: a malformed stored value can't open another app's scheme or page.
                     if let url = PushDestination.link(g.url, loftHost: store.api?.baseURL.host()) {
+                        // The repo reference, then the action: no host named (#1159).
                         Link(destination: url) {
-                            LabeledContent("On GitHub") { IssueOriginMark(link: g) }
+                            LabeledContent {
+                                HStack(spacing: 3) { Text(OpenLabel.issue); Image(systemName: "arrow.up.right").imageScale(.small) }
+                                    .fontWeight(.semibold).foregroundStyle(Theme.accent)
+                            } label: {
+                                Text("\(g.repo)#\(g.number)\(g.state == "closed" ? " · Closed" : "")").foregroundStyle(Color.primary)
+                            }
                         }
                         .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("Open \(g.shortName) on GitHub")
+                        .accessibilityLabel("\(OpenLabel.issue) \(g.repo)#\(g.number)\(g.state == "closed" ? ", closed" : "")")
                         .accessibilityAddTraits(.isLink)
                         .accessibilityIdentifier("issueGitHubLink")
                     }
-                    LabeledContent("State on GitHub", value: g.state == "closed" ? "Closed" : "Open")
                     if let sub = g.subIssues, !SpecViews.isSpec(t) { LabeledContent("Sub-issues", value: sub) }
                 } else {
                     LabeledContent("Only in Loft", value: t.project.isEmpty ? "No project" : t.project)

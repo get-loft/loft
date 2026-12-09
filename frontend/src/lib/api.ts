@@ -600,8 +600,14 @@ export type PullRequest = {
   error: string | null;
   checked_at: string | null;
   created_at: string;
-  /** Label names, as GitHub has them (the verdicts are tests:green, qa:passed, security:passed and their failures). */
+  /** Label names, as GitHub has them (the verdicts are tests:green, qa:passed, security:passed, design:passed and
+   *  their failures). */
   labels?: string[];
+  /** The verdict kinds it needs passed on its head (tests, qa, security, design), from its project's LoftFlow. A kind
+   *  has passed on the head when its pass label is in `labels` and `passes_sha` is `head_sha`. An older server doesn't
+   *  send them. */
+  needs?: string[];
+  passes_sha?: string;
   /** Commits on the base the branch doesn't have; 0 when up to date. An older server doesn't send it. */
   behind_by?: number;
   /** Some head of it changed `.github/workflows/` or `.github/actions/`, which run with the repo's secrets; it stays
@@ -967,6 +973,16 @@ export type ProjectSetting =
   | (ProjectSettingBase & { kind: "choice" | "branch" | "merge_method"; default: string; value: string })
   | (ProjectSettingBase & { kind: "reviewers"; default: string[]; value: string[]; reviewers: ReviewerRow[] })
   | (ProjectSettingBase & { kind: "number"; default: number; value: number; min: number; max: number; unit: string });
+/** One entry of the Component registry: what an agent can `show` (`agents`), or a card only Loft places. Its
+ * fields are its data's, in words, required ones first. */
+export type RegistryComponent = {
+  name: string;
+  title: string;
+  purpose: string;
+  agents: boolean;
+  example: unknown;
+  fields: { name: string; type: string; optional: boolean; description: string | null }[];
+};
 export type ProjectSettingsView = { project: string; settings: ProjectSetting[] };
 /** The team defaults new agents of a project start on, shown together with "Apply to the team now". */
 export const TEAM_SETTINGS = ["team_model", "team_effort", "team_subagent_model"];
@@ -1054,6 +1070,8 @@ export const api = {
   voiceChoose: (model: WhisperModelId) => req<Whisper>("PUT", "/voice/model", { model }),
   voiceRemove: () => req<Whisper>("DELETE", "/voice/model"),
   settings: () => req<SettingsView>("GET", "/settings"),
+  /** The Component registry, for Settings → Components. */
+  components: () => req<RegistryComponent[]>("GET", "/components"),
   /** github_token: undefined keeps the saved token, "" removes it. */
   saveSettings: (s: Omit<Settings, "github_token" | "backup_dir"> & { github_token?: string; backup_dir?: string }) => req<SettingsView>("PUT", "/settings", s),
   /** The project's option "the Lead can start and resume Deliveries", its limits and the log of changes. */

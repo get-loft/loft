@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { CircleDot, Play } from "lucide-react";
 import { api, type IssueDelivery, type Task } from "../../lib/api";
 import { useTasks } from "../../hooks/lists";
-import { issueIds } from "../../lib/issueLinks";
+import { issueIdFrom, issueIds } from "../../lib/issueLinks";
 import { isDeliverableSpec } from "../../lib/standaloneTicket";
 import { isSpec, specProgress } from "../../lib/issueOrder";
 import { githubProgress, ownerFact, specOwner } from "../../lib/specViews";
@@ -18,18 +18,35 @@ import { DesignWait } from "../../components/DesignWait";
 import { StartWarning } from "../../components/StartWarning";
 import { GroupChoice } from "../../components/GroupChoice";
 import { TaskStatus } from "../../components/TaskStatus";
+import { ComponentFrame } from "./ComponentFrame";
 
-/** The cards for the Loft issues `text` links to (`/issues/<id>`); a link to an issue Loft doesn't list gets none. */
-export function MessageIssues({ text, className }: { text: string; className?: string }) {
+/** The cards for the Loft issues `text` links to (`/issues/<id>`); a link to an issue Loft doesn't list gets none.
+ *  `skip`: the links of the issues the message already places with `show`. */
+export function MessageIssues({ text, skip = [], className }: { text: string; skip?: string[]; className?: string }) {
   const ids = issueIds(text);
   // Only a message that links an issue reads the issue list.
-  return ids.length ? <LinkedIssues ids={ids} className={className} /> : null;
+  return ids.length ? <LinkedIssues ids={ids} skip={skip} className={className} /> : null;
 }
 
-function LinkedIssues({ ids, className }: { ids: string[]; className?: string }) {
+function LinkedIssues({ ids, skip, className }: { ids: string[]; skip: string[]; className?: string }) {
   const all = useTasks().items;
-  const found = ids.map((id) => all?.find((t) => t.id === id)).filter((t): t is Task => !!t);
+  const shown = skip.map((u) => issueFor(u, all ?? []));
+  const found = ids.map((id) => all?.find((t) => t.id === id)).filter((t): t is Task => !!t && !shown.includes(t));
   return found.length ? <div className={cx("grid gap-2", className)}>{found.map((t) => <IssueCard key={t.id} task={t} all={all ?? []} />)}</div> : null;
+}
+
+/** The GitHub issue a link points to: `owner/repo` (lowercase) and its number. */
+export function githubIssue(url: string): { repo: string; number: number } | null {
+  const m = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/(\d{1,9})\/?$/.exec(url.trim());
+  return m ? { repo: m[1].toLowerCase(), number: Number(m[2]) } : null;
+}
+
+/** The Loft issue a link names: its Loft link (`/issues/<id>`), or the GitHub link of the issue it mirrors. */
+export function issueFor(url: string, all: Task[]): Task | undefined {
+  const id = issueIdFrom(url.trim());
+  if (id) return all.find((t) => t.id === id);
+  const gh = githubIssue(url);
+  return gh ? all.find((t) => t.github?.repo.toLowerCase() === gh.repo && t.github.number === gh.number) : undefined;
 }
 
 /** A Loft issue as a card, like pull request cards: status, spec or ticket, title, project, a spec's ticket count or a
@@ -84,14 +101,16 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
     else setAsk(step);
   };
   return (
-    <div className="relative rounded-2xl border border-line-strong bg-ink-900/80 px-4 py-3" data-issue-card={t.id}>
+    <ComponentFrame className="relative px-4 py-3" data-issue-card={t.id}>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px]">
         <CircleDot className={cx("size-3.5", toneText(taskStatus(t.status).tone))} />
         <TaskStatus status={t.status} />
         <span className="text-fg-3">{spec ? "Spec" : "Ticket"}</span>
-        {t.github && <span className="text-fg-3">{t.github.repo}#{t.github.number}</span>}
+        {t.github && <span className="text-fg-3">{t.github.repo}</span>}
       </div>
       <Link to={`/issues/${t.id}`} onClick={onClick} className="mt-1 block text-[14px] font-medium text-fg after:absolute after:inset-0 after:content-[''] hover:underline">
+        {/* #1159: `#number title` is the link, as on pull request cards. */}
+        {t.github && <span className="font-mono text-fg-3">#{t.github.number} </span>}
         {t.title || "Untitled"}
       </Link>
       {facts && <div className="mt-0.5 text-[12.5px] text-fg-3">{facts}</div>}
@@ -134,6 +153,6 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
         </div>
       )}
       {start.error && <div className="relative z-10"><ErrorLine error={start.error} /></div>}
-    </div>
+    </ComponentFrame>
   );
 }

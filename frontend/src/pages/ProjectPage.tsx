@@ -16,6 +16,7 @@ import { GithubUser } from "../components/GithubUser";
 import { StatusChips, sum } from "../components/ProjectCard";
 import { byContributor, initial, monthOnly, projectDeliveries, projectSettingsHref, resetDay, codeParts, shortPath } from "../lib/projectPage";
 import { percentText, usagePercent, usageTone } from "../lib/includedUsage";
+import { OPEN } from "../lib/openLabels";
 
 /** A read a panel waits on: null while loading, then its value or why it failed. */
 type Read<T> = { value: T | null; failed: string | null };
@@ -64,7 +65,7 @@ export default function ProjectPage() {
               </Link>
               {r?.github && (
                 <a href={`https://github.com/${r.github}`} target="_blank" rel="noreferrer" className="btn text-[12.5px]">
-                  Open on GitHub <ArrowUpRight className="size-3.5" />
+                  {OPEN.repository} <ArrowUpRight className="size-3.5" />
                 </a>
               )}
             </div>

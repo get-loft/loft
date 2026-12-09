@@ -115,6 +115,7 @@ test("every card of the old page is on exactly one of the six pages, in the list
       assert.deepEqual([...div.querySelectorAll("nav[aria-label=Settings] a")].map((a) => [a.textContent, a.getAttribute("href")]), [
         ["General", "/settings/general"], ["Updates & backups", "/settings/updates"], ["Accounts", "/settings/accounts"],
         ["This Mac", "/settings/mac"], ["Other devices", "/settings/devices"], ["Shortcuts", "/settings/shortcuts"],
+        ["Components", "/settings/components"],
         ["Project settingsOn each Project page", "/projects"], ["Agent settingsIn each agent's side panel", "/agents"],
       ]);
     }
