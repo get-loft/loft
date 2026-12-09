@@ -25,9 +25,9 @@ export function isOpen(pr: PullRequest) {
   return pr.state === "open" || pr.state === "";
 }
 
-/** Whether Merge is the highlighted action: only when nothing holds the PR. */
+/** Whether Merge is the highlighted action: only when nothing holds the PR, branch protection included. */
 export function mergeIsPrimary(icon: MergeIcon) {
-  return icon !== "changes" && icon !== "waiting";
+  return icon !== "changes" && icon !== "waiting" && icon !== "blocked";
 }
 
 /** What the merge box says: the verdicts its LoftFlow still waits for, then GitHub's own terms; `after` is the open PR this one is stacked on. */
@@ -55,7 +55,7 @@ export function mergeability(pr: PullRequest, after?: number | null): { tone: To
   if (failed.length) return { tone: "bad", icon: "changes", label: withGh(`${roles(failed)} asked for changes`), detail: "A fix pushed to the branch goes back to review.", canMerge: true };
   if (waiting.length) {
     const passed = (pr.needs ?? []).length - waiting.length;
-    return { tone: "muted", icon: "waiting", label: withGh(`Waits for ${roles(waiting)}`), detail: `No conflicts. ${passed} of ${(pr.needs ?? []).length} verdicts passed on this head.`, canMerge: true };
+    return { tone: "muted", icon: "waiting", label: withGh(`Waits for ${roles(waiting)}`), detail: `${gh ? "" : "No conflicts. "}${passed} of ${(pr.needs ?? []).length} verdicts passed on this head.`, canMerge: true };
   }
   switch (pr.mergeable_state) {
     case "blocked":

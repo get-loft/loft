@@ -31,6 +31,9 @@ const MAX_PERMISSION_REASON: usize = 400;
 const MAX_TEXT: usize = 2000;
 /// A command or tool input Needs you can't show exactly: allowed from the chat, so the card keeps a few lines.
 const MAX_INEXACT: usize = 300;
+/// The one wording for opening a pull request, issue or repository, the same in every app (#1159): no host named.
+const OPEN_PULL_REQUEST: &str = "Open pull request";
+const OPEN_ISSUE: &str = "Open issue";
 
 pub(crate) struct Item {
     id: String,
@@ -180,14 +183,14 @@ fn open_chat(agent_id: &str) -> Value {
 }
 
 fn open_task(task_id: &str) -> Value {
-    json!({ "kind": "open", "label": "Open issue", "target": { "screen": "task", "task_id": task_id } })
+    json!({ "kind": "open", "label": OPEN_ISSUE, "target": { "screen": "task", "task_id": task_id } })
 }
 
 /// Opens a Delivery's spec (or standalone ticket): its Loft issue, else its issue on GitHub.
 fn open_delivery(d: &crate::db::Delivery, issue: Option<&Task>) -> Value {
     match issue {
         Some(t) => open_task(&t.id),
-        None if !d.local => json!({ "kind": "open", "label": "Open issue", "target": { "url": format!("https://github.com/{}/issues/{}", d.repo, d.spec) } }),
+        None if !d.local => json!({ "kind": "open", "label": OPEN_ISSUE, "target": { "url": format!("https://github.com/{}/issues/{}", d.repo, d.spec) } }),
         None => json!({ "kind": "open", "label": "Open Needs you", "target": { "screen": "needs_you" } }),
     }
 }
@@ -831,7 +834,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         let (reason, act, link) = match &pr_url {
             Some(url) if !d.local => (
                 format!("Every ticket is closed and its reviews passed: {} #{} is ready for review.", if d.standalone { "PR" } else { "spec PR" }, d.pr.unwrap_or_default()),
-                json!({ "kind": "open", "label": "Open PR", "target": { "url": url } }),
+                json!({ "kind": "open", "label": OPEN_PULL_REQUEST, "target": { "url": url } }),
                 json!({ "label": "Pull request", "url": url }),
             ),
             _ => (
@@ -961,7 +964,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             links: vec![json!({ "label": "Pull request", "url": p.url })],
             actions: vec![
                 action("merge", "Merge", "POST", format!("/api/pull-requests/{}/merge", p.id), json!({ "method": method })),
-                json!({ "kind": "open", "label": "Open pull request", "target": { "url": p.url } }),
+                json!({ "kind": "open", "label": OPEN_PULL_REQUEST, "target": { "url": p.url } }),
                 dismiss(&id),
             ],
             push: ("Ready to merge".to_string(), format!("{}#{}: {}", p.slug, p.number, p.title)),
@@ -1066,7 +1069,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             task_id: None,
             created_at: g.created_at.clone(),
             links: vec![json!({ "label": "Pull request", "url": g.url })],
-            actions: vec![json!({ "kind": "open", "label": "Open pull request", "target": { "url": g.url } }), dismiss(&id)],
+            actions: vec![json!({ "kind": "open", "label": OPEN_PULL_REQUEST, "target": { "url": g.url } }), dismiss(&id)],
             push: (if g.review_requested { "Review requested" } else { "Ready to merge" }.to_string(), format!("{}#{}: {}", g.repo, g.number, g.title)),
             project: Some(repo_name.clone()),
             pr: Some(pr_fields(&g.repo, &repo_name, g.number, &g.title, &g.url, &g.author, checks, g.review_requested)),

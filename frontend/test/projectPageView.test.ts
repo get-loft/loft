@@ -57,7 +57,7 @@ test("the Overview shows the project's details, and a failed panel offers Try ag
             contributors: [{ name: "Rosa", login: "rosa-lima", commits: 96, last: Date.now() / 1000 - 2400, daily: Array(182).fill(0) }] });
   });
   const text = () => div.textContent ?? "";
-  for (const s of ["harbor", "A small chat app with voice notes.", "Open on GitHub", "Settings", "main", "~1 modified", "harbor-preview", "Pull requests · 1", "Voice notes in chat", "TypeScript", "No Delivery is running.", "Not on GitHub."]) {
+  for (const s of ["harbor", "A small chat app with voice notes.", "Open repository", "Settings", "main", "~1 modified", "harbor-preview", "Pull requests · 1", "Voice notes in chat", "TypeScript", "No Delivery is running.", "Not on GitHub."]) {
     assert.ok(text().includes(s), `shows ${s}`);
   }
   assert.match(text(), /Couldn't read the commits: git log failed/);
@@ -86,10 +86,10 @@ test("Recent commits shows a skeleton while the commits load, then the commits",
   assert.match(div.textContent ?? "", /Ship the waveform/);
 });
 
-test("the header shows Settings, then Open on GitHub, and no Overview / Settings switch", async () => {
+test("the header shows Settings, then Open repository, and no Overview / Settings switch", async () => {
   const div = await render("/projects/harbor", () => {});
   const actions = [...div.querySelectorAll("header a")].map((a) => [a.textContent?.trim(), a.getAttribute("href")]);
-  assert.deepEqual(actions, [["Settings", "/projects/harbor/settings/delivery"], ["Open on GitHub", "https://github.com/octo/harbor"]]);
+  assert.deepEqual(actions, [["Settings", "/projects/harbor/settings/delivery"], ["Open repository", "https://github.com/octo/harbor"]]);
   assert.equal(div.querySelector('nav[aria-label="Project page"]'), null, "no Overview / Settings switch");
   assert.doesNotMatch(div.textContent ?? "", /Overview/);
 });

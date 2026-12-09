@@ -84,12 +84,13 @@ test("an opened row adds its details, not a second card", () => {
   assert.match(text, /fix\/pill/);
   assert.match(text, /No conflicts with main\. Squash and merge is this project's merge method\./);
   assert.match(text, /Merged by octo · /);
-  assert.equal(host.querySelectorAll('a[href="https://github.com/octo/loft/pull/1112"]').length, 1, "Open on GitHub, once");
+  assert.equal(host.querySelectorAll('a[href="https://github.com/octo/loft/pull/1112"]').length, 1, "the row's #number title, once");
+  assert.ok(!text.includes("Open on GitHub"), "no separate link");
   assert.equal(host.querySelectorAll("button[aria-label^=Merge]").length, 1, "one Merge, on the open row");
   assert.equal(host.querySelector('[aria-label="Refresh pull request status"]'), null, "no nested card");
   assert.equal(text.split("Title 1112").length - 1, 1, "the title once");
   assert.equal(text.split("Merged by").length - 1, 1, "Merged by, once");
-  assert.ok(![...host.querySelectorAll("button")].some((b) => b.textContent!.trim() === "Merged"), "no Merged button");
+  assert.ok(![...host.querySelectorAll("button:not([aria-expanded])")].some((b) => b.textContent!.trim() === "Merged"), "no Merged button");
   done();
 });
 
@@ -110,6 +111,28 @@ test("only the merge-order detail lets a long branch name wrap; the single card 
   click(toggles(many.host)[0]);
   assert.ok([...many.host.querySelectorAll("span")].some((s) => s.className.includes("overflow-wrap") && s.textContent === long.head_ref));
   many.done();
+});
+
+// #1159: `#number title` is the link; the chevron still opens the row.
+test("each row's #number and title link to its pull request in a new tab", () => {
+  const { host, done } = render([pr(1112), pr(1108, { state: "merged" })]);
+  const links = [...host.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href"), a.getAttribute("target")]);
+  assert.deepEqual(links, [
+    ["#1112 Title 1112", "https://github.com/octo/loft/pull/1112", "_blank"],
+    ["#1108 Title 1108", "https://github.com/octo/loft/pull/1108", "_blank"],
+  ]);
+  click(toggles(host)[0]);
+  assert.equal(toggles(host)[0].getAttribute("aria-expanded"), "true");
+  assert.equal(host.querySelectorAll("a").length, 2, "opening adds no link");
+  done();
+});
+
+test("the single card links #number and title to its pull request", () => {
+  const { host, done } = render([pr(1112)]);
+  const a = [...host.querySelectorAll("a")];
+  assert.deepEqual(a.map((x) => [x.textContent, x.getAttribute("href")]), [["#1112 Title 1112", "https://github.com/octo/loft/pull/1112"]]);
+  assert.ok(!host.textContent!.includes("Open on GitHub"));
+  done();
 });
 
 // #1154: the verdicts its LoftFlow needs on its head decide Ready to merge.
@@ -168,4 +191,38 @@ test("a verdict that holds the PR comes first, then GitHub's own warning", () =>
   const clean = card(tracked(3, ["tests:green"]));
   assert.doesNotMatch(clean.host.textContent!, / · Branch| · Some| · Blocked/, "clean: the verdict alone");
   clean.done();
+});
+
+test("an empty title leaves just #number as the link, on the single card and in the merge-order rows", () => {
+  const one = render([pr(12, { title: "" })]);
+  const a = one.host.querySelector('a[href$="/pull/12"]')!;
+  assert.equal(a.textContent!.trim(), "#12");
+  one.done();
+  const rows = render([pr(12, { title: "" }), pr(13)]);
+  assert.doesNotMatch(rows.host.textContent!, /Pull request #12/);
+  assert.equal(rows.host.querySelector('a[href$="/pull/12"]')!.textContent!.trim(), "#12");
+  rows.done();
+});
+
+test("with GitHub's warning on the line, the detail no longer says No conflicts", () => {
+  const behind = render([tracked(1, ["tests:green"], { mergeable_state: "behind" })]);
+  assert.doesNotMatch(behind.host.textContent!, /No conflicts/);
+  assert.match(behind.host.textContent!, /1 of 4 verdicts passed on this head/);
+  behind.done();
+  const clean = render([tracked(2, ["tests:green"])]);
+  assert.match(clean.host.textContent!, /No conflicts\. 1 of 4 verdicts passed/);
+  clean.done();
+});
+
+test("Merge is outlined while branch protection blocks it, even with every verdict passed", () => {
+  const mergeBtn = (host: Element) => [...host.querySelectorAll("button")].find((b) => b.textContent!.trim() === "Merge")!;
+  const blocked = render([tracked(1, ALL, { mergeable_state: "blocked" })]);
+  assert.match(blocked.host.textContent!, /Blocked by branch protection/);
+  assert.equal(mergeBtn(blocked.host).disabled, false, "still usable");
+  assert.equal(accent(mergeBtn(blocked.host)), false);
+  blocked.done();
+  const rows = render([tracked(1, ALL, { mergeable_state: "blocked" }), tracked(2, ALL)]);
+  const merge = (n: number) => rows.host.querySelector(`[aria-label="Merge #${n}"]`) as HTMLButtonElement;
+  assert.deepEqual([accent(merge(1)), accent(merge(2))], [false, true]);
+  rows.done();
 });

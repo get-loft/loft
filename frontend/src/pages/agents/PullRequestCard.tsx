@@ -99,7 +99,7 @@ export function useCatchUp(pr: PullRequest) {
 }
 
 /** A PR's branches and size, in one wrapping mono line; `children` follow on it. `wrap` lets a long branch name break. */
-export function MetaLine({ pr, wrap, className, children }: { pr: PullRequest; wrap?: boolean; className?: string; children?: React.ReactNode }) {
+export function MetaLine({ pr, wrap, className }: { pr: PullRequest; wrap?: boolean; className?: string }) {
   return (
     <div className={cx("flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-fg-3", className)}>
       {pr.head_ref && (
@@ -118,7 +118,6 @@ export function MetaLine({ pr, wrap, className, children }: { pr: PullRequest; w
       {pr.changed_files > 0 && <span>{pr.changed_files} file{pr.changed_files === 1 ? "" : "s"}</span>}
       {pr.commits > 0 && <span>{pr.commits} commit{pr.commits === 1 ? "" : "s"}</span>}
       {pr.comments > 0 && <span>{pr.comments} comment{pr.comments === 1 ? "" : "s"}</span>}
-      {children}
     </div>
   );
 }
@@ -169,9 +168,7 @@ export function PullRequestCard({ pr, after }: { pr: PullRequest; after?: number
       <div className="px-4 pb-3 pt-3.5">
         <div className="flex items-center gap-2">
           <StateBadge pr={pr} />
-          <span className="truncate font-mono text-[11px] text-fg-3">
-            {pr.slug} #{pr.number}
-          </span>
+          <span className="truncate font-mono text-[11px] text-fg-3">{pr.slug}</span>
           <button
             className="ml-auto rounded-full p-1 text-fg-3 transition hover:bg-white/5 hover:text-fg disabled:opacity-40"
             onClick={refresh}
@@ -189,7 +186,8 @@ export function PullRequestCard({ pr, after }: { pr: PullRequest; after?: number
           rel="noopener noreferrer"
           className="group mt-2 flex items-start gap-1.5 text-[15.5px] font-medium leading-snug tracking-tight text-fg hover:text-accent"
         >
-          <span>{pr.title || `Pull request #${pr.number}`}</span>
+          {/* #1159: `#number title` is the link to the pull request. */}
+          <span><span className="font-mono text-fg-3 group-hover:text-accent">#{pr.number}</span>{pr.title && ` ${pr.title}`}</span>
           <ExternalLink className="mt-1 size-3.5 shrink-0 opacity-40 transition group-hover:opacity-100" />
         </a>
         <MetaLine pr={pr} className="mt-2" />
