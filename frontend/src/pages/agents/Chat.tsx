@@ -1272,7 +1272,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
         )}
         <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>{split.text}</Markdown>
       </div>
-      <MessageComponents list={split.drawn} className={split.text ? "mt-2" : ""} />
+      <MessageComponents list={split.drawn} from={(replier ?? agent).name} className={split.text ? "mt-2" : ""} />
       {asked && onAnswer && <AskButtons q={asked} chosen={chosen} onAnswer={onAnswer} />}
       <MessagePrs text={split.text} project={agent.project} className="mt-2" />
       <MessageIssues text={split.text} className="mt-2" />

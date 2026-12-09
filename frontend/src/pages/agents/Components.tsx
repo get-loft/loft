@@ -2,6 +2,7 @@
 import { useRef, useState } from "react";
 import { ChevronDown, Circle, CircleCheck, ListChecks, Table } from "lucide-react";
 import { Meter } from "../../components/Meter";
+import { HtmlComponent, htmlData } from "./HtmlComponent";
 
 /** One Component as the message keeps it: its name, its data and its plain-text version. */
 export type Placed = { name: string; data: any; text: string };
@@ -33,6 +34,7 @@ function checklistData(d: any): ChecklistData | null {
 const DRAWN: Record<string, (data: any) => boolean> = {
   table: (d) => tableData(d) !== null,
   checklist: (d) => checklistData(d) !== null,
+  html: (d) => htmlData(d) !== null,
 };
 
 const draws = (c: Placed) => !!DRAWN[c.name]?.(c.data);
@@ -55,12 +57,16 @@ export function splitComponents(content: string, meta: any): { text: string; dra
 }
 
 /** The Components of a reply, in the order the agent placed them, 8px apart. */
-export function MessageComponents({ list, className }: { list: Placed[]; className?: string }) {
+export function MessageComponents({ list, from, className }: { list: Placed[]; from?: string; className?: string }) {
   if (!list.length) return null;
   return (
     <div className={`space-y-2 ${className ?? ""}`}>
       {list.map((c, i) =>
-        c.name === "table" ? <TableComponent key={i} data={tableData(c.data)!} /> : c.name === "checklist" ? <ChecklistComponent key={i} data={checklistData(c.data)!} /> : null,
+        c.name === "table" ? <TableComponent key={i} data={tableData(c.data)!} /> : c.name === "checklist" ? (
+          <ChecklistComponent key={i} data={checklistData(c.data)!} />
+        ) : c.name === "html" ? (
+          <HtmlComponent key={i} data={htmlData(c.data)!} from={from} />
+        ) : null,
       )}
     </div>
   );
