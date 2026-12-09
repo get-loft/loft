@@ -51,23 +51,26 @@ final class LoftUpdateTests: XCTestCase {
         XCTAssertFalse(s.restartDisabled(busy: false))
         XCTAssertTrue(s.restartDisabled(busy: true))
         s.why = "restart failed: no binary"
-        XCTAssertFalse(s.restartDisabled(busy: true))
+        XCTAssertTrue(s.restartDisabled(busy: true), "a failed one is off again while the next is under way")
         s.runningAgents = 1
         XCTAssertTrue(s.restartDisabled(busy: false))
     }
 
-    func testTwoRestartFailuresWithTheSameReasonLeaveRestartUsableAfterEach() {
-        var s = FixtureAPI.update("restart")
-        XCTAssertTrue(s.restarting(busy: false, sent: true), "sent: Restarting… until the status says how it went")
-        XCTAssertTrue(s.restartDisabled(busy: s.restarting(busy: false, sent: true)))
-        s.why = "restart failed: no binary"
+    func testOnlyAPollAfterTheRequestEndsRestartingEvenWhenTheFailureRepeats() {
+        let pending = FixtureAPI.update("restart")
+        XCTAssertFalse(pending.endsSent(after: pending), "the restart is still on its way: Restarting… stays")
+        var failed = pending
+        failed.why = "restart failed: no binary"
+        XCTAssertTrue(failed.endsSent(after: pending), "the first failure changes the status")
         for attempt in 1...2 {
-            XCTAssertTrue(s.restarting(busy: true, sent: false), "attempt \(attempt): Restarting… while the request is out")
-            // The request returned and the restart failed again: the status is the same as before it was sent.
-            let working = s.restarting(busy: false, sent: true)
-            XCTAssertFalse(working, "attempt \(attempt): no longer Restarting…")
-            XCTAssertFalse(s.restartDisabled(busy: working), "attempt \(attempt): Restart usable")
+            // Sent again: Restart stays off until a poll, so a double click in the ~300 ms before the exec sends nothing.
+            XCTAssertTrue(failed.restartDisabled(busy: true), "attempt \(attempt): off until the next poll")
+            // That poll reads the same why as before the click: it still ends Restarting… (#1093).
+            XCTAssertTrue(failed.endsSent(after: failed), "attempt \(attempt): the repeated failure ends it")
+            XCTAssertFalse(failed.restartDisabled(busy: false), "attempt \(attempt): Restart usable")
         }
+        XCTAssertTrue(failed.restartFailed)
+        XCTAssertFalse(pending.restartFailed)
     }
 
     func testAHeldRestartSaysWhatItWaitsFor() {

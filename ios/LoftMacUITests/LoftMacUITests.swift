@@ -142,9 +142,13 @@ final class LoftMacUITests: MacUITestCase {
         shot("Restart failed")
         for attempt in 1...2 {
             restart.click()
+            // The fixture's status already reads Restart and enabled: first see the click take, then the poll free it.
+            let sent = NSPredicate(format: "title == 'Restarting…' AND isEnabled == false")
+            XCTAssertEqual(XCTWaiter.wait(for: [expectation(for: sent, evaluatedWith: restart)], timeout: 2), .completed,
+                           "attempt \(attempt): Restarting… until a poll says how it went")
             let usable = NSPredicate(format: "title == 'Restart' AND isEnabled == true")
             XCTAssertEqual(XCTWaiter.wait(for: [expectation(for: usable, evaluatedWith: restart)], timeout: 5), .completed,
-                           "attempt \(attempt): Restart is usable again")
+                           "attempt \(attempt): the next poll frees Restart")
             shot("Restart failed again (\(attempt))")
         }
     }

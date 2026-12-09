@@ -72,19 +72,21 @@ public struct LoftUpdate: Decodable, Hashable {
         }
     }
 
-    /// Restart is off while agents run, and while one is under way (`busy`); a failed one frees it.
+    /// Restart is off while agents run, and while one is under way (`busy`: its request is out, or it was sent and no
+    /// poll has said how it went yet).
     public func restartDisabled(busy: Bool) -> Bool {
-        (busy && !restartFailed) || runningAgents > 0
+        busy || runningAgents > 0
     }
 
-    /// Restart reads "Restarting…": its request is out (`busy`), or it was `sent` and the status doesn't say it failed.
-    /// A second failure with the same reason changes nothing in the status, so the failure itself ends it (#1093), as
-    /// the web's UpdateStatus.tsx `working`.
-    public func restarting(busy: Bool, sent: Bool) -> Bool {
-        busy || (sent && !restartFailed)
+    /// Whether this poll ends "Restarting…" or "Updating…" sent before `previous` was fetched: the status changed, or it
+    /// says the restart failed. A second failure with the same reason changes nothing (#1093), and the server answers
+    /// the POST ~300 ms before its exec fails, so only a poll after that frees Restart: a double click sends one restart.
+    public func endsSent(after previous: LoftUpdate?) -> Bool {
+        (phase, why, error) != (previous?.phase, previous?.why, previous?.error) || restartFailed
     }
 
-    private var restartFailed: Bool { why?.hasPrefix("restart failed") ?? false }
+    /// The restart was tried and didn't happen: the caption says so in failure ink.
+    public var restartFailed: Bool { why?.hasPrefix("restart failed") ?? false }
 
     /// For "restart": why Restart is off, or why it didn't happen, as a caption under the row; nil when `held` says it.
     public var restartNote: String? {
