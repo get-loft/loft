@@ -19,7 +19,7 @@ import { ElasticPill } from "./ElasticPill";
 import { HelpMenu } from "./HelpMenu";
 import { Tip } from "./HoverTip";
 import { BarReadings, ReadingRows, useSystem, useUsage } from "./Readings";
-import { UpdateRow, useUpdateStatus } from "./UpdateStatus";
+import { restartNote, UpdateRow, useUpdateStatus } from "./UpdateStatus";
 
 function Logo() {
   // 8x8 pixel house
@@ -190,8 +190,9 @@ export function StatusPill({ live, update, readings, inBar }: { live: boolean; u
             {update && view && (update.phase === "error" || update.phase === "blocked") ? (
               <span data-update-reason className="line-clamp-2 min-w-0 whitespace-normal text-fg-2">{view.title}</span>
             ) : (
-              // An available update installs only on the click, not when the agents are idle.
-              <span>{view && (update?.phase === "available" ? "This update waits for your click." : "Updates install when the agents are idle.")}</span>
+              // An available update installs only on the click, not when the agents are idle; a restart's note under the
+              // Update row says why it hasn't happened.
+              <span>{view && update && !restartNote(update) && (update.phase === "available" ? "This update waits for your click." : "Updates install when the agents are idle.")}</span>
             )}
             <Link to="/settings/updates" onClick={() => setOpen(false)} className="text-accent hover:underline">
               Settings
