@@ -68,6 +68,14 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     /// The warning's words: a push has no PR.
     public var workflowWarning: String { type == "push_workflows" ? WorkflowWarning.pushText : WorkflowWarning.text }
 
+    /// A Lead's proposed LoftFlow: "Proposed by Loft Lead for loft", as the web card names both; nil on other items.
+    public var proposedBy: String? {
+        guard type == "loftflow" else { return nil }
+        let by = "Proposed by \(agent?.name ?? "the Lead")"
+        guard let p = project, !p.isEmpty else { return by }
+        return "\(by) for \(p)"
+    }
+
     /// Answerable by typing (a reply, an interview answer, a task comment).
     public var answerAction: NeedsYouAction? { actions.first { $0.kind == "answer" } }
     public var openAction: NeedsYouAction? { actions.first { $0.kind == "open" } }
