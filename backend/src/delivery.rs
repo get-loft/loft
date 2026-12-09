@@ -6014,7 +6014,7 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
         "billing_url": d.billing.as_ref().filter(|_| d.state == "stalled" && d.stall_reason == "billing").map(|b| b.url.as_str()),
         "state_line": state_line(state, d),
         "can_pause": pausable(d),
-        "can_resume": (matches!(d.state.as_str(), "stalled" | "paused") || waits_for_user(d)) && !matches!(held_now(state, d), Some(Lost::To(_))),
+        "can_resume": can_resume(state, d),
         "can_reopen": can_reopen(state, d),
         "needs_human": d.state == "needs_human" || d.tickets.iter().any(|t| t.state == "needs_human"),
         "started": d.state != "planned",
@@ -6237,8 +6237,7 @@ pub async fn summary_route(State(state): State<AppState>) -> ApiResult<Value> {
             v["local"] = json!(d.local);
             v["standalone"] = json!(d.standalone);
             // The spec's Loft issue, which the grill's end card links its state line to.
-            let issue = if d.local { state.db.get_task(&d.spec_id).ok().flatten() } else { state.db.task_of_issue(&d.repo, d.spec).ok().flatten() };
-            v["issue_id"] = json!(issue.map(|t| t.id));
+            v["issue_id"] = json!(delivery_task(&state, d).map(|t| t.id));
             match v["tickets"].as_array_mut() {
                 Some(tickets) => {
                     for (t, j) in d.tickets.iter().zip(tickets) {
@@ -6307,7 +6306,7 @@ pub async fn live_route(State(state): State<AppState>) -> ApiResult<Value> {
             if d.standalone {
                 v["tickets"] = tickets_json(&state, d);
             }
-            let issue = if d.local { state.db.get_task(&d.spec_id).ok().flatten() } else { state.db.task_of_issue(&d.repo, d.spec).ok().flatten() };
+            let issue = delivery_task(&state, d);
             let title = issue.as_ref().map(|t| t.title.clone()).filter(|t| !t.is_empty()).or_else(|| Some(d.title.clone()).filter(|t| !t.is_empty())).or_else(|| d.standalone.then(|| d.tickets.first().map(|t| t.title.clone())).flatten()).unwrap_or_else(|| format!("#{}", d.spec));
             let project = if d.project.is_empty() { d.repo.rsplit('/').next().unwrap_or(&d.repo).to_string() } else { d.project.clone() };
             let mut on: Vec<Value> = vec![];
@@ -6407,26 +6406,27 @@ pub async fn start_from_card(State(state): State<AppState>, Path((id, mid)): Pat
     let (Some(repo), Some(spec)) = (card["repo"].as_str(), card["spec"].as_i64()) else {
         return Err(bad("This card has no Delivery."));
     };
+    let d = state.db.get_delivery(repo, spec)?;
     // Started already (running, stopped, done): the card's Start has nothing to do, and says what does.
-    if let Some(d) = state.db.get_delivery(repo, spec)?.filter(|d| d.state != "planned") {
-        return Err(bad(already_started(&state, &d)));
+    if let Some(d) = d.as_ref().filter(|d| d.state != "planned") {
+        return Err(bad(already_started(&state, d)));
     }
     // Refused before the git question: nothing is set up for a Delivery that can't start yet.
-    if let Some(why) = state.db.get_delivery(repo, spec)?.filter(|d| d.state == "planned").and_then(|d| ui_grill_refusal(&state, &d)) {
+    if let Some(why) = d.as_ref().and_then(|d| ui_grill_refusal(&state, d)) {
         return Err(bad(why));
     }
     // A plan kept in Loft in a folder with no git: ask first, and set it up only on the user's yes.
-    if let Some(dir) = state.db.get_delivery(repo, spec)?.and_then(|d| without_git(&state, &d)) {
+    if let Some(dir) = d.as_ref().and_then(|d| without_git(&state, d)) {
         if !q.init_git {
             return Ok(Json(json!({ "ok": false, "needs_git": true, "dir": dir.display().to_string(), "message": m })));
         }
         crate::greenfield::init_folder(&dir).await.map_err(bad)?;
     }
     // Its planner gone, in a project of several groups: the spec's page asks which one delivers it.
-    if let Some(d) = state.db.get_delivery(repo, spec)?.filter(|d| d.state == "planned" && d.group.is_empty()) {
+    if let Some(d) = d.as_ref().filter(|d| d.group.is_empty()) {
         let choices = group_choices(&state.db.list_agents()?, &d.project, &d.planner);
         if !choices.is_empty() {
-            return Err(bad(format!("{} Start it from its page, which asks which one.", pick_group(&subject(&d), &d.project, &choices))));
+            return Err(bad(format!("{} Start it from its page, which asks which one.", pick_group(&subject(d), &d.project, &choices))));
         }
     }
     let claim = reread_tickets(&state, repo, spec).await.map_err(|e| bad(format!("The Delivery didn't start: {e}")))?;
@@ -6448,7 +6448,7 @@ pub async fn start_from_card(State(state): State<AppState>, Path((id, mid)): Pat
     }
     let m = state.db.get_message(&id, mid)?.ok_or_else(not_found)?;
     state.emit(crate::state::Event::Message { message: json!(m) });
-    Ok(Json(json!({ "ok": true, "duplicate": s.already, "message": m })))
+    Ok(Json(json!({ "ok": true, "message": m })))
 }
 
 /// Why the end-of-planning card's Start refuses a Delivery that isn't `planned` any more: the state it is in, and
@@ -6462,10 +6462,9 @@ fn already_started(state: &AppState, d: &Delivery) -> String {
         "final_review" | "final_fixes" => "running",
         s => s,
     };
-    let resume = (matches!(d.state.as_str(), "stalled" | "paused") || waits_for_user(d)) && !matches!(held_now(state, d), Some(Lost::To(_)));
     let then = if can_reopen(state, d) {
         ": use Reopen delivery to build the new tickets"
-    } else if resume {
+    } else if can_resume(state, d) {
         ": use Resume to carry it on"
     } else {
         ""
@@ -6557,6 +6556,11 @@ fn reopen_diff(reviewed_to: &str, base: &str, branch: &str) -> String {
 /// ready) and has a ticket still open, published after it was done.
 pub(crate) fn reopenable(d: &Delivery) -> bool {
     !d.local && !d.standalone && d.pr.is_some() && matches!(d.state.as_str(), "ready" | "settled") && d.tickets.iter().any(|t| t.state == "open")
+}
+
+/// Resume carries `d` on: it stopped (stalled, paused) or waits for the user, and nobody else holds its spec.
+fn can_resume(state: &AppState, d: &Delivery) -> bool {
+    (matches!(d.state.as_str(), "stalled" | "paused") || waits_for_user(d)) && !matches!(held_now(state, d), Some(Lost::To(_)))
 }
 
 /// [`reopenable`], and its spec PR isn't known to be merged or closed.
@@ -7367,9 +7371,8 @@ mod tests {
         assert_eq!(ticket_key(&d, Some(1)), crate::agents::message_ticket_key("loft-issue-1", None).unwrap().unwrap());
     }
 
-    /// One read lists every spec's Delivery with its tickets and verdicts, and leaves out a standalone ticket's.
-    /// #451 security L4: a refused Start forgets its record only while it's still planned, read under the publish
-    /// lock, so a Start that got in meanwhile keeps its own.
+    /// The card's Start on a Delivery past `planned` is refused with its state and the button that carries it on, and
+    /// marks nothing on the card.
     #[tokio::test]
     async fn the_cards_start_on_a_delivery_already_started_is_refused_and_marks_nothing() {
         use crate::planning::tests::{planned, start_refused, summary, ticket};
@@ -7392,6 +7395,37 @@ mod tests {
         assert!(fake.seen(&format!("/repos/{slug}/issues/41/labels")).is_empty(), "no ticket went out");
     }
 
+    /// Another press starts the Delivery after this one found it planned: `start` finds it started, and this press is
+    /// refused the same way, marking nothing.
+    #[tokio::test]
+    async fn the_cards_start_that_loses_the_race_is_refused_and_marks_nothing() {
+        use crate::planning::tests::{planned, press_with, summary, ticket};
+        let (fake, st) = (crate::github::tests::fake_github(), crate::planning::tests::state());
+        let slug = "octo/card-race";
+        let (mut a, m) = planned(&st, &fake, "card-race", vec![ticket("Store", &[])]).await;
+        a.role = "lead".into();
+        st.db.save_agent(&a).unwrap();
+        let reads = fake.seen(&format!("/repos/{slug}/issues/40")).len();
+        let held = st.publish_locks.of(slug).lock_owned().await;
+        let press = tokio::spawn({
+            let (st, a, m) = (st.clone(), a.clone(), m.clone());
+            async move { press_with(&st, &a, &m, json!({})).await }
+        });
+        // Past the planned check: it re-reads the spec on GitHub, then waits for the lock.
+        while fake.seen(&format!("/repos/{slug}/issues/40")).len() == reads {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        update(&st, slug, 40, |d| d.state = "running".into()).unwrap();
+        drop(held);
+        let e = press.await.unwrap().err().expect("refused");
+        assert_eq!((e.0, e.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "This Delivery is already running."));
+        assert_eq!(summary(&st, &a).meta["grill"]["end_card"]["delivery"]["started"], Value::Null, "the card isn't marked");
+        assert!(fake.seen(&format!("/repos/{slug}/issues/41/labels")).is_empty(), "no ticket went out");
+    }
+
+    /// One read lists every spec's Delivery with its tickets and verdicts, and leaves out a standalone ticket's.
+    /// #451 security L4: a refused Start forgets its record only while it's still planned, read under the publish
+    /// lock, so a Start that got in meanwhile keeps its own.
     #[tokio::test]
     async fn a_refused_start_forgets_only_an_unstarted_record() {
         let st = crate::planning::tests::state();
