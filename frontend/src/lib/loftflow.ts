@@ -233,6 +233,8 @@ export function plainWords(steps: FlowStep[], roles: FlowRole[]): PlainStep[] {
   const verb = (names: string[], one: string, many: string) => `${and(names)} ${names.length > 1 ? many : one}`;
 
   const design = steps.find((s) => s.kind === "design");
+  // Mockups only get drawn when the Design step is on and someone on the team has its role.
+  const mockups = !!design?.on && design.roles.some((r) => has(r.role));
   const checks = steps.filter((s) => s.kind === "check");
   const review = steps.find((s) => s.kind === "final_review");
   const designerChecks = checks.some((s) => s.roles.some((r) => r.role === "designer" && has(r.role)));
@@ -252,7 +254,7 @@ export function plainWords(steps: FlowStep[], roles: FlowRole[]): PlainStep[] {
     const [[head, ...tail], ...rest] = clauses;
     const parts: PlainPart[] = [k > 0 ? `Then ${head}` : upper(head as string), ...tail, ...rest.flatMap((c, i) => [i === rest.length - 1 ? ", and " : ", ", ...c])];
     // Who looks at the screens, said once, on the first check step.
-    const screens = k > 0 || designerChecks ? "" : design?.on && checks.some((c) => c.roles.some((r) => r.role === "qa" && has("qa"))) ? ` ${upper(who("qa"))} checks the screens against the approved mockups.` : " Nobody reviews the screens.";
+    const screens = k > 0 || designerChecks ? "" : mockups && checks.some((c) => c.roles.some((r) => r.role === "qa" && has("qa"))) ? ` ${upper(who("qa"))} checks the screens against the approved mockups.` : " Nobody reviews the screens.";
     return [...parts, "." + screens + fail];
   };
 
@@ -261,7 +263,7 @@ export function plainWords(steps: FlowStep[], roles: FlowRole[]): PlainStep[] {
     const label = design.roles[0]?.label;
     out.push({
       kind: "design", name: stepName(design), on: design.on, skipped: design.on ? skippedOf(design) : [],
-      text: design.on ? ["The Designer draws the mockups for ", ...(label ? tickets(label) : ["every ticket"]), ". You approve them before the Dev builds."] : ["No mockups: the Dev builds from the ticket."],
+      text: mockups ? ["The Designer draws the mockups for ", ...(label ? tickets(label) : ["every ticket"]), ". You approve them before the Dev builds."] : ["No mockups: the Dev builds from the ticket."],
     });
   }
   const build = steps.find((s) => s.kind === "build");

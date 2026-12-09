@@ -133,6 +133,14 @@ test("in plain words, unusual flows: two check steps, a role nobody has, no chec
     plain(removeRole(DEFAULT, 2, "designer"), noSecurity)[2],
     "2 Check: QA reviews each ticket after it's built. Nobody reviews the screens. A fail sends it back to the Dev. ! Security is skipped: no agent on this team has that role.",
   );
+  // The Design step on with nobody in the Designer role: no mockups get drawn, so Check says nobody reviews the screens.
+  const noDesigner = TEAM.map((r) => (r.role === "designer" ? { ...r, agent: null } : r));
+  assert.deepEqual(plain(setDesign(removeRole(DEFAULT, 2, "designer"), true), noDesigner).slice(0, 3), [
+    "1 Design: No mockups: the Dev builds from the ticket. ! The Designer is skipped: no agent on this team has that role.",
+    `2 Build: ${BUILT}`,
+    "3 Check: QA and Security review each ticket after it's built. Nobody reviews the screens. A fail sends it back to the Dev.",
+  ]);
+  assert.match(plain(LOFT, noDesigner)[2], /^3 Check: QA and Security review each ticket after it's built\. Nobody reviews the screens\./, "the Designer in Check skipped too");
   assert.deepEqual(plain(TEMPLATES[0].steps), [DESIGN_OFF, "1 Build: The Dev builds the ticket. Nothing checks it before the Code Review.", `2 Code Review: ${READS} A fail sends it back to the Dev.`]);
   assert.equal(plain(setLabel(DEFAULT, 2, "qa", "backend"))[2], "2 Check: Security reviews each ticket after it's built, QA reviews tickets labelled [backend], and the Designer reviews the built screens of UI tickets. A fail sends it back to the Dev.");
 });

@@ -623,7 +623,8 @@ function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick, live }
   ) : live?.state && <StateLine role={node.role} state={live.state} short={node.stacked} />;
   const look = cx(
     "absolute flex items-center rounded-xl border-[1.5px] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
-    node.stacked ? "flex-col justify-center gap-0.5 px-1 py-1.5 text-center" : "gap-[9px] px-2.5 text-left",
+    // A stacked node keeps its padding small: at 320 "Reviews the screens" needs all but 2px of it.
+    node.stacked ? "flex-col justify-center gap-0.5 px-0.5 py-1.5 text-center" : "gap-[9px] px-2.5 text-left",
     ghost ? "border-dashed bg-ink-900" : "bg-ink-800",
     picked ? "border-accent ring-4 ring-accent/15" : mark ? mark.border : tone ? TONE[tone] : "border-line-strong",
     live?.lit && "ring-4 ring-accent/15",
