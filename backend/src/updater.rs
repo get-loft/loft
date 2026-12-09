@@ -696,16 +696,16 @@ async fn wait_for_idle(state: &AppState, from: &str) -> bool {
     }
 }
 
-/// Once the update is built: waits for agents started by hand during the build (the new build is on disk, so
-/// Loft restarts into it even if auto-update was turned off meanwhile), then sweeps unless `retry` or a full sweep
+/// Once the update is built: waits for agents started by hand during the build, then sweeps unless `retry` or a full sweep
 /// finished in the last 24 hours: a retry after a failed exec already swept before its first attempt, and sweeping
 /// again would walk every workspace and ask GitHub for tickets on each attempt for as long as exec keeps failing.
 /// Then waits for a sweep and for a clean the user started, and answers both locks (RUNNING first, sweep.rs's order),
 /// held until the restart, so neither starts in between and is cut off midway. The status says what it waits for.
 /// Holding them, it checks for agents again: a run may have started during the sweep or while it waited. If one
 /// did, it lets both go, waits for the runs to end and starts over, so the user's clean and the sweeps go on meanwhile.
-/// `give_up`: the restart is called off meanwhile (auto-update was turned off), checked while it waits: then it lets
-/// the held work go and returns None, and Loft doesn't restart.
+/// `give_up`: the restart is called off meanwhile (auto-update was turned off), checked while it waits for runs, a sweep
+/// or a clean: then it lets the held work go and returns None, and Loft doesn't restart. The build stays on disk,
+/// unrestarted, until auto-update is on again, when the loop restarts into it.
 async fn before_restart(state: &AppState, retry: bool, give_up: &(dyn Fn() -> bool + Sync)) -> Option<(tokio::sync::MutexGuard<'static, ()>, tokio::sync::MutexGuard<'static, ()>)> {
     // New work waits for the restart, so the runs drain: a busy team would hold it off for good.
     crate::agents::hold_runs(state, true);
@@ -2055,6 +2055,29 @@ mod tests {
         crate::agents::tests::until("the held run", 60, || std::fs::read_to_string(ws.join("prompts.log")).unwrap_or_default().contains("held until auto-update goes off")).await;
         crate::agents::tests::until("its end", 60, || !crate::agents::is_running(&st, &a.id)).await;
         st.rt.lock().unwrap().running.remove(&busy.id);
+    }
+
+    /// Calling the restart off while it waits for a sweep's or a clean's lock: it ends, holds nothing (no run, no
+    /// lock) and says it waits for nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_called_off_while_it_waits_for_a_sweep_or_clean_lets_everything_go() {
+        let _one = RESTARTS.lock().await;
+        for lock in [&crate::sweep::RUNNING, &crate::sweep::CLEANING] {
+            let st = crate::tasks::tests::state();
+            let off = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let other = lock.lock().await;
+            let (st2, off2) = (st.clone(), off.clone());
+            // A retry: no sweep of its own first.
+            let restart = tokio::spawn(async move { super::before_restart(&st2, true, &|| off2.load(std::sync::atomic::Ordering::SeqCst)).await.is_none() });
+            crate::agents::tests::until("the wait for the lock", 30, || st.update.lock().unwrap().before_restart.is_some()).await;
+            assert!(st.rt.lock().unwrap().update_hold, "it holds new runs while it waits");
+            off.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(tokio::time::timeout(Duration::from_secs(30), restart).await.expect("it ends").unwrap(), "called off");
+            assert!(!st.rt.lock().unwrap().update_hold);
+            assert!(st.update.lock().unwrap().before_restart.is_none());
+            drop(other);
+            assert!(crate::sweep::RUNNING.try_lock().is_ok() && crate::sweep::CLEANING.try_lock().is_ok(), "no lock left held");
+        }
     }
 
     fn held(st: &crate::state::AppState) -> Option<super::HeldBy> {
