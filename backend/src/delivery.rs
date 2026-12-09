@@ -6236,6 +6236,9 @@ pub async fn summary_route(State(state): State<AppState>) -> ApiResult<Value> {
             v["spec_id"] = json!(d.spec_id);
             v["local"] = json!(d.local);
             v["standalone"] = json!(d.standalone);
+            // The spec's Loft issue, which the grill's end card links its state line to.
+            let issue = if d.local { state.db.get_task(&d.spec_id).ok().flatten() } else { state.db.task_of_issue(&d.repo, d.spec).ok().flatten() };
+            v["issue_id"] = json!(issue.map(|t| t.id));
             match v["tickets"].as_array_mut() {
                 Some(tickets) => {
                     for (t, j) in d.tickets.iter().zip(tickets) {
@@ -6406,7 +6409,7 @@ pub async fn start_from_card(State(state): State<AppState>, Path((id, mid)): Pat
     };
     // Started already (running, stopped, done): the card's Start has nothing to do, and says what does.
     if let Some(d) = state.db.get_delivery(repo, spec)?.filter(|d| d.state != "planned") {
-        return Err(bad(already_started(&d)));
+        return Err(bad(already_started(&state, &d)));
     }
     // Refused before the git question: nothing is set up for a Delivery that can't start yet.
     if let Some(why) = state.db.get_delivery(repo, spec)?.filter(|d| d.state == "planned").and_then(|d| ui_grill_refusal(&state, &d)) {
@@ -6431,7 +6434,7 @@ pub async fn start_from_card(State(state): State<AppState>, Path((id, mid)): Pat
     // Another press started it meanwhile: refused the same way, and that press marks the card.
     if s.already {
         let d = state.db.get_delivery(repo, spec)?.ok_or_else(not_found)?;
-        return Err(bad(already_started(&d)));
+        return Err(bad(already_started(&state, &d)));
     }
     if s.ticket > 0 || s.agent.role == "lead" || !s.design.is_empty() {
         let title = state.db.get_delivery(repo, spec)?.and_then(|d| d.ticket(s.ticket).map(|t| t.title.clone())).unwrap_or_default();
@@ -6449,15 +6452,25 @@ pub async fn start_from_card(State(state): State<AppState>, Path((id, mid)): Pat
 }
 
 /// Why the end-of-planning card's Start refuses a Delivery that isn't `planned` any more: the state it is in, and
-/// what carries it on instead.
-fn already_started(d: &Delivery) -> String {
+/// only the button that carries it on (Reopen delivery or Resume), when one does.
+fn already_started(state: &AppState, d: &Delivery) -> String {
+    let merged = d.state == "merged" || tracked_pr(state, d).is_some_and(|p| p.state == "merged");
     let now = match d.state.as_str() {
-        "final_review" | "final_fixes" => "in its final review",
-        "needs_human" => "waiting for you",
+        _ if merged => "merged",
+        _ if waits_for_user(d) => "waiting for you",
         "ready" | "settled" => "done",
+        "final_review" | "final_fixes" => "running",
         s => s,
     };
-    format!("The Delivery of {} is already {now}: use Reopen or Resume.", subject(d))
+    let resume = (matches!(d.state.as_str(), "stalled" | "paused") || waits_for_user(d)) && !matches!(held_now(state, d), Some(Lost::To(_)));
+    let then = if can_reopen(state, d) {
+        ": use Reopen delivery to build the new tickets"
+    } else if resume {
+        ": use Resume to carry it on"
+    } else {
+        ""
+    };
+    format!("This Delivery is already {now}{then}.")
 }
 
 /// Every ticket of a Delivery Loft ran is closed: wakes the team's Code reviewer to review the whole spec
@@ -7366,9 +7379,13 @@ mod tests {
         // No Dev, planned by a Lead: Start used to mark the card "Delivery started" with nothing started.
         a.role = "lead".into();
         st.db.save_agent(&a).unwrap();
-        for (now, word) in [("ready", "done"), ("settled", "done"), ("running", "running"), ("paused", "paused"), ("stalled", "stalled"), ("final_review", "in its final review")] {
+        // It says the state and only the button that applies: Reopen delivery when done with tickets open, Resume
+        // when stopped.
+        let reopen = ": use Reopen delivery to build the new tickets.";
+        let resume = ": use Resume to carry it on.";
+        for (now, said) in [("ready", format!("done{reopen}")), ("settled", format!("done{reopen}")), ("running", "running.".into()), ("paused", format!("paused{resume}")), ("stalled", format!("stalled{resume}")), ("needs_human", format!("waiting for you{resume}")), ("final_review", "running.".into()), ("merged", "merged.".into())] {
             update(&st, slug, 40, |d| d.state = now.into()).unwrap();
-            assert_eq!(start_refused(&st, &a, &m, json!({})).await, format!("The Delivery of spec #40 is already {word}: use Reopen or Resume."));
+            assert_eq!(start_refused(&st, &a, &m, json!({})).await, format!("This Delivery is already {said}"), "{now}");
             assert_eq!(summary(&st, &a).meta["grill"]["end_card"]["delivery"]["started"], Value::Null, "{now}: the card isn't marked");
             assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().state, now, "nothing changed");
         }
@@ -7441,7 +7458,12 @@ mod tests {
         local.tickets = vec![DeliveryTicket { agent: dev.id.clone(), ..ticket(1, "t1", "started") }];
         local.current = Some(1);
         st.db.save_delivery(&local).unwrap();
+        // The spec of #12 is mirrored as a Loft issue: the end card links its state line there.
+        let (mut spec, _) = crate::tasks::create(&st, &serde_json::json!({ "title": "Spec 12" }), "user").unwrap();
+        spec.github = Some(crate::db::GithubLink { repo: "o/r".into(), number: 12, state: "open".into(), ..Default::default() });
+        st.db.save_task(&spec).unwrap();
         let v = summary_route(State(st)).await.unwrap().0;
+        assert_eq!((v[1]["issue_id"].as_str(), &v[2]["issue_id"]), (Some(spec.id.as_str()), &Value::Null));
         let all: Vec<(&str, i64, &str, bool)> = v.as_array().unwrap().iter().map(|d| (d["repo"].as_str().unwrap(), d["spec"].as_i64().unwrap(), d["state"].as_str().unwrap(), d["standalone"].as_bool().unwrap())).collect();
         assert_eq!(all, vec![("o/r", 20, "running", true), ("o/r", 12, "merged", false), ("o/r", 9, "running", false), ("loft:web", 1, "running", true)]);
         assert_eq!(v[2]["current"]["number"], 10);

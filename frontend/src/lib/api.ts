@@ -1156,6 +1156,10 @@ export const api = {
     req<{ state: string; local: boolean; branch: string; base: string }>("GET", `/deliveries/state?repo=${encodeURIComponent(repo)}&spec=${spec}`),
   /** Merge for a plan kept in Loft: its spec branch into the project's checked-out base, when the tree is clean. */
   mergeDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/merge", { repo, spec }),
+  /** Resume on a chat card: a stalled or paused Delivery (or one waiting for the user) carries on. */
+  resumeDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/resume", { repo, spec }),
+  /** Reopen delivery on a chat card: a done Delivery builds the tickets published since; its spec PR goes back to draft. */
+  reopenDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/reopen", { repo, spec }),
   /** Stores a pasted image for the next message; send its `file` in `send`'s images. */
   upload: async (id: string, image: Blob) => {
     const res = await fetch(`/api/agents/${id}/uploads`, { method: "POST", body: image });

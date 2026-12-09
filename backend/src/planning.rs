@@ -3915,7 +3915,7 @@ pub(crate) mod tests {
         // Start all presses each spec in turn: the started one is refused and wakes nobody again, the other starts.
         let dev = st.db.list_agents().unwrap().into_iter().find(|x| x.name == "Builder").unwrap();
         let woke = woken(&st, &dev).len();
-        assert_eq!(start_refused(&st, &a, &m, json!({ "spec": 50 })).await, "The Delivery of spec #50 is already running: use Reopen or Resume.");
+        assert_eq!(start_refused(&st, &a, &m, json!({ "spec": 50 })).await, "This Delivery is already running.");
         assert_eq!(woken(&st, &dev).len(), woke);
         let first = press_with(&st, &a, &m, json!({ "spec": 40 })).await.unwrap();
         assert_eq!(first["duplicate"], false);
@@ -4254,7 +4254,7 @@ pub(crate) mod tests {
         assert_eq!((d.state.as_str(), d.current, d.tickets[0].state.as_str()), ("running", Some(41), "started"));
 
         // Pressed again (or on another device): refused, nothing new starts, and the card still says who has it.
-        assert_eq!(start_refused(&st, &a, &m, json!({})).await, "The Delivery of spec #40 is already running: use Reopen or Resume.");
+        assert_eq!(start_refused(&st, &a, &m, json!({})).await, "This Delivery is already running.");
         assert_eq!(woken(&st, &dev).len(), 1);
         assert_eq!(posts(&fake, slug, "issues/41/labels").len(), 1);
         assert_eq!(summary(&st, &a).meta["grill"]["end_card"]["delivery"]["started"], *started);
@@ -6963,7 +6963,7 @@ pub(crate) mod tests {
             assert!(w[0].contains(want), "missing {want:?} in {}", w[0]);
         }
         // Pressed again: refused, nothing new.
-        assert_eq!(start_refused(&st, &a, &m, json!({})).await, "The Delivery of ticket #41 is already running: use Reopen or Resume.");
+        assert_eq!(start_refused(&st, &a, &m, json!({})).await, "This Delivery is already running.");
         assert_eq!(posts(&fake, slug, "pulls").len(), 1);
     }
 

@@ -68,6 +68,27 @@ export function deliveryButtons(d: Pick<IssueDelivery, "started" | "can_pause" |
   return { pause: started && !!d?.can_pause, resume: started && !!d?.can_resume, reopen: started && !!d?.can_reopen };
 }
 
+/** The one action a chat card offers for a Delivery (the grill's end card), the same as its spec's page: Start delivery
+ *  before it started, Resume when it stopped, Reopen delivery when it's done and tickets published since are open.
+ *  Null when none applies (running, done with nothing new, its spec PR merged): only its state line shows. `live` is
+ *  the Delivery's summary, undefined before it's read and null when the server has none: what the card saw
+ *  (`startedOnCard`) stands in. Pause stays on the spec's page. */
+export function cardAction(live: Pick<IssueDelivery, "started" | "can_pause" | "can_resume" | "can_reopen"> | null | undefined, startedOnCard: boolean): "start" | "resume" | "reopen" | null {
+  if (!(live ? live.started : startedOnCard)) return "start";
+  const show = deliveryButtons(live ?? null);
+  return show.reopen ? "reopen" : show.resume ? "resume" : null;
+}
+
+/** The colour of the dot before a chat card's state line: its tone's, but `warn` when it's done with tickets to build
+ *  (Reopen delivery waits on the user) and `merged` once its spec PR merged. */
+export type StateDot = "accent" | "bad" | "muted" | "warn" | "good" | "merged";
+
+export function stateDot(live: Pick<IssueDelivery, "state" | "can_reopen"> & { state_line?: { tone: string; text: string } | null }, tone: DeliveryTone): StateDot {
+  if (live.state === "merged" || (tone === "done" && /spec PR merged/.test(live.state_line?.text ?? ""))) return "merged";
+  if (tone === "done") return live.can_reopen ? "warn" : "good";
+  return ({ running: "accent", ci: "accent", final: "accent", stalled: "bad", paused: "muted", needs_you: "warn" } as const)[tone];
+}
+
 /** The title a started Delivery's card shows for each tone. */
 export const TONE_TITLE: Record<DeliveryTone, string> = {
   running: "Running",

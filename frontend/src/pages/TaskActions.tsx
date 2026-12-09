@@ -317,24 +317,30 @@ export function useDeliveryActions(t: Task, setD: (d: IssueDelivery) => void) {
   };
 }
 
-/** `secondary`: Resume and Reopen as secondary buttons, where the row's own action isn't the section's main one (the Home's Live work). */
-export function DeliveryButtons({ d, a, secondary = false }: { d: Parameters<typeof deliveryButtons>[0]; a: ReturnType<typeof useDeliveryActions>; secondary?: boolean }) {
+/** What the Delivery buttons call and whether each is pending: [`useDeliveryActions`] on an issue's page, the
+ *  card's own calls by repo and spec on the grill's end card. */
+export type DeliveryActions = Pick<ReturnType<typeof useDeliveryActions>, "pause" | "resume" | "reopen" | "pending" | "busy">;
+
+/** `secondary`: Resume and Reopen as secondary buttons, where the row's own action isn't the section's main one (the Home's Live work).
+ *  `pause={false}`: no Pause, as on the grill's end card, which leaves it to the spec's page. */
+export function DeliveryButtons({ d, a, secondary = false, pause = true, className }: { d: Parameters<typeof deliveryButtons>[0]; a: DeliveryActions; secondary?: boolean; pause?: boolean; className?: string }) {
   const show = deliveryButtons(d);
+  if (!pause) show.pause = false;
   const variant = secondary ? "secondary" : "primary";
   return (
     <>
       {show.pause && (
-        <ActionButton variant="ghost" icon={<Pause className="size-3.5" />} pending={a.pending.pause} pendingLabel="Pausing…" disabled={a.busy} onClick={a.pause}>
+        <ActionButton variant="ghost" className={className} icon={<Pause className="size-3.5" />} pending={a.pending.pause} pendingLabel="Pausing…" disabled={a.busy} onClick={a.pause}>
           Pause
         </ActionButton>
       )}
       {show.resume && (
-        <ActionButton variant={variant} icon={<Play className="size-3.5" />} pending={a.pending.resume} pendingLabel="Resuming…" disabled={a.busy} onClick={a.resume}>
+        <ActionButton variant={variant} className={className} icon={<Play className="size-3.5" />} pending={a.pending.resume} pendingLabel="Resuming…" disabled={a.busy} onClick={a.resume}>
           Resume
         </ActionButton>
       )}
       {show.reopen && (
-        <ActionButton variant={variant} icon={<RotateCcw className="size-3.5" />} pending={a.pending.reopen} pendingLabel="Reopening…" disabled={a.busy} onClick={a.reopen} title="Build the tickets published since; the spec PR goes back to draft">
+        <ActionButton variant={variant} className={className} icon={<RotateCcw className="size-3.5" />} pending={a.pending.reopen} pendingLabel="Reopening…" disabled={a.busy} onClick={a.reopen} title="Build the tickets published since; the spec PR goes back to draft">
           Reopen delivery
         </ActionButton>
       )}
