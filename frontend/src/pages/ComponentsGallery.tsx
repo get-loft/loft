@@ -2,10 +2,12 @@
 // cards only Loft places. A gallery to read: nothing to save.
 import { useCallback, useEffect, useState } from "react";
 import { Blocks, CircleHelp, ClipboardList, Flag, ListChecks, ShieldCheck, TriangleAlert, type LucideIcon } from "lucide-react";
-import { api, type RegistryComponent } from "../lib/api";
+import { api, type PullRequest, type RegistryComponent, type Task } from "../lib/api";
 import { SettingsCard } from "../components/SettingsCard";
 import { Callout } from "../components/Callout";
 import { ImageComponent, MessageComponents, draws } from "./agents/Components";
+import { PrsContext } from "./agents/TaggedPrs";
+import { IssueCard, githubIssue } from "./agents/IssueCard";
 
 /** Loft's own cards' icons; one Loft adds later gets the Components icon until it has its own. */
 const LOFTS_ICONS: Record<string, LucideIcon> = { permission: ShieldCheck, question: CircleHelp, plan: ClipboardList, grill_round: ListChecks, end_of_planning: Flag };
@@ -30,6 +32,38 @@ const CHECKOUT_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="480" height
 <rect x="312" y="222" width="120" height="32" rx="8" fill="#c8f26d"/><rect x="356" y="234" width="32" height="8" rx="4" fill="#08090a"/>
 </svg>`;
 const CHECKOUT_URL = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(CHECKOUT_SVG);
+
+/** The pull requests and issue the examples name aren't tracked on any Loft, so the gallery draws them from made-up
+ * ones: a PR ready to merge, one stacked on it with checks running, then a draft. Never stale, so nothing refreshes. */
+const PR_LOOKS: Pick<PullRequest, "title" | "draft" | "mergeable_state" | "checks" | "head_ref" | "base_ref">[] = [
+  { title: "Refund webhooks retry on a 5xx", draft: false, mergeable_state: "clean", checks: { total: 6, passed: 6, failed: 0, pending: 0 }, head_ref: "refund-retry", base_ref: "main" },
+  { title: "Gift card balance on the order page", draft: false, mergeable_state: "clean", checks: { total: 6, passed: 4, failed: 0, pending: 2 }, head_ref: "gift-card", base_ref: "refund-retry" },
+  { title: "Checkout copy for the Pay button", draft: true, mergeable_state: "clean", checks: { total: 6, passed: 6, failed: 0, pending: 0 }, head_ref: "pay-copy", base_ref: "main" },
+];
+function examplePrs(example: unknown): PullRequest[] {
+  const urls = (example as { pull_requests?: string[] } | null)?.pull_requests ?? [];
+  return urls.flatMap((url, i) => {
+    const m = /github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/.exec(url);
+    if (!m) return [];
+    return [{
+      ...PR_LOOKS[i % PR_LOOKS.length], id: `example-${i}`, agent_id: "", slug: m[1].toLowerCase(), number: Number(m[2]), url, tool_use_id: null,
+      state: "open", mergeable: true, merge_methods: ["squash"], author: "", additions: 0, deletions: 0,
+      changed_files: 0, commits: 1, comments: 0, merged_by: null, merged_at: null, closed_at: null, error: null, checked_at: "9999-01-01T00:00:00Z",
+      created_at: "2026-01-01T00:00:00Z",
+    }];
+  });
+}
+function exampleIssue(example: unknown): Task | null {
+  const gh = githubIssue(String((example as { url?: string } | null)?.url ?? ""));
+  if (!gh) return null;
+  const at = "2026-01-01T00:00:00Z";
+  return {
+    id: "example", title: "Refund webhooks retry on a 5xx", description: "", labels: [], owner: "", state: "open", kind: "work", status: "in_progress",
+    priority: "normal", project: gh.repo.split("/")[1], agent_id: null, parent_id: null, depends_on: [], due_at: null, created_by: "user", note: "",
+    summary: "", error: "", created_at: at, updated_at: at, started_at: at, completed_at: null,
+    github: { repo: gh.repo, number: gh.number, url: `https://github.com/${gh.repo}/issues/${gh.number}`, state: "open", updated_at: at },
+  };
+}
 
 export function ComponentsGallery() {
   const [list, setList] = useState<RegistryComponent[] | null>(null);
@@ -77,6 +111,19 @@ export function ComponentsGallery() {
             <div className="rounded-xl border border-line bg-ink-950 p-3.5">
               <ImageComponent data={{ url: CHECKOUT_URL, caption: String((c.example as { caption?: string } | null)?.caption ?? "") }} />
             </div>
+          ) : c.name === "pull_requests" ? (
+            // An example: nothing in it can be merged or opened.
+            <div inert className="rounded-xl border border-line bg-ink-950 p-3.5">
+              <PrsContext.Provider value={examplePrs(c.example)}>
+                <MessageComponents list={[{ name: c.name, data: c.example, text: "" }]} />
+              </PrsContext.Provider>
+            </div>
+          ) : c.name === "issue" ? (
+            exampleIssue(c.example) && (
+              <div inert className="rounded-xl border border-line bg-ink-950 p-3.5">
+                <IssueCard task={exampleIssue(c.example)!} all={[]} />
+              </div>
+            )
           ) : draws({ name: c.name, data: c.example, text: "" }) && (
             <div className="rounded-xl border border-line bg-ink-950 p-3.5">
               <MessageComponents list={[{ name: c.name, data: c.example, text: "" }]} />

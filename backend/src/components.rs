@@ -174,7 +174,7 @@ pub fn all() -> Vec<Component> {
         Component {
             name: "pull_requests",
             title: "Pull requests",
-            purpose: "Pull requests, in the order you give: each tracked one with its state, checks and Merge.",
+            purpose: "Pull requests in the order given, each with its status and Merge.",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -187,7 +187,7 @@ pub fn all() -> Vec<Component> {
                 "required": ["pull_requests"],
                 "additionalProperties": false
             }),
-            example: json!({ "pull_requests": ["https://github.com/kiln/shop/pull/41", "https://github.com/kiln/shop/pull/42"] }),
+            example: json!({ "pull_requests": ["https://github.com/kiln/shop/pull/41", "https://github.com/kiln/shop/pull/42", "https://github.com/kiln/shop/pull/43"] }),
             agents: true,
             check: check_prs,
             text: prs_text,
@@ -195,7 +195,7 @@ pub fn all() -> Vec<Component> {
         Component {
             name: "issue",
             title: "Issue card",
-            purpose: "One issue as a card: its status, title and project. The card opens the issue.",
+            purpose: "One issue with its status; a click opens it.",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -212,7 +212,7 @@ pub fn all() -> Vec<Component> {
         Component {
             name: "quote",
             title: "Quote",
-            purpose: "Someone's words, quoted: who said them and where.",
+            purpose: "Words someone said or wrote, and who.",
             schema: json!({
                 "type": "object",
                 "properties": {
