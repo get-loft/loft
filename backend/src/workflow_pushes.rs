@@ -150,10 +150,12 @@ pub async fn check(state: &AppState) {
         compared.push((p.repo.clone(), p.sha.clone()));
         let files = match crate::github::get(state, &format!("/repos/{}/compare/{}...{}", p.repo, p.base, p.sha)).await {
             Ok(v) => v["files"].as_array().cloned().unwrap_or_default(),
-            // One that won't go away (a 404) is kept as changing nothing; the others are tried on the next poll.
+            // One that won't go away (a commit or repo that's gone: 404, 422) is kept as changing nothing; the others,
+            // an expired token's 401 or 403 among them, are tried on the next poll.
             Err(e) => {
                 tracing::warn!("compare {}@{}: {e}", p.repo, p.sha);
-                if crate::github::is_lasting(&e.to_string()) {
+                let e = e.to_string();
+                if e.contains("GitHub 404:") || e.contains("GitHub 422:") {
                     save(state, &p.repo, &p.sha, &Checked { branch: p.branch, at: p.at.to_rfc3339(), base: p.base, ..Default::default() });
                 }
                 continue;
@@ -343,6 +345,56 @@ pub(crate) mod tests {
         assert_eq!(fake.seen(&format!("/repos/octo/web/compare/develop...{gone}")).len(), 1, "the 404 isn't asked again");
         assert_eq!(fake.seen(&format!("/repos/octo/web/compare/develop...{flaky}")).len(), 3);
         assert!(flagged(&st).is_empty());
+    }
+
+    /// #1069 (security L3): a compare refused for an expired or missing token (401) isn't saved as changing nothing:
+    /// once the token works the push is compared again and flagged.
+    #[tokio::test]
+    async fn a_401_compare_is_tried_again() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let s = sha('a');
+        clone_with(&st, "web", "octo/web", &[("feat/ci", &pushed(&"0".repeat(40), &s, 5))]);
+        let compare = format!("/repos/octo/web/compare/develop...{s}");
+        fake.route("GET", &compare, 401, json!({ "message": "Bad credentials" }));
+        check(&st).await;
+        assert!(!st.db.has_workflow_push("octo/web", &s).unwrap(), "not kept");
+        fake.route("GET", &compare, 200, json!({ "files": [{ "filename": ".github/workflows/ci.yml" }] }));
+        fake.route("GET", &format!("/repos/octo/web/actions/runs?head_sha={s}&per_page=30"), 200, json!({ "workflow_runs": [] }));
+        check(&st).await;
+        assert_eq!(fake.seen(&compare).len(), 2);
+        assert_eq!(flagged(&st).len(), 1);
+    }
+
+    /// #1069 (security, from #1066): a flagged push is forgotten with the dismissal that hid it, of its own item or
+    /// of a PR's item for the same change, so it doesn't come back when the dismissal is forgotten after 30 days.
+    #[tokio::test]
+    async fn a_flagged_push_goes_with_its_dismissal() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let (a, b, c) = (sha('a'), sha('b'), sha('c'));
+        let zero = "0".repeat(40);
+        clone_with(&st, "web", "octo/web", &[("x", &pushed(&zero, &a, 5)), ("y", &pushed(&zero, &b, 5)), ("z", &pushed(&zero, &c, 5))]);
+        for (s, file) in [(&a, "a.yml"), (&b, "b.yml"), (&c, "c.yml")] {
+            fake.route("GET", &format!("/repos/octo/web/compare/develop...{s}"), 200, json!({ "files": [{ "filename": format!(".github/workflows/{file}") }] }));
+            fake.route("GET", &format!("/repos/octo/web/actions/runs?head_sha={s}&per_page=30"), 200, json!({ "workflow_runs": [] }));
+        }
+        check(&st).await;
+        let key = |s: &str| flagged(&st).into_iter().find(|f| f.sha == s).unwrap().checked.key;
+        let (ka, kb) = (key(&a), key(&b));
+        st.db.dismiss_needs_you(&format!("push_workflows:octo/web:{ka}")).unwrap();
+        st.db.dismiss_needs_you(&format!("pr_workflows:some-pr:{kb}")).unwrap();
+        st.db.dismiss_needs_you("push_workflows:octo/web:other").unwrap();
+        st.db.dismissed_needs_you().unwrap();
+        assert_eq!(flagged(&st).len(), 3, "kept while the dismissals hold");
+
+        let old = (Utc::now() - Duration::days(31)).to_rfc3339();
+        st.db.conn().execute("UPDATE needs_you_dismissed SET dismissed_at = ?1", [&old]).unwrap();
+        assert!(st.db.dismissed_needs_you().unwrap().is_empty());
+        let left: Vec<String> = flagged(&st).into_iter().map(|f| f.sha).collect();
+        assert_eq!(left, [c.clone()], "the undismissed one stays");
+        let items = crate::needs_you::collect(&st).unwrap();
+        assert_eq!(items.iter().filter(|i| i.kind == "push_workflows").count(), 1);
     }
 
     /// #1069: at most COMPARES_PER_POLL compares per poll; the other pushes are checked on the next one.
