@@ -64,7 +64,8 @@ pub(crate) struct Checked {
     pub base: String,
     /// The workflow and action files it changes.
     pub files: Vec<String>,
-    /// It changes more files than GitHub lists ([`COMPARE_MAX_FILES`]), so a workflow may have changed unseen: flagged.
+    /// It changes more files than GitHub lists ([`COMPARE_MAX_FILES`]), or a tree read in its place was cut short, so
+    /// a workflow may have changed unseen: flagged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub many: bool,
     /// The Actions run of the pushed commit that ran a changed workflow (else its first run), once GitHub lists one.
@@ -156,7 +157,8 @@ fn all_pushes(root: &Path, since: DateTime<Utc>) -> Vec<Push> {
 }
 
 /// Checks the agents' new pushes, and looks for the Actions run of flagged ones that have none yet. One GitHub
-/// compare per new push, at most [`COMPARES_PER_POLL`] per poll, the ones never tried first (newest first), so pushes
+/// compare per new push (and four tree reads more when it has none, see [`ci_changes`]: five GETs at most), at most
+/// [`COMPARES_PER_POLL`] pushes per poll, the ones never tried first (newest first), so pushes
 /// that keep failing can't hold up the others; nothing is read again for a push already checked.
 pub async fn check(state: &AppState) {
     if crate::github::token(state).is_none() {
@@ -202,8 +204,8 @@ pub async fn check(state: &AppState) {
         }
         // A push to the default branch is compared with the commit it replaced: against the branch it changes nothing.
         let from = if p.branch == p.base && p.old != "0".repeat(40) { p.old.clone() } else { p.base.clone() };
-        let files = match crate::github::get(state, &format!("/repos/{}/compare/{from}...{}", p.repo, p.sha)).await.map_err(|e| e.to_string()) {
-            Ok(v) => v["files"].as_array().cloned().unwrap_or_default(),
+        let (files, cut) = match crate::github::get(state, &format!("/repos/{}/compare/{from}...{}", p.repo, p.sha)).await.map_err(|e| e.to_string()) {
+            Ok(v) => (v["files"].as_array().cloned().unwrap_or_default(), false),
             // Unrelated history force-pushed over the default branch has no compare: its workflow folders are compared.
             Err(e) if from == p.old && e.contains("GitHub 404:") => match ci_changes(state, &p.repo, &p.old, &p.sha).await {
                 Ok(files) => files,
@@ -217,7 +219,7 @@ pub async fn check(state: &AppState) {
                 continue;
             }
         };
-        let many = files.len() >= COMPARE_MAX_FILES;
+        let many = cut || files.len() >= COMPARE_MAX_FILES;
         let key = crate::prs::workflows_key(&files).or_else(|| many.then(|| format!("many-{}", p.branch))).unwrap_or_default();
         let ci = |n: &str| n.starts_with(".github/workflows/") || n.starts_with(".github/actions/");
         let files = files.iter().flat_map(|f| [&f["filename"], &f["previous_filename"]]).filter_map(Value::as_str).filter(|n| ci(n)).map(String::from).collect();
@@ -238,9 +240,10 @@ pub async fn check(state: &AppState) {
 }
 
 /// The files under `.github/workflows/` and `.github/actions/` that differ between commits `old` and `new`, as a
-/// compare lists them (filename, status, sha), read from the two commits' `.github` trees: four GETs at most.
-async fn ci_changes(state: &AppState, repo: &str, old: &str, new: &str) -> Result<Vec<Value>, String> {
-    let (a, b) = (ci_blobs(state, repo, old).await?, ci_blobs(state, repo, new).await?);
+/// compare lists them (filename, status, sha), read from the two commits' `.github` trees: four GETs at most. True
+/// with them when GitHub cut a listing short (100,000 entries or 7 MB), so a workflow may be missing from it.
+async fn ci_changes(state: &AppState, repo: &str, old: &str, new: &str) -> Result<(Vec<Value>, bool), String> {
+    let ((a, a_cut), (b, b_cut)) = (ci_blobs(state, repo, old).await?, ci_blobs(state, repo, new).await?);
     let mut out = vec![];
     for (path, sha) in &b {
         match a.get(path) {
@@ -249,20 +252,23 @@ async fn ci_changes(state: &AppState, repo: &str, old: &str, new: &str) -> Resul
         }
     }
     out.extend(a.iter().filter(|(path, _)| !b.contains_key(*path)).map(|(path, sha)| json!({ "filename": path, "status": "removed", "sha": sha })));
-    Ok(out)
+    Ok((out, a_cut || b_cut))
 }
 
-/// The files under `.github/workflows/` and `.github/actions/` at `commit`, by path, with their blob shas.
-async fn ci_blobs(state: &AppState, repo: &str, commit: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+/// The files under `.github/workflows/` and `.github/actions/` at `commit`, by path, with their blob shas, and
+/// whether either listing read for them was cut short.
+async fn ci_blobs(state: &AppState, repo: &str, commit: &str) -> Result<(std::collections::BTreeMap<String, String>, bool), String> {
     let get = |path: String| async move { crate::github::get(state, &path).await.map_err(|e| e.to_string()) };
     let root = get(format!("/repos/{repo}/git/trees/{commit}")).await?;
+    let root_cut = root["truncated"] == true;
     let Some(dot) = root["tree"].as_array().into_iter().flatten().find(|e| e["path"] == ".github" && e["type"] == "tree").and_then(|e| e["sha"].as_str()) else {
-        return Ok(Default::default());
+        return Ok((Default::default(), root_cut));
     };
     let tree = get(format!("/repos/{repo}/git/trees/{dot}?recursive=1")).await?;
+    let cut = root_cut || tree["truncated"] == true;
     let blobs = tree["tree"].as_array().into_iter().flatten().filter(|e| e["type"] == "blob");
     let ci = blobs.filter_map(|e| Some((format!(".github/{}", e["path"].as_str()?), e["sha"].as_str()?.to_string())));
-    Ok(ci.filter(|(p, _)| p.starts_with(".github/workflows/") || p.starts_with(".github/actions/")).collect())
+    Ok((ci.filter(|(p, _)| p.starts_with(".github/workflows/") || p.starts_with(".github/actions/")).collect(), cut))
 }
 
 /// A push whose compare failed: one that won't go away (a commit or repo that's gone: 404, 422) is kept as changing
@@ -705,6 +711,25 @@ pub(crate) mod tests {
         assert!(flagged(&st).is_empty());
         assert!(st.db.has_workflow_push("octo/web", &new).unwrap());
         assert_eq!(fake.seen("/repos/octo/web/git/trees/g2?recursive=1").len(), 1, "its trees were read, once");
+    }
+
+    /// #1097 (Security L1 on #1102): a `.github` listing GitHub cut short may hide a workflow, so the push is
+    /// flagged like one with more files than a compare lists, though the part read changes none.
+    #[tokio::test]
+    async fn a_force_push_whose_tree_listing_is_cut_short_is_flagged() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let (old, new) = (sha('a'), sha('b'));
+        clone_with(&st, "web", "octo/web", &[("develop", &pushed(&old, &new, 5))]);
+        unrelated_trees(&fake, &old, &new, "w1", "w1");
+        fake.route("GET", "/repos/octo/web/git/trees/g2?recursive=1", 200, json!({ "truncated": true, "tree": [
+            { "path": "workflows/ci.yml", "type": "blob", "sha": "w1" },
+            { "path": "CODEOWNERS", "type": "blob", "sha": "c2" },
+        ] }));
+        check(&st).await;
+        let f = flagged(&st);
+        assert!(f.len() == 1 && f[0].checked.many, "flagged");
+        assert_eq!(f[0].checked.key, "many-develop");
     }
 
     /// #1071 (Reviewer and Security on #1091): a remote named `.` would read every remote's reflogs: left out.
