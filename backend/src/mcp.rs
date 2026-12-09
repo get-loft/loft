@@ -592,9 +592,11 @@ mod tests {
         let a = crate::tasks::tests::agent(&st, "Worker");
         let show = |c: &str, d: Value| call_tool(&st, &a.id, "show", json!({ "component": c, "data": d }));
         assert_eq!(said(&show("table", json!({ "columns": ["A"], "rows": [["x"]] })).await), ("Placed the table in your reply.", false));
-        assert_eq!(said(&show("chart", json!({})).await), ("There is no Component named \"chart\". You can show: table.", true));
+        assert_eq!(said(&show("chart", json!({})).await), ("There is no Component named \"chart\". You can show: table, checklist.", true));
         assert_eq!(said(&show("question", json!({})).await), ("\"question\" is placed by Loft only: agents can't show it.", true));
         assert_eq!(said(&show("table", json!({ "columns": "A", "rows": [] })).await), ("Bad data for \"table\": data.columns must be an array.", true));
+        assert_eq!(said(&show("checklist", json!({ "items": [{ "text": "Tests pass", "done": true }] })).await), ("Placed the checklist in your reply.", false));
+        assert_eq!(said(&show("checklist", json!({ "items": [] })).await), ("Bad data for \"checklist\": data.items needs at least 1 item.", true));
         assert!(tools(&st).as_array().unwrap().iter().any(|t| t["name"] == "show"), "agents are offered show");
     }
 

@@ -64,6 +64,42 @@ pub fn all() -> Vec<Component> {
             check: check_table,
             text: table_text,
         },
+        Component {
+            name: "checklist",
+            purpose: "Items, each done or not, to show where a piece of work stands.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "maxLength": 200, "description": "Optional, shown above the items." },
+                    "items": {
+                        "type": "array", "minItems": 1, "maxItems": 200,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": { "type": "string", "maxLength": 500, "description": "What the item is." },
+                                "done": { "type": "boolean", "description": "Whether it's done." }
+                            },
+                            "required": ["text", "done"],
+                            "additionalProperties": false
+                        },
+                        "description": "The items, in order."
+                    }
+                },
+                "required": ["items"],
+                "additionalProperties": false
+            }),
+            example: json!({
+                "title": "Refund work",
+                "items": [
+                    { "text": "Webhook retries on a 5xx", "done": true },
+                    { "text": "Tests for partial refunds", "done": true },
+                    { "text": "Email the customer when a refund lands", "done": false }
+                ]
+            }),
+            agents: true,
+            check: check_checklist,
+            text: checklist_text,
+        },
         lofts("permission", "A tool call waiting for the user's Allow or Deny."),
         lofts("question", "The answer buttons under a question the agent asked."),
         lofts("plan", "A plan the agent proposes, for the user to approve."),
@@ -82,6 +118,29 @@ fn check_table(d: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn check_checklist(d: &Value) -> Result<(), String> {
+    match d["items"].as_array().into_iter().flatten().position(|i| i["text"].as_str().is_some_and(|t| t.trim().is_empty())) {
+        Some(i) => Err(format!("data.items[{i}].text is empty")),
+        None => Ok(()),
+    }
+}
+
+/// A Markdown task list under the title and the count: "**Refund work**: 3 of 5 done", then "- [x] …".
+fn checklist_text(d: &Value) -> String {
+    let items = d["items"].as_array().cloned().unwrap_or_default();
+    let done = items.iter().filter(|i| i["done"] == true).count();
+    let count = format!("{done} of {} done", items.len());
+    let head = match d["title"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("**{t}**: {count}"),
+        None => count,
+    };
+    let list: Vec<String> = items
+        .iter()
+        .map(|i| format!("- [{}] {}", if i["done"] == true { "x" } else { " " }, i["text"].as_str().unwrap_or("").trim().replace('\n', " ")))
+        .collect();
+    format!("{head}\n\n{}", list.join("\n"))
 }
 
 fn cell(v: &Value) -> String {
@@ -212,9 +271,29 @@ mod tests {
     }
 
     #[test]
+    fn a_checklist_is_placed_with_its_items_and_their_state_as_text() {
+        let items = json!([{ "text": "Webhook retries", "done": true }, { "text": "Email the\ncustomer", "done": false }]);
+        let p = place("checklist", &json!({ "title": " Refund work ", "items": items })).unwrap();
+        assert_eq!(p.text, "**Refund work**: 1 of 2 done\n\n- [x] Webhook retries\n- [ ] Email the customer");
+        assert_eq!(place("checklist", &json!({ "items": [{ "text": "Lint passes", "done": true }] })).unwrap().text, "1 of 1 done\n\n- [x] Lint passes");
+    }
+
+    #[test]
+    fn bad_checklists_are_refused() {
+        let err = |d: Value| place("checklist", &d).unwrap_err();
+        assert_eq!(err(json!({ "items": [] })), "Bad data for \"checklist\": data.items needs at least 1 item.");
+        assert_eq!(err(json!({ "title": "x" })), "Bad data for \"checklist\": data.items is missing.");
+        assert_eq!(err(json!({ "items": [{ "text": "a" }] })), "Bad data for \"checklist\": data.items[0].done is missing.");
+        assert_eq!(err(json!({ "items": [{ "text": "a", "done": "yes" }] })), "Bad data for \"checklist\": data.items[0].done must be a boolean.");
+        assert_eq!(err(json!({ "items": ["a"] })), "Bad data for \"checklist\": data.items[0] must be an object.");
+        assert_eq!(err(json!({ "items": [{ "text": "a", "done": true, "url": "x" }] })), "Bad data for \"checklist\": data.items[0].url isn't a field of this Component.");
+        assert_eq!(err(json!({ "items": [{ "text": "a", "done": true }, { "text": " ", "done": false }] })), "Bad data for \"checklist\": data.items[1].text is empty.");
+    }
+
+    #[test]
     fn unknown_loft_only_and_bad_data_are_refused_with_what_to_fix() {
         let err = |n: &str, d: Value| place(n, &d).unwrap_err();
-        assert_eq!(err("chart", json!({})), "There is no Component named \"chart\". You can show: table.");
+        assert_eq!(err("chart", json!({})), "There is no Component named \"chart\". You can show: table, checklist.");
         assert_eq!(err("permission", json!({})), "\"permission\" is placed by Loft only: agents can't show it.");
         assert_eq!(err("table", json!({ "rows": [] })), "Bad data for \"table\": data.columns is missing.");
         assert_eq!(err("table", json!({ "columns": [], "rows": [] })), "Bad data for \"table\": data.columns needs at least 1 item.");
@@ -237,6 +316,6 @@ mod tests {
         let d = t["description"].as_str().unwrap();
         assert!(d.contains("- `table`: Rows of values") && d.contains("\"columns\""), "{d}");
         assert!(!d.contains("permission"), "{d}");
-        assert_eq!(t["inputSchema"]["properties"]["component"]["enum"], json!(["table"]));
+        assert_eq!(t["inputSchema"]["properties"]["component"]["enum"], json!(["table", "checklist"]));
     }
 }
