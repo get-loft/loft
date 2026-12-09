@@ -45,7 +45,7 @@ function UnreadDot() {
   const unread = useUnreadCount();
   if (!unread) return null;
   return (
-    <span className="absolute -right-2 -top-2 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent px-0.5 font-mono text-[9px] font-medium leading-none text-ink-950" title={`${unread} Unread repl${unread > 1 ? "ies" : "y"}`}>
+    <span className="absolute -right-1 -top-2 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent px-0.5 font-mono text-[9px] font-medium leading-none text-ink-950" title={`${unread} Unread repl${unread > 1 ? "ies" : "y"}`}>
       {unreadBadge(unread)}
     </span>
   );
@@ -245,7 +245,7 @@ export function TopBar({ live }: { live: boolean }) {
           </Tip>
           <Tip left name="Agents" keys={goKeys("/agents")}>
             <Link to="/agents" className={tab({ isActive: agentsTab })} data-tab aria-label="Agents" aria-current={agentsTab ? "page" : undefined}>
-              {/* The dot sits on the icon so it still shows where the label hides. */}
+              {/* The dot sits on the icon so it still shows where the label hides; it reaches 4 px past the icon, inside the 6 px gap, so it never covers the label. */}
               <span className="relative">
                 <Bot className="size-3.5" />
                 <UnreadDot />

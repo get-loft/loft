@@ -381,3 +381,21 @@ test("Home is a tab, lit on the Home's Overview and Stats, and hidden below 768 
     }
   }
 });
+
+test("the Agents tab's unread dot reaches past its icon by less than the gap before the label, so it never covers the label", async () => {
+  const { div, done } = await render();
+  const ids = Array.from({ length: 12 }, (_, i) => `a${i}`);
+  for (const id of ids) await send({ type: "agent_updated", agent: { id, unread_reply: true } });
+  try {
+    const dot = div.querySelector<HTMLElement>('nav a[aria-label="Agents"] span[title="12 Unread replies"]')!;
+    assert.equal(dot.textContent, "9+");
+    // Tailwind's spacing unit is 4 px: the dot's `-right-N` is how far it reaches past the icon, the tab's `gap-N` the space before the label.
+    const units = (el: Element, re: RegExp) => Number([...el.classList].map((c) => re.exec(c)?.[1]).find(Boolean));
+    const reach = units(dot, /^-right-([\d.]+)$/);
+    const gap = units(dot.closest("a")!, /^gap-([\d.]+)$/);
+    assert.ok(reach < gap, `the dot reaches ${reach * 4} px past the icon, the label starts ${gap * 4} px after it`);
+  } finally {
+    for (const id of ids) await send({ type: "agent_deleted", agent_id: id });
+    done();
+  }
+});
