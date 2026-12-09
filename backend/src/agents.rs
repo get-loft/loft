@@ -1875,7 +1875,7 @@ fn tool_summary(name: &str, input: &Value) -> String {
             "update" => "Updating a memory".into(),
             "forget" => "Forgetting a memory".into(),
             "set_avatar" => "Redrawing avatar".into(),
-            "show" => format!("Showing a {}", s("component")),
+            "show" => format!("Showing {}", s("component")),
             "get_avatar" => "Looking in the mirror".into(),
             "set_status" => s("text"),
             "request_permission" => format!("Requesting {}", s("permission")),
@@ -3120,7 +3120,7 @@ pub(crate) mod tests {
     #[test]
     fn loft_tools_are_summed_up_by_their_whole_name() {
         assert_eq!(tool_summary("mcp__loft__remember", &json!({})), "Saving a memory");
-        assert_eq!(tool_summary("mcp__loft__show", &json!({ "component": "table" })), "Showing a table");
+        assert_eq!(tool_summary("mcp__loft__show", &json!({ "component": "table" })), "Showing table");
         assert_eq!(tool_summary("mcp__loft__heartbeat_ok", &json!({ "note": "CI green" })), "Nothing to do: CI green");
         assert_eq!(tool_summary("mcp__loft__schedule_wake", &json!({ "reason": "re-check CI" })), "Setting a wake: re-check CI");
         assert_eq!(tool_summary("mcp__loft__some_new_tool", &json!({})), "some new tool");
@@ -3763,6 +3763,18 @@ case "$prompt" in *showtable*)
   echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"w5","name":"mcp__loft__show","input":'"$t"'}]}}'
   echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"w5","content":"Placed the table in your reply."}]}}';;
 esac
+case "$prompt" in *showimage*)
+  mkdir -p shots && printf '\211PNG\r\n\032\n rest' > shots/a.png && printf '\211PNG\r\n\032\n' > shots/gone.png
+  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"After:"},{"type":"tool_use","id":"i1","name":"mcp__loft__show","input":{"component":"image","data":{"path":"shots/a.png","caption":"Checkout"}}}]}}'
+  echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"i1","content":"Placed the image in your reply."}]}}'
+  echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"i2","name":"mcp__loft__show","input":{"component":"image","data":{"path":"shots/gone.png","caption":"Gone"}}}]}}'
+  rm shots/gone.png
+  echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"i2","content":"Placed the image in your reply."}]}}'
+  echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a1","name":"Agent","input":{"description":"Count errors","subagent_type":"Explore","prompt":"x"}}]}}'
+  echo '{"type":"assistant","parent_tool_use_id":"a1","message":{"content":[{"type":"tool_use","id":"i3","name":"mcp__loft__show","input":{"component":"table","data":{"columns":["Page"],"rows":[["cart"]]}}}]}}'
+  echo '{"type":"user","parent_tool_use_id":"a1","message":{"content":[{"type":"tool_result","tool_use_id":"i3","content":"Placed the table in your reply."}]}}'
+  echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a1","content":"done"}]}}';;
+esac
 case "$prompt" in *delegate*|*orphan*)
   echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a1","name":"Agent","input":{"description":"Find the parser","subagent_type":"Explore","prompt":"x"}}]}}'
   echo '{"type":"assistant","parent_tool_use_id":"a1","message":{"content":[{"type":"tool_use","id":"n1","name":"Agent","input":{"description":"Nested","subagent_type":"general-purpose","prompt":"y"}}]}}';;
@@ -4186,6 +4198,25 @@ esac
         // After another tool, a show has no reply to join: it is a message of its own.
         assert_eq!(texts[1].content, table);
         assert_eq!(names(&texts[1]), ["table"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shown_image_is_copied_into_uploads_and_a_subagents_show_is_a_message_of_its_own() {
+        let (st, a) = fake_claude_state();
+        run(&st, &a.id, "showimage", 1).await;
+        let texts: Vec<_> = st.db.list_messages(&a.id, 50, None).unwrap().into_iter().filter(|m| m.kind == "text" && m.role == "assistant").collect();
+        // The image joins the reply with its upload's url; the one whose file went before the result adds nothing.
+        assert_eq!(texts[0].content, "After:\n\nCheckout: shots/a.png");
+        let comps = texts[0].meta["components"].as_array().unwrap();
+        assert_eq!(comps.len(), 1, "{comps:?}");
+        let url = comps[0]["data"]["url"].as_str().unwrap();
+        let file = url.strip_prefix(&format!("/api/agents/{}/uploads/", a.id)).unwrap();
+        assert!(crate::uploads::dir(&st, &a.id).join(file).is_file(), "{url}");
+        // A subagent's show is its own message, marked as the subagent's.
+        assert_eq!(texts[1].meta["subagent"], "a1", "{texts:?}");
+        assert_eq!(texts[1].meta["components"][0]["name"], "table");
+        assert_eq!(texts[1].content, "| Page |\n| --- |\n| cart |");
     }
 
     #[cfg(unix)]
