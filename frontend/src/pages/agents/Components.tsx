@@ -5,6 +5,7 @@ import { ImageViewer } from "../../components/ImageViewer";
 import { Meter } from "../../components/Meter";
 import { highlight, type Kind } from "../../lib/syntax";
 import { useCopied } from "../../lib/useCopied";
+import { HtmlComponent, htmlData } from "./HtmlComponent";
 import { useTasks } from "../../hooks/lists";
 import { mergeOrder, namedPrs, parseRefs, refLabel } from "../../lib/prRefs";
 import { PullRequestCard } from "./PullRequestCard";
@@ -66,6 +67,7 @@ const DRAWN: Record<string, (data: any) => boolean> = {
   checklist: (d) => checklistData(d) !== null,
   code: (d) => codeData(d) !== null,
   image: (d) => imageData(d) !== null,
+  html: (d) => htmlData(d) !== null,
   pull_requests: (d) => Array.isArray(d?.pull_requests) && d.pull_requests.length > 0 && d.pull_requests.every((u: unknown) => typeof u === "string" && PR_LINK.test(u.trim())),
   issue: (d) => typeof d?.url === "string" && (!!githubIssue(d.url) || /^\/issues\/[\w-]+$/.test(d.url.trim())),
   quote: (d) => text(d?.text) && text(d?.by) && (d.where === undefined || typeof d.where === "string") && (d.link === undefined || typeof d.link === "string"),
@@ -102,7 +104,7 @@ export function placedRefs(list: Placed[]): { prs: string[]; issues: string[] } 
 
 /** The Components of a reply, in the order the agent placed them, 8px apart. `project`: the agent's, for how a pull
  *  request is named. */
-export function MessageComponents({ list: placed, project = "", className }: { list: Placed[]; project?: string; className?: string }) {
+export function MessageComponents({ list: placed, project = "", from, className }: { list: Placed[]; project?: string; from?: string; className?: string }) {
   const list = placed.filter(draws);
   if (!list.length) return null;
   const one = (c: Placed, i: number) => {
@@ -113,6 +115,7 @@ export function MessageComponents({ list: placed, project = "", className }: { l
       return <CodeBlock key={i} code={d.code} language={d.language} file={d.file} />;
     }
     if (c.name === "image") return <ImageComponent key={i} data={imageData(c.data)!} />;
+    if (c.name === "html") return <HtmlComponent key={i} data={htmlData(c.data)!} from={from} />;
     if (c.name === "pull_requests") return <PullRequestsComponent key={i} urls={c.data.pull_requests} project={project.trim()} />;
     if (c.name === "issue") return <IssueComponent key={i} url={c.data.url.trim()} />;
     if (c.name === "quote") return <QuoteComponent key={i} data={c.data} />;

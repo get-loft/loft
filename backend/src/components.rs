@@ -132,7 +132,7 @@ pub fn all() -> Vec<Component> {
         Component {
             name: "image",
             title: "Image",
-            purpose: "A picture (a screenshot, a chart you made) with its caption: drawn full width under your text, opened full size on a click.",
+            purpose: "A picture with a caption: a screenshot, a chart, a photo.",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -147,6 +147,29 @@ pub fn all() -> Vec<Component> {
             agents: true,
             check: check_image,
             text: image_text,
+        },
+        Component {
+            name: "html",
+            title: "HTML",
+            purpose: "The agent's own HTML, styles and scripts, in a sealed frame that can't reach Loft.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "html": { "type": "string", "maxLength": 200000, "description": "The page to draw. Loft's design tokens are there as CSS variables (--color-fg, --color-accent, --font-sans…); the frame can load from the web but can't reach Loft." },
+                    "title": { "type": "string", "maxLength": 200, "description": "The line above the frame." },
+                    "text": { "type": "string", "maxLength": 4000, "description": "A short text version, shown where the frame can't be drawn." }
+                },
+                "required": ["html", "text"],
+                "additionalProperties": false
+            }),
+            example: json!({
+                "title": "Deploys this week",
+                "html": HTML_EXAMPLE,
+                "text": "Deploys this week on kiln/shop: 23, with 1 rollback. Thursday had the most (6)."
+            }),
+            agents: true,
+            check: check_html,
+            text: html_text,
         },
         Component {
             name: "pull_requests",
@@ -224,6 +247,44 @@ fn check_table(d: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The `html` example: a bar chart drawn with plain HTML and Loft's tokens.
+const HTML_EXAMPLE: &str = concat!(
+    "<div style=\"padding:20px\">",
+    "<div style=\"font-size:16px;font-weight:500\">Deploys this week</div>",
+    "<div style=\"color:var(--color-fg-2);font-size:12.5px;margin-top:4px\">kiln/shop · 23 deploys, 1 rollback</div>",
+    "<div style=\"display:flex;gap:8px;align-items:flex-end;height:120px;margin-top:24px;border-bottom:1px solid var(--color-line-strong)\">",
+    "<div style=\"flex:1;height:50%;background:var(--color-seq-2);border-radius:4px 4px 0 0\"></div>",
+    "<div style=\"flex:1;height:83%;background:var(--color-seq-2);border-radius:4px 4px 0 0\"></div>",
+    "<div style=\"flex:1;height:33%;background:var(--color-seq-2);border-radius:4px 4px 0 0\"></div>",
+    "<div style=\"flex:1;height:100%;background:var(--color-accent);border-radius:4px 4px 0 0\"></div>",
+    "<div style=\"flex:1;height:67%;background:var(--color-seq-2);border-radius:4px 4px 0 0\"></div>",
+    "<div style=\"flex:1;height:17%;background:var(--color-seq-2);border-radius:4px 4px 0 0\"></div>",
+    "<div style=\"flex:1;height:33%;background:var(--color-seq-2);border-radius:4px 4px 0 0\"></div>",
+    "</div>",
+    "<div style=\"display:flex;gap:8px;margin-top:8px;font:11px var(--font-mono);color:var(--color-fg-3);text-align:center\">",
+    "<span style=\"flex:1\">Mon</span><span style=\"flex:1\">Tue</span><span style=\"flex:1\">Wed</span><span style=\"flex:1\">Thu</span>",
+    "<span style=\"flex:1\">Fri</span><span style=\"flex:1\">Sat</span><span style=\"flex:1\">Sun</span>",
+    "</div></div>"
+);
+
+fn check_html(d: &Value) -> Result<(), String> {
+    for k in ["html", "text"] {
+        if d[k].as_str().is_some_and(|t| t.trim().is_empty()) {
+            return Err(format!("data.{k} is empty"));
+        }
+    }
+    Ok(())
+}
+
+/// The text the agent gave, under its title.
+fn html_text(d: &Value) -> String {
+    let text = d["text"].as_str().unwrap_or("").trim();
+    match d["title"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("**{t}**\n\n{text}"),
+        None => text.to_string(),
+    }
 }
 
 fn check_checklist(d: &Value) -> Result<(), String> {
@@ -528,6 +589,25 @@ mod tests {
     }
 
     #[test]
+    fn html_is_placed_with_the_text_the_agent_gave() {
+        let p = place("html", &json!({ "title": " Deploys ", "html": "<b>hi</b>", "text": " 23 deploys. " })).unwrap();
+        assert_eq!(p.text, "**Deploys**\n\n23 deploys.");
+        assert_eq!(p.data["html"], "<b>hi</b>", "the HTML is kept as the agent sent it");
+        assert_eq!(place("html", &json!({ "html": "<b>hi</b>", "text": "Hi." })).unwrap().text, "Hi.");
+    }
+
+    #[test]
+    fn bad_html_is_refused() {
+        let err = |d: Value| place("html", &d).unwrap_err();
+        assert_eq!(err(json!({ "html": "<b>hi</b>" })), "Bad data for \"html\": data.text is missing.");
+        assert_eq!(err(json!({ "text": "Hi." })), "Bad data for \"html\": data.html is missing.");
+        assert_eq!(err(json!({ "html": " ", "text": "Hi." })), "Bad data for \"html\": data.html is empty.");
+        assert_eq!(err(json!({ "html": "<b>hi</b>", "text": "" })), "Bad data for \"html\": data.text is empty.");
+        assert_eq!(err(json!({ "html": "x".repeat(200_001), "text": "Hi." })), "Bad data for \"html\": data.html is longer than 200000 characters.");
+        assert_eq!(err(json!({ "html": "<b>hi</b>", "text": "Hi.", "css": "b{}" })), "Bad data for \"html\": data.css isn't a field of this Component.");
+    }
+
+    #[test]
     fn bad_checklists_are_refused() {
         let err = |d: Value| place("checklist", &d).unwrap_err();
         assert_eq!(err(json!({ "items": [] })), "Bad data for \"checklist\": data.items needs at least 1 item.");
@@ -556,7 +636,7 @@ mod tests {
     #[test]
     fn unknown_loft_only_and_bad_data_are_refused_with_what_to_fix() {
         let err = |n: &str, d: Value| place(n, &d).unwrap_err();
-        assert_eq!(err("chart", json!({})), "There is no Component named \"chart\". You can show: table, checklist, code, image, pull_requests, issue, quote.");
+        assert_eq!(err("chart", json!({})), "There is no Component named \"chart\". You can show: table, checklist, code, image, html, pull_requests, issue, quote.");
         assert_eq!(err("permission", json!({})), "\"permission\" is placed by Loft only: agents can't show it.");
         assert_eq!(err("table", json!({ "rows": [] })), "Bad data for \"table\": data.columns is missing.");
         assert_eq!(err("table", json!({ "columns": [], "rows": [] })), "Bad data for \"table\": data.columns needs at least 1 item.");
@@ -641,7 +721,7 @@ mod tests {
         let d = t["description"].as_str().unwrap();
         assert!(d.contains("- `table`: Rows and columns of facts") && d.contains("\"columns\""), "{d}");
         assert!(!d.contains("permission"), "{d}");
-        assert_eq!(t["inputSchema"]["properties"]["component"]["enum"], json!(["table", "checklist", "code", "image", "pull_requests", "issue", "quote"]));
+        assert_eq!(t["inputSchema"]["properties"]["component"]["enum"], json!(["table", "checklist", "code", "image", "html", "pull_requests", "issue", "quote"]));
     }
 
     #[tokio::test]
