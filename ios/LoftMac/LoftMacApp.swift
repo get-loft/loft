@@ -495,6 +495,27 @@ func renderWindow(store: LoftStore, nav: MacNav, focus: FocusController, to fold
     }
     if store.agents.isEmpty {
         png("connect")
+    } else if ProcessInfo.processInfo.arguments.contains("-render-restart") {
+        // Restart now (#1064): a changed Projects folder, then the restart, and Settings once Loft is back.
+        _ = try? await store.saveSettings(["projects_dir": "/Users/me/code"])
+        nav.section = .settings
+        try? await Task.sleep(for: .seconds(2))
+        // Down to the restart banner, under the Mac's own sections.
+        func scroll(_ v: NSView) {
+            if let s = v as? NSScrollView, let doc = s.documentView, doc.frame.height > s.frame.height {
+                s.contentView.scroll(to: NSPoint(x: 0, y: doc.isFlipped ? 1150 : doc.frame.height - s.frame.height - 1150))
+                s.reflectScrolledClipView(s.contentView)
+            }
+            v.subviews.forEach(scroll)
+        }
+        if let v = NSApp.windows.first(where: { $0.isVisible && $0.frame.width > 600 })?.contentView { scroll(v) }
+        try? await Task.sleep(for: .seconds(1))
+        png("restart-pending")
+        NotificationCenter.default.post(name: .renderRestart, object: nil)
+        try? await Task.sleep(for: .seconds(1))
+        png("restart-restarting")
+        try? await Task.sleep(for: .seconds(5))
+        png("restart-done")
     } else {
         // `-render-agent <name>` draws that agent's chat instead.
         let args = ProcessInfo.processInfo.arguments
