@@ -30,6 +30,8 @@ export type NeedsYouItem = {
   project: string | null;
   /** PR items only: the pull request it is about. */
   pr?: { number: number; title: string } | null;
+  /** A Lead's LoftFlow proposal only: the flow now and the proposed one. */
+  loftflow?: import("./loftflow.ts").FlowProposal | null;
   /** Permission items for a shell command: the exact command, and apart from it the agent's description (Bash only). */
   command?: string | null;
   description?: string | null;
@@ -115,23 +117,9 @@ export function urgencyOf(u: number): { label: string; tone: "bad" | "warn" | "a
   return { label: "To review", tone: "muted" };
 }
 
-/** The counter's numbers: the items the user hasn't seen, and how many of those are urgent. */
-export type Counts = { count: number; urgent: number };
-
-/** The counter from the list: only what hasn't been seen. */
-export function countsOf(l: Pick<NeedsYouList, "new" | "new_urgent">): Counts {
-  return { count: l.new ?? 0, urgent: l.new_urgent ?? 0 };
-}
-
-/** The counter after a live event: a `needs_you` event carries the new unseen counts; any other leaves it. */
-export function countAfter(c: Counts, e: { type: string; new?: number; new_urgent?: number }): Counts {
-  if (e.type !== "needs_you" || typeof e.new !== "number") return c;
-  return { count: e.new, urgent: e.new_urgent ?? 0 };
-}
-
-/** Amber only when something unseen is urgent. */
-export function badgeTone(c: Counts): "warn" | "accent" {
-  return c.urgent > 0 ? "warn" : "accent";
+/** The top bar's count: what the user hasn't seen, plus every pending permission, seen or not, as an agent waits on it. */
+export function buttonCount(items: Pick<NeedsYouItem, "type" | "seen">[]): number {
+  return items.filter((i) => !i.seen || i.type === "permission").length;
 }
 
 /** The counter's number: nothing at zero, "99+" past 99. */
@@ -140,10 +128,9 @@ export function badgeText(count: number): string {
   return count > 99 ? "99+" : String(count);
 }
 
-export function badgeTitle(c: Counts): string {
-  if (c.count <= 0) return "Nothing new needs you";
-  const things = `${c.count} new ${c.count === 1 ? "thing needs" : "things need"} you`;
-  return c.urgent > 0 ? `${things}, ${c.urgent} urgent` : things;
+export function badgeTitle(count: number): string {
+  if (count <= 0) return "Nothing needs you";
+  return `${count} ${count === 1 ? "thing needs" : "things need"} you`;
 }
 
 /** The items to mark seen: the ones shown that no client has seen yet. */
@@ -168,6 +155,11 @@ export function freshAfter(fresh: Set<string>, items: Pick<NeedsYouItem, "id" | 
 export function headline(total: number, fresh: number): string {
   if (total <= 0) return "";
   return fresh > 0 ? `${fresh} new · ${total} in all` : `${total} waiting, none new`;
+}
+
+/** The empty list's line about what runs instead: "6 agents working · 4 Deliveries running". */
+export function runningLine(working: number, deliveries: number): string {
+  return `${working} ${working === 1 ? "agent" : "agents"} working · ${deliveries} ${deliveries === 1 ? "Delivery" : "Deliveries"} running`;
 }
 
 /** What Mark all done does: the items that offer Done go (`ids`, what the call sends), the others stay. */
@@ -197,6 +189,7 @@ export function kindTag(type: string): KindTag {
     case "mac_access":
       return { label: "Permission", tone: "warn" };
     case "pr_workflows":
+    case "push_workflows":
     case "actions_quota":
       return { label: "CI warning", tone: "warn" };
     case "pr_review":
@@ -221,6 +214,12 @@ export function shortTitle(title: string, project: string | null): { text: strin
 /** Whether a `needs_you` event's ids differ from the items shown, so the page reloads. */
 export function idsChanged(shown: string[], ids: string[]): boolean {
   return shown.length !== ids.length || shown.some((id, n) => id !== ids[n]);
+}
+
+/** Whether the page reloads on a `needs_you` event: its ids differ, or a LoftFlow proposal shows, which changes in place
+ *  (its Now, out of date) with the same id. */
+export function reloadsOn(shown: string[], ids: string[]): boolean {
+  return shown.some((id) => id.startsWith("loftflow:")) || idsChanged(shown, ids);
 }
 
 /** Where closing Needs you leads: back to the page it was opened from, or home when this tab started on it (opened

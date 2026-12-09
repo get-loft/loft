@@ -292,19 +292,35 @@ pub fn ticket_reviewers(state: &AppState, project: &str) -> Vec<&'static str> {
     saved.and_then(|s| reviewers_in(&s.value).ok()).unwrap_or_else(|| DEFAULT_REVIEWERS.to_vec())
 }
 
-/// The reviewers setting as the page shows it: one row per role, with the agent a Delivery of the project wakes in
-/// it (none when the team has none, so the page offers to create one) and whether it reviews each ticket. When that
-/// depends on the group delivering (the project is in more than one group), `groups` has each group's agent instead.
-fn reviewer_rows(state: &AppState, project: &str) -> Vec<Value> {
+/// Agents in one role as the pages show them: the first one's id and face, every one's name and every one's id. None
+/// for none.
+fn shown(all: &[crate::db::Agent]) -> Option<Value> {
+    let names = all.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+    all.first().map(|a| json!({ "id": a.id, "ids": all.iter().map(|a| &a.id).collect::<Vec<_>>(), "name": names, "avatar": a.avatar }))
+}
+
+/// The agents in `role` a Delivery of `project` wakes ([`crate::delivery::project_roles`]), as the pages show them
+/// ([`shown`]): Err with each group's when that depends on the group delivering (the project is in more than one).
+pub(crate) fn role_agents(agents: &[crate::db::Agent], project: &str, role: &str) -> Result<Option<Value>, Vec<Value>> {
+    match crate::delivery::project_roles(agents, project, role) {
+        Ok(all) => Ok(shown(&all)),
+        Err(each) => Err(each.iter().map(|(g, all)| json!({ "group": g, "agent": shown(all) })).collect()),
+    }
+}
+
+/// The reviewers setting as the page shows it: one row per role, with the agents a Delivery of the project wakes in
+/// it, the first one's face and every one's name (none when the team has none, so the page offers to create one),
+/// and whether it reviews each ticket. When they depend on the group delivering (the project is in more than one
+/// group), `groups` has each group's agents instead.
+pub(crate) fn reviewer_rows(state: &AppState, project: &str) -> Vec<Value> {
     let on = ticket_reviewers(state, project);
     let agents = state.db.list_agents().unwrap_or_default();
-    let shown = |a: &crate::db::Agent| json!({ "id": a.id, "name": a.name, "avatar": a.avatar });
     REVIEWER_ROLES
         .iter()
         .map(|(role, note)| {
-            let (agent, groups) = match crate::delivery::project_role(&agents, project, role) {
-                Ok(a) => (a.as_ref().map(shown), None),
-                Err(each) => (None, Some(each.iter().map(|(g, a)| json!({ "group": g, "agent": a.as_ref().map(shown) })).collect::<Vec<_>>())),
+            let (agent, groups) = match role_agents(&agents, project, role) {
+                Ok(a) => (a, None),
+                Err(each) => (None, Some(each)),
             };
             json!({ "role": role, "label": crate::planning::role_label(role), "note": note, "agent": agent, "groups": groups, "on": on.contains(role) })
         })
@@ -565,6 +581,23 @@ async fn branches_of(state: &AppState, project: &str) -> Result<Value, String> {
     Ok(json!({ "repo": slug, "default_branch": repo["default_branch"], "branches": names }))
 }
 
+/// `project`'s labels on GitHub, by name: what a role in a LoftFlow step can be limited to.
+async fn labels_of(state: &AppState, project: &str) -> Result<Value, String> {
+    let slug = crate::repos::github_repo(state, project).await?;
+    let mut names: Vec<String> = vec![];
+    // 100 a page, up to 1,000.
+    for page in 1..=10 {
+        let got = crate::github::get(state, &format!("/repos/{slug}/labels?per_page=100&page={page}")).await.map_err(|e| format!("Couldn't read the labels of {slug}: {e}"))?;
+        let got = got.as_array().cloned().unwrap_or_default();
+        names.extend(got.iter().filter_map(|l| l["name"].as_str()).map(str::to_string));
+        if got.len() < 100 {
+            break;
+        }
+    }
+    names.sort_by_key(|n| n.to_lowercase());
+    Ok(json!({ "repo": slug, "labels": names }))
+}
+
 /// `project` as the page and the API name it, once it's a folder in the projects folder.
 pub(crate) fn known_project(state: &AppState, project: &str) -> Result<String, ApiError> {
     let name = crate::repos::project_name(project).map_err(bad)?;
@@ -606,6 +639,12 @@ pub struct Change {
 pub async fn branches(State(state): State<AppState>, Query(q): Query<ProjectQuery>) -> ApiResult<Value> {
     let project = known_project(&state, &q.project)?;
     Ok(Json(branches_of(&state, &project).await.map_err(bad)?))
+}
+
+/// `GET /api/project-settings/labels?project=<name>`: the project's labels on GitHub, for its LoftFlow.
+pub async fn labels(State(state): State<AppState>, Query(q): Query<ProjectQuery>) -> ApiResult<Value> {
+    let project = known_project(&state, &q.project)?;
+    Ok(Json(labels_of(&state, &project).await.map_err(bad)?))
 }
 
 /// `GET /api/project-settings/merge-methods?project=<name>`: the merge methods the project's repo allows on GitHub,
@@ -704,7 +743,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "set_project_setting",
-            "description": "As a project's Lead: change one of its Project settings, only once the user said yes to that change. Loft records you as who changed it, and when, on the project's settings page. Settings: `ci_mode` is `per_ticket` (each ticket closes only once its CI is green, the default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready); it never changes which workflows GitHub runs. `base_branch` is one of the repo's branches, the one the next spec PRs and standalone tickets start from and merge into, or empty for the repo's default branch on GitHub (the default); Deliveries already under way keep theirs. `ticket_reviewers` lists the roles that review each ticket of a Delivery, from `qa`, `security`, `designer` and `code_reviewer` (default `qa`, `security` and `designer`; the Designer reviews only UI tickets, the ones labelled `ui`; the Code reviewer always does the final review of the spec PR, and on, it also reviews each ticket); a role with no agent on the team is skipped. `max_rounds` is how many rounds of changes a ticket, or the final review, gets before the Delivery waits for the user, from 1 to 5 (default 3), counted from the next round on. `ci_grace_minutes` is how many minutes a commit with no check at all waits for one when the repo has workflows before Loft takes it as \"no CI ran\", from 1 to 120 (default 10). `team_model`, `team_effort` and `team_subagent_model` are what new agents of the project start on: a model (`sonnet`, `opus`, `fable`, `haiku`), an effort (`low`, `medium`, `high`, `xhigh`, `max`) and the model their subagents run on, or empty for each agent's own (the default); the agents the team has keep theirs until the user applies them to the team on the settings page. `sccache` is `off` (the default) or `on`: whether the project's agents build Rust through the shared sccache, one cache all agents share. `auto_publish` is `off` (the default) or `on`: whether each new Loft issue of the project becomes a GitHub issue as it's made. `comment_approval` is which comments on the project's GitHub issues go straight to GitHub: `ask` (every one waits for the user's approval, the default), `own` (the user's go straight, agents' wait) or `all`. You can only narrow these three (`sccache` and `auto_publish` to `off`, `comment_approval` toward `ask`): only the user widens them, on the project's settings page. `merge_method` is how Merge on the project's pull request cards merges: `squash` (the default), `merge` or `rebase`, only one the repo allows on GitHub. `design_md` is `on` (the default) or `off`: whether the Designer keeps the project's DESIGN.md and `attach_design` takes it; off, a DESIGN.md already in the repo is still read by UI tickets. Only the user turns it on. As the project's Designer, this is the one setting you change: turn `design_md` `off` when the user says no to the file.",
+            "description": "As a project's Lead: change one of its Project settings, only once the user said yes to that change. Loft records you as who changed it, and when, on the project's settings page. Settings: `ci_mode` is `per_ticket` (each ticket closes only once its CI is green, the default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready); it never changes which workflows GitHub runs. `base_branch` is one of the repo's branches, the one the next spec PRs and standalone tickets start from and merge into, or empty for the repo's default branch on GitHub (the default); Deliveries already under way keep theirs. `ticket_reviewers`, the roles that review each ticket, only the user changes. `max_rounds` is how many rounds of changes a ticket, or the final review, gets before the Delivery waits for the user, from 1 to 5 (default 3), counted from the next round on. `ci_grace_minutes` is how many minutes a commit with no check at all waits for one when the repo has workflows before Loft takes it as \"no CI ran\", from 1 to 120 (default 10). `team_model`, `team_effort` and `team_subagent_model` are what new agents of the project start on: a model (`sonnet`, `opus`, `fable`, `haiku`), an effort (`low`, `medium`, `high`, `xhigh`, `max`) and the model their subagents run on, or empty for each agent's own (the default); the agents the team has keep theirs until the user applies them to the team on the settings page. `sccache` is `off` (the default) or `on`: whether the project's agents build Rust through the shared sccache, one cache all agents share. `auto_publish` is `off` (the default) or `on`: whether each new Loft issue of the project becomes a GitHub issue as it's made. `comment_approval` is which comments on the project's GitHub issues go straight to GitHub: `ask` (every one waits for the user's approval, the default), `own` (the user's go straight, agents' wait) or `all`. You can only narrow these three (`sccache` and `auto_publish` to `off`, `comment_approval` toward `ask`): only the user widens them, on the project's settings page. `merge_method` is how Merge on the project's pull request cards merges: `squash` (the default), `merge` or `rebase`, only one the repo allows on GitHub. `design_md` is `on` (the default) or `off`: whether the Designer keeps the project's DESIGN.md and `attach_design` takes it; off, a DESIGN.md already in the repo is still read by UI tickets. Only the user turns it on. As the project's Designer, this is the one setting you change: turn `design_md` `off` when the user says no to the file.",
             "inputSchema": { "type": "object", "properties": {
                 "project": { "type": "string", "description": "The project; your main project when omitted." },
                 "key": { "type": "string", "description": "The setting, like `ci_mode`." },
@@ -715,7 +754,7 @@ pub fn mcp_tools() -> Vec<Value> {
 }
 
 /// The project a tool call names, or the caller's main project; one of the caller's projects either way.
-fn project_arg(me: &Agent, args: &Value) -> Result<String, String> {
+pub(crate) fn project_arg(me: &Agent, args: &Value) -> Result<String, String> {
     let project = args["project"].as_str().map(str::trim).filter(|p| !p.is_empty()).unwrap_or(me.project.trim()).to_string();
     if project.is_empty() {
         return Err("project is required: you have no main project.".into());
@@ -813,6 +852,10 @@ pub async fn lead_change(state: &AppState, me: &Agent, args: &Value) -> Result<S
     }
     let project = project_arg(me, args)?;
     let key = args["key"].as_str().map(str::trim).filter(|k| !k.is_empty()).ok_or("key is required, like `ci_mode`")?;
+    // They shape the project's LoftFlow, which decides the checks a change gets before it merges (ADR 0009).
+    if key == TICKET_REVIEWERS {
+        return Err(format!("Only the user changes who reviews {project}'s tickets, in its LoftFlow on {project}'s Project settings page: ask them."));
+    }
     if let Some((_, order)) = USER_WIDENS.iter().find(|(k, _)| *k == key) {
         let rank = |v: &str| order.iter().position(|o| *o == v.trim());
         let now = value_of(state, &project, key);
@@ -846,5 +889,18 @@ mod tests {
         std::fs::remove_dir_all(root.join("here")).unwrap();
         assert!(!sccache_shared(&st, "me").unwrap(), "only a removed project had it on");
         assert_eq!(st.db.projects_with_setting(SCCACHE, &json!("on")).unwrap().len(), 3, "a missing folder keeps its row: it may be unmounted");
+    }
+
+    #[tokio::test]
+    async fn the_labels_a_loftflow_role_can_take_are_the_repos_on_github() {
+        let st = crate::planning::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        crate::planning::tests::planner_on(&st, "lbl", Some("git@github.com:octo/lbl.git"));
+        fake.route("GET", "/repos/octo/lbl/labels", 200, json!([{ "name": "ui" }, { "name": "Bug" }, { "name": "backend" }]));
+        let Json(v) = labels(State(st.clone()), Query(ProjectQuery { project: "lbl".into() })).await.ok().unwrap();
+        assert_eq!(v, json!({ "repo": "octo/lbl", "labels": ["backend", "Bug", "ui"] }));
+        fake.route("GET", "/repos/octo/lbl/labels", 404, json!({ "message": "Not Found" }));
+        let err = labels(State(st.clone()), Query(ProjectQuery { project: "lbl".into() })).await.unwrap_err();
+        assert!(err.1.starts_with("Couldn't read the labels of octo/lbl"), "{}", err.1);
     }
 }

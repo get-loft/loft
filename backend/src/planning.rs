@@ -37,6 +37,25 @@ const LABELS: &[(&str, &str, &str)] = &[
 /// The label of a UI ticket, created on a repo the first time one goes there.
 const UI_LABEL: (&str, &str, &str) = ("ui", "c5def5", "A ticket that changes the UI");
 
+/// The labels of a high and a low priority (`tasks::priority_label`), created on a repo the first time one goes there.
+const PRIORITY_LABELS: [(&str, &str, &str); 2] = [("priority:high", "d93f0b", "Built before the rest"), ("priority:low", "c2e0c6", "Built after the rest")];
+
+/// A `priority` argument: high, normal or low; normal when left out.
+fn priority_arg(v: &Value, what: &str) -> Result<&'static str, String> {
+    match v {
+        Value::Null => Ok("normal"),
+        v => ["high", "normal", "low"].into_iter().find(|p| v.as_str() == Some(p)).ok_or_else(|| format!("{what}: `priority` is high, normal or low, not {v}")),
+    }
+}
+
+/// Makes sure `slug` has the label of `priority`, when it has one.
+async fn ensure_priority_label(state: &AppState, slug: &str, priority: &str) -> Result<(), String> {
+    match PRIORITY_LABELS.iter().find(|(name, ..)| crate::tasks::priority_label(priority) == Some(name)) {
+        Some((name, color, description)) => ensure_label(state, slug, name, color, description).await,
+        None => Ok(()),
+    }
+}
+
 const MAX_TITLE: usize = 200;
 const MAX_TICKETS: usize = 50;
 
@@ -48,12 +67,13 @@ pub fn mcp_tools() -> Vec<Value> {
             "title": { "type": "string", "description": "The spec's title: what gets built, in a few words." },
             "project": { "type": "string", "description": "When you work in several projects: the one this is for (its repo gets it). Defaults to your starred main project." },
             "body": { "type": "string", "description": "The spec in Markdown, following the spec template." },
+            "priority": { "type": "string", "enum": ["high", "normal", "low"], "description": "How soon the spec should be built: free Devs take the tickets of a higher-priority spec first. Labelled `priority:high` or `priority:low` on GitHub. Leave it out for normal." },
             "docs_branch": { "type": "string", "description": "In a grill that committed glossary or ADR changes: the docs branch, pushed to GitHub first. The spec branch starts from it, or gets it merged in when it already exists, so the spec PR carries the docs and no Docs PR is opened. Leave it out when there are no docs commits." },
             "ci_mode": { "type": "string", "enum": ["per_ticket", "at_the_end"], "description": "In a grill on a private repo: the CI mode the user answered. Once the spec is published, Loft saves it as the project's `ci_mode` Project setting with `set_project_setting`, as changed by you. Leave it out when it wasn't asked or was left unanswered." }
         }, "required": ["title", "body"] }
     }), json!({
         "name": "publish_tickets",
-        "description": "Publish tickets as GitHub issues, each on its project's repo (the spec's unless the ticket names another), only after the user approved the breakdown. Loft creates them blockers first as sub-issues of the spec, labelled `ready-for-agent` (plus `ui` for a ticket marked `ui`) and assigned to the user, and links each blocker as a GitHub issue dependency. Under a spec with a spec PR, Loft adds a \"## Branch\" section to each ticket naming the spec branch and the spec PR. When the project has no GitHub repo they become Loft issues under the spec instead, with the blockers as dependencies, and nothing goes to GitHub. Without `spec` it publishes one standalone ticket. Calling it again with the same tickets skips what is already published, so a retry after a failure is safe.",
+        "description": "Publish tickets as GitHub issues, each on its project's repo (the spec's unless the ticket names another), only after the user approved the breakdown. Loft creates them blockers first as sub-issues of the spec, labelled `ready-for-agent` (plus `ui` for a ticket marked `ui`, and `priority:high` or `priority:low` for its priority) and assigned to the user, and links each blocker as a GitHub issue dependency. Under a spec with a spec PR, Loft adds a \"## Branch\" section to each ticket naming the spec branch and the spec PR. When the project has no GitHub repo they become Loft issues under the spec instead, with the blockers as dependencies, and nothing goes to GitHub. Without `spec` it publishes one standalone ticket. Calling it again with the same tickets skips what is already published, so a retry after a failure is safe.",
         "inputSchema": { "type": "object", "properties": {
             "spec": { "type": ["integer", "string"], "description": "The spec from publish_spec: its GitHub issue number, or its Loft issue id when the plan is kept in Loft. Leave it out only for a single standalone ticket." },
             "project": { "type": "string", "description": "When you work in several projects: the spec's project. Defaults to your starred main project." },
@@ -61,6 +81,7 @@ pub fn mcp_tools() -> Vec<Value> {
                 "title": { "type": "string", "description": "What the slice delivers, in a few words." },
                 "body": { "type": "string", "description": "The ticket in Markdown, following the ticket template." },
                 "project": { "type": "string", "description": "The project whose repo gets this ticket, one of yours: its Repo line. Defaults to the spec's project. On GitHub it stays a sub-issue of the spec and keeps its blockers across repos." },
+                "priority": { "type": "string", "enum": ["high", "normal", "low"], "description": "How soon it should be built: of a spec's ready tickets, free Devs take a higher-priority one first. Labelled `priority:high` or `priority:low` on GitHub when Loft creates the ticket. Leave it out for normal." },
                 "ui": { "type": "boolean", "description": "True when the ticket changes the UI (screens, components, states or copy users see): Loft labels it `ui`, and only UI tickets get the Designer's UI grill and review. Leave it out otherwise." },
                 "repo": { "type": "string", "description": "Only for a plan kept in Loft whose project folder holds several repos: the repo inside it this ticket changes, as its subfolder (`api`). Its Delivery branches and merges there. Leave it out otherwise." },
                 "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "What must land before this one: the title of a ticket in this list, or a blocker outside it written `owner/repo#n` (a ticket of another spec or repo, say one of the API that a UI ticket needs). Loft links it as a GitHub dependency and the Delivery waits until it closes. Publish the spec with the blockers first, so you have their numbers. Never guess a blocker: name only what the ticket needs, and the breakdown round lets the user confirm it." }
@@ -114,20 +135,23 @@ pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) ->
         let ci_mode = args["ci_mode"].as_str().map(str::trim).filter(|m| !m.is_empty());
         match ci_mode.filter(|m| ![crate::project_settings::PER_TICKET, crate::project_settings::AT_THE_END].contains(m)) {
             Some(m) => Err(format!("`{m}` isn't a CI mode: pass `per_ticket` or `at_the_end`, or leave `ci_mode` out. Nothing was published.")),
-            None => match publish_spec(state, me, args["title"].as_str().unwrap_or(""), args["body"].as_str().unwrap_or(""), docs).await {
-                Ok((msg, slug, spec)) => {
-                    crate::grill::record_published(state, &me.id, &slug, Some(spec), vec![]);
-                    // The user's answer in the grill: saved for the Lead, or when the grill has it (`grill_ci_mode`).
-                    let saved = match ci_mode {
-                        None => String::new(),
-                        Some(m) => match crate::project_settings::grill_ci_mode(state, me, m).await {
-                            Ok(project) => format!("\nThe CI mode `{m}` is saved in {project}'s Project settings, as changed by you."),
-                            Err(e) => format!("\nThe CI mode wasn't saved: {e}"),
-                        },
-                    };
-                    Ok(format!("{msg}{saved}"))
-                }
-                Err(e) => Err(e),
+            None => match priority_arg(&args["priority"], "The spec") {
+                Err(e) => Err(format!("{e}. Nothing was published.")),
+                Ok(priority) => match publish_spec(state, me, args["title"].as_str().unwrap_or(""), args["body"].as_str().unwrap_or(""), docs, priority).await {
+                    Ok((msg, slug, spec)) => {
+                        crate::grill::record_published(state, &me.id, &slug, Some(spec), vec![]);
+                        // The user's answer in the grill: saved for the Lead, or when the grill has it (`grill_ci_mode`).
+                        let saved = match ci_mode {
+                            None => String::new(),
+                            Some(m) => match crate::project_settings::grill_ci_mode(state, me, m).await {
+                                Ok(project) => format!("\nThe CI mode `{m}` is saved in {project}'s Project settings, as changed by you."),
+                                Err(e) => format!("\nThe CI mode wasn't saved: {e}"),
+                            },
+                        };
+                        Ok(format!("{msg}{saved}"))
+                    }
+                    Err(e) => Err(e),
+                },
             },
         }
     };
@@ -203,9 +227,11 @@ pub fn missing_roles(state: &AppState, team: &str, ui: bool) -> Vec<&'static str
     roles.filter(|r| !team.iter().any(|t| t == r)).collect()
 }
 
-/// The Designer of `team` (a group), who runs the UI grill of a spec with UI tickets.
+/// The Designer of `team` (a group) who runs the UI grill of a spec with UI tickets: the first in list order that
+/// isn't running, else the first.
 pub fn designer(state: &AppState, team: &str) -> Option<Agent> {
-    team_agents(state, team).into_iter().find(|a| a.role == "designer")
+    let all: Vec<Agent> = team_agents(state, team).into_iter().filter(|a| a.role == "designer").collect();
+    all.iter().find(|a| !crate::agents::is_running(state, &a.id)).or(all.first()).cloned()
 }
 
 #[derive(serde::Deserialize)]
@@ -362,7 +388,7 @@ mod in_loft {
     }
 
     /// The spec as a Loft issue labelled `spec`; the same title again returns the one already saved.
-    pub(super) async fn spec(state: &AppState, me: &Agent, title: &str, body: &str, why: &str) -> Result<(String, String, IssueLink), String> {
+    pub(super) async fn spec(state: &AppState, me: &Agent, title: &str, body: &str, priority: &str, why: &str) -> Result<(String, String, IssueLink), String> {
         let project = me.project.trim().to_string();
         let _held = state.publish_locks.of(&format!("loft:{project}")).lock_owned().await;
         let k = key(title);
@@ -373,7 +399,7 @@ mod in_loft {
                 (t, msg)
             }
             None => {
-                let t = make(state, me, json!({ "title": title, "description": body.trim(), "labels": ["spec"], "project": project, "status": "inbox" }))?;
+                let t = make(state, me, json!({ "title": title, "description": body.trim(), "labels": ["spec"], "project": project, "status": "inbox", "priority": priority }))?;
                 let msg = format!("Saved the spec as a Loft issue labelled `spec`, id {} [{}], link: {}: {why}, so the plan stays in Loft and nothing went to GitHub. Pass `spec: \"{}\"` to publish_tickets.", t.id, t.status, crate::tasks::link(&t.id), t.id);
                 (t, msg)
             }
@@ -425,7 +451,7 @@ mod in_loft {
                 Some(s) => (s.clone(), false),
                 None => {
                     let made = make(state, me, json!({
-                        "title": t.title, "description": t.body, "labels": t.labels(), "project": t.home.project.trim(), "status": "ready",
+                        "title": t.title, "description": t.body, "labels": t.labels(), "project": t.home.project.trim(), "status": "ready", "priority": t.priority,
                         "parent_id": spec.as_ref().map(|s| s.id.clone()), "depends_on": blockers,
                     }))?;
                     fresh += 1;
@@ -511,7 +537,7 @@ pub(crate) async fn login(state: &AppState) -> Result<String, String> {
 
 /// The reply, the repo and the spec published (or already there). On GitHub the reply also gives the
 /// spec branch and spec PR, or says why they couldn't be made: the spec stays published either way.
-async fn publish_spec(state: &AppState, me: &Agent, title: &str, body: &str, docs: Option<&str>) -> Result<(String, String, IssueLink), String> {
+async fn publish_spec(state: &AppState, me: &Agent, title: &str, body: &str, docs: Option<&str>, priority: &str) -> Result<(String, String, IssueLink), String> {
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if title.is_empty() || body.trim().is_empty() {
         return Err("title and body are required".into());
@@ -524,11 +550,11 @@ async fn publish_spec(state: &AppState, me: &Agent, title: &str, body: &str, doc
     }
     let slug = match github_home(state, me).await {
         Ok(slug) => slug,
-        Err(why) => return in_loft::spec(state, me, &title, body, &why).await,
+        Err(why) => return in_loft::spec(state, me, &title, body, priority, &why).await,
     };
     let _held = state.publish_locks.of(&slug).lock_owned().await;
     let k = key(&title);
-    let (msg, n) = spec_issue(state, me, &slug, &title, &k, body).await?;
+    let (msg, n) = spec_issue(state, me, &slug, &title, &k, body, priority).await?;
     crate::delivery::record_spec(state, &slug, n, me.project.trim(), &me.id, &spec_branch(n, title.as_str()));
     let made = state.db.get_delivery(&slug, n).ok().flatten().filter(|d| d.pr.is_some());
     let pr = match spec_pr(state, &slug, n, &title, docs).await {
@@ -559,13 +585,14 @@ fn loft_issue_at(tasks: &[crate::db::Task], repo: &str, n: i64) -> String {
 }
 
 /// The spec's issue on `slug`: the reply and its number, published now or found already there.
-async fn spec_issue(state: &AppState, me: &Agent, slug: &str, title: &str, k: &str, body: &str) -> Result<(String, i64), String> {
+async fn spec_issue(state: &AppState, me: &Agent, slug: &str, title: &str, k: &str, body: &str, priority: &str) -> Result<(String, i64), String> {
     let already = |n: i64| (format!("The spec \"{title}\" is already published as #{n}: https://github.com/{slug}/issues/{n}. Nothing new was created and its text wasn't changed."), n);
     if let Ok(Some(n)) = state.db.published_issue(slug, "spec", k) {
         return Ok(already(n));
     }
     let login = login(state).await?;
     ensure_labels(state, slug).await?;
+    ensure_priority_label(state, slug, priority).await?;
     // Created before but never recorded (the reply was lost): adopt it rather than publish it twice.
     let existing = crate::github::get(state, &format!("/repos/{slug}/issues?labels=spec&state=all&per_page=100"))
         .await
@@ -579,7 +606,7 @@ async fn spec_issue(state: &AppState, me: &Agent, slug: &str, title: &str, k: &s
         state,
         reqwest::Method::POST,
         &format!("/repos/{slug}/issues"),
-        Some(json!({ "title": title, "body": body.trim(), "labels": ["spec"], "assignees": [login] })),
+        Some(json!({ "title": title, "body": body.trim(), "labels": std::iter::once("spec").chain(crate::tasks::priority_label(priority)).collect::<Vec<_>>(), "assignees": [login] })),
     )
     .await
     .map_err(|e| format!("GitHub rejected the spec on {slug}: {e}"))?;
@@ -847,7 +874,7 @@ pub(crate) async fn comment_and_close(state: &AppState, project: &str, slug: &st
         .map_err(|e| CloseFailed::Close(e.to_string()))?;
     // Closed: a close after a reopen comments again, whichever comments the failed tries left.
     let _ = state.db.forget_published_issues_of(slug, kind, n);
-    let unlabelled = if crate::delivery::has_label(i, "in-progress") { crate::delivery::unlabel_issue(state, slug, n, "in-progress").await.err() } else { None };
+    let unlabelled = if crate::delivery::issue_has_label(i, "in-progress") { crate::delivery::unlabel_issue(state, slug, n, "in-progress").await.err() } else { None };
     // The mirror leaves an issue someone is working on open when GitHub closes it; this close is the work's end.
     if let Some((mut t, _)) = crate::mirror::bring_in(state, project.trim(), slug, &closed)
         && t.status != "done"
@@ -993,6 +1020,8 @@ struct Ticket {
     repo: String,
     /// A UI ticket, labelled `ui` besides `ready-for-agent`.
     ui: bool,
+    /// High, normal or low.
+    priority: &'static str,
     /// The planner as if the ticket's project were its only one: the `project` the ticket names, one of
     /// the planner's own (`all`), else the spec's (`me`).
     home: Agent,
@@ -1046,7 +1075,8 @@ fn tickets_in(all: &Agent, me: &Agent, args: &Value) -> Result<Vec<Ticket>, Stri
             Value::Null => false,
             v => v.as_bool().ok_or_else(|| format!("\"{title}\": `ui` is true or false, not {v}"))?,
         };
-        out.push(Ticket { title, body, blocked_by, external, repo, ui, home });
+        let priority = priority_arg(&t["priority"], &format!("\"{title}\""))?;
+        out.push(Ticket { title, body, blocked_by, external, repo, ui, priority, home });
     }
     Ok(out)
 }
@@ -1180,6 +1210,9 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
         let (name, color, description) = UI_LABEL;
         ensure_label(state, &slugs[i], name, color, description).await.map_err(|e| format!("Nothing new was published: {e}."))?;
     }
+    for (i, t) in ts.iter().enumerate() {
+        ensure_priority_label(state, &slugs[i], t.priority).await.map_err(|e| format!("Nothing new was published: {e}."))?;
+    }
     // What GitHub already has: the spec's sub-issues (from any repo), or the open tickets for a standalone
     // one. A ticket created before but never recorded (the reply was lost) is adopted, not published twice.
     let listed = match spec {
@@ -1234,7 +1267,7 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
                 Some(b) if repo == slug => with_branch(&t.body, b),
                 _ => t.body.clone(),
             };
-            let v = crate::github::request(state, reqwest::Method::POST, &format!("/repos/{repo}/issues"), Some(json!({ "title": t.title, "body": body, "labels": t.labels(), "assignees": [login] })))
+            let v = crate::github::request(state, reqwest::Method::POST, &format!("/repos/{repo}/issues"), Some(json!({ "title": t.title, "body": body, "labels": t.labels().into_iter().chain(crate::tasks::priority_label(t.priority)).collect::<Vec<_>>(), "assignees": [login] })))
                 .await
                 .map_err(|e| format!("GitHub rejected the ticket \"{}\" on {repo}: {e}. {retry}", t.title))?;
             let (Some(n), Some(id)) = (v["number"].as_i64(), v["id"].as_i64()) else {
@@ -2538,6 +2571,66 @@ pub(crate) mod tests {
         crate::mirror::tests::reads_done("tickets-ui").await;
         assert_eq!(by(41).labels, ["ready-for-agent", "ui"]);
         assert_eq!(posts(&fake, slug, "issues").len(), 2, "nothing created");
+    }
+
+    #[tokio::test]
+    async fn a_spec_and_its_tickets_get_their_priority_as_a_github_label_and_on_their_loft_issues() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/tickets-prio";
+        let a = planner_on(&st, "tickets-prio", Some("https://github.com/octo/tickets-prio"));
+        repo(&fake, slug, &["spec", "ready-for-agent"], 0);
+        let labelled = |n: i64, title: &str, labels: &[&str]| {
+            let mut v = created(slug, n, title, "x");
+            v["labels"] = json!(labels.iter().map(|l| json!({ "name": l })).collect::<Vec<_>>());
+            v
+        };
+        fake.in_turn("POST", &format!("/repos/{slug}/issues"), vec![
+            (201, labelled(40, "Offline mode", &["spec", "priority:high"])),
+            (201, labelled(41, "Store", &["ready-for-agent", "priority:low"])),
+            (201, labelled(42, "Sync", &["ready-for-agent"])),
+        ]);
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, labelled(40, "Offline mode", &["spec", "priority:high"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/40/sub_issues"), 200, json!([]));
+        fake.route("POST", &format!("/repos/{slug}/issues/40/sub_issues"), 201, json!({}));
+
+        let spec = json!({ "title": "Offline mode", "body": "## Problem Statement\n\nIt hurts.", "priority": "high" });
+        mcp_call(&st, &a, "publish_spec", &spec).await.unwrap().unwrap();
+        let mut store = ticket("Store", &[]);
+        store["priority"] = json!("low");
+        let mut sync = ticket("Sync", &[]);
+        sync["priority"] = json!("normal");
+        publish_tickets(&st, &a, Some(40), vec![store, sync]).await.unwrap();
+
+        // Normal has no label; each label is created on the repo once.
+        let labels: Vec<Value> = posts(&fake, slug, "issues").iter().map(|i| i["labels"].clone()).collect();
+        assert_eq!(labels, [json!(["spec", "priority:high"]), json!(["ready-for-agent", "priority:low"]), json!(["ready-for-agent"])]);
+        let made: Vec<Value> = posts(&fake, slug, "labels").iter().map(|l| l["name"].clone()).filter(|n| n.as_str().is_some_and(|n| n.starts_with("priority:"))).collect();
+        assert_eq!(made, [json!("priority:high"), json!("priority:low")]);
+        let by = |n: i64| st.db.task_of_issue(slug, n).unwrap().unwrap().priority;
+        assert_eq!((by(40), by(41), by(42)), ("high".to_string(), "low".to_string(), "normal".to_string()));
+
+        let mut odd = ticket("Odd", &[]);
+        odd["priority"] = json!("urgent");
+        let err = publish_tickets(&st, &a, Some(40), vec![odd]).await.unwrap_err();
+        assert!(err.contains("`priority` is high, normal or low"), "{err}");
+        let err = mcp_call(&st, &a, "publish_spec", &json!({ "title": "Other", "body": "x", "priority": "top" })).await.unwrap().unwrap_err();
+        assert!(err.contains("`priority` is high, normal or low") && err.contains("Nothing was published"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_plan_kept_in_loft_gets_its_priority_with_no_label() {
+        let st = state();
+        let fake = own_fake(&st);
+        let a = planner_on(&st, "plan-prio", None);
+        mcp_call(&st, &a, "publish_spec", &json!({ "title": "Offline mode", "body": "x", "priority": "low" })).await.unwrap().unwrap();
+        let spec = st.db.list_tasks().unwrap().into_iter().find(|t| t.labels == ["spec"]).unwrap();
+        let mut store = ticket("Store", &[]);
+        store["priority"] = json!("high");
+        mcp_call(&st, &a, "publish_tickets", &json!({ "spec": spec.id, "tickets": [store] })).await.unwrap().unwrap();
+        let store = st.db.list_tasks().unwrap().into_iter().find(|t| t.title == "Store").unwrap();
+        assert_eq!((spec.priority.as_str(), store.priority.as_str(), store.labels.as_slice()), ("low", "high", &["ready-for-agent".to_string()][..]));
+        assert!(fake.seen("/").is_empty(), "no GitHub request at all");
     }
 
     #[tokio::test]
@@ -3899,7 +3992,7 @@ pub(crate) mod tests {
 
         // Closing ticket #9 of another repo, or another repo's #9, frees nothing; the right one does, in any case.
         crate::delivery::update(&st, slug, 40, |d| d.tickets[0].state = "closed".into());
-        assert_eq!(crate::delivery::ready_tickets(&delivery(&st, slug)).iter().map(|t| t.number).collect::<Vec<_>>(), [43]);
+        assert_eq!(crate::delivery::ready_tickets(&st, &delivery(&st, slug)).iter().map(|t| t.number).collect::<Vec<_>>(), [43]);
         crate::delivery::blocker_closed(&st, "octo/ext-done", 9, slug).await;
         crate::delivery::blocker_closed(&st, slug, 9, slug).await;
         assert_eq!(delivery(&st, slug).tickets[1].waiting_on, ["octo/ext-api#9"]);
@@ -3907,7 +4000,7 @@ pub(crate) mod tests {
         crate::delivery::blocker_closed(&st, "Octo/Ext-API", 9, slug).await;
         let d = delivery(&st, slug);
         assert!(d.tickets[1].waiting_on.is_empty());
-        assert_eq!(crate::delivery::ready_tickets(&d).iter().map(|t| t.number).collect::<Vec<_>>(), [42, 43]);
+        assert_eq!(crate::delivery::ready_tickets(&st, &d).iter().map(|t| t.number).collect::<Vec<_>>(), [42, 43]);
         assert!(woken(&st, &lead).last().is_some_and(|w| w.contains("Octo/Ext-API#9 closed: tickets that waited on it are ready")));
     }
 
@@ -4281,6 +4374,17 @@ pub(crate) mod tests {
         let d = delivery(&st, slug);
         assert_eq!((d.ticket(41).unwrap().state.as_str(), d.ticket(41).unwrap().notes.as_str(), d.ticket(42).unwrap().state.as_str()), ("started", "Off by one.", "review"));
         assert!(woken(&st, &second).is_empty());
+
+        // The ticket's log keeps each round for the LoftFlow's Live thread, and Live work sends it.
+        tool(&st, &first, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass" })).await.unwrap();
+        let log = delivery(&st, slug).ticket(41).unwrap().log.clone();
+        let lines: Vec<(&str, &str, &str)> = log.iter().map(|e| (e.by.as_str(), e.what.as_str(), e.note.as_str())).collect();
+        assert_eq!(lines, vec![("dev", "built", ""), ("qa", "changes", "Off by one."), ("dev", "fixed", ""), ("qa", "pass", ""), ("ci", "pass", "")]);
+        let live = crate::delivery::live_route(axum::extract::State(st.clone())).await.unwrap().0;
+        let t = live["deliveries"][0]["tickets"].as_array().unwrap().iter().find(|t| t["number"] == 41).unwrap().clone();
+        assert_eq!((t["rounds"].clone(), t["log"][1]["note"].clone()), (json!(1), json!("Off by one.")));
+        assert_eq!(t["reviewers"], json!(["qa"]), "the roles its submit fixed");
     }
 
     /// The pipeline limit holds whatever the Lead asks: a Dev building a ticket takes no second one, and one
@@ -5027,7 +5131,7 @@ pub(crate) mod tests {
     fn standing(st: &AppState, slug: &str, n: i64) -> (String, Option<i64>, Option<i64>) {
         let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
         let t = d.ticket(n).unwrap().state.clone();
-        (t, d.current, crate::delivery::next_ticket(&d).map(|t| t.number))
+        (t, d.current, crate::delivery::next_ticket(st, &d).map(|t| t.number))
     }
 
     #[tokio::test]
@@ -6269,6 +6373,201 @@ pub(crate) mod tests {
         assert_eq!((woken(&st, cr).len(), fake.seen("/graphql").len()), (1, 0));
     }
 
+    /// `a` moved to main project `main`, with `projects` as its other projects.
+    fn moved(st: &AppState, a: &Agent, main: &str, projects: &[&str]) -> Agent {
+        st.db.update_agent(&a.id, |a| (a.project, a.projects) = (main.into(), projects.iter().map(|p| p.to_string()).collect())).unwrap();
+        st.db.get_agent(&a.id).unwrap().unwrap()
+    }
+
+    /// #1073: a team whose main project is another one, with the Delivery's project in its `projects`, submits,
+    /// reviews and final-reviews its tickets; an agent without the project is still refused.
+    #[tokio::test]
+    async fn a_team_with_the_project_only_in_its_projects_runs_the_delivery() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/side";
+        let (dev, team) = building_both(&st, &fake, "side", &["qa", "code_reviewer"]).await;
+        planner_on(&st, "home", Some("git@github.com:octo/home.git"));
+        let dev = moved(&st, &dev, "home", &["side"]);
+        let (qa, cr) = (moved(&st, &team[0], "home", &["side"]), moved(&st, &team[1], "home", &["side"]));
+
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(woken(&st, &qa).last().unwrap().contains("#41"), "{:?}", woken(&st, &qa));
+        let stranger = busy(&st, "Stranger", "home", "qa");
+        let err = tool(&st, &stranger, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "x" })).await.unwrap_err();
+        assert!(err.starts_with("#41 on octo/home isn't a ticket of a Delivery"), "{err}");
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        tool(&st, &qa, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().state, "final_review");
+
+        let out = tool(&st, &cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "store.rs:12 drops the error." })).await.unwrap();
+        assert!(out.ends_with("The Dev is fixing them (round 1 of 3); the spec PR stays a draft."), "{out}");
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 500, "commits": ["feed1234"] })).await.unwrap();
+        assert_eq!(out, "Submitted the fixes for spec PR #500: code_reviewer agent (Code reviewer) is looking again.");
+    }
+
+    /// #1073: the same ticket number in two of an agent's projects is the one the agent is on, and refused naming
+    /// both while it's on neither.
+    #[tokio::test]
+    async fn the_same_ticket_number_in_two_projects_is_the_one_the_agent_is_on() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (dev_a, _) = building(&st, &fake, "twin-a", &[]).await;
+        building(&st, &fake, "twin-b", &[]).await;
+        planner_on(&st, "home", Some("git@github.com:octo/home.git"));
+        let qa = moved(&st, &busy(&st, "Twin QA", "home", "qa"), "home", &["twin-a", "twin-b"]);
+
+        let err = tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "x" })).await.unwrap_err();
+        assert_eq!(err, "#41 names more than one Delivery in your projects: ticket #41 of spec #40 in project twin-a, and ticket #41 of spec #40 in project twin-b. Loft can't tell which one you mean, so nothing was done: tell the user, who must pick one.");
+
+        tool(&st, &dev_a, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        let state_of = |slug: &str| st.db.get_delivery(slug, 40).unwrap().unwrap().ticket(41).unwrap().state.clone();
+        assert_eq!((state_of("octo/twin-a"), state_of("octo/twin-b")), ("closed".to_string(), "started".to_string()));
+    }
+
+    /// #1073: a ticket an agent reviewed in one project, now closed, doesn't hold up the same number waiting for it in
+    /// another.
+    #[tokio::test]
+    async fn a_closed_ticket_in_another_project_leaves_the_same_number_to_the_one_waiting() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (dev_a, team_a) = building(&st, &fake, "twin-a", &["qa"]).await;
+        tool(&st, &dev_a, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &team_a[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        let (dev_b, _) = building(&st, &fake, "twin-b", &[]).await;
+        let qa = moved(&st, &team_a[0], "twin-a", &["twin-b"]);
+        tool(&st, &dev_b, "submit_ticket", submit_41()).await.unwrap();
+        assert!(woken(&st, &qa).last().unwrap().contains("#41"), "{:?}", woken(&st, &qa));
+
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(st.db.get_delivery("octo/twin-b", 40).unwrap().unwrap().ticket(41).unwrap().state, "closed");
+    }
+
+    /// #1073: a ticket in one project and a spec PR in its final review in another with the same number are told apart
+    /// like two tickets: one Code reviewer waited on by both is refused, and nothing lands on the spec PR; a QA that
+    /// isn't on the final review reviews the ticket.
+    #[tokio::test]
+    async fn a_ticket_and_another_projects_spec_pr_with_the_same_number_are_told_apart() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (a, b) = ("octo/shadow-a", "octo/shadow-b");
+        // B: every ticket closed, waiting for its final Code Review. Its spec PR is #41 on its own repo.
+        let (dev_b, _) = building_both(&st, &fake, "shadow-b", &["code_reviewer"]).await;
+        tool(&st, &dev_b, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &dev_b, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        crate::delivery::update(&st, b, 40, |d| {
+            d.pr = Some(41);
+            for (i, t) in d.tickets.iter_mut().enumerate() {
+                t.number = 61 + i as i64;
+            }
+        });
+        assert_eq!(st.db.get_delivery(b, 40).unwrap().unwrap().step_state(), "final_review");
+        // A: the Code reviewer and QA review each ticket; its ticket #41 is submitted and waits for them.
+        let (dev_a, team_a) = building(&st, &fake, "shadow-a", &["code_reviewer", "qa"]).await;
+        crate::project_settings::set(&st, "shadow-a", "ticket_reviewers", &json!(["code_reviewer", "qa"]), None).unwrap();
+        // One Code reviewer and one QA work in both projects.
+        let cr = moved(&st, &team_a[0], "shadow-a", &["shadow-b"]);
+        let qa = moved(&st, &team_a[1], "shadow-a", &["shadow-b"]);
+        tool(&st, &dev_a, "submit_ticket", submit_41()).await.unwrap();
+        let comments = posts(&fake, b, "issues/41/comments").len();
+
+        let err = tool(&st, &cr, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Ticket 41 of shadow-a is fine." })).await.unwrap_err();
+        assert_eq!(err, "#41 names more than one Delivery in your projects: ticket #41 of spec #40 in project shadow-a, and the final review of spec #40 in project shadow-b. Loft can't tell which one you mean, so nothing was done: tell the user, who must pick one.");
+        assert_eq!(st.db.get_delivery(b, 40).unwrap().unwrap().state, "final_review");
+        assert_eq!(posts(&fake, b, "issues/41/comments").len(), comments);
+        let verdicts = || st.db.get_delivery(a, 40).unwrap().unwrap().ticket(41).unwrap().verdicts.clone();
+        assert_eq!(verdicts().get("code_reviewer").map(String::as_str), Some("pending"));
+
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(verdicts().get("qa").map(String::as_str), Some("pass"));
+        assert_eq!(st.db.get_delivery(b, 40).unwrap().unwrap().state, "final_review");
+    }
+
+    /// #1095: the same #41 waiting for one QA in two projects is refused, and pausing one Delivery sends the call to
+    /// the other.
+    #[tokio::test]
+    async fn pausing_one_of_two_same_number_deliveries_sends_the_call_to_the_other() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (dev_a, _) = building(&st, &fake, "twin-a", &[]).await;
+        let (dev_b, _) = building(&st, &fake, "twin-b", &[]).await;
+        planner_on(&st, "home", Some("git@github.com:octo/home.git"));
+        let qa = moved(&st, &busy(&st, "Twin QA", "home", "qa"), "home", &["twin-a", "twin-b"]);
+        tool(&st, &dev_a, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &dev_b, "submit_ticket", submit_41()).await.unwrap();
+        let err = tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap_err();
+        assert!(err.starts_with("#41 names more than one Delivery in your projects"), "{err}");
+
+        crate::delivery::pause(&st, "octo/twin-b", 40).await.unwrap();
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        let state_of = |slug: &str| st.db.get_delivery(slug, 40).unwrap().unwrap().ticket(41).unwrap().state.clone();
+        assert_eq!((state_of("octo/twin-a"), state_of("octo/twin-b")), ("closed".to_string(), "review".to_string()));
+    }
+
+    /// #1095 (Security's N2 on #1100): with both same-number Deliveries paused, the call is refused as paused, not
+    /// as "pick one".
+    #[tokio::test]
+    async fn two_paused_same_number_deliveries_refuse_as_paused() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (dev_a, _) = building(&st, &fake, "twin-a", &[]).await;
+        let (dev_b, _) = building(&st, &fake, "twin-b", &[]).await;
+        planner_on(&st, "home", Some("git@github.com:octo/home.git"));
+        let qa = moved(&st, &busy(&st, "Twin QA", "home", "qa"), "home", &["twin-a", "twin-b"]);
+        tool(&st, &dev_a, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &dev_b, "submit_ticket", submit_41()).await.unwrap();
+        crate::delivery::pause(&st, "octo/twin-a", 40).await.unwrap();
+        crate::delivery::pause(&st, "octo/twin-b", 40).await.unwrap();
+
+        let err = tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap_err();
+        assert!(err.starts_with("The Delivery of spec #40 is paused"), "{err}");
+        let state_of = |slug: &str| st.db.get_delivery(slug, 40).unwrap().unwrap().ticket(41).unwrap().state.clone();
+        assert_eq!((state_of("octo/twin-a"), state_of("octo/twin-b")), ("review".to_string(), "review".to_string()));
+    }
+
+    /// #1095 (Security on #1083): a Code reviewer the user nudges onto ticket #41 after its recorded one left is on
+    /// that ticket, so another project's spec PR #41 in its final review doesn't take its verdict: the call is
+    /// refused, and once the user pauses that Delivery it reviews the ticket.
+    #[tokio::test]
+    async fn a_code_reviewer_taking_over_a_ticket_isnt_sent_to_another_projects_final_review() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (a, b) = ("octo/shadow-a", "octo/shadow-b");
+        // B: every ticket closed, waiting for its final Code Review. Its spec PR is #41 on its own repo.
+        let (dev_b, team_b) = building_both(&st, &fake, "shadow-b", &["code_reviewer"]).await;
+        tool(&st, &dev_b, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &dev_b, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        crate::delivery::update(&st, b, 40, |d| {
+            d.pr = Some(41);
+            for (i, t) in d.tickets.iter_mut().enumerate() {
+                t.number = 61 + i as i64;
+            }
+        });
+        // A: its Code reviewer reviews each ticket; #41 goes to A's own one, which then leaves the project.
+        let (dev_a, team_a) = building(&st, &fake, "shadow-a", &["code_reviewer"]).await;
+        crate::project_settings::set(&st, "shadow-a", "ticket_reviewers", &json!(["code_reviewer"]), None).unwrap();
+        tool(&st, &dev_a, "submit_ticket", submit_41()).await.unwrap();
+        assert_eq!(st.db.get_delivery(a, 40).unwrap().unwrap().ticket(41).unwrap().reviewers.get("code_reviewer"), Some(&team_a[0].id));
+        planner_on(&st, "home", Some("git@github.com:octo/home.git"));
+        moved(&st, &team_a[0], "home", &[]);
+        // The user nudges B's Code reviewer, which now works in both projects, onto A's #41.
+        let cr = moved(&st, &team_b[0], "shadow-b", &["shadow-a"]);
+        let comments = posts(&fake, b, "issues/41/comments").len();
+
+        let err = tool(&st, &cr, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Ticket 41 of shadow-a is fine." })).await.unwrap_err();
+        assert_eq!(err, "#41 names more than one Delivery in your projects: the final review of spec #40 in project shadow-b, and ticket #41 of spec #40 in project shadow-a. Loft can't tell which one you mean, so nothing was done: tell the user, who must pick one.");
+        assert_eq!(st.db.get_delivery(b, 40).unwrap().unwrap().state, "final_review");
+        assert_eq!(posts(&fake, b, "issues/41/comments").len(), comments);
+
+        crate::delivery::pause(&st, b, 40).await.unwrap();
+        tool(&st, &cr, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Ticket 41 of shadow-a is fine." })).await.unwrap();
+        let t = st.db.get_delivery(a, 40).unwrap().unwrap().ticket(41).unwrap().clone();
+        assert_eq!((t.verdicts.get("code_reviewer").map(String::as_str), t.reviewers.get("code_reviewer")), (Some("pass"), Some(&cr.id)));
+        assert_eq!(posts(&fake, b, "issues/41/comments").len(), comments);
+    }
+
     #[tokio::test]
     async fn blocking_findings_go_to_the_dev_and_a_pass_marks_the_pr_ready_and_tells_the_user() {
         let st = state();
@@ -6279,13 +6578,24 @@ pub(crate) mod tests {
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
         let debt = json!([{ "title": "Split delivery.rs", "body": "It grew past 600 lines." }]);
-        assert_eq!(tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "x" })).await.unwrap_err(), "#41 isn't waiting for your review: the Code reviewer reviews the whole spec PR once every ticket is closed, and each ticket only when the project's Project settings have it.");
+        assert_eq!(tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "x" })).await.unwrap_err(), "#41 can't be reviewed: it has passed review already, and it's in the final review: review the whole spec PR with #500.");
 
         // tech_debt is refused, with nothing posted or filed, and the review still waits.
         let issues = posts(&fake, slug, "issues").len();
         let err = tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "store.rs:12 drops the error.", "tech_debt": debt })).await.unwrap_err();
         assert!(err.starts_with("tech_debt is gone: put every finding in `notes`") && err.contains("verdict \"changes\""), "{err}");
         assert_eq!(posts(&fake, slug, "issues").len(), issues, "nothing is filed");
+        assert!(!posts(&fake, slug, "issues/500/comments").iter().any(|c| c["body"].as_str().unwrap().contains("Code reviewer")), "nothing is posted");
+        assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().state, "final_review");
+
+        // #1058: a Code reviewer of another project folder with the same GitHub origin finds the Delivery too, but
+        // isn't on its team: refused, with nothing posted.
+        planner_on(&st, "cr-flow-copy", Some(&format!("git@github.com:{slug}.git")));
+        let outside = busy(&st, "Outside reviewer", "cr-flow-copy", "code_reviewer");
+        for verdict in ["pass", "changes"] {
+            let err = tool(&st, &outside, "review_ticket", json!({ "number": 500, "verdict": verdict, "notes": "x" })).await.unwrap_err();
+            assert_eq!(err, "#500 is reviewed by the Code reviewer agents of the project cr-flow, and you aren't one: nothing was posted.");
+        }
         assert!(!posts(&fake, slug, "issues/500/comments").iter().any(|c| c["body"].as_str().unwrap().contains("Code reviewer")), "nothing is posted");
         assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().state, "final_review");
 
@@ -6781,7 +7091,7 @@ pub(crate) mod tests {
         let shape: Vec<(i64, &str, Vec<i64>, Vec<String>)> = d.tickets.iter().map(|t| (t.number, t.state.as_str(), t.blocked_by.clone(), t.waiting_on.clone())).collect();
         assert_eq!(shape, vec![(41, "closed", vec![], vec![]), (42, "elsewhere", vec![], vec![]), (43, "open", vec![42], vec![]), (45, "started", vec![41], vec![]), (46, "open", vec![], vec!["octo/elsewhere#98".to_string()])]);
         assert_eq!(d.tickets.iter().filter(|t| t.ui).map(|t| t.number).collect::<Vec<_>>(), [43], "labelled `ui`: the Designer reviews it");
-        assert_eq!(v["tickets"][1], json!({ "number": 42, "title": "Ticket 42", "state": "elsewhere", "skipped": "is labelled in-progress", "waiting_on": [], "agent_id": null, "agent_name": null, "waiting": null, "waiting_for_ci": false, "ci_since": null }));
+        assert_eq!(v["tickets"][1], json!({ "number": 42, "title": "Ticket 42", "state": "elsewhere", "skipped": "is labelled in-progress", "waiting_on": [], "agent_id": null, "agent_name": null, "waiting": null, "waiting_for_ci": false, "ci_since": null, "step": null, "rounds": 0, "reviewers": [], "log": [] }));
         assert_eq!(v["current"], json!({ "number": 45, "title": "Ticket 45" }));
 
         // Again, or on another device: who has it, and nothing started twice.
@@ -6991,6 +7301,36 @@ pub(crate) mod tests {
         assert!(fake.seen("/").is_empty(), "no GitHub at all");
     }
 
+    /// #1041: in a plan kept in Loft, the ticket handed to a Dev is in progress with that Dev on its Loft issue (as
+    /// a GitHub ticket is labelled `in-progress`), moves with a reassign, and is done once it closes.
+    #[tokio::test]
+    async fn a_plan_kept_in_loft_puts_the_ticket_being_built_in_progress_with_its_dev() {
+        let st = state();
+        let _fake = own_fake(&st);
+        let project = "local-in-progress";
+        let (a, m, team, _dir) = local_plan(&st, project, &["lead", "dev", "dev", "qa"]).await;
+        let (lead, first, second, qa) = (&team[0], &team[1], &team[2], &team[3]);
+        press(&st, &a, &m).await.unwrap();
+        let (store, api) = (loft_ticket(&st, project, "Store"), loft_ticket(&st, project, "API"));
+        let of = |id: &str| st.db.get_task(id).unwrap().unwrap();
+        let shown = |id: &str| (of(id).status, of(id).agent_id);
+        let before = shown(&api.id);
+        assert_ne!(before.0, "in_progress");
+
+        tool(&st, lead, "assign_ticket", json!({ "ticket": store.id, "dev": first.id })).await.unwrap();
+        assert_eq!(shown(&store.id), ("in_progress".to_string(), Some(first.id.clone())));
+        assert!(of(&store.id).started_at.is_some());
+        assert_eq!(shown(&api.id), before, "the next ticket isn't touched");
+
+        tool(&st, lead, "assign_ticket", json!({ "ticket": store.id, "dev": second.id, "reassign": true })).await.unwrap();
+        assert_eq!(shown(&store.id), ("in_progress".to_string(), Some(second.id.clone())), "it moves with the reassign");
+
+        tool(&st, second, "submit_ticket", json!({ "number": store.id, "commits": ["abc1234def"] })).await.unwrap();
+        assert_eq!(of(&store.id).status, "in_progress", "in review, it's still being worked on");
+        tool(&st, qa, "review_ticket", json!({ "number": store.id, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(of(&store.id).status, "done");
+    }
+
     /// #430 review: in a plan kept in Loft, a message naming the waiting ticket by its Loft issue id ends the
     /// wait; one naming another ticket doesn't.
     #[tokio::test]
@@ -7069,6 +7409,11 @@ pub(crate) mod tests {
         let err = tool(&st, cr, "review_ticket", json!({ "number": spec.id, "verdict": "pass", "notes": "Clean.", "tech_debt": debt })).await.unwrap_err();
         assert!(err.starts_with("tech_debt is gone"), "{err}");
         assert!(!st.db.list_tasks().unwrap().iter().any(|t| t.labels == ["tech-debt"]), "no tech-debt issue is filed");
+        // #1063: a Code reviewer of another project is refused; the plan's own one passes it.
+        let outside = busy(&st, "Outside reviewer", "elsewhere", "code_reviewer");
+        let err = tool(&st, &outside, "review_ticket", json!({ "number": spec.id, "verdict": "pass", "notes": "x" })).await.unwrap_err();
+        assert!(err.starts_with(&format!("Loft issue {} isn't a ticket of a Delivery in project elsewhere", spec.id)), "{err}");
+        assert!(!notes_on(&st, &spec.id).iter().any(|n| n.contains("Outside reviewer")), "nothing is noted");
         let out = tool(&st, cr, "review_ticket", json!({ "number": spec.id, "verdict": "pass", "notes": "Clean." })).await.unwrap();
         assert!(out.ends_with("The spec branch `spec/1-offline-mode` is ready to merge into `main`: the user is offered Merge."), "{out}");
         assert!(notes_on(&st, &spec.id).iter().any(|n| n.starts_with("**Code reviewer** (code_reviewer agent) passed the spec branch.")));
@@ -7256,7 +7601,11 @@ pub(crate) mod tests {
         tool(&st, qa, "review_ticket", json!({ "number": t.id, "verdict": "pass", "notes": "ok" })).await.unwrap();
         let out = tool(&st, sec, "review_ticket", json!({ "number": t.id, "verdict": "pass", "notes": "ok" })).await.unwrap();
         assert!(out.ends_with("\n\"Dark mode\" passed its reviews. The ticket branch `ticket/1-dark-mode` is ready to merge into `main`: the user is offered Merge."), "{out}");
-        assert_eq!(st.db.get_task(&t.id).unwrap().unwrap().status, "ready", "not done before it's merged");
+        let waits = st.db.get_task(&t.id).unwrap().unwrap();
+        assert_eq!((waits.status.as_str(), waits.agent_id.as_deref()), ("ready", None), "not done before it's merged, and nobody runs it");
+        let edited = crate::tasks::update(State(st.clone()), Path(t.id.clone()), Json(json!({ "status": "inbox" }))).await;
+        assert!(edited.is_ok(), "the user can edit it while it waits for Merge");
+        st.db.save_task(&waits).unwrap();
 
         let d = crate::delivery::local_of(&st, project, &t.id).unwrap();
         let clone = dev_builds(&st, &d, &dir, "dark.css", "body { background: black }\n");
@@ -7629,6 +7978,12 @@ pub(crate) mod tests {
         add("Iris", "designer", "team-a");
         assert!(missing_roles(&st, "team-a", true).is_empty());
         assert!(designer(&st, "team-a").is_some_and(|d| d.name == "Iris") && designer(&st, "team-b").is_none());
+        // A second Designer runs the UI grill while the first is busy.
+        let iris = st.db.list_agents().unwrap().into_iter().find(|a| a.name == "Iris").unwrap();
+        add("Ines", "designer", "team-a");
+        assert!(designer(&st, "team-a").is_some_and(|d| d.name == "Iris"), "the first when both are free");
+        st.rt.lock().unwrap().running.insert(iris.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        assert!(designer(&st, "team-a").is_some_and(|d| d.name == "Ines"), "a free one while the first runs");
         assert_eq!(missing_roles(&st, " ", false), all, "no project, no team");
         // A group is one team across its projects; its agents leave their projects' teams.
         let mut b = add("Web", "qa", "team-b");
@@ -9523,6 +9878,56 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_standalone_tickets_final_round_takes_the_tickets_own_number() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/solo-fix";
+        let (a, m, team) = standalone(&st, &fake, "solo-fix", &["dev", "code_reviewer"]).await;
+        let (dev, cr) = (&team[0], &team[1]);
+        press(&st, &a, &m).await.unwrap();
+        ci_on(&fake, slug, "ticket/41-store", json!([]));
+        tool(&st, dev, "submit_ticket", submit_41()).await.unwrap();
+        assert_eq!(st.db.get_delivery(slug, 41).unwrap().unwrap().state, "final_review");
+        // The Code reviewer's run ends without its verdict, then it reviews with the ticket's number, as it knows it.
+        run_starts(&st, cr);
+        crate::delivery::run_ended(&st, &cr.id, false).await;
+        let d = st.db.get_delivery(slug, 41).unwrap().unwrap();
+        assert_eq!((d.state.as_str(), d.resume_to.as_str()), ("stalled", "final_review"));
+        let out = tool(&st, cr, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "store.rs:12 drops the error." })).await.unwrap();
+        assert!(out.starts_with("Posted your changes on #500."), "{out}");
+        assert_eq!(st.db.get_delivery(slug, 41).unwrap().unwrap().state, "final_fixes");
+        // The Dev's fixes run ends without its submit, then it submits them with the ticket's number, as it knows it.
+        run_starts(&st, dev);
+        crate::delivery::run_ended(&st, &dev.id, false).await;
+        let d = st.db.get_delivery(slug, 41).unwrap().unwrap();
+        assert_eq!((d.state.as_str(), d.resume_to.as_str()), ("stalled", "final_fixes"));
+        let before = woken(&st, cr).len();
+        let out = tool(&st, dev, "submit_ticket", json!({ "number": 41, "commits": ["feed1234"] })).await.unwrap();
+        assert!(out.starts_with("Submitted the fixes for PR #500: "), "{out}");
+        assert_eq!(st.db.get_delivery(slug, 41).unwrap().unwrap().state, "final_review");
+        assert_eq!(woken(&st, cr).len(), before + 1, "the Code reviewer looks again");
+    }
+
+    #[tokio::test]
+    async fn a_passed_ticket_in_the_specs_final_round_is_told_the_pr_number() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/spec-fix";
+        let (dev, team) = building_both(&st, &fake, "spec-fix", &["code_reviewer"]).await;
+        let cr = &team[0];
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        assert_eq!(delivery(&st, slug).state, "final_review");
+        let err = tool(&st, cr, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "Clean." })).await.unwrap_err();
+        assert!(err.ends_with("can't be reviewed: it has passed review already, and it's in the final review: review the whole spec PR with #500."), "{err}");
+        tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "store.rs:12 drops the error." })).await.unwrap();
+        assert_eq!(delivery(&st, slug).state, "final_fixes");
+        let err = tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["feed1234"] })).await.unwrap_err();
+        assert!(err.ends_with("can't be submitted: it has passed review already, and it's in the final review: submit the fixes with #500."), "{err}");
+        assert_eq!(delivery(&st, slug).state, "final_fixes");
+    }
+
+    #[tokio::test]
     async fn a_plan_kept_in_loft_stalls_the_same_way() {
         let st = state();
         let project = "st-local";
@@ -9891,6 +10296,9 @@ pub(crate) mod tests {
 
         // A fresh set of rounds: the first two go back to the Dev, the third to the user again.
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        // The log keeps its rounds across the resume: the submit after it fixes the last changes, it doesn't build anew.
+        let whats: Vec<String> = delivery(&st, slug).tickets[0].log.iter().map(|e| e.what.clone()).collect();
+        assert_eq!(whats, ["built", "changes", "fixed", "changes", "fixed", "changes", "fixed"]);
         let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Change 4." })).await.unwrap();
         assert!(out.ends_with("The Dev is fixing #41 (round 1 of 3)."), "{out}");
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
@@ -11548,14 +11956,17 @@ pub(crate) mod tests {
         assert_eq!(ticket_reviewers(&st, name), ["qa", "code_reviewer"], "nothing refused was saved");
         assert_eq!(revs(&change(json!([])).await.unwrap().0)["value"], json!([]), "none at all");
 
-        // The Lead's tool takes a list, or the roles in one string.
+        // The Lead reads them, but only the user changes them: they shape the LoftFlow (ADR 0009).
+        change(json!(["qa"])).await.unwrap();
         let lead = busy(&st, "Lead", name, "lead");
-        let out = settings_tool(&st, &lead, "set_project_setting", json!({ "key": "ticket_reviewers", "value": "security, code_reviewer" })).await.unwrap();
-        assert!(out.contains("- Ticket reviewers (`ticket_reviewers`): `[security, code_reviewer]`. Loft's default: `[qa, security, designer]`. Choices: a list of `qa` ("), "{out}");
-        assert!(out.contains("Changed by Lead at "), "{out}");
-        settings_tool(&st, &lead, "set_project_setting", json!({ "key": "ticket_reviewers", "value": ["qa"] })).await.unwrap();
-        assert_eq!(revs(&read().await.unwrap().0)["changed"]["agent"]["name"], "Lead");
+        let out = settings_tool(&st, &lead, "project_settings", json!({})).await.unwrap();
+        assert!(out.contains("- Ticket reviewers (`ticket_reviewers`): `[qa]`. Loft's default: `[qa, security, designer]`. Choices: a list of `qa` ("), "{out}");
+        for value in [json!("security, code_reviewer"), json!(["qa", "security"])] {
+            let err = settings_tool(&st, &lead, "set_project_setting", json!({ "key": "ticket_reviewers", "value": value })).await.unwrap_err();
+            assert_eq!(err, "Only the user changes who reviews rv-set's tickets, in its LoftFlow on rv-set's Project settings page: ask them.");
+        }
         assert_eq!(ticket_reviewers(&st, name), ["qa"]);
+        assert_eq!(revs(&read().await.unwrap().0)["changed"]["agent"], Value::Null, "still the user's change");
 
         // Create asks Loft's own agent for a role the team has no one in.
         let create = |role: &str| create_reviewer(State(st.clone()), Json(serde_json::from_value(json!({ "project": name, "role": role })).unwrap()));
@@ -11623,6 +12034,39 @@ pub(crate) mod tests {
         // Only the planner's group lacks a Designer: the new one is for it, not for the far group listed first.
         let asked = create("designer").await.unwrap().0;
         assert_eq!(asked["message"], "Set up a Designer agent for the rv-two project (the rv-two group): its team has none yet, and it would review each UI ticket of its Deliveries against the spec mockups. Propose the agent and create the one I approve.");
+    }
+
+    #[tokio::test]
+    async fn the_loftflow_editor_names_the_reviewers_a_groups_delivery_wakes_as_project_settings_do() {
+        let st = state();
+        let name = "rv-flow-grp";
+        planner_on(&st, name, None);
+        // QA: the group's own, in another of its projects. Designer: the group has none, so it borrows both of the
+        // project's with no group. Security: another group's, in another project, isn't this team's.
+        let home_qa = grouped(&st, "Home QA", name, "rv-flow-home", "qa");
+        let (d1, d2) = (busy(&st, "Free Designer", name, "designer"), busy(&st, "Free Designer 2", name, "designer"));
+        grouped(&st, "Far Sec", "far", "rv-flow-far", "security");
+        let flow = || async {
+            let v = crate::loftflow::get_route(State(st.clone()), axum::extract::Query(serde_json::from_value(json!({ "project": name })).unwrap())).await.ok().unwrap().0;
+            v["roles"].as_array().unwrap().clone()
+        };
+        let role = |rows: &[Value], r: &str| rows.iter().find(|x| x["role"] == r).cloned().unwrap();
+        let roles = flow().await;
+        let rows = crate::project_settings::reviewer_rows(&st, name);
+        assert_eq!(role(&roles, "qa")["agent"]["ids"], json!([home_qa.id]));
+        assert_eq!(role(&roles, "designer")["agent"]["ids"], json!([d1.id, d2.id]), "a group without the role borrows every one of the project's");
+        assert_eq!(role(&roles, "designer")["agent"]["name"], "Free Designer, Free Designer 2");
+        assert_eq!(role(&roles, "security")["agent"], Value::Null, "another group's Security isn't on the team");
+        for r in ["qa", "designer", "security"] {
+            assert_eq!(role(&roles, r)["agent"], role(&rows, r)["agent"], "the LoftFlow editor and Project settings name the same {r}");
+        }
+
+        // Another group with its own QA in the project: the QA depends on the group, and the editor names each.
+        let far_qa = grouped(&st, "Far QA", "far", name, "qa");
+        let qa = role(&flow().await, "qa");
+        assert_eq!(qa["agent"]["name"], "Far QA (far), Home QA (rv-flow-grp)");
+        assert_eq!(qa["agent"]["ids"], json!([far_qa.id, home_qa.id]), "Live finds a run by either");
+        assert_eq!(qa["groups"], role(&crate::project_settings::reviewer_rows(&st, name), "qa")["groups"]);
     }
 
     #[tokio::test]
@@ -11724,6 +12168,133 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn two_designers_share_the_ui_tickets_and_each_keeps_its_ticket_rounds() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("rv-two-designers", "octo/rv-two-designers");
+        let (mut store, mut api) = (ticket("Store", &[]), ticket("API", &[]));
+        (store["ui"], api["ui"]) = (json!(true), json!(true));
+        let (dev, team) = building_with(&st, &fake, name, &["designer", "designer"], vec![store, api]).await;
+        let pair = |a: &Agent| if a.id == team[0].id { (&team[0], &team[1]) } else { (&team[1], &team[0]) };
+
+        // #41 goes to one Designer, #42 (submitted while #41 waits) to the other.
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        let first = team.iter().find(|a| woken(&st, a).len() == 1).expect("one Designer woken for #41");
+        let (first, second) = pair(first);
+        assert!(woken(&st, second).is_empty());
+        assert_eq!(standing(&st, slug, 42).0, "started");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        assert_eq!(woken(&st, first).len(), 1, "not woken for #42");
+        assert_eq!(woken(&st, second).len(), 1);
+        assert!(woken(&st, second)[0].contains("review ticket #42"), "{}", woken(&st, second)[0]);
+
+        // Only the Designer #42 was sent to reviews it.
+        let err = tool(&st, first, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "x" })).await.unwrap_err();
+        assert!(err.contains("only the agent it was sent to reviews it. Nothing was posted."), "{err}");
+        tool(&st, second, "review_ticket", json!({ "number": 42, "verdict": "changes", "notes": "The list overflows." })).await.unwrap();
+
+        // The first one is free again, but #42's second round goes back to the Designer who reviewed its first.
+        tool(&st, first, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Matches." })).await.unwrap();
+        st.rt.lock().unwrap().running.remove(&first.id);
+        assert_eq!(standing(&st, slug, 42).0, "started");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["1234567abc"] })).await.unwrap();
+        assert_eq!(woken(&st, second).len(), 2, "round 2 of #42");
+        assert!(woken(&st, first).len() == 1 && !crate::agents::is_running(&st, &first.id), "the free one isn't woken for #42");
+    }
+
+    #[tokio::test]
+    async fn a_busy_grill_designer_hands_the_ui_review_to_a_free_one() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("rv-grill-busy", "octo/rv-grill-busy");
+        let mut store = ticket("Store", &[]);
+        store["ui"] = json!(true);
+        let (_, team) = building_with(&st, &fake, name, &["designer", "designer"], vec![store]).await;
+        // The UI grill was run by the second Designer, so list order alone wouldn't pick it.
+        let by = &team[1];
+        crate::delivery::update(&st, slug, 40, |d| {
+            d.design = Some(crate::db::Design { dir: "/loft/mockups/x".into(), mockups: vec!["list.png".into()], tickets: vec![41], by: by.id.clone(), attached_at: crate::db::now(), grill: None, before: vec![], branch_made: false })
+        });
+        let running = |a: &Agent, on: bool| {
+            let mut rt = st.rt.lock().unwrap();
+            if on { rt.running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new())); } else { rt.running.remove(&a.id); }
+        };
+        let pick = || {
+            let d = delivery(&st, slug);
+            crate::delivery::reviewer(&st, &d, d.ticket(41).unwrap(), "designer").unwrap().id
+        };
+        team.iter().for_each(|a| running(a, false));
+
+        // Free: the grill's Designer reviews.
+        assert_eq!(pick(), by.id);
+        // Running: the other one does.
+        running(by, true);
+        assert_eq!(pick(), team[0].id);
+        // Not running, but with its UI grill open, waiting for the user: the other one too.
+        running(by, false);
+        let g = json!({ "id": "g1", "agent_id": by.id, "topic": "screens", "status": "active", "kind": "ui", "created_at": "2026-12-08", "updated_at": "2026-12-08" });
+        st.db.save_grill(&serde_json::from_value(g).unwrap()).unwrap();
+        assert_eq!(pick(), team[0].id);
+        // Every Designer busy: the grill's Designer still comes first, not the first one in list order.
+        running(&team[0], true);
+        assert_eq!(pick(), by.id);
+        running(&team[0], false);
+
+        // Once #41 has its Designer, its later rounds stay with it, even with the grill's Designer free again.
+        crate::delivery::update(&st, slug, 40, |d| drop(d.ticket_mut(41).unwrap().reviewers.insert("designer".into(), team[0].id.clone())));
+        let mut g = st.db.active_grill(&by.id).unwrap().unwrap();
+        g.status = "ended".into();
+        st.db.save_grill(&g).unwrap();
+        assert_eq!(pick(), team[0].id);
+    }
+
+    #[tokio::test]
+    async fn a_teammate_takes_over_the_review_of_a_designer_that_left() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("rv-designer-left", "octo/rv-designer-left");
+        let mut store = ticket("Store", &[]);
+        store["ui"] = json!(true);
+        let (dev, team) = building_with(&st, &fake, name, &["designer", "designer"], vec![store]).await;
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        let gone = team.iter().find(|a| woken(&st, a).len() == 1).expect("one Designer woken for #41");
+        let other = team.iter().find(|a| a.id != gone.id).unwrap();
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().reviewers["designer"], gone.id);
+
+        // The Designer it was sent to is deleted. A Designer of another project folder with the same GitHub origin
+        // finds the Delivery too, but isn't on its team: refused, and nothing is recorded or posted.
+        st.db.delete_agent(&gone.id).unwrap();
+        planner_on(&st, "rv-designer-left-copy", Some(&format!("git@github.com:{slug}.git")));
+        let outside = busy(&st, "Outside designer", "rv-designer-left-copy", "designer");
+        let comments = posts(&fake, slug, "issues/500/comments").len();
+        let err = tool(&st, &outside, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "x" })).await.unwrap_err();
+        assert_eq!(err, "#41 is reviewed by the Designer agents of the project rv-designer-left, and you aren't one: nothing was posted.");
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().reviewers["designer"], gone.id);
+        assert_eq!(posts(&fake, slug, "issues/500/comments").len(), comments);
+        assert_eq!(standing(&st, slug, 41).0, "review");
+
+        // The other Designer of the team: its verdict is posted, and it's now #41's reviewer.
+        tool(&st, other, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "The list overflows." })).await.unwrap();
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().reviewers["designer"], other.id);
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["1234567abc"] })).await.unwrap();
+        assert_eq!(woken(&st, other).len(), 1, "round 2 of #41");
+    }
+
+    #[tokio::test]
+    async fn the_designer_that_replaced_a_deleted_one_reviews_its_ticket() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("rv-designer-new", "octo/rv-designer-new");
+        let mut store = ticket("Store", &[]);
+        store["ui"] = json!(true);
+        let (dev, team) = building_with(&st, &fake, name, &["designer"], vec![store, ticket("API", &[])]).await;
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert_eq!(woken(&st, &team[0]).len(), 1);
+
+        // The only Designer is deleted while its review is queued, and a new one joins the team.
+        st.db.delete_agent(&team[0].id).unwrap();
+        let new = busy(&st, "New designer", name, "designer");
+        tool(&st, &new, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "The list overflows." })).await.unwrap();
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().reviewers["designer"], new.id);
+    }
+
+    #[tokio::test]
     async fn a_ui_ticket_skips_the_designer_when_the_team_has_none_or_the_settings_take_it_off() {
         // No Designer on the team: QA alone reviews the UI ticket.
         let (fake, st) = (fake_github(), state());
@@ -11754,6 +12325,230 @@ pub(crate) mod tests {
         let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         assert!(out.starts_with("Submitted #41: designer agent (Designer) are reviewing it"), "{out}");
         assert!(woken(&st, &team[0])[0].contains("This is a UI ticket: run the app on the branch"), "{:?}", woken(&st, &team[0]));
+    }
+
+    // ---- The Delivery runs the project's LoftFlow (#989) ----
+
+    /// The user saves `steps` as `name`'s LoftFlow.
+    async fn loftflow(st: &AppState, name: &str, steps: Value) {
+        crate::loftflow::put_route(State(st.clone()), Json(json!({ "project": name, "steps": steps }))).await.ok().unwrap();
+    }
+
+    fn check(roles: Value) -> Value {
+        json!({ "kind": "check", "roles": roles })
+    }
+
+    fn verdicts(st: &AppState, slug: &str, n: i64) -> Value {
+        serde_json::to_value(&st.db.get_delivery(slug, 40).unwrap().unwrap().ticket(n).unwrap().verdicts).unwrap()
+    }
+
+    #[tokio::test]
+    async fn check_steps_run_in_order_their_roles_together_and_a_fail_runs_every_step_again_on_the_new_head() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lf-order", "octo/lf-order");
+        let (dev, team) = building_both(&st, &fake, name, &["qa", "security", "code_reviewer"]).await;
+        let (qa, sec, cr) = (&team[0], &team[1], &team[2]);
+        let build = json!({ "kind": "build", "roles": [{ "role": "dev" }] });
+        loftflow(&st, name, json!([build, check(json!([{ "role": "qa" }, { "role": "security" }])), check(json!([{ "role": "code_reviewer" }]))])).await;
+
+        // The first step's roles are woken together; the next waits.
+        let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) and security agent (Security) are reviewing it, and Loft follows its CI. Then Code reviewer review it."), "{out}");
+        assert_eq!((woken(&st, qa).len(), woken(&st, sec).len(), woken(&st, cr).len()), (1, 1, 0));
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pending", "security": "pending" }));
+        assert!(tool(&st, cr, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "x" })).await.unwrap_err().starts_with("#41 isn't waiting for your review"));
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(out, "Posted your pass on #500. #41 waits for its other reviewers.");
+        assert!(woken(&st, cr).is_empty());
+
+        // The step's last pass wakes the next step.
+        let out = tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(out, "Posted your pass on #500. Next on #41: code_reviewer agent (Code reviewer) reviewing it.");
+        let w = woken(&st, cr);
+        assert!(w.len() == 1 && w[0].contains("review ticket #41 \"Store\""), "{w:?}");
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "code_reviewer": "pending", "qa": "pass", "security": "pass" }));
+        assert_eq!(standing(&st, slug, 41).0, "review");
+
+        // A fail sends it back to its Dev; the new head goes through every step again, from the first.
+        let out = tool(&st, cr, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "store.rs:3 drops the error." })).await.unwrap();
+        assert!(out.ends_with("The Dev is fixing #41 (round 1 of 3)."), "{out}");
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "1234567abc"] })).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) and security agent (Security) are reviewing it"), "{out}");
+        assert_eq!((woken(&st, qa).len(), woken(&st, sec).len(), woken(&st, cr).len()), (2, 2, 1));
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pending", "security": "pending" }));
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(woken(&st, cr).len(), 2);
+        let out = tool(&st, cr, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Fixed." })).await.unwrap();
+        assert!(out.contains("Closed #41"), "{out}");
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+
+        // `max_rounds` still holds across steps: the last round goes to the user.
+        crate::project_settings::set(&st, name, "max_rounds", &json!(1), None).unwrap();
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        tool(&st, sec, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        let out = tool(&st, cr, "review_ticket", json!({ "number": 42, "verdict": "changes", "notes": "api.rs:1 panics." })).await.unwrap();
+        assert!(out.contains("so it waits for the user now"), "{out}");
+        assert_eq!(standing(&st, slug, 42).0, "needs_human");
+    }
+
+    /// The step the Delivery card names for ticket `n`.
+    fn step_of(st: &AppState, slug: &str, n: i64) -> Value {
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        crate::delivery::delivery_json(st, &d)["tickets"].as_array().unwrap().iter().find(|t| t["number"] == n).unwrap()["step"].clone()
+    }
+
+    #[tokio::test]
+    async fn the_delivery_card_names_each_tickets_loftflow_step() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lf-step", "octo/lf-step");
+        let (dev, team) = building_both(&st, &fake, name, &["qa", "security", "code_reviewer"]).await;
+        let (qa, sec) = (&team[0], &team[1]);
+        let build = json!({ "kind": "build", "roles": [{ "role": "dev" }] });
+        let design = json!({ "kind": "design", "roles": [{ "role": "designer", "label": "ui" }], "on": true });
+        loftflow(&st, name, json!([design, build, check(json!([{ "role": "qa" }, { "role": "security" }])), check(json!([{ "role": "code_reviewer" }]))])).await;
+
+        assert_eq!(standing(&st, slug, 41).0, "started");
+        assert_eq!(step_of(&st, slug, 41), json!("Build"));
+        // An open ticket: none, unless it's a UI ticket waiting for its mockup while the Design step is on.
+        assert_eq!(standing(&st, slug, 42).0, "open");
+        assert_eq!(step_of(&st, slug, 42), Value::Null);
+        crate::delivery::mark_ui(&st, slug, 40, 42);
+        assert_eq!(step_of(&st, slug, 42), json!("Design"));
+
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert_eq!(step_of(&st, slug, 41), json!("QA + Security"));
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(step_of(&st, slug, 41), json!("Code Review"));
+    }
+
+    #[tokio::test]
+    async fn a_role_applies_only_to_tickets_with_its_label_and_a_step_with_no_agent_is_skipped() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lf-labels", "octo/lf-labels");
+        // #41 is a UI ticket; #42 is labelled `backend`. No Security on the team.
+        let (dev, team) = building_ui(&st, &fake, name, &["qa", "designer"]).await;
+        let (qa, designer) = (&team[0], &team[1]);
+        fake.route("POST", &format!("/repos/{slug}/issues/42/comments"), 201, json!({}));
+        fake.route("GET", &format!("/repos/{slug}/issues/42"), 200, gh_ticket(slug, 42, "open", "## What to build\n\nAPI."));
+        fake.route("PATCH", &format!("/repos/{slug}/issues/42"), 200, gh_ticket(slug, 42, "closed", "## What to build\n\nAPI."));
+        let mut t42 = gh_ticket(slug, 42, "open", "## What to build\n\nAPI.");
+        t42["labels"] = json!([{ "name": "ready-for-agent" }, { "name": "backend" }]);
+        crate::mirror::bring_in(&st, name, slug, &t42).unwrap();
+        let build = json!({ "kind": "build", "roles": [{ "role": "dev" }] });
+        loftflow(
+            &st,
+            name,
+            json!([
+                build,
+                check(json!([{ "role": "qa" }, { "role": "security" }])),
+                check(json!([{ "role": "security" }])),
+                check(json!([{ "role": "designer", "label": "ui" }])),
+                check(json!([{ "role": "qa", "label": "backend" }])),
+            ]),
+        )
+        .await;
+
+        // #41: QA (Security has no agent), then the Designer; the `backend` step doesn't apply.
+        let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) are reviewing it, and Loft follows its CI. Then Designer review it. Loft wakes you"), "{out}");
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pending" }));
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(out, "Posted your pass on #500. Next on #41: designer agent (Designer) reviewing it.");
+        let out = tool(&st, designer, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Matches." })).await.unwrap();
+        assert!(out.contains("Closed #41"), "{out}");
+        assert_eq!(woken(&st, qa).len(), 1, "QA's `backend` step skipped #41");
+
+        // #42: QA, then QA again for `backend`; the Designer's step skips it.
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        assert!(out.starts_with("Submitted #42: qa agent (QA) are reviewing it, and Loft follows its CI. Then QA review it."), "{out}");
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(out, "Posted your pass on #500. Next on #42: qa agent (QA) reviewing it.");
+        assert_eq!(verdicts(&st, slug, 42), json!({ "ci": "pending", "qa": "pending" }));
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "Backend ok." })).await.unwrap();
+        assert!(out.contains("Closed #42"), "{out}");
+        assert_eq!(woken(&st, designer).len(), 1, "not woken for #42");
+    }
+
+    #[tokio::test]
+    async fn the_check_steps_are_fixed_at_the_submit_so_a_label_removed_mid_round_skips_no_later_step() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lf-unlabel", "octo/lf-unlabel");
+        let (dev, team) = building_both(&st, &fake, name, &["qa", "security"]).await;
+        let (qa, sec) = (&team[0], &team[1]);
+        let labelled = |labels: Value, at: &str| {
+            let mut t41 = gh_ticket(slug, 41, "open", "## What to build\n\nStore.");
+            (t41["labels"], t41["updated_at"]) = (labels, json!(at));
+            crate::mirror::bring_in(&st, name, slug, &t41).unwrap();
+        };
+        labelled(json!([{ "name": "ready-for-agent" }, { "name": "backend" }]), "2026-10-31T00:00:00Z");
+        let build = json!({ "kind": "build", "roles": [{ "role": "dev" }] });
+        loftflow(&st, name, json!([build, check(json!([{ "role": "qa", "label": "backend" }])), check(json!([{ "role": "security" }]))])).await;
+        let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) are reviewing it, and Loft follows its CI. Then Security review it."), "{out}");
+
+        // The Dev takes `backend` off the issue during the review: Security still reviews before it closes.
+        labelled(json!([{ "name": "ready-for-agent" }]), "2026-10-31T00:05:00Z");
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert!(!crate::delivery::has_label(&st, &d, d.ticket(41).unwrap(), "backend"), "the mirror took the label off");
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(out, "Posted your pass on #500. Next on #41: security agent (Security) reviewing it.");
+        assert_eq!(woken(&st, sec).len(), 1);
+        assert_eq!(standing(&st, slug, 41).0, "review");
+        let out = tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert!(out.contains("Closed #41"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_flow_edited_mid_round_skips_no_step_still_to_run() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lf-edited", "octo/lf-edited");
+        let (dev, team) = building_both(&st, &fake, name, &["qa", "code_reviewer", "security"]).await;
+        let (qa, cr, sec) = (&team[0], &team[1], &team[2]);
+        let build = json!({ "kind": "build", "roles": [{ "role": "dev" }] });
+        let (q, c, s) = (check(json!([{ "role": "qa" }])), check(json!([{ "role": "code_reviewer" }])), check(json!([{ "role": "security" }])));
+        loftflow(&st, name, json!([build, q, c, s])).await;
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(woken(&st, cr).len(), 1);
+
+        // The user drops the step that already passed while the Code reviewer reviews.
+        loftflow(&st, name, json!([build, c, s])).await;
+        let out = tool(&st, cr, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(out, "Posted your pass on #500. Next on #41: security agent (Security) reviewing it.");
+        assert_eq!(woken(&st, sec).len(), 1);
+        let out = tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert!(out.contains("Closed #41"), "{out}");
+
+        // A new submit reads the edited flow afresh.
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert_eq!(d.ticket(42).unwrap().checks, vec![vec!["code_reviewer".to_string()], vec!["security".to_string()]]);
+    }
+
+    #[tokio::test]
+    async fn a_loftflow_without_the_final_code_review_marks_the_pr_ready_after_the_last_ticket() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lf-no-final", "octo/lf-no-final");
+        let (dev, team) = building_both(&st, &fake, name, &["qa", "code_reviewer"]).await;
+        let build = json!({ "kind": "build", "roles": [{ "role": "dev" }] });
+        loftflow(&st, name, json!([build, check(json!([{ "role": "qa" }]))])).await;
+        for (n, commits) in [(41, submit_41()["commits"].clone()), (42, json!(["0123abcd"]))] {
+            tool(&st, &dev, "submit_ticket", json!({ "number": n, "commits": commits })).await.unwrap();
+            let out = tool(&st, &team[0], "review_ticket", json!({ "number": n, "verdict": "pass", "notes": "ok" })).await.unwrap();
+            if n == 42 {
+                assert!(out.contains("It was the spec's last open ticket: spec PR #500 is now ready for review"), "{out}");
+            }
+        }
+        assert!(woken(&st, &team[1]).is_empty(), "the Code reviewer isn't woken");
+        assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().state, "ready");
     }
 
     // ---- Briefs of UI tickets name the branch's DESIGN.md (#580) ----
@@ -14005,6 +14800,64 @@ pub(crate) mod tests {
 
     fn ui_grill_of(st: &AppState, slug: &str, n: i64) -> Option<Value> {
         crate::delivery::delivery_json(st, &st.db.get_delivery(slug, n).unwrap().unwrap()).get("ui_grill").cloned()
+    }
+
+    /// #991: with the LoftFlow's Design step on, Start delivery builds the spec's other tickets while its UI tickets
+    /// wait; the UI grill still runs on it, and once it ends with the user's approved design the UI ticket starts
+    /// on its own.
+    #[tokio::test]
+    async fn with_the_design_step_on_ui_tickets_wait_for_the_approved_mockup_and_then_start_on_their_own() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("design-step", "octo/design-step");
+        let mut screen = ticket("Screen", &[]);
+        screen["ui"] = json!(true);
+        let (lead, card, _) = planned_with(&st, &fake, name, vec![screen, ticket("Store", &[])], |_, _| {}).await;
+        let iris = team_designer(&st, name);
+        let dev = busy(&st, "Builder", name, "dev");
+        st.rt.lock().unwrap().running.insert(lead.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_issue(slug, 40, "Rounds", &["spec"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_issue(slug, 41, "Screen", &["ui"]));
+        for n in [40, 41] {
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "patched"));
+        }
+        // The user turns the Design step on in Project settings.
+        let mut flow = serde_json::to_value(crate::loftflow::default_flow(&st, name)).unwrap();
+        flow["steps"][0]["on"] = json!(true);
+        crate::loftflow::put_route(State(st.clone()), Json(json!({ "project": name, "steps": flow["steps"] }))).await.ok().unwrap();
+        let card_tickets = || crate::delivery::delivery_json(&st, &st.db.get_delivery(slug, 40).unwrap().unwrap())["tickets"].clone();
+        let states = || st.db.get_delivery(slug, 40).unwrap().unwrap().tickets.iter().map(|t| t.state.clone()).collect::<Vec<_>>();
+
+        // Start delivery: the UI ticket #41 waits for the design, and #42 is built straight away.
+        press(&st, &lead, &card).await.unwrap();
+        assert_eq!(states(), ["open", "started"]);
+        let w = woken(&st, &dev);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("build ticket #42 \"Store\""), "{}", w[0]);
+        assert_eq!((&card_tickets()[0]["step"], &card_tickets()[1]["step"]), (&json!("Design"), &json!("Build")));
+
+        // Its UI grill still runs on the spec, which has started, and the UI ticket waits through it.
+        grill_ui(&st, &lead, "#40", "c1").await.unwrap();
+        assert!(crate::grill::active(&st, &iris.id).is_some());
+        crate::delivery::update(&st, slug, 40, |d| d.ticket_mut(42).unwrap().state = "closed".into()).unwrap();
+        let out = attach(&st, &iris, json!({ "spec": "### Home", "tickets": [{ "ticket": 41, "section": "### Home" }] })).await.unwrap();
+        assert!(out.starts_with("Attached the design:"), "{out}");
+        assert_eq!(states(), ["open", "closed"], "not while the grill runs");
+        assert_eq!(card_tickets()[0]["step"], "Design");
+
+        // The grill ends with the approved design: #41 starts with nobody pressing anything.
+        crate::grill::mcp_call(&st, &iris, "grill_end", &json!({ "summary": "Done." })).unwrap().unwrap();
+        // The ticket starts, then the Dev is woken: wait for both.
+        let woken_on_41 = || woken(&st, &dev).last().is_some_and(|w| w.contains("build ticket #41"));
+        for _ in 0..200 {
+            if states()[0] != "open" && woken_on_41() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(states(), ["started", "closed"]);
+        let w = woken(&st, &dev);
+        assert!(w.last().unwrap().contains("build ticket #41 \"Screen\""), "{w:?}");
+        assert_eq!(card_tickets()[0]["step"], "Build");
     }
 
     #[tokio::test]

@@ -34,6 +34,7 @@ mod hosted;
 mod org;
 mod kill_guard;
 mod lead_delivery;
+mod loftflow;
 mod chat_commands;
 mod login;
 mod loops;
@@ -74,6 +75,7 @@ mod uploads;
 mod voice;
 mod whisper;
 mod workflows;
+mod workflow_pushes;
 mod usage;
 
 use std::path::PathBuf;
@@ -98,6 +100,7 @@ fn main() -> anyhow::Result<()> {
     }
     // Before any thread starts: read once, and kept from everything Loft runs (see updater::take_restart_by_exit).
     updater::take_restart_by_exit();
+    updater::take_build_failed();
     serve()
 }
 
@@ -111,6 +114,7 @@ fn api_routes() -> Router<AppState> {
         .route("/hosted/handoffs/{id}", post(org::decide))
         .route("/agents/{id}/share", post(org::set_shared))
         .route("/update", get(api::update_status))
+        .route("/update/install", post(api::install_update))
         .route("/usage", get(api::usage))
         .route("/claude/login", get(login::get))
         .route("/claude/login/terminal", post(login::open_terminal))
@@ -127,11 +131,15 @@ fn api_routes() -> Router<AppState> {
         .route("/repos/{name}/commits", get(api::repo_commits))
         .route("/repos/{name}/activity", get(api::repo_activity))
         .route("/projects/lead-delivery", get(lead_delivery::get_route).put(lead_delivery::put_route))
+        .route("/projects/loftflow", get(loftflow::get_route).put(loftflow::put_route))
+        .route("/projects/loftflow/proposals/{id}", post(loftflow::decide_route))
+        .route("/projects/loftflow/draft", post(loftflow::draft_route))
         .route("/projects", post(new_project::create))
         .route("/projects/check", get(new_project::check))
         .route("/project-settings", get(project_settings::get).put(project_settings::put))
         .route("/project-settings/branches", get(project_settings::branches))
         .route("/project-settings/merge-methods", get(project_settings::merge_methods))
+        .route("/project-settings/labels", get(project_settings::labels))
         .route("/project-settings/reviewer", post(project_settings::create_reviewer))
         .route("/project-settings/apply-team", post(project_settings::apply_team))
         .route("/agents", get(api::list_agents).post(api::create_agent))
@@ -359,6 +367,7 @@ async fn serve() -> anyhow::Result<()> {
     });
     tokio::spawn(agents::backfill_context(state.clone()));
     tokio::spawn(updater::clear_set_aside());
+    tokio::spawn(updater::find_older_build(root.clone()));
     // Hosted machines get new versions from the control plane, never by pulling and building on the machine.
     if !hosted::on() {
         tokio::spawn(updater::updater(state.clone(), root.clone()));

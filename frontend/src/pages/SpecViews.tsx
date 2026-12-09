@@ -51,8 +51,8 @@ export function Bar({ done, total, stage }: { done: number; total: number; stage
   );
 }
 
-/** The "Needs you" and "waiting for the Lead" lines of a Delivery, the same on the spec panel and the Delivery card. */
-export function DeliveryWaits({ d, className }: { d: { waiting_on_you?: number[]; waiting_for_lead?: number[] } | null; className?: string }) {
+/** The "Needs you", "waiting for the Lead" and "waiting for the design" lines of a Delivery, the same on the spec panel and the Delivery card. */
+export function DeliveryWaits({ d, className }: { d: Parameters<typeof deliveryWaits>[0]; className?: string }) {
   return <>{deliveryWaits(d).map((l) => <div key={l.text} className={cx(TONE_TEXT[l.tone], className)}>{l.text}</div>)}</>;
 }
 
@@ -71,7 +71,7 @@ export function Who({ d, agentById }: { d: DeliverySummary | null; agentById: Ma
   const running = d?.tickets.filter((t) => t.agent_id) ?? [];
   // Waiting for CI: no agent is on it, Loft follows its CI on GitHub.
   const onCi = d?.tickets.filter((t) => t.waiting_for_ci) ?? [];
-  if (!d || (!running.length && !onCi.length && !d.waiting_for_lead?.length && !d.waiting_on_you?.length)) return null;
+  if (!d || (!running.length && !onCi.length && !deliveryWaits(d).length)) return null;
   return (
     <div className="space-y-0.5 text-[11.5px] text-fg-2">
       {running.map((t) => {
@@ -340,7 +340,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
             const l = onGithub ?? ticketState(x);
             const verdicts = Object.entries(x.verdicts);
             return (
-              <li key={x.key} className="relative -ml-[25px] grid grid-cols-[16px_46px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 rounded-md px-1.5 py-1 text-[12.5px] hover:bg-white/[0.04] @min-[521px]:grid-cols-[16px_46px_minmax(0,1fr)_auto_auto_150px]">
+              <li key={x.key} className="relative -ml-[25px] grid grid-cols-[16px_46px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 rounded-md px-1.5 py-1 text-[12.5px] hover:bg-white/[0.04] @min-[521px]:grid-cols-[16px_46px_minmax(10rem,1fr)_auto_auto_150px]">
                 <span className={cx("grid size-4 place-items-center rounded-full", TONE_BG[l.tone], l.tone === "muted" ? "text-fg-3" : "text-ink-950")}>
                   {reading ? null : x.state === "closed" ? <Check className="size-3" /> : x.current ? <CircleDot className="size-3" /> : null}
                 </span>
@@ -351,11 +351,11 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                   <span className={cx("col-[3/-1] truncate @min-[521px]:col-auto", x.state === "closed" ? "text-fg-3" : "text-fg")}>{x.title}</span>
                 )}
                 {verdicts.length > 0 && (
-                  <span className="col-start-3 inline-flex gap-2 font-mono text-[10px] whitespace-nowrap @min-[521px]:col-auto">
-                    {verdicts.map(([role, v]) => <span key={role} className={v === "pass" ? "text-good" : "text-fg-3"} title={`${role}: ${v}`}>{role} {v === "pass" ? "✓" : "…"}</span>)}
+                  <span className="col-[3/-1] flex flex-wrap gap-x-2 font-mono text-[10px] @min-[521px]:col-auto">
+                    {verdicts.map(([role, v]) => <span key={role} className={cx("whitespace-nowrap", v === "pass" ? "text-good" : "text-fg-3")} title={`${role}: ${v}`}>{role} {v === "pass" ? "✓" : "…"}</span>)}
                   </span>
                 )}
-                <span className={cx("font-mono text-[10.5px] whitespace-nowrap @min-[521px]:col-start-5 @min-[521px]:justify-self-auto", verdicts.length ? "col-start-4 justify-self-end" : "col-start-3 justify-self-start", TONE_TEXT[still && l.tone === "accent" ? "muted" : l.tone])} title={x.waiting ?? undefined}>{l.text}</span>
+                <span className={cx("col-[3/-1] font-mono text-[10.5px] @min-[521px]:col-[5/6]", TONE_TEXT[still && l.tone === "accent" ? "muted" : l.tone])} title={x.waiting ?? undefined}>{l.text}</span>
                 <span className={cx("relative z-10 col-[3/-1] flex min-w-0 max-w-full justify-self-start @min-[521px]:col-start-6", !who && "hidden @min-[521px]:flex")}>
                   {who?.kind === "owner" && (
                     <span className="inline-flex min-w-0 items-center gap-1.5 text-[12px] text-fg-2" data-ticket-owner>

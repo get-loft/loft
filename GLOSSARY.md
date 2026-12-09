@@ -13,7 +13,7 @@ A label that keeps agents together, such as Dineout or Loft. It owns no projects
 _Avoid_: Workspace, organisation
 
 **Team**:
-The agents of one group. A team has at most one Lead. A Delivery's team is the group's: its Lead hands out the tickets of any project the group's agents work in, any of its Devs can build them, and its reviewers review them. The Lead and the Devs are never taken from another group. A reviewer role (QA, Security, Code reviewer, Designer) the group lacks comes from the project: its agent in that role with no group first, then another group's, with a line in the spec's thread naming it and its group; when nobody in the project has the role, it's skipped, with a line in the spec's thread. Any other reviewer of another group can't give a verdict. Agents with no group keep the old rule: the team of a project is the agents that have it. On a group's Delivery they fill in only a role the group lacks. A Delivery's group is its planner's; one nobody planned (a spec from another Loft or GitHub, a ticket the user wrote) gets the only group whose agents work in its project or, when more than one does, the group the user picks at Start delivery.
+The agents of one group. A team has at most one Lead. A Delivery's team is the group's: its Lead hands out the tickets of any project the group's agents work in, any of its Devs can build them, and its reviewers review them. The Lead and the Devs are never taken from another group. A reviewer role (QA, Security, Code reviewer, Designer) the group lacks comes from the project: its agents in that role with no group first, else those of one other group, with a line in the spec's thread naming them and their group; when nobody in the project has the role, it's skipped, with a line in the spec's thread. Any other reviewer of another group can't give a verdict. Agents with no group keep the old rule: the team of a project is the agents that have it. On a group's Delivery they fill in only a role the group lacks. A Delivery's group is its planner's; one nobody planned (a spec from another Loft or GitHub, a ticket the user wrote) gets the only group whose agents work in its project or, when more than one does, the group the user picks at Start delivery.
 _Avoid_: Squad, crew
 
 **Project**:
@@ -23,6 +23,10 @@ _Avoid_: Workspace (that is the agent's private folder), group
 **Home**:
 The page at Loft's root, the first one the user sees. Its Overview shows, in order, what needs the user, the work moving now (by Delivery) and the projects; its Stats tab (`/stats`) shows this week's numbers and the charts.
 _Avoid_: Dashboard, Repos page
+
+**Live view**:
+A web page that shows one team at a glance: the team's Lead in the middle (the team's name when it has none) and a card for each of its agents, with what the agent is doing and its state (Working, Needs you, Waiting or Idle). A line joins each working agent to the team and turns to the attention colour when that agent needs the user. Opens from the Live view link on the Agents page. Web only; hosted lofts have it too.
+_Avoid_: Dashboard, live map, monitor
 
 **Project page**:
 One project's own page in Loft, opened from the Projects list or the Home: an Overview tab (branch, local changes, pull requests, issues, Deliveries, recent commits, sites) and a Settings tab with its Project settings.
@@ -47,6 +51,18 @@ _Avoid_: Preset, start from, blueprint
 **Delivery**:
 Loft running a spec's tickets, or one standalone ticket, from published to merged: it starts each unblocked ticket on the Dev, hands its commits to the reviewers while it follows their CI on GitHub and the Dev starts the next unblocked ticket (with at most one of its tickets in review; a fix waits for the ticket being built and comes before any new one), closes it when they pass and the CI is green, and tells the user when a ticket needs them or the spec PR is ready and its CI green: Loft keeps following the CI after it marks the PR ready, and a red one sends the Dev a final round, like the final Code Review's. When the spec PR merges, into any base branch, Loft closes the spec and any ticket still open in its repo (one in another repo keeps its Owner) and ends the Delivery, even one never started. No agent coordinates it.
 _Avoid_: Build, run, pipeline
+
+**LoftFlow**:
+A project's ordered list of steps that its Deliveries run: design before the build for specs with UI tickets, then the build, then the checks, then the final Code Review. Each step names one or more roles that run together, and may apply only to tickets with a given label (such as `ui`). The user edits it in Project settings; an agent can only propose a change, which waits for the user's approval.
+_Avoid_: Workflow (that is a GitHub Actions workflow), pipeline, ticket flow
+
+**Step**:
+One stage of a LoftFlow: the roles it wakes, and the label a ticket needs for it to apply. A step whose role has no agent on the team is skipped.
+_Avoid_: Stage, phase, job
+
+**Priority**:
+How soon a ticket or a spec should be built: high, normal (the default) or low, shown on GitHub as a `priority:high` or `priority:low` label. Free Devs take the highest-priority ready ticket of the highest-priority spec first.
+_Avoid_: Urgency, rank, order
 
 **Stalled**:
 A Delivery waiting on a step no agent is working on: the run woken for it ended, failed or was lost to a restart without the call its step expects. It stays stalled until its PR is merged or closed (Loft then ends it, settled, without waking anyone), until the user resumes it, or until the Lead does where the project's option "The Lead can start and resume Deliveries" is on and the stall is transient (usage limit, API error, a failed or lost run, or a run that ended without a question): it then tells the Lead as well as the user. A stall that waits on the user's decision, or one the limits held back, is never resumed by the Lead.

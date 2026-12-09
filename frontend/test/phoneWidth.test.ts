@@ -82,16 +82,30 @@ test("Projects, its skeleton and the Project page use one column on a phone, so 
   assert.deepEqual(growingGrids(page), []);
 });
 
-test("Projects calms its cards under reduced motion, and its sort and the Project page's tabs have 44px hit areas", async () => {
+test("Projects calms its cards under reduced motion, and its sort and Project settings' list and choices have 44px hit areas", async () => {
   stub({ repos: [repo], github: {}, tasks: [], deliverySummaries: [] });
   const projects = await render("/projects", "/src/pages/Projects.tsx");
   assert.ok(projects.firstElementChild?.classList.contains("motion-calm"));
   const sorts = projects.querySelectorAll("[data-tab]");
   assert.equal(sorts.length, 3);
   assert.ok([...sorts].every(hit44));
-  const page = await render("/projects/harbor", "/src/pages/ProjectPage.tsx", "/projects/:name");
-  const tabs = page.querySelectorAll("[data-tab]");
-  assert.ok(tabs.length >= 2 && [...tabs].every(hit44));
+  stub({ repos: [repo], projectSettings: { project: "harbor", settings: [
+    { key: "ci_mode", label: "CI mode", help: "When.", kind: "choice", default: "a", value: "a", changed: null, choices: [{ value: "a", label: "A", help: "" }, { value: "b", label: "B", help: "" }] },
+  ] } });
+  const settings = await render("/projects/harbor/settings/delivery", "/src/pages/ProjectSettings.tsx", "/projects/:name/settings/:page");
+  const links = settings.querySelectorAll('nav[aria-label="Project settings"] a');
+  assert.equal(links.length, 4);
+  assert.ok([...links].every(hit44));
+  const choices = settings.querySelectorAll("[data-tab]");
+  assert.equal(choices.length, 2);
+  assert.ok([...choices].every(hit44));
+  assert.deepEqual(growingGrids(settings), [], "one column on a phone");
+
+  stub({ repos: [repo], projectSettings: { project: "harbor", settings: [
+    { key: "sccache", label: "Rust build cache", help: "Whether.", kind: "choice", default: "off", value: "off", changed: null, choices: [{ value: "off", label: "Off", help: "" }, { value: "on", label: "On", help: "" }] },
+  ] } });
+  const build = await render("/projects/harbor/settings/build", "/src/pages/ProjectSettings.tsx", "/projects/:name/settings/:page");
+  assert.ok(hit44(build.querySelector('[role="switch"][aria-label="Rust build cache"]')), "a row's switch");
 });
 
 test("the help (?), the interview's Close and the Autonomy tab's Cancel have 44px hit areas", async () => {
@@ -228,6 +242,25 @@ test("the agent panel's tabs are a tablist that says which tab is open, and Acce
   await act(async () => tabs[5].click());
   assert.deepEqual(selected(), ["Files"]);
   assert.ok(tabs.every((t) => t.classList.contains("hit-44")), "every tab gets a 44px hit area on a phone");
+});
+
+test("the Config tab's bottom: Workspace, Export and Danger zone under eyebrows, one button size, Save bar last (#1113)", async () => {
+  stub({ workspaceSize: { bytes: 1.8e9 } });
+  const { Inspector } = await vite.ssrLoadModule("/src/pages/agents/Inspector.tsx");
+  const { MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts");
+  const div = await renderEl(h(MemoryRouter, null, h(Inspector, { agent: { ...agent, avatar: { svg: "<svg></svg>" }, prompt: "", personality: "", model: "opus", effort: "", role: "custom", projects: [] }, groups: [], projects: [], perms: [], onCleared: () => {} })));
+  const save = [...div.querySelectorAll("button")].find((b) => b.textContent === "Save changes")!;
+  const bar = save.closest(".sticky")!;
+  const stack = bar.parentElement!;
+  assert.ok(stack.classList.contains("space-y-6"), "every group sits in the one space-y-6 stack");
+  assert.ok(stack.lastElementChild === bar, "the Save bar is the panel's footer");
+  for (const c of ["bottom-0", "-mx-5", "-mb-5"]) assert.ok(bar.classList.contains(c), c);
+  const groups = [...stack.children].map((g) => g.querySelector(".eyebrow")?.textContent);
+  assert.deepEqual(groups.slice(-5, -1), ["Permission mode", "Workspace", "Export", "Danger zone"]);
+  assert.match(div.textContent!, /Takes 1\.8 GB on this Mac\./);
+  const bottom = [...stack.children].slice(-4, -1).flatMap((g) => [...g.querySelectorAll("a.btn, button.btn")]);
+  assert.deepEqual(bottom.map((b) => b.textContent!.trim()), ["Clean workspace", "Export agent", "Clear chat history", "Delete agent"]);
+  assert.ok(bottom.every((b) => ![...b.classList].some((c) => c.startsWith("text-["))), "one button size: plain btn");
 });
 
 test("the Import dialog's notes wrap a long name with no spaces, so the dialog can't scroll sideways on a phone", async () => {

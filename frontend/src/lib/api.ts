@@ -3,6 +3,7 @@ import { errorText } from "./useAction.ts";
 import type { AgentTemplate } from "./newAgent";
 import type { PlanName } from "./includedUsage";
 import type { UiGrill } from "./uiGrill";
+import type { FlowStep, LoftFlowView } from "./loftflow";
 
 export type Avatar = { svg: string };
 
@@ -185,8 +186,9 @@ export type IssueDelivery = {
   current?: { number: number; title: string } | null;
   /** What the spec's tickets wait on outside it: starting it before those close leaves them waiting. */
   waits_on?: WaitsOn[];
-  /** `waiting_for_ci`: its reviewers all passed, only its CI is left (no agent on it), since `ci_since` (RFC 3339). */
-  tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null }[];
+  /** `waiting_for_ci`: its reviewers all passed, only its CI is left (no agent on it), since `ci_since` (RFC 3339).
+   *  `rounds`: its changes rounds so far; `log`: each submit, verdict and CI result, oldest first (an older server sends neither). */
+  tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; step?: string | null; rounds?: number; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
   /** With a Lead on the team: the ready tickets nobody has yet, while the Lead hands them out. */
   waiting_for_lead?: number[];
   /** Tickets that had too many rounds of changes: no agent runs them until the user resumes. */
@@ -668,11 +670,19 @@ type HerdrStatus = {
 };
 
 export type UpdateStatus = {
-  phase: "disabled" | "up_to_date" | "waiting" | "updating" | "restart" | "error" | "blocked";
+  phase: "disabled" | "up_to_date" | "waiting" | "available" | "updating" | "restart" | "error" | "blocked";
   current: string;
   /** The branch Loft follows: Update from in Settings, else the checkout's; null when detached (older servers omit it). */
   branch?: string | null;
   latest: string | null;
+  /** For "available": the full sha of `latest`, which the Update click sends (older servers omit it). */
+  latest_sha?: string | null;
+  /** For "available": the subject line of the commit it offers (older servers omit it). */
+  subject?: string | null;
+  /** Whether each new commit on `branch` waits for the Update click: it isn't origin's default branch (older servers omit it). */
+  asks?: boolean;
+  /** origin's default branch, which updates by itself (older servers omit it). */
+  default_branch?: string | null;
   running_agents: number;
   error: string | null;
   /** For "restart": why the restart hasn't happened. For "blocked": why the checkout can't update. */
@@ -681,6 +691,9 @@ export type UpdateStatus = {
   since?: string | null;
   /** For "restart": the sweep or clean the restart waits for, with its build on disk, and since when. */
   before_restart?: { what: "sweeping" | "sweep" | "clean" | "runs"; since: string } | null;
+  /** For "updating": the step it is on ("Pulling develop", "Building backend") and since when (older servers omit them). */
+  step?: string | null;
+  step_since?: string | null;
 };
 
 export type Settings = {
@@ -693,6 +706,8 @@ export type Settings = {
   /** The branch of origin auto-update follows; "" follows the checkout's own, as before. Saving another switches to it. */
   update_from?: string;
   show_simulator: boolean;
+  /** Session, week, RAM and temperature as meters in the top bar; off (Menu, the default) puts them in its status menu. Missing from older servers. */
+  readings_in_bar?: boolean;
   messaging_rules: boolean;
   /** Where the daily backups go; "" is Loft/backups in the system's data folder (~/Library/Application Support on a Mac, %APPDATA% on Windows). */
   backup_dir: string;
@@ -916,7 +931,10 @@ export type SystemReading = {
 
 /** A folder suggested for the Projects folder: `label` is `path` with `~` for home; `repos` counts the git repos in it. */
 export type FolderSuggestion = { path: string; label: string; repos: number };
-export type Info = { projects_dir: string; storage_dir: string; github_token: boolean; version: string; platform: string; features: string[] };
+export type Info = { projects_dir: string; storage_dir: string; github_token: boolean; version: string; platform: string; features: string[]; older_build?: OlderBuild | null };
+/** start.sh's build failed and Loft runs the older build on disk (updater.rs): the short shas of the running build and
+ *  of the checkout's HEAD, the build's first error lines, and the fix. */
+export type OlderBuild = { running: string; head: string; error: string; fix: string; since: string };
 
 /** One of a project's settings: its choices, Loft's default, its value and, once changed, when and by which agent (none: the user).
  *  A `branch` setting takes one of the repo's branches (`projectBranches`) instead of `choices`; empty is the repo's default branch.
@@ -1031,6 +1049,8 @@ export const api = {
   leadDelivery: (project: string) => req<LeadDeliveryView>("GET", `/projects/lead-delivery?project=${encodeURIComponent(project)}`),
   saveLeadDelivery: (project: string, change: Partial<LeadDeliveryOptions>) => req<LeadDeliveryView>("PUT", "/projects/lead-delivery", { project, ...change }),
   restart: () => req<{ ok: boolean }>("POST", "/restart"),
+  /** "Update to <sha>": installs the commit an update from another branch offers; refused once the branch moved on. */
+  installUpdate: (sha: string) => req<{ ok: boolean }>("POST", "/update/install", { sha }),
   herdrStatus: () => req<HerdrStatus>("GET", "/herdr"),
   /** Builds the client, links Loft's plugin into this machine's Herdr and opens the agents' tabs. */
   herdrSetup: () => req<{ ok: boolean; done: string[]; message: string }>("POST", "/herdr/setup"),
@@ -1075,9 +1095,13 @@ export const api = {
   /** Asks Loft's own agent `loft` to set up an agent in a reviewer role the project's team has no one in. */
   /** Gives the agents whose main project it is the project's team defaults that are set; `applied` names the ones it changed. */
   applyTeamDefaults: (project: string) => req<ProjectSettingsView & { applied: { id: string; name: string }[] }>("POST", "/project-settings/apply-team", { project }),
-  createReviewer: (project: string, role: string) => req<{ agent: { id: string; name: string }; message: string }>("POST", "/project-settings/reviewer", { project, role }),
   projectBranches: (project: string) => req<ProjectBranches>("GET", `/project-settings/branches?project=${encodeURIComponent(project)}`),
   projectMergeMethods: (project: string) => req<ProjectMergeMethods>("GET", `/project-settings/merge-methods?project=${encodeURIComponent(project)}`),
+  projectLabels: (project: string) => req<{ repo: string; labels: string[] }>("GET", `/project-settings/labels?project=${encodeURIComponent(project)}`),
+  loftflow: (project: string) => req<LoftFlowView>("GET", `/projects/loftflow?project=${encodeURIComponent(project)}`),
+  setLoftflow: (project: string, steps: FlowStep[]) => req<LoftFlowView>("PUT", "/projects/loftflow", { project, steps }),
+  draftLoftflow: (project: string, text: string) => req<{ lead: { id: string; name: string; avatar: Avatar } }>("POST", "/projects/loftflow/draft", { project, text }),
+  decideLoftflow: (id: number, decision: "approve" | "reject") => req<LoftFlowView>("POST", `/projects/loftflow/proposals/${id}`, { decision }),
 
   agents: () => req<Agent[]>("GET", "/agents"),
   /** Only what the ⌘J shortcut reads; see docs/needs-you-api.md for the whole item. */
