@@ -88,8 +88,11 @@ public struct LoftUpdate: Decodable, Hashable {
         return (phase, why, error) != (previous?.phase, previous?.why, previous?.error) || restartFailed
     }
 
-    /// The restart was tried and didn't happen: the caption says so in failure ink.
+    /// The restart was tried and didn't happen.
     public var restartFailed: Bool { why?.hasPrefix("restart failed") ?? false }
+
+    /// `restartNote` is the server's reason a restart failed, shown in failure ink; not the running agents' note.
+    public var restartNoteFails: Bool { restartFailed && restartNote == why }
 
     /// For "restart": why Restart is off, or why it didn't happen, as a caption under the row; nil when `held` says it.
     public var restartNote: String? {

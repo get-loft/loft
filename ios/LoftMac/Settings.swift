@@ -302,7 +302,7 @@ struct UpdatesSettings: View {
         }
         .font(.callout.monospaced())
         if stale { Text("Can't reach Loft: this status may be out of date.").font(.caption).foregroundStyle(Theme.attentionInk).accessibilityIdentifier("updateStale") }
-        if let note = s.restartNote { Text(note).font(.caption).foregroundStyle(s.restartFailed ? Theme.failureInk : .secondary).textSelection(.enabled).accessibilityIdentifier("updateRestartWhy") }
+        if let note = s.restartNote { Text(note).font(.caption).foregroundStyle(s.restartNoteFails ? Theme.failureInk : .secondary).textSelection(.enabled).accessibilityIdentifier("updateRestartWhy") }
         if s.phase == "blocked" || s.phase == "error" {
             Text(view.title).font(s.phase == "error" ? .caption.monospaced() : .caption).foregroundStyle(s.phase == "error" ? Theme.failureInk : .secondary)
                 .textSelection(.enabled).accessibilityIdentifier("updateWhy")

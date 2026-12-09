@@ -88,6 +88,15 @@ final class LoftUpdateTests: XCTestCase {
         XCTAssertTrue(failed.endsSent(after: failed, sentAt: sentAt, readAt: sentAt.addingTimeInterval(1)))
     }
 
+    func testOnlyTheFailureItselfIsInFailureInk() {
+        var s = FixtureAPI.update("restart_failed")
+        XCTAssertTrue(s.restartNoteFails, "the caption is the server's restart failed reason")
+        s.runningAgents = 1
+        XCTAssertEqual(s.restartNote, "Restart is off while 1 agent runs.")
+        XCTAssertFalse(s.restartNoteFails, "the agents note stays secondary ink after a failure")
+        XCTAssertFalse(FixtureAPI.update("restart").restartNoteFails)
+    }
+
     func testAHeldRestartSaysWhatItWaitsFor() {
         var s = FixtureAPI.update("restart")
         XCTAssertNil(s.held)
