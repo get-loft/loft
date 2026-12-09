@@ -656,7 +656,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             let quiet = age_secs(&last) / 60;
             let since = run["waiting_since"].as_str().map(String::from).unwrap_or(last.clone());
             let reason = if !waiting.is_empty() && age_secs(&since) / 60 >= QUIET_MINUTES {
-                Some(format!("Waiting on a background task for {} min: {}", age_secs(&since) / 60, waiting.join(", ")))
+                Some(format!("Waiting on a background task for {} min: {}.", age_secs(&since) / 60, clip(&waiting.join(", "), 80)))
             } else if waiting.is_empty() && !last.is_empty() && quiet >= QUIET_MINUTES {
                 let restarts = state.rt.lock().unwrap().auto_restarts.get(&a.id).copied().unwrap_or(0);
                 Some(if restarts >= crate::agents::MAX_AUTO_RESTARTS {
@@ -668,6 +668,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 None
             };
             if let Some(reason) = reason {
+                // The button just says Restart (it fits on a phone); the reason says what it keeps.
+                let reason = format!("{reason} Restart keeps queued messages.");
                 let id = format!("stuck:{}:{}", a.id, a.last_run_at.clone().unwrap_or_default());
                 items.push(Item {
                     kind: "stuck",
@@ -680,7 +682,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     created_at: since,
                     links: vec![],
                     actions: vec![
-                        action("restart", "Restart (keeps queued messages)", "POST", format!("/api/agents/{}/restart", a.id), json!({})),
+                        action("restart", "Restart", "POST", format!("/api/agents/{}/restart", a.id), json!({})),
                         open_chat(&a.id),
                         dismiss(&id),
                     ],
@@ -1734,6 +1736,26 @@ mod tests {
         }
         assert!(r.contains("password=[redacted]") && r.contains("--api-key=[redacted]") && r.ends_with(" ok"), "{r}");
         assert_eq!(redact("Monthly pricing, 8 dollars? Yes."), "Monthly pricing, 8 dollars? Yes.");
+    }
+
+    /// The stuck item's button fits on a phone ("Restart"); its reason says what a restart keeps, even after a long task list.
+    #[test]
+    fn a_stuck_run_offers_restart_and_says_it_keeps_queued_messages() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        let ago = (chrono::Utc::now() - chrono::Duration::minutes(14)).to_rfc3339();
+        {
+            let mut rt = st.rt.lock().unwrap();
+            rt.running.insert(dev.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+            rt.runs.insert(dev.id.clone(), crate::state::RunInfo {
+                last_output_at: ago.clone(), waiting_on: vec!["x".repeat(200)], waiting_since: Some(ago), ..Default::default()
+            });
+        }
+        let items = collect(&st).unwrap();
+        let stuck = items.iter().find(|i| i.kind == "stuck").expect("a stuck item");
+        assert_eq!(stuck.actions[0]["label"], "Restart");
+        assert!(stuck.reason.starts_with("Waiting on a background task for 14 min: xxx"), "{}", stuck.reason);
+        assert!(stuck.reason.ends_with("…. Restart keeps queued messages."), "{}", stuck.reason);
     }
 
     #[tokio::test]
