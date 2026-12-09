@@ -195,10 +195,15 @@ struct NeedsYouRow: View {
                 Spacer(minLength: 0)
                 if let age = item.createdAt { Text(age.shortAgo).font(.caption).foregroundStyle(.secondary) }
             }
+            // The summary is an extra line: the reason often has the specifics (the file a push changed, the command).
             if let s = assist?.summary {
-                Label(s, systemImage: "sparkles").font(.footnote).accessibilityLabel("Summary: \(s)")
-            } else if !item.asksQuestions(store.permissions) {
+                Label(s, systemImage: "sparkles").font(.footnote).foregroundStyle(.secondary)
+                    .accessibilityLabel("Summary: \(s)")
+                    .accessibilityIdentifier("needsYouSummary")
+            }
+            if !item.asksQuestions(store.permissions) {
                 Text(item.reason).font(.footnote).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("needsYouReason")
             }
             if item.changesWorkflows { WorkflowWarningLabel() }
             if let cmd = item.shownCommand(store.permissions) {
@@ -234,7 +239,7 @@ struct NeedsYouRow: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("needsYou-\(item.type)")
         .task(id: item.id) {
-            guard item.answerAction != nil || item.text.count > item.reason.count + 40 else { return }
+            guard item.answerAction != nil || item.text.count > item.reason.count + 40 || OnDeviceFeatures.needsYouSummaryFixture != nil else { return }
             assist = await OnDeviceFeatures.needsYouAssist(item)
         }
         .sheet(item: Binding(get: { answering.map(AnswerDraft.init) }, set: { answering = $0?.text })) { draft in
