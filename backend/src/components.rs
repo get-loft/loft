@@ -77,8 +77,8 @@ fn check_table(d: &Value) -> Result<(), String> {
     for (i, row) in d["rows"].as_array().into_iter().flatten().enumerate() {
         let cells = row.as_array().map_or(0, Vec::len);
         if cells != n {
-            let cells_word = if n == 1 { "cell" } else { "cells" };
-            return Err(format!("data.rows[{i}] has {cells}, but needs {n} {cells_word}, one per column"));
+            let word = |k: usize| if k == 1 { "cell" } else { "cells" };
+            return Err(format!("data.rows[{i}] has {cells} {}, but needs {n} {}, one per column", word(cells), word(n)));
         }
     }
     Ok(())
@@ -219,7 +219,8 @@ mod tests {
         assert_eq!(err("table", json!({ "rows": [] })), "Bad data for \"table\": data.columns is missing.");
         assert_eq!(err("table", json!({ "columns": [], "rows": [] })), "Bad data for \"table\": data.columns needs at least 1 item.");
         assert_eq!(err("table", json!({ "columns": ["A"], "rows": [[true]] })), "Bad data for \"table\": data.rows[0][0] must be a string or a number.");
-        assert_eq!(err("table", json!({ "columns": ["A"], "rows": [["x", "y"]] })), "Bad data for \"table\": data.rows[0] has 2, but needs 1 cell, one per column.");
+        assert_eq!(err("table", json!({ "columns": ["A"], "rows": [["x", "y"]] })), "Bad data for \"table\": data.rows[0] has 2 cells, but needs 1 cell, one per column.");
+        assert_eq!(err("table", json!({ "columns": ["A", "B"], "rows": [["x"]] })), "Bad data for \"table\": data.rows[0] has 1 cell, but needs 2 cells, one per column.");
         assert_eq!(err("table", json!({ "columns": ["A"], "rows": [], "colour": "red" })), "Bad data for \"table\": data.colour isn't a field of this Component.");
     }
 

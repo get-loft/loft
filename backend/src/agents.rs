@@ -965,8 +965,6 @@ pub fn redraw_avatar(state: &AppState, agent_id: &str) {
 
 const REDRAW_PROMPT: &str = "[Loft: redraw your sticker] This is not a message from the user. The user asked you to draw a new sticker avatar.\n\nRead your role, personality and standing instructions, then your main project's README and top-level files: the sticker should say who you are and what you do at a glance. Follow the avatar style in your instructions and call `mcp__loft__set_avatar`; if it is rejected, fix the SVG and call it again. Do nothing else in this run.";
 
-/// `add_msg` for a run's output; quiet (grill) runs keep only errors. Their run still counts in the All-time spend.
-#[allow(clippy::too_many_arguments)]
 const SHOW_TOOL: &str = "mcp__loft__show";
 
 /// Adds a Component an agent placed to its reply `joined` (its meta's `components`, and its text version to the
@@ -990,6 +988,8 @@ fn add_component(state: &AppState, agent_id: &str, rid: Option<&str>, joined: Op
     add_msg(state, agent_id, rid, "assistant", "text", &p.text, json!({ "subagent": sub, "components": [placed] })).map(|m| m.id)
 }
 
+/// `add_msg` for a run's output; quiet (grill) runs keep only errors. Their run still counts in the All-time spend.
+#[allow(clippy::too_many_arguments)]
 fn run_msg(quiet: bool, state: &AppState, agent_id: &str, rid: Option<&str>, role: &str, kind: &str, content: &str, meta: Value) -> Option<Message> {
     if quiet && kind != "error" {
         if kind == "run_end"
