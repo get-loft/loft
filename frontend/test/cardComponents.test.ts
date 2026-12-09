@@ -166,6 +166,12 @@ test("a quote shows who said it and where, the where as its link; it isn't a but
   const bad = draw(reply("", [{ name: "quote", data: { text: "x", by: "Lead", where: "here", link: "javascript:alert(1)" } }]));
   assert.equal(bad.querySelector("figcaption a"), null);
   assert.equal(bad.querySelector("figcaption")!.textContent, "Lead · here");
+  // #1171: a browser reads `\` as `/` and drops tabs and newlines, so each of these would open //evil.example.
+  for (const link of ["/\\evil.example/x", "/\\/evil.example", "/\t/evil.example", "/\n/evil.example", "/issues/a\x7f"]) {
+    const sneaky = draw(reply("", [{ name: "quote", data: { text: "x", by: "Lead", where: "here", link } }]));
+    assert.equal(sneaky.querySelector("figcaption a"), null, JSON.stringify(link));
+    assert.equal(sneaky.querySelector("figcaption")!.textContent, "Lead · here");
+  }
 });
 
 test("a quote past 6 lines shows Show all, which opens it in place", () => {
