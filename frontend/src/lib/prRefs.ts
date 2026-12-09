@@ -51,15 +51,21 @@ export function namedPrs(text: string, project: string, prs: PullRequest[]): Pul
 export type MergeRow = { pr: PullRequest; after: number | null };
 
 /**
- * The merge order of `prs` (as `namedPrs` returns them): open ones as named, then merged and closed ones.
- * A PR whose base branch is another listed open PR's head is stacked on it and waits for it.
+ * The merge order of `prs` (as `namedPrs` returns them): open ones as named, a PR stacked on another right after it,
+ * then merged and closed ones. A PR whose base branch is another listed open PR's head is stacked on it and waits for it.
  */
 export function mergeOrder(prs: PullRequest[]): MergeRow[] {
-  const rows = prs.map((pr) => {
-    const base = isOpen(pr) ? prs.find((o) => o !== pr && isOpen(o) && o.slug === pr.slug && !!o.head_ref && o.head_ref === pr.base_ref) : undefined;
-    return { pr, after: base?.number ?? null };
-  });
-  return [...rows.filter((r) => isOpen(r.pr)), ...rows.filter((r) => !isOpen(r.pr))];
+  const open = prs.filter(isOpen);
+  const baseOf = (pr: PullRequest) => open.find((o) => o !== pr && o.slug === pr.slug && !!o.head_ref && o.head_ref === pr.base_ref);
+  const out: MergeRow[] = [];
+  const add = (pr: PullRequest) => {
+    if (out.some((r) => r.pr === pr)) return;
+    out.push({ pr, after: baseOf(pr)?.number ?? null });
+    for (const o of open) if (baseOf(o) === pr) add(o);
+  };
+  for (const pr of open) if (!baseOf(pr)) add(pr);
+  for (const pr of open) add(pr); // PRs stacked on each other in a loop have no base to start from
+  return [...out, ...prs.filter((pr) => !isOpen(pr)).map((pr) => ({ pr, after: null }))];
 }
 
 /** How a row names its PR: `#N` in the agent's project (or, without one, the first named PR's repo), else `owner/repo#N`. */

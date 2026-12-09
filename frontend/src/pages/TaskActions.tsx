@@ -9,16 +9,21 @@ import { useAutoGrow } from "../lib/autoGrow";
 import { atQuery, insertMention, mentionedIn, mentionGroups } from "../lib/mentionPicker";
 import { issuePickerOrder, outsideWarning, projectChoices, projectsOf } from "../lib/team";
 import { MentionMenu } from "../components/MentionMenu";
+import { AgentPicker } from "../components/AgentPicker";
 import { ActionButton } from "../components/ActionButton";
-import { Toggle, WorkflowLine } from "../components/WorkflowWarnings";
+import { useCopied } from "../lib/useCopied";
+import { Disclosure, WorkflowLine } from "../components/WorkflowWarnings";
 import { Callout, ErrorLine, ResultLine } from "../components/Callout";
 import { actionsMinutes, ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, type DeliveryTone } from "../lib/deliveryState";
 import { Sticker } from "../components/Sticker";
 import { useNow } from "../lib/useNow";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { latestOnly } from "../lib/latest";
-import { startDeliveryLabel } from "../lib/startDelivery";
+import { startDeliveryLabel, startGroups } from "../lib/startDelivery";
+import { GroupChoice } from "../components/GroupChoice";
 import { useAction } from "../lib/useAction";
+import { uiGrillHold } from "../lib/uiGrill";
+import { DesignWait } from "../components/DesignWait";
 
 const ACTIVE = ["in_progress", "blocked", "waiting_approval"];
 const FINISHED = ["done", "failed", "cancelled"];
@@ -113,13 +118,15 @@ export function HandOffCard({ task: t, agents }: { task: Task; agents: Agent[] }
   return (
     <section className="rounded-2xl border border-accent/25 bg-accent/[0.05] p-4">
       <div className="flex flex-wrap items-center gap-3">
-        <div className="min-w-0 flex-1">
+        {/* On a phone the text gets its own row and the controls go below it, not a one-word column. */}
+        <div className="min-w-0 flex-1 max-sm:basis-full">
           <div className="text-[14px]">Hand this issue to an agent</div>
           <div className="mt-0.5 text-[12.5px] text-fg-3">
             {t.github ? `It works from #${t.github.number}'s text and reports progress here; GitHub keeps the title, labels and state.` : "It gets the description and reports progress here."}
           </div>
         </div>
-        <select value={agentId} onChange={(e) => setAgentId(e.target.value)} className="chip bg-ink-850 text-[12px]" aria-label="Agent to hand it to">
+        {/* On a phone the picker gets its own row too, so a long "name · project" isn't clipped; Start goes under it. */}
+        <select value={agentId} onChange={(e) => setAgentId(e.target.value)} className="chip min-w-0 bg-ink-850 text-[12px] max-sm:basis-full" aria-label="Agent to hand it to">
           {sorted.map((a) => <option key={a.id} value={a.id}>{a.name}{has(a) ? "" : ` · ${a.project || "no project"}`}</option>)}
         </select>
         <ActionButton icon={<Play className="size-3 fill-current" />} pending={start.busy} pendingLabel="Starting…" disabled={!agentId} onClick={() => start.run(() => api.runTask(t.id, agentId))}>
@@ -200,7 +207,7 @@ function StartedCard({ d, a, children }: { d: IssueDelivery; a: ReturnType<typeo
   const since = line.tone === "ci" ? ciWait(d, now) : null;
   return (
     <section className={cx("@container grid min-w-0 gap-3 rounded-2xl border p-4", TONE_CARD[line.tone])} aria-label={`Delivery: ${title}`} data-delivery-state={line.tone}>
-      <div className="flex items-start gap-2.5">
+      <div className="flex flex-wrap items-start gap-2.5">
         <ToneIcon tone={line.tone} />
         <div className="min-w-0 flex-1 pt-0.5">
           <h3 className="flex flex-wrap items-baseline gap-x-2 text-[15px] font-medium tracking-[-0.01em]">
@@ -220,7 +227,10 @@ function StartedCard({ d, a, children }: { d: IssueDelivery; a: ReturnType<typeo
             </div>
           )}
         </div>
-        <DeliveryButtons d={d} a={a} />
+        {/* On a phone the buttons get their own row, so the reason isn't squeezed beside them. */}
+        <div className="flex items-center gap-2.5 empty:hidden max-sm:basis-full">
+          <DeliveryButtons d={d} a={a} />
+        </div>
       </div>
       <SaidLine said={a.said} />
       <ErrorLine error={a.error} />
@@ -240,11 +250,16 @@ export function SaidLine({ said }: { said: string | null }) {
   if (!said) return null;
   const { head, rest } = firstSentence(said);
   return (
-    <div role="status" className="flex flex-wrap items-baseline gap-1.5 text-[12.5px] text-fg-2">
-      <Check className="size-3 shrink-0 self-center text-good" />
-      <span>{head}</span>
-      {rest && <Toggle open={open} onToggle={() => setOpen(!open)} controls={id}>More</Toggle>}
-      {rest && <span id={id} hidden={!open} className="basis-full pl-[18px] text-[12px] text-fg-3 [overflow-wrap:anywhere]">{rest}</span>}
+    <div role="status" className="grid gap-1 text-[12.5px] text-fg-2">
+      {/* The check stays beside the sentence however long it is; More follows the sentence, on its last line. */}
+      <div className="flex items-baseline gap-1.5">
+        <Check className="size-3 shrink-0 translate-y-[1px] text-good" />
+        <span className="min-w-0 flex-1">
+          {head}
+          {rest && <span className="ml-1.5 inline-block"><Disclosure open={open} onToggle={() => setOpen(!open)} controls={id}>More</Disclosure></span>}
+        </span>
+      </div>
+      {rest && <span id={id} hidden={!open} className="pl-[18px] text-[12px] text-fg-3 [overflow-wrap:anywhere]">{rest}</span>}
     </div>
   );
 }
@@ -302,8 +317,10 @@ export function useDeliveryActions(t: Task, setD: (d: IssueDelivery) => void) {
   };
 }
 
-export function DeliveryButtons({ d, a }: { d: Parameters<typeof deliveryButtons>[0]; a: ReturnType<typeof useDeliveryActions> }) {
+/** `secondary`: Resume and Reopen as secondary buttons, where the row's own action isn't the section's main one (the Home's Live work). */
+export function DeliveryButtons({ d, a, secondary = false }: { d: Parameters<typeof deliveryButtons>[0]; a: ReturnType<typeof useDeliveryActions>; secondary?: boolean }) {
   const show = deliveryButtons(d);
+  const variant = secondary ? "secondary" : "primary";
   return (
     <>
       {show.pause && (
@@ -312,12 +329,12 @@ export function DeliveryButtons({ d, a }: { d: Parameters<typeof deliveryButtons
         </ActionButton>
       )}
       {show.resume && (
-        <ActionButton icon={<Play className="size-3.5" />} pending={a.pending.resume} pendingLabel="Resuming…" disabled={a.busy} onClick={a.resume}>
+        <ActionButton variant={variant} icon={<Play className="size-3.5" />} pending={a.pending.resume} pendingLabel="Resuming…" disabled={a.busy} onClick={a.resume}>
           Resume
         </ActionButton>
       )}
       {show.reopen && (
-        <ActionButton icon={<RotateCcw className="size-3.5" />} pending={a.pending.reopen} pendingLabel="Reopening…" disabled={a.busy} onClick={a.reopen} title="Build the tickets published since; the spec PR goes back to draft">
+        <ActionButton variant={variant} icon={<RotateCcw className="size-3.5" />} pending={a.pending.reopen} pendingLabel="Reopening…" disabled={a.busy} onClick={a.reopen} title="Build the tickets published since; the spec PR goes back to draft">
           Reopen delivery
         </ActionButton>
       )}
@@ -327,9 +344,17 @@ export function DeliveryButtons({ d, a }: { d: Parameters<typeof deliveryButtons
 
 
 /** On a standalone ticket: Start delivery, which makes its branch (and on GitHub its draft PR) and hands it to the
- *  team's Dev. Once started, the card says where it stands, who has it, its PR and the Actions minutes. */
+ *  team's Dev, after asking which group delivers it when agents of more than one group work in its project and nobody
+ *  planned it. Once started, the card says where it stands, who has it, its PR and the Actions minutes. */
 export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: Map<string, Agent> }) {
   const start = useAction();
+  const [asking, setAsking] = useState(false);
+  const [picked, setPicked] = useState<string | null>(null);
+  const startRef = useRef<HTMLButtonElement>(null);
+  const [refocus, setRefocus] = useState(0);
+  useEffect(() => {
+    if (refocus) startRef.current?.focus();
+  }, [refocus]);
   // Started before (here, on another device or from the end-of-planning card): say who has it.
   const [d, setD] = useIssueDelivery(t);
   const r = useDeliveryActions(t, setD);
@@ -337,7 +362,7 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
   if (d?.started) {
     const minutes = actionsMinutes(d);
     const parts = [
-      !d.agent_id && <span key="gone">The agent building it is gone</span>,
+      !d.agent_id && !d.design_wait && <span key="gone">The agent building it is gone</span>,
       d.agent_id && <span key="who" className="inline-flex items-center gap-1.5">with <AgentLink id={d.agent_id} name={d.agent_name ?? "An agent"} agentById={agentById} /></span>,
       d.pr && <PrLink key="pr" repo={t.github?.repo} pr={d.pr}>PR #{d.pr}</PrLink>,
       minutes && <span key="min" title={minutes.title} data-delivery-minutes>{minutes.text}</span>,
@@ -349,14 +374,26 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
             {parts.flatMap((x, i) => (i ? [<span key={`dot${i}`}>·</span>, x] : [x]))}
           </div>
         )}
+        {d.design_wait && <DesignWait wait={d.design_wait} spec={n} started />}
         {!n && <div className="text-[12.5px] text-fg-3">Done when you merge it from Loft.</div>}
       </StartedCard>
     );
   }
+  // Its UI grill (`/grill-ui #N`) still running: Start delivery waits for it.
+  const hold = uiGrillHold(d);
+  const groups = startGroups(d);
+  const run = (group?: string) => {
+    setPicked(group ?? null);
+    start.run(async () => {
+      setD(await api.startIssueDelivery(t.id, group));
+      setAsking(false);
+    });
+  };
   return (
     <section className="rounded-2xl border border-accent/25 bg-accent/[0.05] p-4">
       <div className="flex flex-wrap items-center gap-3">
-        <div className="min-w-0 flex-1">
+        {/* On a phone the text gets its own row and the button goes under it, not a squeezed column. */}
+        <div className="min-w-0 flex-1 max-sm:basis-full">
           <div className="text-[14px]">Start delivery</div>
           <div className="mt-0.5 text-[12.5px] text-fg-3">
             {!n
@@ -364,12 +401,34 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
               : `Loft opens a ticket/${n} branch and a draft PR that closes #${n}, then has the team's Dev build it and QA, Security and Code Review check it.`}
           </div>
         </div>
-        {!d?.cannot_start && (
-          <ActionButton icon={<Play className="size-3.5" />} pending={start.busy} pendingLabel={startDeliveryLabel(true)} onClick={() => start.run(async () => setD(await api.startIssueDelivery(t.id)))}>
+        {!d?.cannot_start && !asking && (
+          <ActionButton ref={startRef} icon={<Play className="size-3.5" />} pending={start.busy} pendingLabel={startDeliveryLabel(true)} disabled={!!hold} title={hold?.title} onClick={() => (groups ? setAsking(true) : run())}>
             {startDeliveryLabel(false)}
           </ActionButton>
         )}
       </div>
+      {d?.design_wait && <DesignWait wait={d.design_wait} spec={n} started={false} standalone className="mt-2" />}
+      {asking && groups && (
+        <div className="mt-3">
+          <GroupChoice
+            project={t.project}
+            groups={groups}
+            what="ticket"
+            picked={picked}
+            pending={start.busy}
+            onPick={run}
+            onCancel={() => {
+              setAsking(false);
+              setRefocus((n) => n + 1);
+            }}
+          />
+        </div>
+      )}
+      {hold && (
+        <Link to={`/agents/${hold.agent_id}`} title={hold.title} className="mt-2 inline-block text-[12.5px] text-accent hover:underline" data-ui-grill-hold>
+          {hold.label}
+        </Link>
+      )}
       <ErrorLine error={start.error} className="mt-2" />
     </section>
   );
@@ -401,9 +460,12 @@ export function PublishCard({ task: t, repo, onEdit }: { task: Task; repo?: stri
             </>
           )}
         </div>
-        <ActionButton variant="secondary" icon={<CloudUpload className="size-3.5" />} pending={publish.busy} pendingLabel="Publishing…" disabled={!!why} onClick={() => publish.run(() => api.publishTask(t.id))} title={why ?? `Create it on ${repo}`}>
-          Publish to GitHub
-        </ActionButton>
+        {/* On a phone the button gets its own row at its natural width, so the text keeps the width beside its icon. */}
+        <div className="max-sm:basis-full">
+          <ActionButton variant="secondary" icon={<CloudUpload className="size-3.5" />} pending={publish.busy} pendingLabel="Publishing…" disabled={!!why} onClick={() => publish.run(() => api.publishTask(t.id))} title={why ?? `Create it on ${repo}`}>
+            Publish to GitHub
+          </ActionButton>
+        </div>
       </div>
       <ErrorLine error={publish.error} className="mt-2" />
     </section>
@@ -428,7 +490,7 @@ export function TaskActions({ task: t, agents, projects = [], edit = 0 }: { task
   const busy = all.some((a) => a.busy);
   const [copyError, setCopyError] = useState<string | null>(null);
   const error = copyError ?? all.map((a) => a.error).find(Boolean) ?? null;
-  const [copied, setCopied] = useState(false);
+  const [copied, copy] = useCopied();
   const active = ACTIVE.includes(t.status);
   const spec = isSpec(t);
   const finished = FINISHED.includes(t.status);
@@ -447,9 +509,7 @@ export function TaskActions({ task: t, agents, projects = [], edit = 0 }: { task
 
   const copyLink = async () => {
     try {
-      await navigator.clipboard.writeText(`${window.location.origin}/issues/${t.id}`);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      await copy(`${window.location.origin}/issues/${t.id}`);
     } catch {
       setCopyError("Couldn't copy the link.");
     }
@@ -592,7 +652,7 @@ export function StuckCard({ task: t, agents }: { task: Task; agents: Agent[] }) 
   return (
     <section className={cx("rounded-2xl border p-4", failed ? "border-bad/30 bg-bad/[0.06]" : "border-warn/30 bg-warn/[0.06]")}>
       <div className="flex flex-wrap items-start gap-3">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 max-sm:basis-full">
           <div className="text-[14px] text-fg">{failed ? "Failed" : "Blocked"}{agent ? ` · ${agent.name}` : ""}</div>
           <div className="mt-1 whitespace-pre-wrap break-words text-[13px] text-fg-2">{t.error.trim() || "No reason given."}</div>
         </div>
@@ -622,7 +682,7 @@ export function ClosedOnGithubCard({ task: t }: { task: Task }) {
   return (
     <section className="rounded-2xl border border-warn/30 bg-warn/[0.06] p-4">
       <div className="flex flex-wrap items-center gap-3">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 max-sm:basis-full">
           <div className="text-[14px] text-fg">#{n} was closed on GitHub</div>
           <div className="mt-0.5 text-[12.5px] text-fg-2">It's still being worked on here. Cancel it, or keep working and reopen #{n} on GitHub.</div>
         </div>
@@ -737,10 +797,7 @@ export function CommentBox({ task: t, agent: onIt, agents }: { task: Task; agent
         />
         <div className="flex flex-wrap items-center gap-3">
           {!onIt && (
-            <select value={picked} onChange={(e) => setPicked(e.target.value)} className="chip bg-ink-850 text-[11px]" aria-label="Agent to send it to">
-              <option value="">Nobody: keep it as a note</option>
-              {issuePickerOrder(agents, t.project).map((a) => <option key={a.id} value={a.id}>Send to {a.name}</option>)}
-            </select>
+            <AgentPicker agents={agents} project={t.project} value={agent} onChange={(a) => setPicked(a?.id ?? "")} />
           )}
           {onIt && (
             <label className="flex items-center gap-1.5 font-mono text-[11px] text-fg-2">
