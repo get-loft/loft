@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cardOf, deliveryWork, hrefOf, LINE_TONE, linePath, liveTeam, pendingAsks, sinceOf, stateOf, type LiveAgent } from "../src/lib/liveView.ts";
+import { cardOf, deliveryWork, hrefOf, LINE_TONE, linePath, liveHref, liveTeam, pendingAsks, sinceOf, stateOf, type LiveAgent } from "../src/lib/liveView.ts";
 import type { LiveDelivery } from "../src/lib/liveWork.ts";
 
 const agent = (id: string, over: Partial<LiveAgent> = {}): LiveAgent => ({
@@ -56,6 +56,12 @@ test("a team with no Lead has its name as the hub", () => {
   const v = liveTeam([agent("a", { group: "acme" })], "acme");
   assert.deepEqual(v.hub, { name: "acme" });
   assert.equal(v.cards.length, 1);
+});
+
+test("the Live view link carries the team, and an agent with no group gets the plain link", () => {
+  assert.equal(liveHref("my team"), "/live?team=my%20team");
+  assert.equal(liveHref(""), "/live", "an agent with no group");
+  assert.equal(liveHref(), "/live");
 });
 
 const delivery = (over: Partial<LiveDelivery>): Pick<LiveDelivery, "steps" | "waiting"> => ({ steps: [], waiting: [], ...over });

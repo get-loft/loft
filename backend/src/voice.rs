@@ -379,16 +379,18 @@ const STATUS_REUSE: Duration = Duration::from_secs(3);
 
 /// The status, or the last one when it is younger than `reuse`. Kept per helper path: one in Loft, one per test.
 async fn status_within(state: &AppState, reuse: Duration) -> Value {
-    let mut v = cached_status(state, reuse).await;
+    let v = cached_status(state, reuse).await;
     // Windows and Linux: the Whisper model's state changes with every download, cancel and choice, and costs no
     // process to read, so it is never from the cache.
     #[cfg(not(target_os = "macos"))]
-    {
+    let v = {
+        let mut v = v;
         let w = crate::whisper::status(&crate::whisper::dir(state));
         let (ready, text) = crate::whisper::summary(&w);
         v["speech"] = json!({ "ready": ready, "text": text });
         v["whisper"] = w;
-    }
+        v
+    };
     v
 }
 

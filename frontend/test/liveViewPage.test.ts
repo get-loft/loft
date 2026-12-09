@@ -516,6 +516,46 @@ test("a Needs you card's link opens Needs you on its item: scrolled to and ringe
   }
 });
 
+test("?team= (the link from an agent's chat) glides the board to that team and rings its frame for 2 s; a team that's gone leaves the board at Fit", async () => {
+  const board = (div: Element) => (div.querySelector("[data-board]") as HTMLElement).style.transform;
+  const lit = (div: Element) => [...div.querySelectorAll("section[data-lit]")].map((f) => f.getAttribute("aria-label"));
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  // Where a click on acme's caption takes the board, from Fit.
+  sessionStorage.clear();
+  let { div, done } = await render((R) => h(R, { initialEntries: ["/live"] }, h(LiveViewPage)));
+  const fit = board(div);
+  act(() => (div.querySelector('section[aria-label="acme"] button[data-caption]') as HTMLElement).click());
+  await glided();
+  const acme = board(div);
+  assert.notEqual(acme, fit);
+  assert.deepEqual(lit(div), [], "a plain link rings nothing");
+  done();
+
+  sessionStorage.clear();
+  ({ div, done } = await render((R) => h(R, { initialEntries: ["/live?team=acme"] }, h(LiveViewPage))));
+  try {
+    await glided();
+    assert.equal(board(div), acme, "the board glides to acme as its caption would");
+    assert.deepEqual(lit(div), ["acme"]);
+    assert.match(div.querySelector("section[data-lit] > div")!.className, /ring-2 ring-accent/);
+    await act(() => new Promise((r) => setTimeout(r, 2000)));
+    assert.deepEqual(lit(div), [], "the ring goes after 2 s");
+    assert.equal(board(div), acme, "and the board stays on the team");
+  } finally {
+    done();
+  }
+
+  sessionStorage.clear();
+  ({ div, done } = await render((R) => h(R, { initialEntries: ["/live?team=gone"] }, h(LiveViewPage))));
+  try {
+    await glided();
+    assert.equal(board(div), fit, "a team that's gone: Fit");
+    assert.deepEqual(lit(div), []);
+  } finally {
+    done();
+  }
+});
+
 // #1026: Live view has no tab or setting. A saved "Show Live view" either way is ignored; /live opens it with the Agents tab lit.
 for (const saved of [false, true]) {
   test(`with "Show Live view" saved ${saved ? "on" : "off"} from before, /live opens Live view under a lit Agents tab, with no Live view tab and a back link`, async () => {
@@ -583,7 +623,9 @@ test("the Agents header: its title, the total and working counts and the Live vi
     const working = aside.textContent!.match(/8 total · (\d) working/)![1];
     assert.ok(+working > 0);
     assert.equal([...aside.querySelectorAll("span")].find((s) => s.textContent === `${working} working`)!.className, "text-accent");
-    const link = aside.querySelector('a[href="/live"]')!;
+    // It opens on the open agent's team.
+    const link = aside.querySelector('a[href^="/live"]')!;
+    assert.match(link.getAttribute("href")!, /^\/live\?team=./);
     assert.equal(link.textContent!.trim(), "Live view");
     assert.ok(link.querySelector("svg"), "with the Live view icon");
     assert.match(link.parentElement!.className, /flex-wrap/, "it drops under the counts when the column is narrow");
@@ -594,7 +636,7 @@ test("the Agents header: its title, the total and working counts and the Live vi
     assert.match(phone.className, /(^| )md:hidden( |$)/, "only below 768 px");
     assert.ok(!phone.closest("aside"), "outside the roster a phone hides");
     assert.equal(phone.previousElementSibling?.querySelector('[data-testid="chat-header-actions"]') !== null, true, "right under the chat header");
-    assert.match(phone.querySelector('a[href="/live"]')!.className, /hit-44/, "with a 44px hit area");
+    assert.match(phone.querySelector('a[href^="/live"]')!.className, /hit-44/, "with a 44px hit area");
     assert.match(phone.textContent!, new RegExp(`8 total · ${working} working`));
   } finally {
     done();

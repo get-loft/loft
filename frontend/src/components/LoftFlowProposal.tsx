@@ -1,13 +1,12 @@
 import { useState } from "react";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
-import { relTimeShort } from "../lib/time";
 import { useAction } from "../lib/useAction";
 import { runningSteps, stepName, type FlowProposal, type FlowStep } from "../lib/loftflow";
 import type { NeedsYouItem } from "../lib/needsYou";
 import { ErrorLine } from "./Callout";
 import { RoleChip } from "./LoftFlowCard";
-import { Sticker } from "./Sticker";
+import { NeedsYouHead, UrgencyDot } from "./NeedsYouHead";
 import { toast } from "./FloatingBar";
 
 /** How long a resolved item takes to slide out and collapse (`.row-out`). */
@@ -15,9 +14,9 @@ const OUT_MS = 320;
 const DONE = { approve: "LoftFlow updated", reject: "Proposal rejected" };
 type Decision = keyof typeof DONE;
 
-/** A Lead's proposed LoftFlow in Needs you: its reason, the flow Now and the Proposed one side by side (stacked on a
- *  phone), and Approve or Reject. Approving applies it; nothing changes before. */
-export function LoftFlowProposal({ item, onDone }: { item: NeedsYouItem; onDone: () => void }) {
+/** A Lead's proposed LoftFlow in Needs you: the head every item has, its reason, the flow Now and the Proposed one side
+ *  by side (stacked on a phone), and Approve or Reject. Approving applies it; nothing changes before. */
+export function LoftFlowProposal({ item, fresh = true, onDone }: { item: NeedsYouItem; fresh?: boolean; onDone: () => void }) {
   const p = item.loftflow!;
   const act = useAction();
   const [doing, setDoing] = useState<string | null>(null);
@@ -47,29 +46,26 @@ export function LoftFlowProposal({ item, onDone }: { item: NeedsYouItem; onDone:
   return (
     <li className={cx("grid grid-rows-[1fr]", leaving && "row-out")} data-needs-you="loftflow">
       <div className="min-h-0 overflow-hidden">
-        <div className="panel space-y-4 p-5">
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-            {p.lead_avatar && <Sticker avatar={p.lead_avatar} lead size={24} />}
-            <span className="text-[14px] text-fg">{item.agent?.name ?? "Lead"}</span>
-            <span className="chip border-warn/40 text-warn">LoftFlow change</span>
-            <span className="ml-auto whitespace-nowrap font-mono text-[11.5px] text-fg-3">{[p.project, relTimeShort(item.created_at)].filter(Boolean).join(" · ")}</span>
+        <div className="panel flex gap-3 p-4">
+          <UrgencyDot item={item} />
+          <div className="min-w-0 flex-1 space-y-4">
+            <NeedsYouHead item={item} fresh={fresh} />
+            <blockquote className="border-l-2 border-line-strong pl-3 text-[13.5px] text-fg-2 [overflow-wrap:anywhere]">{item.text || item.reason}</blockquote>
+            {p.stale && (
+              <p className="text-[13px] text-warn" data-loftflow-stale>
+                You changed the LoftFlow after the Lead proposed this. Approving replaces your change with the Proposed flow.
+              </p>
+            )}
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Column title="Now" steps={p.now.steps} roles={p.roles} />
+              <Column title="Proposed" steps={p.proposed.steps} roles={p.roles} />
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {button("approve", "Approve", true)}
+              {button("reject", "Reject", false)}
+            </div>
+            <ErrorLine error={act.error} />
           </div>
-          <h2 className="text-[16px] font-medium [overflow-wrap:anywhere]">{item.title}</h2>
-          <blockquote className="border-l-2 border-line-strong pl-3 text-[13.5px] text-fg-2 [overflow-wrap:anywhere]">{item.text || item.reason}</blockquote>
-          {p.stale && (
-            <p className="text-[13px] text-warn" data-loftflow-stale>
-              You changed the LoftFlow after the Lead proposed this. Approving replaces your change with the Proposed flow.
-            </p>
-          )}
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Column title="Now" steps={p.now.steps} roles={p.roles} />
-            <Column title="Proposed" steps={p.proposed.steps} roles={p.roles} />
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {button("approve", "Approve", true)}
-            {button("reject", "Reject", false)}
-          </div>
-          <ErrorLine error={act.error} />
         </div>
       </div>
     </li>

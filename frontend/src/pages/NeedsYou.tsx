@@ -4,20 +4,18 @@ import { ArrowRight, Check, ExternalLink, Inbox, Send } from "lucide-react";
 import { api } from "../lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
-import { relTime } from "../lib/time";
 import { isTyping } from "../lib/shortcuts";
 import { ActionButton } from "../components/ActionButton";
 import { ErrorLine } from "../components/Callout";
 import { ConfirmDialog } from "../components/Dialog";
 import { LoftFlowProposal } from "../components/LoftFlowProposal";
+import { NeedsYouHead, UrgencyDot } from "../components/NeedsYouHead";
 import { Count, PageHeader } from "../components/PageHeader";
 import { useAgents } from "../hooks/lists";
 import { useLiveWork } from "../hooks/useLiveWork";
 import { errorText, useAction } from "../lib/useAction";
-import { answerBody, beingLookedAt, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, reloadsOn, kindTag, runningLine, shortTitle, unseenIds, urgencyOf, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
+import { answerBody, beingLookedAt, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, reloadsOn, runningLine, unseenIds, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
 
-const TONE = { bad: "bg-bad", warn: "bg-warn", accent: "bg-accent", muted: "bg-fg-3/40" } as const;
-const TAG = { bad: "border-bad/40 text-bad", warn: "border-warn/40 text-warn", info: "border-info/40 text-info", good: "border-good/40 text-good" } as const;
 
 /** One item: why it waits, its text, where to act and what can be sent from here. One seen before this visit is less
  * prominent; its Done check takes it out of the list. `picked`: the item a link opened (`?item=<id>`), scrolled to and
@@ -31,9 +29,6 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
   // A Kill's description is Loft's reading of the processes it stops (needs_you.rs permission_command), not the
   // agent's words: a second line in the command's box, as on the chat card.
   const processes = item.type === "permission" && item.tool === "Kill" ? item.description : null;
-  const urgency = urgencyOf(item.urgency);
-  const tag = kindTag(item.type);
-  const title = shortTitle(item.title, item.project);
   const act = useAction();
   // Which button is working, by kind and label: the list of calls is the item's.
   const [doing, setDoing] = useState<string | null>(null);
@@ -66,18 +61,9 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
       data-picked={picked || undefined}
       data-seen={!fresh}
     >
-      <span className={cx("mt-1.5 size-2 shrink-0 rounded-full", TONE[urgency.tone])} title={urgency.label} />
+      <UrgencyDot item={item} />
       <div className="min-w-0 flex-1 space-y-2">
-        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-          <span className={cx("chip self-center !text-[10px] uppercase tracking-wide", TAG[tag.tone])}>{tag.label}</span>
-          <h2 title={title.full} className={cx("min-w-0 text-[14px] [overflow-wrap:anywhere]", fresh ? "font-medium" : "font-normal text-fg-2")}>{title.text}</h2>
-          {fresh && <span className="self-center rounded-full bg-accent/15 px-1.5 py-px font-mono text-[10px] font-medium uppercase tracking-wide text-accent">New</span>}
-          <span className="font-mono text-[11px] text-fg-3">
-            {[item.agent?.name, title.project].filter(Boolean).join(" · ")}
-            {(item.agent?.name || title.project) && " · "}
-            <span className="whitespace-nowrap">{relTime(item.created_at)}</span>
-          </span>
-        </div>
+        <NeedsYouHead item={item} fresh={fresh} />
         <p className="whitespace-pre-line text-[13px] text-fg-2 [overflow-wrap:anywhere]">{item.reason}</p>
         {view.command && (
           // Whole, never scrolled: what's allowed is all on screen, above the buttons.
@@ -314,7 +300,7 @@ export default function NeedsYouPage() {
         {list && list.items.length > 0 && (
           <ul className="flex flex-col gap-2.5">
             {list.items.map((i) =>
-              i.type === "loftflow" && i.loftflow ? <LoftFlowProposal key={i.id} item={i} onDone={load} /> : <ItemCard key={i.id} item={i} fresh={fresh.has(i.id)} onDone={load} picked={i.id === picked} />,
+              i.type === "loftflow" && i.loftflow ? <LoftFlowProposal key={i.id} item={i} fresh={fresh.has(i.id)} onDone={load} /> : <ItemCard key={i.id} item={i} fresh={fresh.has(i.id)} onDone={load} picked={i.id === picked} />,
             )}
           </ul>
         )}

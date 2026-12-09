@@ -133,6 +133,9 @@ export function linePath(x0: number, y0: number, x1: number, y1: number): string
 /** The team's Lead, or null when it has none. */
 export const leadOf = (agents: LiveAgent[], team: string): LiveAgent | null => agents.find((a) => teamOf(a) === team && a.role === "lead") ?? null;
 
+/** The Live view's link, glided to `team` (the group of the agent or page it's on) when there is one. */
+export const liveHref = (team?: string | null) => (team ? `/live?team=${encodeURIComponent(team)}` : "/live");
+
 export type LiveTeam = { team: string; hub: { lead: LiveCard } | { name: string }; cards: LiveCard[] };
 
 /** The team's hub (its Lead, or its name) and a card for each of its other agents, in state order, then by name. */

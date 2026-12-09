@@ -194,6 +194,8 @@ export function kindTag(type: string): KindTag {
       return { label: "CI warning", tone: "warn" };
     case "pr_review":
       return { label: "Review", tone: "info" };
+    case "loftflow":
+      return { label: "LoftFlow", tone: "warn" };
     case "pr_ready":
     case "task_done":
     case "delivery_done":
