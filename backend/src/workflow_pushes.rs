@@ -1,9 +1,12 @@
 //! Pushes that change GitHub Actions workflows, on any branch (#708). A workflow or action pushed to a branch of the
 //! repo runs with the repo's secrets, with or without a PR, and a head replaced before the PR poll reads it still ran.
 //! So every push an agent makes from its clone is checked once: Loft reads the clones' reflogs as text (each push is
-//! an `update by push` line on the remote-tracking ref; no git is run in agents' repos), compares the pushed commit
-//! with the default branch on GitHub, and keeps the result. One that changed `.github/workflows/` or
-//! `.github/actions/` goes to Needs you with its commit and the Actions run, until the user dismisses it.
+//! an `update by push` line on the remote-tracking ref, of any remote on GitHub; no git is run in agents' repos),
+//! compares the pushed commit with the default branch on GitHub (a push to that branch with the commit it replaced),
+//! and keeps the result. One that changed `.github/workflows/` or `.github/actions/`, or more files than GitHub lists,
+//! goes to Needs you with its commit and the Actions run, until the user dismisses it. A push that updates no
+//! remote-tracking ref (`git push <url>`, a branch a single-branch clone doesn't track) isn't seen: the claim is the
+//! agents' honest pushes, since an agent owns the files read (#1071).
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -27,14 +30,20 @@ const COMPARES_PER_POLL: usize = 10;
 /// Only the end of a reflog is read, where the recent pushes are.
 const REFLOG_TAIL: u64 = 1 << 20;
 
+/// GitHub lists at most this many files in a compare: one with this many may change a workflow it doesn't list.
+const COMPARE_MAX_FILES: usize = 300;
+
 /// A push read from a clone's reflog.
 #[derive(Debug, PartialEq)]
 struct Push {
     repo: String,
     branch: String,
+    /// The remote-tracking ref's commit before the push: all zeros for a new branch.
+    old: String,
     sha: String,
     at: DateTime<Utc>,
-    /// The branch it's compared with: the clone's `origin/HEAD`, else `main`.
+    /// The branch it's compared with: the remote's `HEAD` in the clone; empty when the clone has none, and then
+    /// GitHub's default branch.
     base: String,
 }
 
@@ -46,11 +55,15 @@ pub(crate) struct Checked {
     /// [`crate::prs::workflows_key`] of what it changes against the default branch; empty when it changes none, or
     /// when the compare failed for good (a repo the token can't read, a commit that's gone).
     pub key: String,
-    /// The branch it was compared with; empty for a push checked before it was kept.
+    /// What it was compared with: the default branch, or the commit before it on a push to the default branch;
+    /// empty for a push checked before it was kept.
     #[serde(default)]
     pub base: String,
     /// The workflow and action files it changes.
     pub files: Vec<String>,
+    /// It changes more files than GitHub lists ([`COMPARE_MAX_FILES`]), so a workflow may have changed unseen: flagged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub many: bool,
     /// The Actions run of the pushed commit that ran a changed workflow (else its first run), once GitHub lists one.
     pub run_url: String,
 }
@@ -81,22 +94,31 @@ fn tail_of(path: &Path, max: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The pushes in `clone`'s reflogs of `origin`'s branches since `since`. Links in the clone's `.git` aren't
-/// followed, so nothing outside it is read and a looping link can't stall the poll.
-fn pushes_of(clone: &Path, repo: &str, since: DateTime<Utc>) -> Vec<Push> {
+/// The clone's remotes on GitHub, from its git config: (name, owner/repo). A name that isn't one plain folder is left
+/// out, since it names the reflogs' folder.
+fn remotes_of(clone: &Path) -> Vec<(String, String)> {
+    let Some(cfg) = tail_of(&clone.join(".git/config"), 1 << 16) else { return vec![] };
+    let plain = |n: &str| crate::planning::is_branch_name(n) && !n.contains('/');
+    crate::git_check::remote_urls(&cfg).into_iter().filter(|(name, _)| plain(name)).filter_map(|(name, url)| Some((name, crate::repos::github_slug(&url)?))).collect()
+}
+
+/// The pushes in `clone`'s reflogs of the branches of `remote` (on GitHub as `repo`) since `since`. Links in the
+/// clone's `.git` aren't followed, so nothing outside it is read and a looping link can't stall the poll.
+fn pushes_of(clone: &Path, remote: &str, repo: &str, since: DateTime<Utc>) -> Vec<Push> {
     let Some(git) = std::fs::canonicalize(clone).ok().map(|c| c.join(".git")) else { return vec![] };
-    let root = git.join("logs/refs/remotes/origin");
+    let root = git.join("logs/refs/remotes").join(remote);
     // A link anywhere on the way to the reflogs gives another real path.
     if !is_slug(repo) || std::fs::canonicalize(&root).ok().as_ref() != Some(&root) {
         return vec![];
     }
-    let head = git.join("refs/remotes/origin/HEAD");
+    let head = git.join("refs/remotes").join(remote).join("HEAD");
     let base = Some(&head)
         .filter(|h| std::fs::canonicalize(h).ok().as_ref() == Some(h))
         .and_then(|h| tail_of(h, 1024))
-        .and_then(|s| s.trim().strip_prefix("ref: refs/remotes/origin/").map(str::to_string))
+        .and_then(|s| s.trim().strip_prefix(&format!("ref: refs/remotes/{remote}/")).map(str::to_string))
         .filter(|b| crate::planning::is_branch_name(b))
-        .unwrap_or_else(|| "main".into());
+        .unwrap_or_default();
+    let hex = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
     let mut out = vec![];
     let mut dirs = vec![root.clone()];
     while let Some(dir) = dirs.pop() {
@@ -113,10 +135,10 @@ fn pushes_of(clone: &Path, repo: &str, since: DateTime<Utc>) -> Vec<Push> {
                 // `<old> <new> <name> <email> <seconds> <zone>\tupdate by push`
                 let Some((who, "update by push")) = line.split_once('\t') else { continue };
                 let words: Vec<&str> = who.split(' ').collect();
-                let (Some(sha), Some(secs)) = (words.get(1), words.len().checked_sub(2).and_then(|i| words[i].parse::<i64>().ok())) else { continue };
+                let (Some(old), Some(sha), Some(secs)) = (words.first(), words.get(1), words.len().checked_sub(2).and_then(|i| words[i].parse::<i64>().ok())) else { continue };
                 let at = DateTime::from_timestamp(secs, 0).unwrap_or_default();
-                if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) && *sha != "0".repeat(40) && at >= since {
-                    out.push(Push { repo: repo.to_string(), branch: branch.clone(), sha: sha.to_string(), at, base: base.clone() });
+                if hex(old) && hex(sha) && *sha != "0".repeat(40) && at >= since {
+                    out.push(Push { repo: repo.to_string(), branch: branch.clone(), old: old.to_string(), sha: sha.to_string(), at, base: base.clone() });
                 }
             }
         }
@@ -124,8 +146,15 @@ fn pushes_of(clone: &Path, repo: &str, since: DateTime<Utc>) -> Vec<Push> {
     out
 }
 
+/// Every push in the clones under `root`, to any of their remotes on GitHub, since `since`.
+fn all_pushes(root: &Path, since: DateTime<Utc>) -> Vec<Push> {
+    let clones = crate::github_inbox::workspace_clones(root);
+    clones.iter().flat_map(|(clone, _)| remotes_of(clone).into_iter().flat_map(move |(remote, repo)| pushes_of(clone, &remote, &repo, since))).collect()
+}
+
 /// Checks the agents' new pushes, and looks for the Actions run of flagged ones that have none yet. One GitHub
-/// compare per new push, at most [`COMPARES_PER_POLL`] per poll; nothing is read again for a push already checked.
+/// compare per new push, at most [`COMPARES_PER_POLL`] per poll, the ones never tried first (newest first), so pushes
+/// that keep failing can't hold up the others; nothing is read again for a push already checked.
 pub async fn check(state: &AppState) {
     if crate::github::token(state).is_none() {
         return;
@@ -134,12 +163,17 @@ pub async fn check(state: &AppState) {
     let _ = state.db.forget_plain_pushes(&since.to_rfc3339());
     // Reading the workspaces' files is done off the async workers.
     let root = state.cfg.storage_dir.clone();
-    let pushes = tokio::task::spawn_blocking(move || crate::github_inbox::workspace_clones(&root).into_iter().flat_map(|(clone, repo)| pushes_of(&clone, &repo, since)).collect::<Vec<_>>())
-        .await
-        .unwrap_or_default();
-    let new = pushes.into_iter().filter(|p| !state.db.has_workflow_push(&p.repo, &p.sha).unwrap_or(true));
+    let pushes = tokio::task::spawn_blocking(move || all_pushes(&root, since)).await.unwrap_or_default();
+    let mut new: Vec<Push> = pushes.into_iter().filter(|p| !state.db.has_workflow_push(&p.repo, &p.sha).unwrap_or(true)).collect();
+    let tried = {
+        let mut rt = state.rt.lock().unwrap();
+        rt.push_compares_tried.retain(|k| new.iter().any(|p| (&p.repo, &p.sha) == (&k.0, &k.1)));
+        rt.push_compares_tried.clone()
+    };
+    new.sort_by_key(|p| (tried.contains(&(p.repo.clone(), p.sha.clone())), std::cmp::Reverse(p.at)));
     let mut compared: Vec<(String, String)> = vec![];
-    for p in new {
+    let mut defaults: std::collections::HashMap<String, Result<String, String>> = Default::default();
+    for mut p in new {
         // The same push in two clones is compared once.
         if compared.contains(&(p.repo.clone(), p.sha.clone())) {
             continue;
@@ -148,23 +182,35 @@ pub async fn check(state: &AppState) {
             break;
         }
         compared.push((p.repo.clone(), p.sha.clone()));
-        let files = match crate::github::get(state, &format!("/repos/{}/compare/{}...{}", p.repo, p.base, p.sha)).await {
-            Ok(v) => v["files"].as_array().cloned().unwrap_or_default(),
-            // One that won't go away (a commit or repo that's gone: 404, 422) is kept as changing nothing; the others,
-            // an expired token's 401 or 403 among them, are tried on the next poll.
-            Err(e) => {
-                tracing::warn!("compare {}@{}: {e}", p.repo, p.sha);
-                let e = e.to_string();
-                if e.contains("GitHub 404:") || e.contains("GitHub 422:") {
-                    save(state, &p.repo, &p.sha, &Checked { branch: p.branch, at: p.at.to_rfc3339(), base: p.base, ..Default::default() });
+        // A clone with no `HEAD` for the remote: GitHub's default branch, asked once per repo and poll.
+        if p.base.is_empty() {
+            if !defaults.contains_key(&p.repo) {
+                let got = crate::github::get(state, &format!("/repos/{}", p.repo)).await.map_err(|e| e.to_string());
+                let got = got.and_then(|v| v["default_branch"].as_str().filter(|b| crate::planning::is_branch_name(b)).map(str::to_string).ok_or_else(|| "GitHub gave no default branch".into()));
+                defaults.insert(p.repo.clone(), got);
+            }
+            match &defaults[&p.repo] {
+                Ok(b) => p.base = b.clone(),
+                Err(e) => {
+                    failed(state, &p, e);
+                    continue;
                 }
+            }
+        }
+        // A push to the default branch is compared with the commit it replaced: against the branch it changes nothing.
+        let from = if p.branch == p.base && p.old != "0".repeat(40) { p.old.clone() } else { p.base.clone() };
+        let files = match crate::github::get(state, &format!("/repos/{}/compare/{from}...{}", p.repo, p.sha)).await {
+            Ok(v) => v["files"].as_array().cloned().unwrap_or_default(),
+            Err(e) => {
+                failed(state, &p, &e.to_string());
                 continue;
             }
         };
-        let key = crate::prs::workflows_key(&files).unwrap_or_default();
+        let many = files.len() >= COMPARE_MAX_FILES;
+        let key = crate::prs::workflows_key(&files).or_else(|| many.then(|| format!("many-{}", &p.sha[..16]))).unwrap_or_default();
         let ci = |n: &str| n.starts_with(".github/workflows/") || n.starts_with(".github/actions/");
         let files = files.iter().flat_map(|f| [&f["filename"], &f["previous_filename"]]).filter_map(Value::as_str).filter(|n| ci(n)).map(String::from).collect();
-        let c = Checked { branch: p.branch, at: p.at.to_rfc3339(), key, base: p.base, files, run_url: String::new() };
+        let c = Checked { branch: p.branch, at: p.at.to_rfc3339(), key, base: from, files, many, run_url: String::new() };
         save(state, &p.repo, &p.sha, &c);
     }
     // The run shows up once GitHub queued it: looked for on each poll for an hour after the push.
@@ -177,6 +223,17 @@ pub async fn check(state: &AppState) {
                 save(state, &f.repo, &f.sha, &Checked { run_url: url.to_string(), ..f.checked });
             }
         }
+    }
+}
+
+/// A push whose compare failed: one that won't go away (a commit or repo that's gone: 404, 422) is kept as changing
+/// nothing; the others, an expired token's 401 or 403 among them, are tried again after the pushes never tried.
+fn failed(state: &AppState, p: &Push, e: &str) {
+    tracing::warn!("compare {}@{}: {e}", p.repo, p.sha);
+    if e.contains("GitHub 404:") || e.contains("GitHub 422:") {
+        save(state, &p.repo, &p.sha, &Checked { branch: p.branch.clone(), at: p.at.to_rfc3339(), base: p.base.clone(), ..Default::default() });
+    } else {
+        state.rt.lock().unwrap().push_compares_tried.insert((p.repo.clone(), p.sha.clone()));
     }
 }
 
@@ -243,7 +300,7 @@ pub(crate) mod tests {
         );
         let old = pushed(&zero, &sha('d'), 60 * 24 * 3);
         let clone = clone_with(&st, "web", "octo/web", &[("feat/x", &log), ("old", &old)]);
-        let got: Vec<(String, String, String)> = pushes_of(&clone, "octo/web", Utc::now() - Duration::days(WINDOW_DAYS)).into_iter().map(|p| (p.branch, p.sha, p.base)).collect();
+        let got: Vec<(String, String, String)> = pushes_of(&clone, "origin", "octo/web", Utc::now() - Duration::days(WINDOW_DAYS)).into_iter().map(|p| (p.branch, p.sha, p.base)).collect();
         assert_eq!(got, [("feat/x".to_string(), sha('a'), "develop".to_string()), ("feat/x".to_string(), sha('c'), "develop".to_string())], "pushes only, not fetches or deletes, and not older than the window");
     }
 
@@ -306,18 +363,18 @@ pub(crate) mod tests {
         symlink(&outside, logs.join("away")).unwrap();
         symlink(outside.join("theirs"), logs.join("theirs")).unwrap();
         let since = Utc::now() - Duration::days(WINDOW_DAYS);
-        let got: Vec<(String, String)> = pushes_of(&clone, "octo/web", since).into_iter().map(|p| (p.branch, p.sha)).collect();
+        let got: Vec<(String, String)> = pushes_of(&clone, "origin", "octo/web", since).into_iter().map(|p| (p.branch, p.sha)).collect();
         assert_eq!(got, [("feat/x".to_string(), sha('a'))]);
 
         // A `.git/logs` that is a link to somewhere else isn't read at all.
         std::fs::write(outside.join("logs/refs/remotes/origin/main"), pushed(&zero, &sha('c'), 5)).unwrap();
         let other = clone_with(&st, "api", "octo/api", &[]);
         symlink(outside.join("logs"), other.join(".git/logs")).unwrap();
-        assert!(pushes_of(&other, "octo/api", since).is_empty());
+        assert!(pushes_of(&other, "origin", "octo/api", since).is_empty());
     }
 
-    /// #1069: a slug or a base that isn't a plain name never reaches the API path: no pushes for the slug, `main` for
-    /// the base.
+    /// #1069: a slug or a base that isn't a plain name never reaches the API path: no pushes for the slug, none for
+    /// the base (GitHub's default branch is asked for instead).
     #[test]
     fn a_bad_slug_or_base_never_reaches_the_api_path() {
         let st = crate::tasks::tests::state();
@@ -325,10 +382,10 @@ pub(crate) mod tests {
         let clone = clone_with(&st, "web", "octo/web", &[("feat/x", &log)]);
         let since = Utc::now() - Duration::days(WINDOW_DAYS);
         for slug in ["octo/..", "octo/web?ref=x", "octo/we b", "../web", "octo"] {
-            assert!(pushes_of(&clone, slug, since).is_empty(), "{slug}");
+            assert!(pushes_of(&clone, "origin", slug, since).is_empty(), "{slug}");
         }
         std::fs::write(clone.join(".git/refs/remotes/origin/HEAD"), "ref: refs/remotes/origin/../../x?y\n").unwrap();
-        assert_eq!(pushes_of(&clone, "octo/web", since)[0].base, "main");
+        assert_eq!(pushes_of(&clone, "origin", "octo/web", since)[0].base, "", "GitHub's default branch, then");
     }
 
     /// #1069: a compare GitHub refuses for good (a 404) is made once; one that fails for now (a 500) is tried again.
@@ -383,6 +440,7 @@ pub(crate) mod tests {
         let key = |s: &str| flagged(&st).into_iter().find(|f| f.sha == s).unwrap().checked.key;
         let (ka, kb) = (key(&a), key(&b));
         st.db.dismiss_needs_you(&format!("push_workflows:octo/web:{ka}")).unwrap();
+        st.db.save_pull_request(&crate::db::PullRequest { id: "some-pr".into(), agent_id: "a".into(), slug: "octo/web".into(), number: 7, ..Default::default() }).unwrap();
         st.db.dismiss_needs_you(&format!("pr_workflows:some-pr:{kb}")).unwrap();
         st.db.dismiss_needs_you("push_workflows:octo/web:other").unwrap();
         st.db.dismissed_needs_you().unwrap();
@@ -432,5 +490,145 @@ pub(crate) mod tests {
         assert_eq!(flagged(&st).len(), 2);
         assert!(fake.seen(&format!("/repos/octo/web/actions/runs?head_sha={old}")).is_empty());
         assert_eq!(fake.seen(&format!("/repos/octo/web/actions/runs?head_sha={new}")).len(), 2);
+    }
+
+    /// `clone` also pushes to `remote` (`owner/repo` on GitHub), with these reflog lines on its branches; `head` is the
+    /// remote's default branch in the clone, if it has one.
+    fn add_remote(clone: &Path, remote: &str, repo: &str, head: Option<&str>, logs: &[(&str, &str)]) {
+        let git = clone.join(".git");
+        let cfg = std::fs::read_to_string(git.join("config")).unwrap();
+        std::fs::write(git.join("config"), format!("{cfg}[remote \"{remote}\"]\n\turl = https://github.com/{repo}.git\n")).unwrap();
+        std::fs::create_dir_all(git.join("refs/remotes").join(remote)).unwrap();
+        if let Some(h) = head {
+            std::fs::write(git.join("refs/remotes").join(remote).join("HEAD"), format!("ref: refs/remotes/{remote}/{h}\n")).unwrap();
+        }
+        for (branch, text) in logs {
+            let p = git.join("logs/refs/remotes").join(remote).join(branch);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+    }
+
+    fn workflow(file: &str) -> Value {
+        json!({ "files": [{ "filename": format!(".github/workflows/{file}"), "status": "modified", "sha": "blob1" }] })
+    }
+
+    /// #1071: a push to a remote other than `origin` is checked against that remote's repo and its default branch.
+    #[tokio::test]
+    async fn a_push_to_another_remote_is_flagged_for_that_remotes_repo() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let s = sha('a');
+        let clone = clone_with(&st, "web", "octo/web", &[]);
+        add_remote(&clone, "upstream", "up/web", Some("trunk"), &[("feat/ci", &pushed(&"0".repeat(40), &s, 5))]);
+        fake.route("GET", &format!("/repos/up/web/compare/trunk...{s}"), 200, workflow("ci.yml"));
+        fake.route("GET", &format!("/repos/up/web/actions/runs?head_sha={s}&per_page=30"), 200, json!({ "workflow_runs": [] }));
+        check(&st).await;
+        let got: Vec<(String, String, String)> = flagged(&st).into_iter().map(|f| (f.repo, f.checked.branch, f.checked.base)).collect();
+        assert_eq!(got, [("up/web".to_string(), "feat/ci".to_string(), "trunk".to_string())]);
+    }
+
+    /// #1071: with no `HEAD` for the remote in the clone, the push is compared with GitHub's default branch, asked
+    /// once per repo and poll; once checked, nothing is asked again.
+    #[tokio::test]
+    async fn with_no_remote_head_the_default_branch_comes_from_github() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let (a, b) = (sha('a'), sha('b'));
+        let clone = clone_with(&st, "web", "octo/web", &[("x", &pushed(&"0".repeat(40), &a, 5)), ("y", &pushed(&"0".repeat(40), &b, 5))]);
+        std::fs::remove_file(clone.join(".git/refs/remotes/origin/HEAD")).unwrap();
+        fake.route("GET", "/repos/octo/web", 200, json!({ "default_branch": "trunk" }));
+        for s in [&a, &b] {
+            fake.route("GET", &format!("/repos/octo/web/compare/trunk...{s}"), 200, json!({ "files": [{ "filename": "README.md" }] }));
+        }
+        check(&st).await;
+        let asked = fake.seen("/repos/octo/web").len();
+        assert_eq!((fake.seen("/repos/octo/web/compare/trunk...").len(), asked), (2, 3), "the default branch once, then each compare");
+        assert!(st.db.has_workflow_push("octo/web", &a).unwrap() && st.db.has_workflow_push("octo/web", &b).unwrap());
+        check(&st).await;
+        assert_eq!(fake.seen("/repos/octo/web").len(), asked, "nothing asked again");
+    }
+
+    /// #1071: a push to the default branch is compared with the commit it replaced, since against the branch itself it
+    /// changes nothing.
+    #[tokio::test]
+    async fn a_push_to_the_default_branch_is_compared_with_the_commit_it_replaced() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let (old, new) = (sha('a'), sha('b'));
+        clone_with(&st, "web", "octo/web", &[("develop", &pushed(&old, &new, 5))]);
+        fake.route("GET", &format!("/repos/octo/web/compare/develop...{new}"), 200, json!({ "files": [] }));
+        fake.route("GET", &format!("/repos/octo/web/compare/{old}...{new}"), 200, workflow("ci.yml"));
+        fake.route("GET", &format!("/repos/octo/web/actions/runs?head_sha={new}&per_page=30"), 200, json!({ "workflow_runs": [] }));
+        check(&st).await;
+        let f = flagged(&st);
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].checked.branch.as_str(), f[0].checked.base.as_str()), ("develop", old.as_str()), "the commit link compares old...new");
+    }
+
+    /// #1071: a compare listing GitHub's 300 files, none of them a workflow, is flagged: one may have changed unseen.
+    #[tokio::test]
+    async fn a_compare_with_300_files_is_flagged() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let s = sha('a');
+        clone_with(&st, "web", "octo/web", &[("big", &pushed(&"0".repeat(40), &s, 5))]);
+        let files: Vec<Value> = (0..COMPARE_MAX_FILES).map(|i| json!({ "filename": format!("src/f{i}.rs") })).collect();
+        fake.route("GET", &format!("/repos/octo/web/compare/develop...{s}"), 200, json!({ "files": files }));
+        fake.route("GET", &format!("/repos/octo/web/actions/runs?head_sha={s}&per_page=30"), 200, json!({ "workflow_runs": [] }));
+        check(&st).await;
+        let f = flagged(&st);
+        assert!(f.len() == 1 && f[0].checked.many, "flagged");
+        let v = crate::needs_you::snapshot(&st).unwrap();
+        let i = v["items"].as_array().unwrap().iter().find(|i| i["type"] == "push_workflows").unwrap().clone();
+        assert!(i["reason"].as_str().unwrap().starts_with("A push changed more files than GitHub lists"), "{i}");
+    }
+
+    /// #1071 (Reviewer on #1077): pushes whose compare keeps failing (a 403 that isn't a rate limit) are tried after the
+    /// ones never tried, so they can't use up the per-poll compares and hold the others up.
+    #[tokio::test]
+    async fn pushes_that_keep_failing_dont_starve_the_others() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let failing: Vec<String> = (0..COMPARES_PER_POLL).map(|i| format!("{:040x}", i + 1)).collect();
+        let good = sha('e');
+        // The good push is older and last in the reflog.
+        let log: String = failing.iter().map(|s| pushed(&"0".repeat(40), s, 5)).chain([pushed(&"0".repeat(40), &good, 30)]).collect();
+        clone_with(&st, "web", "octo/web", &[("x", &log)]);
+        for s in &failing {
+            fake.route("GET", &format!("/repos/octo/web/compare/develop...{s}"), 403, json!({ "message": "Resource protected by organization SAML enforcement." }));
+        }
+        fake.route("GET", &format!("/repos/octo/web/compare/develop...{good}"), 200, workflow("ci.yml"));
+        fake.route("GET", &format!("/repos/octo/web/actions/runs?head_sha={good}&per_page=30"), 200, json!({ "workflow_runs": [] }));
+        check(&st).await;
+        check(&st).await;
+        assert_eq!(fake.seen(&format!("/repos/octo/web/compare/develop...{good}")).len(), 1);
+        assert_eq!(flagged(&st).len(), 1);
+        assert!(failing.iter().all(|s| !st.db.has_workflow_push("octo/web", s).unwrap()), "the 403s are still tried again");
+    }
+
+    /// #1071 (security L5 on #1077): a PR item's dismissal prunes the pushes of the same change in that PR's repo
+    /// only: the same change pushed in another repo, never dismissed, stays.
+    #[tokio::test]
+    async fn a_prs_dismissal_prunes_only_its_own_repos_push() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let (a, b) = (sha('a'), sha('b'));
+        clone_with(&st, "web", "octo/web", &[("x", &pushed(&"0".repeat(40), &a, 5))]);
+        clone_with(&st, "api", "octo/api", &[("x", &pushed(&"0".repeat(40), &b, 5))]);
+        for (repo, s) in [("octo/web", &a), ("octo/api", &b)] {
+            fake.route("GET", &format!("/repos/{repo}/compare/develop...{s}"), 200, workflow("ci.yml"));
+            fake.route("GET", &format!("/repos/{repo}/actions/runs?head_sha={s}&per_page=30"), 200, json!({ "workflow_runs": [] }));
+        }
+        check(&st).await;
+        let f = flagged(&st);
+        assert!(f.len() == 2 && f[0].checked.key == f[1].checked.key, "the same change in both repos");
+        st.db.save_pull_request(&crate::db::PullRequest { id: "web-pr".into(), agent_id: "a".into(), slug: "octo/web".into(), number: 7, ..Default::default() }).unwrap();
+        st.db.dismiss_needs_you(&format!("pr_workflows:web-pr:{}", f[0].checked.key)).unwrap();
+        let old = (Utc::now() - Duration::days(31)).to_rfc3339();
+        st.db.conn().execute("UPDATE needs_you_dismissed SET dismissed_at = ?1", [&old]).unwrap();
+        st.db.dismissed_needs_you().unwrap();
+        let left: Vec<String> = flagged(&st).into_iter().map(|f| f.repo).collect();
+        assert_eq!(left, ["octo/api"]);
     }
 }

@@ -1025,7 +1025,11 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             kind: "push_workflows",
             urgency: 2,
             title: text(&format!("{}: {}", f.repo, f.checked.branch), MAX_TITLE),
-            reason: text(&format!("A push changed {changed}: it may already have run with the repo's secrets."), MAX_REASON),
+            reason: text(&match (f.checked.many, changed.is_empty()) {
+                (true, true) => "A push changed more files than GitHub lists, so a workflow or action may have changed unseen: it may already have run with the repo's secrets.".to_string(),
+                (true, false) => format!("A push changed {changed} and more files than GitHub lists: it may already have run with the repo's secrets."),
+                (false, _) => format!("A push changed {changed}: it may already have run with the repo's secrets."),
+            }, MAX_REASON),
             text: text("A workflow or action changed on a branch of the repo runs with the repo's secrets as soon as it's pushed, with or without a PR. Read the commit and its Actions run on GitHub; if it shouldn't run, cancel the runs and fix the branch.", MAX_TEXT),
             agent: None,
             task_id: None,
