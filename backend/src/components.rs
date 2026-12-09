@@ -132,7 +132,7 @@ pub fn all() -> Vec<Component> {
         Component {
             name: "image",
             title: "Image",
-            purpose: "A picture (a screenshot, a chart you made) with its caption: drawn full width under your text, opened full size on a click.",
+            purpose: "A picture with a caption: a screenshot, a chart, a photo.",
             schema: json!({
                 "type": "object",
                 "properties": {
