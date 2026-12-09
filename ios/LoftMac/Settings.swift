@@ -248,8 +248,10 @@ struct UpdatesSettings: View {
     @Binding var from: String
     let saved: String
     @State private var status: LoftUpdate?
-    /// Restart or Update to was sent: busy until the phase changes (the request returns before the restart happens).
+    /// Restart or Update to was sent: busy until a poll says how it went (the request returns before the restart happens).
     @State private var sent: String?
+    /// When the request behind `sent` returned: only a status read begun after that ends it.
+    @State private var sentAt = Date.distantPast
     @State private var busy = false
     @State private var error: String?
     /// The last poll failed: the status shown may be out of date.
@@ -266,9 +268,9 @@ struct UpdatesSettings: View {
         .task {
             while !Task.isCancelled {
                 do {
+                    let readAt = Date()
                     let s = try await store.update()
-                    // Any change ends "Restarting…" or "Updating…": a failed restart or build changes the status.
-                    if (s.phase, s.why, s.error) != (status?.phase, status?.why, status?.error) { sent = nil }
+                    if s.endsSent(after: status, sentAt: sentAt, readAt: readAt) { sent = nil }
                     (status, stale) = (s, false)
                 } catch {
                     stale = true
@@ -292,14 +294,15 @@ struct UpdatesSettings: View {
             .accessibilityIdentifier("updateStatus")
             Spacer()
             if s.phase == "restart" {
-                Button(sent == "restart" ? "Restarting…" : "Restart") { Task { await act("restart") { try await store.restart() } } }
-                    .disabled(s.restartDisabled(busy: busy || sent == "restart") || !store.canWrite)
+                let working = busy || sent == "restart"
+                Button(working ? "Restarting…" : "Restart") { Task { await act("restart") { try await store.restart() } } }
+                    .disabled(s.restartDisabled(busy: working) || !store.canWrite)
                     .accessibilityIdentifier("updateRestart")
             }
         }
         .font(.callout.monospaced())
         if stale { Text("Can't reach Loft: this status may be out of date.").font(.caption).foregroundStyle(Theme.attentionInk).accessibilityIdentifier("updateStale") }
-        if let note = s.restartNote { Text(note).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).accessibilityIdentifier("updateRestartWhy") }
+        if let note = s.restartNote { Text(note).font(.caption).foregroundStyle(s.restartNoteFails ? Theme.failureInk : .secondary).textSelection(.enabled).accessibilityIdentifier("updateRestartWhy") }
         if s.phase == "blocked" || s.phase == "error" {
             Text(view.title).font(s.phase == "error" ? .caption.monospaced() : .caption).foregroundStyle(s.phase == "error" ? Theme.failureInk : .secondary)
                 .textSelection(.enabled).accessibilityIdentifier("updateWhy")
@@ -365,7 +368,7 @@ struct UpdatesSettings: View {
         defer { busy = false }
         do {
             try await f()
-            sent = what
+            (sent, sentAt) = (what, Date())
             error = nil
         } catch {
             self.error = APIError.from(error).title
