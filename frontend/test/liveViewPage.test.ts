@@ -8,7 +8,9 @@ import { act, createElement as h, type ReactNode } from "react";
 const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/", pretendToBeVisual: true });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
 for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "CustomEvent", "localStorage", "sessionStorage", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
-const matchMedia = (query: string) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
+// The media queries that match: none by default, so a desktop with motion.
+const media = new Set<string>();
+const matchMedia = (query: string) => ({ matches: media.has(query), media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
 Object.assign(dom.window, { matchMedia });
 Object.assign(globalThis, { matchMedia, EventSource: class { onopen: (() => void) | null = null; constructor() { setTimeout(() => this.onopen?.(), 0); } addEventListener() {} removeEventListener() {} close() {} }, ResizeObserver: class {
   cb: () => void;
@@ -350,6 +352,139 @@ test("a press on a far card doesn't zoom or move the board: the focus it gives i
     assert.equal(scaleOf(div), 1, "after the release, keyboard focus zooms the team again");
   } finally {
     done();
+  }
+});
+
+// A pointer event (jsdom has no PointerEvent): a MouseEvent with its pointerId.
+const ptr = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+  const e = new dom.window.MouseEvent(type, { bubbles: true, button: 0, clientX: x, clientY: y });
+  Object.defineProperty(e, "pointerId", { value: id });
+  act(() => void target.dispatchEvent(e));
+};
+const xy = (div: Element) => (div.querySelector("[data-board]") as HTMLElement).style.transform.match(/translate\(([-\d.]+)px, ([-\d.]+)px\)/)!.slice(1).map(Number);
+
+test("a drag pans the board and doesn't open the card it started on; a press that moved under 5px opens it", async () => {
+  sessionStorage.clear();
+  const { MemoryRouter, Routes, Route } = await mod("/test/withRouter.ts");
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  const { div, done } = await render(() => h(MemoryRouter, { initialEntries: ["/live"] }, h(Routes, null, h(Route, { path: "/live", element: h(LiveViewPage) }), h(Route, { path: "*", element: h("p", { id: "away" }) }))));
+  try {
+    const card = () => div.querySelector('section[aria-label="loft"] li a') as HTMLElement;
+    const [x, y] = xy(div);
+    ptr(card(), "pointerdown", 100, 100);
+    ptr(window, "pointermove", 140, 130);
+    ptr(window, "pointerup", 140, 130);
+    assert.deepEqual(xy(div), [x + 40, y + 30], "the board follows the drag");
+    act(() => card().click());
+    assert.equal(div.querySelector("#away"), null, "the drag's click doesn't open the card");
+
+    ptr(card(), "pointerdown", 100, 100);
+    ptr(window, "pointermove", 103, 102);
+    ptr(window, "pointerup", 103, 102);
+    assert.deepEqual(xy(div), [x + 40, y + 30], "under 5px the board stays");
+    act(() => card().click());
+    assert.ok(div.querySelector("#away"), "and the press opens the card");
+  } finally {
+    done();
+  }
+});
+
+test("two pointers pinch: the zoom follows their distance", async () => {
+  sessionStorage.clear();
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  const { div, done } = await render((R) => h(R, null, h(LiveViewPage)));
+  try {
+    assert.equal(scaleOf(div), 1);
+    const canvas = div.querySelector("[data-board-canvas]")!;
+    ptr(canvas, "pointerdown", 600, 400, 1);
+    ptr(canvas, "pointerdown", 700, 400, 2);
+    ptr(window, "pointermove", 750, 400, 2);
+    assert.ok(Math.abs(scaleOf(div) - 1.5) < 1e-9, "100px apart to 150px: ×1.5");
+    ptr(window, "pointerup", 750, 400, 2);
+    ptr(window, "pointerup", 600, 400, 1);
+  } finally {
+    done();
+  }
+});
+
+test("the arrows pan only while the canvas has focus; no key zooms while a dialog is open", async () => {
+  sessionStorage.clear();
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  const { div, done } = await render((R) => h(R, null, h(LiveViewPage)));
+  try {
+    const canvas = div.querySelector("[data-board-canvas]") as HTMLElement;
+    const [x, y] = xy(div);
+    key("ArrowLeft");
+    assert.deepEqual(xy(div), [x, y], "not from elsewhere on the page");
+    act(() => canvas.focus());
+    act(() => void canvas.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true })));
+    act(() => void canvas.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })));
+    assert.deepEqual(xy(div), [x + 64, y + 64]);
+
+    // The ? sheet (or any dialog) is open: + − 0 1 don't move the board behind it.
+    const dialog = document.body.appendChild(document.createElement("div"));
+    dialog.setAttribute("role", "dialog");
+    for (const k of ["+", "-", "0", "1"]) {
+      key(k);
+      assert.equal(zoomText(div), "100%", `${k} does nothing`);
+    }
+    dialog.remove();
+    key("+");
+    assert.equal(zoomText(div), "125%");
+  } finally {
+    done();
+  }
+});
+
+test("a mouse wheel's ⌘/Ctrl notch zooms one step, about ×1.28, not the whole range", async () => {
+  sessionStorage.clear();
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  const { div, done } = await render((R) => h(R, null, h(LiveViewPage)));
+  try {
+    const canvas = div.querySelector("[data-board-canvas]")!;
+    act(() => void canvas.dispatchEvent(new dom.window.WheelEvent("wheel", { deltaY: -100, ctrlKey: true, cancelable: true })));
+    assert.ok(Math.abs(scaleOf(div) - Math.exp(0.25)) < 1e-9);
+  } finally {
+    done();
+  }
+});
+
+test("on a phone: the Lead is a row with its name and state, no hub lines, frames 372px wide and Fit alone", async () => {
+  sessionStorage.clear();
+  media.add("(max-width: 639px)");
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  const { div, done } = await render((R) => h(R, null, h(LiveViewPage)));
+  try {
+    const loft = div.querySelector('section[aria-label="loft"]') as HTMLElement;
+    assert.equal(loft.style.width, "372px");
+    const lead = loft.querySelector("a[data-hub]")!;
+    assert.match(lead.textContent!, /^Lead.*Idle/, "its name and state chip beside the sticker");
+    assert.equal(loft.querySelector("svg path[data-tone]"), null, "no hub lines");
+    const zoom = div.querySelector('[role="group"][aria-label="Zoom"]')!;
+    assert.deepEqual([...zoom.querySelectorAll("button")].map((b) => b.getAttribute("aria-label")), ["Fit all teams"]);
+    assert.match(zoom.className, /h-11/, "44px high");
+  } finally {
+    done();
+    media.delete("(max-width: 639px)");
+  }
+});
+
+test("with reduced motion, Fit and zoom to a team jump instead of gliding", async () => {
+  sessionStorage.clear();
+  media.add("(prefers-reduced-motion: reduce)");
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  const { div, done } = await render((R) => h(R, null, h(LiveViewPage)));
+  try {
+    const fit = scaleOf(div);
+    key("+", 2);
+    key("1");
+    assert.equal(scaleOf(div), fit, "Fit at once");
+    key("-", 3);
+    act(() => caption(div).click());
+    assert.equal(scaleOf(div), 1, "the team at once");
+  } finally {
+    done();
+    media.delete("(prefers-reduced-motion: reduce)");
   }
 });
 
