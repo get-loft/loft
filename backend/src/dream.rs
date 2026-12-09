@@ -278,6 +278,22 @@ fn is_sha(w: &str) -> bool {
     (7..=40).contains(&w.len()) && w.chars().all(|c| c.is_ascii_hexdigit()) && w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// Longest body a status memory has: a longer one likely also says how something works.
+const PLAIN_BODY_MAX: usize = 300;
+
+/// A body that holds nothing a later run could reuse: short, with no code, `::` or file path. A PR tag
+/// (`owner/repo#N`) or link isn't a path.
+fn plain_body(body: &str) -> bool {
+    let path = |t: &str| {
+        let t = t.trim_matches(|c: char| !c.is_alphanumeric());
+        let ext = t.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty() && (1..=4).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_lowercase())
+        });
+        ext || (t.contains('/') && !t.contains('#') && !t.contains("github.com"))
+    };
+    body.chars().count() < PLAIN_BODY_MAX && !body.contains('`') && !body.contains("::") && !body.split_whitespace().any(path)
+}
+
 /// The pull requests `text` names, as (lowercase `owner/repo`, number, surely a PR). `PR #N`, `PR owner/repo#N` and
 /// a GitHub pull link are surely PRs; a plain `owner/repo#N` may be an issue. A bare `#N` names nothing.
 fn pr_refs(text: &str) -> Vec<(Option<String>, i64, bool)> {
@@ -314,7 +330,8 @@ fn pr_refs(text: &str) -> Vec<(Option<String>, i64, bool)> {
 
 /// Ends, restorably, the memories of `ms` that only record how pull requests stand, once every PR they name has merged
 /// or closed (`prs`: the PRs Loft tracks). Such a memory is an `episode` or `project` the user neither wrote nor pinned,
-/// whose title names a PR with a status word or a commit, and which says nothing about a decision or how things work.
+/// whose title names a PR with a status word or a commit, whose body is short and plain, and which says nothing about a
+/// decision or how things work.
 /// A PR it surely names that Loft doesn't track (or tracks in two repos, for a bare `PR #N`) keeps it. Returns how many.
 pub fn end_pr_status(db: &Db, agent_id: &str, team: &str, ms: &[Memory], prs: &[PullRequest]) -> Result<usize> {
     let mut ended = 0;
@@ -323,7 +340,7 @@ pub fn end_pr_status(db: &Db, agent_id: &str, team: &str, ms: &[Memory], prs: &[
             continue;
         }
         let status = lower_words(&m.title).any(|w| PR_STATUS.contains(&w.as_str()) || is_sha(&w));
-        if !status || lower_words(&format!("{}\n{}", m.title, m.content)).any(|w| KEEPS_MORE.contains(&w.as_str())) {
+        if !status || !plain_body(&m.content) || lower_words(&format!("{}\n{}", m.title, m.content)).any(|w| KEEPS_MORE.contains(&w.as_str())) {
             continue;
         }
         let mut states = vec![];
@@ -1086,8 +1103,14 @@ mod tests {
         add(&db, "Mine: PR #10 passed", "", "episode", "user");
         let pinned = add(&db, "PR #10 passed", "", "episode", "run");
         db.edit_memory("a", "", pinned.id, &MemoryEdit { pinned: Some(true), ..Default::default() }, "").unwrap().unwrap();
+        // Status and the next run's tips in one memory, as agents write them (real bodies, 2026-12-09).
+        add(&db, "octo/loft#1133 → PR #10, Reviewer pass + nit fixed, head 95393c8c", "2026-12-09: #1133 adds descriptions for /claude-approvals, /send-to-project and /ultrareview to BUILT_IN in commands.rs. It's PR #10 into main. CI (ci.yml) doesn't run on PRs into main, only on develop and spec/**. The before/after came from my build run isolated (LOFT_ROOT and XDG_DATA_HOME under scratch/1133, LOFT_PORT 20010). I got the CLI's command texts from `strings` on ~/.local/share/claude/versions/<ver>, searched with python str.find (grep -o with a long context hangs).", "project", "run");
+        add(&db, "octo/loft#1153 (PR #10) code review pass at 42c7a4e9", "PR #10 round 2 at 42c7a4e9: pass, tests:green set. Frontend tests run with 'node --experimental-strip-types --test test/*.test.ts' (NOT npx vitest, which installs a wrong package).", "project", "run");
+        add(&db, "octo/loft#1058 → PR #10 ready, head 5d052271", "The fix lives in delivery.rs ticket_of. ci.yml runs only on PRs into develop/spec/**, so PRs into main have no checks.", "project", "run");
+        add(&db, "octo/loft#1045 → PR #10 ready, head f901b721", "DESIGN is exported from loftflow.ts; graphRows draws the rows and setDesign saves them.", "project", "run");
+        add(&db, "octo/loft#1154 → PR #10 draft, head f1f919de", "pendingVerdicts lives in the PR card; the screenshot harness runs from scratch/1154/shot.cjs against built dist.", "project", "run");
         let ms = db.list_memories("a").unwrap();
         assert_eq!(end_pr_status(&db, "a", "", &ms, &prs).unwrap(), 0);
-        assert_eq!(db.list_memories("a").unwrap().len(), 11);
+        assert_eq!(db.list_memories("a").unwrap().len(), 16);
     }
 }
