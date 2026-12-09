@@ -6,7 +6,7 @@ import { fmtDateTime, relTime } from "../lib/time";
 import { useWidth } from "../hooks/useWidth";
 import { useMedia } from "../hooks/useMedia";
 import {
-  addCheckStep, addFinalReview, addRole, asksFirst, changeLine, describeChange, designerJobs, graphRows, labelWords, missingRoles, moveStep, plainWords,
+  addCheckStep, addFinalReview, DESIGN, addRole, asksFirst, changeLine, describeChange, designerJobs, graphRows, labelWords, missingRoles, moveStep, plainWords,
   proposalRows, removeRole, removeStep, same, setDesign, setLabel, templateOf,
   type FlowRole, type FlowStep, type LoftFlowView, type Mark, type PlainStep, type StepKind, type Template,
 } from "../lib/loftflow";
@@ -30,7 +30,7 @@ import { RunTimer } from "./RunTimer";
 const SHOWN_CHANGES = 5;
 /** What the loading canvas sketches. */
 const DEFAULT_FLOW: FlowStep[] = [
-  { kind: "design", roles: [{ role: "designer", label: "ui" }], on: false },
+  DESIGN,
   { kind: "build", roles: [{ role: "dev" }], on: true },
   { kind: "check", roles: [{ role: "qa" }, { role: "security" }, { role: "designer", label: "ui" }], on: true },
   { kind: "final_review", roles: [{ role: "code_reviewer" }], on: true },

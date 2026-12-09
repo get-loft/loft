@@ -28,7 +28,8 @@ export function checkRange(steps: FlowStep[]): [number, number] {
 }
 
 const at = (steps: FlowStep[], i: number, f: (s: FlowStep) => FlowStep) => steps.map((s, j) => (j === i ? f(s) : s));
-const DESIGN: FlowStep = { kind: "design", roles: [{ role: "designer", label: "ui" }], on: false };
+/** The Design step, off: the Designer only on UI tickets. */
+export const DESIGN: FlowStep = { kind: "design", roles: [{ role: "designer", label: "ui" }], on: false };
 
 /** Turns the Design step on or off; turned on in a flow with none (a proposal dropped it), it goes back first. */
 export const setDesign = (steps: FlowStep[], on: boolean): FlowStep[] =>
@@ -314,7 +315,7 @@ export function designWords(steps: FlowStep[]): string {
 
 /** A ready-made flow the start screen offers. `badge`: the chip beside its name. */
 export type Template = { name: string; does: string; badge?: string; steps: FlowStep[] };
-const design = (on: boolean): FlowStep => ({ kind: "design", roles: [{ role: "designer", label: "ui" }], on });
+const design = (on: boolean): FlowStep => ({ ...DESIGN, on });
 const BUILD: FlowStep = { kind: "build", roles: [{ role: "dev" }], on: true };
 const CHECKS: FlowStep = { kind: "check", roles: [{ role: "qa" }, { role: "security" }, { role: "designer", label: "ui" }], on: true };
 const REVIEW: FlowStep = { kind: "final_review", roles: [{ role: "code_reviewer" }], on: true };
