@@ -20,7 +20,7 @@ import { memberLabel, useOrg } from "../../lib/org";
 import { PermissionCard } from "./PermissionCard";
 import { PullRequestCard } from "./PullRequestCard";
 import { MessagePrs, PrsContext } from "./TaggedPrs";
-import { MessageComponents, splitComponents } from "./Components";
+import { MessageComponents, placedRefs, splitComponents } from "./Components";
 import { MessageIssues } from "./IssueCard";
 import { useTasks } from "../../hooks/lists";
 import { issueIdFrom } from "../../lib/issueLinks";
@@ -1262,6 +1262,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
   const replier = m.meta?.mention_reply ? findAgent(agents, m.meta.from_agent?.id) : undefined;
   const asked = askQuestion(m);
   const split = splitComponents(m.content ?? "", m.meta);
+  const placed = placedRefs(split.drawn);
   return (
     <div id={messageAnchor(m.id)} className="flex gap-3 pt-1" {...press}>
       <Sticker avatar={(replier ?? agent).avatar} lead={(replier ?? agent).role === "lead"} shared={!!(replier ?? agent).shared_by} size={26} className="mt-0.5" />
@@ -1272,10 +1273,10 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
         )}
         <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>{split.text}</Markdown>
       </div>
-      <MessageComponents list={split.drawn} className={split.text ? "mt-2" : ""} />
+      <MessageComponents list={split.drawn} project={agent.project} className={split.text ? "mt-2" : ""} />
       {asked && onAnswer && <AskButtons q={asked} chosen={chosen} onAnswer={onAnswer} />}
-      <MessagePrs text={split.text} project={agent.project} className="mt-2" />
-      <MessageIssues text={split.text} className="mt-2" />
+      <MessagePrs text={split.text} project={agent.project} skip={placed.prs} className="mt-2" />
+      <MessageIssues text={split.text} skip={placed.issues} className="mt-2" />
       <MessageFooter m={m} side="left" reply={<>{reply}{save}</>} />
       </div>
     </div>
