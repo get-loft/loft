@@ -663,7 +663,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             } else if waiting.is_empty() && !last.is_empty() && quiet >= QUIET_MINUTES {
                 let restarts = state.rt.lock().unwrap().auto_restarts.get(&a.id).copied().unwrap_or(0);
                 Some(if restarts >= crate::agents::MAX_AUTO_RESTARTS {
-                    format!("No activity for {quiet} min, after {restarts} automatic restarts. Loft won't restart it again.")
+                    format!("No activity for {quiet} min, after {restarts} automatic restarts. Loft won't restart it on its own again.")
                 } else {
                     format!("No activity for {quiet} min.")
                 })
@@ -1746,13 +1746,14 @@ mod tests {
     fn a_stuck_run_offers_restart_and_says_it_keeps_queued_messages() {
         let st = state();
         let ago = (chrono::Utc::now() - chrono::Duration::minutes(14)).to_rfc3339();
-        let stuck_reason = |name: &str, task: String| {
+        let stuck_reason = |name: &str, waiting_on: Vec<String>, restarts: u32| {
             let a = agent(&st, name);
             {
                 let mut rt = st.rt.lock().unwrap();
                 rt.running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+                rt.auto_restarts.insert(a.id.clone(), restarts);
                 rt.runs.insert(a.id.clone(), crate::state::RunInfo {
-                    last_output_at: ago.clone(), waiting_on: vec![task], waiting_since: Some(ago.clone()), ..Default::default()
+                    last_output_at: ago.clone(), waiting_on, waiting_since: Some(ago.clone()), ..Default::default()
                 });
             }
             let items = collect(&st).unwrap();
@@ -1761,14 +1762,19 @@ mod tests {
             stuck.reason.clone()
         };
         // A short list ends with a full stop.
-        assert_eq!(stuck_reason("Dev", "npm test".into()), "Waiting on a background task for 14 min: npm test. Restart keeps queued messages.");
+        assert_eq!(stuck_reason("Dev", vec!["npm test".into()], 0), "Waiting on a background task for 14 min: npm test. Restart keeps queued messages.");
         // A clipped list ends with its "…", and no full stop after it.
-        let long = stuck_reason("Builder", "x".repeat(200));
+        let long = stuck_reason("Builder", vec!["x".repeat(200)], 0);
         assert!(long.starts_with("Waiting on a background task for 14 min: xxx"), "{long}");
         assert!(long.ends_with("x… Restart keeps queued messages."), "{long}");
         // A secret the clip would cut in half is still redacted.
-        let secret = stuck_reason("Tester", format!("{} GH=ghp_abcdefghijklmnopqrstuvwxyz123456", "a".repeat(65)));
+        let secret = stuck_reason("Tester", vec![format!("{} GH=ghp_abcdefghijklmnopqrstuvwxyz123456", "a".repeat(65))], 0);
         assert!(!secret.contains("ghp_"), "{secret}");
+        // After its automatic restarts, it says Loft won't restart it on its own, so the Restart button still makes sense.
+        assert_eq!(
+            stuck_reason("Quiet", vec![], crate::agents::MAX_AUTO_RESTARTS),
+            "No activity for 14 min, after 2 automatic restarts. Loft won't restart it on its own again. Restart keeps queued messages."
+        );
     }
 
     #[tokio::test]
