@@ -193,6 +193,32 @@ test("the board opens at Fit; − + % Fit and the keys zoom; the view is kept fo
   }
 });
 
+test("a card that takes focus is brought into view, even after the browser scrolled the canvas to it", async () => {
+  sessionStorage.clear();
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  const { div, done } = await render((R) => h(R, null, h(LiveViewPage)));
+  const real = proto.getBoundingClientRect;
+  try {
+    const canvas = div.querySelector("[data-board-canvas]") as HTMLElement;
+    const board = div.querySelector("[data-board]") as HTMLElement;
+    const y = () => Number(board.style.transform.match(/translate\([^,]+, ([-\d.]+)px\)/)![1]);
+    const before = y();
+    // The browser scrolled the canvas 100px down to the card, which now shows at 820–880 in a canvas ending at 900:
+    // unscrolled it sits at 920–980, so the board moves up 96px (to 16px above the canvas's bottom).
+    const card = div.querySelector('section[aria-label="loft"] li a') as HTMLElement;
+    proto.getBoundingClientRect = function (this: Element) {
+      return this === card ? rect(500, 820, 448, 60) : real.call(this);
+    };
+    canvas.scrollTop = 100;
+    act(() => card.focus());
+    assert.equal(y(), before - 96);
+    assert.equal(canvas.scrollTop, 0, "the canvas itself never stays scrolled");
+  } finally {
+    proto.getBoundingClientRect = real;
+    done();
+  }
+});
+
 test("with no agents, the empty panel sits on the canvas with no zoom control and no counts", async () => {
   const { agentsList } = await mod("/src/hooks/lists.ts");
   agentsList.set(() => []);

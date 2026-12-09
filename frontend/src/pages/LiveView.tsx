@@ -273,13 +273,19 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
     window.addEventListener("pointercancel", up);
   };
 
-  // A card that takes keyboard focus is brought into view; the canvas itself never scrolls.
+  // A card that takes keyboard focus is brought into view; the canvas itself never scrolls. The browser may already have
+  // scrolled the canvas to the card before this runs: that scroll is undone here and the card measured where it sits
+  // without it.
   const onFocus = (e: FocusEvent) => {
     const el = canvasRef.current!;
     const v = viewRef.current;
     if (!v || e.target === el) return;
+    const [sx, sy] = [el.scrollLeft, el.scrollTop];
     const c = el.getBoundingClientRect();
-    const r = (e.target as HTMLElement).getBoundingClientRect();
+    const b = (e.target as HTMLElement).getBoundingClientRect();
+    el.scrollLeft = 0;
+    el.scrollTop = 0;
+    const r = { left: b.left + sx, right: b.right + sx, top: b.top + sy, bottom: b.bottom + sy };
     const dx = r.left < c.left + 16 ? c.left + 16 - r.left : r.right > c.right - 16 ? c.right - 16 - r.right : 0;
     const dy = r.top < c.top + 16 ? c.top + 16 - r.top : r.bottom > c.bottom - 16 ? c.bottom - 16 - r.bottom : 0;
     if (dx || dy) move({ ...v, x: v.x + dx, y: v.y + dy, fit: false });
