@@ -2,14 +2,35 @@ import type { PullRequest } from "./api";
 import { relTime } from "./time.ts";
 
 export type Tone = "good" | "warn" | "bad" | "muted" | "merged";
-export type MergeIcon = "merged" | "closed" | "draft" | "conflict" | "checking" | "stacked" | "blocked" | "warn" | "ready";
+export type MergeIcon = "merged" | "closed" | "draft" | "conflict" | "checking" | "stacked" | "changes" | "waiting" | "blocked" | "warn" | "ready";
+
+// The role each verdict kind is waited on as, in the cards' words.
+const ROLE: Record<string, string> = { tests: "Tests", qa: "QA", security: "Security", design: "Design" };
+const PASS: Record<string, string> = { tests: "tests:green", qa: "qa:passed", security: "security:passed", design: "design:passed" };
+const FAIL: Record<string, string> = { tests: "tests:failing", qa: "qa:failed", security: "security:findings", design: "design:changes" };
+
+/** The needed verdicts (from its LoftFlow) that failed, and those not passed on its current head; none for a PR Loft
+ *  doesn't track (no `needs`). */
+export function pendingVerdicts(pr: PullRequest): { failed: string[]; waiting: string[] } {
+  const needs = pr.needs ?? [];
+  const have = new Set((pr.labels ?? []).map((l) => l.toLowerCase()));
+  const onHead = !!pr.head_sha && pr.passes_sha === pr.head_sha;
+  const failed = needs.filter((k) => have.has(FAIL[k]));
+  const waiting = needs.filter((k) => !failed.includes(k) && !(onHead && have.has(PASS[k])));
+  return { failed, waiting };
+}
 
 /** Open: GitHub's "open", or a PR Loft hasn't read yet (""). */
 export function isOpen(pr: PullRequest) {
   return pr.state === "open" || pr.state === "";
 }
 
-/** What the merge box says, in GitHub's own terms; `after` is the open PR this one is stacked on. */
+/** Whether Merge is the highlighted action: only when nothing holds the PR. */
+export function mergeIsPrimary(icon: MergeIcon) {
+  return icon !== "changes" && icon !== "waiting";
+}
+
+/** What the merge box says: the verdicts its LoftFlow still waits for, then GitHub's own terms; `after` is the open PR this one is stacked on. */
 export function mergeability(pr: PullRequest, after?: number | null): { tone: Tone; icon: MergeIcon; label: string; detail?: string; canMerge: boolean } {
   if (pr.state === "merged")
     return {
@@ -26,6 +47,13 @@ export function mergeability(pr: PullRequest, after?: number | null): { tone: To
   if (pr.mergeable === null || pr.mergeable_state === "unknown" || pr.mergeable_state === "")
     return { tone: "muted", icon: "checking", label: "Checking mergeability…", canMerge: false };
   if (after) return { tone: "muted", icon: "stacked", label: `After #${after}`, detail: `Stacked on #${after}: merge that one first.`, canMerge: false };
+  const { failed, waiting } = pendingVerdicts(pr);
+  const roles = (kinds: string[]) => kinds.map((k) => ROLE[k] ?? k).join(", ");
+  if (failed.length) return { tone: "bad", icon: "changes", label: `${roles(failed)} asked for changes`, detail: "A fix pushed to the branch goes back to review.", canMerge: true };
+  if (waiting.length) {
+    const passed = (pr.needs ?? []).length - waiting.length;
+    return { tone: "muted", icon: "waiting", label: `Waits for ${roles(waiting)}`, detail: `No conflicts. ${passed} of ${(pr.needs ?? []).length} verdicts passed on this head.`, canMerge: true };
+  }
   switch (pr.mergeable_state) {
     case "blocked":
       return { tone: "warn", icon: "blocked", label: "Blocked by branch protection", detail: "Required reviews or checks haven't passed yet.", canMerge: true };

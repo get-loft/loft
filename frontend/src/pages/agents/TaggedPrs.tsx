@@ -8,7 +8,7 @@ import { relTime } from "../../lib/time";
 import { useAction } from "../../lib/useAction";
 import { ActionButton } from "../../components/ActionButton";
 import { Callout } from "../../components/Callout";
-import { Checks, METHOD_LABEL, MetaLine, PullRequestCard, StateBadge, Verdicts, WorkflowsCallout, mergeMethod, mergeTitle, useCatchUp } from "./PullRequestCard";
+import { Checks, METHOD_LABEL, MetaLine, PullRequestCard, StateBadge, Verdicts, WorkflowsCallout, mergeButtonTone, mergeMethod, mergeTitle, useCatchUp } from "./PullRequestCard";
 
 /** Every tracked pull request, live, for the messages that name them. */
 export const PrsContext = createContext<PullRequest[]>([]);
@@ -116,7 +116,7 @@ function Row({ row: { pr, after }, position, label }: { row: MergeRow; position:
             </span>
           ) : (
             <button
-              className="ml-auto inline-flex h-[26px] items-center gap-1.5 rounded-full bg-accent px-3 text-[12.5px] font-medium text-ink-950 transition hover:brightness-110 disabled:bg-ink-700 disabled:text-fg-3 disabled:opacity-50"
+              className={cx("ml-auto inline-flex h-[26px] items-center gap-1.5 rounded-full px-3 text-[12.5px] font-medium transition", mergeButtonTone(m.icon))}
               onClick={() => setConfirming(true)}
               disabled={!m.canMerge}
               title={m.canMerge ? mergeTitle(pr) : m.label}

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import {
-  AlertTriangle, ArrowRight, Check, CircleDashed, ExternalLink, GitMerge, GitPullRequest, GitPullRequestClosed,
+  AlertTriangle, ArrowRight, Check, CircleDashed, Clock, ExternalLink, GitMerge, GitPullRequest, GitPullRequestClosed,
   GitPullRequestDraft, Loader2, RefreshCw, ShieldAlert, X,
 } from "lucide-react";
 import { api, type PullRequest } from "../../lib/api";
@@ -9,7 +9,7 @@ import { ActionButton } from "../../components/ActionButton";
 import { Callout } from "../../components/Callout";
 import { relTime } from "../../lib/time";
 import { verdicts } from "../../lib/verdicts";
-import { mergeability, type MergeIcon, type Tone } from "../../lib/mergeability";
+import { mergeIsPrimary, mergeability, type MergeIcon, type Tone } from "../../lib/mergeability";
 import { useAction } from "../../lib/useAction";
 
 export const METHOD_LABEL: Record<string, string> = { squash: "Squash and merge", merge: "Create merge commit", rebase: "Rebase and merge" };
@@ -17,6 +17,13 @@ export const METHOD_LABEL: Record<string, string> = { squash: "Squash and merge"
 /** The method a PR's Merge uses: its project's merge method, as Loft last read it, which the server merges with. */
 export function mergeMethod(pr: PullRequest): string {
   return pr.merge_method || pr.merge_methods[0] || "squash";
+}
+
+/** Merge's look: accent when it's the next thing to do, outlined while a verdict still holds the PR (it stays usable). */
+export function mergeButtonTone(icon: MergeIcon) {
+  return mergeIsPrimary(icon)
+    ? "bg-accent text-ink-950 hover:brightness-110 disabled:bg-ink-700 disabled:text-fg-3 disabled:opacity-50"
+    : "border border-line-strong text-fg-2 hover:bg-white/5 hover:text-fg";
 }
 
 /** What Merge does, for its tooltip. */
@@ -40,6 +47,8 @@ const ICON: Record<MergeIcon, React.ReactNode> = {
   conflict: <AlertTriangle className="size-4" />,
   checking: <Loader2 className="size-4 animate-spin" />,
   stacked: <GitPullRequest className="size-4" />,
+  changes: <X className="size-4" />,
+  waiting: <Clock className="size-4" />,
   blocked: <ShieldAlert className="size-4" />,
   warn: <AlertTriangle className="size-4" />,
   ready: <Check className="size-4" />,
@@ -228,7 +237,7 @@ export function PullRequestCard({ pr, after }: { pr: PullRequest; after?: number
           </div>
         ) : (
           <button
-            className="inline-flex h-[30px] shrink-0 items-center gap-1.5 rounded-full bg-accent px-3.5 text-[13px] font-medium text-ink-950 transition hover:brightness-110 disabled:bg-ink-700 disabled:text-fg-3 disabled:opacity-50"
+            className={cx("inline-flex h-[30px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium transition", mergeButtonTone(m.icon))}
             onClick={() => setConfirming(true)}
             disabled={!m.canMerge}
             title={m.canMerge ? mergeTitle(pr) : m.label}
