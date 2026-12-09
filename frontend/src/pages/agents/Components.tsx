@@ -345,7 +345,7 @@ export function CodeBlock({ code, language, file }: { code: string; language?: s
     <div className="code-block overflow-hidden rounded-xl border border-line bg-ink-950">
       <div className="flex h-9 items-center gap-2 border-b border-line pr-1.5 pl-3">
         {file && <span className="min-w-0 truncate font-mono text-[12px] text-fg-2" title={file}>{file}</span>}
-        {lang && <span className="max-w-40 shrink-0 truncate font-mono text-[11px] text-fg-3">{lang}</span>}
+        {lang && <span className="max-w-24 shrink-0 md:max-w-40 truncate font-mono text-[11px] text-fg-3">{lang}</span>}
         <button type="button" className="msg-act ml-auto shrink-0" aria-label="Copy code" onClick={() => copy(code).catch(() => {})}>
           <Copy className="size-3.5" aria-hidden />
           <span aria-live="polite">{copied ? "Copied" : "Copy"}</span>
