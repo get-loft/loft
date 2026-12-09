@@ -1,5 +1,5 @@
 // Settings → Components: every Component in the registry, with a live example drawn by the chat's own code, and the
-// cards only Loft places. A gallery to read: nothing to save.
+// Components only Loft places. A gallery to read: nothing to save.
 import { useCallback, useEffect, useState } from "react";
 import { Blocks, CircleHelp, ClipboardList, Flag, ListChecks, ShieldCheck, TriangleAlert, type LucideIcon } from "lucide-react";
 import { api, type PullRequest, type RegistryComponent, type Task } from "../lib/api";
@@ -9,7 +9,7 @@ import { ImageComponent, MessageComponents, draws } from "./agents/Components";
 import { PrsContext } from "./agents/TaggedPrs";
 import { IssueCard, githubIssue } from "./agents/IssueCard";
 
-/** Loft's own cards' icons; one Loft adds later gets the Components icon until it has its own. */
+/** Icons for Loft's own Components; one Loft adds later gets the Components icon until it has its own. */
 const LOFTS_ICONS: Record<string, LucideIcon> = { permission: ShieldCheck, question: CircleHelp, plan: ClipboardList, grill_round: ListChecks, end_of_planning: Flag };
 
 /** The image's registry example is a file in an agent's workspace, so the gallery draws a picture it ships instead:

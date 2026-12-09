@@ -49,7 +49,7 @@ const registry = [
     fields: [{ name: "pull_requests", type: "list", optional: false, description: null }],
   },
   {
-    name: "issue", title: "Issue card", purpose: "One issue with its status; a click opens it.", agents: true,
+    name: "issue", title: "Issue", purpose: "One issue with its status; a click opens it.", agents: true,
     example: { url: "https://github.com/kiln/shop/issues/128" }, fields: [{ name: "url", type: "text", optional: false, description: null }],
   },
   { name: "tally", title: "Tally", purpose: "A count.", agents: true, example: { n: 3 }, fields: [{ name: "n", type: "number", optional: false, description: null }] },

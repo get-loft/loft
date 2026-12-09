@@ -1,4 +1,4 @@
-//! The Component registry: what an agent can place in its reply with the `show` tool, and the cards only Loft places.
+//! The Component registry: what an agent can place in its reply with the `show` tool, and the Components only Loft places.
 //! Each entry's schema checks the agent's data and goes into the tool's description as is.
 use serde_json::{Value, json};
 
@@ -7,10 +7,10 @@ pub struct Component {
     /// Its name in words, for people: "Table", "Question buttons".
     pub title: &'static str,
     pub purpose: &'static str,
-    /// The data it takes, as a JSON Schema (the subset `check_schema` reads); null for Loft's own cards.
+    /// The data it takes, as a JSON Schema (the subset `check_schema` reads); null for Loft's own Components.
     pub schema: Value,
     pub example: Value,
-    /// Whether agents may `show` it; Loft's own cards are placed by Loft only.
+    /// Whether agents may `show` it; Loft's own Components are placed by Loft only.
     pub agents: bool,
     /// What the schema can't say about the data.
     pub check: fn(&Value) -> Result<(), String>,
@@ -145,7 +145,7 @@ pub fn all() -> Vec<Component> {
                 "code": "// Retry a request with a growing delay.\nexport async function retry<T>(run: () => Promise<T>, tries = 3) {\n  for (let i = 0; i < tries; i++) {\n    try {\n      return await run();\n    } catch (err) {\n      if (i === tries - 1) throw err;\n      await sleep(250 * 2 ** i);\n    }\n  }\n  throw new Error(\"unreachable\");\n}"
             }),
             agents: true,
-            check: fine,
+            check: check_code,
             text: code_text,
         },
         Component {
@@ -155,7 +155,7 @@ pub fn all() -> Vec<Component> {
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "html": { "type": "string", "maxLength": 200000, "description": "The page to draw. Loft's design tokens are there as CSS variables (--color-fg, --color-accent, --font-sans…); the frame can load from the web but can't reach Loft." },
+                    "html": { "type": "string", "maxLength": 200000, "description": "The page to draw. Loft's design tokens are there as CSS variables (--color-fg, --color-accent, --font-sans…); the frame can load from the web but can't reach Loft. Size by content, not with vh units: the frame grows to fit what it draws." },
                     "title": { "type": "string", "maxLength": 200, "description": "The line above the frame." },
                     "text": { "type": "string", "maxLength": 4000, "description": "A short text version, shown where the frame can't be drawn." }
                 },
@@ -194,7 +194,7 @@ pub fn all() -> Vec<Component> {
         },
         Component {
             name: "issue",
-            title: "Issue card",
+            title: "Issue",
             purpose: "One issue with its status; a click opens it.",
             schema: json!({
                 "type": "object",
@@ -373,6 +373,13 @@ fn table_text(d: &Value) -> String {
 }
 
 /// The code itself, as a fenced Markdown block in its language: a fence longer than any run of backticks in it.
+fn check_code(d: &Value) -> Result<(), String> {
+    if d["code"].as_str().is_some_and(|c| c.trim().is_empty()) {
+        return Err("data.code is empty".into());
+    }
+    Ok(())
+}
+
 fn code_text(d: &Value) -> String {
     let code = d["code"].as_str().unwrap_or_default().trim_end_matches('\n');
     let longest = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
@@ -381,11 +388,19 @@ fn code_text(d: &Value) -> String {
     format!("{fence}{lang}\n{code}\n{fence}")
 }
 
+/// `https://github.com/owner/repo/<kind>/N` as `(owner/repo, N)`, when the whole trimmed `s` is one,
+/// in the shape the web draws: owner and repo of `[\w.-]`, N of 1 to 9 digits, an optional trailing `/`.
+fn github_link(s: &str, kind: &str) -> Option<(String, i64)> {
+    let rest = s.trim().strip_prefix("https://github.com/")?;
+    let p: Vec<&str> = rest.strip_suffix('/').unwrap_or(rest).split('/').collect();
+    let name = |x: &str| !x.is_empty() && x.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    let n = |x: &str| (1..=9).contains(&x.len()) && x.chars().all(|c| c.is_ascii_digit());
+    (p.len() == 4 && name(p[0]) && name(p[1]) && p[2] == kind && n(p[3])).then(|| (format!("{}/{}", p[0], p[1]), p[3].parse().unwrap_or(0)))
+}
+
 /// A pull request's GitHub link as `(owner/repo, N)`, when `s` is one.
 fn pr_link(s: &str) -> Option<(String, i64)> {
-    let s = s.trim();
-    let links = crate::github::extract_pr_links(s);
-    (s.starts_with("https://github.com/") && links.len() == 1).then(|| links[0].clone())
+    github_link(s, "pull")
 }
 
 fn check_prs(d: &Value) -> Result<(), String> {
@@ -406,10 +421,7 @@ fn prs_text(d: &Value) -> String {
 fn issue_link(s: &str) -> Option<&str> {
     let s = s.trim();
     let id = s.strip_prefix("/issues/").filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
-    let gh = s.strip_prefix("https://github.com/").map(|r| r.split('/').collect::<Vec<_>>()).filter(|p| {
-        p.len() == 4 && !p[0].is_empty() && !p[1].is_empty() && p[2] == "issues" && !p[3].is_empty() && p[3].chars().all(|c| c.is_ascii_digit())
-    });
-    (id.is_some() || gh.is_some()).then_some(s)
+    (id.is_some() || github_link(s, "issues").is_some()).then_some(s)
 }
 
 fn check_issue(d: &Value) -> Result<(), String> {
@@ -498,6 +510,10 @@ fn check_schema(s: &Value, v: &Value, at: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The most a Component's data may take, as JSON bytes: it rides every message fetch and live event, twice
+/// (the data and its text version). Above html's and code's 200000 characters, so those stay theirs to refuse.
+const MAX_DATA: usize = 300_000;
+
 /// The Component `name` filled with `data`, with its text version, or why it can't be placed.
 pub fn place(name: &str, data: &Value) -> Result<Placed, String> {
     let all = all();
@@ -508,7 +524,11 @@ pub fn place(name: &str, data: &Value) -> Result<Placed, String> {
     if !c.agents {
         return Err(format!("\"{name}\" is placed by Loft only: agents can't show it."));
     }
-    check_schema(&c.schema, data, "data").and_then(|_| (c.check)(data)).map_err(|e| format!("Bad data for \"{name}\": {e}."))?;
+    let too_large = || match serde_json::to_string(data).map_or(0, |j| j.len()) > MAX_DATA {
+        true => Err(format!("data is too large (over {} KB), show less of it", MAX_DATA / 1000)),
+        false => Ok(()),
+    };
+    too_large().and_then(|_| check_schema(&c.schema, data, "data")).and_then(|_| (c.check)(data)).map_err(|e| format!("Bad data for \"{name}\": {e}."))?;
     Ok(Placed { name: name.to_string(), data: data.clone(), text: (c.text)(data) })
 }
 
@@ -631,6 +651,8 @@ mod tests {
         assert_eq!(err(json!({ "code": "x" })), "Bad data for \"code\": data.language is missing.");
         assert_eq!(err(json!({ "code": 3, "language": "ts" })), "Bad data for \"code\": data.code must be a string.");
         assert_eq!(err(json!({ "code": "x", "language": "ts", "lines": true })), "Bad data for \"code\": data.lines isn't a field of this Component.");
+        assert_eq!(err(json!({ "code": "", "language": "ts" })), "Bad data for \"code\": data.code is empty.");
+        assert_eq!(err(json!({ "code": " \n ", "language": "ts" })), "Bad data for \"code\": data.code is empty.");
     }
 
     #[test]
@@ -701,11 +723,37 @@ mod tests {
         assert_eq!(err("pull_requests", json!({ "pull_requests": [] })), "Bad data for \"pull_requests\": data.pull_requests needs at least 1 item.");
         assert!(err("pull_requests", json!({ "pull_requests": ["#41"] })).contains("data.pull_requests[0] isn't a pull request's GitHub link"));
         assert!(err("pull_requests", json!({ "pull_requests": ["https://github.com/a/b/issues/3"] })).contains("isn't a pull request's"));
+        // Only the shape the web draws as a card: anything more would be told "Placed" and drawn as a list.
+        for bad in [
+            "https://github.com/a/b/pull/9/files",
+            "https://github.com/a/b/pull/9#issuecomment-1",
+            "https://github.com/a/b/pull/9 (the base fix)",
+            "https://github.com/a/b/pull/1234567890",
+            "https://github.com/a b/c/pull/9",
+            "https://github.com/a/b/pull/",
+        ] {
+            assert!(err("pull_requests", json!({ "pull_requests": [bad] })).contains("isn't a pull request's"), "{bad}");
+        }
+        assert_eq!(place("pull_requests", &json!({ "pull_requests": ["https://github.com/a.b/c-d_e/pull/9/"] })).unwrap().text, "- https://github.com/a.b/c-d_e/pull/9");
+        for bad in ["https://github.com/a/b/issues/1234567890", "https://github.com/a:b/c/issues/1", "https://github.com/a/b/issues/3/x", "https://github.com/a/b/issues/3#x"] {
+            assert!(err("issue", json!({ "url": bad })).contains("data.url isn't an issue's"), "{bad}");
+        }
+        assert!(place("issue", &json!({ "url": "https://github.com/a/b/issues/3/" })).is_ok());
         assert!(err("issue", json!({ "url": "https://evil.example/issues/1" })).contains("data.url isn't an issue's"));
         assert!(err("issue", json!({ "url": "/issues/../api" })).contains("data.url isn't an issue's"));
         assert!(err("quote", json!({ "text": "x", "by": "y", "link": "javascript:alert(1)" })).contains("data.link must be"));
         assert!(err("quote", json!({ "text": "x", "by": "y", "link": "//evil.example" })).contains("data.link must be"));
         assert!(err("quote", json!({ "text": " ", "by": "y" })).contains("data.text is empty"));
+    }
+
+    #[test]
+    fn data_over_the_size_cap_is_refused() {
+        let row = json!(["x".repeat(2000), "y".repeat(2000)]);
+        let rows: Vec<Value> = (0..100).map(|_| row.clone()).collect();
+        let err = place("table", &json!({ "columns": ["A", "B"], "rows": rows })).unwrap_err();
+        assert_eq!(err, "Bad data for \"table\": data is too large (over 300 KB), show less of it.");
+        // html and code keep their own 200000 characters, under the cap.
+        assert!(place("code", &json!({ "code": "x".repeat(200_000), "language": "ts" })).is_ok());
     }
 
     #[test]
