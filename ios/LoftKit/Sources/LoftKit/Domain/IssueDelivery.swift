@@ -75,19 +75,25 @@ public struct IssueDelivery: Codable, Hashable {
         public var tickets: [String]
         public var designer: Designer? = nil
 
-        /// What the card says, like the web's `designWaitText`: how many before Start delivery, which ones once it
-        /// started, then when they start.
-        public func text(started: Bool) -> String {
+        /// Who waits, like the web's `designWaiting`: how many UI tickets before Start delivery ("This ticket" on a
+        /// standalone ticket's own card), which ones once it started.
+        public static func waiting(_ tickets: [String], started: Bool, standalone: Bool = false) -> String {
             let one = tickets.count == 1
-            let who = !started ? "\(tickets.count) UI ticket\(one ? "" : "s")"
-                : one || tickets.isEmpty ? tickets.joined() : "\(tickets.dropLast().joined(separator: ", ")) and \(tickets.last!)"
-            let then = one ? "It starts once you approve the mockup in the UI grill." : "They start once you approve the mockups in the UI grill."
-            return "\(who) \(one ? "waits" : "wait") for your design approval. \(then)"
+            let who = started ? (one || tickets.isEmpty ? tickets.joined() : "\(tickets.dropLast().joined(separator: ", ")) and \(tickets.last!)")
+                : standalone ? "This ticket" : "\(tickets.count) UI ticket\(one ? "" : "s")"
+            return "\(who) \(one ? "waits" : "wait") for your design approval"
+        }
+
+        /// What the card says, like the web's `designWaitText`: who waits, then when they start.
+        public func text(started: Bool, standalone: Bool = false) -> String {
+            let then = tickets.count == 1 ? "It starts once you approve the mockup in the UI grill." : "They start once you approve the mockups in the UI grill."
+            return "\(Self.waiting(tickets, started: started, standalone: standalone)). \(then)"
         }
     }
 
-    /// The card's design line, or nil when nothing waits for the design.
-    public var designWaitLine: String? { designWait.map { $0.text(started: started) } }
+    /// The card's design line, or nil when nothing waits for the design. A standalone ticket's own card (no `spec`)
+    /// says "This ticket" before it starts.
+    public var designWaitLine: String? { designWait.map { $0.text(started: started, standalone: spec != true) } }
 
     /// The Designer running a spec's UI grill, and what its cards say in place of a working Start delivery.
     public struct UIGrillRunning: Codable, Hashable {
