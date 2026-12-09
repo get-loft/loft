@@ -553,7 +553,7 @@ async fn clear_stale_passes(state: &AppState, pr: &mut PullRequest) {
 }
 
 /// What a Merge of a head that moved on says.
-pub const MERGE_CHANGED: &str = "The pull request changed since you saw it: refresh it and check it again before merging.";
+pub const MERGE_CHANGED: &str = "The pull request changed since you saw it. Check it again before merging.";
 
 /// Merges an open PR with `method`, or with its project's merge method when None. With `sha`, the head the user saw,
 /// only that head is merged: a PR whose head moved on since is refused here, or by GitHub (409) when it moves meanwhile.

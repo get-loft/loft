@@ -243,7 +243,7 @@ test("Merge is outlined while branch protection blocks it, even with every verdi
 
 test("the card's Merge sends the head it shows, and says when the PR changed since", async () => {
   const sent: any[] = [];
-  const changed = "The pull request changed since you saw it: refresh it and check it again before merging.";
+  const changed = "The pull request changed since you saw it. Check it again before merging.";
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     if (String(url).endsWith("/merge")) sent.push(JSON.parse(String(init?.body)));
@@ -255,7 +255,7 @@ test("the card's Merge sends the head it shows, and says when the PR changed sin
     click(button(/^Merge$/));
     await act(async () => void button(/^Confirm/).dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })));
     assert.deepEqual(sent, [{ sha: "abc1234" }]);
-    assert.match(card.host.textContent!, /changed since you saw it: refresh it/);
+    assert.match(card.host.textContent!, /changed since you saw it\. Check it again before merging/);
     card.done();
   } finally {
     globalThis.fetch = realFetch;
