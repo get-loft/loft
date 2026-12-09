@@ -2372,32 +2372,50 @@ fn named_in(state: &AppState, repos: &[String], num: &TicketNumber) -> Result<Ve
 }
 
 /// Whether ticket #n of `d` (or, `fin`, its final review) waits on a call now: an open ticket of a Delivery not
-/// settled yet, or a final review or its fixes.
+/// settled yet, or a final review or its fixes. A paused Delivery takes no call, so pausing one is how the user
+/// picks the other of the same number (#1095).
 fn waiting(d: &Delivery, n: i64, fin: bool) -> bool {
+    if d.state == "paused" {
+        return false;
+    }
     if fin {
         return ["final_review", "final_fixes"].contains(&d.step_state());
     }
     !["ready", "settled", "merged"].contains(&d.step_state()) && d.ticket(n).is_some_and(|t| t.state != "closed")
 }
 
-/// Whether `me` is on ticket #n of `d`: its builder or one of its recorded reviewers. On a final (`fin`): one of the
-/// project's Code reviewers in the final review, or the Dev in its fixes.
+/// Whether `me` is on ticket #n of `d`: its builder or one of its recorded reviewers, or a teammate of the role that
+/// can take over a review whose recorded reviewer left (as `review_ticket` lets it, #1095). On a final (`fin`): one
+/// of the project's Code reviewers in the final review, or the Dev in its fixes.
 fn is_on(state: &AppState, d: &Delivery, n: i64, fin: bool, me: &crate::db::Agent) -> bool {
     match (fin, d.step_state()) {
         (true, "final_review") => agents_in_role(state, d, "code_reviewer").iter().any(|a| a.id == me.id),
         (true, "final_fixes") => d.dev == me.id,
         (true, _) => false,
-        (false, _) => d.ticket(n).is_some_and(|t| builder_id(d, t) == me.id || t.reviewers.values().any(|r| *r == me.id)),
+        (false, _) => d.ticket(n).is_some_and(|t| {
+            let takes_over = || {
+                let team = agents_in_role(state, d, &me.role);
+                t.state == "review"
+                    && t.verdicts.get(&me.role).is_some_and(|v| v == "pending")
+                    && team.iter().any(|a| a.id == me.id)
+                    && !t.reviewers.get(&me.role).is_some_and(|r| team.iter().any(|a| &a.id == r))
+            };
+            builder_id(d, t) == me.id || t.reviewers.values().any(|r| *r == me.id) || takes_over()
+        }),
     }
 }
 
 /// Of what a number names in `me`'s projects, the one to use: of the ones waiting on a call (else of all), the only
-/// one, else the only one `me` is on. Err names them when that doesn't settle it.
+/// one, else the only one `me` is on. Err names them when that doesn't settle it, or says they're all paused.
 fn one_of(state: &AppState, found: Vec<Named>, me: &crate::db::Agent, name: &str) -> Result<Option<Named>, String> {
     let live: Vec<&Named> = found.iter().filter(|(d, n, fin)| waiting(d, *n, *fin)).collect();
     let pool = if live.is_empty() { found.iter().collect() } else { live };
     if pool.len() < 2 {
         return Ok(pool.first().map(|x| (*x).clone()));
+    }
+    // All paused: say so, not "pick one" (#1095).
+    if pool.iter().all(|(d, _, _)| d.state == "paused") {
+        refuse_paused(&pool[0].0)?;
     }
     let mine: Vec<&&Named> = pool.iter().filter(|(d, n, fin)| is_on(state, d, *n, *fin, me)).collect();
     if let [one] = mine[..] {
