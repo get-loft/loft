@@ -1520,7 +1520,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
 
     /// `/api/settings`'s object as the server keeps it, with an empty `github_token` as it sends it.
     private var settings: JSONValue = ["comment_approval_default": "ask", "auto_publish_all": false, "github_token": "",
-                                       "auto_update": true, "messaging_rules": true, "idle_timeout_hours": .number(4),
+                                       "auto_update": true, "update_from": "", "messaging_rules": true, "idle_timeout_hours": .number(4),
                                        "projects_dir": "/Users/me/dev", "claude_bin": "claude", "ssh_host": "", "show_simulator": false,
                                        "backup_dir": .string(ProcessInfo.processInfo.arguments.contains("-fixture-backup-failed") ? "/Volumes/Backup/Loft backups" : "")]
     /// Settings PUT so far, for tests to check what went to the server.
@@ -1609,6 +1609,41 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         }
     }
 
+    /// Loft's update as `GET /api/update` sends it: up to date on main, or the phase `-fixture-update <phase>` names.
+    public var updateStatus = FixtureAPI.update(FixtureAPI.launchText("fixture-update") ?? "up_to_date")
+    public private(set) var updateInstalls: [String] = []
+
+    public static func update(_ phase: String) -> LoftUpdate {
+        switch phase {
+        case "available":
+            LoftUpdate(phase: phase, current: "f576364", branch: "develop", latest: "9c1e2a7", latestSha: "9c1e2a7b4d5e6f708192a3b4c5d6e7f8091a2b3c",
+                       subject: "Mac app: update status in Settings", asks: true, defaultBranch: "main")
+        case "waiting": LoftUpdate(phase: phase, current: "f576364", branch: "main", latest: "9c1e2a7", runningAgents: 2)
+        case "updating": LoftUpdate(phase: phase, current: "f576364", branch: "main", latest: "9c1e2a7")
+        case "restart": LoftUpdate(phase: phase, current: "f576364", branch: "main", latest: "9c1e2a7", why: "A newer build is on disk than the one running.")
+        case "error": LoftUpdate(phase: phase, current: "f576364", branch: "main", latest: "9c1e2a7", error: "cargo build failed:\nerror[E0425]: cannot find value `step` in this scope")
+        case "blocked": LoftUpdate(phase: phase, current: "f576364", branch: "main", why: "Loft's checkout has changes that aren't committed: commit or discard them to update.")
+        default: LoftUpdate(phase: phase, current: "f576364", branch: "main", asks: false, defaultBranch: "main")
+        }
+    }
+
+    public func update() async throws -> LoftUpdate {
+        try check()
+        return locked { updateStatus }
+    }
+
+    public func installUpdate(sha: String) async throws {
+        try check()
+        try locked {
+            guard updateStatus.phase == "available" else { throw APIError.server(status: 409, message: "No update waits for a click.") }
+            guard sha == updateStatus.latestSha else {
+                throw APIError.server(status: 409, message: "The branch moved on: Loft now offers \(updateStatus.latest ?? "").")
+            }
+            updateInstalls.append(sha)
+            updateStatus.phase = "updating"
+        }
+    }
+
     public func githubBudget() async throws -> JSONValue {
         try check()
         let reset = JSONValue.number(Date(timeIntervalSinceNow: 1800).timeIntervalSince1970)
@@ -1661,6 +1696,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
 
     public func putServerSettings(_ s: JSONValue) async throws -> JSONValue {
         try check()
+        // As the server: a branch origin doesn't have is refused, and nothing is saved.
+        if let to = s["update_from"]?.stringValue?.trimmingCharacters(in: .whitespaces), !to.isEmpty, !LoftUpdate.branches.contains(to) {
+            throw APIError.server(status: 400, message: "There's no branch \(to) on origin.")
+        }
         return locked {
             settingsPut.append(s)
             // As the server: keys left out (`github_token` too) keep their saved value.
