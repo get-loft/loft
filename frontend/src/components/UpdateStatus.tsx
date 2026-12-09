@@ -96,6 +96,11 @@ export function UpdateRow({ s, live }: { s: Status; live: boolean }) {
           )}
         </span>
       )}
+      {/* Why a waiting build hasn't restarted, as the Mac's Settings says it: a failed restart in failure ink, the agents
+          it waits for in the usual one. A held restart says what it waits for above. */}
+      {restarting && !held && s.why && (
+        <span data-restart-note className={cx("col-start-2 line-clamp-2 min-w-0 whitespace-normal text-[11px]", s.why.startsWith("restart failed") ? "text-bad" : "text-fg-2")}>{s.why}</span>
+      )}
       {/* Two lines, not one: it's what to read before the click, and a phone has no hover title. The top bar is nowrap. */}
       {s.phase === "available" && s.subject && <span data-subject className="col-start-2 line-clamp-2 min-w-0 whitespace-normal text-[11px] text-fg-2">{s.subject}</span>}
       {s.branch && <span data-branch className="col-start-2 truncate font-mono text-[11px] text-fg-2">{s.branch}</span>}
