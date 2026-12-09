@@ -127,10 +127,13 @@ export function MessageComponents({ list: placed, project = "", from, className 
 /** A pull request or issue Loft doesn't track: its reference and its link, nothing else. */
 function PlainRef({ icon, label, url }: { icon: ReactNode; label: string; url: string }) {
   return (
-    <div className="flex min-w-0 items-center gap-2 px-4 py-2.5">
-      <span className="shrink-0 text-fg-3 [&>svg]:size-3.5" aria-hidden>{icon}</span>
-      <span className="shrink-0 font-mono text-[11px] text-fg-3">{label}</span>
-      <a href={url} target="_blank" rel="noopener noreferrer" className="inline-flex min-w-0 items-center gap-1 text-[13px] text-accent hover:underline">
+    // Wraps on a phone: the link drops under the reference rather than shrinking out of reach.
+    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-4 py-2.5">
+      <span className="flex min-w-0 items-center gap-2">
+        <span className="shrink-0 text-fg-3 [&>svg]:size-3.5" aria-hidden>{icon}</span>
+        <span className="min-w-0 truncate font-mono text-[11px] text-fg-3">{label}</span>
+      </span>
+      <a href={url} target="_blank" rel="noopener noreferrer" className="inline-flex min-w-0 max-w-full items-center gap-1 text-[13px] text-accent hover:underline">
         <span className="truncate">{url.replace(/^https?:\/\//, "")}</span>
         <ExternalLink className="size-3 shrink-0" aria-hidden />
       </a>
@@ -187,9 +190,10 @@ export function QuoteComponent({ data }: { data: { text: string; by: string; whe
   const where = data.where?.trim();
   return (
     <figure className="w-full rounded-xl border-l-2 border-accent/50 bg-white/[0.03] px-3 py-2">
-      <figcaption className="flex min-w-0 items-center gap-1 font-mono text-[10.5px] uppercase tracking-wider text-fg-3">
-        <Quote className="size-3 shrink-0" aria-hidden />
-        <span className="min-w-0 truncate">
+      <figcaption className="flex min-w-0 items-start gap-1 font-mono text-[10.5px] uppercase tracking-wider text-fg-3">
+        <Quote className="mt-px size-3 shrink-0" aria-hidden />
+        {/* Wraps instead of cutting: a phone has no hover to read the rest. */}
+        <span className="min-w-0 [overflow-wrap:anywhere]">
           {data.by.trim()}
           {where && <> · {safeLink(data.link) ? <a href={data.link} className="hover:text-fg hover:underline" {...(/^https?:/i.test(data.link) ? { target: "_blank", rel: "noopener noreferrer" } : {})}>{where}</a> : where}</>}
         </span>

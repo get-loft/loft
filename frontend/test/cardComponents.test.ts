@@ -82,6 +82,9 @@ test("pull requests are drawn in the agent's order, an untracked one as a plain 
   assert.equal(plain.textContent, "github.com/kiln/api/pull/9");
   assert.equal(plain.getAttribute("target"), "_blank");
   assert.match(plain.parentElement!.textContent!, /^kiln\/api#9/);
+  // On a phone the link drops under the reference instead of shrinking out of reach.
+  assert.ok(plain.parentElement!.className.includes("flex-wrap"), "the plain row wraps");
+  assert.ok(plain.className.includes("max-w-full"), "the link keeps at most a whole line");
   assert.equal(div.querySelectorAll("button[aria-label^=Merge]").length, 3, "no Merge on the untracked row");
   assert.equal((div.querySelector('[aria-label="Merge #43"]') as HTMLButtonElement).disabled, true, "a draft can't merge");
   // Merge works as today: confirm, then the merge call.
@@ -137,6 +140,7 @@ test("a quote shows who said it and where, the where as its link; it isn't a but
   const fig = div.querySelector("figure")!;
   assert.equal(fig.querySelector("figcaption")!.textContent, "Kiln Lead · in #128");
   assert.equal(fig.querySelector("figcaption a")!.getAttribute("href"), "/issues/t-128");
+  assert.ok(!fig.querySelector("figcaption span")!.className.includes("truncate"), "the caption wraps on a phone, never cuts where");
   assert.equal(fig.querySelector("blockquote")!.textContent, "Retry three times.");
   assert.equal(fig.querySelector("button"), null, "nothing to click when it fits");
   assert.ok(fig.className.includes("w-full"));
