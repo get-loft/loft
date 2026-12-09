@@ -3918,7 +3918,7 @@ pub(crate) mod tests {
         assert_eq!(start_refused(&st, &a, &m, json!({ "spec": 50 })).await, "This Delivery is already running.");
         assert_eq!(woken(&st, &dev).len(), woke);
         let first = press_with(&st, &a, &m, json!({ "spec": 40 })).await.unwrap();
-        assert_eq!(first["duplicate"], false);
+        assert_eq!(first["ok"], true);
         assert_eq!(first["message"]["meta"]["grill"]["end_card"]["delivery"]["started"]["ticket"], 41);
         assert_eq!(woken(&st, &dev).len(), woke + 1);
         // Pressed again, nothing more starts on either spec.
@@ -3957,7 +3957,7 @@ pub(crate) mod tests {
         assert_eq!(st.db.get_delivery("octo/one", 1).unwrap().unwrap().state, "planned");
 
         let v = press_with(&st, &a, &m, json!({ "repo": "octo/one", "spec": 1 })).await.unwrap();
-        assert_eq!(v["duplicate"], false);
+        assert_eq!(v["ok"], true);
         assert_eq!(v["message"]["meta"]["grill"]["end_card"]["delivery"]["started"]["ticket"], 2);
         assert_eq!(woken(&st, &dev).len(), 2);
         assert!(press_with(&st, &a, &m, json!({ "repo": "octo/three", "spec": 1 })).await.is_err());
@@ -4231,7 +4231,7 @@ pub(crate) mod tests {
         let planner_queue = woken(&st, &a).len();
 
         let v = press(&st, &a, &m).await.unwrap();
-        assert_eq!(v["duplicate"], false);
+        assert_eq!(v["ok"], true);
         // Store (#41) blocks API (#42), so it goes first: labelled, and the Dev woken with the Dev brief.
         assert_eq!(posts(&fake, slug, "issues/41/labels"), [json!({ "labels": ["in-progress"] })]);
         let w = woken(&st, &dev);
@@ -7035,7 +7035,7 @@ pub(crate) mod tests {
         assert_eq!(woken(&st, &dev).len(), 1);
         // After a reload the page asks Loft, which says who has it.
         let shown = crate::delivery::issue_delivery(State(st.clone()), Path(t.id.clone())).await.unwrap().0;
-        assert_eq!(shown, json!({ "state": "running", "stall_reason": null, "stall_resets_at": null, "billing_url": null, "state_line": { "tone": "running", "text": "Running." }, "can_pause": true, "can_resume": false, "can_reopen": false, "needs_human": false, "started": true, "under_way": true, "agent_id": dev.id, "agent_name": "Builder", "pr": 500, "checks_url": "https://github.com/octo/solo-issue/pull/500/checks", "ci_since": null, "actions_minutes": 0, "actions_weighted": 0, "draft_again": null, "no_ci": [], "behind": null }));
+        assert_eq!(shown, json!({ "state": "running", "stall_reason": null, "stall_resets_at": null, "billing_url": null, "state_line": { "tone": "running", "text": "Running." }, "can_pause": true, "can_resume": false, "can_reopen": false, "pr_merged": false, "needs_human": false, "started": true, "under_way": true, "agent_id": dev.id, "agent_name": "Builder", "pr": 500, "checks_url": "https://github.com/octo/solo-issue/pull/500/checks", "ci_since": null, "actions_minutes": 0, "actions_weighted": 0, "draft_again": null, "no_ci": [], "behind": null }));
 
         // A spec's ticket starts from the spec's card; an issue that isn't a ticket has no Delivery.
         delivery_40(&st, slug);
@@ -15534,6 +15534,7 @@ pub(crate) mod tests {
         let spec = st.db.get_task(&spec.id).unwrap().unwrap();
         assert_eq!((spec.status.as_str(), spec.github.unwrap().state.as_str()), ("done", "closed"));
         assert_eq!(crate::delivery::delivery_json(&st, &d)["state_line"], json!({ "tone": "done", "text": "Done: its spec PR merged." }));
+        assert_eq!(crate::delivery::delivery_json(&st, &d)["pr_merged"], json!(true), "the card's dot reads the fact, not the text");
 
         let asked = fake.seen("/").len();
         crate::delivery::follow_all(&st).await;

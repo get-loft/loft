@@ -165,6 +165,8 @@ export type IssueDelivery = {
   can_resume?: boolean;
   /** Reopen delivery applies: it's done, and tickets published into the spec since are open. */
   can_reopen?: boolean;
+  /** Its spec PR merged, and Loft closed the spec and its tickets. An older server doesn't send it. */
+  pr_merged?: boolean;
   /** A ticket, or the final review, waits for the user after too many changes rounds. */
   needs_human?: boolean;
   started: boolean;

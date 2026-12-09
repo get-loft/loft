@@ -207,6 +207,7 @@ test("the card's state dot: the tone's colour, amber when Reopen delivery waits 
   assert.equal(stateDot({ state: "paused" }, "paused"), "muted");
   assert.equal(stateDot({ state: "ready", can_reopen: true }, "done"), "warn");
   assert.equal(stateDot({ state: "ready" }, "done"), "good");
-  assert.equal(stateDot({ state: "settled", state_line: { tone: "done", text: "Done: its spec PR merged." } }, "done"), "merged");
+  assert.equal(stateDot({ state: "settled", pr_merged: true }, "done"), "merged");
+  assert.equal(stateDot({ state: "settled", pr_merged: false }, "done"), "good", "the server's wording doesn't decide it");
   assert.equal(stateDot({ state: "merged" }, "done"), "merged");
 });

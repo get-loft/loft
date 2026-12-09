@@ -92,8 +92,8 @@ export function issueCardAction(d: Pick<IssueDelivery, "started" | "can_pause" |
  *  (Reopen delivery waits on the user) and `merged` once its spec PR merged. */
 export type StateDot = "accent" | "bad" | "muted" | "warn" | "good" | "merged";
 
-export function stateDot(live: Pick<IssueDelivery, "state" | "can_reopen"> & { state_line?: { tone: string; text: string } | null }, tone: DeliveryTone): StateDot {
-  if (live.state === "merged" || (tone === "done" && /spec PR merged/.test(live.state_line?.text ?? ""))) return "merged";
+export function stateDot(live: Pick<IssueDelivery, "state" | "can_reopen" | "pr_merged">, tone: DeliveryTone): StateDot {
+  if (live.state === "merged" || live.pr_merged) return "merged";
   if (tone === "done") return live.can_reopen ? "warn" : "good";
   return ({ running: "accent", ci: "accent", final: "accent", stalled: "bad", paused: "muted", needs_you: "warn" } as const)[tone];
 }

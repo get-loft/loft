@@ -5999,7 +5999,7 @@ fn state_line(state: &AppState, d: &Delivery) -> Value {
 }
 
 /// What an issue page shows of its Delivery: its state (with why it stalled, its state line, whether Pause and Resume apply, and
-/// whether a ticket or its final review waits for the user), whether it started, who has it, its PR (and its checks page),
+/// whether a ticket or its final review waits for the user, whether its merged spec PR closed it), whether it started, who has it, its PR (and its checks page),
 /// since when it waits for CI, the Actions minutes its branch spent so far (null for a plan kept in Loft), the workflow check's
 /// warnings while it has some and isn't done, a line per ticket whose CI passed with none run although the repo has workflows,
 /// and, for a spec, its tickets. A ticket waiting for CI has no agent on it: no Dev is shown as on it.
@@ -6016,6 +6016,7 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
         "can_pause": pausable(d),
         "can_resume": can_resume(state, d),
         "can_reopen": can_reopen(state, d),
+        "pr_merged": d.merge_closed,
         "needs_human": d.state == "needs_human" || d.tickets.iter().any(|t| t.state == "needs_human"),
         "started": d.state != "planned",
         "under_way": under_way(d),
