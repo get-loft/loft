@@ -1066,6 +1066,8 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_agent ON messages(agent_id, id);
+-- A run's first message (run_first_message), looked up once per agent_run memory on the Memory tab.
+CREATE INDEX IF NOT EXISTS messages_run ON messages(agent_id, run_id);
 CREATE TABLE IF NOT EXISTS memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     agent_id TEXT NOT NULL,
@@ -3438,6 +3440,15 @@ mod tests {
             "session_id": null, "last_run_at": null, "last_run_ended_at": null, "next_run_at": null, "total_cost_usd": 0.0, "created_at": now(),
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_runs_first_message_is_found_by_index_not_by_scanning_the_agents_chat() {
+        let db = Db::open(&crate::testdir::for_this_test("run-first-message").join("d.db")).unwrap();
+        let plan: String = db.0.lock().unwrap()
+            .query_row("EXPLAIN QUERY PLAN SELECT min(id) FROM messages WHERE agent_id = 'a' AND run_id = 'r'", [], |r| r.get(3))
+            .unwrap();
+        assert!(plan.contains("messages_run"), "{plan}");
     }
 
     #[test]
