@@ -1393,7 +1393,7 @@ pub(crate) fn builders(state: &AppState, d: &Delivery) -> Vec<String> {
 }
 
 /// "A", "A and B", "A, B and C".
-fn list_of(items: &[String]) -> String {
+pub(crate) fn list_of(items: &[String]) -> String {
     match items {
         [] => String::new(),
         [a] => a.clone(),

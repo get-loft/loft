@@ -668,14 +668,19 @@ pub async fn create_reviewer(State(state): State<AppState>, Json(r): Json<NewRev
     let role = REVIEWER_ROLES.iter().map(|(k, _)| *k).find(|k| *k == r.role.trim()).ok_or_else(|| bad(format!("`{}` isn't a role that reviews tickets.", r.role.trim())))?;
     let label = crate::planning::role_label(role);
     let agents = state.db.list_agents()?;
-    match crate::delivery::project_role(&agents, &project, role) {
+    // The group(s) the new agent joins: the ones without the role when it depends on the group, else the project's.
+    let lacking: Vec<String> = match crate::delivery::project_role(&agents, &project, role) {
         Ok(Some(a)) => return Err(bad(format!("{project} already has a {label}: {}.", a.name))),
         Err(each) if each.iter().all(|(_, a)| a.is_some()) => return Err(bad(format!("Every group in {project} already has a {label}."))),
-        _ => {}
-    }
+        Err(each) => each.into_iter().filter(|(_, a)| a.is_none()).map(|(g, _)| g).collect(),
+        Ok(None) => agents.iter().filter(|a| a.project.trim() == project || a.has_project(&project)).map(|a| a.team().to_string()).find(|g| !g.is_empty()).into_iter().collect(),
+    };
     let loft = state.db.get_agent(crate::setup::LOFT_ID)?.ok_or_else(|| bad("Loft's own agent `loft` isn't there to set it up."))?;
-    let group = agents.into_iter().filter(|a| a.project.trim() == project || a.has_project(&project)).map(|a| a.team().to_string()).find(|g| !g.is_empty());
-    let group = group.map(|g| format!(" (the {g} group)")).unwrap_or_default();
+    let group = match lacking.as_slice() {
+        [] => String::new(),
+        [g] => format!(" (the {g} group)"),
+        gs => format!(" (one for each of the {} groups)", crate::delivery::list_of(gs)),
+    };
     let job = match role {
         "code_reviewer" => "do the final review of each Delivery's spec PR",
         "designer" => "review each UI ticket of its Deliveries against the spec mockups",

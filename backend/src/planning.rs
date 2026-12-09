@@ -11586,15 +11586,15 @@ pub(crate) mod tests {
         let far_qa = grouped(&st, "Far QA", "far", name, "qa");
         let near_qa = grouped(&st, "Near QA", name, name, "qa");
         let far_sec = grouped(&st, "Far Shield", "far", name, "security");
-        // Designer: the planner's group has one in another of its projects, which the far group can't borrow.
-        let designer = grouped(&st, "Home Designer", name, "rv-home", "designer");
+        // Designer: the far group has one in another of its projects, which the planner's group can't borrow.
+        let designer = grouped(&st, "Far Designer", "far", "rv-far", "designer");
         let read = || get(State(st.clone()), axum::extract::Query(serde_json::from_value(json!({ "project": name })).unwrap()));
         let rows = read().await.unwrap().0["settings"].as_array().unwrap().iter().find(|s| s["key"] == "ticket_reviewers").unwrap()["reviewers"].clone();
         let by_group = |i: usize| rows[i]["groups"].as_array().unwrap().iter().map(|g| (g["group"].as_str().unwrap().to_string(), g["agent"]["id"].as_str().map(str::to_string))).collect::<Vec<_>>();
         assert_eq!(rows[0]["agent"], Value::Null, "{}", rows[0]);
         assert_eq!(by_group(0), [("far".to_string(), Some(far_qa.id.clone())), (name.to_string(), Some(near_qa.id.clone()))]);
         assert_eq!((&rows[1]["agent"]["id"], &rows[1]["groups"]), (&json!(far_sec.id), &Value::Null), "either group's Delivery wakes Far Shield");
-        assert_eq!(by_group(2), [("far".to_string(), None), (name.to_string(), Some(designer.id.clone()))]);
+        assert_eq!(by_group(2), [("far".to_string(), Some(designer.id.clone())), (name.to_string(), None)]);
         assert_eq!((&rows[3]["agent"], &rows[3]["groups"]), (&Value::Null, &Value::Null), "nobody is a Code reviewer");
 
         // Create: refused when every group has the role, offered when one group lacks it.
@@ -11603,7 +11603,9 @@ pub(crate) mod tests {
         crate::setup::ensure_loft(&st);
         assert_eq!(create("qa").await.unwrap_err().1, "Every group in rv-two already has a QA.");
         assert_eq!(create("security").await.unwrap_err().1, "rv-two already has a Security: Far Shield.");
-        create("designer").await.unwrap();
+        // Only the planner's group lacks a Designer: the new one is for it, not for the far group listed first.
+        let asked = create("designer").await.unwrap().0;
+        assert_eq!(asked["message"], "Set up a Designer agent for the rv-two project (the rv-two group): its team has none yet, and it would review each UI ticket of its Deliveries against the spec mockups. Propose the agent and create the one I approve.");
     }
 
     #[tokio::test]

@@ -360,7 +360,7 @@ function BranchPicker({ project, setting: s, busy, onChoose }: { project: string
 
 /** The ticket reviewers: one compact row per role, its agent's sticker, name and role with a switch, or, when the team
  *  has no one in it, a dimmed row whose Create asks Loft's own agent to set one up. When the agent depends on the group
- *  delivering, the row names each group's instead. */
+ *  delivering, the row names each group's instead, with Create when a group has no one. */
 function Reviewers({ project, rows, value, busy, onChoose }: { project: string; rows: ReviewerRow[]; value: string[]; busy: boolean; onChoose: (v: string[]) => void }) {
   const flip = (role: string, on: boolean) => onChoose(on ? [...value, role] : value.filter((r) => r !== role));
   return (
@@ -380,7 +380,7 @@ function Reviewers({ project, rows, value, busy, onChoose }: { project: string; 
               <ReviewSwitch who={r.agent.name} on={r.on} busy={busy} onFlip={() => flip(r.role, !r.on)} />
             </>
           ) : r.groups?.length ? (
-            <ByGroup row={r} busy={busy} onFlip={() => flip(r.role, !r.on)} />
+            <ByGroup project={project} row={r} busy={busy} onFlip={() => flip(r.role, !r.on)} />
           ) : (
             <MissingRole project={project} row={r} />
           )}
@@ -410,8 +410,10 @@ function ReviewSwitch({ who, on, busy, onFlip }: { who: string; on: boolean; bus
 
 /** A reviewer role whose agent depends on the group delivering: each group's agent (or no one), as Start asks which
  *  group delivers. */
-function ByGroup({ row: r, busy, onFlip }: { row: ReviewerRow; busy: boolean; onFlip: () => void }) {
+function ByGroup({ project, row: r, busy, onFlip }: { project: string; row: ReviewerRow; busy: boolean; onFlip: () => void }) {
   const groups = r.groups ?? [];
+  const lacking = groups.filter((g) => !g.agent).map((g) => g.group);
+  const create = useCreateReviewer(project, r.role);
   return (
     <>
       <div className="flex shrink-0 -space-x-3">
@@ -440,6 +442,12 @@ function ByGroup({ row: r, busy, onFlip }: { row: ReviewerRow; busy: boolean; on
           ))}
         </p>
         <p className="mt-0.5 text-[11.5px] text-fg-3">{r.note}</p>
+        {lacking.length > 0 && (
+          <div className="mt-1.5">
+            <CreateButton create={create} title={`Set up a ${r.label} for ${lacking.join(", ")}`} label={`Create for ${lacking.join(", ")}`} />
+          </div>
+        )}
+        {create.error && <p role="alert" className="mt-1 text-[12px] text-bad [overflow-wrap:anywhere]">{create.error}</p>}
       </div>
       <ReviewSwitch who={r.label} on={r.on} busy={busy} onFlip={onFlip} />
     </>
@@ -448,30 +456,37 @@ function ByGroup({ row: r, busy, onFlip }: { row: ReviewerRow; busy: boolean; on
 
 /** A reviewer role the team has no one in: dimmed, with Create, which asks Loft's own agent to set one up. */
 function MissingRole({ project, row: r }: { project: string; row: ReviewerRow }) {
-  const ask = useAction();
-  const [asked, setAsked] = useState<{ id: string; name: string } | null>(null);
+  const create = useCreateReviewer(project, r.role);
   return (
     <>
       <span className="size-[30px] shrink-0 rounded-full border border-dashed border-fg-3/50 opacity-60" />
       <div className="min-w-0 flex-1 opacity-60">
         <div className="text-[13.5px] text-fg-2">No {r.label} on the team</div>
         <p className="mt-0.5 text-[11.5px] text-fg-3">{r.note}</p>
-        {ask.error && <p role="alert" className="mt-1 text-[12px] text-bad [overflow-wrap:anywhere]">{ask.error}</p>}
+        {create.error && <p role="alert" className="mt-1 text-[12px] text-bad [overflow-wrap:anywhere]">{create.error}</p>}
       </div>
-      {asked ? (
-        <Link to={`/agents/${asked.id}`} className="shrink-0 text-[12px] text-fg-3 hover:text-fg">
-          Asked {asked.name}
-        </Link>
-      ) : (
-        <button
-          type="button"
-          disabled={ask.busy}
-          onClick={() => ask.run(async () => setAsked((await api.createReviewer(project, r.role)).agent))}
-          className="btn shrink-0 whitespace-nowrap disabled:opacity-60"
-        >
-          <Plus className="size-3.5" /> Create
-        </button>
-      )}
+      <CreateButton create={create} />
     </>
+  );
+}
+
+/** Asking Loft's own agent to set up an agent in reviewer `role` for `project`, for the group(s) that lack it: who
+ *  was asked, once asked. */
+function useCreateReviewer(project: string, role: string) {
+  const ask = useAction();
+  const [asked, setAsked] = useState<{ id: string; name: string } | null>(null);
+  return { asked, busy: ask.busy, error: ask.error, run: () => ask.run(async () => setAsked((await api.createReviewer(project, role)).agent)) };
+}
+
+/** Create, or, once asked, a link to the agent asked to set the reviewer up. */
+function CreateButton({ create, title, label = "Create" }: { create: ReturnType<typeof useCreateReviewer>; title?: string; label?: string }) {
+  return create.asked ? (
+    <Link to={`/agents/${create.asked.id}`} className="shrink-0 text-[12px] text-fg-3 hover:text-fg">
+      Asked {create.asked.name}
+    </Link>
+  ) : (
+    <button type="button" title={title} disabled={create.busy} onClick={create.run} className="btn shrink-0 whitespace-nowrap disabled:opacity-60">
+      <Plus className="size-3.5" /> {label}
+    </button>
   );
 }
