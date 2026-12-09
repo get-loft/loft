@@ -111,3 +111,61 @@ test("only the merge-order detail lets a long branch name wrap; the single card 
   assert.ok([...many.host.querySelectorAll("span")].some((s) => s.className.includes("overflow-wrap") && s.textContent === long.head_ref));
   many.done();
 });
+
+// #1154: the verdicts its LoftFlow needs on its head decide Ready to merge.
+const tracked = (number: number, labels: string[], more: Partial<PullRequest> = {}) =>
+  pr(number, { needs: ["tests", "qa", "security", "design"], head_sha: "abc1234", passes_sha: "abc1234", labels, ...more });
+const ALL = ["tests:green", "qa:passed", "security:passed", "design:passed"];
+const accent = (b: Element) => b.className.includes("bg-accent");
+
+test("the single card waits for the missing roles, names who asked for changes, and is ready once all passed on the head", () => {
+  const card = (p: PullRequest) => render([p]);
+  const waits = card(tracked(1, ["tests:green", "security:passed"]));
+  assert.match(waits.host.textContent!, /Waits for QA, Design/);
+  assert.doesNotMatch(waits.host.textContent!, /Ready to merge/);
+  const mergeBtn = [...waits.host.querySelectorAll("button")].find((b) => b.textContent!.trim() === "Merge")!;
+  assert.equal(mergeBtn.disabled, false, "Merge stays available");
+  assert.equal(accent(mergeBtn), false, "but isn't the highlighted action");
+  waits.done();
+
+  const changes = card(tracked(2, ["tests:green", "qa:passed", "security:passed", "design:changes"]));
+  assert.match(changes.host.textContent!, /Design asked for changes/);
+  assert.ok(changes.host.querySelector(".text-bad"), "in bad tone");
+  changes.done();
+
+  const stale = card(tracked(3, ALL, { passes_sha: "old0000" }));
+  assert.match(stale.host.textContent!, /Waits for Tests, QA, Security, Design/, "passes on an older head don't count");
+  stale.done();
+
+  const ready = card(tracked(4, ALL));
+  assert.match(ready.host.textContent!, /Ready to merge/);
+  assert.ok(accent([...ready.host.querySelectorAll("button")].find((b) => b.textContent!.trim() === "Merge")!));
+  ready.done();
+});
+
+test("the merge-order rows say what each waits for, and a PR Loft doesn't track keeps today's labels", () => {
+  const { host, done } = render([tracked(1, ["tests:green"], { needs: ["tests", "security"] }), tracked(2, ["qa:failed"], { needs: ["tests", "qa"] }), pr(3), tracked(4, ["tests:green", "security:passed"], { needs: ["tests", "security"] })]);
+  const line2 = (n: number) => host.querySelector(`[aria-label="Merge #${n}"]`)!.parentElement!.textContent!;
+  const merge = (n: number) => host.querySelector(`[aria-label="Merge #${n}"]`) as HTMLButtonElement;
+  assert.match(line2(1), /Waits for Security/);
+  assert.match(line2(2), /QA asked for changes/);
+  assert.doesNotMatch(line2(3), /Waits|asked/, "untracked: no needs, unchanged");
+  assert.doesNotMatch(line2(4), /Waits|asked/, "all passed: ready, the row says nothing");
+  assert.deepEqual([1, 2, 3, 4].map((n) => [merge(n).disabled, accent(merge(n))]), [[false, false], [false, false], [false, true], [false, true]]);
+  done();
+});
+
+test("a verdict that holds the PR comes first, then GitHub's own warning", () => {
+  const card = (p: PullRequest) => render([p]);
+  for (const [state, warning] of [["behind", "Branch is behind base"], ["unstable", "Some checks failed"], ["blocked", "Blocked by branch protection"]]) {
+    const waits = card(tracked(1, ["tests:green"], { mergeable_state: state }));
+    assert.match(waits.host.textContent!, new RegExp(`Waits for QA, Security, Design · ${warning}`));
+    waits.done();
+    const changes = card(tracked(2, ["qa:failed"], { mergeable_state: state }));
+    assert.match(changes.host.textContent!, new RegExp(`QA asked for changes · ${warning}`));
+    changes.done();
+  }
+  const clean = card(tracked(3, ["tests:green"]));
+  assert.doesNotMatch(clean.host.textContent!, / · Branch| · Some| · Blocked/, "clean: the verdict alone");
+  clean.done();
+});
