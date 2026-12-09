@@ -10,7 +10,7 @@ import { useNow } from "../lib/useNow";
 import { isTyping } from "../lib/shortcuts";
 import { deliveryWork, LINE_TONE, linePath, pendingAsks, type LineTone, type LiveCard, type LiveState, type LiveTeam } from "../lib/liveView";
 import {
-  bestLayout, boardTeams, CAPTION, cardMid, clampPan, clampZoom, FAR, fitScale, fitView, FRAME, frameHeight, intoView, LEAD_SIZE, loadView, MAX_ZOOM, minZoom, saveView, teamView, zoomAt, ZOOM_STEP,
+  bestLayout, boardTeams, CAPTION, CARDS_W, cardMid, clampPan, clampZoom, FAR, fitScale, fitView, FRAME, frameHeight, intoView, LEAD_SIZE, loadView, MAX_ZOOM, minZoom, NO_TEAM, saveView, teamView, zoomAt, ZOOM_STEP,
   type Rect, type Size, type View,
 } from "../lib/liveBoard";
 import { Sticker } from "../components/Sticker";
@@ -205,17 +205,18 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
       const unit = e.deltaMode === 1 ? 16 : 1;
       if (e.ctrlKey || e.metaKey) {
         const r = el.getBoundingClientRect();
-        zoomBy(Math.exp(-e.deltaY * unit * 0.01), e.clientX - r.left, e.clientY - r.top);
+        // A mouse wheel's notch is ±100, a trackpad pinch's steps a few: clamped, a notch zooms about ×1.28, like + and −.
+        zoomBy(Math.exp(-Math.max(-25, Math.min(25, e.deltaY * unit)) * 0.01), e.clientX - r.left, e.clientY - r.top);
       } else move({ ...v, x: v.x - e.deltaX * unit, y: v.y - e.deltaY * unit, fit: false });
     };
     el.addEventListener("wheel", wheel, { passive: false });
     return () => el.removeEventListener("wheel", wheel);
   }, [move, zoomBy]);
 
-  // + − 0 1 anywhere you aren't typing; the arrows while the canvas has focus.
+  // + − 0 1 anywhere you aren't typing and no dialog is open (as the app's shortcuts); the arrows while the canvas has focus.
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || isTyping(e.target)) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || isTyping(e.target) || document.querySelector('[role="dialog"]')) return;
       const v = viewRef.current;
       if (!v) return;
       if (e.key === "+" || e.key === "=") zoomBy(ZOOM_STEP);
@@ -329,7 +330,8 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
       >
         <div data-board className="absolute left-0 top-0 origin-top-left" style={{ width: board.w, height: board.h, transform: `translate(${v.x}px, ${v.y}px) scale(${v.z})` }}>
           {teams.map((t, i) => (
-            <Frame key={t.team} team={t} index={i} at={layout.at[i]} phone={phone} now={now} z={v.z} onZoom={zoomToTeam} />
+            // The No team frame is keyed apart, so a real team named "No team" doesn't share its key.
+            <Frame key={"name" in t.hub && t.hub.name === NO_TEAM && i === teams.length - 1 ? "\0no-team" : t.team} team={t} index={i} at={layout.at[i]} phone={phone} now={now} z={v.z} onZoom={zoomToTeam} />
           ))}
         </div>
       </div>
@@ -338,8 +340,8 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
   );
 }
 
-/** The `zoom-control`: − , the percentage (a click goes to 100%), + , then Fit; on a phone Fit alone, 44px high. */
-/** − and + at the end of the range are `aria-disabled`, not `disabled`, so a key held on one keeps its focus. */
+/** The `zoom-control`: − , the percentage (a click goes to 100%), + , then Fit; on a phone Fit alone, 44px high. − and +
+ *  at the end of the range are `aria-disabled`, not `disabled`, so a key held on one keeps its focus. */
 function ZoomControl({ phone, z, disabled, atMin, atMax, onOut, onIn, onReset, onFit }: { phone: boolean; z: number; disabled?: boolean; atMin?: boolean; atMax?: boolean; onOut?: () => void; onIn?: () => void; onReset?: () => void; onFit?: () => void }) {
   const btn = "inline-flex items-center justify-center rounded-full transition-colors hover:bg-white/[0.06] hover:text-fg disabled:pointer-events-none";
   return (
@@ -402,7 +404,7 @@ function Frame({ team: t, index, at, phone, now, z, onZoom }: { team: LiveTeam; 
   const far = z < FAR;
   const lead = "lead" in t.hub ? t.hub.lead : null;
   const cards = t.cards.length > 0 && (
-    <ul className={cx("space-y-2", lead && !phone && "w-[448px] shrink-0")} aria-label={`${t.team}'s agents`}>
+    <ul className={cx("space-y-2", lead && !phone && "shrink-0")} style={lead && !phone ? { width: CARDS_W } : undefined} aria-label={`${t.team}'s agents`}>
       {t.cards.map((c) => (
         <li key={c.agent.id}>
           <Card card={c} now={now} far={far} />

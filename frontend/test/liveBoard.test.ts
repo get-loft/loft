@@ -21,13 +21,13 @@ test("frames: biggest team first, then A–Z, and the agents with no team in a l
   assert.equal(boardTeams([agent("a")]).some((t) => t.team === NO_TEAM), false, "no No team frame when every agent has a team");
 });
 
-test("a frame's height: caption, padding and the taller of the Lead and the cards; on a phone the Lead's row on top", () => {
+test("a frame's height: caption, border, padding and the taller of the Lead and the cards; on a phone the Lead's row on top", () => {
   const [withLead] = boardTeams([agent("l", { role: "lead" }), agent("a"), agent("b")]);
-  assert.equal(frameHeight(withLead), 28 + 40 + 128);
-  assert.equal(frameHeight(withLead, true), 28 + 32 + 56 + 12 + 128);
+  assert.equal(frameHeight(withLead), 28 + 2 + 40 + 128);
+  assert.equal(frameHeight(withLead, true), 28 + 2 + 32 + 56 + 12 + 128);
   const [leadOnly] = boardTeams([agent("l", { role: "lead" })]);
-  assert.equal(frameHeight(leadOnly), 28 + 40 + 72, "the hub alone");
-  assert.equal(frameHeight(leadOnly, true), 28 + 32 + 56);
+  assert.equal(frameHeight(leadOnly), 28 + 2 + 40 + 72, "the hub alone");
+  assert.equal(frameHeight(leadOnly, true), 28 + 2 + 32 + 56);
 });
 
 test("placement: each frame in the shortest column, the leftmost on a tie", () => {

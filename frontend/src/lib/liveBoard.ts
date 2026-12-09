@@ -12,6 +12,8 @@ export const NO_TEAM = "No team";
 export const FRAME = { desktop: { width: 600, pad: 20, gap: 56, zoomPad: 24 }, phone: { width: 372, pad: 16, gap: 32, zoomPad: 12 } } as const;
 /** The caption above a frame, part of its height. */
 export const CAPTION = 28;
+/** The frame's 1px border, each side. */
+export const BORDER = 1;
 export const CARD_H = 60;
 export const CARD_GAP = 8;
 export const LEAD_SIZE = 72;
@@ -20,6 +22,8 @@ export const PHONE_LEAD = 56;
 export const PHONE_LEAD_GAP = 12;
 /** The Lead's column and the gap the hub lines cross, before the cards. */
 export const LEAD_COL = LEAD_SIZE + 40;
+/** The cards' width beside the Lead on a desktop: what is left inside the border and padding (446px). */
+export const CARDS_W = FRAME.desktop.width - 2 * BORDER - 2 * FRAME.desktop.pad - LEAD_COL;
 
 /** Every team as a frame, biggest first, then A–Z, and the agents with no team in a last "No team" frame with no hub. */
 export function boardTeams(agents: LiveAgent[], asks: Map<string, Ask> = new Map(), work: Map<string, DeliveryWork> = new Map()): LiveTeam[] {
@@ -34,14 +38,14 @@ export function boardTeams(agents: LiveAgent[], asks: Map<string, Ask> = new Map
   return [...named, { ...loose, team: NO_TEAM, hub: { name: NO_TEAM } }];
 }
 
-/** A frame's height with its caption (cards are a fixed 60px, so nothing is measured): on a desktop the taller of the
- *  Lead's sticker and its cards; on a phone the Lead's row on top of the cards. */
+/** A frame's height with its caption and border (cards are a fixed 60px, so nothing is measured): on a desktop the
+ *  taller of the Lead's sticker and its cards; on a phone the Lead's row on top of the cards. */
 export function frameHeight(t: LiveTeam, phone = false): number {
   const n = t.cards.length;
   const cards = n ? n * CARD_H + (n - 1) * CARD_GAP : 0;
   const lead = "lead" in t.hub;
   const body = phone ? (lead ? PHONE_LEAD + (n ? PHONE_LEAD_GAP : 0) : 0) + cards : Math.max(lead ? LEAD_SIZE : 0, cards);
-  return CAPTION + 2 * (phone ? FRAME.phone.pad : FRAME.desktop.pad) + body;
+  return CAPTION + 2 * BORDER + 2 * (phone ? FRAME.phone.pad : FRAME.desktop.pad) + body;
 }
 
 /** Where a card's middle is in its frame's body, from the body's top. */
