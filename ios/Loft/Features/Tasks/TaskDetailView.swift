@@ -91,15 +91,14 @@ struct TaskDetailView: View {
                                 HStack(spacing: 3) { Text(OpenLabel.issue); Image(systemName: "arrow.up.right").imageScale(.small) }
                                     .fontWeight(.semibold).foregroundStyle(Theme.accent)
                             } label: {
-                                Text("\(g.repo)#\(g.number)").foregroundStyle(Color.primary)
+                                Text("\(g.repo)#\(g.number)\(g.state == "closed" ? " · Closed" : "")").foregroundStyle(Color.primary)
                             }
                         }
                         .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("\(OpenLabel.issue) \(g.repo)#\(g.number)")
+                        .accessibilityLabel("\(OpenLabel.issue) \(g.repo)#\(g.number)\(g.state == "closed" ? ", closed" : "")")
                         .accessibilityAddTraits(.isLink)
                         .accessibilityIdentifier("issueGitHubLink")
                     }
-                    LabeledContent("State", value: g.state == "closed" ? "Closed" : "Open")
                     if let sub = g.subIssues, !SpecViews.isSpec(t) { LabeledContent("Sub-issues", value: sub) }
                 } else {
                     LabeledContent("Only in Loft", value: t.project.isEmpty ? "No project" : t.project)
