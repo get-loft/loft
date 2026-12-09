@@ -374,18 +374,24 @@ fn kind_of(files: &[String]) -> &'static str {
 
 /// The verdict kinds a PR needs passed on its head (and keeps them in `pr.needs` for its card): the roles of its
 /// project's LoftFlow check steps whose label it has (`ui`: it changes the web, iPhone or Mac app; another label: the
-/// PR carries it) and that its opener's team has an agent for. A docs-only PR needs none.
+/// PR carries it) and that its opener's team has an agent for. A docs-only PR needs none. Labels match ignoring
+/// case, as the Delivery's do; a label other than `ui` is read from the PR's own labels, since a standalone PR has no
+/// ticket. The opener is the first agent that tracked the PR, whichever row is being refreshed: another team's
+/// later share doesn't change whose staff it waits for.
 /// Role → verdict: QA → `tests` (plus `qa` on a UI PR), Code reviewer → `tests`, Security → `security`, Designer →
 /// `design`; so the default flow keeps backend at tests + security and UI at tests + qa + security (+ design).
 async fn needs(state: &AppState, pr: &mut PullRequest) -> Vec<&'static str> {
     let ui = matches!(pr.kind.as_str(), "ui" | "ios");
     let all = state.db.list_agents().unwrap_or_default();
-    let team = all.iter().find(|a| a.id == pr.agent_id).map(|a| a.team().to_string()).unwrap_or_default();
+    let rows = state.db.list_pull_requests(None).unwrap_or_default();
+    let first = rows.iter().filter(|p| p.slug == pr.slug && p.number == pr.number).min_by(|a, b| a.created_at.cmp(&b.created_at));
+    let opener = all.iter().find(|a| &a.id == first.map_or(&pr.agent_id, |p| &p.agent_id));
+    let team = opener.map(|a| a.team().to_string()).unwrap_or_default();
     let mut roles: Vec<String> = vec![];
     if pr.kind != "docs" && !team.is_empty() {
-        let opener_project = all.iter().find(|a| a.id == pr.agent_id).map(|a| a.project.clone()).unwrap_or_default();
+        let opener_project = opener.map(|a| a.project.clone()).unwrap_or_default();
         let project = project_of(state, &pr.slug).await.unwrap_or(opener_project);
-        let labelled = |l: &str| if l == "ui" { ui } else { pr.labels.iter().any(|x| x == l) };
+        let labelled = |l: &str| if l.eq_ignore_ascii_case("ui") { ui } else { pr.labels.iter().any(|x| x.eq_ignore_ascii_case(l)) };
         let staffed = |r: &str| all.iter().any(|a| a.role == r && a.team() == team);
         roles = crate::loftflow::checks(state, &project).into_iter().flatten().filter(|r| r.label.as_deref().is_none_or(labelled) && staffed(&r.role)).map(|r| r.role).collect();
     }
@@ -1205,6 +1211,53 @@ mod tests {
         flow_with(&st, "flow-back", &[&[("code_reviewer", None), ("security", None)], &[("designer", Some("ui"))]]).await;
         let back = refresh(&st, &back.id).await.unwrap();
         assert_eq!(back.needs, ["tests", "security"], "Security added; the ui Designer still skips a backend PR");
+    }
+
+    /// #1153: flow labels match ignoring case, as the Delivery's do: a Designer on `UI` still checks a UI PR, and a
+    /// Security on `Risky` a PR labelled `risky`.
+    #[tokio::test]
+    async fn flow_labels_match_ignoring_case() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        designer(&st, "case-ui");
+        flow_with(&st, "case-ui", &[&[("qa", None), ("security", None)], &[("designer", Some("UI"))]]).await;
+        let ui = draft_pr(&st, &fake, "case-ui", 1, &["tests:green", "qa:passed", "security:passed"], &["frontend/src/a.tsx"]).await;
+        assert_eq!((ui.needs.clone(), ui.draft), (vec!["tests".to_string(), "qa".to_string(), "security".to_string(), "design".to_string()], true));
+        flow_with(&st, "case-risky", &[&[("qa", None), ("security", Some("Risky"))]]).await;
+        let risky = draft_pr(&st, &fake, "case-risky", 2, &["tests:green", "risky"], &["backend/src/a.rs"]).await;
+        assert_eq!((risky.needs.clone(), risky.draft), (vec!["tests".to_string(), "security".to_string()], true));
+        assert_eq!(ready_calls(&fake), 0);
+    }
+
+    /// A non-docs PR no checker of its team reviews is left a draft: nothing it needs is a pass.
+    #[tokio::test]
+    async fn a_pr_no_checker_of_its_team_reviews_stays_a_draft() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        // Only the Code reviewer checks, and the team has none.
+        flow_with(&st, "unreviewed", &[&[("code_reviewer", None)]]).await;
+        let pr = draft_pr(&st, &fake, "unreviewed", 1, &["tests:green", "security:passed"], &["backend/src/a.rs"]).await;
+        assert!(pr.needs.is_empty(), "{:?}", pr.needs);
+        assert!(pr.draft);
+        assert_eq!(ready_calls(&fake), 0);
+    }
+
+    /// #1153: what a PR needs follows its opener's team, whichever agent's row is refreshed: another team sharing the
+    /// PR, with no Designer of its own, can't make a UI PR ready without design:passed.
+    #[tokio::test]
+    async fn another_teams_share_cant_make_the_pr_ready() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        designer(&st, "share-a");
+        let first = draft_pr(&st, &fake, "share-a", 1, &["tests:green", "qa:passed", "security:passed"], &["frontend/src/a.tsx"]).await;
+        assert!(first.draft, "no design:passed");
+        let (other, _) = team(&st, "share-b");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let theirs = register(&st, &other.id, "octo/share-a", 1, None).await.unwrap();
+        assert_ne!(theirs.id, first.id);
+        assert!(theirs.needs.contains(&"design".to_string()), "{:?}", theirs.needs);
+        assert!(theirs.draft);
+        assert_eq!(ready_calls(&fake), 0);
     }
 
     #[test]
