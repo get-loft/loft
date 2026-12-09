@@ -56,7 +56,7 @@ prefixes, JWTs, `Bearer …`, `password=…`, `token: …`) is replaced with `[r
 | `task_blocked` | 2 | Issue `blocked` (reason = its error) | resume (when a Delivery ticket or final review blocked it after too many changes rounds), answer, open, dismiss |
 | `question` | 2 | An idle agent's last reply ends with a question and you haven't written since (last 7 days). Like an Unread reply, only a reply in a run you started (your message, a schedule or Run now) counts, not one in a run another agent started; and only your own message answers it, not another agent's | answer, open, dismiss |
 | `grill_round` | 2 (1 if paused) | An interview round waits for your answers: one item per round, its questions in `text` | open |
-| `stuck` | 2 | A run waits on background work, or has had no output, for ≥ 10 min | restart, open, dismiss |
+| `stuck` | 2 | A run waits on background work, or has had no output, for ≥ 10 min. The reason ends "Restart keeps queued messages." | restart, open, dismiss |
 | `delivery_stalled` | 2 | A Delivery is stalled: the run Loft woke for its step failed, ended without its call, or was lost to a restart (reason says which, and the step it stopped at). One item per stall. When that run's last reply ended with a question, the item names the agent (`agent`), `reason` is "<agent> asks: <question>", `text` holds the stall and the whole reply, and the push body says "<agent> asks you something". The team's Lead gets an FYI with the tickets and why | resume, answer + open (the agent's chat, when it asked something), open (the spec's or standalone ticket's issue), dismiss |
 | `delivery_done` | 1 | Loft marked a Delivery's spec PR (or standalone ticket's PR) ready, or set a plan kept in Loft to ready to Merge, whatever GitHub says of its checks or conflicts. Until the PR merges or closes, or the plan is merged. One item per Delivery | open (the spec's or standalone ticket's issue), Open pull request or merge (a plan kept in Loft), dismiss |
 | `task_failed` | 1 | Issue `failed` | answer, retry (reopen and send), open, dismiss |
@@ -144,11 +144,11 @@ list marks what it shows the same way, and the app icon's badge is `new`, in pus
   "id": "stuck:<agent-id>:<run-start>", "type": "stuck", "urgency": 2,
   "agent": { "id": "…", "name": "Tablebook Dev" }, "task_id": null,
   "title": "Tablebook Dev may be stuck",
-  "reason": "Waiting on a background task for 14 min: Run Maestro F9, F11, F12, F14",
+  "reason": "Waiting on a background task for 14 min: Run Maestro F9, F11, F12, F14. Restart keeps queued messages.",
   "text": "Waiting on: Run Maestro F9, F11, F12, F14",
   "created_at": "…", "age_seconds": 840, "links": [],
   "actions": [
-    { "kind": "restart", "label": "Restart (keeps queued messages)", "method": "POST", "path": "/api/agents/<id>/restart", "body": {} },
+    { "kind": "restart", "label": "Restart", "method": "POST", "path": "/api/agents/<id>/restart", "body": {} },
     { "kind": "open", "label": "Open chat", "target": { "screen": "chat", "agent_id": "…" } },
     { "kind": "dismiss", "label": "Dismiss", "method": "POST", "path": "/api/needs-you/stuck%3A…/dismiss", "body": {} }
   ]
