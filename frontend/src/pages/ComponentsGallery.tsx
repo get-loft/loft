@@ -5,10 +5,31 @@ import { Blocks, CircleHelp, ClipboardList, Flag, ListChecks, ShieldCheck, Trian
 import { api, type RegistryComponent } from "../lib/api";
 import { SettingsCard } from "../components/SettingsCard";
 import { Callout } from "../components/Callout";
-import { MessageComponents, draws } from "./agents/Components";
+import { ImageComponent, MessageComponents, draws } from "./agents/Components";
 
 /** Loft's own cards' icons; one Loft adds later gets the Components icon until it has its own. */
 const LOFTS_ICONS: Record<string, LucideIcon> = { permission: ShieldCheck, question: CircleHelp, plan: ClipboardList, grill_round: ListChecks, end_of_planning: Flag };
+
+/** The image's registry example is a file in an agent's workspace, so the gallery draws a picture it ships instead:
+ * a checkout page with its Pay button, as the example's caption says. */
+const CHECKOUT_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="480" height="300" viewBox="0 0 480 300">
+<rect width="480" height="300" rx="14" fill="#1b1b20"/>
+<rect width="480" height="34" rx="14" fill="#26262c"/><rect y="20" width="480" height="14" fill="#26262c"/>
+<circle cx="20" cy="17" r="5" fill="#f2726d"/><circle cx="38" cy="17" r="5" fill="#f2c46d"/><circle cx="56" cy="17" r="5" fill="#5fd4b8"/>
+<rect x="84" y="10" width="220" height="14" rx="7" fill="#33333a"/>
+<rect x="32" y="56" width="120" height="14" rx="4" fill="#e8e7e3"/>
+<g fill="#33333a"><rect x="32" y="90" width="56" height="56" rx="8"/><rect x="32" y="160" width="56" height="56" rx="8"/></g>
+<g fill="#a9a8a3"><rect x="104" y="98" width="150" height="10" rx="4"/><rect x="104" y="168" width="120" height="10" rx="4"/></g>
+<g fill="#5c5c60"><rect x="104" y="118" width="90" height="8" rx="4"/><rect x="104" y="188" width="70" height="8" rx="4"/></g>
+<g fill="#e8e7e3"><rect x="226" y="118" width="40" height="10" rx="4"/><rect x="226" y="188" width="40" height="10" rx="4"/></g>
+<rect x="296" y="56" width="152" height="214" rx="10" fill="#232328"/>
+<g fill="#a9a8a3"><rect x="312" y="74" width="60" height="8" rx="4"/><rect x="312" y="96" width="80" height="8" rx="4"/><rect x="312" y="118" width="50" height="8" rx="4"/></g>
+<g fill="#e8e7e3"><rect x="400" y="74" width="32" height="8" rx="4"/><rect x="400" y="96" width="32" height="8" rx="4"/><rect x="400" y="118" width="32" height="8" rx="4"/></g>
+<rect x="312" y="142" width="120" height="1" fill="#3a3a40"/>
+<rect x="312" y="156" width="44" height="12" rx="4" fill="#e8e7e3"/><rect x="384" y="156" width="48" height="12" rx="4" fill="#e8e7e3"/>
+<rect x="312" y="222" width="120" height="32" rx="8" fill="#c8f26d"/><rect x="356" y="234" width="32" height="8" rx="4" fill="#08090a"/>
+</svg>`;
+const CHECKOUT_URL = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(CHECKOUT_SVG);
 
 export function ComponentsGallery() {
   const [list, setList] = useState<RegistryComponent[] | null>(null);
@@ -52,7 +73,11 @@ export function ComponentsGallery() {
           }
           description={c.purpose}
         >
-          {draws({ name: c.name, data: c.example, text: "" }) && (
+          {c.name === "image" ? (
+            <div className="rounded-xl border border-line bg-ink-950 p-3.5">
+              <ImageComponent data={{ url: CHECKOUT_URL, caption: String((c.example as { caption?: string } | null)?.caption ?? "") }} />
+            </div>
+          ) : draws({ name: c.name, data: c.example, text: "" }) && (
             <div className="rounded-xl border border-line bg-ink-950 p-3.5">
               <MessageComponents list={[{ name: c.name, data: c.example, text: "" }]} />
             </div>
