@@ -257,7 +257,7 @@ test("Export to docs picks a project, opens the PR and shows its card on the ite
     select.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
   });
   assert.match(dialog.querySelector('[role="note"]')!.textContent!, /notes has no GitHub repo/);
-  assert.equal(button(dialog, "Open PR").disabled, true);
+  assert.equal(button(dialog, "Create pull request").disabled, true);
   act(() => {
     select.value = "site";
     select.dispatchEvent(new dom.window.Event("change", { bubbles: true }));

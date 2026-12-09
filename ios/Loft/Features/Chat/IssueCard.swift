@@ -28,6 +28,17 @@ struct IssueCard: View {
     /// "2 of 5 tickets done", as the web's card words it.
     static func progress(_ done: Int, _ total: Int) -> String { "\(done) of \(total) ticket\(total == 1 ? "" : "s") done" }
 
+    /// `#number title` (#1159), as on the web's cards; no number for a Loft-only issue.
+    static func heading(_ task: HBTask) -> String {
+        [task.github.map { "#\($0.number)" }, task.title.isEmpty ? "Untitled" : task.title].compactMap { $0 }.joined(separator: " ")
+    }
+
+    /// What VoiceOver reads: it carries the visible `#number title`, e.g. "Spec #812: Offline mode, In progress, 0 of 1 ticket done".
+    static func spokenName(_ task: HBTask, isSpec: Bool, relation: String?) -> String {
+        let number = task.github.map { " #\($0.number)" } ?? ""
+        return "\(isSpec ? "Spec" : "Ticket")\(number): \(task.title.isEmpty ? "Untitled" : task.title), \(task.state.label)\(relation.map { ", \($0)" } ?? "")"
+    }
+
     /// A spec waiting for its Delivery: Start delivery shows until it started.
     private var waiting: Bool { task.isDeliverableSpec && store.deliveries[task.id]?.started != true }
 
@@ -41,8 +52,7 @@ struct IssueCard: View {
                         if let r = task.github?.repo { Text(r).foregroundStyle(.secondary) }
                     }
                     .font(.caption.weight(.semibold))
-                    // #1159: `#number title`, as on the web's issue and pull request cards.
-                    Text([task.github.map { "#\($0.number)" }, task.title.isEmpty ? "Untitled" : task.title].compactMap { $0 }.joined(separator: " "))
+                    Text(Self.heading(task))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.leading)
@@ -56,7 +66,7 @@ struct IssueCard: View {
             }
             .buttonStyle(.plain)
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("\(isSpec ? "Spec" : "Ticket"): \(task.title), \(task.state.label)\(relation.map { ", \($0)" } ?? "")")
+            .accessibilityLabel(Self.spokenName(task, isSpec: isSpec, relation: relation))
             .accessibilityHint("Opens the issue")
             if waiting {
                 if warn, let waits = store.deliveries[task.id]?.waitsOn, !waits.isEmpty {

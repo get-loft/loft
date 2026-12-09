@@ -203,3 +203,26 @@ test("an empty title leaves just #number as the link, on the single card and in 
   assert.equal(rows.host.querySelector('a[href$="/pull/12"]')!.textContent!.trim(), "#12");
   rows.done();
 });
+
+test("with GitHub's warning on the line, the detail no longer says No conflicts", () => {
+  const behind = render([tracked(1, ["tests:green"], { mergeable_state: "behind" })]);
+  assert.doesNotMatch(behind.host.textContent!, /No conflicts/);
+  assert.match(behind.host.textContent!, /1 of 4 verdicts passed on this head/);
+  behind.done();
+  const clean = render([tracked(2, ["tests:green"])]);
+  assert.match(clean.host.textContent!, /No conflicts\. 1 of 4 verdicts passed/);
+  clean.done();
+});
+
+test("Merge is outlined while branch protection blocks it, even with every verdict passed", () => {
+  const mergeBtn = (host: Element) => [...host.querySelectorAll("button")].find((b) => b.textContent!.trim() === "Merge")!;
+  const blocked = render([tracked(1, ALL, { mergeable_state: "blocked" })]);
+  assert.match(blocked.host.textContent!, /Blocked by branch protection/);
+  assert.equal(mergeBtn(blocked.host).disabled, false, "still usable");
+  assert.equal(accent(mergeBtn(blocked.host)), false);
+  blocked.done();
+  const rows = render([tracked(1, ALL, { mergeable_state: "blocked" }), tracked(2, ALL)]);
+  const merge = (n: number) => rows.host.querySelector(`[aria-label="Merge #${n}"]`) as HTMLButtonElement;
+  assert.deepEqual([accent(merge(1)), accent(merge(2))], [false, true]);
+  rows.done();
+});
