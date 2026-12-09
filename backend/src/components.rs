@@ -107,6 +107,25 @@ pub fn all() -> Vec<Component> {
             text: checklist_text,
         },
         Component {
+            name: "image",
+            title: "Image",
+            purpose: "A picture with a caption: a screenshot, a chart, a photo.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "maxLength": 2000, "description": "An https:// link to the image. Give this or path." },
+                    "path": { "type": "string", "maxLength": 1000, "description": "A PNG, JPEG, GIF or WebP file in your workspace (up to 3.75 MB), relative to it. Give this or url." },
+                    "caption": { "type": "string", "maxLength": 300, "description": "What it shows: the caption under it and its alt text." }
+                },
+                "required": ["caption"],
+                "additionalProperties": false
+            }),
+            example: json!({ "path": "scratch/checkout-after.png", "caption": "Checkout after the fix: the Pay button stays in view" }),
+            agents: true,
+            check: check_image,
+            text: image_text,
+        },
+        Component {
             name: "code",
             title: "Code",
             purpose: "Highlighted code with its file name and a Copy button.",
@@ -128,25 +147,6 @@ pub fn all() -> Vec<Component> {
             agents: true,
             check: fine,
             text: code_text,
-        },
-        Component {
-            name: "image",
-            title: "Image",
-            purpose: "A picture with a caption: a screenshot, a chart, a photo.",
-            schema: json!({
-                "type": "object",
-                "properties": {
-                    "url": { "type": "string", "maxLength": 2000, "description": "An https:// link to the image. Give this or path." },
-                    "path": { "type": "string", "maxLength": 1000, "description": "A PNG, JPEG, GIF or WebP file in your workspace (up to 3.75 MB), relative to it. Give this or url." },
-                    "caption": { "type": "string", "maxLength": 300, "description": "What it shows: the caption under it and its alt text." }
-                },
-                "required": ["caption"],
-                "additionalProperties": false
-            }),
-            example: json!({ "path": "scratch/checkout-after.png", "caption": "Checkout after the fix: the Pay button stays in view" }),
-            agents: true,
-            check: check_image,
-            text: image_text,
         },
         Component {
             name: "html",
@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn unknown_loft_only_and_bad_data_are_refused_with_what_to_fix() {
         let err = |n: &str, d: Value| place(n, &d).unwrap_err();
-        assert_eq!(err("chart", json!({})), "There is no Component named \"chart\". You can show: table, checklist, code, image, html.");
+        assert_eq!(err("chart", json!({})), "There is no Component named \"chart\". You can show: table, checklist, image, code, html.");
         assert_eq!(err("permission", json!({})), "\"permission\" is placed by Loft only: agents can't show it.");
         assert_eq!(err("table", json!({ "rows": [] })), "Bad data for \"table\": data.columns is missing.");
         assert_eq!(err("table", json!({ "columns": [], "rows": [] })), "Bad data for \"table\": data.columns needs at least 1 item.");
@@ -575,7 +575,7 @@ mod tests {
         let d = t["description"].as_str().unwrap();
         assert!(d.contains("- `table`: Rows and columns of facts") && d.contains("\"columns\""), "{d}");
         assert!(!d.contains("permission"), "{d}");
-        assert_eq!(t["inputSchema"]["properties"]["component"]["enum"], json!(["table", "checklist", "code", "image", "html"]));
+        assert_eq!(t["inputSchema"]["properties"]["component"]["enum"], json!(["table", "checklist", "image", "code", "html"]));
     }
 
     #[tokio::test]
