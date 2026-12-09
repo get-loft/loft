@@ -92,3 +92,22 @@ test("an opened row adds its details, not a second card", () => {
   assert.ok(![...host.querySelectorAll("button")].some((b) => b.textContent!.trim() === "Merged"), "no Merged button");
   done();
 });
+
+test("a stacked row says it waits for its base alongside whatever else holds it", () => {
+  const { host, done } = render([pr(1), pr(2, { base_ref: "b1", draft: true }), pr(3, { base_ref: "b2", mergeable: false, mergeable_state: "dirty" })]);
+  const line2 = (n: number) => host.querySelector(`[aria-label="Merge #${n}"]`)!.parentElement!.textContent!;
+  assert.match(line2(2), /After #1.*Draft/);
+  assert.match(line2(3), /After #2.*Has merge conflicts/);
+  done();
+});
+
+test("only the merge-order detail lets a long branch name wrap; the single card keeps its chips whole", () => {
+  const long = pr(1, { head_ref: "feat/a-very-long-branch-name-that-runs-past-a-phone" });
+  const one = render([long]);
+  assert.ok(![...one.host.querySelectorAll("span")].some((s) => s.className.includes("overflow-wrap")));
+  one.done();
+  const many = render([long, pr(2)]);
+  click(toggles(many.host)[0]);
+  assert.ok([...many.host.querySelectorAll("span")].some((s) => s.className.includes("overflow-wrap") && s.textContent === long.head_ref));
+  many.done();
+});

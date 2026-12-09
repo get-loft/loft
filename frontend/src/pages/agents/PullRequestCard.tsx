@@ -89,15 +89,15 @@ export function useCatchUp(pr: PullRequest) {
   }, [pr.id]);
 }
 
-/** A PR's branches and size, in one wrapping mono line; `children` follow on it. */
-export function MetaLine({ pr, className, children }: { pr: PullRequest; className?: string; children?: React.ReactNode }) {
+/** A PR's branches and size, in one wrapping mono line; `children` follow on it. `wrap` lets a long branch name break. */
+export function MetaLine({ pr, wrap, className, children }: { pr: PullRequest; wrap?: boolean; className?: string; children?: React.ReactNode }) {
   return (
     <div className={cx("flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-fg-3", className)}>
       {pr.head_ref && (
-        <span className="flex min-w-0 flex-wrap items-center gap-1">
-          <span className="rounded bg-white/[0.05] px-1.5 py-px text-fg-2 [overflow-wrap:anywhere]">{pr.head_ref}</span>
+        <span className={cx("flex items-center gap-1", wrap && "min-w-0 flex-wrap")}>
+          <span className={cx("rounded bg-white/[0.05] px-1.5 py-px text-fg-2", wrap && "[overflow-wrap:anywhere]")}>{pr.head_ref}</span>
           <ArrowRight className="size-3" />
-          <span className="rounded bg-white/[0.05] px-1.5 py-px text-fg-2 [overflow-wrap:anywhere]">{pr.base_ref}</span>
+          <span className={cx("rounded bg-white/[0.05] px-1.5 py-px text-fg-2", wrap && "[overflow-wrap:anywhere]")}>{pr.base_ref}</span>
         </span>
       )}
       {pr.state === "open" && !!pr.behind_by && <span className="text-warn">{pr.behind_by} behind {pr.base_ref}</span>}

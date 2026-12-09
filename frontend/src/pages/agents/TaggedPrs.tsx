@@ -95,6 +95,7 @@ function Row({ row: { pr, after }, position, label }: { row: MergeRow; position:
       </button>
       {live && (
         <div className="mt-1.5 flex flex-wrap items-center gap-2.5 pl-11">
+          {after && m.icon !== "stacked" && <span className="text-[12.5px] text-fg-2">After #{after}</span>}
           {m.icon !== "ready" && <span className={cx("text-[12.5px]", LABEL_TONE[m.tone])}>{m.label}</span>}
           <Checks checks={pr.checks} />
           <Verdicts labels={pr.labels} />
@@ -135,7 +136,7 @@ function Row({ row: { pr, after }, position, label }: { row: MergeRow; position:
             </div>
           )}
           {pr.state === "closed" && pr.closed_at && <div className="font-mono text-[11px] text-fg-2">Closed {relTime(pr.closed_at)}</div>}
-          <MetaLine pr={pr}>
+          <MetaLine pr={pr} wrap>
             <a href={pr.url} target="_blank" rel="noopener noreferrer" className="text-accent hover:underline">Open on GitHub ↗</a>
           </MetaLine>
           {detail && <div className="text-[11.5px] text-fg-3">{detail}</div>}
