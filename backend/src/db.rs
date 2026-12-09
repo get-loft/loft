@@ -327,6 +327,10 @@ pub struct StallAsk {
     pub text: String,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeliveryTicket {
     pub number: i64,
@@ -352,6 +356,14 @@ pub struct DeliveryTicket {
     /// "pending" or "pass".
     #[serde(default)]
     pub verdicts: std::collections::BTreeMap<String, String>,
+    /// The LoftFlow check step its verdicts are from this round: its place in `checks`, from 0. A submit starts it at
+    /// the first.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub step: usize,
+    /// The roles of each LoftFlow check step that applies to it this round, in order, fixed at its submit: a label
+    /// or a flow changed during the round, or an agent that left, can't shift or drop a step still to run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<Vec<String>>,
     /// When the commits were last submitted (RFC 3339): how long a commit with no check yet has waited for one.
     #[serde(default)]
     pub submitted_at: String,
@@ -395,9 +407,33 @@ pub struct DeliveryTicket {
     /// A UI ticket (labelled `ui`): the team's Designer reviews it too, when the project has it review tickets.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ui: bool,
+    /// What happened to it, oldest first: each submit, verdict and CI result, for the LoftFlow's Live thread.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<TicketEvent>,
+    /// The agent each reviewing role sent its reviews to (role → agent id): its later rounds go to the same one.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reviewers: std::collections::BTreeMap<String, String>,
+}
+
+/// A line of a ticket's [`DeliveryTicket::log`]: `by` a role ("dev", "qa", …, or "ci") did `what` ("built", "fixed",
+/// "pass" or "changes") at `at` (RFC 3339). `note`: the first line of a changes verdict's notes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TicketEvent {
+    pub at: String,
+    pub by: String,
+    pub what: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
 }
 
 impl DeliveryTicket {
+    /// Adds a line to its log, now.
+    pub fn logged(&mut self, by: &str, what: &str, note: &str) {
+        let note = note.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        let note = if note.chars().count() > 160 { format!("{}…", note.chars().take(159).collect::<String>()) } else { note.to_string() };
+        self.log.push(TicketEvent { at: now(), by: by.into(), what: what.into(), note });
+    }
+
     /// A ticket in `state` with nothing submitted, reviewed or assigned yet.
     pub fn new(number: i64, title: impl Into<String>, blocked_by: Vec<i64>, state: &str) -> Self {
         DeliveryTicket { number, title: title.into(), blocked_by, state: state.into(), ..Default::default() }
@@ -605,6 +641,19 @@ pub struct TaskComment {
     pub kind: String,
     pub text: String,
     pub meta: Value,
+    pub created_at: String,
+}
+
+/// A Lead's proposed LoftFlow (loftflow.rs): `before` is the flow when it was proposed, `after` the proposal, both JSON.
+#[derive(Clone, Debug)]
+pub struct LoftFlowProposal {
+    pub id: i64,
+    pub project: String,
+    pub agent_id: String,
+    pub title: String,
+    pub reason: String,
+    pub before: String,
+    pub after: String,
     pub created_at: String,
 }
 
@@ -1107,6 +1156,32 @@ CREATE TABLE IF NOT EXISTS lead_delivery_log (
     before TEXT NOT NULL,
     after TEXT NOT NULL
 );
+-- Each project's LoftFlow (loftflow.rs): one row once the user changed it, else the default from its Ticket reviewers.
+CREATE TABLE IF NOT EXISTS loftflows (
+    project TEXT PRIMARY KEY,
+    data TEXT NOT NULL
+);
+-- Every change to it: who, when, the flow before and after, and for an approved Lead's proposal its reason.
+CREATE TABLE IF NOT EXISTS loftflow_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    at TEXT NOT NULL,
+    by TEXT NOT NULL,
+    before TEXT NOT NULL,
+    after TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT ''
+);
+-- A Lead's proposed LoftFlow, waiting in Needs you until the user approves or rejects it: one per project.
+CREATE TABLE IF NOT EXISTS loftflow_proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL UNIQUE,
+    agent_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    before TEXT NOT NULL,
+    after TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 -- Paired clients are gone: drop the table, and the token hashes in it, where an earlier build made it.
 DROP TABLE IF EXISTS paired_clients;
 -- Each agent's own Simulator device (simulator.rs); deleting the agent deletes it, and its row goes once the device has.
@@ -1132,6 +1207,15 @@ CREATE TABLE IF NOT EXISTS actions_months (
     month TEXT NOT NULL,
     data TEXT NOT NULL,
     PRIMARY KEY(repo, month)
+);
+-- Pushes agents made from their clones, read from the clones' reflogs, and whether each changed GitHub Actions
+-- workflows (workflow_pushes.rs), as JSON. Kept so a warning survives a restart until the user dismisses it.
+CREATE TABLE IF NOT EXISTS workflow_pushes (
+    repo TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    at TEXT NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY(repo, sha)
 );
 -- Each GitHub owner's Actions quota and warnings (actions.rs), as JSON.
 CREATE TABLE IF NOT EXISTS actions_owners (
@@ -1455,6 +1539,11 @@ impl Db {
             conn.execute("ALTER TABLE memories ADD COLUMN updated_at TEXT", [])?;
         }
         memory_v2(&conn)?;
+        // LoftFlow log lines made before a Lead could propose one have no note.
+        let has_note: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('loftflow_log') WHERE name = 'note'", [], |r| r.get(0))?;
+        if !has_note {
+            conn.execute("ALTER TABLE loftflow_log ADD COLUMN note TEXT NOT NULL DEFAULT ''", [])?;
+        }
         // Saved items made before export had no PR of their own.
         let has_export: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('saved_items') WHERE name = 'export_pr'", [], |r| r.get(0))?;
         if !has_export {
@@ -1586,28 +1675,30 @@ impl Db {
         Ok(out)
     }
 
-    /// The first agent (in list order) with `role` in `project`, decoding only that one row. `project` is
-    /// compared trimmed; an empty one matches nobody.
+    /// The first agent (in list order) with `role` in `project`.
     pub fn agent_with_role(&self, project: &str, role: &str) -> Result<Option<Agent>> {
+        Ok(self.agents_with_role(project, role)?.into_iter().next())
+    }
+
+    /// The agents with `role` in `project`, in list order. `project` is compared trimmed; an empty one matches nobody.
+    pub fn agents_with_role(&self, project: &str, role: &str) -> Result<Vec<Agent>> {
         let project = project.trim();
         if project.is_empty() {
-            return Ok(None);
+            return Ok(vec![]);
         }
         let c = self.0.lock().unwrap();
-        let data: Option<String> = c
-            .query_row(
-                // An agent works in `project` when it's its main project or one of its projects.
-                "SELECT data FROM agents a WHERE json_extract(data, '$.role') = ?1
-                   AND (trim(json_extract(data, '$.project')) = ?2 OR EXISTS (SELECT 1 FROM json_each(a.data, '$.projects') WHERE trim(value) = ?2))
-                 ORDER BY position, created_at LIMIT 1",
-                [role, project],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(match data {
-            Some(d) => Some(serde_json::from_str(&d)?),
-            None => None,
-        })
+        let mut st = c.prepare(
+            // An agent works in `project` when it's its main project or one of its projects.
+            "SELECT data FROM agents a WHERE json_extract(data, '$.role') = ?1
+               AND (trim(json_extract(data, '$.project')) = ?2 OR EXISTS (SELECT 1 FROM json_each(a.data, '$.projects') WHERE trim(value) = ?2))
+             ORDER BY position, created_at",
+        )?;
+        let rows = st.query_map([role, project], |r| r.get::<_, String>(0))?;
+        let mut out = vec![];
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
     }
 
     pub fn get_agent(&self, id: &str) -> Result<Option<Agent>> {
@@ -2090,10 +2181,20 @@ impl Db {
     }
 
 
-    /// "Needs you" items the user dismissed in the last 30 days (older ones are forgotten).
+    /// "Needs you" items the user dismissed in the last 30 days (older ones are forgotten). A flagged push
+    /// (workflow_pushes.rs) is kept until then, so it goes with the dismissal that hid it, of its own
+    /// `push_workflows:{repo}:{key}` item or of the `pr_workflows:{id}:{key}` one of a PR in its repo; else it would show
+    /// again (#1069). The key has no repo, so a PR's dismissal is matched through the stored PR's repo (#1071).
     pub fn dismissed_needs_you(&self) -> Result<Vec<String>> {
         let c = self.0.lock().unwrap();
         let cutoff = (Utc::now() - chrono::Duration::days(30)).to_rfc3339();
+        c.execute(
+            "DELETE FROM workflow_pushes AS w WHERE EXISTS (SELECT 1 FROM needs_you_dismissed AS d WHERE d.dismissed_at < ?1 AND (
+                d.item_id = 'push_workflows:' || w.repo || ':' || json_extract(w.data, '$.key')
+                OR d.item_id IN (SELECT 'pr_workflows:' || p.id || ':' || json_extract(w.data, '$.key') FROM pull_requests AS p WHERE lower(p.slug) = lower(w.repo))))
+             AND json_extract(w.data, '$.key') != ''",
+            [&cutoff],
+        )?;
         c.execute("DELETE FROM needs_you_dismissed WHERE dismissed_at < ?1", [&cutoff])?;
         let mut st = c.prepare("SELECT item_id FROM needs_you_dismissed")?;
         let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
@@ -2351,6 +2452,56 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// A project's saved LoftFlow as JSON text, if the user ever changed it.
+    pub fn loftflow(&self, project: &str) -> Result<Option<String>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT data FROM loftflows WHERE project = ?1", params![project], |r| r.get(0)).optional()?)
+    }
+
+    /// Save a project's LoftFlow and the log line for the change, together; `note` is an approved proposal's reason.
+    pub fn save_loftflow(&self, project: &str, by: &str, note: &str, before: &str, after: &str) -> Result<()> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO loftflows (project, data) VALUES (?1, ?2)", params![project, after])?;
+        tx.execute("INSERT INTO loftflow_log (project, at, by, before, after, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![project, now(), by, before, after, note])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The latest changes to a project's LoftFlow, newest first: (at, by, before, after, note) as stored.
+    pub fn loftflow_log(&self, project: &str, limit: usize) -> Result<Vec<(String, String, String, String, String)>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT at, by, before, after, note FROM loftflow_log WHERE project = ?1 ORDER BY id DESC LIMIT ?2")?;
+        let rows = st.query_map(params![project, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Save a Lead's proposal for a project, replacing the one it had waiting. Returns its id.
+    pub fn propose_loftflow(&self, p: &LoftFlowProposal) -> Result<i64> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO loftflow_proposals (project, agent_id, title, reason, before, after, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![p.project, p.agent_id, p.title, p.reason, p.before, p.after, p.created_at],
+        )?;
+        Ok(c.last_insert_rowid())
+    }
+
+    /// The proposals waiting for the user, oldest first.
+    pub fn loftflow_proposals(&self) -> Result<Vec<LoftFlowProposal>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT id, project, agent_id, title, reason, before, after, created_at FROM loftflow_proposals ORDER BY id")?;
+        let rows = st.query_map([], |r| {
+            Ok(LoftFlowProposal { id: r.get(0)?, project: r.get(1)?, agent_id: r.get(2)?, title: r.get(3)?, reason: r.get(4)?, before: r.get(5)?, after: r.get(6)?, created_at: r.get(7)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Take a proposal off the list. Whether it was there.
+    pub fn delete_loftflow_proposal(&self, id: i64) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        Ok(c.execute("DELETE FROM loftflow_proposals WHERE id = ?1", params![id])? > 0)
+    }
+
     pub fn get_delivery(&self, repo: &str, spec: i64) -> Result<Option<Delivery>> {
         let c = self.0.lock().unwrap();
         let d: Option<String> = c.query_row("SELECT data FROM deliveries WHERE repo = ?1 AND spec = ?2", params![repo, spec], |r| r.get(0)).optional()?;
@@ -2393,6 +2544,35 @@ impl Db {
             "INSERT OR REPLACE INTO project_settings (project, key, value, changed_by, changed_by_name, changed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![project.trim(), key, serde_json::to_string(&s.value)?, s.changed_by, s.changed_by_name, s.changed_at],
         )?;
+        Ok(())
+    }
+
+    // ---- Pushes that change workflows ------------------------------
+
+    /// Whether push `sha` to `repo` was checked already.
+    pub fn has_workflow_push(&self, repo: &str, sha: &str) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT 1 FROM workflow_pushes WHERE repo = ?1 AND sha = ?2", params![repo, sha], |_| Ok(())).optional()?.is_some())
+    }
+
+    /// Every checked push: (repo, sha, data as JSON), oldest first.
+    pub fn workflow_pushes(&self) -> Result<Vec<(String, String, String)>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT repo, sha, data FROM workflow_pushes ORDER BY at, repo, sha")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn save_workflow_push(&self, repo: &str, sha: &str, at: &str, data: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("INSERT OR REPLACE INTO workflow_pushes (repo, sha, at, data) VALUES (?1, ?2, ?3, ?4)", params![repo, sha, at, data])?;
+        Ok(())
+    }
+
+    /// Forgets the pushes made before `at` that changed no workflow.
+    pub fn forget_plain_pushes(&self, at: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("DELETE FROM workflow_pushes WHERE at < ?1 AND json_extract(data, '$.key') = ''", [at])?;
         Ok(())
     }
 

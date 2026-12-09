@@ -51,6 +51,8 @@ pub(crate) struct Item {
     project: Option<String>,
     /// For PR items: repo, number, title, draft, checks, as separate fields.
     pr: Option<Value>,
+    /// For a Lead's LoftFlow proposal: the flow now and the proposed one (loftflow.rs `proposal_view`).
+    loftflow: Option<Value>,
     /// Permission items for a shell command: the command, and the agent's description of it, as separate fields, so
     /// text the agent wrote never reads as part of what runs.
     command: Option<(String, Option<String>)>,
@@ -66,7 +68,7 @@ fn within(ts: &str, d: chrono::Duration) -> bool {
     DateTime::parse_from_rfc3339(ts).is_ok_and(|t| Utc::now() - t.with_timezone(&Utc) <= d)
 }
 
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     let s = s.trim();
     if s.chars().count() <= max {
         return s.to_string();
@@ -164,6 +166,11 @@ fn text(s: &str, max: usize) -> String {
     clip(&redact(s), max)
 }
 
+/// The older build item's text: the fix first, so neither a phone's box nor the clip to `MAX_TEXT` cuts it.
+fn older_build_text(o: &crate::updater::OlderBuild) -> String {
+    text(&format!("{}\n\n{}", o.fix, o.error), MAX_TEXT)
+}
+
 fn action(kind: &str, label: &str, method: &str, path: String, body: Value) -> Value {
     json!({ "kind": kind, "label": label, "method": method, "path": path, "body": body })
 }
@@ -196,8 +203,19 @@ fn dismiss(id: &str) -> Value {
     action("dismiss", "Done", "POST", format!("/api/needs-you/{}/dismiss", urlencode(id)), json!({}))
 }
 
+/// Percent-encodes the UTF-8 bytes, so a non-ASCII branch in an id (`café`) decodes back to the same id (#1071).
 fn urlencode(s: &str) -> String {
-    s.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c.to_string() } else { format!("%{:02X}", c as u32) }).collect()
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// What a flagged push changed against the branch it was compared with, as GitHub shows it; just the commit for a
+/// push checked before its base was kept.
+fn change_url(repo: &str, f: &crate::workflow_pushes::Flagged) -> String {
+    if f.checked.base.is_empty() {
+        format!("https://github.com/{repo}/commit/{}", f.sha)
+    } else {
+        format!("https://github.com/{repo}/compare/{}...{}", f.checked.base, f.sha)
+    }
 }
 
 /// What a permission prompt is asking to run, in words a person can check. A command comes before the agent's own
@@ -309,6 +327,7 @@ fn questions_item(p: &PermissionRequest, who: Option<(String, String)>, project:
         push: (format!("{name} has questions for you"), "Open the chat to answer".into()),
         project,
         pr: None,
+        loftflow: None,
         command: None,
         tool: None,
     }
@@ -349,6 +368,35 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: (format!("{who} asks {agent} to run something"), "Approve or decline it in Needs you".into()),
             project: agent_project(&h.agent_id),
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+        });
+    }
+
+    // A Lead's proposed LoftFlow: it changes nothing until you approve it (ADR 0009).
+    for p in state.db.loftflow_proposals().map_err(e)? {
+        let who = who_name(&p.agent_id);
+        // What's approved is the step list, which only the web card draws: a client that shows just the title and reason
+        // gets a link there, never an Approve (ADR 0009). The card posts to /api/projects/loftflow/proposals/{id}.
+        let review = crate::tailnet::web_url(state.cfg.port).map_or_else(|| "/needs-you".to_string(), |web| format!("{web}/needs-you"));
+        items.push(Item {
+            id: format!("loftflow:{}", p.id),
+            kind: "loftflow",
+            urgency: 2,
+            title: text(&p.title, MAX_TITLE),
+            reason: text(&p.reason, MAX_REASON),
+            text: text(&p.reason, MAX_TEXT),
+            agent: name(&p.agent_id),
+            task_id: None,
+            created_at: p.created_at.clone(),
+            links: vec![],
+            actions: vec![json!({ "kind": "open", "label": "Review in Loft", "target": { "url": review } })],
+            // Fixed text: the reason is the agent's own words, and a push leaves the machine.
+            push: (format!("{who} proposes a LoftFlow change"), "Review it in Needs you in Loft on the web".into()),
+            project: Some(p.project.clone()),
+            pr: None,
+            loftflow: Some(crate::loftflow::proposal_view(state, &p)),
             command: None,
             tool: None,
         });
@@ -411,6 +459,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: (format!("{} needs your approval", who_name(&p.agent_id)), permission_asks(&p).map_or(format!("Wants to use {}", p.tool_name), |what| format!("Wants to {what}"))),
             project: agent_project(&p.agent_id),
             pr: None,
+            loftflow: None,
             command,
             tool: Some(p.tool_name.clone()),
         });
@@ -472,6 +521,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             ),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
+            loftflow: None,
             command: None,
             tool: None,
         });
@@ -500,6 +550,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: (format!("#{} was closed on GitHub", g.number), t.title.clone()),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
+            loftflow: None,
             command: None,
             tool: None,
         });
@@ -532,6 +583,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("A comment waits for your approval".to_string(), t.title.clone()),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
+            loftflow: None,
             command: None,
             tool: None,
         });
@@ -558,6 +610,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("Issue done".to_string(), t.title.clone()),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
+            loftflow: None,
             command: None,
             tool: None,
             id,
@@ -590,6 +643,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 push: (format!("{}: round {}", a.name, r.index), format!("Interview: {}", s.topic)),
                 project: agent_project(&a.id),
                 pr: None,
+                loftflow: None,
                 command: None,
                 tool: None,
             });
@@ -636,6 +690,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     ),
                     project: agent_project(&a.id),
                     pr: None,
+                    loftflow: None,
                     command: None,
                     tool: None,
                     id,
@@ -679,6 +734,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     push: (format!("{} asked you something", a.name), "Open the chat to answer".to_string()),
                     project: agent_project(&a.id),
                     pr: None,
+                    loftflow: None,
                     command: None,
                     tool: None,
                     id,
@@ -752,6 +808,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push,
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
+            loftflow: None,
             command: None,
             tool: None,
             id,
@@ -804,6 +861,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("Delivery done".to_string(), title),
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
+            loftflow: None,
             command: None,
             tool: None,
             id,
@@ -839,6 +897,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("New tickets on a done Delivery".to_string(), title),
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
+            loftflow: None,
             command: None,
             tool: None,
             id,
@@ -866,6 +925,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("Ready to merge".to_string(), d.title.clone()),
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
+            loftflow: None,
             command: None,
             tool: None,
             id,
@@ -907,6 +967,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("Ready to merge".to_string(), format!("{}#{}: {}", p.slug, p.number, p.title)),
             project: Some(repo_name.clone()),
             pr: Some(pr_fields(&p.slug, &repo_name, p.number, &p.title, &p.url, &p.author, if n("total") > 0 { "passing" } else { "none" }, false)),
+            loftflow: None,
             command: None,
             tool: None,
             id,
@@ -915,8 +976,25 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     // Open PRs that changed a GitHub Actions workflow or action: pushed to a branch of the repo, it runs with the repo's
     // secrets, so the user checks it (#701). One item per PR and change: a later revert doesn't hide it, and a dismissed
     // one comes back when the workflows change again.
-    for p in prs.iter().filter(|p| p.state == "open" && !p.gone && p.changes_workflows == Some(true)) {
+    let dismissed: HashSet<String> = state.db.dismissed_needs_you().map_err(e)?.into_iter().collect();
+    let pushed = crate::workflow_pushes::flagged(state);
+    // A push's commit and Actions run (#708): read from the pushes Loft checked, since the PR's files only show its
+    // current head.
+    let commit_and_run = |repo: &str, f: &crate::workflow_pushes::Flagged| {
+        let run = if f.checked.run_url.is_empty() {
+            json!({ "label": "Actions runs", "url": format!("https://github.com/{repo}/actions?query={}", urlencode(&format!("branch:{}", f.checked.branch))) })
+        } else {
+            json!({ "label": "Actions run", "url": f.checked.run_url })
+        };
+        [json!({ "label": "Commit", "url": change_url(repo, f) }), run]
+    };
+    let open_prs: Vec<_> = prs.iter().filter(|p| p.state == "open" && !p.gone && p.changes_workflows == Some(true)).collect();
+    for p in &open_prs {
         let id = format!("pr_workflows:{}:{}", p.id, p.workflows_key);
+        let mut links = vec![json!({ "label": "Pull request", "url": p.url })];
+        if let Some(f) = pushed.iter().find(|f| f.repo.eq_ignore_ascii_case(&p.slug) && f.checked.key == p.workflows_key) {
+            links.extend(commit_and_run(&p.slug, f));
+        }
         items.push(Item {
             kind: "pr_workflows",
             urgency: 2,
@@ -926,11 +1004,48 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             agent: name(&p.agent_id),
             task_id: None,
             created_at: p.created_at.clone(),
-            links: vec![json!({ "label": "Pull request", "url": p.url })],
+            links,
             actions: vec![json!({ "kind": "open", "label": "See changed files", "target": { "url": format!("{}/files", p.url) } }), dismiss(&id)],
             push: ("A PR changes workflows".to_string(), format!("{}#{}: {}", p.slug, p.number, p.title)),
             project: Some(p.slug.rsplit('/').next().unwrap_or(&p.slug).to_string()),
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            id,
+        });
+    }
+    // Pushes by agents that changed a workflow or action, on a branch with no PR or on a head since replaced (#708):
+    // one item per repo and change, unless an open PR's item shows that change or the user dismissed a PR's item for
+    // it. A PR that closed or merged before the user saw its item leaves the push's item showing (#1069).
+    let shown_by_pr = |f: &crate::workflow_pushes::Flagged| {
+        prs.iter().filter(|p| p.slug.eq_ignore_ascii_case(&f.repo) && p.workflows_key == f.checked.key).any(|p| {
+            open_prs.iter().any(|o| o.id == p.id) || dismissed.contains(&format!("pr_workflows:{}:{}", p.id, p.workflows_key))
+        })
+    };
+    for f in pushed.iter().filter(|f| !shown_by_pr(f)) {
+        let id = format!("push_workflows:{}:{}", f.repo, f.checked.key);
+        let changed = f.checked.files.join(", ");
+        let commit = change_url(&f.repo, f);
+        items.push(Item {
+            kind: "push_workflows",
+            urgency: 2,
+            title: text(&format!("{}: {}", f.repo, f.checked.branch), MAX_TITLE),
+            reason: text(&match (f.checked.many, changed.is_empty()) {
+                (true, true) => "A push changed more files than GitHub lists, so a workflow or action may have changed unseen: it may already have run with the repo's secrets.".to_string(),
+                (true, false) => format!("A push changed {changed} and more files than GitHub lists: it may already have run with the repo's secrets."),
+                (false, _) => format!("A push changed {changed}: it may already have run with the repo's secrets."),
+            }, MAX_REASON),
+            text: text("A workflow or action changed on a branch of the repo runs with the repo's secrets as soon as it's pushed, with or without a PR. Read the commit and its Actions run on GitHub; if it shouldn't run, cancel the runs and fix the branch.", MAX_TEXT),
+            agent: None,
+            task_id: None,
+            created_at: f.checked.at.clone(),
+            links: commit_and_run(&f.repo, f).to_vec(),
+            actions: vec![json!({ "kind": "open", "label": "See the commit", "target": { "url": commit } }), dismiss(&id)],
+            push: ("A push changes workflows".to_string(), format!("{}: {}", f.repo, f.checked.branch)),
+            project: Some(f.repo.rsplit('/').next().unwrap_or(&f.repo).to_string()),
+            pr: None,
+            loftflow: None,
             command: None,
             tool: None,
             id,
@@ -955,6 +1070,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: (if g.review_requested { "Review requested" } else { "Ready to merge" }.to_string(), format!("{}#{}: {}", g.repo, g.number, g.title)),
             project: Some(repo_name.clone()),
             pr: Some(pr_fields(&g.repo, &repo_name, g.number, &g.title, &g.url, &g.author, checks, g.review_requested)),
+            loftflow: None,
             command: None,
             tool: None,
             id,
@@ -990,6 +1106,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("macOS is asking for access".to_string(), format!("{} on {mac}", a.folder)),
             project: None,
             pr: None,
+            loftflow: None,
             command: None,
             tool: None,
             id,
@@ -1027,6 +1144,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("Loft's backups are failing".to_string(), since),
             project: None,
             pr: None,
+            loftflow: None,
             command: None,
             tool: None,
             id,
@@ -1066,6 +1184,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("Push is off".to_string(), String::new()),
             project: None,
             pr: None,
+            loftflow: None,
             command: None,
             tool: None,
             id,
@@ -1121,13 +1240,14 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             task_id: None,
             title: text(&title, MAX_TITLE),
             reason: text(&reason, MAX_REASON),
-            text: text(&format!("{} of {} minutes this month ({source}). {what} Settings → GitHub API shows each repo's minutes and changes the plan; a project's CI mode `at the end` (Project settings) runs the CI only when the spec PR is ready.{estimate}", w.minutes, w.included), MAX_TEXT),
+            text: text(&format!("{} of {} minutes this month ({source}). {what} Settings → Accounts shows each repo's minutes and changes the plan; a project's CI mode `at the end` (Project settings) runs the CI only when the spec PR is ready.{estimate}", w.minutes, w.included), MAX_TEXT),
             created_at: w.at.clone(),
-            links: vec![json!({ "label": "Billing on GitHub", "url": w.billing_url }), json!({ "label": "Settings → GitHub API", "path": "/settings#github" })],
+            links: vec![json!({ "label": "Billing on GitHub", "url": w.billing_url }), json!({ "label": "Settings → Accounts", "path": "/settings/accounts#github" })],
             actions,
             push: (push, format!("{} of {} minutes this month", w.minutes, w.included)),
             project: None,
             pr: None,
+            loftflow: None,
             command: None,
             tool: None,
             id,
@@ -1168,6 +1288,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("Disk almost full".to_string(), format!("{gb:.1} GB free")),
             project: None,
             pr: None,
+            loftflow: None,
             command: None,
             tool: None,
             id,
@@ -1200,6 +1321,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: (format!("{agent_name}'s notes and scratch take {size}"), format!("Over the {limit} warning")),
             project: agent_project(&agent_id),
             pr: None,
+            loftflow: None,
             command: None,
             tool: None,
             agent: Some((agent_id, agent_name)),
@@ -1225,6 +1347,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("Agents' workspaces didn't move".to_string(), String::new()),
             project: None,
             pr: None,
+            loftflow: None,
             command: None,
             tool: None,
             id: "workspaces_not_moved".to_string(),
@@ -1247,13 +1370,44 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("An old workspaces folder reappeared".to_string(), String::new()),
             project: None,
             pr: None,
+            loftflow: None,
             command: None,
             tool: None,
             id: "old_workspaces_reappeared".to_string(),
         });
     }
 
-    let dismissed: HashSet<String> = state.db.dismissed_needs_you().map_err(e)?.into_iter().collect();
+    // start.sh's build failed and Loft runs the older build on disk (updater.rs): one item until a build that works starts.
+    if let Some(o) = crate::updater::older_build() {
+        let id = format!("older_build:{}:{}", o.running, o.head);
+        let mut actions = vec![];
+        if let Some(web) = crate::tailnet::web_url(state.cfg.port) {
+            actions.push(json!({ "kind": "open", "label": "Open Settings", "target": { "url": format!("{web}/settings/updates") } }));
+        }
+        actions.push(dismiss(&id));
+        let title = "Loft is running an older build: the last build failed";
+        let reason = format!("It runs {}; the checkout is at {}.", o.running, o.head);
+        items.push(Item {
+            kind: "older_build",
+            urgency: 1,
+            agent: None,
+            task_id: None,
+            title: text(title, MAX_TITLE),
+            reason: text(&reason, MAX_REASON),
+            text: older_build_text(o),
+            created_at: o.since.clone(),
+            links: vec![json!({ "label": "Settings → Updates & backups", "path": "/settings/updates" })],
+            actions,
+            push: (title.to_string(), reason),
+            project: None,
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            id,
+        });
+    }
+
     items.retain(|i| !dismissed.contains(&i.id));
     // Most urgent first; within the same urgency, the newest first.
     items.sort_by(|a, b| b.urgency.cmp(&a.urgency).then_with(|| b.created_at.cmp(&a.created_at)));
@@ -1288,6 +1442,7 @@ fn to_json(i: &Item) -> Value {
         // PR items: the GitHub slug at the top level too, so clients can group without opening `pr`.
         "repo": i.pr.as_ref().map(|p| p["repo"].clone()),
         "pr": i.pr,
+        "loftflow": i.loftflow,
         "command": i.command.as_ref().map(|c| &c.0),
         "description": i.command.as_ref().and_then(|c| c.1.as_ref()),
         "tool": i.tool,
@@ -1315,7 +1470,7 @@ pub(crate) fn to_push(i: &Item) -> PushItem {
         // Actions quota running out stops its Deliveries' CI, so it goes with "delivery_stalled", like a PR changing workflows.
         kind: match i.kind {
             "mac_access" => "stuck",
-            "actions_quota" | "pr_workflows" => "delivery_stalled",
+            "actions_quota" | "pr_workflows" | "push_workflows" => "delivery_stalled",
             k => k,
         },
         urgency: i.urgency,
@@ -1402,9 +1557,10 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<J
 }
 
 /// `POST /api/needs-you/{id}/dismiss`: hide an item until it changes (a changed item gets a new id).
-/// Permission prompts and open grill rounds can't be dismissed: they block an agent until answered.
+/// Permission prompts and open grill rounds can't be dismissed: they block an agent until answered. Nor can a LoftFlow
+/// proposal: Reject is how it goes.
 pub async fn dismiss_item(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    if id.starts_with("permission:") || id.starts_with("grill:") {
+    if id.starts_with("permission:") || id.starts_with("grill:") || id.starts_with("loftflow:") {
         return Err(ApiError(StatusCode::BAD_REQUEST, "This one needs an answer; it can't be dismissed.".into()));
     }
     if id == "workspaces_not_moved" {
@@ -1496,6 +1652,15 @@ fn emit(state: &AppState, v: &Value) {
     });
 }
 
+/// An item changed in place (its ids are the same): tells clients anyway, so a page that draws more than the ids (a
+/// LoftFlow proposal's Now and its out-of-date line) reloads.
+pub(crate) fn changed(state: &AppState) {
+    if let Ok(v) = snapshot(state) {
+        state.needs_you.0.lock().unwrap().sent = fingerprint(&v);
+        emit(state, &v);
+    }
+}
+
 /// Emits this snapshot unless clients already have it: a seen mark or a Done emits at once, and the next tick doesn't
 /// send it again.
 fn emit_if_changed(state: &AppState, v: &Value) {
@@ -1532,6 +1697,17 @@ mod tests {
     use super::*;
     use crate::db::{PermissionRequest, PullRequest, now};
     use crate::tasks::tests::{agent, state};
+
+    /// The older build item leads with the fix: ten long error lines can't push it out of the clipped text.
+    #[test]
+    fn the_older_build_item_puts_the_fix_before_the_error() {
+        let fix = "Fix what the error says, then start Loft again with ./start.sh.";
+        let error = (0..10).map(|n| format!("error {n}: {}", "x".repeat(400))).collect::<Vec<_>>().join("\n");
+        let o = crate::updater::OlderBuild { running: "aaaaaaa".into(), head: "bbbbbbb".into(), error, fix: fix.into(), since: now() };
+        let t = older_build_text(&o);
+        assert!(t.starts_with(&format!("{fix}\n\nerror 0: ")), "{t}");
+        assert_eq!(t.chars().count(), MAX_TEXT, "clipped, after the fix");
+    }
 
     fn ids(v: &Value) -> Vec<String> {
         v["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect()
@@ -1902,7 +2078,7 @@ mod tests {
         assert_eq!(labels("p"), ["Allow", "Deny", "Open chat"]);
         assert_eq!(labels("b")[0], "Allow once");
         // Its whole sentence and the agent's words fit on the card.
-        let sentence = "Allow remembers this exact command for Loft Lead; remove it in its Autonomy tab. Loft Lead wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.";
+        let sentence = "Allow remembers this exact command for Loft Lead; remove it from its Allowed commands. Loft Lead wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.";
         st.db.save_permission(&PermissionRequest { reason: sentence.into(), said: "Look at CI on #1003 and fix it if it fails".into(), ..st.db.get_permission("p").unwrap().unwrap() }).unwrap();
         let item = collect(&st).unwrap().into_iter().find(|i| i.id == "permission:p").unwrap();
         assert_eq!(item.reason, format!("{sentence}\n“Look at CI on #1003 and fix it if it fails”"));
@@ -1912,7 +2088,7 @@ mod tests {
     async fn an_agents_words_cut_on_needs_you_still_close_their_quote() {
         let st = state();
         let dev = agent(&st, "Dev");
-        let sentence = "Allow remembers this exact command for Dev; remove it in its Autonomy tab. Dev wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.";
+        let sentence = "Allow remembers this exact command for Dev; remove it from its Allowed commands. Dev wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.";
         let said = format!("Look at CI on #1003 {}", "and fix what fails ".repeat(25));
         for (id, source, reason, said) in [("long", "prompt", sentence.to_string(), said.clone()), ("asked", "request", format!("I need it: {}", "really ".repeat(80)), String::new()), ("short", "prompt", sentence.to_string(), "Look at CI".to_string())] {
             st.db.save_permission(&PermissionRequest {
