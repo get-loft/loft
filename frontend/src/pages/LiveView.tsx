@@ -10,7 +10,7 @@ import { useNow } from "../lib/useNow";
 import { isTyping } from "../lib/shortcuts";
 import { deliveryWork, LINE_TONE, linePath, pendingAsks, type LineTone, type LiveCard, type LiveState, type LiveTeam } from "../lib/liveView";
 import {
-  bestLayout, boardTeams, CAPTION, cardMid, clampPan, clampZoom, fitScale, fitView, FRAME, frameHeight, LEAD_SIZE, loadView, saveView, zoomAt, ZOOM_STEP,
+  bestLayout, boardTeams, CAPTION, cardMid, clampPan, clampZoom, fitScale, fitView, FRAME, frameHeight, LEAD_SIZE, loadView, MAX_ZOOM, minZoom, saveView, zoomAt, ZOOM_STEP,
   type Size, type View,
 } from "../lib/liveBoard";
 import { Sticker } from "../components/Sticker";
@@ -301,7 +301,7 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
         tabIndex={0}
         role="region"
         aria-label="Every team"
-        className="absolute inset-0 cursor-grab touch-none select-none overflow-hidden outline-none active:cursor-grabbing"
+        className="absolute inset-0 cursor-grab touch-none select-none overflow-hidden outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent active:cursor-grabbing"
         style={dots ? { backgroundImage: "radial-gradient(circle, rgb(255 255 255 / 0.08) 1px, transparent 1.2px)", backgroundSize: `${22 * v.z}px ${22 * v.z}px`, backgroundPosition: `${v.x}px ${v.y}px` } : undefined}
         onPointerDown={onPointerDown}
         onClickCapture={(e) => {
@@ -323,25 +323,26 @@ function Board({ teams, phone, now }: { teams: LiveTeam[]; phone: boolean; now: 
           ))}
         </div>
       </div>
-      <ZoomControl phone={phone} z={v.z} onOut={() => zoomBy(1 / ZOOM_STEP)} onIn={() => zoomBy(ZOOM_STEP)} onReset={() => zoomTo(1)} onFit={fitAll} />
+      <ZoomControl phone={phone} z={v.z} atMin={v.z <= minZoom(fit) + 1e-6} atMax={v.z >= MAX_ZOOM - 1e-6} onOut={() => zoomBy(1 / ZOOM_STEP)} onIn={() => zoomBy(ZOOM_STEP)} onReset={() => zoomTo(1)} onFit={fitAll} />
     </div>
   );
 }
 
 /** The `zoom-control`: − , the percentage (a click goes to 100%), + , then Fit; on a phone Fit alone, 44px high. */
-function ZoomControl({ phone, z, disabled, onOut, onIn, onReset, onFit }: { phone: boolean; z: number; disabled?: boolean; onOut?: () => void; onIn?: () => void; onReset?: () => void; onFit?: () => void }) {
-  const btn = "inline-flex h-[30px] items-center justify-center rounded-full transition-colors hover:bg-white/[0.06] hover:text-fg disabled:pointer-events-none";
+/** − and + at the end of the range are `aria-disabled`, not `disabled`, so a key held on one keeps its focus. */
+function ZoomControl({ phone, z, disabled, atMin, atMax, onOut, onIn, onReset, onFit }: { phone: boolean; z: number; disabled?: boolean; atMin?: boolean; atMax?: boolean; onOut?: () => void; onIn?: () => void; onReset?: () => void; onFit?: () => void }) {
+  const btn = "inline-flex items-center justify-center rounded-full transition-colors hover:bg-white/[0.06] hover:text-fg disabled:pointer-events-none";
   return (
     <div role="group" aria-label="Zoom" className={cx("absolute bottom-4 right-4 flex items-center rounded-full border border-line-strong bg-ink-800 text-fg-2 shadow-xl shadow-black/40", phone ? "h-11" : "p-[3px]", disabled && "opacity-40")}>
       {!phone && (
         <>
-          <button type="button" className={cx(btn, "w-[30px]")} title="Zoom out" aria-label="Zoom out" disabled={disabled} onClick={onOut}><Minus className="size-4" aria-hidden /></button>
-          <button type="button" className={cx(btn, "min-w-[52px] px-1 font-mono text-[11px] tabular-nums")} title="Zoom to 100%" aria-label="Zoom to 100%" disabled={disabled} onClick={onReset}>{Math.round(z * 100)}%</button>
-          <button type="button" className={cx(btn, "w-[30px]")} title="Zoom in" aria-label="Zoom in" disabled={disabled} onClick={onIn}><Plus className="size-4" aria-hidden /></button>
+          <button type="button" className={cx(btn, "size-[30px] aria-disabled:opacity-40")} title="Zoom out" aria-label="Zoom out" aria-disabled={atMin || undefined} disabled={disabled} onClick={onOut}><Minus className="size-4" aria-hidden /></button>
+          <button type="button" className={cx(btn, "h-[30px] min-w-[52px] px-1 font-mono text-[11px] tabular-nums")} title="Zoom to 100%" aria-label="Zoom to 100%" disabled={disabled} onClick={onReset}>{Math.round(z * 100)}%</button>
+          <button type="button" className={cx(btn, "size-[30px] aria-disabled:opacity-40")} title="Zoom in" aria-label="Zoom in" aria-disabled={atMax || undefined} disabled={disabled} onClick={onIn}><Plus className="size-4" aria-hidden /></button>
           <span className="mx-1 h-4 w-px bg-line-strong" aria-hidden />
         </>
       )}
-      <button type="button" className={cx(btn, "gap-1.5 text-fg", phone ? "h-11 px-5 text-[13.5px]" : "px-2.5 text-[12.5px]")} title="Fit all teams" aria-label="Fit all teams" disabled={disabled} onClick={onFit}>
+      <button type="button" className={cx(btn, "gap-1.5 text-fg", phone ? "h-11 px-5 text-[13.5px]" : "h-[30px] px-2.5 text-[12.5px]")} title="Fit all teams" aria-label="Fit all teams" disabled={disabled} onClick={onFit}>
         <Scan className="size-4" aria-hidden />
         Fit
       </button>

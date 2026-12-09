@@ -150,6 +150,8 @@ test("the board opens at Fit; − + % Fit and the keys zoom; the view is kept fo
     assert.ok(fit > 0 && fit <= 1, "at Fit, never above 100%");
     assert.equal(zoomText(r.div), `${Math.round(fit * 100)}%`);
     assert.equal(r.div.querySelector('[role="group"][aria-label="Zoom"]')!.querySelectorAll("button").length, 4);
+    // The canvas is a tab stop with a ring for the keyboard only.
+    assert.match(r.div.querySelector("[data-board-canvas]")!.className, /focus-visible:outline-accent/);
     act(() => (r.div.querySelector('[aria-label="Zoom in"]') as HTMLElement).click());
     assert.ok(Math.abs(scaleOf(r.div) - fit * 1.25) < 1e-6);
     act(() => (r.div.querySelector('[aria-label="Zoom out"]') as HTMLElement).click());
@@ -159,8 +161,11 @@ test("the board opens at Fit; − + % Fit and the keys zoom; the view is kept fo
     assert.equal(scaleOf(r.div), 1);
     act(() => void window.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "+" })));
     assert.equal(scaleOf(r.div), 1.25);
+    assert.equal(r.div.querySelector('[aria-label="Zoom in"]')!.getAttribute("aria-disabled"), null);
     for (let i = 0; i < 6; i++) act(() => void window.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "=" })));
     assert.equal(scaleOf(r.div), 2, "never above 200%");
+    assert.equal(r.div.querySelector('[aria-label="Zoom in"]')!.getAttribute("aria-disabled"), "true", "+ looks off at 200%, still focusable");
+    assert.equal((r.div.querySelector('[aria-label="Zoom in"]') as HTMLButtonElement).disabled, false);
     act(() => void window.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "0" })));
     assert.equal(scaleOf(r.div), 1);
     // A key typed in a field is typing, not zoom.
