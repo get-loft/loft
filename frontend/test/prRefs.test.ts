@@ -38,6 +38,21 @@ test("upstream refs in a list show no fork card; a bare #N elsewhere is still th
   assert.deepEqual(namedPrs("get-loft/loft#566 is filed; see #407 (the release) and #567", "loft", prs).map((p) => p.id), ["u566", "p407", "p567"]);
 });
 
+test("a numbered merge list sets the order, ahead of earlier mentions", () => {
+  const text = "#1157 is green. Merge order:\n1. #1156 (the base fix)\n2. #1157\n\nAlso see #1158.";
+  assert.deepEqual(parseRefs(text).map((r) => r.number), [1156, 1157, 1158]);
+  const prs = [pr(1156), pr(1157), pr(1158)];
+  assert.deepEqual(mergeOrder(namedPrs(text, "loft", prs)).map((r) => r.pr.number), [1156, 1157, 1158]);
+  assert.deepEqual(parseRefs("#2 first, then #1.\n- #1\n- #2").map((r) => r.number), [2, 1], "a bullet list isn't a merge order");
+  assert.deepEqual(parseRefs("Merge #2 after #1.").map((r) => r.number), [2, 1], "no list: first mention");
+});
+
+test("a numbered list doesn't unstack: a stacked PR still follows its base", () => {
+  const prs = [pr(1), pr(2, { base_ref: "b1" }), pr(3)];
+  const rows = mergeOrder(namedPrs("1. #2\n2. #3\n3. #1", "loft", prs));
+  assert.deepEqual(rows.map((r) => [r.pr.number, r.after]), [[3, null], [1, null], [2, 1]]);
+});
+
 test("merge order: open as named, a stacked PR right after its base, merged and closed go last", () => {
   const rows = mergeOrder([pr(1, { state: "merged" }), pr(3, { base_ref: "b2" }), pr(2), pr(4, { state: "closed" }), pr(5, { base_ref: "b1" })]);
   assert.deepEqual(rows.map((r) => [r.pr.number, r.after]), [[2, null], [3, 2], [5, null], [1, null], [4, null]]);
