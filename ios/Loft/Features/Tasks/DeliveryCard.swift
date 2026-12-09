@@ -51,6 +51,10 @@ struct DeliveryCardSection: View {
                         }
                     }
                 }
+                // Its UI tickets wait for the design: say so, under a bare "Running." once it started.
+                if let line = d?.designWaitLine {
+                    Text(line).font(.subheadline).foregroundStyle(.secondary).accessibilityIdentifier("deliveryDesignWait")
+                }
             }
             .padding(.vertical, 2)
             if let skipped = d?.skippedTickets, !skipped.isEmpty {

@@ -1443,7 +1443,9 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                                  agentName: d.agentName, pr: d.pr, checksUrl: d.checksUrl, ciSince: d.ciSince, spec: true, current: d.current.map { .init(number: $0.number, title: $0.title) },
                                  tickets: d.tickets.map { .init(number: $0.number, title: $0.title, state: $0.state, skipped: "", agentName: $0.agentName, waitingOn: $0.waitingOn,
                                                                 waitingForCi: $0.waitingForCi, ciSince: $0.ciSince) },
-                                 waitingForLead: d.waitingForLead, waitingOnYou: d.waitingOnYou, waitsOn: d.waitsOn)
+                                 waitingForLead: d.waitingForLead, waitingOnYou: d.waitingOnYou, waitsOn: d.waitsOn,
+                                 // `-fixture-design-wait`: #44 iOS screen waits for Iris's design (#1126).
+                                 designWait: ProcessInfo.processInfo.arguments.contains("-fixture-design-wait") ? .init(tickets: ["#44"], designer: .init(agentId: "designer", agentName: "Iris")) : nil)
         }
     }
     /// Start delivery on an open spec without a started Delivery (none, or a planned one): it starts on the Backend Agent
