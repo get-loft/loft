@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cardOf, deliveryWork, hrefOf, LINE_TONE, linePath, liveTeam, liveHref, loadTeam, pendingAsks, pickTeam, saveTeam, sinceOf, stateOf, teamsOf, type LiveAgent } from "../src/lib/liveView.ts";
+import { cardOf, deliveryWork, hrefOf, LINE_TONE, linePath, liveHref, liveTeam, pendingAsks, sinceOf, stateOf, type LiveAgent } from "../src/lib/liveView.ts";
 import type { LiveDelivery } from "../src/lib/liveWork.ts";
 
 const agent = (id: string, over: Partial<LiveAgent> = {}): LiveAgent => ({
@@ -58,32 +58,10 @@ test("a team with no Lead has its name as the hub", () => {
   assert.equal(v.cards.length, 1);
 });
 
-test("teams are the named groups A–Z; the pick is the last one, else the first with a Lead, else the first", () => {
-  const as = [agent("a", { group: "zeta", role: "lead" }), agent("b", { group: "alpha" }), agent("c", { group: "" }), agent("d", { group: "Beta", role: "lead" })];
-  assert.deepEqual(teamsOf(as), ["alpha", "Beta", "zeta"]);
-  assert.equal(pickTeam(as, null), "Beta");
-  assert.equal(pickTeam(as, "alpha"), "alpha");
-  assert.equal(pickTeam(as, "gone"), "Beta", "a team that's gone falls back");
-  assert.equal(pickTeam([agent("x", { group: "solo" })], null), "solo");
-  assert.equal(pickTeam([agent("x", { group: "" })], null), null);
-  // The pick made here, then the team the link came from, then the last pick.
-  assert.equal(pickTeam(as, null, "zeta", "alpha"), "zeta", "the team you came from");
-  assert.equal(pickTeam(as, "alpha", "zeta", "Beta"), "alpha", "a pick made on the page wins");
-  assert.equal(pickTeam(as, null, "gone", "alpha"), "alpha", "a link to a team that's gone falls back to the last pick");
-  assert.equal(pickTeam(as, null, null, null), "Beta", "no context: the default");
+test("the Live view link carries the team, and an agent with no group gets the plain link", () => {
   assert.equal(liveHref("my team"), "/live?team=my%20team");
   assert.equal(liveHref(""), "/live", "an agent with no group");
-});
-
-test("the pick is remembered in the browser, and blocked storage is no error", () => {
-  const m = new Map<string, string>();
-  const store = { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v) };
-  assert.equal(loadTeam(store), null);
-  saveTeam("loft", store);
-  assert.equal(loadTeam(store), "loft");
-  const blocked = { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); } };
-  assert.equal(loadTeam(blocked), null);
-  saveTeam("loft", blocked);
+  assert.equal(liveHref(), "/live");
 });
 
 const delivery = (over: Partial<LiveDelivery>): Pick<LiveDelivery, "steps" | "waiting"> => ({ steps: [], waiting: [], ...over });
