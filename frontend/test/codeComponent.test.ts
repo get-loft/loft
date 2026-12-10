@@ -115,3 +115,18 @@ test("code data the web can't draw shows its text version, the code, as chat tex
   assert.equal(blocks[0].closest(".prose-chat") !== null, true);
   assert.equal(blocks[0].querySelector("pre")!.textContent, "ls");
 });
+
+test("the issue page, its comments and the grill's questions draw fenced blocks as the same code-block (MD_CODE)", async () => {
+  const { MD_CODE } = await vite.ssrLoadModule("/src/pages/agents/Components.tsx");
+  const { default: Markdown } = await vite.ssrLoadModule("react-markdown");
+  const { default: remarkGfm } = await vite.ssrLoadModule("remark-gfm");
+  const div = document.body.appendChild(document.createElement("div"));
+  const md = "2. Which command? Run `npm i` first, then:\n\n```bash\nnpm run build && scp -r dist/ host:/srv\n```\n";
+  act(() => createRoot(div).render(h(MemoryRouter, null, h("div", { className: "prose-chat" }, h(Markdown, { remarkPlugins: [remarkGfm], components: MD_CODE }, md)))));
+  const blocks = div.querySelectorAll(".code-block");
+  assert.equal(blocks.length, 1, "one for the fenced block, none for the inline `npm i`");
+  assert.equal(blocks[0].firstElementChild!.textContent, "bashCopy");
+  copied.length = 0;
+  await act(async () => copy(div).click());
+  assert.deepEqual(copied, ["npm run build && scp -r dist/ host:/srv"], "the code alone, without its language");
+});

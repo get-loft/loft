@@ -1,7 +1,7 @@
 // Run with `pnpm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { groupChoiceText, startDeliveryLabel, startDeliveryTitle, startGroups, startStep } from "../src/lib/startDelivery.ts";
+import { groupChoiceText, startAll, startDeliveryLabel, startDeliveryTitle, startGroups, startStep } from "../src/lib/startDelivery.ts";
 
 test("idle, the button offers to start; pending, it says it's starting", () => {
   assert.equal(startDeliveryLabel(false), "Start delivery");
@@ -29,4 +29,19 @@ test("Start asks which group delivers it only when agents of more than one group
   assert.equal(groupChoiceText("loft", ["a", "b", "c"], "ticket"), "Agents of 3 groups work in loft. Which one delivers this ticket? Its Lead and Devs build it and its reviewers check it.");
   // Start … first in the waits-on warning names the other spec: "this spec" would be the one on screen.
   assert.equal(groupChoiceText("passora", ["core", "mobile"], "spec", "get-loft/passora#156"), "Agents of 2 groups work in passora. Which one delivers get-loft/passora#156? Its Lead and Devs build its tickets and its reviewers check them.");
+});
+
+test("Start all counts and starts only the specs still planned, by the live summary once it's read", () => {
+  const items = [{ delivery: { repo: "o/r", spec: 1 } }, { delivery: { repo: "o/r", spec: 2 } }, { delivery: { repo: "o/x", spec: 1 } }, { delivery: null }];
+  // Before the summary is read, by the card: none started.
+  assert.deepEqual(startAll(items, undefined).label, "Start all 3");
+  // A spec done (with tickets published since) or running isn't counted, wherever it started.
+  const live = [{ repo: "o/r", spec: 1, state: "ready" }, { repo: "o/r", spec: 2, state: "planned" }, { repo: "o/x", spec: 1, state: "running" }];
+  const r = startAll(items, live);
+  assert.deepEqual([r.todo.map((i) => i.delivery!.spec), r.label], [[2], "Start remaining 1"]);
+  // None left: the button goes.
+  assert.deepEqual(startAll(items, live.map((l) => ({ ...l, state: "running" }))), { todo: [], label: null });
+  // No summary of a spec: the card's word, or what started from this card.
+  assert.equal(startAll([{ delivery: { repo: "o/r", spec: 9, started: { ticket: 1 } } }, { delivery: { repo: "o/r", spec: 8 } }], []).label, "Start remaining 1");
+  assert.equal(startAll([{ delivery: { repo: "o/r", spec: 8 } }], [], ["o/r#8"]).label, null);
 });

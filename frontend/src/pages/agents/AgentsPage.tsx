@@ -23,6 +23,7 @@ import { saveRecent } from "../../lib/shortcuts";
 import { interviewOpen } from "../../lib/interview";
 import { Tip } from "../../components/HoverTip";
 import { groupUnread, shouldMarkRead, showsUnreadDot } from "../../lib/unread";
+import { ThumbScroll } from "../../components/ScrollThumb";
 
 const COLLAPSED_KEY = "loft:collapsed-projects";
 const INSPECTOR_KEY = "loft:inspector-hidden";
@@ -201,7 +202,7 @@ export default function AgentsPage() {
             <AgentCounts total={agents?.length ?? 0} working={working} team={selected ? teamOf(selected) : undefined} />
           </div>
         </div>
-        <div className="min-h-0 flex-1 space-y-1 overflow-y-auto px-2 pb-4">
+        <ThumbScroll frame="min-h-0 flex-1" className="space-y-1 px-2 pb-4">
           {groups.map((g) => {
             const open = !teams.length || folded.isOpen(g.team);
             const groupWorking = g.agents.filter((a) => a.running).length;
@@ -303,7 +304,7 @@ export default function AgentsPage() {
               </div>
             );
           })}
-        </div>
+        </ThumbScroll>
       </aside>
 
       {/* main */}

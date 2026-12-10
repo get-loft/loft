@@ -1,6 +1,7 @@
 // The Components an agent placed in its reply with `show` (the message's meta.components), drawn under its text.
 import { useContext, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Link } from "react-router";
+import type { Components } from "react-markdown";
 import { ArrowUpRight, ChevronDown, Circle, CircleCheck, CircleDot, Copy, GitPullRequest, Image, ListChecks, Quote, Table } from "lucide-react";
 import { ImageViewer } from "../../components/ImageViewer";
 import { Meter } from "../../components/Meter";
@@ -404,6 +405,19 @@ export function CodeBlock({ code, language, file }: { code: string; language?: s
     </div>
   );
 }
+
+/** The `pre` of every Markdown renderer of an agent's text (the chat, Saved, the issue page and its comments, the grill's
+ * questions): a fenced block is a `code-block`, its language from the fence (`language-ts`). */
+export const MD_CODE: Components = {
+  pre: ({ node, children }) => {
+    const code = node?.children[0];
+    if (code?.type !== "element" || code.tagName !== "code") return <pre>{children}</pre>;
+    const lang = ([] as unknown[]).concat(code.properties.className ?? []).map(String).find((c) => c.startsWith("language-"));
+    // Without the fence's last newline, so pasting it in a terminal doesn't run it at once.
+    const text = code.children.map((c) => (c.type === "text" ? c.value : "")).join("").replace(/\r?\n$/, "");
+    return <CodeBlock code={text} language={lang?.slice("language-".length)} />;
+  },
+};
 
 /** The `image` Component: the image in its own shape (no frame), at most 320px high and never wider than the column,
  * its caption under it. A click (or Enter) opens it in the ImageViewer. A skeleton holds its place while it loads;

@@ -255,6 +255,62 @@ body::after {
   scrollbar-color: var(--color-ink-600) transparent;
 }
 
+/* The main scroll areas' own `scroll-thumb` (#671, components/ScrollThumb.tsx): on the desktop the native bar hides and
+   the thumb draws over the area, 6px, no track, 3px from the edge. It never widens; its hit area is wider than it looks.
+   Its rubber band (#675) replaces the native bounce: the script shortens the thumb and, while it's out, sets `data-band`,
+   `--band` and `--band-floor` on the scroller, which moves its content by that much and keeps its scroll height. The
+   scroller is positioned (ThumbScroll's is absolute, the Dialog's relative) so the floor sits in it. */
+@media (min-width: 48rem) {
+  .own-scroll {
+    scrollbar-width: none;
+    overscroll-behavior-y: none;
+  }
+  .own-scroll::-webkit-scrollbar {
+    display: none;
+  }
+  .own-scroll[data-band] > * {
+    translate: 0 var(--band, 0px);
+  }
+  /* Holds the scroll height while the content is out, so moving it never shortens the scroll range. */
+  .own-scroll[data-band]::after {
+    content: "";
+    position: absolute;
+    top: calc(var(--band-floor, 0px) - 1px);
+    left: 0;
+    width: 1px;
+    height: 1px;
+    pointer-events: none;
+  }
+}
+.scroll-thumb {
+  position: absolute;
+  right: 3px;
+  width: 6px;
+  border-radius: 9999px;
+  background: var(--color-ink-600);
+  opacity: 0;
+  pointer-events: none;
+  touch-action: none;
+  transition: opacity 200ms;
+}
+.scroll-thumb::before {
+  content: "";
+  position: absolute;
+  inset: 0 -3px;
+}
+.scroll-thumb[data-shown]:not([data-fits]) {
+  opacity: 1;
+  pointer-events: auto;
+}
+@media (prefers-reduced-motion: reduce) {
+  .scroll-thumb {
+    transition: none !important;
+  }
+  .own-scroll[data-band] > * {
+    translate: none;
+  }
+}
+
 @layer components {
   .eyebrow {
     @apply font-mono text-[10.5px] uppercase tracking-[0.14em] text-fg-3;
