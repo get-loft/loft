@@ -387,7 +387,16 @@ export type EndCard = CardSpec & {
 /** `numbers`: the same tickets by number, so a spec's ticket's own page knows it waits (an older server doesn't send it).
  *  `holds`: the wait is all that holds the started Delivery, so its state line says who waits (Needs you): the cards show
  *  only the wait's buttons. An older server doesn't send it. */
-export type DesignWait = { tickets: string[]; numbers?: number[]; holds?: boolean; designer: { agent_id: string; agent_name: string } | null };
+/** `no_designer`: the team has none to run the UI grill, so the cards offer asking `setup` (the setup agent, with its
+ *  message) for one in its place. */
+export type DesignWait = {
+  tickets: string[];
+  numbers?: number[];
+  holds?: boolean;
+  designer: { agent_id: string; agent_name: string } | null;
+  no_designer?: boolean;
+  setup?: { agent_id: string; agent_name: string; message: string } | null;
+};
 
 /** `design`: started with only UI tickets waiting for the design (`ticket` is then 0). */
 export type DeliveryStarted = { ticket: number; title?: string; agent_id: string; agent_name: string; at: string; design?: string[] };

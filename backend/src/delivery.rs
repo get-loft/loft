@@ -810,11 +810,12 @@ fn only_design<'a>(state: &AppState, d: &'a Delivery) -> Vec<&'a DeliveryTicket>
     d.tickets.iter().filter(|t| waits_for_design(state, d, t) && t.waiting_on.is_empty() && open_blockers(d, t).is_empty()).collect()
 }
 
-/// The tickets of `d` waiting for the design when that wait is all that holds it: it runs, its design can come, no
-/// ticket is in play (built, reviewed or waiting for CI) and none is ready to hand out. Its state line then says so.
+/// The tickets of `d` waiting for the design when that wait is all that holds it: it runs, no ticket is in play (built,
+/// reviewed or waiting for CI) and none is ready to hand out. Its state line then says so, and that the team has no
+/// Designer when its design can't come until it has one or the user skips it (#687).
 fn design_holds<'a>(state: &AppState, d: &'a Delivery) -> Vec<&'a DeliveryTicket> {
     let in_play = d.tickets.iter().any(|t| matches!(t.state.as_str(), "started" | "review" | "changes" | "closing" | "needs_human"));
-    if d.state != "running" || in_play || !ready_tickets(state, d).is_empty() || !can_design(state, d) {
+    if d.state != "running" || in_play || !ready_tickets(state, d).is_empty() {
         return vec![];
     }
     only_design(state, d)
@@ -1973,6 +1974,7 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
     }
     let n = next_ticket(state, &d).map(|t| t.number);
     // Only the design holds it: the Delivery runs, and its tickets that Need design start once the UI grill ends (`design_settled`).
+    // A team with no Designer starts too (#687): its tickets wait, and the cards offer Skip design and asking for one.
     let design = if n.is_none() { waiting_for_design(state, &d) } else { vec![] };
     if n.is_none() {
         if design.is_empty() {
@@ -1980,14 +1982,6 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
             let by = if waits.is_empty() { String::new() } else { format!(" It waits on {}: start the Delivery that owns {} first.", list_of(&waits), if waits.len() == 1 { "it" } else { "them" }) };
             let design = if d.tickets.iter().any(|t| waits_for_design(state, &d, t)) { " Its tickets that Need design wait for the design (the LoftFlow's Design step): run its UI grill first." } else { "" };
             return Err(format!("Spec #{spec} has no ticket ready to start: every open ticket is blocked, or none was published.{by}{design}"));
-        }
-        if !can_design(state, &d) {
-            let (waits, its) = if design.len() == 1 { ("waits", "its") } else { ("wait", "their") };
-            return Err(format!(
-                "The Delivery didn't start: {} {waits} for the design (the LoftFlow's Design step), and {} has no Designer to run {its} UI grill. Add a Designer to the team, or turn the Design step off in the LoftFlow.",
-                list_of(&design),
-                d.project.trim()
-            ));
         }
     }
     if let Some(c) = claim {
@@ -6177,7 +6171,8 @@ fn state_line(state: &AppState, d: &Delivery) -> Value {
         // Only the design holds it: nothing runs until the user approves it in a UI grill or skips it.
         _ if !design_holds(state, d).is_empty() => {
             let design: Vec<String> = design_holds(state, d).into_iter().map(|t| tag(d, t)).collect();
-            stalled = format!("Needs you: {} {} for your design approval", list_of(&design), if design.len() == 1 { "waits" } else { "wait" });
+            let none = if can_design(state, d) { "" } else { ", and the team has no Designer" };
+            stalled = format!("Needs you: {} {} for your design approval{none}", list_of(&design), if design.len() == 1 { "waits" } else { "wait" });
             ("needs_you", stalled.as_str())
         }
         _ => {
@@ -6242,14 +6237,22 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
     }
     // Tickets that only wait for the design (the LoftFlow's Design step): the cards say so and, until its UI grill
     // starts, offer it on the project's Designer (`/grill-ui #N` in its chat: the cards offer it only on GitHub).
-    // With no Designer to run the grill, nothing is said: Start delivery says why it can't start.
+    // With no Designer to run the grill (#687), `no_designer` says so and `setup` is who to ask for one, with the message
+    // asking it (`designer_setup_message`): the cards offer it in place of UI grill, beside Skip design.
     // `numbers`: the same tickets by number, so a spec's ticket's own page knows it waits and skips only it.
     // `holds`: the wait is all that holds the Delivery, so its state line says it: the cards show only its buttons.
     let design = only_design(state, d);
-    if !design.is_empty() && can_design(state, d) {
+    if !design.is_empty() {
         let designer = if ui_grill(state, d).is_some() { None } else { agents_in_role(state, d, "designer").into_iter().find(|a| a.project.trim() == d.project.trim()) };
         let (tags, numbers): (Vec<String>, Vec<i64>) = design.iter().map(|t| (tag(d, t), t.number)).unzip();
-        v["design_wait"] = json!({ "tickets": tags, "numbers": numbers, "holds": !design_holds(state, d).is_empty(), "designer": designer.map(|a| json!({ "agent_id": a.id, "agent_name": a.name })) });
+        let mut w = json!({ "tickets": tags, "numbers": numbers, "holds": !design_holds(state, d).is_empty(), "designer": designer.map(|a| json!({ "agent_id": a.id, "agent_name": a.name })) });
+        if !can_design(state, d) {
+            let setup = crate::setup::LOFT_ID;
+            let name = state.db.get_agent(setup).ok().flatten().map_or_else(|| setup.to_string(), |a| a.name);
+            w["no_designer"] = json!(true);
+            w["setup"] = json!({ "agent_id": setup, "agent_name": name, "message": designer_setup_message(state, d, &list_of(&tags)) });
+        }
+        v["design_wait"] = w;
     }
     // The workflow check warns until the Delivery is done.
     if let Some(w) = d.workflows.as_ref().filter(|_| !matches!(d.state.as_str(), "ready" | "settled" | "merged")) {

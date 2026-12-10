@@ -15764,10 +15764,9 @@ pub(crate) mod tests {
         assert!(items(&st).is_empty(), "{:?}", ids(&st));
     }
 
-    /// #1124: with no Designer the design can't come, so Start delivery says so; and a running Delivery whose UI tickets
-    /// waited for the design goes on when the user turns the Design step off.
+    /// #1124: a running Delivery whose UI tickets wait for the design goes on when the user turns the Design step off.
     #[tokio::test]
-    async fn ui_tickets_waiting_for_the_design_need_a_designer_and_start_when_the_design_step_goes_off() {
+    async fn ui_tickets_waiting_for_the_design_start_when_the_design_step_goes_off() {
         let (fake, st) = (fake_github(), state());
         let (name, slug) = ("design-off", "octo/design-off");
         let mut screen = ticket("Screen", &[]);
@@ -15775,17 +15774,11 @@ pub(crate) mod tests {
         let (planner, card, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
         let lead = busy(&st, "Lofty", name, "lead");
         busy(&st, "Builder", name, "dev");
+        team_designer(&st, name);
         design_step(&st, name, true).await;
         let d = || st.db.get_delivery(slug, 40).unwrap().unwrap();
 
-        // No Designer: nothing to wait for, so no line on the card and a refusal that says what to do.
-        assert!(crate::delivery::delivery_json(&st, &d()).get("design_wait").is_none());
-        let e = press(&st, &planner, &card).await.unwrap_err();
-        assert_eq!(e.1, "The Delivery didn't start: #41 waits for the design (the LoftFlow's Design step), and design-off has no Designer to run its UI grill. Add a Designer to the team, or turn the Design step off in the LoftFlow.");
-        assert_eq!(d().state, "planned");
-
-        // With one it starts, and waits.
-        team_designer(&st, name);
+        // It starts, and waits.
         press(&st, &planner, &card).await.unwrap();
         assert_eq!(d().state, "running");
         assert!(woken(&st, &lead).is_empty());
@@ -15795,6 +15788,53 @@ pub(crate) mod tests {
         let w = woken(&st, &lead);
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(w[0].contains("Ready to hand out now: #41."), "{}", w[0]);
+    }
+
+    /// #687: with the Design step on and no Designer in the team, Start delivery isn't refused. The ticket that Needs
+    /// design waits, and the summary says the team has no Designer, with who to ask for one and the message asking it;
+    /// the other tickets go on. Skip design frees the waiting ticket, and it's built.
+    #[tokio::test]
+    async fn with_no_designer_start_isnt_refused_the_ticket_waits_and_skip_design_builds_it() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("no-designer", "octo/no-designer");
+        let mut screen = ticket("Screen", &[]);
+        screen["needs_design"] = json!(true);
+        let (planner, card, _) = planned_with(&st, &fake, name, vec![screen, ticket("Store", &[])], |_, _| {}).await;
+        let dev = busy(&st, "Builder", name, "dev");
+        design_step(&st, name, true).await;
+        let d = || st.db.get_delivery(slug, 40).unwrap().unwrap();
+        let wait = || crate::delivery::delivery_json(&st, &d())["design_wait"].clone();
+
+        // Before Start: the wait, with no Designer, and asking the setup agent for one in place of UI grill.
+        let w = wait();
+        assert_eq!((&w["tickets"], &w["numbers"], &w["designer"], &w["no_designer"]), (&json!(["#41"]), &json!([41]), &Value::Null, &json!(true)));
+        assert_eq!((&w["setup"]["agent_id"], &w["setup"]["agent_name"]), (&json!(crate::setup::LOFT_ID), &json!(crate::setup::LOFT_ID)));
+        let ask = w["setup"]["message"].as_str().unwrap();
+        assert!(ask.starts_with(&format!("Set up a Designer for the {name} group: it has none to run the UI grill spec #40 waits for (#41).")), "{ask}");
+
+        // Start isn't refused: #42 is built, #41 waits.
+        press(&st, &planner, &card).await.unwrap();
+        assert_eq!(d().state, "running");
+        let state_of = |n: i64| d().tickets.iter().find(|t| t.number == n).unwrap().state.clone();
+        assert_eq!((state_of(41), state_of(42)), ("open".to_string(), "started".to_string()));
+        let w = woken(&st, &dev);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("#42"), "{}", w[0]);
+        assert_eq!((wait()["no_designer"].clone(), wait()["holds"].clone()), (json!(true), json!(false)), "#42 is in play: the Delivery runs");
+        assert_eq!(crate::delivery::delivery_json(&st, &d())["state_line"]["tone"], "running");
+
+        // Once #42 is done, only the design holds it: the state line says so, and that the team has no Designer.
+        crate::delivery::update(&st, slug, 40, |d| d.tickets.iter_mut().filter(|t| t.number == 42).for_each(|t| t.state = "done".into())).unwrap();
+        assert_eq!(wait()["holds"], json!(true));
+        assert_eq!(crate::delivery::delivery_json(&st, &d())["state_line"], json!({ "tone": "needs_you", "text": "Needs you: #41 waits for your design approval, and the team has no Designer" }));
+
+        // Skip design frees #41, and the Dev builds it.
+        skip(&st, slug, 41).await.unwrap();
+        assert_eq!(state_of(41), "started");
+        let w = woken(&st, &dev);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[1].contains("#41"), "{}", w[1]);
+        assert!(crate::delivery::delivery_json(&st, &d()).get("design_wait").is_none());
     }
 
     #[tokio::test]

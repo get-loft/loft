@@ -35,6 +35,23 @@ final class DesignWaitTests: XCTestCase {
         XCTAssertNil(planned.designHolds, "before Start delivery the wait is a line above it")
     }
 
+    /// #687: with no Designer in the team the Delivery starts, and the wait the server sends says so, with who to ask for
+    /// one in place of UI grill; held only by it, the card says Needs you with that reason.
+    func testWithNoDesignerTheWaitAsksTheSetupAgentForOne() throws {
+        let d = try delivery(#"""
+        {"state":"running","started":true,"agent_id":null,"agent_name":null,"pr":976,"state_line":{"tone":"needs_you","text":"Needs you: #971 waits for your design approval, and the team has no Designer"},
+         "design_wait":{"tickets":["#971"],"numbers":[971],"holds":true,"designer":null,"no_designer":true,
+                        "setup":{"agent_id":"loft","agent_name":"lofty","message":"Set up a Designer for the meuez project"}}}
+        """#)
+        let w = try XCTUnwrap(d.designHolds)
+        XCTAssertEqual(w.reason(started: true), "#971 waits for your design approval, and the team has no Designer")
+        let lofty = IssueDelivery.DesignWait.Setup(agentId: "loft", agentName: "lofty", message: "Set up a Designer for the meuez project")
+        XCTAssertEqual(w.offer(spec: 970, grillSent: nil, setupSent: false), .askSetup(lofty))
+        XCTAssertEqual(w.offer(spec: 970, grillSent: nil, setupSent: true), .setupSent(lofty))
+        let planned = try delivery(##"{"state":"planned","started":false,"agent_id":null,"agent_name":null,"pr":null,"spec":true,"design_wait":{"tickets":["#971"],"designer":null,"no_designer":true,"setup":{"agent_id":"loft","agent_name":"lofty","message":"m"}}}"##)
+        XCTAssertEqual(planned.designWaitLine, "1 ticket waits for your design approval, and the team has no Designer.")
+    }
+
     func testBeforeStartItCountsThemAndAfterItNamesThem() {
         let two = IssueDelivery.DesignWait(tickets: ["#41", "#42"])
         XCTAssertEqual(two.text(started: false), "2 tickets wait for your design approval.")

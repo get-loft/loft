@@ -30,14 +30,15 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
 
 let vite: ViteDevServer;
 let DeliveryCard: (p: object) => ReactNode;
-let designWaitText: (tickets: string[], started: boolean) => string;
+let announceIssueDelivery: (t: object) => void;
+let designWaitText: (tickets: string[], started: boolean, standalone?: boolean, noDesigner?: boolean) => string;
 let designWaiting: (tickets: string[], started: boolean) => string;
 let MemoryRouter: (p: object) => ReactNode;
 let createRoot: typeof import("react-dom/client").createRoot;
 before(async () => {
   ({ createRoot } = await import("react-dom/client"));
   vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
-  ({ DeliveryCard } = await vite.ssrLoadModule("/src/pages/TaskActions.tsx"));
+  ({ DeliveryCard, announceIssueDelivery } = await vite.ssrLoadModule("/src/pages/TaskActions.tsx"));
   ({ MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts"));
   ({ designWaitText, designWaiting } = await vite.ssrLoadModule("/src/components/DesignWait.tsx"));
 });
@@ -94,6 +95,22 @@ test("a UI ticket waiting for the design says so under Start delivery and offers
   assert.equal(link.getAttribute("href"), "/agents/d1");
   assert.deepEqual([...line.querySelectorAll("button")].map((b) => b.textContent), ["Skip design"], "the UI grill button goes once the grill started; Skip design stays");
   assert.equal(link.className, "text-[12.5px] text-accent hover:underline", "the hold link's look, so a refresh doesn't swap it");
+  unmount();
+});
+
+test("the UI grill started link stays once the card reads the Delivery again with no Designer in it", async () => {
+  delivery = { state: "planned", started: false, standalone: true, ui_grill: null, design_wait: wait };
+  const { div, unmount } = await render();
+  const grill = [...div.querySelectorAll("[data-design-wait] button")].find((b) => b.textContent?.includes("UI grill"))!;
+  await act(async () => grill.click());
+  await settle();
+  // The grill started: the server names no Designer any more, and the card reads it again.
+  delivery = { state: "planned", started: false, standalone: true, ui_grill: { agent_id: "d1", agent_name: "Iris" }, design_wait: { tickets: ["#41"], designer: null } };
+  act(() => announceIssueDelivery(task));
+  await settle();
+  await settle();
+  const link = [...div.querySelectorAll("[data-design-wait] a")].find((a) => a.textContent === "UI grill started · open Iris's chat");
+  assert.equal(link?.getAttribute("href"), "/agents/d1");
   unmount();
 });
 
@@ -196,4 +213,46 @@ test("held only by the design, a refused Skip design says why on the card", asyn
   await settle();
   assert.match(div.querySelector("section")!.textContent ?? "", /#41 is already being built, so its design can't be skipped any more\./);
   unmount();
+});
+
+// #687: with no Designer in the team, Start delivery isn't refused: the line says the team has none, and asking the setup
+// agent for one takes the UI grill's place, beside Skip design.
+const setup = { agent_id: "loft", agent_name: "lofty", message: "Set up a Designer for the app project: it has none to run the UI grill ticket #41 waits for (#41)." };
+const noDesigner = { tickets: ["#41"], numbers: [41], designer: null, no_designer: true, setup };
+
+test("with no Designer, the line says so and asks the setup agent for one beside Skip design, and Start delivery starts", async () => {
+  delivery = { state: "planned", started: false, standalone: true, ui_grill: null, design_wait: noDesigner };
+  posted.length = 0;
+  const { div, unmount } = await render();
+  assert.equal(startButton(div).disabled, false, "Start delivery isn't refused");
+  const line = div.querySelector("[data-design-wait]")!;
+  assert.match(line.textContent ?? "", /^This ticket waits for your design approval, and the team has no Designer\.Ask lofty for a DesignerSkip design$/);
+  const ask = line.querySelector<HTMLButtonElement>("[data-ask-designer]")!;
+  assert.equal(ask.className.split(" ")[0], "btn", "button-secondary");
+  assert.ok(ask.querySelector(".lucide-palette"));
+  assert.equal(ask.title, setup.message);
+  await act(async () => ask.click());
+  await settle();
+  assert.deepEqual(posted.map((p) => [p.url, p.body.text]), [["/api/agents/loft/messages", setup.message]]);
+  const link = [...line.querySelectorAll("a")].find((a) => a.textContent === "Sent to lofty · open its chat")!;
+  assert.equal(link.getAttribute("href"), "/agents/loft");
+  assert.deepEqual([...line.querySelectorAll("button")].map((b) => b.textContent), ["Skip design"]);
+  unmount();
+});
+
+test("with no Designer, once started and held only by the design, the card says Needs you with the ask and Skip design", async () => {
+  delivery = { ...holding, state_line: { tone: "needs_you", text: "Needs you: #41 waits for your design approval, and the team has no Designer" }, design_wait: { ...noDesigner, holds: true } };
+  const { div, unmount } = await render();
+  const card = div.querySelector("section[data-delivery-state]")!;
+  assert.equal(card.getAttribute("data-delivery-state"), "needs_you");
+  assert.equal(card.querySelector("h3")!.nextElementSibling!.textContent, "#41 waits for your design approval, and the team has no Designer");
+  const buttons = [...card.querySelectorAll("button")];
+  assert.deepEqual(buttons.map((b) => b.textContent), ["Ask lofty for a Designer", "Skip design"]);
+  assert.deepEqual(buttons.map((b) => b.className.split(" ")[0]), ["btn", "btn-ghost"]);
+  unmount();
+});
+
+test("the line says the team has no Designer when it has none", () => {
+  assert.equal(designWaitText(["#971"], true, false, true), "#971 waits for your design approval, and the team has no Designer.");
+  assert.equal(designWaitText(["#971"], false, false, true), "1 ticket waits for your design approval, and the team has no Designer.");
 });
