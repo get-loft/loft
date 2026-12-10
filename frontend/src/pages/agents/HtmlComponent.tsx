@@ -43,8 +43,9 @@ const MAX_HEIGHT = 20_000;
 /** Without a height after this long, the frame shows at 240px. */
 const WAIT_MS = 2000;
 
-/** The sealed frame at the height its content reports (48px to MAX_HEIGHT), shown up to `cap`; a skeleton until it reports. */
-function SealedFrame({ html, title, cap, onTaller }: { html: string; title: string; cap?: number; onTaller?: (taller: boolean) => void }) {
+/** The sealed frame at the height its content reports (48px to MAX_HEIGHT), shown up to `cap`; a skeleton until it
+ * reports. `onHeight` gets that height. */
+export function SealedFrame({ html, title, cap, onTaller, onHeight }: { html: string; title: string; cap?: number; onTaller?: (taller: boolean) => void; onHeight?: (height: number) => void }) {
   const ref = useRef<HTMLIFrameElement>(null);
   const [height, setHeight] = useState<number | null>(null);
   useEffect(() => {
@@ -62,6 +63,9 @@ function SealedFrame({ html, title, cap, onTaller }: { html: string; title: stri
   }, []);
   const taller = cap !== undefined && height !== null && height > cap;
   useEffect(() => onTaller?.(taller), [taller, onTaller]);
+  useEffect(() => {
+    if (height !== null) onHeight?.(height);
+  }, [height, onHeight]);
   return (
     <div className="relative overflow-hidden" style={height === null ? undefined : { height: taller ? cap : height }}>
       {height === null && (

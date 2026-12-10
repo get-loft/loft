@@ -478,7 +478,8 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         }
         let carried = qs.filter { $0.state == .open }.enumerated().map { i, q in
             GrillQuestion(id: "r\(n + 1)c\(i)", text: q.text, speak: q.speak, kind: q.kind, options: q.options,
-                          optionPreviews: q.optionPreviews, preview: q.preview, recommendation: q.recommendation, fromRound: q.fromRound ?? n)
+                          optionPreviews: q.optionPreviews, preview: q.preview, htmlPreview: q.htmlPreview,
+                          optionHtmlPreviews: q.optionHtmlPreviews, recommendation: q.recommendation, fromRound: q.fromRound ?? n)
         }
         let next = carried + [GrillQuestion(id: "r\(n + 1)q", text: "What's the one thing a visitor must understand within five seconds?",
                                            recommendation: "That Loft runs your agents on your own Mac")]

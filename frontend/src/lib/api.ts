@@ -313,6 +313,12 @@ export type GrillQuestion = {
   option_previews?: (string | null)[];
   /** An image shown with the question (an upload's name): a mockup or a diagram. Missing when there's none. */
   preview?: string | null;
+  /** An HTML mockup shown with the question (an upload's name, `.html`), drawn in a sealed frame. Missing when there's none. */
+  html_preview?: string | null;
+  /** An HTML mockup per option, like `option_previews`. Missing when no option has one. */
+  option_html_previews?: (string | null)[];
+  /** The width the HTML previews are designed at: 1440 (desktop) or 390 (phone). Only with an HTML preview. */
+  preview_width?: number | null;
   /** The agent's proposed answer; "yes" accepts it. */
   recommendation: string;
   /** discuss: the answer is a comment, not a decision; decided: left to the agent, its recommendation stands; carried: sent unanswered. */

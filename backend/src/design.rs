@@ -35,7 +35,7 @@ pub fn mcp_tools() -> Vec<Value> {
                 "ticket": { "type": ["integer", "string"], "description": "The ticket: its GitHub issue number, or its Loft issue id in a plan kept in Loft." },
                 "section": { "type": "string", "description": "The ticket's UI section, like the spec's, for its own screens only." }
             }, "required": ["ticket", "section"] } },
-            "mockups": { "type": "array", "items": { "type": "string" }, "description": "The local paths of the final mockups (PNG, JPEG, GIF or WebP, at most 3.75 MB each), named as the sections name them (`home-empty.png`). They replace the ones attached before; leave it out to keep those. On one ticket of a spec (`/grill-ui #N`) they join the spec's mockups, so a name those already use is refused." },
+            "mockups": { "type": "array", "items": { "type": "string" }, "description": "The local paths of the final mockups, named as the sections name them (`home-empty.html`). HTML mockups are welcome and preferred: the `.html` files you wrote for the rounds, at most 200000 characters each, which the Dev and the reviewers open in a browser to read the exact markup and tokens. Images work too (PNG, JPEG, GIF or WebP, at most 3.75 MB each). They replace the ones attached before; leave it out to keep those. On one ticket of a spec (`/grill-ui #N`) they join the spec's mockups, so a name those already use is refused." },
             "design_md": { "type": "string", "description": "The project's DESIGN.md, when the grill created or changed it: its full text, or the local path of the file. It must follow Google's DESIGN.md format (https://github.com/google-labs-code/design.md/blob/main/docs/spec.md). Loft refuses it, saying what and on which line, and writes nothing (no section, mockup or commit) when: the YAML front matter doesn't open on the first line with `---` or never closes with `---`; a top-level key (`colors`, `typography`...) is defined twice, front matter and ```yaml blocks counted together; a `##` section is there twice; the format's sections (Overview, Colors, Typography, Layout, Elevation & Depth, Shapes, Motion & Micro-interaction, Voice & Content Strategy, Components, Do's and Don'ts) are out of that order; a `{group.name}` reference names a token that doesn't exist, or a group of tokens outside `components`; or the file is over 100000 bytes. Sections and tokens the format doesn't know are fine. Calling again with the same text makes no new commit. A plan kept in Loft has no repo, so it takes none, and neither does a project that turned its `design_md` Project setting off. Leave it out when the grill didn't touch the file." }
         }, "required": ["tickets"] }
     })]
@@ -171,7 +171,8 @@ pub fn brief_line(d: &Delivery, n: i64, what: &str) -> Option<String> {
     let mockups = if design.mockups.is_empty() {
         String::new()
     } else {
-        format!(" and the {whose} mockups it names, in `{}`: {}", design.dir, design.mockups.iter().map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", "))
+        let html = if design.mockups.iter().any(|m| m.ends_with(".html")) { " (open the `.html` ones in a browser)" } else { "" };
+        format!(" and the {whose} mockups it names, in `{}`: {}{html}", design.dir, design.mockups.iter().map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", "))
     };
     Some(format!("This is a UI ticket whose screens the UI grill decided: {what} the ticket's `## UI` section{mockups}."))
 }
@@ -525,7 +526,9 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
             let mut files: Vec<(String, Vec<u8>)> = vec![];
             for p in paths {
                 let p = p.as_str().unwrap_or("");
-                let (bytes, ext) = crate::uploads::read_image(state, &me.id, p).map_err(|e| format!("Mockup {e}. Nothing was written."))?;
+                let html = crate::uploads::is_html_path(p);
+                let read = if html { crate::uploads::read_html(state, &me.id, p).map(|t| (t.into_bytes(), "html")) } else { crate::uploads::read_image(state, &me.id, p) };
+                let (bytes, ext) = read.map_err(|e| format!("Mockup {e}. Nothing was written."))?;
                 let name = mockup_name(p, ext);
                 if files.iter().any(|(n, _)| *n == name) {
                     return Err(format!("Two mockups are named `{name}`: give each its own name. Nothing was written."));
