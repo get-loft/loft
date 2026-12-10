@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, ChevronRight, ImageOff, X } from "lucide-react";
 import { useDialogKeys } from "./Dialog";
 import { stepPreview } from "../lib/previews";
 
-export type ViewerImage = { src: string; caption: string };
+/** `page`, when set, is shown in place of the image at `src`: an HTML preview drawn by its caller. */
+export type ViewerImage = { src: string; caption: string; page?: ReactNode };
 
 /**
  * Images full screen, one at a time: Esc, the close button or a tap beside the image closes it, and with several the
@@ -44,7 +45,11 @@ export function ImageViewer({ images, start = 0, onClose }: { images: ViewerImag
         </button>
       </div>
       <div className="relative flex min-h-0 flex-1 items-center justify-center px-4 pb-4" onClick={(e) => e.target === e.currentTarget && onClose()}>
-        {broken === img.src ? (
+        {img.page ? (
+          <div key={img.src} className="max-h-full max-w-full animate-rise overflow-auto rounded-lg bg-ink-900">
+            {img.page}
+          </div>
+        ) : broken === img.src ? (
           <div className="flex flex-col items-center gap-2 text-[13px] text-fg-3">
             <ImageOff className="size-6" /> This image is no longer available
           </div>

@@ -51,6 +51,7 @@ struct GrillRoundCard: View {
                             }
                             .padding(.leading, 14)
                         }
+                        if q.hasWebPreview { WebPreviewLine().padding(.leading, 14) }
                     }
                 }
             }
@@ -152,6 +153,7 @@ struct GrillQuestionCard: View {
             }
             CollapsibleText(text: "\(number). \(q.text)").font(.body.weight(.medium))
             if let p = q.preview { GrillPreviewThumb(agentId: agent.id, preview: GrillPreview(file: p, option: nil), size: compact ? .small : .question) }
+            if q.hasWebPreview { WebPreviewLine() }
             if !q.recommendation.isEmpty { recommendation }
             if let o = q.options, !o.isEmpty { chips(o) }
             answerField
@@ -384,6 +386,16 @@ struct GrillPreviewThumb: View {
             .accessibilityIdentifier(preview.option.map { "grillOptionPreview-\($0)" } ?? "grillPreview")
             .fullScreenCover(isPresented: $full) { FullScreenPhoto(url: url, title: preview.option) }
         }
+    }
+}
+
+/// The line a question with an HTML mockup shows in place of it: only the web draws those.
+struct WebPreviewLine: View {
+    var body: some View {
+        Label("Preview on the web", systemImage: "safari")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .accessibilityIdentifier("grillWebPreview")
     }
 }
 

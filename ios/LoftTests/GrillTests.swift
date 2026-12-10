@@ -71,6 +71,21 @@ final class GrillDecodingTests: XCTestCase {
         XCTAssertEqual(q.previews, [])
     }
 
+    /// An HTML mockup comes apart from the images: the app never draws it as one, and says it's on the web.
+    func testHTMLPreviewsAreOnTheWeb() throws {
+        let m = try message(#"""
+        {"id": 8, "agent_id": "designer", "role": "assistant", "kind": "text", "created_at": "2026-12-10T10:00:00Z", "content": "**Round 1**",
+         "meta": {"grill": {"session_id": "g3", "role": "round", "round": 1, "questions": [
+            {"id": "q1", "text": "Which home?", "kind": "single_choice", "html_preview": "home.html", "preview_width": 390,
+             "options": ["A", "B"], "option_html_previews": ["a.html", null], "option_previews": [null, "b.png"], "recommendation": "A"},
+            {"id": "q2", "text": "Variants?", "kind": "single_choice", "options": ["A", "B"], "option_html_previews": [null, "b.html"], "recommendation": "A"},
+            {"id": "q3", "text": "Copy?", "kind": "free_text", "preview": "flow.png", "recommendation": "Yes"}]}}}
+        """#)
+        let qs = try XCTUnwrap(m.grill?.questions)
+        XCTAssertEqual(qs[0].previews, [GrillPreview(file: "b.png", option: "B")], "only the images are drawn")
+        XCTAssertEqual(qs.map(\.hasWebPreview), [true, true, false])
+    }
+
     func testUnknownValuesFromANewerServer() throws {
         // An unknown kind or state is dropped, not fatal; an unknown role means "not a grill message".
         let r = try message(#"{"id": 1, "agent_id": "a", "role": "assistant", "kind": "text", "content": "x", "created_at": "2026-10-22T10:00:00Z", "meta": {"grill": {"role": "round", "questions": [{"id": "q", "text": "?", "kind": "slider", "state": "pondering", "recommendation": "No"}]}}}"#)
