@@ -399,7 +399,7 @@ pub async fn draft_route(State(state): State<AppState>, Json(body): Json<DraftBo
         .agent_with_role(&project, "lead")?
         .ok_or_else(|| crate::api::ApiError(axum::http::StatusCode::NOT_FOUND, format!("{project} has no Lead to draft a LoftFlow. Pick a template instead.")))?;
     crate::agents::add_msg(&state, &lead.id, None, "user", "text", text, json!({ "loftflow_draft": project }));
-    crate::agents::wake_for_user(&state, &lead.id, draft_prompt(&state, &project, text));
+    crate::agents::wake_for_user(&state, &lead.id, draft_prompt(&state, &project, lead.team(), text));
     Ok(Json(json!({ "lead": { "id": lead.id, "name": lead.name, "avatar": lead.avatar } })))
 }
 
@@ -417,8 +417,8 @@ fn described(text: &str) -> Result<&str, crate::api::ApiError> {
 
 /// The Lead's wake for a description: the user's words, the flow now and the team's roles, and to answer with
 /// `propose_loftflow`.
-fn draft_prompt(state: &AppState, project: &str, text: &str) -> String {
-    let now = serde_json::to_string(&flow(state, project, "")).unwrap();
+fn draft_prompt(state: &AppState, project: &str, group: &str, text: &str) -> String {
+    let now = serde_json::to_string(&flow(state, project, group)).unwrap();
     let team: Vec<String> = roles(state, project)
         .iter()
         .map(|r| format!("`{}` ({})", r["role"].as_str().unwrap_or(""), r["agent"]["name"].as_str().map_or("no one on the team: a step skips it", |n| n)))
@@ -465,7 +465,8 @@ fn propose(state: &AppState, me: &Agent, args: &Value) -> Result<String, String>
     let (title, reason) = (words("title", MAX_TITLE)?, words("reason", MAX_REASON)?);
     let after: LoftFlow = serde_json::from_value(json!({ "steps": args["steps"] })).map_err(|e| format!("`steps` isn't a LoftFlow: {e}"))?;
     let after = valid(after)?;
-    let before = flow(state, &project, "");
+    // The flow the project runs for the Lead's group: its own, else the group's it follows (ADR 0011).
+    let before = flow(state, &project, me.team());
     if after == before {
         return Err(format!("That is {project}'s LoftFlow already: there is nothing to propose."));
     }
@@ -485,11 +486,17 @@ fn propose(state: &AppState, me: &Agent, args: &Value) -> Result<String, String>
     Ok(format!("Proposed. It waits in the user's Needs you; {project}'s LoftFlow stays as it is unless the user approves it."))
 }
 
+/// The group of the Lead that sent proposal `p`: the project's flow it compares with is the one the project runs for
+/// that group. Empty when the Lead is gone.
+fn lead_group(state: &AppState, p: &crate::db::LoftFlowProposal) -> String {
+    state.db.get_agent(&p.agent_id).ok().flatten().map(|a| a.team().to_string()).unwrap_or_default()
+}
+
 /// A proposal as its Needs you item shows it: the flow now and the proposed one, and whether the user changed the flow
 /// after the Lead proposed (then Now is the current flow, not the one the Lead saw), the roles as the editor names them,
 /// and the Lead's avatar for its sticker.
 pub(crate) fn proposal_view(state: &AppState, p: &crate::db::LoftFlowProposal) -> Value {
-    let now = flow(state, &p.project, "");
+    let now = flow(state, &p.project, &lead_group(state, p));
     let seen: Option<LoftFlow> = serde_json::from_str(&p.before).ok();
     let proposed: Value = serde_json::from_str(&p.after).unwrap_or(Value::Null);
     let lead = state.db.get_agent(&p.agent_id).ok().flatten().map(|a| a.avatar);
@@ -509,11 +516,12 @@ pub async fn decide_route(State(state): State<AppState>, Path(id): Path<i64>, Js
         "approve" => {
             let after: LoftFlow = serde_json::from_str(&p.after).map_err(|e| bad(format!("The proposal isn't a LoftFlow any more: {e}")))?;
             let after = valid(after).map_err(bad)?;
-            let before = flow(&state, &p.project, "");
-            let designed = design_on(&state, &p.project, "");
+            let group = lead_group(&state, &p);
+            let before = flow(&state, &p.project, &group);
+            let designed = design_on(&state, &p.project, &group);
             if after != before {
                 state.db.save_loftflow(&p.project, "lead", &p.reason, &serde_json::to_string(&before).unwrap(), &serde_json::to_string(&after).unwrap())?;
-                if designed && !design_on(&state, &p.project, "") {
+                if designed && !design_on(&state, &p.project, &group) {
                     crate::delivery::flow_changed(&state, &p.project).await;
                 }
             }
@@ -896,5 +904,31 @@ mod tests {
         // A group with a flow and no agent any more keeps it, and its pane reads.
         put_group(&st, "Gone", qa_only()).await.ok().unwrap();
         assert_eq!(get_group(&st, "Gone").await.ok().unwrap()["follows"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_proposal_for_a_project_that_follows_its_group_compares_with_the_groups_flow() {
+        let st = crate::tasks::tests::state();
+        let lead = in_group(&st, "Kiln Lead", "lead", "Kiln", &["api"]);
+        crate::project_settings::set(&st, "api", "ticket_reviewers", &json!(["qa"]), None).unwrap();
+        put_group(&st, "Kiln", security_first()).await.ok().unwrap();
+        crate::tasks::tests::busy(&st, &lead);
+        // The Lead's description starts from the flow api runs: Kiln's.
+        draft_route(State(st.clone()), Json(DraftBody { project: "api".into(), group: None, text: "Designer on ui".into() })).await.ok().unwrap();
+        let q = st.rt.lock().unwrap().queued.get(&lead.id).map(|q| q.join("\n")).unwrap_or_default();
+        assert!(q.contains(&serde_json::to_string(&flow(&st, "api", "Kiln")).unwrap()), "{q}");
+        // The same flow as the group's is nothing to propose.
+        let same = mcp_call(&st, &lead, "propose_loftflow", &json!({ "project": "api", "title": "t", "reason": "r", "steps": security_first() })).unwrap();
+        assert!(same.unwrap_err().contains("already"));
+        let qa_designer = json!([{ "kind": "build", "roles": [{ "role": "dev" }] }, { "kind": "check", "roles": [{ "role": "qa" }, { "role": "designer", "label": "ui" }] }]);
+        mcp_call(&st, &lead, "propose_loftflow", &json!({ "project": "api", "title": "QA and Designer", "reason": "r", "steps": qa_designer })).unwrap().unwrap();
+        // Now is Kiln's flow, so the card shows Security going.
+        let kiln = serde_json::to_value(flow(&st, "api", "Kiln")).unwrap()["steps"].clone();
+        let i = item(&st).unwrap();
+        assert_eq!(i["loftflow"]["now"]["steps"], kiln);
+        assert_eq!(i["loftflow"]["stale"], false);
+        let v = decide(&st, &i["loftflow"]["id"], "approve").await.ok().unwrap();
+        assert_eq!(v["log"][0]["before"]["steps"], kiln, "it logs the group's flow it replaced");
+        assert_eq!(checks(&st, "api", "Kiln"), vec![vec![role("qa", None), role("designer", Some("ui"))]], "api has its own flow now");
     }
 }
