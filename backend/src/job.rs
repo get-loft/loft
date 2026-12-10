@@ -574,7 +574,7 @@ pub(crate) mod tests {
         // Once they have ended, the file says so; no temporary file is left behind.
         terminate(&storage, "a1");
         // Ended, not only out of the job: the file's processes count until they have exited.
-        crate::agents::tests::until("the job's processes to end", 10, || super::pids(&storage, "a1").is_empty()).await;
+        crate::agents::tests::until("the job's processes to end", 30, || super::pids(&storage, "a1").is_empty()).await;
         remember(&storage, "a1");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
         let files: Vec<String> = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();

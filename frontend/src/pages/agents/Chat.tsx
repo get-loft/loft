@@ -20,7 +20,7 @@ import { memberLabel, useOrg } from "../../lib/org";
 import { PermissionCard } from "./PermissionCard";
 import { PullRequestCard } from "./PullRequestCard";
 import { MessagePrs, PrsContext } from "./TaggedPrs";
-import { CodeBlock, MessageComponents, placedRefs, splitComponents } from "./Components";
+import { MD_CODE, MessageComponents, placedRefs, splitComponents } from "./Components";
 import { MessageIssues } from "./IssueCard";
 import { useTasks } from "../../hooks/lists";
 import { issueIdFrom } from "../../lib/issueLinks";
@@ -72,6 +72,7 @@ import { AskButtons } from "./AskButtons";
 import { useOffered } from "../../hooks/useOffered";
 import { foldCost, foldQuiet, fmtRange, type Fold } from "../../lib/quietRuns";
 import { QUOTE_GONE_NOTE, jumpStep, messageAnchor, quotable, quoteGone, quoteOf, replyLabel, replyOf, copiedToBox } from "../../lib/reply";
+import { ThumbScroll } from "../../components/ScrollThumb";
 
 type Item =
   | { t: "msg"; m: Message }
@@ -125,7 +126,7 @@ function IssueAnchor({ id, href, children, ...rest }: { id: string; href?: strin
   return known ? <Link to={`/issues/${id}`} onClick={onClick} {...rest}>{children}</Link> : <a href={href} {...rest}>{children}</a>;
 }
 
-/** How chat Markdown renders links: Loft issue links in the app, other issue links as chips, others reachable from the phone, external ones in a new tab. */
+/** How chat Markdown renders links: Loft issue links in the app, other issue links as chips, others reachable from the phone, external ones in a new tab. Code blocks get a copy button. */
 export const MD_COMPONENTS: Components = {
   a: ({ node: _node, href: raw, children, ...rest }) => {
     const issue = issueIdFrom(raw);
@@ -140,14 +141,7 @@ export const MD_COMPONENTS: Components = {
       </a>
     );
   },
-  // A fenced block is a `code-block`: its language from the fence (`language-ts`), highlighted.
-  pre: ({ node, children }) => {
-    const code = node?.children[0];
-    if (code?.type !== "element" || code.tagName !== "code") return <pre>{children}</pre>;
-    const lang = ([] as unknown[]).concat(code.properties.className ?? []).map(String).find((c) => c.startsWith("language-"));
-    const text = code.children.map((c) => (c.type === "text" ? c.value : "")).join("");
-    return <CodeBlock code={text} language={lang?.slice("language-".length)} />;
-  },
+  ...MD_CODE,
 };
 
 const SUGGESTIONS = [
@@ -707,9 +701,9 @@ export function Chat({
       )}
 
       {/* transcript */}
-      <div
+      <ThumbScroll
         ref={scroller}
-        className="min-h-0 flex-1 overflow-y-auto"
+        frame="min-h-0 flex-1"
         onScroll={(e) => {
           const el = e.currentTarget;
           stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
@@ -752,7 +746,7 @@ export function Chat({
             lastRun && <RunIndicator running={false} durationMs={lastRun.durationMs} endedAt={lastRun.endedAt} />
           )}
         </div>
-      </div>
+      </ThumbScroll>
 
       {/* composer */}
       <div className="border-t border-line px-6 py-4">

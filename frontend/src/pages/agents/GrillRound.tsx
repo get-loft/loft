@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { AppWindow, Check, CornerDownLeft, Maximize2, MessageCircle, Send, Sparkles, Wand2 } from "lucide-react";
+import { MD_CODE } from "./Components";
 import { api, grillError, type GrillQuestion, type GrillSession, type Message } from "../../lib/api";
 import { cx } from "../../lib/format";
 import { NOTE_DRAFT, clearAnswerDrafts } from "../../lib/draft";
@@ -144,7 +145,7 @@ function PostedQuestion({ n, q, agentId }: { n: number; q: Posted; agentId: stri
   return (
     <div className="text-[13.5px]">
       <div className="prose-chat text-fg-2">
-        <Markdown remarkPlugins={[remarkGfm]}>{`${n}. ${q.text}`}</Markdown>
+        <Markdown remarkPlugins={[remarkGfm]} components={MD_CODE}>{`${n}. ${q.text}`}</Markdown>
       </div>
       {own &&
         (isHtml(own) ? (
@@ -222,7 +223,7 @@ export function QuestionCard({ n, q, agentId, sessionId, round }: { n: number; q
     >
       {q.from_round != null && <div className="mb-1 font-mono text-[10.5px] uppercase tracking-wider text-fg-3">Still open from round {q.from_round}</div>}
       <div className="prose-chat text-[14px]">
-        <Markdown remarkPlugins={[remarkGfm]}>{`${n}. ${q.text}`}</Markdown>
+        <Markdown remarkPlugins={[remarkGfm]} components={MD_CODE}>{`${n}. ${q.text}`}</Markdown>
       </div>
       {own && (
         <PreviewThumb file={own} previews={previews} label={`Open question ${n}'s preview full screen`} onOpen={() => previews.open(null)} className="rounded-lg border border-line hover:border-white/25 mt-2 inline-block" imgClassName="max-h-48 max-w-full object-contain" htmlClassName="rounded-lg border border-line hover:border-white/25 mt-2" cut={320} />

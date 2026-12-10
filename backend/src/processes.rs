@@ -2097,7 +2097,7 @@ mod job_tests {
         // Loft itself is no agent's.
         assert!(!mine.contains(&(std::process::id() as i32)));
         stop_all(&storage, "a1").await;
-        crate::agents::tests::until("the job's processes to end", 10, || pids.iter().all(|p| !crate::job::alive(*p))).await;
+        crate::agents::tests::until("the job's processes to end", 30, || pids.iter().all(|p| !crate::job::alive(*p))).await;
         assert!(crate::job::agents(&storage).is_empty());
         // Its whole job ended, with no process table read.
         assert_eq!(costs(&storage, "table"), 0);
@@ -2136,12 +2136,13 @@ mod job_tests {
         assert!(signal(pids[0] as i32, 0).is_ok());
         let stopped = stop(&storage, "a1", || true, false).await;
         assert!(pids.iter().all(|p| stopped.iter().any(|(s, _, _)| *s == *p as i32)), "{pids:?} vs {stopped:?}");
-        crate::agents::tests::until("the job's processes to end", 10, || pids.iter().all(|p| !crate::job::alive(*p))).await;
+        // 30 s each: a loaded Windows runner (the whole suite) can take over 10 s to drop ended processes from a job.
+        crate::agents::tests::until("the job's processes to end", 30, || pids.iter().all(|p| !crate::job::alive(*p))).await;
         assert!(signal(pids[0] as i32, 0).is_err());
         // One process table read, and no grace kill: the first stop ended them.
         assert_eq!((costs(&storage, "table"), costs(&storage, "grace")), (1, 0));
         // With nothing left in its job, stopping reads no table.
-        crate::agents::tests::until("the job to empty", 10, || crate::job::pids(&storage, "a1").is_empty()).await;
+        crate::agents::tests::until("the job to empty", 30, || crate::job::pids(&storage, "a1").is_empty()).await;
         assert!(stop(&storage, "a1", || true, false).await.is_empty());
         assert!(stop(&storage, "a1", || true, true).await.is_empty());
         assert_eq!(costs(&storage, "table"), 1);
