@@ -107,6 +107,12 @@ test("Open full shows the HTML preview at its real width in the viewer, flipping
   const f = full.querySelector("iframe")!;
   assert.equal(f.getAttribute("sandbox"), SANDBOX);
   assert.equal(f.closest("[inert]"), null, "live: the user can try its hover and focus");
+  // A page gets the window's full width, and its arrows sit in the top bar, not over its edges.
+  const area = full.parentElement!.parentElement as HTMLElement;
+  assert.ok(!area.className.includes("px-4"), area.className);
+  const bar = viewer.firstElementChild as HTMLElement;
+  assert.ok(bar.querySelector('button[aria-label="Previous image"]') && bar.querySelector('button[aria-label="Next image"]'), "arrows in the top bar");
+  assert.equal(area.querySelector('button[aria-label="Next image"]'), null, "none over the page");
   // The next one is option A's page, then option B's image.
   const next = viewer.querySelector('button[aria-label="Next image"]') as HTMLButtonElement;
   await act(async () => next.click());
@@ -115,6 +121,11 @@ test("Open full shows the HTML preview at its real width in the viewer, flipping
   await act(async () => next.click());
   assert.equal(viewer.querySelector("iframe"), null);
   assert.ok(viewer.querySelector(`img[src$="${B}"]`));
+  // An image keeps its padding and its arrows beside it.
+  const img = viewer.querySelector(`img[src$="${B}"]`)!.parentElement as HTMLElement;
+  assert.ok(img.className.includes("px-4"));
+  assert.ok(img.querySelector('button[aria-label="Next image"]'));
+  assert.equal((viewer.firstElementChild as HTMLElement).querySelector('button[aria-label="Next image"]'), null);
 });
 
 test("an HTML preview whose file is gone is hidden, and a round from an older Loft is unchanged", async () => {

@@ -392,7 +392,7 @@ struct GrillPreviewThumb: View {
 /// The line a question with an HTML mockup shows in place of it: only the web draws those.
 struct WebPreviewLine: View {
     var body: some View {
-        Label("Preview on the web", systemImage: "safari")
+        Label("Preview on the web", systemImage: "globe")
             .font(.footnote)
             .foregroundStyle(.secondary)
             .accessibilityIdentifier("grillWebPreview")

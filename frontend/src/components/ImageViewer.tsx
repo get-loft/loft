@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { ChevronLeft, ChevronRight, ImageOff, X } from "lucide-react";
 import { useDialogKeys } from "./Dialog";
 import { stepPreview } from "../lib/previews";
+import { cx } from "../lib/format";
 
 /** `page`, when set, is shown in place of the image at `src`: an HTML preview drawn by its caller. */
 export type ViewerImage = { src: string; caption: string; page?: ReactNode };
@@ -33,6 +34,17 @@ export function ImageViewer({ images, start = 0, onClose }: { images: ViewerImag
 
   if (!img) return null;
   const flip = (by: number) => setAt((i) => stepPreview(i, by, n));
+  // A page fills the window's width and is read to its edges: its arrows go in the top bar, not over it.
+  const page = !!img.page;
+  const arrow = (by: number, top: boolean) => (
+    <button
+      className={cx("grid shrink-0 place-items-center rounded-full text-fg-2 hover:text-fg", top ? "size-8 bg-white/10" : cx("absolute size-10 bg-black/60", by < 0 ? "left-3" : "right-3"))}
+      onClick={() => flip(by)}
+      aria-label={by < 0 ? "Previous image" : "Next image"}
+    >
+      {by < 0 ? <ChevronLeft className={top ? "size-4" : "size-5"} /> : <ChevronRight className={top ? "size-4" : "size-5"} />}
+    </button>
+  );
   return createPortal(
     <div ref={box} tabIndex={-1} role="dialog" aria-modal="true" aria-label={img.caption} className="fixed inset-0 z-[60] flex flex-col bg-black/95 outline-none backdrop-blur-sm">
       <div className="flex items-center gap-3 px-4 py-3">
@@ -40,13 +52,19 @@ export function ImageViewer({ images, start = 0, onClose }: { images: ViewerImag
           {img.caption}
           {n > 1 && <span className="ml-2 font-mono text-[11px] text-fg-3">{at + 1} / {n}</span>}
         </span>
+        {page && n > 1 && (
+          <>
+            {arrow(-1, true)}
+            {arrow(1, true)}
+          </>
+        )}
         <button className="grid size-8 shrink-0 place-items-center rounded-full bg-white/10 text-fg-2 hover:text-fg" onClick={onClose} aria-label="Close" title="Close (Esc)">
           <X className="size-4" />
         </button>
       </div>
-      <div className="relative flex min-h-0 flex-1 items-center justify-center px-4 pb-4" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <div className={cx("relative flex min-h-0 flex-1 items-center justify-center pb-4", !page && "px-4")} onClick={(e) => e.target === e.currentTarget && onClose()}>
         {img.page ? (
-          <div key={img.src} className="max-h-full max-w-full animate-rise overflow-auto rounded-lg bg-ink-900">
+          <div key={img.src} className="max-h-full max-w-full animate-rise overflow-auto bg-ink-900">
             {img.page}
           </div>
         ) : broken === img.src ? (
@@ -56,14 +74,10 @@ export function ImageViewer({ images, start = 0, onClose }: { images: ViewerImag
         ) : (
           <img key={img.src} src={img.src} alt={img.caption} onError={() => setBroken(img.src)} className="max-h-full max-w-full animate-rise rounded-lg object-contain" />
         )}
-        {n > 1 && (
+        {!page && n > 1 && (
           <>
-            <button className="absolute left-3 grid size-10 place-items-center rounded-full bg-black/60 text-fg-2 hover:text-fg" onClick={() => flip(-1)} aria-label="Previous image">
-              <ChevronLeft className="size-5" />
-            </button>
-            <button className="absolute right-3 grid size-10 place-items-center rounded-full bg-black/60 text-fg-2 hover:text-fg" onClick={() => flip(1)} aria-label="Next image">
-              <ChevronRight className="size-5" />
-            </button>
+            {arrow(-1, false)}
+            {arrow(1, false)}
           </>
         )}
       </div>
