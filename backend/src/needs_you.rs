@@ -828,11 +828,11 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     // grill that starts or a Designer who leaves changes its reason and actions in place, so it isn't new or pushed again.
     let mut started = state.db.deliveries_in_state("running").map_err(e)?;
     started.extend(state.db.deliveries_in_state("paused").map_err(e)?);
+    let setup = crate::setup::LOFT_ID;
+    let setup_name = crate::delivery::setup_name(state);
     for d in started {
         let Some(w) = crate::delivery::design_waiting(state, &d) else { continue };
         let names: Vec<String> = w.tickets.iter().map(|(_, n, _)| n.clone()).collect();
-        let setup = crate::setup::LOFT_ID;
-        let setup_name = name(setup).map_or_else(|| setup.to_string(), |(_, n)| n);
         for (t, tag, issue) in &w.tickets {
             let id = format!("design:{}:{}:{}", d.repo, d.spec, t.number);
             let waits = format!("{tag} waits for your design approval");

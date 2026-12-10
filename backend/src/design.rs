@@ -679,7 +679,8 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
     }
     let branch_made = (d.standalone && committed.is_some()) || d.design.as_ref().is_some_and(|g| g.branch_made);
     // Tickets waiting for this design, before it's saved: only an attach that frees some moves the Delivery on.
-    let held = d.tickets.iter().any(|t| crate::delivery::waits_for_design(state, &d, t));
+    let facts = crate::delivery::DesignFacts::of(state, &d);
+    let held = d.tickets.iter().any(|t| crate::delivery::waits_for_design(state, &d, t, &facts));
     let design = Design { dir: dir.display().to_string(), mockups: kept_names.clone(), tickets, by: me.id.clone(), attached_at: crate::db::now(), grill: Some(s.id.clone()), before: taken, branch_made };
     let saved = crate::delivery::update(state, &d.repo, d.spec, |d| d.design = Some(design)).ok_or("The Delivery record couldn't be saved.")?;
     // It ended while the sections were written: `update` kept no design and took the mockups away.
