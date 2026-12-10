@@ -1,5 +1,6 @@
-//! A project's LoftFlow (ADR 0009): the ordered steps its Deliveries run. A project the user never changed reads
-//! the default made from its Ticket reviewers setting. Only the user changes it, through `PUT /api/projects/loftflow`
+//! A project's LoftFlow (ADR 0009): the ordered steps its Deliveries run. A group can have one too (ADR 0011): a
+//! Delivery runs its project's own flow, else its group's, else the default made from the project's Ticket reviewers
+//! setting. Only the user changes it, through `PUT /api/projects/loftflow`
 //! (a user endpoint, ADR 0004); no MCP tool does. The Lead can only propose one (`propose_loftflow`): it waits in Needs
 //! you and applies on the user's Approve. Every change is logged: who, when, and the flow before and after.
 
@@ -87,25 +88,45 @@ pub fn default_flow(state: &AppState, project: &str) -> LoftFlow {
     LoftFlow { steps }
 }
 
-/// `project`'s LoftFlow: the one the user saved, or the default.
-pub fn flow(state: &AppState, project: &str) -> LoftFlow {
-    let project = project.trim();
-    state.db.loftflow(project).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| default_flow(state, project))
+/// The key a group's flow and its Changes are stored under: `~` and its name. No project name starts with `~`
+/// ([`crate::repos::project_name`]), so the two never meet.
+pub(crate) fn group_key(group: &str) -> String {
+    format!("~{}", group.trim())
 }
 
-/// The roles of each check step of `project`'s flow, in order, with the label each needs.
-pub fn checks(state: &AppState, project: &str) -> Vec<Vec<StepRole>> {
-    flow(state, project).steps.into_iter().filter(|s| s.kind == Kind::Check && s.on).map(|s| s.roles).collect()
+/// The flow saved under `key` (a project, or [`group_key`]), if the user saved one.
+fn saved(state: &AppState, key: &str) -> Option<LoftFlow> {
+    state.db.loftflow(key).ok().flatten().and_then(|s| serde_json::from_str(&s).ok())
 }
 
-/// Whether `project`'s flow has its Design step on: UI tickets wait for the design from the spec's UI grill.
-pub fn design_on(state: &AppState, project: &str) -> bool {
-    flow(state, project).steps.iter().any(|s| s.kind == Kind::Design && s.on)
+/// The LoftFlow a Delivery of `project` delivered by `group` runs: the project's own, else the group's, else the
+/// default. With no group (Project settings), the project's own or the default.
+pub fn flow(state: &AppState, project: &str, group: &str) -> LoftFlow {
+    let (project, group) = (project.trim(), group.trim());
+    saved(state, project)
+        .or_else(|| if group.is_empty() { None } else { saved(state, &group_key(group)) })
+        .unwrap_or_else(|| default_flow(state, project))
 }
 
-/// Whether `project`'s flow ends with the final Code Review.
-pub fn has_final_review(state: &AppState, project: &str) -> bool {
-    flow(state, project).steps.iter().any(|s| s.kind == Kind::FinalReview && s.on)
+/// The roles of each check step of the flow `project` runs for `group`, in order, with the label each needs.
+pub fn checks(state: &AppState, project: &str, group: &str) -> Vec<Vec<StepRole>> {
+    flow(state, project, group).steps.into_iter().filter(|s| s.kind == Kind::Check && s.on).map(|s| s.roles).collect()
+}
+
+/// Whether the flow `project` runs for `group` has its Design step on: UI tickets wait for the design from the
+/// spec's UI grill.
+pub fn design_on(state: &AppState, project: &str, group: &str) -> bool {
+    flow(state, project, group).steps.iter().any(|s| s.kind == Kind::Design && s.on)
+}
+
+/// Whether the flow `project` runs for `group` ends with the final Code Review.
+pub fn has_final_review(state: &AppState, project: &str, group: &str) -> bool {
+    flow(state, project, group).steps.iter().any(|s| s.kind == Kind::FinalReview && s.on)
+}
+
+/// A group's own flow: the one the user saved, or the default (its projects' Ticket reviewers aside).
+fn group_flow(state: &AppState, group: &str) -> LoftFlow {
+    saved(state, &group_key(group)).unwrap_or_else(|| default_flow(state, ""))
 }
 
 /// Checks a flow the user sent and tidies its labels (trimmed; an empty one is none). The shape is fixed: an
@@ -155,21 +176,55 @@ fn valid(mut f: LoftFlow) -> Result<LoftFlow, String> {
     Ok(f)
 }
 
-fn view(state: &AppState, project: &str) -> Value {
-    let log: Vec<Value> = state
+/// The Changes of the flow saved under `key`, newest first. A removed flow's `after` is null.
+fn log(state: &AppState, key: &str) -> Vec<Value> {
+    state
         .db
-        .loftflow_log(project, LOG_LIMIT)
+        .loftflow_log(key, LOG_LIMIT)
         .unwrap_or_default()
         .into_iter()
         .map(|(at, by, before, after, note)| {
             let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
             json!({ "at": at, "by": by, "before": parse(&before), "after": parse(&after), "note": note })
         })
-        .collect();
+        .collect()
+}
+
+fn view(state: &AppState, project: &str) -> Value {
     let edited = state.db.loftflow(project).ok().flatten().is_some();
     // The describe-it box needs a Lead to draft: without one it says so and keeps the templates.
     let lead = state.db.agent_with_role(project, "lead").ok().flatten().map(|a| json!({ "id": a.id, "name": a.name, "avatar": a.avatar }));
-    json!({ "project": project, "flow": flow(state, project), "default": !edited, "log": log, "roles": roles(state, project), "lead": lead })
+    json!({ "project": project, "flow": flow(state, project, ""), "default": !edited, "log": log(state, project), "roles": roles(state, project), "lead": lead })
+}
+
+/// The projects `group`'s agents work in, sorted.
+fn group_projects(agents: &[Agent], group: &str) -> Vec<String> {
+    let mut all: Vec<String> = agents
+        .iter()
+        .filter(|a| a.team() == group)
+        .flat_map(|a| std::iter::once(a.project.trim().to_string()).chain(a.projects.iter().map(|p| p.trim().to_string())))
+        .filter(|p| !p.is_empty())
+        .collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// A group's flow as its pane shows it: the flow, whether it has none yet, its Changes, the roles by the group's
+/// agents, its Lead, the projects that follow it and those with their own flow.
+fn group_view(state: &AppState, group: &str) -> Value {
+    let agents = state.db.list_agents().unwrap_or_default();
+    let (own, follows): (Vec<String>, Vec<String>) = group_projects(&agents, group).into_iter().partition(|p| saved(state, p).is_some());
+    let lead = agents.iter().find(|a| a.team() == group && a.role == "lead").map(|a| json!({ "id": a.id, "name": a.name, "avatar": a.avatar }));
+    let roles: Vec<Value> = std::iter::once("dev")
+        .chain(crate::project_settings::REVIEWER_ROLES.iter().map(|(k, _)| *k))
+        .map(|r| {
+            let all: Vec<Agent> = agents.iter().filter(|a| a.team() == group && a.role == r).cloned().collect();
+            json!({ "role": r, "label": crate::planning::role_label(r), "agent": crate::project_settings::shown(&all), "groups": null })
+        })
+        .collect();
+    let key = group_key(group);
+    json!({ "group": group, "flow": group_flow(state, group), "default": saved(state, &key).is_none(), "log": log(state, &key), "roles": roles, "lead": lead, "follows": follows, "own": own })
 }
 
 /// Every role a step can have, as the user sees it, with the agents a Delivery of the project wakes in it, by the
@@ -219,23 +274,61 @@ fn project_of(raw: &str) -> Result<String, crate::api::ApiError> {
     }
 }
 
-#[derive(Deserialize)]
-pub struct ProjectQuery {
-    project: String,
+/// A group's name as a request sends it: trimmed, not empty, at most 100 characters, no control characters.
+fn group_of(raw: &str) -> Result<String, crate::api::ApiError> {
+    let g = raw.trim();
+    if g.is_empty() || g.chars().count() > 100 || g.chars().any(char::is_control) {
+        return Err(bad("group must be a group's name"));
+    }
+    Ok(g.to_string())
 }
 
-/// `GET /api/projects/loftflow?project=`: the project's LoftFlow, whether it's still the default, and its changes.
-pub async fn get_route(State(state): State<AppState>, Query(q): Query<ProjectQuery>) -> ApiResult<Value> {
+/// What a request reads or writes: a project's flow, or a group's (`group` set).
+#[derive(Deserialize)]
+pub struct FlowQuery {
+    #[serde(default)]
+    project: String,
+    #[serde(default)]
+    group: Option<String>,
+}
+
+/// `GET /api/projects/loftflow?project=` or `?group=`: the project's LoftFlow, whether it's still the default, and its
+/// changes; or the group's, with the projects that follow it. A group no agent has and with no flow is a 404.
+pub async fn get_route(State(state): State<AppState>, Query(q): Query<FlowQuery>) -> ApiResult<Value> {
+    if let Some(g) = q.group.as_deref() {
+        let g = group_of(g)?;
+        let known = saved(&state, &group_key(&g)).is_some() || state.db.list_agents()?.iter().any(|a| a.team() == g);
+        if !known {
+            return Err(crate::api::ApiError(axum::http::StatusCode::NOT_FOUND, format!("No group called {g}.")));
+        }
+        return Ok(Json(group_view(&state, &g)));
+    }
     Ok(Json(view(&state, &project_of(&q.project)?)))
 }
 
-/// `PUT /api/projects/loftflow` with `{ project, steps }`: the user's whole new LoftFlow.
+/// `PUT /api/projects/loftflow` with `{ project, steps }` or `{ group, steps }`: the user's whole new LoftFlow.
 pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult<Value> {
-    let project = project_of(body["project"].as_str().unwrap_or(""))?;
     let after: LoftFlow = serde_json::from_value(json!({ "steps": body["steps"] })).map_err(|e| bad(format!("steps aren't a LoftFlow: {e}")))?;
+    if let Some(g) = body["group"].as_str() {
+        let g = group_of(g)?;
+        let after = valid(after).map_err(bad)?;
+        let key = group_key(&g);
+        let had = saved(&state, &key);
+        let before = group_flow(&state, &g);
+        // A first save keeps even the default's shape: the group has a flow from now on.
+        if had.is_none() || after != before {
+            let (b, a) = (serde_json::to_string(&before).unwrap(), serde_json::to_string(&after).unwrap());
+            state.db.save_loftflow(&key, "user", "", &b, &a)?;
+            if had.is_some_and(|f| f.steps.iter().any(|s| s.kind == Kind::Design && s.on)) && !after.steps.iter().any(|s| s.kind == Kind::Design && s.on) {
+                crate::delivery::group_flow_changed(&state, &g).await;
+            }
+        }
+        return Ok(Json(group_view(&state, &g)));
+    }
+    let project = project_of(body["project"].as_str().unwrap_or(""))?;
     let after = valid(after).map_err(bad)?;
-    let before = flow(&state, &project);
-    let designed = design_on(&state, &project);
+    let before = flow(&state, &project, "");
+    let designed = design_on(&state, &project, "");
     if after != before {
         let (b, a) = (serde_json::to_string(&before).unwrap(), serde_json::to_string(&after).unwrap());
         state.db.save_loftflow(&project, "user", "", &b, &a)?;
@@ -243,7 +336,7 @@ pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -
         if state.db.loftflow_proposals()?.iter().any(|p| p.project == project) {
             crate::needs_you::changed(&state);
         }
-        if designed && !design_on(&state, &project) {
+        if designed && !design_on(&state, &project, "") {
             crate::delivery::flow_changed(&state, &project).await;
         }
     }
@@ -251,22 +344,56 @@ pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -
 }
 
 #[derive(Deserialize)]
+pub struct GroupQuery {
+    group: String,
+}
+
+/// `DELETE /api/projects/loftflow?group=`: removes the group's flow, logged on the group. Its projects without their
+/// own flow run the default again.
+pub async fn delete_route(State(state): State<AppState>, Query(q): Query<GroupQuery>) -> ApiResult<Value> {
+    let g = group_of(&q.group)?;
+    let key = group_key(&g);
+    if let Some(before) = saved(&state, &key) {
+        state.db.remove_loftflow(&key, "user", &serde_json::to_string(&before).unwrap())?;
+        if before.steps.iter().any(|s| s.kind == Kind::Design && s.on) {
+            crate::delivery::group_flow_changed(&state, &g).await;
+        }
+    }
+    Ok(Json(group_view(&state, &g)))
+}
+
+#[derive(Deserialize)]
 pub struct DraftBody {
+    #[serde(default)]
     project: String,
+    #[serde(default)]
+    group: Option<String>,
     text: String,
 }
 
-/// `POST /api/projects/loftflow/draft` with `{ project, text }`: the user describes how work should be checked, and the
-/// project's Lead drafts a LoftFlow from it with `propose_loftflow`. The user's words show in the Lead's chat.
+/// `POST /api/projects/loftflow/draft` with `{ project, text }` or `{ group, text }`: the user describes how work
+/// should be checked, and the project's (or the group's) Lead drafts a LoftFlow from it with `propose_loftflow`. The
+/// user's words show in the Lead's chat.
 pub async fn draft_route(State(state): State<AppState>, Json(body): Json<DraftBody>) -> ApiResult<Value> {
+    if let Some(g) = body.group.as_deref() {
+        let g = group_of(g)?;
+        let text = described(&body.text)?;
+        let lead = state
+            .db
+            .list_agents()?
+            .into_iter()
+            .find(|a| a.team() == g && a.role == "lead")
+            .ok_or_else(|| crate::api::ApiError(axum::http::StatusCode::NOT_FOUND, format!("{g} has no Lead to draft a LoftFlow. Pick a template instead.")))?;
+        crate::agents::add_msg(&state, &lead.id, None, "user", "text", text, json!({ "loftflow_draft_group": g }));
+        let now = serde_json::to_string(&group_flow(&state, &g)).unwrap();
+        let wake = format!(
+            "[LoftFlow draft for the group {g}] The user describes how they want work in {g}'s Deliveries checked:\n{text}\n\nDraft {g}'s LoftFlow from it and send it with `mcp__loft__propose_loftflow` (group `{g}`), a short title and your reason in one sentence. It applies only if the user approves it. If the description can't be a LoftFlow, say why in one or two lines instead.\nThe LoftFlow now: {now}"
+        );
+        crate::agents::wake_for_user(&state, &lead.id, wake);
+        return Ok(Json(json!({ "lead": { "id": lead.id, "name": lead.name, "avatar": lead.avatar } })));
+    }
     let project = project_of(&body.project)?;
-    let text = body.text.trim();
-    if text.is_empty() {
-        return Err(bad("Describe how you want work checked."));
-    }
-    if text.chars().count() > MAX_DESCRIPTION {
-        return Err(bad(format!("A description has at most {MAX_DESCRIPTION} characters.")));
-    }
+    let text = described(&body.text)?;
     let lead = state
         .db
         .agent_with_role(&project, "lead")?
@@ -276,10 +403,22 @@ pub async fn draft_route(State(state): State<AppState>, Json(body): Json<DraftBo
     Ok(Json(json!({ "lead": { "id": lead.id, "name": lead.name, "avatar": lead.avatar } })))
 }
 
+/// The user's description, trimmed: not empty, at most [`MAX_DESCRIPTION`] characters.
+fn described(text: &str) -> Result<&str, crate::api::ApiError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(bad("Describe how you want work checked."));
+    }
+    if text.chars().count() > MAX_DESCRIPTION {
+        return Err(bad(format!("A description has at most {MAX_DESCRIPTION} characters.")));
+    }
+    Ok(text)
+}
+
 /// The Lead's wake for a description: the user's words, the flow now and the team's roles, and to answer with
 /// `propose_loftflow`.
 fn draft_prompt(state: &AppState, project: &str, text: &str) -> String {
-    let now = serde_json::to_string(&flow(state, project)).unwrap();
+    let now = serde_json::to_string(&flow(state, project, "")).unwrap();
     let team: Vec<String> = roles(state, project)
         .iter()
         .map(|r| format!("`{}` ({})", r["role"].as_str().unwrap_or(""), r["agent"]["name"].as_str().map_or("no one on the team: a step skips it", |n| n)))
@@ -326,7 +465,7 @@ fn propose(state: &AppState, me: &Agent, args: &Value) -> Result<String, String>
     let (title, reason) = (words("title", MAX_TITLE)?, words("reason", MAX_REASON)?);
     let after: LoftFlow = serde_json::from_value(json!({ "steps": args["steps"] })).map_err(|e| format!("`steps` isn't a LoftFlow: {e}"))?;
     let after = valid(after)?;
-    let before = flow(state, &project);
+    let before = flow(state, &project, "");
     if after == before {
         return Err(format!("That is {project}'s LoftFlow already: there is nothing to propose."));
     }
@@ -350,7 +489,7 @@ fn propose(state: &AppState, me: &Agent, args: &Value) -> Result<String, String>
 /// after the Lead proposed (then Now is the current flow, not the one the Lead saw), the roles as the editor names them,
 /// and the Lead's avatar for its sticker.
 pub(crate) fn proposal_view(state: &AppState, p: &crate::db::LoftFlowProposal) -> Value {
-    let now = flow(state, &p.project);
+    let now = flow(state, &p.project, "");
     let seen: Option<LoftFlow> = serde_json::from_str(&p.before).ok();
     let proposed: Value = serde_json::from_str(&p.after).unwrap_or(Value::Null);
     let lead = state.db.get_agent(&p.agent_id).ok().flatten().map(|a| a.avatar);
@@ -370,11 +509,11 @@ pub async fn decide_route(State(state): State<AppState>, Path(id): Path<i64>, Js
         "approve" => {
             let after: LoftFlow = serde_json::from_str(&p.after).map_err(|e| bad(format!("The proposal isn't a LoftFlow any more: {e}")))?;
             let after = valid(after).map_err(bad)?;
-            let before = flow(&state, &p.project);
-            let designed = design_on(&state, &p.project);
+            let before = flow(&state, &p.project, "");
+            let designed = design_on(&state, &p.project, "");
             if after != before {
                 state.db.save_loftflow(&p.project, "lead", &p.reason, &serde_json::to_string(&before).unwrap(), &serde_json::to_string(&after).unwrap())?;
-                if designed && !design_on(&state, &p.project) {
+                if designed && !design_on(&state, &p.project, "") {
                     crate::delivery::flow_changed(&state, &p.project).await;
                 }
             }
@@ -398,7 +537,7 @@ mod tests {
     }
 
     async fn get(st: &AppState, project: &str) -> Value {
-        get_route(State(st.clone()), Query(ProjectQuery { project: project.into() })).await.ok().unwrap().0
+        get_route(State(st.clone()), Query(FlowQuery { project: project.into(), group: None })).await.ok().unwrap().0
     }
 
     fn default_json() -> Value {
@@ -439,10 +578,10 @@ mod tests {
         assert_eq!(roles, [("dev", "Dev", true), ("qa", "QA", true), ("security", "Security", true), ("designer", "Designer", true), ("code_reviewer", "Code reviewer", true)]);
         // Its Ticket reviewers shape the check step; none at all leaves no check step.
         crate::project_settings::set(&st, "rv", "ticket_reviewers", &json!(["security", "code_reviewer"]), None).unwrap();
-        assert_eq!(checks(&st, "rv"), vec![vec![role("security", None), role("code_reviewer", None)]]);
+        assert_eq!(checks(&st, "rv", ""), vec![vec![role("security", None), role("code_reviewer", None)]]);
         crate::project_settings::set(&st, "none", "ticket_reviewers", &json!([]), None).unwrap();
-        assert!(checks(&st, "none").is_empty());
-        assert!(has_final_review(&st, "none"));
+        assert!(checks(&st, "none", "").is_empty());
+        assert!(has_final_review(&st, "none", ""));
     }
 
     #[tokio::test]
@@ -456,8 +595,8 @@ mod tests {
         let v = put(&st, "loft", mine.clone()).await.ok().unwrap();
         assert_eq!(v["default"], false);
         assert_eq!(v["flow"]["steps"][2]["roles"], json!([{ "role": "security", "label": "backend" }, { "role": "designer" }]), "labels tidied");
-        assert!(!has_final_review(&st, "loft"), "the final Code Review was removed");
-        assert_eq!(checks(&st, "loft").len(), 2);
+        assert!(!has_final_review(&st, "loft", ""), "the final Code Review was removed");
+        assert_eq!(checks(&st, "loft", "").len(), 2);
         put(&st, "loft", v["flow"]["steps"].clone()).await.ok().unwrap(); // no change: no line
         let log = get(&st, "loft").await["log"].as_array().unwrap().clone();
         assert_eq!(log.len(), 1, "{log:?}");
@@ -468,7 +607,7 @@ mod tests {
         assert_eq!(get(&st, "other").await["log"], json!([]), "another project is untouched");
         // Its Ticket reviewers no longer shape a flow the user saved.
         crate::project_settings::set(&st, "loft", "ticket_reviewers", &json!(["code_reviewer"]), None).unwrap();
-        assert_eq!(checks(&st, "loft")[0], vec![role("qa", None)]);
+        assert_eq!(checks(&st, "loft", "")[0], vec![role("qa", None)]);
     }
 
     #[tokio::test]
@@ -507,7 +646,7 @@ mod tests {
         put(&st, "loft", default_json()).await.ok().unwrap();
         put(&st, "loft", json!([{ "kind": "design", "roles": [{ "role": "designer", "label": "ui" }], "on": true }, b, qa, cr])).await.ok().unwrap();
         put(&st, "loft", json!([b])).await.ok().unwrap();
-        assert!(checks(&st, "loft").is_empty() && !has_final_review(&st, "loft"));
+        assert!(checks(&st, "loft", "").is_empty() && !has_final_review(&st, "loft", ""));
     }
 
     #[tokio::test]
@@ -590,7 +729,7 @@ mod tests {
     #[tokio::test]
     async fn a_description_reaches_the_projects_lead_and_a_project_with_none_says_so() {
         let st = crate::tasks::tests::state();
-        let draft = |text: &str| draft_route(State(st.clone()), Json(DraftBody { project: "loft".into(), text: text.into() }));
+        let draft = |text: &str| draft_route(State(st.clone()), Json(DraftBody { project: "loft".into(), group: None, text: text.into() }));
         assert_eq!(get(&st, "loft").await["lead"], Value::Null);
         let err = draft("Security only on login tickets").await.err().unwrap();
         assert_eq!(err.0, axum::http::StatusCode::NOT_FOUND);
@@ -605,7 +744,7 @@ mod tests {
         // The Lead's wake: the words, the flow now and the tool to answer with.
         let q = st.rt.lock().unwrap().queued.get(&lead.id).map(|q| q.join("\n---\n")).unwrap_or_default();
         assert!(q.starts_with("[LoftFlow draft for loft] The user describes how they want work on loft checked:\nSecurity only on login tickets\n"), "{q}");
-        assert!(q.contains("mcp__loft__propose_loftflow") && q.contains(&serde_json::to_string(&flow(&st, "loft")).unwrap()), "{q}");
+        assert!(q.contains("mcp__loft__propose_loftflow") && q.contains(&serde_json::to_string(&flow(&st, "loft", "")).unwrap()), "{q}");
         // Its chat keeps what the user wrote, as the user's message.
         let m = st.db.list_messages(&lead.id, 10, None).unwrap().pop().unwrap();
         assert_eq!((m.role.as_str(), m.content.as_str(), m.meta["loftflow_draft"].clone()), ("user", "Security only on login tickets", json!("loft")));
@@ -631,7 +770,7 @@ mod tests {
         let id = item(&st).unwrap()["loftflow"]["id"].clone();
         let v = decide(&st, &id, "approve").await.ok().unwrap();
         assert_eq!(v["flow"]["steps"][1]["roles"], json!([{ "role": "security" }]));
-        assert_eq!(checks(&st, "loft"), vec![vec![role("security", None)], vec![role("qa", None)]]);
+        assert_eq!(checks(&st, "loft", ""), vec![vec![role("security", None)], vec![role("qa", None)]]);
         let log = v["log"].as_array().unwrap();
         assert_eq!(log.len(), 1);
         assert_eq!((log[0]["by"].clone(), log[0]["note"].clone()), (json!("lead"), json!("Security fails often; running it first saves QA a run.")));
@@ -673,5 +812,89 @@ mod tests {
         assert_eq!(v["flow"]["steps"][1]["roles"], json!([{ "role": "security" }]));
         assert_eq!(v["log"][0]["before"]["steps"][1]["roles"], mine[1]["roles"], "it logs the flow it replaced");
         assert_eq!(v["log"].as_array().unwrap().len(), 2);
+    }
+
+    fn in_group(st: &AppState, name: &str, role: &str, group: &str, projects: &[&str]) -> Agent {
+        let a = crate::tasks::tests::agent(st, name);
+        st.db.update_agent(&a.id, |x| (x.role, x.group, x.project, x.projects) = (role.into(), group.into(), projects[0].into(), projects.iter().map(|p| p.to_string()).collect())).unwrap();
+        st.db.get_agent(&a.id).unwrap().unwrap()
+    }
+
+    async fn put_group(st: &AppState, group: &str, steps: Value) -> Result<Value, crate::api::ApiError> {
+        put_route(State(st.clone()), Json(json!({ "group": group, "steps": steps }))).await.map(|Json(v)| v)
+    }
+
+    async fn get_group(st: &AppState, group: &str) -> Result<Value, crate::api::ApiError> {
+        get_route(State(st.clone()), Query(FlowQuery { project: String::new(), group: Some(group.into()) })).await.map(|Json(v)| v)
+    }
+
+    fn qa_only() -> Value {
+        json!([{ "kind": "build", "roles": [{ "role": "dev" }] }, { "kind": "check", "roles": [{ "role": "qa" }] }])
+    }
+
+    #[tokio::test]
+    async fn a_delivery_runs_its_projects_own_flow_else_its_groups_else_the_default() {
+        let st = crate::tasks::tests::state();
+        in_group(&st, "Kiln Dev", "dev", "Kiln", &["api", "web"]);
+        // No flow anywhere: the default.
+        assert_eq!(serde_json::to_value(flow(&st, "api", "Kiln")).unwrap()["steps"], default_json());
+        // The group's flow reaches every project of it that has none of its own.
+        put_group(&st, "Kiln", qa_only()).await.ok().unwrap();
+        assert_eq!(checks(&st, "api", "Kiln"), vec![vec![role("qa", None)]]);
+        assert_eq!(checks(&st, "web", "Kiln"), vec![vec![role("qa", None)]]);
+        assert!(!has_final_review(&st, "web", "Kiln"));
+        // A project's own flow wins over its group's.
+        put(&st, "web", security_first()).await.ok().unwrap();
+        assert_eq!(checks(&st, "web", "Kiln"), vec![vec![role("security", None)], vec![role("qa", None)]]);
+        assert_eq!(checks(&st, "api", "Kiln"), vec![vec![role("qa", None)]]);
+        // Without a group (Project settings) a project reads its own flow or the default.
+        assert_eq!(serde_json::to_value(flow(&st, "api", "")).unwrap()["steps"], default_json());
+        // The group's pane: who follows it and who has their own.
+        let v = get_group(&st, "Kiln").await.ok().unwrap();
+        assert_eq!((v["follows"].clone(), v["own"].clone(), v["default"].clone()), (json!(["api"]), json!(["web"]), json!(false)));
+        assert_eq!(v["roles"].as_array().unwrap().iter().find(|r| r["role"] == "dev").unwrap()["agent"]["name"], "Kiln Dev");
+        assert!(v["roles"].as_array().unwrap().iter().find(|r| r["role"] == "designer").unwrap()["agent"].is_null(), "a role the group lacks");
+        assert_eq!(v["lead"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn in_a_project_two_groups_share_each_delivery_runs_its_own_groups_flow() {
+        let st = crate::tasks::tests::state();
+        in_group(&st, "Kiln Dev", "dev", "Kiln", &["shared"]);
+        in_group(&st, "Oak Dev", "dev", "Oak", &["shared"]);
+        put_group(&st, "Kiln", qa_only()).await.ok().unwrap();
+        put_group(&st, "Oak", security_first()).await.ok().unwrap();
+        assert_eq!(checks(&st, "shared", "Kiln"), vec![vec![role("qa", None)]]);
+        assert_eq!(checks(&st, "shared", "Oak"), vec![vec![role("security", None)], vec![role("qa", None)]]);
+        assert!(has_final_review(&st, "shared", "Oak") && !has_final_review(&st, "shared", "Kiln"));
+    }
+
+    #[tokio::test]
+    async fn a_groups_flow_is_saved_and_removed_through_the_api_and_logged_on_the_group() {
+        let st = crate::tasks::tests::state();
+        in_group(&st, "Kiln Lead", "lead", "Kiln", &["api"]);
+        assert_eq!(get_group(&st, "Nobody").await.unwrap_err().0, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(get_group(&st, " ").await.unwrap_err().0, axum::http::StatusCode::BAD_REQUEST);
+        let v = get_group(&st, "Kiln").await.ok().unwrap();
+        assert_eq!((v["default"].clone(), v["log"].clone(), v["follows"].clone()), (json!(true), json!([]), json!(["api"])));
+        assert_eq!(v["lead"]["name"], "Kiln Lead");
+        // A first save of the default's own shape still gives the group a flow.
+        let v = put_group(&st, "Kiln", default_json()).await.ok().unwrap();
+        assert_eq!((v["default"].clone(), v["log"].as_array().unwrap().len()), (json!(false), 1));
+        let v = put_group(&st, "Kiln", qa_only()).await.ok().unwrap();
+        assert_eq!(v["log"].as_array().unwrap().len(), 2);
+        assert_eq!(v["log"][0]["after"]["steps"][1]["roles"], json!([{ "role": "qa" }]));
+        assert!(put_group(&st, "Kiln", json!([])).await.is_err(), "out of shape");
+        // Logged on the group, never on a project; the project's own flow is untouched.
+        assert_eq!(get(&st, "api").await["log"], json!([]));
+        assert_eq!(get(&st, "api").await["default"], true);
+        // Removed: logged, and its projects run the default again.
+        let Json(v) = delete_route(State(st.clone()), Query(GroupQuery { group: "Kiln".into() })).await.ok().unwrap();
+        assert_eq!(v["default"], true);
+        assert_eq!((v["log"].as_array().unwrap().len(), v["log"][0]["after"].clone()), (3, Value::Null));
+        assert_eq!(serde_json::to_value(flow(&st, "api", "Kiln")).unwrap()["steps"], default_json());
+        // A group with a flow and no agent any more keeps it, and its pane reads.
+        put_group(&st, "Gone", qa_only()).await.ok().unwrap();
+        assert_eq!(get_group(&st, "Gone").await.ok().unwrap()["follows"], json!([]));
     }
 }

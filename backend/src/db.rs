@@ -1185,6 +1185,7 @@ CREATE TABLE IF NOT EXISTS lead_delivery_log (
     after TEXT NOT NULL
 );
 -- Each project's LoftFlow (loftflow.rs): one row once the user changed it, else the default from its Ticket reviewers.
+-- A group's is under `~<group>` (loftflow::group_key): no project name starts with `~`.
 CREATE TABLE IF NOT EXISTS loftflows (
     project TEXT PRIMARY KEY,
     data TEXT NOT NULL
@@ -2505,6 +2506,18 @@ impl Db {
         tx.execute("INSERT INTO loftflow_log (project, at, by, before, after, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![project, now(), by, before, after, note])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Remove a saved LoftFlow and log it: `after` is `null`. Whether there was one.
+    pub fn remove_loftflow(&self, project: &str, by: &str, before: &str) -> Result<bool> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        let gone = tx.execute("DELETE FROM loftflows WHERE project = ?1", params![project])? > 0;
+        if gone {
+            tx.execute("INSERT INTO loftflow_log (project, at, by, before, after, note) VALUES (?1, ?2, ?3, ?4, 'null', '')", params![project, now(), by, before])?;
+        }
+        tx.commit()?;
+        Ok(gone)
     }
 
     /// The latest changes to a project's LoftFlow, newest first: (at, by, before, after, note) as stored.

@@ -24,6 +24,8 @@ import { ActionButton } from "./ActionButton";
 import { LeaveGuard } from "./LeaveGuard";
 import { menuShift } from "../lib/tipPosition";
 import { ArrowLeft, ChevronDown, X } from "lucide-react";
+import { Link } from "react-router";
+import { projectSettingsHref } from "../lib/projectPage";
 import { chipsByRole, eventWords, nodeStates, sentToYou, type NodeState, type Tone } from "../lib/loftflowLive";
 import { LivePane, roleOfAgent, tookText, useFlowLive } from "./LoftFlowLive";
 import { ElasticPill } from "./ElasticPill";
@@ -88,8 +90,10 @@ function stepOf(steps: FlowStep[], p: Picked): number {
  *  until it's approved or rejected here; one that comes during a draft waits behind a line until it's saved or
  *  discarded. A flow never changed opens on the templates and "Describe how you want work checked" (#1033); later the
  *  templates open from the card's button and the box sits under the graph. A template over unsaved hand edits asks
- *  first. A description wakes the project's Lead, and the graph says it's drafting until its proposal comes back marked. */
-export function LoftFlowCard({ project }: { project: string }) {
+ *  first. A description wakes the project's Lead, and the graph says it's drafting until its proposal comes back marked.
+ *  With `group` (#1187) it's the group's flow in the Agents page's pane: its own head with no Live, the projects that
+ *  follow it, Save naming how many, and Remove at the foot of Changes. */
+export function LoftFlowCard({ project = "", group }: { project?: string; group?: string }) {
   const [view, setView] = useState<LoftFlowView | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   // The draft: what the editor shows and Save writes. `view.flow` is the saved flow.
@@ -110,22 +114,24 @@ export function LoftFlowCard({ project }: { project: string }) {
   const xl = useMedia(XL);
   const phone = !useMedia(MD);
   const [mode, setMode] = useState<"edit" | "live">("edit");
+  const [removing, setRemoving] = useState(false);
   const canvas = useWidth<HTMLDivElement>();
   const shown = useRef<FlowStep[]>([]);
   shown.current = steps;
 
   const findProposal = useCallback(() => {
+    if (group) return;
     api.needsYouList().then((l) => setProposal(l.items.find((i) => i.loftflow?.project === project) ?? null)).catch(() => {});
-  }, [project]);
+  }, [project, group]);
   const load = useCallback(() => {
     setView(null);
     setLoadErr(null);
     setProposal(null);
     setEdits([]);
-    api.loftflow(project).then((v) => (setView(v), setSteps(v.flow.steps))).catch((e) => setLoadErr(errorText(e)));
+    (group ? api.groupLoftflow(group) : api.loftflow(project)).then((v) => (setView(v), setSteps(v.flow.steps))).catch((e) => setLoadErr(errorText(e)));
     // A Lead's proposal for this project, if one waits: it shows in the graph's place.
     findProposal();
-  }, [project, findProposal]);
+  }, [project, group, findProposal]);
   useEffect(load, [load]);
 
   const roles = view?.roles ?? [];
@@ -157,8 +163,7 @@ export function LoftFlowCard({ project }: { project: string }) {
     const sent = steps;
     setSaving(true);
     setFail(null);
-    api
-      .setLoftflow(project, sent)
+    (group ? api.setGroupLoftflow(group, sent) : api.setLoftflow(project, sent))
       .then((v) => {
         setView(v);
         // An edit made while it saved stays a draft.
@@ -181,7 +186,7 @@ export function LoftFlowCard({ project }: { project: string }) {
   const editable = !!view && !p && !live;
   const laid = canvas.width ? layout(rows, canvas.width, editable) : null;
   // The flow drawn, in plain words: a proposal's when one shows.
-  const plain = view && <PlainWords steps={plainWords(p ? p.proposed.steps : steps, roles)} />;
+  const plain = view && <PlainWords steps={plainWords(p ? p.proposed.steps : steps, roles, group)} />;
 
   // A pick whose role or step is gone closes the panel.
   const at = picked ? stepOf(steps, picked) : -1;
@@ -201,7 +206,7 @@ export function LoftFlowCard({ project }: { project: string }) {
   const idle = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(idle.current), []);
   const sendDraft = async (text: string) => {
-    const { lead } = await api.draftLoftflow(project, text);
+    const { lead } = await (group ? api.draftGroupLoftflow(group, text) : api.draftLoftflow(project, text));
     setStart(false);
     setDrafting({ lead, since: new Date().toISOString(), before: proposal?.loftflow?.id ?? null });
   };
@@ -264,7 +269,7 @@ export function LoftFlowCard({ project }: { project: string }) {
       steps={steps}
       picked={open}
       role={role}
-      project={project}
+      projects={group ? [...(view?.follows ?? []), ...(view?.own ?? [])] : [project]}
       focusChecks={toChecks}
       save={edit}
       onMove={(n) => (setPicked({ ...open, n }), setSaid(`Check moved to step ${n + 1} of ${steps.filter((s) => s.kind === "check").length}.`))}
@@ -274,13 +279,127 @@ export function LoftFlowCard({ project }: { project: string }) {
 
   const starting = !!view && !p && (start ?? view.default);
   const current = templateOf(steps)?.name ?? null;
-  const describe = view && <Describe lead={view.lead} start={starting} drafting={drafting} blocked={dirty} onSend={sendDraft} />;
+  // A group with no Lead has nobody to draft: no box at all.
+  const describe = view && !(group && !view.lead) && <Describe lead={view.lead} start={starting} drafting={drafting} blocked={dirty} onSend={sendDraft} />;
   const templatesButton = view && !p && (
     <button type="button" className="btn shrink-0" aria-expanded={starting} onClick={() => setStart(!starting)}>
       {current ?? "Templates"}
       <ChevronDown aria-hidden className={cx("size-3.5 transition-transform", starting && "rotate-180")} />
     </button>
   );
+
+  const follows = view?.follows ?? [];
+  const removeFlow = () => {
+    // The pane opens on the templates again.
+    const back = (v: LoftFlowView) => (setView(v), (shown.current = v.flow.steps), setSteps(v.flow.steps), setEdits([]), setStart(null), setRemoving(false));
+    return api.removeGroupLoftflow(group!).then(back);
+  };
+
+  const content = loadErr ? (
+    <div className="flex flex-wrap items-center gap-3">
+      <p role="alert" className="min-w-0 flex-1 text-[13.5px] text-bad [overflow-wrap:anywhere]">Couldn't load the LoftFlow: {loadErr}.</p>
+      <button type="button" className="btn" onClick={load}>Try again</button>
+    </div>
+  ) : (
+    <>
+      {live && view ? (
+        <>
+          <Live project={project} steps={saved} role={role} xl={xl} phone={phone} />
+          {dirty && <p className="text-[12.5px] text-fg-3">Showing the saved flow. Your changes aren't saved yet.</p>}
+        </>
+      ) : (
+      <>
+      {p && proposal && <ProposalBanner item={proposal} onDone={load} />}
+      {dirty && proposal && <ProposalWaits item={proposal} />}
+      {drafting && !drafting.failed && <DraftingLine drafting={drafting} />}
+      {starting && (
+        <div data-start className="space-y-4">
+          {group && view.default && <p className="text-[13.5px] text-fg-2">{group}'s projects run their own flow or Loft's default until you save one.</p>}
+          <Templates current={current} role={role} onPick={pickTemplate} />
+          {describe}
+        </div>
+      )}
+      <div className="border-line max-sm:-mx-5 max-sm:border-y sm:rounded-xl sm:border xl:grid xl:grid-cols-[minmax(0,1fr)_320px]">
+        <div
+          ref={canvas.ref}
+          aria-busy={!view || undefined}
+          aria-label={!view ? "Loading the LoftFlow" : undefined}
+          className="relative bg-ink-900 bg-[radial-gradient(rgba(255,255,255,.08)_1px,transparent_1.3px)] bg-[length:22px_22px] sm:rounded-xl xl:rounded-r-none"
+          style={{ minHeight: laid?.height ?? 480 }}
+        >
+          {laid && (view ? (
+            <Graph laid={laid} role={role} steps={steps} picked={open} editable={editable} onPick={pick} onAdd={(r) => edit(addCheckStep(steps, r))} onAddRole={(i, r) => edit(addRole(steps, i, r))} />
+          ) : (
+            <Skeleton laid={laid} />
+          ))}
+        </div>
+        {xl && view && (
+          <div className="border-l border-line bg-ink-850 p-[18px] xl:rounded-r-xl">
+            {panel || (p ? (
+              <div>
+                <div className="text-[16px] font-medium leading-tight">A change is waiting</div>
+                <p className="mt-1.5 text-[12.5px] text-fg-3">This is the flow the Lead proposes. Approve or reject it above, then tap anything to change the flow.</p>
+                <div className="mt-5">{plain}</div>
+              </div>
+            ) : (
+              <div>
+                {plain}
+                <p className="mt-4 border-t border-line pt-3 text-[12px] text-fg-3">Tap anything on the flow to change it.</p>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+      {view && laid && !laid.note && laid.loop.length > 0 && <Legend />}
+      {group && view && <Followers follows={follows} own={view.own ?? []} />}
+      {!xl && plain && <div className="max-w-[560px]">{plain}</div>}
+      {!starting && describe}
+      {view && <Changes view={view} name={name} />}
+      {group && view && !view.default && (
+        <button type="button" className="-ml-2.5 rounded-lg px-2.5 py-1.5 text-[13px] text-bad hover:underline" onClick={() => setRemoving(true)}>Remove {group}'s flow</button>
+      )}
+      {removing && group && <RemoveFlow group={group} count={follows.length} onRemove={removeFlow} onClose={() => setRemoving(false)} />}
+      {ask && (
+        <ConfirmDialog
+          title={`Use the ${ask.name} template?`}
+          body="It replaces your unsaved changes."
+          confirmLabel={`Use ${ask.name}`}
+          onConfirm={() => use(ask)}
+          onClose={() => setAsk(null)}
+        />
+      )}
+      {!xl && panel && (
+        <Dialog title={open.role ? role(open.role).label : "Check"} size="sheet" onClose={() => close()} className="px-[18px] pb-[max(26px,env(safe-area-inset-bottom))] pt-2">
+          <div aria-hidden className="mx-auto mb-3 h-1 w-[38px] rounded-full bg-ink-600" />
+          {panel}
+        </Dialog>
+      )}
+      </>
+      )}
+      <p aria-live="polite" className="sr-only">{said}</p>
+      {/* The bar, announced once when it appears. */}
+      <p aria-live="polite" className="sr-only" data-draft-said>{dirty ? "Unsaved changes." : ""}</p>
+      {dirty && <DraftBar edits={edits.length ? edits : [describeChange(saved, steps, name)]} phone={phone} saving={saving} fail={fail} saveLabel={group && follows.length ? `Save for ${follows.length} project${follows.length === 1 ? "" : "s"}` : "Save"} onDiscard={discard} onSave={saveDraft} />}
+      <LeaveGuard when={dirty} />
+    </>
+  );
+
+  if (group) {
+    // An unknown group in the URL: the pane's empty state, not an error.
+    if (loadErr?.startsWith("No group called")) return <p className="py-10 text-center text-[13.5px] text-fg-2">No group called {group}.</p>;
+    return (
+      <section aria-label={`${group}'s LoftFlow`} className="space-y-4">
+        <div className="flex items-start gap-3 max-sm:flex-col">
+          <div className="min-w-0 flex-1">
+            <h2 className="text-[17px] font-medium tracking-tight [overflow-wrap:anywhere]">{group} · LoftFlow</h2>
+            <p className="mt-1 text-[12.5px] text-fg-2">How every ticket travels in {group}'s Deliveries.{p ? "" : " Tap anything to change it."}</p>
+          </div>
+          {templatesButton}
+        </div>
+        {content}
+      </section>
+    );
+  }
 
   return (
     <SettingsCard
@@ -302,88 +421,7 @@ export function LoftFlowCard({ project }: { project: string }) {
         </div>
       )}
     >
-      {loadErr ? (
-        <div className="flex flex-wrap items-center gap-3">
-          <p role="alert" className="min-w-0 flex-1 text-[13.5px] text-bad [overflow-wrap:anywhere]">Couldn't load the LoftFlow: {loadErr}.</p>
-          <button type="button" className="btn" onClick={load}>Try again</button>
-        </div>
-      ) : (
-        <>
-          {live && view ? (
-            <>
-              <Live project={project} steps={saved} role={role} xl={xl} phone={phone} />
-              {dirty && <p className="text-[12.5px] text-fg-3">Showing the saved flow. Your changes aren't saved yet.</p>}
-            </>
-          ) : (
-          <>
-          {p && proposal && <ProposalBanner item={proposal} onDone={load} />}
-          {dirty && proposal && <ProposalWaits item={proposal} />}
-          {drafting && !drafting.failed && <DraftingLine drafting={drafting} />}
-          {starting && (
-            <div data-start className="space-y-4">
-              <Templates current={current} role={role} onPick={pickTemplate} />
-              {describe}
-            </div>
-          )}
-          <div className="border-line max-sm:-mx-5 max-sm:border-y sm:rounded-xl sm:border xl:grid xl:grid-cols-[minmax(0,1fr)_320px]">
-            <div
-              ref={canvas.ref}
-              aria-busy={!view || undefined}
-              aria-label={!view ? "Loading the LoftFlow" : undefined}
-              className="relative bg-ink-900 bg-[radial-gradient(rgba(255,255,255,.08)_1px,transparent_1.3px)] bg-[length:22px_22px] sm:rounded-xl xl:rounded-r-none"
-              style={{ minHeight: laid?.height ?? 480 }}
-            >
-              {laid && (view ? (
-                <Graph laid={laid} role={role} steps={steps} picked={open} editable={editable} onPick={pick} onAdd={(r) => edit(addCheckStep(steps, r))} onAddRole={(i, r) => edit(addRole(steps, i, r))} />
-              ) : (
-                <Skeleton laid={laid} />
-              ))}
-            </div>
-            {xl && view && (
-              <div className="border-l border-line bg-ink-850 p-[18px] xl:rounded-r-xl">
-                {panel || (p ? (
-                  <div>
-                    <div className="text-[16px] font-medium leading-tight">A change is waiting</div>
-                    <p className="mt-1.5 text-[12.5px] text-fg-3">This is the flow the Lead proposes. Approve or reject it above, then tap anything to change the flow.</p>
-                    <div className="mt-5">{plain}</div>
-                  </div>
-                ) : (
-                  <div>
-                    {plain}
-                    <p className="mt-4 border-t border-line pt-3 text-[12px] text-fg-3">Tap anything on the flow to change it.</p>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-          {view && laid && !laid.note && laid.loop.length > 0 && <Legend />}
-          {!xl && plain && <div className="max-w-[560px]">{plain}</div>}
-          {!starting && describe}
-          {view && <Changes view={view} name={name} />}
-          {ask && (
-            <ConfirmDialog
-              title={`Use the ${ask.name} template?`}
-              body="It replaces your unsaved changes."
-              confirmLabel={`Use ${ask.name}`}
-              onConfirm={() => use(ask)}
-              onClose={() => setAsk(null)}
-            />
-          )}
-          {!xl && panel && (
-            <Dialog title={open.role ? role(open.role).label : "Check"} size="sheet" onClose={() => close()} className="px-[18px] pb-[max(26px,env(safe-area-inset-bottom))] pt-2">
-              <div aria-hidden className="mx-auto mb-3 h-1 w-[38px] rounded-full bg-ink-600" />
-              {panel}
-            </Dialog>
-          )}
-          </>
-          )}
-          <p aria-live="polite" className="sr-only">{said}</p>
-          {/* The bar, announced once when it appears. */}
-          <p aria-live="polite" className="sr-only" data-draft-said>{dirty ? "Unsaved changes." : ""}</p>
-          {dirty && <DraftBar edits={edits.length ? edits : [describeChange(saved, steps, name)]} phone={phone} saving={saving} fail={fail} onDiscard={discard} onSave={saveDraft} />}
-          <LeaveGuard when={dirty} />
-        </>
-      )}
+      {content}
     </SettingsCard>
   );
 }
@@ -501,7 +539,7 @@ const changes = (n: number) => `${n} change${n === 1 ? "" : "s"}`;
 /** The draft's bar at the bottom: what changed in words (over three, how many; on a phone, always how many), Discard
  *  and Save. A failed save says why, whole, on its own lines above them. On body, last: the card would hold a fixed bar inside it, and Discard
  *  and Save come after the editor in Tab order. */
-function DraftBar({ edits, phone, saving, fail, onDiscard, onSave }: { edits: string[]; phone: boolean; saving: boolean; fail: string | null; onDiscard: () => void; onSave: () => void }) {
+function DraftBar({ edits, phone, saving, fail, saveLabel, onDiscard, onSave }: { edits: string[]; phone: boolean; saving: boolean; fail: string | null; saveLabel: string; onDiscard: () => void; onSave: () => void }) {
   const words = phone ? changes(edits.length) : `Unsaved changes · ${edits.length > 3 ? changes(edits.length) : sentence(edits.join(", "))}`;
   return createPortal(
     <FloatingBar at="bottom" stacked={!!fail}>
@@ -512,7 +550,7 @@ function DraftBar({ edits, phone, saving, fail, onDiscard, onSave }: { edits: st
         <span className="min-w-0 truncate text-fg-2" title={words}>{words}</span>
       )}
       <button type="button" className={cx("btn-ghost shrink-0", fail && "ml-auto")} disabled={saving} onClick={onDiscard}>Discard</button>
-      <ActionButton className="shrink-0" pending={saving} pendingLabel="Saving…" onClick={onSave}>Save</ActionButton>
+      <ActionButton className="shrink-0" pending={saving} pendingLabel="Saving…" onClick={onSave}>{saveLabel}</ActionButton>
     </FloatingBar>,
     document.body,
   );
@@ -723,11 +761,12 @@ function StateLine({ role, state, short }: { role: string; state: NodeState; sho
 
 /** A node's or a frame's panel: what the step does and its edits, by what was tapped. Beside the canvas at xl, in the
  *  sheet below. */
-function Panel({ steps, picked, role, project, focusChecks, save, onMove, onClose }: {
+function Panel({ steps, picked, role, projects, focusChecks, save, onMove, onClose }: {
   steps: FlowStep[];
   picked: Picked;
   role: (r: string) => FlowRole;
-  project: string;
+  /** Whose repo labels Checks offers: the project's, or every project of a group. */
+  projects: string[];
   focusChecks: boolean;
   save: (next: FlowStep[]) => void;
   onMove: (n: number) => void;
@@ -835,7 +874,7 @@ function Panel({ steps, picked, role, project, focusChecks, save, onMove, onClos
         <>
           {does(DOES[r.role])}
           <div ref={checksBox}>
-            <Checks project={project} role={r} label={here?.label} onPick={(l) => save(setLabel(steps, i, r.role, l))} />
+            <Checks projects={projects} role={r} label={here?.label} onPick={(l) => save(setLabel(steps, i, r.role, l))} />
           </div>
           {fails}
           {remove("Remove from Check", removeRole(steps, i, r.role), `[data-pick="${pickKey({ kind: "check", n: picked.n, role: null })}"]`)}
@@ -864,12 +903,15 @@ function Panel({ steps, picked, role, project, focusChecks, save, onMove, onClos
   );
 }
 
-/** Which tickets a role checks: every ticket, or only those with one of the repo's labels. One tap picks. */
-function Checks({ project, role, label, onPick }: { project: string; role: FlowRole; label?: string; onPick: (l: string | null) => void }) {
+/** Which tickets a role checks: every ticket, or only those with one of the repos' labels. One tap picks. */
+function Checks({ projects, role, label, onPick }: { projects: string[]; role: FlowRole; label?: string; onPick: (l: string | null) => void }) {
   const [labels, setLabels] = useState<{ list: string[] } | { err: string } | null>(null);
+  const key = projects.join("\n");
   useEffect(() => {
-    api.projectLabels(project).then((v) => setLabels({ list: v.labels })).catch((e) => setLabels({ err: errorText(e) }));
-  }, [project]);
+    Promise.all(key.split("\n").filter(Boolean).map((p) => api.projectLabels(p)))
+      .then((vs) => setLabels({ list: [...new Set(vs.flatMap((v) => v.labels))] }))
+      .catch((e) => setLabels({ err: errorText(e) }));
+  }, [key]);
   const list = labels && "list" in labels ? (label && !labels.list.includes(label) ? [label, ...labels.list] : labels.list) : label ? [label] : [];
   const radio = (on: boolean, text: ReactNode, l: string | null) => (
     <label key={l ?? ""} className="flex cursor-pointer items-center gap-2 py-1 text-[13.5px] text-fg-2">
@@ -998,10 +1040,44 @@ function Popover({ open, onClose, menu, children }: { open: boolean; onClose: ()
   );
 }
 
+/** Under a group's graph: the projects that follow its flow, each a link to its settings, and those with their own. */
+function Followers({ follows, own }: { follows: string[]; own: string[] }) {
+  const links = (ps: string[]) => ps.map((p, i) => (
+    <span key={p}>{i > 0 && ", "}<Link to={projectSettingsHref(p, "team")} className="text-fg hover:underline">{p}</Link></span>
+  ));
+  return (
+    <p data-followers className="text-[13px] text-fg-2 [overflow-wrap:anywhere]">
+      {follows.length ? <><span className="font-medium text-fg">{follows.length} project{follows.length === 1 ? " follows" : "s follow"} it:</span> {links(follows)}.</> : "No project follows it yet."}
+      {own.length > 0 && <> {links(own)} {own.length === 1 ? "has its" : "have their"} own flow.</>}
+    </p>
+  );
+}
+
+/** Asks before a group's flow goes: its projects run the default again. */
+function RemoveFlow({ group, count, onRemove, onClose }: { group: string; count: number; onRemove: () => Promise<unknown>; onClose: () => void }) {
+  const act = useAction();
+  const its = count ? `Its ${count} project${count === 1 ? " goes" : "s go"} back to Loft's default flow. ` : "";
+  return (
+    <ConfirmDialog
+      title={`Remove ${group}'s flow?`}
+      body={`${its}Projects with their own flow keep it.`}
+      confirmLabel="Remove flow"
+      pendingLabel="Removing…"
+      danger
+      pending={act.busy}
+      error={act.error}
+      onConfirm={() => act.run(onRemove)}
+      onClose={onClose}
+    />
+  );
+}
+
 /** The change log: who changed the LoftFlow and when, newest first, the last 5 with Show all for the rest. */
 function Changes({ view, name }: { view: LoftFlowView; name: (r: string) => string }) {
   const [all, setAll] = useState(false);
-  const lines = [...view.log.map((e) => ({ text: changeLine(e, name), at: e.at as string | null })), { text: "Made from the Ticket reviewers setting", at: null }];
+  // A group's flow starts from a template, not from a project's Ticket reviewers.
+  const first = view.group ? [] : [{ text: "Made from the Ticket reviewers setting", at: null }];
+  const lines = [...view.log.map((e) => ({ text: changeLine(e, name), at: e.at as string | null })), ...first];
   const shown = all ? lines : lines.slice(0, SHOWN_CHANGES);
   return (
     <div className="space-y-1">

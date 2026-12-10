@@ -1138,6 +1138,11 @@ export const api = {
   loftflow: (project: string) => req<LoftFlowView>("GET", `/projects/loftflow?project=${encodeURIComponent(project)}`),
   setLoftflow: (project: string, steps: FlowStep[]) => req<LoftFlowView>("PUT", "/projects/loftflow", { project, steps }),
   draftLoftflow: (project: string, text: string) => req<{ lead: { id: string; name: string; avatar: Avatar } }>("POST", "/projects/loftflow/draft", { project, text }),
+  /** A group's LoftFlow (#1187): read, saved and removed by the group's name. */
+  groupLoftflow: (group: string) => req<LoftFlowView>("GET", `/projects/loftflow?group=${encodeURIComponent(group)}`),
+  setGroupLoftflow: (group: string, steps: FlowStep[]) => req<LoftFlowView>("PUT", "/projects/loftflow", { group, steps }),
+  removeGroupLoftflow: (group: string) => req<LoftFlowView>("DELETE", `/projects/loftflow?group=${encodeURIComponent(group)}`),
+  draftGroupLoftflow: (group: string, text: string) => req<{ lead: { id: string; name: string; avatar: Avatar } }>("POST", "/projects/loftflow/draft", { group, text }),
   decideLoftflow: (id: number, decision: "approve" | "reject") => req<LoftFlowView>("POST", `/projects/loftflow/proposals/${id}`, { decision }),
 
   agents: () => req<Agent[]>("GET", "/agents"),

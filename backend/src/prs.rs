@@ -392,7 +392,7 @@ async fn needs(state: &AppState, pr: &mut PullRequest) -> Vec<&'static str> {
         let project = project_of(state, &pr.slug).await.unwrap_or(opener_project);
         let labelled = |l: &str| if l.eq_ignore_ascii_case("ui") { ui } else { pr.labels.iter().any(|x| x.eq_ignore_ascii_case(l)) };
         let staffed = |r: &str| all.iter().any(|a| a.role == r && a.team() == team);
-        roles = crate::loftflow::checks(state, &project).into_iter().flatten().filter(|r| r.label.as_deref().is_none_or(labelled) && staffed(&r.role)).map(|r| r.role).collect();
+        roles = crate::loftflow::checks(state, &project, &team).into_iter().flatten().filter(|r| r.label.as_deref().is_none_or(labelled) && staffed(&r.role)).map(|r| r.role).collect();
     }
     let gives = |kind: &str| {
         roles.iter().any(|r| match r.as_str() {

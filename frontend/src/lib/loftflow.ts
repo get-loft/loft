@@ -12,8 +12,13 @@ export type FlowAgent = { id: string; ids: string[]; name: string; avatar: Avata
 export type FlowRole = { role: string; label: string; agent: FlowAgent | null; groups?: { group: string; agent: FlowAgent | null }[] | null };
 /** `note`: an approved Lead's proposal's reason (`by` is "lead"). */
 export type FlowLogEntry = { at: string; by: string; before: { steps: FlowStep[] } | null; after: { steps: FlowStep[] } | null; note?: string };
-/** `lead`: the project's Lead, who drafts a flow from a description (none: the describe box says so). */
-export type LoftFlowView = { project: string; flow: { steps: FlowStep[] }; default: boolean; log: FlowLogEntry[]; roles: FlowRole[]; lead?: { id: string; name: string; avatar: Avatar } | null };
+/** `lead`: the project's (or the group's) Lead, who drafts a flow from a description (none: the describe box says
+ *  so). A group's (#1187) has `group`, and the projects that `follows` it and those with their `own` flow; `default`
+ *  there means the group has no flow yet. */
+export type LoftFlowView = {
+  project?: string; group?: string; flow: { steps: FlowStep[] }; default: boolean; log: FlowLogEntry[]; roles: FlowRole[]; lead?: { id: string; name: string; avatar: Avatar } | null;
+  follows?: string[]; own?: string[];
+};
 
 /** The roles a check step takes. */
 export const CHECK_ROLES = ["qa", "security", "designer", "code_reviewer"];
@@ -130,6 +135,8 @@ export function describeChange(before: FlowStep[], after: FlowStep[], roleName: 
 export function changeLine(e: FlowLogEntry, roleName?: (role: string) => string): string {
   if (e.by === "lead") return `Lead's proposal, approved by you: "${e.note ?? ""}"`;
   const who = e.by === "user" ? "You" : e.by;
+  // A group's flow removed (#1187).
+  if (!e.after) return `${who} removed the flow`;
   return `${who} ${describeChange(e.before?.steps ?? [], e.after?.steps ?? [], roleName)}`;
 }
 
@@ -233,11 +240,14 @@ const and = (names: string[]) => (names.length < 2 ? names.join("") : `${names.s
 
 /** The flow as the "In plain words" list says it: every step in order, those switched off (the Design step, no Code
  *  Review) dimmed with what that means, each check step saying who reviews what, and always who looks at the screens. */
-export function plainWords(steps: FlowStep[], roles: FlowRole[]): PlainStep[] {
+export function plainWords(steps: FlowStep[], roles: FlowRole[], group?: string): PlainStep[] {
   const role = (r: string) => roles.find((x) => x.role === r);
   const who = (r: string) => (PERSON.includes(r) ? "the " : "") + (role(r)?.label ?? r);
   const has = (r: string) => !!role(r)?.agent;
-  const skippedOf = (s: FlowStep) => s.roles.filter((r) => !has(r.role)).map((r) => `${upper(who(r.role))} is skipped: no agent on this team has that role.`);
+  // A group's flow: a project's own agent in the role steps in (#1187).
+  const missing = (r: string) =>
+    group ? `No ${role(r)?.label ?? r} in ${group}: a project's ${role(r)?.label ?? r} steps in when it has one.` : `${upper(who(r))} is skipped: no agent on this team has that role.`;
+  const skippedOf = (s: FlowStep) => s.roles.filter((r) => !has(r.role)).map((r) => missing(r.role));
   // "UI tickets", or "tickets labelled <chip>".
   const tickets = (label: string): PlainPart[] => (label === "ui" ? ["UI tickets"] : ["tickets labelled ", { label }]);
   const verb = (names: string[], one: string, many: string) => `${and(names)} ${names.length > 1 ? many : one}`;

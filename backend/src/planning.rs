@@ -15049,6 +15049,41 @@ pub(crate) mod tests {
         assert!(w[0].contains("Ready to hand out now: #41."), "{}", w[0]);
     }
 
+    /// #1187: a group's flow with the Design step on holds its Deliveries' UI tickets, and turning it off on the group
+    /// wakes them, as a project's does.
+    #[tokio::test]
+    async fn the_design_step_turned_off_on_a_groups_flow_wakes_that_groups_deliveries() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("kiln-off", "octo/kiln-off");
+        let mut screen = ticket("Screen", &[]);
+        screen["ui"] = json!(true);
+        let (planner, card, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
+        let lead = busy(&st, "Kiln Lead", name, "lead");
+        busy(&st, "Kiln Dev", name, "dev");
+        busy(&st, "Kiln Designer", name, "designer");
+        // The planner's group, the one the Delivery records, is named after the project.
+        for mut a in st.db.list_agents().unwrap() {
+            a.group = name.into();
+            st.db.save_agent(&a).unwrap();
+        }
+        let group_design = |on: bool| {
+            let mut flow = serde_json::to_value(crate::loftflow::default_flow(&st, "")).unwrap();
+            flow["steps"][0]["on"] = json!(on);
+            crate::loftflow::put_route(State(st.clone()), Json(json!({ "group": name, "steps": flow["steps"] })))
+        };
+        group_design(true).await.ok().unwrap();
+        let d = || st.db.get_delivery(slug, 40).unwrap().unwrap();
+        press(&st, &planner, &card).await.unwrap();
+        assert_eq!(d().state, "running");
+        assert!(crate::delivery::design_pending(&st, &d()), "the group's flow holds the UI ticket for the design");
+        assert!(woken(&st, &lead).is_empty());
+
+        group_design(false).await.ok().unwrap();
+        let w = woken(&st, &lead);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("Ready to hand out now: #41."), "{}", w[0]);
+    }
+
     #[tokio::test]
     async fn grill_ui_on_a_spec_not_started_runs_its_ui_grill_like_the_cards_button() {
         let (fake, st) = (fake_github(), state());
