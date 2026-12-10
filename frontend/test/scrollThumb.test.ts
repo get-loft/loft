@@ -78,13 +78,11 @@ test("the shortened thumb stays against the edge it pushes on, never below half 
   assert.deepEqual(bandThumb(r, 3, "end"), { top: 250, height: 50 });
 });
 
-test("the content yields up at the end and down at the top, at most 40px, less what the scroll's own bounce moved it", () => {
+test("the content yields up at the end and down at the top, at most 40px", () => {
   assert.equal(BAND_SHIFT, 40);
   assert.equal(bandShift(0.5, "end"), -20);
   assert.equal(bandShift(0.5, "top"), 20);
   assert.equal(bandShift(2, "top"), 40);
-  assert.equal(bandShift(0.5, "end", 15), -5);
-  assert.equal(bandShift(0.5, "end", 30), 0);
   assert.equal(bandShift(0.01, "end"), 0);
 });
 
@@ -95,7 +93,7 @@ function run(frames: number, input: (i: number) => Partial<BandInput>, from: Ban
   let b = from;
   for (let i = 0; i < frames; i++) {
     const x = input(i);
-    b = bandStep(b, FRAME, { push: x.push ?? 0, drag: x.drag ?? 0, over: x.over ?? 0 });
+    b = bandStep(b, FRAME, { push: x.push ?? 0, drag: x.drag ?? 0 });
     out.push(b);
   }
   return out;
@@ -146,11 +144,6 @@ test("dragging the thumb past the limit follows how far, holds while held, and e
   const at = (ms: number) => back[Math.round(ms / FRAME) - 1].n;
   assert.ok(at(100) > 0.05, "not snapping back");
   assert.ok(at(500) < 0.02, `still out at 500ms: ${at(500)}`);
-});
-
-test("Safari's own bounce past the limit counts as a push", () => {
-  const b = run(20, () => ({ over: 30 }));
-  assert.ok(b[b.length - 1].n > 0.1);
 });
 
 test("with nothing pushing, the band stays at rest", () => {

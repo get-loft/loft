@@ -67,6 +67,13 @@ function mount(top: number) {
   return { m, scroller, thumb };
 }
 const wheel = (el: HTMLElement, deltaY: number) => act(() => { el.dispatchEvent(new dom.window.WheelEvent("wheel", { deltaY, bubbles: true })); });
+const scrolled = (el: HTMLElement) => act(() => { el.dispatchEvent(new dom.window.Event("scroll")); });
+// jsdom has no PointerEvent nor pointer capture: a mouse event carrying the pointer's id stands in.
+function pointer(el: HTMLElement, type: string, clientY: number) {
+  const e = new dom.window.MouseEvent(type, { clientY, button: 0, bubbles: true, cancelable: true });
+  Object.defineProperty(e, "pointerId", { value: 1 });
+  act(() => { el.dispatchEvent(e); });
+}
 const band = (el: HTMLElement) => parseFloat(el.style.getPropertyValue("--band") || "0");
 // The thumb at rest: the visible 40% of a 394px track.
 const REST = (394 * 400) / 1000;
@@ -126,7 +133,7 @@ test("while the content is out, the scroll height is held and pushing on keeps i
   // A layer that sets the height moved with the content: the browser shortened the range and pulled the scroll back.
   m.height = 960;
   m.top = 560;
-  act(() => { scroller.dispatchEvent(new dom.window.Event("scroll")); });
+  scrolled(scroller);
   frames(30, () => wheel(scroller, 20));
   assert.equal(scroller.dataset.band, "1");
   assert.ok(band(scroller) < -10, `band ${band(scroller)}`);
@@ -138,6 +145,57 @@ test("keys and the app's own scrolls never push", () => {
   m.top = 600;
   act(() => { scroller.dispatchEvent(new dom.window.Event("scroll")); });
   frames(20);
+  assert.equal(scroller.dataset.band, undefined);
+  assert.equal(band(scroller), 0);
+});
+
+test("scrolling away from the edge while the band is still out, then back toward it, doesn't push", () => {
+  const { m, scroller, thumb } = mount(600);
+  frames(10, () => wheel(scroller, 20));
+  const pushed = band(scroller);
+  assert.ok(pushed < -5, `band ${pushed}`);
+  m.top = 300;
+  scrolled(scroller);
+  // Scrolling down in the middle, quickly, before the band is back.
+  frames(8, () => {
+    wheel(scroller, 20);
+    m.top += 20;
+    scrolled(scroller);
+  });
+  assert.ok(band(scroller) > pushed, `band grew to ${band(scroller)}`);
+  frames(30);
+  assert.equal(scroller.dataset.band, undefined);
+  assert.equal(scroller.style.getPropertyValue("--band-floor"), "");
+  assert.ok(Math.abs(parseFloat(thumb.style.height) - REST) < 1e-6);
+});
+
+for (const release of ["pointerup", "pointercancel"]) {
+  test(`dragging the thumb past the end bands it while held, and ${release} lets it come back`, () => {
+    const { m, scroller, thumb } = mount(600);
+    (thumb as any).setPointerCapture = () => {};
+    pointer(thumb, "pointerdown", 300);
+    pointer(thumb, "pointermove", 330);
+    frames(20);
+    assert.equal(m.top, 600);
+    assert.equal(scroller.dataset.band, "1");
+    assert.ok(band(scroller) < -10, `band ${band(scroller)}`);
+    // Held still, it stays out.
+    frames(20);
+    assert.equal(scroller.dataset.band, "1");
+    pointer(thumb, release, 330);
+    frames(40);
+    assert.equal(scroller.dataset.band, undefined);
+    assert.equal(band(scroller), 0);
+    assert.equal(scroller.style.getPropertyValue("--band-floor"), "");
+  });
+}
+
+test("a wheel over a dialog opened inside the scroller never pushes", () => {
+  const { scroller } = mount(600);
+  const dialog = document.createElement("div");
+  dialog.setAttribute("role", "dialog");
+  scroller.append(dialog);
+  frames(20, () => wheel(dialog, 20));
   assert.equal(scroller.dataset.band, undefined);
   assert.equal(band(scroller), 0);
 });

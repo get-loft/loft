@@ -84,10 +84,9 @@ const REST = 0.001;
  *  at the most). */
 export type Band = { rate: number; slow: number; n: number };
 export const BAND_AT_REST: Band = { rate: 0, slow: 0, n: 0 };
-/** One frame's input: the wheel px pushing on past the edge the scroller stands at (`push`), how far a drag of the thumb
- *  is past the limit (`drag`, px of the thumb), and how far the scroll itself went past it (`over`, Safari's own
- *  bounce). */
-export type BandInput = { push: number; drag: number; over: number };
+/** One frame's input: the wheel px pushing on past the edge the scroller stands at (`push`), and how far a drag of the
+ *  thumb is past the limit (`drag`, px of the thumb). */
+export type BandInput = { push: number; drag: number };
 
 // A low-pass step, the same at any frame rate.
 const ease = (from: number, to: number, dt: number, tau: number) => from + (to - from) * (1 - Math.exp(-dt / tau));
@@ -103,7 +102,7 @@ export function bandStep(b: Band, dt: number, input: BandInput): Band {
   const slow = ease(b.slow, rate, dt, SLOW_MS);
   // How much of the push still counts: all of it while the hand keeps it up, none once it's well below its recent level.
   const held = slow < 1 ? 1 : smoothstep((rate / slow - 0.4) / 0.45);
-  const push = rate * REACH_S * held + Math.abs(input.drag) * DRAG_GAIN + Math.max(0, input.over);
+  const push = rate * REACH_S * held + Math.abs(input.drag) * DRAG_GAIN;
   const to = 1 - Math.exp(-Math.pow(push / PUSH_SCALE, 1.5));
   return { rate, slow, n: ease(b.n, to, dt, to >= b.n ? DRAW_MS : BACK_MS) };
 }
@@ -119,10 +118,9 @@ export function bandThumb(r: { top: number; height: number }, n: number, edge: E
   return { top: edge === "end" ? r.top + r.height - height : r.top, height };
 }
 
-/** How far the content yields (px, up at the end, down at the top), less what the scroll's own bounce already moved it
- *  (`over`); 0 below one px. */
-export function bandShift(n: number, edge: Edge, over = 0): number {
-  const px = Math.max(0, BAND_SHIFT * Math.min(1, Math.max(0, n)) - Math.max(0, over));
+/** How far the content yields (px, up at the end, down at the top); 0 below one px. */
+export function bandShift(n: number, edge: Edge): number {
+  const px = BAND_SHIFT * Math.min(1, Math.max(0, n));
   if (px < 1) return 0;
   return edge === "end" ? -px : px;
 }

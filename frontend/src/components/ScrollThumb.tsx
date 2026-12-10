@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type HTMLAttributes, type Ref } from "react";
 import { cx } from "../lib/format";
 import { isTyping } from "../lib/shortcuts";
-import { BAND_AT_REST, bandAtRest, bandShift, bandStep, bandThumb, dragOver, dragScroll, edgeOf, FADE_AFTER_MS, INSET, pushesOn, thumbRect, wheelPx, type Band, type Edge, type Metrics } from "../lib/scrollThumb";
+import { BAND_AT_REST, BAND_SHIFT, bandAtRest, bandShift, bandStep, bandThumb, dragOver, dragScroll, edgeOf, FADE_AFTER_MS, INSET, pushesOn, thumbRect, wheelPx, type Band, type Edge, type Metrics } from "../lib/scrollThumb";
 
 // A scroll this soon after the user's wheel, key, touch or drag is theirs; others (the chat sticking to its end) are the
 // app's, and don't show the thumb.
@@ -63,12 +63,6 @@ export function ScrollThumb({ scroller, ends = INSET }: { scroller: HTMLElement 
     let drag: { id: number; y: number; from: Metrics } | null = null;
     let over = false;
 
-    // How far the scroll itself went past the limit (Safari's own bounce), toward the edge it went past.
-    const bounce = (m: Metrics): { px: number; edge: Edge } | null => {
-      if (m.top < 0) return { px: -m.top, edge: "top" };
-      const past = m.top - (m.height - m.view);
-      return past > 0 && m.height > m.view ? { px: past, edge: "end" } : null;
-    };
     const place = () => {
       const m = metrics();
       const rest = thumbRect(m, ends);
@@ -94,30 +88,29 @@ export function ScrollThumb({ scroller, ends = INSET }: { scroller: HTMLElement 
     const reduced = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
     const desktop = () => window.matchMedia?.("(min-width: 48rem)").matches ?? true;
     const banding = () => desktop() && !reduced();
+    const unband = () => {
+      delete scroller.dataset.band;
+      scroller.style.removeProperty("--band");
+      scroller.style.removeProperty("--band-floor");
+    };
 
     // One frame of the band, then the next while anything still moves it.
     const tick = () => {
       frame = 0;
       const t = performance.now();
-      const b = bounce(metrics());
-      if (b) bandEdge = b.edge;
-      band = bandStep(band, Math.min(t - frameAt, 100), { push, drag: dragPast, over: b?.px ?? 0 });
+      band = bandStep(band, Math.min(t - frameAt, 100), { push, drag: dragPast });
       frameAt = t;
       push = 0;
       if ((bandAtRest(band) && !dragPast) || !banding()) {
         band = BAND_AT_REST;
-        delete scroller.dataset.band;
-        scroller.style.removeProperty("--band");
+        unband();
       } else {
-        const shift = bandShift(band.n, bandEdge, b?.px ?? 0);
+        const shift = bandShift(band.n, bandEdge);
         if (shift) {
           scroller.style.setProperty("--band-floor", `${restHeight}px`);
           scroller.style.setProperty("--band", `${shift}px`);
           scroller.dataset.band = "1";
-        } else {
-          delete scroller.dataset.band;
-          scroller.style.removeProperty("--band");
-        }
+        } else unband();
         frame = requestAnimationFrame(tick);
       }
       place();
@@ -133,19 +126,18 @@ export function ScrollThumb({ scroller, ends = INSET }: { scroller: HTMLElement 
 
     const onScroll = () => {
       seenTop = scroller.scrollTop;
-      if (byUser()) {
-        show();
-        // Safari's own bounce counts as a push too.
-        if (banding() && bounce(metrics())) kick();
-      } else if (thumb.dataset.shown) place();
+      if (byUser()) show();
+      else if (thumb.dataset.shown) place();
     };
     const onWheel = (e: WheelEvent) => {
       mark();
       if (innerTakes(e.target, scroller, e.deltaY) || !banding()) return;
       const m = metrics();
       const dy = wheelPx(e, m.view);
-      // While the band is out, pushing on toward its edge keeps it going, whatever the yielded content does to the height.
-      const out = band.n > 0 && pushesOn(bandEdge, dy) ? bandEdge : null;
+      // While the band is out and the scroller still at its edge, pushing on toward it keeps it going, even if the
+      // yielded content nudged the scroll a little off it (by at most what the content moved). Scrolled away, it's over.
+      const off = bandEdge === "top" ? m.top : m.height - m.view - m.top;
+      const out = band.n > 0 && off <= BAND_SHIFT && pushesOn(bandEdge, dy) ? bandEdge : null;
       const at = out ?? edgeOf(m);
       const was = out ?? edgeOf({ ...m, top: seenTop });
       seenTop = m.top;
@@ -207,8 +199,7 @@ export function ScrollThumb({ scroller, ends = INSET }: { scroller: HTMLElement 
     return () => {
       clearTimeout(fade);
       if (frame) cancelAnimationFrame(frame);
-      delete scroller.dataset.band;
-      scroller.style.removeProperty("--band");
+      unband();
       ro?.disconnect();
       scroller.removeEventListener("scroll", onScroll);
       scroller.removeEventListener("wheel", onWheel);
