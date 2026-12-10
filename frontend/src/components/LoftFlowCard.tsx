@@ -380,7 +380,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
           style={{ minHeight: laid?.height ?? 480 }}
         >
           {laid && (view ? (
-            <Graph laid={laid} role={role} steps={drawn} picked={open} editable={editable} onPick={pick} onAdd={(r) => edit(addCheckStep(steps, r))} onAddRole={(i, r) => edit(addRole(steps, i, r))} />
+            <Graph laid={laid} role={role} steps={drawn} switches={!following} picked={open} editable={editable} onPick={pick} onAdd={(r) => edit(addCheckStep(steps, r))} onAddRole={(i, r) => edit(addRole(steps, i, r))} />
           ) : (
             <Skeleton laid={laid} />
           ))}
@@ -673,8 +673,10 @@ function Skeleton({ laid }: { laid: Layout }) {
 
 /** The graph over the canvas: the edges and the loop (decoration), and the flow as an ordered list, one item per
  *  step, a frame's roles a list inside it, in reading and Tab order. */
-function Graph({ laid, role, steps, picked, editable, onPick, onAdd, onAddRole, live, loops = 0, toYou = false }: {
+function Graph({ laid, role, steps, picked, editable, onPick, onAdd, onAddRole, live, loops = 0, toYou = false, switches = true }: {
   laid: Layout;
+  /** An off step's node shows its switch; not on a following project's group flow (#1188), where it's no control. */
+  switches?: boolean;
   /** In Live, what each node says. */
   live?: (kind: StepKind, role: string) => NodeLive | undefined;
   /** In Live, how many times the picked ticket was sent back: the loop's caption says so. */
@@ -705,7 +707,7 @@ function Graph({ laid, role, steps, picked, editable, onPick, onAdd, onAddRole, 
         {laid.rows.map((r, i) => {
           const node = (n: LaidNode, o?: { x: number; y: number }) => {
             const q = { kind: r.kind, n: r.n, role: n.role };
-            return <Node key={n.role} node={n} row={r} role={role(n.role)} origin={o} picked={!!picked && pickKey(picked) === pickKey(q)} onPick={editable ? (checks) => onPick(q, checks) : undefined} live={r.on ? live?.(r.kind, n.role) : undefined} />;
+            return <Node key={n.role} node={n} row={r} role={role(n.role)} origin={o} picked={!!picked && pickKey(picked) === pickKey(q)} onPick={editable ? (checks) => onPick(q, checks) : undefined} live={r.on ? live?.(r.kind, n.role) : undefined} switches={switches} />;
           };
           if (!r.frame) return <li key={i} data-kind={r.kind}>{node(r.nodes[0])}</li>;
           const [x1, y1, x2, y2] = r.frame;
@@ -752,8 +754,9 @@ function Graph({ laid, role, steps, picked, editable, onPick, onAdd, onAddRole, 
 
 /** One role's node: its sticker, its name and what it does, a proposal's mark, and the label pill on the edge into it.
  *  A button opening its panel when the flow is editable. A ghost (an optional step that's off) shows its switch off. */
-function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick, live }: {
+function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick, live, switches = true }: {
   node: LaidNode;
+  switches?: boolean;
   row: LaidRow;
   role: FlowRole;
   origin?: { x: number; y: number };
@@ -792,7 +795,7 @@ function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick, live }
         {liveLine && !skipped ? <span className={cx("block truncate leading-snug", node.stacked ? "text-[10.5px]" : "text-[11.5px]")}>{liveLine}</span>
         : (asLine || skipped || !node.bare) && line && <span className={cx("block leading-snug", asLine ? "line-clamp-2 font-mono text-fg-2" : "truncate text-fg-3", node.stacked ? "text-[10.5px]" : "text-[11.5px]")}>{line}</span>}
       </span>
-      {ghost && <span aria-hidden className="relative h-[18px] w-[30px] shrink-0 rounded-full bg-ink-600 after:absolute after:left-0.5 after:top-0.5 after:size-3.5 after:rounded-full after:bg-fg-2 after:content-['']" />}
+      {ghost && switches && <span aria-hidden className="relative h-[18px] w-[30px] shrink-0 rounded-full bg-ink-600 after:absolute after:left-0.5 after:top-0.5 after:size-3.5 after:rounded-full after:bg-fg-2 after:content-['']" />}
       {mark && <span className={cx("absolute right-2 top-0 -translate-y-1/2 rounded-full border bg-ink-950 px-1.5 font-mono text-[10px] leading-4", mark.text)}>{mark.word}</span>}
     </>
   );

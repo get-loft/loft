@@ -105,6 +105,9 @@ test("a following project's card says so, is read-only, and Edit Kiln's flow ope
   // Nodes don't open a panel.
   assert.equal(div.querySelectorAll("[data-pick]").length, 0, "nothing to tap");
   assert.match(text(div), /QATests it like a userSecurityLooks for holes/, "Kiln's flow drawn");
+  // The Design step's ghost keeps its words, without the switch: it's no control here.
+  assert.match(text(div), /DesignerOff · no mockups/);
+  assert.equal(div.querySelectorAll(".after\\:rounded-full").length, 0, "no switch on the read-only graph");
   await click(button("Edit Kiln's flow")!);
   assert.equal(at(), "/agents/groups/Kiln/flow");
   await unmount();
