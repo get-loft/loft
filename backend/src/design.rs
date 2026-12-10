@@ -526,7 +526,7 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
             let mut files: Vec<(String, Vec<u8>)> = vec![];
             for p in paths {
                 let p = p.as_str().unwrap_or("");
-                let html = std::path::Path::new(p.trim()).extension().is_some_and(|e| e.eq_ignore_ascii_case("html"));
+                let html = crate::uploads::is_html_path(p);
                 let read = if html { crate::uploads::read_html(state, &me.id, p).map(|t| (t.into_bytes(), "html")) } else { crate::uploads::read_image(state, &me.id, p) };
                 let (bytes, ext) = read.map_err(|e| format!("Mockup {e}. Nothing was written."))?;
                 let name = mockup_name(p, ext);

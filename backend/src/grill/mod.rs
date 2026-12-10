@@ -942,7 +942,7 @@ fn import_previews(state: &AppState, agent_id: &str, qs: &mut [Question]) -> Res
     let mut copied: Vec<String> = vec![];
     // The upload's name and whether it's HTML.
     let mut import = |path: &str, what: String| -> Result<(String, bool), String> {
-        let html = path.to_ascii_lowercase().ends_with(".html");
+        let html = crate::uploads::is_html_path(path);
         let f = if html { crate::uploads::import_html(state, agent_id, path) } else { crate::uploads::import_image(state, agent_id, path) };
         let f = f.map_err(|e| format!("{what}'s preview: {e}"))?;
         copied.push(f.clone());

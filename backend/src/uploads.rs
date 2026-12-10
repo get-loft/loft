@@ -45,6 +45,11 @@ const TYPES: [(&str, &str); 7] = [
 /// An HTML grill preview's or spec mockup's limit, in characters; also the html Component's `maxLength`.
 pub const MAX_HTML_CHARS: usize = 200_000;
 
+/// Whether a local path the agent gave (a grill preview, a spec mockup) is an HTML page: a `.html` name, any case.
+pub fn is_html_path(path: &str) -> bool {
+    std::path::Path::new(path.trim()).extension().is_some_and(|e| e.eq_ignore_ascii_case("html"))
+}
+
 /// A stored HTML preview's name (`<uuid>.html`). Kept out of `TYPES`: it's never an image in a message, and it's
 /// served as text, never as a page on Loft's origin.
 fn is_html(file: &str) -> bool {
@@ -643,6 +648,16 @@ mod tests {
             assert!(matches!(read(p), Err(ReadError::Outside)), "{p}");
         }
         assert!(matches!(read("docs/none.md"), Err(ReadError::Missing)));
+    }
+
+    #[test]
+    fn is_html_path_trims_and_ignores_case() {
+        for p in ["home.html", "Home-Full.HTML", "mocks/home.html ", " home.Html"] {
+            assert!(is_html_path(p), "{p}");
+        }
+        for p in ["home.png", "home.htm", "html", "home.html.png", ""] {
+            assert!(!is_html_path(p), "{p}");
+        }
     }
 
     #[cfg(windows)]
