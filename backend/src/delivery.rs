@@ -825,16 +825,18 @@ pub(crate) fn designable(state: &AppState, d: &Delivery, n: Option<i64>) -> bool
     crate::loftflow::design_on(state, &d.project) && !matches!(d.state.as_str(), "ready" | "settled" | "merged") && !ui.is_empty() && ui.iter().all(|t| t.state == "open" && t.agent.is_empty())
 }
 
-/// The UI grill of `d`'s spec ended: with the Design step on, the UI tickets that waited for its design start now,
-/// as any ticket does when it becomes ready (`advance`).
-pub async fn design_settled(state: &AppState, repo: &str, spec: i64) {
+/// The UI grill of `d`'s spec ended, or its design came after it ended (`attach_design`): with the Design step on, the
+/// UI tickets that waited for its design start now, as any ticket does when it becomes ready (`advance`). The line
+/// saying what moved, empty when nothing did.
+pub async fn design_settled(state: &AppState, repo: &str, spec: i64) -> String {
     let _held = state.publish_locks.of(repo).lock_owned().await;
-    let Some(d) = state.db.get_delivery(repo, spec).ok().flatten() else { return };
+    let Some(d) = state.db.get_delivery(repo, spec).ok().flatten() else { return String::new() };
     if d.state != "running" || !ready_tickets(state, &d).iter().any(|t| is_ui(state, &d, t)) {
-        return;
+        return String::new();
     }
     let line = advance(state, repo, spec).await;
     tracing::info!("delivery {repo}#{spec}: the design is approved.{}", line.trim_end());
+    line
 }
 
 /// Skip design on ticket #n of spec #spec's Delivery on `repo`: the user decided it is built without a design. Only the

@@ -15140,13 +15140,79 @@ pub(crate) mod tests {
         assert!(woken(&st, &lead).is_empty() && woken(&st, &dev).is_empty(), "nothing to hand out yet");
 
         grill_ui(&st, &iris, "#40", "c1").await.unwrap();
-        attach(&st, &iris, json!({ "spec": "### Home", "tickets": [{ "ticket": 41, "section": "### Home" }] })).await.unwrap();
+        // Attached while the grill runs: nothing moves until it ends.
+        let out = attach(&st, &iris, json!({ "spec": "### Home", "tickets": [{ "ticket": 41, "section": "### Home" }] })).await.unwrap();
+        assert!(out.ends_with(" Now finish the grill with `mcp__loft__grill_end`."), "{out}");
+        assert!(woken(&st, &lead).is_empty() && woken(&st, &dev).is_empty(), "the grill's end starts it");
         crate::grill::mcp_call(&st, &iris, "grill_end", &json!({ "summary": "Done." })).unwrap().unwrap();
         until(|| !woken(&st, &lead).is_empty()).await;
         let w = woken(&st, &lead);
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(w[0].contains("Ready to hand out now: #41."), "{}", w[0]);
         assert!(woken(&st, &dev).is_empty(), "the Lead hands it out");
+    }
+
+    /// #686: a design attached after its UI grill ended (the grill's end found none, so the ticket kept waiting) starts
+    /// the tickets it frees at once: the Delivery wakes the Dev, or the Lead when the team has one, and the reply says so.
+    async fn design_attached_after_the_grill_ended(name: &str, with_lead: bool) {
+        let (fake, st) = (fake_github(), state());
+        let slug = format!("octo/{name}");
+        let mut screen = ticket("Screen", &[]);
+        screen["needs_design"] = json!(true);
+        let (planner, card, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
+        let iris = team_designer(&st, name);
+        let lead = with_lead.then(|| busy(&st, "Lofty", name, "lead"));
+        let dev = busy(&st, "Builder", name, "dev");
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_issue(&slug, 40, "Rounds", &["spec"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_issue(&slug, 41, "Screen", &["ui", "needs-design"]));
+        for n in [40, 41] {
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(&slug, n, "open", "patched"));
+        }
+        design_step(&st, name, true).await;
+        press(&st, &planner, &card).await.unwrap();
+        let d = || st.db.get_delivery(&slug, 40).unwrap().unwrap();
+        assert_eq!(d().state, "running");
+
+        // The grill ends with no design: #41 still waits, and nobody is woken.
+        grill_ui(&st, &iris, "#40", "c1").await.unwrap();
+        crate::grill::mcp_call(&st, &iris, "grill_end", &json!({ "summary": "Mockups next." })).unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(crate::grill::ui_grill_on(&st, &slug, 40, "").is_none(), "the grill ended");
+        assert_eq!(crate::delivery::delivery_json(&st, &d())["design_wait"]["tickets"], json!(["#41"]));
+        assert!(lead.as_ref().is_none_or(|l| woken(&st, l).is_empty()) && woken(&st, &dev).is_empty());
+
+        // The design comes after: #41 starts now.
+        let out = attach(&st, &iris, json!({ "spec": "### Home", "tickets": [{ "ticket": 41, "section": "### Home" }] })).await.unwrap();
+        assert!(out.contains(" The UI grill had already ended, so spec #40's Delivery moves on now: "), "{out}");
+        assert!(!out.contains("grill_end"), "{out}");
+        assert!(crate::delivery::delivery_json(&st, &d()).get("design_wait").is_none());
+        match &lead {
+            Some(l) => {
+                let w = woken(&st, l);
+                assert!(w.len() == 1 && w[0].contains("Ready to hand out now: #41."), "{w:?}");
+                assert!(woken(&st, &dev).is_empty(), "the Lead hands it out");
+            }
+            None => {
+                assert_eq!(d().ticket(41).unwrap().state, "started");
+                assert!(woken(&st, &dev).last().is_some_and(|w| w.contains("build ticket #41 \"Screen\"")), "{:?}", woken(&st, &dev));
+            }
+        }
+
+        // Attached again: #41 waits no more, so nothing moves and nobody is woken twice.
+        let (leads, devs) = (lead.as_ref().map_or(0, |l| woken(&st, l).len()), woken(&st, &dev).len());
+        let again = attach(&st, &iris, json!({ "spec": "### Home", "tickets": [{ "ticket": 41, "section": "### Home, again" }] })).await.unwrap();
+        assert!(again.ends_with(" The UI grill had already ended, so there's nothing more to do: no ticket waits for the design any more."), "{again}");
+        assert_eq!((lead.as_ref().map_or(0, |l| woken(&st, l).len()), woken(&st, &dev).len()), (leads, devs));
+    }
+
+    #[tokio::test]
+    async fn a_design_attached_after_the_ui_grill_ended_wakes_the_dev_on_the_ticket() {
+        design_attached_after_the_grill_ended("late-design", false).await;
+    }
+
+    #[tokio::test]
+    async fn with_a_lead_a_design_attached_after_the_ui_grill_ended_wakes_the_lead() {
+        design_attached_after_the_grill_ended("late-design-lead", true).await;
     }
 
     /// Skip design on ticket #n of spec #40 on `slug`, as the end-of-planning card's button sends it: the reply, or the

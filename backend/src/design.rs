@@ -635,12 +635,18 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
         swap_mockups(&dir, new).map_err(|e| format!("The UI sections were written, but the mockups weren't kept: {e}. Call attach_design again."))?;
     }
     let branch_made = (d.standalone && committed.is_some()) || d.design.as_ref().is_some_and(|g| g.branch_made);
+    // Tickets waiting for this design, before it's saved: only an attach that frees some moves the Delivery on.
+    let held = d.tickets.iter().any(|t| crate::delivery::waits_for_design(state, &d, t));
     let design = Design { dir: dir.display().to_string(), mockups: kept_names.clone(), tickets, by: me.id.clone(), attached_at: crate::db::now(), grill: Some(s.id.clone()), before: taken, branch_made };
     let saved = crate::delivery::update(state, &d.repo, d.spec, |d| d.design = Some(design)).ok_or("The Delivery record couldn't be saved.")?;
     // It ended while the sections were written: `update` kept no design and took the mockups away.
     if saved.design.is_none() {
         return Err(format!("{} ended while the design was being attached, so it keeps no design and no mockups (the UI sections were written: {}).", spec_shown, written.join(", ")));
     }
+    // The grill had already ended (or ended while this ran): its end found no design to start the tickets with, so they
+    // start now, and the Delivery wakes its Dev (or its Lead). While the grill runs, its end starts them.
+    let ended = state.db.get_grill(&s.id).ok().flatten().is_none_or(|g| g.status == "ended");
+    let moved = if ended && held { crate::delivery::design_settled(state, &d.repo, d.spec).await } else { String::new() };
     let kept = if kept_names.is_empty() { "No mockups are attached.".to_string() } else { format!("{} mockup(s) are in `{}`: {}.", kept_names.len(), dir.display(), kept_names.join(", ")) };
     let md = match (&committed, given_md) {
         (Some(Some(sha)), _) if d.standalone => format!(" DESIGN.md is committed at the root of the ticket branch `{}` ({}): the ticket's Delivery builds on it, and it goes in the ticket's PR.", d.branch, &sha[..sha.len().min(7)]),
@@ -649,10 +655,12 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
         (None, Some(_)) => " The DESIGN.md wasn't taken: a plan kept in Loft has no repo to commit it to, so the design goes on without it.".into(),
         (None, None) => String::new(),
     };
-    Ok(format!(
-        "Attached the design: the `## UI` section is on {}. {kept}{md} The Dev and the reviewers get them in their briefs. Now finish the grill with `mcp__loft__grill_end`.",
-        written.join(", ")
-    ))
+    let next = match (ended, moved.trim()) {
+        (false, _) => " Now finish the grill with `mcp__loft__grill_end`.".to_string(),
+        (true, "") => " The UI grill had already ended, so there's nothing more to do: no ticket waits for the design any more.".to_string(),
+        (true, line) => format!(" The UI grill had already ended, so {spec_shown}'s Delivery moves on now: {line}"),
+    };
+    Ok(format!("Attached the design: the `## UI` section is on {}. {kept}{md} The Dev and the reviewers get them in their briefs.{next}", written.join(", ")))
 }
 
 #[cfg(test)]
