@@ -53,11 +53,11 @@ Loft running a spec's tickets, or one standalone ticket, from published to merge
 _Avoid_: Build, run, pipeline
 
 **LoftFlow**:
-A project's ordered list of steps that its Deliveries run: design before the build for specs with UI tickets, then the build, then the checks, then the final Code Review. Each step names one or more roles that run together, and may apply only to tickets with a given label (such as `ui`). The user edits it in Project settings; an agent can only propose a change, which waits for the user's approval.
+A project's ordered list of steps that its Deliveries run: design before the build for the tickets that Need design, then the build, then the checks, then the final Code Review. Each step names one or more roles that run together, and may apply only to tickets with a given label (such as `ui`). The user edits it in Project settings; an agent can only propose a change, which waits for the user's approval.
 _Avoid_: Workflow (that is a GitHub Actions workflow), pipeline, ticket flow
 
 **Step**:
-One stage of a LoftFlow: the roles it wakes, and the label a ticket needs for it to apply. A step whose role has no agent on the team is skipped.
+One stage of a LoftFlow: the roles it wakes, and the label a ticket needs for it to apply. A step whose role has no agent on the team is skipped, except the Design step: with no Designer, a ticket that Needs design waits, offering Skip design and setting up the team.
 _Avoid_: Stage, phase, job
 
 **Priority**:
