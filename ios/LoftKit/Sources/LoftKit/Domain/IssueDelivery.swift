@@ -65,35 +65,101 @@ public struct IssueDelivery: Codable, Hashable {
     /// UI tickets that only wait for the design (the LoftFlow's Design step); nil when none does, or from an older backend.
     public var designWait: DesignWait? = nil
 
-    /// UI tickets waiting for the design (`#41`, or a plan kept in Loft's titles in quotes), and the project's Designer
+    /// Tickets waiting for the design (`#41`, or a plan kept in Loft's titles in quotes), and the project's Designer
     /// (nil once its UI grill started, or with none). Backend delivery.rs `design_wait`, the web's DesignWait.tsx.
     public struct DesignWait: Codable, Hashable {
         public struct Designer: Codable, Hashable {
             public var agentId: String
             public var agentName: String
+
+            public init(agentId: String, agentName: String) {
+                self.agentId = agentId
+                self.agentName = agentName
+            }
+        }
+        /// Who to ask for a Designer when the team has none: the setup agent and the message asking it.
+        public struct Setup: Codable, Hashable {
+            public var agentId: String
+            public var agentName: String
+            public var message: String
+
+            public init(agentId: String, agentName: String, message: String) {
+                self.agentId = agentId
+                self.agentName = agentName
+                self.message = message
+            }
         }
         public var tickets: [String]
+        /// The same tickets by number, so a spec's ticket's own page knows it waits and skips only it; nil from an older backend.
+        public var numbers: [Int]? = nil
+        /// The wait is all that holds the started Delivery: its state line says "Needs you" and who waits, and the cards
+        /// show the wait's buttons under it.
+        public var holds: Bool? = nil
         public var designer: Designer? = nil
+        /// The team has no Designer to run the UI grill: the line says so and offers asking `setup` for one in its place.
+        public var noDesigner: Bool? = nil
+        public var setup: Setup? = nil
 
-        /// Who waits, like the web's `designWaiting`: how many UI tickets before Start delivery ("This ticket" on a
+        public init(tickets: [String], numbers: [Int]? = nil, holds: Bool? = nil, designer: Designer? = nil, noDesigner: Bool? = nil, setup: Setup? = nil) {
+            self.tickets = tickets
+            self.numbers = numbers
+            self.holds = holds
+            self.designer = designer
+            self.noDesigner = noDesigner
+            self.setup = setup
+        }
+
+        /// Who waits, like the web's `designWaiting`: how many tickets before Start delivery ("This ticket" on a
         /// standalone ticket's own card), which ones once it started.
         public static func waiting(_ tickets: [String], started: Bool, standalone: Bool = false) -> String {
             let one = tickets.count == 1
             let who = started ? (one || tickets.isEmpty ? tickets.joined() : "\(tickets.dropLast().joined(separator: ", ")) and \(tickets.last!)")
-                : standalone ? "This ticket" : "\(tickets.count) UI ticket\(one ? "" : "s")"
+                : standalone ? "This ticket" : "\(tickets.count) ticket\(one ? "" : "s")"
             return "\(who) \(one ? "waits" : "wait") for your design approval"
         }
 
-        /// What the card says, like the web's `designWaitText`: who waits, then when they start.
-        public func text(started: Bool, standalone: Bool = false) -> String {
-            let then = tickets.count == 1 ? "It starts once you approve the mockup in the UI grill." : "They start once you approve the mockups in the UI grill."
-            return "\(Self.waiting(tickets, started: started, standalone: standalone)). \(then)"
+        /// Who waits, and that the team has no Designer when it has none: "#971 waits for your design approval".
+        public func reason(started: Bool, standalone: Bool = false) -> String {
+            Self.waiting(tickets, started: started, standalone: standalone) + (noDesigner == true ? ", and the team has no Designer" : "")
         }
+
+        /// What the card says, like the web's `designWaitText`: only who waits, the buttons beside it say what comes next.
+        public func text(started: Bool, standalone: Bool = false) -> String { "\(reason(started: started, standalone: standalone))." }
+
+        /// Only ticket `number` of a spec waiting, for its own page: named as the server names it.
+        public func only(_ number: Int) -> DesignWait? {
+            guard let i = numbers?.firstIndex(of: number) else { return nil }
+            var w = self
+            w.tickets = [tickets.indices.contains(i) ? tickets[i] : "#\(number)"]
+            w.numbers = [number]
+            return w
+        }
+
+        /// The button beside Skip design: UI grill on the Designer (`spec` nil, as in a plan kept in Loft, offers none),
+        /// its link once it started, or asking the setup agent for a Designer when the team has none (its link once sent).
+        public enum Offer: Hashable {
+            case grill(Designer)
+            case grillStarted(Designer)
+            case askSetup(Setup)
+            case setupSent(Setup)
+        }
+
+        public func offer(spec: Int?, grillSent: Bool, setupSent: Bool) -> Offer? {
+            if noDesigner == true { return setup.map { setupSent ? .setupSent($0) : .askSetup($0) } }
+            guard let designer, spec != nil else { return nil }
+            return grillSent ? .grillStarted(designer) : .grill(designer)
+        }
+
+        /// What UI grill says when the Designer is in another grill and nothing started.
+        public static func busy(_ designer: Designer) -> String { "\(designer.agentName) is in another grill: press UI grill again once it ends." }
     }
 
     /// The card's design line, or nil when nothing waits for the design. A standalone ticket's own card (no `spec`)
     /// says "This ticket" before it starts.
     public var designWaitLine: String? { designWait.map { $0.text(started: started, standalone: spec != true) } }
+
+    /// The wait is all that holds this started Delivery: the card says "Needs you" with who waits, and the buttons under it.
+    public var designHolds: DesignWait? { started ? designWait.flatMap { $0.holds == true ? $0 : nil } : nil }
 
     /// The Designer running a spec's UI grill, and what its cards say in place of a working Start delivery.
     public struct UIGrillRunning: Codable, Hashable {

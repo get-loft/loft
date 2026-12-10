@@ -15,6 +15,7 @@ struct TaskDetailView: View {
     @State private var notice: String?
     /// Opened from a link or a push before the app has this task (a cold start, or a new task): look it up first.
     @State private var lookedUp = false
+    @State private var watching = false
 
     var body: some View {
         if let task = store.task(taskId) {
@@ -23,6 +24,14 @@ struct TaskDetailView: View {
                 .task(id: task.state == .done) {
                     if task.state == .done { await store.issueOpened(task.id) }
                 }
+                // A spec's open ticket follows the Deliveries: while it waits for the design its page offers Skip design.
+                .onAppear {
+                    guard Self.watchesDeliveries(task), !watching else { return }
+                    watching = true
+                    store.deliveryWatchers += 1
+                    store.loadDeliveries()
+                }
+                .onDisappear { if watching { watching = false; store.deliveryWatchers -= 1 } }
         } else if !lookedUp {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -39,6 +48,8 @@ struct TaskDetailView: View {
             EmptyState(symbol: "checklist", title: "Issue not found", message: "It may have been deleted.")
         }
     }
+
+    private static func watchesDeliveries(_ t: HBTask) -> Bool { !t.hasDeliveryCard && !SpecViews.isSpec(t) && !t.state.isClosed }
 
     private func content(_ t: HBTask) -> some View {
         let children = store.subtasks(of: t.id)
@@ -77,7 +88,11 @@ struct TaskDetailView: View {
                 }
             }
 
-            if t.hasDeliveryCard { DeliveryCardSection(task: t) }
+            if t.hasDeliveryCard {
+                DeliveryCardSection(task: t)
+            } else if let found = SpecViews.ticketDesignWait(t, in: store.deliverySummaries) {
+                SpecTicketWaitSection(found: found)
+            }
             if SpecViews.isSpec(t) { SpecDeliverySection(spec: t, underCard: t.hasDeliveryCard) }
 
             // Where it lives. GitHub owns the title, description, labels, owner and open/closed of a mirrored issue.

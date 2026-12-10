@@ -1270,6 +1270,42 @@ public final class LoftStore {
         }
     }
 
+    /// Skip design on issue `taskId`'s Delivery card (a standalone ticket's own, or every ticket of a spec that waits):
+    /// the card shows the Delivery as it stands after, and the cards reading the Deliveries list follow.
+    public func skipIssueDesign(_ taskId: String) async throws {
+        let api = try requireTasks()
+        do {
+            let r = try await api.skipIssueDesign(taskId: taskId)
+            _ = bumpDeliveryGen(taskId)
+            deliveries[taskId] = r.delivery
+        } catch {
+            // Refused (it's being built, or doesn't wait any more): show where it stands now.
+            try? await loadDelivery(taskId)
+            await reloadDeliveries(api)
+            throw error
+        }
+        await reloadDeliveries(api)
+    }
+
+    /// Skip design on an end-of-planning card (`ticket` nil: a standalone ticket's own, or every ticket of the spec that
+    /// waits) or a spec's ticket page (that ticket only). Answers once the Deliveries list has the new state, refused too.
+    public func skipDesign(repo: String, spec: Int, ticket: Int? = nil) async throws {
+        let api = try requireTasks()
+        do {
+            _ = try await api.skipDesign(repo: repo, spec: spec, ticket: ticket)
+        } catch {
+            // Refused (the card read a state that moved on): show where it stands now beside why.
+            await reloadDeliveries(api)
+            throw error
+        }
+        await reloadDeliveries(api)
+    }
+
+    private func reloadDeliveries(_ api: LoftAPI) async {
+        deliveriesRefresh?.cancel()
+        if let fresh = try? await api.deliverySummaries() { deliverySummaries = SpecViews.index(fresh) }
+    }
+
     @discardableResult
     public func createTask(_ fields: [String: JSONValue]) async throws -> HBTask {
         let t = try await requireTasks().createTask(fields)
