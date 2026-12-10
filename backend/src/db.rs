@@ -2521,13 +2521,14 @@ impl Db {
         Ok(())
     }
 
-    /// Remove a saved LoftFlow and log it: `after` is `null`. Whether there was one.
-    pub fn remove_loftflow(&self, project: &str, by: &str, before: &str) -> Result<bool> {
+    /// Remove a saved LoftFlow and log it: `after` is `null`, `note` the group a project follows from then on. Whether
+    /// there was one.
+    pub fn remove_loftflow(&self, project: &str, by: &str, note: &str, before: &str) -> Result<bool> {
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction()?;
         let gone = tx.execute("DELETE FROM loftflows WHERE project = ?1", params![project])? > 0;
         if gone {
-            tx.execute("INSERT INTO loftflow_log (project, at, by, before, after, note) VALUES (?1, ?2, ?3, ?4, 'null', '')", params![project, now(), by, before])?;
+            tx.execute("INSERT INTO loftflow_log (project, at, by, before, after, note) VALUES (?1, ?2, ?3, ?4, 'null', ?5)", params![project, now(), by, before, note])?;
         }
         tx.commit()?;
         Ok(gone)

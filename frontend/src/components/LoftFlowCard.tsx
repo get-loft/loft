@@ -92,7 +92,10 @@ function stepOf(steps: FlowStep[], p: Picked): number {
  *  templates open from the card's button and the box sits under the graph. A template over unsaved hand edits asks
  *  first. A description wakes the project's Lead, and the graph says it's drafting until its proposal comes back marked.
  *  With `group` (#1187) it's the group's flow in the Agents page's pane: its own head with no Live, the projects that
- *  follow it, Save naming how many, and Remove at the foot of Changes. */
+ *  follow it, Save naming how many, and Remove at the foot of Changes. Its first Save asks about the projects with their
+ *  own flow, and its templates can copy one of theirs (#1188). A project with no flow of its own that a group's flow
+ *  reaches follows it (#1188): the card says so and draws it read-only, with Edit <group>'s flow and Change for this
+ *  project only (a draft copied from it); a project with its own flow can go back to its group's. */
 export function LoftFlowCard({ project = "", group }: { project?: string; group?: string }) {
   const [view, setView] = useState<LoftFlowView | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
@@ -109,12 +112,18 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
   const [said, setSaid] = useState("");
   // The templates' section: open on a flow never changed, until the user closes it or picks one.
   const [start, setStart] = useState<boolean | null>(null);
-  const [ask, setAsk] = useState<Template | null>(null);
+  const [ask, setAsk] = useState<Fill | null>(null);
   const [drafting, setDrafting] = useState<Drafting | null>(null);
   const xl = useMedia(XL);
   const phone = !useMedia(MD);
   const [mode, setMode] = useState<"edit" | "live">("edit");
   const [removing, setRemoving] = useState(false);
+  // A following project's draft copied from its group's flow (Change for this project only), and which group's flow a
+  // project in two groups shows.
+  const [forking, setForking] = useState(false);
+  const [whose, setWhose] = useState(0);
+  const [useGroup, setUseGroup] = useState(false);
+  const [firstSave, setFirstSave] = useState(false);
   const canvas = useWidth<HTMLDivElement>();
   const shown = useRef<FlowStep[]>([]);
   shown.current = steps;
@@ -127,6 +136,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
     setLoadErr(null);
     setProposal(null);
     setEdits([]);
+    setForking(false);
     (group ? api.groupLoftflow(group) : api.loftflow(project)).then((v) => (setView(v), setSteps(v.flow.steps))).catch((e) => setLoadErr(errorText(e)));
     // A Lead's proposal for this project (or group), if one waits: it shows in the graph's place.
     findProposal();
@@ -137,7 +147,12 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
   const role = (r: string): FlowRole => roles.find((x) => x.role === r) ?? { role: r, label: r, agent: null };
   const name = (r: string) => role(r).label;
   const saved = view?.flow.steps ?? [];
-  const dirty = !!view && !same(steps, saved);
+  const groupFlows = group ? [] : (view?.group_flows ?? []);
+  const following = !!view && !view.own_flow && groupFlows.length > 0 && !forking;
+  const followed = following ? groupFlows[Math.min(whose, groupFlows.length - 1)] : null;
+  // Whose flow it follows, or goes back to: a project in two groups follows each one's.
+  const teams = groupFlows.length > 1 ? "its team's" : `${groupFlows[0]?.group}'s`;
+  const dirty = !!view && (forking || !same(steps, saved));
 
   /** Puts `next` in the draft; `say`: the edit in words, when `describeChange`'s aren't the ones. `fresh`: it replaces
    *  the edits before it (a template). Back at the saved flow, there's nothing to say. */
@@ -148,7 +163,16 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
     setSteps(next);
     setFail(null);
     const words = say ?? describeChange(was, next, name);
-    setEdits((l) => (same(next, saved) ? [] : fresh ? [words] : [...l, words]));
+    setEdits((l) => (same(next, saved) && !forking ? [] : fresh ? [words] : [...l, words]));
+  };
+  /** Change for this project only: a draft copied from the group's flow it shows; Save gives the project its own. */
+  const fork = () => {
+    const f = followed!;
+    shown.current = f.flow.steps;
+    setSteps(f.flow.steps);
+    setEdits([`copied ${f.group}'s flow`]);
+    setForking(true);
+    setMode("edit");
   };
 
   const discard = () => {
@@ -156,15 +180,18 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
     setSteps(saved);
     setEdits([]);
     setFail(null);
+    setForking(false);
   };
-  /** Writes the draft: one entry in Changes. A failure keeps the draft and says why in the bar. */
-  const saveDraft = () => {
+  /** Writes the draft: one entry in Changes. A failure keeps the draft and says why in the bar. `follow`: the group's
+   *  projects with their own flow that follow it from now on (its first Save asks). */
+  const saveDraft = (follow: string[] = []) => {
     const sent = steps;
     setSaving(true);
     setFail(null);
-    (group ? api.setGroupLoftflow(group, sent) : api.setLoftflow(project, sent))
+    (group ? api.setGroupLoftflow(group, sent, follow) : api.setLoftflow(project, sent))
       .then((v) => {
         setView(v);
+        setForking(false);
         // An edit made while it saved stays a draft.
         if (same(shown.current, sent)) {
           shown.current = v.flow.steps;
@@ -175,17 +202,24 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
         if (proposal) findProposal();
       })
       .catch((e) => setFail(errorText(e)))
-      .finally(() => setSaving(false));
+      .finally(() => (setSaving(false), setFirstSave(false)));
   };
+  // A group's first Save asks first when some of its projects have their own flow.
+  const save = () => (group && view?.default && view.own?.length ? setFirstSave(true) : saveDraft());
 
   const live = mode === "live";
   // During a draft a proposal waits behind its line: it would replace what the user is editing.
   const p = live || dirty ? null : (proposal?.loftflow ?? null);
-  const rows = p ? proposalRows(p.now.steps, p.proposed.steps) : graphRows(view ? steps : DEFAULT_FLOW);
-  const editable = !!view && !p && !live;
+  // What the graph draws: a following project's group's flow, read-only, else the draft.
+  const drawn = followed ? followed.flow.steps : steps;
+  const rows = p ? proposalRows(p.now.steps, p.proposed.steps) : graphRows(view ? drawn : DEFAULT_FLOW);
+  const editable = !!view && !p && !live && !following;
   const laid = canvas.width ? layout(rows, canvas.width, editable) : null;
   // The flow drawn, in plain words: a proposal's when one shows.
-  const plain = view && <PlainWords steps={plainWords(p ? p.proposed.steps : steps, roles, group)} />;
+  const plain = view && <PlainWords steps={plainWords(p ? p.proposed.steps : drawn, roles, group)} />;
+  const foot = followed
+    ? `This project follows ${teams} flow. Edit it for every ${followed.group} project, or change it for this project only.`
+    : "Tap anything on the flow to change it.";
 
   // A pick whose role or step is gone closes the panel.
   const at = picked ? stepOf(steps, picked) : -1;
@@ -194,9 +228,16 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
     if (picked && !open) setPicked(null);
   }, [picked, open]);
 
-  const use = (t: Template) => (setAsk(null), setStart(false), edit(t.steps, `used the ${t.name} template`, true));
+  const use = (f: Fill) => (setAsk(null), setStart(false), edit(f.steps, f.words, true));
   // It asks only over unsaved hand edits: a draft that is another template loses nothing of the user's.
-  const pickTemplate = (t: Template) => (dirty && !templateOf(steps) ? setAsk(t) : use(t));
+  const fill = (f: Fill) => (dirty && !templateOf(steps) ? setAsk(f) : use(f));
+  const pickTemplate = (t: Template) => fill({ title: `Use the ${t.name} template?`, label: `Use ${t.name}`, steps: t.steps, words: `used the ${t.name} template` });
+  // Copy from a project (a group's): its own flow fills the draft like a template.
+  const copyFrom = (from: string) =>
+    api
+      .loftflow(from)
+      .then((v) => fill({ title: `Use ${from}'s flow?`, label: `Use ${from}'s flow`, steps: v.flow.steps, words: `copied ${from}'s flow` }))
+      .catch((e) => toast(`Couldn't copy ${from}'s flow: ${errorText(e)}.`));
 
   // The Lead's draft: it's back when a new proposal for this project waits in Needs you. A run that ends without one
   // (after a moment, in case another run of the Lead's follows) stopped without a draft.
@@ -276,11 +317,12 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
     />
   );
 
-  const starting = !!view && !p && (start ?? view.default);
+  // A project a group's flow reaches doesn't open on the templates: it follows that flow, or was copied from it.
+  const starting = !!view && !p && !following && (start ?? (view.default && !groupFlows.length));
   const current = templateOf(steps)?.name ?? null;
   // A group with no Lead has nobody to draft: no box at all.
-  const describe = view && !(group && !view.lead) && <Describe lead={view.lead} start={starting} drafting={drafting} blocked={dirty} onSend={sendDraft} />;
-  const templatesButton = view && !p && (
+  const describe = view && !(group && !view.lead) && !following && <Describe lead={view.lead} start={starting} drafting={drafting} blocked={dirty} onSend={sendDraft} />;
+  const templatesButton = view && !p && !following && (
     <button type="button" className="btn shrink-0" aria-expanded={starting} onClick={() => setStart(!starting)}>
       {current ?? "Templates"}
       <ChevronDown aria-hidden className={cx("size-3.5 transition-transform", starting && "rotate-180")} />
@@ -293,6 +335,9 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
     const back = (v: LoftFlowView) => (setView(v), (shown.current = v.flow.steps), setSteps(v.flow.steps), setEdits([]), setStart(null), setRemoving(false));
     return api.removeGroupLoftflow(group!).then(back);
   };
+  // Use <group>'s flow: the project's own flow goes and it follows again.
+  const followAgain = () =>
+    api.removeLoftflow(project).then((v) => (setView(v), (shown.current = v.flow.steps), setSteps(v.flow.steps), setEdits([]), setUseGroup(false)));
 
   const content = loadErr ? (
     <div className="flex flex-wrap items-center gap-3">
@@ -308,6 +353,12 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
         </>
       ) : (
       <>
+      {!group && view?.own_flow && groupFlows.length > 0 && (
+        <div data-own-flow className="-mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[12.5px] text-fg-2">
+          This project has its own flow.
+          <button type="button" className="btn py-1 text-[12.5px]" onClick={() => setUseGroup(true)}>Use {teams} flow</button>
+        </div>
+      )}
       {p && proposal && <ProposalBanner item={proposal} onDone={load} />}
       {dirty && proposal && <ProposalWaits item={proposal} />}
       {drafting && !drafting.failed && <DraftingLine drafting={drafting} />}
@@ -315,6 +366,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
         <div data-start className="space-y-4">
           {group && view.default && <p className="text-[13.5px] text-fg-2">{group}'s projects run their own flow or Loft's default until you save one.</p>}
           <Templates current={current} role={role} onPick={pickTemplate} />
+          {group && !!view.own?.length && <CopyFrom projects={view.own} onPick={copyFrom} />}
           {describe}
         </div>
       )}
@@ -327,7 +379,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
           style={{ minHeight: laid?.height ?? 480 }}
         >
           {laid && (view ? (
-            <Graph laid={laid} role={role} steps={steps} picked={open} editable={editable} onPick={pick} onAdd={(r) => edit(addCheckStep(steps, r))} onAddRole={(i, r) => edit(addRole(steps, i, r))} />
+            <Graph laid={laid} role={role} steps={drawn} picked={open} editable={editable} onPick={pick} onAdd={(r) => edit(addCheckStep(steps, r))} onAddRole={(i, r) => edit(addRole(steps, i, r))} />
           ) : (
             <Skeleton laid={laid} />
           ))}
@@ -343,7 +395,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
             ) : (
               <div>
                 {plain}
-                <p className="mt-4 border-t border-line pt-3 text-[12px] text-fg-3">Tap anything on the flow to change it.</p>
+                <p data-plain-foot className="mt-4 border-t border-line pt-3 text-[12px] text-fg-3">{foot}</p>
               </div>
             ))}
           </div>
@@ -351,18 +403,27 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
       </div>
       {view && laid && !laid.note && laid.loop.length > 0 && <Legend />}
       {group && view && <Followers follows={follows} own={view.own ?? []} />}
-      {!xl && plain && <div className="max-w-[560px]">{plain}</div>}
+      {!xl && plain && (
+        <div className="max-w-[560px]">
+          {plain}
+          {followed && <p data-plain-foot className="mt-4 border-t border-line pt-3 text-[12px] text-fg-3">{foot}</p>}
+        </div>
+      )}
       {!starting && describe}
       {view && <Changes view={view} name={name} />}
       {group && view && !view.default && (
         <button type="button" className="-ml-2.5 rounded-lg px-2.5 py-1.5 text-[13px] text-bad hover:underline" onClick={() => setRemoving(true)}>Remove {group}'s flow</button>
       )}
       {removing && group && <RemoveFlow group={group} count={follows.length} onRemove={removeFlow} onClose={() => setRemoving(false)} />}
+      {useGroup && <FollowAgain teams={teams} project={project} onUse={followAgain} onClose={() => setUseGroup(false)} />}
+      {firstSave && group && view && (
+        <FirstSave group={group} follows={follows.length} own={view.own ?? []} saving={saving} onSave={saveDraft} onClose={() => setFirstSave(false)} />
+      )}
       {ask && (
         <ConfirmDialog
-          title={`Use the ${ask.name} template?`}
+          title={ask.title}
           body="It replaces your unsaved changes."
-          confirmLabel={`Use ${ask.name}`}
+          confirmLabel={ask.label}
           onConfirm={() => use(ask)}
           onClose={() => setAsk(null)}
         />
@@ -378,7 +439,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
       <p aria-live="polite" className="sr-only">{said}</p>
       {/* The bar, announced once when it appears. */}
       <p aria-live="polite" className="sr-only" data-draft-said>{dirty ? "Unsaved changes." : ""}</p>
-      {dirty && <DraftBar edits={edits.length ? edits : [describeChange(saved, steps, name)]} phone={phone} saving={saving} fail={fail} saveLabel={group && follows.length ? `Save for ${follows.length} project${follows.length === 1 ? "" : "s"}` : "Save"} onDiscard={discard} onSave={saveDraft} />}
+      {dirty && <DraftBar edits={edits.length ? edits : [describeChange(saved, steps, name)]} phone={phone} saving={saving} fail={fail} saveLabel={group && follows.length ? `Save for ${follows.length} project${follows.length === 1 ? "" : "s"}` : "Save"} onDiscard={discard} onSave={save} />}
       <LeaveGuard when={dirty} />
     </>
   );
@@ -405,15 +466,35 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
       wide
       stackAction
       title="LoftFlow"
-      description={`How every ticket travels on this project.${p || live ? "" : " Tap anything to change it."}`}
+      description={following ? (
+        <span className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-fg-2">
+          {groupFlows.length > 1 ? "Follows its team's flow." : `Follows ${followed!.group}'s flow.`}
+          {groupFlows.length > 1 && (
+            <span role="group" aria-label="Whose flow" className="relative inline-flex shrink-0 items-center rounded-full border border-line bg-ink-900 p-0.5">
+              <ElasticPill className="inset-y-0.5 bg-white/10" />
+              {groupFlows.map((g, i) => (
+                <button key={g.group} type="button" data-tab aria-pressed={followed === g} onClick={() => setWhose(i)} className={cx("hit-44 relative rounded-full px-[13px] py-[3px] text-[12.5px] transition-colors", followed === g ? "text-fg" : "text-fg-3 hover:text-fg")}>
+                  {g.group}
+                </button>
+              ))}
+            </span>
+          )}
+        </span>
+      ) : `How every ticket travels on this project.${p || live ? "" : " Tap anything to change it."}`}
       action={view && (
         <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+          {followed && !live && (
+            <>
+              <Link to={`/agents/groups/${encodeURIComponent(followed.group)}/flow`} className="btn shrink-0">Edit {followed.group}'s flow</Link>
+              <button type="button" className="btn shrink-0" onClick={fork}>Change for this project only</button>
+            </>
+          )}
           {!live && templatesButton}
           <div role="group" aria-label="LoftFlow view" className="relative inline-flex shrink-0 items-center rounded-full border border-line bg-ink-900 p-0.5">
             <ElasticPill className="inset-y-0.5 bg-white/10" />
             {(["edit", "live"] as const).map((m) => (
               <button key={m} type="button" data-tab aria-pressed={mode === m} onClick={() => (setMode(m), setPicked(null))} className={cx("hit-44 rounded-full px-[13px] py-[3px] text-[12.5px] transition-colors", mode === m ? "text-fg" : "text-fg-3 hover:text-fg")}>
-                {m === "edit" ? "Edit" : "Live"}
+                {m === "live" ? "Live" : following ? "Flow" : "Edit"}
               </button>
             ))}
           </div>
@@ -1056,6 +1137,83 @@ function Followers({ follows, own }: { follows: string[]; own: string[] }) {
   );
 }
 
+/** What a template or Copy from a project puts in the draft, and how it asks over unsaved hand edits. */
+type Fill = { title: string; label: string; steps: FlowStep[]; words: string };
+
+/** Copy from a project, after a group's templates (#1188): a menu of its projects with their own flow. */
+function CopyFrom({ projects, onPick }: { projects: string[]; onPick: (project: string) => void }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div data-copy-from className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+      <Popover open={open} onClose={() => setOpen(false)} menu={
+        <div role="menu" aria-label="Copy from a project" className="p-1">
+          {projects.map((p) => (
+            <button key={p} type="button" role="menuitem" onClick={() => (setOpen(false), onPick(p))} className="flex w-full rounded-lg px-2.5 py-2 text-left text-[13.5px] text-fg hover:bg-white/5 focus-visible:bg-white/5 focus-visible:outline-none [overflow-wrap:anywhere]">
+              {p}
+            </button>
+          ))}
+        </div>
+      }>
+        <button type="button" className="btn" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+          Copy from a project
+          <ChevronDown aria-hidden className={cx("size-3.5 transition-transform", open && "rotate-180")} />
+        </button>
+      </Popover>
+      <span className="text-[12.5px] text-fg-3">Start from a project's own flow.</span>
+    </div>
+  );
+}
+
+/** Asks before a project's own flow goes: it follows its group's again (#1188). */
+function FollowAgain({ teams, project, onUse, onClose }: { teams: string; project: string; onUse: () => Promise<unknown>; onClose: () => void }) {
+  const act = useAction();
+  return (
+    <ConfirmDialog
+      title={`Use ${teams} flow on ${project}?`}
+      body="Its own flow is removed."
+      confirmLabel={`Use ${teams} flow`}
+      pendingLabel="Saving…"
+      pending={act.busy}
+      error={act.error}
+      onConfirm={() => act.run(onUse)}
+      onClose={onClose}
+    />
+  );
+}
+
+/** A group's first Save when some of its projects have their own flow (#1188): each keeps it unless ticked. */
+function FirstSave({ group, follows, own, saving, onSave, onClose }: { group: string; follows: number; own: string[]; saving: boolean; onSave: (follow: string[]) => void; onClose: () => void }) {
+  const [ticked, setTicked] = useState<string[]>([]);
+  const n = follows + ticked.length;
+  const one = own.length === 1;
+  return (
+    <Dialog title={`Save ${group}'s flow?`} onClose={onClose} size="sm" className="space-y-4 p-5">
+      <h3 className="text-[15px] font-medium [overflow-wrap:anywhere]">Save {group}'s flow?</h3>
+      <p className="text-[13px] text-fg-2 [overflow-wrap:anywhere]">
+        {follows} project{follows === 1 ? " starts" : "s start"} following it. {listed(own)} {one ? "has its" : "have their"} own flow. Make {one ? "it" : "them"} follow {group}'s too?
+      </p>
+      <ul className="space-y-2">
+        {own.map((p) => {
+          const on = ticked.includes(p);
+          return (
+            <li key={p}>
+              <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-line bg-ink-900 px-3 py-2 text-[13.5px] max-md:min-h-11">
+                <input type="checkbox" checked={on} onChange={() => setTicked((t) => (on ? t.filter((x) => x !== p) : [...t, p]))} className="accent-[var(--color-accent)]" />
+                <span className="min-w-0 [overflow-wrap:anywhere]">{p}</span>
+                <span className="ml-auto shrink-0 text-[12px] text-fg-3">{on ? "its own flow is removed" : "keeps its own flow"}</span>
+              </label>
+            </li>
+          );
+        })}
+      </ul>
+      <div className="flex flex-wrap justify-end gap-2">
+        <button type="button" className="btn-ghost" onClick={onClose}>Cancel</button>
+        <ActionButton pending={saving} pendingLabel="Saving…" onClick={() => onSave(ticked)}>Save for {n} project{n === 1 ? "" : "s"}</ActionButton>
+      </div>
+    </Dialog>
+  );
+}
+
 /** Asks before a group's flow goes: its projects run the default again. */
 function RemoveFlow({ group, count, onRemove, onClose }: { group: string; count: number; onRemove: () => Promise<unknown>; onClose: () => void }) {
   const act = useAction();
@@ -1078,9 +1236,11 @@ function RemoveFlow({ group, count, onRemove, onClose }: { group: string; count:
 /** The change log: who changed the LoftFlow and when, newest first, the last 5 with Show all for the rest. */
 function Changes({ view, name }: { view: LoftFlowView; name: (r: string) => string }) {
   const [all, setAll] = useState(false);
-  // A group's flow starts from a template, not from a project's Ticket reviewers.
-  const first = view.group ? [] : [{ text: "Made from the Ticket reviewers setting", at: null }];
+  // A group's flow starts from a template, and a project a group's flow reaches from that flow (#1188), not from a
+  // project's Ticket reviewers.
+  const first = view.group || view.group_flows?.length ? [] : [{ text: "Made from the Ticket reviewers setting", at: null }];
   const lines = [...view.log.map((e) => ({ text: changeLine(e, name), at: e.at as string | null })), ...first];
+  if (!lines.length) return null;
   const shown = all ? lines : lines.slice(0, SHOWN_CHANGES);
   return (
     <div className="space-y-1">
