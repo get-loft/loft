@@ -10,7 +10,8 @@ export type FlowStep = { kind: StepKind; roles: StepRole[]; on: boolean };
  *  group delivering, `agent` has every group's (each name with its group) and `groups` each group's. */
 export type FlowAgent = { id: string; ids: string[]; name: string; avatar: Avatar };
 export type FlowRole = { role: string; label: string; agent: FlowAgent | null; groups?: { group: string; agent: FlowAgent | null }[] | null };
-/** `note`: an approved Lead's proposal's reason (`by` is "lead"). */
+/** `note`: an approved Lead's proposal's reason (`by` is "lead"), or the group a project's own flow came from or went back
+ *  to (#1188). */
 export type FlowLogEntry = { at: string; by: string; before: { steps: FlowStep[] } | null; after: { steps: FlowStep[] } | null; note?: string };
 /** `lead`: the project's (or the group's) Lead, who drafts a flow from a description (none: the describe box says
  *  so). A group's (#1187) has `group`, and the projects that `follows` it and those with their `own` flow; `default`
@@ -18,6 +19,9 @@ export type FlowLogEntry = { at: string; by: string; before: { steps: FlowStep[]
 export type LoftFlowView = {
   project?: string; group?: string; flow: { steps: FlowStep[] }; default: boolean; log: FlowLogEntry[]; roles: FlowRole[]; lead?: { id: string; name: string; avatar: Avatar } | null;
   follows?: string[]; own?: string[];
+  /** A project's (#1188): whether it has its own flow, and the flows of the groups working in it that have one. With
+   *  none of its own it follows them. */
+  own_flow?: boolean; group_flows?: { group: string; flow: { steps: FlowStep[] } }[];
 };
 
 /** The roles a check step takes. */
@@ -135,8 +139,10 @@ export function describeChange(before: FlowStep[], after: FlowStep[], roleName: 
 export function changeLine(e: FlowLogEntry, roleName?: (role: string) => string): string {
   if (e.by === "lead") return `Lead's proposal, approved by you: "${e.note ?? ""}"`;
   const who = e.by === "user" ? "You" : e.by;
-  // A group's flow removed (#1187).
-  if (!e.after) return `${who} removed the flow`;
+  // A project's own flow removed, its note naming the group it follows from then on (#1188); a group's flow removed (#1187).
+  if (!e.after) return e.note ? `${who} made it follow ${e.note}'s flow` : `${who} removed the flow`;
+  // A project's first flow of its own, copied from the group's it followed (#1188).
+  if (e.note) return `${who} gave it its own flow, from ${e.note}'s${same(e.before?.steps ?? [], e.after.steps) ? "" : `, and ${describeChange(e.before?.steps ?? [], e.after.steps, roleName)}`}`;
   return `${who} ${describeChange(e.before?.steps ?? [], e.after?.steps ?? [], roleName)}`;
 }
 

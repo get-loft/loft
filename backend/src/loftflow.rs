@@ -190,11 +190,26 @@ fn log(state: &AppState, key: &str) -> Vec<Value> {
         .collect()
 }
 
+/// A project's flow as Project settings show it: the flow it runs (its own, else its first group's, else the default),
+/// whether it has its own (`own_flow`; `default` when it never saved one), and the flows of the groups working in it
+/// that have one (`group_flows`, by name: with no own flow it follows them, #1188).
 fn view(state: &AppState, project: &str) -> Value {
     let edited = state.db.loftflow(project).ok().flatten().is_some();
+    let groups = project_groups(state, project);
+    let first = groups.first().map_or("", |(g, _)| g.as_str());
     // The describe-it box needs a Lead to draft: without one it says so and keeps the templates.
     let lead = state.db.agent_with_role(project, "lead").ok().flatten().map(|a| json!({ "id": a.id, "name": a.name, "avatar": a.avatar }));
-    json!({ "project": project, "flow": flow(state, project, ""), "default": !edited, "log": log(state, project), "roles": roles(state, project), "lead": lead })
+    let group_flows: Vec<Value> = groups.iter().map(|(g, f)| json!({ "group": g, "flow": f })).collect();
+    json!({ "project": project, "flow": flow(state, project, first), "default": !edited, "own_flow": edited, "group_flows": group_flows, "log": log(state, project), "roles": roles(state, project), "lead": lead })
+}
+
+/// The groups working in `project` that have a flow, by name, with it.
+fn project_groups(state: &AppState, project: &str) -> Vec<(String, LoftFlow)> {
+    let agents = state.db.list_agents().unwrap_or_default();
+    let mut groups: Vec<&str> = agents.iter().filter(|a| !a.team().is_empty() && (a.project.trim() == project || a.has_project(project))).map(|a| a.team()).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    groups.into_iter().filter_map(|g| saved(state, &group_key(g)).map(|f| (g.to_string(), f))).collect()
 }
 
 /// The projects `group`'s agents work in, sorted.
@@ -306,7 +321,8 @@ pub async fn get_route(State(state): State<AppState>, Query(q): Query<FlowQuery>
     Ok(Json(view(&state, &project_of(&q.project)?)))
 }
 
-/// `PUT /api/projects/loftflow` with `{ project, steps }` or `{ group, steps }`: the user's whole new LoftFlow.
+/// `PUT /api/projects/loftflow` with `{ project, steps }` or `{ group, steps, follow? }`: the user's whole new LoftFlow.
+/// `follow`: the group's projects with their own flow that follow the group's from now on (#1188).
 pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult<Value> {
     let after: LoftFlow = serde_json::from_value(json!({ "steps": body["steps"] })).map_err(|e| bad(format!("steps aren't a LoftFlow: {e}")))?;
     if let Some(g) = body["group"].as_str() {
@@ -323,15 +339,26 @@ pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -
                 crate::delivery::group_flow_changed(&state, &g).await;
             }
         }
+        // Projects of the group the user ticked to follow it (the first save asks): each loses its own flow, logged
+        // in its Changes.
+        let mine = group_projects(&state.db.list_agents()?, &g);
+        for p in body["follow"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if let (true, Some(own)) = (mine.iter().any(|m| m == p), saved(&state, p)) {
+                state.db.remove_loftflow(p, "user", &g, &serde_json::to_string(&own).unwrap())?;
+            }
+        }
         return Ok(Json(group_view(&state, &g)));
     }
     let project = project_of(body["project"].as_str().unwrap_or(""))?;
     let after = valid(after).map_err(bad)?;
-    let before = flow(&state, &project, "");
-    let designed = design_on(&state, &project, "");
-    if after != before {
+    // A project with no flow of its own follows its first group's: its first save copies it, even unchanged.
+    let following = if saved(&state, &project).is_none() { project_groups(&state, &project).into_iter().next().map(|(g, _)| g) } else { None };
+    let group = following.clone().unwrap_or_default();
+    let before = flow(&state, &project, &group);
+    let designed = design_on(&state, &project, &group);
+    if after != before || following.is_some() {
         let (b, a) = (serde_json::to_string(&before).unwrap(), serde_json::to_string(&after).unwrap());
-        state.db.save_loftflow(&project, "user", "", &b, &a)?;
+        state.db.save_loftflow(&project, "user", &group, &b, &a)?;
         // A waiting proposal now shows another Now, out of date: an open Needs you redraws it.
         if state.db.loftflow_proposals()?.iter().any(|p| p.project == project) {
             crate::needs_you::changed(&state);
@@ -343,18 +370,29 @@ pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -
     Ok(Json(view(&state, &project)))
 }
 
-#[derive(Deserialize)]
-pub struct GroupQuery {
-    group: String,
-}
-
 /// `DELETE /api/projects/loftflow?group=`: removes the group's flow, logged on the group. Its projects without their
-/// own flow run the default again.
-pub async fn delete_route(State(state): State<AppState>, Query(q): Query<GroupQuery>) -> ApiResult<Value> {
-    let g = group_of(&q.group)?;
+/// own flow run the default again. `?project=` (#1188): removes the project's own flow, logged in its Changes with the
+/// group it follows from then on.
+pub async fn delete_route(State(state): State<AppState>, Query(q): Query<FlowQuery>) -> ApiResult<Value> {
+    let Some(g) = q.group.as_deref() else {
+        let project = project_of(&q.project)?;
+        let group = project_groups(&state, &project).into_iter().next().map(|(g, _)| g).unwrap_or_default();
+        let designed = design_on(&state, &project, &group);
+        if let Some(before) = saved(&state, &project) {
+            state.db.remove_loftflow(&project, "user", &group, &serde_json::to_string(&before).unwrap())?;
+            if state.db.loftflow_proposals()?.iter().any(|p| p.project == project) {
+                crate::needs_you::changed(&state);
+            }
+            if designed && !design_on(&state, &project, &group) {
+                crate::delivery::flow_changed(&state, &project).await;
+            }
+        }
+        return Ok(Json(view(&state, &project)));
+    };
+    let g = group_of(g)?;
     let key = group_key(&g);
     if let Some(before) = saved(&state, &key) {
-        state.db.remove_loftflow(&key, "user", &serde_json::to_string(&before).unwrap())?;
+        state.db.remove_loftflow(&key, "user", "", &serde_json::to_string(&before).unwrap())?;
         if before.steps.iter().any(|s| s.kind == Kind::Design && s.on) {
             crate::delivery::group_flow_changed(&state, &g).await;
         }
@@ -897,7 +935,7 @@ mod tests {
         assert_eq!(get(&st, "api").await["log"], json!([]));
         assert_eq!(get(&st, "api").await["default"], true);
         // Removed: logged, and its projects run the default again.
-        let Json(v) = delete_route(State(st.clone()), Query(GroupQuery { group: "Kiln".into() })).await.ok().unwrap();
+        let Json(v) = delete_route(State(st.clone()), Query(FlowQuery { project: String::new(), group: Some("Kiln".into()) })).await.ok().unwrap();
         assert_eq!(v["default"], true);
         assert_eq!((v["log"].as_array().unwrap().len(), v["log"][0]["after"].clone()), (3, Value::Null));
         assert_eq!(serde_json::to_value(flow(&st, "api", "Kiln")).unwrap()["steps"], default_json());
@@ -930,5 +968,49 @@ mod tests {
         let v = decide(&st, &i["loftflow"]["id"], "approve").await.ok().unwrap();
         assert_eq!(v["log"][0]["before"]["steps"], kiln, "it logs the group's flow it replaced");
         assert_eq!(checks(&st, "api", "Kiln"), vec![vec![role("qa", None), role("designer", Some("ui"))]], "api has its own flow now");
+    }
+
+    #[tokio::test]
+    async fn a_project_follows_its_groups_flow_until_it_saves_its_own_and_goes_back_to_it() {
+        let st = crate::tasks::tests::state();
+        in_group(&st, "Kiln Dev", "dev", "Kiln", &["pos"]);
+        // No group flow: the project reads as today.
+        let v = get(&st, "pos").await;
+        assert_eq!((v["own_flow"].clone(), v["group_flows"].clone(), v["flow"]["steps"].clone()), (json!(false), json!([]), default_json()));
+        put_group(&st, "Kiln", qa_only()).await.ok().unwrap();
+        let v = get(&st, "pos").await;
+        let kiln = v["group_flows"][0]["flow"]["steps"].clone();
+        assert_eq!((v["own_flow"].clone(), v["group_flows"][0]["group"].clone()), (json!(false), json!("Kiln")));
+        assert_eq!(v["flow"]["steps"], kiln, "it runs Kiln's flow");
+        // Change for this project only, saved unchanged: it has its own flow now, a copy of Kiln's.
+        let v = put(&st, "pos", kiln.clone()).await.ok().unwrap();
+        assert_eq!((v["own_flow"].clone(), v["log"].as_array().unwrap().len(), v["log"][0]["note"].clone()), (json!(true), 1, json!("Kiln")));
+        put(&st, "pos", security_first()).await.ok().unwrap();
+        assert_eq!(checks(&st, "pos", "Kiln"), vec![vec![role("security", None)], vec![role("qa", None)]]);
+        // Use Kiln's flow: its own is removed, logged with the group it follows again.
+        let Json(v) = delete_route(State(st.clone()), Query(FlowQuery { project: "pos".into(), group: None })).await.ok().unwrap();
+        assert_eq!((v["own_flow"].clone(), v["flow"]["steps"].clone()), (json!(false), kiln));
+        assert_eq!((v["log"][0]["after"].clone(), v["log"][0]["note"].clone(), v["log"].as_array().unwrap().len()), (Value::Null, json!("Kiln"), 3));
+        assert_eq!(checks(&st, "pos", "Kiln"), vec![vec![role("qa", None)]]);
+        // A project with nothing of its own to remove is unchanged.
+        let Json(v) = delete_route(State(st.clone()), Query(FlowQuery { project: "pos".into(), group: None })).await.ok().unwrap();
+        assert_eq!(v["log"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_first_group_save_makes_only_the_ticked_projects_follow_it() {
+        let st = crate::tasks::tests::state();
+        in_group(&st, "Kiln Dev", "dev", "Kiln", &["api", "web", "pos"]);
+        in_group(&st, "Oak Dev", "dev", "Oak", &["other"]);
+        for p in ["api", "web", "other"] {
+            put(&st, p, security_first()).await.ok().unwrap();
+        }
+        let v = put_route(State(st.clone()), Json(json!({ "group": "Kiln", "steps": qa_only(), "follow": ["api", "other", "nope"] }))).await.ok().unwrap().0;
+        assert_eq!((v["follows"].clone(), v["own"].clone()), (json!(["api", "pos"]), json!(["web"])));
+        // api follows Kiln's flow, logged in its Changes; web and Oak's project keep theirs.
+        let api = get(&st, "api").await;
+        assert_eq!((api["own_flow"].clone(), api["log"][0]["after"].clone(), api["log"][0]["note"].clone()), (json!(false), Value::Null, json!("Kiln")));
+        assert_eq!(get(&st, "web").await["own_flow"], true);
+        assert_eq!(get(&st, "other").await["own_flow"], true, "not a Kiln project");
     }
 }

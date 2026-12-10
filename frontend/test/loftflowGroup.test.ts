@@ -180,8 +180,10 @@ test("no flow yet: the templates start screen with its line, no Remove; a templa
   await click(all("[data-start] button[aria-pressed]")[0]);
   assert.equal(writes.length, 0, "nothing saved on a pick");
   await click(button("Save for 2 projects")!);
+  // pos has its own flow: the first save asks about it (#1188), and keeps it unticked.
+  await click(all('[role="dialog"] button').find((b) => text(b) === "Save for 2 projects")!);
   await settle();
-  assert.deepEqual(writes.map((w) => w.method), ["PUT"]);
+  assert.deepEqual(writes.map((w) => [w.method, w.body.follow]), [["PUT", []]]);
   assert.ok(button("Remove Kiln's flow"), "saved: it can go");
   await unmount();
 });
