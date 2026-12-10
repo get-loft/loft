@@ -44,7 +44,8 @@ export default function AgentsPage() {
   const { id: routeId, group: flowGroup } = useParams();
   const navigate = useNavigate();
   // `?interview=1`: the open interview in a modal over the chat, which stays mounted behind it.
-  const interview = interviewOpen(useLocation().search);
+  const loc = useLocation();
+  const interview = interviewOpen(loc.search);
   const { items: agents, failed: agentsFailed } = useAgents();
   const [messages, setMessages] = useState<Message[]>([]);
   const permList = usePermissions().items;
@@ -180,7 +181,10 @@ export default function AgentsPage() {
   // A phone has no roster: its counts and the Live view link sit in a line under the chat header.
   const phoneLine = (
     <div className="border-b border-line bg-ink-950 px-4 py-[7px] md:hidden" data-testid="phone-agent-counts">
-      <AgentCounts total={agents?.length ?? 0} working={working} team={selected ? teamOf(selected) : undefined} phone />
+      {/* A phone has no roster: the open agent's group flow button sits here instead (#1187). */}
+      <AgentCounts total={agents?.length ?? 0} working={working} team={selected ? teamOf(selected) : undefined} phone>
+        {selected && teamOf(selected) && <FlowButton group={teamOf(selected)} open={false} />}
+      </AgentCounts>
     </div>
   );
 
@@ -313,8 +317,8 @@ export default function AgentsPage() {
       <section className="min-h-0 min-w-0 border-r border-line max-xl:border-r-0">
         {flowGroup ? (
           <div className="h-full overflow-y-auto p-5">
-            {/* A phone has no list: Back goes to the chat the pane replaced. */}
-            <button type="button" className="btn-ghost -ml-2.5 mb-2 inline-flex items-center gap-1.5 md:hidden" onClick={() => navigate(-1)}>
+            {/* A phone has no list: Back goes to the page it came from, or with none (a link opened in a new tab) to /agents. */}
+            <button type="button" className="btn-ghost -ml-2.5 mb-2 inline-flex items-center gap-1.5 md:hidden" onClick={() => (loc.key === "default" ? navigate("/agents") : navigate(-1))}>
               <ArrowLeft className="size-3.5" aria-hidden />
               Back
             </button>

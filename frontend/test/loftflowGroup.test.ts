@@ -100,7 +100,7 @@ test("each group's header has its flow button beside the fold toggle, none on Ot
   assert.ok(flow, "Kiln's button");
   assert.ok(flow.className.includes("hit-44"), "a 44px hit area");
   assert.ok(flow.closest(".group\\/tip"), "with its tooltip");
-  assert.equal(all("button").filter((b) => /LoftFlow$/.test(b.getAttribute("aria-label") ?? "")).length, 1, "none on Other");
+  assert.equal(all("aside button").filter((b) => /LoftFlow$/.test(b.getAttribute("aria-label") ?? "")).length, 1, "none on Other");
   const toggle = all("button[aria-expanded]").find((b) => text(b) === "Kiln")!;
   assert.ok(!toggle.contains(flow) && !flow.contains(toggle), "siblings, not a button in a button");
   assert.equal(toggle.parentElement, flow.closest(".group\\/tip")!.parentElement);
@@ -219,4 +219,38 @@ test("an unknown group in the URL: the pane's empty state", async () => {
 test("a removed flow reads as one line in Changes", async () => {
   const { changeLine } = await vite.ssrLoadModule("/src/lib/loftflow.ts");
   assert.equal(changeLine({ at: "", by: "user", before: { steps: FLOW }, after: null }), "You removed the flow");
+});
+
+test("on a phone the open agent's group flow button sits in the line under the chat header; none for an agent with no group", async () => {
+  shown = group();
+  let p = await page("/agents/k2");
+  const line = p.div.querySelector('[data-testid="phone-agent-counts"]')!;
+  const flow = line.querySelector('button[aria-label="Kiln\'s LoftFlow"]')!;
+  assert.ok(flow, "beside the Live view link");
+  assert.ok(flow.className.includes("hit-44"));
+  await click(flow);
+  await settle();
+  assert.equal(p.at(), "/agents/groups/Kiln/flow");
+  await p.unmount();
+
+  p = await page("/agents/o1");
+  assert.equal(p.div.querySelector('[data-testid="phone-agent-counts"] button[aria-label$="LoftFlow"]'), null);
+  await p.unmount();
+});
+
+test("the phone pane's Back goes back, or to /agents when the pane was opened first (a link in a new tab)", async () => {
+  shown = group();
+  let p = await page("/agents/groups/Kiln/flow");
+  await click(button("Back")!);
+  await settle();
+  assert.equal(p.at(), "/agents", "nothing to go back to");
+  await p.unmount();
+
+  p = await page("/agents/k2");
+  await click(p.div.querySelector('[data-testid="phone-agent-counts"] button[aria-label="Kiln\'s LoftFlow"]')!);
+  await settle();
+  await click(button("Back")!);
+  await settle();
+  assert.equal(p.at(), "/agents/k2", "back to the chat it came from");
+  await p.unmount();
 });
