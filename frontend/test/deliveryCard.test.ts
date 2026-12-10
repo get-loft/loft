@@ -249,6 +249,19 @@ test("with no Designer, once started and held only by the design, the card says 
   const buttons = [...card.querySelectorAll("button")];
   assert.deepEqual(buttons.map((b) => b.textContent), ["Ask lofty for a Designer", "Skip design"]);
   assert.deepEqual(buttons.map((b) => b.className.split(" ")[0]), ["btn", "btn-ghost"]);
+  // At every width the buttons take their own row under the reason, starting where the text starts (from `sm` up: a phone keeps the full width).
+  const row = card.firstElementChild!.lastElementChild!;
+  assert.ok(row.contains(buttons[0]) && row.contains(buttons[1]));
+  assert.deepEqual(row.className.split(" ").filter((c) => /basis|pl-/.test(c)), ["basis-full", "sm:pl-9"]);
+  unmount();
+});
+
+test("with a Designer, once started and held only by the design, the buttons stay in the header beside the reason", async () => {
+  delivery = holding;
+  const { div, unmount } = await render();
+  const row = div.querySelector("section[data-delivery-state]")!.firstElementChild!.lastElementChild!;
+  assert.ok(row.querySelector("button"));
+  assert.deepEqual(row.className.split(" ").filter((c) => /basis|pl-/.test(c)), ["max-sm:basis-full"]);
   unmount();
 });
 

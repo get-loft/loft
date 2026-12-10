@@ -231,9 +231,9 @@ function ToneIcon({ tone }: { tone: DeliveryTone }) {
 }
 
 /** A started Delivery card's frame: its title is the state (Waiting for CI adds how long, linked to the checks), the
- *  reason under it, the button the server allows on the right (or `buttons` in its place), then the last action's
- *  result and the rest. */
-function StartedCard({ d, a, buttons, children }: { d: IssueDelivery; a: ReturnType<typeof useDeliveryActions>; buttons?: ReactNode; children?: ReactNode }) {
+ *  reason under it, the button the server allows on the right (or `buttons` in its place; `below` puts them under the
+ *  reason at every width, at the text's start from `sm` up), then the last action's result and the rest. */
+function StartedCard({ d, a, buttons, below, children }: { d: IssueDelivery; a: ReturnType<typeof useDeliveryActions>; buttons?: ReactNode; below?: boolean; children?: ReactNode }) {
   const line = deliveryStateLine(d);
   const now = useNow(30_000, line?.tone === "ci");
   if (!line) return null;
@@ -262,7 +262,7 @@ function StartedCard({ d, a, buttons, children }: { d: IssueDelivery; a: ReturnT
           )}
         </div>
         {/* On a phone the buttons get their own row, so the reason isn't squeezed beside them. */}
-        <div className="flex items-center gap-2.5 empty:hidden max-sm:basis-full">
+        <div className={cx("flex items-center gap-2.5 empty:hidden", below ? "basis-full sm:pl-9" : "max-sm:basis-full")}>
           {buttons ?? <DeliveryButtons d={d} a={a} />}
         </div>
       </div>
@@ -413,10 +413,11 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
       d.pr && <PrLink key="pr" repo={t.github?.repo} pr={d.pr}>PR #{d.pr}</PrLink>,
       minutes && <span key="min" title={minutes.title} data-delivery-minutes>{minutes.text}</span>,
     ].filter(Boolean);
-    // Only the design holds it: the header says who waits (Needs you), and its buttons take the card's.
+    // Only the design holds it: the header says who waits (Needs you), and its buttons take the card's. With no
+    // Designer the reason is long, so its buttons go under it.
     const holds = d.design_wait?.holds ? d.design_wait : null;
     return (
-      <StartedCard d={d} a={r} buttons={holds ? <DesignWaitButtons acts={wait} wait={holds} spec={n} onSkip={skipDesign} /> : undefined}>
+      <StartedCard d={d} a={r} buttons={holds ? <DesignWaitButtons acts={wait} wait={holds} spec={n} onSkip={skipDesign} /> : undefined} below={!!holds?.no_designer}>
         {holds && <ErrorLine error={wait.error} />}
         {parts.length > 0 && (
           <div className="flex flex-wrap items-center gap-x-1.5 text-[12.5px] text-fg-3">
