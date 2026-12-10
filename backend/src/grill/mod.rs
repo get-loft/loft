@@ -160,7 +160,7 @@ impl GrillSpec {
     }
 
     /// What its UI grill is about, as a refusal names it: `ticket #42 of spec #40`, `spec #40`, `spec “Offline”`.
-    fn subject(&self) -> String {
+    pub(crate) fn subject(&self) -> String {
         match self.ticket {
             Some(t) if self.standalone() => format!("ticket #{t}"),
             Some(t) => format!("ticket #{t} of spec #{}", self.number),
@@ -1089,11 +1089,11 @@ fn round_prompt(s: &Session, r: &Round, context: Option<u64>) -> String {
     };
     if s.is_ui() {
         let end = if s.spec.as_ref().is_some_and(|sp| sp.ticket.is_some()) {
-            "When every screen is settled, attach the design with `mcp__loft__attach_design` (no `spec`: the ticket's UI section in `tickets`, the final mockups and the DESIGN.md if the grill created or changed it), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill). Don't offer a spec or tickets"
+            "When every screen is settled, attach the design with `mcp__loft__attach_design` (no `spec`: the ticket's UI section in `tickets`, the final mockups and the DESIGN.md if the grill created or changed it), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill), or, if the user answered in a round that the ticket needs no mockup, finish with `mcp__loft__grill_end` with `no_design: true` and no design. Don't offer a spec or tickets"
         } else if s.is_topic() {
             "When every screen is settled, ask in a last round whether to publish it as a UI ticket; once the user said yes in a round, publish it with `mcp__loft__publish_tickets` (one standalone ticket: no `spec`, `ui: true`), attach the design to it with `mcp__loft__attach_design` (no `spec`: the ticket's UI section in `tickets`, the final mockups and the DESIGN.md if the grill created or changed it), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill). Don't offer a spec"
         } else {
-            "When every screen is settled, attach the design with `mcp__loft__attach_design` (the UI sections, the final mockups and the DESIGN.md if the grill created or changed it), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill). Don't offer a spec or tickets"
+            "When every screen is settled, attach the design with `mcp__loft__attach_design` (the UI sections, the final mockups and the DESIGN.md if the grill created or changed it), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill), or, if the user answered in a round that the tickets need no mockup, finish with `mcp__loft__grill_end` with `no_design: true` and no design. Don't offer a spec or tickets"
         };
         return format!(
             "[UI grill {} on \"{}\": the user sent round {}]\n\n{}\n\nUpdate the screens with these answers. Questions left to you are decided: your recommendation stands. For each question the user wants to discuss, answer their comment in the new question's text and ask again.{note} Unanswered questions are carried into the next round unchanged by Loft: don't ask them again (pass their ids in `drop` if one no longer matters). If flows, states or copy are still open, render the mockups they need as previews and post every question whose prerequisites are now settled as round {} with `mcp__loft__grill_round`. {end}, and don't write a reply: the round or the summary is what the user sees.",
@@ -1986,10 +1986,17 @@ pub fn mcp_tools() -> Vec<Value> {
             "description": "Finish the grill. `summary` (Markdown, the user's language) is posted in chat: decisions, open questions, what was left unanswered.",
             "inputSchema": { "type": "object", "properties": {
                 "summary": { "type": "string" },
-                "docs_pr": { "type": "string", "description": "The URL of the docs PR you opened for this grill's glossary and ADR changes. Leave it out when the grill resolved no terms or decisions: then there is no PR." }
+                "docs_pr": { "type": "string", "description": "The URL of the docs PR you opened for this grill's glossary and ADR changes. Leave it out when the grill resolved no terms or decisions: then there is no PR." },
+                "no_design": { "type": "boolean", "description": "A UI grill on a spec or a ticket only: end it with no design, because the user answered in a round that its tickets need no mockup. It counts as Skip design: Loft records that the UI grill decided it in each ticket's thread, and the Delivery builds them without mockups (the Designer still reviews them). Only after the user's answer in a round, never on your own, and not after `attach_design`. Leave it out otherwise: a UI grill that ends with neither a design nor this leaves its tickets waiting for the design." }
             }, "required": ["summary"] }
         }),
     ]
+}
+
+/// The grill `grill_end` ends for agent `agent_id`: the running one, or one the user just stopped that still needs its
+/// summary.
+pub fn to_end(state: &AppState, agent_id: &str) -> Option<Session> {
+    active(state, agent_id).or_else(|| state.db.list_grills(agent_id).ok()?.into_iter().next().filter(|s| s.status == "ended" && !s.summarized && s.end_reason.as_deref() != Some("superseded")))
 }
 
 /// What an MCP call did. Never wakes the caller: it is the one running.
@@ -2096,10 +2103,7 @@ pub fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) -> Optio
             Ok("Posted. Reply with nothing; the grill continues.".into())
         }
         "grill_end" => {
-            // The running grill, or one the user just stopped that still needs its summary.
-            let mut s = active(state, &me.id)
-                .or_else(|| state.db.list_grills(&me.id).ok()?.into_iter().next().filter(|s| s.status == "ended" && !s.summarized && s.end_reason.as_deref() != Some("superseded")))
-                .ok_or("No grill is running.")?;
+            let mut s = to_end(state, &me.id).ok_or("No grill is running.")?;
             let me = &scope(me, &s);
             let summary = args["summary"].as_str().unwrap_or("").trim();
             if summary.is_empty() {
@@ -2382,8 +2386,12 @@ pub fn ui_brief(kind: &str) -> String {
         UI_TICKET => (UI_TICKET_ORIGIN, UI_TICKET_READ, UI_SPEC_PLAN, UI_TICKET_END),
         _ => (UI_SPEC_ORIGIN, UI_SPEC_READ, UI_SPEC_PLAN, UI_SPEC_END),
     };
-    UI_BRIEF.replace("{ORIGIN}", origin).replace("{READ}", read).replace("{PLAN}", plan).replace("{END}", end)
+    let end = if kind == UI_TOPIC { end.to_string() } else { format!("{end}\n{UI_NO_DESIGN}") };
+    UI_BRIEF.replace("{ORIGIN}", origin).replace("{READ}", read).replace("{PLAN}", plan).replace("{END}", &end)
 }
+
+/// How a UI grill on a spec or a ticket ends with no design: Skip design, decided by the user in a round.
+const UI_NO_DESIGN: &str = "- No design: when the user answers in a round that the tickets need no mockup (the change is too small to draw, or they'd rather skip it), end with `mcp__loft__grill_end` with `no_design: true` and a summary of what was decided, without `mcp__loft__attach_design`. It counts as Skip design: Loft records in each ticket's thread that the UI grill decided it, and the Delivery builds them without mockups (the Designer still reviews them). Use it only after that answer from the user in a round, never on your own judgment: ask it as a question first when you think the screens need no mockup. A grill that ends, or is stopped, with neither a design nor `no_design` leaves its tickets waiting for the design.";
 
 const UI_SPEC_ORIGIN: &str = "How it started: the user started this grill from the Lead's end-of-planning card, or typed `/grill-ui #N` on the spec (Loft's start message says which). The spec and its tickets are published, and the user wants to decide the screens of its UI tickets with you before the Delivery builds them.";
 const UI_SPEC_READ: &str = "the spec and every UI ticket Loft named";

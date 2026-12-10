@@ -459,7 +459,7 @@ pub struct DeliveryTicket {
 }
 
 /// Who skipped a ticket's design ([`DeliveryTicket::design_skipped`]) and when (RFC 3339): "user", from the Skip design
-/// button.
+/// button, or "grill", a UI grill the user decided in a round needs no design (`grill_end` with `no_design`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DesignSkip {
     pub at: String,

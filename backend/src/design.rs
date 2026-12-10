@@ -41,10 +41,53 @@ pub fn mcp_tools() -> Vec<Value> {
     })]
 }
 
-/// Handles `attach_design`. None for any other tool.
+/// Handles `attach_design`, and `grill_end` with `no_design` (the grill's own module ends the grill). None for any other
+/// tool.
 pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) -> Option<Result<String, String>> {
-    (name == "attach_design").then_some(())?;
-    Some(attach(state, me, args).await)
+    match name {
+        "attach_design" => Some(attach(state, me, args).await),
+        "grill_end" if args["no_design"].as_bool() == Some(true) => Some(end_without_design(state, me, args).await),
+        _ => None,
+    }
+}
+
+/// `grill_end` with `no_design`: the user answered in a round of this UI grill that its tickets need no mockup. That
+/// counts as Skip design on each of them that waits for the design (only the ticket of a `/grill-ui #N` on a ticket of a
+/// spec), recorded as the grill's decision and said in their threads; then the grill ends as usual, and its end moves the
+/// Delivery on (the Dev, or the Lead). Everything that can refuse it is checked before a ticket is skipped, so a refusal
+/// skips nothing and ends nothing.
+async fn end_without_design(state: &AppState, me: &Agent, args: &Value) -> Result<String, String> {
+    let s = crate::grill::to_end(state, &me.id).ok_or("No grill is running.")?;
+    if !s.is_ui() {
+        return Err("`no_design` only ends a UI grill, and this one is a planning grill: call grill_end again without it.".into());
+    }
+    let Some(sp) = s.spec.as_ref() else {
+        return Err("A UI grill on a free topic has no ticket waiting for its design, so `no_design` has nothing to skip: publish the ticket without `needs_design` when the user wants no mockup, and call grill_end without it.".into());
+    };
+    if args["summary"].as_str().unwrap_or("").trim().is_empty() {
+        return Err("summary is required".into());
+    }
+    if args["docs_pr"].as_str().is_some_and(|u| !u.trim().is_empty()) {
+        return Err("A UI grill has no docs PR: call grill_end again without `docs_pr`.".into());
+    }
+    if let Some(r) = crate::grill::open_round(&s).filter(|_| s.status != "ended") {
+        return Err(format!("Round {} is waiting for the user's answers, so the grill can't end yet. Reply with nothing; you're woken when the user sends it.", r.index));
+    }
+    if !s.rounds.iter().any(|r| r.sent_at.is_some()) {
+        return Err("`no_design` counts only once the user answered in a round that the tickets need no mockup, and they haven't sent one in this grill. Ask them in a round, or call grill_end without it: the tickets then keep waiting for the design.".into());
+    }
+    let d = sp.delivery(state).ok_or_else(|| format!("The Delivery of {} is gone, so there's no design to skip: call grill_end again without `no_design`.", sp.subject()))?;
+    if d.design.as_ref().is_some_and(|g| g.grill.as_deref() == Some(s.id.as_str())) {
+        return Err("You attached a design in this grill, so its tickets don't need `no_design`: call grill_end again without it.".into());
+    }
+    let only = sp.ticket.filter(|_| !sp.standalone());
+    let (names, moved) = crate::delivery::skip_design_in_grill(state, &d.repo, d.spec, only, &me.id, s.status == "ended").await?;
+    let ended = crate::grill::mcp_call(state, me, "grill_end", args).unwrap_or_else(|| Err("No grill is running.".into()))?;
+    let skipped = match names.as_slice() {
+        [one] => format!("The UI grill decided {one} needs no design: its thread says so, and the Delivery builds it without mockups."),
+        _ => format!("The UI grill decided {} need no design: their threads say so, and the Delivery builds them without mockups.", crate::delivery::list_of(&names)),
+    };
+    Ok(format!("{skipped}{} {ended}", if moved.trim().is_empty() { String::new() } else { format!(" {}", moved.trim()) }))
 }
 
 /// The spec mockups folder of spec #spec on `repo` (`loft:<project>` for a plan kept in Loft): beside the workspaces,

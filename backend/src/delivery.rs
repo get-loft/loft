@@ -928,11 +928,23 @@ pub async fn skip_spec_design(state: &AppState, repo: &str, spec: i64) -> Result
 /// Records Skip design on tickets `ns` of `d` (checked by the caller, which holds the repo's publish lock): who and when,
 /// a line in each one's thread, then, once the Delivery runs, one [`advance`] for them all. The line saying what it did.
 async fn skip_designs(state: &AppState, d: &Delivery, ns: &[i64]) -> Result<String, String> {
-    let (repo, spec) = (d.repo.clone(), d.spec);
+    let (d, names) = record_skips(state, d, ns, "user", "user", |name| format!("You skipped the design of {name}: the Delivery builds it now, without mockups. The Designer still reviews it."))?;
+    tracing::info!("delivery {}#{}: the user skipped the design of {}", d.repo, d.spec, list_of(&names));
+    let line = match names.as_slice() {
+        [one] => format!("You skipped the design of {one}: the Delivery builds it now, without mockups. The Designer still reviews it."),
+        _ => format!("You skipped the design of {}: the Delivery builds them now, without mockups. The Designer still reviews them.", list_of(&names)),
+    };
+    let next = if d.state == "running" { advance(state, &d.repo, d.spec).await } else { String::new() };
+    Ok(format!("{line}{next}"))
+}
+
+/// Saves Skip design on tickets `ns` of `d`, `by` "user" (the button) or "grill" (a UI grill that ended with no design),
+/// and writes `said(name)` in each one's thread as `author`. The Delivery as saved, and how the cards name the tickets.
+fn record_skips(state: &AppState, d: &Delivery, ns: &[i64], by: &str, author: &str, said: impl Fn(&str) -> String) -> Result<(Delivery, Vec<String>), String> {
     let at = crate::db::now();
-    let d = update(state, &repo, spec, |d| {
+    let d = update(state, &d.repo, d.spec, |d| {
         for t in d.tickets.iter_mut().filter(|t| ns.contains(&t.number)) {
-            t.design_skipped = Some(crate::db::DesignSkip { at: at.clone(), by: "user".into() });
+            t.design_skipped = Some(crate::db::DesignSkip { at: at.clone(), by: by.into() });
         }
     })
     .ok_or("Nothing was skipped: the Delivery record couldn't be saved.")?;
@@ -940,20 +952,33 @@ async fn skip_designs(state: &AppState, d: &Delivery, ns: &[i64]) -> Result<Stri
     for t in d.tickets.iter().filter(|t| ns.contains(&t.number)) {
         let name = tag(&d, t);
         if let Some(x) = loft_issue(state, &d, Some(t)) {
-            crate::tasks::log_status(state, &x, "user", &format!("You skipped the design of {name}: the Delivery builds it now, without mockups. The Designer still reviews it."));
+            crate::tasks::log_status(state, &x, author, &said(&name));
         }
         names.push(name);
     }
     if names.is_empty() {
         return Err("The tickets left the Delivery record.".into());
     }
-    tracing::info!("delivery {repo}#{spec}: the user skipped the design of {}", list_of(&names));
-    let line = match names.as_slice() {
-        [one] => format!("You skipped the design of {one}: the Delivery builds it now, without mockups. The Designer still reviews it."),
-        _ => format!("You skipped the design of {}: the Delivery builds them now, without mockups. The Designer still reviews them.", list_of(&names)),
-    };
-    let next = if d.state == "running" { advance(state, &repo, spec).await } else { String::new() };
-    Ok(format!("{line}{next}"))
+    Ok((d, names))
+}
+
+/// The UI grill of spec #spec's Delivery on `repo` ends with no design (`grill_end` with `no_design`): the user decided in
+/// one of its rounds that the tickets need no mockup, which counts as Skip design on each ticket that waits for the
+/// design (only #`only`, for a grill on one ticket of a spec). Recorded as the grill's (`by` "grill"), said in each
+/// ticket's thread as `author`, the agent that ran it. The grill's end then moves the Delivery on ([`design_settled`]);
+/// for a grill that had already ended (`ended`: the user stopped it), it moves on here. Refused, saying why, when no
+/// ticket waits. How the cards name the tickets it freed, and the line saying what moved.
+pub(crate) async fn skip_design_in_grill(state: &AppState, repo: &str, spec: i64, only: Option<i64>, author: &str, ended: bool) -> Result<(Vec<String>, String), String> {
+    let _held = state.publish_locks.of(repo).lock_owned().await;
+    let d = state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.ok_or_else(|| format!("Spec #{spec} on {repo} has no Delivery."))?;
+    let waiting: Vec<i64> = d.tickets.iter().filter(|t| only.is_none_or(|n| t.number == n) && waits_for_design(state, &d, t)).map(|t| t.number).collect();
+    if waiting.is_empty() {
+        return Err(format!("No ticket of {} waits for the design, so `no_design` has nothing to skip: call grill_end again without it.", subject(&d)));
+    }
+    let (d, names) = record_skips(state, &d, &waiting, "grill", author, |name| format!("The UI grill decided {name} needs no design: the Delivery builds it now, without mockups. The Designer still reviews it."))?;
+    tracing::info!("delivery {repo}#{spec}: the UI grill decided {} need no design", list_of(&names));
+    let next = if ended && d.state == "running" { advance(state, repo, spec).await } else { String::new() };
+    Ok((names, next))
 }
 
 /// Skip design as a button sends it on `d`: ticket #n when it names one; with none, a standalone ticket's own (in a plan

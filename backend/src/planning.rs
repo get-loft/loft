@@ -15426,6 +15426,184 @@ pub(crate) mod tests {
         assert_eq!(again.1, "No ticket of spec #40 waits for the design, so there's nothing to skip.");
     }
 
+    /// `grill_end` with `no_design`, as the Designer calls it through Loft's tools.
+    async fn end_without_design(st: &AppState, d: &Agent, summary: &str) -> Result<String, String> {
+        crate::design::mcp_call(st, d, "grill_end", &json!({ "summary": summary, "no_design": true })).await.unwrap()
+    }
+
+    /// #685: a UI grill whose user answered in a round that the ticket needs no mockup ends with "no design": that counts
+    /// as Skip design, recorded as the grill's decision and said in the ticket's thread, and the grill's end wakes the Dev
+    /// on it, or the Lead (once) when the team has one. Refused before the user sent a round, and while a round is open.
+    async fn ui_grill_ended_with_no_design(name: &str, with_lead: bool) {
+        let (fake, st) = (fake_github(), state());
+        let slug = format!("octo/{name}");
+        let mut screen = ticket("Screen", &[]);
+        screen["needs_design"] = json!(true);
+        let (planner, card, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
+        let iris = team_designer(&st, name);
+        let lead = with_lead.then(|| busy(&st, "Lofty", name, "lead"));
+        let dev = busy(&st, "Builder", name, "dev");
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_issue(&slug, 40, "Rounds", &["spec"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_issue(&slug, 41, "Screen", &["ui", "needs-design"]));
+        for n in [40, 41] {
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(&slug, n, "open", "patched"));
+        }
+        design_step(&st, name, true).await;
+        let issue = crate::db::Task { id: "mirror-41".into(), created_at: crate::db::now(), labels: vec!["ui".into(), "needs-design".into()], github: Some(crate::db::GithubLink { repo: slug.clone(), number: 41, ..Default::default() }), ..Default::default() };
+        st.db.save_task(&issue).unwrap();
+        press(&st, &planner, &card).await.unwrap();
+        let d = || st.db.get_delivery(&slug, 40).unwrap().unwrap();
+        assert_eq!(d().state, "running");
+
+        // Only the user's answer in a round decides it: none sent yet, then one still open.
+        grill_ui(&st, &iris, "#40", "c1").await.unwrap();
+        let e = end_without_design(&st, &iris, "No mockup.").await.unwrap_err();
+        assert!(e.starts_with("`no_design` counts only once the user answered in a round that the tickets need no mockup"), "{e}");
+        crate::grill::tests::round(&st, &iris, &["#41 is one date field: build it without a mockup?"]).unwrap();
+        let e = end_without_design(&st, &iris, "No mockup.").await.unwrap_err();
+        assert!(e.starts_with("Round 1 is waiting for the user's answers"), "{e}");
+        assert!(d().ticket(41).unwrap().design_skipped.is_none() && crate::grill::ui_grill_on(&st, &slug, 40, "").is_some(), "a refusal skips and ends nothing");
+        let q = crate::grill::active(&st, &iris.id).unwrap().rounds[0].questions[0].id.clone();
+        crate::grill::tests::answer(&st, &iris, &q, "yes, no mockup");
+        crate::grill::tests::send(&st, &iris);
+        assert!(lead.as_ref().is_none_or(|l| woken(&st, l).is_empty()) && woken(&st, &dev).is_empty());
+
+        // Ended with no design: #41 is free, the thread says the grill decided it, and the Delivery moves on.
+        let out = end_without_design(&st, &iris, "#41 needs no mockup.").await.unwrap();
+        assert!(out.starts_with("The UI grill decided #41 needs no design: its thread says so, and the Delivery builds it without mockups. Grill ended;"), "{out}");
+        assert!(crate::grill::ui_grill_on(&st, &slug, 40, "").is_none(), "the grill ended");
+        let t = d().ticket(41).cloned().unwrap();
+        assert_eq!(t.design_skipped.as_ref().map(|s| s.by.as_str()), Some("grill"));
+        let line = "The UI grill decided #41 needs no design: the Delivery builds it now, without mockups. The Designer still reviews it.";
+        let said: Vec<(String, String)> = st.db.list_task_comments(&issue.id, 100, None).unwrap().into_iter().map(|c| (c.author, c.text)).collect();
+        assert!(said.contains(&(iris.id.clone(), line.to_string())), "{said:?}");
+        match &lead {
+            Some(l) => {
+                until(|| !woken(&st, l).is_empty()).await;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let w = woken(&st, l);
+                assert!(w.len() == 1 && w[0].contains("Ready to hand out now: #41."), "{w:?}");
+                assert!(woken(&st, &dev).is_empty(), "the Lead hands it out");
+            }
+            None => {
+                until(|| d().ticket(41).unwrap().state == "started").await;
+                assert!(woken(&st, &dev).last().is_some_and(|w| w.contains("build ticket #41 \"Screen\"")), "{:?}", woken(&st, &dev));
+            }
+        }
+        assert!(crate::delivery::delivery_json(&st, &d()).get("design_wait").is_none());
+        assert!(crate::delivery::is_ui(&st, &d(), d().ticket(41).unwrap()), "the Designer still reviews it");
+    }
+
+    #[tokio::test]
+    async fn a_ui_grill_ended_with_no_design_frees_the_ticket_and_wakes_the_dev() {
+        ui_grill_ended_with_no_design("grill-no-design", false).await;
+    }
+
+    #[tokio::test]
+    async fn with_a_lead_a_ui_grill_ended_with_no_design_wakes_the_lead_once() {
+        ui_grill_ended_with_no_design("grill-no-design-lead", true).await;
+    }
+
+    /// #685: a UI grill the user stops with neither a design nor "no design" leaves the ticket waiting, and the cards say
+    /// so with Skip design. When the user had answered in a round that it needs no mockup, the summary's `no_design` still
+    /// frees it and wakes the Dev. `no_design` is refused after `attach_design`, on a planning grill and on a free topic.
+    #[tokio::test]
+    async fn a_stopped_ui_grill_leaves_the_ticket_waiting_and_no_design_is_refused_where_it_has_no_place() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("grill-no-design-stop", "octo/grill-no-design-stop");
+        let mut screen = ticket("Screen", &[]);
+        screen["needs_design"] = json!(true);
+        let (planner, card, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
+        let iris = team_designer(&st, name);
+        let dev = busy(&st, "Builder", name, "dev");
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_issue(slug, 40, "Rounds", &["spec"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_issue(slug, 41, "Screen", &["ui", "needs-design"]));
+        for n in [40, 41] {
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "patched"));
+        }
+        design_step(&st, name, true).await;
+        press(&st, &planner, &card).await.unwrap();
+        let d = || st.db.get_delivery(slug, 40).unwrap().unwrap();
+
+        // The user answers a round, then stops the grill: #41 still waits, with Skip design on the card.
+        let s = grill_ui(&st, &iris, "#40", "c1").await.unwrap();
+        crate::grill::tests::round(&st, &iris, &["#41 is one date field: build it without a mockup?"]).unwrap();
+        let q = crate::grill::active(&st, &iris.id).unwrap().rounds[0].questions[0].id.clone();
+        crate::grill::tests::answer(&st, &iris, &q, "yes");
+        crate::grill::tests::send(&st, &iris);
+        let id = crate::grill::active(&st, &iris.id).unwrap().id;
+        let stop = serde_json::from_value(json!({ "command": "end" })).unwrap();
+        crate::grill::command(State(st.clone()), Path(id), Json(stop)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(crate::delivery::delivery_json(&st, &d())["design_wait"]["tickets"], json!(["#41"]), "{s}");
+        assert!(woken(&st, &dev).is_empty());
+
+        // Its summary ends it with no design: #41 starts now.
+        let out = end_without_design(&st, &iris, "#41 needs no mockup.").await.unwrap();
+        assert!(out.starts_with("The UI grill decided #41 needs no design: its thread says so, and the Delivery builds it without mockups. "), "{out}");
+        assert_eq!(d().ticket(41).unwrap().state, "started");
+        assert!(woken(&st, &dev).last().is_some_and(|w| w.contains("build ticket #41 \"Screen\"")), "{:?}", woken(&st, &dev));
+        assert!(crate::grill::mcp_call(&st, &iris, "grill_end", &json!({ "summary": "again" })).unwrap().is_err(), "it ended once");
+    }
+
+    /// #685: `no_design` has no place after `attach_design` (the grill has its design), on a planning grill or on a free
+    /// topic (no ticket waits yet): each is refused, saying why, and skips and ends nothing.
+    #[tokio::test]
+    async fn no_design_is_refused_after_attach_design_on_a_planning_grill_and_on_a_free_topic() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("grill-no-design-refused", "octo/grill-no-design-refused");
+        let mut screen = ticket("Screen", &[]);
+        screen["needs_design"] = json!(true);
+        let (planner, _, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
+        let iris = team_designer(&st, name);
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_issue(slug, 40, "Rounds", &["spec"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_issue(slug, 41, "Screen", &["ui", "needs-design"]));
+        for n in [40, 41] {
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "patched"));
+        }
+        design_step(&st, name, true).await;
+        let d = || st.db.get_delivery(slug, 40).unwrap().unwrap();
+
+        grill_ui(&st, &iris, "#40", "c1").await.unwrap();
+        crate::grill::tests::round(&st, &iris, &["Home: a list?"]).unwrap();
+        let q = crate::grill::active(&st, &iris.id).unwrap().rounds[0].questions[0].id.clone();
+        crate::grill::tests::answer(&st, &iris, &q, "yes");
+        crate::grill::tests::send(&st, &iris);
+        attach(&st, &iris, json!({ "spec": "### Home", "tickets": [{ "ticket": 41, "section": "### Home" }] })).await.unwrap();
+        let e = end_without_design(&st, &iris, "Done.").await.unwrap_err();
+        assert_eq!(e, "You attached a design in this grill, so its tickets don't need `no_design`: call grill_end again without it.");
+        assert!(d().ticket(41).unwrap().design_skipped.is_none() && crate::grill::ui_grill_on(&st, slug, 40, "").is_some());
+        crate::grill::mcp_call(&st, &iris, "grill_end", &json!({ "summary": "Home: a list." })).unwrap().unwrap();
+
+        // A planning grill.
+        crate::grill::tests::round(&st, &planner, &["Who pays?"]).unwrap();
+        let e = end_without_design(&st, &planner, "Done.").await.unwrap_err();
+        assert_eq!(e, "`no_design` only ends a UI grill, and this one is a planning grill: call grill_end again without it.");
+        assert!(crate::grill::active(&st, &planner.id).is_some(), "it still runs");
+
+        // A free topic: no ticket yet.
+        grill_ui(&st, &iris, "Dark mode toggle", "c2").await.unwrap();
+        let e = end_without_design(&st, &iris, "Done.").await.unwrap_err();
+        assert!(e.starts_with("A UI grill on a free topic has no ticket waiting for its design"), "{e}");
+        // Without `no_design`, `grill_end` isn't Loft's design tool's.
+        assert!(crate::design::mcp_call(&st, &iris, "grill_end", &json!({ "summary": "Done." })).await.is_none());
+    }
+
+    /// #685: the UI grill's instructions say when to end with "no design": only after the user's answer in a round. A
+    /// free topic has no ticket waiting, so its instructions don't offer it; `grill_end` takes it.
+    #[test]
+    fn the_ui_grill_brief_says_no_design_only_follows_the_users_answer_in_a_round() {
+        for kind in [crate::grill::UI, crate::grill::UI_TICKET] {
+            let brief = crate::grill::ui_brief(kind);
+            assert!(brief.contains("`mcp__loft__grill_end` with `no_design: true`"), "{brief}");
+            assert!(brief.contains("Use it only after that answer from the user in a round, never on your own judgment"), "{brief}");
+        }
+        assert!(!crate::grill::ui_brief(crate::grill::UI_TOPIC).contains("no_design"));
+        let tools = crate::grill::mcp_tools();
+        let end = tools.iter().find(|t| t["name"] == "grill_end").unwrap();
+        assert_eq!(end["inputSchema"]["properties"]["no_design"]["type"], "boolean");
+    }
+
     /// #682: once started, a Delivery held only by tickets waiting for the design says so in its state line, with the
     /// Needs you tone, in the summary the cards read and in Live work, and its wait says it `holds` it. While another
     /// ticket is built, or once a skipped one is, the line is back to "Running." and the wait stays on the card.
