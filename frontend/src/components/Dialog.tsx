@@ -115,7 +115,7 @@ export function Dialog({ title, onClose, size = "md", top = false, thumb = false
       >
         {thumb ? (
           <>
-            <div ref={setScroller} className="own-scroll min-h-0 flex-1 overflow-y-auto">
+            <div ref={setScroller} className="own-scroll relative min-h-0 flex-1 overflow-y-auto">
               <Nested.Provider value>{children}</Nested.Provider>
             </div>
             <ScrollThumb scroller={scroller} ends={CORNER_INSET} />

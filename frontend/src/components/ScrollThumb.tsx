@@ -47,7 +47,9 @@ export function ScrollThumb({ scroller, ends = INSET }: { scroller: HTMLElement 
     let frameAt = 0;
     let push = 0;
     let dragPast = 0;
-    // The yielded content can stretch the scroll height; while it's out, the thumb keeps the height from before.
+    // The yielded content can stretch or shrink the scroll height (a positioned layer that sets it, like the Home's
+    // backdrop, moves too); while it's out, the thumb keeps the height from before and `--band-floor` holds it there, so
+    // the browser doesn't pull the scroll back and undo the yield.
     let restHeight = scroller.scrollHeight;
     const metrics = (): Metrics => {
       if (!scroller.dataset.band) restHeight = scroller.scrollHeight;
@@ -109,8 +111,9 @@ export function ScrollThumb({ scroller, ends = INSET }: { scroller: HTMLElement 
       } else {
         const shift = bandShift(band.n, bandEdge, b?.px ?? 0);
         if (shift) {
-          scroller.dataset.band = "1";
+          scroller.style.setProperty("--band-floor", `${restHeight}px`);
           scroller.style.setProperty("--band", `${shift}px`);
+          scroller.dataset.band = "1";
         } else {
           delete scroller.dataset.band;
           scroller.style.removeProperty("--band");
@@ -141,8 +144,10 @@ export function ScrollThumb({ scroller, ends = INSET }: { scroller: HTMLElement 
       if (innerTakes(e.target, scroller, e.deltaY) || !banding()) return;
       const m = metrics();
       const dy = wheelPx(e, m.view);
-      const at = edgeOf(m);
-      const was = edgeOf({ ...m, top: seenTop });
+      // While the band is out, pushing on toward its edge keeps it going, whatever the yielded content does to the height.
+      const out = band.n > 0 && pushesOn(bandEdge, dy) ? bandEdge : null;
+      const at = out ?? edgeOf(m);
+      const was = out ?? edgeOf({ ...m, top: seenTop });
       seenTop = m.top;
       if (!pushesOn(at, dy) || was !== at) return;
       push += Math.abs(dy);
