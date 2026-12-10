@@ -823,6 +823,66 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         });
     }
 
+    // Started Deliveries with tickets waiting for the design (#683): one item a ticket, until its design is approved or
+    // skipped, or it starts. Not dismissible: only the design or Skip design takes it out. One id for the whole wait: a UI
+    // grill that starts or a Designer who leaves changes its reason and actions in place, so it isn't new or pushed again.
+    let mut started = state.db.deliveries_in_state("running").map_err(e)?;
+    started.extend(state.db.deliveries_in_state("paused").map_err(e)?);
+    let setup = crate::setup::LOFT_ID;
+    let setup_name = crate::delivery::setup_name(state);
+    for d in started {
+        let Some(w) = crate::delivery::design_waiting(state, &d) else { continue };
+        let names: Vec<String> = w.tickets.iter().map(|(_, n, _)| n.clone()).collect();
+        for (t, tag, issue) in &w.tickets {
+            let id = format!("design:{}:{}:{}", d.repo, d.spec, t.number);
+            let waits = format!("{tag} waits for your design approval");
+            let reason = match (&w.grill, w.no_designer) {
+                (Some((_, who)), _) => format!("{waits}. Its Delivery builds it once you approve the mockups in {who}'s UI grill, or skip the design."),
+                (None, true) => format!("{waits}, and the team has no Designer. Ask {setup_name} for one to run its UI grill, or skip the design."),
+                (None, false) => format!("{waits}. Its Delivery builds it once you approve the mockups in a UI grill, or skip the design."),
+            };
+            let mut actions = Vec::new();
+            if let Some(a) = w.designer.as_ref().filter(|_| !d.local) {
+                actions.push(action("ui_grill", "UI grill", "POST", format!("/api/agents/{}/ui-grill", a.id), json!({ "topic": format!("#{}", d.spec) })));
+            }
+            if w.no_designer {
+                let text = crate::delivery::designer_setup_message(state, &d, &crate::delivery::list_of(&names));
+                actions.push(action("team_setup", &format!("Ask {setup_name} for a Designer"), "POST", format!("/api/agents/{setup}/messages"), json!({ "text": text })));
+            }
+            actions.push(action("skip", "Skip design", "POST", "/api/deliveries/skip-design".into(), json!({ "repo": d.repo, "spec": d.spec, "ticket": t.number })));
+            // The ticket's issue first: it's where the push opens.
+            let repo = if t.repo.is_empty() { &d.repo } else { &t.repo };
+            actions.push(match issue {
+                Some(x) => open_task(&x.id),
+                None if !d.local => json!({ "kind": "open", "label": OPEN_ISSUE, "target": { "url": format!("https://github.com/{repo}/issues/{}", t.number) } }),
+                None => open_delivery(&d, crate::delivery::delivery_task(state, &d).as_ref()),
+            });
+            if let Some((agent_id, who)) = &w.grill {
+                actions.push(json!({ "kind": "open", "label": format!("Open {who}'s chat"), "target": { "screen": "chat", "agent_id": agent_id } }));
+            }
+            let title = format!("Waits for your design: {}", t.title);
+            items.push(Item {
+                kind: "delivery_design",
+                urgency: 2,
+                agent: w.grill.clone().or_else(|| w.designer.as_ref().map(|a| (a.id.clone(), a.name.clone()))),
+                task_id: issue.as_ref().map(|x| x.id.clone()),
+                title: text(&title, MAX_TITLE),
+                reason: text(&reason, MAX_REASON),
+                text: String::new(),
+                created_at: d.created_at.clone(),
+                links: issue.as_ref().map(|x| vec![json!({ "label": "Issue", "path": format!("/issues/{}", x.id) })]).unwrap_or_default(),
+                actions,
+                push: (title, format!("{waits}.")),
+                project: Some(d.project.clone()).filter(|p| !p.is_empty()),
+                pr: None,
+                loftflow: None,
+                command: None,
+                tool: None,
+                id,
+            });
+        }
+    }
+
     // Deliveries Loft marked done (the spec PR ready, or a plan kept in Loft ready to Merge), until the PR
     // merges or closes, or the plan is merged.
     let prs = state.db.list_pull_requests(None).map_err(e)?;
@@ -1484,10 +1544,11 @@ pub(crate) fn to_push(i: &Item) -> PushItem {
     PushItem {
         id: i.id.clone(),
         // Phones choose which kinds they get; macOS asking blocks an agent, so it goes with "stuck", and an owner's
-        // Actions quota running out stops its Deliveries' CI, so it goes with "delivery_stalled", like a PR changing workflows.
+        // Actions quota running out stops its Deliveries' CI, so it goes with "delivery_stalled", like a PR changing workflows
+        // and a Delivery waiting for the design.
         kind: match i.kind {
             "mac_access" => "stuck",
-            "actions_quota" | "pr_workflows" | "push_workflows" => "delivery_stalled",
+            "actions_quota" | "pr_workflows" | "push_workflows" | "delivery_design" => "delivery_stalled",
             k => k,
         },
         urgency: i.urgency,
@@ -1650,12 +1711,22 @@ pub async fn mark_seen(State(state): State<AppState>, Json(body): Json<Value>) -
     Ok(Json(json!({ "ok": true, "new": v["new"], "new_urgent": v["new_urgent"] })))
 }
 
-/// The ids, and which are seen, last sent, so the watcher only emits on a change.
+/// The ids, and which are seen, last sent, so the watcher only emits on a change. A design wait's item changes in place
+/// (its UI grill starts, its Designer leaves): its actions count too, so clients showing it hear of it.
 fn fingerprint(v: &Value) -> String {
     v["items"]
         .as_array()
-        .map(|a| a.iter().filter_map(|i| Some(format!("{}{}", i["id"].as_str()?, if i["seen"] == true { "+" } else { "" }))).collect::<Vec<_>>().join("|"))
+        .map(|a| a.iter().filter_map(|i| Some(format!("{}{}{}", i["id"].as_str()?, if i["seen"] == true { "+" } else { "" }, in_place(i)))).collect::<Vec<_>>().join("|"))
         .unwrap_or_default()
+}
+
+/// What changes in place in an item, for its fingerprint: a design wait's action kinds.
+fn in_place(i: &Value) -> String {
+    if i["type"] != "delivery_design" {
+        return String::new();
+    }
+    let kinds: Vec<&str> = i["actions"].as_array().map(|a| a.iter().filter_map(|x| x["kind"].as_str()).collect()).unwrap_or_default();
+    format!("~{}", kinds.join(","))
 }
 
 fn emit(state: &AppState, v: &Value) {
@@ -1714,6 +1785,16 @@ mod tests {
     use super::*;
     use crate::db::{PermissionRequest, PullRequest, now};
     use crate::tasks::tests::{agent, state};
+
+    /// #683: a design wait's item keeps its id when what the user can do changes, so clients still hear of the change:
+    /// its actions are in the fingerprint. Other items go by their ids and seen marks alone.
+    #[test]
+    fn a_design_wait_changed_in_place_changes_the_fingerprint() {
+        let item = |kind: &str, first: &str| json!({ "id": "x", "type": kind, "seen": true, "actions": [{ "kind": first }, { "kind": "skip" }] });
+        let list = |i: Value| json!({ "items": [i] });
+        assert_ne!(fingerprint(&list(item("delivery_design", "ui_grill"))), fingerprint(&list(item("delivery_design", "team_setup"))));
+        assert_eq!(fingerprint(&list(item("question", "answer"))), fingerprint(&list(item("question", "open"))));
+    }
 
     /// The older build item leads with the fix: ten long error lines can't push it out of the clipped text.
     #[test]

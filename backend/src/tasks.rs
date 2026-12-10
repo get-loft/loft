@@ -497,6 +497,7 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/{id}/pause-delivery", post(crate::delivery::pause_from_issue))
         .route("/{id}/reopen-delivery", post(crate::delivery::reopen_from_issue))
         .route("/{id}/take-over", post(crate::delivery::take_over_from_issue))
+        .route("/{id}/skip-design", post(crate::delivery::skip_design_from_issue))
         .route("/{id}/delivery", at_get(crate::delivery::issue_delivery))
         .route("/{id}/comments/{cid}/approve", post(crate::mirror::approve_route))
         .route("/{id}/comments/{cid}/keep", post(crate::mirror::keep_route))

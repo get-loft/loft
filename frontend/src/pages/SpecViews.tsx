@@ -19,7 +19,7 @@ import { DesignWait } from "../components/DesignWait";
 import { StartWarning } from "../components/StartWarning";
 import { GroupChoice } from "../components/GroupChoice";
 import { WorkflowLine } from "../components/WorkflowWarnings";
-import { AgentLink, DeliveryButtons, SaidLine, useDeliveryActions } from "./TaskActions";
+import { AgentLink, announceIssueDelivery, DeliveryButtons, SaidLine, useDeliveryActions } from "./TaskActions";
 
 /* Pieces shared by the Issues page's Specs board (./SpecBoard) and a spec's own page, which opens with its Delivery timeline (`SpecPanel`). */
 
@@ -126,7 +126,7 @@ function useSpecOwner(spec: Task, key: string, on: boolean) {
  *  delivers it and what moves, it makes you the Owner, and Start delivery shows. One with no Owner says it's open to
  *  the team. When agents of more than one group work in its project and nobody planned it, Start delivery first asks
  *  which group delivers it. */
-export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task; openTicket: (id: string) => void; reload: () => void }) {
+export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task; openTicket: (id: string) => void; reload: () => unknown }) {
   const d = deliveryOf(spec, c.deliveries), stage = stageOf(spec, d), url = prUrl(spec, d);
   const controls = isDeliverableSpec(spec);
   const children = c.tasks.filter((x) => x.parent_id === spec.id).map((x) => `${x.id}:${x.state}:${x.labels.join(",")}`).join(" ");
@@ -149,6 +149,14 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
       })
     : other ? [] : ticketsOf(spec, d, c.tasks); // d.tickets' order when it has them, else the spec's sub-issues
   const a = useDeliveryActions(spec, reload);
+  // Skip design frees every ticket that waits at once: it breathes until the page has read the new state, and a refusal
+  // (a state that moved on) is said under the wait line, beside what the page reads again.
+  const skipDesign = async () => {
+    await api.skipIssueDesign(spec.id).finally(() => {
+      announceIssueDelivery(spec);
+      return reload();
+    });
+  };
   const starting = useAction();
   // What Start asks before it starts: which group delivers it, then whether to start with tickets that wait.
   const [ask, setAsk] = useState<"group" | "warn" | null>(null);
@@ -218,6 +226,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
   const line = deliveryStateLine(d);
   // A running Delivery's rows say what each ticket waits on: no reason line.
   const reason = line && line.tone !== "ci" && line.tone !== "running" && stage === "delivery" ? deliveryHeader(line).reason : "";
+  const holds = !!(d?.design_wait?.holds && reason);
   const segments: Segment[] = gh ? gh.segments : other ? [] : d?.tickets.length ? barSegments(d) : p ? Array.from({ length: p.total }, (_, i) => (i < p.done ? "done" : "todo")) : [];
   // Paused or stalled, the tickets in play don't move.
   const still = ["paused", "stalled"].includes(d?.state_line?.tone ?? d?.state ?? "");
@@ -267,7 +276,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
       {stage === "planned" && !hold && !other && owner?.kind === "open" && <div className="-mt-1.5 text-[12.5px] text-fg-3" data-spec-owner-line>Open to the team: it has no Owner on GitHub. Start delivery makes you its Owner.</div>}
       {stage === "planned" && !hold && !other && !reading && owner?.kind !== "open" && <div className="-mt-1.5 text-[12.5px] text-fg-3">Not started: no ticket has been handed to an agent yet.</div>}
       {/* Another Owner's Loft runs its design, as it delivers it: none of it here until Take over. */}
-      {d?.design_wait && !other && <DesignWait wait={d.design_wait} spec={spec.github?.number} started={d.started} className="-mt-1.5" />}
+      {d?.design_wait && !other && !holds && <DesignWait wait={d.design_wait} spec={spec.github?.number} started={d.started} onSkip={controls ? skipDesign : undefined} className="-mt-1.5" />}
       {controls && hold && (
         <Link to={`/agents/${hold.agent_id}`} title={hold.title} className="-mt-1.5 text-[12.5px] text-accent hover:underline" data-ui-grill-hold>
           {hold.label}
@@ -279,6 +288,8 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
           {line?.href ? <a href={line.href} target="_blank" rel="noreferrer" className="underline">{reason}</a> : reason}
         </div>
       )}
+      {/* Only the design holds it: the reason line says who waits, and the wait's buttons go under it. */}
+      {d?.design_wait && !other && holds && <DesignWait wait={d.design_wait} spec={spec.github?.number} started onSkip={controls ? skipDesign : undefined} text={false} className="-mt-1.5" />}
       {stage === "ready" && <div className="-mt-1.5 text-[12.5px] text-warn">{d?.can_reopen ? "Done, but tickets published since are open: Reopen delivery builds them." : "Marked ready: waiting for you to merge."}</div>}
       {asked && (
         <Callout tone="accent" icon={<UserCheck />} className="-mt-0.5">
