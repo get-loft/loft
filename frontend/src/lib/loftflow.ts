@@ -148,7 +148,33 @@ export function changeLine(e: FlowLogEntry, roleName?: (role: string) => string)
 
 /** A Lead's proposed LoftFlow, as its Needs you item carries it: the flow now, the proposed one, and whether the user
  *  changed the flow after the Lead proposed. */
-export type FlowProposal = { id: number; project: string; now: { steps: FlowStep[] }; proposed: { steps: FlowStep[] }; stale: boolean; roles: FlowRole[]; lead_avatar: Avatar | null };
+/** A Lead's proposal. A group's (#1189) has `group` and how many `projects` follow it, and an empty `project`; a
+ *  project's that follows its group names the group in `follows`. */
+export type FlowProposal = {
+  id: number;
+  project: string;
+  group?: string;
+  projects?: number;
+  follows?: string | null;
+  now: { steps: FlowStep[] };
+  proposed: { steps: FlowStep[] };
+  stale: boolean;
+  roles: FlowRole[];
+  lead_avatar: Avatar | null;
+};
+
+/** A proposal's chip: "LoftFlow change", with the group's name on a group's. */
+export const proposalChip = (p: FlowProposal) => (p.group ? `LoftFlow change · ${p.group}` : "LoftFlow change");
+
+/** The line under a proposal's title: what approving reaches, a group's projects or a following project's own flow. */
+export function proposalReach(p: FlowProposal): string | null {
+  if (p.group) return `For ${p.group}'s ${p.projects ?? 0} ${p.projects === 1 ? "project" : "projects"}`;
+  if (p.follows) return `Approving gives ${p.project} its own flow.`;
+  return null;
+}
+
+/** Whether a Needs you item is the proposal a LoftFlow card shows: its group's, or its project's. */
+export const proposalFor = (p: FlowProposal | null | undefined, project: string, group?: string) => !!p && (group ? p.group === group : !p.group && p.project === project);
 
 /** The steps a read-only list shows: those that run (the Design step only when it's on). */
 export const runningSteps = (steps: FlowStep[]) => steps.filter((s) => s.on);

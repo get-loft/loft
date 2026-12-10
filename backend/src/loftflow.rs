@@ -335,6 +335,10 @@ pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -
         if had.is_none() || after != before {
             let (b, a) = (serde_json::to_string(&before).unwrap(), serde_json::to_string(&after).unwrap());
             state.db.save_loftflow(&key, "user", "", &b, &a)?;
+            // A waiting proposal for the group, or for a project that follows it, now shows another Now.
+            if !state.db.loftflow_proposals()?.is_empty() {
+                crate::needs_you::changed(&state);
+            }
             if had.is_some_and(|f| f.steps.iter().any(|s| s.kind == Kind::Design && s.on)) && !after.steps.iter().any(|s| s.kind == Kind::Design && s.on) {
                 crate::delivery::group_flow_changed(&state, &g).await;
             }
@@ -393,6 +397,9 @@ pub async fn delete_route(State(state): State<AppState>, Query(q): Query<FlowQue
     let key = group_key(&g);
     if let Some(before) = saved(&state, &key) {
         state.db.remove_loftflow(&key, "user", "", &serde_json::to_string(&before).unwrap())?;
+        if !state.db.loftflow_proposals()?.is_empty() {
+            crate::needs_you::changed(&state);
+        }
         if before.steps.iter().any(|s| s.kind == Kind::Design && s.on) {
             crate::delivery::group_flow_changed(&state, &g).await;
         }
@@ -472,9 +479,10 @@ fn draft_prompt(state: &AppState, project: &str, group: &str, text: &str) -> Str
 pub fn mcp_tools() -> Vec<Value> {
     vec![json!({
         "name": "propose_loftflow",
-        "description": "As a project's Lead: propose a whole new LoftFlow for it, with a short title and your reason. It changes nothing: it waits in the user's Needs you, showing the flow now and the one you propose, and applies only if the user approves it. A new proposal replaces the one the project had waiting. Read the current flow first: `steps` is the whole list, in order, each `{ kind, roles: [{ role, label? }], on }`. `kind` is `design` (optional, first: the Designer only on `ui`, `on` true or false), `build` (exactly one: the Dev), `check` (after the build: one or more of `qa`, `security`, `designer`, `code_reviewer`, each on every ticket or only on tickets with its `label`, all running together) or `final_review` (optional, last: the Code reviewer).",
+        "description": "As a Lead: propose a whole new LoftFlow for one of your projects, or for your own group (`group`: the flow its projects follow unless they have their own), with a short title and your reason. It changes nothing: it waits in the user's Needs you, showing the flow now and the one you propose, and applies only if the user approves it. A new proposal replaces the one the project (or the group) had waiting. Read the current flow first: `steps` is the whole list, in order, each `{ kind, roles: [{ role, label? }], on }`. `kind` is `design` (optional, first: the Designer only on `ui`, `on` true or false), `build` (exactly one: the Dev), `check` (after the build: one or more of `qa`, `security`, `designer`, `code_reviewer`, each on every ticket or only on tickets with its `label`, all running together) or `final_review` (optional, last: the Code reviewer).",
         "inputSchema": { "type": "object", "properties": {
             "project": { "type": "string", "description": "The project; your main project when omitted." },
+            "group": { "type": "string", "description": "Your own group's name, to propose its flow instead of a project's." },
             "title": { "type": "string", "description": "What changes, in a few words, like \"Run Security before QA\"." },
             "reason": { "type": "string", "description": "Why, in a sentence the user reads before approving." },
             "steps": { "type": "array", "items": { "type": "object" }, "description": "The whole proposed LoftFlow, in order." }
@@ -492,7 +500,26 @@ fn propose(state: &AppState, me: &Agent, args: &Value) -> Result<String, String>
     if me.role != "lead" {
         return Err("Only the project's Lead proposes a LoftFlow change. Tell the Lead what you'd change and why.".into());
     }
-    let project = crate::project_settings::project_arg(me, args)?;
+    let group = args["group"].as_str().map(str::trim).filter(|g| !g.is_empty());
+    if let Some(g) = group {
+        if args["project"].as_str().is_some_and(|p| !p.trim().is_empty()) {
+            return Err("Send `project` or `group`, not both.".into());
+        }
+        if me.team().is_empty() {
+            return Err(format!("You're in no group, so you can't propose {g}'s LoftFlow. Propose one for your project instead."));
+        }
+        if g != me.team() {
+            return Err(format!("{g} isn't your group: you can only propose your own group's LoftFlow, {}'s.", me.team()));
+        }
+    }
+    // A group's proposal waits under the group's key, as its flow is saved.
+    let (key, name) = match group {
+        Some(g) => (group_key(g), g.to_string()),
+        None => {
+            let p = crate::project_settings::project_arg(me, args)?;
+            (p.clone(), p)
+        }
+    };
     let words = |k: &str, max: usize| -> Result<String, String> {
         let v = args[k].as_str().map(str::trim).filter(|v| !v.is_empty()).ok_or(format!("`{k}` is required."))?;
         if v.chars().count() > max {
@@ -503,16 +530,17 @@ fn propose(state: &AppState, me: &Agent, args: &Value) -> Result<String, String>
     let (title, reason) = (words("title", MAX_TITLE)?, words("reason", MAX_REASON)?);
     let after: LoftFlow = serde_json::from_value(json!({ "steps": args["steps"] })).map_err(|e| format!("`steps` isn't a LoftFlow: {e}"))?;
     let after = valid(after)?;
-    // The flow the project runs for the Lead's group: its own, else the group's it follows (ADR 0011).
-    let before = flow(state, &project, me.team());
+    // The group's own flow; or the flow the project runs for the Lead's group: its own, else the group's it follows
+    // (ADR 0011).
+    let before = if group.is_some() { group_flow(state, &name) } else { flow(state, &name, me.team()) };
     if after == before {
-        return Err(format!("That is {project}'s LoftFlow already: there is nothing to propose."));
+        return Err(format!("That is {name}'s LoftFlow already: there is nothing to propose."));
     }
     state
         .db
         .propose_loftflow(&crate::db::LoftFlowProposal {
             id: 0,
-            project: project.clone(),
+            project: key,
             agent_id: me.id.clone(),
             title,
             reason,
@@ -521,7 +549,7 @@ fn propose(state: &AppState, me: &Agent, args: &Value) -> Result<String, String>
             created_at: crate::db::now(),
         })
         .map_err(|e| e.to_string())?;
-    Ok(format!("Proposed. It waits in the user's Needs you; {project}'s LoftFlow stays as it is unless the user approves it."))
+    Ok(format!("Proposed. It waits in the user's Needs you; {name}'s LoftFlow stays as it is unless the user approves it."))
 }
 
 /// The group of the Lead that sent proposal `p`: the project's flow it compares with is the one the project runs for
@@ -530,15 +558,29 @@ fn lead_group(state: &AppState, p: &crate::db::LoftFlowProposal) -> String {
     state.db.get_agent(&p.agent_id).ok().flatten().map(|a| a.team().to_string()).unwrap_or_default()
 }
 
+/// The group a proposal is for, when it's a group's ([`group_key`]); None for a project's.
+pub(crate) fn proposal_group(p: &crate::db::LoftFlowProposal) -> Option<&str> {
+    p.project.strip_prefix('~')
+}
+
 /// A proposal as its Needs you item shows it: the flow now and the proposed one, and whether the user changed the flow
 /// after the Lead proposed (then Now is the current flow, not the one the Lead saw), the roles as the editor names them,
-/// and the Lead's avatar for its sticker.
+/// and the Lead's avatar for its sticker. A group's names the group and how many projects follow it (`project` is
+/// empty); a project's that follows the Lead's group names that group in `follows`: approving gives it its own flow.
 pub(crate) fn proposal_view(state: &AppState, p: &crate::db::LoftFlowProposal) -> Value {
-    let now = flow(state, &p.project, &lead_group(state, p));
     let seen: Option<LoftFlow> = serde_json::from_str(&p.before).ok();
     let proposed: Value = serde_json::from_str(&p.after).unwrap_or(Value::Null);
     let lead = state.db.get_agent(&p.agent_id).ok().flatten().map(|a| a.avatar);
-    json!({ "id": p.id, "project": p.project, "now": now, "proposed": proposed, "stale": seen.as_ref() != Some(&now), "roles": roles(state, &p.project), "lead_avatar": lead })
+    if let Some(g) = proposal_group(p) {
+        let v = group_view(state, g);
+        let now = group_flow(state, g);
+        let projects = v["follows"].as_array().map_or(0, Vec::len);
+        return json!({ "id": p.id, "project": "", "group": g, "projects": projects, "now": now, "proposed": proposed, "stale": seen.as_ref() != Some(&now), "roles": v["roles"], "lead_avatar": lead });
+    }
+    let group = lead_group(state, p);
+    let now = flow(state, &p.project, &group);
+    let follows = (!group.is_empty() && saved(state, &p.project).is_none() && saved(state, &group_key(&group)).is_some()).then_some(group);
+    json!({ "id": p.id, "project": p.project, "follows": follows, "now": now, "proposed": proposed, "stale": seen.as_ref() != Some(&now), "roles": roles(state, &p.project), "lead_avatar": lead })
 }
 
 #[derive(Deserialize)]
@@ -554,6 +596,19 @@ pub async fn decide_route(State(state): State<AppState>, Path(id): Path<i64>, Js
         "approve" => {
             let after: LoftFlow = serde_json::from_str(&p.after).map_err(|e| bad(format!("The proposal isn't a LoftFlow any more: {e}")))?;
             let after = valid(after).map_err(bad)?;
+            if let Some(g) = proposal_group(&p) {
+                // Logged on the group, as the Lead's with its reason; every project that follows it changes at once.
+                let had = saved(&state, &p.project);
+                let before = group_flow(&state, g);
+                if had.is_none() || after != before {
+                    state.db.save_loftflow(&p.project, "lead", &p.reason, &serde_json::to_string(&before).unwrap(), &serde_json::to_string(&after).unwrap())?;
+                    if had.is_some_and(|f| f.steps.iter().any(|s| s.kind == Kind::Design && s.on)) && !after.steps.iter().any(|s| s.kind == Kind::Design && s.on) {
+                        crate::delivery::group_flow_changed(&state, g).await;
+                    }
+                }
+                state.db.delete_loftflow_proposal(id)?;
+                return Ok(Json(group_view(&state, g)));
+            }
             let group = lead_group(&state, &p);
             let before = flow(&state, &p.project, &group);
             let designed = design_on(&state, &p.project, &group);
@@ -568,7 +623,10 @@ pub async fn decide_route(State(state): State<AppState>, Path(id): Path<i64>, Js
         }
         "reject" => {
             state.db.delete_loftflow_proposal(id)?;
-            Ok(Json(view(&state, &p.project)))
+            Ok(Json(match proposal_group(&p) {
+                Some(g) => group_view(&state, g),
+                None => view(&state, &p.project),
+            }))
         }
         _ => Err(bad("decision is `approve` or `reject`")),
     }
@@ -968,6 +1026,114 @@ mod tests {
         let v = decide(&st, &i["loftflow"]["id"], "approve").await.ok().unwrap();
         assert_eq!(v["log"][0]["before"]["steps"], kiln, "it logs the group's flow it replaced");
         assert_eq!(checks(&st, "api", "Kiln"), vec![vec![role("qa", None), role("designer", Some("ui"))]], "api has its own flow now");
+    }
+
+    fn propose_group(st: &AppState, me: &Agent, group: &str, steps: Value) -> Result<String, String> {
+        mcp_call(st, me, "propose_loftflow", &json!({ "group": group, "title": "QA alone", "reason": "Kiln ships small changes.", "steps": steps })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_lead_proposes_its_own_groups_flow_and_never_another_groups() {
+        let st = crate::tasks::tests::state();
+        let lead = in_group(&st, "Kiln Lead", "lead", "Kiln", &["api"]);
+        in_group(&st, "Kiln Dev", "dev", "Kiln", &["api", "web", "pos"]);
+        in_group(&st, "Oak Lead", "lead", "Oak", &["shared"]);
+        put(&st, "pos", security_first()).await.ok().unwrap();
+        // Another group, a Lead with no group, a group and a project at once, and the same flow are refused.
+        assert!(propose_group(&st, &lead, "Oak", qa_only()).unwrap_err().contains("Oak isn't your group"));
+        let loner = member(&st, "lead");
+        assert!(propose_group(&st, &loner, "Kiln", qa_only()).unwrap_err().contains("in no group"));
+        let both = mcp_call(&st, &lead, "propose_loftflow", &json!({ "group": "Kiln", "project": "api", "title": "t", "reason": "r", "steps": qa_only() })).unwrap();
+        assert!(both.unwrap_err().contains("not both"));
+        assert!(propose_group(&st, &lead, "Kiln", default_json()).unwrap_err().contains("Kiln's LoftFlow already"));
+        assert!(item(&st).is_none());
+        // Its own group's: it waits in Needs you naming the group and how many projects follow it; nothing changes.
+        assert!(propose_group(&st, &lead, " Kiln ", qa_only()).unwrap().contains("Kiln's LoftFlow stays"));
+        assert_eq!(get_group(&st, "Kiln").await.ok().unwrap()["default"], true, "nothing saved");
+        let i = item(&st).unwrap();
+        assert_eq!(i["project"], Value::Null, "a group's has no project");
+        assert_eq!((i["loftflow"]["group"].clone(), i["loftflow"]["projects"].clone(), i["loftflow"]["project"].clone()), (json!("Kiln"), json!(2), json!("")));
+        assert_eq!(i["loftflow"]["now"]["steps"], default_json());
+        assert_eq!(i["loftflow"]["stale"], false);
+        assert_eq!(i["loftflow"]["roles"].as_array().unwrap().iter().find(|r| r["role"] == "dev").unwrap()["agent"]["name"], "Kiln Dev", "the group's agents");
+        // The group's proposal and a project's wait side by side.
+        mcp_call(&st, &lead, "propose_loftflow", &json!({ "project": "api", "title": "t", "reason": "r", "steps": security_first() })).unwrap().unwrap();
+        assert_eq!(crate::needs_you::snapshot(&st).unwrap()["items"].as_array().unwrap().iter().filter(|i| i["type"] == "loftflow").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn approving_a_groups_proposal_changes_the_groups_flow_and_logs_it_on_the_group() {
+        let st = crate::tasks::tests::state();
+        let lead = in_group(&st, "Kiln Lead", "lead", "Kiln", &["api", "web"]);
+        put(&st, "web", security_first()).await.ok().unwrap();
+        propose_group(&st, &lead, "Kiln", qa_only()).unwrap();
+        let id = item(&st).unwrap()["loftflow"]["id"].clone();
+        let v = decide(&st, &id, "approve").await.ok().unwrap();
+        assert_eq!((v["group"].clone(), v["default"].clone()), (json!("Kiln"), json!(false)));
+        let log = v["log"].as_array().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!((log[0]["by"].clone(), log[0]["note"].clone()), (json!("lead"), json!("Kiln ships small changes.")));
+        assert_eq!(log[0]["before"]["steps"], default_json());
+        // Every project that follows it runs it; one with its own flow keeps it, and no project logs a change.
+        assert_eq!(checks(&st, "api", "Kiln"), vec![vec![role("qa", None)]]);
+        assert_eq!(checks(&st, "web", "Kiln"), vec![vec![role("security", None)], vec![role("qa", None)]]);
+        assert_eq!(get(&st, "api").await["log"], json!([]));
+        assert!(item(&st).is_none(), "it left Needs you");
+        // Reject drops one and changes nothing.
+        propose_group(&st, &lead, "Kiln", security_first()).unwrap();
+        let id = item(&st).unwrap()["loftflow"]["id"].clone();
+        let v = decide(&st, &id, "reject").await.ok().unwrap();
+        assert_eq!((v["group"].clone(), v["log"].as_array().unwrap().len()), (json!("Kiln"), 1));
+        assert_eq!(checks(&st, "api", "Kiln"), vec![vec![role("qa", None)]]);
+    }
+
+    #[tokio::test]
+    async fn the_user_changing_the_groups_flow_makes_its_proposal_out_of_date() {
+        let st = crate::tasks::tests::state();
+        let lead = in_group(&st, "Kiln Lead", "lead", "Kiln", &["api"]);
+        propose_group(&st, &lead, "Kiln", qa_only()).unwrap();
+        let mut rx = st.events.subscribe();
+        put_group(&st, "Kiln", security_first()).await.ok().unwrap();
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|e| matches!(e, crate::state::Event::NeedsYou { .. })), "an open Needs you redraws it");
+        let i = item(&st).unwrap();
+        assert_eq!((i["loftflow"]["stale"].clone(), i["loftflow"]["now"]["steps"][1]["roles"].clone()), (json!(true), json!([{ "role": "security" }])));
+    }
+
+    #[tokio::test]
+    async fn a_proposal_for_a_project_that_follows_its_group_says_approving_gives_it_its_own_flow() {
+        let st = crate::tasks::tests::state();
+        let lead = in_group(&st, "Kiln Lead", "lead", "Kiln", &["api", "pos"]);
+        let project = |p: &str| mcp_call(&st, &lead, "propose_loftflow", &json!({ "project": p, "title": "t", "reason": "r", "steps": qa_only() })).unwrap().unwrap();
+        // No group flow yet: api runs the default and follows nothing.
+        project("api");
+        assert_eq!(item(&st).unwrap()["loftflow"]["follows"], Value::Null);
+        put_group(&st, "Kiln", security_first()).await.ok().unwrap();
+        assert_eq!(item(&st).unwrap()["loftflow"]["follows"], "Kiln");
+        // A project with its own flow follows nothing.
+        put(&st, "pos", json!([{ "kind": "build", "roles": [{ "role": "dev" }] }])).await.ok().unwrap();
+        st.db.delete_loftflow_proposal(item(&st).unwrap()["loftflow"]["id"].as_i64().unwrap()).unwrap();
+        project("pos");
+        assert_eq!(item(&st).unwrap()["loftflow"]["follows"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_description_in_the_groups_pane_wakes_the_groups_lead() {
+        let st = crate::tasks::tests::state();
+        let draft = |g: &str| draft_route(State(st.clone()), Json(DraftBody { project: String::new(), group: Some(g.into()), text: "QA only".into() }));
+        in_group(&st, "Kiln Dev", "dev", "Kiln", &["api"]);
+        let err = draft("Kiln").await.err().unwrap();
+        assert_eq!(err.0, axum::http::StatusCode::NOT_FOUND, "no Lead yet");
+        let lead = in_group(&st, "Kiln Lead", "lead", "Kiln", &["api"]);
+        crate::tasks::tests::busy(&st, &lead);
+        let Json(r) = draft("Kiln").await.ok().unwrap();
+        assert_eq!(r["lead"]["id"], json!(lead.id));
+        let q = st.rt.lock().unwrap().queued.get(&lead.id).map(|q| q.join("\n")).unwrap_or_default();
+        assert!(q.starts_with("[LoftFlow draft for the group Kiln]") && q.contains("(group `Kiln`)"), "{q}");
+        let m = st.db.list_messages(&lead.id, 10, None).unwrap().pop().unwrap();
+        assert_eq!((m.content.as_str(), m.meta["loftflow_draft_group"].clone()), ("QA only", json!("Kiln")));
+        // What it proposes back is the group's, which the tool now takes.
+        propose_group(&st, &lead, "Kiln", qa_only()).unwrap();
+        assert_eq!(item(&st).unwrap()["loftflow"]["group"], "Kiln");
     }
 
     #[tokio::test]

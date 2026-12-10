@@ -47,6 +47,8 @@ const group = (over: Partial<LoftFlowView> = {}): LoftFlowView => ({
 
 // The fake API: what each call gets, and every write it saw.
 let shown: LoftFlowView | null = group();
+// What Needs you holds: a Lead's proposals.
+let needs: object[] = [];
 const writes: { method: string; url: string; body: any }[] = [];
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   const method = init?.method ?? "GET";
@@ -57,6 +59,7 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
     if (method === "DELETE") return json((shown = group({ default: true, log: [] })));
     return shown ? json(shown) : json({ error: "No group called Nope." }, 404);
   }
+  if (url.endsWith("/needs-you")) return json({ version: 1, count: needs.length, urgent: 0, items: needs });
   if (url.endsWith("/api/agents")) return json(AGENTS);
   if (url.endsWith("/info")) return json({ platform: "macos", features: [] });
   if (url.includes("/labels")) return json({ repo: "o/x", labels: ["backend"] });
@@ -207,6 +210,50 @@ test("Remove at the foot of Changes asks, Cancel keeps it, Remove flow removes i
   assert.deepEqual(writes.map((w) => [w.method, w.url]), [["DELETE", "/api/projects/loftflow?group=Kiln"]]);
   assert.ok(!document.querySelector('[role="dialog"]'), "the confirm closes");
   assert.match(text(div.querySelector("[data-start]")!), /^Kiln's projects run their own flow or Loft's default/);
+  await unmount();
+});
+
+test("a group's waiting proposal shows in its pane as a project's does: the banner with the group and its reach, the graph marked and read-only (#1189)", async () => {
+  shown = group();
+  writes.length = 0;
+  const proposed: FlowStep[] = [FLOW[1], { kind: "check", roles: [{ role: "qa" }, { role: "security" }], on: true }, FLOW[3]];
+  const proposal = (id: number, over: object) => ({
+    id: `loftflow:${id}`, type: "loftflow", urgency: 2, title: "Security on every ticket", reason: "", text: "Kiln ships payments.", agent: { id: "k1", name: "Kiln Lead" }, project: null,
+    loftflow: { id, project: "", now: { steps: FLOW }, proposed: { steps: proposed }, stale: false, roles: ROLES, lead_avatar: av, ...over },
+  });
+  // A project's proposal and another group's never show here.
+  needs = [proposal(8, { project: "api", group: undefined }), proposal(9, { group: "Oak", projects: 1 }), proposal(7, { group: "Kiln", projects: 2 })];
+  const { div, unmount } = await page("/agents/groups/Kiln/flow");
+  const banner = div.querySelector("[data-loftflow-proposal]")!;
+  assert.ok(banner, "the banner above the graph");
+  assert.equal(text(banner), "Kiln LeadLoftFlow change · KilnSecurity on every ticketFor Kiln's 2 projectsKiln ships payments.ApproveReject");
+  assert.equal(div.querySelector("[data-pick]"), null, "the graph is read-only");
+  const marks = all('ol[aria-label="LoftFlow"] [role="group"], ol[aria-label="LoftFlow"] ul').map((g) => g.getAttribute("aria-label"));
+  assert.ok(marks.includes("Security, no one on the team, skipped, new"), marks.join(" | "));
+  assert.ok(marks.some((m) => /Designer.*removed/.test(m!)), marks.join(" | "));
+
+  // Approve decides it here; the pane reloads with nothing waiting.
+  needs = [];
+  await click(button("Approve")!);
+  await settle();
+  assert.deepEqual(writes.map((w) => [w.method, w.url, w.body]), [["POST", "/api/projects/loftflow/proposals/7", { decision: "approve" }]]);
+  assert.equal(div.querySelector("[data-loftflow-proposal]"), null);
+  await unmount();
+});
+
+test("Describe a change in the group's pane goes to the group's Lead, named in its hint", async () => {
+  shown = group();
+  writes.length = 0;
+  const { div, unmount } = await page("/agents/groups/Kiln/flow");
+  assert.match(text(div), /Kiln Lead drafts it\. Nothing changes until you approve it\./);
+  const box = div.querySelector("textarea")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value")!.set!.call(box, "Security only on payment tickets");
+    box.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  await click(button("Draft my flow")!);
+  await settle();
+  assert.deepEqual(writes.map((w) => [w.method, w.url, w.body]), [["POST", "/api/projects/loftflow/draft", { group: "Kiln", text: "Security only on payment tickets" }]]);
   await unmount();
 });
 
