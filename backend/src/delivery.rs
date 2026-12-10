@@ -768,58 +768,299 @@ pub fn mark_ui(state: &AppState, repo: &str, spec: i64, number: i64) {
     }
 }
 
+/// Marks ticket #number of spec #spec's Delivery on `repo` Needs design (published with `needs_design`), a UI ticket too:
+/// with the Design step on, it waits for the design.
+pub fn mark_needs_design(state: &AppState, repo: &str, spec: i64, number: i64) {
+    if state.db.get_delivery(repo, spec).ok().flatten().is_some_and(|d| d.ticket(number).is_some_and(|t| !t.needs_design || !t.ui)) {
+        update(state, repo, spec, |d| d.ticket_mut(number).into_iter().for_each(|t| (t.ui, t.needs_design) = (true, true)));
+    }
+}
+
 /// Whether ticket `t` is a UI ticket: published with `ui`, labelled `ui` on its Loft issue (mirrored from GitHub
 /// for a GitHub ticket), or given a UI section by the spec's UI grill.
 pub(crate) fn is_ui(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> bool {
     t.ui || d.design.as_ref().is_some_and(|g| g.tickets.contains(&t.number)) || loft_issue(state, d, Some(t)).is_some_and(|x| x.labels.iter().any(|l| l.eq_ignore_ascii_case("ui")))
 }
 
-/// Whether `d`'s UI tickets wait for the design (the LoftFlow's Design step): it's on, and the spec has no design
-/// from its UI grill yet (`attach_design`), or its UI grill is still running.
-pub(crate) fn design_pending(state: &AppState, d: &Delivery) -> bool {
-    crate::loftflow::design_on(state, &d.project) && (d.design.is_none() || ui_grill(state, d).is_some())
+/// Whether ticket `t` Needs design: published with it, labelled `needs-design` on its Loft issue (mirrored from GitHub
+/// for a GitHub ticket), or a UI ticket recorded before the mark existed, which waited for the design as any UI ticket did.
+pub(crate) fn needs_design(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> bool {
+    t.needs_design || (t.ui_waits && is_ui(state, d, t)) || loft_issue(state, d, Some(t)).is_some_and(|x| x.labels.iter().any(|l| l.eq_ignore_ascii_case(crate::planning::NEEDS_DESIGN_LABEL.0)))
 }
 
-/// Whether ticket `t` waits for the design: a UI ticket nobody has started while `d`'s design is pending.
-pub(crate) fn waits_for_design(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> bool {
-    t.state == "open" && t.agent.is_empty() && is_ui(state, d, t) && design_pending(state, d)
+/// What holding `d`'s tickets for the design depends on beyond each ticket, read once per Delivery rather than per
+/// ticket: whether its project has the LoftFlow's Design step on (`on`), and the UI grill running on it (`grill`, as
+/// [`ui_grill`]; only looked up with the step on, as nothing waits otherwise).
+pub(crate) struct DesignFacts {
+    on: bool,
+    grill: Option<(String, String)>,
+}
+
+impl DesignFacts {
+    pub(crate) fn of(state: &AppState, d: &Delivery) -> Self {
+        let on = crate::loftflow::design_on(state, &d.project);
+        DesignFacts { on, grill: if on { ui_grill(state, d) } else { None } }
+    }
+}
+
+/// Whether ticket `t` is held for the design (the LoftFlow's Design step, `f`): it's on, and either `t` Needs design and
+/// the spec has no design from its UI grill yet (`attach_design`), or `t` is a UI ticket and that UI grill is still
+/// running. One whose design the user skipped ([`skip_design`]) is never held.
+fn held_for_design(state: &AppState, d: &Delivery, t: &DeliveryTicket, f: &DesignFacts) -> bool {
+    t.design_skipped.is_none() && f.on && ((d.design.is_none() && needs_design(state, d, t)) || (f.grill.is_some() && is_ui(state, d, t)))
+}
+
+/// Whether ticket `t` waits for the design: nobody has started it, and it's held for the design.
+pub(crate) fn waits_for_design(state: &AppState, d: &Delivery, t: &DeliveryTicket, f: &DesignFacts) -> bool {
+    t.state == "open" && t.agent.is_empty() && held_for_design(state, d, t, f)
 }
 
 /// The UI tickets of `d` that only wait for the design, named as the Lead reads them: blocked by nothing else.
 pub(crate) fn waiting_for_design(state: &AppState, d: &Delivery) -> Vec<String> {
-    d.tickets.iter().filter(|t| waits_for_design(state, d, t) && t.waiting_on.is_empty() && open_blockers(d, t).is_empty()).map(|t| tag(d, t)).collect()
+    only_design(state, d, &DesignFacts::of(state, d)).into_iter().map(|t| tag(d, t)).collect()
 }
 
-/// Whether `d`'s design can come: its UI grill runs, or its project has a Designer to run one.
-fn can_design(state: &AppState, d: &Delivery) -> bool {
-    ui_grill(state, d).is_some() || team_role(state, d, "designer").is_some()
+/// The tickets of `d` that wait for the design and for nothing else.
+fn only_design<'a>(state: &AppState, d: &'a Delivery, f: &DesignFacts) -> Vec<&'a DeliveryTicket> {
+    d.tickets.iter().filter(|t| t.waiting_on.is_empty() && open_blockers(d, t).is_empty() && waits_for_design(state, d, t, f)).collect()
 }
 
-/// What the cards and the Delivery's thread say of UI tickets `design` waiting for the design.
-pub(crate) fn design_line(design: &[String]) -> String {
-    match design {
-        [one] => format!("{one} waits for your design approval: it starts once you approve the mockup in the UI grill."),
-        _ => format!("{} wait for your design approval: they start once you approve the mockups in the UI grill.", list_of(design)),
+/// Whether nothing but the design can hold `d`: it runs, no ticket is in play (built, reviewed or waiting for CI) and
+/// none is ready to hand out.
+fn only_design_can_hold(state: &AppState, d: &Delivery, f: &DesignFacts) -> bool {
+    let in_play = d.tickets.iter().any(|t| matches!(t.state.as_str(), "started" | "review" | "changes" | "closing" | "needs_human"));
+    d.state == "running" && !in_play && ready_with(state, d, f).is_empty()
+}
+
+/// The tickets of `d` waiting for the design when that wait is all that holds it ([`only_design_can_hold`]). Its state
+/// line then says so, and that the team has no Designer when its design can't come until it has one or the user skips
+/// it (#687).
+fn design_holds<'a>(state: &AppState, d: &'a Delivery, f: &DesignFacts) -> Vec<&'a DeliveryTicket> {
+    if !only_design_can_hold(state, d, f) {
+        return vec![];
+    }
+    only_design(state, d, f)
+}
+
+/// Whether `d`'s design can come: its UI grill runs (`f`), or its project has a Designer to run one.
+fn can_design(state: &AppState, d: &Delivery, f: &DesignFacts) -> bool {
+    f.grill.is_some() || team_role(state, d, "designer").is_some()
+}
+
+/// The project's Designer the cards offer `d`'s UI grill on: none while that grill runs (`f`).
+fn designer_for(state: &AppState, d: &Delivery, f: &DesignFacts) -> Option<crate::db::Agent> {
+    if f.grill.is_some() {
+        return None;
+    }
+    agents_in_role(state, d, "designer").into_iter().find(|a| a.project.trim() == d.project.trim())
+}
+
+/// A started Delivery's design wait, as Needs you lists it (#683): each ticket waiting for the design and for nothing
+/// else, with how the cards name it and its Loft issue; the UI grill running on it (`grill`, as `(agent id, name)`), or
+/// the Designer the cards offer one on (`designer`, as in [`delivery_json`]); `no_designer` when neither can come.
+pub(crate) struct DesignWaiting {
+    pub tickets: Vec<(DeliveryTicket, String, Option<crate::db::Task>)>,
+    pub grill: Option<(String, String)>,
+    pub designer: Option<crate::db::Agent>,
+    pub no_designer: bool,
+}
+
+/// [`DesignWaiting`] of `d` once it started (running or paused): None before Start, once done, or when no ticket waits.
+pub(crate) fn design_waiting(state: &AppState, d: &Delivery) -> Option<DesignWaiting> {
+    if !matches!(d.state.as_str(), "running" | "paused") {
+        return None;
+    }
+    let f = DesignFacts::of(state, d);
+    let tickets: Vec<(DeliveryTicket, String, Option<crate::db::Task>)> = only_design(state, d, &f).into_iter().map(|t| (t.clone(), tag(d, t), loft_issue(state, d, Some(t)))).collect();
+    if tickets.is_empty() {
+        return None;
+    }
+    let designer = designer_for(state, d, &f);
+    Some(DesignWaiting { tickets, no_designer: !can_design(state, d, &f), designer, grill: f.grill })
+}
+
+/// What asking the setup agent for a Designer says, for `d`'s team, which has none to run the UI grill of `waiting`
+/// (left out on a standalone ticket: it is the ticket the subject already names).
+pub(crate) fn designer_setup_message(state: &AppState, d: &Delivery, waiting: &str) -> String {
+    let group = team_group(&state.db.list_agents().unwrap_or_default(), d);
+    let designer = crate::planning::role_label("designer");
+    let team = if group.is_empty() { format!("the {} project", d.project) } else { format!("the {group} group") };
+    let which = if d.standalone { String::new() } else { format!(" ({waiting})") };
+    format!("Set up a {designer} for {team}: it has none to run the UI grill {} waits for{which}. Propose the {designer} it needs and create it in {team} if I approve.", subject(d))
+}
+
+/// The setup agent's name, which the cards and lines name as who to ask for a Designer.
+pub(crate) fn setup_name(state: &AppState) -> String {
+    let setup = crate::setup::LOFT_ID;
+    state.db.get_agent(setup).ok().flatten().map_or_else(|| setup.to_string(), |a| a.name)
+}
+
+/// What the Delivery's thread says of UI tickets `design` waiting for the design. With no Designer to run the UI
+/// grill (`setup`: who to ask for one, #687), it says so, as the cards do.
+pub(crate) fn design_line(design: &[String], setup: Option<&str>) -> String {
+    let (waits, its) = match design {
+        [one] => (format!("{one} waits"), "its"),
+        _ => (format!("{} wait", list_of(design)), "their"),
+    };
+    match (design, setup) {
+        (_, Some(who)) => format!("{waits} for your design approval, and the team has no Designer: ask {who} for one to run {its} UI grill, or skip the design."),
+        ([_], None) => format!("{waits} for your design approval: it starts once you approve the mockup in the UI grill."),
+        _ => format!("{waits} for your design approval: they start once you approve the mockups in the UI grill."),
     }
 }
 
-/// Whether a UI grill can still go on `d` once it started: the Design step is on, and its UI tickets (or ticket #n,
-/// a UI one) are all still waiting, so none is built before its design.
+/// Whether a UI grill can still go on `d` once it started: the Design step is on, and its tickets that Need design (or
+/// ticket #n, a UI one) are all still waiting, so none is built before its design.
 pub(crate) fn designable(state: &AppState, d: &Delivery, n: Option<i64>) -> bool {
-    let ui: Vec<&DeliveryTicket> = d.tickets.iter().filter(|t| n.is_none_or(|n| t.number == n) && is_ui(state, d, t)).collect();
+    let ui: Vec<&DeliveryTicket> = d.tickets.iter().filter(|t| if let Some(n) = n { t.number == n && is_ui(state, d, t) } else { needs_design(state, d, t) }).collect();
     crate::loftflow::design_on(state, &d.project) && !matches!(d.state.as_str(), "ready" | "settled" | "merged") && !ui.is_empty() && ui.iter().all(|t| t.state == "open" && t.agent.is_empty())
 }
 
-/// The UI grill of `d`'s spec ended: with the Design step on, the UI tickets that waited for its design start now,
-/// as any ticket does when it becomes ready (`advance`).
-pub async fn design_settled(state: &AppState, repo: &str, spec: i64) {
+/// The UI grill of `d`'s spec ended, or its design came after it ended (`attach_design`): with the Design step on, the
+/// UI tickets that waited for its design start now, as any ticket does when it becomes ready (`advance`). The line
+/// saying what moved, empty when nothing did.
+pub async fn design_settled(state: &AppState, repo: &str, spec: i64) -> String {
     let _held = state.publish_locks.of(repo).lock_owned().await;
-    let Some(d) = state.db.get_delivery(repo, spec).ok().flatten() else { return };
-    if d.state != "running" || design_pending(state, &d) || !d.tickets.iter().any(|t| t.state == "open" && is_ui(state, &d, t)) {
-        return;
+    let Some(d) = state.db.get_delivery(repo, spec).ok().flatten() else { return String::new() };
+    if d.state != "running" || !ready_tickets(state, &d).iter().any(|t| is_ui(state, &d, t)) {
+        return String::new();
     }
     let line = advance(state, repo, spec).await;
     tracing::info!("delivery {repo}#{spec}: the design is approved.{}", line.trim_end());
+    line
+}
+
+/// Skip design on ticket #n of spec #spec's Delivery on `repo`: the user decided it is built without a design. Only the
+/// user, from their own endpoints (ADR 0004): no agent tool calls it. Recorded on the ticket with who and when, said in
+/// its thread, and, once the Delivery runs, it moves on as when a ticket becomes ready ([`advance`]: the Dev, or the
+/// Lead when the team has one). The ticket stays a UI ticket, so its Designer still reviews it. Refused, saying why, for
+/// a ticket already being built or one that doesn't wait for the design. The line saying what it did.
+pub async fn skip_design(state: &AppState, repo: &str, spec: i64, n: i64) -> Result<String, String> {
+    let _held = state.publish_locks.of(repo).lock_owned().await;
+    let d = state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.ok_or_else(|| format!("Spec #{spec} on {repo} has no Delivery."))?;
+    let t = d.ticket(n).ok_or_else(|| format!("#{n} isn't a ticket of {}.", subject(&d)))?;
+    let name = tag(&d, t);
+    if t.state == "closed" {
+        return Err(format!("{name} is done, so it has no design to skip."));
+    }
+    if t.state != "open" || !t.agent.is_empty() {
+        return Err(format!("{name} is already being built, so its design can't be skipped any more."));
+    }
+    if t.design_skipped.is_some() {
+        return Err(format!("{name}'s design was already skipped: the Delivery builds it without one."));
+    }
+    if !held_for_design(state, &d, t, &DesignFacts::of(state, &d)) {
+        return Err(format!("{name} doesn't wait for the design, so there's nothing to skip."));
+    }
+    skip_designs(state, &d, &[n]).await
+}
+
+/// Skip design on the whole of spec #spec's Delivery on `repo`, from the spec's own page and end-of-planning card: every
+/// ticket that waits for the design is built without one, each said in its own thread, and the Delivery moves on once.
+/// Tickets already being built, or that don't wait, are left as they are. Only the user (ADR 0004). Refused, saying why,
+/// when no ticket waits. The line saying what it did.
+pub async fn skip_spec_design(state: &AppState, repo: &str, spec: i64) -> Result<String, String> {
+    let _held = state.publish_locks.of(repo).lock_owned().await;
+    let d = state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.ok_or_else(|| format!("Spec #{spec} on {repo} has no Delivery."))?;
+    let f = DesignFacts::of(state, &d);
+    let waiting: Vec<i64> = d.tickets.iter().filter(|t| waits_for_design(state, &d, t, &f)).map(|t| t.number).collect();
+    if waiting.is_empty() {
+        return Err(format!("No ticket of {} waits for the design, so there's nothing to skip.", subject(&d)));
+    }
+    skip_designs(state, &d, &waiting).await
+}
+
+/// Records Skip design on tickets `ns` of `d` (checked by the caller, which holds the repo's publish lock): who and when,
+/// a line in each one's thread, then, once the Delivery runs, one [`advance`] for them all. The line saying what it did.
+async fn skip_designs(state: &AppState, d: &Delivery, ns: &[i64]) -> Result<String, String> {
+    let (d, names) = record_skips(state, d, ns, "user", "user", |name| format!("You skipped the design of {name}: the Delivery builds it now, without mockups. The Designer still reviews it."))?;
+    tracing::info!("delivery {}#{}: the user skipped the design of {}", d.repo, d.spec, list_of(&names));
+    let line = match names.as_slice() {
+        [one] => format!("You skipped the design of {one}: the Delivery builds it now, without mockups. The Designer still reviews it."),
+        _ => format!("You skipped the design of {}: the Delivery builds them now, without mockups. The Designer still reviews them.", list_of(&names)),
+    };
+    let next = if d.state == "running" { advance(state, &d.repo, d.spec).await } else { String::new() };
+    Ok(format!("{line}{next}"))
+}
+
+/// Saves Skip design on tickets `ns` of `d`, `by` "user" (the button) or "grill" (a UI grill that ended with no design),
+/// and writes `said(name)` in each one's thread as `author`. The Delivery as saved, and how the cards name the tickets.
+fn record_skips(state: &AppState, d: &Delivery, ns: &[i64], by: &str, author: &str, said: impl Fn(&str) -> String) -> Result<(Delivery, Vec<String>), String> {
+    let at = crate::db::now();
+    let d = update(state, &d.repo, d.spec, |d| {
+        for t in d.tickets.iter_mut().filter(|t| ns.contains(&t.number)) {
+            t.design_skipped = Some(crate::db::DesignSkip { at: at.clone(), by: by.into() });
+        }
+    })
+    .ok_or("Nothing was skipped: the Delivery record couldn't be saved.")?;
+    let mut names = Vec::new();
+    for t in d.tickets.iter().filter(|t| ns.contains(&t.number)) {
+        let name = tag(&d, t);
+        if let Some(x) = loft_issue(state, &d, Some(t)) {
+            crate::tasks::log_status(state, &x, author, &said(&name));
+        }
+        names.push(name);
+    }
+    if names.is_empty() {
+        return Err("The tickets left the Delivery record.".into());
+    }
+    Ok((d, names))
+}
+
+/// The UI grill of spec #spec's Delivery on `repo` ends with no design (`grill_end` with `no_design`): the user decided in
+/// one of its rounds that the tickets need no mockup, which counts as Skip design on each ticket that waits for the
+/// design (only #`only`, for a grill on one ticket of a spec). Recorded as the grill's (`by` "grill"), said in each
+/// ticket's thread as `author`, the agent that ran it. The grill's end then moves the Delivery on ([`design_settled`]);
+/// for a grill that had already ended (`ended`: the user stopped it), it moves on here. Refused, saying why, when no
+/// ticket waits. How the cards name the tickets it freed, and the line saying what moved.
+pub(crate) async fn skip_design_in_grill(state: &AppState, repo: &str, spec: i64, only: Option<i64>, author: &str, ended: bool) -> Result<(Vec<String>, String), String> {
+    let _held = state.publish_locks.of(repo).lock_owned().await;
+    let d = state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.ok_or_else(|| format!("Spec #{spec} on {repo} has no Delivery."))?;
+    let f = DesignFacts::of(state, &d);
+    let waiting: Vec<i64> = d.tickets.iter().filter(|t| only.is_none_or(|n| t.number == n) && waits_for_design(state, &d, t, &f)).map(|t| t.number).collect();
+    if waiting.is_empty() {
+        return Err(format!("No ticket of {} waits for the design, so `no_design` has nothing to skip: call grill_end again without it.", subject(&d)));
+    }
+    let (d, names) = record_skips(state, &d, &waiting, "grill", author, |name| format!("The UI grill decided {name} needs no design: the Delivery builds it now, without mockups. The Designer still reviews it."))?;
+    tracing::info!("delivery {repo}#{spec}: the UI grill decided {} need no design", list_of(&names));
+    let next = if ended && d.state == "running" { advance(state, repo, spec).await } else { String::new() };
+    Ok((names, next))
+}
+
+/// Skip design as a button sends it on `d`: ticket #n when it names one; with none, a standalone ticket's own (in a plan
+/// kept in Loft its number is its place, 1), or on a spec every ticket that waits ([`skip_spec_design`]).
+async fn skip_from_card(state: &AppState, d: &Delivery, ticket: Option<i64>) -> Result<String, crate::api::ApiError> {
+    let done = match ticket {
+        Some(n) => skip_design(state, &d.repo, d.spec, n).await,
+        None if d.standalone => skip_design(state, &d.repo, d.spec, d.tickets.first().map(|t| t.number).ok_or_else(|| bad("This ticket's Delivery has no ticket."))?).await,
+        None => skip_spec_design(state, &d.repo, d.spec).await,
+    };
+    done.map_err(bad)
+}
+
+#[derive(serde::Deserialize)]
+pub struct SkipDesign {
+    repo: String,
+    spec: i64,
+    #[serde(default)]
+    ticket: Option<i64>,
+}
+
+/// `POST /api/deliveries/skip-design` with `{ repo, spec, ticket }`: Skip design beside UI grill on the end-of-planning
+/// card. No `ticket` skips a standalone ticket's own, or on a spec every ticket that waits. The Delivery as the cards show
+/// it, and what it did.
+pub async fn skip_design_route(State(state): State<AppState>, Json(w): Json<SkipDesign>) -> ApiResult<Value> {
+    let d = state.db.get_delivery(&w.repo, w.spec)?.ok_or_else(|| bad(format!("Spec #{} on {} has no Delivery.", w.spec, w.repo)))?;
+    let message = skip_from_card(&state, &d, w.ticket).await?;
+    card_reply(&state, &d, message)
+}
+
+/// `POST /api/issues/{id}/skip-design`: Skip design on a standalone ticket's issue page and its card in the chat, or on a
+/// spec's page, where it skips every ticket that waits. The Delivery as the card shows it, and what it did.
+pub async fn skip_design_from_issue(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let d = delivery_of_issue(&state, &id)?;
+    let message = skip_from_card(&state, &d, None).await?;
+    card_reply(&state, &d, message)
 }
 
 /// `project`'s LoftFlow turned its Design step off: a running Delivery whose UI tickets waited for the design starts them.
@@ -1059,8 +1300,8 @@ fn sweep_ended(state: &AppState, d: &Delivery, n: i64) {
 /// approved), the one with the highest priority, the first published on a tie.
 pub(crate) fn next_ticket<'a>(state: &AppState, d: &'a Delivery) -> Option<&'a DeliveryTicket> {
     let closed = |n: &i64| d.ticket(*n).is_some_and(|t| t.state == "closed");
-    let pending = design_pending(state, d);
-    let open = d.tickets.iter().filter(|t| t.state == "open" && t.waiting_on.is_empty() && t.blocked_by.iter().all(closed) && !(pending && is_ui(state, d, t))).collect();
+    let f = DesignFacts::of(state, d);
+    let open = d.tickets.iter().filter(|t| t.state == "open" && t.waiting_on.is_empty() && t.blocked_by.iter().all(closed) && !held_for_design(state, d, t, &f)).collect();
     by_priority(state, d, open).into_iter().next()
 }
 
@@ -1132,9 +1373,13 @@ fn waits_on_lead(state: &AppState, d: &Delivery) -> bool {
 
 /// The tickets ready to hand out: open, with every blocker closed, nobody on them, and not waiting for the design.
 pub(crate) fn ready_tickets<'a>(state: &AppState, d: &'a Delivery) -> Vec<&'a DeliveryTicket> {
+    ready_with(state, d, &DesignFacts::of(state, d))
+}
+
+/// [`ready_tickets`], with `d`'s design facts already read.
+fn ready_with<'a>(state: &AppState, d: &'a Delivery, f: &DesignFacts) -> Vec<&'a DeliveryTicket> {
     let closed = |n: &i64| d.ticket(*n).is_some_and(|t| t.state == "closed");
-    let pending = design_pending(state, d);
-    d.tickets.iter().filter(|t| t.state == "open" && t.agent.is_empty() && t.waiting_on.is_empty() && t.blocked_by.iter().all(closed) && !(pending && is_ui(state, d, t))).collect()
+    d.tickets.iter().filter(|t| t.state == "open" && t.agent.is_empty() && t.waiting_on.is_empty() && t.blocked_by.iter().all(closed) && !held_for_design(state, d, t, f)).collect()
 }
 
 /// The agent building ticket `t`: the one it was handed to, else the Delivery's Dev.
@@ -1779,22 +2024,16 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
         crate::workflows::record(state, repo, spec).await;
     }
     let n = next_ticket(state, &d).map(|t| t.number);
-    // Only the design holds it: the Delivery runs, and its UI tickets start once the UI grill ends (`design_settled`).
+    // Only the design holds it: the Delivery runs, and its tickets that Need design start once the UI grill ends (`design_settled`).
+    // A team with no Designer starts too (#687): its tickets wait, and the cards offer Skip design and asking for one.
     let design = if n.is_none() { waiting_for_design(state, &d) } else { vec![] };
     if n.is_none() {
         if design.is_empty() {
             let waits: Vec<String> = d.tickets.iter().filter(|t| t.state == "open").flat_map(|t| t.waiting_on.clone()).collect();
             let by = if waits.is_empty() { String::new() } else { format!(" It waits on {}: start the Delivery that owns {} first.", list_of(&waits), if waits.len() == 1 { "it" } else { "them" }) };
-            let design = if d.tickets.iter().any(|t| waits_for_design(state, &d, t)) { " Its UI tickets wait for the design (the LoftFlow's Design step): run its UI grill first." } else { "" };
+            let f = DesignFacts::of(state, &d);
+            let design = if d.tickets.iter().any(|t| waits_for_design(state, &d, t, &f)) { " Its tickets that Need design wait for the design (the LoftFlow's Design step): run its UI grill first." } else { "" };
             return Err(format!("Spec #{spec} has no ticket ready to start: every open ticket is blocked, or none was published.{by}{design}"));
-        }
-        if !can_design(state, &d) {
-            let (waits, its) = if design.len() == 1 { ("waits", "its") } else { ("wait", "their") };
-            return Err(format!(
-                "The Delivery didn't start: {} {waits} for the design (the LoftFlow's Design step), and {} has no Designer to run {its} UI grill. Add a Designer to the team, or turn the Design step off in the LoftFlow.",
-                list_of(&design),
-                d.project.trim()
-            ));
         }
     }
     if let Some(c) = claim {
@@ -1806,7 +2045,8 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
     let Some(n) = n else {
         let d = update(state, repo, spec, |d| d.state = "running".into()).ok_or("The Delivery record couldn't be saved.")?;
         if let Some(t) = delivery_task(state, &d) {
-            crate::tasks::log_status(state, &t, "loft", &format!("Delivery started. {}", design_line(&design)));
+            let setup = (!can_design(state, &d, &DesignFacts::of(state, &d))).then(|| setup_name(state));
+            crate::tasks::log_status(state, &t, "loft", &format!("Delivery started. {}", design_line(&design, setup.as_deref())));
         }
         log_outside_reviewers(state, &d);
         let agent = lead_of(state, &d).unwrap_or(agent);
@@ -1837,13 +2077,14 @@ fn log_outside_reviewers(state: &AppState, d: &Delivery) {
 /// The Lead's brief: the spec, its tickets with their state, blockers and agent, and what each Dev is doing.
 fn lead_brief(state: &AppState, d: &Delivery, why: &str) -> String {
     let agents = state.db.list_agents().unwrap_or_default();
+    let f = DesignFacts::of(state, d);
     let name = |id: &str| agents.iter().find(|a| a.id == id).map_or("someone", |a| a.name.as_str()).to_string();
     let tickets: Vec<String> = d
         .tickets
         .iter()
         .map(|t| {
             let blockers = open_blockers(d, t);
-            let waits_design = waits_for_design(state, d, t);
+            let waits_design = waits_for_design(state, d, t, &f);
             let state = match t.state.as_str() {
                 "open" if !blockers.is_empty() => format!("blocked by {}", blockers.join(", ")),
                 "open" if waits_design => "waiting for the design (its UI grill)".to_string(),
@@ -1952,7 +2193,7 @@ async fn assign(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     if !reassign && !open.is_empty() {
         return Err(format!("{name} is blocked by {}: assign it once they close.", open.join(", ")));
     }
-    if waits_for_design(state, &d, t) {
+    if waits_for_design(state, &d, t, &DesignFacts::of(state, &d)) {
         return Err(format!("{name} waits for the design: Loft tells you when the user approves the mockup in the UI grill."));
     }
     let key = args["dev"].as_str().unwrap_or("").trim();
@@ -2149,7 +2390,8 @@ async fn advance(state: &AppState, repo: &str, spec: i64) -> String {
         return String::new();
     }
     let Some(t) = next_ticket(state, &d).cloned() else {
-        let design: Vec<String> = d.tickets.iter().filter(|t| waits_for_design(state, &d, t)).map(|t| tag(&d, t)).collect();
+        let f = DesignFacts::of(state, &d);
+        let design: Vec<String> = d.tickets.iter().filter(|t| waits_for_design(state, &d, t, &f)).map(|t| tag(&d, t)).collect();
         return match (design.len(), in_review) {
             (0, 0) => format!("\nThe {} has no ticket left to start.", subject(&d)),
             (0, _) => String::new(),
@@ -5693,13 +5935,16 @@ async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64
                 // Read for the spec repo's tickets only: another repo's ticket with the same number has none here.
                 let (blocked_by, waiting_on) = if elsewhere.is_empty() { blockers.remove(&n).unwrap_or_default() } else { Default::default() };
                 let title = x["title"].as_str().unwrap_or_default().to_string();
-                let ui = x["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("ui")));
+                let labelled = |name: &str| x["labels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)));
+                let needs_design = labelled(crate::planning::NEEDS_DESIGN_LABEL.0);
+                let ui = needs_design || labelled("ui");
                 match d.tickets.iter_mut().find(|k| k.number == n && k.repo.eq_ignore_ascii_case(&elsewhere)) {
                     Some(k) => {
                         (k.title, k.blocked_by, k.waiting_on, k.state, k.skipped) = (title, blocked_by, waiting_on, state.into(), skipped.unwrap_or_default());
                         k.ui |= ui;
+                        k.needs_design |= needs_design;
                     }
-                    None => d.tickets.push(DeliveryTicket { skipped: skipped.unwrap_or_default(), waiting_on, ui, repo: elsewhere, ..DeliveryTicket::new(n, title, blocked_by, state) }),
+                    None => d.tickets.push(DeliveryTicket { skipped: skipped.unwrap_or_default(), waiting_on, ui, needs_design, repo: elsewhere, ..DeliveryTicket::new(n, title, blocked_by, state) }),
                 }
             }
             // A ticket taken off the spec on GitHub isn't the Delivery's any more.
@@ -5945,10 +6190,14 @@ pub(crate) fn closes_issue(body: &str, n: i64) -> bool {
 
 /// A Delivery card's state line, `{ tone, text }`, or null before it started: the web and iOS cards show it as
 /// is and only map its tone (running, ci, stalled, paused, needs_you, final or done) to a colour. Waiting for the
-/// user (a ticket after too many change rounds, or the final review) wins over running. A running Delivery with no
-/// agent at work and tickets waiting for CI says which, with the `ci` tone.
+/// user (a ticket after too many change rounds, or the final review) wins over running. So does the design, with the
+/// same tone, when tickets waiting for it are all that holds a running Delivery ([`design_holds`]). A running Delivery
+/// with no agent at work and tickets waiting for CI says which, with the `ci` tone.
 fn state_line(state: &AppState, d: &Delivery) -> Value {
     let stalled;
+    // Only a running Delivery can be held by the design alone: read once, for the guard below and its arm.
+    let facts = (d.state == "running").then(|| DesignFacts::of(state, d));
+    let holds = facts.as_ref().map(|f| design_holds(state, d, f)).unwrap_or_default();
     let (tone, text) = match d.state.as_str() {
         "planned" => return Value::Null,
         "stalled" => {
@@ -5977,6 +6226,13 @@ fn state_line(state: &AppState, d: &Delivery) -> Value {
         "ready" | "settled" if reopenable(d) => ("done", "Done, but tickets published since are open: Reopen delivery builds them."),
         "ready" | "settled" | "merged" => ("done", "Done: every review passed."),
         _ if d.tickets.iter().any(|t| t.state == "needs_human") => ("needs_you", "Needs you: a ticket had too many rounds of changes."),
+        // Only the design holds it: nothing runs until the user approves it in a UI grill or skips it.
+        _ if !holds.is_empty() => {
+            let design: Vec<String> = holds.iter().map(|t| tag(d, t)).collect();
+            let none = if facts.as_ref().is_some_and(|f| can_design(state, d, f)) { "" } else { ", and the team has no Designer" };
+            stalled = format!("Needs you: {} {} for your design approval{none}", list_of(&design), if design.len() == 1 { "waits" } else { "wait" });
+            ("needs_you", stalled.as_str())
+        }
         _ => {
             // Waiting tickets say what they wait on; the Delivery still runs.
             let waits: Vec<String> = d.tickets.iter().filter(|t| t.state == "started" && !t.wait_for.is_empty()).map(|t| format!("{} is {}", tag(d, t), waiting_text(state, d, t))).collect();
@@ -6037,13 +6293,23 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
             v["ui_grill"] = json!({ "agent_id": id, "agent_name": name });
         }
     }
-    // UI tickets that only wait for the design (the LoftFlow's Design step): the cards say so and, until its UI grill
+    // Tickets that only wait for the design (the LoftFlow's Design step): the cards say so and, until its UI grill
     // starts, offer it on the project's Designer (`/grill-ui #N` in its chat: the cards offer it only on GitHub).
-    // With no Designer to run the grill, nothing is said: Start delivery says why it can't start.
-    let design = waiting_for_design(state, d);
-    if !design.is_empty() && can_design(state, d) {
-        let designer = if ui_grill(state, d).is_some() { None } else { agents_in_role(state, d, "designer").into_iter().find(|a| a.project.trim() == d.project.trim()) };
-        v["design_wait"] = json!({ "tickets": design, "designer": designer.map(|a| json!({ "agent_id": a.id, "agent_name": a.name })) });
+    // With no Designer to run the grill (#687), `no_designer` says so and `setup` is who to ask for one, with the message
+    // asking it (`designer_setup_message`): the cards offer it in place of UI grill, beside Skip design.
+    // `numbers`: the same tickets by number, so a spec's ticket's own page knows it waits and skips only it.
+    // `holds`: the wait is all that holds the Delivery, so its state line says it: the cards show only its buttons.
+    let f = DesignFacts::of(state, d);
+    let design = only_design(state, d, &f);
+    if !design.is_empty() {
+        let designer = designer_for(state, d, &f);
+        let (tags, numbers): (Vec<String>, Vec<i64>) = design.iter().map(|t| (tag(d, t), t.number)).unzip();
+        let mut w = json!({ "tickets": tags, "numbers": numbers, "holds": only_design_can_hold(state, d, &f), "designer": designer.map(|a| json!({ "agent_id": a.id, "agent_name": a.name })) });
+        if !can_design(state, d, &f) {
+            w["no_designer"] = json!(true);
+            w["setup"] = json!({ "agent_id": crate::setup::LOFT_ID, "agent_name": setup_name(state), "message": designer_setup_message(state, d, &list_of(&tags)) });
+        }
+        v["design_wait"] = w;
     }
     // The workflow check warns until the Delivery is done.
     if let Some(w) = d.workflows.as_ref().filter(|_| !matches!(d.state.as_str(), "ready" | "settled" | "merged")) {
@@ -6066,7 +6332,7 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
 /// The LoftFlow step ticket `t` is in, as the Delivery card and Live work name it: "Design" for a UI ticket held
 /// until its mockup is approved, "Build" while its Dev builds or fixes it, and while it's reviewed the roles of its
 /// check step joined with " + " ("QA + Security"). None while it waits to start, after it, or once it's done.
-pub(crate) fn ticket_step(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> Option<String> {
+pub(crate) fn ticket_step(state: &AppState, d: &Delivery, t: &DeliveryTicket, f: &DesignFacts) -> Option<String> {
     fn role(r: &String) -> &str {
         match r.as_str() {
             "qa" => "QA",
@@ -6080,7 +6346,7 @@ pub(crate) fn ticket_step(state: &AppState, d: &Delivery, t: &DeliveryTicket) ->
     match t.state.as_str() {
         "started" | "changes" => Some("Build".into()),
         "review" | "closing" => t.checks.get(t.step).filter(|rs| !rs.is_empty()).map(|rs| rs.iter().map(role).collect::<Vec<_>>().join(" + ")),
-        "open" if waits_for_design(state, d, t) => Some("Design".into()),
+        "open" if waits_for_design(state, d, t, f) => Some("Design".into()),
         _ => None,
     }
 }
@@ -6104,8 +6370,9 @@ fn reviewing_roles(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> Vec<St
 /// A Delivery's tickets as its card shows them: state, blockers, the agent at work on one in play (none while only
 /// its CI is left), what a waiting one waits on, and since when one waits for CI.
 fn tickets_json(state: &AppState, d: &Delivery) -> Value {
+    let f = DesignFacts::of(state, d);
     let agent = |t: &DeliveryTicket| state.db.get_agent(builder_id(d, t)).ok().flatten().filter(|_| matches!(t.state.as_str(), "started" | "review" | "changes" | "closing") && !waiting_for_ci(t));
-    json!(d.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "state": t.state, "skipped": t.skipped, "waiting_on": t.waiting_on, "agent_id": agent(t).map(|a| a.id), "agent_name": agent(t).map(|a| a.name), "waiting": (t.state == "started" && !t.wait_for.is_empty()).then(|| waiting_text(state, d, t)), "waiting_for_ci": waiting_for_ci(t), "ci_since": ci_since(t), "step": ticket_step(state, d, t), "rounds": t.rounds, "reviewers": reviewing_roles(state, d, t), "log": t.log })).collect::<Vec<_>>())
+    json!(d.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "state": t.state, "skipped": t.skipped, "waiting_on": t.waiting_on, "agent_id": agent(t).map(|a| a.id), "agent_name": agent(t).map(|a| a.name), "waiting": (t.state == "started" && !t.wait_for.is_empty()).then(|| waiting_text(state, d, t)), "waiting_for_ci": waiting_for_ci(t), "ci_since": ci_since(t), "step": ticket_step(state, d, t, &f), "rounds": t.rounds, "reviewers": reviewing_roles(state, d, t), "log": t.log })).collect::<Vec<_>>())
 }
 
 /// The open blockers outside `d`'s spec that its tickets wait on, each with the Delivery it belongs to
@@ -6307,6 +6574,7 @@ pub async fn live_route(State(state): State<AppState>) -> ApiResult<Value> {
             if d.standalone {
                 v["tickets"] = tickets_json(&state, d);
             }
+            let f = DesignFacts::of(&state, d);
             let issue = delivery_task(&state, d);
             let title = issue.as_ref().map(|t| t.title.clone()).filter(|t| !t.is_empty()).or_else(|| Some(d.title.clone()).filter(|t| !t.is_empty())).or_else(|| d.standalone.then(|| d.tickets.first().map(|t| t.title.clone())).flatten()).unwrap_or_else(|| format!("#{}", d.spec));
             let project = if d.project.is_empty() { d.repo.rsplit('/').next().unwrap_or(&d.repo).to_string() } else { d.project.clone() };
@@ -6320,14 +6588,14 @@ pub async fn live_route(State(state): State<AppState>) -> ApiResult<Value> {
                     if on.iter().any(|s| s["agent_id"] == json!(a.id) && s["ticket"] == json!(ticket)) {
                         continue;
                     }
-                    on.push(json!({ "agent_id": a.id, "agent_name": a.name, "ticket": ticket, "title": ticket.and_then(|n| d.ticket(n)).map(|t| t.title.as_str()), "what": step_what(&w.step), "step": ticket.and_then(|n| d.ticket(n)).and_then(|t| ticket_step(&state, d, t)), "since": a.last_run_at }));
+                    on.push(json!({ "agent_id": a.id, "agent_name": a.name, "ticket": ticket, "title": ticket.and_then(|n| d.ticket(n)).map(|t| t.title.as_str()), "what": step_what(&w.step), "step": ticket.and_then(|n| d.ticket(n)).and_then(|t| ticket_step(&state, d, t, &f)), "since": a.last_run_at }));
                 }
             }
             // Stalled with nobody at work: who it stalled on, and since when.
             if on.is_empty() && d.state == "stalled" {
                 for t in d.stalled_on.iter().filter_map(|n| d.ticket(*n)).filter(|t| matches!(t.state.as_str(), "started" | "changes")) {
                     if let Some(a) = named(builder_id(d, t)) {
-                        on.push(json!({ "agent_id": a.id, "agent_name": a.name, "ticket": t.number, "title": t.title, "what": null, "step": ticket_step(&state, d, t), "since": (!d.stalled_at.is_empty()).then_some(d.stalled_at.as_str()) }));
+                        on.push(json!({ "agent_id": a.id, "agent_name": a.name, "ticket": t.number, "title": t.title, "what": null, "step": ticket_step(&state, d, t, &f), "since": (!d.stalled_at.is_empty()).then_some(d.stalled_at.as_str()) }));
                     }
                 }
             }
@@ -6340,7 +6608,7 @@ pub async fn live_route(State(state): State<AppState>) -> ApiResult<Value> {
                 .map(|(t, a)| {
                     let ci = waiting_for_ci(t);
                     let since = if ci { ci_since(t) } else { Some(t.submitted_at.as_str()).filter(|s| !s.is_empty()) };
-                    json!({ "agent_id": a.id, "agent_name": a.name, "ticket": t.number, "title": t.title, "on": if ci { "ci" } else { "review" }, "step": ticket_step(&state, d, t), "since": since })
+                    json!({ "agent_id": a.id, "agent_name": a.name, "ticket": t.number, "title": t.title, "on": if ci { "ci" } else { "review" }, "step": ticket_step(&state, d, t, &f), "since": since })
                 })
                 .collect();
             v["repo"] = json!(d.repo);
@@ -7081,11 +7349,13 @@ mod tests {
     }
 
     #[test]
-    fn with_the_design_step_on_ui_tickets_wait_for_the_design_and_the_others_go() {
+    fn with_the_design_step_on_tickets_that_need_design_wait_for_it_and_the_others_go() {
         let st = crate::tasks::tests::state();
         let repo = "octo/design-wait";
         prioritised(&st, repo, (10, "normal"), &[(11, "high"), (12, "normal")]);
-        let d = update(&st, repo, 10, |d| d.ticket_mut(11).unwrap().ui = true).unwrap();
+        mark_needs_design(&st, repo, 10, 11);
+        let d = st.db.get_delivery(repo, 10).unwrap().unwrap();
+        assert!(d.ticket(11).is_some_and(|t| t.ui && t.needs_design), "Needs design makes it a UI ticket");
         let ready = |d: &Delivery| ready_tickets(&st, d).iter().map(|t| t.number).collect::<Vec<_>>();
         let waits = |d: &Delivery| tickets_json(&st, d).as_array().unwrap().iter().map(|t| t["step"] == "Design").collect::<Vec<_>>();
 
@@ -7094,7 +7364,7 @@ mod tests {
         assert_eq!((ready(&d), waits(&d)), (vec![11, 12], vec![false, false]));
         assert!(!designable(&st, &d, None), "no UI grill once it started");
 
-        // On, with no design yet: the UI ticket waits, the other goes, and the card, the Lead and Start say so.
+        // On, with no design yet: the ticket that Needs design waits, the other goes, and the card, the Lead and Start say so.
         design_step_on(&st, "prio");
         assert_eq!(next_ticket(&st, &d).map(|t| t.number), Some(12));
         assert_eq!((ready(&d), waits(&d)), (vec![12], vec![true, false]));
@@ -7117,6 +7387,41 @@ mod tests {
         let d = update(&st, repo, 10, |d| (d.design, d.ticket_mut(11).unwrap().state) = (None, "started".into())).unwrap();
         assert_eq!(waits(&d), [false, false]);
         assert!(!designable(&st, &d, None));
+    }
+
+    #[test]
+    fn with_the_design_step_on_a_ui_ticket_without_needs_design_goes_and_one_recorded_before_the_mark_waits() {
+        let st = crate::tasks::tests::state();
+        let repo = "octo/design-mark";
+        prioritised(&st, repo, (10, "normal"), &[(11, "high"), (12, "normal")]);
+        design_step_on(&st, "prio");
+        let ready = |d: &Delivery| ready_tickets(&st, d).iter().map(|t| t.number).collect::<Vec<_>>();
+
+        // A UI ticket published without Needs design is built at once, and the Designer still reviews it.
+        mark_ui(&st, repo, 10, 11);
+        let d = st.db.get_delivery(repo, 10).unwrap().unwrap();
+        assert!(is_ui(&st, &d, d.ticket(11).unwrap()) && !needs_design(&st, &d, d.ticket(11).unwrap()));
+        assert_eq!((ready(&d), next_ticket(&st, &d).map(|t| t.number)), (vec![11, 12], Some(11)));
+        assert!(waiting_for_design(&st, &d).is_empty());
+        assert!(!designable(&st, &d, None), "no ticket Needs design: nothing for a UI grill to hold");
+
+        // A UI ticket recorded before the mark existed has no `ui_waits` in its record: it waits, as it did then.
+        let mut old = serde_json::to_value(&d).unwrap();
+        for t in old["tickets"].as_array_mut().unwrap() {
+            t.as_object_mut().unwrap().remove("ui_waits");
+        }
+        let old: Delivery = serde_json::from_value(old).unwrap();
+        assert!(old.tickets.iter().all(|t| t.ui_waits));
+        st.db.save_delivery(&old).unwrap();
+        let d = st.db.get_delivery(repo, 10).unwrap().unwrap();
+        assert_eq!((ready(&d), waiting_for_design(&st, &d)), (vec![12], vec!["#11".to_string()]));
+        assert!(serde_json::to_value(&d).unwrap()["tickets"][0].get("ui_waits").is_none(), "it stays marked as recorded before");
+        // Its UI grill attached the design: it goes, like any ticket that waited.
+        let d = update(&st, repo, 10, |d| {
+            d.design = Some(crate::db::Design { dir: "/m".into(), mockups: vec![], tickets: vec![11], by: "iris".into(), attached_at: crate::db::now(), grill: None, before: vec![], branch_made: false })
+        })
+        .unwrap();
+        assert_eq!(ready(&d), [11, 12]);
     }
 
     #[test]
