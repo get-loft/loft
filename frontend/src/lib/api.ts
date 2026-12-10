@@ -1154,7 +1154,7 @@ export const api = {
   needsYouClearAll: (ids: string[]) => req<{ ok: boolean; cleared: number }>("POST", "/needs-you/dismiss-all", { ids }),
   /** Sends one of a Needs you item's actions as the item gives it; its path starts with `/api`. */
   needsYouCall: (a: NeedsYouAction, body?: Record<string, unknown>) =>
-    req<{ delivered_to?: unknown }>(a.method ?? "POST", (a.path ?? "").replace(/^\/api(?=\/)/, ""), body ?? a.body ?? {}),
+    req<{ delivered_to?: unknown; busy?: boolean }>(a.method ?? "POST", (a.path ?? "").replace(/^\/api(?=\/)/, ""), body ?? a.body ?? {}),
   agentsSummary: () => req<AgentsSummary>("GET", "/agents/summary?totals=true"),
   /** The Home's Stats tab: this calendar week and the 11 before it. */
   weekStats: () => req<import("./weekStats").WeekStats>("GET", "/stats/weeks"),

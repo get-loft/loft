@@ -825,6 +825,38 @@ fn can_design(state: &AppState, d: &Delivery) -> bool {
     ui_grill(state, d).is_some() || team_role(state, d, "designer").is_some()
 }
 
+/// A started Delivery's design wait, as Needs you lists it (#683): each ticket waiting for the design and for nothing
+/// else, with how the cards name it and its Loft issue; the UI grill running on it (`grill`, as `(agent id, name)`), or
+/// the Designer the cards offer one on (`designer`, as in [`delivery_json`]); `no_designer` when neither can come.
+pub(crate) struct DesignWaiting {
+    pub tickets: Vec<(DeliveryTicket, String, Option<crate::db::Task>)>,
+    pub grill: Option<(String, String)>,
+    pub designer: Option<crate::db::Agent>,
+    pub no_designer: bool,
+}
+
+/// [`DesignWaiting`] of `d` once it started (running or paused): None before Start, once done, or when no ticket waits.
+pub(crate) fn design_waiting(state: &AppState, d: &Delivery) -> Option<DesignWaiting> {
+    if !matches!(d.state.as_str(), "running" | "paused") {
+        return None;
+    }
+    let tickets: Vec<(DeliveryTicket, String, Option<crate::db::Task>)> = only_design(state, d).into_iter().map(|t| (t.clone(), tag(d, t), loft_issue(state, d, Some(t)))).collect();
+    if tickets.is_empty() {
+        return None;
+    }
+    let grill = ui_grill(state, d);
+    let designer = if grill.is_some() { None } else { agents_in_role(state, d, "designer").into_iter().find(|a| a.project.trim() == d.project.trim()) };
+    Some(DesignWaiting { tickets, no_designer: !can_design(state, d), grill, designer })
+}
+
+/// What asking the setup agent for a Designer says, for `d`'s team, which has none to run the UI grill of `waiting`.
+pub(crate) fn designer_setup_message(state: &AppState, d: &Delivery, waiting: &str) -> String {
+    let group = team_group(&state.db.list_agents().unwrap_or_default(), d);
+    let designer = crate::planning::role_label("designer");
+    let team = if group.is_empty() { format!("the {} project", d.project) } else { format!("the {group} group") };
+    format!("Set up a {designer} for {team}: it has none to run the UI grill {} waits for ({waiting}). Propose the {designer} it needs and create it in {team} if I approve.", subject(d))
+}
+
 /// What the cards and the Delivery's thread say of UI tickets `design` waiting for the design.
 pub(crate) fn design_line(design: &[String]) -> String {
     match design {

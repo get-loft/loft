@@ -823,6 +823,67 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         });
     }
 
+    // Started Deliveries with tickets waiting for the design (#683): one item a ticket, until its design is approved or
+    // skipped, or it starts. Not dismissible: only the design or Skip design takes it out.
+    let mut started = state.db.deliveries_in_state("running").map_err(e)?;
+    started.extend(state.db.deliveries_in_state("paused").map_err(e)?);
+    for d in started {
+        let Some(w) = crate::delivery::design_waiting(state, &d) else { continue };
+        let names: Vec<String> = w.tickets.iter().map(|(_, n, _)| n.clone()).collect();
+        let setup = crate::setup::LOFT_ID;
+        let setup_name = name(setup).map_or_else(|| setup.to_string(), |(_, n)| n);
+        for (t, tag, issue) in &w.tickets {
+            // What the user can do now is part of the id: a UI grill that starts (or a Designer who joins) is a new item.
+            let now = if w.grill.is_some() { "grill" } else if w.no_designer { "no_designer" } else { "wait" };
+            let id = format!("design:{}:{}:{}:{now}", d.repo, d.spec, t.number);
+            let waits = format!("{tag} waits for your design approval");
+            let reason = match (&w.grill, w.no_designer) {
+                (Some((_, who)), _) => format!("{waits}. Its Delivery builds it once you approve the mockups in {who}'s UI grill, or skip the design."),
+                (None, true) => format!("{waits}, and the team has no Designer. Ask {setup_name} for one to run its UI grill, or skip the design."),
+                (None, false) => format!("{waits}. Its Delivery builds it once you approve the mockups in a UI grill, or skip the design."),
+            };
+            let mut actions = Vec::new();
+            if let Some(a) = w.designer.as_ref().filter(|_| !d.local) {
+                actions.push(action("ui_grill", "UI grill", "POST", format!("/api/agents/{}/ui-grill", a.id), json!({ "topic": format!("#{}", d.spec) })));
+            }
+            if w.no_designer {
+                let text = crate::delivery::designer_setup_message(state, &d, &crate::delivery::list_of(&names));
+                actions.push(action("team_setup", &format!("Ask {setup_name} for a Designer"), "POST", format!("/api/agents/{setup}/messages"), json!({ "text": text })));
+            }
+            actions.push(action("skip", "Skip design", "POST", "/api/deliveries/skip-design".into(), json!({ "repo": d.repo, "spec": d.spec, "ticket": t.number })));
+            // The ticket's issue first: it's where the push opens.
+            let repo = if t.repo.is_empty() { &d.repo } else { &t.repo };
+            actions.push(match issue {
+                Some(x) => open_task(&x.id),
+                None if !d.local => json!({ "kind": "open", "label": OPEN_ISSUE, "target": { "url": format!("https://github.com/{repo}/issues/{}", t.number) } }),
+                None => open_delivery(&d, crate::delivery::delivery_task(state, &d).as_ref()),
+            });
+            if let Some((agent_id, who)) = &w.grill {
+                actions.push(json!({ "kind": "open", "label": format!("Open {who}'s chat"), "target": { "screen": "chat", "agent_id": agent_id } }));
+            }
+            let title = format!("Waits for your design: {}", t.title);
+            items.push(Item {
+                kind: "delivery_design",
+                urgency: 2,
+                agent: w.grill.clone().or_else(|| w.designer.as_ref().map(|a| (a.id.clone(), a.name.clone()))),
+                task_id: issue.as_ref().map(|x| x.id.clone()),
+                title: text(&title, MAX_TITLE),
+                reason: text(&reason, MAX_REASON),
+                text: String::new(),
+                created_at: d.created_at.clone(),
+                links: issue.as_ref().map(|x| vec![json!({ "label": "Issue", "path": format!("/issues/{}", x.id) })]).unwrap_or_default(),
+                actions,
+                push: (title, format!("{waits}.")),
+                project: Some(d.project.clone()).filter(|p| !p.is_empty()),
+                pr: None,
+                loftflow: None,
+                command: None,
+                tool: None,
+                id,
+            });
+        }
+    }
+
     // Deliveries Loft marked done (the spec PR ready, or a plan kept in Loft ready to Merge), until the PR
     // merges or closes, or the plan is merged.
     let prs = state.db.list_pull_requests(None).map_err(e)?;
@@ -1484,10 +1545,11 @@ pub(crate) fn to_push(i: &Item) -> PushItem {
     PushItem {
         id: i.id.clone(),
         // Phones choose which kinds they get; macOS asking blocks an agent, so it goes with "stuck", and an owner's
-        // Actions quota running out stops its Deliveries' CI, so it goes with "delivery_stalled", like a PR changing workflows.
+        // Actions quota running out stops its Deliveries' CI, so it goes with "delivery_stalled", like a PR changing workflows
+        // and a Delivery waiting for the design.
         kind: match i.kind {
             "mac_access" => "stuck",
-            "actions_quota" | "pr_workflows" | "push_workflows" => "delivery_stalled",
+            "actions_quota" | "pr_workflows" | "push_workflows" | "delivery_design" => "delivery_stalled",
             k => k,
         },
         urgency: i.urgency,

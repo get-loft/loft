@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { ArrowRight, Check, ExternalLink, Inbox, Send } from "lucide-react";
+import { ArrowRight, Check, ExternalLink, Inbox, Palette, Send, SkipForward } from "lucide-react";
 import { api } from "../lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
@@ -14,7 +14,7 @@ import { Count, PageHeader } from "../components/PageHeader";
 import { useAgents } from "../hooks/lists";
 import { useLiveWork } from "../hooks/useLiveWork";
 import { errorText, useAction } from "../lib/useAction";
-import { answerBody, beingLookedAt, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, reloadsOn, runningLine, unseenIds, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
+import { answerBody, beingLookedAt, callLook, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, reloadsOn, runningLine, unseenIds, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
 import { ThumbScroll } from "../components/ScrollThumb";
 
 
@@ -44,6 +44,8 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
     setDoing(keyOf(a));
     act.run(async () => {
       const r = await api.needsYouCall(a, body);
+      // The Designer is in another grill: nothing started.
+      if (a.kind === "ui_grill" && r.busy) throw new Error(`${item.agent?.name ?? "The Designer"} is in another grill: press UI grill again once it ends.`);
       setAnswer("");
       setAnswering(false);
       // A reply on an issue nobody works on stays a note there.
@@ -81,11 +83,25 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
           </details>
         )}
         <div className="flex flex-wrap items-center gap-2">
-          {view.calls.map((a) => (
-            <ActionButton key={keyOf(a)} type="button" variant={a.kind === "deny" ? "secondary" : "primary"} pending={pending(a)} pendingLabel="Sending…" disabled={busy} onClick={() => send(a, undefined, `${a.label}: sent.`)}>
-              {a.label}
-            </ActionButton>
-          ))}
+          {view.calls.map((a) => {
+            const look = callLook(a);
+            return (
+              <ActionButton
+                key={keyOf(a)}
+                type="button"
+                variant={look.variant}
+                className={cx(look.icon && "hit-44", look.breathe && pending(a) && "animate-breathe")}
+                icon={look.icon === "palette" ? <Palette className="size-3.5" /> : look.icon === "skip" ? <SkipForward className="size-3.5" /> : undefined}
+                pending={pending(a)}
+                pendingLabel={look.pendingLabel}
+                disabled={busy}
+                data-needs-you-call={a.kind}
+                onClick={() => send(a, undefined, `${a.label}: sent.`)}
+              >
+                {a.label}
+              </ActionButton>
+            );
+          })}
           {view.answer && !answering && (
             <button type="button" className="btn" disabled={busy} onClick={() => setAnswering(true)}>
               {view.answer.label}

@@ -15491,6 +15491,86 @@ pub(crate) mod tests {
         assert_eq!((&v["state_line"]["tone"], &v["design_wait"]["holds"]), (&json!("paused"), &json!(false)));
     }
 
+    /// #683: a started Delivery with tickets waiting for the design lists one Needs you item a ticket, with UI grill, Skip
+    /// design and Open issue and no Done, pushed with the same title. A UI grill that starts (or a Designer gone) makes it
+    /// a new item, opening the Designer's chat (or asking for one); Skip design or the approved design takes it out.
+    #[tokio::test]
+    async fn a_started_delivery_waiting_for_the_design_lists_a_needs_you_item_until_it_is_approved_or_skipped() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("design-item", "octo/design-item");
+        let screen = |title: &str| {
+            let mut t = ticket(title, &[]);
+            t["needs_design"] = json!(true);
+            t
+        };
+        let (planner, card, _) = planned_with(&st, &fake, name, vec![screen("Screen"), screen("Form"), ticket("Store", &[])], |_, _| {}).await;
+        let iris = team_designer(&st, name);
+        busy(&st, "Builder", name, "dev");
+        for n in [41, 42] {
+            fake.route("GET", &format!("/repos/{slug}/issues/{n}"), 200, gh_issue(slug, n, "Screen", &["ui", "needs-design"]));
+        }
+        for n in [40, 41, 42, 43] {
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "patched"));
+        }
+        design_step(&st, name, true).await;
+        let items = |st: &AppState| -> Vec<Value> {
+            let mut v: Vec<Value> = crate::needs_you::snapshot(st).unwrap()["items"].as_array().unwrap().iter().filter(|i| i["type"] == "delivery_design").cloned().collect();
+            v.sort_by_key(|i| i["id"].as_str().unwrap().to_string());
+            v
+        };
+        let ids = |st: &AppState| items(st).iter().map(|i| i["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let kinds = |i: &Value| i["actions"].as_array().unwrap().iter().map(|a| a["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+        // Before Start, nothing: the cards say it.
+        assert!(items(&st).is_empty());
+
+        // Started (#43 is built): one item a waiting ticket, the Designer's, amber, with no Done.
+        press(&st, &planner, &card).await.unwrap();
+        assert_eq!(ids(&st), [format!("design:{slug}:40:41:wait"), format!("design:{slug}:40:42:wait")]);
+        let i = items(&st)[0].clone();
+        assert_eq!((&i["title"], &i["urgency"], &i["project"]), (&json!("Waits for your design: Screen"), &json!(2), &json!(name)));
+        assert_eq!(i["reason"], "#41 waits for your design approval. Its Delivery builds it once you approve the mockups in a UI grill, or skip the design.");
+        assert_eq!(i["agent"], json!({ "id": iris.id, "name": "Iris" }));
+        assert_eq!(kinds(&i), ["ui_grill", "skip", "open"]);
+        assert_eq!((&i["actions"][0]["path"], &i["actions"][0]["body"]), (&json!(format!("/api/agents/{}/ui-grill", iris.id)), &json!({ "topic": "#40" })));
+        assert_eq!((&i["actions"][1]["label"], &i["actions"][1]["path"], &i["actions"][1]["body"]), (&json!("Skip design"), &json!("/api/deliveries/skip-design"), &json!({ "repo": slug, "spec": 40, "ticket": 41 })));
+        assert_eq!((&i["actions"][2]["label"], &i["actions"][2]["target"]), (&json!("Open issue"), &json!({ "url": format!("https://github.com/{slug}/issues/41") })));
+        // Pushed with the same title, under the Delivery stalled kind phones already choose.
+        let all = crate::needs_you::collect(&st).unwrap();
+        let p = crate::needs_you::to_push(all.iter().find(|i| i.kind == "delivery_design").unwrap());
+        assert_eq!((p.kind, p.title.as_str(), p.body.as_str()), ("delivery_stalled", "Waits for your design: Screen", "#41 waits for your design approval."));
+
+        // The Designer leaves the team: the items ask the setup agent for one in place of the UI grill.
+        let mut gone = iris.clone();
+        gone.role = "dev".into();
+        st.db.save_agent(&gone).unwrap();
+        let i = items(&st)[0].clone();
+        assert_eq!((i["id"].as_str().unwrap(), kinds(&i)), (format!("design:{slug}:40:41:no_designer").as_str(), vec!["team_setup".to_string(), "skip".into(), "open".into()]));
+        assert_eq!((&i["actions"][0]["label"], &i["actions"][0]["path"], &i["agent"]), (&json!("Ask loft for a Designer"), &json!("/api/agents/loft/messages"), &Value::Null));
+        assert!(i["actions"][0]["body"]["text"].as_str().unwrap().starts_with(&format!("Set up a Designer for the {name} group: it has none to run the UI grill spec #40 waits for (#41 and #42).")), "{i}");
+        assert_eq!(i["reason"], "#41 waits for your design approval, and the team has no Designer. Ask loft for one to run its UI grill, or skip the design.");
+        st.db.save_agent(&iris).unwrap();
+
+        // The UI grill starts: a new item, opening Iris's chat in place of UI grill.
+        grill_ui(&st, &iris, "#40", "c1").await.unwrap();
+        assert_eq!(ids(&st), [format!("design:{slug}:40:41:grill"), format!("design:{slug}:40:42:grill")]);
+        let i = items(&st)[0].clone();
+        assert_eq!(kinds(&i), ["skip", "open", "open"]);
+        assert_eq!((&i["actions"][2]["label"], &i["actions"][2]["target"]), (&json!("Open Iris's chat"), &json!({ "screen": "chat", "agent_id": iris.id })));
+        assert_eq!(i["reason"], "#41 waits for your design approval. Its Delivery builds it once you approve the mockups in Iris's UI grill, or skip the design.");
+
+        // Skip design from #42's item: its item goes, #41's stays.
+        let skip = items(&st)[1]["actions"][0]["body"].clone();
+        crate::delivery::skip_design_route(State(st.clone()), Json(serde_json::from_value(skip).unwrap())).await.unwrap();
+        assert_eq!(ids(&st), [format!("design:{slug}:40:41:grill")]);
+
+        // The approved design takes #41's out.
+        attach(&st, &iris, json!({ "spec": "### Home", "tickets": [{ "ticket": 41, "section": "### Home" }, { "ticket": 42, "section": "### Home" }] })).await.unwrap();
+        crate::grill::mcp_call(&st, &iris, "grill_end", &json!({ "summary": "Done." })).unwrap().unwrap();
+        until(|| items(&st).is_empty()).await;
+        assert!(items(&st).is_empty(), "{:?}", ids(&st));
+    }
+
     /// #1124: with no Designer the design can't come, so Start delivery says so; and a running Delivery whose UI tickets
     /// waited for the design goes on when the user turns the Design step off.
     #[tokio::test]

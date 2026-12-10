@@ -104,6 +104,22 @@ export function itemView(i: NeedsYouItem, host: string): ItemView {
   };
 }
 
+/** How a request button of an item looks: a Delivery waiting for the design (#683) gives UI grill and Ask for a Designer
+ *  the primary look with the Palette icon, and Skip design the secondary one, which breathes while it waits; elsewhere a
+ *  request is primary, and Deny secondary. */
+export function callLook(a: Pick<NeedsYouAction, "kind">): { variant: "primary" | "secondary"; icon: "palette" | "skip" | null; pendingLabel: string; breathe: boolean } {
+  switch (a.kind) {
+    case "ui_grill":
+      return { variant: "primary", icon: "palette", pendingLabel: "Starting…", breathe: false };
+    case "team_setup":
+      return { variant: "primary", icon: "palette", pendingLabel: "Sending…", breathe: false };
+    case "skip":
+      return { variant: "secondary", icon: "skip", pendingLabel: "Skipping…", breathe: true };
+    default:
+      return { variant: a.kind === "deny" ? "secondary" : "primary", icon: null, pendingLabel: "Sending…", breathe: false };
+  }
+}
+
 /** The body an answer sends: the action's own, with the user's words as its `text`. */
 export function answerBody(a: NeedsYouAction, text: string): Record<string, unknown> {
   return { ...(a.body ?? {}), text };
@@ -196,6 +212,8 @@ export function kindTag(type: string): KindTag {
       return { label: "Review", tone: "info" };
     case "loftflow":
       return { label: "LoftFlow", tone: "warn" };
+    case "delivery_design":
+      return { label: "Design", tone: "warn" };
     case "pr_ready":
     case "task_done":
     case "delivery_done":
