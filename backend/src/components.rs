@@ -155,7 +155,7 @@ pub fn all() -> Vec<Component> {
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "html": { "type": "string", "maxLength": 200000, "description": "The page to draw. Loft's design tokens are there as CSS variables (--color-fg, --color-accent, --font-sans…); the frame can load from the web but can't reach Loft. Size by content, not with vh units: the frame grows to fit what it draws." },
+                    "html": { "type": "string", "maxLength": crate::uploads::MAX_HTML_CHARS, "description": "The page to draw. Loft's design tokens are there as CSS variables (--color-fg, --color-accent, --font-sans…); the frame can load from the web but can't reach Loft. Size by content, not with vh units: the frame grows to fit what it draws." },
                     "title": { "type": "string", "maxLength": 200, "description": "The line above the frame." },
                     "text": { "type": "string", "maxLength": 4000, "description": "A short text version, shown where the frame can't be drawn." }
                 },
@@ -626,7 +626,7 @@ mod tests {
         assert_eq!(err(json!({ "text": "Hi." })), "Bad data for \"html\": data.html is missing.");
         assert_eq!(err(json!({ "html": " ", "text": "Hi." })), "Bad data for \"html\": data.html is empty.");
         assert_eq!(err(json!({ "html": "<b>hi</b>", "text": "" })), "Bad data for \"html\": data.text is empty.");
-        assert_eq!(err(json!({ "html": "x".repeat(200_001), "text": "Hi." })), "Bad data for \"html\": data.html is longer than 200000 characters.");
+        assert_eq!(err(json!({ "html": "x".repeat(crate::uploads::MAX_HTML_CHARS + 1), "text": "Hi." })), format!("Bad data for \"html\": data.html is longer than {} characters.", crate::uploads::MAX_HTML_CHARS));
         assert_eq!(err(json!({ "html": "<b>hi</b>", "text": "Hi.", "css": "b{}" })), "Bad data for \"html\": data.css isn't a field of this Component.");
     }
 

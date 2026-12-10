@@ -42,7 +42,7 @@ const TYPES: [(&str, &str); 7] = [
     ("webm", "video/webm"),
 ];
 
-/// An HTML grill preview's limit, in characters: the html Component's (its `maxLength` in components.rs).
+/// An HTML grill preview's or spec mockup's limit, in characters; also the html Component's `maxLength`.
 pub const MAX_HTML_CHARS: usize = 200_000;
 
 /// A stored HTML preview's name (`<uuid>.html`). Kept out of `TYPES`: it's never an image in a message, and it's
