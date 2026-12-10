@@ -4,7 +4,7 @@ import { CircleDot, Play } from "lucide-react";
 import { api, type IssueDelivery, type Task } from "../../lib/api";
 import { useTasks } from "../../hooks/lists";
 import { issueIdFrom, issueIds } from "../../lib/issueLinks";
-import { isDeliverableSpec } from "../../lib/standaloneTicket";
+import { isDeliverableSpec, isStandaloneTicket } from "../../lib/standaloneTicket";
 import { isSpec, specProgress } from "../../lib/issueOrder";
 import { githubProgress, ownerFact, specOwner } from "../../lib/specViews";
 import { startDeliveryLabel, startGroups, startStep } from "../../lib/startDelivery";
@@ -62,6 +62,8 @@ export function issueFor(url: string, all: Task[]): Task | undefined {
 export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
   const spec = isSpec(t);
   const deliverable = isDeliverableSpec(t);
+  // A standalone ticket's card reads its Delivery only for the wait for the design, with Skip design (#680).
+  const alone = !spec && isStandaloneTicket(t);
   const [d, setD] = useState<IssueDelivery | null | undefined>(undefined);
   // What Start asks before it starts: which group delivers it, then whether to start with tickets that wait.
   const [ask, setAsk] = useState<"group" | "warn" | null>(null);
@@ -83,10 +85,10 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
   const reload = useCallback(() => latest.load(api.issueDelivery(t.id)), [t.id, latest]);
   useEffect(() => {
     latest.start();
-    if (deliverable) latest.load(api.issueDelivery(t.id).catch(() => null));
+    if (deliverable || alone) latest.load(api.issueDelivery(t.id).catch(() => null));
     return () => latest.stop();
-  }, [t.id, deliverable, latest]);
-  useIssueDeliveryEvents(t, reload, deliverable);
+  }, [t.id, deliverable, alone, latest]);
+  useIssueDeliveryEvents(t, reload, deliverable || alone);
   // As the issue page and the Specs list count them: the Delivery's tickets, else GitHub's sub-issues, else its Loft
   // children. Worded as on iOS: "2 of 5 tickets done".
   const tickets = d?.tickets?.length ? d.tickets : undefined;
@@ -137,6 +139,14 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
     pending: { pause: false, resume: resume.busy, reopen: reopen.busy },
     busy: actions.some((x) => x.busy),
   };
+  // Skip design on a standalone ticket: it answers with the Delivery, so the wait goes and the state line shows it.
+  // Refused, the card read a state that moved on: it reads it again.
+  const skipDesign = async () => {
+    latest.set(await api.skipIssueDesign(t.id).catch((e) => {
+      reload();
+      throw e;
+    }));
+  };
   const next = (g: string | null) => {
     setGroup(g);
     const step = startStep(d, g);
@@ -159,7 +169,7 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
       {facts && <div className="mt-0.5 text-[12.5px] text-fg-3">{facts}</div>}
       {/* The button that applies, then the live state line: plain text, the card already opens the issue. Only the
           buttons sit above the card's link. */}
-      {((waiting && !ask) || (action && action !== "start") || d?.started) && (
+      {((waiting && !ask) || (action && action !== "start") || (deliverable && d?.started)) && (
         <div className="mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
           {waiting && !ask && (
             <ActionButton
@@ -174,12 +184,12 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
             </ActionButton>
           )}
           {action && action !== "start" && d && <DeliveryButtons d={d} a={acts} pause={false} className="relative z-10" />}
-          {d?.started && <DeliveryStateLine live={d} />}
+          {deliverable && d?.started && <DeliveryStateLine live={d} />}
         </div>
       )}
       {d?.design_wait && !other && (
         <div className="relative z-10 mt-2.5">
-          <DesignWait wait={d.design_wait} spec={t.github?.number} started={!!d.started} />
+          <DesignWait wait={d.design_wait} spec={t.github?.number} started={!!d.started} standalone={!spec} onSkip={alone ? skipDesign : undefined} />
         </div>
       )}
       {waiting && ask === "group" && groups && (

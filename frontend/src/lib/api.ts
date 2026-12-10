@@ -1184,6 +1184,9 @@ export const api = {
   mergeDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/merge", { repo, spec }),
   /** Resume on a chat card: a stalled or paused Delivery (or one waiting for the user) carries on. */
   resumeDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/resume", { repo, spec }),
+  /** Skip design on a chat card: the ticket that waits for the design is built without one, at once. `ticket` left out on a
+   *  standalone ticket's Delivery, which skips its own. */
+  skipDesign: (repo: string, spec: number, ticket?: number) => req<IssueDelivery & { ok: boolean; message: string }>("POST", "/deliveries/skip-design", { repo, spec, ticket }),
   /** Reopen delivery on a chat card: a done Delivery builds the tickets published since; its spec PR goes back to draft. */
   reopenDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/reopen", { repo, spec }),
   /** Stores a pasted image for the next message; send its `file` in `send`'s images. */
@@ -1252,6 +1255,8 @@ export const api = {
   startIssueDelivery: (id: string, group?: string) => req<IssueDelivery & { ok: boolean; duplicate: boolean; ticket: number }>("POST", `/issues/${id}/start-delivery${group ? `?group=${encodeURIComponent(group)}` : ""}`),
   /** Resume on a stalled or paused Delivery: Loft checks what was done meanwhile, then wakes only the agent its step waits on. */
   resumeIssueDelivery: (id: string) => req<IssueDelivery & { ok: boolean; message: string }>("POST", `/issues/${id}/resume-delivery`),
+  /** Skip design on a standalone ticket's issue: it's built without a design, at once (on Start delivery, before it). */
+  skipIssueDesign: (id: string) => req<IssueDelivery & { ok: boolean; message: string }>("POST", `/issues/${id}/skip-design`),
   /** Take over on a spec someone else owns: you become the Owner of the spec and its open tickets on GitHub, so this Loft delivers it. */
   takeOverSpec: (id: string) => req<{ ok: boolean; already: boolean; owner: string; previous: string | null; mockups_elsewhere: boolean; message: string }>("POST", `/issues/${id}/take-over`, {}),
   /** Pause on a running Delivery: Loft stops the run working on it and sends no more wakes until Resume. */

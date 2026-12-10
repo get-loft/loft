@@ -447,12 +447,23 @@ pub struct DeliveryTicket {
     /// Read true from a record without it; false for every ticket recorded since.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub ui_waits: bool,
+    /// Skip design: the user decided it is built without a design, so it doesn't wait for one. It stays a UI ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_skipped: Option<DesignSkip>,
     /// What happened to it, oldest first: each submit, verdict and CI result, for the LoftFlow's Live thread.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log: Vec<TicketEvent>,
     /// The agent each reviewing role sent its reviews to (role → agent id): its later rounds go to the same one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub reviewers: std::collections::BTreeMap<String, String>,
+}
+
+/// Who skipped a ticket's design ([`DeliveryTicket::design_skipped`]) and when (RFC 3339): "user", from the Skip design
+/// button.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DesignSkip {
+    pub at: String,
+    pub by: String,
 }
 
 /// A line of a ticket's [`DeliveryTicket::log`]: `by` a role ("dev", "qa", …, or "ci") did `what` ("built", "fixed",

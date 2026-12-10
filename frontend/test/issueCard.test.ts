@@ -32,6 +32,9 @@ const AFTER = task("spec-5", { title: "After it", labels: ["spec"], project: "de
 const PEDRO = task("spec-6", { title: "Pedro's spec", labels: ["spec"], github: { repo: "octo/loft", number: 60, url: "", state: "open", updated_at: "", sub_total: 1 } });
 const MINE = task("spec-7", { title: "My spec", labels: ["spec"], github: { repo: "octo/loft", number: 70, url: "", state: "open", updated_at: "", sub_total: 1 } });
 const designWait = { tickets: ["octo/loft#61"], designer: { agent_id: "des", agent_name: "Designer" } };
+// A standalone ticket that waits for the design (#680).
+const ALONE = task("tick-9", { title: "Date field", labels: ["ready-for-agent", "ui", "needs-design"], github: { repo: "octo/loft", number: 971, url: "", state: "open", updated_at: "" } });
+let aloneSkipped = false;
 const waitsOnPick = [{ blocker: "octo/demo#21", delivery: { repo: "octo/demo", spec: 20, project: "demo", started: false, issue_id: "spec-4", groups: GROUPS } }];
 
 let calls: { method: string; url: string }[] = [];
@@ -39,9 +42,11 @@ let started = false;
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   const method = init?.method ?? "GET";
   calls.push({ method, url });
-  const body = url.endsWith("/api/issues") ? [SPEC, TICKET, FRESH, LOCAL, ...KIDS, PICK, AFTER, PEDRO, MINE]
+  const body = url.endsWith("/api/issues") ? [SPEC, TICKET, FRESH, LOCAL, ...KIDS, PICK, AFTER, PEDRO, MINE, ALONE]
     : url.endsWith("/spec-6/delivery") ? { state: "planned", started: false, owner: "pedro", owner_is_you: false, design_wait: designWait }
     : url.endsWith("/spec-7/delivery") ? { state: "planned", started: false, owner: "octo-me", owner_is_you: true, design_wait: designWait }
+    : url.endsWith("/tick-9/skip-design") ? ((aloneSkipped = true), { ok: true, message: "Skipped.", state: "planned", started: false })
+    : url.endsWith("/tick-9/delivery") ? (aloneSkipped ? { state: "planned", started: false } : { state: "planned", started: false, design_wait: { tickets: ["#971"], designer: { agent_id: "des", agent_name: "Designer" } } })
     : url.endsWith("/spec-4/delivery") ? { state: "planned", started: false, groups: GROUPS }
     : url.endsWith("/spec-5/delivery") ? { state: "planned", started: false, waits_on: waitsOnPick }
     : url.includes("/start-delivery?group=") ? { ok: true, duplicate: false, ticket: 21, state: "running", started: true }
@@ -306,4 +311,23 @@ test("the issue modal links to the Issues page, keeps links between issues in it
   click(dialog().querySelector('button[aria-label="Close"]')!);
   assert.equal(closed, 1);
   act(() => root.unmount());
+});
+
+test("a standalone ticket waiting for the design says “This ticket” on its card, and Skip design takes the wait away", async () => {
+  const { div, unmount } = await message("See [the ticket](/issues/tick-9) and [mine](/issues/spec-7).");
+  try {
+    const card = div.querySelector('[data-issue-card="tick-9"]')!;
+    const line = card.querySelector("[data-design-wait]")!;
+    assert.equal(line.querySelector("span")!.textContent, "This ticket waits for your design approval.");
+    assert.deepEqual([...line.querySelectorAll("button")].map((b) => b.textContent), ["UI grill", "Skip design"]);
+    assert.ok(!button(card, "Start delivery"), "the card adds no Start of its own");
+    // A spec's card skips no ticket of its own: its tickets are skipped one by one.
+    assert.ok(!button(div.querySelector('[data-issue-card="spec-7"]')!, "Skip design"));
+    await act(async () => button(card, "Skip design")!.click());
+    await settle();
+    assert.deepEqual(calls.filter((c) => c.method === "POST").map((c) => c.url), ["/api/issues/tick-9/skip-design"]);
+    assert.equal(card.querySelector("[data-design-wait]"), null);
+  } finally {
+    unmount();
+  }
 });

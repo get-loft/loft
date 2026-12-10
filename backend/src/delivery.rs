@@ -790,8 +790,9 @@ pub(crate) fn needs_design(state: &AppState, d: &Delivery, t: &DeliveryTicket) -
 
 /// Whether ticket `t` is held for the design (the LoftFlow's Design step): it's on, and either `t` Needs design and the
 /// spec has no design from its UI grill yet (`attach_design`), or `t` is a UI ticket and that UI grill is still running.
+/// One whose design the user skipped ([`skip_design`]) is never held.
 fn held_for_design(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> bool {
-    crate::loftflow::design_on(state, &d.project) && ((d.design.is_none() && needs_design(state, d, t)) || (is_ui(state, d, t) && ui_grill(state, d).is_some()))
+    t.design_skipped.is_none() && crate::loftflow::design_on(state, &d.project) && ((d.design.is_none() && needs_design(state, d, t)) || (is_ui(state, d, t) && ui_grill(state, d).is_some()))
 }
 
 /// Whether ticket `t` waits for the design: nobody has started it, and it's held for the design.
@@ -834,6 +835,78 @@ pub async fn design_settled(state: &AppState, repo: &str, spec: i64) {
     }
     let line = advance(state, repo, spec).await;
     tracing::info!("delivery {repo}#{spec}: the design is approved.{}", line.trim_end());
+}
+
+/// Skip design on ticket #n of spec #spec's Delivery on `repo`: the user decided it is built without a design. Only the
+/// user, from their own endpoints (ADR 0004): no agent tool calls it. Recorded on the ticket with who and when, said in
+/// its thread, and, once the Delivery runs, it moves on as when a ticket becomes ready ([`advance`]: the Dev, or the
+/// Lead when the team has one). The ticket stays a UI ticket, so its Designer still reviews it. Refused, saying why, for
+/// a ticket already being built or one that doesn't wait for the design. The line saying what it did.
+pub async fn skip_design(state: &AppState, repo: &str, spec: i64, n: i64) -> Result<String, String> {
+    let _held = state.publish_locks.of(repo).lock_owned().await;
+    let d = state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.ok_or_else(|| format!("Spec #{spec} on {repo} has no Delivery."))?;
+    let t = d.ticket(n).ok_or_else(|| format!("#{n} isn't a ticket of {}.", subject(&d)))?;
+    let name = tag(&d, t);
+    if t.state == "closed" {
+        return Err(format!("{name} is done, so it has no design to skip."));
+    }
+    if t.state != "open" || !t.agent.is_empty() {
+        return Err(format!("{name} is already being built, so its design can't be skipped any more."));
+    }
+    if t.design_skipped.is_some() {
+        return Err(format!("{name}'s design was already skipped: the Delivery builds it without one."));
+    }
+    if !held_for_design(state, &d, t) {
+        return Err(format!("{name} doesn't wait for the design, so there's nothing to skip."));
+    }
+    let d = update(state, repo, spec, |d| {
+        if let Some(t) = d.ticket_mut(n) {
+            t.design_skipped = Some(crate::db::DesignSkip { at: crate::db::now(), by: "user".into() });
+        }
+    })
+    .ok_or("Nothing was skipped: the Delivery record couldn't be saved.")?;
+    let Some(t) = d.ticket(n) else { return Err("The ticket left the Delivery record.".into()) };
+    let line = format!("You skipped the design of {name}: the Delivery builds it now, without mockups. The Designer still reviews it.");
+    if let Some(x) = loft_issue(state, &d, Some(t)) {
+        crate::tasks::log_status(state, &x, "user", &line);
+    }
+    tracing::info!("delivery {repo}#{spec}: the user skipped {name}'s design");
+    let next = if d.state == "running" { advance(state, repo, spec).await } else { String::new() };
+    Ok(format!("{line}{next}"))
+}
+
+/// The ticket Skip design skips on `d` when the button names none: a standalone ticket's own (in a plan kept in Loft its
+/// number is its place, 1). A spec's tickets are named one by one.
+fn skipped_ticket(d: &Delivery, ticket: Option<i64>) -> Result<i64, crate::api::ApiError> {
+    match ticket {
+        Some(n) => Ok(n),
+        None if d.standalone => d.tickets.first().map(|t| t.number).ok_or_else(|| bad("This ticket's Delivery has no ticket.")),
+        None => Err(bad("This is a spec: name the ticket whose design you skip.")),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct SkipDesign {
+    repo: String,
+    spec: i64,
+    #[serde(default)]
+    ticket: Option<i64>,
+}
+
+/// `POST /api/deliveries/skip-design` with `{ repo, spec, ticket }` (no `ticket` on a standalone ticket's Delivery): Skip
+/// design beside UI grill on the end-of-planning card. The Delivery as the cards show it, and what it did.
+pub async fn skip_design_route(State(state): State<AppState>, Json(w): Json<SkipDesign>) -> ApiResult<Value> {
+    let d = state.db.get_delivery(&w.repo, w.spec)?.ok_or_else(|| bad(format!("Spec #{} on {} has no Delivery.", w.spec, w.repo)))?;
+    let message = skip_design(&state, &w.repo, w.spec, skipped_ticket(&d, w.ticket)?).await.map_err(bad)?;
+    card_reply(&state, &d, message)
+}
+
+/// `POST /api/issues/{id}/skip-design`: Skip design on a standalone ticket's issue page and its card in the chat. The
+/// Delivery as the card shows it, and what it did.
+pub async fn skip_design_from_issue(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let d = delivery_of_issue(&state, &id)?;
+    let message = skip_design(&state, &d.repo, d.spec, skipped_ticket(&d, None)?).await.map_err(bad)?;
+    card_reply(&state, &d, message)
 }
 
 /// `project`'s LoftFlow turned its Design step off: a running Delivery whose UI tickets waited for the design starts them.

@@ -100,6 +100,34 @@ function SpecBlock({ agentId, messageId, entry, item, live, busy, on, run, start
     pending: { pause: false, resume: resuming.busy && on === key, reopen: reopening.busy && on === key },
     busy,
   };
+  // While tickets wait for the design, the card's UI grill sits on their line, beside Skip design; otherwise beside Start.
+  const waitRow = !!(delivery && action === "start" && designWait);
+  const grillOffer = uiGrill && (
+    <ActionButton
+      variant="secondary"
+      className="text-[12.5px]"
+      icon={<Palette className="size-3.5" />}
+      pending={grilling.busy}
+      pendingLabel="Starting…"
+      disabled={busy}
+      title={`Starts ${uiGrill.agent_name}'s UI grill on this spec's screens: “${uiGrill.message}”`}
+      onClick={() => run(grilling, async () => {
+        await api.startUiGrill(agentId, messageId, entry);
+        setGrillStarted(true);
+        // Start delivery now waits for it.
+        await reloadDeliverySummaries();
+      }, key)}
+    >
+      UI grill
+    </ActionButton>
+  );
+  // A standalone ticket's card skips its own design. It breathes until the card has read the new state; a refusal (the
+  // card read a state that moved on) is said under the line, beside what the card reads again.
+  const skipDesign = delivery?.standalone
+    ? async () => {
+        await api.skipDesign(delivery.repo, delivery.spec).finally(reloadDeliverySummaries);
+      }
+    : undefined;
   // A plan kept in Loft ends with Merge, once its reviews passed.
   const [stage, setStage] = useState<{ state: string; branch: string; base: string } | null>(null);
   const [merged, setMerged] = useState<string | null>(null);
@@ -136,7 +164,18 @@ function SpecBlock({ agentId, messageId, entry, item, live, busy, on, run, start
       {declined && !askGit && !startedOn && <div className="mt-3 text-[12px] text-fg-3">Nothing was set up: the plan stays as Loft issues.</div>}
       {item.workflows && <WorkflowWarnings check={item.workflows} className="mt-3" />}
       {note}
-      {delivery && action === "start" && designWait && <DesignWait wait={designWait} spec={item.repo ? delivery.spec : null} started={false} showButton={!uiGrill} className="mt-3" />}
+      {waitRow && designWait && delivery && (
+        <DesignWait
+          wait={designWait}
+          spec={item.repo ? delivery.spec : null}
+          started={false}
+          standalone={!!delivery.standalone}
+          showButton={!uiGrill}
+          grill={grill === "offer" ? grillOffer : undefined}
+          onSkip={skipDesign}
+          className="mt-3"
+        />
+      )}
       {warn && action === "start" && waits.length > 0 && <StartWarning waits={waits} onStart={() => start(false)} startPending={startPending} onCancel={() => setWarn(false)} onStarted={reloadDeliverySummaries} />}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         {delivery && action === "start" && !askGit && (
@@ -179,25 +218,7 @@ function SpecBlock({ agentId, messageId, entry, item, live, busy, on, run, start
             Merge
           </ActionButton>
         )}
-        {uiGrill && grill === "offer" && (
-          <ActionButton
-            variant="secondary"
-            className="text-[12.5px]"
-            icon={<Palette className="size-3.5" />}
-            pending={grilling.busy}
-            pendingLabel="Starting…"
-            disabled={busy}
-            title={`Starts ${uiGrill.agent_name}'s UI grill on this spec's screens: “${uiGrill.message}”`}
-            onClick={() => run(grilling, async () => {
-              await api.startUiGrill(agentId, messageId, entry);
-              setGrillStarted(true);
-              // Start delivery now waits for it.
-              await reloadDeliverySummaries();
-            }, key)}
-          >
-            UI grill
-          </ActionButton>
-        )}
+        {uiGrill && grill === "offer" && !waitRow && grillOffer}
         {/* While it runs, the line beside Start delivery links to the Designer's chat already. */}
         {uiGrill && grill === "started" && !(hold && delivery && action === "start") && (
           <Link to={`/agents/${uiGrill.agent_id}`} className="font-mono text-[11.5px] text-accent hover:underline">

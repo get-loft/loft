@@ -169,6 +169,7 @@ fn api_routes() -> Router<AppState> {
         .route("/deliveries/merge", post(delivery::merge_route))
         .route("/deliveries/resume", post(delivery::resume_route))
         .route("/deliveries/reopen", post(delivery::reopen_route))
+        .route("/deliveries/skip-design", post(delivery::skip_design_route))
         .route("/agents/{id}/uploads", post(uploads::upload))
         .route("/agents/{id}/uploads/{file}", get(uploads::get))
         .route("/agents/{id}/run", post(api::run_now))

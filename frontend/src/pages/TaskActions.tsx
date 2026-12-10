@@ -368,6 +368,8 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
   const [d, setD] = useIssueDelivery(t);
   const r = useDeliveryActions(t, setD);
   const n = t.github?.number;
+  // Skip design: the Delivery as it stands after, so the wait goes.
+  const skipDesign = async () => setD(await api.skipIssueDesign(t.id));
   if (d?.started) {
     const minutes = actionsMinutes(d);
     const parts = [
@@ -383,7 +385,7 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
             {parts.flatMap((x, i) => (i ? [<span key={`dot${i}`}>·</span>, x] : [x]))}
           </div>
         )}
-        {d.design_wait && <DesignWait wait={d.design_wait} spec={n} started />}
+        {d.design_wait && <DesignWait wait={d.design_wait} spec={n} started onSkip={skipDesign} />}
         {!n && <div className="text-[12.5px] text-fg-3">Done when you merge it from Loft.</div>}
       </StartedCard>
     );
@@ -416,7 +418,7 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
           </ActionButton>
         )}
       </div>
-      {d?.design_wait && <DesignWait wait={d.design_wait} spec={n} started={false} standalone className="mt-2" />}
+      {d?.design_wait && <DesignWait wait={d.design_wait} spec={n} started={false} standalone onSkip={skipDesign} className="mt-2" />}
       {asking && groups && (
         <div className="mt-3">
           <GroupChoice

@@ -12,9 +12,16 @@ Object.assign(globalThis, { EventSource: class { addEventListener() {} removeEve
 
 let delivery: object = {};
 const posted: { url: string; body: any }[] = [];
+// What Skip design answers: the Delivery after it, or a refusal; `held` keeps the answer until released.
+let skipped: { status: number; body: object } = { status: 200, body: {} };
+let held: Promise<void> | null = null;
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   if (init?.method === "POST") {
     posted.push({ url, body: JSON.parse(String(init.body ?? "{}")) });
+    if (url.endsWith("/skip-design")) {
+      if (held) await held;
+      return new Response(JSON.stringify(skipped.body), { status: skipped.status });
+    }
     return new Response(JSON.stringify({ ok: true, agent_id: "d1" }), { status: 200 });
   }
   const body = url.endsWith("/issues/t41/delivery") ? delivery : [];
@@ -77,7 +84,7 @@ test("a UI ticket waiting for the design says so under Start delivery and offers
   const { div, unmount } = await render();
   assert.equal(startButton(div).disabled, false, "Start delivery still starts it");
   const line = div.querySelector("[data-design-wait]")!;
-  assert.match(line.textContent ?? "", /^This ticket waits for your design approval\. It starts once you approve the mockup in the UI grill\./);
+  assert.match(line.textContent ?? "", /^This ticket waits for your design approval\.UI grillSkip design$/);
   assert.doesNotMatch(div.textContent ?? "", /blocked|published/);
   const grill = [...line.querySelectorAll("button")].find((b) => b.textContent?.includes("UI grill"))!;
   await act(async () => grill.click());
@@ -85,7 +92,7 @@ test("a UI ticket waiting for the design says so under Start delivery and offers
   assert.deepEqual(posted.map((p) => [p.url, p.body.topic]), [["/api/agents/d1/ui-grill", "#41"]]);
   const link = [...line.querySelectorAll("a")].find((a) => a.textContent === "UI grill started · open Iris's chat")!;
   assert.equal(link.getAttribute("href"), "/agents/d1");
-  assert.equal([...line.querySelectorAll("button")].length, 0, "the button goes once the grill started");
+  assert.deepEqual([...line.querySelectorAll("button")].map((b) => b.textContent), ["Skip design"], "the UI grill button goes once the grill started; Skip design stays");
   assert.equal(link.className, "text-[12.5px] text-accent hover:underline", "the hold link's look, so a refresh doesn't swap it");
   unmount();
 });
@@ -100,20 +107,61 @@ test("once started, the card names the waiting ticket, keeps the button, and say
   unmount();
 });
 
-test("once the UI grill started, the line stays without the button", async () => {
+test("once the UI grill started, the line stays without its button, with Skip design", async () => {
   delivery = { state: "running", started: true, standalone: true, state_line: { tone: "running", text: "Running." }, agent_id: null, design_wait: { tickets: ["#41"], designer: null } };
   const { div, unmount } = await render();
   const line = div.querySelector("[data-design-wait]")!;
-  assert.equal(line.querySelectorAll("button").length, 0);
+  assert.deepEqual([...line.querySelectorAll("button")].map((b) => b.textContent), ["Skip design"]);
   unmount();
 });
 
-test("the line counts the UI tickets before the press and names them after", () => {
-  assert.equal(designWaitText(["#41"], false), "1 UI ticket waits for your design approval. It starts once you approve the mockup in the UI grill.");
-  assert.equal(designWaitText(["#41"], false, true), "This ticket waits for your design approval. It starts once you approve the mockup in the UI grill.");
-  assert.equal(designWaitText(["#41", "#42"], false), "2 UI tickets wait for your design approval. They start once you approve the mockups in the UI grill.");
-  assert.equal(designWaitText(["#41", "#42", "#43"], true), "#41, #42 and #43 wait for your design approval. They start once you approve the mockups in the UI grill.");
-  assert.equal(designWaitText(["#41"], true), "#41 waits for your design approval. It starts once you approve the mockup in the UI grill.");
+test("the line counts the tickets before the press and names them after, with no second sentence", () => {
+  assert.equal(designWaitText(["#41"], false), "1 ticket waits for your design approval.");
+  assert.equal(designWaitText(["#41"], false, true), "This ticket waits for your design approval.");
+  assert.equal(designWaitText(["#41", "#42"], false), "2 tickets wait for your design approval.");
+  assert.equal(designWaitText(["#41", "#42", "#43"], true), "#41, #42 and #43 wait for your design approval.");
+  assert.equal(designWaitText(["#41"], true), "#41 waits for your design approval.");
   // The end card's started link takes only who waits: a title with a full stop in it stays whole.
   assert.equal(designWaiting(["“Fix. Then ship”"], true), "“Fix. Then ship” waits for your design approval");
+});
+
+// #680: Skip design beside UI grill builds the ticket without a design, at once.
+const skipButton = (div: Element) => div.querySelector<HTMLButtonElement>("[data-skip-design]");
+
+test("Skip design sits beside UI grill as a ghost button, breathes until the server answers, and the wait goes", async () => {
+  delivery = { state: "planned", started: false, standalone: true, ui_grill: null, design_wait: wait };
+  posted.length = 0;
+  let release = () => {};
+  held = new Promise((r) => (release = r));
+  skipped = { status: 200, body: { ok: true, message: "You skipped the design of #41: …", state: "planned", started: false, standalone: true, ui_grill: null } };
+  const { div, unmount } = await render();
+  const skip = skipButton(div)!;
+  assert.equal(skip.className.split(" ")[0], "btn-ghost");
+  assert.equal(skip.title, "Builds it now, without mockups. The Designer still reviews it.");
+  const buttons = [...div.querySelectorAll("[data-design-wait] button")].map((b) => b.textContent);
+  assert.deepEqual(buttons, ["UI grill", "Skip design"], "beside UI grill, after it");
+  assert.ok(skip.className.includes("hit-44"));
+  await act(async () => skip.click());
+  assert.equal(skipButton(div)!.textContent, "Skipping…");
+  assert.ok(skipButton(div)!.className.includes("animate-breathe"));
+  assert.equal(skipButton(div)!.getAttribute("aria-busy"), "true");
+  release();
+  await settle();
+  held = null;
+  assert.deepEqual(posted.map((p) => p.url), ["/api/issues/t41/skip-design"]);
+  assert.equal(div.querySelector("[data-design-wait]"), null, "the wait goes, with no toast");
+  assert.equal(startButton(div).disabled, false);
+  unmount();
+});
+
+test("a refused Skip design says why under the line", async () => {
+  delivery = { state: "running", started: true, standalone: true, state_line: { tone: "running", text: "Running." }, agent_id: null, design_wait: wait };
+  skipped = { status: 400, body: { error: "#41 is already being built, so its design can't be skipped any more." } };
+  const { div, unmount } = await render();
+  await act(async () => skipButton(div)!.click());
+  await settle();
+  const line = div.querySelector("[data-design-wait]")!;
+  assert.match(line.textContent ?? "", /#41 is already being built, so its design can't be skipped any more\.$/);
+  assert.equal(skipButton(div)!.textContent, "Skip design");
+  unmount();
 });
