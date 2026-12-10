@@ -62,24 +62,28 @@ final class DesignWaitTests: XCTestCase {
     /// team, asking the setup agent for one in its place, and the text says the team has none.
     func testTheButtonBesideSkipDesign() {
         let w = IssueDelivery.DesignWait(tickets: ["#971"], designer: iris)
-        XCTAssertEqual(w.offer(spec: 970, grillSent: false, setupSent: false), .grill(iris))
-        XCTAssertEqual(w.offer(spec: 970, grillSent: true, setupSent: false), .grillStarted(iris))
-        XCTAssertNil(w.offer(spec: nil, grillSent: false, setupSent: false), "a plan kept in Loft has no `/grill-ui #N`")
-        XCTAssertNil(IssueDelivery.DesignWait(tickets: ["#971"]).offer(spec: 970, grillSent: false, setupSent: false), "its UI grill already started")
+        XCTAssertEqual(w.offer(spec: 970, grillSent: nil, setupSent: false), .grill(iris))
+        XCTAssertEqual(w.offer(spec: 970, grillSent: iris, setupSent: false), .grillStarted(iris))
+        XCTAssertNil(w.offer(spec: nil, grillSent: nil, setupSent: false), "a plan kept in Loft has no `/grill-ui #N`")
+        let started = IssueDelivery.DesignWait(tickets: ["#971"])
+        XCTAssertNil(started.offer(spec: 970, grillSent: nil, setupSent: false), "its UI grill already started")
+        XCTAssertEqual(started.offer(spec: 970, grillSent: iris, setupSent: false), .grillStarted(iris),
+                       "the server names no Designer once the grill started: the link keeps the one tapped")
         XCTAssertEqual(IssueDelivery.DesignWait.busy(iris), "Iris is in another grill: press UI grill again once it ends.")
 
         let lofty = IssueDelivery.DesignWait.Setup(agentId: "loft", agentName: "lofty", message: "Set up a Designer")
         let none = IssueDelivery.DesignWait(tickets: ["#971"], noDesigner: true, setup: lofty)
-        XCTAssertEqual(none.offer(spec: 970, grillSent: false, setupSent: false), .askSetup(lofty))
-        XCTAssertEqual(none.offer(spec: 970, grillSent: false, setupSent: true), .setupSent(lofty))
+        XCTAssertEqual(none.offer(spec: 970, grillSent: nil, setupSent: false), .askSetup(lofty))
+        XCTAssertEqual(none.offer(spec: 970, grillSent: nil, setupSent: true), .setupSent(lofty))
         XCTAssertEqual(none.text(started: true), "#971 waits for your design approval, and the team has no Designer.")
         XCTAssertEqual(none.text(started: false), "1 ticket waits for your design approval, and the team has no Designer.")
     }
 
-    /// A spec's ticket's own page finds its wait, named as the server names it, to skip only that ticket.
+    /// A spec's ticket's own page finds its wait, named as the server names it, to skip only that ticket. A GitHub spec's
+    /// tickets come with `"id": ""`: matched by their number.
     func testASpecsTicketFindsItsOwnWait() throws {
         var spec = DeliverySummary(state: "running", agentName: nil, repo: "octo/meuez", spec: 970, specId: nil, local: false, current: nil,
-                                   tickets: [.init(number: 971, title: "Due date", state: "open"), .init(number: 972, title: "API", state: "started")])
+                                   tickets: [.init(number: 971, title: "Due date", state: "open", id: ""), .init(number: 972, title: "API", state: "started", id: "")])
         spec.designWait = .init(tickets: ["#971"], numbers: [971], designer: iris)
         let index = SpecViews.index([spec])
         var t = HBTask(id: "x", title: "Due date", description: "", kind: "work", status: "ready", priority: "normal", project: "meuez", agentId: nil,

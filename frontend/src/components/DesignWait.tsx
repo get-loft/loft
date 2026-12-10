@@ -25,7 +25,8 @@ export function designWaitText(tickets: string[], started: boolean, standalone =
 export function useDesignWait() {
   const grill = useAction();
   const skip = useAction();
-  const [sent, setSent] = useState(false);
+  // The Designer whose UI grill started here: its link stays once the server stops naming a Designer.
+  const [sent, setSent] = useState<Wait["designer"]>(null);
   return { grill, skip, sent, setSent, error: grill.error ?? skip.error };
 }
 
@@ -54,16 +55,16 @@ export function DesignWaitButtons({ acts, wait, spec, showButton = true, grill: 
             grill.run(async () => {
               const r = await api.uiGrillStart(designer.agent_id, `#${spec}`);
               if (r.busy) throw new Error(`${designer.agent_name} is in another grill: press UI grill again once it ends.`);
-              setSent(true);
+              setSent(designer);
             });
           }}
         >
           UI grill
         </ActionButton>
       )}
-      {!own && sent && designer && (
-        <Link to={`/agents/${designer.agent_id}`} className="text-[12.5px] text-accent hover:underline">
-          UI grill started · open {designer.agent_name}'s chat
+      {!own && sent && (
+        <Link to={`/agents/${sent.agent_id}`} className="text-[12.5px] text-accent hover:underline">
+          UI grill started · open {sent.agent_name}'s chat
         </Link>
       )}
       {onSkip && (

@@ -101,7 +101,7 @@ public enum SpecViews {
     public static func ticketDesignWait(_ t: HBTask, in index: [String: DeliverySummary]) -> TicketDesignWait? {
         for d in index.values.sorted(by: { ($0.repo, $0.spec) < ($1.repo, $1.spec) }) where !d.isStandalone {
             guard let w = d.designWait,
-                  let x = d.tickets.first(where: { x in x.id.map { $0 == t.id } ?? (t.github.map { $0.repo == d.repo && $0.number == x.number } ?? false) }),
+                  let x = d.tickets.first(where: { x in x.id.flatMap { $0.isEmpty ? nil : $0 == t.id } ?? (t.github.map { $0.repo == d.repo && $0.number == x.number } ?? false) }),
                   let only = w.only(x.number) else { continue }
             return TicketDesignWait(delivery: d, number: x.number, wait: only)
         }

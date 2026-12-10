@@ -18,7 +18,8 @@ public struct DesignWaitRow: View {
     /// Skip design, answering once the card has the new state; nil when the card can't skip.
     let onSkip: (() async throws -> Void)?
     @State private var grilling = false
-    @State private var grillSent = false
+    /// The Designer whose UI grill started here: its link stays once the server stops naming a Designer.
+    @State private var grillSent: IssueDelivery.DesignWait.Designer?
     @State private var asking = false
     @State private var setupSent = false
     @State private var skipping = false
@@ -128,7 +129,7 @@ public struct DesignWaitRow: View {
                 if try await store.startUIGrill(agentId: designer.agentId, topic: "#\(spec)") {
                     error = IssueDelivery.DesignWait.busy(designer)
                 } else {
-                    grillSent = true
+                    grillSent = designer
                 }
             } catch { self.error = APIError.from(error).localizedDescription }
             grilling = false

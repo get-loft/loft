@@ -136,7 +136,8 @@ public struct IssueDelivery: Codable, Hashable {
         }
 
         /// The button beside Skip design: UI grill on the Designer (`spec` nil, as in a plan kept in Loft, offers none),
-        /// its link once it started, or asking the setup agent for a Designer when the team has none (its link once sent).
+        /// its link once it started (`grillSent`: the Designer tapped, since the server then sends none), or asking the
+        /// setup agent for a Designer when the team has none (its link once sent).
         public enum Offer: Hashable {
             case grill(Designer)
             case grillStarted(Designer)
@@ -144,10 +145,11 @@ public struct IssueDelivery: Codable, Hashable {
             case setupSent(Setup)
         }
 
-        public func offer(spec: Int?, grillSent: Bool, setupSent: Bool) -> Offer? {
+        public func offer(spec: Int?, grillSent: Designer?, setupSent: Bool) -> Offer? {
+            if let grillSent { return .grillStarted(grillSent) }
             if noDesigner == true { return setup.map { setupSent ? .setupSent($0) : .askSetup($0) } }
             guard let designer, spec != nil else { return nil }
-            return grillSent ? .grillStarted(designer) : .grill(designer)
+            return .grill(designer)
         }
 
         /// What UI grill says when the Designer is in another grill and nothing started.
