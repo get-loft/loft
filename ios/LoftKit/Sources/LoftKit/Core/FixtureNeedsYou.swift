@@ -268,7 +268,8 @@ public enum FixtureNeedsYou {
    "actions": [
     {
      "body": {
-      "method": "squash"
+      "method": "squash",
+      "sha": "abc"
      },
      "kind": "merge",
      "label": "Merge",

@@ -1210,6 +1210,8 @@ pub async fn refresh_pull_request(State(state): State<AppState>, Path(id): Path<
 pub struct MergeBody {
     /// None: the project's merge method (#468).
     method: Option<String>,
+    /// The head the user saw: a PR that moved on since isn't merged.
+    sha: Option<String>,
 }
 
 pub async fn merge_pull_request(State(state): State<AppState>, Path(id): Path<String>, Json(b): Json<MergeBody>) -> ApiResult<Value> {
@@ -1217,7 +1219,7 @@ pub async fn merge_pull_request(State(state): State<AppState>, Path(id): Path<St
     if method.as_deref().is_some_and(|m| !["squash", "merge", "rebase"].contains(&m)) {
         return Err(bad("method must be squash | merge | rebase"));
     }
-    let pr = crate::prs::merge(&state, &id, method.as_deref()).await.map_err(|e| bad(e.to_string()))?;
+    let pr = crate::prs::merge(&state, &id, method.as_deref(), b.sha.as_deref()).await.map_err(|e| bad(e.to_string()))?;
     Ok(Json(json!(pr)))
 }
 

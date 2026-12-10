@@ -9,15 +9,16 @@ import { NOTE_DRAFT, clearAnswerDrafts } from "../../lib/draft";
 import { AttachmentTile } from "../../components/AttachmentTile";
 import { questionAnchor } from "../../lib/interview";
 import { chipChosen, tapChip } from "../../lib/optionChips";
-import { optionPreview, previewItems, type Previewed } from "../../lib/previews";
+import { isHtml, optionPreview, previewItems, previewWidth, questionPreview, type Previewed } from "../../lib/previews";
 import { ImageViewer } from "../../components/ImageViewer";
 import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
+import { HtmlFull, HtmlThumb } from "./HtmlPreview";
 import { useAction } from "../../lib/useAction";
 import { RoundNote, sendRound } from "./RoundNote";
 import { useDraftField } from "./useDraftField";
 
-type Posted = Pick<GrillQuestion, "id" | "text" | "recommendation" | "from_round" | "preview" | "option_previews"> & { options?: string[] };
+type Posted = Pick<GrillQuestion, "id" | "text" | "recommendation" | "from_round" | "preview" | "option_previews" | "html_preview" | "option_html_previews" | "preview_width"> & { options?: string[] };
 
 /**
  * A round the agent posted (`meta.grill.role == "round"`). The round waiting for answers shows as cards
@@ -75,17 +76,34 @@ export function GrillRound({ m, agentId, session }: { m: Message; agentId: strin
   );
 }
 
-/** A question's preview images and the full-screen viewer they open, flipping through all of the question's. */
+/** A question's previews and the full-screen viewer they open, flipping through all of the question's. An HTML one
+ * shows there at the width it was designed at. */
 function usePreviews(agentId: string, n: number, q: Previewed) {
   const [at, setAt] = useState<number | null>(null);
   const items = previewItems(q);
-  const images = items.map((it) => ({ src: api.uploadUrl(agentId, it.file), caption: it.option == null ? `Question ${n}` : `Question ${n} · ${it.option}` }));
+  const width = previewWidth(q);
+  const images = items.map((it) => {
+    const src = api.uploadUrl(agentId, it.file);
+    const caption = it.option == null ? `Question ${n}` : `Question ${n} · ${it.option}`;
+    return { src, caption, page: isHtml(it.file) ? <HtmlFull src={src} width={width} title={`${caption}, HTML preview`} /> : undefined };
+  });
   return {
     /** Opens the question's own preview (null) or option `option`'s. */
     open: (option: string | null) => setAt(Math.max(0, items.findIndex((it) => it.option === option))),
     src: (file: string) => api.uploadUrl(agentId, file),
+    width,
     viewer: at != null && images.length > 0 && <ImageViewer images={images} start={at} onClose={() => setAt(null)} />,
   };
+}
+
+/** A preview's thumbnail, an image or an HTML page by its file; the HTML one takes `htmlClassName` and is cut at
+ * `maxHeight` when given. */
+function PreviewThumb({ file, previews, label, onOpen, className, imgClassName, htmlClassName, maxHeight }: { file: string; previews: ReturnType<typeof usePreviews>; label: string; onOpen: () => void; className?: string; imgClassName?: string; htmlClassName?: string; maxHeight?: number }) {
+  return isHtml(file) ? (
+    <HtmlThumb src={previews.src(file)} width={previews.width} label={label} onOpen={onOpen} className={htmlClassName ?? className} maxHeight={maxHeight} />
+  ) : (
+    <Thumb src={previews.src(file)} label={label} onOpen={onOpen} className={className} imgClassName={imgClassName} />
+  );
 }
 
 /** A preview thumbnail: tapping it opens the viewer. Hidden if its file is gone (the chat history was cleared). Its
@@ -111,19 +129,20 @@ function Thumb({ src, label, onOpen, className, imgClassName }: { src: string; l
 function PostedQuestion({ n, q, agentId }: { n: number; q: Posted; agentId: string }) {
   const previews = usePreviews(agentId, n, q);
   const options = (q.options ?? []).map((o, i) => ({ o, file: optionPreview(q, i) })).filter((x) => x.file);
+  const own = questionPreview(q);
   return (
     <div className="text-[13.5px]">
       <div className="prose-chat text-fg-2">
         <Markdown remarkPlugins={[remarkGfm]} components={MD_CODE}>{`${n}. ${q.text}`}</Markdown>
       </div>
-      {q.preview && (
-        <Thumb src={previews.src(q.preview)} label={`Open question ${n}'s preview full screen`} onOpen={() => previews.open(null)} className="rounded-lg border border-line hover:border-white/25 ml-4 mt-1.5 inline-block" imgClassName="max-h-32 max-w-full object-contain" />
+      {own && (
+        <PreviewThumb file={own} previews={previews} label={`Open question ${n}'s preview full screen`} onOpen={() => previews.open(null)} className="rounded-lg border border-line hover:border-white/25 ml-4 mt-1.5 inline-block" imgClassName="max-h-32 max-w-full object-contain" htmlClassName="rounded-lg border border-line hover:border-white/25 ml-4 mt-1.5" maxHeight={128} />
       )}
       {options.length > 0 && (
         <div className="ml-4 mt-1.5 flex flex-wrap gap-2">
           {options.map(({ o, file }) => (
             <div key={o} className="w-24">
-              <Thumb src={previews.src(file!)} label={`Open option ${o}'s preview full screen`} onOpen={() => previews.open(o)} className="block h-16 w-24 rounded-lg border border-line hover:border-white/25" imgClassName="size-full object-cover object-top" />
+              <PreviewThumb file={file!} previews={previews} label={`Open option ${o}'s preview full screen`} onOpen={() => previews.open(o)} className="block h-16 w-24 rounded-lg border border-line hover:border-white/25" imgClassName="size-full object-cover object-top" />
               <div className="mt-0.5 truncate text-[11.5px] text-fg-3" title={o}>{o}</div>
             </div>
           ))}
@@ -149,7 +168,8 @@ export function QuestionCard({ n, q, agentId, sessionId, round }: { n: number; q
     useDraftField(agentId, sessionId, round, q.id, "answer", saved);
   const saving = useAction();
   const previews = usePreviews(agentId, n, q);
-  const pictured = (q.option_previews ?? []).some(Boolean);
+  const pictured = (q.options ?? []).some((_, i) => optionPreview(q, i));
+  const own = questionPreview(q);
   // Which button the running save came from: it shows the spinner.
   const [doing, setDoing] = useState<Doing | null>(null);
   const busy = saving.busy;
@@ -182,8 +202,8 @@ export function QuestionCard({ n, q, agentId, sessionId, round }: { n: number; q
       <div className="prose-chat text-[14px]">
         <Markdown remarkPlugins={[remarkGfm]} components={MD_CODE}>{`${n}. ${q.text}`}</Markdown>
       </div>
-      {q.preview && (
-        <Thumb src={previews.src(q.preview)} label={`Open question ${n}'s preview full screen`} onOpen={() => previews.open(null)} className="rounded-lg border border-line hover:border-white/25 mt-2 inline-block" imgClassName="max-h-48 max-w-full object-contain" />
+      {own && (
+        <PreviewThumb file={own} previews={previews} label={`Open question ${n}'s preview full screen`} onOpen={() => previews.open(null)} className="rounded-lg border border-line hover:border-white/25 mt-2 inline-block" imgClassName="max-h-48 max-w-full object-contain" htmlClassName="rounded-lg border border-line hover:border-white/25 mt-2" maxHeight={288} />
       )}
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <div className="flex min-w-[14rem] flex-1 items-start gap-1.5 text-[13px] text-fg-2">
@@ -230,7 +250,7 @@ export function QuestionCard({ n, q, agentId, sessionId, round }: { n: number; q
               return (
                 <div key={o} className={cx("flex w-36 flex-col overflow-hidden rounded-xl border transition-colors", on ? "border-accent/50 bg-accent/10" : "border-line-strong bg-ink-800 hover:border-white/20")}>
                   {file && (
-                    <Thumb src={previews.src(file)} label={`Open option ${o}'s preview full screen`} onOpen={() => previews.open(o)} className="block h-24 w-full shrink-0 border-b border-line" imgClassName="size-full object-cover object-top" />
+                    <PreviewThumb file={file} previews={previews} label={`Open option ${o}'s preview full screen`} onOpen={() => previews.open(o)} className="block h-24 w-full shrink-0 border-b border-line" imgClassName="size-full object-cover object-top" />
                   )}
                   {/* The label fills the rest of the card: one without a preview is all label, as tall as its neighbours. */}
                   <button

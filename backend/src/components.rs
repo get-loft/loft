@@ -155,7 +155,7 @@ pub fn all() -> Vec<Component> {
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "html": { "type": "string", "maxLength": 200000, "description": "The page to draw. Loft's design tokens are there as CSS variables (--color-fg, --color-accent, --font-sans…); the frame can load from the web but can't reach Loft. Size by content, not with vh units: the frame grows to fit what it draws." },
+                    "html": { "type": "string", "maxLength": crate::uploads::MAX_HTML_CHARS, "description": "The page to draw. Loft's design tokens are there as CSS variables (--color-fg, --color-accent, --font-sans…); the frame can load from the web but can't reach Loft. Size by content, not with vh units: the frame grows to fit what it draws." },
                     "title": { "type": "string", "maxLength": 200, "description": "The line above the frame." },
                     "text": { "type": "string", "maxLength": 4000, "description": "A short text version, shown where the frame can't be drawn." }
                 },
@@ -444,7 +444,9 @@ fn check_quote(d: &Value) -> Result<(), String> {
         return Err("data.by is empty".into());
     }
     match d["link"].as_str() {
-        Some(l) if !(l.starts_with("https://") || l.starts_with("http://") || (l.starts_with('/') && !l.starts_with("//"))) => {
+        // A browser reads `\` as `/` and drops tabs and newlines, so `/\host` and `/\t/host` would be `//host`.
+        // The scheme in any case, as the web reads it.
+        Some(l) if !(l.to_ascii_lowercase().starts_with("https://") || l.to_ascii_lowercase().starts_with("http://") || (l.starts_with('/') && !l.starts_with("//") && !l.chars().any(|c| c == '\\' || c.is_control()))) => {
             Err("data.link must be an http(s) link or a Loft path starting with /".into())
         }
         _ => Ok(()),
@@ -624,7 +626,7 @@ mod tests {
         assert_eq!(err(json!({ "text": "Hi." })), "Bad data for \"html\": data.html is missing.");
         assert_eq!(err(json!({ "html": " ", "text": "Hi." })), "Bad data for \"html\": data.html is empty.");
         assert_eq!(err(json!({ "html": "<b>hi</b>", "text": "" })), "Bad data for \"html\": data.text is empty.");
-        assert_eq!(err(json!({ "html": "x".repeat(200_001), "text": "Hi." })), "Bad data for \"html\": data.html is longer than 200000 characters.");
+        assert_eq!(err(json!({ "html": "x".repeat(crate::uploads::MAX_HTML_CHARS + 1), "text": "Hi." })), format!("Bad data for \"html\": data.html is longer than {} characters.", crate::uploads::MAX_HTML_CHARS));
         assert_eq!(err(json!({ "html": "<b>hi</b>", "text": "Hi.", "css": "b{}" })), "Bad data for \"html\": data.css isn't a field of this Component.");
     }
 
@@ -744,6 +746,12 @@ mod tests {
         assert!(err("issue", json!({ "url": "/issues/../api" })).contains("data.url isn't an issue's"));
         assert!(err("quote", json!({ "text": "x", "by": "y", "link": "javascript:alert(1)" })).contains("data.link must be"));
         assert!(err("quote", json!({ "text": "x", "by": "y", "link": "//evil.example" })).contains("data.link must be"));
+        for bad in ["/\\evil.example/x", "/\\/evil.example", "/\t/evil.example", "/\n/evil.example", "/issues/a\u{7f}"] {
+            assert!(err("quote", json!({ "text": "x", "by": "y", "link": bad })).contains("data.link must be"), "{bad:?}");
+        }
+        for good in ["/issues/3f2a", "https://github.com/kiln/shop/issues/128", "HTTPS://example.com", "Http://example.com"] {
+            assert!(place("quote", &json!({ "text": "x", "by": "y", "link": good })).is_ok(), "{good}");
+        }
         assert!(err("quote", json!({ "text": " ", "by": "y" })).contains("data.text is empty"));
     }
 

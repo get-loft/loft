@@ -340,8 +340,7 @@ async fn lead_to_tell(state: &AppState, pr: &mut PullRequest, opener: &crate::db
         return None;
     }
     let needs = needs(state, pr).await;
-    let have = |kind: &str| VERDICTS.iter().any(|(k, good, _)| *k == kind && pr.labels.iter().any(|l| l == good));
-    if (needs.is_empty() && pr.kind != "docs") || !needs.iter().all(|k| have(k)) || opener.team().is_empty() {
+    if (needs.is_empty() && pr.kind != "docs") || verdicts_hold(pr) || opener.team().is_empty() {
         return None;
     }
     let lead = state.db.list_agents().ok()?.into_iter().find(|a| a.role == "lead" && a.team() == opener.team())?;
@@ -409,6 +408,15 @@ async fn needs(state: &AppState, pr: &mut PullRequest) -> Vec<&'static str> {
     kinds
 }
 
+/// Whether its verdicts hold a PR back: any failure label, of a kind it needs or not (a leftover one too), or a kind in
+/// `pr.needs` whose pass label isn't on its current head (`passes_sha`). Labels match ignoring case. A PR that needs
+/// none is held only by a failure. The web's `pendingVerdicts` reads the same rule.
+pub(crate) fn verdicts_hold(pr: &PullRequest) -> bool {
+    let has = |label: &str| pr.labels.iter().any(|l| l.eq_ignore_ascii_case(label));
+    let on_head = !pr.head_sha.is_empty() && pr.passes_sha == pr.head_sha;
+    VERDICTS.iter().any(|(_, _, bad)| has(bad)) || pr.needs.iter().any(|k| !(on_head && VERDICTS.iter().any(|(kind, good, _)| kind == k && has(good))))
+}
+
 /// Marks an open draft ready for review once the verdicts its kind of change needs are on its current head,
 /// and none is a failure. One files read per draft head (cached on the PR), one GraphQL call when it flips; done
 /// once per head. Loft never merges.
@@ -424,8 +432,7 @@ async fn mark_ready_if_due(state: &AppState, pr: &mut PullRequest) {
     }
     // A PR no checker of its team reviews is left as its opener made it; a docs-only one needs none.
     let needs = needs(state, pr).await;
-    let have = |kind: &str| VERDICTS.iter().any(|(k, good, _)| *k == kind && pr.labels.iter().any(|l| l == good));
-    if (needs.is_empty() && pr.kind != "docs") || !needs.iter().all(|k| have(k)) || (!needs.is_empty() && pr.passes_sha != pr.head_sha) {
+    if (needs.is_empty() && pr.kind != "docs") || verdicts_hold(pr) {
         return;
     }
     let query = format!("mutation {{ markPullRequestReadyForReview(input: {{ pullRequestId: {} }}) {{ pullRequest {{ isDraft }} }} }}", json!(pr.node_id));
@@ -545,8 +552,12 @@ async fn clear_stale_passes(state: &AppState, pr: &mut PullRequest) {
     pr.passes_sha.clear();
 }
 
-/// Merges an open PR with `method`, or with its project's merge method when None.
-pub async fn merge(state: &AppState, id: &str, method: Option<&str>) -> Result<PullRequest> {
+/// What a Merge of a head that moved on says.
+pub const MERGE_CHANGED: &str = "The pull request changed since you saw it. Check it again before merging.";
+
+/// Merges an open PR with `method`, or with its project's merge method when None. With `sha`, the head the user saw,
+/// only that head is merged: a PR whose head moved on since is refused here, or by GitHub (409) when it moves meanwhile.
+pub async fn merge(state: &AppState, id: &str, method: Option<&str>, sha: Option<&str>) -> Result<PullRequest> {
     let pr = refresh(state, id).await?;
     let method = method.or(Some(pr.merge_method.as_str()).filter(|m| !m.is_empty())).unwrap_or("squash");
     if pr.state != "open" {
@@ -555,14 +566,15 @@ pub async fn merge(state: &AppState, id: &str, method: Option<&str>) -> Result<P
     if pr.draft {
         bail!("draft pull requests can't be merged");
     }
-    let body = json!({ "merge_method": method, "sha": pr.head_sha });
-    github::request(
-        state,
-        reqwest::Method::PUT,
-        &format!("/repos/{}/pulls/{}/merge", pr.slug, pr.number),
-        Some(body),
-    )
-    .await?;
+    let sha = sha.filter(|s| !s.is_empty());
+    if sha.is_some_and(|s| s != pr.head_sha) {
+        bail!(MERGE_CHANGED);
+    }
+    let body = json!({ "merge_method": method, "sha": sha.unwrap_or(&pr.head_sha) });
+    match github::request(state, reqwest::Method::PUT, &format!("/repos/{}/pulls/{}/merge", pr.slug, pr.number), Some(body)).await {
+        Err(e) if e.to_string().starts_with("GitHub 409") => bail!(MERGE_CHANGED),
+        r => r?,
+    };
     refresh(state, id).await
 }
 
@@ -731,10 +743,53 @@ mod tests {
     use super::*;
     use crate::github::tests::{own_fake, state_with_token};
 
+    /// Any failure label holds a PR, needed or not, and labels match ignoring case: the rule the web card reads (#1170).
+    #[test]
+    fn any_failure_label_holds_a_pr_and_labels_match_ignoring_case() {
+        let pr = |needs: &[&str], labels: &[&str]| PullRequest {
+            head_sha: "head1".into(), passes_sha: "head1".into(),
+            needs: needs.iter().map(|k| k.to_string()).collect(), labels: labels.iter().map(|l| l.to_string()).collect(), ..Default::default()
+        };
+        assert!(!verdicts_hold(&pr(&[], &[])), "needs none, no failure");
+        assert!(verdicts_hold(&pr(&[], &["qa:failed"])), "a leftover failure with no needs");
+        assert!(verdicts_hold(&pr(&["tests"], &["tests:green", "QA:Failed"])), "a failure of a kind it doesn't need, in capitals");
+        assert!(!verdicts_hold(&pr(&["tests", "security"], &["TESTS:GREEN", "Security:Passed"])), "passes in capitals count");
+        assert!(verdicts_hold(&pr(&["tests", "security"], &["tests:green"])), "security still waits");
+    }
+
     fn pull(slug: &str, n: i64, sha: &str) -> Value {
         json!({ "number": n, "title": "Retry cap", "state": "open", "draft": false, "mergeable": true, "mergeable_state": "clean",
                 "head": { "ref": "cap", "sha": sha }, "base": { "ref": "main", "repo": {} }, "user": { "login": "octo" },
                 "html_url": format!("https://github.com/{slug}/pull/{n}") })
+    }
+
+    /// Merge merges only the head the user saw (Security on #1170): a head that moved on is refused before GitHub is
+    /// asked, the sha seen goes to GitHub, and GitHub's 409 (it moved meanwhile) says the same.
+    #[tokio::test]
+    async fn merge_merges_only_the_head_the_user_saw() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let slug = "octo/pr-merge-sha";
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        fake.route("GET", "/repos/octo/pr-merge-sha/pulls/4", 200, pull(slug, 4, "new2222"));
+        fake.route("GET", "/repos/octo/pr-merge-sha/pulls/4/files", 200, json!([{ "filename": "backend/src/a.rs" }]));
+        settled_checks(&fake, slug, "new2222");
+        let pr = register(&st, &a.id, slug, 4, None).await.unwrap();
+        let puts = || fake.seen("/repos/octo/pr-merge-sha/pulls/4/merge");
+
+        let e = merge(&st, &pr.id, None, Some("old1111")).await.unwrap_err();
+        assert_eq!(e.to_string(), MERGE_CHANGED);
+        assert!(puts().is_empty(), "GitHub isn't asked to merge a head the user didn't see");
+
+        fake.route("PUT", "/repos/octo/pr-merge-sha/pulls/4/merge", 409, json!({ "message": "Head branch was modified. Review and try the merge again." }));
+        let e = merge(&st, &pr.id, None, Some("new2222")).await.unwrap_err();
+        assert_eq!(e.to_string(), MERGE_CHANGED);
+        assert_eq!(puts()[0].body["sha"], "new2222", "the head seen is what GitHub merges");
+
+        fake.route("PUT", "/repos/octo/pr-merge-sha/pulls/4/merge", 200, json!({ "merged": true }));
+        merge(&st, &pr.id, None, Some("new2222")).await.unwrap();
+        merge(&st, &pr.id, None, None).await.unwrap();
+        assert_eq!(puts().iter().map(|r| r.body["sha"].clone()).collect::<Vec<_>>(), [json!("new2222"), json!("new2222"), json!("new2222")], "no sha: the current head");
     }
 
     #[tokio::test]

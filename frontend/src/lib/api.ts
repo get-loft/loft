@@ -315,6 +315,12 @@ export type GrillQuestion = {
   option_previews?: (string | null)[];
   /** An image shown with the question (an upload's name): a mockup or a diagram. Missing when there's none. */
   preview?: string | null;
+  /** An HTML mockup shown with the question (an upload's name, `.html`), drawn in a sealed frame. Missing when there's none. */
+  html_preview?: string | null;
+  /** An HTML mockup per option, like `option_previews`. Missing when no option has one. */
+  option_html_previews?: (string | null)[];
+  /** The width the HTML previews are designed at: 1440 (desktop) or 390 (phone). Only with an HTML preview. */
+  preview_width?: number | null;
   /** The agent's proposed answer; "yes" accepts it. */
   recommendation: string;
   /** discuss: the answer is a comment, not a decision; decided: left to the agent, its recommendation stands; carried: sent unanswered. */
@@ -1331,7 +1337,8 @@ export const api = {
   pullRequests: (agentId?: string) => req<PullRequest[]>("GET", `/pull-requests${agentId ? `?agent_id=${agentId}` : ""}`),
   refreshPullRequest: (id: string) => req<PullRequest>("POST", `/pull-requests/${id}/refresh`),
   /** Merges with the project's merge method. */
-  mergePullRequest: (id: string) => req<PullRequest>("POST", `/pull-requests/${id}/merge`, {}),
+  // `sha`: the head shown, so a PR that moved on since isn't merged.
+  mergePullRequest: (id: string, sha?: string) => req<PullRequest>("POST", `/pull-requests/${id}/merge`, { sha }),
   /** `answers` answers an `AskUserQuestion` prompt: the pick per question text. */
   decide: (id: string, decision: "allow_once" | "allow_always" | "deny", rule?: string, answers?: Record<string, string>) =>
     req<PermissionRequest>("POST", `/permissions/${id}`, { decision, rule, answers }),

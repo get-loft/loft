@@ -3262,7 +3262,13 @@ pub(crate) mod tests {
         let mut bad_mockup = good("### Home", json!(41));
         std::fs::write(crate::agents::workspace(&st, &d.id).join("shots/notes.png"), "not an image").unwrap();
         bad_mockup["mockups"] = json!(["shots/notes.png"]);
-        assert!(attach(&st, &d, bad_mockup).await.unwrap_err().contains("isn't a PNG, JPEG, GIF or WebP image"));
+        assert!(attach(&st, &d, bad_mockup.clone()).await.unwrap_err().contains("isn't a PNG, JPEG, GIF or WebP image"));
+        // An HTML mockup that's missing or over the html Component's cap.
+        bad_mockup["mockups"] = json!(["shots/gone.html"]);
+        assert_eq!(attach(&st, &d, bad_mockup.clone()).await.unwrap_err(), "Mockup no file at shots/gone.html. Nothing was written.");
+        std::fs::write(crate::agents::workspace(&st, &d.id).join("shots/big.html"), "x".repeat(crate::uploads::MAX_HTML_CHARS + 1)).unwrap();
+        bad_mockup["mockups"] = json!(["shots/big.html"]);
+        assert_eq!(attach(&st, &d, bad_mockup).await.unwrap_err(), "Mockup shots/big.html is over 200000 characters. Nothing was written.");
         assert!(patches(40).is_empty() && patches(41).is_empty(), "nothing written");
         let dir = crate::design::mockups_dir(&st, slug, 40);
         assert!(!dir.exists());
@@ -3307,6 +3313,20 @@ pub(crate) mod tests {
         let delivery = st.db.get_delivery(slug, 40).unwrap().unwrap();
         let t = delivery.ticket(41).unwrap();
         let line = format!("the ticket's `## UI` section and the spec mockups it names, in `{}`: `home-empty.png`.", dir.display());
+        assert!(crate::delivery::dev_brief(&st, &delivery, t).await.contains(&line) && !line.contains(".html"));
+
+        // HTML mockups, beside images: copied as they are, under the name the section uses, and the briefs say to open them in a browser.
+        let page = "<!doctype html><title>Home</title><main style=\"padding:24px\">Nothing yet</main>";
+        std::fs::write(crate::agents::workspace(&st, &d.id).join("shots/Home Full.HTML"), page).unwrap();
+        let mut html = good("### Home", json!(41));
+        html["mockups"] = json!([empty, "shots/Home Full.HTML"]);
+        let out = attach(&st, &d, html).await.unwrap();
+        assert!(out.contains("2 mockup(s) are in ") && out.contains(": home-empty.png, Home-Full.html. "), "{out}");
+        assert_eq!(files_in(&dir), ["Home-Full.html", "home-empty.png"]);
+        assert_eq!(std::fs::read_to_string(dir.join("Home-Full.html")).unwrap(), page);
+        let delivery = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        let t = delivery.ticket(41).unwrap();
+        let line = format!("the ticket's `## UI` section and the spec mockups it names, in `{}`: `home-empty.png`, `Home-Full.html` (open the `.html` ones in a browser).", dir.display());
         let dev = crate::delivery::dev_brief(&st, &delivery, t).await;
         assert!(dev.contains(&format!("- This is a UI ticket whose screens the UI grill decided: build its screens from {line}\n")), "{dev}");
         for role in ["qa", "security", "code_reviewer"] {
@@ -6645,6 +6665,7 @@ pub(crate) mod tests {
             (200, json!({ "number": 500, "node_id": "PR_500", "state": "open", "draft": true })),
             (200, json!({ "number": 500, "node_id": "PR_500", "state": "open", "draft": false, "mergeable": true, "mergeable_state": "clean", "title": "Rounds", "head": { "ref": "spec/40-rounds", "sha": "feed1234" }, "base": { "ref": "main" }, "user": { "login": "octo-me" } })),
         ]);
+        fake.route("GET", &format!("/repos/{slug}/pulls/500/files"), 200, json!([{ "filename": "backend/src/a.rs" }]));
         let out = tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "pass", "notes": "Fixed." })).await.unwrap();
         assert!(out.ends_with("Spec PR #500 is ready for review now, and the user is told it can be merged once its CI is green."), "{out}");
         assert_eq!(fake.seen("/graphql").len(), 1);
@@ -13989,6 +14010,7 @@ pub(crate) mod tests {
         fake.route("GET", &format!("/repos/{slug}/pulls/5"), 200, pull(all.clone()));
         fake.route("GET", &format!("/repos/{slug}/commits/abc/check-runs"), 200, json!({ "check_runs": [{ "status": "completed", "conclusion": "success" }] }));
         fake.route("PUT", &format!("/repos/{slug}/pulls/5/merge"), 200, json!({ "merged": true }));
+        fake.route("GET", &format!("/repos/{slug}/pulls/5/files"), 200, json!([{ "filename": "backend/src/a.rs" }]));
         let pr = crate::prs::register(&st, &dev.id, slug, 5, None).await.unwrap();
         assert_eq!(pr.merge_method, "squash", "Loft's default");
         let merge = |method: Value| crate::api::merge_pull_request(State(st.clone()), axum::extract::Path(pr.id.clone()), Json(serde_json::from_value(json!({ "method": method })).unwrap()));
@@ -14000,7 +14022,7 @@ pub(crate) mod tests {
         assert_eq!(card(&st).merge_method, "rebase");
         let v = crate::needs_you::snapshot(&st).unwrap();
         let ready = v["items"].as_array().unwrap().iter().find(|i| i["type"] == "pr_ready").unwrap_or_else(|| panic!("{v:#}"));
-        assert_eq!(ready["actions"][0]["body"], json!({ "method": "rebase" }), "Needs you's Merge too");
+        assert_eq!(ready["actions"][0]["body"], json!({ "method": "rebase", "sha": "abc" }), "Needs you's Merge too");
         merge(Value::Null).await.unwrap();
         assert_eq!(merged_with(), "rebase");
 
@@ -15203,6 +15225,14 @@ pub(crate) mod tests {
         let clash = json!({ "tickets": [{ "ticket": 42, "section": "### Store\n\nEmpty (`home.png`)." }], "mockups": [mockup(&st, &d, "home.png")] });
         assert_eq!(attach(&st, &d, clash).await.unwrap_err(), "`home.png` is already a mockup of spec #40, and this grill can't replace it (home.png are taken): give this ticket's mockup another name, and name it so in the section. Nothing was written.");
         assert_eq!(std::fs::read(dir.join("home.png")).unwrap(), b"\x89PNG\r\n\x1a\nold-home");
+        // An HTML mockup's name is refused alike.
+        let html_dir = crate::agents::workspace(&st, &d.id).join("pages");
+        std::fs::create_dir_all(&html_dir).unwrap();
+        std::fs::write(html_dir.join("home.html"), "<p>home</p>").unwrap();
+        crate::delivery::update(&st, slug, 40, |x| x.design.as_mut().unwrap().mockups.push("home.html".into())).unwrap();
+        let html_clash = json!({ "tickets": [{ "ticket": 42, "section": "### Store" }], "mockups": ["pages/home.html"] });
+        assert_eq!(attach(&st, &d, html_clash).await.unwrap_err(), "`home.html` is already a mockup of spec #40, and this grill can't replace it (home.png, home.html are taken): give this ticket's mockup another name, and name it so in the section. Nothing was written.");
+        crate::delivery::update(&st, slug, 40, |x| { x.design.as_mut().unwrap().mockups.pop(); }).unwrap();
         assert!(patched(42).is_empty(), "nothing written");
         let out = attach(&st, &d, good.clone()).await.unwrap();
         assert!(out.starts_with("Attached the design: the `## UI` section is on #42. 2 mockup(s) are in "), "{out}");

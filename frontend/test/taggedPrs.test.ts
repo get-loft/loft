@@ -166,6 +166,20 @@ test("the single card waits for the missing roles, names who asked for changes, 
   ready.done();
 });
 
+test("any failure label holds the card, needed or not and in any case, as Needs you does", () => {
+  const leftover = render([tracked(1, ["QA:Failed"], { needs: [] })]);
+  assert.match(leftover.host.textContent!, /QA asked for changes/);
+  assert.doesNotMatch(leftover.host.textContent!, /Ready to merge/);
+  leftover.done();
+  const unneeded = render([tracked(2, ["tests:green", "security:findings"], { needs: ["tests"] })]);
+  assert.match(unneeded.host.textContent!, /Security asked for changes/);
+  assert.doesNotMatch(unneeded.host.textContent!, /Ready to merge/);
+  unneeded.done();
+  const upper = render([tracked(3, ["TESTS:GREEN"], { needs: ["tests"] })]);
+  assert.match(upper.host.textContent!, /Ready to merge/, "a pass label in capitals still counts");
+  upper.done();
+});
+
 test("the merge-order rows say what each waits for, and a PR Loft doesn't track keeps today's labels", () => {
   const { host, done } = render([tracked(1, ["tests:green"], { needs: ["tests", "security"] }), tracked(2, ["qa:failed"], { needs: ["tests", "qa"] }), pr(3), tracked(4, ["tests:green", "security:passed"], { needs: ["tests", "security"] })]);
   const line2 = (n: number) => host.querySelector(`[aria-label="Merge #${n}"]`)!.parentElement!.textContent!;
@@ -225,4 +239,25 @@ test("Merge is outlined while branch protection blocks it, even with every verdi
   const merge = (n: number) => rows.host.querySelector(`[aria-label="Merge #${n}"]`) as HTMLButtonElement;
   assert.deepEqual([accent(merge(1)), accent(merge(2))], [false, true]);
   rows.done();
+});
+
+test("the card's Merge sends the head it shows, and says when the PR changed since", async () => {
+  const sent: any[] = [];
+  const changed = "The pull request changed since you saw it. Check it again before merging.";
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith("/merge")) sent.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ error: changed }), { status: 400 });
+  }) as typeof fetch;
+  try {
+    const card = render([tracked(1, ALL)]);
+    const button = (text: RegExp) => [...card.host.querySelectorAll("button")].find((b) => text.test(b.textContent!.trim()))!;
+    click(button(/^Merge$/));
+    await act(async () => void button(/^Confirm/).dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })));
+    assert.deepEqual(sent, [{ sha: "abc1234" }]);
+    assert.match(card.host.textContent!, /changed since you saw it\. Check it again before merging/);
+    card.done();
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

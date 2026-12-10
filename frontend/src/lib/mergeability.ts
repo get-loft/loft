@@ -9,13 +9,14 @@ const ROLE: Record<string, string> = { tests: "Tests", qa: "QA", security: "Secu
 const PASS: Record<string, string> = { tests: "tests:green", qa: "qa:passed", security: "security:passed", design: "design:passed" };
 const FAIL: Record<string, string> = { tests: "tests:failing", qa: "qa:failed", security: "security:findings", design: "design:changes" };
 
-/** The needed verdicts (from its LoftFlow) that failed, and those not passed on its current head; none for a PR Loft
- *  doesn't track (no `needs`). */
+/** The verdicts that failed (any failure label, needed or not: it holds the PR, as the backend's `verdicts_hold`), and
+ *  the needed ones (from its LoftFlow) not passed on its current head. Labels match ignoring case. A PR Loft doesn't
+ *  track has no `needs`, so only a failure label holds it. */
 export function pendingVerdicts(pr: PullRequest): { failed: string[]; waiting: string[] } {
   const needs = pr.needs ?? [];
   const have = new Set((pr.labels ?? []).map((l) => l.toLowerCase()));
   const onHead = !!pr.head_sha && pr.passes_sha === pr.head_sha;
-  const failed = needs.filter((k) => have.has(FAIL[k]));
+  const failed = Object.keys(FAIL).filter((k) => have.has(FAIL[k]));
   const waiting = needs.filter((k) => !failed.includes(k) && !(onHead && have.has(PASS[k])));
   return { failed, waiting };
 }
