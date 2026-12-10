@@ -499,14 +499,19 @@ function Live({ project, steps, role, xl, phone }: { project: string; steps: Flo
 const changes = (n: number) => `${n} change${n === 1 ? "" : "s"}`;
 
 /** The draft's bar at the bottom: what changed in words (over three, how many; on a phone, always how many), Discard
- *  and Save. A failed save says why in its place. On body, last: the card would hold a fixed bar inside it, and Discard
+ *  and Save. A failed save says why, whole, on its own lines above them. On body, last: the card would hold a fixed bar inside it, and Discard
  *  and Save come after the editor in Tab order. */
 function DraftBar({ edits, phone, saving, fail, onDiscard, onSave }: { edits: string[]; phone: boolean; saving: boolean; fail: string | null; onDiscard: () => void; onSave: () => void }) {
   const words = phone ? changes(edits.length) : `Unsaved changes · ${edits.length > 3 ? changes(edits.length) : sentence(edits.join(", "))}`;
   return createPortal(
-    <FloatingBar at="bottom">
-      <span className={cx("min-w-0 truncate", fail ? "text-bad" : "text-fg-2")} title={fail ? undefined : words}>{fail ? `Couldn't save: ${fail}` : words}</span>
-      <button type="button" className="btn-ghost shrink-0" disabled={saving} onClick={onDiscard}>Discard</button>
+    <FloatingBar at="bottom" stacked={!!fail}>
+      {fail ? (
+        // The whole reason, on its own lines above the buttons: a phone has no hover to read a cut one.
+        <p role="alert" className="basis-full pr-2.5 text-bad [overflow-wrap:anywhere]">Couldn't save: {fail}</p>
+      ) : (
+        <span className="min-w-0 truncate text-fg-2" title={words}>{words}</span>
+      )}
+      <button type="button" className={cx("btn-ghost shrink-0", fail && "ml-auto")} disabled={saving} onClick={onDiscard}>Discard</button>
       <ActionButton className="shrink-0" pending={saving} pendingLabel="Saving…" onClick={onSave}>Save</ActionButton>
     </FloatingBar>,
     document.body,

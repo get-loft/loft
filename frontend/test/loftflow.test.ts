@@ -348,7 +348,7 @@ const noProposal = () => (api.needsYouList = async () => ({ items: [] }));
 const labels = () => (api.projectLabels = async () => ({ repo: "o/loft", labels: ["backend", "ui"] }));
 /** The draft's bar at the bottom, and its words. */
 const bar = () => all(".fixed").find((b) => b.querySelector("button") && /Discard/.test(text(b))) ?? null;
-const barWords = () => text(bar()!.querySelector("span")!);
+const barWords = () => text(bar()!.querySelector("p, span")!);
 const saveDraft = async () => {
   await click(button("Save"));
   await act(async () => {});
@@ -455,7 +455,10 @@ test("the bar names the changes from md up, counts them over three; Save writes 
     assert.ok((button("Saving…") as HTMLButtonElement).disabled && (button("Discard") as HTMLButtonElement).disabled, "both off while it saves");
     await act(async () => answer.reject(new Error("the server didn't answer")));
     assert.equal(barWords(), "Couldn't save: the server didn't answer");
-    assert.ok(bar()!.querySelector(".text-bad"));
+    const why = bar()!.querySelector('[role="alert"]')!;
+    assert.ok(why.className.includes("text-bad") && why.className.includes("basis-full") && why.className.includes("[overflow-wrap:anywhere]"), "the whole reason, on its own line");
+    assert.doesNotMatch(why.className, /truncate/);
+    assert.match(bar()!.querySelector(".pointer-events-auto")!.className, /rounded-2xl/, "a box, not a pill, while it's two lines");
     assert.ok(button("Discard") && button("Save"), "Discard and Save stay");
     assert.match(steps(div)[2], /backend tickets only/, "the draft stays");
     assert.doesNotMatch(steps(div)[2], /Security/);
