@@ -15837,6 +15837,46 @@ pub(crate) mod tests {
         assert!(crate::delivery::delivery_json(&st, &d()).get("design_wait").is_none());
     }
 
+    /// #687 QA r2: with no Designer, a spec whose only open ticket Needs design starts, and its thread says the team has
+    /// none (ask the setup agent, or skip the design), not that a UI grill nobody can run starts it.
+    #[tokio::test]
+    async fn with_no_designer_a_spec_held_only_by_the_design_starts_and_its_thread_says_the_team_has_none() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("no-designer-only", "octo/no-designer-only");
+        let mut screen = ticket("Screen", &[]);
+        screen["needs_design"] = json!(true);
+        let (planner, card, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
+        let dev = busy(&st, "Builder", name, "dev");
+        design_step(&st, name, true).await;
+        let spec = crate::db::Task { id: "mirror-40".into(), created_at: crate::db::now(), labels: vec!["spec".into()], github: Some(crate::db::GithubLink { repo: slug.into(), number: 40, ..Default::default() }), ..Default::default() };
+        st.db.save_task(&spec).unwrap();
+
+        press(&st, &planner, &card).await.unwrap();
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert_eq!((d.state.as_str(), d.tickets[0].state.as_str()), ("running", "open"));
+        assert!(woken(&st, &dev).is_empty());
+        let said: Vec<String> = st.db.list_task_comments(&spec.id, 100, None).unwrap().into_iter().map(|c| c.text).collect();
+        let setup = crate::setup::LOFT_ID;
+        let line = format!("Delivery started. #41 waits for your design approval, and the team has no Designer: ask {setup} for one to run its UI grill, or skip the design.");
+        assert!(said.contains(&line), "{said:?}");
+        assert!(!said.iter().any(|l| l.contains("once you approve the mockup")), "{said:?}");
+    }
+
+    /// #687 QA r2: on a standalone ticket, asking for a Designer names the ticket once.
+    #[tokio::test]
+    async fn with_no_designer_a_standalone_tickets_setup_message_names_it_once() {
+        let (_fake, st) = (fake_github(), state());
+        let (name, slug) = ("no-designer-alone", "octo/no-designer-alone");
+        planner_on(&st, name, Some(&format!("git@github.com:{slug}.git")));
+        crate::delivery::record_standalone(&st, slug, 50, "Date field", name, "");
+        crate::delivery::mark_needs_design(&st, slug, 50, 50);
+        design_step(&st, name, true).await;
+        let w = crate::delivery::delivery_json(&st, &st.db.get_delivery(slug, 50).unwrap().unwrap())["design_wait"].clone();
+        assert_eq!(w["no_designer"], json!(true));
+        let ask = w["setup"]["message"].as_str().unwrap();
+        assert!(ask.starts_with(&format!("Set up a Designer for the {name} group: it has none to run the UI grill ticket #50 waits for. Propose")), "{ask}");
+    }
+
     #[tokio::test]
     async fn grill_ui_on_a_spec_not_started_runs_its_ui_grill_like_the_cards_button() {
         let (fake, st) = (fake_github(), state());

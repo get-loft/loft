@@ -850,19 +850,33 @@ pub(crate) fn design_waiting(state: &AppState, d: &Delivery) -> Option<DesignWai
     Some(DesignWaiting { tickets, no_designer: !can_design(state, d), grill, designer })
 }
 
-/// What asking the setup agent for a Designer says, for `d`'s team, which has none to run the UI grill of `waiting`.
+/// What asking the setup agent for a Designer says, for `d`'s team, which has none to run the UI grill of `waiting`
+/// (left out on a standalone ticket: it is the ticket the subject already names).
 pub(crate) fn designer_setup_message(state: &AppState, d: &Delivery, waiting: &str) -> String {
     let group = team_group(&state.db.list_agents().unwrap_or_default(), d);
     let designer = crate::planning::role_label("designer");
     let team = if group.is_empty() { format!("the {} project", d.project) } else { format!("the {group} group") };
-    format!("Set up a {designer} for {team}: it has none to run the UI grill {} waits for ({waiting}). Propose the {designer} it needs and create it in {team} if I approve.", subject(d))
+    let which = if d.standalone { String::new() } else { format!(" ({waiting})") };
+    format!("Set up a {designer} for {team}: it has none to run the UI grill {} waits for{which}. Propose the {designer} it needs and create it in {team} if I approve.", subject(d))
 }
 
-/// What the cards and the Delivery's thread say of UI tickets `design` waiting for the design.
-pub(crate) fn design_line(design: &[String]) -> String {
-    match design {
-        [one] => format!("{one} waits for your design approval: it starts once you approve the mockup in the UI grill."),
-        _ => format!("{} wait for your design approval: they start once you approve the mockups in the UI grill.", list_of(design)),
+/// The setup agent's name, which the cards and lines name as who to ask for a Designer.
+fn setup_name(state: &AppState) -> String {
+    let setup = crate::setup::LOFT_ID;
+    state.db.get_agent(setup).ok().flatten().map_or_else(|| setup.to_string(), |a| a.name)
+}
+
+/// What the Delivery's thread says of UI tickets `design` waiting for the design. With no Designer to run the UI
+/// grill (`setup`: who to ask for one, #687), it says so, as the cards do.
+pub(crate) fn design_line(design: &[String], setup: Option<&str>) -> String {
+    let (waits, its) = match design {
+        [one] => (format!("{one} waits"), "its"),
+        _ => (format!("{} wait", list_of(design)), "their"),
+    };
+    match (design, setup) {
+        (_, Some(who)) => format!("{waits} for your design approval, and the team has no Designer: ask {who} for one to run {its} UI grill, or skip the design."),
+        ([_], None) => format!("{waits} for your design approval: it starts once you approve the mockup in the UI grill."),
+        _ => format!("{waits} for your design approval: they start once you approve the mockups in the UI grill."),
     }
 }
 
@@ -1993,7 +2007,8 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
     let Some(n) = n else {
         let d = update(state, repo, spec, |d| d.state = "running".into()).ok_or("The Delivery record couldn't be saved.")?;
         if let Some(t) = delivery_task(state, &d) {
-            crate::tasks::log_status(state, &t, "loft", &format!("Delivery started. {}", design_line(&design)));
+            let setup = (!can_design(state, &d)).then(|| setup_name(state));
+            crate::tasks::log_status(state, &t, "loft", &format!("Delivery started. {}", design_line(&design, setup.as_deref())));
         }
         log_outside_reviewers(state, &d);
         let agent = lead_of(state, &d).unwrap_or(agent);
@@ -6247,10 +6262,8 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
         let (tags, numbers): (Vec<String>, Vec<i64>) = design.iter().map(|t| (tag(d, t), t.number)).unzip();
         let mut w = json!({ "tickets": tags, "numbers": numbers, "holds": !design_holds(state, d).is_empty(), "designer": designer.map(|a| json!({ "agent_id": a.id, "agent_name": a.name })) });
         if !can_design(state, d) {
-            let setup = crate::setup::LOFT_ID;
-            let name = state.db.get_agent(setup).ok().flatten().map_or_else(|| setup.to_string(), |a| a.name);
             w["no_designer"] = json!(true);
-            w["setup"] = json!({ "agent_id": setup, "agent_name": name, "message": designer_setup_message(state, d, &list_of(&tags)) });
+            w["setup"] = json!({ "agent_id": crate::setup::LOFT_ID, "agent_name": setup_name(state), "message": designer_setup_message(state, d, &list_of(&tags)) });
         }
         v["design_wait"] = w;
     }
