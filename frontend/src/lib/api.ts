@@ -383,12 +383,14 @@ export type EndCard = CardSpec & {
   setup: { agent_id: string; message: string; sent_at?: string } | null;
 };
 
-/** UI tickets waiting for the design (`#41`, or a plan kept in Loft's titles in quotes), and the project's Designer, null once its UI grill started or with no Designer. */
-/** `numbers`: the same tickets by number, so a spec's ticket's own page knows it waits (an older server doesn't send it).
+/** Tickets waiting for the design (`#41`, or a plan kept in Loft's titles in quotes), and the project's Designer, null
+ *  once its UI grill started or with no Designer.
+ *  `numbers`: the same tickets by number, so a spec's ticket's own page knows it waits.
  *  `holds`: the wait is all that holds the started Delivery, so its state line says who waits (Needs you): the cards show
- *  only the wait's buttons. An older server doesn't send it. */
-/** `no_designer`: the team has none to run the UI grill, so the cards offer asking `setup` (the setup agent, with its
- *  message) for one in its place. */
+ *  only the wait's buttons.
+ *  `no_designer`: the team has none to run the UI grill, so the cards offer asking `setup` (the setup agent, with its
+ *  message) for one in its place.
+ *  An older server sends none of `numbers`, `holds`, `no_designer` and `setup`. */
 export type DesignWait = {
   tickets: string[];
   numbers?: number[];
