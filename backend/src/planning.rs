@@ -15486,8 +15486,9 @@ pub(crate) mod tests {
                 assert!(woken(&st, &dev).is_empty(), "the Lead hands it out");
             }
             None => {
-                until(|| d().ticket(41).unwrap().state == "started").await;
-                assert!(woken(&st, &dev).last().is_some_and(|w| w.contains("build ticket #41 \"Screen\"")), "{:?}", woken(&st, &dev));
+                // The start runs in the background and saves `started` before it wakes the Dev: wait for the wake itself.
+                until(|| woken(&st, &dev).last().is_some_and(|w| w.contains("build ticket #41 \"Screen\""))).await;
+                assert_eq!(d().ticket(41).unwrap().state, "started");
             }
         }
         assert!(crate::delivery::delivery_json(&st, &d()).get("design_wait").is_none());
