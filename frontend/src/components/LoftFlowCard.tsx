@@ -8,7 +8,7 @@ import { useWidth } from "../hooks/useWidth";
 import { useMedia } from "../hooks/useMedia";
 import {
   addCheckStep, addFinalReview, DESIGN, addRole, changeLine, describeChange, designerJobs, graphRows, labelWords, missingRoles, moveStep, plainWords,
-  proposalRows, removeRole, removeStep, same, setDesign, setLabel, templateOf,
+  proposalChip, proposalFor, proposalReach, proposalRows, removeRole, removeStep, same, setDesign, setLabel, templateOf,
   type FlowRole, type FlowStep, type LoftFlowView, type Mark, type PlainStep, type StepKind, type Template,
 } from "../lib/loftflow";
 import { layout, type Box, type LaidNode, type LaidRow, type Layout } from "../lib/flowLayout";
@@ -120,8 +120,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
   shown.current = steps;
 
   const findProposal = useCallback(() => {
-    if (group) return;
-    api.needsYouList().then((l) => setProposal(l.items.find((i) => i.loftflow?.project === project) ?? null)).catch(() => {});
+    api.needsYouList().then((l) => setProposal(l.items.find((i) => proposalFor(i.loftflow, project, group)) ?? null)).catch(() => {});
   }, [project, group]);
   const load = useCallback(() => {
     setView(null);
@@ -129,7 +128,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
     setProposal(null);
     setEdits([]);
     (group ? api.groupLoftflow(group) : api.loftflow(project)).then((v) => (setView(v), setSteps(v.flow.steps))).catch((e) => setLoadErr(errorText(e)));
-    // A Lead's proposal for this project, if one waits: it shows in the graph's place.
+    // A Lead's proposal for this project (or group), if one waits: it shows in the graph's place.
     findProposal();
   }, [project, group, findProposal]);
   useEffect(load, [load]);
@@ -217,7 +216,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
         .needsYouList()
         .then((l) => {
           const d = draftRef.current;
-          const item = l.items.find((i) => i.loftflow?.project === project);
+          const item = l.items.find((i) => proposalFor(i.loftflow, project, group));
           if (!d || d.failed) return;
           if (item && item.loftflow!.id !== d.before) {
             setDrafting(null);
@@ -226,7 +225,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
         })
         .catch(() => ended && setDrafting(stop));
     },
-    [project],
+    [project, group],
   );
   useServerEvents(
     useCallback(
@@ -934,7 +933,8 @@ function Checks({ projects, role, label, onPick }: { projects: string[]; role: F
   );
 }
 
-/** A Lead's proposal waiting for this project, above its marked graph: its reason, Approve or Reject (as in Needs you). */
+/** A Lead's proposal waiting for this project or group, above its marked graph: what approving reaches, its reason,
+ *  Approve or Reject (as in Needs you). */
 function ProposalBanner({ item, onDone }: { item: NeedsYouItem; onDone: () => void }) {
   const p = item.loftflow!;
   const act = useAction();
@@ -957,9 +957,12 @@ function ProposalBanner({ item, onDone }: { item: NeedsYouItem; onDone: () => vo
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
         {p.lead_avatar && <Sticker avatar={p.lead_avatar} lead size={24} />}
         <span className="text-[14px] text-fg">{item.agent?.name ?? "Lead"}</span>
-        <span className="chip border-warn/40 text-warn">LoftFlow change</span>
+        <span className="chip border-warn/40 text-warn">{proposalChip(p)}</span>
       </div>
-      <h3 className="text-[15px] font-medium [overflow-wrap:anywhere]">{item.title}</h3>
+      <div className="space-y-1">
+        <h3 className="text-[15px] font-medium [overflow-wrap:anywhere]">{item.title}</h3>
+        {proposalReach(p) && <p className="text-[13px] text-fg-3" data-loftflow-reach>{proposalReach(p)}</p>}
+      </div>
       {(item.text || item.reason) && <blockquote className="border-l-2 border-line-strong pl-3 text-[13.5px] text-fg-2 [overflow-wrap:anywhere]">{item.text || item.reason}</blockquote>}
       {p.stale && <p className="text-[13px] text-warn">You changed the LoftFlow after the Lead proposed this. Approving replaces your change with the Proposed flow.</p>}
       <div className="flex flex-wrap items-center gap-2">

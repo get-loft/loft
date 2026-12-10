@@ -397,7 +397,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             actions: vec![json!({ "kind": "open", "label": "Review in Loft", "target": { "url": review } })],
             // Fixed text: the reason is the agent's own words, and a push leaves the machine.
             push: (format!("{who} proposes a LoftFlow change"), "Review it in Needs you in Loft on the web".into()),
-            project: Some(p.project.clone()),
+            // A group's has no project: its card names the group and its reach.
+            project: crate::loftflow::proposal_group(&p).is_none().then(|| p.project.clone()),
             pr: None,
             loftflow: Some(crate::loftflow::proposal_view(state, &p)),
             command: None,

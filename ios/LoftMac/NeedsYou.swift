@@ -108,6 +108,10 @@ struct NeedsYouRow: View {
                 Spacer(minLength: 0)
                 if let age = item.createdAt { Text(age.shortAgo).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(WebTheme.fg3) }
             }
+            // A Lead's LoftFlow proposal: who and for what, a group with its reach, as on the iPhone.
+            if let by = item.proposedBy {
+                Text(by).font(.system(size: 12.5, weight: .medium)).foregroundStyle(WebTheme.fg2).accessibilityIdentifier("needsYouProposedBy")
+            }
             if let s = assist?.summary {
                 Label(s, systemImage: "sparkles").accessibilityLabel("Summary: \(s)")
             }
