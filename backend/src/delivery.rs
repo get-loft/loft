@@ -810,6 +810,16 @@ fn only_design<'a>(state: &AppState, d: &'a Delivery) -> Vec<&'a DeliveryTicket>
     d.tickets.iter().filter(|t| waits_for_design(state, d, t) && t.waiting_on.is_empty() && open_blockers(d, t).is_empty()).collect()
 }
 
+/// The tickets of `d` waiting for the design when that wait is all that holds it: it runs, its design can come, no
+/// ticket is in play (built, reviewed or waiting for CI) and none is ready to hand out. Its state line then says so.
+fn design_holds<'a>(state: &AppState, d: &'a Delivery) -> Vec<&'a DeliveryTicket> {
+    let in_play = d.tickets.iter().any(|t| matches!(t.state.as_str(), "started" | "review" | "changes" | "closing" | "needs_human"));
+    if d.state != "running" || in_play || !ready_tickets(state, d).is_empty() || !can_design(state, d) {
+        return vec![];
+    }
+    only_design(state, d)
+}
+
 /// Whether `d`'s design can come: its UI grill runs, or its project has a Designer to run one.
 fn can_design(state: &AppState, d: &Delivery) -> bool {
     ui_grill(state, d).is_some() || team_role(state, d, "designer").is_some()
@@ -6074,8 +6084,9 @@ pub(crate) fn closes_issue(body: &str, n: i64) -> bool {
 
 /// A Delivery card's state line, `{ tone, text }`, or null before it started: the web and iOS cards show it as
 /// is and only map its tone (running, ci, stalled, paused, needs_you, final or done) to a colour. Waiting for the
-/// user (a ticket after too many change rounds, or the final review) wins over running. A running Delivery with no
-/// agent at work and tickets waiting for CI says which, with the `ci` tone.
+/// user (a ticket after too many change rounds, or the final review) wins over running. So does the design, with the
+/// same tone, when tickets waiting for it are all that holds a running Delivery ([`design_holds`]). A running Delivery
+/// with no agent at work and tickets waiting for CI says which, with the `ci` tone.
 fn state_line(state: &AppState, d: &Delivery) -> Value {
     let stalled;
     let (tone, text) = match d.state.as_str() {
@@ -6106,6 +6117,12 @@ fn state_line(state: &AppState, d: &Delivery) -> Value {
         "ready" | "settled" if reopenable(d) => ("done", "Done, but tickets published since are open: Reopen delivery builds them."),
         "ready" | "settled" | "merged" => ("done", "Done: every review passed."),
         _ if d.tickets.iter().any(|t| t.state == "needs_human") => ("needs_you", "Needs you: a ticket had too many rounds of changes."),
+        // Only the design holds it: nothing runs until the user approves it in a UI grill or skips it.
+        _ if !design_holds(state, d).is_empty() => {
+            let design: Vec<String> = design_holds(state, d).into_iter().map(|t| tag(d, t)).collect();
+            stalled = format!("Needs you: {} {} for your design approval", list_of(&design), if design.len() == 1 { "waits" } else { "wait" });
+            ("needs_you", stalled.as_str())
+        }
         _ => {
             // Waiting tickets say what they wait on; the Delivery still runs.
             let waits: Vec<String> = d.tickets.iter().filter(|t| t.state == "started" && !t.wait_for.is_empty()).map(|t| format!("{} is {}", tag(d, t), waiting_text(state, d, t))).collect();
@@ -6170,11 +6187,12 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
     // starts, offer it on the project's Designer (`/grill-ui #N` in its chat: the cards offer it only on GitHub).
     // With no Designer to run the grill, nothing is said: Start delivery says why it can't start.
     // `numbers`: the same tickets by number, so a spec's ticket's own page knows it waits and skips only it.
+    // `holds`: the wait is all that holds the Delivery, so its state line says it: the cards show only its buttons.
     let design = only_design(state, d);
     if !design.is_empty() && can_design(state, d) {
         let designer = if ui_grill(state, d).is_some() { None } else { agents_in_role(state, d, "designer").into_iter().find(|a| a.project.trim() == d.project.trim()) };
         let (tags, numbers): (Vec<String>, Vec<i64>) = design.iter().map(|t| (tag(d, t), t.number)).unzip();
-        v["design_wait"] = json!({ "tickets": tags, "numbers": numbers, "designer": designer.map(|a| json!({ "agent_id": a.id, "agent_name": a.name })) });
+        v["design_wait"] = json!({ "tickets": tags, "numbers": numbers, "holds": !design_holds(state, d).is_empty(), "designer": designer.map(|a| json!({ "agent_id": a.id, "agent_name": a.name })) });
     }
     // The workflow check warns until the Delivery is done.
     if let Some(w) = d.workflows.as_ref().filter(|_| !matches!(d.state.as_str(), "ready" | "settled" | "merged")) {

@@ -190,7 +190,8 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
       )}
       {d?.design_wait && !other && (
         <div className="relative z-10 mt-2.5">
-          <DesignWait wait={d.design_wait} spec={t.github?.number} started={!!d.started} standalone={!spec} onSkip={alone || deliverable ? skipDesign : undefined} />
+          {/* Only the design holds it: the state line above says who waits, so only the buttons show. */}
+          <DesignWait wait={d.design_wait} spec={t.github?.number} started={!!d.started} standalone={!spec} onSkip={alone || deliverable ? skipDesign : undefined} text={!(d.design_wait.holds && deliverable && d.started)} />
         </div>
       )}
       {waiting && ask === "group" && groups && (

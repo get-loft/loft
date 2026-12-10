@@ -64,7 +64,7 @@ function SpecBlock({ agentId, messageId, entry, item, live, busy, on, run, start
   const unstarted = live && !live.started ? live : null;
   const waits = unstarted?.waits_on ?? [];
   const hold = uiGrillHold(unstarted);
-  const designWait = unstarted?.design_wait ?? null;
+  const designWait = live?.design_wait ?? null;
   const [warn, setWarn] = useState(false);
   const start = (initGit: boolean) =>
     run(starting, async () => {
@@ -102,7 +102,10 @@ function SpecBlock({ agentId, messageId, entry, item, live, busy, on, run, start
     busy,
   };
   // While tickets wait for the design, the card's UI grill sits on their line, beside Skip design; otherwise beside Start.
+  // Before Start the line goes above Start delivery; once started, under the state line, as only its buttons when the
+  // design is all that holds the Delivery (the state line says who waits).
   const waitRow = !!(delivery && action === "start" && designWait);
+  const startedWait = !!(delivery && action !== "start" && live?.started && designWait);
   const grillOffer = uiGrill && (
     <ActionButton
       variant="secondary"
@@ -224,7 +227,7 @@ function SpecBlock({ agentId, messageId, entry, item, live, busy, on, run, start
             Merge
           </ActionButton>
         )}
-        {uiGrill && grill === "offer" && !waitRow && grillOffer}
+        {uiGrill && grill === "offer" && !waitRow && !startedWait && grillOffer}
         {/* While it runs, the line beside Start delivery links to the Designer's chat already. */}
         {uiGrill && grill === "started" && !(hold && delivery && action === "start") && (
           <Link to={`/agents/${uiGrill.agent_id}`} className="font-mono text-[11.5px] text-accent hover:underline">
@@ -235,6 +238,19 @@ function SpecBlock({ agentId, messageId, entry, item, live, busy, on, run, start
         {delivery?.local && (merged || stage?.state === "merged") && <span className="font-mono text-[11.5px] text-good">{merged ?? `Merged ${stage?.branch} into ${stage?.base}`}</span>}
         {extra}
       </div>
+      {startedWait && designWait && delivery && (
+        <DesignWait
+          wait={designWait}
+          spec={item.repo ? delivery.spec : null}
+          started
+          standalone={!!delivery.standalone}
+          showButton={!uiGrill}
+          grill={grill === "offer" ? grillOffer : undefined}
+          onSkip={skipDesign}
+          text={!designWait.holds}
+          className="mt-2.5"
+        />
+      )}
     </div>
   );
 }

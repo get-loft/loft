@@ -120,3 +120,20 @@ test("a refused Skip design on a spec's page says why under the wait", async () 
     unmount();
   }
 });
+
+test("started and held only by the design, the page says so in warn with the wait's buttons under it, said once (#682)", async () => {
+  owner = { owner: "octo-me", owner_is_you: true };
+  const held = { ...summary, state: "running", started: true, can_pause: true, state_line: { tone: "needs_you", text: "Needs you: #61 waits for your design approval" }, design_wait: { ...designWait, tickets: ["#61"], numbers: [61], holds: true } };
+  const { div, unmount } = await render(held);
+  try {
+    assert.equal(div.querySelector("[data-delivery-badge]")!.textContent, "Needs you");
+    const reason = [...div.querySelectorAll(".text-warn")].find((e) => e.textContent === "#61 waits for your design approval");
+    assert.ok(reason, div.textContent!);
+    const wait = div.querySelector("[data-design-wait]")!;
+    assert.equal(wait.getAttribute("data-design-wait"), "buttons");
+    assert.deepEqual([...wait.querySelectorAll("button")].map((b) => b.textContent), ["UI grill", "Skip design"]);
+    assert.ok(reason!.compareDocumentPosition(wait) & Node.DOCUMENT_POSITION_FOLLOWING, "the buttons go under the reason");
+  } finally {
+    unmount();
+  }
+});

@@ -15064,7 +15064,7 @@ pub(crate) mod tests {
 
         // Before the press, the card says which tickets wait and offers the UI grill on the Designer.
         let wait = crate::delivery::delivery_json(&st, &d())["design_wait"].clone();
-        assert_eq!(wait, json!({ "tickets": ["#41", "#42"], "numbers": [41, 42], "designer": { "agent_id": iris.id, "agent_name": "Iris" } }));
+        assert_eq!(wait, json!({ "tickets": ["#41", "#42"], "numbers": [41, 42], "holds": false, "designer": { "agent_id": iris.id, "agent_name": "Iris" } }));
 
         // The spec's Loft issue, mirrored from GitHub: the Delivery's thread.
         let spec = crate::db::Task { id: "mirror-40".into(), created_at: crate::db::now(), labels: vec!["spec".into()], github: Some(crate::db::GithubLink { repo: slug.into(), number: 40, ..Default::default() }), ..Default::default() };
@@ -15081,7 +15081,7 @@ pub(crate) mod tests {
 
         // The UI grill starts: the button goes, the tickets still wait.
         grill_ui(&st, &iris, "#40", "c1").await.unwrap();
-        assert_eq!(crate::delivery::delivery_json(&st, &d())["design_wait"], json!({ "tickets": ["#41", "#42"], "numbers": [41, 42], "designer": null }));
+        assert_eq!(crate::delivery::delivery_json(&st, &d())["design_wait"], json!({ "tickets": ["#41", "#42"], "numbers": [41, 42], "holds": true, "designer": null }));
         attach(&st, &iris, json!({ "spec": "### Home", "tickets": [{ "ticket": 41, "section": "### Home" }, { "ticket": 42, "section": "### Home" }] })).await.unwrap();
         assert_eq!(states(), ["open", "open"], "not while the grill runs");
 
@@ -15424,6 +15424,71 @@ pub(crate) mod tests {
         assert!(d().ticket(42).unwrap().design_skipped.is_none(), "#42 didn't wait for the design");
         let again = crate::delivery::skip_design_from_issue(State(st.clone()), axum::extract::Path(spec.id.clone())).await.err().unwrap();
         assert_eq!(again.1, "No ticket of spec #40 waits for the design, so there's nothing to skip.");
+    }
+
+    /// #682: once started, a Delivery held only by tickets waiting for the design says so in its state line, with the
+    /// Needs you tone, in the summary the cards read and in Live work, and its wait says it `holds` it. While another
+    /// ticket is built, or once a skipped one is, the line is back to "Running." and the wait stays on the card.
+    #[tokio::test]
+    async fn a_delivery_held_only_by_the_design_says_so_in_its_state_line_and_live_work() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("design-line", "octo/design-line");
+        let screen = |title: &str| {
+            let mut t = ticket(title, &[]);
+            t["needs_design"] = json!(true);
+            t
+        };
+        let (planner, card, _) = planned_with(&st, &fake, name, vec![screen("Screen"), screen("Form"), ticket("Store", &[])], |_, _| {}).await;
+        team_designer(&st, name);
+        busy(&st, "Builder", name, "dev");
+        for n in [41, 42] {
+            fake.route("GET", &format!("/repos/{slug}/issues/{n}"), 200, gh_issue(slug, n, "Screen", &["ui", "needs-design"]));
+        }
+        for n in [40, 41, 42, 43] {
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "patched"));
+        }
+        design_step(&st, name, true).await;
+        let summary = || async {
+            let all = crate::delivery::summary_route(State(st.clone())).await.unwrap().0;
+            all.as_array().unwrap().iter().find(|d| d["repo"] == slug).cloned().unwrap()
+        };
+        let live = || async {
+            let all = crate::delivery::live_route(State(st.clone())).await.unwrap().0;
+            all["deliveries"].as_array().unwrap().iter().find(|d| d["repo"] == slug).cloned().unwrap()
+        };
+        let says = |text: &str| json!({ "tone": "needs_you", "text": text });
+
+        // Before Start: no line, and the wait holds nothing yet.
+        let v = summary().await;
+        assert_eq!((&v["state_line"], &v["design_wait"]["holds"]), (&Value::Null, &json!(false)));
+
+        // Started: #43 is built, so the Delivery runs and the wait stays on the card.
+        press(&st, &planner, &card).await.unwrap();
+        let v = summary().await;
+        assert_eq!(v["state_line"], json!({ "tone": "running", "text": "Running." }));
+        assert_eq!((&v["design_wait"]["tickets"], &v["design_wait"]["holds"]), (&json!(["#41", "#42"]), &json!(false)));
+
+        // #43 is done: only the design holds it now.
+        crate::delivery::update(&st, slug, 40, |d| d.ticket_mut(43).unwrap().state = "closed".into()).unwrap();
+        let v = summary().await;
+        assert_eq!(v["state_line"], says("Needs you: #41 and #42 wait for your design approval"));
+        assert_eq!(v["design_wait"]["holds"], json!(true));
+        let l = live().await;
+        assert_eq!((&l["state_line"], &l["design_wait"]["numbers"]), (&says("Needs you: #41 and #42 wait for your design approval"), &json!([41, 42])));
+
+        // #41's design skipped: it's built, so the line is back to running and #42 still waits on the card.
+        crate::delivery::skip_design_route(State(st.clone()), Json(serde_json::from_value(json!({ "repo": slug, "spec": 40, "ticket": 41 })).unwrap())).await.unwrap();
+        let v = summary().await;
+        assert_eq!(v["state_line"], json!({ "tone": "running", "text": "Running." }));
+        assert_eq!((&v["design_wait"]["tickets"], &v["design_wait"]["holds"]), (&json!(["#42"]), &json!(false)));
+
+        // #41 done too: one ticket left, waiting for the design.
+        crate::delivery::update(&st, slug, 40, |d| d.ticket_mut(41).unwrap().state = "closed".into()).unwrap();
+        assert_eq!(summary().await["state_line"], says("Needs you: #42 waits for your design approval"));
+        // Paused, it says so: the user's pause wins.
+        crate::delivery::update(&st, slug, 40, |d| d.state = "paused".into()).unwrap();
+        let v = summary().await;
+        assert_eq!((&v["state_line"]["tone"], &v["design_wait"]["holds"]), (&json!("paused"), &json!(false)));
     }
 
     /// #1124: with no Designer the design can't come, so Start delivery says so; and a running Delivery whose UI tickets

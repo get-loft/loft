@@ -1,6 +1,7 @@
 // The end-of-planning card's wait for the design (#680): a standalone ticket says "This ticket" and skips its own
 // design; a spec's card has its UI grill on the wait's line, beside one Skip design for all its tickets that wait (#681),
-// in jsdom against a fake API.
+// in jsdom against a fake API. Once started, the wait stays on the card: only its buttons under the state line when the
+// design is all that holds the Delivery, the whole line while another ticket is built (#682).
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
@@ -18,6 +19,13 @@ const spec = { repo: "octo/app", spec: 970, started: false, state: "planned" };
 let skipped = false;
 let specSkipped = false;
 let refuse: string | null = null;
+// A started spec whose #981 waits for the design: `holds` while nothing else is built.
+let held = true;
+const started = () => ({
+  repo: "octo/app", spec: 980, started: true, state: "running", issue_id: "spec-980", can_pause: true, can_resume: false, can_reopen: false,
+  state_line: held ? { tone: "needs_you", text: "Needs you: #981 waits for your design approval" } : { tone: "running", text: "Running." },
+  design_wait: { tickets: ["#981"], numbers: [981], holds: held, designer },
+});
 const posted: { url: string; body: any }[] = [];
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   if (init?.method === "POST") {
@@ -29,7 +37,7 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
     return new Response(JSON.stringify({ ok: true, message: "Skipped.", ...(body.spec === 970 ? spec : alone) }), { status: 200 });
   }
   const body = url.endsWith("/deliveries/summary")
-    ? [skipped ? alone : { ...alone, design_wait: { tickets: ["#971"], designer } }, specSkipped ? spec : { ...spec, design_wait: { tickets: ["#971", "#973"], designer: null } }]
+    ? [skipped ? alone : { ...alone, design_wait: { tickets: ["#971"], designer } }, specSkipped ? spec : { ...spec, design_wait: { tickets: ["#971", "#973"], designer: null } }, started()]
     : [];
   return new Response(JSON.stringify(body), { status: 200 });
 }) as typeof fetch;
@@ -126,4 +134,34 @@ test("a spec's Skip design breathes “Skipping…” until the server answers, 
     refuse = null;
     unmount();
   }
+});
+
+test("once started with only the design holding it, the state line says who waits and the wait's buttons go under it", async () => {
+  (held = true), (refuse = null), (posted.length = 0);
+  const { div, unmount } = await render(card({ spec: issue(980, "Date field on the order form"), tickets: [issue(981, "Due date")], delivery: { repo: "octo/app", spec: 980 } }));
+  const state = div.querySelector("[data-delivery-state]")!;
+  assert.equal(state.getAttribute("data-delivery-state"), "needs_you");
+  assert.equal(state.textContent, "Needs you: #981 waits for your design approval");
+  assert.ok(state.querySelector(".bg-warn"), "an amber dot");
+  const wait = div.querySelector("[data-design-wait]")!;
+  assert.equal(wait.getAttribute("data-design-wait"), "buttons");
+  assert.deepEqual(buttons(wait), ["UI grill", "Skip design"]);
+  assert.ok(!wait.textContent!.includes("waits for your design approval"), "no sentence said twice");
+  assert.ok(state.compareDocumentPosition(wait) & Node.DOCUMENT_POSITION_FOLLOWING, "the buttons go under the state line");
+  assert.ok(!buttons(div).includes("Start delivery"));
+  await act(async () => skipButton(div)!.click());
+  assert.deepEqual(posted, [{ url: "/api/deliveries/skip-design", body: { repo: "octo/app", spec: 980 } }]);
+  await settle();
+  unmount();
+});
+
+test("once started with another ticket being built, the state line runs and the whole wait line stays on the card", async () => {
+  (held = false), (refuse = null), (posted.length = 0);
+  const { div, unmount } = await render(card({ spec: issue(980, "Date field on the order form"), tickets: [issue(981, "Due date")], delivery: { repo: "octo/app", spec: 980 } }));
+  assert.equal(div.querySelector("[data-delivery-state]")!.textContent, "Running.");
+  const wait = div.querySelector("[data-design-wait]")!;
+  assert.equal(wait.querySelector("span")!.textContent, "#981 waits for your design approval.");
+  assert.deepEqual(buttons(wait), ["UI grill", "Skip design"]);
+  held = true;
+  unmount();
 });

@@ -165,3 +165,35 @@ test("a refused Skip design says why under the line", async () => {
   assert.equal(skipButton(div)!.textContent, "Skip design");
   unmount();
 });
+
+// #682: once started, with only the design holding it, the card's header says so (Needs you) and the wait's buttons
+// take the card's own.
+const holding = { state: "running", started: true, standalone: true, can_pause: true, agent_id: null, state_line: { tone: "needs_you", text: "Needs you: #41 waits for your design approval" }, design_wait: { ...wait, numbers: [41], holds: true } };
+
+test("held only by the design, the started card says Needs you with UI grill and Skip design in place of Pause", async () => {
+  delivery = holding;
+  const { div, unmount } = await render();
+  const card = div.querySelector("section[data-delivery-state]")!;
+  assert.equal(card.getAttribute("data-delivery-state"), "needs_you");
+  assert.equal(card.querySelector("h3")!.textContent, "Needs you");
+  const reason = card.querySelector("h3")!.nextElementSibling!;
+  assert.equal(reason.textContent, "#41 waits for your design approval");
+  assert.ok(reason.className.includes("text-warn"));
+  assert.ok(card.querySelector(".lucide-user-round"), "the UserRound tone icon");
+  const buttons = [...card.querySelectorAll("button")];
+  assert.deepEqual(buttons.map((b) => b.textContent), ["UI grill", "Skip design"], "no Pause");
+  assert.equal(buttons[0].className.split(" ")[0], "btn", "button-secondary");
+  assert.equal(buttons[1].className.split(" ")[0], "btn-ghost");
+  assert.equal(div.querySelector("[data-design-wait]"), null, "no wait line saying it again");
+  unmount();
+});
+
+test("held only by the design, a refused Skip design says why on the card", async () => {
+  delivery = holding;
+  skipped = { status: 400, body: { error: "#41 is already being built, so its design can't be skipped any more." } };
+  const { div, unmount } = await render();
+  await act(async () => skipButton(div)!.click());
+  await settle();
+  assert.match(div.querySelector("section")!.textContent ?? "", /#41 is already being built, so its design can't be skipped any more\./);
+  unmount();
+});

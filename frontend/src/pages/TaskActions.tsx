@@ -24,7 +24,7 @@ import { startDeliveryLabel, startGroups } from "../lib/startDelivery";
 import { GroupChoice } from "../components/GroupChoice";
 import { useAction } from "../lib/useAction";
 import { uiGrillHold } from "../lib/uiGrill";
-import { DesignWait } from "../components/DesignWait";
+import { DesignWait, DesignWaitButtons, useDesignWait } from "../components/DesignWait";
 
 const ACTIVE = ["in_progress", "blocked", "waiting_approval"];
 const FINISHED = ["done", "failed", "cancelled"];
@@ -231,8 +231,9 @@ function ToneIcon({ tone }: { tone: DeliveryTone }) {
 }
 
 /** A started Delivery card's frame: its title is the state (Waiting for CI adds how long, linked to the checks), the
- *  reason under it, the button the server allows on the right, then the last action's result and the rest. */
-function StartedCard({ d, a, children }: { d: IssueDelivery; a: ReturnType<typeof useDeliveryActions>; children?: ReactNode }) {
+ *  reason under it, the button the server allows on the right (or `buttons` in its place), then the last action's
+ *  result and the rest. */
+function StartedCard({ d, a, buttons, children }: { d: IssueDelivery; a: ReturnType<typeof useDeliveryActions>; buttons?: ReactNode; children?: ReactNode }) {
   const line = deliveryStateLine(d);
   const now = useNow(30_000, line?.tone === "ci");
   if (!line) return null;
@@ -262,7 +263,7 @@ function StartedCard({ d, a, children }: { d: IssueDelivery; a: ReturnType<typeo
         </div>
         {/* On a phone the buttons get their own row, so the reason isn't squeezed beside them. */}
         <div className="flex items-center gap-2.5 empty:hidden max-sm:basis-full">
-          <DeliveryButtons d={d} a={a} />
+          {buttons ?? <DeliveryButtons d={d} a={a} />}
         </div>
       </div>
       <SaidLine said={a.said} />
@@ -397,6 +398,7 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
   // Started before (here, on another device or from the end-of-planning card): say who has it.
   const [d, setD] = useIssueDelivery(t);
   const r = useDeliveryActions(t, setD);
+  const wait = useDesignWait();
   const n = t.github?.number;
   // Skip design: the Delivery as it stands after, so the wait goes.
   const skipDesign = async () => {
@@ -411,14 +413,17 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
       d.pr && <PrLink key="pr" repo={t.github?.repo} pr={d.pr}>PR #{d.pr}</PrLink>,
       minutes && <span key="min" title={minutes.title} data-delivery-minutes>{minutes.text}</span>,
     ].filter(Boolean);
+    // Only the design holds it: the header says who waits (Needs you), and its buttons take the card's.
+    const holds = d.design_wait?.holds ? d.design_wait : null;
     return (
-      <StartedCard d={d} a={r}>
+      <StartedCard d={d} a={r} buttons={holds ? <DesignWaitButtons acts={wait} wait={holds} spec={n} onSkip={skipDesign} /> : undefined}>
+        {holds && <ErrorLine error={wait.error} />}
         {parts.length > 0 && (
           <div className="flex flex-wrap items-center gap-x-1.5 text-[12.5px] text-fg-3">
             {parts.flatMap((x, i) => (i ? [<span key={`dot${i}`}>·</span>, x] : [x]))}
           </div>
         )}
-        {d.design_wait && <DesignWait wait={d.design_wait} spec={n} started onSkip={skipDesign} />}
+        {d.design_wait && !holds && <DesignWait wait={d.design_wait} spec={n} started onSkip={skipDesign} />}
         {!n && <div className="text-[12.5px] text-fg-3">Done when you merge it from Loft.</div>}
       </StartedCard>
     );
