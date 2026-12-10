@@ -228,9 +228,10 @@ export function QuestionCard({ n, q, agentId, sessionId, round }: { n: number; q
         <PreviewThumb file={own} previews={previews} label={`Open question ${n}'s preview full screen`} onOpen={() => previews.open(null)} className="rounded-lg border border-line hover:border-white/25 mt-2 inline-block" imgClassName="max-h-48 max-w-full object-contain" htmlClassName="rounded-lg border border-line hover:border-white/25 mt-2" cut={320} />
       )}
       <div className="mt-2 flex flex-wrap items-center gap-2">
-        <div className="flex min-w-[14rem] flex-1 items-start gap-1.5 text-[13px] text-fg-2">
+        {/* Up to 14rem wide before the buttons drop below it, never wider than the card. */}
+        <div data-recommended className="flex min-w-[min(14rem,100%)] flex-1 items-start gap-1.5 text-[13px] text-fg-2">
           <Sparkles className="mt-0.5 size-3.5 shrink-0 text-accent" />
-          <span>
+          <span className="min-w-0 break-words">
             <span className="text-fg-3">Recommended:</span> {q.recommendation}
           </span>
         </div>
