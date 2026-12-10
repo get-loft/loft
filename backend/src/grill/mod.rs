@@ -1246,9 +1246,11 @@ async fn ui_issue(state: &AppState, repo: &str, n: i64) -> Result<(GrillSpec, &'
         let tickets = if d.standalone {
             vec![GrillTicket { number: n, title: title.clone(), url: url.clone() }]
         } else {
-            // A ticket in another repo (a sub-issue there) lives in its own.
+            // A ticket in another repo (a sub-issue there) lives in its own. Once the Delivery started, a UI ticket that
+            // doesn't Need design may be built already: the grill is about the ones nobody has started.
             let url = |t: &crate::db::DeliveryTicket| format!("https://github.com/{}/issues/{}", if t.repo.is_empty() { repo } else { &t.repo }, t.number);
-            d.tickets.iter().filter(|t| crate::delivery::is_ui(state, &d, t)).map(|t| GrillTicket { number: t.number, title: t.title.clone(), url: url(t) }).collect()
+            let unstarted = |t: &crate::db::DeliveryTicket| d.state == "planned" || (t.state == "open" && t.agent.is_empty());
+            d.tickets.iter().filter(|t| crate::delivery::is_ui(state, &d, t) && unstarted(t)).map(|t| GrillTicket { number: t.number, title: t.title.clone(), url: url(t) }).collect()
         };
         let spec = GrillSpec { repo: repo.into(), number: n, title, id: String::new(), url, tickets, ticket: d.standalone.then_some(n) };
         return Ok((spec, lang(&i)));
@@ -2159,7 +2161,7 @@ When the user asks for an issue or a plan without a grill ("create an issue for 
 - Never start a grill unasked. Ask at most one short question in normal chat when something essential is missing; otherwise go ahead with sensible choices.
 - Before writing a spec or tickets, call `mcp__loft__planning_guide` for their templates and rules, and follow it.
 - One slice (a color, a copy change, one small behaviour): publish it as a single standalone ticket with `mcp__loft__publish_tickets` and no `spec`, then reply with its link.
-- Several slices: write a spec from the conversation and show the tickets in chat (titles, what each delivers, blockers), then ask "Publish these N tickets?" with `mcp__loft__ask_user`, offering Publish (recommended) and Change something. Only after the user's yes, publish the spec with `mcp__loft__publish_spec`, then the tickets.
+- Several slices: write a spec from the conversation and show the tickets in chat (titles, what each delivers, blockers, and for a UI ticket whether it Needs design), then ask "Publish these N tickets?" with `mcp__loft__ask_user`, offering Publish (recommended) and Change something. Only after the user's yes, publish the spec with `mcp__loft__publish_spec`, then the tickets.
 - When the request looks big (many decisions still open), suggest a grill in one line ("This has a lot of open decisions: type `/grill <topic>` and I'll grill you on it."). Only the user starts a grill: Loft then sends you its instructions.
 - Work the user sends you as a task stays a task: don't open issues for it."###
 }
@@ -2294,7 +2296,8 @@ Once the spec is published, split it into tickets the team can pick up.
 - New Project only (a folder with no git repo when its grill started: Loft says "it is a new project"): the first ticket is a walking skeleton. The project builds, runs one end-to-end test and has a CI workflow that passes, with only as much of the product as that takes. Every other ticket of the spec is blocked by it, so the Delivery builds the skeleton first and every later ticket lands on a working base. The breakdown round lists it first. Every other project keeps the rules above unchanged, with no skeleton ticket.
 - Other specs: when the grill makes several specs (one per repo, say), a ticket can need a ticket of another spec. Decide each such blocker from what that ticket needs, never from the repos' names or a fixed order, and name it in `blocked_by` as `owner/repo#n`. In the breakdown round list every blocker that crosses specs ("<ticket> waits on <repo>#<n>") so the user can confirm or drop it, and publish the specs in dependency order (the one that blocks first, its tickets included) so you have the real numbers. Blockers can't form a loop.
 - UI tickets: a ticket is a UI ticket when it changes what users see (screens, components, their states or copy). Mark each one with `ui: true` when you publish it, so Loft labels it `ui`: only UI tickets get the Designer's UI grill and review.
-- Approve first: put the breakdown to the user, listing every ticket's title, its repo, what it delivers, what blocks it and whether it's a UI ticket, and ask "Publish these N tickets?": in a grill as one round question (recommendation: yes), outside one with `mcp__loft__ask_user`, offering Publish (recommended) and Change something. Publish nothing before their yes; if they want changes, change the breakdown and ask again.
+- Needs design: when the project's LoftFlow has its Design step on, a UI ticket marked Needs design waits for the user's approval of its mockups in a UI grill before the Delivery builds it; one without the mark is built at once from DESIGN.md and the existing screens, and the Designer still reviews it. Propose the mark for a UI ticket that adds a screen or a flow, or changes a layout or an interaction enough that the user should see mockups first; leave it off for a small change that follows what's there (a field in a form, a copy or color tweak). Mark it with `needs_design: true` when you publish it, so Loft labels it `needs-design` too. The user decides: the breakdown round shows your proposal.
+- Approve first: put the breakdown to the user, listing every ticket's title, its repo, what it delivers, what blocks it, whether it's a UI ticket and, for a UI ticket, whether it Needs design, and ask "Publish these N tickets?": in a grill as one round question (recommendation: yes), outside one with `mcp__loft__ask_user`, offering Publish (recommended) and Change something. Publish nothing before their yes; if they want changes, change the breakdown and ask again.
 - Write each ticket in the glossary's terms, in the user's language, with this template (no Parent for a standalone ticket; don't list blockers, Loft links them):
 
   ```md

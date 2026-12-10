@@ -37,6 +37,9 @@ const LABELS: &[(&str, &str, &str)] = &[
 /// The label of a UI ticket, created on a repo the first time one goes there.
 const UI_LABEL: (&str, &str, &str) = ("ui", "c5def5", "A ticket that changes the UI");
 
+/// The label of a UI ticket that Needs design (besides `ui`), created on a repo the first time one goes there.
+pub(crate) const NEEDS_DESIGN_LABEL: (&str, &str, &str) = ("needs-design", "f9d0c4", "A UI ticket that waits for the design approved in a UI grill");
+
 /// The labels of a high and a low priority (`tasks::priority_label`), created on a repo the first time one goes there.
 const PRIORITY_LABELS: [(&str, &str, &str); 2] = [("priority:high", "d93f0b", "Built before the rest"), ("priority:low", "c2e0c6", "Built after the rest")];
 
@@ -73,7 +76,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["title", "body"] }
     }), json!({
         "name": "publish_tickets",
-        "description": "Publish tickets as GitHub issues, each on its project's repo (the spec's unless the ticket names another), only after the user approved the breakdown. Loft creates them blockers first as sub-issues of the spec, labelled `ready-for-agent` (plus `ui` for a ticket marked `ui`, and `priority:high` or `priority:low` for its priority) and assigned to the user, and links each blocker as a GitHub issue dependency. Under a spec with a spec PR, Loft adds a \"## Branch\" section to each ticket naming the spec branch and the spec PR. When the project has no GitHub repo they become Loft issues under the spec instead, with the blockers as dependencies, and nothing goes to GitHub. Without `spec` it publishes one standalone ticket. Calling it again with the same tickets skips what is already published, so a retry after a failure is safe.",
+        "description": "Publish tickets as GitHub issues, each on its project's repo (the spec's unless the ticket names another), only after the user approved the breakdown. Loft creates them blockers first as sub-issues of the spec, labelled `ready-for-agent` (plus `ui` for a ticket marked `ui`, `needs-design` for one marked `needs_design`, and `priority:high` or `priority:low` for its priority) and assigned to the user, and links each blocker as a GitHub issue dependency. Under a spec with a spec PR, Loft adds a \"## Branch\" section to each ticket naming the spec branch and the spec PR. When the project has no GitHub repo they become Loft issues under the spec instead, with the blockers as dependencies, and nothing goes to GitHub. Without `spec` it publishes one standalone ticket. Calling it again with the same tickets skips what is already published, so a retry after a failure is safe.",
         "inputSchema": { "type": "object", "properties": {
             "spec": { "type": ["integer", "string"], "description": "The spec from publish_spec: its GitHub issue number, or its Loft issue id when the plan is kept in Loft. Leave it out only for a single standalone ticket." },
             "project": { "type": "string", "description": "When you work in several projects: the spec's project. Defaults to your starred main project." },
@@ -83,6 +86,7 @@ pub fn mcp_tools() -> Vec<Value> {
                 "project": { "type": "string", "description": "The project whose repo gets this ticket, one of yours: its Repo line. Defaults to the spec's project. On GitHub it stays a sub-issue of the spec and keeps its blockers across repos." },
                 "priority": { "type": "string", "enum": ["high", "normal", "low"], "description": "How soon it should be built: of a spec's ready tickets, free Devs take a higher-priority one first. Labelled `priority:high` or `priority:low` on GitHub when Loft creates the ticket. Leave it out for normal." },
                 "ui": { "type": "boolean", "description": "True when the ticket changes the UI (screens, components, states or copy users see): Loft labels it `ui`, and only UI tickets get the Designer's UI grill and review. Leave it out otherwise." },
+                "needs_design": { "type": "boolean", "description": "True for a UI ticket whose screens the user should approve in a UI grill before it's built (Needs design), as the user confirmed in the breakdown round: Loft labels it `needs-design` besides `ui` (it makes the ticket a UI ticket), and when the project's Design step is on its Delivery holds it until the design is approved. Leave it out for a UI ticket built from DESIGN.md and the existing screens, which the Designer still reviews." },
                 "repo": { "type": "string", "description": "Only for a plan kept in Loft whose project folder holds several repos: the repo inside it this ticket changes, as its subfolder (`api`). Its Delivery branches and merges there. Leave it out otherwise." },
                 "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "What must land before this one: the title of a ticket in this list, or a blocker outside it written `owner/repo#n` (a ticket of another spec or repo, say one of the API that a UI ticket needs). Loft links it as a GitHub dependency and the Delivery waits until it closes. Publish the spec with the blockers first, so you have their numbers. Never guess a blocker: name only what the ticket needs, and the breakdown round lets the user confirm it." }
             }, "required": ["title", "body"] } }
@@ -439,10 +443,14 @@ mod in_loft {
             let t = &ts[i];
             let blockers: Vec<String> = t.blocked_by.iter().map(|&b| ids[b].clone().expect("blockers are saved first")).collect();
             let (made, new) = match siblings.iter().find(|s| key(&s.title) == key(&t.title)) {
-                // Saved before without `ui`, now marked a UI ticket: it gets the label, never loses it.
-                Some(s) if t.ui && !s.labels.iter().any(|l| l == UI_LABEL.0) => {
+                // Saved before without `ui` or `needs-design`, now marked so: it gets the label, never loses it.
+                Some(s) if t.marks().iter().any(|m| !s.labels.iter().any(|l| l == m)) => {
                     let mut s = s.clone();
-                    s.labels.push(UI_LABEL.0.into());
+                    for m in t.marks() {
+                        if !s.labels.iter().any(|l| l == m) {
+                            s.labels.push(m.into());
+                        }
+                    }
                     s.updated_at = crate::db::now();
                     state.db.save_task(&s).map_err(|e| e.to_string())?;
                     crate::tasks::emit(state, &s);
@@ -1020,6 +1028,8 @@ struct Ticket {
     repo: String,
     /// A UI ticket, labelled `ui` besides `ready-for-agent`.
     ui: bool,
+    /// A UI ticket that Needs design, labelled `needs-design` too: with the Design step on, it waits for the UI grill.
+    needs_design: bool,
     /// High, normal or low.
     priority: &'static str,
     /// The planner as if the ticket's project were its only one: the `project` the ticket names, one of
@@ -1071,12 +1081,15 @@ fn tickets_in(all: &Agent, me: &Agent, args: &Value) -> Result<Vec<Ticket>, Stri
             }
         }
         let repo = t["repo"].as_str().map(str::trim).unwrap_or("").trim_matches('/').to_string();
-        let ui = match &t["ui"] {
-            Value::Null => false,
-            v => v.as_bool().ok_or_else(|| format!("\"{title}\": `ui` is true or false, not {v}"))?,
+        let flag = |name: &str| match &t[name] {
+            Value::Null => Ok(false),
+            v => v.as_bool().ok_or_else(|| format!("\"{title}\": `{name}` is true or false, not {v}")),
         };
+        // Only a UI ticket Needs design: the mark makes it one.
+        let needs_design = flag("needs_design")?;
+        let ui = flag("ui")? || needs_design;
         let priority = priority_arg(&t["priority"], &format!("\"{title}\""))?;
-        out.push(Ticket { title, body, blocked_by, external, repo, ui, priority, home });
+        out.push(Ticket { title, body, blocked_by, external, repo, ui, needs_design, priority, home });
     }
     Ok(out)
 }
@@ -1084,12 +1097,21 @@ fn tickets_in(all: &Agent, me: &Agent, args: &Value) -> Result<Vec<Ticket>, Stri
 impl Ticket {
     /// The labels it's published with.
     fn labels(&self) -> Vec<&'static str> {
-        if self.ui { vec!["ready-for-agent", UI_LABEL.0] } else { vec!["ready-for-agent"] }
+        std::iter::once("ready-for-agent").chain(self.marks()).collect()
+    }
+
+    /// The labels that mark it a UI ticket and Needs design, which a ticket published before without them gets.
+    fn marks(&self) -> Vec<&'static str> {
+        [(self.ui, UI_LABEL.0), (self.needs_design, NEEDS_DESIGN_LABEL.0)].into_iter().filter(|(on, _)| *on).map(|(_, l)| l).collect()
     }
 
     /// How the result marks a UI ticket.
     fn marked(&self) -> &'static str {
-        if self.ui { ", labelled `ui`" } else { "" }
+        match (self.ui, self.needs_design) {
+            (_, true) => ", labelled `ui` and `needs-design`",
+            (true, _) => ", labelled `ui`",
+            _ => "",
+        }
     }
 }
 
@@ -1206,9 +1228,10 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
             labelled.push(s);
         }
     }
-    for (i, _) in ts.iter().enumerate().filter(|(_, t)| t.ui) {
-        let (name, color, description) = UI_LABEL;
-        ensure_label(state, &slugs[i], name, color, description).await.map_err(|e| format!("Nothing new was published: {e}."))?;
+    for (i, t) in ts.iter().enumerate() {
+        for (name, color, description) in [(t.ui, UI_LABEL), (t.needs_design, NEEDS_DESIGN_LABEL)].into_iter().filter(|(on, _)| *on).map(|(_, l)| l) {
+            ensure_label(state, &slugs[i], name, color, description).await.map_err(|e| format!("Nothing new was published: {e}."))?;
+        }
     }
     for (i, t) in ts.iter().enumerate() {
         ensure_priority_label(state, &slugs[i], t.priority).await.map_err(|e| format!("Nothing new was published: {e}."))?;
@@ -1278,11 +1301,11 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
             created.insert((repo.to_string(), n), v);
             (n, Some(id), true)
         };
-        // Published before, maybe without `ui`: adding a label GitHub has already changes nothing.
+        // Published before, maybe without `ui` or `needs-design`: adding a label GitHub has already changes nothing.
         if t.ui && !new {
-            crate::github::request(state, reqwest::Method::POST, &format!("/repos/{repo}/issues/{n}/labels"), Some(json!({ "labels": [UI_LABEL.0] })))
+            crate::github::request(state, reqwest::Method::POST, &format!("/repos/{repo}/issues/{n}/labels"), Some(json!({ "labels": t.marks() })))
                 .await
-                .map_err(|e| format!("Couldn't label {} `ui`: {e}. {retry}", shown(repo, n)))?;
+                .map_err(|e| format!("Couldn't label {} {}: {e}. {retry}", shown(repo, n), t.marks().iter().map(|m| format!("`{m}`")).collect::<Vec<_>>().join(" and ")))?;
         }
         let spec_link = spec.map(|number| IssueLink { number, title: String::new(), id: String::new(), repo: String::new(), ui: false });
         let other = if repo == slug { String::new() } else { repo.to_string() };
@@ -1322,12 +1345,18 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
                 if t.ui {
                     crate::delivery::mark_ui(state, &slug, s, n);
                 }
+                if t.needs_design {
+                    crate::delivery::mark_needs_design(state, &slug, s, n);
+                }
             }
             Some(_) => {}
             None => {
                 crate::delivery::record_standalone(state, &slug, n, &t.title, me.project.trim(), &me.id);
                 if t.ui {
                     crate::delivery::mark_ui(state, &slug, n, n);
+                }
+                if t.needs_design {
+                    crate::delivery::mark_needs_design(state, &slug, n, n);
                 }
             }
         }
@@ -1391,9 +1420,10 @@ async fn loft_issues_for(state: &AppState, me: &Agent, slug: &str, spec: Option<
         let Some((mut t, new)) = bring(ts[i].home.project.clone(), repo, n).await else { continue };
         ids.insert(i, t.id.clone());
         if !new {
-            // Labelled `ui` on GitHub just now: the Loft issue has it too, even before GitHub's answer shows it.
-            if ts[i].ui && !t.labels.iter().any(|l| l == UI_LABEL.0) {
-                t.labels.push(UI_LABEL.0.into());
+            // Labelled `ui` or `needs-design` on GitHub just now: the Loft issue has it too, even before GitHub's answer shows it.
+            let missing: Vec<&str> = ts[i].marks().into_iter().filter(|m| !t.labels.iter().any(|l| l == m)).collect();
+            if !missing.is_empty() {
+                t.labels.extend(missing.into_iter().map(String::from));
                 if state.db.save_task(&t).is_ok() {
                     crate::tasks::emit(state, &t);
                 }
@@ -2677,6 +2707,18 @@ pub(crate) mod tests {
         let tools = mcp_tools();
         let publish = tools.iter().find(|t| t["name"] == "publish_tickets").unwrap();
         assert_eq!(publish["inputSchema"]["properties"]["tickets"]["items"]["properties"]["ui"]["type"], "boolean");
+    }
+
+    #[test]
+    fn the_planning_instructions_explain_needs_design_and_the_breakdown_round_shows_it() {
+        for want in ["Needs design: when the project's LoftFlow has its Design step on", "waits for the user's approval of its mockups in a UI grill", "`needs_design: true`", "whether it's a UI ticket and, for a UI ticket, whether it Needs design"] {
+            assert!(crate::grill::TICKETS.contains(want), "{want}");
+        }
+        assert!(crate::grill::brief().contains("whether it Needs design"));
+        let tools = mcp_tools();
+        let publish = tools.iter().find(|t| t["name"] == "publish_tickets").unwrap();
+        assert_eq!(publish["inputSchema"]["properties"]["tickets"]["items"]["properties"]["needs_design"]["type"], "boolean");
+        assert!(publish["description"].as_str().unwrap().contains("`needs-design`"));
     }
 
     #[tokio::test]
@@ -7286,6 +7328,11 @@ pub(crate) mod tests {
     /// `main`), that saved the spec "Offline mode" with the tickets "Store" then "API" (blocked by Store)
     /// as Loft issues and ended with its card. The team's `roles` (a Dev first) are busy.
     async fn local_plan(st: &AppState, name: &str, roles: &[&str]) -> (Agent, crate::db::Message, Vec<Agent>, std::path::PathBuf) {
+        local_plan_with(st, name, roles, json!([ticket("API", &["Store"]), ticket("Store", &[])])).await
+    }
+
+    /// [`local_plan`] with these `tickets`.
+    async fn local_plan_with(st: &AppState, name: &str, roles: &[&str], tickets: Value) -> (Agent, crate::db::Message, Vec<Agent>, std::path::PathBuf) {
         let a = planner_on(st, name, None);
         let dir = st.settings.boot().projects_dir.join(name);
         git_in(&dir, &["checkout", "-q", "-b", "main"]);
@@ -7296,7 +7343,7 @@ pub(crate) mod tests {
         crate::grill::tests::send(st, &a).unwrap();
         publish(st, &a, "Offline mode").await.unwrap();
         let spec = st.db.list_tasks().unwrap().into_iter().find(|t| t.project == name && t.labels == ["spec"]).unwrap();
-        mcp_call(st, &a, "publish_tickets", &json!({ "spec": spec.id, "tickets": [ticket("API", &["Store"]), ticket("Store", &[])] })).await.unwrap().unwrap();
+        mcp_call(st, &a, "publish_tickets", &json!({ "spec": spec.id, "tickets": tickets })).await.unwrap().unwrap();
         crate::grill::mcp_call(st, &a, "grill_end", &json!({ "summary": "Offline it is." })).unwrap().unwrap();
         let team = roles.iter().map(|r| busy(st, &format!("{r} agent"), name, r)).collect();
         let m = summary(st, &a);
@@ -12454,10 +12501,13 @@ pub(crate) mod tests {
 
         assert_eq!(standing(&st, slug, 41).0, "started");
         assert_eq!(step_of(&st, slug, 41), json!("Build"));
-        // An open ticket: none, unless it's a UI ticket waiting for its mockup while the Design step is on.
+        // An open ticket: none, unless it Needs design and waits for its mockup while the Design step is on. Being a
+        // UI ticket isn't enough.
         assert_eq!(standing(&st, slug, 42).0, "open");
         assert_eq!(step_of(&st, slug, 42), Value::Null);
         crate::delivery::mark_ui(&st, slug, 40, 42);
+        assert_eq!(step_of(&st, slug, 42), Value::Null);
+        crate::delivery::mark_needs_design(&st, slug, 40, 42);
         assert_eq!(step_of(&st, slug, 42), json!("Design"));
 
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
@@ -14852,13 +14902,13 @@ pub(crate) mod tests {
         let (fake, st) = (fake_github(), state());
         let (name, slug) = ("design-step", "octo/design-step");
         let mut screen = ticket("Screen", &[]);
-        screen["ui"] = json!(true);
+        screen["needs_design"] = json!(true);
         let (lead, card, _) = planned_with(&st, &fake, name, vec![screen, ticket("Store", &[])], |_, _| {}).await;
         let iris = team_designer(&st, name);
         let dev = busy(&st, "Builder", name, "dev");
         st.rt.lock().unwrap().running.insert(lead.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
         fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_issue(slug, 40, "Rounds", &["spec"]));
-        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_issue(slug, 41, "Screen", &["ui"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_issue(slug, 41, "Screen", &["ui", "needs-design"]));
         for n in [40, 41] {
             fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "patched"));
         }
@@ -14902,6 +14952,89 @@ pub(crate) mod tests {
         assert_eq!(card_tickets()[0]["step"], "Build");
     }
 
+    /// #679: Needs design is a mark of its own. A ticket published with it is labelled `needs-design` besides `ui` and,
+    /// with the Design step on, waits for the design; a UI ticket published without it is built at once, stays a UI
+    /// ticket for the Designer's review, and doesn't keep the spec's UI grill off the waiting one.
+    #[tokio::test]
+    async fn a_ticket_published_needing_design_is_labelled_so_and_waits_while_a_plain_ui_ticket_is_built() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("needs-design", "octo/needs-design");
+        let mut screen = ticket("Screen", &[]);
+        (screen["ui"], screen["needs_design"]) = (json!(true), json!(true));
+        let mut field = ticket("Field", &[]);
+        field["ui"] = json!(true);
+        let (lead, card, _) = planned_with(&st, &fake, name, vec![screen, field], |_, _| {}).await;
+
+        // On GitHub: both labels on the ticket that Needs design, only `ui` on the other, and the new label made once.
+        let made: Vec<(String, Value)> = posts(&fake, slug, "issues").into_iter().skip(1).map(|b| (b["title"].as_str().unwrap().to_string(), b["labels"].clone())).collect();
+        assert_eq!(made, [("Screen".to_string(), json!(["ready-for-agent", "ui", "needs-design"])), ("Field".to_string(), json!(["ready-for-agent", "ui"]))]);
+        let labels: Vec<Value> = posts(&fake, slug, "labels").into_iter().filter(|l| l["name"] == "needs-design").collect();
+        assert_eq!(labels.len(), 1, "{labels:?}");
+        // The Delivery keeps the mark on the ticket.
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert_eq!(d.tickets.iter().map(|t| (t.number, t.ui, t.needs_design, t.ui_waits)).collect::<Vec<_>>(), [(41, true, true, false), (42, true, false, false)]);
+
+        let iris = team_designer(&st, name);
+        let dev = busy(&st, "Builder", name, "dev");
+        st.rt.lock().unwrap().running.insert(lead.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_issue(slug, 40, "Rounds", &["spec"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_issue(slug, 41, "Screen", &["ui", "needs-design"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/42"), 200, gh_issue(slug, 42, "Field", &["ui"]));
+        for n in [40, 41, 42] {
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "patched"));
+        }
+        let mut flow = serde_json::to_value(crate::loftflow::default_flow(&st, name)).unwrap();
+        flow["steps"][0]["on"] = json!(true);
+        crate::loftflow::put_route(State(st.clone()), Json(json!({ "project": name, "steps": flow["steps"] }))).await.ok().unwrap();
+
+        // Start delivery: #42, a UI ticket without the mark, is built straight away; #41 waits for the design.
+        press(&st, &lead, &card).await.unwrap();
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert_eq!(d.tickets.iter().map(|t| t.state.as_str()).collect::<Vec<_>>(), ["open", "started"]);
+        let w = woken(&st, &dev);
+        assert!(w.len() == 1 && w[0].contains("build ticket #42 \"Field\""), "{w:?}");
+        assert_eq!(crate::delivery::waiting_for_design(&st, &d), ["#41"]);
+        assert_eq!(crate::delivery::delivery_json(&st, &d)["design_wait"]["tickets"], json!(["#41"]));
+        assert!(crate::delivery::is_ui(&st, &d, d.ticket(42).unwrap()), "the Designer still reviews it");
+
+        // The spec's UI grill still runs, on the UI ticket nobody has started.
+        grill_ui(&st, &lead, "#40", "c1").await.unwrap();
+        let g = crate::grill::active(&st, &iris.id).unwrap();
+        assert_eq!(g.spec.unwrap().tickets.iter().map(|t| t.number).collect::<Vec<_>>(), [41]);
+    }
+
+    /// #679: in a plan kept in Loft, Needs design is a label on the ticket's Loft issue, and it holds the ticket the same way.
+    #[tokio::test]
+    async fn a_ticket_kept_in_loft_needing_design_is_labelled_so_and_waits_for_the_design() {
+        let st = state();
+        let _fake = own_fake(&st);
+        let name = "loft-needs-design";
+        let mut screen = ticket("Screen", &[]);
+        screen["needs_design"] = json!(true);
+        let mut field = ticket("Field", &[]);
+        field["ui"] = json!(true);
+        let (a, m, team, _) = local_plan_with(&st, name, &["dev"], json!([screen, field])).await;
+        let labels = |title: &str| loft_ticket(&st, name, title).labels;
+        assert_eq!((labels("Screen"), labels("Field")), (vec!["ready-for-agent".to_string(), "ui".into(), "needs-design".into()], vec!["ready-for-agent".to_string(), "ui".into()]), "Needs design makes it a UI ticket");
+        let d = crate::delivery::local_of(&st, name, &loft_ticket(&st, name, "Offline mode").id).unwrap();
+        assert_eq!(d.tickets.iter().map(|t| (t.title.as_str(), t.ui_waits)).collect::<Vec<_>>(), [("Screen", false), ("Field", false)]);
+        design_step(&st, name, true).await;
+
+        press(&st, &a, &m).await.unwrap();
+        let d = crate::delivery::local_of(&st, name, &loft_ticket(&st, name, "Offline mode").id).unwrap();
+        assert_eq!(d.tickets.iter().map(|t| (t.title.as_str(), t.state.as_str())).collect::<Vec<_>>(), [("Screen", "open"), ("Field", "started")]);
+        assert_eq!(crate::delivery::waiting_for_design(&st, &d), ["\"Screen\""]);
+        assert!(woken(&st, &team[0]).last().is_some_and(|w| w.contains("Field")));
+
+        // Published again with the mark on a ticket saved without it: the Loft issue gets the label, never a second issue.
+        let mut field = ticket("Field", &[]);
+        field["needs_design"] = json!(true);
+        let spec = loft_ticket(&st, name, "Offline mode");
+        let out = mcp_call(&st, &a, "publish_tickets", &json!({ "spec": spec.id, "tickets": [field] })).await.unwrap().unwrap();
+        assert!(out.contains(", labelled `ui` and `needs-design`, already saved"), "{out}");
+        assert_eq!(labels("Field"), ["ready-for-agent", "ui", "needs-design"]);
+    }
+
     /// #1124: with the Design step on and only UI tickets, Start delivery starts the Delivery instead of refusing; its
     /// cards and thread say the tickets wait for the design and offer the UI grill, and once it ends they start alone.
     #[tokio::test]
@@ -14910,7 +15043,7 @@ pub(crate) mod tests {
         let (name, slug) = ("design-only", "octo/design-only");
         let ui = |title: &str| {
             let mut t = ticket(title, &[]);
-            t["ui"] = json!(true);
+            t["needs_design"] = json!(true);
             t
         };
         let (lead, card, _) = planned_with(&st, &fake, name, vec![ui("Screen"), ui("Empty state")], |_, _| {}).await;
@@ -14918,8 +15051,8 @@ pub(crate) mod tests {
         let dev = busy(&st, "Builder", name, "dev");
         st.rt.lock().unwrap().running.insert(lead.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
         fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_issue(slug, 40, "Rounds", &["spec"]));
-        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_issue(slug, 41, "Screen", &["ui"]));
-        fake.route("GET", &format!("/repos/{slug}/issues/42"), 200, gh_issue(slug, 42, "Empty state", &["ui"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_issue(slug, 41, "Screen", &["ui", "needs-design"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/42"), 200, gh_issue(slug, 42, "Empty state", &["ui", "needs-design"]));
         for n in [40, 41, 42] {
             fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "patched"));
         }
@@ -14989,13 +15122,13 @@ pub(crate) mod tests {
         let (fake, st) = (fake_github(), state());
         let (name, slug) = ("design-lead", "octo/design-lead");
         let mut screen = ticket("Screen", &[]);
-        screen["ui"] = json!(true);
+        screen["needs_design"] = json!(true);
         let (planner, card, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
         let iris = team_designer(&st, name);
         let lead = busy(&st, "Lofty", name, "lead");
         let dev = busy(&st, "Builder", name, "dev");
         fake.route("GET", &format!("/repos/{slug}/issues/40"), 200, gh_issue(slug, 40, "Rounds", &["spec"]));
-        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_issue(slug, 41, "Screen", &["ui"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_issue(slug, 41, "Screen", &["ui", "needs-design"]));
         for n in [40, 41] {
             fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "patched"));
         }
@@ -15023,7 +15156,7 @@ pub(crate) mod tests {
         let (fake, st) = (fake_github(), state());
         let (name, slug) = ("design-off", "octo/design-off");
         let mut screen = ticket("Screen", &[]);
-        screen["ui"] = json!(true);
+        screen["needs_design"] = json!(true);
         let (planner, card, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
         let lead = busy(&st, "Lofty", name, "lead");
         busy(&st, "Builder", name, "dev");
@@ -15657,14 +15790,14 @@ pub(crate) mod tests {
         let st = state();
         let fake = own_fake(&st);
         let slug = "octo/dsg-claim";
-        // Two groups work in the project; nobody planned the spec; its one ticket is a UI ticket; the Design step is on.
+        // Two groups work in the project; nobody planned the spec; its one ticket Needs design; the Design step is on.
         planner_on(&st, "dsg-claim", Some(&format!("git@github.com:{slug}.git")));
         spec_pr_on(&fake, slug);
         let near = grouped(&st, "Near Dev", "dsg-claim", "dsg-claim", "dev");
         let far = grouped(&st, "Far Dev", "far", "dsg-claim", "dev");
         grouped(&st, "Far Iris", "far", "dsg-claim", "designer");
         let mut ui = gh_ticket(slug, 41, "open", "x");
-        ui["labels"] = json!([{ "name": "ready-for-agent" }, { "name": "ui" }]);
+        ui["labels"] = json!([{ "name": "ready-for-agent" }, { "name": "ui" }, { "name": "needs-design" }]);
         let spec = spec_40_on(&st, &fake, "dsg-claim", slug, json!([ui]));
         let mut flow = serde_json::to_value(crate::loftflow::default_flow(&st, "dsg-claim")).unwrap();
         assert_eq!(flow["steps"][0]["kind"], "design", "{flow}");

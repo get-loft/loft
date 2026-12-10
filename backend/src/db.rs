@@ -355,6 +355,14 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+fn yes() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeliveryTicket {
     pub number: i64,
@@ -431,6 +439,14 @@ pub struct DeliveryTicket {
     /// A UI ticket (labelled `ui`): the team's Designer reviews it too, when the project has it review tickets.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ui: bool,
+    /// Needs design (labelled `needs-design`, always with `ui`): with the LoftFlow's Design step on, it waits for the
+    /// user's design approval in a UI grill before the Delivery builds it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_design: bool,
+    /// Recorded before tickets carried Needs design: being a UI ticket makes it wait for the design, as it did then.
+    /// Read true from a record without it; false for every ticket recorded since.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub ui_waits: bool,
     /// What happened to it, oldest first: each submit, verdict and CI result, for the LoftFlow's Live thread.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log: Vec<TicketEvent>,
