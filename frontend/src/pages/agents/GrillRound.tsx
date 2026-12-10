@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Check, CornerDownLeft, Maximize2, MessageCircle, Send, Sparkles, Wand2 } from "lucide-react";
+import { AppWindow, Check, CornerDownLeft, Maximize2, MessageCircle, Send, Sparkles, Wand2 } from "lucide-react";
 import { api, grillError, type GrillQuestion, type GrillSession, type Message } from "../../lib/api";
 import { cx } from "../../lib/format";
 import { NOTE_DRAFT, clearAnswerDrafts } from "../../lib/draft";
@@ -84,7 +84,8 @@ function usePreviews(agentId: string, n: number, q: Previewed) {
   const images = items.map((it) => {
     const src = api.uploadUrl(agentId, it.file);
     const caption = it.option == null ? `Question ${n}` : `Question ${n} · ${it.option}`;
-    return { src, caption, page: isHtml(it.file) ? <HtmlFull src={src} width={width} title={`${caption}, HTML preview`} /> : undefined };
+    if (!isHtml(it.file)) return { src, caption };
+    return { src, caption, width, page: (scale: number) => <HtmlFull src={src} width={width} scale={scale} title={`${caption}, HTML preview`} /> };
   });
   return {
     /** Opens the question's own preview (null) or option `option`'s. */
@@ -96,10 +97,10 @@ function usePreviews(agentId: string, n: number, q: Previewed) {
 }
 
 /** A preview's thumbnail, an image or an HTML page by its file; the HTML one takes `htmlClassName` and is cut at
- * `maxHeight` when given. */
-function PreviewThumb({ file, previews, label, onOpen, className, imgClassName, htmlClassName, maxHeight }: { file: string; previews: ReturnType<typeof usePreviews>; label: string; onOpen: () => void; className?: string; imgClassName?: string; htmlClassName?: string; maxHeight?: number }) {
+ * `cut` when given. */
+function PreviewThumb({ file, previews, label, onOpen, className, imgClassName, htmlClassName, cut }: { file: string; previews: ReturnType<typeof usePreviews>; label: string; onOpen: () => void; className?: string; imgClassName?: string; htmlClassName?: string; cut?: number }) {
   return isHtml(file) ? (
-    <HtmlThumb src={previews.src(file)} width={previews.width} label={label} onOpen={onOpen} className={htmlClassName ?? className} maxHeight={maxHeight} />
+    <HtmlThumb src={previews.src(file)} width={previews.width} label={label} onOpen={onOpen} className={htmlClassName ?? className} cut={cut} />
   ) : (
     <Thumb src={previews.src(file)} label={label} onOpen={onOpen} className={className} imgClassName={imgClassName} />
   );
@@ -124,7 +125,18 @@ function Thumb({ src, label, onOpen, className, imgClassName }: { src: string; l
   );
 }
 
-/** A question of a round already sent or followed by another, read-only, with its previews. */
+/** An HTML preview in a past round: a link that opens it full, with no live frame. */
+function PreviewLink({ text, label, onOpen }: { text: string; label: string; onOpen: () => void }) {
+  return (
+    <button type="button" className="msg-act" onClick={onOpen} aria-label={label} title={label}>
+      <AppWindow className="size-3.5 shrink-0" aria-hidden />
+      {text}
+    </button>
+  );
+}
+
+/** A question of a round already sent or followed by another, read-only, with its previews: images as thumbnails,
+ * HTML ones as links. */
 function PostedQuestion({ n, q, agentId }: { n: number; q: Posted; agentId: string }) {
   const previews = usePreviews(agentId, n, q);
   const options = (q.options ?? []).map((o, i) => ({ o, file: optionPreview(q, i) })).filter((x) => x.file);
@@ -134,17 +146,26 @@ function PostedQuestion({ n, q, agentId }: { n: number; q: Posted; agentId: stri
       <div className="prose-chat text-fg-2">
         <Markdown remarkPlugins={[remarkGfm]}>{`${n}. ${q.text}`}</Markdown>
       </div>
-      {own && (
-        <PreviewThumb file={own} previews={previews} label={`Open question ${n}'s preview full screen`} onOpen={() => previews.open(null)} className="rounded-lg border border-line hover:border-white/25 ml-4 mt-1.5 inline-block" imgClassName="max-h-32 max-w-full object-contain" htmlClassName="rounded-lg border border-line hover:border-white/25 ml-4 mt-1.5" maxHeight={128} />
-      )}
+      {own &&
+        (isHtml(own) ? (
+          <div className="ml-4 mt-1">
+            <PreviewLink text="Preview" label={`Open question ${n}'s preview full screen`} onOpen={() => previews.open(null)} />
+          </div>
+        ) : (
+          <Thumb src={previews.src(own)} label={`Open question ${n}'s preview full screen`} onOpen={() => previews.open(null)} className="rounded-lg border border-line hover:border-white/25 ml-4 mt-1.5 inline-block" imgClassName="max-h-32 max-w-full object-contain" />
+        ))}
       {options.length > 0 && (
-        <div className="ml-4 mt-1.5 flex flex-wrap gap-2">
-          {options.map(({ o, file }) => (
+        <div className="ml-4 mt-1.5 flex flex-wrap items-start gap-2">
+          {options.map(({ o, file }) =>
+            isHtml(file!) ? (
+              <PreviewLink key={o} text={o} label={`Open option ${o}'s preview full screen`} onOpen={() => previews.open(o)} />
+            ) : (
             <div key={o} className="w-24">
-              <PreviewThumb file={file!} previews={previews} label={`Open option ${o}'s preview full screen`} onOpen={() => previews.open(o)} className="block h-16 w-24 rounded-lg border border-line hover:border-white/25" imgClassName="size-full object-cover object-top" />
+              <Thumb src={previews.src(file!)} label={`Open option ${o}'s preview full screen`} onOpen={() => previews.open(o)} className="block h-16 w-24 rounded-lg border border-line hover:border-white/25" imgClassName="size-full object-cover object-top" />
               <div className="mt-0.5 truncate text-[11.5px] text-fg-3" title={o}>{o}</div>
             </div>
-          ))}
+            ),
+          )}
         </div>
       )}
       <div className="mt-0.5 pl-4 text-[12.5px] text-fg-3">Recommended: {q.recommendation}</div>
@@ -168,6 +189,8 @@ export function QuestionCard({ n, q, agentId, sessionId, round }: { n: number; q
   const saving = useAction();
   const previews = usePreviews(agentId, n, q);
   const pictured = (q.options ?? []).some((_, i) => optionPreview(q, i));
+  // With an HTML option preview the cards go two across (one per row on a phone), the preview above the label.
+  const wide = (q.options ?? []).some((_, i) => isHtml(optionPreview(q, i) ?? ""));
   const own = questionPreview(q);
   // Which button the running save came from: it shows the spinner.
   const [doing, setDoing] = useState<Doing | null>(null);
@@ -202,7 +225,7 @@ export function QuestionCard({ n, q, agentId, sessionId, round }: { n: number; q
         <Markdown remarkPlugins={[remarkGfm]}>{`${n}. ${q.text}`}</Markdown>
       </div>
       {own && (
-        <PreviewThumb file={own} previews={previews} label={`Open question ${n}'s preview full screen`} onOpen={() => previews.open(null)} className="rounded-lg border border-line hover:border-white/25 mt-2 inline-block" imgClassName="max-h-48 max-w-full object-contain" htmlClassName="rounded-lg border border-line hover:border-white/25 mt-2" maxHeight={288} />
+        <PreviewThumb file={own} previews={previews} label={`Open question ${n}'s preview full screen`} onOpen={() => previews.open(null)} className="rounded-lg border border-line hover:border-white/25 mt-2 inline-block" imgClassName="max-h-48 max-w-full object-contain" htmlClassName="rounded-lg border border-line hover:border-white/25 mt-2" cut={320} />
       )}
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <div className="flex min-w-[14rem] flex-1 items-start gap-1.5 text-[13px] text-fg-2">
@@ -240,16 +263,17 @@ export function QuestionCard({ n, q, agentId, sessionId, round }: { n: number; q
         )}
       </div>
       {(q.options ?? []).length > 0 && (
-        <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label={`Options for question ${n}`}>
+        <div className={cx("mt-2", wide ? "grid grid-cols-2 gap-2 max-md:grid-cols-1" : "flex flex-wrap gap-1.5")} role="group" aria-label={`Options for question ${n}`}>
           {q.options.map((o, i) => {
             const on = chipChosen(draft, o, q.kind, q.options);
             const file = optionPreview(q, i);
             // With previews, every option is a card: its thumbnail opens the viewer and its label fills the answer.
             if (pictured) {
               return (
-                <div key={o} className={cx("flex w-36 flex-col overflow-hidden rounded-xl border transition-colors", on ? "border-accent/50 bg-accent/10" : "border-line-strong bg-ink-800 hover:border-white/20")}>
+                <div key={o} className={cx("flex flex-col overflow-hidden rounded-xl border transition-colors", !wide && "w-36", on ? "border-accent/50 bg-accent/10" : "border-line-strong bg-ink-800 hover:border-white/20")}>
+                  {/* Two across, the preview is cut at 60% of the card's width. */}
                   {file && (
-                    <PreviewThumb file={file} previews={previews} label={`Open option ${o}'s preview full screen`} onOpen={() => previews.open(o)} className="block h-24 w-full shrink-0 border-b border-line" imgClassName="size-full object-cover object-top" />
+                    <PreviewThumb file={file} previews={previews} label={`Open option ${o}'s preview full screen`} onOpen={() => previews.open(o)} className={cx("block w-full shrink-0 border-b border-line", wide ? "aspect-[5/3]" : "h-24")} imgClassName="size-full object-cover object-top" />
                   )}
                   {/* The label fills the rest of the card: one without a preview is all label, as tall as its neighbours. */}
                   <button
