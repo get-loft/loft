@@ -802,7 +802,12 @@ pub(crate) fn waits_for_design(state: &AppState, d: &Delivery, t: &DeliveryTicke
 
 /// The UI tickets of `d` that only wait for the design, named as the Lead reads them: blocked by nothing else.
 pub(crate) fn waiting_for_design(state: &AppState, d: &Delivery) -> Vec<String> {
-    d.tickets.iter().filter(|t| waits_for_design(state, d, t) && t.waiting_on.is_empty() && open_blockers(d, t).is_empty()).map(|t| tag(d, t)).collect()
+    only_design(state, d).into_iter().map(|t| tag(d, t)).collect()
+}
+
+/// The tickets of `d` that wait for the design and for nothing else.
+fn only_design<'a>(state: &AppState, d: &'a Delivery) -> Vec<&'a DeliveryTicket> {
+    d.tickets.iter().filter(|t| waits_for_design(state, d, t) && t.waiting_on.is_empty() && open_blockers(d, t).is_empty()).collect()
 }
 
 /// Whether `d`'s design can come: its UI grill runs, or its project has a Designer to run one.
@@ -6164,10 +6169,12 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
     // Tickets that only wait for the design (the LoftFlow's Design step): the cards say so and, until its UI grill
     // starts, offer it on the project's Designer (`/grill-ui #N` in its chat: the cards offer it only on GitHub).
     // With no Designer to run the grill, nothing is said: Start delivery says why it can't start.
-    let design = waiting_for_design(state, d);
+    // `numbers`: the same tickets by number, so a spec's ticket's own page knows it waits and skips only it.
+    let design = only_design(state, d);
     if !design.is_empty() && can_design(state, d) {
         let designer = if ui_grill(state, d).is_some() { None } else { agents_in_role(state, d, "designer").into_iter().find(|a| a.project.trim() == d.project.trim()) };
-        v["design_wait"] = json!({ "tickets": design, "designer": designer.map(|a| json!({ "agent_id": a.id, "agent_name": a.name })) });
+        let (tags, numbers): (Vec<String>, Vec<i64>) = design.iter().map(|t| (tag(d, t), t.number)).unzip();
+        v["design_wait"] = json!({ "tickets": tags, "numbers": numbers, "designer": designer.map(|a| json!({ "agent_id": a.id, "agent_name": a.name })) });
     }
     // The workflow check warns until the Delivery is done.
     if let Some(w) = d.workflows.as_ref().filter(|_| !matches!(d.state.as_str(), "ready" | "settled" | "merged")) {

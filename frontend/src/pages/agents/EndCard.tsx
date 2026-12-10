@@ -11,6 +11,7 @@ import { cardAction } from "../../lib/deliveryState";
 import type { DeliverySummary } from "../../lib/specViews";
 import { reloadDeliverySummaries, useDeliverySummaries } from "../../hooks/useDeliverySummaries";
 import { DeliveryButtons } from "../TaskActions";
+import { announce } from "../../lib/events";
 import { errorText, useAction } from "../../lib/useAction";
 import { StartWarning } from "../../components/StartWarning";
 import { DesignWait, designWaiting } from "../../components/DesignWait";
@@ -126,7 +127,11 @@ function SpecBlock({ agentId, messageId, entry, item, live, busy, on, run, start
   // card reads again.
   const skipDesign = delivery
     ? async () => {
-        await api.skipDesign(delivery.repo, delivery.spec).finally(reloadDeliverySummaries);
+        await api.skipDesign(delivery.repo, delivery.spec).finally(() => {
+          // The spec's issue card beside it reads it again too.
+          announce({ type: "delivery", repo: delivery.repo, spec: delivery.spec });
+          return reloadDeliverySummaries();
+        });
       }
     : undefined;
   // A plan kept in Loft ends with Merge, once its reviews passed.

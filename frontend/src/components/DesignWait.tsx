@@ -67,7 +67,7 @@ export function DesignWait({ wait, spec, started, standalone = false, className,
           pending={skip.busy}
           pendingLabel="Skipping…"
           disabled={grill.busy}
-          title="Builds it now, without mockups. The Designer still reviews it."
+          title={wait.tickets.length > 1 ? "Builds them now, without mockups. The Designer still reviews them." : "Builds it now, without mockups. The Designer still reviews it."}
           onClick={() => {
             grill.setError(null);
             skip.run(onSkip);

@@ -15,7 +15,7 @@ import { Sticker } from "../components/Sticker";
 import { GithubUser } from "../components/GithubUser";
 import { createdByMe, filterIssues, SOURCES } from "../lib/issueFilter";
 import { isStandaloneTicket } from "../lib/standaloneTicket";
-import { ClosedOnGithubCard, CommentBox, DeliveryCard, HandOffCard, NewTaskDialog, PublishCard, StuckCard, TaskActions } from "./TaskActions";
+import { ClosedOnGithubCard, CommentBox, DeliveryCard, HandOffCard, NewTaskDialog, PublishCard, SpecTicketWait, StuckCard, TaskActions } from "./TaskActions";
 import { isSpec } from "../lib/issueOrder";
 import { SpecPanel } from "./SpecViews";
 import { BoardPage, boardSpecs } from "./SpecBoard";
@@ -364,6 +364,7 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
       {(t.status === "blocked" || t.status === "failed") && <StuckCard task={t} agents={agents} />}
       {isSpec(t) && <SpecPanel key={t.id} spec={t} tasks={tasks} deliveries={deliveries} agentById={agentById} openTicket={openTicket} reload={reloadDeliveries} />}
       {isStandaloneTicket(t) && <DeliveryCard key={t.id} task={t} agentById={agentById} />}
+      {t.state === "open" && !isSpec(t) && !isStandaloneTicket(t) && <SpecTicketWait key={`wait-${t.id}`} task={t} deliveries={deliveries} reload={reloadDeliveries} />}
       {t.state === "open" && !t.agent_id && !isSpec(t) && !isStandaloneTicket(t) && agents.length > 0 && <HandOffCard key={t.id} task={t} agents={agents} />}
       {t.state === "open" && !t.github && <PublishCard task={t} repo={repos[t.project]} onEdit={() => setEditAsked((n) => n + 1)} />}
       {t.github && <OwnedBy task={t} agent={agent} deps={deps} prioritised={prioritised} />}

@@ -17,7 +17,8 @@ import { Callout, ErrorLine, ResultLine } from "../components/Callout";
 import { actionsMinutes, ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, type DeliveryTone } from "../lib/deliveryState";
 import { Sticker } from "../components/Sticker";
 import { useNow } from "../lib/useNow";
-import { useServerEvents, type ServerEvent } from "../lib/events";
+import { announce, useServerEvents, type ServerEvent } from "../lib/events";
+import { ticketDesignWait, type DeliverySummary } from "../lib/specViews";
 import { latestOnly } from "../lib/latest";
 import { startDeliveryLabel, startGroups } from "../lib/startDelivery";
 import { GroupChoice } from "../components/GroupChoice";
@@ -172,6 +173,35 @@ export function useIssueDeliveryEvents(t: Task, reload: () => void, on = true) {
       },
       [on, repo, number, local, reload],
     ),
+  );
+}
+
+/** Tells the page's other cards that issue `t`'s Delivery changed (as `useIssueDeliveryEvents` hears it), so they read it
+ *  again at once, the event stream open or not. */
+export function announceIssueDelivery(t: Task) {
+  announce({ type: "delivery", repo: t.github ? t.github.repo : `loft:${t.project.trim()}`, spec: t.github?.number ?? 0 });
+}
+
+/** On a spec's ticket's own page, while it waits for the design (and for nothing else): the wait line, with the spec's UI
+ *  grill and a Skip design that frees only this ticket (the spec's page frees them all). */
+export function SpecTicketWait({ task: t, deliveries, reload }: { task: Task; deliveries: DeliverySummary[]; reload: () => unknown }) {
+  const found = ticketDesignWait(t, deliveries);
+  if (!found?.d.design_wait) return null;
+  const { d, number } = found;
+  const wait = d.design_wait!;
+  const tag = wait.tickets[wait.numbers?.indexOf(number) ?? -1] ?? `#${number}`;
+  // It breathes until the page has read the new state; a refusal (a state that moved on) says why under the line.
+  const skip = async () => {
+    await api.skipDesign(d.repo, d.spec, number).finally(async () => {
+      announce({ type: "delivery", repo: d.repo, spec: d.spec });
+      await reload();
+    });
+  };
+  return (
+    <section className="panel p-4" aria-label="Delivery" data-ticket-design-wait>
+      <div className="eyebrow">Delivery</div>
+      <DesignWait wait={{ ...wait, tickets: [tag] }} spec={d.local ? null : d.spec} started={false} standalone onSkip={skip} className="mt-2" />
+    </section>
   );
 }
 
@@ -369,7 +399,10 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
   const r = useDeliveryActions(t, setD);
   const n = t.github?.number;
   // Skip design: the Delivery as it stands after, so the wait goes.
-  const skipDesign = async () => setD(await api.skipIssueDesign(t.id));
+  const skipDesign = async () => {
+    setD(await api.skipIssueDesign(t.id));
+    announceIssueDelivery(t);
+  };
   if (d?.started) {
     const minutes = actionsMinutes(d);
     const parts = [

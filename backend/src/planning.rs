@@ -15064,7 +15064,7 @@ pub(crate) mod tests {
 
         // Before the press, the card says which tickets wait and offers the UI grill on the Designer.
         let wait = crate::delivery::delivery_json(&st, &d())["design_wait"].clone();
-        assert_eq!(wait, json!({ "tickets": ["#41", "#42"], "designer": { "agent_id": iris.id, "agent_name": "Iris" } }));
+        assert_eq!(wait, json!({ "tickets": ["#41", "#42"], "numbers": [41, 42], "designer": { "agent_id": iris.id, "agent_name": "Iris" } }));
 
         // The spec's Loft issue, mirrored from GitHub: the Delivery's thread.
         let spec = crate::db::Task { id: "mirror-40".into(), created_at: crate::db::now(), labels: vec!["spec".into()], github: Some(crate::db::GithubLink { repo: slug.into(), number: 40, ..Default::default() }), ..Default::default() };
@@ -15081,7 +15081,7 @@ pub(crate) mod tests {
 
         // The UI grill starts: the button goes, the tickets still wait.
         grill_ui(&st, &iris, "#40", "c1").await.unwrap();
-        assert_eq!(crate::delivery::delivery_json(&st, &d())["design_wait"], json!({ "tickets": ["#41", "#42"], "designer": null }));
+        assert_eq!(crate::delivery::delivery_json(&st, &d())["design_wait"], json!({ "tickets": ["#41", "#42"], "numbers": [41, 42], "designer": null }));
         attach(&st, &iris, json!({ "spec": "### Home", "tickets": [{ "ticket": 41, "section": "### Home" }, { "ticket": 42, "section": "### Home" }] })).await.unwrap();
         assert_eq!(states(), ["open", "open"], "not while the grill runs");
 
@@ -15373,6 +15373,7 @@ pub(crate) mod tests {
         // The Lead hands #42 out: it's being built, #41 and #43 wait for the design.
         crate::delivery::update(&st, slug, 40, |d| d.ticket_mut(42).unwrap().state = "started".into()).unwrap();
         assert_eq!(crate::delivery::delivery_json(&st, &d())["design_wait"]["tickets"], json!(["#41", "#43"]));
+        assert_eq!(crate::delivery::delivery_json(&st, &d())["design_wait"]["numbers"], json!([41, 43]), "a ticket's own page knows it waits");
 
         let body = serde_json::from_value(json!({ "repo": slug, "spec": 40 })).unwrap();
         let v = crate::delivery::skip_design_route(State(st.clone()), Json(body)).await.unwrap().0;

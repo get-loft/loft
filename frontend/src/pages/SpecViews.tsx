@@ -19,7 +19,7 @@ import { DesignWait } from "../components/DesignWait";
 import { StartWarning } from "../components/StartWarning";
 import { GroupChoice } from "../components/GroupChoice";
 import { WorkflowLine } from "../components/WorkflowWarnings";
-import { AgentLink, DeliveryButtons, SaidLine, useDeliveryActions } from "./TaskActions";
+import { AgentLink, announceIssueDelivery, DeliveryButtons, SaidLine, useDeliveryActions } from "./TaskActions";
 
 /* Pieces shared by the Issues page's Specs board (./SpecBoard) and a spec's own page, which opens with its Delivery timeline (`SpecPanel`). */
 
@@ -152,7 +152,10 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
   // Skip design frees every ticket that waits at once: it breathes until the page has read the new state, and a refusal
   // (a state that moved on) is said under the wait line, beside what the page reads again.
   const skipDesign = async () => {
-    await api.skipIssueDesign(spec.id).finally(() => reload());
+    await api.skipIssueDesign(spec.id).finally(() => {
+      announceIssueDelivery(spec);
+      return reload();
+    });
   };
   const starting = useAction();
   // What Start asks before it starts: which group delivers it, then whether to start with tickets that wait.

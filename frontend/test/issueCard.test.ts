@@ -35,6 +35,7 @@ const designWait = { tickets: ["octo/loft#61"], designer: { agent_id: "des", age
 // A standalone ticket that waits for the design (#680).
 const ALONE = task("tick-9", { title: "Date field", labels: ["ready-for-agent", "ui", "needs-design"], github: { repo: "octo/loft", number: 971, url: "", state: "open", updated_at: "" } });
 let aloneSkipped = false;
+let mineSkipped = false;
 const waitsOnPick = [{ blocker: "octo/demo#21", delivery: { repo: "octo/demo", spec: 20, project: "demo", started: false, issue_id: "spec-4", groups: GROUPS } }];
 
 let calls: { method: string; url: string }[] = [];
@@ -44,7 +45,8 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
   calls.push({ method, url });
   const body = url.endsWith("/api/issues") ? [SPEC, TICKET, FRESH, LOCAL, ...KIDS, PICK, AFTER, PEDRO, MINE, ALONE]
     : url.endsWith("/spec-6/delivery") ? { state: "planned", started: false, owner: "pedro", owner_is_you: false, design_wait: designWait }
-    : url.endsWith("/spec-7/delivery") ? { state: "planned", started: false, owner: "octo-me", owner_is_you: true, design_wait: designWait }
+    : url.endsWith("/spec-7/skip-design") ? ((mineSkipped = true), { ok: true, message: "Skipped.", state: "planned", started: false })
+    : url.endsWith("/spec-7/delivery") ? { state: "planned", started: false, owner: "octo-me", owner_is_you: true, ...(mineSkipped ? {} : { design_wait: designWait }) }
     : url.endsWith("/tick-9/skip-design") ? ((aloneSkipped = true), { ok: true, message: "Skipped.", state: "planned", started: false })
     : url.endsWith("/tick-9/delivery") ? (aloneSkipped ? { state: "planned", started: false } : { state: "planned", started: false, design_wait: { tickets: ["#971"], designer: { agent_id: "des", agent_name: "Designer" } } })
     : url.endsWith("/spec-4/delivery") ? { state: "planned", started: false, groups: GROUPS }
@@ -321,12 +323,43 @@ test("a standalone ticket waiting for the design says “This ticket” on its c
     assert.equal(line.querySelector("span")!.textContent, "This ticket waits for your design approval.");
     assert.deepEqual([...line.querySelectorAll("button")].map((b) => b.textContent), ["UI grill", "Skip design"]);
     assert.ok(!button(card, "Start delivery"), "the card adds no Start of its own");
-    // A spec's card skips no ticket of its own: its tickets are skipped one by one.
-    assert.ok(!button(div.querySelector('[data-issue-card="spec-7"]')!, "Skip design"));
     await act(async () => button(card, "Skip design")!.click());
     await settle();
     assert.deepEqual(calls.filter((c) => c.method === "POST").map((c) => c.url), ["/api/issues/tick-9/skip-design"]);
     assert.equal(card.querySelector("[data-design-wait]"), null);
+  } finally {
+    unmount();
+  }
+});
+
+test("a spec's card has one Skip design beside UI grill, which skips every ticket of the spec that waits (#681)", async () => {
+  mineSkipped = false;
+  const { div, unmount } = await message("See [mine](/issues/spec-7).");
+  try {
+    const card = div.querySelector('[data-issue-card="spec-7"]')!;
+    const line = card.querySelector("[data-design-wait]")!;
+    assert.deepEqual([...line.querySelectorAll("button")].map((b) => b.textContent), ["UI grill", "Skip design"]);
+    await act(async () => button(card, "Skip design")!.click());
+    await settle();
+    assert.deepEqual(calls.filter((c) => c.method === "POST").map((c) => c.url), ["/api/issues/spec-7/skip-design"]);
+    assert.equal(card.querySelector("[data-design-wait]"), null);
+  } finally {
+    unmount();
+  }
+});
+
+test("a spec's card reads its Delivery again when another card on the page skipped its design, the stream closed or not", async () => {
+  mineSkipped = false;
+  const { announce } = await vite.ssrLoadModule("/src/lib/events.ts");
+  const { div, unmount } = await message("See [mine](/issues/spec-7).");
+  try {
+    const card = div.querySelector('[data-issue-card="spec-7"]')!;
+    assert.ok(card.querySelector("[data-design-wait]"));
+    // The end card above it skipped the spec's design.
+    mineSkipped = true;
+    act(() => announce({ type: "delivery", repo: "octo/loft", spec: 70 }));
+    await act(() => new Promise((r) => setTimeout(r, 400)));
+    assert.equal(card.querySelector("[data-design-wait]"), null, card.textContent!);
   } finally {
     unmount();
   }

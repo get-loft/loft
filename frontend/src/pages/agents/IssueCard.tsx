@@ -21,7 +21,7 @@ import { StartWarning } from "../../components/StartWarning";
 import { GroupChoice } from "../../components/GroupChoice";
 import { TaskStatus } from "../../components/TaskStatus";
 import { DeliveryStateLine } from "../../components/DeliveryStateLine";
-import { DeliveryButtons, useIssueDeliveryEvents } from "../TaskActions";
+import { announceIssueDelivery, DeliveryButtons, useIssueDeliveryEvents } from "../TaskActions";
 import { ComponentFrame } from "./ComponentFrame";
 
 /** The cards for the Loft issues `text` links to (`/issues/<id>`); a link to an issue Loft doesn't list gets none.
@@ -139,13 +139,14 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
     pending: { pause: false, resume: resume.busy, reopen: reopen.busy },
     busy: actions.some((x) => x.busy),
   };
-  // Skip design on a standalone ticket: it answers with the Delivery, so the wait goes and the state line shows it.
-  // Refused, the card read a state that moved on: it reads it again.
+  // Skip design on a standalone ticket (or on a spec, every ticket that waits): it answers with the Delivery, so the wait
+  // goes and the state line shows it. Refused, the card read a state that moved on: it reads it again.
   const skipDesign = async () => {
     latest.set(await api.skipIssueDesign(t.id).catch((e) => {
       reload();
       throw e;
     }));
+    announceIssueDelivery(t);
   };
   const next = (g: string | null) => {
     setGroup(g);
@@ -189,7 +190,7 @@ export function IssueCard({ task: t, all }: { task: Task; all: Task[] }) {
       )}
       {d?.design_wait && !other && (
         <div className="relative z-10 mt-2.5">
-          <DesignWait wait={d.design_wait} spec={t.github?.number} started={!!d.started} standalone={!spec} onSkip={alone ? skipDesign : undefined} />
+          <DesignWait wait={d.design_wait} spec={t.github?.number} started={!!d.started} standalone={!spec} onSkip={alone || deliverable ? skipDesign : undefined} />
         </div>
       )}
       {waiting && ask === "group" && groups && (

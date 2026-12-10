@@ -384,7 +384,8 @@ export type EndCard = CardSpec & {
 };
 
 /** UI tickets waiting for the design (`#41`, or a plan kept in Loft's titles in quotes), and the project's Designer, null once its UI grill started or with no Designer. */
-export type DesignWait = { tickets: string[]; designer: { agent_id: string; agent_name: string } | null };
+/** `numbers`: the same tickets by number, so a spec's ticket's own page knows it waits (an older server doesn't send it). */
+export type DesignWait = { tickets: string[]; numbers?: number[]; designer: { agent_id: string; agent_name: string } | null };
 
 /** `design`: started with only UI tickets waiting for the design (`ticket` is then 0). */
 export type DeliveryStarted = { ticket: number; title?: string; agent_id: string; agent_name: string; at: string; design?: string[] };

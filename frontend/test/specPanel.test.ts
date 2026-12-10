@@ -94,6 +94,7 @@ test("a spec's page has one Skip design beside UI grill, which skips every ticke
     const line = div.querySelector("[data-design-wait]")!;
     assert.deepEqual([...line.querySelectorAll("button")].map((b) => b.textContent), ["UI grill", "Skip design"]);
     assert.equal(div.querySelectorAll("[data-skip-design]").length, 1, "no Skip design per ticket row");
+    assert.equal(div.querySelector<HTMLButtonElement>("[data-skip-design]")!.title, "Builds them now, without mockups. The Designer still reviews them.");
     set({ ...waiting, design_wait: null });
     await act(async () => div.querySelector<HTMLButtonElement>("[data-skip-design]")!.click());
     await settle();
