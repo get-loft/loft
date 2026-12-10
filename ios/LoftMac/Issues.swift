@@ -532,7 +532,8 @@ private struct DesignNeedsYou<Buttons: View>: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Needs you").font(.headline)
-                Text(wait.reason(started: true)).foregroundStyle(Theme.attentionInk).accessibilityIdentifier("deliveryState")
+                Text(wait.reason(started: true)).foregroundStyle(Theme.attentionInk).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("deliveryState")
                 buttons.padding(.top, 6)
             }
         }

@@ -38,8 +38,9 @@ public struct DesignWaitRow: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let text {
-                // In the card's own font (the iPhone's cards set theirs).
-                Text(text).foregroundStyle(.secondary).accessibilityIdentifier("deliveryDesignWait")
+                // In the card's own font (the iPhone's cards set theirs), on all its lines beside the buttons' one-line labels.
+                Text(text).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("deliveryDesignWait")
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) { buttons }
@@ -63,7 +64,7 @@ public struct DesignWaitRow: View {
                 }
             } label: {
                 Label {
-                    Text(skipping ? "Skipping…" : "Skip design")
+                    Text(skipping ? "Skipping…" : "Skip design").oneLine()
                 } icon: {
                     if skipping { ProgressView().controlSize(.mini) } else { Image(systemName: "forward.end") }
                 }
@@ -82,7 +83,7 @@ public struct DesignWaitRow: View {
         case .grill(let designer):
             Button { startGrill(designer) } label: {
                 Label {
-                    Text(grilling ? "Starting…" : "UI grill")
+                    Text(grilling ? "Starting…" : "UI grill").oneLine()
                 } icon: {
                     if grilling { ProgressView().controlSize(.mini) } else { Image(systemName: "paintpalette") }
                 }
@@ -92,14 +93,14 @@ public struct DesignWaitRow: View {
             .accessibilityHint("Starts \(designer.agentName)'s UI grill on #\(spec ?? 0)")
             .accessibilityIdentifier("designWaitGrill")
         case .grillStarted(let designer):
-            Button { openChat(designer.agentId) } label: { Text("UI grill started · open \(designer.agentName)'s chat") }
+            Button { openChat(designer.agentId) } label: { Text("UI grill started · open \(designer.agentName)'s chat").oneLine() }
                 .buttonStyle(.borderless)
                 .foregroundStyle(Theme.accent)
                 .accessibilityIdentifier("designWaitGrillStarted")
         case .askSetup(let setup):
             Button { askSetup(setup) } label: {
                 Label {
-                    Text(asking ? "Sending…" : "Ask \(setup.agentName) for a Designer")
+                    Text(asking ? "Sending…" : "Ask \(setup.agentName) for a Designer").oneLine()
                 } icon: {
                     if asking { ProgressView().controlSize(.mini) } else { Image(systemName: "paintpalette") }
                 }
@@ -109,7 +110,7 @@ public struct DesignWaitRow: View {
             .accessibilityHint(setup.message)
             .accessibilityIdentifier("designWaitSetup")
         case .setupSent(let setup):
-            Button { openChat(setup.agentId) } label: { Text("Sent to \(setup.agentName) · open its chat") }
+            Button { openChat(setup.agentId) } label: { Text("Sent to \(setup.agentName) · open its chat").oneLine() }
                 .buttonStyle(.borderless)
                 .foregroundStyle(Theme.accent)
                 .accessibilityIdentifier("designWaitSetupSent")
@@ -143,4 +144,10 @@ public struct DesignWaitRow: View {
             asking = false
         }
     }
+}
+
+private extension Text {
+    /// A button label on one line at its full width, so a long one ("Ask lofty for a Designer") stacks the buttons under
+    /// each other instead of wrapping inside its button.
+    func oneLine() -> some View { lineLimit(1).fixedSize() }
 }

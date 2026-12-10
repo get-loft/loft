@@ -64,6 +64,8 @@ struct DeliveryCardSection: View {
                 }
             }
             .padding(.vertical, 2)
+            // The separator under it starts at the card's text, not at a button's label inside the design wait.
+            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
             if let skipped = d?.skippedTickets, !skipped.isEmpty {
                 ForEach(skipped, id: \.number) { x in
                     Text("Skipped #\(x.number) \(x.title): it \(x.skipped), so it's being built elsewhere. It counts as done when it closes.")
@@ -187,6 +189,8 @@ struct DesignNeedsYou<Buttons: View>: View {
                 Text(wait.reason(started: true))
                     .font(.subheadline)
                     .foregroundStyle(Theme.attentionInk)
+                    // All its lines, beside the buttons' one-line labels.
+                    .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("deliveryState")
                 buttons.padding(.top, 8)
             }
