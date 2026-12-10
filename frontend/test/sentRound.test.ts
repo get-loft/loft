@@ -10,10 +10,28 @@ import { act, createElement as h, type ReactNode } from "react";
 const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/", pretendToBeVisual: true });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
 for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "KeyboardEvent", "localStorage", "matchMedia", "getComputedStyle"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
-Object.assign(globalThis, { ResizeObserver: class { observe() {} disconnect() {} }, EventSource: class { addEventListener() {} removeEventListener() {} close() {} } });
+/** Observers still connected, so a test can say an element changed size. */
+const observers = new Set<{ cb: () => void; els: Element[] }>();
+class FakeResizeObserver {
+  els: Element[] = [];
+  cb: () => void;
+  constructor(cb: () => void) {
+    this.cb = cb;
+  }
+  observe(el: Element) {
+    this.els.push(el);
+    observers.add(this);
+  }
+  disconnect() {
+    observers.delete(this);
+  }
+}
+const resized = (el: Element) => [...observers].filter((o) => o.els.includes(el)).forEach((o) => o.cb());
+Object.assign(globalThis, { ResizeObserver: FakeResizeObserver, EventSource: class { addEventListener() {} removeEventListener() {} close() {} } });
 
-/** jsdom lays nothing out: a question's text is "long" when it says so. */
-Object.defineProperty(dom.window.HTMLElement.prototype, "scrollHeight", { configurable: true, get() { return this.textContent?.includes("LONG") ? 80 : 40; } });
+/** jsdom lays nothing out: a question's text is "long" when it says so, or once a narrower window wraps it. */
+const wraps = new Set<string>();
+Object.defineProperty(dom.window.HTMLElement.prototype, "scrollHeight", { configurable: true, get() { const t = this.textContent ?? ""; return t.includes("LONG") || [...wraps].some((w) => t.includes(w)) ? 80 : 40; } });
 Object.defineProperty(dom.window.HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 40 });
 
 let vite: ViteDevServer;
@@ -82,6 +100,20 @@ test("a long question is cut to two lines and a click or Enter shows it whole, t
   await act(async () => long.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
   assert.equal(long.getAttribute("aria-expanded"), "false");
   assert.ok(texts[0].classList.contains("line-clamp-2"), "a short one is cut too, and nothing shows");
+});
+
+test("a question that wraps to a third line when the window narrows becomes a button", async () => {
+  const div = await draw(h(GrillRound, { m: roundMsg({ sent: true, questions: QUESTIONS }), agentId: "a", session: waiting }));
+  const first = div.querySelector("[data-question-text]") as HTMLElement;
+  assert.equal(first.getAttribute("role"), null);
+  wraps.add("Charge monthly?");
+  try {
+    await act(async () => resized(first));
+  } finally {
+    wraps.clear();
+  }
+  assert.equal(first.getAttribute("role"), "button");
+  assert.equal(first.getAttribute("aria-expanded"), "false");
 });
 
 test("the Round note is the card's last row, with its images", async () => {

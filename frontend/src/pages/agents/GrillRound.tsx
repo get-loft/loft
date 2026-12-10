@@ -199,7 +199,13 @@ function ClampedText({ children }: { children: React.ReactNode }) {
   const [whole, setWhole] = useState(false);
   useLayoutEffect(() => {
     const el = box.current;
-    if (el && !whole) setLong(el.scrollHeight > el.clientHeight + 1);
+    if (!el || whole) return;
+    // Measured again when the width changes: a narrower window or a rotated phone can make a short question long.
+    const measure = () => setLong(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const resize = new ResizeObserver(measure);
+    resize.observe(el);
+    return () => resize.disconnect();
   }, [children, whole]);
   const toggle = () => setWhole((w) => !w);
   return (
@@ -278,8 +284,8 @@ function SentAnswerRow({ q, agentId, n }: { q: Posted; agentId: string; n: numbe
   );
 }
 
-/** Images sent with an answer or the Round note: 96x64 thumbnails that open the viewer. */
-/** `caption` names them in the viewer; `of` in each thumbnail's label. */
+/** Images sent with an answer or the Round note: 96x64 thumbnails that open the viewer. `caption` names them in the
+ * viewer; `of` in each thumbnail's label. */
 function Thumbs({ agentId, images, caption, of }: { agentId: string; images: string[]; caption: string; of: string }) {
   const [at, setAt] = useState<number | null>(null);
   if (images.length === 0) return null;
