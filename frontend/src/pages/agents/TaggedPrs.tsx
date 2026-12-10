@@ -90,7 +90,7 @@ export function Row({ row: { pr, after }, position, label, numbered = true }: { 
   useCatchUp(pr);
 
   const merge = () => merging.run(async () => {
-    await api.mergePullRequest(pr.id);
+    await api.mergePullRequest(pr.id, pr.head_sha);
     setConfirming(false);
   });
 

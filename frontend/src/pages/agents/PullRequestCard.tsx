@@ -153,7 +153,7 @@ export function PullRequestCard({ pr, after }: { pr: PullRequest; after?: number
   const merge = () => {
     refreshing.setError(null);
     return merging.run(async () => {
-      await api.mergePullRequest(pr.id);
+      await api.mergePullRequest(pr.id, pr.head_sha);
       setConfirming(false);
     });
   };
