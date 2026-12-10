@@ -1,5 +1,6 @@
 // The end-of-planning card's wait for the design (#680): a standalone ticket says "This ticket" and skips its own
-// design; a spec's card has its UI grill on the wait's line, in jsdom against a fake API.
+// design; a spec's card has its UI grill on the wait's line, beside one Skip design for all its tickets that wait (#681),
+// in jsdom against a fake API.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
@@ -15,17 +16,20 @@ const designer = { agent_id: "iris", agent_name: "Iris" };
 const alone = { repo: "octo/app", spec: 971, standalone: true, started: false, state: "planned" };
 const spec = { repo: "octo/app", spec: 970, started: false, state: "planned" };
 let skipped = false;
+let specSkipped = false;
 let refuse: string | null = null;
 const posted: { url: string; body: any }[] = [];
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   if (init?.method === "POST") {
     posted.push({ url, body: JSON.parse(String(init.body ?? "{}")) });
     if (refuse) return new Response(JSON.stringify({ error: refuse }), { status: 400 });
-    skipped = true;
-    return new Response(JSON.stringify({ ok: true, message: "Skipped.", ...alone }), { status: 200 });
+    const body = JSON.parse(String(init.body ?? "{}"));
+    if (body.spec === 970) specSkipped = true;
+    else skipped = true;
+    return new Response(JSON.stringify({ ok: true, message: "Skipped.", ...(body.spec === 970 ? spec : alone) }), { status: 200 });
   }
   const body = url.endsWith("/deliveries/summary")
-    ? [skipped ? alone : { ...alone, design_wait: { tickets: ["#971"], designer } }, { ...spec, design_wait: { tickets: ["#971", "#973"], designer: null } }]
+    ? [skipped ? alone : { ...alone, design_wait: { tickets: ["#971"], designer } }, specSkipped ? spec : { ...spec, design_wait: { tickets: ["#971", "#973"], designer: null } }]
     : [];
   return new Response(JSON.stringify(body), { status: 200 });
 }) as typeof fetch;
@@ -81,14 +85,45 @@ test("a refused Skip design on the card says why under the wait", async () => {
   unmount();
 });
 
-test("a spec's card counts the tickets that wait, with its UI grill on their line and no Skip design for one ticket", async () => {
-  skipped = false;
+test("a spec's card counts the tickets that wait, with its UI grill and one Skip design on their line, Start under them", async () => {
+  (skipped = false), (specSkipped = false), (refuse = null), (posted.length = 0);
   const ui_grill = { ...designer, message: "/grill-ui #970" };
   const { div, unmount } = await render(card({ spec: issue(970, "Date field on the order form"), tickets: [issue(971, "Due date"), issue(973, "Order list")], delivery: { repo: "octo/app", spec: 970 }, ui_grill }));
   const line = div.querySelector("[data-design-wait]")!;
   assert.equal(line.querySelector("span")!.textContent, "2 tickets wait for your design approval.");
-  assert.deepEqual(buttons(line), ["UI grill"], "the card's UI grill sits on the wait's line");
+  assert.deepEqual(buttons(line), ["UI grill", "Skip design"], "the card's UI grill sits on the wait's line, Skip design beside it");
   assert.equal(buttons(div).filter((b) => b === "UI grill").length, 1, "only once on the card");
-  assert.equal(skipButton(div), null);
+  assert.ok(!buttons(line).includes("Start delivery") && buttons(div).includes("Start delivery"), "Start delivery goes under the line");
+  // One Skip design names no ticket: it skips every ticket of the spec that waits.
+  await act(async () => skipButton(div)!.click());
+  await settle();
+  assert.deepEqual(posted, [{ url: "/api/deliveries/skip-design", body: { repo: "octo/app", spec: 970 } }]);
+  assert.equal(div.querySelector("[data-design-wait]"), null, "the wait goes once the card read the new state");
+  assert.ok(buttons(div).includes("Start delivery"));
   unmount();
+});
+
+test("a spec's Skip design breathes “Skipping…” until the server answers, and a refusal says why under the wait", async () => {
+  (skipped = false), (specSkipped = false), (posted.length = 0);
+  refuse = "No ticket of spec #970 waits for the design, so there's nothing to skip.";
+  const { div, unmount } = await render(card({ spec: issue(970, "Date field on the order form"), tickets: [issue(971, "Due date"), issue(973, "Order list")], delivery: { repo: "octo/app", spec: 970 } }));
+  let answer!: () => void;
+  const held = new Promise<void>((r) => (answer = r));
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (init?.method === "POST") await held;
+    return real(url, init);
+  }) as typeof fetch;
+  try {
+    await act(async () => skipButton(div)!.click());
+    assert.equal(skipButton(div)!.textContent, "Skipping…");
+    assert.ok(skipButton(div)!.className.includes("animate-breathe"), skipButton(div)!.className);
+    answer();
+    await settle();
+    assert.match(div.querySelector("[data-design-wait]")!.textContent ?? "", /No ticket of spec #970 waits for the design, so there's nothing to skip\.$/);
+  } finally {
+    globalThis.fetch = real;
+    refuse = null;
+    unmount();
+  }
 });

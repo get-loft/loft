@@ -126,7 +126,7 @@ function useSpecOwner(spec: Task, key: string, on: boolean) {
  *  delivers it and what moves, it makes you the Owner, and Start delivery shows. One with no Owner says it's open to
  *  the team. When agents of more than one group work in its project and nobody planned it, Start delivery first asks
  *  which group delivers it. */
-export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task; openTicket: (id: string) => void; reload: () => void }) {
+export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task; openTicket: (id: string) => void; reload: () => unknown }) {
   const d = deliveryOf(spec, c.deliveries), stage = stageOf(spec, d), url = prUrl(spec, d);
   const controls = isDeliverableSpec(spec);
   const children = c.tasks.filter((x) => x.parent_id === spec.id).map((x) => `${x.id}:${x.state}:${x.labels.join(",")}`).join(" ");
@@ -149,6 +149,11 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
       })
     : other ? [] : ticketsOf(spec, d, c.tasks); // d.tickets' order when it has them, else the spec's sub-issues
   const a = useDeliveryActions(spec, reload);
+  // Skip design frees every ticket that waits at once: it breathes until the page has read the new state, and a refusal
+  // (a state that moved on) is said under the wait line, beside what the page reads again.
+  const skipDesign = async () => {
+    await api.skipIssueDesign(spec.id).finally(() => reload());
+  };
   const starting = useAction();
   // What Start asks before it starts: which group delivers it, then whether to start with tickets that wait.
   const [ask, setAsk] = useState<"group" | "warn" | null>(null);
@@ -267,7 +272,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
       {stage === "planned" && !hold && !other && owner?.kind === "open" && <div className="-mt-1.5 text-[12.5px] text-fg-3" data-spec-owner-line>Open to the team: it has no Owner on GitHub. Start delivery makes you its Owner.</div>}
       {stage === "planned" && !hold && !other && !reading && owner?.kind !== "open" && <div className="-mt-1.5 text-[12.5px] text-fg-3">Not started: no ticket has been handed to an agent yet.</div>}
       {/* Another Owner's Loft runs its design, as it delivers it: none of it here until Take over. */}
-      {d?.design_wait && !other && <DesignWait wait={d.design_wait} spec={spec.github?.number} started={d.started} className="-mt-1.5" />}
+      {d?.design_wait && !other && <DesignWait wait={d.design_wait} spec={spec.github?.number} started={d.started} onSkip={controls ? skipDesign : undefined} className="-mt-1.5" />}
       {controls && hold && (
         <Link to={`/agents/${hold.agent_id}`} title={hold.title} className="-mt-1.5 text-[12.5px] text-accent hover:underline" data-ui-grill-hold>
           {hold.label}

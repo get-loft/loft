@@ -15340,6 +15340,91 @@ pub(crate) mod tests {
         assert!(crate::delivery::mcp_call(&st, &a, "skip_design", &json!({ "number": 50 })).await.is_none());
     }
 
+    /// #681: Skip design on the whole spec (its end-of-planning card's button names no ticket) frees every ticket that
+    /// waits for the design at once, each with its own line in its thread, and the Lead is woken once for them all. A
+    /// ticket already being built, or that doesn't wait, is left as it is; with none left waiting it's refused.
+    #[tokio::test]
+    async fn skip_design_on_a_spec_frees_every_waiting_ticket_and_wakes_the_lead_once() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("skip-spec", "octo/skip-spec");
+        let screen = |title: &str| {
+            let mut t = ticket(title, &[]);
+            t["needs_design"] = json!(true);
+            t
+        };
+        let (planner, card, _) = planned_with(&st, &fake, name, vec![screen("Form"), ticket("Store", &[]), screen("List")], |_, _| {}).await;
+        team_designer(&st, name);
+        let lead = busy(&st, "Lofty", name, "lead");
+        busy(&st, "Builder", name, "dev");
+        fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_issue(slug, 41, "Form", &["ui", "needs-design"]));
+        fake.route("GET", &format!("/repos/{slug}/issues/43"), 200, gh_issue(slug, 43, "List", &["ui", "needs-design"]));
+        for n in [40, 41, 42, 43] {
+            fake.route("PATCH", &format!("/repos/{slug}/issues/{n}"), 200, gh_ticket(slug, n, "open", "patched"));
+        }
+        design_step(&st, name, true).await;
+        // #41's and #43's Loft issues, mirrored from GitHub: their threads.
+        let issue = |n: i64| crate::db::Task { id: format!("mirror-{n}"), created_at: crate::db::now(), labels: vec!["ui".into(), "needs-design".into()], github: Some(crate::db::GithubLink { repo: slug.into(), number: n, ..Default::default() }), ..Default::default() };
+        for n in [41, 43] {
+            st.db.save_task(&issue(n)).unwrap();
+        }
+        let d = || st.db.get_delivery(slug, 40).unwrap().unwrap();
+        press(&st, &planner, &card).await.unwrap();
+        let handed = woken(&st, &lead).len();
+        // The Lead hands #42 out: it's being built, #41 and #43 wait for the design.
+        crate::delivery::update(&st, slug, 40, |d| d.ticket_mut(42).unwrap().state = "started".into()).unwrap();
+        assert_eq!(crate::delivery::delivery_json(&st, &d())["design_wait"]["tickets"], json!(["#41", "#43"]));
+
+        let body = serde_json::from_value(json!({ "repo": slug, "spec": 40 })).unwrap();
+        let v = crate::delivery::skip_design_route(State(st.clone()), Json(body)).await.unwrap().0;
+        let said = v["message"].as_str().unwrap();
+        assert!(said.starts_with("You skipped the design of #41 and #43: the Delivery builds them now, without mockups. The Designer still reviews them."), "{said}");
+        assert!(said.ends_with("Ready: #41, #43. Lofty hands them out."), "{said}");
+        assert!(v.get("design_wait").is_none(), "{v}");
+        let skipped: Vec<(i64, bool)> = d().tickets.iter().map(|t| (t.number, t.design_skipped.as_ref().is_some_and(|s| s.by == "user"))).collect();
+        assert_eq!(skipped, [(41, true), (42, false), (43, true)], "#42 was being built: left as it is");
+        let w = &woken(&st, &lead)[handed..];
+        assert!(w.len() == 1 && w[0].contains("Ready to hand out now: #41, #43."), "woken once for both: {w:?}");
+        for n in [41, 43] {
+            let thread: Vec<(String, String)> = st.db.list_task_comments(&format!("mirror-{n}"), 100, None).unwrap().into_iter().map(|c| (c.author, c.text)).collect();
+            let line = format!("You skipped the design of #{n}: the Delivery builds it now, without mockups. The Designer still reviews it.");
+            assert!(thread.contains(&("user".to_string(), line)), "#{n}: {thread:?}");
+        }
+
+        // Nothing waits any more.
+        let body = serde_json::from_value(json!({ "repo": slug, "spec": 40 })).unwrap();
+        let e = crate::delivery::skip_design_route(State(st.clone()), Json(body)).await.err().unwrap();
+        assert_eq!((e.0, e.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "No ticket of spec #40 waits for the design, so there's nothing to skip."));
+    }
+
+    /// #681: on the spec's page, before Start delivery, Skip design skips every ticket of the spec that waits, from the
+    /// spec's issue, so Start builds them all straight away. A ticket that doesn't wait is left as it is.
+    #[tokio::test]
+    async fn skip_design_on_a_specs_page_before_start_frees_its_waiting_tickets() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("skip-spec-page", "octo/skip-spec-page");
+        let screen = |title: &str| {
+            let mut t = ticket(title, &[]);
+            t["needs_design"] = json!(true);
+            t
+        };
+        planned_with(&st, &fake, name, vec![screen("Form"), ticket("Store", &[]), screen("List")], |_, _| {}).await;
+        team_designer(&st, name);
+        design_step(&st, name, true).await;
+        let spec = crate::db::Task { id: "mirror-40".into(), title: "Rounds".into(), project: name.into(), created_at: crate::db::now(), labels: vec!["spec".into()], github: Some(crate::db::GithubLink { repo: slug.into(), number: 40, ..Default::default() }), ..Default::default() };
+        st.db.save_task(&spec).unwrap();
+        let d = || st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert_eq!(crate::delivery::delivery_json(&st, &d())["design_wait"]["tickets"], json!(["#41", "#43"]));
+
+        let v = crate::delivery::skip_design_from_issue(State(st.clone()), axum::extract::Path(spec.id.clone())).await.unwrap().0;
+        let line = "You skipped the design of #41 and #43: the Delivery builds them now, without mockups. The Designer still reviews them.";
+        assert_eq!((&v["message"], &v["state"]), (&json!(line), &json!("planned")));
+        assert!(v.get("design_wait").is_none(), "{v}");
+        assert_eq!(crate::delivery::ready_tickets(&st, &d()).iter().map(|t| t.number).collect::<Vec<_>>(), [41, 42, 43], "Start builds them all");
+        assert!(d().ticket(42).unwrap().design_skipped.is_none(), "#42 didn't wait for the design");
+        let again = crate::delivery::skip_design_from_issue(State(st.clone()), axum::extract::Path(spec.id.clone())).await.err().unwrap();
+        assert_eq!(again.1, "No ticket of spec #40 waits for the design, so there's nothing to skip.");
+    }
+
     /// #1124: with no Designer the design can't come, so Start delivery says so; and a running Delivery whose UI tickets
     /// waited for the design goes on when the user turns the Design step off.
     #[tokio::test]

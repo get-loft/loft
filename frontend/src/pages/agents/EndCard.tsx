@@ -121,9 +121,10 @@ function SpecBlock({ agentId, messageId, entry, item, live, busy, on, run, start
       UI grill
     </ActionButton>
   );
-  // A standalone ticket's card skips its own design. It breathes until the card has read the new state; a refusal (the
-  // card read a state that moved on) is said under the line, beside what the card reads again.
-  const skipDesign = delivery?.standalone
+  // Skip design: a standalone ticket's card skips its own design, a spec's every ticket that waits. It breathes until the
+  // card has read the new state; a refusal (the card read a state that moved on) is said under the line, beside what the
+  // card reads again.
+  const skipDesign = delivery
     ? async () => {
         await api.skipDesign(delivery.repo, delivery.spec).finally(reloadDeliverySummaries);
       }

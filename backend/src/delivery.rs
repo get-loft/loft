@@ -861,30 +861,63 @@ pub async fn skip_design(state: &AppState, repo: &str, spec: i64, n: i64) -> Res
     if !held_for_design(state, &d, t) {
         return Err(format!("{name} doesn't wait for the design, so there's nothing to skip."));
     }
-    let d = update(state, repo, spec, |d| {
-        if let Some(t) = d.ticket_mut(n) {
-            t.design_skipped = Some(crate::db::DesignSkip { at: crate::db::now(), by: "user".into() });
+    skip_designs(state, &d, &[n]).await
+}
+
+/// Skip design on the whole of spec #spec's Delivery on `repo`, from the spec's own page and end-of-planning card: every
+/// ticket that waits for the design is built without one, each said in its own thread, and the Delivery moves on once.
+/// Tickets already being built, or that don't wait, are left as they are. Only the user (ADR 0004). Refused, saying why,
+/// when no ticket waits. The line saying what it did.
+pub async fn skip_spec_design(state: &AppState, repo: &str, spec: i64) -> Result<String, String> {
+    let _held = state.publish_locks.of(repo).lock_owned().await;
+    let d = state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.ok_or_else(|| format!("Spec #{spec} on {repo} has no Delivery."))?;
+    let waiting: Vec<i64> = d.tickets.iter().filter(|t| waits_for_design(state, &d, t)).map(|t| t.number).collect();
+    if waiting.is_empty() {
+        return Err(format!("No ticket of {} waits for the design, so there's nothing to skip.", subject(&d)));
+    }
+    skip_designs(state, &d, &waiting).await
+}
+
+/// Records Skip design on tickets `ns` of `d` (checked by the caller, which holds the repo's publish lock): who and when,
+/// a line in each one's thread, then, once the Delivery runs, one [`advance`] for them all. The line saying what it did.
+async fn skip_designs(state: &AppState, d: &Delivery, ns: &[i64]) -> Result<String, String> {
+    let (repo, spec) = (d.repo.clone(), d.spec);
+    let at = crate::db::now();
+    let d = update(state, &repo, spec, |d| {
+        for t in d.tickets.iter_mut().filter(|t| ns.contains(&t.number)) {
+            t.design_skipped = Some(crate::db::DesignSkip { at: at.clone(), by: "user".into() });
         }
     })
     .ok_or("Nothing was skipped: the Delivery record couldn't be saved.")?;
-    let Some(t) = d.ticket(n) else { return Err("The ticket left the Delivery record.".into()) };
-    let line = format!("You skipped the design of {name}: the Delivery builds it now, without mockups. The Designer still reviews it.");
-    if let Some(x) = loft_issue(state, &d, Some(t)) {
-        crate::tasks::log_status(state, &x, "user", &line);
+    let mut names = Vec::new();
+    for t in d.tickets.iter().filter(|t| ns.contains(&t.number)) {
+        let name = tag(&d, t);
+        if let Some(x) = loft_issue(state, &d, Some(t)) {
+            crate::tasks::log_status(state, &x, "user", &format!("You skipped the design of {name}: the Delivery builds it now, without mockups. The Designer still reviews it."));
+        }
+        names.push(name);
     }
-    tracing::info!("delivery {repo}#{spec}: the user skipped {name}'s design");
-    let next = if d.state == "running" { advance(state, repo, spec).await } else { String::new() };
+    if names.is_empty() {
+        return Err("The tickets left the Delivery record.".into());
+    }
+    tracing::info!("delivery {repo}#{spec}: the user skipped the design of {}", list_of(&names));
+    let line = match names.as_slice() {
+        [one] => format!("You skipped the design of {one}: the Delivery builds it now, without mockups. The Designer still reviews it."),
+        _ => format!("You skipped the design of {}: the Delivery builds them now, without mockups. The Designer still reviews them.", list_of(&names)),
+    };
+    let next = if d.state == "running" { advance(state, &repo, spec).await } else { String::new() };
     Ok(format!("{line}{next}"))
 }
 
-/// The ticket Skip design skips on `d` when the button names none: a standalone ticket's own (in a plan kept in Loft its
-/// number is its place, 1). A spec's tickets are named one by one.
-fn skipped_ticket(d: &Delivery, ticket: Option<i64>) -> Result<i64, crate::api::ApiError> {
-    match ticket {
-        Some(n) => Ok(n),
-        None if d.standalone => d.tickets.first().map(|t| t.number).ok_or_else(|| bad("This ticket's Delivery has no ticket.")),
-        None => Err(bad("This is a spec: name the ticket whose design you skip.")),
-    }
+/// Skip design as a button sends it on `d`: ticket #n when it names one; with none, a standalone ticket's own (in a plan
+/// kept in Loft its number is its place, 1), or on a spec every ticket that waits ([`skip_spec_design`]).
+async fn skip_from_card(state: &AppState, d: &Delivery, ticket: Option<i64>) -> Result<String, crate::api::ApiError> {
+    let done = match ticket {
+        Some(n) => skip_design(state, &d.repo, d.spec, n).await,
+        None if d.standalone => skip_design(state, &d.repo, d.spec, d.tickets.first().map(|t| t.number).ok_or_else(|| bad("This ticket's Delivery has no ticket."))?).await,
+        None => skip_spec_design(state, &d.repo, d.spec).await,
+    };
+    done.map_err(bad)
 }
 
 #[derive(serde::Deserialize)]
@@ -895,19 +928,20 @@ pub struct SkipDesign {
     ticket: Option<i64>,
 }
 
-/// `POST /api/deliveries/skip-design` with `{ repo, spec, ticket }` (no `ticket` on a standalone ticket's Delivery): Skip
-/// design beside UI grill on the end-of-planning card. The Delivery as the cards show it, and what it did.
+/// `POST /api/deliveries/skip-design` with `{ repo, spec, ticket }`: Skip design beside UI grill on the end-of-planning
+/// card. No `ticket` skips a standalone ticket's own, or on a spec every ticket that waits. The Delivery as the cards show
+/// it, and what it did.
 pub async fn skip_design_route(State(state): State<AppState>, Json(w): Json<SkipDesign>) -> ApiResult<Value> {
     let d = state.db.get_delivery(&w.repo, w.spec)?.ok_or_else(|| bad(format!("Spec #{} on {} has no Delivery.", w.spec, w.repo)))?;
-    let message = skip_design(&state, &w.repo, w.spec, skipped_ticket(&d, w.ticket)?).await.map_err(bad)?;
+    let message = skip_from_card(&state, &d, w.ticket).await?;
     card_reply(&state, &d, message)
 }
 
-/// `POST /api/issues/{id}/skip-design`: Skip design on a standalone ticket's issue page and its card in the chat. The
-/// Delivery as the card shows it, and what it did.
+/// `POST /api/issues/{id}/skip-design`: Skip design on a standalone ticket's issue page and its card in the chat, or on a
+/// spec's page, where it skips every ticket that waits. The Delivery as the card shows it, and what it did.
 pub async fn skip_design_from_issue(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
     let d = delivery_of_issue(&state, &id)?;
-    let message = skip_design(&state, &d.repo, d.spec, skipped_ticket(&d, None)?).await.map_err(bad)?;
+    let message = skip_from_card(&state, &d, None).await?;
     card_reply(&state, &d, message)
 }
 
