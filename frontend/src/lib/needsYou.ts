@@ -107,16 +107,18 @@ export function itemView(i: NeedsYouItem, host: string): ItemView {
 /** How a request button of an item looks: a Delivery waiting for the design (#683) gives UI grill and Ask for a Designer
  *  the primary look with the Palette icon, and Skip design the secondary one, which breathes while it waits; elsewhere a
  *  request is primary, and Deny secondary. */
-export function callLook(a: Pick<NeedsYouAction, "kind">): { variant: "primary" | "secondary"; icon: "palette" | "skip" | null; pendingLabel: string; breathe: boolean } {
+/** `says`: whether the card says "<label>: sent." once it answers; UI grill and Skip design don't, as the item changes in
+ *  place (its Designer's chat to open) or leaves. */
+export function callLook(a: Pick<NeedsYouAction, "kind">): { variant: "primary" | "secondary"; icon: "palette" | "skip" | null; pendingLabel: string; breathe: boolean; says: boolean } {
   switch (a.kind) {
     case "ui_grill":
-      return { variant: "primary", icon: "palette", pendingLabel: "Starting…", breathe: false };
+      return { variant: "primary", icon: "palette", pendingLabel: "Starting…", breathe: false, says: false };
     case "team_setup":
-      return { variant: "primary", icon: "palette", pendingLabel: "Sending…", breathe: false };
+      return { variant: "primary", icon: "palette", pendingLabel: "Sending…", breathe: false, says: true };
     case "skip":
-      return { variant: "secondary", icon: "skip", pendingLabel: "Skipping…", breathe: true };
+      return { variant: "secondary", icon: "skip", pendingLabel: "Skipping…", breathe: true, says: false };
     default:
-      return { variant: a.kind === "deny" ? "secondary" : "primary", icon: null, pendingLabel: "Sending…", breathe: false };
+      return { variant: a.kind === "deny" ? "secondary" : "primary", icon: null, pendingLabel: "Sending…", breathe: false, says: true };
   }
 }
 
@@ -236,10 +238,10 @@ export function idsChanged(shown: string[], ids: string[]): boolean {
   return shown.length !== ids.length || shown.some((id, n) => id !== ids[n]);
 }
 
-/** Whether the page reloads on a `needs_you` event: its ids differ, or a LoftFlow proposal shows, which changes in place
- *  (its Now, out of date) with the same id. */
+/** Whether the page reloads on a `needs_you` event: its ids differ, or an item that changes in place with the same id
+ *  shows: a LoftFlow proposal (its Now, out of date) or a design wait (its UI grill starts, its Designer leaves). */
 export function reloadsOn(shown: string[], ids: string[]): boolean {
-  return shown.some((id) => id.startsWith("loftflow:")) || idsChanged(shown, ids);
+  return shown.some((id) => id.startsWith("loftflow:") || id.startsWith("design:")) || idsChanged(shown, ids);
 }
 
 /** Where closing Needs you leads: back to the page it was opened from, or home when this tab started on it (opened

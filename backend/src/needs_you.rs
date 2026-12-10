@@ -824,7 +824,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     }
 
     // Started Deliveries with tickets waiting for the design (#683): one item a ticket, until its design is approved or
-    // skipped, or it starts. Not dismissible: only the design or Skip design takes it out.
+    // skipped, or it starts. Not dismissible: only the design or Skip design takes it out. One id for the whole wait: a UI
+    // grill that starts or a Designer who leaves changes its reason and actions in place, so it isn't new or pushed again.
     let mut started = state.db.deliveries_in_state("running").map_err(e)?;
     started.extend(state.db.deliveries_in_state("paused").map_err(e)?);
     for d in started {
@@ -833,9 +834,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         let setup = crate::setup::LOFT_ID;
         let setup_name = name(setup).map_or_else(|| setup.to_string(), |(_, n)| n);
         for (t, tag, issue) in &w.tickets {
-            // What the user can do now is part of the id: a UI grill that starts (or a Designer who joins) is a new item.
-            let now = if w.grill.is_some() { "grill" } else if w.no_designer { "no_designer" } else { "wait" };
-            let id = format!("design:{}:{}:{}:{now}", d.repo, d.spec, t.number);
+            let id = format!("design:{}:{}:{}", d.repo, d.spec, t.number);
             let waits = format!("{tag} waits for your design approval");
             let reason = match (&w.grill, w.no_designer) {
                 (Some((_, who)), _) => format!("{waits}. Its Delivery builds it once you approve the mockups in {who}'s UI grill, or skip the design."),
@@ -1712,12 +1711,22 @@ pub async fn mark_seen(State(state): State<AppState>, Json(body): Json<Value>) -
     Ok(Json(json!({ "ok": true, "new": v["new"], "new_urgent": v["new_urgent"] })))
 }
 
-/// The ids, and which are seen, last sent, so the watcher only emits on a change.
+/// The ids, and which are seen, last sent, so the watcher only emits on a change. A design wait's item changes in place
+/// (its UI grill starts, its Designer leaves): its actions count too, so clients showing it hear of it.
 fn fingerprint(v: &Value) -> String {
     v["items"]
         .as_array()
-        .map(|a| a.iter().filter_map(|i| Some(format!("{}{}", i["id"].as_str()?, if i["seen"] == true { "+" } else { "" }))).collect::<Vec<_>>().join("|"))
+        .map(|a| a.iter().filter_map(|i| Some(format!("{}{}{}", i["id"].as_str()?, if i["seen"] == true { "+" } else { "" }, in_place(i)))).collect::<Vec<_>>().join("|"))
         .unwrap_or_default()
+}
+
+/// What changes in place in an item, for its fingerprint: a design wait's action kinds.
+fn in_place(i: &Value) -> String {
+    if i["type"] != "delivery_design" {
+        return String::new();
+    }
+    let kinds: Vec<&str> = i["actions"].as_array().map(|a| a.iter().filter_map(|x| x["kind"].as_str()).collect()).unwrap_or_default();
+    format!("~{}", kinds.join(","))
 }
 
 fn emit(state: &AppState, v: &Value) {
@@ -1776,6 +1785,16 @@ mod tests {
     use super::*;
     use crate::db::{PermissionRequest, PullRequest, now};
     use crate::tasks::tests::{agent, state};
+
+    /// #683: a design wait's item keeps its id when what the user can do changes, so clients still hear of the change:
+    /// its actions are in the fingerprint. Other items go by their ids and seen marks alone.
+    #[test]
+    fn a_design_wait_changed_in_place_changes_the_fingerprint() {
+        let item = |kind: &str, first: &str| json!({ "id": "x", "type": kind, "seen": true, "actions": [{ "kind": first }, { "kind": "skip" }] });
+        let list = |i: Value| json!({ "items": [i] });
+        assert_ne!(fingerprint(&list(item("delivery_design", "ui_grill"))), fingerprint(&list(item("delivery_design", "team_setup"))));
+        assert_eq!(fingerprint(&list(item("question", "answer"))), fingerprint(&list(item("question", "open"))));
+    }
 
     /// The older build item leads with the fix: ten long error lines can't push it out of the clipped text.
     #[test]

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import { createServer, type ViteDevServer } from "vite";
 import { act, createElement as h, type ReactNode } from "react";
-import { callLook, itemView, kindTag, type NeedsYouItem } from "../src/lib/needsYou.ts";
+import { callLook, itemView, kindTag, reloadsOn, type NeedsYouItem } from "../src/lib/needsYou.ts";
 
 const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/", pretendToBeVisual: true });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
@@ -35,7 +35,7 @@ before(async () => {
 after(() => { vite.close(); dom.window.close(); });
 
 const design = (over: Partial<NeedsYouItem> = {}): NeedsYouItem => ({
-  id: "design:acme/orderdesk:970:971:wait", type: "delivery_design", urgency: 2, agent: { id: "kiln", name: "Kiln Designer" }, task_id: "t971",
+  id: "design:acme/orderdesk:970:971", type: "delivery_design", urgency: 2, agent: { id: "kiln", name: "Kiln Designer" }, task_id: "t971",
   title: "Waits for your design: Add a due date to the order form",
   reason: "#971 waits for your design approval. Its Delivery builds it once you approve the mockups in a UI grill, or skip the design.",
   text: "", created_at: new Date(Date.now() - 4 * 60_000).toISOString(), age_seconds: 240,
@@ -92,7 +92,7 @@ test("the item's chip says Design in amber and its buttons go UI grill, Skip des
 test("UI grill shows Starting… and Skip design breathes with Skipping… until the server answers, then the list reloads", async () => {
   calls = [];
   answer = { ok: true, agent_id: "kiln" };
-  const { button, done, unmount } = render(design());
+  const { div, button, done, unmount } = render(design());
   try {
     click(button("ui_grill")!);
     assert.equal(button("ui_grill")!.textContent, "Starting…");
@@ -100,6 +100,7 @@ test("UI grill shows Starting… and Skip design breathes with Skipping… until
     await settle();
     assert.deepEqual(calls[0], { url: "/api/agents/kiln/ui-grill", body: { topic: "#970" } });
     assert.equal(done(), 1);
+    assert.doesNotMatch(div.textContent!, /sent\./, "the item changes in place: no sent line");
 
     click(button("skip")!);
     assert.equal(button("skip")!.textContent, "Skipping…");
@@ -127,7 +128,6 @@ test("a Designer in another grill says so under the buttons, and nothing reloads
 
 test("with no Designer, Ask for a Designer takes UI grill's place as the primary button", () => {
   const item = design({
-    id: "design:acme/orderdesk:970:971:no_designer",
     agent: null,
     actions: [
       { kind: "team_setup", label: "Ask loft for a Designer", method: "POST", path: "/api/agents/loft/messages", body: { text: "Set up a Designer…" } },
@@ -142,4 +142,10 @@ test("with no Designer, Ask for a Designer takes UI grill's place as the primary
   } finally {
     unmount();
   }
+});
+
+test("a design wait changes in place with the same id, so the page reloads on every Needs you event while one shows", () => {
+  const ids = ["design:acme/orderdesk:970:971", "question:a1"];
+  assert.ok(reloadsOn(ids, ids), "same ids: it still reloads, its UI grill may have started");
+  assert.ok(!reloadsOn(["question:a1"], ["question:a1"]), "other items go by their ids");
 });

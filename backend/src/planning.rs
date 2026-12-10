@@ -15492,8 +15492,9 @@ pub(crate) mod tests {
     }
 
     /// #683: a started Delivery with tickets waiting for the design lists one Needs you item a ticket, with UI grill, Skip
-    /// design and Open issue and no Done, pushed with the same title. A UI grill that starts (or a Designer gone) makes it
-    /// a new item, opening the Designer's chat (or asking for one); Skip design or the approved design takes it out.
+    /// design and Open issue and no Done, pushed with the same title. A UI grill that starts (or a Designer gone) changes it
+    /// in place, opening the Designer's chat (or asking for one), with the same id: seen, it stays seen and isn't pushed
+    /// again. Skip design or the approved design takes it out.
     #[tokio::test]
     async fn a_started_delivery_waiting_for_the_design_lists_a_needs_you_item_until_it_is_approved_or_skipped() {
         let (fake, st) = (fake_github(), state());
@@ -15526,7 +15527,7 @@ pub(crate) mod tests {
 
         // Started (#43 is built): one item a waiting ticket, the Designer's, amber, with no Done.
         press(&st, &planner, &card).await.unwrap();
-        assert_eq!(ids(&st), [format!("design:{slug}:40:41:wait"), format!("design:{slug}:40:42:wait")]);
+        assert_eq!(ids(&st), [format!("design:{slug}:40:41"), format!("design:{slug}:40:42")]);
         let i = items(&st)[0].clone();
         assert_eq!((&i["title"], &i["urgency"], &i["project"]), (&json!("Waits for your design: Screen"), &json!(2), &json!(name)));
         assert_eq!(i["reason"], "#41 waits for your design approval. Its Delivery builds it once you approve the mockups in a UI grill, or skip the design.");
@@ -15539,21 +15540,34 @@ pub(crate) mod tests {
         let all = crate::needs_you::collect(&st).unwrap();
         let p = crate::needs_you::to_push(all.iter().find(|i| i.kind == "delivery_design").unwrap());
         assert_eq!((p.kind, p.title.as_str(), p.body.as_str()), ("delivery_stalled", "Waits for your design: Screen", "#41 waits for your design approval."));
+        // The user sees them, and the phone got them once.
+        let shown = ids(&st);
+        crate::needs_you::mark_seen(State(st.clone()), Json(json!({ "ids": shown }))).await.unwrap();
+        let push_ids = |st: &AppState| crate::needs_you::collect(st).unwrap().iter().filter(|i| i.kind == "delivery_design").map(|i| crate::needs_you::to_push(i).id).collect::<Vec<_>>();
+        for id in push_ids(&st) {
+            st.db.mark_push_seen(&id).unwrap();
+        }
+        let seen = |st: &AppState| items(st).iter().all(|i| i["seen"] == true);
+        assert!(seen(&st));
 
         // The Designer leaves the team: the items ask the setup agent for one in place of the UI grill.
         let mut gone = iris.clone();
         gone.role = "dev".into();
         st.db.save_agent(&gone).unwrap();
         let i = items(&st)[0].clone();
-        assert_eq!((i["id"].as_str().unwrap(), kinds(&i)), (format!("design:{slug}:40:41:no_designer").as_str(), vec!["team_setup".to_string(), "skip".into(), "open".into()]));
+        assert_eq!((i["id"].as_str().unwrap(), kinds(&i)), (format!("design:{slug}:40:41").as_str(), vec!["team_setup".to_string(), "skip".into(), "open".into()]));
+        assert!(seen(&st), "the same item, changed in place: still seen");
         assert_eq!((&i["actions"][0]["label"], &i["actions"][0]["path"], &i["agent"]), (&json!("Ask loft for a Designer"), &json!("/api/agents/loft/messages"), &Value::Null));
         assert!(i["actions"][0]["body"]["text"].as_str().unwrap().starts_with(&format!("Set up a Designer for the {name} group: it has none to run the UI grill spec #40 waits for (#41 and #42).")), "{i}");
         assert_eq!(i["reason"], "#41 waits for your design approval, and the team has no Designer. Ask loft for one to run its UI grill, or skip the design.");
         st.db.save_agent(&iris).unwrap();
 
-        // The UI grill starts: a new item, opening Iris's chat in place of UI grill.
+        // The UI grill starts: the same items, opening Iris's chat in place of UI grill, still seen, pushed under the same ids.
         grill_ui(&st, &iris, "#40", "c1").await.unwrap();
-        assert_eq!(ids(&st), [format!("design:{slug}:40:41:grill"), format!("design:{slug}:40:42:grill")]);
+        assert_eq!(ids(&st), shown);
+        assert!(seen(&st));
+        let again = push_ids(&st);
+        assert_eq!(st.db.push_seen_among(&again.iter().map(String::as_str).collect::<Vec<_>>()).unwrap().len(), 2, "already pushed: nothing new for the phone");
         let i = items(&st)[0].clone();
         assert_eq!(kinds(&i), ["skip", "open", "open"]);
         assert_eq!((&i["actions"][2]["label"], &i["actions"][2]["target"]), (&json!("Open Iris's chat"), &json!({ "screen": "chat", "agent_id": iris.id })));
@@ -15562,7 +15576,7 @@ pub(crate) mod tests {
         // Skip design from #42's item: its item goes, #41's stays.
         let skip = items(&st)[1]["actions"][0]["body"].clone();
         crate::delivery::skip_design_route(State(st.clone()), Json(serde_json::from_value(skip).unwrap())).await.unwrap();
-        assert_eq!(ids(&st), [format!("design:{slug}:40:41:grill")]);
+        assert_eq!(ids(&st), [format!("design:{slug}:40:41")]);
 
         // The approved design takes #41's out.
         attach(&st, &iris, json!({ "spec": "### Home", "tickets": [{ "ticket": 41, "section": "### Home" }, { "ticket": 42, "section": "### Home" }] })).await.unwrap();

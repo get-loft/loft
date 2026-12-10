@@ -96,7 +96,7 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
                 pendingLabel={look.pendingLabel}
                 disabled={busy}
                 data-needs-you-call={a.kind}
-                onClick={() => send(a, undefined, `${a.label}: sent.`)}
+                onClick={() => send(a, undefined, look.says ? `${a.label}: sent.` : undefined)}
               >
                 {a.label}
               </ActionButton>

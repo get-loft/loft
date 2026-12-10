@@ -239,7 +239,7 @@ A ticket the Lead marks as touching the UI when it publishes it (the `ui` label)
 _Avoid_: Frontend ticket, design ticket
 
 **Needs design**:
-A UI ticket's mark that it waits for the user's design approval in a UI grill before the Delivery builds it, when the project's LoftFlow has its Design step on. The Lead proposes it per ticket and the user confirms it in the breakdown round; a UI ticket without it is built and reviewed against DESIGN.md and the existing screens, with no mockups.
+A UI ticket's mark that it waits for the user's design approval in a UI grill before the Delivery builds it, when the project's LoftFlow has its Design step on. The Lead proposes it per ticket and the user confirms it in the breakdown round. Once its Delivery started, a ticket waiting for it shows in Needs you, with UI grill and Skip design. A UI ticket without it is built and reviewed against DESIGN.md and the existing screens, with no mockups.
 _Avoid_: Design ticket, design required
 
 **Skip design**:
