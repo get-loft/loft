@@ -444,7 +444,9 @@ fn check_quote(d: &Value) -> Result<(), String> {
         return Err("data.by is empty".into());
     }
     match d["link"].as_str() {
-        Some(l) if !(l.starts_with("https://") || l.starts_with("http://") || (l.starts_with('/') && !l.starts_with("//"))) => {
+        // A browser reads `\` as `/` and drops tabs and newlines, so `/\host` and `/\t/host` would be `//host`.
+        // The scheme in any case, as the web reads it.
+        Some(l) if !(l.to_ascii_lowercase().starts_with("https://") || l.to_ascii_lowercase().starts_with("http://") || (l.starts_with('/') && !l.starts_with("//") && !l.chars().any(|c| c == '\\' || c.is_control()))) => {
             Err("data.link must be an http(s) link or a Loft path starting with /".into())
         }
         _ => Ok(()),
@@ -744,6 +746,12 @@ mod tests {
         assert!(err("issue", json!({ "url": "/issues/../api" })).contains("data.url isn't an issue's"));
         assert!(err("quote", json!({ "text": "x", "by": "y", "link": "javascript:alert(1)" })).contains("data.link must be"));
         assert!(err("quote", json!({ "text": "x", "by": "y", "link": "//evil.example" })).contains("data.link must be"));
+        for bad in ["/\\evil.example/x", "/\\/evil.example", "/\t/evil.example", "/\n/evil.example", "/issues/a\u{7f}"] {
+            assert!(err("quote", json!({ "text": "x", "by": "y", "link": bad })).contains("data.link must be"), "{bad:?}");
+        }
+        for good in ["/issues/3f2a", "https://github.com/kiln/shop/issues/128", "HTTPS://example.com", "Http://example.com"] {
+            assert!(place("quote", &json!({ "text": "x", "by": "y", "link": good })).is_ok(), "{good}");
+        }
         assert!(err("quote", json!({ "text": " ", "by": "y" })).contains("data.text is empty"));
     }
 

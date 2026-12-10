@@ -61,8 +61,10 @@ function imageData(d: any): ImageData | null {
 const PR_LINK = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d{1,9}\/?$/;
 const text = (v: unknown) => typeof v === "string" && v.trim() !== "";
 
-/** A link the chat may open: http(s), or a path on this Loft. */
-const safeLink = (u: unknown): u is string => typeof u === "string" && (/^https?:\/\//i.test(u) || (u.startsWith("/") && !u.startsWith("//")));
+/** A link the chat may open: http(s), or a path on this Loft. A browser reads `\` as `/` and drops tabs and
+ * newlines, so a path with either (`/\host`, `/\t/host`) would be `//host`. */
+const safeLink = (u: unknown): u is string =>
+  typeof u === "string" && (/^https?:\/\//i.test(u) || (u.startsWith("/") && !u.startsWith("//") && !/[\\\x00-\x1f\x7f-\x9f]/.test(u)));
 
 /** Each Component the web draws, and whether its data can be drawn. */
 const DRAWN: Record<string, (data: any) => boolean> = {
