@@ -151,6 +151,16 @@ pub fn import_image(state: &AppState, agent_id: &str, path: &str) -> Result<Stri
 /// Copies an HTML page the agent made (a grill preview) into its uploads, at most `MAX_HTML_CHARS` of UTF-8, and
 /// returns the stored name. A relative path is taken from the agent's workspace.
 pub fn import_html(state: &AppState, agent_id: &str, path: &str) -> Result<String, String> {
+    let text = read_html(state, agent_id, path)?;
+    let file = format!("{}.html", uuid::Uuid::new_v4());
+    let d = dir(state, agent_id);
+    std::fs::create_dir_all(&d).and_then(|_| std::fs::write(d.join(&file), text)).map_err(|e| format!("can't copy {path}: {e}"))?;
+    Ok(file)
+}
+
+/// Reads an HTML page the agent made (a grill preview or a spec mockup): at most `MAX_HTML_CHARS` of UTF-8. A
+/// relative path is taken from the agent's workspace.
+pub fn read_html(state: &AppState, agent_id: &str, path: &str) -> Result<String, String> {
     let too_big = || format!("{path} is over {MAX_HTML_CHARS} characters");
     let bytes = read_file(state, agent_id, path, (MAX_HTML_CHARS * 4) as u64).map_err(|e| match e {
         ReadError::Missing => format!("no file at {path}"),
@@ -162,10 +172,7 @@ pub fn import_html(state: &AppState, agent_id: &str, path: &str) -> Result<Strin
     if text.chars().count() > MAX_HTML_CHARS {
         return Err(too_big());
     }
-    let file = format!("{}.html", uuid::Uuid::new_v4());
-    let d = dir(state, agent_id);
-    std::fs::create_dir_all(&d).and_then(|_| std::fs::write(d.join(&file), text)).map_err(|e| format!("can't copy {path}: {e}"))?;
-    Ok(file)
+    Ok(text)
 }
 
 /// Reads an image file the agent made, under the same filter and limit as an uploaded image: its bytes and the
