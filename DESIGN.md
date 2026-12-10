@@ -365,9 +365,12 @@ skeletons and small boxes.
 - The main scroll areas on the desktop (the chat, the agent list, the Home, the Project page,
   Needs you, the issue page) draw their own `scroll-thumb`: 6px, no track, 3px from the edge,
   shown while scrolling or hovered and gone 1s after. It never widens, hovered or dragged.
-  Hitting the top or the end, or pushing on past it, squashes it about 15% against that edge,
-  and it springs back in 420ms (`cubic-bezier(.34, 1.45, .5, 1)`). The scrolling itself stays
-  native. Phones, menus and dialogs keep the native bar.
+  Pushing on past the top or the end (wheel, trackpad or dragging the thumb) is a rubber band:
+  the thumb shortens against that edge, down to half its length, and the content yields with
+  it, up to 40px, both following how hard the push is. Just reaching the edge does nothing, and
+  keys never do. Easing off lets both come back smoothly in about 0.4s, with no spring and never
+  past their place. The scrolling itself stays native. Phones, menus and dialogs keep the native
+  bar.
 - Under `prefers-reduced-motion`, nothing animates: every element renders in its final state,
   the flock included, and the board jumps to its new view.
 
