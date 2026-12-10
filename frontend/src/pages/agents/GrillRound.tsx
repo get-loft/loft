@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { AppWindow, Check, CornerDownLeft, Maximize2, MessageCircle, Send, Sparkles, Wand2 } from "lucide-react";
+import { AppWindow, Check, CornerDownLeft, CornerDownRight, Maximize2, MessageCircle, Send, Sparkles, Wand2 } from "lucide-react";
 import { MD_CODE } from "./Components";
 import { api, grillError, type GrillQuestion, type GrillSession, type Message } from "../../lib/api";
 import { cx } from "../../lib/format";
@@ -18,11 +18,15 @@ import { useAction } from "../../lib/useAction";
 import { RoundNote, sendRound } from "./RoundNote";
 import { useDraftField } from "./useDraftField";
 
-type Posted = Pick<GrillQuestion, "id" | "text" | "recommendation" | "from_round" | "preview" | "option_previews" | "html_preview" | "option_html_previews" | "preview_width"> & { options?: string[] };
+/** A question's answer as it was sent: `state` is answered, discuss, decided or carried (sent unanswered). */
+type SentAnswer = { state: string; text?: string | null; accepted?: boolean; images?: string[] };
+type Posted = Pick<GrillQuestion, "id" | "text" | "recommendation" | "from_round" | "preview" | "option_previews" | "html_preview" | "option_html_previews" | "preview_width"> & { options?: string[]; sent?: SentAnswer };
 
 /**
  * A round the agent posted (`meta.grill.role == "round"`). The round waiting for answers shows as cards
- * with Accept and an answer field, fed by the live session; earlier rounds show their questions read-only.
+ * with Accept and an answer field, fed by the live session; earlier rounds show their questions read-only, and a sent
+ * one (`meta.grill.sent`) each answer under its question and the Round note last. Rounds sent before Loft recorded
+ * answers on them, and ones ended or replaced unsent, show only their questions.
  */
 export function GrillRound({ m, agentId, session }: { m: Message; agentId: string; session: GrillSession | null }) {
   const g = m.meta?.grill ?? {};
@@ -43,17 +47,31 @@ export function GrillRound({ m, agentId, session }: { m: Message; agentId: strin
   };
 
   const answered = live.filter((q) => q.state !== "open").length;
+  const sent = !open && !!g.sent;
+  const note: { text: string; images: string[] } | null = sent ? (g.note ?? null) : null;
   return (
     <div className="pl-9">
       <div className={cx("rounded-2xl border p-4", open ? "border-accent/25 bg-accent/[0.04]" : "border-line bg-ink-900/60")}>
         <div className="mb-3 flex items-center gap-2 font-mono text-[10.5px] uppercase tracking-wider text-fg-3">
           <span className={open ? "text-accent" : undefined}>Round {g.round}</span>
           {g.topic && <span className="truncate normal-case tracking-normal">· {g.topic}</span>}
+          {sent && (
+            <span className="ml-auto shrink-0 text-[11px] normal-case tracking-normal">
+              {posted.filter((q) => q.sent && q.sent.state !== "carried").length} of {posted.length} answered
+            </span>
+          )}
         </div>
-        <div className="space-y-3">
+        <div className={sent ? "divide-y divide-line [&>*]:py-[9px] [&>*:first-child]:pt-0 [&>*:last-child]:pb-0" : "space-y-3"}>
           {open
             ? live.map((q, i) => <QuestionCard key={q.id} n={i + 1} q={q} agentId={agentId} sessionId={session!.session_id} round={g.round} />)
-            : posted.map((q, i) => <PostedQuestion key={q.id} n={i + 1} q={q} agentId={agentId} />)}
+            : posted.map((q, i) => <PostedQuestion key={q.id} n={i + 1} q={q} agentId={agentId} sent={sent} />)}
+          {note && (
+            <div data-round-note>
+              <div className="mb-1 font-mono text-[10.5px] uppercase tracking-wider text-fg-3">Anything else?</div>
+              {note.text && <div className="whitespace-pre-wrap [overflow-wrap:anywhere] text-[13.5px] text-fg">{note.text}</div>}
+              <Thumbs agentId={agentId} images={note.images ?? []} caption="Round note" of="the Round note" />
+            </div>
+          )}
         </div>
         {open && (
           <div className="mt-4 border-t border-line pt-3">
@@ -137,16 +155,15 @@ function PreviewLink({ text, label, onOpen }: { text: string; label: string; onO
 }
 
 /** A question of a round already sent or followed by another, read-only, with its previews: images as thumbnails,
- * HTML ones as links. */
-function PostedQuestion({ n, q, agentId }: { n: number; q: Posted; agentId: string }) {
+ * HTML ones as links. In a `sent` round its text is cut to two lines and its answer shows under it. */
+function PostedQuestion({ n, q, agentId, sent }: { n: number; q: Posted; agentId: string; sent: boolean }) {
   const previews = usePreviews(agentId, n, q);
   const options = (q.options ?? []).map((o, i) => ({ o, file: optionPreview(q, i) })).filter((x) => x.file);
   const own = questionPreview(q);
+  const text = <Markdown remarkPlugins={[remarkGfm]} components={MD_CODE}>{`${n}. ${q.text}`}</Markdown>;
   return (
     <div className="text-[13.5px]">
-      <div className="prose-chat text-fg-2">
-        <Markdown remarkPlugins={[remarkGfm]} components={MD_CODE}>{`${n}. ${q.text}`}</Markdown>
-      </div>
+      {sent ? <ClampedText>{text}</ClampedText> : <div className="prose-chat text-fg-2">{text}</div>}
       {own &&
         (isHtml(own) ? (
           <div className="ml-4 mt-1">
@@ -169,8 +186,110 @@ function PostedQuestion({ n, q, agentId }: { n: number; q: Posted; agentId: stri
           )}
         </div>
       )}
-      <div className="mt-0.5 pl-4 text-[12.5px] text-fg-3">Recommended: {q.recommendation}</div>
+      {sent ? <SentAnswerRow q={q} agentId={agentId} n={n} /> : <div className="mt-0.5 pl-4 text-[12.5px] text-fg-3">Recommended: {q.recommendation}</div>}
       {previews.viewer}
+    </div>
+  );
+}
+
+/** A question's text cut to two lines. When it is longer, it is a button that shows it whole and cuts it again. */
+function ClampedText({ children }: { children: React.ReactNode }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [long, setLong] = useState(false);
+  const [whole, setWhole] = useState(false);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (el && !whole) setLong(el.scrollHeight > el.clientHeight + 1);
+  }, [children, whole]);
+  const toggle = () => setWhole((w) => !w);
+  return (
+    <div
+      ref={box}
+      data-question-text
+      className={cx("prose-chat text-fg-2 [&_li]:my-0! [&_ol]:my-0!", !whole && "line-clamp-2", long && "cursor-pointer rounded-sm focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent")}
+      {...(long && {
+        role: "button",
+        tabIndex: 0,
+        "aria-expanded": whole,
+        onClick: (e: React.MouseEvent) => !(e.target as HTMLElement).closest("a") && toggle(),
+        onKeyDown: (e: React.KeyboardEvent) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            toggle();
+          }
+        },
+      })}
+    >
+      {children}
+    </div>
+  );
+}
+
+/** A sent question's answer, with the open round's marks: the recommendation shows only where it became the decision. */
+function SentAnswerRow({ q, agentId, n }: { q: Posted; agentId: string; n: number }) {
+  const a = q.sent;
+  const mark = "inline-flex shrink-0 items-center gap-1 font-mono text-[11.5px]";
+  const rec = <div className="mt-0.5 text-[12.5px] text-fg-3">{q.recommendation}</div>;
+  let body: React.ReactNode;
+  if (a?.state === "answered" && a.accepted) {
+    body = (
+      <>
+        <span className={cx(mark, "text-good")}>
+          <Check className="size-3.5" aria-hidden /> Accepted
+        </span>
+        {rec}
+      </>
+    );
+  } else if (a?.state === "decided") {
+    body = (
+      <>
+        <span className={cx(mark, "text-good")}>
+          <Wand2 className="size-3.5" aria-hidden /> Left to the agent
+        </span>
+        {rec}
+      </>
+    );
+  } else if (a?.state === "answered") {
+    body = (
+      <div className="flex items-start gap-1.5">
+        <CornerDownRight className="mt-0.5 size-3.5 shrink-0 text-fg-3" aria-hidden />
+        <span className="sr-only">Your answer: </span>
+        <span className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere] text-[13px] text-fg">{a.text}</span>
+      </div>
+    );
+  } else if (a?.state === "discuss") {
+    body = (
+      <div className="flex items-start gap-x-1.5 max-md:flex-wrap">
+        <span className={cx(mark, "pt-px text-accent")}>
+          <MessageCircle className="size-3.5" aria-hidden /> To discuss
+        </span>
+        <span className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere] text-[13px] text-fg-2">{a.text}</span>
+      </div>
+    );
+  } else {
+    body = <span className={cx(mark, "text-fg-3")}>No answer · asked again next round</span>;
+  }
+  const images = a && ["answered", "discuss"].includes(a.state) ? (a.images ?? []) : [];
+  return (
+    <div data-answer={a?.state ?? "none"} className="ml-4 mt-1">
+      {body}
+      <Thumbs agentId={agentId} images={images} caption={`Question ${n} · your answer`} of={`your answer to question ${n}`} />
+    </div>
+  );
+}
+
+/** Images sent with an answer or the Round note: 96x64 thumbnails that open the viewer. */
+/** `caption` names them in the viewer; `of` in each thumbnail's label. */
+function Thumbs({ agentId, images, caption, of }: { agentId: string; images: string[]; caption: string; of: string }) {
+  const [at, setAt] = useState<number | null>(null);
+  if (images.length === 0) return null;
+  const all = images.map((f) => ({ src: api.uploadUrl(agentId, f), caption }));
+  return (
+    <div className="mt-1.5 flex flex-wrap gap-2">
+      {all.map((img, i) => (
+        <Thumb key={img.src} src={img.src} label={`Open image ${i + 1} of ${of} full screen`} onOpen={() => setAt(i)} className="block h-16 w-24 rounded-lg border border-line hover:border-white/25" imgClassName="size-full object-cover" />
+      ))}
+      {at != null && <ImageViewer images={all} start={at} onClose={() => setAt(null)} />}
     </div>
   );
 }
