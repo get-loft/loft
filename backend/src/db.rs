@@ -2366,6 +2366,19 @@ impl Db {
         .optional()?)
     }
 
+    /// The chat message that posted round `round` of grill session `session_id`; the newest when there are more.
+    pub fn grill_round_message(&self, agent_id: &str, session_id: &str, round: u32) -> Result<Option<Message>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT id, agent_id, run_id, role, kind, content, meta, created_at FROM messages WHERE agent_id = ?1 \
+             AND json_extract(meta, '$.grill.role') = 'round' AND json_extract(meta, '$.grill.session_id') = ?2 \
+             AND json_extract(meta, '$.grill.round') = ?3 ORDER BY id DESC LIMIT 1",
+            params![agent_id, session_id, round],
+            message_from_row,
+        )
+        .optional()?)
+    }
+
     /// The `run_start` marker of run `run_id`, before message `before`: its meta says what started the run.
     /// Walks back from `before`, so it costs the run's length, not the agent's history.
     pub fn run_start(&self, agent_id: &str, run_id: &str, before: i64) -> Result<Option<Message>> {

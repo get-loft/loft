@@ -1195,6 +1195,23 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
   if (m.kind === "remembered") return <Remembered m={m} />;
   if (m.kind === "thinking") return <Thinking m={m} />;
   if (m.meta?.grill?.role === "round") return <GrillRound m={m} agentId={agent.id} session={grill} />;
+  // Your answers to a round, sent since its card shows them: one line. Older ones, without the count, stay a bubble.
+  if (m.role === "user" && m.meta?.grill?.role === "answers" && m.meta.grill.total != null) {
+    const g = m.meta.grill;
+    return (
+      <div id={messageAnchor(m.id)} data-round-sent className="flex min-h-7 flex-wrap items-center justify-end gap-x-1 gap-y-0.5 pt-2 font-mono text-[11px] text-fg-3" {...press}>
+        <Check className="size-3.5 shrink-0 text-good" aria-hidden />
+        <span className="px-1">
+          You sent round {g.round}
+          <span aria-hidden> ·</span>
+          <span className="sr-only">,</span> {g.answered} of {g.total} answered
+        </span>
+        <time dateTime={m.created_at} title={fmtDateTime(m.created_at)} className="px-1 tabular-nums">{fmtClock(m.created_at)}</time>
+        {save}
+        {reply}
+      </div>
+    );
+  }
   if (m.role === "user" && m.meta?.from_member) return <HandoffBubble m={m} agent={agent} />;
   if (m.role === "user" && m.meta?.from_agent) {
     const from = findAgent(agents, m.meta.from_agent.id);
