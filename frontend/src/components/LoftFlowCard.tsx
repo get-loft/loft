@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { api } from "../lib/api";
 import { errorText, useAction } from "../lib/useAction";
 import { cx } from "../lib/format";
@@ -6,7 +7,7 @@ import { fmtDateTime, relTime } from "../lib/time";
 import { useWidth } from "../hooks/useWidth";
 import { useMedia } from "../hooks/useMedia";
 import {
-  addCheckStep, addFinalReview, DESIGN, addRole, asksFirst, changeLine, describeChange, designerJobs, graphRows, labelWords, missingRoles, moveStep, plainWords,
+  addCheckStep, addFinalReview, DESIGN, addRole, changeLine, describeChange, designerJobs, graphRows, labelWords, missingRoles, moveStep, plainWords,
   proposalRows, removeRole, removeStep, same, setDesign, setLabel, templateOf,
   type FlowRole, type FlowStep, type LoftFlowView, type Mark, type PlainStep, type StepKind, type Template,
 } from "../lib/loftflow";
@@ -18,7 +19,9 @@ import { ConfirmDialog, Dialog } from "./Dialog";
 import { Describe, DraftingLine, Templates, type Drafting } from "./LoftFlowStart";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { ErrorLine } from "./Callout";
-import { clearToast, toast } from "./FloatingBar";
+import { FloatingBar, toast } from "./FloatingBar";
+import { ActionButton } from "./ActionButton";
+import { LeaveGuard } from "./LeaveGuard";
 import { menuShift } from "../lib/tipPosition";
 import { ArrowLeft, ChevronDown, X } from "lucide-react";
 import { chipsByRole, eventWords, nodeStates, sentToYou, type NodeState, type Tone } from "../lib/loftflowLive";
@@ -79,16 +82,21 @@ function stepOf(steps: FlowStep[], p: Picked): number {
 /** The project's LoftFlow in Project settings, drawn as its agent graph: how every ticket travels, top to bottom, one
  *  node per role with its sticker, the checks that run together in a frame, a label condition in words on its edge
  *  and the dashed red loop from a failed check back to the Dev. Tapping a node, a frame's caption or an edge's words
- *  opens its panel: beside the canvas at xl, a bottom sheet below. Every edit saves at once and offers Undo; a failed
- *  save puts the flow back and says why. A Lead's proposal waiting in Needs you takes the graph's place, read-only,
- *  with its New, Changed and Removed marks, until it's approved or rejected here.
- *  A flow never changed opens on the templates and "Describe how you want work checked" (#1033); later the templates
- *  open from the card's button and the box sits under the graph. A template over a flow the user changed asks first.
- *  A description wakes the project's Lead, and the graph says it's drafting until its proposal comes back marked. */
+ *  opens its panel: beside the canvas at xl, a bottom sheet below. Edits and template picks change a draft (#1186):
+ *  the bar at the bottom says what changed, with Discard and Save, and leaving asks first. Live shows the saved flow.
+ *  A Lead's proposal waiting in Needs you takes the graph's place, read-only, with its New, Changed and Removed marks,
+ *  until it's approved or rejected here; one that comes during a draft waits behind a line until it's saved or
+ *  discarded. A flow never changed opens on the templates and "Describe how you want work checked" (#1033); later the
+ *  templates open from the card's button and the box sits under the graph. A template over unsaved hand edits asks
+ *  first. A description wakes the project's Lead, and the graph says it's drafting until its proposal comes back marked. */
 export function LoftFlowCard({ project }: { project: string }) {
   const [view, setView] = useState<LoftFlowView | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
+  // The draft: what the editor shows and Save writes. `view.flow` is the saved flow.
   const [steps, setSteps] = useState<FlowStep[]>([]);
+  // What each edit of the draft did, in words, for the bar.
+  const [edits, setEdits] = useState<string[]>([]);
+  const [saving, setSaving] = useState(false);
   const [fail, setFail] = useState<string | null>(null);
   const [picked, setPicked] = useState<Picked | null>(null);
   // Opened from an edge's words: focus goes to "Checks".
@@ -105,71 +113,70 @@ export function LoftFlowCard({ project }: { project: string }) {
   const canvas = useWidth<HTMLDivElement>();
   const shown = useRef<FlowStep[]>([]);
   shown.current = steps;
-  const saving = useRef(false);
 
+  const findProposal = useCallback(() => {
+    api.needsYouList().then((l) => setProposal(l.items.find((i) => i.loftflow?.project === project) ?? null)).catch(() => {});
+  }, [project]);
   const load = useCallback(() => {
     setView(null);
     setLoadErr(null);
     setProposal(null);
+    setEdits([]);
     api.loftflow(project).then((v) => (setView(v), setSteps(v.flow.steps))).catch((e) => setLoadErr(errorText(e)));
     // A Lead's proposal for this project, if one waits: it shows in the graph's place.
-    api.needsYouList().then((l) => setProposal(l.items.find((i) => i.loftflow?.project === project) ?? null)).catch(() => {});
-  }, [project]);
+    findProposal();
+  }, [project, findProposal]);
   useEffect(load, [load]);
-
-  // An edit made while a save runs: it shows at once and saves right after (the latest one holds every edit before it).
-  type Edit = { next: FlowStep[]; undo: string; prev: FlowStep[] };
-  const waiting = useRef<Edit | null>(null);
-
-  const send = useCallback(
-    (e: Edit) => {
-      saving.current = true;
-      api
-        .setLoftflow(project, e.next)
-        .then((v) => {
-          setView(v);
-          // A later edit is still to save: keep showing it.
-          if (waiting.current) return;
-          setSteps(v.flow.steps);
-          toast(e.undo, { label: "Undo", run: () => saveRef.current(e.prev) });
-        })
-        .catch((err) => {
-          // Put back what was saved last: the edits waiting on this one go too.
-          setSteps(e.prev);
-          setFail(errorText(err));
-          waiting.current = null;
-        })
-        .finally(() => {
-          saving.current = false;
-          const w = waiting.current;
-          waiting.current = null;
-          if (w) send(w);
-        });
-    },
-    [project],
-  );
 
   const roles = view?.roles ?? [];
   const role = (r: string): FlowRole => roles.find((x) => x.role === r) ?? { role: r, label: r, agent: null };
   const name = (r: string) => role(r).label;
+  const saved = view?.flow.steps ?? [];
+  const dirty = !!view && !same(steps, saved);
 
-  /** Shows `next` and saves it, after the save running if there is one; a failure or Undo puts back `prev`. */
-  const save = (next: FlowStep[], prev = shown.current, say?: string) => {
-    if (same(next, prev)) return;
-    // An Undo still showing would put back the flow from before this edit too, so it goes.
-    clearToast();
-    setSteps(next);
+  /** Puts `next` in the draft; `say`: the edit in words, when `describeChange`'s aren't the ones. `fresh`: it replaces
+   *  the edits before it (a template). Back at the saved flow, there's nothing to say. */
+  const edit = (next: FlowStep[], say?: string, fresh = false) => {
+    const was = shown.current;
+    if (same(next, was)) return;
     shown.current = next;
+    setSteps(next);
     setFail(null);
-    const e = { next, undo: say ?? sentence(describeChange(prev, next, name)), prev };
-    if (saving.current) waiting.current = e;
-    else send(e);
+    const words = say ?? describeChange(was, next, name);
+    setEdits((l) => (same(next, saved) ? [] : fresh ? [words] : [...l, words]));
   };
-  const saveRef = useRef(save);
-  saveRef.current = save;
+
+  const discard = () => {
+    shown.current = saved;
+    setSteps(saved);
+    setEdits([]);
+    setFail(null);
+  };
+  /** Writes the draft: one entry in Changes. A failure keeps the draft and says why in the bar. */
+  const saveDraft = () => {
+    const sent = steps;
+    setSaving(true);
+    setFail(null);
+    api
+      .setLoftflow(project, sent)
+      .then((v) => {
+        setView(v);
+        // An edit made while it saved stays a draft.
+        if (same(shown.current, sent)) {
+          shown.current = v.flow.steps;
+          setSteps(v.flow.steps);
+          setEdits([]);
+        }
+        // A proposal that waited behind the draft shows now, stale after this save.
+        if (proposal) findProposal();
+      })
+      .catch((e) => setFail(errorText(e)))
+      .finally(() => setSaving(false));
+  };
 
   const live = mode === "live";
-  const p = live ? null : (proposal?.loftflow ?? null);
+  // During a draft a proposal waits behind its line: it would replace what the user is editing.
+  const p = live || dirty ? null : (proposal?.loftflow ?? null);
   const rows = p ? proposalRows(p.now.steps, p.proposed.steps) : graphRows(view ? steps : DEFAULT_FLOW);
   const editable = !!view && !p && !live;
   const laid = canvas.width ? layout(rows, canvas.width, editable) : null;
@@ -183,8 +190,9 @@ export function LoftFlowCard({ project }: { project: string }) {
     if (picked && !open) setPicked(null);
   }, [picked, open]);
 
-  const use = (t: Template) => (setAsk(null), setStart(false), save(t.steps, shown.current, `Used the ${t.name} template`));
-  const pickTemplate = (t: Template) => (view && asksFirst(view, steps) ? setAsk(t) : use(t));
+  const use = (t: Template) => (setAsk(null), setStart(false), edit(t.steps, `used the ${t.name} template`, true));
+  // It asks only over unsaved hand edits: a draft that is another template loses nothing of the user's.
+  const pickTemplate = (t: Template) => (dirty && !templateOf(steps) ? setAsk(t) : use(t));
 
   // The Lead's draft: it's back when a new proposal for this project waits in Needs you. A run that ends without one
   // (after a moment, in case another run of the Lead's follows) stopped without a draft.
@@ -257,9 +265,8 @@ export function LoftFlowCard({ project }: { project: string }) {
       picked={open}
       role={role}
       project={project}
-      fail={fail}
       focusChecks={toChecks}
-      save={save}
+      save={edit}
       onMove={(n) => (setPicked({ ...open, n }), setSaid(`Check moved to step ${n + 1} of ${steps.filter((s) => s.kind === "check").length}.`))}
       onClose={close}
     />
@@ -267,7 +274,7 @@ export function LoftFlowCard({ project }: { project: string }) {
 
   const starting = !!view && !p && (start ?? view.default);
   const current = templateOf(steps)?.name ?? null;
-  const describe = view && <Describe lead={view.lead} start={starting} drafting={drafting} onSend={sendDraft} />;
+  const describe = view && <Describe lead={view.lead} start={starting} drafting={drafting} blocked={dirty} onSend={sendDraft} />;
   const templatesButton = view && !p && (
     <button type="button" className="btn shrink-0" aria-expanded={starting} onClick={() => setStart(!starting)}>
       {current ?? "Templates"}
@@ -303,10 +310,14 @@ export function LoftFlowCard({ project }: { project: string }) {
       ) : (
         <>
           {live && view ? (
-            <Live project={project} steps={steps} role={role} xl={xl} phone={phone} />
+            <>
+              <Live project={project} steps={saved} role={role} xl={xl} phone={phone} />
+              {dirty && <p className="text-[12.5px] text-fg-3">Showing the saved flow. Your changes aren't saved yet.</p>}
+            </>
           ) : (
           <>
           {p && proposal && <ProposalBanner item={proposal} onDone={load} />}
+          {dirty && proposal && <ProposalWaits item={proposal} />}
           {drafting && !drafting.failed && <DraftingLine drafting={drafting} />}
           {starting && (
             <div data-start className="space-y-4">
@@ -323,7 +334,7 @@ export function LoftFlowCard({ project }: { project: string }) {
               style={{ minHeight: laid?.height ?? 480 }}
             >
               {laid && (view ? (
-                <Graph laid={laid} role={role} steps={steps} picked={open} editable={editable} onPick={pick} onAdd={(r) => save(addCheckStep(steps, r))} onAddRole={(i, r) => save(addRole(steps, i, r))} />
+                <Graph laid={laid} role={role} steps={steps} picked={open} editable={editable} onPick={pick} onAdd={(r) => edit(addCheckStep(steps, r))} onAddRole={(i, r) => edit(addRole(steps, i, r))} />
               ) : (
                 <Skeleton laid={laid} />
               ))}
@@ -346,14 +357,13 @@ export function LoftFlowCard({ project }: { project: string }) {
             )}
           </div>
           {view && laid && !laid.note && laid.loop.length > 0 && <Legend />}
-          {fail && !open && <FailLine why={fail} />}
           {!xl && plain && <div className="max-w-[560px]">{plain}</div>}
           {!starting && describe}
           {view && <Changes view={view} name={name} />}
           {ask && (
             <ConfirmDialog
               title={`Use the ${ask.name} template?`}
-              body={`It replaces the flow you changed. You can undo it right after.`}
+              body="It replaces your unsaved changes."
               confirmLabel={`Use ${ask.name}`}
               onConfirm={() => use(ask)}
               onClose={() => setAsk(null)}
@@ -368,6 +378,10 @@ export function LoftFlowCard({ project }: { project: string }) {
           </>
           )}
           <p aria-live="polite" className="sr-only">{said}</p>
+          {/* The bar, announced once when it appears. */}
+          <p aria-live="polite" className="sr-only" data-draft-said>{dirty ? "Unsaved changes." : ""}</p>
+          {dirty && <DraftBar edits={edits.length ? edits : [describeChange(saved, steps, name)]} phone={phone} saving={saving} fail={fail} onDiscard={discard} onSave={saveDraft} />}
+          <LeaveGuard when={dirty} />
         </>
       )}
     </SettingsCard>
@@ -482,8 +496,32 @@ function Live({ project, steps, role, xl, phone }: { project: string; steps: Flo
   );
 }
 
-function FailLine({ why }: { why: string }) {
-  return <p role="alert" className="text-[12.5px] text-bad [overflow-wrap:anywhere]">Couldn't save: {why}. Your change was undone.</p>;
+const changes = (n: number) => `${n} change${n === 1 ? "" : "s"}`;
+
+/** The draft's bar at the bottom: what changed in words (over three, how many; on a phone, always how many), Discard
+ *  and Save. A failed save says why in its place. On body, last: the card would hold a fixed bar inside it, and Discard
+ *  and Save come after the editor in Tab order. */
+function DraftBar({ edits, phone, saving, fail, onDiscard, onSave }: { edits: string[]; phone: boolean; saving: boolean; fail: string | null; onDiscard: () => void; onSave: () => void }) {
+  const words = phone ? changes(edits.length) : `Unsaved changes · ${edits.length > 3 ? changes(edits.length) : sentence(edits.join(", "))}`;
+  return createPortal(
+    <FloatingBar at="bottom">
+      <span className={cx("min-w-0 truncate", fail ? "text-bad" : "text-fg-2")} title={fail ? undefined : words}>{fail ? `Couldn't save: ${fail}` : words}</span>
+      <button type="button" className="btn-ghost shrink-0" disabled={saving} onClick={onDiscard}>Discard</button>
+      <ActionButton className="shrink-0" pending={saving} pendingLabel="Saving…" onClick={onSave}>Save</ActionButton>
+    </FloatingBar>,
+    document.body,
+  );
+}
+
+/** A Lead's proposal that came during a draft: one line until the draft is saved or discarded. */
+function ProposalWaits({ item }: { item: NeedsYouItem }) {
+  const avatar = item.loftflow?.lead_avatar;
+  return (
+    <div data-proposal-waits className="flex items-center gap-2.5 rounded-xl border border-line-strong bg-ink-850 px-3 py-2 text-[13px] text-fg-2">
+      {avatar && <Sticker avatar={avatar} lead size={22} />}
+      <span className="min-w-0 [overflow-wrap:anywhere]"><span className="text-fg">{item.agent?.name ?? "The Lead"} proposed a change.</span> Save or discard yours to see it.</span>
+    </div>
+  );
 }
 
 const place = (b: Box, o = { x: 0, y: 0 }) => ({ left: b.x - b.w / 2 - o.x, top: b.y - b.h / 2 - o.y, width: b.w, height: b.h });
@@ -680,12 +718,11 @@ function StateLine({ role, state, short }: { role: string; state: NodeState; sho
 
 /** A node's or a frame's panel: what the step does and its edits, by what was tapped. Beside the canvas at xl, in the
  *  sheet below. */
-function Panel({ steps, picked, role, project, fail, focusChecks, save, onMove, onClose }: {
+function Panel({ steps, picked, role, project, focusChecks, save, onMove, onClose }: {
   steps: FlowStep[];
   picked: Picked;
   role: (r: string) => FlowRole;
   project: string;
-  fail: string | null;
   focusChecks: boolean;
   save: (next: FlowStep[]) => void;
   onMove: (n: number) => void;
@@ -757,7 +794,6 @@ function Panel({ steps, picked, role, project, fail, focusChecks, save, onMove, 
 
   return (
     <section ref={box} aria-label={title} className="motion-safe:animate-rise">
-      {fail && <div className="mb-3"><FailLine why={fail} /></div>}
       <div className="flex items-center gap-3">
         {r && (r.agent ? <Sticker avatar={r.agent.avatar} size={40} /> : <span className="size-10 shrink-0 rounded-full border border-dashed border-fg-3/60" />)}
         <div className="min-w-0">
@@ -823,7 +859,7 @@ function Panel({ steps, picked, role, project, fail, focusChecks, save, onMove, 
   );
 }
 
-/** Which tickets a role checks: every ticket, or only those with one of the repo's labels. One tap saves. */
+/** Which tickets a role checks: every ticket, or only those with one of the repo's labels. One tap picks. */
 function Checks({ project, role, label, onPick }: { project: string; role: FlowRole; label?: string; onPick: (l: string | null) => void }) {
   const [labels, setLabels] = useState<{ list: string[] } | { err: string } | null>(null);
   useEffect(() => {

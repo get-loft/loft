@@ -330,6 +330,3 @@ export const TEMPLATES: Template[] = [
 
 /** The template `steps` is, if it is one. */
 export const templateOf = (steps: FlowStep[]) => TEMPLATES.find((t) => same(t.steps, steps)) ?? null;
-
-/** Whether a template would replace work of the user's: a flow they saved that isn't a template. */
-export const asksFirst = (view: LoftFlowView, steps: FlowStep[]) => !view.default && !templateOf(steps);

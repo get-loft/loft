@@ -130,14 +130,15 @@ export function Dialog({ title, onClose, size = "md", top = false, thumb = false
 }
 
 /** Asks before an action: Cancel or `confirmLabel`, red when `danger`. While `pending` it shows `pendingLabel` and a
- *  spinner; `disabled`: it can't run yet. */
-export function ConfirmDialog({ title, body, confirmLabel, pendingLabel, cancelLabel = "Cancel", danger = false, pending = false, disabled = false, error, onConfirm, onClose }: { title: string; body: ReactNode; confirmLabel: string; pendingLabel?: string; cancelLabel?: string; danger?: boolean; pending?: boolean; disabled?: boolean; error?: string | null; onConfirm: () => void; onClose: () => void }) {
+ *  spinner; `disabled`: it can't run yet. `onCancel`: what the cancel button does when it isn't closing (Esc and the
+ *  backdrop still `onClose`). */
+export function ConfirmDialog({ title, body, confirmLabel, pendingLabel, cancelLabel = "Cancel", danger = false, pending = false, disabled = false, error, onConfirm, onClose, onCancel = onClose }: { title: string; body: ReactNode; confirmLabel: string; pendingLabel?: string; cancelLabel?: string; danger?: boolean; pending?: boolean; disabled?: boolean; error?: string | null; onConfirm: () => void; onClose: () => void; onCancel?: () => void }) {
   return (
     <Dialog title={title} onClose={onClose} size="sm" className="space-y-4 p-5">
       <h3 className="text-[15px] font-medium">{title}</h3>
       <div className="text-[13px] text-fg-2">{body}</div>
       <div className="flex justify-end gap-2">
-        <button className="btn-ghost" onClick={onClose}>{cancelLabel}</button>
+        <button className="btn-ghost" onClick={onCancel}>{cancelLabel}</button>
         <ActionButton variant={danger ? "danger" : "primary"} pending={pending} pendingLabel={pendingLabel} disabled={disabled} onClick={onConfirm}>{confirmLabel}</ActionButton>
       </div>
       <ErrorLine error={error} />
