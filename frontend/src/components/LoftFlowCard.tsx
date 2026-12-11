@@ -152,18 +152,20 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
   const followed = following ? groupFlows[Math.min(whose, groupFlows.length - 1)] : null;
   // Whose flow it follows, or goes back to: a project in two groups follows each one's.
   const teams = groupFlows.length > 1 ? "its team's" : `${groupFlows[0]?.group}'s`;
-  const dirty = !!view && (!!forking || !same(steps, saved));
+  // A group with no flow yet: any pick or edit is a draft, even of the default's shape (Careful), so Save gives it one.
+  const first = !!group && !!view?.default;
+  const dirty = !!view && (!!forking || !same(steps, saved) || (first && edits.length > 0));
 
   /** Puts `next` in the draft; `say`: the edit in words, when `describeChange`'s aren't the ones. `fresh`: it replaces
-   *  the edits before it (a template). Back at the saved flow, there's nothing to say. */
+   *  the edits before it (a template). Back at the saved flow, there's nothing to say, except on a group's first. */
   const edit = (next: FlowStep[], say?: string, fresh = false) => {
     const was = shown.current;
-    if (same(next, was)) return;
+    if (same(next, was) && !(first && fresh)) return;
     shown.current = next;
     setSteps(next);
     setFail(null);
     const words = say ?? describeChange(was, next, name);
-    setEdits((l) => (same(next, saved) && !forking ? [] : fresh ? [words] : [...l, words]));
+    setEdits((l) => (same(next, saved) && !forking && !first ? [] : fresh ? [words] : [...l, words]));
   };
   /** Change for this project only: a draft copied from the group's flow it shows; Save gives the project its own. */
   const fork = () => {
@@ -348,12 +350,13 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
     <>
       {live && view ? (
         <>
-          <Live project={project} steps={saved} role={role} xl={xl} phone={phone} />
+          <Live project={project} steps={followed ? followed.flow.steps : saved} role={role} xl={xl} phone={phone} />
           {dirty && <p className="text-[12.5px] text-fg-3">Showing the saved flow. Your changes aren't saved yet.</p>}
         </>
       ) : (
       <>
-      {!group && view?.own_flow && groupFlows.length > 0 && (
+      {/* Removing the flow, or following the group's again, would drop the draft: not while there's one. */}
+      {!group && view?.own_flow && groupFlows.length > 0 && !dirty && (
         <div data-own-flow className="-mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[12.5px] text-fg-2">
           This project has its own flow.
           <button type="button" className="btn py-1 text-[12.5px]" onClick={() => setUseGroup(true)}>Use {teams} flow</button>
@@ -411,7 +414,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
       )}
       {!starting && describe}
       {view && <Changes view={view} name={name} />}
-      {group && view && !view.default && (
+      {group && view && !view.default && !dirty && (
         <button type="button" className="-ml-2.5 rounded-lg px-2.5 py-1.5 text-[13px] text-bad hover:underline" onClick={() => setRemoving(true)}>Remove {group}'s flow</button>
       )}
       {removing && group && <RemoveFlow group={group} count={follows.length} onRemove={removeFlow} onClose={() => setRemoving(false)} />}

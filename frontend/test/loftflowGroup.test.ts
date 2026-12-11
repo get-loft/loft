@@ -191,6 +191,32 @@ test("no flow yet: the templates start screen with its line, no Remove; a templa
   await unmount();
 });
 
+test("no flow yet, served Loft's default: picking Careful (the default's shape) is a draft Save writes", async () => {
+  const { TEMPLATES } = await vite.ssrLoadModule("/src/lib/loftflow.ts");
+  const careful = TEMPLATES.find((t: { name: string }) => t.name === "Careful").steps;
+  shown = group({ default: true, log: [], flow: { steps: careful }, own: [] });
+  writes.length = 0;
+  const { unmount } = await page("/agents/groups/Kiln/flow");
+  await click(all("[data-start] button[aria-pressed]").find((b) => text(b).includes("Careful"))!);
+  await click(button("Save for 2 projects")!);
+  await settle();
+  assert.deepEqual(writes.map((w) => [w.method, w.body.steps]), [["PUT", careful]]);
+  assert.ok(button("Remove Kiln's flow"), "the group has a flow now");
+  await unmount();
+});
+
+test("Remove isn't offered while a draft is open: it would drop it", async () => {
+  shown = group();
+  const { div, unmount } = await page("/agents/groups/Kiln/flow");
+  await click(div.querySelector('[data-pick="check:0:qa"]')!);
+  await click(button("Remove from Check")!);
+  assert.ok(button("Save for 2 projects"), "a draft");
+  assert.ok(!button("Remove Kiln's flow"));
+  await click(button("Discard")!);
+  assert.ok(button("Remove Kiln's flow"), "back once it's gone");
+  await unmount();
+});
+
 test("Remove at the foot of Changes asks, Cancel keeps it, Remove flow removes it and shows the start screen", async () => {
   shown = group();
   writes.length = 0;
