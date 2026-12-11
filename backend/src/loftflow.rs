@@ -116,7 +116,23 @@ pub fn checks(state: &AppState, project: &str, group: &str) -> Vec<Vec<StepRole>
 /// Whether the flow `project` runs for `group` has its Design step on: UI tickets wait for the design from the
 /// spec's UI grill.
 pub fn design_on(state: &AppState, project: &str, group: &str) -> bool {
-    flow(state, project, group).steps.iter().any(|s| s.kind == Kind::Design && s.on)
+    design_is_on(&flow(state, project, group))
+}
+
+/// Whether flow `f` has its Design step on.
+fn design_is_on(f: &LoftFlow) -> bool {
+    f.steps.iter().any(|s| s.kind == Kind::Design && s.on)
+}
+
+/// `project`'s own flow was saved or removed: a waiting proposal for it now shows another Now, out of date, so an open
+/// Needs you redraws it; and when its Design step went off (`designed` before) for `group`, its held UI tickets start.
+async fn project_flow_changed(state: &AppState, project: &str, group: &str, designed: bool) {
+    if state.db.loftflow_proposals().unwrap_or_default().iter().any(|p| p.project == project) {
+        crate::needs_you::changed(state);
+    }
+    if designed && !design_on(state, project, group) {
+        crate::delivery::flow_changed(state, project).await;
+    }
 }
 
 /// Whether the flow `project` runs for `group` ends with the final Code Review.
@@ -333,23 +349,31 @@ pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -
         let had = saved(&state, &key);
         let before = group_flow(&state, &g);
         // A first save keeps even the default's shape: the group has a flow from now on.
-        if had.is_none() || after != before {
+        let changed = had.is_none() || after != before;
+        if changed {
             let (b, a) = (serde_json::to_string(&before).unwrap(), serde_json::to_string(&after).unwrap());
             state.db.save_loftflow(&key, "user", "", &b, &a)?;
-            // A waiting proposal for the group, or for a project that follows it, now shows another Now.
-            if !state.db.loftflow_proposals()?.is_empty() {
-                crate::needs_you::changed(&state);
-            }
-            if had.is_some_and(|f| f.steps.iter().any(|s| s.kind == Kind::Design && s.on)) && !after.steps.iter().any(|s| s.kind == Kind::Design && s.on) {
-                crate::delivery::group_flow_changed(&state, &g).await;
-            }
         }
         // Projects of the group the user ticked to follow it (the first save asks): each loses its own flow, logged
-        // in its Changes.
+        // in its Changes. Done before the wakes below, so they read the flow each project runs from now on.
         let mine = group_projects(&state.db.list_agents()?, &g);
+        let mut followed = Vec::new();
         for p in body["follow"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             if let (true, Some(own)) = (mine.iter().any(|m| m == p), saved(&state, p)) {
                 state.db.remove_loftflow(p, "user", &g, &serde_json::to_string(&own).unwrap())?;
+                followed.push((p, design_is_on(&own)));
+            }
+        }
+        // A waiting proposal for the group, or for a project that follows it, now shows another Now.
+        if (changed || !followed.is_empty()) && !state.db.loftflow_proposals()?.is_empty() {
+            crate::needs_you::changed(&state);
+        }
+        if changed && had.as_ref().is_some_and(design_is_on) && !design_is_on(&after) {
+            crate::delivery::group_flow_changed(&state, &g).await;
+        }
+        for (p, designed) in followed {
+            if designed && !design_on(&state, p, &g) {
+                crate::delivery::flow_changed(&state, p).await;
             }
         }
         return Ok(Json(group_view(&state, &g)));
@@ -370,13 +394,7 @@ pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -
     if after != before || following.is_some() {
         let (b, a) = (serde_json::to_string(&before).unwrap(), serde_json::to_string(&after).unwrap());
         state.db.save_loftflow(&project, "user", &group, &b, &a)?;
-        // A waiting proposal now shows another Now, out of date: an open Needs you redraws it.
-        if state.db.loftflow_proposals()?.iter().any(|p| p.project == project) {
-            crate::needs_you::changed(&state);
-        }
-        if designed && !design_on(&state, &project, "") {
-            crate::delivery::flow_changed(&state, &project).await;
-        }
+        project_flow_changed(&state, &project, &group, designed).await;
     }
     Ok(Json(view(&state, &project)))
 }
@@ -391,12 +409,7 @@ pub async fn delete_route(State(state): State<AppState>, Query(q): Query<FlowQue
         let designed = design_on(&state, &project, &group);
         if let Some(before) = saved(&state, &project) {
             state.db.remove_loftflow(&project, "user", &group, &serde_json::to_string(&before).unwrap())?;
-            if state.db.loftflow_proposals()?.iter().any(|p| p.project == project) {
-                crate::needs_you::changed(&state);
-            }
-            if designed && !design_on(&state, &project, &group) {
-                crate::delivery::flow_changed(&state, &project).await;
-            }
+            project_flow_changed(&state, &project, &group, designed).await;
         }
         return Ok(Json(view(&state, &project)));
     };
@@ -407,7 +420,7 @@ pub async fn delete_route(State(state): State<AppState>, Query(q): Query<FlowQue
         if !state.db.loftflow_proposals()?.is_empty() {
             crate::needs_you::changed(&state);
         }
-        if before.steps.iter().any(|s| s.kind == Kind::Design && s.on) {
+        if design_is_on(&before) {
             crate::delivery::group_flow_changed(&state, &g).await;
         }
     }
@@ -609,7 +622,7 @@ pub async fn decide_route(State(state): State<AppState>, Path(id): Path<i64>, Js
                 let before = group_flow(&state, g);
                 if had.is_none() || after != before {
                     state.db.save_loftflow(&p.project, "lead", &p.reason, &serde_json::to_string(&before).unwrap(), &serde_json::to_string(&after).unwrap())?;
-                    if had.is_some_and(|f| f.steps.iter().any(|s| s.kind == Kind::Design && s.on)) && !after.steps.iter().any(|s| s.kind == Kind::Design && s.on) {
+                    if had.as_ref().is_some_and(design_is_on) && !design_is_on(&after) {
                         crate::delivery::group_flow_changed(&state, g).await;
                     }
                 }
