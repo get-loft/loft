@@ -15874,6 +15874,29 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_re_run_github_never_starts_opens_the_round_past_the_grace_without_saying_it_failed_again() {
+        let (fake, st) = (fake_github(), state());
+        let slug = "octo/ci-flaky-never";
+        let (dev, _) = building(&st, &fake, "ci-flaky-never", &[]).await;
+        ci_on(&fake, slug, "spec/40-rounds", json!([ci_job(77, "test", 1, "failure")]));
+        fake.route("GET", &format!("/repos/{slug}/actions/jobs/77/logs"), 200, json!("first panic"));
+        fake.route("POST", &format!("/repos/{slug}/actions/runs/1/rerun-failed-jobs"), 201, json!({}));
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        let wakes = woken(&st, &dev).len();
+
+        // GitHub accepted the re-run but never ran it: the same failed check is still there once the grace is past.
+        crate::delivery::follow_all(&st).await;
+        assert_eq!((standing(&st, slug, 41).0.as_str(), woken(&st, &dev).len()), ("review", wakes));
+        crate::delivery::update(&st, slug, 40, |d| d.ci_rerun.as_mut().unwrap().rerun_at = (chrono::Utc::now() - chrono::Duration::minutes(11)).to_rfc3339());
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "started");
+        let w = woken(&st, &dev);
+        let last = w.last().unwrap();
+        assert!(last.contains("Loft asked GitHub to re-run the failed jobs once, and GitHub didn't re-run them in time: this is their first failure.\n\n### `test`: failure"), "{last}");
+        assert!(last.contains("first panic") && !last.contains("failed again"), "{last}");
+    }
+
+    #[tokio::test]
     async fn a_red_ci_loft_cant_re_run_is_a_change_round_at_once() {
         let (fake, st) = (fake_github(), state());
         let slug = "octo/ci-flaky-status";

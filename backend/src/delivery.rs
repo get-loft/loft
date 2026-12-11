@@ -4651,7 +4651,7 @@ async fn follow_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
                         return Ok(out);
                     }
                     let (names, log) = failure_of(state, &d.repo, &runs, &statuses, &logs).await;
-                    ci_failed(state, d, t, &head, &names, &failed_again(d, &head, log)).await
+                    ci_failed(state, d, t, &head, &names, &failed_again(d, &head, &runs, log)).await
                 }
                 // Being fixed, waiting for its fix, or waiting for the user: its next commit runs the CI again.
                 _ => Ok(String::new()),
@@ -4990,11 +4990,17 @@ async fn rerun_once(state: &AppState, d: &Delivery, failed: &[Value], statuses: 
     Ok(Some(format!("\nThe CI of {what} failed on `{}` ({names}): Loft asked GitHub to re-run the failed jobs once before a Change round.", short(head))))
 }
 
-/// The failure's log for a Change round, saying first when it failed again on Loft's re-run of commit `head`.
-fn failed_again(d: &Delivery, head: &str, log: String) -> String {
-    match d.ci_rerun.as_ref().filter(|r| r.head == head && !r.passed) {
-        Some(_) => format!("Loft re-ran the failed jobs once, and they failed again.\n\n{log}"),
-        None => log,
+/// The failure's log for a Change round, saying first what came of Loft's re-run of commit `head`: failed check runs
+/// `failed` that aren't the ones it asked to re-run failed again; the same ones mean GitHub never re-ran them.
+fn failed_again(d: &Delivery, head: &str, failed: &[Value], log: String) -> String {
+    let Some(r) = d.ci_rerun.as_ref().filter(|r| r.head == head && !r.passed) else { return log };
+    if failed.is_empty() {
+        return log;
+    }
+    if failed.iter().all(|c| c["id"].as_i64().is_some_and(|id| r.checks.contains(&id))) {
+        format!("Loft asked GitHub to re-run the failed jobs once, and GitHub didn't re-run them in time: this is their first failure.\n\n{log}")
+    } else {
+        format!("Loft re-ran the failed jobs once, and they failed again.\n\n{log}")
     }
 }
 
@@ -5397,7 +5403,7 @@ async fn follow_ready_ci(state: &AppState, d: &Delivery) -> Result<String, Strin
                 return Ok(out);
             }
             let (names, log) = failure_of(state, repo, &runs, &statuses, &logs).await;
-            ready_ci_failed(state, d, &head, &names, &failed_again(d, &head, log)).await
+            ready_ci_failed(state, d, &head, &names, &failed_again(d, &head, &runs, log)).await
         }
     }
 }
