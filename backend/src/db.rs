@@ -98,6 +98,18 @@ pub struct Delivery {
     /// item and the planner's wake, once. Empty before.
     #[serde(default)]
     pub done_at: String,
+    /// When the user started it (RFC 3339): the start of its time, by the clock. Empty while planned, and for one
+    /// started before Loft measured Deliveries, which then shows no time or Change rounds.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+    /// When its time stopped (RFC 3339): Loft marked its PR ready and its CI is green (with `done_at`), or its PR merged
+    /// or closed before. Empty while it runs: a reopen, or a ticket started on the ready PR, clears it again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ended_at: String,
+    /// The Change rounds of its final Code Review and of its ready PR's CI, oldest first. Kept across reopens, as the
+    /// tickets' are, though `final_rounds` (what the limit counts) starts over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub final_change_rounds: Vec<ChangeRound>,
     /// The ready-for-review call failed: the mirror retries it on its next poll.
     #[serde(default)]
     pub ready_retry: bool,
@@ -276,6 +288,21 @@ impl Delivery {
     }
 }
 
+/// A Change round: when (RFC 3339) a ticket or the final Code Review went back to the Dev, and who asked for it: the
+/// reviewing roles ("qa", "security", "designer", "code_reviewer") and "ci" for a CI failure.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChangeRound {
+    pub at: String,
+    pub by: Vec<String>,
+}
+
+impl ChangeRound {
+    /// A Change round asked for by `by`, now.
+    pub fn now(by: &[&str]) -> Self {
+        ChangeRound { at: now(), by: by.iter().map(|b| b.to_string()).collect() }
+    }
+}
+
 /// One resume of a Delivery by the Lead.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LeadResumed {
@@ -378,9 +405,12 @@ pub struct DeliveryTicket {
     /// retried), "needs_human" (too many changes rounds), "elsewhere" (being built outside this Delivery:
     /// never handed out, and done when it closes) or "closed".
     pub state: String,
-    /// Changes-requested rounds so far.
+    /// Changes-requested rounds so far: what the project's Rounds of changes limit counts. Resume starts it over.
     #[serde(default)]
     pub rounds: u32,
+    /// Its Change rounds, oldest first, with who asked for each: never started over, for the Delivery's measures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub change_rounds: Vec<ChangeRound>,
     /// The commits last submitted, oldest first.
     #[serde(default)]
     pub commits: Vec<String>,
@@ -2468,6 +2498,9 @@ impl Db {
                 kept_label: vec![],
                 opened: false,
                 done_at: String::new(),
+                started_at: String::new(),
+                ended_at: String::new(),
+                final_change_rounds: vec![],
                 ready_retry: has(&retry),
                 merge_closed: false,
                 tickets,

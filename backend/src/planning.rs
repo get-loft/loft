@@ -5971,6 +5971,9 @@ pub(crate) mod tests {
         assert_eq!(woken(&st, &dev).len(), before, "the Dev isn't woken a third time");
         assert_eq!(standing(&st, slug, 41).0, "needs_human");
         assert_eq!(posts(&fake, slug, "issues/41/labels").last().unwrap(), &json!({ "labels": ["needs-human"] }));
+        // #693: each Change round, by the CI or QA, the last one included.
+        assert_eq!(rounds_by(&delivery(&st, slug), 41), [vec!["ci".to_string()], vec!["qa".to_string()], vec!["ci".to_string()]]);
+        assert_eq!(crate::delivery::delivery_json(&st, &delivery(&st, slug))["measures"]["by"], json!({ "ci": 2, "qa": 1 }));
     }
 
     #[tokio::test]
@@ -7067,7 +7070,10 @@ pub(crate) mod tests {
         assert_eq!(fake.seen("/graphql").len(), 1);
         assert_eq!(st.db.get_delivery(slug, 41).unwrap().unwrap().state, "ready");
         let done = done_items(&st);
-        assert!(done.len() == 1 && done[0]["title"] == "Delivery done: Store" && done[0]["reason"] == "Every ticket is closed and its reviews passed: PR #500 is ready for review. GitHub Actions: 0 min of jobs on its ticket branch `ticket/41-store`.", "{done:#?}");
+        assert!(done.len() == 1 && done[0]["title"] == "Delivery done: Store", "{done:#?}");
+        let reason = done[0]["reason"].as_str().unwrap();
+        assert!(reason.starts_with("Every ticket is closed and its reviews passed: PR #500 is ready for review. Took ") && reason.ends_with(", 1 Change round, 0 min of GitHub Actions."), "{reason}");
+        assert!(done[0]["text"].as_str().unwrap().ends_with(", from Start to its PR ready with a green CI. 1 Change round: QA 1.\nGitHub Actions: 0 min of jobs on its ticket branch `ticket/41-store`."), "{done:#?}");
         assert!(fake.seen(&format!("/repos/{slug}/issues/41")).iter().all(|s| s.method != "PATCH"), "still open until the merge");
     }
 
@@ -7097,7 +7103,11 @@ pub(crate) mod tests {
         assert_eq!((&again["duplicate"], &again["state"], &again["started"]), (&json!(true), &json!("running"), &json!(true)), "a duplicate carries the Delivery too");
         assert_eq!(woken(&st, &dev).len(), 1);
         // After a reload the page asks Loft, which says who has it.
-        let shown = crate::delivery::issue_delivery(State(st.clone()), Path(t.id.clone())).await.unwrap().0;
+        let mut shown = crate::delivery::issue_delivery(State(st.clone()), Path(t.id.clone())).await.unwrap().0;
+        // Its measures (#693): started now, so its time runs.
+        let m = shown.as_object_mut().unwrap().remove("measures").unwrap();
+        let started = st.db.get_delivery(slug, 41).unwrap().unwrap().started_at;
+        assert!(!started.is_empty() && m["started_at"] == json!(started) && m["live"] == json!(true) && m["change_rounds"] == json!(0), "{m}");
         assert_eq!(shown, json!({ "state": "running", "stall_reason": null, "stall_resets_at": null, "billing_url": null, "state_line": { "tone": "running", "text": "Running." }, "can_pause": true, "can_resume": false, "can_reopen": false, "pr_merged": false, "needs_human": false, "started": true, "under_way": true, "agent_id": dev.id, "agent_name": "Builder", "pr": 500, "checks_url": "https://github.com/octo/solo-issue/pull/500/checks", "ci_since": null, "actions_minutes": 0, "actions_weighted": 0, "draft_again": null, "no_ci": [], "behind": null }));
 
         // A spec's ticket starts from the spec's card; an issue that isn't a ticket has no Delivery.
@@ -7174,7 +7184,7 @@ pub(crate) mod tests {
         let shape: Vec<(i64, &str, Vec<i64>, Vec<String>)> = d.tickets.iter().map(|t| (t.number, t.state.as_str(), t.blocked_by.clone(), t.waiting_on.clone())).collect();
         assert_eq!(shape, vec![(41, "closed", vec![], vec![]), (42, "elsewhere", vec![], vec![]), (43, "open", vec![42], vec![]), (45, "started", vec![41], vec![]), (46, "open", vec![], vec!["octo/elsewhere#98".to_string()])]);
         assert_eq!(d.tickets.iter().filter(|t| t.ui).map(|t| t.number).collect::<Vec<_>>(), [43], "labelled `ui`: the Designer reviews it");
-        assert_eq!(v["tickets"][1], json!({ "number": 42, "title": "Ticket 42", "state": "elsewhere", "skipped": "is labelled in-progress", "waiting_on": [], "agent_id": null, "agent_name": null, "waiting": null, "waiting_for_ci": false, "ci_since": null, "step": null, "rounds": 0, "reviewers": [], "log": [] }));
+        assert_eq!(v["tickets"][1], json!({ "number": 42, "title": "Ticket 42", "state": "elsewhere", "skipped": "is labelled in-progress", "waiting_on": [], "agent_id": null, "agent_name": null, "waiting": null, "waiting_for_ci": false, "ci_since": null, "step": null, "rounds": 0, "change_rounds": [], "reviewers": [], "log": [] }));
         assert_eq!(v["current"], json!({ "number": 45, "title": "Ticket 45" }));
 
         // Again, or on another device: who has it, and nothing started twice.
@@ -7511,7 +7521,11 @@ pub(crate) mod tests {
         // Done: its own item with Merge, opening the spec's Loft issue, and the planner told once.
         let done = done_items(&st);
         assert_eq!(done.len(), 1, "{done:#?}");
-        assert_eq!((&done[0]["title"], &done[0]["reason"]), (&json!("Delivery done: Offline mode"), &json!("Every ticket is done and its reviews passed: merge `spec/1-offline-mode` into `main`.")));
+        assert_eq!(done[0]["title"], json!("Delivery done: Offline mode"));
+        // A plan kept in Loft measures its time and Change rounds, with no Actions.
+        let reason = done[0]["reason"].as_str().unwrap();
+        assert!(reason.starts_with("Every ticket is done and its reviews passed: merge `spec/1-offline-mode` into `main`. Took ") && reason.ends_with(", 2 Change rounds."), "{reason}");
+        assert!(done[0]["text"].as_str().unwrap().contains(", from Start to its spec branch ready to merge. 2 Change rounds: "), "{done:#?}");
         let acts = done[0]["actions"].as_array().unwrap();
         assert_eq!((&acts[0]["target"], &acts[1]["kind"], &acts[1]["path"]), (&json!({ "screen": "task", "task_id": spec.id }), &json!("merge"), &json!("/api/deliveries/merge")));
         let w: Vec<String> = woken(&st, &a).into_iter().filter(|p| p.contains("is done.")).collect();
@@ -11169,6 +11183,102 @@ pub(crate) mod tests {
         assert_eq!((d.state.as_str(), d.tickets[0].state.as_str(), d.tickets[0].rounds), ("running", "started", 0));
     }
 
+    // ---- Delivery measures (#693) ----
+
+    /// Who asked for each Change round of ticket #n.
+    fn rounds_by(d: &crate::db::Delivery, n: i64) -> Vec<Vec<String>> {
+        d.ticket(n).unwrap().change_rounds.iter().map(|r| r.by.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_delivery_measures_its_time_and_change_rounds_from_start_to_done() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/measured";
+        let (dev, team) = building_both(&st, &fake, "measured", &["qa", "code_reviewer"]).await;
+        let (qa, cr) = (&team[0], &team[1]);
+        let planner = planner_of(&st, slug);
+
+        // Started: its time runs, with no Change round yet, beside its Actions minutes.
+        let d = delivery(&st, slug);
+        assert!(!d.started_at.is_empty() && d.ended_at.is_empty(), "{d:?}");
+        let v = crate::delivery::delivery_json(&st, &d);
+        let m = &v["measures"];
+        assert_eq!((&m["started_at"], &m["ended_at"], &m["live"], &m["change_rounds"], &m["by"]), (&json!(d.started_at), &Value::Null, &json!(true), &json!(0), &json!({})));
+        assert!(m["elapsed_secs"].as_i64().is_some_and(|s| s >= 0), "{m}");
+        assert_eq!(v["actions_minutes"], json!(0));
+
+        // QA asks for changes on #41: its Change round, on the ticket, with who asked and when.
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Off by one." })).await.unwrap();
+        let d = delivery(&st, slug);
+        assert_eq!(rounds_by(&d, 41), [vec!["qa".to_string()]]);
+        let v = crate::delivery::delivery_json(&st, &d);
+        let t41 = v["tickets"].as_array().unwrap().iter().find(|t| t["number"] == 41).unwrap().clone();
+        assert_eq!(t41["change_rounds"].as_array().unwrap().iter().map(|r| r["by"].clone()).collect::<Vec<_>>(), [json!(["qa"])]);
+        assert!(t41["change_rounds"][0]["at"].as_str().is_some_and(|a| chrono::DateTime::parse_from_rfc3339(a).is_ok()), "{t41}");
+        assert_eq!((&v["measures"]["change_rounds"], &v["measures"]["by"]), (&json!(1), &json!({ "qa": 1 })));
+
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        let v = crate::delivery::delivery_json(&st, &delivery(&st, slug));
+        assert_eq!(v["tickets"].as_array().unwrap().iter().find(|t| t["number"] == 42).unwrap()["change_rounds"], json!([]), "none on #42");
+
+        // The final Code Review's Change round counts too, by its role.
+        tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "store.rs:12 drops the error." })).await.unwrap();
+        let d = delivery(&st, slug);
+        assert_eq!(d.final_change_rounds.iter().map(|r| r.by.clone()).collect::<Vec<_>>(), [vec!["code_reviewer".to_string()]]);
+        let m = crate::delivery::delivery_json(&st, &d)["measures"].clone();
+        assert_eq!((&m["change_rounds"], &m["by"], &m["live"]), (&json!(2), &json!({ "code_reviewer": 1, "qa": 1 }), &json!(true)));
+        assert_eq!(m["final"].as_array().unwrap().len(), 1);
+
+        // Done: its time stops, and the summary says what it measured.
+        tool(&st, &dev, "submit_ticket", json!({ "number": 500, "commits": ["feed1234"] })).await.unwrap();
+        tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "pass", "notes": "Clean." })).await.unwrap();
+        let d = delivery(&st, slug);
+        assert!(d.state == "ready" && !d.done_at.is_empty() && d.ended_at == d.done_at, "{d:?}");
+        let m = crate::delivery::delivery_json(&st, &d)["measures"].clone();
+        assert_eq!((&m["ended_at"], &m["live"], &m["change_rounds"]), (&json!(d.ended_at), &json!(false), &json!(2)));
+        let took = (chrono::DateTime::parse_from_rfc3339(&d.ended_at).unwrap() - chrono::DateTime::parse_from_rfc3339(&d.started_at).unwrap()).num_seconds();
+        assert_eq!(m["elapsed_secs"], json!(took), "from Start to done, not to now");
+        let line = format!("Took {took} s, from Start to its spec PR ready with a green CI. 2 Change rounds: Code reviewer 1, QA 1.");
+        let w = woken(&st, &planner);
+        assert!(w.len() == 1 && w[0].contains(&format!("\n- {line}\n- GitHub Actions: 0 min of jobs on its spec branch `{}`.\n", d.branch)), "{w:?}");
+        let item = done_items(&st)[0].clone();
+        assert_eq!(item["reason"], json!(format!("Every ticket is closed and its reviews passed: spec PR #500 is ready for review. Took {took} s, 2 Change rounds, 0 min of GitHub Actions.")));
+        assert_eq!(item["text"], json!(format!("{line}\nGitHub Actions: 0 min of jobs on its spec branch `{}`.", d.branch)));
+    }
+
+    #[tokio::test]
+    async fn a_delivery_started_before_measures_opens_with_only_what_it_recorded() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/old-measures";
+        building_both(&st, &fake, "old-measures", &["qa"]).await;
+        // Saved by a Loft from before: no start, and rounds with no Change round recorded.
+        let mut raw = serde_json::to_value(delivery(&st, slug)).unwrap();
+        raw.as_object_mut().unwrap().remove("started_at");
+        raw["tickets"][0]["rounds"] = json!(2);
+        raw["tickets"][0].as_object_mut().unwrap().remove("change_rounds");
+        let old: crate::db::Delivery = serde_json::from_value(raw).unwrap();
+        crate::delivery::update(&st, slug, 40, |d| *d = old.clone()).unwrap();
+
+        let d = delivery(&st, slug);
+        let v = crate::delivery::delivery_json(&st, &d);
+        let m = &v["measures"];
+        assert_eq!((&m["started_at"], &m["ended_at"], &m["elapsed_secs"], &m["live"], &m["change_rounds"]), (&Value::Null, &Value::Null, &Value::Null, &json!(false), &json!(0)));
+        assert_eq!(v["tickets"][0]["change_rounds"], json!([]));
+        assert_eq!(v["actions_minutes"], json!(0));
+        // Its summary has its Actions minutes only.
+        assert_eq!(crate::delivery::measures_line(&d), None);
+        assert_eq!(crate::delivery::measures_short(&d).as_deref(), Some("0 min of GitHub Actions."));
+        // Done later, it still shows no time: its start wasn't recorded.
+        crate::delivery::update(&st, slug, 40, |d| d.ended_at = crate::db::now()).unwrap();
+        assert_eq!(crate::delivery::delivery_json(&st, &delivery(&st, slug))["measures"]["ended_at"], Value::Null);
+    }
+
     // ---- Delivery done (#339) ----
 
     fn done_items(st: &AppState) -> Vec<Value> {
@@ -11219,7 +11329,10 @@ pub(crate) mod tests {
         let items = done_items(&st);
         assert_eq!(items.len(), 1, "{items:#?}");
         let item = &items[0];
-        assert_eq!((&item["title"], &item["reason"], &item["urgency"]), (&json!("Delivery done: Rounds"), &json!(format!("Every ticket is closed and its reviews passed: spec PR #500 is ready for review. GitHub Actions: 0 min of jobs on its spec branch `{}`.", d.branch)), &json!(1)));
+        assert_eq!((&item["title"], &item["urgency"]), (&json!("Delivery done: Rounds"), &json!(1)));
+        let reason = item["reason"].as_str().unwrap();
+        assert!(reason.starts_with("Every ticket is closed and its reviews passed: spec PR #500 is ready for review. Took ") && reason.ends_with(", 0 Change rounds, 0 min of GitHub Actions."), "{reason}");
+        assert!(item["text"].as_str().unwrap().ends_with(&format!("No Change rounds.\nGitHub Actions: 0 min of jobs on its spec branch `{}`.", d.branch)), "{item:#?}");
         let acts = item["actions"].as_array().unwrap();
         assert_eq!(acts.iter().map(|a| a["label"].clone()).collect::<Vec<_>>(), [json!("Open issue"), json!("Open pull request"), json!("Done")]);
         assert_eq!(acts[1]["target"], json!({ "url": format!("https://github.com/{slug}/pull/500") }));
@@ -11682,6 +11795,7 @@ pub(crate) mod tests {
         crate::delivery::follow_all(&st).await;
         let d = delivery(&st, slug);
         assert_eq!((d.state.as_str(), d.final_ci.as_str(), d.final_rounds), ("final_fixes", "fixing", 1));
+        assert_eq!(d.final_change_rounds.iter().map(|r| r.by.clone()).collect::<Vec<_>>(), [vec!["ci".to_string()]], "#693");
         let w = woken(&st, &dev);
         assert_eq!(w.len(), before + 1);
         for want in [
@@ -11917,7 +12031,7 @@ pub(crate) mod tests {
         let wakes = done_wakes(&st);
         assert!(wakes.len() == 1 && wakes[0].contains(&format!("\n- {line}\n")), "{wakes:?}");
         let items = done_items(&st);
-        assert!(items[0]["reason"].as_str().unwrap().ends_with(&line), "{items:?}");
+        assert!(items[0]["reason"].as_str().unwrap().ends_with(", 10 min of GitHub Actions.") && items[0]["text"].as_str().unwrap().ends_with(&line), "{items:?}");
 
         // Done, it stays ready, even after its PR merges on GitHub: the poller doesn't read its minutes again.
         assert_eq!((d.state.as_str(), d.final_ci.as_str()), ("ready", ""));

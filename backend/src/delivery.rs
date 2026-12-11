@@ -10,7 +10,7 @@ use axum::extract::{Path, State};
 use serde_json::{Value, json};
 
 use crate::api::{ApiResult, bad, not_found};
-use crate::db::{Delivery, DeliveryTicket};
+use crate::db::{ChangeRound, Delivery, DeliveryTicket};
 use crate::state::AppState;
 use crate::sys::Canonical;
 
@@ -78,6 +78,9 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
                 kept_label: vec![],
                 opened: false,
                 done_at: String::new(),
+                started_at: String::new(),
+                ended_at: String::new(),
+                final_change_rounds: vec![],
                 ready_retry: false,
                 merge_closed: false,
                 tickets: vec![],
@@ -2062,7 +2065,7 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
         d = update(state, repo, spec, |d| d.group = g).ok_or("The Delivery record couldn't be saved.")?;
     }
     let Some(n) = n else {
-        let d = update(state, repo, spec, |d| d.state = "running".into()).ok_or("The Delivery record couldn't be saved.")?;
+        let d = update(state, repo, spec, run).ok_or("The Delivery record couldn't be saved.")?;
         if let Some(t) = delivery_task(state, &d) {
             let setup = (!can_design(state, &d, &DesignFacts::of(state, &d))).then(|| setup_name(state));
             crate::tasks::log_status(state, &t, "loft", &format!("Delivery started. {}", design_line(&design, setup.as_deref())));
@@ -2073,7 +2076,7 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
     };
     if let Some(lead) = lead_of(state, &d) {
         // The Lead hands the tickets out (`assign`); the Delivery keeps the bookkeeping.
-        let d = update(state, repo, spec, |d| d.state = "running".into()).ok_or("The Delivery record couldn't be saved.")?;
+        let d = update(state, repo, spec, run).ok_or("The Delivery record couldn't be saved.")?;
         log_outside_reviewers(state, &d);
         wake_lead(state, &d, &lead, "The user started this Delivery: hand out its tickets.");
         return Ok(Started { ticket: 0, agent: lead, already: false, design: vec![] });
@@ -2348,12 +2351,13 @@ async fn begin(state: &AppState, d: &Delivery, n: i64, agent: &crate::db::Agent)
                 d.final_no_ci.clear();
                 if !d.done_at.is_empty() {
                     (d.done_at, d.final_rounds) = (String::new(), 0);
+                    d.ended_at.clear();
                     d.reviewed_to = head.unwrap_or_else(|| d.reviewed_to.clone());
                 }
             }
             d.draft_again = Some(a);
         }
-        d.state = "running".into();
+        run(d);
         (d.current, d.dev) = (Some(n), agent.id.clone());
         if let Some(x) = d.ticket_mut(n) {
             (x.state, x.agent) = ("started".into(), agent.id.clone());
@@ -2459,6 +2463,7 @@ async fn to_user(state: &AppState, d: &Delivery, t: &DeliveryTicket, by: &str, r
     update(state, &d.repo, d.spec, |d| {
         if let Some(t) = d.ticket_mut(t.number) {
             t.logged(by, "changes", why);
+            t.change_rounds.push(ChangeRound::now(&[by]));
             (t.rounds, t.state) = (rounds, "needs_human".into());
             t.notes = notes.into();
             t.verdicts.clear();
@@ -2478,6 +2483,7 @@ async fn send_back(state: &AppState, d: &Delivery, n: i64, (by, why): (&str, &st
     let d = update(state, &d.repo, d.spec, |d| {
         if let Some(t) = d.ticket_mut(n) {
             t.logged(by, "changes", why);
+            t.change_rounds.push(ChangeRound::now(&[by]));
             (t.rounds, t.notes) = (rounds, notes.into());
             t.verdicts.clear();
             t.ci_since.clear();
@@ -4550,6 +4556,7 @@ fn settle(state: &AppState, d: &Delivery, how: &str) -> bool {
     let was = d.state.clone();
     let settled = update(state, &d.repo, d.spec, |d| {
         d.state = "settled".into();
+        ended(d);
         (d.final_ci, d.final_ci_since, d.final_ci_fix) = (String::new(), String::new(), String::new());
         (d.resume_to, d.stall_reason, d.stalled_at, d.stall_resets_at) = (String::new(), String::new(), String::new(), String::new());
         (d.stalled_on, d.stall_ask, d.quiet) = (vec![], None, false);
@@ -4662,7 +4669,10 @@ async fn follow_ready_ci(state: &AppState, d: &Delivery) -> Result<String, Strin
         Err(e) => return Err(e.to_string()),
     };
     if p["state"] != "open" {
-        update(state, repo, spec, |d| (d.state, d.final_ci, d.final_ci_since, d.final_ci_fix) = ("settled".into(), String::new(), String::new(), String::new()));
+        update(state, repo, spec, |d| {
+            (d.state, d.final_ci, d.final_ci_since, d.final_ci_fix) = ("settled".into(), String::new(), String::new(), String::new());
+            ended(d);
+        });
         return Ok(format!("\nThe ready {} merged or closed: Loft stopped following its CI.", final_tag(d)));
     }
     let head = p["head"]["sha"].as_str().ok_or_else(|| format!("GitHub gave PR #{pr} no head commit"))?.to_string();
@@ -4752,6 +4762,7 @@ async fn ready_ci_failed(state: &AppState, d: &Delivery, head: &str, names: &[St
     let notes = format!("The CI failed on `{}`, the newest commit of the {} `{}`, after Loft marked the {} ready. Failed: {checks}.\n\n{log}", short(head), branch_name(d), d.branch, pr_name(d));
     let d = update(state, &d.repo, d.spec, |d| {
         d.final_rounds = rounds;
+        d.final_change_rounds.push(ChangeRound::now(&["ci"]));
         d.state = if stuck { "needs_human" } else { "final_fixes" }.into();
         (d.final_ci, d.final_ci_since, d.final_ci_fix) = ("fixing".into(), String::new(), String::new());
         d.last_notes = notes.clone();
@@ -6302,6 +6313,7 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
         "ci_since": delivery_ci_since(d),
         "actions_minutes": (!d.local && d.state != "planned").then(|| crate::actions::total(&d.actions_runs)),
         "actions_weighted": (!d.local && d.state != "planned").then(|| crate::actions::weighted_total(&d.actions_runs)),
+        "measures": (d.state != "planned").then(|| measures_json(d)),
         "draft_again": d.draft_again,
         "no_ci": no_ci_lines(d),
         "behind": tracked_pr(state, d).filter(|p| p.behind_by > 0 && p.state == "open").map(|p| json!({ "count": p.behind_by, "base": p.base_ref })),
@@ -6348,6 +6360,22 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
     v
 }
 
+/// [`measures`] for the API: `started_at` and `elapsed_secs` are null for a Delivery started before Loft measured them,
+/// `live` while its time still runs, `change_rounds` its total with `by` role (and "ci"), and `final` the final review's
+/// Change rounds (each ticket carries its own). The Actions minutes are `actions_minutes` beside it.
+fn measures_json(d: &Delivery) -> Value {
+    let m = measures(d, Utc::now());
+    json!({
+        "started_at": m.started_at,
+        "ended_at": m.ended_at,
+        "elapsed_secs": m.elapsed,
+        "live": m.elapsed.is_some() && m.ended_at.is_none(),
+        "change_rounds": m.rounds,
+        "by": m.by,
+        "final": d.final_change_rounds,
+    })
+}
+
 /// The LoftFlow step ticket `t` is in, as the Delivery card and Live work name it: "Design" for a UI ticket held
 /// until its mockup is approved, "Build" while its Dev builds or fixes it, and while it's reviewed the roles of its
 /// check step joined with " + " ("QA + Security"). None while it waits to start, after it, or once it's done.
@@ -6391,7 +6419,7 @@ fn reviewing_roles(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> Vec<St
 fn tickets_json(state: &AppState, d: &Delivery) -> Value {
     let f = DesignFacts::of(state, d);
     let agent = |t: &DeliveryTicket| state.db.get_agent(builder_id(d, t)).ok().flatten().filter(|_| matches!(t.state.as_str(), "started" | "review" | "changes" | "closing") && !waiting_for_ci(t));
-    json!(d.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "state": t.state, "skipped": t.skipped, "waiting_on": t.waiting_on, "agent_id": agent(t).map(|a| a.id), "agent_name": agent(t).map(|a| a.name), "waiting": (t.state == "started" && !t.wait_for.is_empty()).then(|| waiting_text(state, d, t)), "waiting_for_ci": waiting_for_ci(t), "ci_since": ci_since(t), "step": ticket_step(state, d, t, &f), "rounds": t.rounds, "reviewers": reviewing_roles(state, d, t), "log": t.log })).collect::<Vec<_>>())
+    json!(d.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "state": t.state, "skipped": t.skipped, "waiting_on": t.waiting_on, "agent_id": agent(t).map(|a| a.id), "agent_name": agent(t).map(|a| a.name), "waiting": (t.state == "started" && !t.wait_for.is_empty()).then(|| waiting_text(state, d, t)), "waiting_for_ci": waiting_for_ci(t), "ci_since": ci_since(t), "step": ticket_step(state, d, t, &f), "rounds": t.rounds, "change_rounds": t.change_rounds, "reviewers": reviewing_roles(state, d, t), "log": t.log })).collect::<Vec<_>>())
 }
 
 /// The open blockers outside `d`'s spec that its tickets wait on, each with the Delivery it belongs to
@@ -6894,6 +6922,7 @@ pub async fn reopen(state: &AppState, repo: &str, spec: i64) -> Result<String, S
     let d = update(state, repo, spec, |d| {
         d.state = "running".into();
         (d.done_at, d.ready_retry, d.final_rounds, d.current) = (String::new(), false, 0, None);
+        d.ended_at.clear();
         (d.final_ci, d.final_ci_since, d.final_ci_fix) = (String::new(), String::new(), String::new());
         d.final_no_ci.clear();
         d.reviewed_to = head.clone();
@@ -7078,6 +7107,7 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
     let stuck = rounds >= limit;
     update(state, &slug, d.spec, |d| {
         d.final_rounds = rounds;
+        d.final_change_rounds.push(ChangeRound::now(&["code_reviewer"]));
         d.state = if stuck { "needs_human" } else { "final_fixes" }.into();
         d.last_notes = notes.into();
     })
@@ -7136,6 +7166,9 @@ pub(crate) fn done(state: &AppState, repo: &str, spec: i64) {
     let Some(d) = update(state, repo, spec, |d| {
         if d.done_at.is_empty() {
             (d.done_at, first) = (crate::db::now(), true);
+            if d.ended_at.is_empty() {
+                d.ended_at = d.done_at.clone();
+            }
         }
     }) else {
         return;
@@ -7155,6 +7188,94 @@ pub(crate) fn done(state: &AppState, repo: &str, spec: i64) {
     if let Some(l) = lead.filter(|_| !lead_is_planner) {
         crate::agents::wake_with_reply(state, &l.id, done_brief(state, &d, planner.is_none()));
     }
+}
+
+/// `d` runs: one the user starts now (planned until then) starts its time ([`Delivery::started_at`]).
+fn run(d: &mut Delivery) {
+    if d.state == "planned" && d.started_at.is_empty() {
+        d.started_at = crate::db::now();
+    }
+    d.state = "running".into();
+}
+
+/// `d`'s time stops now ([`Delivery::ended_at`]), unless it stopped already.
+fn ended(d: &mut Delivery) {
+    if d.ended_at.is_empty() {
+        d.ended_at = crate::db::now();
+    }
+}
+
+/// What a Delivery measured: its time by the clock, from Start to its PR ready with a green CI (pauses and waits
+/// included), and its Change rounds, its tickets' and its final review's, with how many each role (or "ci") asked for.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Measures {
+    /// None for a Delivery started before Loft measured them: it shows only what it recorded.
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    /// Seconds from the start to its end, or to `now` while it runs.
+    pub elapsed: Option<i64>,
+    pub rounds: usize,
+    /// By role or "ci": a Change round several roles asked for counts once for each.
+    pub by: std::collections::BTreeMap<String, usize>,
+}
+
+pub(crate) fn measures(d: &Delivery, now: DateTime<Utc>) -> Measures {
+    let at = |s: &str| DateTime::parse_from_rfc3339(s).ok().map(|t| t.with_timezone(&Utc));
+    let started = at(&d.started_at);
+    let ended = at(&d.ended_at);
+    let elapsed = started.map(|s| (ended.unwrap_or(now) - s).num_seconds().max(0));
+    let all: Vec<&ChangeRound> = d.tickets.iter().flat_map(|t| &t.change_rounds).chain(&d.final_change_rounds).collect();
+    let mut by = std::collections::BTreeMap::new();
+    for who in all.iter().flat_map(|r| &r.by) {
+        *by.entry(who.clone()).or_insert(0) += 1;
+    }
+    let set = |s: &String| Some(s.clone()).filter(|s| !s.is_empty());
+    Measures { started_at: started.and(set(&d.started_at)), ended_at: started.and(set(&d.ended_at)), elapsed, rounds: all.len(), by }
+}
+
+/// A span of seconds as the user reads it: "45 s", "12 min", "3 h 5 min", "2 d 4 h".
+fn span_text(secs: i64) -> String {
+    let (m, h, days) = (secs / 60, secs / 3600, secs / 86_400);
+    match () {
+        _ if secs < 60 => format!("{secs} s"),
+        _ if h == 0 => format!("{m} min"),
+        _ if days == 0 => if m % 60 == 0 { format!("{h} h") } else { format!("{h} h {} min", m % 60) },
+        _ => if h % 24 == 0 { format!("{days} d") } else { format!("{days} d {} h", h % 24) },
+    }
+}
+
+/// The time and Change rounds of `d`, for its done summary: "Took 3 h 5 min, from Start to its PR ready with a green CI.
+/// 3 Change rounds: CI 1, QA 2." None for a Delivery started before Loft measured them.
+pub(crate) fn measures_line(d: &Delivery) -> Option<String> {
+    let m = measures(d, Utc::now());
+    let took = m.elapsed?;
+    let to = if d.local { format!("its {} ready to merge", branch_name(d)) } else { format!("its {} ready with a green CI", pr_name(d)) };
+    let rounds = match m.rounds {
+        0 => "No Change rounds.".to_string(),
+        n => {
+            let by: Vec<String> = m.by.iter().map(|(who, k)| format!("{} {k}", if who == "ci" { "CI" } else { crate::planning::role_label(who) })).collect();
+            format!("{n} Change round{}: {}.", if n == 1 { "" } else { "s" }, by.join(", "))
+        }
+    };
+    Some(format!("Took {}, from Start to {to}. {rounds}", span_text(took)))
+}
+
+/// The Delivery done item's short line of measures, to fit its reason: "Took 3 h 5 min, 3 Change rounds, 12 min of
+/// GitHub Actions." Only what `d` recorded: no time or Change rounds for one started before Loft measured them, no
+/// Actions for a plan kept in Loft. None when that leaves nothing.
+pub(crate) fn measures_short(d: &Delivery) -> Option<String> {
+    let m = measures(d, Utc::now());
+    let mut parts = vec![];
+    if let Some(took) = m.elapsed {
+        parts.push(format!("took {}", span_text(took)));
+        parts.push(format!("{} Change round{}", m.rounds, if m.rounds == 1 { "" } else { "s" }));
+    }
+    if !d.local {
+        parts.push(format!("{} min of GitHub Actions", crate::actions::total(&d.actions_runs)));
+    }
+    let line = parts.join(", ");
+    let mut c = line.chars();
+    c.next().map(|f| format!("{}{}.", f.to_uppercase(), c.as_str()))
 }
 
 /// What a Delivery on GitHub spent on Actions, for its done summary: its jobs' time, and what that used up of the
@@ -7180,9 +7301,10 @@ fn done_brief(state: &AppState, d: &Delivery, lead: bool) -> String {
     };
     let closed: Vec<String> = d.tickets.iter().filter(|t| t.state == "closed").map(|t| if d.local { format!("\"{}\"", t.title) } else { format!("#{} \"{}\"", t.number, t.title) }).collect();
     let closed = if d.standalone || closed.is_empty() { String::new() } else { format!("\n- Tickets closed: {}.", closed.join(", ")) };
+    let measured = measures_line(d).map(|m| format!("\n- {m}")).unwrap_or_default();
     let minutes = minutes_line(d).map(|m| format!("\n- {m}")).unwrap_or_default();
     format!(
-        "[Loft Delivery: {about}] This is not a message from the user. The Delivery of {named} is done.{lead}\n- {ready}{closed}{minutes}\n\
+        "[Loft Delivery: {about}] This is not a message from the user. The Delivery of {named} is done.{lead}\n- {ready}{closed}{measured}{minutes}\n\
          Nothing is left to build: tell the user in a line or two."
     )
 }
@@ -7358,6 +7480,55 @@ mod tests {
             d.tickets = tickets.iter().map(|&(n, _)| DeliveryTicket::new(n, format!("T{n}"), vec![], "open")).collect();
         })
         .unwrap()
+    }
+
+    #[test]
+    fn a_deliverys_time_is_the_clocks_with_its_pauses_and_waits_and_stops_when_it_ends() {
+        let st = crate::tasks::tests::state();
+        let repo = "octo/clock";
+        let d = prioritised(&st, repo, (10, "normal"), &[(11, "normal"), (12, "normal")]);
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let now = at("2026-12-11T15:30:00+00:00");
+        // Started at 12:00 and paused since 13:00, waiting on the user: its time still runs.
+        let d = update(&st, repo, 10, |d| {
+            (d.started_at, d.state, d.resume_to) = ("2026-12-11T12:00:00+00:00".into(), "paused".into(), "running".into());
+            d.ticket_mut(11).unwrap().change_rounds = vec![ChangeRound { at: "2026-12-11T12:40:00+00:00".into(), by: vec!["qa".into(), "security".into()] }, ChangeRound { at: "2026-12-11T12:50:00+00:00".into(), by: vec!["ci".into()] }];
+            d.final_change_rounds = vec![ChangeRound { at: "2026-12-11T13:00:00+00:00".into(), by: vec!["code_reviewer".into()] }];
+        })
+        .unwrap_or(d);
+        let m = measures(&d, now);
+        assert_eq!((m.elapsed, m.ended_at.as_deref()), (Some(3 * 3600 + 30 * 60), None));
+        // One list from QA and Security is one Change round, and counts for each.
+        assert_eq!(m.rounds, 3);
+        assert_eq!(m.by, [("ci".to_string(), 1), ("code_reviewer".into(), 1), ("qa".into(), 1), ("security".into(), 1)].into_iter().collect());
+        // Its PR merged at 14:15: the time stops there, whatever the clock says later.
+        let mut merged = d.clone();
+        merged.ended_at = "2026-12-11T14:15:00+00:00".into();
+        assert_eq!(measures(&merged, now).elapsed, Some(2 * 3600 + 15 * 60));
+        assert_eq!(measures(&merged, now + chrono::Duration::days(3)).elapsed, Some(2 * 3600 + 15 * 60));
+        // Settling stops it, once.
+        ended(&mut merged);
+        assert_eq!(merged.ended_at, "2026-12-11T14:15:00+00:00");
+    }
+
+    #[test]
+    fn only_a_start_from_planned_starts_a_deliverys_time() {
+        let mut d = Delivery { state: "planned".into(), ..prioritised(&crate::tasks::tests::state(), "octo/run", (10, "normal"), &[]) };
+        run(&mut d);
+        assert!(d.state == "running" && !d.started_at.is_empty());
+        let first = d.started_at.clone();
+        d.state = "paused".into();
+        run(&mut d);
+        assert_eq!(d.started_at, first, "a later run keeps the start");
+        // One started before Loft measured Deliveries doesn't get a start on its next ticket.
+        d.started_at.clear();
+        run(&mut d);
+        assert_eq!(d.started_at, "");
+    }
+
+    #[test]
+    fn spans_read_in_the_largest_units() {
+        assert_eq!([0, 59, 60, 3599, 3600, 3660, 7500, 86_400, 90_000, 200_000].map(span_text), ["0 s", "59 s", "1 min", "59 min", "1 h", "1 h 1 min", "2 h 5 min", "1 d", "1 d 1 h", "2 d 7 h"]);
     }
 
     /// Turns the Design step of `project`'s LoftFlow on, as the user does in Project settings.

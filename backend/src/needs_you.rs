@@ -909,10 +909,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 Value::Null,
             ),
         };
-        let reason = match crate::delivery::minutes_line(&d) {
-            Some(m) => format!("{reason} {m}"),
-            None => reason,
-        };
+        // Its measures: short in the reason, whole (with the Change rounds by role and the Actions weights) in its text.
+        let reason = [Some(reason), crate::delivery::measures_short(&d)].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let measured = [crate::delivery::measures_line(&d), crate::delivery::minutes_line(&d)].into_iter().flatten().collect::<Vec<_>>().join("\n");
         let mut links: Vec<Value> = issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
         links.extend(Some(link).filter(|l| !l.is_null()));
         items.push(Item {
@@ -922,7 +921,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             task_id: issue.as_ref().map(|t| t.id.clone()),
             title: text(&format!("Delivery done: {title}"), MAX_TITLE),
             reason: text(&reason, MAX_REASON),
-            text: String::new(),
+            text: text(&measured, MAX_TEXT),
             created_at: d.done_at.clone(),
             links,
             // The issue first: it's where the push opens.
