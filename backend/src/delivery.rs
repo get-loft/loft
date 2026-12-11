@@ -96,6 +96,8 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
                 draft_again: None,
                 billing: None,
                 infra: None,
+                ci_rerun: None,
+                flaky: vec![],
                 ci_queued_since: String::new(),
                 ci_head: String::new(),
                 ci_head_seen: String::new(),
@@ -4335,6 +4337,8 @@ async fn follow_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
     if let Ci::Infra(runs) = &ci {
         return infra_failed(state, d, runs, &head, waiting.iter().map(|t| t.number).collect()).await;
     }
+    // Green only on Loft's re-run: an instability, whatever the tickets did meanwhile.
+    let flaky = if matches!(ci, Ci::Green) { flaky_passed(state, d, &head, waiting.iter().map(|t| t.number).collect())? } else { String::new() };
     // The tickets still open that the commit includes, oldest first.
     let mut included = vec![];
     for t in d.tickets.iter().filter(|t| matches!(t.state.as_str(), "started" | "review" | "changes" | "needs_human")) {
@@ -4349,10 +4353,10 @@ async fn follow_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
     if !lost.is_empty() {
         let names = list_of(&lost.iter().map(|t| format!("{} (`{}`)", tag(d, t), t.commits.last().map_or("", |c| short(c)))).collect::<Vec<_>>());
         stall(state, d, "ci_missing", lost.iter().map(|t| t.number).collect(), None, None);
-        return Ok(format!("\nThe {} `{}` doesn't have the commits of {names}, so Loft can't follow their CI: the Delivery stalled.", branch_name(d), d.branch));
+        return Ok(format!("{flaky}\nThe {} `{}` doesn't have the commits of {names}, so Loft can't follow their CI: the Delivery stalled.", branch_name(d), d.branch));
     }
     if ready.is_empty() {
-        return Ok(String::new());
+        return Ok(flaky);
     }
     match ci {
         Ci::Running | Ci::Queued(_) | Ci::Billing(_) | Ci::Infra(_) => Ok(String::new()),
@@ -4369,7 +4373,7 @@ async fn follow_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
                 numbers.clear();
             }
             // Said before they pass: passing can close them and end the Delivery.
-            let mut out = if matches!(ci, Ci::NoneRan) && !numbers.is_empty() { no_ci_ran(state, d, &numbers, &head, grace).await? } else { String::new() };
+            let mut out = if matches!(ci, Ci::NoneRan) && !numbers.is_empty() { no_ci_ran(state, d, &numbers, &head, grace).await? } else { flaky };
             for n in numbers {
                 out += &ci_passed(state, &d.repo, d.spec, n, &why).await?;
             }
@@ -4379,8 +4383,12 @@ async fn follow_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
             // A ticket whose CI already passed on an earlier commit isn't what broke it.
             match included.iter().find(|t| t.verdicts.get("ci").is_none_or(|v| v != "pass")) {
                 Some(t) if waits_for_ci(t) => {
+                    // A flaky test isn't worth a round: the failed jobs run once more first.
+                    if let Some(out) = rerun_once(state, d, &runs, &statuses, &head).await? {
+                        return Ok(out);
+                    }
                     let (names, log) = failure_of(state, &d.repo, &runs, &statuses, &logs).await;
-                    ci_failed(state, d, t, &head, &names, &log).await
+                    ci_failed(state, d, t, &head, &names, &failed_again(d, &head, log)).await
                 }
                 // Being fixed, waiting for its fix, or waiting for the user: its next commit runs the CI again.
                 _ => Ok(String::new()),
@@ -4585,8 +4593,8 @@ async fn billing_blocked(state: &AppState, repo: &str, failed_runs: &[Value]) ->
     Ok(false)
 }
 
-/// `ci` as `d` should take it: a Billing block or an infrastructure failure whose checks are all the ones Loft asked
-/// GitHub to re-run is still running, until the re-run's checks take their place, or for `grace` minutes at most
+/// `ci` as `d` should take it: a Billing block, an infrastructure failure or a red CI whose checks are all the ones Loft
+/// asked GitHub to re-run is still running, until the re-run's checks take their place, or for `grace` minutes at most
 /// (GitHub didn't re-run them).
 fn rerun_pending(d: &Delivery, ci: Ci, grace: i64) -> Ci {
     let pending = |rerun_at: &str, checks: &[i64], runs: &[Value]| {
@@ -4595,6 +4603,7 @@ fn rerun_pending(d: &Delivery, ci: Ci, grace: i64) -> Ci {
     match (ci, &d.billing, &d.infra) {
         (Ci::Billing(runs), Some(b), _) if pending(&b.rerun_at, &b.checks, &runs) => Ci::Running,
         (Ci::Infra(runs), _, Some(f)) if pending(&f.rerun_at, &f.checks, &runs) => Ci::Running,
+        (Ci::Red(runs, statuses, _), _, _) if statuses.is_empty() && d.ci_rerun.as_ref().is_some_and(|r| !r.passed && pending(&r.rerun_at, &r.checks, &runs)) => Ci::Running,
         (ci, _, _) => ci,
     }
 }
@@ -4686,6 +4695,61 @@ async fn infra_failed(state: &AppState, d: &Delivery, failed: &[Value], head: &s
     stall(state, &d, "infra", tickets, None, None);
     let why = if again { "again after Loft re-ran it" } else if refused.is_empty() { "and Loft can't re-run it" } else { "and Loft couldn't re-run it" };
     Ok(format!("\nThe CI of {what} failed for GitHub's infrastructure ({names}) on `{}` {why}{refused}: the Delivery stalled until the user resumes it.", short(head)))
+}
+
+/// `d`'s CI is red on commit `head` (failed check runs `failed`, commit statuses `statuses`), and a Change round would
+/// open for it: the first time on that commit, Loft asks GitHub to re-run the failed jobs once, and no round opens while
+/// they run (see [`rerun_pending`]). The lines for the reply then; None when the round opens now: the commit had its
+/// re-run already (this one, or an infrastructure failure's), a failure isn't an Actions job (a commit status, another
+/// app's check), or GitHub refused to re-run it.
+async fn rerun_once(state: &AppState, d: &Delivery, failed: &[Value], statuses: &[Value], head: &str) -> Result<Option<String>, String> {
+    let had = d.ci_rerun.as_ref().is_some_and(|r| r.head == head) || d.infra.as_ref().is_some_and(|f| f.head == head && !f.rerun_at.is_empty());
+    if had || failed.is_empty() || !statuses.is_empty() {
+        return Ok(None);
+    }
+    let mut runs = vec![];
+    for c in failed {
+        let Some(r) = Some(c).filter(|c| c["app"]["slug"] == "github-actions").and_then(linked_run) else { return Ok(None) };
+        if !runs.contains(&r) {
+            runs.push(r);
+        }
+    }
+    if let Err(e) = rerun_failed(state, &d.repo, &runs).await {
+        tracing::warn!("delivery {}#{}: re-run of a red CI: {e}", d.repo, d.spec);
+        return Ok(None);
+    }
+    let jobs: Vec<crate::db::FlakyJob> = failed.iter().map(|c| crate::db::FlakyJob { name: c["name"].as_str().unwrap_or("a check").into(), url: c["details_url"].as_str().unwrap_or_default().into() }).collect();
+    let names = list_of(&jobs.iter().map(|j| format!("`{}`", j.name)).collect::<Vec<_>>());
+    let checks = failed.iter().filter_map(|c| c["id"].as_i64()).collect();
+    let rerun = crate::db::CiRerun { head: head.into(), runs, checks, jobs, rerun_at: crate::db::now(), passed: false };
+    update(state, &d.repo, d.spec, |d| d.ci_rerun = Some(rerun.clone())).ok_or("The Delivery record couldn't be saved.")?;
+    let what = if follows_ready_ci(d) { format!("the ready {}", final_tag(d)) } else { format!("the {} `{}`", branch_name(d), d.branch) };
+    Ok(Some(format!("\nThe CI of {what} failed on `{}` ({names}): Loft asked GitHub to re-run the failed jobs once before a Change round.", short(head))))
+}
+
+/// The failure's log for a Change round, saying first when it failed again on Loft's re-run of commit `head`.
+fn failed_again(d: &Delivery, head: &str, log: String) -> String {
+    match d.ci_rerun.as_ref().filter(|r| r.head == head && !r.passed) {
+        Some(_) => format!("Loft re-ran the failed jobs once, and they failed again.\n\n{log}"),
+        None => log,
+    }
+}
+
+/// `d`'s CI is green on commit `head`: when that's Loft's re-run of a red one, its jobs that failed first are marked
+/// flaky, once, for `tickets` (those waiting for that CI; none for the ready PR's). The line for the reply, empty otherwise.
+fn flaky_passed(state: &AppState, d: &Delivery, head: &str, tickets: Vec<i64>) -> Result<String, String> {
+    let Some(r) = d.ci_rerun.as_ref().filter(|r| r.head == head && !r.passed) else { return Ok(String::new()) };
+    let at = crate::db::now();
+    let flaky: Vec<crate::db::Flaky> = r.jobs.iter().map(|j| crate::db::Flaky { at: at.clone(), head: head.into(), job: j.name.clone(), url: j.url.clone(), tickets: tickets.clone() }).collect();
+    update(state, &d.repo, d.spec, |d| {
+        if let Some(r) = d.ci_rerun.as_mut() {
+            r.passed = true;
+        }
+        d.flaky.extend(flaky.iter().cloned());
+    })
+    .ok_or("The Delivery record couldn't be saved.")?;
+    let names = list_of(&r.jobs.iter().map(|j| format!("`{}`", j.name)).collect::<Vec<_>>());
+    Ok(format!("\nThe CI passed on `{}` only on Loft's re-run: {names} failed first, so the Delivery marks {} flaky.", short(head), if r.jobs.len() == 1 { "it" } else { "them" }))
 }
 
 /// The names of the failed check runs and commit statuses, and each one's failure with its log: read only when
@@ -5048,8 +5112,10 @@ async fn follow_ready_ci(state: &AppState, d: &Delivery) -> Result<String, Strin
             if d.final_rounds > 0 {
                 let _ = crate::github::request(state, reqwest::Method::DELETE, &format!("/repos/{repo}/issues/{}/labels/changes-requested", d.pr.unwrap_or_default()), None).await;
             }
-            // Said on the PR and the card, like a ticket's: with CI mode `at the end` it's the only CI check.
+            // Said on the PR and the card, like a ticket's: with CI mode `at the end` it's the only CI check. Green only
+            // on Loft's re-run is marked flaky before the done summary is written.
             let said = if matches!(ci, Ci::NoneRan) { no_ci_ran(state, d, &[], &head, grace).await? } else { String::new() };
+            let said = if matches!(ci, Ci::Green) { flaky_passed(state, d, &head, vec![])? + &said } else { said };
             // The done summary says what it spent, all of it.
             let runs = read_minutes(state, d).await;
             update(state, repo, spec, |d| {
@@ -5064,8 +5130,11 @@ async fn follow_ready_ci(state: &AppState, d: &Delivery) -> Result<String, Strin
             Ok(format!("{said}\nThe ready {}: {why}, so the user is told it can be merged.", final_tag(d)))
         }
         Ci::Red(runs, statuses, logs) => {
+            if let Some(out) = rerun_once(state, d, &runs, &statuses, &head).await? {
+                return Ok(out);
+            }
             let (names, log) = failure_of(state, repo, &runs, &statuses, &logs).await;
-            ready_ci_failed(state, d, &head, &names, &log).await
+            ready_ci_failed(state, d, &head, &names, &failed_again(d, &head, log)).await
         }
     }
 }
@@ -6711,6 +6780,7 @@ fn measures_json(d: &Delivery) -> Value {
         "change_rounds": m.rounds,
         "by": m.by,
         "final": d.final_change_rounds,
+        "flaky": d.flaky,
     })
 }
 
@@ -7624,6 +7694,19 @@ pub(crate) fn minutes_line(d: &Delivery) -> Option<String> {
     (!d.local).then(|| format!("GitHub Actions: {n} min of jobs on its {} `{}`{weighted}.", branch_name(d), d.branch))
 }
 
+/// The CI jobs of `d` that passed only on Loft's re-run, for its done summary: "Flaky CI (failed, then passed on
+/// Loft's re-run): `test` on `c1c1c1c` for #41 (https://…)." None when there were none.
+pub(crate) fn flaky_line(d: &Delivery) -> Option<String> {
+    let each = d.flaky.iter().map(|f| {
+        let tickets = d.tickets.iter().filter(|t| f.tickets.contains(&t.number)).map(|t| tag(d, t)).collect::<Vec<_>>();
+        let of = if tickets.is_empty() { format!(" of the ready {}", final_tag(d)) } else { format!(" for {}", list_of(&tickets)) };
+        let link = if f.url.is_empty() { String::new() } else { format!(" ({})", f.url) };
+        format!("`{}` on `{}`{of}{link}", f.job, short(&f.head))
+    });
+    let each: Vec<String> = each.collect();
+    (!each.is_empty()).then(|| format!("Flaky CI (failed, then passed on Loft's re-run): {}.", each.join("; ")))
+}
+
 /// The summary the done wake carries: the spec, its PR (or branch), and the tickets closed.
 fn done_brief(state: &AppState, d: &Delivery, lead: bool) -> String {
     let issue = delivery_task(state, d);
@@ -7641,8 +7724,9 @@ fn done_brief(state: &AppState, d: &Delivery, lead: bool) -> String {
     let closed = if d.standalone || closed.is_empty() { String::new() } else { format!("\n- Tickets closed: {}.", closed.join(", ")) };
     let measured = measures_line(d).map(|m| format!("\n- {m}")).unwrap_or_default();
     let minutes = minutes_line(d).map(|m| format!("\n- {m}")).unwrap_or_default();
+    let flaky = flaky_line(d).map(|m| format!("\n- {m}")).unwrap_or_default();
     format!(
-        "[Loft Delivery: {about}] This is not a message from the user. The Delivery of {named} is done.{lead}\n- {ready}{closed}{measured}{minutes}\n\
+        "[Loft Delivery: {about}] This is not a message from the user. The Delivery of {named} is done.{lead}\n- {ready}{closed}{measured}{minutes}{flaky}\n\
          Nothing is left to build: tell the user in a line or two."
     )
 }

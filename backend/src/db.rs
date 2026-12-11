@@ -169,6 +169,14 @@ pub struct Delivery {
     /// failed to start, stale, or failed with no log), and Loft's re-run of it. A second one on the same commit stalls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub infra: Option<InfraFailure>,
+    /// The last red CI Loft re-ran once before a Change round: its failed jobs, on one commit. Kept once done, so a
+    /// commit never gets a second re-run, and so a pass on it is marked flaky once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_rerun: Option<CiRerun>,
+    /// The CI jobs that failed and then passed on Loft's re-run (instabilities), oldest first: the done summary and the
+    /// API list them, so an intermittent bug isn't hidden. Kept across reopens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flaky: Vec<Flaky>,
     /// While a job of the CI Loft follows sits queued with none running: since when (RFC 3339), the later of when it
     /// queued and when the CI last moved, or when Resume gave it another `CI_QUEUE_MINUTES`. Empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -339,6 +347,43 @@ pub struct InfraFailure {
     /// When Loft (or Resume) asked GitHub to re-run them (RFC 3339); empty while the Delivery is stalled for it.
     #[serde(default)]
     pub rerun_at: String,
+}
+
+/// See [`Delivery::ci_rerun`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CiRerun {
+    /// The commit whose CI failed.
+    pub head: String,
+    /// The workflow runs whose failed jobs Loft re-ran.
+    pub runs: Vec<i64>,
+    /// The failed check runs: the re-run gives its jobs new ones, and until then the CI still runs.
+    pub checks: Vec<i64>,
+    /// The failed jobs, each with the link to its failed run: what a pass marks flaky.
+    pub jobs: Vec<FlakyJob>,
+    /// When Loft asked GitHub to re-run them (RFC 3339).
+    pub rerun_at: String,
+    /// The re-run passed: its jobs are in `Delivery::flaky`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passed: bool,
+}
+
+/// A CI job: its name, and the link to its run on GitHub.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlakyJob {
+    pub name: String,
+    pub url: String,
+}
+
+/// See [`Delivery::flaky`]: a CI job that failed on commit `head` and passed on Loft's re-run, at `at` (RFC 3339), with
+/// the link to its failed run. `tickets` are those waiting for that CI; empty for the ready PR's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Flaky {
+    pub at: String,
+    pub head: String,
+    pub job: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tickets: Vec<i64>,
 }
 
 /// See [`Delivery::billing`].
@@ -2539,6 +2584,8 @@ impl Db {
                 draft_again: None,
                 billing: None,
                 infra: None,
+                ci_rerun: None,
+                flaky: vec![],
                 ci_queued_since: String::new(),
                 ci_head: String::new(),
                 ci_head_seen: String::new(),

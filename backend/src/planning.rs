@@ -15228,6 +15228,148 @@ pub(crate) mod tests {
         assert!(reply.iter().all(|w| !w.contains("CI failed")), "no round for the Dev");
     }
 
+    // ---- A red CI is re-run once (#699) ----
+
+    #[tokio::test]
+    async fn a_red_ci_is_re_run_once_with_no_round_and_a_pass_closes_the_ticket_marked_flaky() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ci-flaky";
+        let (dev, team) = building(&st, &fake, "ci-flaky", &["qa"]).await;
+        spec_issue(&st, &fake, "ci-flaky", slug);
+        let runs = format!("/repos/{slug}/commits/{CI_HEAD}/check-runs");
+        fake.route("GET", &runs, 200, json!({ "check_runs": [ci_job(77, "test", 1, "failure")] }));
+        fake.route("GET", &format!("/repos/{slug}/actions/jobs/77/logs"), 200, json!("thread 'store::total' panicked"));
+        let rerun = format!("/repos/{slug}/actions/runs/1/rerun-failed-jobs");
+        fake.route("POST", &rerun, 201, json!({}));
+        let reruns = || fake.seen(&rerun).iter().filter(|s| s.method == "POST").count();
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        let wakes = woken(&st, &dev).len();
+
+        // Red with QA done: Loft re-runs the failed job, and no Change round opens: no wake, no CI verdict, no comment.
+        let out = tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert!(out.contains("The CI of the spec branch `spec/40-rounds` failed on `c1c1c1c` (`test`): Loft asked GitHub to re-run the failed jobs once before a Change round."), "{out}");
+        let d = delivery(&st, slug);
+        let t = d.ticket(41).unwrap();
+        assert_eq!((t.state.as_str(), t.rounds, t.change_rounds.len(), t.verdicts.get("ci").map(String::as_str)), ("review", 0, 0, Some("pending")));
+        let r = d.ci_rerun.clone().unwrap();
+        assert_eq!((r.head.as_str(), r.runs.clone(), r.checks.clone(), r.passed), (CI_HEAD, vec![1], vec![77], false));
+        assert_eq!(r.jobs, vec![crate::db::FlakyJob { name: "test".into(), url: "https://github.com/octo/ci/actions/runs/1/job/77".into() }]);
+        assert_eq!((reruns(), woken(&st, &dev).len()), (1, wakes));
+        assert!(posts(&fake, slug, "issues/500/comments").iter().all(|c| !c["body"].as_str().unwrap().contains("**CI** failed")));
+
+        // GitHub hasn't replaced the failed check yet, then the re-run runs: still no round, and no second re-run.
+        crate::delivery::follow_all(&st).await;
+        fake.route("GET", &runs, 200, json!({ "check_runs": [{ "id": 78, "name": "test", "status": "in_progress", "conclusion": null, "app": { "slug": "github-actions" }, "details_url": "https://github.com/octo/ci/actions/runs/1/job/78" }] }));
+        crate::delivery::follow_all(&st).await;
+        assert_eq!((standing(&st, slug, 41).0.as_str(), reruns(), woken(&st, &dev).len()), ("review", 1, wakes));
+
+        // The re-run passes: #41 closes, with no Change round, and the Delivery keeps the job and its failed run's link.
+        fake.route("GET", &runs, 200, json!({ "check_runs": [ci_job(78, "test", 1, "success")] }));
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41), ("closed".into(), Some(42), None));
+        let d = delivery(&st, slug);
+        assert_eq!(rounds_by(&d, 41), Vec::<Vec<String>>::new());
+        assert_eq!(d.flaky.len(), 1);
+        let f = &d.flaky[0];
+        assert_eq!((f.job.as_str(), f.url.as_str(), f.head.as_str(), f.tickets.clone()), ("test", "https://github.com/octo/ci/actions/runs/1/job/77", CI_HEAD, vec![41]));
+        assert!(d.ci_rerun.as_ref().unwrap().passed);
+        // In the API, and as the done summary words it.
+        let m = crate::delivery::delivery_json(&st, &d)["measures"].clone();
+        assert_eq!((m["change_rounds"].clone(), m["flaky"][0]["job"].clone(), m["flaky"][0]["url"].clone(), m["flaky"][0]["tickets"].clone()), (json!(0), json!("test"), json!(f.url), json!([41])));
+        assert_eq!(crate::delivery::flaky_line(&d).unwrap(), "Flaky CI (failed, then passed on Loft's re-run): `test` on `c1c1c1c` for #41 (https://github.com/octo/ci/actions/runs/1/job/77).");
+        // Marked once, however often the green commit is read again.
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(delivery(&st, slug).flaky.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_red_ci_that_fails_again_on_its_re_run_is_a_change_round_with_its_log_and_a_commit_is_re_run_once_only() {
+        let (fake, st) = (fake_github(), state());
+        let slug = "octo/ci-flaky-again";
+        let (dev, _) = building(&st, &fake, "ci-flaky-again", &[]).await;
+        let runs = format!("/repos/{slug}/commits/{CI_HEAD}/check-runs");
+        ci_on(&fake, slug, "spec/40-rounds", json!([ci_job(77, "test", 1, "failure")]));
+        fake.route("GET", &format!("/repos/{slug}/actions/jobs/77/logs"), 200, json!("first panic"));
+        let rerun = format!("/repos/{slug}/actions/runs/1/rerun-failed-jobs");
+        fake.route("POST", &rerun, 201, json!({}));
+        let reruns = || fake.seen(&rerun).iter().filter(|s| s.method == "POST").count();
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        let wakes = woken(&st, &dev).len();
+        assert_eq!((reruns(), delivery(&st, slug).ticket(41).unwrap().rounds), (1, 0));
+
+        // The re-run fails too: the Change round opens with the re-run's log, saying it failed again.
+        fake.route("GET", &runs, 200, json!({ "check_runs": [ci_job(78, "test", 1, "failure")] }));
+        fake.route("GET", &format!("/repos/{slug}/actions/jobs/78/logs"), 200, json!("second panic: off by one"));
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "started");
+        let w = woken(&st, &dev);
+        assert_eq!(w.len(), wakes + 1);
+        for want in ["Failed: `test`.\n\nLoft re-ran the failed jobs once, and they failed again.\n\n### `test`: failure\nhttps://github.com/octo/ci/actions/runs/1/job/78", "second panic: off by one"] {
+            assert!(w.last().unwrap().contains(want), "missing {want:?} in {}", w.last().unwrap());
+        }
+        let d = delivery(&st, slug);
+        assert_eq!((rounds_by(&d, 41), d.flaky.len(), reruns()), (vec![vec!["ci".to_string()]], 0, 1));
+
+        // The Dev submits again with the branch on the same commit: no second re-run, the round opens at once.
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        crate::delivery::follow_all(&st).await;
+        let d = delivery(&st, slug);
+        assert_eq!((rounds_by(&d, 41).len(), reruns()), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn a_red_ci_loft_cant_re_run_is_a_change_round_at_once() {
+        let (fake, st) = (fake_github(), state());
+        let slug = "octo/ci-flaky-status";
+        let (dev, _) = building(&st, &fake, "ci-flaky-status", &[]).await;
+        // A commit status (another CI) can't be re-run from GitHub Actions: the round opens with no re-run asked.
+        ci_on(&fake, slug, "spec/40-rounds", json!([ci_job(77, "test", 1, "failure")]));
+        fake.route("GET", &format!("/repos/{slug}/actions/jobs/77/logs"), 200, json!("panicked"));
+        fake.route("GET", &format!("/repos/{slug}/commits/{CI_HEAD}/status"), 200, json!({ "statuses": [{ "context": "ci/other", "state": "failure", "target_url": "https://ci.example/1" }] }));
+        let rerun = format!("/repos/{slug}/actions/runs/1/rerun-failed-jobs");
+        fake.route("POST", &rerun, 201, json!({}));
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert_eq!(standing(&st, slug, 41).0, "started");
+        assert!(fake.seen(&rerun).is_empty());
+        assert!(delivery(&st, slug).ci_rerun.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_ready_prs_red_ci_is_re_run_once_and_its_pass_is_done_with_the_flaky_job_and_the_re_runs_minutes_in_its_summary() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ci-flaky-ready";
+        let runs = format!("/repos/{slug}/actions/runs");
+        // Run 1's jobs, both attempts': the failed one (2 min) and the re-run's (1 min).
+        fake.route("GET", &runs, 200, json!({ "total_count": 1, "workflow_runs": [{ "id": 1, "run_attempt": 1, "status": "completed" }] }));
+        fake.route("GET", &format!("{runs}/1/jobs"), 200, json!({ "total_count": 1, "jobs": [job(100)] }));
+        let rerun = format!("{runs}/1/rerun-failed-jobs");
+        fake.route("POST", &rerun, 201, json!({}));
+        ready_with_ci(&st, &fake, "ci-flaky-ready", json!([run("completed", Some("failure"))])).await;
+
+        // Red on the ready PR: re-run, with no final round.
+        crate::delivery::follow_all(&st).await;
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.final_ci.as_str(), d.final_rounds, d.final_change_rounds.len()), ("ready", "following", 0, 0));
+        assert_eq!(fake.seen(&rerun).iter().filter(|s| s.method == "POST").count(), 1);
+        assert!(done_wakes(&st).is_empty());
+
+        // It passes: done, the flaky job and every attempt's minutes in the summary.
+        fake.route("GET", &runs, 200, json!({ "total_count": 1, "workflow_runs": [{ "id": 1, "run_attempt": 2, "status": "completed" }] }));
+        fake.route("GET", &format!("{runs}/1/jobs"), 200, json!({ "total_count": 2, "jobs": [job(100), job(50)] }));
+        fake.route("GET", &format!("/repos/{slug}/commits/{CI_HEAD}/check-runs"), 200, json!({ "check_runs": [ci_job(78, "test", 1, "success")] }));
+        crate::delivery::follow_all(&st).await;
+        let d = delivery(&st, slug);
+        assert!(!d.done_at.is_empty(), "{d:?}");
+        assert_eq!((d.final_rounds, d.flaky.len(), d.flaky[0].tickets.clone()), (0, 1, vec![]));
+        assert_eq!(crate::delivery::delivery_json(&st, &d)["actions_minutes"], json!(3));
+        let line = "Flaky CI (failed, then passed on Loft's re-run): `test` on `c1c1c1c` of the ready spec PR #500 (https://github.com/octo/ci/actions/runs/1/job/77).";
+        let wakes = done_wakes(&st);
+        assert!(wakes.len() == 1 && wakes[0].contains(&format!("\n- {line}\n")), "{wakes:?}");
+        assert!(done_items(&st)[0]["text"].as_str().unwrap().ends_with(line), "{:?}", done_items(&st));
+    }
+
     #[tokio::test]
     async fn a_job_cancelled_for_a_newer_run_on_the_same_commit_is_ignored() {
         let (fake, st) = (fake_github(), state());
@@ -15291,7 +15433,9 @@ pub(crate) mod tests {
         let d = delivery(&st, slug);
         assert_eq!((d.state.as_str(), d.ticket(41).unwrap().state.as_str(), d.ticket(41).unwrap().rounds, d.infra.is_none()), ("running", "started", 1, true));
         assert!(woken(&st, &dev).last().unwrap().contains("thread 'store::total' panicked"));
-        assert!(fake.seen(&format!("/repos/{slug}/actions/runs/1/")).iter().all(|s| s.method != "POST"), "nothing re-run");
+        // Not re-run as an infrastructure failure: the red CI's own re-run (#699), which GitHub refuses here, is all Loft asks.
+        assert_eq!(fake.seen(&format!("/repos/{slug}/actions/runs/1/rerun-failed-jobs")).iter().filter(|s| s.method == "POST").count(), 1);
+        assert!(d.ci_rerun.is_none());
     }
 
     #[tokio::test]

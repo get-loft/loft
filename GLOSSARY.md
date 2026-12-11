@@ -65,7 +65,7 @@ One stage of a LoftFlow: the roles it wakes, and the label a ticket needs for it
 _Avoid_: Stage, phase, job
 
 **Change round**:
-One return of a ticket, or of the final Code Review, to the Dev, carrying one list with the notes of every reviewer of the step and any CI failure. Loft opens it once every reviewer of the check step gave its verdict: a changes verdict doesn't cut the others short, and a pass already given stays. A CI failure that comes while reviews run waits for them and joins the list; one that comes after they all passed is a Change round of its own. A project's Rounds of changes limit counts these, one per list. Once the Dev submits the fix, Loft looks at the files it changed: only test or docs files (by Loft's own table, docs/test-and-docs-files.md) and only the roles that didn't pass review it again; any other file, or a fix Loft can't read, and every role that reviews the ticket does, step by step. A role with no agent on the team is never woken, and the CI of the fix is waited for as always.
+One return of a ticket, or of the final Code Review, to the Dev, carrying one list with the notes of every reviewer of the step and any CI failure. Loft opens it once every reviewer of the check step gave its verdict: a changes verdict doesn't cut the others short, and a pass already given stays. A CI failure on GitHub Actions is first re-run once (see Flaky CI job), and only a failure on that re-run, or one Loft can't re-run, counts: one that comes while reviews run waits for them and joins the list; one that comes after they all passed is a Change round of its own. A project's Rounds of changes limit counts these, one per list. Once the Dev submits the fix, Loft looks at the files it changed: only test or docs files (by Loft's own table, docs/test-and-docs-files.md) and only the roles that didn't pass review it again; any other file, or a fix Loft can't read, and every role that reviews the ticket does, step by step. A role with no agent on the team is never woken, and the CI of the fix is waited for as always.
 _Avoid_: Round (alone: that is a Planning round), review round, fix round
 
 **Criterion → test map**:
@@ -85,7 +85,7 @@ A ticket its Dev reported, with `wait_ticket`, as unable to go on until an issue
 _Avoid_: Blocked (a ticket's blockers are set when it's published), parked
 
 **Waiting for CI** (ticket):
-A ticket in review whose reviewers have all passed, so only its CI on GitHub is left. Loft follows the CI itself and closes the ticket when it is green, or opens a Change round of its own when it fails. No agent works on it meanwhile: the Delivery shows it as waiting for CI, not as running or stalled.
+A ticket in review whose reviewers have all passed, so only its CI on GitHub is left. Loft follows the CI itself and closes the ticket when it is green, or opens a Change round of its own when it fails, after re-running the failed jobs once. No agent works on it meanwhile: the Delivery shows it as waiting for CI, not as running or stalled.
 _Avoid_: Waiting (that is a Dev's `wait_ticket`), pending, CI running
 
 **Base branch**:
@@ -95,6 +95,10 @@ _Avoid_: Target branch, trunk
 **CI mode**:
 A project setting for when a Delivery waits for CI: `per ticket` (each ticket closes only with its CI green, the default) or `at the end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready). It changes only what Loft waits for, never which workflows GitHub runs.
 _Avoid_: CI policy, CI level, light CI
+
+**Flaky CI job**:
+A CI job that failed on GitHub Actions and passed when Loft re-ran it. On a red CI, of a ticket or of the ready PR, Loft re-runs the failed jobs once per commit before any Change round opens; if they pass the Delivery goes on and keeps the job and the link to its failed run, listed in its done summary and its API (`measures.flaky`); if they fail again, the Change round opens with the re-run's log. A failure that isn't an Actions job, a commit already re-run, a Billing block and a failure of GitHub's infrastructure keep their own rules. The re-run's minutes count in the Delivery's Actions minutes.
+_Avoid_: Retry, intermittent test, instability
 
 **Billing block**:
 GitHub refused to start a Delivery's CI jobs because the account's payments failed or its Actions spending limit was reached. Loft stalls the Delivery with a Needs you item linking the billing page, never opens a Change round for it, and reruns the failed jobs when the user resumes.
