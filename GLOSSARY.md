@@ -68,6 +68,10 @@ _Avoid_: Stage, phase, job
 One return of a ticket, or of the final Code Review, to the Dev, carrying one list with the notes of every reviewer of the step and any CI failure. Loft opens it once every reviewer of the check step gave its verdict: a changes verdict doesn't cut the others short, and a pass already given stays. A CI failure that comes while reviews run waits for them and joins the list; one that comes after they all passed is a Change round of its own. A project's Rounds of changes limit counts these, one per list.
 _Avoid_: Round (alone: that is a Planning round), review round, fix round
 
+**Criterion → test map**:
+What the Dev gives with `submit_ticket` for a ticket with acceptance criteria: for each criterion, by its number, the test that proves it (file and name) or the manual steps to check it. Loft refuses a submit that leaves a criterion without proof, posts the map on the spec PR (in a plan kept in Loft, on the ticket's Loft issue), and the QA starts its review from it. A fix's submit keeps the last map unless it gives a new one, which replaces it whole.
+_Avoid_: Test plan, proof list, coverage map
+
 **Priority**:
 How soon a ticket or a spec should be built: high, normal (the default) or low, shown on GitHub as a `priority:high` or `priority:low` label. Free Devs take the highest-priority ready ticket of the highest-priority spec first.
 _Avoid_: Urgency, rank, order

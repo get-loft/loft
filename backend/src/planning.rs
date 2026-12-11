@@ -5756,6 +5756,46 @@ pub(crate) mod tests {
         assert_eq!(proofs.iter().map(|p| (p.criterion, p.test.as_str(), p.manual.as_str())).collect::<Vec<_>>(), [(1, "keeps_a_saved_note", ""), (2, "lists_the_notes", "")]);
     }
 
+    /// QA r1: GitHub refusing the map's comment doesn't fail the submit: the Dev is told, and the QA still starts from it.
+    #[tokio::test]
+    async fn a_map_github_refuses_to_post_still_reaches_the_qa() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("map-unposted", "octo/map-unposted");
+        let (dev, team) = building_criteria(&st, &fake, name, &["qa"]).await;
+        fake.route("POST", &format!("/repos/{slug}/issues/500/comments"), 422, json!({ "message": "Validation Failed" }));
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc"], "map": map_41() })).await.unwrap();
+        assert!(out.contains(" Your criterion → test map couldn't be posted on #500 (") && out.contains("), but the QA gets it in its brief."), "{out}");
+        assert!(!out.contains("is posted on #500"), "{out}");
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().state, "review", "submitted all the same");
+        assert!(woken(&st, &team[0]).last().unwrap().contains("- Start with the Dev's criterion → test map, below and on the spec PR: ") && woken(&st, &team[0]).last().unwrap().contains("  1. Saves a note.\n     - Test `saves_a_note` in `src/store.rs`\n"));
+    }
+
+    /// QA r1: a map kept from an earlier submit is checked again on a fix: a criterion added to the ticket since
+    /// has no proof in it, so the fix is refused until a new map proves it.
+    #[tokio::test]
+    async fn a_kept_map_missing_a_criterion_added_since_is_refused() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("map-grown", "octo/map-grown");
+        let (dev, team) = building_criteria(&st, &fake, name, &["qa"]).await;
+        let qa = &team[0];
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234"], "map": map_41() })).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Deleting is missing." })).await.unwrap();
+        let mut mirror = st.db.get_task("mirror-41").unwrap().unwrap();
+        mirror.description = mirror.description.replace("- [ ] Lists the notes.", "- [ ] Lists the notes.\n- [ ] Deletes a note.");
+        st.db.save_task(&mirror).unwrap();
+
+        let err = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234", "fed4321abc"] })).await.unwrap_err();
+        assert_eq!(err, "#41 can't be submitted: the map leaves 1 acceptance criterion without proof. Give each a test (`file` and `test`) or `manual` steps, then submit again. Loft took nothing in. Without proof:\n3. Deletes a note.");
+        let t = delivery(&st, slug).ticket(41).unwrap().clone();
+        assert_eq!((t.state.as_str(), t.commits.clone(), t.proofs.len()), ("started", vec!["abc1234".to_string()], 2), "a refused fix takes nothing in");
+
+        let map = json!([{ "criterion": 1, "file": "src/store.rs", "test": "saves_a_note" }, { "criterion": 2, "manual": "Open Notes." }, { "criterion": "3", "file": "src/store.rs", "test": "deletes_a_note" }]);
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234", "fed4321abc"], "map": map })).await.unwrap();
+        assert!(out.contains("Your criterion → test map is posted on #500."), "{out}");
+        assert!(map_posts(&fake, slug).last().unwrap().ends_with("3. Deletes a note.\n   - Test `deletes_a_note` in `src/store.rs`"), "{:?}", map_posts(&fake, slug));
+    }
+
     #[tokio::test]
     async fn tickets_without_acceptance_criteria_and_the_final_reviews_fixes_need_no_map() {
         let st = state();
@@ -7576,6 +7616,33 @@ pub(crate) mod tests {
         assert!(w[0].contains("closes the ticket when they pass: never close it yourself."), "no CI to wait for: {}", w[0]);
         assert!(notes_on(&st, &store.id).iter().any(|n| n.starts_with("Started by Loft's Delivery: with dev agent")), "{:?}", notes_on(&st, &store.id));
         assert_eq!(st.db.get_delivery(&d.repo, d.spec).unwrap().unwrap().base, "main");
+        assert!(fake.seen("/").is_empty(), "no GitHub at all");
+    }
+
+    /// #698 QA r1: in a plan kept in Loft, the criteria come from the ticket's Loft issue, the map goes there as a note
+    /// (no GitHub at all), and the QA brief points there.
+    #[tokio::test]
+    async fn a_plan_kept_in_loft_notes_the_map_on_the_tickets_loft_issue() {
+        let st = state();
+        let fake = own_fake(&st);
+        let project = "local-map";
+        let store_body = "## What to build\n\nStore.\n\n## Acceptance criteria\n\n- [ ] Saves a note.\n- [ ] Lists the notes.";
+        let tickets = json!([ticket("API", &["Store"]), { "title": "Store", "body": store_body, "blocked_by": [] }]);
+        let (a, m, team, _dir) = local_plan_with(&st, project, &["dev", "qa"], tickets).await;
+        let (dev, qa) = (&team[0], &team[1]);
+        press(&st, &a, &m).await.unwrap();
+        let store = loft_ticket(&st, project, "Store");
+        assert!(woken(&st, dev)[0].contains("for each of its 2 acceptance criteria"), "{}", woken(&st, dev)[0]);
+
+        let err = tool(&st, dev, "submit_ticket", json!({ "number": store.id, "commits": ["abc1234def"] })).await.unwrap_err();
+        assert!(err.contains("can't be submitted without its criterion → test map") && err.ends_with("Without proof:\n1. Saves a note.\n2. Lists the notes."), "{err}");
+        let map = json!([{ "criterion": 1, "file": "src/store.rs", "test": "saves_a_note" }, { "criterion": 2, "manual": "Open Notes." }]);
+        let out = tool(&st, dev, "submit_ticket", json!({ "number": store.id, "commits": ["abc1234def"], "map": map })).await.unwrap();
+        assert!(!out.contains("criterion → test map"), "{out}");
+        let noted: Vec<String> = notes_on(&st, &store.id).into_iter().filter(|n| n.starts_with("**Criterion → test map**")).collect();
+        assert_eq!(noted, ["**Criterion → test map** for ticket \"Store\" at `abc1234`, from dev agent (Dev):\n\n1. Saves a note.\n   - Test `saves_a_note` in `src/store.rs`\n2. Lists the notes.\n   - Manual: Open Notes."]);
+        let brief = woken(&st, qa).last().unwrap().clone();
+        assert!(brief.contains("- Start with the Dev's criterion → test map, below and on the ticket's Loft issue: ") && brief.contains("  2. Lists the notes.\n     - Manual: Open Notes.\n"), "{brief}");
         assert!(fake.seen("/").is_empty(), "no GitHub at all");
     }
 

@@ -2688,7 +2688,7 @@ pub fn mcp_tools() -> Vec<Value> {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number, or its Loft issue id in a plan kept in Loft; for final Code Review fixes, the spec PR's number, or the spec's Loft issue id." },
             "commits": { "type": "array", "items": { "type": "string" }, "description": "The SHAs of all the ticket's commits, oldest first." },
             "map": { "type": "array", "description": "The criterion → test map: one entry per proof, each criterion of the ticket's `## Acceptance criteria` with at least one. Give `file` and `test`, or `manual`.", "items": { "type": "object", "properties": {
-                "criterion": { "type": "integer", "description": "The criterion's number in the ticket's list, from 1." },
+                "criterion": { "type": ["integer", "string"], "description": "The criterion's number in the ticket's list, from 1." },
                 "file": { "type": "string", "description": "The test's file, from the repo's root." },
                 "test": { "type": "string", "description": "The test's name." },
                 "manual": { "type": "string", "description": "When no test fits: the steps that check it by hand, and what to see." }
@@ -3372,10 +3372,12 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
 }
 
 /// The acceptance criteria of a ticket's Markdown `body`: the items of its `## Acceptance criteria` section (any heading
-/// level, or `Critérios de aceite`), without their checkbox, in order. Indented lines (a sub-item, a wrapped line) and
-/// fenced code are part of the item above. Empty when it has no such section.
+/// level, or `Critérios de aceitação`/`aceite`), without their checkbox, in order. Indented lines (a sub-item, a wrapped
+/// line) and fenced code are part of the item above; a deeper heading (`### Web` under `## Acceptance criteria`) groups
+/// items inside the section, and the next heading as high as its own ends it. Empty when it has no such section.
 pub(crate) fn acceptance_criteria(body: &str) -> Vec<String> {
-    let (mut inside, mut fenced, mut out) = (false, false, Vec::new());
+    const TITLES: [&str; 5] = ["acceptance criteria", "critérios de aceitação", "critérios de aceite", "criterios de aceitacao", "criterios de aceite"];
+    let (mut inside, mut level, mut fenced, mut out) = (false, 0, false, Vec::new());
     for line in body.lines() {
         let line = line.trim_end();
         if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
@@ -3387,8 +3389,12 @@ pub(crate) fn acceptance_criteria(body: &str) -> Vec<String> {
         }
         let hashes = line.len() - line.trim_start_matches('#').len();
         if hashes > 0 && line[hashes..].starts_with(' ') {
+            if inside && hashes > level {
+                continue;
+            }
             let title = line[hashes..].trim().trim_end_matches(':').to_lowercase();
-            inside = ["acceptance criteria", "critérios de aceite", "criterios de aceite"].contains(&title.as_str());
+            inside = TITLES.contains(&title.as_str());
+            level = hashes;
             continue;
         }
         if !inside || line.starts_with([' ', '\t']) {
@@ -3433,9 +3439,12 @@ fn proofs_in(name: &str, map: &Value, criteria: &[String]) -> Result<Vec<crate::
     let mut proofs = Vec::new();
     for (i, e) in entries.iter().enumerate() {
         let field = |k: &str| e[k].as_str().map(str::trim).unwrap_or_default().to_string();
-        let c = e["criterion"].as_u64().map(|c| c as usize).filter(|c| (1..=criteria.len()).contains(c)).ok_or_else(|| {
-            format!("map entry {} names criterion {}, but the ticket's acceptance criteria are numbered 1 to {}. Loft took nothing in.", i + 1, e["criterion"], criteria.len())
+        let c = criterion_of(&e["criterion"]).ok_or_else(|| {
+            format!("map entry {}'s `criterion` is {}: it must be the criterion's number, 1 to {}. Loft took nothing in.", i + 1, e["criterion"], criteria.len())
         })?;
+        if !(1..=criteria.len()).contains(&c) {
+            return Err(format!("map entry {} names criterion {c}, but the ticket's acceptance criteria are numbered 1 to {}. Loft took nothing in.", i + 1, criteria.len()));
+        }
         let (file, test, manual) = (field("file"), field("test"), field("manual"));
         let proof = if !file.is_empty() && !test.is_empty() {
             crate::db::Proof { criterion: c, text: criteria[c - 1].clone(), file, test, manual: String::new() }
@@ -3448,6 +3457,16 @@ fn proofs_in(name: &str, map: &Value, criteria: &[String]) -> Result<Vec<crate::
     }
     proofs.sort_by_key(|p| p.criterion);
     proven(name, criteria, proofs)
+}
+
+/// A map entry's `criterion` number: an integer, given as a number (`2`, `2.0`) or as text (`"2"`, `"#2"`), as MCP
+/// clients send either. None when it's anything else.
+fn criterion_of(v: &Value) -> Option<usize> {
+    if let Some(s) = v.as_str() {
+        let s = s.trim();
+        return s.strip_prefix('#').unwrap_or(s).trim().parse().ok();
+    }
+    v.as_u64().or_else(|| v.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0).map(|f| f as u64)).map(|c| c as usize)
 }
 
 /// `proofs` with each criterion's text as the ticket has it now, when every one of the ticket's `criteria` has a proof.
@@ -7706,6 +7725,29 @@ mod tests {
         assert_eq!(acceptance_criteria("### Critérios de aceite:\n\n- [ ] Funciona."), ["Funciona."]);
         assert!(acceptance_criteria("## What to build\n\n- [ ] A task list, not criteria.").is_empty());
         assert!(acceptance_criteria("#12 isn't a heading\n## Acceptance criteria\n\n- [ ]   \n").is_empty());
+        // QA r1: a deeper heading groups criteria inside the section; one as high as its own ends it.
+        let grouped = "## Acceptance criteria\n\n### Web\n- [ ] One.\n#### Mobile web\n- [ ] Two.\n### iOS\n- [ ] Three.\n## Branch\n- [ ] Not one.";
+        assert_eq!(acceptance_criteria(grouped), ["One.", "Two.", "Three."]);
+        assert_eq!(acceptance_criteria("### Acceptance criteria\n- [ ] One.\n## Notes\n- [ ] Not one."), ["One."]);
+        assert_eq!(acceptance_criteria("## Critérios de aceitação\n\n- [ ] Funciona.\n## Branch"), ["Funciona."]);
+        assert_eq!(acceptance_criteria("## CRITÉRIOS DE ACEITAÇÃO\n- [ ] Funciona."), ["Funciona."]);
+        assert_eq!(acceptance_criteria("## Criterios de aceitacao\n- [ ] Funciona."), ["Funciona."]);
+    }
+
+    /// QA r1: MCP clients send numbers as text, so a map entry's `criterion` may be `"2"` or `"#2"`, or `2.0`.
+    #[test]
+    fn a_map_criterion_is_its_number_as_an_integer_or_integer_text() {
+        let criteria = ["One.".to_string(), "Two.".to_string()];
+        let map = serde_json::json!([{ "criterion": "1", "file": "f", "test": "t" }, { "criterion": " #2 ", "manual": "m" }]);
+        let proofs = proofs_in("#9", &map, &criteria).unwrap();
+        assert_eq!(proofs.iter().map(|p| (p.criterion, p.text.as_str())).collect::<Vec<_>>(), [(1, "One."), (2, "Two.")]);
+        assert_eq!(proofs_in("#9", &serde_json::json!([{ "criterion": 1.0, "file": "f", "test": "t" }, { "criterion": 2, "manual": "m" }]), &criteria).unwrap().len(), 2);
+        for bad in [serde_json::json!("one"), serde_json::json!(1.5), serde_json::json!(-1), serde_json::json!(null)] {
+            let err = proofs_in("#9", &serde_json::json!([{ "criterion": bad, "manual": "m" }]), &criteria).unwrap_err();
+            assert_eq!(err, format!("map entry 1's `criterion` is {bad}: it must be the criterion's number, 1 to 2. Loft took nothing in."));
+        }
+        let err = proofs_in("#9", &serde_json::json!([{ "criterion": "3", "manual": "m" }]), &criteria).unwrap_err();
+        assert_eq!(err, "map entry 1 names criterion 3, but the ticket's acceptance criteria are numbered 1 to 2. Loft took nothing in.");
     }
 
     /// A running Delivery of spec #spec on `repo` in project "prio", its tickets open and unblocked, the spec and
