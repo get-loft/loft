@@ -55,7 +55,7 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const body = init?.body ? JSON.parse(init.body as string) : null;
     if (method !== "GET") writes.push({ method, url, body });
     if (url.includes("group=") || body?.group) return json(method === "PUT" ? (grp = { ...grp, default: false, flow: { steps: body.steps } }) : grp);
-    if (method === "PUT") return json((proj = ownFlow({ flow: { steps: body.steps } })));
+    if (method === "PUT") return json((proj = ownFlow({ flow: { steps: body.steps }, group_flows: proj.group_flows })));
     if (method === "DELETE") return json((proj = following()));
     if (url.includes("project=api")) return json(ownFlow({ project: "api", flow: { steps: LOFT } }));
     return json(proj);
@@ -173,6 +173,15 @@ test("two groups with a flow: Follows its team's flow, and a switch picks whose 
   assert.doesNotMatch(text(div), /Reads the whole change/, "Loft's flow drawn: no Code Review");
   assert.equal(button("Loft")!.getAttribute("aria-pressed"), "true");
   assert.match(text(div.querySelector("[data-plain-foot]")!), /^This project follows its team's flow\. Edit it for every Loft project/);
+  // Change for this project only copies Loft's: Save says so.
+  writes.length = 0;
+  await click(button("Change for this project only")!);
+  await click(button("Save")!);
+  await settle();
+  assert.deepEqual(writes.map((w) => [w.body.steps, w.body.from]), [[LOFT, "Loft"]]);
+  // Its own flow now: going back names both teams' flows.
+  await click(button("Use its team's flow")!);
+  assert.equal(text(dialog()!), "Use its team's flow on pos?Its own flow is removed. Each team's Deliveries run its own team's flow: Kiln's or Loft's.CancelUse its team's flow");
   await unmount();
 });
 
@@ -185,6 +194,7 @@ test("the group's first Save asks about its projects with their own flow, and ch
   assert.equal(writes.length, 0, "nothing saved yet");
   const d = dialog()!;
   assert.match(text(d), /^Save Kiln's flow\?2 projects start following it\. api and web have their own flow\. Make them follow Kiln's too\?/);
+  assert.deepEqual([...d.querySelectorAll("p .font-medium")].map(text), ["api", "web"], "the names in bold");
   const rows = [...d.querySelectorAll("label")];
   assert.deepEqual(rows.map(text), ["apikeeps its own flow", "webkeeps its own flow"]);
   assert.ok(rows.every((r) => !(r.querySelector("input") as HTMLInputElement).checked), "empty at first");

@@ -1136,7 +1136,7 @@ export const api = {
   projectMergeMethods: (project: string) => req<ProjectMergeMethods>("GET", `/project-settings/merge-methods?project=${encodeURIComponent(project)}`),
   projectLabels: (project: string) => req<{ repo: string; labels: string[] }>("GET", `/project-settings/labels?project=${encodeURIComponent(project)}`),
   loftflow: (project: string) => req<LoftFlowView>("GET", `/projects/loftflow?project=${encodeURIComponent(project)}`),
-  setLoftflow: (project: string, steps: FlowStep[]) => req<LoftFlowView>("PUT", "/projects/loftflow", { project, steps }),
+  setLoftflow: (project: string, steps: FlowStep[], from?: string) => req<LoftFlowView>("PUT", "/projects/loftflow", { project, steps, from }),
   removeLoftflow: (project: string) => req<LoftFlowView>("DELETE", `/projects/loftflow?project=${encodeURIComponent(project)}`),
   draftLoftflow: (project: string, text: string) => req<{ lead: { id: string; name: string; avatar: Avatar } }>("POST", "/projects/loftflow/draft", { project, text }),
   /** A group's LoftFlow (#1187): read, saved and removed by the group's name. */

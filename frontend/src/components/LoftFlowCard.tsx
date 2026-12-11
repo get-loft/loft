@@ -118,9 +118,9 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
   const phone = !useMedia(MD);
   const [mode, setMode] = useState<"edit" | "live">("edit");
   const [removing, setRemoving] = useState(false);
-  // A following project's draft copied from its group's flow (Change for this project only), and which group's flow a
+  // A following project's draft copied from a group's flow (Change for this project only): that group. And which group's flow a
   // project in two groups shows.
-  const [forking, setForking] = useState(false);
+  const [forking, setForking] = useState<string | null>(null);
   const [whose, setWhose] = useState(0);
   const [useGroup, setUseGroup] = useState(false);
   const [firstSave, setFirstSave] = useState(false);
@@ -136,7 +136,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
     setLoadErr(null);
     setProposal(null);
     setEdits([]);
-    setForking(false);
+    setForking(null);
     (group ? api.groupLoftflow(group) : api.loftflow(project)).then((v) => (setView(v), setSteps(v.flow.steps))).catch((e) => setLoadErr(errorText(e)));
     // A Lead's proposal for this project (or group), if one waits: it shows in the graph's place.
     findProposal();
@@ -152,7 +152,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
   const followed = following ? groupFlows[Math.min(whose, groupFlows.length - 1)] : null;
   // Whose flow it follows, or goes back to: a project in two groups follows each one's.
   const teams = groupFlows.length > 1 ? "its team's" : `${groupFlows[0]?.group}'s`;
-  const dirty = !!view && (forking || !same(steps, saved));
+  const dirty = !!view && (!!forking || !same(steps, saved));
 
   /** Puts `next` in the draft; `say`: the edit in words, when `describeChange`'s aren't the ones. `fresh`: it replaces
    *  the edits before it (a template). Back at the saved flow, there's nothing to say. */
@@ -171,7 +171,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
     shown.current = f.flow.steps;
     setSteps(f.flow.steps);
     setEdits([`copied ${f.group}'s flow`]);
-    setForking(true);
+    setForking(f.group);
     setMode("edit");
   };
 
@@ -180,7 +180,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
     setSteps(saved);
     setEdits([]);
     setFail(null);
-    setForking(false);
+    setForking(null);
   };
   /** Writes the draft: one entry in Changes. A failure keeps the draft and says why in the bar. `follow`: the group's
    *  projects with their own flow that follow it from now on (its first Save asks). */
@@ -188,10 +188,10 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
     const sent = steps;
     setSaving(true);
     setFail(null);
-    (group ? api.setGroupLoftflow(group, sent, follow) : api.setLoftflow(project, sent))
+    (group ? api.setGroupLoftflow(group, sent, follow) : api.setLoftflow(project, sent, forking ?? undefined))
       .then((v) => {
         setView(v);
-        setForking(false);
+        setForking(null);
         // An edit made while it saved stays a draft.
         if (same(shown.current, sent)) {
           shown.current = v.flow.steps;
@@ -415,7 +415,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
         <button type="button" className="-ml-2.5 rounded-lg px-2.5 py-1.5 text-[13px] text-bad hover:underline" onClick={() => setRemoving(true)}>Remove {group}'s flow</button>
       )}
       {removing && group && <RemoveFlow group={group} count={follows.length} onRemove={removeFlow} onClose={() => setRemoving(false)} />}
-      {useGroup && <FollowAgain teams={teams} project={project} onUse={followAgain} onClose={() => setUseGroup(false)} />}
+      {useGroup && <FollowAgain teams={teams} groups={groupFlows.map((g) => g.group)} project={project} onUse={followAgain} onClose={() => setUseGroup(false)} />}
       {firstSave && group && view && (
         <FirstSave group={group} follows={follows.length} own={view.own ?? []} saving={saving} onSave={saveDraft} onClose={() => setFirstSave(false)} />
       )}
@@ -1168,12 +1168,13 @@ function CopyFrom({ projects, onPick }: { projects: string[]; onPick: (project: 
 }
 
 /** Asks before a project's own flow goes: it follows its group's again (#1188). */
-function FollowAgain({ teams, project, onUse, onClose }: { teams: string; project: string; onUse: () => Promise<unknown>; onClose: () => void }) {
+function FollowAgain({ teams, groups, project, onUse, onClose }: { teams: string; groups: string[]; project: string; onUse: () => Promise<unknown>; onClose: () => void }) {
   const act = useAction();
   return (
     <ConfirmDialog
       title={`Use ${teams} flow on ${project}?`}
-      body="Its own flow is removed."
+      // In two groups, each one's Deliveries run that group's flow: say which.
+      body={groups.length > 1 ? `Its own flow is removed. Each team's Deliveries run its own team's flow: ${groups.slice(0, -1).map((g) => `${g}'s`).join(", ")} or ${groups[groups.length - 1]}'s.` : "Its own flow is removed."}
       confirmLabel={`Use ${teams} flow`}
       pendingLabel="Saving…"
       pending={act.busy}
@@ -1193,7 +1194,7 @@ function FirstSave({ group, follows, own, saving, onSave, onClose }: { group: st
     <Dialog title={`Save ${group}'s flow?`} onClose={onClose} size="sm" className="space-y-4 p-5">
       <h3 className="text-[15px] font-medium [overflow-wrap:anywhere]">Save {group}'s flow?</h3>
       <p className="text-[13px] text-fg-2 [overflow-wrap:anywhere]">
-        {follows} project{follows === 1 ? " starts" : "s start"} following it. {listed(own)} {one ? "has its" : "have their"} own flow. Make {one ? "it" : "them"} follow {group}'s too?
+        {follows} project{follows === 1 ? " starts" : "s start"} following it. {own.map((p, i) => <span key={p}>{i > 0 && (i === own.length - 1 ? " and " : ", ")}<span className="font-medium text-fg">{p}</span></span>)} {one ? "has its" : "have their"} own flow. Make {one ? "it" : "them"} follow {group}'s too?
       </p>
       <ul className="space-y-2">
         {own.map((p) => {

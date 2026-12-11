@@ -321,7 +321,8 @@ pub async fn get_route(State(state): State<AppState>, Query(q): Query<FlowQuery>
     Ok(Json(view(&state, &project_of(&q.project)?)))
 }
 
-/// `PUT /api/projects/loftflow` with `{ project, steps }` or `{ group, steps, follow? }`: the user's whole new LoftFlow.
+/// `PUT /api/projects/loftflow` with `{ project, steps, from? }` (`from`: the group's flow a following project's draft
+/// was copied from, #1188) or `{ group, steps, follow? }`: the user's whole new LoftFlow.
 /// `follow`: the group's projects with their own flow that follow the group's from now on (#1188).
 pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult<Value> {
     let after: LoftFlow = serde_json::from_value(json!({ "steps": body["steps"] })).map_err(|e| bad(format!("steps aren't a LoftFlow: {e}")))?;
@@ -355,8 +356,14 @@ pub async fn put_route(State(state): State<AppState>, Json(body): Json<Value>) -
     }
     let project = project_of(body["project"].as_str().unwrap_or(""))?;
     let after = valid(after).map_err(bad)?;
-    // A project with no flow of its own follows its first group's: its first save copies it, even unchanged.
-    let following = if saved(&state, &project).is_none() { project_groups(&state, &project).into_iter().next().map(|(g, _)| g) } else { None };
+    // A project with no flow of its own follows its groups' flows: its first save copies the one it came `from` (the
+    // first group's when the body names none of them), even unchanged.
+    let following = if saved(&state, &project).is_none() {
+        let groups: Vec<String> = project_groups(&state, &project).into_iter().map(|(g, _)| g).collect();
+        groups.iter().find(|g| Some(g.as_str()) == body["from"].as_str()).or(groups.first()).cloned()
+    } else {
+        None
+    };
     let group = following.clone().unwrap_or_default();
     let before = flow(&state, &project, &group);
     let designed = design_on(&state, &project, &group);
@@ -1178,5 +1185,17 @@ mod tests {
         assert_eq!((api["own_flow"].clone(), api["log"][0]["after"].clone(), api["log"][0]["note"].clone()), (json!(false), Value::Null, json!("Kiln")));
         assert_eq!(get(&st, "web").await["own_flow"], true);
         assert_eq!(get(&st, "other").await["own_flow"], true, "not a Kiln project");
+    }
+
+    #[tokio::test]
+    async fn a_project_in_two_groups_gets_its_own_flow_from_the_group_it_copied() {
+        let st = crate::tasks::tests::state();
+        in_group(&st, "Ember Dev", "dev", "Ember", &["giftcard"]);
+        in_group(&st, "Kiln Dev", "dev", "Kiln", &["giftcard"]);
+        put_group(&st, "Ember", default_json()).await.ok().unwrap();
+        put_group(&st, "Kiln", qa_only()).await.ok().unwrap();
+        let kiln = get_group(&st, "Kiln").await.ok().unwrap()["flow"]["steps"].clone();
+        let v = put_route(State(st.clone()), Json(json!({ "project": "giftcard", "steps": kiln, "from": "Kiln" }))).await.ok().unwrap().0;
+        assert_eq!((v["log"][0]["note"].clone(), v["log"][0]["before"]["steps"].clone()), (json!("Kiln"), kiln), "logged from Kiln's, unchanged");
     }
 }
