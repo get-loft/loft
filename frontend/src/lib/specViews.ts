@@ -1,5 +1,5 @@
 /** The Issues page's spec views: which Delivery a spec (or a standalone ticket) has and where it stands. Pure, so the board, its URL options and a spec's own page agree. */
-import type { GithubTicket, IssueDelivery, Task, TaskStatus } from "./api";
+import type { ChangeRound, GithubTicket, IssueDelivery, Task, TaskStatus } from "./api";
 import { NEEDS_YOU_LABEL } from "./taskStatus.ts";
 import { deliveryHeader, deliveryStateLine } from "./deliveryState.ts";
 
@@ -13,7 +13,7 @@ export type DeliverySummary = Omit<IssueDelivery, "tickets" | "spec"> & {
   standalone?: boolean;
   /** The spec's Loft issue (a standalone ticket's own), when Loft has it. An older server sends none. */
   issue_id?: string | null;
-  tickets: { number: number; id?: string; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; verdicts?: Record<string, string>; step?: string | null }[];
+  tickets: { number: number; id?: string; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; verdicts?: Record<string, string>; step?: string | null; change_rounds?: ChangeRound[] }[];
 };
 
 export type Stage = "planned" | "delivery" | "ready" | "shipped" | "dropped";
@@ -171,14 +171,14 @@ export function verdictChip(v: string): { mark: string; tone: "good" | "bad" | "
 
 /* ---------- the board's tickets ---------- */
 
-export type BoardTicket = { key: string; number: number | null; title: string; state: string; skipped?: string; taskId: string | null; verdicts: Record<string, string>; current: boolean; agentId: string | null; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean; priority?: Task["priority"]; step?: string | null };
+export type BoardTicket = { key: string; number: number | null; title: string; state: string; skipped?: string; taskId: string | null; verdicts: Record<string, string>; current: boolean; agentId: string | null; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean; priority?: Task["priority"]; step?: string | null; change_rounds?: ChangeRound[] };
 
 /** A spec's tickets: its Delivery's when it has them, else its sub-issues in Loft. Each knows its own issue, to open it. */
 export function ticketsOf(spec: Task, d: DeliverySummary | null, tasks: Task[]): BoardTicket[] {
   if (d?.tickets.length)
     return d.tickets.map((t) => {
       const own = t.id ? tasks.find((x) => x.id === t.id) : tasks.find((x) => !!spec.github && x.github?.repo === spec.github.repo && x.github.number === t.number);
-      return { key: `${t.number}`, number: own?.github?.number ?? t.number, title: t.title, state: t.state, skipped: t.skipped, taskId: own?.id ?? null, verdicts: t.verdicts ?? {}, current: !!t.agent_id, agentId: t.agent_id ?? null, waiting: t.waiting, waiting_on: t.waiting_on, waiting_for_ci: !!t.waiting_for_ci, waiting_for_lead: !!d.waiting_for_lead?.includes(t.number), priority: own?.priority, step: t.step };
+      return { key: `${t.number}`, number: own?.github?.number ?? t.number, title: t.title, state: t.state, skipped: t.skipped, taskId: own?.id ?? null, verdicts: t.verdicts ?? {}, current: !!t.agent_id, agentId: t.agent_id ?? null, waiting: t.waiting, waiting_on: t.waiting_on, waiting_for_ci: !!t.waiting_for_ci, waiting_for_lead: !!d.waiting_for_lead?.includes(t.number), priority: own?.priority, step: t.step, change_rounds: t.change_rounds };
     });
   return tasks
     .filter((x) => x.parent_id === spec.id && x.status !== "cancelled")

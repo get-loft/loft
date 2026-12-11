@@ -14,9 +14,10 @@ import { ActionButton } from "../components/ActionButton";
 import { useCopied } from "../lib/useCopied";
 import { Disclosure, WorkflowLine } from "../components/WorkflowWarnings";
 import { Callout, ErrorLine, ResultLine } from "../components/Callout";
-import { actionsMinutes, ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, type DeliveryTone } from "../lib/deliveryState";
+import { ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, type DeliveryTone } from "../lib/deliveryState";
 import { Sticker } from "../components/Sticker";
 import { useNow } from "../lib/useNow";
+import { MeasuresLine } from "../components/MeasuresLine";
 import { announce, useServerEvents, type ServerEvent } from "../lib/events";
 import { ticketDesignWait, type DeliverySummary } from "../lib/specViews";
 import { latestOnly } from "../lib/latest";
@@ -406,12 +407,10 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
     announceIssueDelivery(t);
   };
   if (d?.started) {
-    const minutes = actionsMinutes(d);
     const parts = [
       !d.agent_id && !d.design_wait && <span key="gone">The agent building it is gone</span>,
       d.agent_id && <span key="who" className="inline-flex items-center gap-1.5">with <AgentLink id={d.agent_id} name={d.agent_name ?? "An agent"} agentById={agentById} /></span>,
       d.pr && <PrLink key="pr" repo={t.github?.repo} pr={d.pr}>PR #{d.pr}</PrLink>,
-      minutes && <span key="min" title={minutes.title} data-delivery-minutes>{minutes.text}</span>,
     ].filter(Boolean);
     // Only the design holds it: the header says who waits (Needs you), and its buttons take the card's. With no
     // Designer the reason is long, so its buttons go under it.
@@ -420,10 +419,11 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
       <StartedCard d={d} a={r} buttons={holds ? <DesignWaitButtons acts={wait} wait={holds} spec={n} onSkip={skipDesign} /> : undefined} below={!!holds?.no_designer}>
         {holds && <ErrorLine error={wait.error} />}
         {parts.length > 0 && (
-          <div className="flex flex-wrap items-center gap-x-1.5 text-[12.5px] text-fg-3">
+          <div className="flex flex-wrap items-center gap-x-1.5 pl-9 text-[12.5px] text-fg-3">
             {parts.flatMap((x, i) => (i ? [<span key={`dot${i}`}>·</span>, x] : [x]))}
           </div>
         )}
+        <MeasuresLine d={d} className="pl-9" />
         {d.design_wait && !holds && <DesignWait wait={d.design_wait} spec={n} started onSkip={skipDesign} />}
         {!n && <div className="text-[12.5px] text-fg-3">Done when you merge it from Loft.</div>}
       </StartedCard>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { Check, CircleDot, ExternalLink, GitPullRequest, Play, TriangleAlert, UserCheck } from "lucide-react";
 import { api, type Agent, type IssueDelivery, type Task } from "../lib/api";
@@ -13,6 +13,8 @@ import { startDeliveryLabel, startGroups, startStep } from "../lib/startDelivery
 import { uiGrillHold } from "../lib/uiGrill";
 import { useAction } from "../lib/useAction";
 import { DeliveryLine } from "../components/DeliveryLine";
+import { MeasuresLine } from "../components/MeasuresLine";
+import { flakyLine, roundsByWho, roundsText } from "../lib/measures";
 import { ActionButton } from "../components/ActionButton";
 import { Callout, ErrorLine } from "../components/Callout";
 import { DesignWait } from "../components/DesignWait";
@@ -50,6 +52,41 @@ export function Bar({ done, total, stage }: { done: number; total: number; stage
         <div className={cx("h-full rounded-full", stage === "shipped" ? "bg-merged" : stage === "dropped" ? "bg-fg-3" : stage === "ready" ? "bg-warn" : "bg-accent")} style={{ width: `${total ? Math.round((done / total) * 100) : 0}%` }} />
       </div>
       <span className="shrink-0 font-mono text-[10.5px] text-fg-2">{done}/{total}</span>
+    </div>
+  );
+}
+
+/** Under a spec's tickets: its Change rounds by who asked, its tickets' and final review's together, after a rule
+ *  (only with a round), then a line per CI job that passed only on Loft's re-run, linked to its failed run. */
+function RoundsDetail({ m }: { m: IssueDelivery["measures"] }) {
+  const by = roundsByWho(m?.by);
+  const flaky = (m?.flaky ?? []).map(flakyLine);
+  if (!by.length && !flaky.length) return null;
+  return (
+    <div className="grid gap-2.5">
+      {by.length > 0 && (
+        <div className="flex flex-wrap items-baseline gap-x-1.5 border-t border-line pt-2.5 text-[12.5px] text-fg-3" data-rounds-by>
+          Change rounds by who asked
+          {by.map((b) => (
+            <Fragment key={b.who}>
+              <span aria-hidden>·</span>
+              <span>
+                {b.who} <span className="font-mono text-[12px] text-fg-2 tabular-nums">{b.count}</span>
+              </span>
+            </Fragment>
+          ))}
+        </div>
+      )}
+      {flaky.length > 0 && (
+        <ul className="grid gap-1 text-[12px] text-fg-3" aria-label="Flaky CI">
+          {flaky.map((f, i) => (
+            <li key={i} className="[overflow-wrap:anywhere]" data-flaky>
+              <span className="text-warn">✓ flaky</span> <span className="font-mono text-fg-2">{f.job}</span> on <span className="font-mono">{f.head}</span> {f.of}{" "}
+              {f.url && <a href={f.url} target="_blank" rel="noreferrer" className="whitespace-nowrap text-fg-2 hover:text-fg hover:underline">job ↗</a>}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
@@ -350,6 +387,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
           <span className="shrink-0 font-mono text-[10.5px] text-fg-2">{p?.done ?? 0}/{segments.length}</span>
         </div>
       )}
+      {!other && !reading && <MeasuresLine d={d} />}
       {rows.length > 0 && (
         <ol className="ml-2 grid border-l border-line pl-4">
           {rows.map(({ x, who, l: onGithub }) => {
@@ -386,11 +424,13 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                 </span>
                 {x.waiting && <span className="col-[3/-1] text-[12px] text-fg-3">{x.waiting}</span>}
                 {x.state === "elsewhere" && x.skipped && <span className="col-[3/-1] text-[12px] text-fg-3">{elsewhereNote(x.skipped)}</span>}
+                {!other && x.change_rounds?.length ? <span className="col-[3/-1] text-[12px] text-fg-3" data-ticket-rounds>{roundsText(x.change_rounds)}</span> : null}
               </li>
             );
           })}
         </ol>
       )}
+      {!other && !reading && d?.started && <RoundsDetail m={d.measures} />}
       {d?.workflows && <WorkflowLine check={d.workflows} />}
     </section>
   );
