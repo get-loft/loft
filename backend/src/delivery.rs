@@ -824,6 +824,10 @@ pub async fn design_settled(state: &AppState, repo: &str, spec: i64) {
 
 /// The group whose LoftFlow `d` runs when its project has none of its own (ADR 0011): the group delivering it.
 fn flow_group(state: &AppState, d: &Delivery) -> String {
+    // The recorded group needs no agents: this runs per ticket in every status build.
+    if !d.group.is_empty() {
+        return d.group.clone();
+    }
     team_group(&state.db.list_agents().unwrap_or_default(), d)
 }
 
