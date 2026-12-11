@@ -6883,6 +6883,42 @@ pub(crate) mod tests {
         assert_eq!(standing(&st, slug, 41).0, "closed");
     }
 
+    /// QA round 2: a failing test committed with "changes" is the ticket's own: its passed CI is re-armed, so a red CI
+    /// that includes the test falls on that ticket, which is being fixed, and not on a later ticket.
+    #[tokio::test]
+    async fn a_failing_test_committed_with_changes_puts_no_ci_change_round_on_a_later_ticket() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fx-later", "octo/fx-later");
+        let (dev, team) = building_with(&st, &fake, name, &["qa", "security"], vec![ticket("Store", &[]), ticket("API", &[])]).await;
+        let (qa, sec) = (&team[0], &team[1]);
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        fake.route("POST", &format!("/repos/{slug}/issues/42/labels"), 200, json!([]));
+        fake.route("GET", &format!("/repos/{slug}/actions/jobs/77/logs"), 200, json!("test store::empty panicked"));
+        ci_on(&fake, slug, "spec/40-rounds", json!([run("completed", Some("success"))]));
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pass", "qa": "pending", "security": "pending" }));
+
+        // QA commits a test that shows the bug, and asks for changes: the test is #41's, so its CI is waited for again.
+        commit_files(&fake, slug, "1234567abc", &["backend/tests/store.rs"]);
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Empty store panics.", "commits": ["1234567abc"] })).await.unwrap();
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "changes", "security": "pending" }));
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(standing(&st, slug, 41).0, "changes");
+
+        // The Dev submits #42, built meanwhile, and the CI is red with QA's test: #41 is being fixed, so nothing is asked.
+        ci_on(&fake, slug, "spec/40-rounds", json!([run("completed", Some("failure"))]));
+        commit_files(&fake, slug, "0123abcd", &["backend/src/api.rs"]);
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(verdicts(&st, slug, 42), json!({ "ci": "pending", "qa": "pending", "security": "pending" }), "#42 isn't blamed");
+        let d = delivery(&st, slug);
+        let t = d.ticket(42).unwrap();
+        assert!(t.asks.is_empty() && t.change_rounds.is_empty(), "{:?} {:?}", t.asks, t.change_rounds);
+        assert_eq!(d.ticket(41).unwrap().change_rounds.len(), 1, "only #41's round");
+    }
+
     /// QA round 1: `commits` sent as a JSON string is read as its list, so its commits are still checked; any other
     /// value is refused, with nothing posted.
     #[tokio::test]

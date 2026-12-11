@@ -4168,8 +4168,10 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
                     t.commits.push(sha.clone());
                 }
             }
-            // A CI that failed before them didn't run them: the round counts only a red CI that includes them.
-            if !mine.is_empty() && verdict == "pass" && t.verdicts.get("ci").is_some_and(|v| v == "pass" || v == "changes") {
+            // A CI that ran before them didn't run them: a pass waits for a CI that includes them, rather than a red one
+            // from before. With changes, a red CI from before stands, but a green one doesn't: a red CI with the
+            // reviewer's failing test is this ticket's, not a later one's, so it falls on this ticket while it's fixed.
+            if !mine.is_empty() && t.verdicts.get("ci").is_some_and(|v| v == "pass" || verdict == "pass" && v == "changes") {
                 t.verdicts.insert("ci".into(), "pending".into());
                 t.asks.remove("ci");
                 t.no_ci.clear();
