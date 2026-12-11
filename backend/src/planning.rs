@@ -5639,6 +5639,10 @@ pub(crate) mod tests {
         let out = tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "It logs the token." })).await.unwrap();
         assert!(out.ends_with("#41 waits for its other reviewers. Loft sends the Dev one list with every reviewer's notes once their verdicts are in."), "{out}");
         assert_eq!(woken(&st, &dev).len(), before);
+        assert_eq!(
+            tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Again." })).await.unwrap_err(),
+            "You already asked for changes on #41 in this round: nothing was posted. The Dev gets them once its other reviewers are done."
+        );
         let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "The total is off by one." })).await.unwrap();
         assert!(out.ends_with("The Dev is fixing #41 (round 1 of 2)."), "{out}");
         let w = woken(&st, &dev);
@@ -10323,6 +10327,36 @@ pub(crate) mod tests {
         // Security's verdict closes it, as usual.
         tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
         assert_eq!(delivery(&st, slug).tickets[0].state, "closed");
+    }
+
+    #[tokio::test]
+    async fn resume_on_a_review_whose_verdicts_are_all_in_sends_the_dev_the_change_round() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/rs-review-asks";
+        let (dev, team) = building(&st, &fake, "rs-review-asks", &["qa", "security"]).await;
+        let (qa, sec) = (&team[0], &team[1]);
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "The total is off by one." })).await.unwrap();
+        for a in [&dev, qa, sec] {
+            run_starts(&st, a);
+        }
+        crate::delivery::run_ended(&st, &sec.id, false).await;
+        assert_eq!(delivery(&st, slug).state, "stalled");
+        // Security's verdict is in, but the step's Change round never ran (Loft stopped in between).
+        crate::delivery::update(&st, slug, 40, |d| {
+            d.ticket_mut(41).unwrap().verdicts.insert("security".into(), "pass".into());
+        });
+
+        let before = woken(&st, &dev).len();
+        let v = resume_from_needs_you(&st).await.unwrap();
+        assert!(v["message"].as_str().unwrap().contains("The Dev is fixing #41 (round 1 of 3)."), "{}", v["message"]);
+        assert!(woken(&st, qa).is_empty() && woken(&st, sec).is_empty(), "no reviewer is woken again");
+        let w = woken(&st, &dev);
+        assert_eq!(w.len(), before + 1);
+        assert!(w.last().unwrap().contains("qa agent (QA) asked for changes on ticket #41") && w.last().unwrap().contains("## QA (qa agent)\n\nThe total is off by one."), "{}", w.last().unwrap());
+        let d = delivery(&st, slug);
+        assert_eq!((d.ticket(41).unwrap().state.as_str(), d.ticket(41).unwrap().rounds), ("started", 1));
     }
 
     #[tokio::test]

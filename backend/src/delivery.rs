@@ -3791,6 +3791,7 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     }
     match t.verdicts.get(role).map(String::as_str) {
         Some("pending") => {}
+        Some("changes") => return Err(format!("You already asked for changes on {name} in this round: nothing was posted. The Dev gets them once its other reviewers are done.")),
         Some(_) => return Err(format!("You already passed {name} in this round: nothing was posted.")),
         None => return Err(format!("{name} isn't waiting for a {} review: only the project's ticket reviewers review tickets.", crate::planning::role_label(role))),
     }
