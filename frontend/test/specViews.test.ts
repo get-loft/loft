@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { arrange, badgeText, elsewhereNote, githubProgress, ownerFact, panelBadge, specOwner, takeOverConfirm, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
+import { arrange, badgeText, elsewhereNote, githubProgress, ownerFact, panelBadge, specOwner, takeOverConfirm, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, verdictChip, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { GithubTicket, Task } from "../src/lib/api.ts";
 import { specProgress } from "../src/lib/issueOrder.ts";
 
@@ -327,4 +327,10 @@ test("Take over's confirmation counts only the open tickets in the spec's repo a
 test("Take over's confirmation warns when the spec's UI grill left its mockups in another Loft", () => {
   const c = takeOverConfirm("octo-mate", [], true);
   assert.equal(c.mockups, "Its UI grill ran in another Loft, which keeps its spec mockups: the Designer and the Dev here get its UI section as text only.");
+});
+
+test("a reviewer who asked for changes shows as changes, not as still reviewing", () => {
+  assert.deepEqual(verdictChip("pass"), { mark: "✓", tone: "good" });
+  assert.deepEqual(verdictChip("changes"), { mark: "✗", tone: "bad" });
+  assert.deepEqual(verdictChip("pending"), { mark: "…", tone: "muted" });
 });

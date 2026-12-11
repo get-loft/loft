@@ -164,6 +164,11 @@ function stateOnly(t: Parameters<typeof ticketState>[0]): ReturnType<typeof tick
   }
 }
 
+/** A review verdict as a chip: a pass, a reviewer who asked for changes (kept while the Dev fixes), or still reviewing. */
+export function verdictChip(v: string): { mark: string; tone: "good" | "bad" | "muted" } {
+  return v === "pass" ? { mark: "✓", tone: "good" } : v === "changes" ? { mark: "✗", tone: "bad" } : { mark: "…", tone: "muted" };
+}
+
 /* ---------- the board's tickets ---------- */
 
 export type BoardTicket = { key: string; number: number | null; title: string; state: string; skipped?: string; taskId: string | null; verdicts: Record<string, string>; current: boolean; agentId: string | null; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean; priority?: Task["priority"]; step?: string | null };

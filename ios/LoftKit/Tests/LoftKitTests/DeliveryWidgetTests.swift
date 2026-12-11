@@ -62,7 +62,11 @@ final class DeliveryWidgetTests: XCTestCase {
             let s = DeliveryWidgetSnapshot(key: "o/loft#1", title: "", deliveries: [delivery(1, "running", tickets: tickets)], tasks: [])
             return [s.qa, s.security]
         }
-        // Delivery clears a ticket's verdicts when it sends it back.
+        // A ticket keeps who asked for changes and who passed, through its review and its Change round.
+        XCTAssertEqual(verdicts([ticket(2, "closed", verdicts: ["qa": "pass", "security": "pass"]), ticket(3, "review", verdicts: ["qa": "changes", "security": "pending"])]),
+                       [.failed, .pending], "QA asked for changes while Security still reviews")
+        XCTAssertEqual(verdicts([ticket(3, "changes", agent: "Dev", verdicts: ["qa": "changes", "security": "pass"])]), [.failed, .passed])
+        // A Loft from before Change round lists cleared them: the ticket reads as changes from both.
         XCTAssertEqual(verdicts([ticket(2, "closed", verdicts: ["qa": "pass", "security": "pass"]), ticket(3, "changes", agent: "Dev", verdicts: [:])]),
                        [.failed, .failed])
         XCTAssertEqual(verdicts([ticket(2, "closed", verdicts: ["qa": "pass", "security": "pass"]), ticket(3, "started", agent: "Dev")]),
