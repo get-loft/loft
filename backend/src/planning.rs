@@ -7144,7 +7144,8 @@ pub(crate) mod tests {
         let (dev, cr) = done_delivery(&st, &fake, "reopen").await;
         let shown = |st: &AppState| crate::delivery::delivery_json(st, &delivery(st, slug));
         assert_eq!(shown(&st)["can_reopen"], json!(false), "nothing new to build");
-        let items = |st: &AppState| crate::needs_you::snapshot(st).unwrap()["items"].as_array().unwrap().iter().filter(|i| i["type"].as_str().is_some_and(|k| k.starts_with("delivery_"))).cloned().collect::<Vec<_>>();
+        // The team has no Security or Code reviewer: their skipped checks' warning (#700) stays the whole Delivery.
+        let items = |st: &AppState| crate::needs_you::snapshot(st).unwrap()["items"].as_array().unwrap().iter().filter(|i| i["type"].as_str().is_some_and(|k| k.starts_with("delivery_") && k != "delivery_checks")).cloned().collect::<Vec<_>>();
         assert_eq!(items(&st).iter().map(|i| i["type"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["delivery_done"]);
 
         // #43 is published into the spec after it was done: the card and Needs you offer Reopen.
@@ -9563,6 +9564,97 @@ pub(crate) mod tests {
         assert!(woken(&st, &qa).last().is_some_and(|w| w.contains("review ticket #41")));
     }
 
+    // ---- A check step with no agent warns in Needs you (#700) ----
+
+    /// The Needs you items of `kind`.
+    fn items_of(st: &AppState, kind: &str) -> Vec<Value> {
+        crate::needs_you::snapshot(st).unwrap()["items"].as_array().unwrap().iter().filter(|i| i["type"] == kind).cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn a_delivery_started_with_check_roles_nobody_has_warns_once_in_needs_you_and_still_starts() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("ck-warn", "octo/ck-warn");
+        // The default LoftFlow: QA, Security and the Designer (on `ui`) check each ticket, then the final Code Review.
+        // The team has a QA only, and no ticket is `ui`: Security and the Code reviewer are missing.
+        let (a, m, _) = planned_with(&st, &fake, name, vec![ticket("Store", &[]), ticket("API", &["Store"])], |fake, slug| fake.route("POST", &format!("/repos/{slug}/labels"), 201, json!({}))).await;
+        let dev = busy(&st, "Builder", name, "dev");
+        busy(&st, "Tester", name, "qa");
+        assert!(items_of(&st, "delivery_checks").is_empty(), "nothing before Start");
+        press(&st, &a, &m).await.unwrap();
+
+        // The Delivery starts: the Dev builds #41 with the warning open.
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.current, d.unchecked.clone()), ("running", Some(41), vec!["security".to_string(), "code_reviewer".to_string()]));
+        assert!(woken(&st, &dev).last().is_some_and(|w| w.contains("#41")), "{:?}", woken(&st, &dev));
+        let all = items_of(&st, "delivery_checks");
+        assert_eq!(all.len(), 1, "{all:#?}");
+        let i = &all[0];
+        assert_eq!(i["id"], "checks:octo/ck-warn:40");
+        assert_eq!(i["urgency"], 1, "it doesn't block");
+        assert_eq!(i["reason"], "No Security or Code reviewer on the team: the LoftFlow skips their checks. The Delivery goes on without them.");
+        assert_eq!(i["text"], "Spec #40's LoftFlow has Security and Code reviewer checks, and nobody on its team does them, so they're skipped. Ask loft to set them up, or carry on without them.");
+        let kinds: Vec<&str> = i["actions"].as_array().unwrap().iter().map(|x| x["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["check_setup", "open", "dismiss"]);
+        let ask = &i["actions"][0];
+        assert_eq!((ask["label"].as_str(), ask["method"].as_str(), ask["path"].as_str()), (Some("Ask loft for a Security and a Code reviewer"), Some("POST"), Some("/api/agents/loft/messages")));
+        assert_eq!(
+            ask["body"]["text"],
+            "Set up a Security and a Code reviewer for the ck-warn group: its LoftFlow has checks for them, and spec #40 started with nobody in them on its team, so those checks are skipped. Propose the agents it needs and create them in the ck-warn group if I approve."
+        );
+        let push = crate::needs_you::to_push(crate::needs_you::collect(&st).unwrap().iter().find(|i| i.kind == "delivery_checks").unwrap());
+        assert_eq!((push.kind, push.body.as_str()), ("delivery_stalled", "No Security or Code reviewer on the team."));
+
+        // Start again: once per Delivery.
+        let _ = press(&st, &a, &m).await;
+        assert_eq!((items_of(&st, "delivery_checks").len(), delivery(&st, slug).unchecked.len()), (1, 2));
+
+        // Security gets an agent: the same item names only the Code reviewer.
+        busy(&st, "Shield", name, "security");
+        let i = &items_of(&st, "delivery_checks")[0];
+        assert_eq!(i["id"], "checks:octo/ck-warn:40");
+        assert_eq!(i["reason"], "No Code reviewer on the team: the LoftFlow skips its check. The Delivery goes on without it.");
+        assert_eq!(i["actions"][0]["label"], "Ask loft for a Code reviewer");
+        // And the Code reviewer: it goes.
+        busy(&st, "Checker", name, "code_reviewer");
+        assert!(items_of(&st, "delivery_checks").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_check_warning_can_be_dismissed_and_goes_when_the_delivery_ends() {
+        let (fake, st) = (fake_github(), state());
+        let slug = "octo/ck-end";
+        building(&st, &fake, "ck-end", &[]).await;
+        // No reviewer at all: QA, Security and the Code reviewer.
+        assert_eq!(items_of(&st, "delivery_checks")[0]["reason"], "No QA, Security or Code reviewer on the team: the LoftFlow skips their checks. The Delivery goes on without them.");
+        // The Delivery ends: the warning goes.
+        crate::delivery::update(&st, slug, 40, |d| d.state = "ready".into());
+        assert!(items_of(&st, "delivery_checks").is_empty());
+        // Back in work, Done hides it for good.
+        crate::delivery::update(&st, slug, 40, |d| d.state = "running".into());
+        assert_eq!(items_of(&st, "delivery_checks").len(), 1);
+        crate::needs_you::dismiss_item(State(st.clone()), Path("checks:octo/ck-end:40".into())).await.unwrap();
+        assert!(items_of(&st, "delivery_checks").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_team_with_every_check_role_gets_no_warning_and_the_design_step_keeps_its_own_rule() {
+        let (fake, st) = (fake_github(), state());
+        let slug = "octo/ck-none";
+        // Every check role of the default LoftFlow; no Designer, but no ticket is `ui`, so its check doesn't apply. A
+        // Design step on doesn't count: the design wait has its own item.
+        crate::loftflow::put_route(State(st.clone()), Json(json!({ "project": "ck-none", "steps": [
+            { "kind": "design", "roles": [{ "role": "designer", "label": "ui" }] },
+            { "kind": "build", "roles": [{ "role": "dev" }] },
+            { "kind": "check", "roles": [{ "role": "qa" }, { "role": "security" }, { "role": "designer", "label": "ui" }] },
+            { "kind": "final_review", "roles": [{ "role": "code_reviewer" }] },
+        ] }))).await.unwrap();
+        building(&st, &fake, "ck-none", &["qa", "security", "code_reviewer"]).await;
+        assert_eq!(delivery(&st, slug).state, "running");
+        assert!(delivery(&st, slug).unchecked.is_empty());
+        assert!(items_of(&st, "delivery_checks").is_empty());
+    }
+
     #[tokio::test]
     async fn a_reviewer_role_the_group_lacks_goes_to_an_agent_with_no_group_in_the_project_not_to_another_group() {
         let st = state();
@@ -11048,7 +11140,8 @@ pub(crate) mod tests {
         // No Needs you item, so no push.
         let v = crate::needs_you::snapshot(&st).unwrap();
         let items = v["items"].as_array().unwrap();
-        assert!(!items.iter().any(|i| i["type"].as_str().unwrap().starts_with("delivery") || i["title"].as_str().unwrap().contains("Rounds")), "{items:?}");
+        // Only the skipped checks' warning from its Start (#700), which isn't new.
+        assert!(!items.iter().filter(|i| i["type"] != "delivery_checks").any(|i| i["type"].as_str().unwrap().starts_with("delivery") || i["title"].as_str().unwrap().contains("Rounds")), "{items:?}");
         // A late call takes nothing in, and wakes nobody.
         let qa_before = st.db.list_agents().unwrap().into_iter().find(|a| a.role == "qa").map(|qa| woken(&st, &qa).len()).unwrap();
         let err = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap_err();

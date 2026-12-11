@@ -110,6 +110,10 @@ pub struct Delivery {
     /// tickets' are, though `final_rounds` (what the limit counts) starts over.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub final_change_rounds: Vec<ChangeRound>,
+    /// The roles of its LoftFlow's check steps and final Code Review that nobody on its team had when it started, in
+    /// flow order (#700): their checks are skipped. Needs you warns of the ones still without an agent until it ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<String>,
     /// The ready-for-review call failed: the mirror retries it on its next poll.
     #[serde(default)]
     pub ready_retry: bool,
@@ -2569,6 +2573,7 @@ impl Db {
                 started_at: String::new(),
                 ended_at: String::new(),
                 final_change_rounds: vec![],
+                unchecked: vec![],
                 ready_retry: has(&retry),
                 merge_closed: false,
                 tickets,

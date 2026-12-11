@@ -81,6 +81,7 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
                 started_at: String::new(),
                 ended_at: String::new(),
                 final_change_rounds: vec![],
+                unchecked: vec![],
                 ready_retry: false,
                 merge_closed: false,
                 tickets: vec![],
@@ -1584,16 +1585,7 @@ fn outside_reviewer_lines(state: &AppState, d: &Delivery) -> Vec<String> {
     if group.is_empty() {
         return vec![];
     }
-    let mut checks: Vec<String> = vec![];
-    for r in crate::loftflow::checks(state, &d.project, &group).into_iter().flatten() {
-        if !checks.contains(&r.role) && r.label.as_deref().is_none_or(|l| d.tickets.iter().any(|t| has_label(state, d, t, l))) {
-            checks.push(r.role);
-        }
-    }
-    let mut roles = checks.clone();
-    if crate::loftflow::has_final_review(state, &d.project, &group) && !roles.iter().any(|r| r == "code_reviewer") {
-        roles.push("code_reviewer".into());
-    }
+    let (checks, roles) = flow_reviewers(state, d, &group);
     let what = |role: &str| if checks.iter().any(|r| r == role) { "reviews its tickets" } else { "does its final review" };
     roles
         .iter()
@@ -1608,6 +1600,66 @@ fn outside_reviewer_lines(state: &AppState, d: &Delivery) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// The reviewer roles `d` uses in the LoftFlow it runs for `group`, each once in flow order: the roles of its check
+/// steps (a role with a label only when a ticket carries it), then those plus the Code reviewer when the flow ends with
+/// the final Code Review. The Design step isn't one: it keeps its own wait ([`design_waiting`]).
+fn flow_reviewers(state: &AppState, d: &Delivery, group: &str) -> (Vec<String>, Vec<String>) {
+    let mut checks: Vec<String> = vec![];
+    for r in crate::loftflow::checks(state, &d.project, group).into_iter().flatten() {
+        if !checks.contains(&r.role) && r.label.as_deref().is_none_or(|l| d.tickets.iter().any(|t| has_label(state, d, t, l))) {
+            checks.push(r.role);
+        }
+    }
+    let mut roles = checks.clone();
+    if crate::loftflow::has_final_review(state, &d.project, group) && !roles.iter().any(|r| r == "code_reviewer") {
+        roles.push("code_reviewer".into());
+    }
+    (checks, roles)
+}
+
+/// The reviewer roles of `d`'s LoftFlow ([`flow_reviewers`]) that nobody on its team has, in flow order (#700): their
+/// checks are skipped.
+fn unchecked_roles(state: &AppState, d: &Delivery) -> Vec<String> {
+    let agents = state.db.list_agents().unwrap_or_default();
+    let group = team_group(&agents, d);
+    let (_, roles) = flow_reviewers(state, d, &flow_group(state, d));
+    roles.into_iter().filter(|r| roles_on(&agents, &group, &d.project, r).is_empty()).collect()
+}
+
+/// The roles `d` started without ([`Delivery::unchecked`]) that still have nobody on its team: what its Needs you
+/// warning names (#700). Empty once each got an agent.
+pub(crate) fn still_unchecked(state: &AppState, d: &Delivery) -> Vec<String> {
+    if d.unchecked.is_empty() {
+        return vec![];
+    }
+    let agents = state.db.list_agents().unwrap_or_default();
+    let group = team_group(&agents, d);
+    d.unchecked.iter().filter(|r| roles_on(&agents, &group, &d.project, r).is_empty()).cloned().collect()
+}
+
+/// What asking the setup agent for the reviewer `roles` `d`'s team lacks says (#700).
+pub(crate) fn checks_setup_message(state: &AppState, d: &Delivery, roles: &[String]) -> String {
+    let group = team_group(&state.db.list_agents().unwrap_or_default(), d);
+    let team = if group.is_empty() { format!("the {} project", d.project.trim()) } else { format!("the {group} group") };
+    let labels = list_of(&roles.iter().map(|r| format!("a {}", crate::planning::role_label(r))).collect::<Vec<_>>());
+    let (them, agents) = if roles.len() > 1 { ("them", "the agents") } else { ("it", "the agent") };
+    format!(
+        "Set up {labels} for {team}: its LoftFlow has checks for {them}, and {} started with nobody in {them} on its team, so those checks are skipped. Propose {agents} it needs and create {them} in {team} if I approve.",
+        subject(d)
+    )
+}
+
+/// Once `d` started: logs [`outside_reviewer_lines`] on the spec's thread and records the roles it starts without
+/// ([`unchecked_roles`]) for its Needs you warning. A Start that fails and is tried again doesn't do it twice, and one
+/// on a running Delivery never gets here: once per Delivery.
+fn on_started(state: &AppState, d: &Delivery) {
+    log_outside_reviewers(state, d);
+    let roles = unchecked_roles(state, d);
+    if !roles.is_empty() {
+        update(state, &d.repo, d.spec, |d| d.unchecked = roles);
+    }
 }
 
 /// A Dev of the Delivery's team: an agent with the Dev role on it ([`on_team`]), even one that doesn't have the
@@ -2076,19 +2128,19 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
             let setup = (!can_design(state, &d, &DesignFacts::of(state, &d))).then(|| setup_name(state));
             crate::tasks::log_status(state, &t, "loft", &format!("Delivery started. {}", design_line(&design, setup.as_deref())));
         }
-        log_outside_reviewers(state, &d);
+        on_started(state, &d);
         let agent = lead_of(state, &d).unwrap_or(agent);
         return Ok(Started { ticket: 0, agent, already: false, design });
     };
     if let Some(lead) = lead_of(state, &d) {
         // The Lead hands the tickets out (`assign`); the Delivery keeps the bookkeeping.
         let d = update(state, repo, spec, run).ok_or("The Delivery record couldn't be saved.")?;
-        log_outside_reviewers(state, &d);
+        on_started(state, &d);
         wake_lead(state, &d, &lead, "The user started this Delivery: hand out its tickets.");
         return Ok(Started { ticket: 0, agent: lead, already: false, design: vec![] });
     }
     begin(state, &d, n, &agent).await.map_err(|e| format!("The Delivery didn't start. {e}"))?;
-    log_outside_reviewers(state, &d);
+    on_started(state, &d);
     Ok(Started { ticket: n, agent, already: false, design: vec![] })
 }
 
@@ -5239,7 +5291,7 @@ pub(crate) async fn follow_all(state: &AppState) {
 }
 
 /// The states of a Delivery in work, besides a ready one that follows its PR's CI (see [`counts_minutes`]).
-const IN_WORK: [&str; 6] = ["running", "stalled", "paused", "final_review", "final_fixes", "needs_human"];
+pub(crate) const IN_WORK: [&str; 6] = ["running", "stalled", "paused", "final_review", "final_fixes", "needs_human"];
 
 /// Whether the poller reads the Actions minutes of `d`'s branch: a Delivery on GitHub in work. A done one stays
 /// `ready` after its PR merges, so it's left out: `follow_ready_ci` made its last read when it was done.

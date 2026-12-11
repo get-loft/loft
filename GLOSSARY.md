@@ -61,7 +61,7 @@ A project with no LoftFlow of its own follows its group's: its Deliveries run th
 _Avoid_: Inherits, linked, synced
 
 **Step**:
-One stage of a LoftFlow: the roles it wakes, and the label a ticket needs for it to apply. A step whose role has no agent on the team is skipped, except the Design step: with no Designer, a ticket that Needs design waits, offering Skip design and setting up the team.
+One stage of a LoftFlow: the roles it wakes, and the label a ticket needs for it to apply. A step whose role has no agent on the team is skipped, except the Design step: with no Designer, a ticket that Needs design waits, offering Skip design and setting up the team. A Delivery that starts with a check step or the final Code Review missing its role still runs, and Needs you warns of it once per Delivery, naming the roles, with a button that asks lofty to set them up.
 _Avoid_: Stage, phase, job
 
 **Change round**:
