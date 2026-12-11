@@ -100,6 +100,10 @@ _Avoid_: Workflow (that is a GitHub Actions workflow), pipeline, script
 One execution of a project's CI recipe by the Loft CI, recorded for one exact content of the code rather than for a commit, so the same content is never run twice.
 _Avoid_: Run (alone: that is an agent's), check run (that is GitHub's), job
 
+**Change round**:
+One return of a ticket, or of the final Code Review, to the Dev, carrying one list with the notes of every reviewer of the step and any CI failure. A project's Rounds of changes limit counts these.
+_Avoid_: Round (alone: that is a Planning round), review round, fix round
+
 **Billing block**:
 GitHub refused to start a Delivery's CI jobs because the account's payments failed or its Actions spending limit was reached. Loft stalls the Delivery with a Needs you item linking the billing page, never sends the Dev a fix round for it, and reruns the failed jobs when the user resumes.
 _Avoid_: CI failure, quota error
