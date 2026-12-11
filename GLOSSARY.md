@@ -64,6 +64,10 @@ _Avoid_: Inherits, linked, synced
 One stage of a LoftFlow: the roles it wakes, and the label a ticket needs for it to apply. A step whose role has no agent on the team is skipped, except the Design step: with no Designer, a ticket that Needs design waits, offering Skip design and setting up the team.
 _Avoid_: Stage, phase, job
 
+**Change round**:
+One return of a ticket, or of the final Code Review, to the Dev, carrying one list with the notes of every reviewer of the step and any CI failure. A project's Rounds of changes limit counts these.
+_Avoid_: Round (alone: that is a Planning round), review round, fix round
+
 **Priority**:
 How soon a ticket or a spec should be built: high, normal (the default) or low, shown on GitHub as a `priority:high` or `priority:low` label. Free Devs take the highest-priority ready ticket of the highest-priority spec first.
 _Avoid_: Urgency, rank, order
