@@ -23,8 +23,10 @@ Config tab, for those four roles only (`PATCH /api/agents/<id>` with `can_fix`: 
 `anything`), and holds from its next verdict and brief.
 
 A reviewer set to any file whose commits change another file than tests and docs fixed the ticket like the Dev would,
-so the same rule applies: every other role that passed the ticket reviews it again. With a pass, Loft wakes them at
-once and the ticket waits for their verdicts; with changes, their pass is dropped and they review the Dev's next submit.
+so the same rule applies: every other role reviewing the ticket this round, those that passed it and those still
+reviewing, reviews it again. With a pass, Loft wakes them at once and the ticket waits for their verdicts; a verdict
+from a run woken before the commit is refused. With changes, no verdict of theirs, given before the commit or after,
+keeps a pass at the Dev's next submit: they review it again even when the fix changes only tests and docs.
 
 What counts as a test or docs file is one table, `PATTERNS` in `backend/src/test_docs.rs`, and the files that never
 do, `NEVER`. Nothing else in Loft names a test or docs path.

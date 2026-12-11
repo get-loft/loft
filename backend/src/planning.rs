@@ -7121,7 +7121,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn changes_with_a_product_commit_drop_the_other_roles_pass_so_they_review_the_next_submit() {
+    async fn changes_with_a_product_commit_keep_no_other_roles_pass_at_the_next_submit() {
         let st = state();
         let fake = own_fake(&st);
         let (name, slug) = ("fx-any-changes", "octo/fx-any-changes");
@@ -7138,13 +7138,80 @@ pub(crate) mod tests {
         let out = tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "The API still drops the error.", "commits": ["0123abcd"] })).await.unwrap();
         assert!(out.starts_with("Posted your changes, with your commits `0123abc` (`backend/src/store.rs`) on #500."), "{out}");
         assert_eq!(woken(&st, sec).len(), secs, "nobody reviews it again before the Dev's fix");
-        assert_eq!(verdicts(&st, slug, 41), json!({ "qa": "changes" }), "Security's pass is gone");
+        assert_eq!(verdicts(&st, slug, 41), json!({ "qa": "changes", "security": "pass" }));
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().recheck, ["security"], "Security's pass doesn't stand at the next submit");
         assert!(pr_comments(&fake, slug).last().unwrap().ends_with("It changes product code, so Security reviews it again with the Dev's fix."));
 
         // The Dev's fix changes only a test, yet Security reviews it: its pass came before QA's product commit.
         commit_files(&fake, slug, "1234567abc", &["backend/tests/api.rs"]);
         let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "0123abcd", "1234567abc"] })).await.unwrap();
         assert!(out.starts_with("Submitted #41: qa agent (QA) and security agent (Security) are reviewing it"), "{out}");
+        assert!(delivery(&st, slug).ticket(41).unwrap().recheck.is_empty(), "the submit clears it");
+    }
+
+    /// Security round 1: a role still reviewing when the product commit lands reviewed the commits from before it.
+    #[tokio::test]
+    async fn a_product_commit_with_a_pass_wakes_a_role_still_reviewing_and_refuses_its_verdict_from_the_run_before() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fx-any-pending", "octo/fx-any-pending");
+        let (dev, team) = building(&st, &fake, name, &["qa", "security"]).await;
+        let (qa, sec) = (&team[0], &team[1]);
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        let take = |st: &AppState, a: &Agent| crate::agents::take_delivery_queue(&mut st.rt.lock().unwrap(), &a.id);
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        // Security's run takes its wake and is still reviewing when QA, set to Any file, passes with a product commit.
+        take(&st, sec);
+        st.db.update_agent(&qa.id, |a| a.can_fix = "anything".into()).unwrap();
+        let qa = st.db.get_agent(&qa.id).unwrap().unwrap();
+        let secs = woken(&st, sec).len();
+        commit_files(&fake, slug, "0123abcd", &["backend/src/store.rs"]);
+        let out = tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Fixed it.", "commits": ["0123abcd"] })).await.unwrap();
+        assert!(out.ends_with("Your commits change product code, so security agent (Security) reviews #41 again: it waits for its verdict."), "{out}");
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pass", "security": "pending" }));
+        let again = woken(&st, sec);
+        assert_eq!(again.len(), secs + 1, "Security is woken again");
+        assert!(again.last().unwrap().contains("submitted as `abc1234`, `fed4321`, `0123abc`"), "{}", again.last().unwrap());
+
+        // The run from before can't pass it: its review is on the commits before QA's.
+        let comments = pr_comments(&fake, slug).len();
+        let err = tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap_err();
+        assert_eq!(err, "#41 got new commits since this run was woken to review it (now `abc1234`, `fed4321`, `0123abc`): nothing was posted. Loft has woken you again: review them all and give your verdict in that run.");
+        assert_eq!(pr_comments(&fake, slug).len(), comments, "nothing posted");
+        assert_eq!(verdicts(&st, slug, 41)["security"], "pending");
+
+        // The run that takes the new wake gives it, and the ticket closes once its CI is green.
+        take(&st, sec);
+        ci_on(&fake, slug, "spec/40-rounds", json!([run("completed", Some("success"))]));
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Checked 0123abc too." })).await.unwrap();
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+    }
+
+    #[tokio::test]
+    async fn a_product_commit_with_changes_has_a_role_still_reviewing_review_the_next_submit_whatever_it_gave() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fx-any-pending-changes", "octo/fx-any-pending-changes");
+        let (dev, team) = building(&st, &fake, name, &["qa", "security"]).await;
+        let (qa, sec) = (&team[0], &team[1]);
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        st.db.update_agent(&qa.id, |a| a.can_fix = "anything".into()).unwrap();
+        let qa = st.db.get_agent(&qa.id).unwrap().unwrap();
+        commit_files(&fake, slug, "0123abcd", &["backend/src/store.rs"]);
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "The API still drops the error.", "commits": ["0123abcd"] })).await.unwrap();
+        // Security passes after QA's commit, on what it was woken for.
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(verdicts(&st, slug, 41), json!({ "qa": "changes", "security": "pass" }));
+
+        // The Dev's fix changes only a test: Security still reviews it, and so QA's product commit.
+        commit_files(&fake, slug, "1234567abc", &["backend/tests/api.rs"]);
+        let secs = woken(&st, sec).len();
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "0123abcd", "1234567abc"] })).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) and security agent (Security) are reviewing it"), "{out}");
+        assert!(!out.contains("keeps its pass"), "{out}");
+        assert_eq!(woken(&st, sec).len(), secs + 1);
     }
 
     #[tokio::test]

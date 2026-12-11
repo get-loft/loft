@@ -471,6 +471,10 @@ pub struct DeliveryTicket {
     /// the check step gave its verdict, then sent to the Dev as the Change round's one list.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub asks: std::collections::BTreeMap<String, String>,
+    /// The roles that review its next submit again, whatever it changes: those a reviewer's commit to product code
+    /// reached with changes, before or after their own verdict (#697). Cleared by the submit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recheck: Vec<String>,
     /// The LoftFlow check step its verdicts are from this round: its place in `checks`, from 0. A submit starts it at
     /// the first.
     #[serde(default, skip_serializing_if = "is_zero")]

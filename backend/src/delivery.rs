@@ -3559,7 +3559,8 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let steps = check_steps(state, &d, t);
     // A fix that changes only tests and docs keeps the passes given before it: only the roles that asked for changes
     // (and those whose step it hadn't reached) review it again, and a step left with none is skipped.
-    let passed: Vec<String> = steps.iter().flatten().filter(|(r, _)| t.verdicts.get(r).is_some_and(|v| v == "pass")).map(|(r, _)| r.clone()).collect();
+    // A role a reviewer's product commit reached with changes (#697) reviews it again, whatever it gave.
+    let passed: Vec<String> = steps.iter().flatten().filter(|(r, _)| !t.recheck.contains(r) && t.verdicts.get(r).is_some_and(|v| v == "pass")).map(|(r, _)| r.clone()).collect();
     let fix = if passed.is_empty() { None } else { fix_files(state, &d, t, &commits).await };
     let (kept, what) = match fix.as_deref().and_then(only_of) {
         Some(what) => (passed, what),
@@ -3583,6 +3584,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
             t.verdicts = kept.iter().map(|r| (r.clone(), "pass".to_string())).collect();
             t.verdicts.extend(reviewers.iter().map(|(r, _)| (r.to_string(), "pending".to_string())));
             t.asks.clear();
+            t.recheck.clear();
             t.step = first.unwrap_or(steps.len().saturating_sub(1));
             t.checks = steps.iter().map(|s| s.iter().map(|(r, _)| r.clone()).collect()).collect();
             t.reviewers.extend(reviewers.iter().map(|(r, a)| (r.clone(), a.id.clone())));
@@ -4101,6 +4103,17 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
             _ => None,
         }).collect()
     };
+    // A reviewer's commit to product code woke it again in this round while this run went on: its verdict is on the
+    // commits from before, and the wake waiting for this run to end is on the new ones.
+    let woken_again = {
+        let rt = state.rt.lock().unwrap();
+        let this = |w: &Wake| w.repo == d.repo && w.spec == d.spec && matches!(&w.step, Step::Review { ticket, role: r, round } if *ticket == n && r == role && *round == t.rounds);
+        rt.delivery_running.get(&me.id).is_some_and(|ws| ws.iter().any(this)) && rt.delivery_queued.get(&me.id).is_some_and(|ws| ws.iter().any(|(w, _)| this(w)))
+    };
+    if woken_again {
+        let commits = t.commits.iter().map(|c| format!("`{}`", short(c))).collect::<Vec<_>>().join(", ");
+        return Err(format!("{name} got new commits since this run was woken to review it (now {commits}): nothing was posted. Loft has woken you again: review them all and give your verdict in that run."));
+    }
     if let Some(&old) = rounds.iter().max().filter(|_| !rounds.contains(&t.rounds)) {
         let commits = t.commits.iter().map(|c| format!("`{}`", short(c))).collect::<Vec<_>>().join(", ");
         return Err(format!(
@@ -4111,15 +4124,21 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     // Tests and docs the reviewer committed itself, checked before anything is posted.
     let mine = reviewer_commits(state, &d, Some(&t), me, args).await?;
     // A commit to product code, from a reviewer that can fix any file, is a fix like the Dev's: by the rule of who
-    // reviews a fix again, every other role that passed the ticket checks it again. With a pass, now; with changes, on the
-    // Dev's next submit.
+    // reviews a fix again, every other role that reviews the ticket this round checks it, those that passed and those
+    // still reviewing the commits from before it. With a pass, now; with changes, on the Dev's next submit.
     let product = mine.iter().any(|(_, files)| !crate::test_docs::only_tests_or_docs(files));
-    let again: Vec<(String, crate::db::Agent)> = if product {
-        let passed = t.checks.iter().flatten().filter(|r| r.as_str() != role && t.verdicts.get(*r).is_some_and(|v| v == "pass"));
-        passed.filter_map(|r| reviewer(state, &d, &t, r).map(|a| (r.clone(), a))).collect()
+    let reviewed: Vec<String> = if product {
+        let mut r: Vec<String> = vec![];
+        for x in t.checks.iter().flatten().filter(|x| x.as_str() != role && t.verdicts.get(*x).is_some_and(|v| v == "pass" || v == "pending")) {
+            if !r.contains(x) {
+                r.push(x.clone());
+            }
+        }
+        r
     } else {
         vec![]
     };
+    let again: Vec<(String, crate::db::Agent)> = reviewed.iter().filter_map(|r| reviewer(state, &d, &t, r).map(|a| (r.clone(), a))).collect();
     let again_roles = list_of(&again.iter().map(|(r, _)| crate::planning::role_label(r).to_string()).collect::<Vec<_>>());
     if t.reviewers.get(role) != Some(&me.id) {
         // A teammate of a reviewer that left takes the review over, with its later rounds.
@@ -4193,14 +4212,18 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
                 t.asks.remove("ci");
                 t.no_ci.clear();
             }
-            // The roles that passed before a product commit: with a pass they review it now, with changes their pass
-            // is gone, so the Dev's next submit has them review again.
-            for (r, a) in &again {
-                if verdict == "pass" {
+            // The roles a product commit reaches: with a pass they review it now; with changes, any verdict of theirs,
+            // given before it or after, doesn't stand at the Dev's next submit.
+            if verdict == "pass" {
+                for (r, a) in &again {
                     t.verdicts.insert(r.clone(), "pending".into());
                     t.reviewers.insert(r.clone(), a.id.clone());
-                } else {
-                    t.verdicts.remove(r);
+                }
+            } else {
+                for r in &reviewed {
+                    if !t.recheck.contains(r) {
+                        t.recheck.push(r.clone());
+                    }
                 }
             }
             t.logged(role, verdict, if verdict == "changes" { notes } else { "" });
