@@ -731,20 +731,17 @@ async fn list_projects(state: &AppState, limit: usize) -> String {
 /// (final review)", or "Security (in the Kiln group)" when the project is in several groups and only some lack it.
 fn unchecked_roles(state: &AppState, agents: &[Agent], project: &str) -> Vec<String> {
     let group = crate::delivery::group_for(agents, project, "");
-    let mut roles: Vec<(String, String)> = vec![];
-    for r in crate::loftflow::checks(state, project, &group).into_iter().flatten() {
-        if !roles.iter().any(|(role, _)| *role == r.role) {
-            roles.push((r.role, r.label.map(|l| format!(" (on `{l}` tickets)")).unwrap_or_default()));
-        }
-    }
-    if crate::loftflow::has_final_review(state, project, &group) && !roles.iter().any(|(role, _)| role == "code_reviewer") {
-        roles.push(("code_reviewer".into(), " (final review)".into()));
-    }
-    roles
+    crate::loftflow::reviewer_roles(state, project, &group)
         .into_iter()
-        .filter_map(|(role, note)| {
-            let label = crate::planning::role_label(&role);
-            match crate::delivery::project_roles(agents, project, &role) {
+        .filter_map(|r| {
+            // A step with no label reviews every ticket: no note then.
+            let note = if r.labels.is_empty() {
+                " (final review)".to_string()
+            } else {
+                r.labels.iter().map(|l| l.as_ref().map(|l| format!("`{l}`"))).collect::<Option<Vec<String>>>().map(|ls| format!(" (on {} tickets)", crate::delivery::list_of(&ls))).unwrap_or_default()
+            };
+            let label = crate::planning::role_label(&r.role);
+            match crate::delivery::project_roles(agents, project, &r.role) {
                 Ok(all) if all.is_empty() => Some(format!("{label}{note}")),
                 Ok(_) => None,
                 Err(each) => {

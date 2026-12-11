@@ -1602,20 +1602,16 @@ fn outside_reviewer_lines(state: &AppState, d: &Delivery) -> Vec<String> {
         .collect()
 }
 
-/// The reviewer roles `d` uses in the LoftFlow it runs for `group`, each once in flow order: the roles of its check
-/// steps (a role with a label only when a ticket carries it), then those plus the Code reviewer when the flow ends with
-/// the final Code Review. The Design step isn't one: it keeps its own wait ([`design_waiting`]).
+/// The reviewer roles `d` uses in the LoftFlow it runs for `group` ([`crate::loftflow::reviewer_roles`]), each once in
+/// flow order: the roles of its check steps (a role whose steps all need a label only when a ticket carries one), then
+/// those plus the Code reviewer when the flow ends with the final Code Review. The Design step isn't one: it keeps its
+/// own wait ([`design_waiting`]).
 fn flow_reviewers(state: &AppState, d: &Delivery, group: &str) -> (Vec<String>, Vec<String>) {
-    let mut checks: Vec<String> = vec![];
-    for r in crate::loftflow::checks(state, &d.project, group).into_iter().flatten() {
-        if !checks.contains(&r.role) && r.label.as_deref().is_none_or(|l| d.tickets.iter().any(|t| has_label(state, d, t, l))) {
-            checks.push(r.role);
-        }
-    }
+    let all = crate::loftflow::reviewer_roles(state, &d.project, group);
+    let carried = |l: &Option<String>| l.as_deref().is_none_or(|l| d.tickets.iter().any(|t| has_label(state, d, t, l)));
+    let checks: Vec<String> = all.iter().filter(|r| r.labels.iter().any(carried)).map(|r| r.role.clone()).collect();
     let mut roles = checks.clone();
-    if crate::loftflow::has_final_review(state, &d.project, group) && !roles.iter().any(|r| r == "code_reviewer") {
-        roles.push("code_reviewer".into());
-    }
+    roles.extend(all.into_iter().filter(|r| r.final_review && !checks.contains(&r.role)).map(|r| r.role));
     (checks, roles)
 }
 
