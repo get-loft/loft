@@ -1902,7 +1902,7 @@ pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket
          - {push}\n\
          - One or more commits, each message ending with `{refs}`.\n\
          - {own}\n\
-         - When the commits are on GitHub and your local tests pass, call `mcp__loft__submit_ticket` with {arg} and all the ticket's commit SHAs, oldest first. Don't wait for the CI: Loft follows it. Loft hands the commits to the team's reviewers and closes the ticket when they pass{green}: never close it yourself.\n\
+         - When the commits are on GitHub and your local tests pass, call `mcp__loft__submit_ticket` with {arg} and all the ticket's commit SHAs, oldest first{map}. Don't wait for the CI: Loft follows it. Loft hands the commits to the team's reviewers and closes the ticket when they pass{green}: never close it yourself.\n\
          - If the ticket can't go on until another issue closes or another agent answers, commit what you have, without pushing it, and call `mcp__loft__wait_ticket` with {arg}, what it waits on and why, then end your run. Never end your run mid-ticket without `submit_ticket` or `wait_ticket`: Loft would report the Delivery as stalled. Loft wakes you on the ticket when that issue closes or that agent messages you.",
         about = subject(d),
         ticket = ticket_ref(d, t),
@@ -1916,6 +1916,10 @@ pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket
         arg = ticket_arg(d, t),
         own = own_rules("build and check the work"),
         push = one_push(state, d, Some(t)),
+        map = match criteria_of(state, d, t).await.len() {
+            0 => String::new(),
+            n => format!(", and `map`: for each of its {n} acceptance criteria, by its number, the test that proves it (`file` and `test`), or `manual` with the steps to check it by hand when no test fits. Loft refuses a submit that leaves a criterion without proof"),
+        },
         green = if d.local {
             ""
         } else if crate::project_settings::ci_at_the_end(state, &d.project) {
@@ -2636,7 +2640,7 @@ pub(crate) async fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTic
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. You are {who} on this Delivery: review ticket {ticket}, submitted as {commits} on the {bname} `{branch}`{place}{pr}.\n\
          - Pull the branch and read the ticket and only these commits. {job}\n\
-         {design}{design_md}- Don't fix the work yourself: say what's wrong and the Dev fixes it.\n\
+         {map}{design}{design_md}- Don't fix the work yourself: say what's wrong and the Dev fixes it.\n\
          - {own}\n\
          - When you're done, call `mcp__loft__review_ticket` with {arg}, `verdict` \"pass\" or \"changes\", and `notes`: what you checked and, for changes, each problem and how to see it. Loft posts it {posted}.",
         about = subject(d),
@@ -2644,6 +2648,15 @@ pub(crate) async fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTic
         ticket = ticket_ref(d, t),
         arg = ticket_arg(d, t),
         branch = d.branch,
+        map = if role == "qa" && !t.proofs.is_empty() {
+            format!(
+                "- Start with the Dev's criterion → test map, below and on the {}: for each acceptance criterion, read its test and check it really proves the criterion (it fails without the change), and follow each manual one's steps. A test that doesn't prove its criterion, or a criterion it misses, is a change to ask for.\n{}\n",
+                if d.local { "ticket's Loft issue" } else { pr_name(d) },
+                map_text(t).lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n"),
+            )
+        } else {
+            String::new()
+        },
         design = crate::design::brief_line(d, t.number, "check the built screens against").map(|l| format!("- {l}\n")).unwrap_or_default(),
         design_md = if role == "designer" && design_md(state, d, t).await {
             format!("- `DESIGN.md` at the root of the {} is this project's look: in your notes, also point out what in the built UI differs from it (a color, type, spacing, radius or component that isn't the file's), and never change the file.\n", branch_name(d))
@@ -2670,10 +2683,16 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["ticket", "dev"] }
     }), json!({
         "name": "submit_ticket",
-        "description": "As the Dev on a Delivery: hand in the ticket Loft gave you once its commits are pushed to the spec branch and your local tests pass. Don't wait for the CI: Loft follows it. Loft wakes the project's ticket reviewers (its QA, its Security and, on a UI ticket, its Designer, unless its Project settings say otherwise) to review them, hands you the next unblocked ticket meanwhile, and closes the ticket when they pass and, unless the project's CI mode is `at the end`, the CI is green. On changes or a red CI, Loft waits for every reviewer's verdict, then wakes you once with one list: each reviewer's notes and the failure's log, after you submit the ticket you're building. Fix with new commits and submit again. Fixes asked for in the final Code Review are submitted with the spec PR's number.",
+        "description": "As the Dev on a Delivery: hand in the ticket Loft gave you once its commits are pushed to the spec branch and your local tests pass. Don't wait for the CI: Loft follows it. Loft wakes the project's ticket reviewers (its QA, its Security and, on a UI ticket, its Designer, unless its Project settings say otherwise) to review them, hands you the next unblocked ticket meanwhile, and closes the ticket when they pass and, unless the project's CI mode is `at the end`, the CI is green. On changes or a red CI, Loft waits for every reviewer's verdict, then wakes you once with one list: each reviewer's notes and the failure's log, after you submit the ticket you're building. Fix with new commits and submit again. A ticket with acceptance criteria needs your criterion → test map: for each criterion, the test that proves it, or `manual` with the steps when no test fits. Loft refuses a submit that leaves a criterion without proof, posts the map on the spec PR, and its QA starts from it. Submitting a fix, the last map stands unless you give a new one. Fixes asked for in the final Code Review are submitted with the spec PR's number, with no map.",
         "inputSchema": { "type": "object", "properties": {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number, or its Loft issue id in a plan kept in Loft; for final Code Review fixes, the spec PR's number, or the spec's Loft issue id." },
-            "commits": { "type": "array", "items": { "type": "string" }, "description": "The SHAs of all the ticket's commits, oldest first." }
+            "commits": { "type": "array", "items": { "type": "string" }, "description": "The SHAs of all the ticket's commits, oldest first." },
+            "map": { "type": "array", "description": "The criterion → test map: one entry per proof, each criterion of the ticket's `## Acceptance criteria` with at least one. Give `file` and `test`, or `manual`.", "items": { "type": "object", "properties": {
+                "criterion": { "type": "integer", "description": "The criterion's number in the ticket's list, from 1." },
+                "file": { "type": "string", "description": "The test's file, from the repo's root." },
+                "test": { "type": "string", "description": "The test's name." },
+                "manual": { "type": "string", "description": "When no test fits: the steps that check it by hand, and what to see." }
+            }, "required": ["criterion"] } }
         }, "required": ["number", "commits"] }
     }), json!({
         "name": "wait_ticket",
@@ -3285,6 +3304,14 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         let who = state.db.get_agent(builder_id(&d, t)).ok().flatten().map_or("another agent".to_string(), |a| a.name);
         return Err(format!("{name} is with {who}: only the agent building it submits it."));
     }
+    // The criterion → test map, refused before anything else is checked when a criterion is left without proof.
+    let criteria = criteria_of(state, &d, t).await;
+    let given = if criteria.is_empty() { None } else { args.get("map").filter(|m| !m.is_null()).map(|m| proofs_in(&name, m, &criteria)).transpose()? };
+    let proofs = match &given {
+        Some(p) => p.clone(),
+        None if criteria.is_empty() => t.proofs.clone(),
+        None => proven(&name, &criteria, t.proofs.clone())?,
+    };
     refuse_behind(state, &d).await?;
     refuse_unpushed(state, &d, &commits).await?;
     // The LoftFlow's first check step that applies to it reviews it first; each next one once that one passed.
@@ -3298,6 +3325,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
             t.state = "review".into();
             (t.wait_for, t.wait_reason) = (String::new(), String::new());
             t.commits = commits.clone();
+            t.proofs = proofs.clone();
             // A resumed ticket starts its rounds over but keeps its log: a fix answers any changes asked before.
             let fixes = t.log.iter().any(|e| e.what == "changes");
             t.logged("dev", if fixes { "fixed" } else { "built" }, "");
@@ -3317,10 +3345,11 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         }
     })
     .ok_or("The Delivery record couldn't be saved.")?;
+    let mapped = if given.is_some() { post_map(state, &d, n, me).await } else { String::new() };
     if reviewers.is_empty() && !ci {
         let closed = finish(state, &d, n).await?;
         let end = if d.local { "" } else { " (the CI mode is `at the end`: Loft checks the CI once the PR is ready)" };
-        return Ok(format!("Submitted {name}. No reviewer reviews each ticket here, so it passed as submitted{end}.{closed}"));
+        return Ok(format!("Submitted {name}. No reviewer reviews each ticket here, so it passed as submitted{end}.{mapped}{closed}"));
     }
     // Free of #n: the Dev moves on while it's reviewed, in a run of its own.
     let mut next = advance(state, &slug, d.spec).await;
@@ -3329,7 +3358,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     }
     if reviewers.is_empty() {
         let followed = follow_ci_or(state, &d, " Loft closes it when the CI is green, and wakes you if it fails.").await;
-        return Ok(format!("Submitted {name}. No reviewer reviews each ticket here, so only its CI is waited for.{followed}{next}"));
+        return Ok(format!("Submitted {name}. No reviewer reviews each ticket here, so only its CI is waited for.{mapped}{followed}{next}"));
     }
     let t = d.ticket(n).expect("just saved");
     for (role, a) in &reviewers {
@@ -3339,7 +3368,142 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let names = reviewer_names(&reviewers);
     let then: String = steps[1..].iter().map(|s| format!(" Then {} review it.", s.iter().map(|(r, _)| crate::planning::role_label(r)).collect::<Vec<_>>().join(" and "))).collect();
     let (and_ci, fails, green) = if ci { (", and Loft follows its CI", " or the CI fails", " and the CI is green") } else { ("", "", "") };
-    Ok(format!("Submitted {name}: {names} are reviewing it{and_ci}.{then} Loft wakes you if they ask for changes{fails}, and closes it when they pass{green}.{next}"))
+    Ok(format!("Submitted {name}: {names} are reviewing it{and_ci}.{then} Loft wakes you if they ask for changes{fails}, and closes it when they pass{green}.{mapped}{next}"))
+}
+
+/// The acceptance criteria of a ticket's Markdown `body`: the items of its `## Acceptance criteria` section (any heading
+/// level, or `Critérios de aceite`), without their checkbox, in order. Indented lines (a sub-item, a wrapped line) and
+/// fenced code are part of the item above. Empty when it has no such section.
+pub(crate) fn acceptance_criteria(body: &str) -> Vec<String> {
+    let (mut inside, mut fenced, mut out) = (false, false, Vec::new());
+    for line in body.lines() {
+        let line = line.trim_end();
+        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        let hashes = line.len() - line.trim_start_matches('#').len();
+        if hashes > 0 && line[hashes..].starts_with(' ') {
+            let title = line[hashes..].trim().trim_end_matches(':').to_lowercase();
+            inside = ["acceptance criteria", "critérios de aceite", "criterios de aceite"].contains(&title.as_str());
+            continue;
+        }
+        if !inside || line.starts_with([' ', '\t']) {
+            continue;
+        }
+        let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let item = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).or_else(|| line.strip_prefix("+ ")).or_else(|| (digits > 0).then(|| line[digits..].strip_prefix(". ").or_else(|| line[digits..].strip_prefix(") "))).flatten());
+        let Some(item) = item else { continue };
+        let item = item.trim_start();
+        let item = ["[ ]", "[x]", "[X]"].iter().find_map(|b| item.strip_prefix(b)).unwrap_or(item).trim();
+        if !item.is_empty() {
+            out.push(item.to_string());
+        }
+    }
+    out
+}
+
+/// The acceptance criteria of ticket `t` ([`acceptance_criteria`]), from its Loft issue (on GitHub, the issue's mirror)
+/// or, with none, from its GitHub issue. Empty when it has none, or Loft can't read it: its submit then needs no map.
+async fn criteria_of(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> Vec<String> {
+    if let Some(x) = loft_issue(state, d, Some(t)) {
+        return acceptance_criteria(&x.description);
+    }
+    if d.local {
+        return Vec::new();
+    }
+    let repo = if t.repo.is_empty() { &d.repo } else { &t.repo };
+    match crate::github::get(state, &format!("/repos/{repo}/issues/{}", t.number)).await {
+        Ok(v) => acceptance_criteria(v["body"].as_str().unwrap_or_default()),
+        Err(e) => {
+            tracing::warn!("delivery {}#{}: couldn't read #{}'s acceptance criteria, so its submit needs no map: {e}", d.repo, d.spec, t.number);
+            Vec::new()
+        }
+    }
+}
+
+/// The criterion → test map `submit_ticket` was given for ticket `name`, checked against the ticket's `criteria`: each entry names one
+/// of them by its number and proves it with `file` and `test`, or `manual` steps. Sorted by criterion; every criterion
+/// left without proof is refused ([`proven`]).
+fn proofs_in(name: &str, map: &Value, criteria: &[String]) -> Result<Vec<crate::db::Proof>, String> {
+    let entries = map.as_array().ok_or("map must be a list of entries, each with `criterion` and either `file` and `test`, or `manual`. Loft took nothing in.")?;
+    let mut proofs = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        let field = |k: &str| e[k].as_str().map(str::trim).unwrap_or_default().to_string();
+        let c = e["criterion"].as_u64().map(|c| c as usize).filter(|c| (1..=criteria.len()).contains(c)).ok_or_else(|| {
+            format!("map entry {} names criterion {}, but the ticket's acceptance criteria are numbered 1 to {}. Loft took nothing in.", i + 1, e["criterion"], criteria.len())
+        })?;
+        let (file, test, manual) = (field("file"), field("test"), field("manual"));
+        let proof = if !file.is_empty() && !test.is_empty() {
+            crate::db::Proof { criterion: c, text: criteria[c - 1].clone(), file, test, manual: String::new() }
+        } else if !manual.is_empty() && file.is_empty() && test.is_empty() {
+            crate::db::Proof { criterion: c, text: criteria[c - 1].clone(), manual, ..Default::default() }
+        } else {
+            return Err(format!("map entry {} (criterion {c}) has no proof: give the test's `file` and `test` name, or `manual` with the steps to check it by hand. Loft took nothing in.", i + 1));
+        };
+        proofs.push(proof);
+    }
+    proofs.sort_by_key(|p| p.criterion);
+    proven(name, criteria, proofs)
+}
+
+/// `proofs` with each criterion's text as the ticket has it now, when every one of the ticket's `criteria` has a proof.
+/// Refused otherwise, naming the ones left: a map kept from an earlier submit may predate a criterion added since.
+fn proven(name: &str, criteria: &[String], mut proofs: Vec<crate::db::Proof>) -> Result<Vec<crate::db::Proof>, String> {
+    proofs.retain(|p| p.criterion >= 1 && p.criterion <= criteria.len());
+    for p in &mut proofs {
+        p.text = criteria[p.criterion - 1].clone();
+    }
+    let missing: Vec<String> = criteria.iter().enumerate().filter(|(i, _)| !proofs.iter().any(|p| p.criterion == i + 1)).map(|(i, c)| format!("{}. {c}", i + 1)).collect();
+    if missing.is_empty() {
+        return Ok(proofs);
+    }
+    let head = if proofs.is_empty() {
+        format!("{name} can't be submitted without its criterion → test map: call `submit_ticket` again with `map`, giving each acceptance criterion, by its number, the test that proves it (`file` and `test`), or `manual` with the steps when no test fits.")
+    } else {
+        format!("{name} can't be submitted: the map leaves {} acceptance criteri{} without proof. Give each a test (`file` and `test`) or `manual` steps, then submit again.", missing.len(), if missing.len() == 1 { "on" } else { "a" })
+    };
+    Err(format!("{head} Loft took nothing in. Without proof:\n{}", missing.join("\n")))
+}
+
+/// Ticket `t`'s criterion → test map in Markdown: each criterion, then its proofs.
+fn map_text(t: &DeliveryTicket) -> String {
+    let mut out = Vec::new();
+    for (i, p) in t.proofs.iter().enumerate() {
+        if i == 0 || t.proofs[i - 1].criterion != p.criterion {
+            out.push(format!("{}. {}", p.criterion, p.text));
+        }
+        out.push(if p.manual.is_empty() {
+            format!("   - Test `{}` in `{}`", p.test, p.file)
+        } else {
+            format!("   - Manual: {}", p.manual.lines().collect::<Vec<_>>().join("\n     "))
+        });
+    }
+    out.join("\n")
+}
+
+/// Posts ticket #n's criterion → test map, just submitted by `me`: on the spec PR (with none yet, the ticket), or in a
+/// plan kept in Loft on its Loft issue. What to add to the submit's answer when GitHub refused it: the QA still gets the
+/// map in its brief.
+async fn post_map(state: &AppState, d: &Delivery, n: i64, me: &crate::db::Agent) -> String {
+    let Some(t) = d.ticket(n).filter(|t| !t.proofs.is_empty()) else { return String::new() };
+    let sha = t.commits.last().map(|c| short(c).to_string()).unwrap_or_default();
+    let body = format!("**Criterion → test map** for ticket {} at `{sha}`, from {} (Dev):\n\n{}", tag(d, t), me.name, map_text(t));
+    if d.local {
+        note(state, &t.id, &me.id, &body);
+        return String::new();
+    }
+    let on = d.pr.unwrap_or(n);
+    match crate::github::request(state, reqwest::Method::POST, &format!("/repos/{}/issues/{on}/comments", d.repo), Some(json!({ "body": body }))).await {
+        Ok(_) => format!(" Your criterion → test map is posted on #{on}."),
+        Err(e) => {
+            tracing::warn!("delivery {}#{}: couldn't post {}'s criterion → test map on #{on}: {e}", d.repo, d.spec, tag(d, t));
+            format!(" Your criterion → test map couldn't be posted on #{on} ({e}), but the QA gets it in its brief.")
+        }
+    }
 }
 
 /// `Tester (QA) and Guard (Security)`.
@@ -3757,9 +3921,10 @@ fn changes_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, rounds: u32
     let commits = t.commits.iter().map(|c| format!("`{}`", short(c))).collect::<Vec<_>>().join(", ");
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. {who} asked for changes on ticket {ticket} (round {rounds} of {limit}), submitted as {commits}:\n\n{notes}\n\n\
-         Fix it on the {bname} `{branch}` with new commits, each ending with `{refs}`. {push} Then call `mcp__loft__submit_ticket` again with {arg} and all the ticket's commits, oldest first.\n{own}",
+         Fix it on the {bname} `{branch}` with new commits, each ending with `{refs}`. {push} Then call `mcp__loft__submit_ticket` again with {arg} and all the ticket's commits, oldest first{map}.\n{own}",
         own = own_rules("build and check the work"),
         push = one_push(state, d, Some(t)),
+        map = if t.proofs.is_empty() { "" } else { ". Your criterion → test map stands: give `map` again, whole, only to change it (a test added or renamed)" },
         about = subject(d),
         bname = branch_name(d),
         ticket = if d.local { ticket_ref(d, t) } else { format!("#{} \"{}\"", t.number, t.title) },
@@ -7532,6 +7697,15 @@ async fn finish_merge(d: &Delivery, m: &Merge) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acceptance_criteria_are_the_items_of_their_section_without_checkboxes() {
+        let body = "## What to build\n\n- not a criterion\n\n## Acceptance criteria\n\n- [ ] Saves a note.\n  wrapped, still the first\n  - a sub-item\n- [x] Lists the notes.\n* Plain bullet.\n3. Numbered.\n```\n- in code\n```\n\n## Branch\n\n- not one either";
+        assert_eq!(acceptance_criteria(body), ["Saves a note.", "Lists the notes.", "Plain bullet.", "Numbered."]);
+        assert_eq!(acceptance_criteria("### Critérios de aceite:\n\n- [ ] Funciona."), ["Funciona."]);
+        assert!(acceptance_criteria("## What to build\n\n- [ ] A task list, not criteria.").is_empty());
+        assert!(acceptance_criteria("#12 isn't a heading\n## Acceptance criteria\n\n- [ ]   \n").is_empty());
+    }
 
     /// A running Delivery of spec #spec on `repo` in project "prio", its tickets open and unblocked, the spec and
     /// each ticket mirrored as a Loft issue with its priority: `tickets` are (number, priority).

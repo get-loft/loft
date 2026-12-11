@@ -5334,8 +5334,14 @@ pub(crate) mod tests {
 
     /// [`building`] with these two tickets, #41 and #42 (blocked by #41).
     async fn building_with(st: &AppState, fake: &Fake, name: &str, roles: &[&str], tickets: Vec<Value>) -> (Agent, Vec<Agent>) {
+        building_then(st, fake, name, roles, tickets, |_, _| {}).await
+    }
+
+    /// [`building_with`], with `before_start` run on the published plan before Start delivery.
+    async fn building_then(st: &AppState, fake: &Fake, name: &str, roles: &[&str], tickets: Vec<Value>, before_start: impl Fn(&AppState, &str)) -> (Agent, Vec<Agent>) {
         let slug = format!("octo/{name}");
         let (a, m, _) = planned_with(st, fake, name, tickets, |fake, slug| fake.route("POST", &format!("/repos/{slug}/labels"), 201, json!({}))).await;
+        before_start(st, &slug);
         let dev = busy(st, "Builder", name, "dev");
         let team = roles.iter().map(|r| busy(st, &format!("{r} agent"), name, r)).collect();
         press(st, &a, &m).await.unwrap();
@@ -5663,6 +5669,116 @@ pub(crate) mod tests {
         let lines: Vec<(&str, &str)> = log.as_array().unwrap().iter().map(|e| (e["by"].as_str().unwrap(), e["what"].as_str().unwrap())).collect();
         assert_eq!(lines, [("dev", "built"), ("security", "changes"), ("qa", "changes"), ("dev", "fixed"), ("qa", "pass"), ("security", "changes")]);
         assert!(st.db.get_task(&github_task(&st, slug, 41).id).unwrap().unwrap().error.contains("2 rounds of changes on #41: it needs you. Last notes: Still logged."));
+    }
+
+    /// [`building`] where ticket #41 "Store" has two acceptance criteria on its Loft issue, and #42 "API" none.
+    async fn building_criteria(st: &AppState, fake: &Fake, name: &str, roles: &[&str]) -> (Agent, Vec<Agent>) {
+        building_then(st, fake, name, roles, vec![ticket("Store", &[]), ticket("API", &["Store"])], |st, slug| {
+            // As the mirror keeps it: the GitHub issue's body.
+            let github = Some(crate::db::GithubLink { repo: slug.into(), number: 41, ..Default::default() });
+            let mut t = crate::db::Task { id: "mirror-41".into(), title: "Store".into(), project: slug.trim_start_matches("octo/").into(), created_at: crate::db::now(), github, ..Default::default() };
+            t.description = "## What to build\n\nStore.\n\n## Acceptance criteria\n\n- [ ] Saves a note.\n- [ ] Lists the notes.\n\n## Branch\n\nCommit on the spec branch `spec/40-rounds`.".into();
+            st.db.save_task(&t).unwrap();
+        })
+        .await
+    }
+
+    /// A full criterion → test map for #41's two criteria: a test, then manual steps.
+    fn map_41() -> Value {
+        json!([{ "criterion": 1, "file": "src/store.rs", "test": "saves_a_note" }, { "criterion": 2, "manual": "Open Notes.\nSee both notes." }])
+    }
+
+    /// The criterion → test map comments posted on the spec PR.
+    fn map_posts(fake: &Fake, slug: &str) -> Vec<String> {
+        posts(fake, slug, "issues/500/comments").iter().filter_map(|c| c["body"].as_str()).filter(|b| b.starts_with("**Criterion → test map**")).map(String::from).collect()
+    }
+
+    #[tokio::test]
+    async fn a_submit_without_a_proof_for_each_criterion_is_refused_and_a_full_map_is_posted_for_the_qa() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("map-refused", "octo/map-refused");
+        let (dev, team) = building_criteria(&st, &fake, name, &["qa", "security"]).await;
+        let (qa, sec) = (&team[0], &team[1]);
+        assert!(woken(&st, &dev)[0].contains("with 41 and all the ticket's commit SHAs, oldest first, and `map`: for each of its 2 acceptance criteria, by its number, the test that proves it (`file` and `test`), or `manual` with the steps to check it by hand when no test fits. Loft refuses a submit that leaves a criterion without proof."), "{}", woken(&st, &dev)[0]);
+
+        let err = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap_err();
+        assert_eq!(err, "#41 can't be submitted without its criterion → test map: call `submit_ticket` again with `map`, giving each acceptance criterion, by its number, the test that proves it (`file` and `test`), or `manual` with the steps when no test fits. Loft took nothing in. Without proof:\n1. Saves a note.\n2. Lists the notes.");
+        let one = json!({ "number": 41, "commits": ["abc1234def", "fed4321abc"], "map": [{ "criterion": 1, "file": "src/store.rs", "test": "saves_a_note" }] });
+        let err = tool(&st, &dev, "submit_ticket", one).await.unwrap_err();
+        assert_eq!(err, "#41 can't be submitted: the map leaves 1 acceptance criterion without proof. Give each a test (`file` and `test`) or `manual` steps, then submit again. Loft took nothing in. Without proof:\n2. Lists the notes.");
+        let out_of_range = json!({ "number": 41, "commits": ["abc1234"], "map": [{ "criterion": 3, "manual": "x" }] });
+        assert_eq!(tool(&st, &dev, "submit_ticket", out_of_range).await.unwrap_err(), "map entry 1 names criterion 3, but the ticket's acceptance criteria are numbered 1 to 2. Loft took nothing in.");
+        let no_test = json!({ "number": 41, "commits": ["abc1234"], "map": [{ "criterion": 1, "file": "src/store.rs" }, { "criterion": 2, "manual": "x" }] });
+        assert_eq!(tool(&st, &dev, "submit_ticket", no_test).await.unwrap_err(), "map entry 1 (criterion 1) has no proof: give the test's `file` and `test` name, or `manual` with the steps to check it by hand. Loft took nothing in.");
+        let d = delivery(&st, slug);
+        assert_eq!(d.ticket(41).unwrap().state, "started", "a refused submit takes nothing in");
+        assert!(woken(&st, qa).is_empty() && map_posts(&fake, slug).is_empty());
+
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc"], "map": map_41() })).await.unwrap();
+        assert!(out.contains("Your criterion → test map is posted on #500."), "{out}");
+        assert_eq!(map_posts(&fake, slug), ["**Criterion → test map** for ticket #41 at `fed4321`, from Builder (Dev):\n\n1. Saves a note.\n   - Test `saves_a_note` in `src/store.rs`\n2. Lists the notes.\n   - Manual: Open Notes.\n     See both notes."]);
+        let brief = woken(&st, qa).last().unwrap().clone();
+        assert!(brief.contains("- Start with the Dev's criterion → test map, below and on the spec PR: for each acceptance criterion, read its test and check it really proves the criterion (it fails without the change), and follow each manual one's steps. A test that doesn't prove its criterion, or a criterion it misses, is a change to ask for.\n  1. Saves a note.\n     - Test `saves_a_note` in `src/store.rs`\n  2. Lists the notes.\n     - Manual: Open Notes.\n       See both notes.\n"), "{brief}");
+        assert!(!woken(&st, sec).last().unwrap().contains("criterion → test map"), "only the QA starts from it");
+    }
+
+    #[tokio::test]
+    async fn a_change_round_keeps_the_map_and_a_new_one_replaces_it() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("map-rounds", "octo/map-rounds");
+        let (dev, team) = building_criteria(&st, &fake, name, &["qa"]).await;
+        let qa = &team[0];
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234"], "map": map_41() })).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "saves_a_note doesn't check the note is kept." })).await.unwrap();
+        let back = woken(&st, &dev).last().unwrap().clone();
+        assert!(back.contains("Then call `mcp__loft__submit_ticket` again with 41 and all the ticket's commits, oldest first. Your criterion → test map stands: give `map` again, whole, only to change it (a test added or renamed).\n"), "{back}");
+
+        // The fix without a map: the last one stands, posted once, and the QA starts from it again.
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc"] })).await.unwrap();
+        assert!(!out.contains("criterion → test map"), "{out}");
+        assert_eq!(map_posts(&fake, slug).len(), 1);
+        assert!(woken(&st, qa).last().unwrap().contains("  1. Saves a note.\n     - Test `saves_a_note` in `src/store.rs`\n"));
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Criterion 2 can be a test." })).await.unwrap();
+
+        // A new map replaces it whole, and is posted again.
+        let map = json!([{ "criterion": 1, "file": "src/store.rs", "test": "keeps_a_saved_note" }, { "criterion": 2, "file": "src/store.rs", "test": "lists_the_notes" }]);
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "1234567abc"], "map": map })).await.unwrap();
+        assert!(out.contains("Your criterion → test map is posted on #500."), "{out}");
+        let posted = map_posts(&fake, slug);
+        assert_eq!(posted.len(), 2);
+        assert!(posted[1].ends_with("1. Saves a note.\n   - Test `keeps_a_saved_note` in `src/store.rs`\n2. Lists the notes.\n   - Test `lists_the_notes` in `src/store.rs`"), "{}", posted[1]);
+        let proofs = delivery(&st, slug).ticket(41).unwrap().proofs.clone();
+        assert_eq!(proofs.iter().map(|p| (p.criterion, p.test.as_str(), p.manual.as_str())).collect::<Vec<_>>(), [(1, "keeps_a_saved_note", ""), (2, "lists_the_notes", "")]);
+    }
+
+    #[tokio::test]
+    async fn tickets_without_acceptance_criteria_and_the_final_reviews_fixes_need_no_map() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("map-exempt", "octo/map-exempt");
+        let (dev, team) = building_criteria(&st, &fake, name, &["qa", "code_reviewer"]).await;
+        let (qa, cr) = (&team[0], &team[1]);
+        fake.route("POST", &format!("/repos/{slug}/issues/42/comments"), 201, json!({}));
+        fake.route("GET", &format!("/repos/{slug}/issues/42"), 200, gh_ticket(slug, 42, "open", "## What to build\n\nAPI."));
+        fake.route("PATCH", &format!("/repos/{slug}/issues/42"), 200, gh_ticket(slug, 42, "closed", "## What to build\n\nAPI."));
+        fake.route("POST", "/graphql", 200, json!({ "data": { "markPullRequestReadyForReview": { "pullRequest": { "isDraft": false } } } }));
+        fake.route("GET", &format!("/repos/{slug}/pulls/500"), 200, json!({ "number": 500, "node_id": "PR_500", "state": "open", "draft": true, "mergeable": true, "head": { "sha": CI_HEAD } }));
+
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234"], "map": map_41() })).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        // #42 has no acceptance criteria: its Dev brief asks for no map, and it's submitted without one.
+        assert!(woken(&st, &dev).iter().filter(|w| w.contains("build ticket #42")).all(|w| !w.contains("`map`")));
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        assert!(!out.contains("criterion → test map"), "{out}");
+        tool(&st, qa, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(delivery(&st, slug).state, "final_review");
+
+        // The final Code Review's fixes go in with the spec PR's number, and no map.
+        tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "store.rs:12 drops the error." })).await.unwrap();
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 500, "commits": ["feed1234"] })).await.unwrap();
+        assert_eq!(out, "Submitted the fixes for spec PR #500: code_reviewer agent (Code reviewer) is looking again.");
+        assert_eq!(map_posts(&fake, slug).len(), 1, "only #41's map");
     }
 
     #[tokio::test]
