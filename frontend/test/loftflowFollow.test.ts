@@ -60,6 +60,8 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
     if (url.includes("project=api")) return json(ownFlow({ project: "api", flow: { steps: LOFT } }));
     return json(proj);
   }
+  // Live lists the agents.
+  if (url.endsWith("/api/agents")) return json([]);
   return json({ items: [] });
 }) as typeof fetch;
 
@@ -152,6 +154,33 @@ test("its own flow: the quiet line, and Use Kiln's flow removes it after the con
   assert.deepEqual(writes.map((w) => [w.method, w.url]), [["DELETE", "/api/projects/loftflow?project=pos"]]);
   assert.equal(dialog(), null);
   assert.match(text(div), /Follows Kiln's flow\./, "it follows again");
+  await unmount();
+});
+
+test("Use Kiln's flow isn't offered while a draft is open: it would drop it", async () => {
+  proj = ownFlow();
+  const { div, unmount } = await card({ project: "pos" });
+  await click(div.querySelector('[data-pick="check:0:security"]')!);
+  await click(button("Remove from Check")!);
+  assert.ok(bar(), "a draft");
+  assert.ok(!button("Use Kiln's flow"));
+  await click(bar()!);
+  assert.ok(button("Use Kiln's flow"), "back once it's gone");
+  await unmount();
+});
+
+test("Live draws the flow of the group the switch shows", async () => {
+  proj = following({ group_flows: [{ group: "Kiln", flow: { steps: KILN } }, { group: "Loft", flow: { steps: LOFT } }] });
+  const { div, unmount } = await card({ project: "pos" });
+  const graph = () => text(div.querySelector('ol[aria-label="LoftFlow"]')!);
+  await click(button("Live")!);
+  await settle();
+  assert.match(graph(), /Security.*Reads the whole change/, "Kiln's: Security and its Code Review");
+  await click(button("Flow")!);
+  await click(button("Loft")!);
+  await click(button("Live")!);
+  await settle();
+  assert.doesNotMatch(graph(), /Security|Reads the whole change/, "Loft's: QA only, no Code Review");
   await unmount();
 });
 
