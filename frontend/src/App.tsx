@@ -71,6 +71,7 @@ export default function App() {
           <Route path="/projects/:name/settings/:page" element={<ProjectSettingsPage />} />
           <Route path="/agents" element={<AgentsPage />} />
           <Route path="/agents/:id" element={<AgentsPage />} />
+          <Route path="/agents/groups/:group/flow" element={<AgentsPage />} />
           {/* The interview's old page, and the apps' deep links: now a modal over the chat. */}
           <Route path="/agents/:id/interview" element={<OldInterview />} />
           {/* The old GitHub Issues tab's links: each opens that issue, found in the list. */}

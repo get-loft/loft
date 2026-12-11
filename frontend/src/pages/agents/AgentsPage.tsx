@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useLocation, useNavigate, useParams } from "react-router";
-import { PanelRightClose, PanelRightOpen, Plus } from "lucide-react";
+import { ArrowLeft, PanelRightClose, PanelRightOpen, Plus, Workflow } from "lucide-react";
 import { api, roleLabel, type Agent, type GrillSession, type Message } from "../../lib/api";
 import { agentsList, useAgents, usePermissions, usePullRequests } from "../../hooks/lists";
 import { useServerEvents, type ServerEvent } from "../../lib/events";
@@ -24,6 +24,7 @@ import { interviewOpen } from "../../lib/interview";
 import { Tip } from "../../components/HoverTip";
 import { groupUnread, shouldMarkRead, showsUnreadDot } from "../../lib/unread";
 import { ThumbScroll } from "../../components/ScrollThumb";
+import { LoftFlowCard } from "../../components/LoftFlowCard";
 
 const COLLAPSED_KEY = "loft:collapsed-projects";
 const INSPECTOR_KEY = "loft:inspector-hidden";
@@ -39,10 +40,12 @@ const onVisibilityChange = (cb: () => void) => {
 };
 
 export default function AgentsPage() {
-  const { id: routeId } = useParams();
+  // `/agents/groups/<group>/flow`: the group's LoftFlow in the chat's place (#1187).
+  const { id: routeId, group: flowGroup } = useParams();
   const navigate = useNavigate();
   // `?interview=1`: the open interview in a modal over the chat, which stays mounted behind it.
-  const interview = interviewOpen(useLocation().search);
+  const loc = useLocation();
+  const interview = interviewOpen(loc.search);
   const { items: agents, failed: agentsFailed } = useAgents();
   const [messages, setMessages] = useState<Message[]>([]);
   const permList = usePermissions().items;
@@ -178,7 +181,10 @@ export default function AgentsPage() {
   // A phone has no roster: its counts and the Live view link sit in a line under the chat header.
   const phoneLine = (
     <div className="border-b border-line bg-ink-950 px-4 py-[7px] md:hidden" data-testid="phone-agent-counts">
-      <AgentCounts total={agents?.length ?? 0} working={working} team={selected ? teamOf(selected) : undefined} phone />
+      {/* A phone has no roster: the open agent's group flow button sits here instead (#1187). */}
+      <AgentCounts total={agents?.length ?? 0} working={working} team={selected ? teamOf(selected) : undefined} phone>
+        {selected && teamOf(selected) && <FlowButton group={teamOf(selected)} open={false} />}
+      </AgentCounts>
     </div>
   );
 
@@ -186,7 +192,7 @@ export default function AgentsPage() {
     <div
       className={cx(
         "relative grid h-full overflow-hidden transition-[grid-template-columns] duration-300 ease-out motion-reduce:transition-none max-xl:grid-cols-[240px_minmax(0,1fr)] max-md:grid-cols-1",
-        panel ? "grid-cols-[272px_minmax(0,1fr)_380px]" : "grid-cols-[272px_minmax(0,1fr)_0px]",
+        panel && !flowGroup ? "grid-cols-[272px_minmax(0,1fr)_380px]" : "grid-cols-[272px_minmax(0,1fr)_0px]",
       )}
     >
       {/* roster */}
@@ -211,7 +217,7 @@ export default function AgentsPage() {
             return (
               <div key={g.team} className="space-y-1">
                 {teams.length > 0 && (
-                  <ProjectHeader name={g.team || "Other"} open={open} onToggle={() => folded.toggle(g.team)}>
+                  <ProjectHeader name={g.team || "Other"} open={open} onToggle={() => folded.toggle(g.team)} extra={g.team && <FlowButton group={g.team} open={flowGroup === g.team} />}>
                     {!open && groupWorking > 0 && <span className="text-accent">{groupWorking} working</span>}
                     {!open && groupUnreadCount > 0 && <span className="text-accent">{groupUnreadCount} unread</span>}
                     {!open && groupPending > 0 && <span className="rounded-full bg-warn px-1.5 text-[10px] text-ink-950">{groupPending}</span>}
@@ -256,7 +262,7 @@ export default function AgentsPage() {
                       title="Drag or Alt+↑/↓ to reorder"
                       className={cx(
                         "group flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition",
-                        a.id === selectedId ? "bg-white/[0.06]" : "hover:bg-white/[0.03]",
+                        a.id === selectedId && !flowGroup ? "bg-white/[0.06]" : "hover:bg-white/[0.03]",
                         a.id === dragId && "opacity-40",
                       )}
                     >
@@ -309,7 +315,16 @@ export default function AgentsPage() {
 
       {/* main */}
       <section className="min-h-0 min-w-0 border-r border-line max-xl:border-r-0">
-        {agentsFailed ? (
+        {flowGroup ? (
+          <div className="h-full overflow-y-auto p-5">
+            {/* A phone has no list: Back goes to the page it came from, or with none (a link opened in a new tab) to /agents. */}
+            <button type="button" className="btn-ghost -ml-2.5 mb-2 inline-flex items-center gap-1.5 md:hidden" onClick={() => (loc.key === "default" ? navigate("/agents") : navigate(-1))}>
+              <ArrowLeft className="size-3.5" aria-hidden />
+              Back
+            </button>
+            <LoftFlowCard key={flowGroup} group={flowGroup} />
+          </div>
+        ) : agentsFailed ? (
           <p className="p-6 text-[12.5px] text-bad">Couldn't load agents: {agentsFailed}</p>
         ) : agents && agents.length === 0 ? (
           <div className="flex h-full flex-col">
@@ -353,7 +368,7 @@ export default function AgentsPage() {
         ) : (
           <div className="skeleton m-6 h-40 rounded-2xl" />
         )}
-        {selected && interview && <InterviewView agent={selected} session={grill} />}
+        {!flowGroup && selected && interview && <InterviewView agent={selected} session={grill} />}
       </section>
 
       {/* inspector; below xl a drawer over the chat, closed by the backdrop or Esc */}
@@ -376,7 +391,7 @@ export default function AgentsPage() {
       >
         {/* Fixed width so the content is clipped, not reflowed, while the column animates. */}
         <div className="h-full w-[380px] max-xl:w-full">
-          {selected && <Inspector key={selected.id} agent={selected} groups={teams} projects={projects} perms={agentPerms} lastOfTeam={lastOfTeam(selected, agents ?? [])} onCleared={() => setMessages([])} />}
+          {selected && !flowGroup && <Inspector key={selected.id} agent={selected} groups={teams} projects={projects} perms={agentPerms} lastOfTeam={lastOfTeam(selected, agents ?? [])} onCleared={() => setMessages([])} />}
         </div>
       </aside>
 
@@ -410,6 +425,25 @@ export default function AgentsPage() {
         />
       )}
     </div>
+  );
+}
+
+/** The group header's flow button: opens the group's LoftFlow in the pane, lit while it's open. */
+function FlowButton({ group, open }: { group: string; open: boolean }) {
+  const navigate = useNavigate();
+  const name = `${group}'s LoftFlow`;
+  return (
+    <Tip name={name} left>
+      <button
+        type="button"
+        aria-label={name}
+        aria-current={open ? "page" : undefined}
+        onClick={() => navigate(`/agents/groups/${encodeURIComponent(group)}/flow`)}
+        className={cx("hit-44 flex size-5 shrink-0 items-center justify-center rounded-md transition-colors", open ? "bg-ink-700 text-fg" : "text-fg-3 hover:text-fg")}
+      >
+        <Workflow className="size-3.5" aria-hidden />
+      </button>
+    </Tip>
   );
 }
 

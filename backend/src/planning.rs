@@ -15049,6 +15049,114 @@ pub(crate) mod tests {
         assert!(w[0].contains("Ready to hand out now: #41."), "{}", w[0]);
     }
 
+    /// #1187: a group's flow with the Design step on holds its Deliveries' UI tickets, and turning it off on the group
+    /// wakes them, as a project's does.
+    #[tokio::test]
+    async fn the_design_step_turned_off_on_a_groups_flow_wakes_that_groups_deliveries() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("kiln-off", "octo/kiln-off");
+        let mut screen = ticket("Screen", &[]);
+        screen["ui"] = json!(true);
+        let (planner, card, _) = planned_with(&st, &fake, name, vec![screen], |_, _| {}).await;
+        let lead = busy(&st, "Kiln Lead", name, "lead");
+        busy(&st, "Kiln Dev", name, "dev");
+        busy(&st, "Kiln Designer", name, "designer");
+        // The planner's group, the one the Delivery records, is named after the project.
+        for mut a in st.db.list_agents().unwrap() {
+            a.group = name.into();
+            st.db.save_agent(&a).unwrap();
+        }
+        let group_design = |on: bool| {
+            let mut flow = serde_json::to_value(crate::loftflow::default_flow(&st, "")).unwrap();
+            flow["steps"][0]["on"] = json!(on);
+            crate::loftflow::put_route(State(st.clone()), Json(json!({ "group": name, "steps": flow["steps"] })))
+        };
+        group_design(true).await.ok().unwrap();
+        let d = || st.db.get_delivery(slug, 40).unwrap().unwrap();
+        press(&st, &planner, &card).await.unwrap();
+        assert_eq!(d().state, "running");
+        assert!(crate::delivery::design_pending(&st, &d()), "the group's flow holds the UI ticket for the design");
+        assert!(woken(&st, &lead).is_empty());
+
+        group_design(false).await.ok().unwrap();
+        let w = woken(&st, &lead);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("Ready to hand out now: #41."), "{}", w[0]);
+    }
+
+    /// Spec PR #1185 review: a running Delivery of project `name` in group `name` (Lead, Dev, Designer) whose UI ticket
+    /// #41 waits for the design. `project_on`/`group_on` save the project's own flow and the group's with Design on or
+    /// off (None: no flow); one of them has it on. Returns the Lead.
+    async fn held_for_design(st: &AppState, fake: &Fake, name: &str, project_on: Option<bool>, group_on: Option<bool>) -> Agent {
+        let mut screen = ticket("Screen", &[]);
+        screen["ui"] = json!(true);
+        let (planner, card, _) = planned_with(st, fake, name, vec![screen], |_, _| {}).await;
+        let lead = busy(st, "Kiln Lead", name, "lead");
+        busy(st, "Kiln Dev", name, "dev");
+        busy(st, "Kiln Designer", name, "designer");
+        for mut a in st.db.list_agents().unwrap() {
+            a.group = name.into();
+            st.db.save_agent(&a).unwrap();
+        }
+        if let Some(on) = group_on {
+            group_design(st, name, on, json!([])).await;
+        }
+        if let Some(on) = project_on {
+            design_step(st, name, on).await;
+        }
+        press(st, &planner, &card).await.unwrap();
+        let d = st.db.get_delivery(&format!("octo/{name}"), 40).unwrap().unwrap();
+        assert_eq!(d.state, "running");
+        assert!(crate::delivery::design_pending(st, &d), "the UI ticket waits for the design");
+        assert!(woken(st, &lead).is_empty());
+        lead
+    }
+
+    /// Saves group `group`'s flow with the Design step `on`, its projects in `follow` following it from then on.
+    async fn group_design(st: &AppState, group: &str, on: bool, follow: Value) {
+        let mut flow = serde_json::to_value(crate::loftflow::default_flow(st, "")).unwrap();
+        flow["steps"][0]["on"] = json!(on);
+        crate::loftflow::put_route(State(st.clone()), Json(json!({ "group": group, "steps": flow["steps"], "follow": follow }))).await.ok().unwrap().0;
+    }
+
+    fn handed_out(st: &AppState, lead: &Agent) {
+        let w = woken(st, lead);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("Ready to hand out now: #41."), "{}", w[0]);
+    }
+
+    /// The project's own flow has Design on; the group's first save, with Design off, ticks it to follow: its held UI
+    /// ticket starts.
+    #[tokio::test]
+    async fn a_project_ticked_to_follow_a_group_with_design_off_starts_its_held_ui_tickets() {
+        let (fake, st) = (fake_github(), state());
+        let lead = held_for_design(&st, &fake, "follow-off", Some(true), None).await;
+        group_design(&st, "follow-off", false, json!(["follow-off"])).await;
+        handed_out(&st, &lead);
+    }
+
+    /// The project's own flow has Design on and its group's off: removing the project's own starts its held UI ticket.
+    #[tokio::test]
+    async fn removing_a_projects_own_flow_for_its_groups_with_design_off_starts_its_held_ui_tickets() {
+        let (fake, st) = (fake_github(), state());
+        let lead = held_for_design(&st, &fake, "remove-own", Some(true), Some(false)).await;
+        crate::loftflow::delete_route(State(st.clone()), axum::extract::Query(serde_json::from_value(json!({ "project": "remove-own" })).unwrap())).await.ok().unwrap().0;
+        handed_out(&st, &lead);
+    }
+
+    /// The project follows its group's flow, Design on; approving the Lead's proposal for the project, Design off,
+    /// starts its held UI ticket.
+    #[tokio::test]
+    async fn approving_a_following_projects_proposal_with_design_off_starts_its_held_ui_tickets() {
+        let (fake, st) = (fake_github(), state());
+        let lead = held_for_design(&st, &fake, "approve-off", None, Some(true)).await;
+        let off = serde_json::to_string(&crate::loftflow::default_flow(&st, "approve-off")).unwrap();
+        let p = crate::db::LoftFlowProposal { id: 0, project: "approve-off".into(), agent_id: lead.id.clone(), title: "No design".into(), reason: "Small screens.".into(), before: String::new(), after: off, created_at: crate::db::now() };
+        let id = st.db.propose_loftflow(&p).unwrap();
+        crate::loftflow::decide_route(State(st.clone()), Path(id), Json(serde_json::from_value(json!({ "decision": "approve" })).unwrap())).await.ok().unwrap().0;
+        handed_out(&st, &lead);
+    }
+
     #[tokio::test]
     async fn grill_ui_on_a_spec_not_started_runs_its_ui_grill_like_the_cards_button() {
         let (fake, st) = (fake_github(), state());

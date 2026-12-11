@@ -1145,6 +1145,18 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                                             NeedsYouAction(kind: "open", label: "Review in Loft", target: .init(url: "http://loft.local:7777/needs-you"))],
                                            project: "loft", pr: nil), at: 0)
         }
+        // `-fixture-loftflow-group`: a Lead's proposal for its own group, named with its reach (#1189).
+        if ProcessInfo.processInfo.arguments.contains("-fixture-loftflow-group") {
+            var item = NeedsYouItem(id: "loftflow:2", type: "loftflow", urgency: 2, agent: .init(id: "kiln-lead", name: "Kiln Lead"), taskId: nil,
+                                    title: "Security only on login and payment tickets",
+                                    reason: "Most Kiln tickets touch neither; Security found nothing on the last twelve.",
+                                    text: "Most Kiln tickets touch neither; Security found nothing on the last twelve.", createdAt: Date().addingTimeInterval(-120),
+                                    ageSeconds: 120, links: [], actions: [
+                                        NeedsYouAction(kind: "open", label: "Review in Loft", target: .init(url: "http://loft.local:7777/needs-you"))],
+                                    project: nil, pr: nil)
+            item.loftflow = .init(group: "Kiln", projects: 6)
+            list.items.insert(item, at: 0)
+        }
         // `-fixture-probe-permission`: the probe's item, with its command in its own field (#620).
         if ProcessInfo.processInfo.arguments.contains("-fixture-probe-permission"), let p = list.items.first(where: { $0.id == "permission:p1" }) {
             let cmd = "gh pr checks 619 --repo get-loft/loft --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name'"
