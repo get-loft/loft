@@ -3410,10 +3410,10 @@ fn only_of(files: &[String]) -> Option<&'static str> {
 /// ([`crate::db::Agent::fixes`]). Each commit with its files, none without `commits`. Err says what's refused: nothing
 /// is posted then.
 async fn reviewer_commits(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>, me: &crate::db::Agent, args: &Value) -> Result<Vec<(String, Vec<String>)>, String> {
-    if args["commits"].as_array().is_none_or(|c| c.is_empty()) {
-        return Ok(vec![]);
-    }
-    let commits = crate::planning::commits_in(args)?;
+    let commits = match given_commits(&args["commits"])? {
+        Some(c) => crate::planning::commits_in(&json!({ "commits": c })).map_err(|e| format!("{e}. Nothing was posted."))?,
+        None => return Ok(vec![]),
+    };
     let label = crate::planning::role_label(&me.role);
     let can = me.fixes();
     if can == "nothing" {
@@ -3459,6 +3459,27 @@ async fn reviewer_commits(state: &AppState, d: &Delivery, t: Option<&DeliveryTic
         }
     }
     Ok(out)
+}
+
+/// `review_ticket`'s `commits` as a list of SHAs: an array of strings, or one sent as a JSON string (as some clients
+/// do). None when it's missing or empty; Err when it's anything else, since a list Loft can't read would skip the
+/// check of what the reviewer committed.
+fn given_commits(v: &Value) -> Result<Option<Vec<Value>>, String> {
+    let not_list = || "commits must be a list of the SHAs you committed, like [\"1a2b3c4\"]: nothing was posted. Call review_ticket again.".to_string();
+    let list = match v {
+        Value::Null => return Ok(None),
+        Value::Array(a) => a.clone(),
+        Value::String(s) if s.trim().is_empty() => return Ok(None),
+        Value::String(s) => match serde_json::from_str::<Value>(s.trim()) {
+            Ok(Value::Array(a)) => a,
+            _ => return Err(not_list()),
+        },
+        _ => return Err(not_list()),
+    };
+    if !list.iter().all(Value::is_string) {
+        return Err(not_list());
+    }
+    Ok((!list.is_empty()).then_some(list))
 }
 
 /// Which of `repos` has commit `sha` on `d`'s branch: on GitHub, where the branch's newest commit is `head`, the first
@@ -4133,7 +4154,7 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         (!s.is_empty()).then_some((i, s))
     });
     let mut stepped = false;
-    let pull = format!("{notes}\n\n{} committed on the {} `{}`: {shown}. Pull it before you fix.", me.name, branch_name(&d), d.branch);
+    let pull = format!("{notes}\n\n{} committed on the {} `{}`: {shown}. Pull it before you fix.", me.name, branch_name(&d), d.branch).trim().to_string();
     let d = update(state, &slug, d.spec, |d| {
         if let Some(t) = d.ticket_mut(n) {
             t.verdicts.insert(role.into(), verdict.into());
@@ -4147,8 +4168,10 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
                     t.commits.push(sha.clone());
                 }
             }
-            if !mine.is_empty() && verdict == "pass" && t.verdicts.get("ci").is_some_and(|v| v == "pass") {
+            // A CI that failed before them didn't run them: the round counts only a red CI that includes them.
+            if !mine.is_empty() && verdict == "pass" && t.verdicts.get("ci").is_some_and(|v| v == "pass" || v == "changes") {
                 t.verdicts.insert("ci".into(), "pending".into());
+                t.asks.remove("ci");
                 t.no_ci.clear();
             }
             t.logged(role, verdict, if verdict == "changes" { notes } else { "" });

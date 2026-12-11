@@ -6847,6 +6847,109 @@ pub(crate) mod tests {
         assert!(out.starts_with("Posted your pass, with your commits `0123abc` (`backend/src/store.rs`, `backend/tests/store.rs`, `CLAUDE.md`) on #500."), "{out}");
     }
 
+    /// QA round 1: a CI that went red before the reviewer's commit didn't run it, so a pass with the commit waits for
+    /// the new CI instead of sending the Dev the old failure.
+    #[tokio::test]
+    async fn a_qa_pass_with_a_test_commit_on_a_red_ci_waits_for_the_new_ci_instead_of_a_change_round() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fx-red", "octo/fx-red");
+        let (dev, team) = building(&st, &fake, name, &["qa", "security"]).await;
+        let (qa, sec) = (&team[0], &team[1]);
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        ci_on(&fake, slug, "spec/40-rounds", json!([run("completed", Some("failure"))]));
+        fake.route("GET", &format!("/repos/{slug}/actions/jobs/77/logs"), 200, json!("panicked"));
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "changes", "qa": "pending", "security": "pending" }), "the CI is red while its reviewers review");
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        let devs = woken(&st, &dev).len();
+
+        // QA fixes the wrong test: the red CI is moot, and the new commit's CI is waited for.
+        commit_files(&fake, slug, "1234567abc", &["backend/tests/store.rs"]);
+        ci_on(&fake, slug, "spec/40-rounds", json!([run("in_progress", None)]));
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Fixed the test.", "commits": ["1234567abc"] })).await.unwrap();
+        assert!(out.contains("#41 waits for its CI"), "{out}");
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pass", "security": "pass" }));
+        let d = delivery(&st, slug);
+        let t = d.ticket(41).unwrap();
+        assert!(t.asks.is_empty(), "{:?}", t.asks);
+        assert!(t.change_rounds.is_empty(), "no round counted");
+        assert_eq!(woken(&st, &dev).len(), devs, "the Dev isn't woken");
+
+        // Green on the new commit: the ticket closes.
+        ci_on(&fake, slug, "spec/40-rounds", json!([run("completed", Some("success"))]));
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+    }
+
+    /// QA round 1: `commits` sent as a JSON string is read as its list, so its commits are still checked; any other
+    /// value is refused, with nothing posted.
+    #[tokio::test]
+    async fn commits_sent_as_a_string_are_checked_and_any_other_value_is_refused() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fx-shape", "octo/fx-shape");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        let qa = &team[0];
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        let before = pr_comments(&fake, slug).len();
+        commit_files(&fake, slug, "0123abcd", &["backend/src/store.rs"]);
+
+        let err = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok", "commits": "[\"0123abcd\"]" })).await.unwrap_err();
+        assert!(err.starts_with("As QA you can fix only tests and docs, and your commits change other files:\n- `0123abc`: backend/src/store.rs\n"), "{err}");
+        for bad in [json!("0123abcd"), json!(42), json!({ "sha": "0123abcd" }), json!(["0123abcd", 7])] {
+            let err = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok", "commits": bad })).await.unwrap_err();
+            assert_eq!(err, "commits must be a list of the SHAs you committed, like [\"1a2b3c4\"]: nothing was posted. Call review_ticket again.", "{bad}");
+        }
+        assert_eq!(pr_comments(&fake, slug).len(), before, "nothing was posted");
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pending" }));
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().commits, ["abc1234def", "fed4321abc"]);
+
+        // A test commit sent the same way goes through.
+        commit_files(&fake, slug, "1234567abc", &["backend/tests/store.rs"]);
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok", "commits": "[\"1234567abc\"]" })).await.unwrap();
+        assert!(out.starts_with("Posted your pass, with your commits `1234567` (`backend/tests/store.rs`) on #500."), "{out}");
+    }
+
+    /// QA round 1: in a plan kept in Loft, a reviewer's commit is checked with `git` in the project's own repo: one on
+    /// the spec branch goes through, one off it is refused.
+    #[tokio::test]
+    async fn a_plan_kept_in_loft_checks_a_reviewers_commit_is_on_its_branch() {
+        let st = state();
+        let fake = own_fake(&st);
+        let project = "fx-local";
+        let (a, m, team, dir) = local_plan(&st, project, &["dev", "qa"]).await;
+        let (dev, qa) = (&team[0], &team[1]);
+        press(&st, &a, &m).await.unwrap();
+        let store = loft_ticket(&st, project, "Store");
+        let commit = |file: &str| {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("{file}\n")).unwrap();
+            git_in(&dir, &["add", "."]);
+            git_in(&dir, &["commit", "-q", "-m", file]);
+            git_in(&dir, &["rev-parse", "HEAD"])
+        };
+        // A commit on the project's main branch isn't on the spec branch.
+        let off = commit("tests/elsewhere.rs");
+        let branch = git_in(&dir, &["for-each-ref", "--format=%(refname:short)", "refs/heads/spec/"]);
+        git_in(&dir, &["switch", "-q", &branch]);
+        tool(&st, dev, "submit_ticket", json!({ "number": store.id, "commits": [commit("src/store.rs")] })).await.unwrap();
+        let err = tool(&st, qa, "review_ticket", json!({ "number": store.id, "verdict": "pass", "notes": "ok", "commits": [off] })).await.unwrap_err();
+        assert!(err.starts_with(&format!("`{}` isn't on the spec branch `{branch}`: push it", &off[..7])), "{err}");
+
+        // One on it goes through, its files read with `git diff`: a product file is refused, a test isn't.
+        let product = commit("src/store_fix.rs");
+        let err = tool(&st, qa, "review_ticket", json!({ "number": store.id, "verdict": "pass", "notes": "ok", "commits": [product] })).await.unwrap_err();
+        assert!(err.contains(&format!("- `{}`: src/store_fix.rs\n", &product[..7])), "{err}");
+        let test = commit("tests/store.rs");
+        let out = tool(&st, qa, "review_ticket", json!({ "number": store.id, "verdict": "pass", "notes": "ok", "commits": [test] })).await.unwrap();
+        assert!(out.starts_with(&format!("Posted your pass, with your commits `{}` (`tests/store.rs`)", &test[..7])), "{out}");
+        assert!(fake.seen("/").is_empty(), "no GitHub at all");
+    }
+
     #[tokio::test]
     async fn the_designer_by_default_has_any_commit_refused() {
         let (fake, st) = (fake_github(), state());
