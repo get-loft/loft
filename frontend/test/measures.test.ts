@@ -71,6 +71,8 @@ test("the total by who asked lists only who asked, roles in step order and the C
   assert.deepEqual(roundsByWho(undefined), []);
   assert.deepEqual(roundsByWho({ ci: 1, qa: 2, security: 1, designer: 0 }), [{ who: "QA", count: 2 }, { who: "Security", count: 1 }, { who: "CI", count: 1 }]);
   assert.deepEqual(roundsByWho({ code_reviewer: 1, ci: 2 }), [{ who: "Code reviewer", count: 1 }, { who: "CI", count: 2 }]);
+  // A role the web app doesn't know reads as the server sends it.
+  assert.deepEqual(roundsByWho({ linter: 1 }), [{ who: "linter", count: 1 }]);
 });
 
 test("a flaky job names its commit and the tickets that waited on it, or the ready spec PR", () => {

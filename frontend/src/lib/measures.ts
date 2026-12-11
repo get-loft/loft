@@ -1,6 +1,6 @@
 /** A Delivery's measures as its cards and its spec's page word them (#701): the line with its time, Change rounds and
  *  Actions minutes, and on the spec page each ticket's rounds, the rounds by who asked and the flaky CI jobs. Pure. */
-import type { ChangeRound, FlakyJob, IssueDelivery } from "./api";
+import { roleLabel, type ChangeRound, type FlakyJob, type IssueDelivery } from "./api.ts";
 import { actionsMinutes } from "./deliveryState.ts";
 import { fmtSpan } from "./time.ts";
 
@@ -30,9 +30,10 @@ export function measuresLine(
   return { parts, text: parts.map((p) => `${p.before ?? ""}${p.num}${p.after}`).join(" · ") };
 }
 
-/** Who asked for a Change round, as the spec page names them; an unknown role as the server sends it. */
+/** Who asked for a Change round, as the spec page names them: a role's label, or the CI; an unknown role as the server
+ *  sends it. */
 export function askerLabel(who: string): string {
-  return { qa: "QA", security: "Security", designer: "Designer", code_reviewer: "Code reviewer", ci: "CI" }[who] ?? who;
+  return who === "ci" ? "CI" : roleLabel(who);
 }
 
 /** "QA", "QA and Security", "QA, Security and CI". */
