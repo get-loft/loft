@@ -798,7 +798,7 @@ pub(crate) struct DesignFacts {
 
 impl DesignFacts {
     pub(crate) fn of(state: &AppState, d: &Delivery) -> Self {
-        let on = crate::loftflow::design_on(state, &d.project);
+        let on = crate::loftflow::design_on(state, &d.project, &flow_group(state, d));
         DesignFacts { on, grill: if on { ui_grill(state, d) } else { None } }
     }
 }
@@ -913,7 +913,7 @@ pub(crate) fn design_line(design: &[String], setup: Option<&str>) -> String {
 /// ticket #n, a UI one) are all still waiting, so none is built before its design.
 pub(crate) fn designable(state: &AppState, d: &Delivery, n: Option<i64>) -> bool {
     let ui: Vec<&DeliveryTicket> = d.tickets.iter().filter(|t| if let Some(n) = n { t.number == n && is_ui(state, d, t) } else { needs_design(state, d, t) }).collect();
-    crate::loftflow::design_on(state, &d.project) && !matches!(d.state.as_str(), "ready" | "settled" | "merged") && !ui.is_empty() && ui.iter().all(|t| t.state == "open" && t.agent.is_empty())
+    crate::loftflow::design_on(state, &d.project, &flow_group(state, d)) && !matches!(d.state.as_str(), "ready" | "settled" | "merged") && !ui.is_empty() && ui.iter().all(|t| t.state == "open" && t.agent.is_empty())
 }
 
 /// The UI grill of `d`'s spec ended, or its design came after it ended (`attach_design`): with the Design step on, the
@@ -1061,6 +1061,25 @@ pub async fn skip_design_from_issue(State(state): State<AppState>, Path(id): Pat
     let d = delivery_of_issue(&state, &id)?;
     let message = skip_from_card(&state, &d, None).await?;
     card_reply(&state, &d, message)
+}
+
+/// The group whose LoftFlow `d` runs when its project has none of its own (ADR 0011): the group delivering it.
+fn flow_group(state: &AppState, d: &Delivery) -> String {
+    // The recorded group needs no agents: this runs per ticket in every status build.
+    if !d.group.is_empty() {
+        return d.group.clone();
+    }
+    team_group(&state.db.list_agents().unwrap_or_default(), d)
+}
+
+/// `group`'s LoftFlow turned its Design step off: its running Deliveries' UI tickets that waited for a design start
+/// now, as for a project's ([`flow_changed`]).
+pub async fn group_flow_changed(state: &AppState, group: &str) {
+    let agents = state.db.list_agents().unwrap_or_default();
+    let running: Vec<(String, i64)> = state.db.all_deliveries().unwrap_or_default().into_iter().filter(|d| d.state == "running" && team_group(&agents, d) == group.trim()).map(|d| (d.repo, d.spec)).collect();
+    for (repo, spec) in running {
+        design_settled(state, &repo, spec).await;
+    }
 }
 
 /// `project`'s LoftFlow turned its Design step off: a running Delivery whose UI tickets waited for the design starts them.
@@ -1561,13 +1580,13 @@ fn outside_reviewer_lines(state: &AppState, d: &Delivery) -> Vec<String> {
         return vec![];
     }
     let mut checks: Vec<String> = vec![];
-    for r in crate::loftflow::checks(state, &d.project).into_iter().flatten() {
+    for r in crate::loftflow::checks(state, &d.project, &group).into_iter().flatten() {
         if !checks.contains(&r.role) && r.label.as_deref().is_none_or(|l| d.tickets.iter().any(|t| has_label(state, d, t, l))) {
             checks.push(r.role);
         }
     }
     let mut roles = checks.clone();
-    if crate::loftflow::has_final_review(state, &d.project) && !roles.iter().any(|r| r == "code_reviewer") {
+    if crate::loftflow::has_final_review(state, &d.project, &group) && !roles.iter().any(|r| r == "code_reviewer") {
         roles.push("code_reviewer".into());
     }
     let what = |role: &str| if checks.iter().any(|r| r == role) { "reviews its tickets" } else { "does its final review" };
@@ -1933,7 +1952,7 @@ fn ui_grill(state: &AppState, d: &Delivery) -> Option<(String, String)> {
 /// The UI grill that keeps `d` from starting: its spec's, while it runs. With the LoftFlow's Design step on, none
 /// does: the Delivery starts, and only its UI tickets wait for the design.
 fn grill_blocks_start(state: &AppState, d: &Delivery) -> Option<(String, String)> {
-    if crate::loftflow::design_on(state, &d.project) { None } else { ui_grill(state, d) }
+    if crate::loftflow::design_on(state, &d.project, &flow_group(state, d)) { None } else { ui_grill(state, d) }
 }
 
 /// Why `d` can't start yet: its spec's UI grill is still running.
@@ -3272,7 +3291,7 @@ pub(crate) fn has_label(state: &AppState, d: &Delivery, t: &DeliveryTicket, labe
 /// with a label only when the ticket carries it, and only when the team has an agent in it. A step left with no
 /// role is skipped.
 fn check_steps(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> Vec<Vec<(String, crate::db::Agent)>> {
-    crate::loftflow::checks(state, &d.project)
+    crate::loftflow::checks(state, &d.project, &flow_group(state, d))
         .into_iter()
         .map(|roles| {
             roles
@@ -6358,7 +6377,7 @@ fn reviewing_roles(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> Vec<St
         return t.checks.concat();
     }
     // Only whether the team has an agent in the role: picking which one is for the submit.
-    crate::loftflow::checks(state, &d.project)
+    crate::loftflow::checks(state, &d.project, &flow_group(state, d))
         .into_iter()
         .flatten()
         .filter(|r| r.label.as_deref().is_none_or(|l| has_label(state, d, t, l)))
@@ -6745,7 +6764,7 @@ fn already_started(state: &AppState, d: &Delivery) -> String {
 /// PR once. None when the project's LoftFlow has no final Code Review or the team has no Code reviewer (the PR is
 /// then marked ready right away).
 pub(crate) fn begin_final_review(state: &AppState, d: &Delivery) -> Option<String> {
-    if !crate::loftflow::has_final_review(state, &d.project) {
+    if !crate::loftflow::has_final_review(state, &d.project, &flow_group(state, d)) {
         return None;
     }
     let cr = team_role(state, d, "code_reviewer")?;

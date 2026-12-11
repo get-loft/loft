@@ -53,8 +53,12 @@ Loft running a spec's tickets, or one standalone ticket, from published to merge
 _Avoid_: Build, run, pipeline
 
 **LoftFlow**:
-A project's ordered list of steps that its Deliveries run: design before the build for the tickets that Need design, then the build, then the checks, then the final Code Review. Each step names one or more roles that run together, and may apply only to tickets with a given label (such as `ui`). The user edits it in Project settings; an agent can only propose a change, which waits for the user's approval.
+An ordered list of steps that Deliveries run: design before the build for the tickets that Need design, then the build, then the checks, then the final Code Review. Each step names one or more roles that run together, and may apply only to tickets with a given label (such as `ui`). A project can have its own LoftFlow, and a group can have one: a Delivery runs its project's own LoftFlow, else its own group's, else Loft's default. The user edits a project's in Project settings and a group's from the group's header on the Agents page; edits change a draft that only Save writes. An agent can only propose a change, which waits for the user's approval.
 _Avoid_: Workflow (that is a GitHub Actions workflow), pipeline, ticket flow
+
+**Follows**:
+A project with no LoftFlow of its own follows its group's: its Deliveries run the group's flow, and a change to that flow reaches it at once. Changing the flow for that project only gives it its own LoftFlow, a copy it then edits.
+_Avoid_: Inherits, linked, synced
 
 **Step**:
 One stage of a LoftFlow: the roles it wakes, and the label a ticket needs for it to apply. A step whose role has no agent on the team is skipped, except the Design step: with no Designer, a ticket that Needs design waits, offering Skip design and setting up the team.

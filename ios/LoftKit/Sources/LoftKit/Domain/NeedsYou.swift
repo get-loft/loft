@@ -52,6 +52,14 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     public var command: String?
     /// With `command`, on a Bash permission: the agent's description of it, shown apart from the command.
     public var description: String?
+    /// On a LoftFlow proposal: the group it's for and how many projects follow it (a group's), else none. The steps
+    /// stay on the web card.
+    public var loftflow: LoftFlowRef?
+
+    public struct LoftFlowRef: Codable, Hashable {
+        public var group: String?
+        public var projects: Int?
+    }
 
     public struct PullRequestRef: Codable, Hashable {
         /// "owner/name"
@@ -68,10 +76,15 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     /// The warning's words: a push has no PR.
     public var workflowWarning: String { type == "push_workflows" ? WorkflowWarning.pushText : WorkflowWarning.text }
 
-    /// A Lead's proposed LoftFlow: "Proposed by Loft Lead for loft", as the web card names both; nil on other items.
+    /// A Lead's proposed LoftFlow: "Proposed by Loft Lead for loft", as the web card names both, or for a group with
+    /// its reach, "Proposed by Kiln Lead for Kiln · 6 projects"; nil on other items.
     public var proposedBy: String? {
         guard type == "loftflow" else { return nil }
         let by = "Proposed by \(agent?.name ?? "the Lead")"
+        if let g = loftflow?.group, !g.isEmpty {
+            let n = loftflow?.projects ?? 0
+            return "\(by) for \(g) · \(n) \(n == 1 ? "project" : "projects")"
+        }
         guard let p = project, !p.isEmpty else { return by }
         return "\(by) for \(p)"
     }

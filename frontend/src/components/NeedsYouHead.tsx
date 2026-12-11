@@ -11,10 +11,11 @@ export function UrgencyDot({ item }: { item: NeedsYouItem }) {
   return <span className={cx("mt-1.5 size-2 shrink-0 rounded-full", TONE[urgency.tone])} title={urgency.label} />;
 }
 
-/** A Needs you item's head, the same for every kind: its kind tag, title, New when not seen before this visit, and
- *  "agent · project · 1h ago". */
-export function NeedsYouHead({ item, fresh }: { item: NeedsYouItem; fresh: boolean }) {
-  const tag = kindTag(item.type);
+/** A Needs you item's head, the same for every kind: its kind tag (`tag` in its place), title, New when not seen before
+ *  this visit, and "agent · project · 1h ago". */
+export function NeedsYouHead({ item, fresh, tag: label }: { item: NeedsYouItem; fresh: boolean; tag?: string }) {
+  const kind = kindTag(item.type);
+  const tag = label ? { ...kind, label } : kind;
   const title = shortTitle(item.title, item.project);
   return (
     <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
