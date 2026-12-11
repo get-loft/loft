@@ -143,6 +143,8 @@ test("one bar segment per ticket", () => {
   assert.deepEqual(barSegments(d), ["done", "active", "ci", "you", "todo", "todo"]);
   assert.deepEqual(barSegments({ tickets: [ticket(1, "started")], waiting_on_you: [1] }), ["you"]);
   assert.deepEqual(barSegments(null), []);
+  // #682: a ticket waiting for the user's design approval needs them too.
+  assert.deepEqual(barSegments({ tickets: [ticket(1, "closed"), ticket(2, "open"), ticket(3, "open")], design_wait: { tickets: ["#2"], numbers: [2], designer: null } }), ["done", "you", "todo"]);
 });
 
 test("a row per ticket in play, with who has it", () => {

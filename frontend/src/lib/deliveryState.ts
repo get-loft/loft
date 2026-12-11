@@ -148,11 +148,11 @@ type Ticket = NonNullable<IssueDelivery["tickets"]>[number];
 /** A segment of the progress bar: done, in play, waiting for CI, needs you, or still to do (open, built elsewhere). */
 export type Segment = "done" | "active" | "ci" | "you" | "todo";
 
-/** One segment per ticket, in ticket order. */
-export function barSegments(d: Pick<IssueDelivery, "tickets" | "waiting_on_you"> | null): Segment[] {
+/** One segment per ticket, in ticket order. A ticket waiting for the user's design approval needs them too. */
+export function barSegments(d: Pick<IssueDelivery, "tickets" | "waiting_on_you" | "design_wait"> | null): Segment[] {
   return (d?.tickets ?? []).map((t) => {
     if (t.state === "closed") return "done";
-    if (t.state === "needs_human" || d?.waiting_on_you?.includes(t.number)) return "you";
+    if (t.state === "needs_human" || d?.waiting_on_you?.includes(t.number) || d?.design_wait?.numbers?.includes(t.number)) return "you";
     if (t.waiting_for_ci) return "ci";
     if (["started", "review", "changes", "closing"].includes(t.state)) return "active";
     return "todo";

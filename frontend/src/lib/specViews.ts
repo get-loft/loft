@@ -246,6 +246,17 @@ export const NEEDS_YOU: TaskStatus[] = ["waiting_approval", "blocked", "failed"]
 export const isSpecTicket = (t: Task, deliveries: DeliverySummary[]) =>
   !!t.parent_id || /^## Parent\s+#\d+/m.test(t.description) || deliveries.some((d) => d.tickets.some((x) => (x.id ? x.id === t.id : !!t.github && d.repo === t.github.repo && x.number === t.github.number)));
 
+/** A spec's ticket waiting for the design, and for nothing else: its spec's Delivery and its number there, for Skip design
+ *  on the ticket's own page (it frees only that ticket). Null when it doesn't wait, or the server doesn't say which wait. */
+export function ticketDesignWait(t: Task, deliveries: DeliverySummary[]): { d: DeliverySummary; number: number } | null {
+  for (const d of deliveries) {
+    if (d.standalone || !d.design_wait?.numbers) continue;
+    const x = d.tickets.find((x) => (x.id ? x.id === t.id : !!t.github && d.repo === t.github.repo && x.number === t.github.number));
+    if (x && d.design_wait.numbers.includes(x.number)) return { d, number: x.number };
+  }
+  return null;
+}
+
 /** The Issues column: the issues (of `tasks`, already through the shared filters) that are no spec, no spec's ticket and no standalone ticket in Delivery (that one is in the stage columns). Closed ones only when asked for, open ones first, then the most recently updated.
  * Whether an issue is a spec's ticket is only known once the Deliveries have loaded, so until then the column is empty. */
 export function boardIssues(tasks: Task[], deliveries: DeliverySummary[], loaded: boolean, o: BoardOptions, showClosed: boolean): Task[] {
