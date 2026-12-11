@@ -2423,7 +2423,7 @@ mod tests {
         let (_tmp, clone, _head, _other, _dev) = two_branches();
         let mut st = crate::tasks::tests::state();
         let c = &st.cfg;
-        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: clone.clone(), storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone() });
+        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: clone.clone(), storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone(), simulator: c.simulator });
         let put = |body: serde_json::Value| crate::api::put_settings(State(st.clone()), Json(body));
         let err = put(serde_json::json!({ "update_from": "nope" })).await.unwrap_err();
         assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "There's no branch nope on origin."));
@@ -2447,7 +2447,7 @@ mod tests {
         let (_tmp, clone, _head, _other, _dev) = two_branches();
         let mut st = crate::tasks::tests::state();
         let c = &st.cfg;
-        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: clone.clone(), storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone() });
+        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: clone.clone(), storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone(), simulator: c.simulator });
         // develop can be switched to, but the save fails on another field.
         let err = crate::api::put_settings(State(st.clone()), Json(serde_json::json!({ "update_from": "develop", "idle_timeout_hours": 0 }))).await.unwrap_err();
         assert_eq!(err.1, "Idle timeout must be at least 1 hour");

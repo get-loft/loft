@@ -62,6 +62,8 @@ pub struct Config {
     /// Xcode's DerivedData folder, whose entries made from the agents' workspaces the Sweep and Clean remove
     /// (derived_data.rs); None off the Mac. Tests point it at a temp folder.
     pub derived_data: Option<PathBuf>,
+    /// Whether this Loft runs agents' Simulator devices: on a Mac, not hosted. Tests with a fake `xcrun` turn it on.
+    pub simulator: bool,
 }
 
 /// Where Xcode is looked for when `xcode-select` points at the Command Line Tools, which have no `simctl`.
@@ -198,6 +200,9 @@ pub struct Runtime {
     /// agent id -> the tickets ("#7") whose end queued a Sweep of its workspace, run once it is out of a run
     /// (sweep::ticket_ended): one per agent, however many tickets ended meanwhile
     pub sweep_queue: Vec<(String, Vec<String>)>,
+    /// Agents of an ended Delivery's team whose Simulator device shuts down when their current run ends
+    /// (simulator::delivery_ended)
+    pub device_shutdowns: std::collections::HashSet<String>,
     /// Why the agents' workspaces didn't move out of the checkout on start (storage.rs): Needs you shows
     /// `workspaces_not_moved` with it
     pub workspaces_not_moved: Option<String>,

@@ -1334,6 +1334,8 @@ pub(crate) mod tests {
                 xcode: crate::state::XcodeLookup { developer_dir: None, xcode_select: dir.join("no-xcode-select"), root: dir.clone() },
                 // Never the user's own; outside the checkout and at its real path, as the Sweep requires.
                 derived_data: Some(crate::sys::Canonical::canonical(crate::testdir::for_this_test("xcode").as_path()).unwrap().join("DerivedData")),
+                // No Simulator, as off the Mac: a fake `xcrun` turns it on (simulator::tests::fake_xcrun).
+                simulator: false,
             }),
             events: tokio::sync::broadcast::channel(64).0,
             rt: Arc::new(Mutex::new(Default::default())),

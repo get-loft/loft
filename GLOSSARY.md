@@ -181,7 +181,7 @@ The fixed set of local ports Loft gives one agent for its dev servers, the same 
 _Avoid_: Port pool, port block
 
 **Agent device**:
-The iOS Simulator device Loft creates for one agent the first time it needs one, named after the agent. The agent installs and runs apps only on its own device; the user picks which agent's device to watch.
+The iOS Simulator device Loft creates for one agent the first time it needs one, named after the agent. The agent installs and runs apps only on its own device; the user picks which agent's device to watch. Loft shuts a booted one down after the idle timeout with no run, and when a Delivery ends (done, or its PR merged or closed) for each agent of its team: at once, or as the run of one still running ends, but never while the agent is on the team of another Delivery under way. Each shutdown is a line of the Simulator cleanup log.
 _Avoid_: Booted device, shared simulator
 
 **Sticker**:

@@ -311,6 +311,7 @@ async fn serve() -> anyhow::Result<()> {
         xcrun: "xcrun".into(),
         xcode: state::XcodeLookup::system(),
         derived_data: derived_data::dir(),
+        simulator: api::ON_MAC && !hosted::on(),
     };
     std::fs::create_dir_all(&cfg.storage_dir)?;
     agents::remove_old_agent_files(&cfg.storage_dir);
@@ -401,7 +402,7 @@ async fn serve() -> anyhow::Result<()> {
     // Measured again after each sweep or clean, and for an agent when its run ends.
     let st = state.clone();
     tokio::task::spawn_blocking(move || sweep::measure_notes(&st));
-    if api::ON_MAC && !hosted::on() {
+    if state.cfg.simulator {
         tokio::spawn(simulator::tidier(state.clone()));
     }
     tokio::spawn(processes::idle_stopper(state.clone()));
