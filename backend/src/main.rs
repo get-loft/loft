@@ -133,7 +133,7 @@ fn api_routes() -> Router<AppState> {
         .route("/repos/{name}/commits", get(api::repo_commits))
         .route("/repos/{name}/activity", get(api::repo_activity))
         .route("/projects/lead-delivery", get(lead_delivery::get_route).put(lead_delivery::put_route))
-        .route("/projects/loftflow", get(loftflow::get_route).put(loftflow::put_route))
+        .route("/projects/loftflow", get(loftflow::get_route).put(loftflow::put_route).delete(loftflow::delete_route))
         .route("/projects/loftflow/proposals/{id}", post(loftflow::decide_route))
         .route("/projects/loftflow/draft", post(loftflow::draft_route))
         .route("/projects", post(new_project::create))

@@ -799,6 +799,32 @@ fn post_round(state: &AppState, s: &Session, r: &Round) {
     add_msg(state, &s.agent_id, None, "assistant", "text", text.trim_end(), json!({ "grill": g }));
 }
 
+/// Writes a sent round's answers into its chat message (`sent`, each question's answer as its `sent`, and the Round
+/// note), so the web shows each answer under its question. The message's text, which the agent, the iPhone and the Mac
+/// read, stays; so do the keys they decode (a question's `answer` and `state` are theirs).
+fn record_answers(state: &AppState, s: &Session, r: &Round) {
+    let mut m = match state.db.grill_round_message(&s.agent_id, &s.id, r.index) {
+        Ok(Some(m)) => m,
+        Ok(None) => return,
+        Err(e) => return tracing::error!("record_answers: {e}"),
+    };
+    let g = &mut m.meta["grill"];
+    for v in g["questions"].as_array_mut().into_iter().flatten() {
+        if let Some(q) = r.questions.iter().find(|q| v["id"] == q.id.as_str()) {
+            v["sent"] = json!({ "state": q.state, "text": q.answer, "accepted": q.accepted, "images": q.images });
+        }
+    }
+    g["sent"] = json!(true);
+    if let Some(n) = &r.note {
+        g["note"] = json!(n);
+    }
+    match state.db.set_message_body(&s.agent_id, m.id, &m.content, &m.meta) {
+        Ok(Some(m)) => state.emit(Event::Message { message: serde_json::to_value(&m).unwrap() }),
+        Ok(None) => {}
+        Err(e) => tracing::error!("record_answers: {e}"),
+    }
+}
+
 /// One question's answer, as the agent reads it.
 fn answer_line(q: &Question) -> String {
     let line: String = match q.state.as_str() {
@@ -1551,8 +1577,10 @@ fn apply_command(state: &AppState, s: &mut Session, cmd: &str, question_id: Opti
                 q.state = "carried".into();
             }
             let r = r.clone();
+            record_answers(state, s, &r);
             let text = answers_text(s, &r);
-            let mut meta = json!({ "grill": { "session_id": s.id, "role": "answers", "round": r.index } });
+            let answered = r.questions.iter().filter(|q| q.state != "carried").count();
+            let mut meta = json!({ "grill": { "session_id": s.id, "role": "answers", "round": r.index, "answered": answered, "total": r.questions.len() } });
             if let Some(id) = tagged_message_id {
                 meta["grill"]["tagged_message_id"] = json!(id);
             }
@@ -2923,6 +2951,43 @@ pub(crate) mod tests {
         assert!(serde_json::to_value(&s.rounds[1]).unwrap().get("note").is_none());
         let echo = st.db.list_messages(&o.id, 50, None).unwrap().into_iter().rfind(|m| m.meta["grill"]["role"] == "answers").unwrap();
         assert_eq!(echo.content, "Answers to round 2:\n\n1. (no answer)\n2. (no answer)");
+    }
+
+    #[test]
+    fn a_sent_round_s_message_carries_its_answers_and_note_and_keeps_its_text() {
+        let st = state();
+        let o = planner(&st, "Lead");
+        round(&st, &o, &["Charge monthly?", "Offer a trial?", "Teams?", "Euros?", "Refunds?"]).unwrap();
+        let ids = qids(&st, &o);
+        let posted = || st.db.list_messages(&o.id, 50, None).unwrap().into_iter().find(|m| m.meta["grill"]["role"] == "round").unwrap();
+        let before = posted();
+        let shot = upload(&st, &o);
+        answer(&st, &o, &ids[0], "Yes");
+        let s = active(&st, &o.id).unwrap();
+        on_user_message(&st, &o, "Only 14 days", Some(&json!({ "role": "answer", "session_id": s.id, "question_id": ids[1] })), json!({ "images": [shot] })).unwrap();
+        on_user_message(&st, &o, "What about seats?", Some(&json!({ "role": "answer", "session_id": s.id, "question_id": ids[2], "discuss": true })), json!({})).unwrap();
+        apply_command(&st, &mut active(&st, &o.id).unwrap(), "decide", Some(&ids[3]), None).unwrap();
+        let mut s = active(&st, &o.id).unwrap();
+        set_note(&st, &mut s, Some(&RoundNote { text: "And VAT?".into(), images: vec![] })).unwrap();
+        apply_command(&st, &mut s, "send", None, None).unwrap();
+
+        let after = posted();
+        assert_eq!((after.id, after.content.as_str()), (before.id, before.content.as_str()), "the same message, its text unchanged");
+        let g = &after.meta["grill"];
+        let a: Vec<Value> = g["questions"].as_array().unwrap().iter().map(|q| q["sent"].clone()).collect();
+        assert_eq!(a[0], json!({ "state": "answered", "text": "rec for Charge monthly?", "accepted": true, "images": [] }));
+        assert_eq!(a[1], json!({ "state": "answered", "text": "Only 14 days", "accepted": false, "images": [shot] }));
+        assert_eq!((a[2]["state"].clone(), a[2]["text"].clone()), (json!("discuss"), json!("What about seats?")));
+        assert_eq!((a[3]["state"].clone(), a[4]["state"].clone()), (json!("decided"), json!("carried")));
+        assert_eq!((g["sent"].clone(), g["note"].clone()), (json!(true), json!({ "text": "And VAT?", "images": [] })));
+        let sent = st.db.list_messages(&o.id, 50, None).unwrap().into_iter().find(|m| m.meta["grill"]["role"] == "answers").unwrap();
+        assert_eq!((sent.meta["grill"]["answered"].clone(), sent.meta["grill"]["total"].clone()), (json!(4), json!(5)));
+        assert!(sent.content.starts_with("Answers to round 1:"), "{}", sent.content);
+
+        // A round replaced without being sent keeps no answers.
+        round(&st, &o, &["Annual discount?"]).unwrap();
+        let next = st.db.list_messages(&o.id, 50, None).unwrap().into_iter().rfind(|m| m.meta["grill"]["role"] == "round").unwrap();
+        assert!(next.meta["grill"].get("sent").is_none() && next.meta["grill"]["questions"][0].get("sent").is_none());
     }
 
     #[test]

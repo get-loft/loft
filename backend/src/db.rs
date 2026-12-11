@@ -1212,6 +1212,7 @@ CREATE TABLE IF NOT EXISTS lead_delivery_log (
     after TEXT NOT NULL
 );
 -- Each project's LoftFlow (loftflow.rs): one row once the user changed it, else the default from its Ticket reviewers.
+-- A group's is under `~<group>` (loftflow::group_key): no project name starts with `~`.
 CREATE TABLE IF NOT EXISTS loftflows (
     project TEXT PRIMARY KEY,
     data TEXT NOT NULL
@@ -2392,6 +2393,19 @@ impl Db {
         .optional()?)
     }
 
+    /// The chat message that posted round `round` of grill session `session_id`; the newest when there are more.
+    pub fn grill_round_message(&self, agent_id: &str, session_id: &str, round: u32) -> Result<Option<Message>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT id, agent_id, run_id, role, kind, content, meta, created_at FROM messages WHERE agent_id = ?1 \
+             AND json_extract(meta, '$.grill.role') = 'round' AND json_extract(meta, '$.grill.session_id') = ?2 \
+             AND json_extract(meta, '$.grill.round') = ?3 ORDER BY id DESC LIMIT 1",
+            params![agent_id, session_id, round],
+            message_from_row,
+        )
+        .optional()?)
+    }
+
     /// The `run_start` marker of run `run_id`, before message `before`: its meta says what started the run.
     /// Walks back from `before`, so it costs the run's length, not the agent's history.
     pub fn run_start(&self, agent_id: &str, run_id: &str, before: i64) -> Result<Option<Message>> {
@@ -2532,6 +2546,19 @@ impl Db {
         tx.execute("INSERT INTO loftflow_log (project, at, by, before, after, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![project, now(), by, before, after, note])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Remove a saved LoftFlow and log it: `after` is `null`, `note` the group a project follows from then on.
+    /// Returns whether there was one.
+    pub fn remove_loftflow(&self, project: &str, by: &str, note: &str, before: &str) -> Result<bool> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        let gone = tx.execute("DELETE FROM loftflows WHERE project = ?1", params![project])? > 0;
+        if gone {
+            tx.execute("INSERT INTO loftflow_log (project, at, by, before, after, note) VALUES (?1, ?2, ?3, ?4, 'null', ?5)", params![project, now(), by, before, note])?;
+        }
+        tx.commit()?;
+        Ok(gone)
     }
 
     /// The latest changes to a project's LoftFlow, newest first: (at, by, before, after, note) as stored.
