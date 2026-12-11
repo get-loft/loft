@@ -15,6 +15,11 @@ The files a fix changed are those of each commit in the new submit that the last
 first parent (a renamed file counts under both names). On GitHub Loft reads them with the commits API; for a plan kept
 in Loft, with `git diff` in the project's own repo.
 
+The same table locks what a reviewer commits itself. An agent's "What this reviewer can fix" is nothing, tests and docs
+(the default for QA and the Code reviewer), or any file; Security and the Designer default to nothing. A reviewer lists
+its own commits with its verdict (`review_ticket`'s `commits`), and Loft refuses the verdict, naming the files, when a
+commit isn't on the branch or changes a file the agent can't fix. Nothing is posted then.
+
 What counts as a test or docs file is one table, `PATTERNS` in `backend/src/test_docs.rs`, and the files that never
 do, `NEVER`. Nothing else in Loft names a test or docs path.
 

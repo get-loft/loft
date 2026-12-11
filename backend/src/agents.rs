@@ -79,6 +79,8 @@ pub fn client_json(a: &Agent) -> Value {
     let mut v = serde_json::to_value(a).unwrap_or(Value::Null);
     if let Some(o) = v.as_object_mut() {
         o.remove("memory_index");
+        // What it can fix, its role's default when it has none of its own.
+        o.insert("can_fix".into(), json!(a.fixes()));
     }
     v
 }

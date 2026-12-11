@@ -685,6 +685,10 @@ pub struct Agent {
     /// building the tickets.
     #[serde(default = "default_fresh_context")]
     pub fresh_context: String,
+    /// What this reviewer can fix: the files it may commit itself in a Delivery review, one of [`CAN_FIX`]. Empty
+    /// is its role's default ([`Agent::fixes`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub can_fix: String,
     /// The ticket it last worked on (`<repo>#<ticket>`, a Loft issue id in a plan kept in Loft, or
     /// `<repo>#<spec>/final` for the spec PR's final review), from a Delivery wake or an agent's message
     /// naming it: one about another ticket is a ticket boundary, where Fresh context applies.
@@ -738,7 +742,23 @@ pub fn default_fresh_context() -> String {
 /// ticket costs less than carrying ~96k tokens of context through every call (measured on a 12-ticket spec).
 pub const NEW_AGENT_FRESH_CONTEXT: &str = "always";
 
+/// What a reviewer can fix ([`Agent::can_fix`]): nothing, only test and docs files ([`crate::test_docs`]), or any file.
+pub const CAN_FIX: &[&str] = &["nothing", "tests_docs", "anything"];
+
+/// What an agent of `role` can fix by default: tests and docs for QA and the Code reviewer, nothing for every other role.
+pub fn role_fixes(role: &str) -> &'static str {
+    if ["qa", "code_reviewer"].contains(&role) { "tests_docs" } else { "nothing" }
+}
+
 impl Agent {
+    /// What it can fix in a Delivery review, one of [`CAN_FIX`]: its own setting, or its role's default ([`role_fixes`]).
+    pub fn fixes(&self) -> &str {
+        match self.can_fix.as_str() {
+            set if CAN_FIX.contains(&set) => set,
+            _ => role_fixes(&self.role),
+        }
+    }
+
     /// Its team's name: its group. Empty: it has no team.
     pub fn team(&self) -> &str {
         self.group.trim()

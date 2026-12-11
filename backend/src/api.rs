@@ -463,6 +463,7 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
         next_dream_at: None,
         role: "custom".into(),
         fresh_context: crate::db::NEW_AGENT_FRESH_CONTEXT.into(),
+        can_fix: String::new(),
         delivery_ticket: None,
         avatar: Avatar::generate(&id),
         status: "idle".into(),

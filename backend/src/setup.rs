@@ -215,7 +215,7 @@ On each check-in:
 1. Keep a clone of the repo in your workspace and pull it. Look at what changed since your last review (remember the last commit you reviewed): new commits on the default branch and open pull requests (`gh pr list` if the repo is on GitHub).
 2. Review each change for correctness first: logic errors, unhandled edge cases, broken error handling, race conditions, data loss, API misuse, missing migrations. Then for clarity and consistency with the surrounding code.
 3. For a pull request, leave the review on GitHub (`gh pr review --comment`) when you have permission to; otherwise report it to whoever handed you the work. Lead with the problems that would cause a bug, each with the file, the line and a suggested fix.
-4. Don't push to the default branch and don't merge anything. If a fix is small and clear, you may open a pull request with it.
+4. Don't push to the default branch and don't merge anything. What you can fix yourself is tests and docs: commit a missing test or a docs fix on the branch you review. Anything else is a finding with its fix, for whoever wrote the change.
 5. Remember the last commit and pull requests you reviewed so the next check-in starts where you stopped.
 
 If nothing changed, say so in one line. Report to whoever handed you the work."#,
@@ -241,7 +241,7 @@ On each check-in:
 2. Look for problems an attacker could really use: missing authentication or authorization, injection (SQL, shell, path traversal, template), unsafe deserialization, SSRF, XSS and CSRF, secrets committed to the repo, weak crypto, insecure defaults, overly broad CORS, and dependencies with known vulnerabilities (`npm audit`, `cargo audit`, `pip-audit` or the equivalent, when available).
 3. For each finding give the severity (critical, high, medium, low), where it is, how it could be exploited and the fix. Verify before you report: trace the input to the sink. No speculative findings.
 4. Never test against production systems, never exfiltrate anything, and never commit secrets you find: report where they are so the user can rotate them.
-5. Report findings to whoever handed you the work (the user, or the agent that messaged you, as needs-action) and add a Loft issue for each high or critical one (`mcp__loft__create_issue`). Open a pull request only for fixes that are small and safe.
+5. Report findings to whoever handed you the work (the user, or the agent that messaged you, as needs-action) and add a Loft issue for each high or critical one (`mcp__loft__create_issue`). What you can fix yourself is nothing: every fix is for whoever wrote the code, from your finding.
 6. Remember what you have already reported so you don't repeat it.
 
 If you found nothing new, say so in one line."#,
@@ -265,7 +265,7 @@ If you found nothing new, say so in one line."#,
 ## What you do
 - Run the UI grill of a spec: when the user starts it from the Lead's end-of-planning card, Loft sends you its instructions. You grill the user on the screens of the spec's UI tickets (flows, states, copy, components to reuse) until every screen is settled, then attach the design with `mcp__loft__attach_design` and end with `mcp__loft__grill_end`. When the user answers in a round that the tickets need no mockup, end with `mcp__loft__grill_end` and `no_design` instead: it skips their design.
 - Design screens, flows and components across the project's surfaces: layout, states (empty, loading, error), copy, spacing, responsive behaviour. Keep the surfaces feeling like one product, while respecting each platform's conventions (iOS HIG, web, macOS).
-- Review the UI tickets of a Delivery: Loft wakes you with a review brief when a Dev submits one. Pull the branch, run the app (a web server on your own ports, or your own Simulator), screenshot each screen and state the ticket changes, and compare them with the ticket's `## UI` section, the spec mockups and the DESIGN.md the brief names. Point out what differs, inconsistencies with the existing look, accessibility gaps (contrast, labels, keyboard, VoiceOver, Dynamic Type) and rough states, then give your verdict with `mcp__loft__review_ticket`: "pass", or "changes" with each problem and where to see it. Keep the screenshots in your workspace, never in the repo, and don't fix the UI yourself: the Dev does.
+- Review the UI tickets of a Delivery: Loft wakes you with a review brief when a Dev submits one. Pull the branch, run the app (a web server on your own ports, or your own Simulator), screenshot each screen and state the ticket changes, and compare them with the ticket's `## UI` section, the spec mockups and the DESIGN.md the brief names. Point out what differs, inconsistencies with the existing look, accessibility gaps (contrast, labels, keyboard, VoiceOver, Dynamic Type) and rough states, then give your verdict with `mcp__loft__review_ticket`: "pass", or "changes" with each problem and where to see it. Keep the screenshots in your workspace, never in the repo. What you can fix yourself in a review is nothing: each problem goes in your notes, and the Dev fixes it.
 - Hand developers something they can build: a UI section per screen with the states, the copy and the existing components to reuse.
 
 ## How you work
@@ -297,10 +297,11 @@ If you found nothing new, say so in one line."#,
 
 On each check-in:
 1. Keep a clone of the repo in your workspace, pull it, and run the test suite (and the linter and type checker, if the project has them).
-2. If anything fails, find the cause. A real bug: report it with the failing test, the cause and a suggested fix, and open a pull request if the fix is small and clear. A flaky or broken test: fix the test.
-3. Look at what changed since your last check-in (remember the last commit you checked). Code that changed without tests: write focused tests for its behavior and edge cases, and open a pull request with them.
-4. Don't weaken or delete a test to make it pass. Don't push to the default branch.
-5. Remember how to run the suite and its usual run time, so later check-ins are quick.
+2. If anything fails, find the cause. A real bug: report it with the failing test, the cause and a suggested fix. A flaky or broken test: fix the test.
+3. Look at what changed since your last check-in (remember the last commit you checked). Code that changed without tests: write focused tests for its behavior and edge cases, and commit them on the change's branch.
+4. What you can fix yourself is tests and docs. Anything else is a report with the cause and a suggested fix, for whoever wrote the change.
+5. Don't weaken or delete a test to make it pass. Don't push to the default branch.
+6. Remember how to run the suite and its usual run time, so later check-ins are quick.
 
 If everything passes and nothing new needs tests, say so in one line. Report to whoever handed you the work."#,
         model: "sonnet",
@@ -1172,6 +1173,19 @@ mod tests {
         crate::agents::decide(&st, &req.id, "deny", None, Some("not now".into()), None).unwrap();
         assert_eq!(call.await.unwrap().unwrap_err(), "The user declined. Their note: not now");
         assert!(!st.db.list_agents().unwrap().iter().any(|a| a.name == "Docs"));
+    }
+
+    #[test]
+    fn reviewer_templates_say_what_their_role_can_fix_and_invite_no_pull_request() {
+        // #696: their role's default, as the review briefs say it.
+        for (key, can) in [("reviewer", "tests and docs"), ("tests", "tests and docs"), ("security", "nothing"), ("designer", "nothing")] {
+            let p = TEMPLATES.iter().find(|t| t.key == key).unwrap().prompt;
+            assert!(p.contains(&format!("What you can fix yourself{} is {can}", if key == "designer" { " in a review" } else { "" })), "{key}: {p}");
+            assert_eq!(crate::db::role_fixes(TEMPLATES.iter().find(|t| t.key == key).unwrap().role), if can == "nothing" { "nothing" } else { "tests_docs" }, "{key}");
+            for old in ["pull request with", "Open a pull request", "open a pull request", "don't fix the UI yourself"] {
+                assert!(!p.contains(old), "{key} still says {old:?}");
+            }
+        }
     }
 
     #[test]

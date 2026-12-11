@@ -1,6 +1,7 @@
 //! Which changed files are tests or docs, by stack: one table, `PATTERNS`, and the files that never are, `NEVER`.
 //! A Delivery reads it when a fix comes back from a Change round: a fix that changes only tests and docs is re-reviewed
-//! only by the roles that asked for changes. Nothing else in Loft names a test or docs path. See
+//! only by the roles that asked for changes. It also locks what a reviewer that can fix tests and docs commits itself.
+//! Nothing else in Loft names a test or docs path. See
 //! docs/test-and-docs-files.md to teach it a new stack.
 
 /// What a changed file is to a Change round's re-review.

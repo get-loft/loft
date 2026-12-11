@@ -2677,10 +2677,28 @@ fn short(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
 }
 
+/// The line of a reviewer's brief that says what it can fix itself (`fixes`, [`crate::db::Agent::fixes`]) on `d`'s
+/// branch, and how its commits, each ending with `refs`, go with its verdict.
+fn what_you_fix(d: &Delivery, fixes: &str, refs: &str) -> String {
+    let what = match fixes {
+        "nothing" => return "What you can fix yourself is nothing: say in `notes` what's wrong, and the Dev fixes it.".into(),
+        "anything" => "any file",
+        _ => "only tests and docs: a missing or wrong test, a line of docs",
+    };
+    format!(
+        "What you can fix yourself is {what}. Commit it on the {} `{}`, each commit ending with `{refs}`, pull the branch and push it once (`git push origin {1}`: every push runs the CI), then list your commits in `commits` with your verdict. Loft refuses a verdict whose commits change a file you can't fix. A pass with your commits ends your part and waits for their CI; with changes, a failing test you commit shows the Dev the bug: name it in your notes. Anything else, say in `notes` and the Dev fixes it.",
+        branch_name(d),
+        d.branch,
+    )
+}
+
 /// The ticket reviewers' role briefs (QA, Security, the Designer on UI tickets and, when the project turns it on,
 /// the Code reviewer), sent with the wake that asks for a ticket's review.
 pub(crate) async fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, role: &str) -> String {
     let repo = &d.repo;
+    // What its agent can fix: its own setting, else the role's default.
+    let fixes = reviewer(state, d, t, role).map_or_else(|| crate::db::role_fixes(role).to_string(), |a| a.fixes().to_string());
+    let fixes = fixes.as_str();
     let commits = t.commits.iter().map(|c| format!("`{}`", short(c))).collect::<Vec<_>>().join(", ");
     let pr = d.pr.map(|pr| format!(" ({} https://github.com/{repo}/pull/{pr})", pr_name(d))).unwrap_or_default();
     let place = if d.local { format!(" of the project's own repo `{}`", repo_shown(state, d, &t.repo)) } else { String::new() };
@@ -2694,13 +2712,14 @@ pub(crate) async fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTic
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. You are {who} on this Delivery: review ticket {ticket}, submitted as {commits} on the {bname} `{branch}`{place}{pr}.\n\
          - Pull the branch and read the ticket and only these commits. {job}\n\
-         {map}{design}{design_md}- Don't fix the work yourself: say what's wrong and the Dev fixes it.\n\
+         {map}{design}{design_md}- {fix}\n\
          - {own}\n\
          - When you're done, call `mcp__loft__review_ticket` with {arg}, `verdict` \"pass\" or \"changes\", and `notes`: what you checked and, for changes, each problem and how to see it. Loft posts it {posted}.",
         about = subject(d),
         bname = branch_name(d),
         ticket = ticket_ref(d, t),
         arg = ticket_arg(d, t),
+        fix = what_you_fix(d, fixes, &refs(d, t)),
         branch = d.branch,
         map = if role == "qa" && !t.proofs.is_empty() {
             format!(
@@ -2758,11 +2777,12 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["number", "on", "reason"] }
     }), json!({
         "name": "review_ticket",
-        "description": "As QA, Security or the Designer (on UI tickets) on a Delivery, or the Code reviewer when the project has it review each ticket: give your verdict on the ticket Loft asked you to review. As the Code reviewer: give your verdict on the whole spec PR, once every ticket is closed. Loft posts it on the spec PR as a comment with your notes and, for a ticket, a `qa-passed`, `security:passed`, `design:passed`, `code-review:passed` or `changes-requested` label. On changes, Loft waits for the other reviewers of your step, then wakes the Dev once with every reviewer's notes (and a failed CI's log) in one list. When every reviewer passed a ticket and its CI is green, Loft closes it; when the Code reviewer passes the spec PR, Loft marks it ready to merge.",
+        "description": "As QA, Security or the Designer (on UI tickets) on a Delivery, or the Code reviewer when the project has it review each ticket: give your verdict on the ticket Loft asked you to review. As the Code reviewer: give your verdict on the whole spec PR, once every ticket is closed. Loft posts it on the spec PR as a comment with your notes and, for a ticket, a `qa-passed`, `security:passed`, `design:passed`, `code-review:passed` or `changes-requested` label. On changes, Loft waits for the other reviewers of your step, then wakes the Dev once with every reviewer's notes (and a failed CI's log) in one list. When every reviewer passed a ticket and its CI is green, Loft closes it; when the Code reviewer passes the spec PR, Loft marks it ready to merge. What you can fix yourself, your brief says: commit it on the branch, push, and list your commits in `commits`. Loft checks each is on the branch and changes only files you can fix, and refuses the verdict otherwise. A pass with commits waits for their CI; changes with a failing test you committed show the Dev the bug.",
         "inputSchema": { "type": "object", "properties": {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number, or its Loft issue id in a plan kept in Loft; for the Code reviewer, the spec PR's number, or the spec's Loft issue id." },
             "verdict": { "type": "string", "enum": ["pass", "changes"], "description": "\"changes\" for any finding; \"pass\" only when nothing is left to fix." },
-            "notes": { "type": "string", "description": "What you checked; for changes, each problem and how to see it." }
+            "notes": { "type": "string", "description": "What you checked; for changes, each problem and how to see it." },
+            "commits": { "type": "array", "items": { "type": "string" }, "description": "Your own commits on the branch, oldest first, when you fixed something yourself (only what your brief says you can fix): their SHAs." }
         }, "required": ["number", "verdict", "notes"] }
     })]
 }
@@ -3345,20 +3365,20 @@ async fn fix_files(state: &AppState, d: &Delivery, t: &DeliveryTicket, commits: 
     }
     let mut files = vec![];
     for sha in new {
-        files.extend(commit_files(state, d, t, sha).await?);
+        files.extend(commit_files(state, d, &t.repo, sha).await?);
     }
     Some(files)
 }
 
-/// The files commit `sha` of ticket `t` changed, from its first parent, a renamed file under both names. None when Loft
-/// can't read them.
-async fn commit_files(state: &AppState, d: &Delivery, t: &DeliveryTicket, sha: &str) -> Option<Vec<String>> {
+/// The files commit `sha` changed in `repo`, a ticket's (empty: the Delivery's own), from its first parent, a renamed
+/// file under both names. None when Loft can't read them.
+async fn commit_files(state: &AppState, d: &Delivery, repo: &str, sha: &str) -> Option<Vec<String>> {
     if d.local {
-        let dir = repo_dir(state, &d.project, &t.repo).ok()?;
+        let dir = repo_dir(state, &d.project, repo).ok()?;
         let out = git(&dir, &["diff", "--name-only", "--no-renames", &format!("{sha}^1"), sha]).await;
         return out.map(|o| o.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()).inspect_err(|e| tracing::warn!("delivery {}: couldn't read the files of `{}`: {e}", d.repo, short(sha))).ok();
     }
-    let repo = if t.repo.is_empty() { &d.repo } else { &t.repo };
+    let repo = if repo.is_empty() { &d.repo } else { repo };
     let v = match crate::github::get(state, &format!("/repos/{repo}/commits/{sha}")).await {
         Ok(v) => v,
         Err(e) => {
@@ -3383,6 +3403,98 @@ fn only_of(files: &[String]) -> Option<&'static str> {
         (true, false) => "tests",
         _ => "docs",
     })
+}
+
+/// The commits reviewer `me` hands in with its verdict (`review_ticket`'s optional `commits`) on ticket `t` of `d`, or
+/// with None on its final review: each must be on the branch, and every file each one changes one `me` can fix
+/// ([`crate::db::Agent::fixes`]). Each commit with its files, none without `commits`. Err says what's refused: nothing
+/// is posted then.
+async fn reviewer_commits(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>, me: &crate::db::Agent, args: &Value) -> Result<Vec<(String, Vec<String>)>, String> {
+    if args["commits"].as_array().is_none_or(|c| c.is_empty()) {
+        return Ok(vec![]);
+    }
+    let commits = crate::planning::commits_in(args)?;
+    let label = crate::planning::role_label(&me.role);
+    let can = me.fixes();
+    if can == "nothing" {
+        return Err(format!("You can't commit fixes yourself: as {label}, what you can fix is nothing. Say in `notes` what's wrong and the Dev fixes it, and give your verdict without `commits`. Nothing was posted."));
+    }
+    // A plan kept in Loft keeps each repo's branch in the project: the ticket's repo, or on the final review the one of
+    // the spec's repos that has the commit.
+    let repos: Vec<String> = match t {
+        Some(t) => vec![t.repo.clone()],
+        None if d.local => repos_of(d).into_iter().map(|(r, _)| r).collect(),
+        None => vec![String::new()],
+    };
+    let head = if d.local {
+        None
+    } else {
+        let head = branch_head(state, d).await;
+        Some(head.map_err(|e| format!("Loft couldn't read the {} `{}` on GitHub ({e}), so it can't check your commits: nothing was posted. Call review_ticket again.", branch_name(d), d.branch))?)
+    };
+    let mut out = vec![];
+    for sha in commits {
+        let repo = on_branch(state, d, head.as_deref(), &repos, &sha).await?;
+        let files = commit_files(state, d, &repo, &sha)
+            .await
+            .ok_or_else(|| format!("Loft couldn't read the files of `{}`, so it can't check you may commit them: nothing was posted. Call review_ticket again.", short(&sha)))?;
+        out.push((sha, files));
+    }
+    if can == "tests_docs" {
+        use crate::test_docs::{kind, Kind};
+        let outside: Vec<String> = out
+            .iter()
+            .filter_map(|(sha, files)| {
+                let other: Vec<&str> = files.iter().filter(|f| kind(f) == Kind::Other).map(String::as_str).collect();
+                (!other.is_empty()).then(|| format!("- `{}`: {}", short(sha), other.join(", ")))
+            })
+            .collect();
+        if !outside.is_empty() {
+            return Err(format!(
+                "As {label} you can fix only tests and docs, and your commits change other files:\n{}\nNothing was posted. Revert those changes on the {} `{}`, say in `notes` what they fixed so the Dev does it, and give your verdict again without them.",
+                outside.join("\n"),
+                branch_name(d),
+                d.branch,
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Which of `repos` has commit `sha` on `d`'s branch: on GitHub, where the branch's newest commit is `head`, the first
+/// one, once `head` includes it. Err says it isn't there, or that Loft couldn't tell.
+async fn on_branch(state: &AppState, d: &Delivery, head: Option<&str>, repos: &[String], sha: &str) -> Result<String, String> {
+    let not_on = || {
+        let on = if d.local { "" } else { " on GitHub" };
+        format!("`{}` isn't on the {} `{}`{on}: push it (`git push origin {2}`), then give your verdict again. Nothing was posted.", short(sha), branch_name(d), d.branch)
+    };
+    if let Some(head) = head {
+        return match includes(state, &d.repo, head, sha).await {
+            Ok(true) => Ok(repos.first().cloned().unwrap_or_default()),
+            Ok(false) => Err(not_on()),
+            Err(e) => Err(format!("Loft couldn't check `{}` is on the {} `{}` ({e}): nothing was posted. Call review_ticket again.", short(sha), branch_name(d), d.branch)),
+        };
+    }
+    for repo in repos {
+        let Ok(dir) = repo_dir(state, &d.project, repo) else { continue };
+        if git(&dir, &["merge-base", "--is-ancestor", sha, &format!("refs/heads/{}", d.branch)]).await.is_ok() {
+            return Ok(repo.clone());
+        }
+    }
+    Err(not_on())
+}
+
+/// How a verdict names the reviewer's own commits: "`abc1234` (tests/store.rs), `def5678` (README.md)", at most five
+/// files each.
+fn committed(mine: &[(String, Vec<String>)]) -> String {
+    let each = |(sha, files): &(String, Vec<String>)| {
+        let mut names: Vec<String> = files.iter().take(5).map(|f| format!("`{f}`")).collect();
+        if files.len() > 5 {
+            names.push(format!("{} more", files.len() - 5));
+        }
+        format!("`{}` ({})", short(sha), names.join(", "))
+    };
+    mine.iter().map(each).collect::<Vec<_>>().join(", ")
 }
 
 /// `submit_ticket`: the Dev hands in its commits, and Loft wakes the team's reviewers (or closes the ticket
@@ -3975,6 +4087,8 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
             t.rounds
         ));
     }
+    // Tests and docs the reviewer committed itself, checked before anything is posted.
+    let mine = reviewer_commits(state, &d, Some(&t), me, args).await?;
     if t.reviewers.get(role) != Some(&me.id) {
         // A teammate of a reviewer that left takes the review over, with its later rounds.
         let record = |d: &mut Delivery| {
@@ -3994,6 +4108,8 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         _ => (format!("**{label}** ({}) asks for changes on ticket {name} at `{sha}`.", me.name), "changes-requested"),
     };
     let body = if notes.is_empty() { head } else { format!("{head}\n\n{notes}") };
+    let shown = committed(&mine);
+    let body = if mine.is_empty() { body } else { format!("{body}\n\nCommitted on the {} `{}`: {shown}.", branch_name(&d), d.branch) };
     let (on, labelled) = if d.local {
         // A plan kept in Loft: the verdict is a note on the ticket's Loft issue.
         note(state, &t.id, &me.id, &body);
@@ -4017,11 +4133,23 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         (!s.is_empty()).then_some((i, s))
     });
     let mut stepped = false;
+    let pull = format!("{notes}\n\n{} committed on the {} `{}`: {shown}. Pull it before you fix.", me.name, branch_name(&d), d.branch);
     let d = update(state, &slug, d.spec, |d| {
         if let Some(t) = d.ticket_mut(n) {
             t.verdicts.insert(role.into(), verdict.into());
             if verdict == "changes" {
-                t.asks.insert(role.into(), notes.into());
+                // A test committed with the changes shows the Dev the bug: the round's list points at it.
+                t.asks.insert(role.into(), if mine.is_empty() { notes.into() } else { pull.clone() });
+            }
+            // The reviewer's commits are the ticket's too, and a pass with them waits for their CI.
+            for (sha, _) in &mine {
+                if !t.commits.iter().any(|c| c.starts_with(sha.as_str()) || sha.starts_with(c.as_str())) {
+                    t.commits.push(sha.clone());
+                }
+            }
+            if !mine.is_empty() && verdict == "pass" && t.verdicts.get("ci").is_some_and(|v| v == "pass") {
+                t.verdicts.insert("ci".into(), "pending".into());
+                t.no_ci.clear();
             }
             t.logged(role, verdict, if verdict == "changes" { notes } else { "" });
             let passed = t.verdicts.iter().all(|(r, v)| v == "pass" || r == "ci" && v == "pending");
@@ -4037,7 +4165,8 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         }
     })
     .ok_or("The Delivery record couldn't be saved.")?;
-    let posted = format!("Posted your {} on {on}.{labelled}", if verdict == "pass" { "pass" } else { "changes" });
+    let with = if mine.is_empty() { String::new() } else { format!(", with your commits {shown}") };
+    let posted = format!("Posted your {}{with} on {on}.{labelled}", if verdict == "pass" { "pass" } else { "changes" });
     if let Some((_, next)) = next.filter(|_| stepped) {
         // This step is done, so a stalled Delivery carries on with the next.
         let d = unstalled(state, d, n);
@@ -5720,7 +5849,7 @@ async fn resume_held(state: &AppState, repo: &str, spec: i64, d: Delivery, resum
         "final_review" => {
             let cr = team_role(state, &d, "code_reviewer").ok_or("Nothing was resumed: the team has no Code reviewer any more, so nobody can do the final review.")?;
             let d = unstall(&|_| {})?;
-            let brief = format!("{}{}", final_brief(state, &d), resume_section(&stalled, &[]));
+            let brief = format!("{}{}", final_brief(state, &d, &cr), resume_section(&stalled, &[]));
             crate::agents::resume_on_ticket(state, &cr.id, &ticket_key(&d, None), brief, wake_for(&d, Step::FinalReview { round: d.final_rounds }));
             format!(" {} (Code reviewer) is doing the final review again.", cr.name)
         }
@@ -7258,14 +7387,15 @@ pub(crate) fn begin_final_review(state: &AppState, d: &Delivery) -> Option<Strin
     let cr = team_role(state, d, "code_reviewer")?;
     // A ready call that failed before is moot: the Code reviewer's pass makes it again.
     let d = update(state, &d.repo, d.spec, |d| (d.state, d.ready_retry) = ("final_review".into(), false))?;
-    crate::agents::wake_on_ticket(state, &cr.id, &ticket_key(&d, None), false, final_brief(state, &d), wake_for(&d, Step::FinalReview { round: d.final_rounds }));
+    crate::agents::wake_on_ticket(state, &cr.id, &ticket_key(&d, None), false, final_brief(state, &d, &cr), wake_for(&d, Step::FinalReview { round: d.final_rounds }));
     let pr = if d.local { format!(" spec branch `{}`", d.branch) } else { d.pr.map(|pr| format!(" {} #{pr}", pr_name(&d))).unwrap_or_default() };
     let done = if d.standalone { "It passed its reviews" } else { "It was the spec's last open ticket" };
     Some(format!("\n{done}: {} (Code reviewer) is reviewing the whole{pr} now.", cr.name))
 }
 
 /// The Code reviewer role brief, sent with the wake that asks for the final review of the spec PR.
-fn final_brief(state: &AppState, d: &Delivery) -> String {
+fn final_brief(state: &AppState, d: &Delivery, cr: &crate::db::Agent) -> String {
+    let fix = what_you_fix(d, cr.fixes(), &if d.local { format!("Refs {}", d.spec_id) } else { format!("Refs #{}", d.spec) });
     let repo = &d.repo;
     let pr = d.pr.unwrap_or_default();
     let tickets = d.tickets.iter().map(|t| format!("#{}", t.number)).collect::<Vec<_>>().join(", ");
@@ -7290,7 +7420,7 @@ fn final_brief(state: &AppState, d: &Delivery) -> String {
         return format!(
             "[Loft Delivery: {about}] This is not a message from the user. You are the Code reviewer on this Delivery: {done}, and you review the whole {bname} `{branch}` once, {place}.\n\
              - Review the whole diff: correctness first (logic errors, edge cases, error handling, data loss, races), then what only shows across tickets: pieces that don't fit together, duplication, gaps in the tests.{again}\n\
-             - Don't fix the work yourself.\n\
+             - {fix}\n\
              - {own}\n\
              - When you're done, call `mcp__loft__review_ticket` with \"{spec_id}\": `verdict` \"changes\" if you found anything, however small (every finding in `notes`, each with its file, line and fix: the Dev fixes them all on this PR), otherwise \"pass\", which means nothing is left to fix, and `notes` saying what you checked.",
             about = subject(d),
@@ -7311,7 +7441,7 @@ fn final_brief(state: &AppState, d: &Delivery) -> String {
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. You are the Code reviewer on this Delivery: {done}, and you review the whole {pname} https://github.com/{repo}/pull/{pr} once, on the {bname} `{branch}`.\n\
          - {scope}: correctness first (logic errors, edge cases, error handling, data loss, races), then what only shows across tickets: pieces that don't fit together, duplication, gaps in the tests.{again}\n\
-         - Don't fix the work yourself.\n\
+         - {fix}\n\
          - {own}\n\
          - When you're done, call `mcp__loft__review_ticket` with {pr}: `verdict` \"changes\" if you found anything, however small (every finding in `notes`, each with its file, line and fix: the Dev fixes them all on this PR), otherwise \"pass\", which means nothing is left to fix, and `notes` saying what you checked.",
         about = subject(d),
@@ -7511,7 +7641,7 @@ async fn final_submit(state: &AppState, me: &crate::db::Agent, args: &Value, com
         return Some(Err("The Delivery record couldn't be saved.".into()));
     };
     let step = Step::FinalReview { round: d.final_rounds };
-    crate::agents::wake_on_ticket(state, &cr.id, &ticket_key(&d, None), false, format!("{}\n- The fixes: {shas}.", final_brief(state, &d)), wake_for(&d, step));
+    crate::agents::wake_on_ticket(state, &cr.id, &ticket_key(&d, None), false, format!("{}\n- The fixes: {shas}.", final_brief(state, &d, &cr)), wake_for(&d, step));
     Some(Ok(format!("Submitted the fixes for {}: {} (Code reviewer) is looking again.", final_tag(&d), cr.name)))
 }
 
@@ -7531,6 +7661,16 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
     if !d.local && pr == 0 {
         return Err("The Delivery has no spec PR.".into());
     }
+    // Tests and docs the Code reviewer committed itself, checked before anything is posted.
+    let mine = reviewer_commits(state, &d, None, me, args).await?;
+    let shown = committed(&mine);
+    let line = format!("{} committed on the {} `{}`: {shown}.", me.name, branch_name(&d), d.branch);
+    let notes = match (mine.is_empty(), verdict) {
+        (true, _) => notes.to_string(),
+        (false, "pass") => format!("{notes}\n\n{line}"),
+        _ => format!("{notes}\n\n{line} Pull it before you fix."),
+    };
+    let notes = notes.trim();
     let what = if d.local { "spec branch".to_string() } else { pr_name(&d).to_string() };
     let head = if verdict == "pass" {
         format!("**Code reviewer** ({}) passed the {what}.", me.name)
@@ -7549,6 +7689,7 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
     };
     let d = if d.state == "stalled" { update(state, &slug, d.spec, Delivery::unstall).unwrap_or(d) } else { d };
     if verdict == "pass" {
+        let on = if mine.is_empty() { on } else { format!("{on}, with your commits {shown}") };
         if d.local {
             let ready = local_ready(state, &d);
             return Ok(format!("Posted your pass on {on}.{ready}"));
