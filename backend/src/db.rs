@@ -355,6 +355,14 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+fn yes() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeliveryTicket {
     pub number: i64,
@@ -431,12 +439,31 @@ pub struct DeliveryTicket {
     /// A UI ticket (labelled `ui`): the team's Designer reviews it too, when the project has it review tickets.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ui: bool,
+    /// Needs design (labelled `needs-design`, always with `ui`): with the LoftFlow's Design step on, it waits for the
+    /// user's design approval in a UI grill before the Delivery builds it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_design: bool,
+    /// Recorded before tickets carried Needs design: being a UI ticket makes it wait for the design, as it did then.
+    /// Read true from a record without it; false for every ticket recorded since.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub ui_waits: bool,
+    /// Skip design: the user decided it is built without a design, so it doesn't wait for one. It stays a UI ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_skipped: Option<DesignSkip>,
     /// What happened to it, oldest first: each submit, verdict and CI result, for the LoftFlow's Live thread.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log: Vec<TicketEvent>,
     /// The agent each reviewing role sent its reviews to (role → agent id): its later rounds go to the same one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub reviewers: std::collections::BTreeMap<String, String>,
+}
+
+/// Who skipped a ticket's design ([`DeliveryTicket::design_skipped`]) and when (RFC 3339): "user", from the Skip design
+/// button, or "grill", a UI grill the user decided in a round needs no design (`grill_end` with `no_design`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DesignSkip {
+    pub at: String,
+    pub by: String,
 }
 
 /// A line of a ticket's [`DeliveryTicket::log`]: `by` a role ("dev", "qa", …, or "ci") did `what` ("built", "fixed",

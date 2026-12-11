@@ -53,7 +53,7 @@ Loft running a spec's tickets, or one standalone ticket, from published to merge
 _Avoid_: Build, run, pipeline
 
 **LoftFlow**:
-An ordered list of steps that Deliveries run: design before the build for specs with UI tickets, then the build, then the checks, then the final Code Review. Each step names one or more roles that run together, and may apply only to tickets with a given label (such as `ui`). A project can have its own LoftFlow, and a group can have one: a Delivery runs its project's own LoftFlow, else its own group's, else Loft's default. The user edits a project's in Project settings and a group's from the group's header on the Agents page; edits change a draft that only Save writes. An agent can only propose a change, which waits for the user's approval.
+An ordered list of steps that Deliveries run: design before the build for the tickets that Need design, then the build, then the checks, then the final Code Review. Each step names one or more roles that run together, and may apply only to tickets with a given label (such as `ui`). A project can have its own LoftFlow, and a group can have one: a Delivery runs its project's own LoftFlow, else its own group's, else Loft's default. The user edits a project's in Project settings and a group's from the group's header on the Agents page; edits change a draft that only Save writes. An agent can only propose a change, which waits for the user's approval.
 _Avoid_: Workflow (that is a GitHub Actions workflow), pipeline, ticket flow
 
 **Follows**:
@@ -61,7 +61,7 @@ A project with no LoftFlow of its own follows its group's: its Deliveries run th
 _Avoid_: Inherits, linked, synced
 
 **Step**:
-One stage of a LoftFlow: the roles it wakes, and the label a ticket needs for it to apply. A step whose role has no agent on the team is skipped.
+One stage of a LoftFlow: the roles it wakes, and the label a ticket needs for it to apply. A step whose role has no agent on the team is skipped, except the Design step: with no Designer, a ticket that Needs design waits, offering Skip design and setting up the team.
 _Avoid_: Stage, phase, job
 
 **Priority**:
@@ -239,8 +239,16 @@ A grill on screens: flows, states and copy, decided with the user over mockup pr
 _Avoid_: Design grill, design review, UI round
 
 **UI ticket**:
-A ticket the Lead marks as touching the UI when it publishes it (the `ui` label). Only UI tickets get the UI grill's UI section and the Designer's review.
+A ticket the Lead marks as touching the UI when it publishes it (the `ui` label). Only UI tickets get the UI grill's UI section and the Designer's review. Being a UI ticket doesn't make it wait for the design: only Needs design does.
 _Avoid_: Frontend ticket, design ticket
+
+**Needs design**:
+A UI ticket's mark that it waits for the user's design approval in a UI grill before the Delivery builds it, when the project's LoftFlow has its Design step on. The Lead proposes it per ticket and the user confirms it in the breakdown round. Once its Delivery started, a ticket waiting for it shows in Needs you, with UI grill and Skip design. A UI ticket without it is built and reviewed against DESIGN.md and the existing screens, with no mockups.
+_Avoid_: Design ticket, design required
+
+**Skip design**:
+The user's decision that a ticket which Needs design is built without one: from the Skip design button beside UI grill wherever the wait shows, or by ending its UI grill with "no design". The ticket starts at once, its thread records who skipped and when, and it stays a UI ticket. Only before the ticket is being built, and only the user.
+_Avoid_: Waive, bypass, cancel the design
 
 **Spec mockups**:
 The final mockups of a spec's UI grill, kept by Loft in a temporary folder per spec (per standalone UI ticket, for a UI grill on a free topic), never in the repo. The Dev and reviewers get their paths in the brief, and Loft deletes them when the spec or ticket ends (its PR merged or its Delivery closed).

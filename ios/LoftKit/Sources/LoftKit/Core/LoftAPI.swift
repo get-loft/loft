@@ -40,6 +40,12 @@ public protocol LoftAPI: Sendable {
     /// The issue page's Delivery card buttons: Start delivery (once), Pause on a running one, Resume on a stalled
     /// or paused one or one waiting for the user. Each answers with the Delivery as the card shows it now.
     func issueDeliveryAction(taskId: String, _ action: IssueDeliveryAction) async throws -> IssueDeliveryReply
+    /// Skip design on a standalone ticket's or a spec's issue page (every ticket that waits, on a spec): built now,
+    /// without a design. The Delivery as the card shows it after.
+    func skipIssueDesign(taskId: String) async throws -> IssueDeliveryReply
+    /// Skip design on a chat card or a spec's ticket page (`POST /deliveries/skip-design`): ticket #`ticket` of spec
+    /// `repo`#`spec`; nil skips a standalone ticket's own, or on a spec every ticket that waits.
+    func skipDesign(repo: String, spec: Int, ticket: Int?) async throws -> IssueDeliveryReply
     func taskPlan(id: String) async throws -> TaskPlan
     func needsYou() async throws -> NeedsYouList
     func needsYouRequest(method: String, path: String, body: JSONValue?) async throws
@@ -370,6 +376,16 @@ public struct LiveLoftAPI: LoftAPI {
         try decode(IssueDeliveryReply.self, try await send("POST", "/issues/\(taskId)/\(action.rawValue)-delivery"))
     }
 
+    public func skipIssueDesign(taskId: String) async throws -> IssueDeliveryReply {
+        try decode(IssueDeliveryReply.self, try await send("POST", "/issues/\(taskId)/skip-design"))
+    }
+
+    public func skipDesign(repo: String, spec: Int, ticket: Int?) async throws -> IssueDeliveryReply {
+        var body: [String: JSONValue] = ["repo": .string(repo), "spec": .number(Double(spec))]
+        if let ticket { body["ticket"] = .number(Double(ticket)) }
+        return try decode(IssueDeliveryReply.self, try await send("POST", "/deliveries/skip-design", body: .object(body)))
+    }
+
     /// The grill endpoints answer with the session either bare or wrapped as `{ "session": … }`
     /// (`{ "session": null }` when there is none).
     public static func decodeGrillSession(_ data: Data) throws -> GrillSession? {
@@ -644,6 +660,8 @@ extension LoftAPI {
     public func startUIGrill(agentId: String, topic: String, clientId: String) async throws -> UIGrillStartResponse { throw APIError.unsupported("UI grill") }
     public func issueDelivery(taskId: String) async throws -> IssueDelivery? { nil }
     public func issueDeliveryAction(taskId: String, _ action: IssueDeliveryAction) async throws -> IssueDeliveryReply { throw APIError.unsupported("Delivery") }
+    public func skipIssueDesign(taskId: String) async throws -> IssueDeliveryReply { throw APIError.unsupported("Skip design") }
+    public func skipDesign(repo: String, spec: Int, ticket: Int?) async throws -> IssueDeliveryReply { throw APIError.unsupported("Skip design") }
     public func publishTask(id: String) async throws -> HBTask { throw APIError.unsupported("Publishing to GitHub") }
     public func issueOpened(id: String) async throws {}
     public func mergeDelivery(repo: String, spec: Int) async throws -> String { throw APIError.unsupported("Delivery") }

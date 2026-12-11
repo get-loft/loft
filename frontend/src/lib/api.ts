@@ -383,8 +383,22 @@ export type EndCard = CardSpec & {
   setup: { agent_id: string; message: string; sent_at?: string } | null;
 };
 
-/** UI tickets waiting for the design (`#41`, or a plan kept in Loft's titles in quotes), and the project's Designer, null once its UI grill started or with no Designer. */
-export type DesignWait = { tickets: string[]; designer: { agent_id: string; agent_name: string } | null };
+/** Tickets waiting for the design (`#41`, or a plan kept in Loft's titles in quotes), and the project's Designer, null
+ *  once its UI grill started or with no Designer.
+ *  `numbers`: the same tickets by number, so a spec's ticket's own page knows it waits.
+ *  `holds`: the wait is all that holds the started Delivery, so its state line says who waits (Needs you): the cards show
+ *  only the wait's buttons.
+ *  `no_designer`: the team has none to run the UI grill, so the cards offer asking `setup` (the setup agent, with its
+ *  message) for one in its place.
+ *  An older server sends none of `numbers`, `holds`, `no_designer` and `setup`. */
+export type DesignWait = {
+  tickets: string[];
+  numbers?: number[];
+  holds?: boolean;
+  designer: { agent_id: string; agent_name: string } | null;
+  no_designer?: boolean;
+  setup?: { agent_id: string; agent_name: string; message: string } | null;
+};
 
 /** `design`: started with only UI tickets waiting for the design (`ticket` is then 0). */
 export type DeliveryStarted = { ticket: number; title?: string; agent_id: string; agent_name: string; at: string; design?: string[] };
@@ -1157,7 +1171,7 @@ export const api = {
   needsYouClearAll: (ids: string[]) => req<{ ok: boolean; cleared: number }>("POST", "/needs-you/dismiss-all", { ids }),
   /** Sends one of a Needs you item's actions as the item gives it; its path starts with `/api`. */
   needsYouCall: (a: NeedsYouAction, body?: Record<string, unknown>) =>
-    req<{ delivered_to?: unknown }>(a.method ?? "POST", (a.path ?? "").replace(/^\/api(?=\/)/, ""), body ?? a.body ?? {}),
+    req<{ delivered_to?: unknown; busy?: boolean }>(a.method ?? "POST", (a.path ?? "").replace(/^\/api(?=\/)/, ""), body ?? a.body ?? {}),
   agentsSummary: () => req<AgentsSummary>("GET", "/agents/summary?totals=true"),
   /** The Home's Stats tab: this calendar week and the 11 before it. */
   weekStats: () => req<import("./weekStats").WeekStats>("GET", "/stats/weeks"),
@@ -1190,6 +1204,9 @@ export const api = {
   mergeDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/merge", { repo, spec }),
   /** Resume on a chat card: a stalled or paused Delivery (or one waiting for the user) carries on. */
   resumeDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/resume", { repo, spec }),
+  /** Skip design on a chat card: the ticket that waits for the design is built without one, at once. `ticket` left out
+   *  skips a standalone ticket's own, or on a spec every ticket that waits. */
+  skipDesign: (repo: string, spec: number, ticket?: number) => req<IssueDelivery & { ok: boolean; message: string }>("POST", "/deliveries/skip-design", { repo, spec, ticket }),
   /** Reopen delivery on a chat card: a done Delivery builds the tickets published since; its spec PR goes back to draft. */
   reopenDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/reopen", { repo, spec }),
   /** Stores a pasted image for the next message; send its `file` in `send`'s images. */
@@ -1258,6 +1275,9 @@ export const api = {
   startIssueDelivery: (id: string, group?: string) => req<IssueDelivery & { ok: boolean; duplicate: boolean; ticket: number }>("POST", `/issues/${id}/start-delivery${group ? `?group=${encodeURIComponent(group)}` : ""}`),
   /** Resume on a stalled or paused Delivery: Loft checks what was done meanwhile, then wakes only the agent its step waits on. */
   resumeIssueDelivery: (id: string) => req<IssueDelivery & { ok: boolean; message: string }>("POST", `/issues/${id}/resume-delivery`),
+  /** Skip design on a standalone ticket's issue, or on a spec's page every ticket that waits: built without a design, at
+   *  once (on Start delivery, before it). */
+  skipIssueDesign: (id: string) => req<IssueDelivery & { ok: boolean; message: string }>("POST", `/issues/${id}/skip-design`),
   /** Take over on a spec someone else owns: you become the Owner of the spec and its open tickets on GitHub, so this Loft delivers it. */
   takeOverSpec: (id: string) => req<{ ok: boolean; already: boolean; owner: string; previous: string | null; mockups_elsewhere: boolean; message: string }>("POST", `/issues/${id}/take-over`, {}),
   /** Pause on a running Delivery: Loft stops the run working on it and sends no more wakes until Resume. */
