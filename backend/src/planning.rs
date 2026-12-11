@@ -9593,7 +9593,7 @@ pub(crate) mod tests {
         assert_eq!(i["id"], "checks:octo/ck-warn:40");
         assert_eq!(i["urgency"], 1, "it doesn't block");
         assert_eq!(i["reason"], "No Security or Code reviewer on the team: the LoftFlow skips their checks. The Delivery goes on without them.");
-        assert_eq!(i["text"], "Spec #40's LoftFlow has Security and Code reviewer checks, and nobody on its team does them, so they're skipped. Ask loft to set them up, or carry on without them.");
+        assert_eq!(i["text"], "The LoftFlow of spec #40 has Security and Code reviewer checks, and nobody on its team does them, so they're skipped. Ask loft to set them up, or carry on without them.");
         let kinds: Vec<&str> = i["actions"].as_array().unwrap().iter().map(|x| x["kind"].as_str().unwrap()).collect();
         assert_eq!(kinds, ["check_setup", "open", "dismiss"]);
         let ask = &i["actions"][0];
@@ -9615,6 +9615,7 @@ pub(crate) mod tests {
         assert_eq!(i["id"], "checks:octo/ck-warn:40");
         assert_eq!(i["reason"], "No Code reviewer on the team: the LoftFlow skips its check. The Delivery goes on without it.");
         assert_eq!(i["actions"][0]["label"], "Ask loft for a Code reviewer");
+        assert_eq!(i["text"], "The LoftFlow of spec #40 has a Code reviewer check, and nobody on its team does it, so it's skipped. Ask loft to set it up, or carry on without it.");
         // And the Code reviewer: it goes.
         busy(&st, "Checker", name, "code_reviewer");
         assert!(items_of(&st, "delivery_checks").is_empty());

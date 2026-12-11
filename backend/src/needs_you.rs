@@ -899,11 +899,10 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         let (them, its, checks, they) = if roles.len() > 1 { ("them", "their", "checks", "they're") } else { ("it", "its", "check", "it's") };
         let (all, any) = (crate::delivery::list_of(&labels), crate::delivery::list_of(&labels).replace(" and ", " or "));
         let reason = format!("No {any} on the team: the LoftFlow skips {its} {checks}. The Delivery goes on without {them}.");
-        let subject = crate::delivery::subject(&d);
+        let a = if roles.len() > 1 { "" } else { "a " };
         let body = format!(
-            "{}{}'s LoftFlow has {all} {checks}, and nobody on its team does {them}, so {they} skipped. Ask {setup_name} to set {them} up, or carry on without {them}.",
-            subject[..1].to_uppercase(),
-            &subject[1..]
+            "The LoftFlow of {} has {a}{all} {checks}, and nobody on its team does {them}, so {they} skipped. Ask {setup_name} to set {them} up, or carry on without {them}.",
+            crate::delivery::subject(&d)
         );
         let ask = if roles.len() > 1 { format!("Ask {setup_name} for {}", crate::delivery::list_of(&labels.iter().map(|l| format!("a {l}")).collect::<Vec<_>>())) } else { format!("Ask {setup_name} for a {}", labels[0]) };
         let message = crate::delivery::checks_setup_message(state, &d, &roles);
