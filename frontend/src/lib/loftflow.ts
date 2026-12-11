@@ -93,7 +93,7 @@ const canon = (v: unknown) =>
 /** Whether two flows (or steps) are the same, whatever order their keys come in. */
 export const same = (a: unknown, b: unknown) => canon(a) === canon(b);
 
-/** What one change did, as "added Designer to Check": the editor saves one change at a time. A template that changes
+/** What one change did, as "added Designer to Check": one line of the draft bar, or of a saved change. A template that changes
  *  more than one part of the flow (the Design step, the check steps, the Code Review) is "used the Quick template". */
 export function describeChange(before: FlowStep[], after: FlowStep[], roleName: (role: string) => string = (r) => r): string {
   const list = (s: FlowStep) => s.roles.map((r) => roleName(r.role)).join(", ");
@@ -147,9 +147,8 @@ export function changeLine(e: FlowLogEntry, roleName?: (role: string) => string)
 }
 
 /** A Lead's proposed LoftFlow, as its Needs you item carries it: the flow now, the proposed one, and whether the user
- *  changed the flow after the Lead proposed. */
-/** A Lead's proposal. A group's (#1189) has `group` and how many `projects` follow it, and an empty `project`; a
- *  project's that follows its group names the group in `follows`. */
+ *  changed the flow after the Lead proposed. A group's (#1189) has `group` and how many `projects` follow it, and an
+ *  empty `project`; a project's that follows its group names the group in `follows`. */
 export type FlowProposal = {
   id: number;
   project: string;

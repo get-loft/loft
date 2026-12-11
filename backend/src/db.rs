@@ -2521,8 +2521,8 @@ impl Db {
         Ok(())
     }
 
-    /// Remove a saved LoftFlow and log it: `after` is `null`, `note` the group a project follows from then on. Whether
-    /// there was one.
+    /// Remove a saved LoftFlow and log it: `after` is `null`, `note` the group a project follows from then on.
+    /// Returns whether there was one.
     pub fn remove_loftflow(&self, project: &str, by: &str, note: &str, before: &str) -> Result<bool> {
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction()?;
