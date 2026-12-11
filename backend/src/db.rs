@@ -405,7 +405,7 @@ pub struct DeliveryTicket {
     /// retried), "needs_human" (too many changes rounds), "elsewhere" (being built outside this Delivery:
     /// never handed out, and done when it closes) or "closed".
     pub state: String,
-    /// Changes-requested rounds so far: what the project's Rounds of changes limit counts. Resume starts it over.
+    /// Change rounds so far: what the project's Rounds of changes limit counts. Resume starts it over.
     #[serde(default)]
     pub rounds: u32,
     /// Its Change rounds, oldest first, with who asked for each: never started over, for the Delivery's measures.
@@ -415,9 +415,13 @@ pub struct DeliveryTicket {
     #[serde(default)]
     pub commits: Vec<String>,
     /// This round's verdict per reviewing role ("qa", "security", "designer"), and "ci" for the CI Loft follows on GitHub:
-    /// "pending" or "pass".
+    /// "pending", "pass" or "changes". They stay through the Change round they end, until the next submit.
     #[serde(default)]
     pub verdicts: std::collections::BTreeMap<String, String>,
+    /// The notes of this round's changes verdicts by role, and "ci" for a failed CI: gathered until every reviewer of
+    /// the check step gave its verdict, then sent to the Dev as the Change round's one list.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub asks: std::collections::BTreeMap<String, String>,
     /// The LoftFlow check step its verdicts are from this round: its place in `checks`, from 0. A submit starts it at
     /// the first.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -455,7 +459,8 @@ pub struct DeliveryTicket {
     /// The Dev building it: the Lead assigned it (`assign_ticket`), or Loft handed it to the team's Dev.
     #[serde(default)]
     pub agent: String,
-    /// The notes of the last changes verdict on this ticket (what a reassigned Dev starts from).
+    /// The list of its last Change round: every changes verdict's notes and any CI failure (what a reassigned Dev
+    /// starts from).
     #[serde(default)]
     pub notes: String,
     /// What a "started" ticket waits on, after its Dev called `wait_ticket`: an issue as `owner/repo#N`, or an

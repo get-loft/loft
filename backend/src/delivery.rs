@@ -2456,18 +2456,15 @@ fn fix(state: &AppState, d: &Delivery, n: i64) -> String {
     format!("\nNext: the Dev fixes {} (round {} of {limit}).", tag(&d, t), t.rounds)
 }
 
-/// Changes round `rounds` on ticket `t` is the last: the ticket waits for the user, with `notes` (what a
-/// reassigned Dev starts from) and `why` on its Loft issue and in its log, asked for by `by` (a role, or "ci"). The note
-/// for the reply, from [`needs_human`].
-async fn to_user(state: &AppState, d: &Delivery, t: &DeliveryTicket, by: &str, rounds: u32, notes: &str, why: &str) -> Result<String, String> {
+/// Change round `rounds` on ticket `t` is the last: the ticket waits for the user, with `notes` (the round's list,
+/// what a reassigned Dev starts from) on its Loft issue and `why` in Needs you, asked for by `by` (roles, or "ci").
+/// The note for the reply, from [`needs_human`].
+async fn to_user(state: &AppState, d: &Delivery, t: &DeliveryTicket, by: &[String], rounds: u32, notes: &str, why: &str) -> Result<String, String> {
     update(state, &d.repo, d.spec, |d| {
         if let Some(t) = d.ticket_mut(t.number) {
-            t.logged(by, "changes", why);
-            t.change_rounds.push(ChangeRound::now(&[by]));
+            round_ended(t, by);
             (t.rounds, t.state) = (rounds, "needs_human".into());
             t.notes = notes.into();
-            t.verdicts.clear();
-            t.ci_since.clear();
         }
         d.last_notes = notes.into();
     })
@@ -2475,18 +2472,15 @@ async fn to_user(state: &AppState, d: &Delivery, t: &DeliveryTicket, by: &str, r
     Ok(needs_human(state, d, Some(t), rounds, why).await)
 }
 
-/// Sends ticket #n back to its Dev with `brief` and `notes` (what a reassigned Dev starts from), for changes
-/// round `rounds`: at once when that Dev isn't building another ticket, otherwise once it submits that one,
-/// before any new ticket. `by` (a role, or "ci") asked for it, and `why` is the line its log keeps. The line for the reply.
-async fn send_back(state: &AppState, d: &Delivery, n: i64, (by, why): (&str, &str), rounds: u32, notes: &str, brief: String) -> Result<String, String> {
+/// Sends ticket #n back to its Dev with `brief` and `notes` (the round's list, what a reassigned Dev starts from), for
+/// Change round `rounds`: at once when that Dev isn't building another ticket, otherwise once it submits that one,
+/// before any new ticket. `by` (roles, or "ci") asked for it. The line for the reply.
+async fn send_back(state: &AppState, d: &Delivery, n: i64, by: &[String], rounds: u32, notes: &str, brief: String) -> Result<String, String> {
     let limit = max_rounds(state, &d);
     let d = update(state, &d.repo, d.spec, |d| {
         if let Some(t) = d.ticket_mut(n) {
-            t.logged(by, "changes", why);
-            t.change_rounds.push(ChangeRound::now(&[by]));
+            round_ended(t, by);
             (t.rounds, t.notes) = (rounds, notes.into());
-            t.verdicts.clear();
-            t.ci_since.clear();
             (t.state, t.changes) = ("changes".into(), brief);
         }
         d.last_notes = notes.into();
@@ -2499,6 +2493,73 @@ async fn send_back(state: &AppState, d: &Delivery, n: i64, (by, why): (&str, &st
     }
     advance(state, &d.repo, d.spec).await;
     Ok(format!(" The Dev is fixing {name} (round {rounds} of {limit})."))
+}
+
+/// Ends ticket `t`'s Change round asked for by `by`: it's counted, and its verdicts stay (a pass is still a pass)
+/// until the next submit, but a CI still pending is moot, since the fix runs it again.
+fn round_ended(t: &mut DeliveryTicket, by: &[String]) {
+    t.change_rounds.push(ChangeRound::now(&by.iter().map(String::as_str).collect::<Vec<_>>()));
+    t.asks.clear();
+    t.ci_since.clear();
+    if t.verdicts.get("ci").is_some_and(|v| v == "pending") {
+        t.verdicts.remove("ci");
+    }
+}
+
+/// Whether ticket `t`'s check step still waits for a reviewer's verdict.
+fn step_open(t: &DeliveryTicket) -> bool {
+    t.verdicts.iter().any(|(r, v)| r != "ci" && v == "pending")
+}
+
+/// Whether a reviewer asked for changes on ticket `t` this round, or its CI failed.
+fn asks_changes(t: &DeliveryTicket) -> bool {
+    t.verdicts.values().any(|v| v == "changes")
+}
+
+/// Who asked for ticket `t`'s changes this round: its roles in the order of its check steps, then "ci".
+fn askers(t: &DeliveryTicket) -> Vec<String> {
+    let mut by: Vec<String> = t.checks.iter().flatten().filter(|r| t.asks.contains_key(*r)).cloned().collect();
+    let rest: Vec<String> = t.asks.keys().filter(|r| *r != "ci" && !by.contains(r)).cloned().collect();
+    by.extend(rest);
+    if t.asks.contains_key("ci") {
+        by.push("ci".into());
+    }
+    by
+}
+
+/// Every reviewer of ticket #n's check step gave its verdict and some asked for changes, or its CI failed with no
+/// review left to wait for: one Change round, whose one list has each changes verdict's notes under its role and
+/// the CI's failure, for the Dev. It counts against `max_rounds`, and the last one waits for the user. The line for
+/// the reply.
+async fn change_round(state: &AppState, d: &Delivery, n: i64) -> Result<String, String> {
+    let t = d.ticket(n).ok_or("The ticket left the Delivery record.")?.clone();
+    let by = askers(&t);
+    let agent = |r: &str| t.reviewers.get(r).and_then(|id| state.db.get_agent(id).ok().flatten()).map(|a| a.name);
+    let heading = |r: &str| match (r, agent(r)) {
+        ("ci", _) => "CI".to_string(),
+        (r, Some(a)) => format!("{} ({a})", crate::planning::role_label(r)),
+        (r, None) => crate::planning::role_label(r).to_string(),
+    };
+    let notes = by.iter().map(|r| format!("## {}\n\n{}", heading(r), t.asks[r].trim())).collect::<Vec<_>>().join("\n\n");
+    let who: Vec<String> = by
+        .iter()
+        .map(|r| match (r.as_str(), agent(r)) {
+            ("ci", _) => "the CI".to_string(),
+            (r, Some(a)) => format!("{a} ({})", crate::planning::role_label(r)),
+            (r, None) => crate::planning::role_label(r).to_string(),
+        })
+        .collect();
+    let who = list_of(&who);
+    let who = who.strip_prefix("the CI").map_or_else(|| who.clone(), |rest| format!("The CI{rest}"));
+    let (rounds, limit) = (t.rounds + 1, max_rounds(state, d));
+    if rounds >= limit {
+        let first = |r: &String| t.asks[r].lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+        let why = by.iter().map(|r| if by.len() > 1 { format!("{}: {}", heading(r), first(r)) } else { first(r) }).collect::<Vec<_>>().join("; ");
+        let user = to_user(state, d, &t, &by, rounds, &notes, &why).await?;
+        return Ok(format!(" That's round {rounds} of changes on {}, so it waits for the user now{user}.", tag(d, &t)));
+    }
+    let brief = changes_brief(state, d, &t, rounds, &who, &notes);
+    send_back(state, d, n, &by, rounds, &notes, brief).await
 }
 
 /// Refuses the verdict of a reviewer that isn't on `d`'s team ([`on_team`]): the same project in another group
@@ -2609,7 +2670,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["ticket", "dev"] }
     }), json!({
         "name": "submit_ticket",
-        "description": "As the Dev on a Delivery: hand in the ticket Loft gave you once its commits are pushed to the spec branch and your local tests pass. Don't wait for the CI: Loft follows it. Loft wakes the project's ticket reviewers (its QA, its Security and, on a UI ticket, its Designer, unless its Project settings say otherwise) to review them, hands you the next unblocked ticket meanwhile, and closes the ticket when they pass and, unless the project's CI mode is `at the end`, the CI is green. On changes or a red CI, Loft wakes you with their notes or the failure's log, after you submit the ticket you're building: fix with new commits and submit again. Fixes asked for in the final Code Review are submitted with the spec PR's number.",
+        "description": "As the Dev on a Delivery: hand in the ticket Loft gave you once its commits are pushed to the spec branch and your local tests pass. Don't wait for the CI: Loft follows it. Loft wakes the project's ticket reviewers (its QA, its Security and, on a UI ticket, its Designer, unless its Project settings say otherwise) to review them, hands you the next unblocked ticket meanwhile, and closes the ticket when they pass and, unless the project's CI mode is `at the end`, the CI is green. On changes or a red CI, Loft waits for every reviewer's verdict, then wakes you once with one list: each reviewer's notes and the failure's log, after you submit the ticket you're building. Fix with new commits and submit again. Fixes asked for in the final Code Review are submitted with the spec PR's number.",
         "inputSchema": { "type": "object", "properties": {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number, or its Loft issue id in a plan kept in Loft; for final Code Review fixes, the spec PR's number, or the spec's Loft issue id." },
             "commits": { "type": "array", "items": { "type": "string" }, "description": "The SHAs of all the ticket's commits, oldest first." }
@@ -2624,7 +2685,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["number", "on", "reason"] }
     }), json!({
         "name": "review_ticket",
-        "description": "As QA, Security or the Designer (on UI tickets) on a Delivery, or the Code reviewer when the project has it review each ticket: give your verdict on the ticket Loft asked you to review. As the Code reviewer: give your verdict on the whole spec PR, once every ticket is closed. Loft posts it on the spec PR as a comment with your notes and, for a ticket, a `qa-passed`, `security:passed`, `design:passed`, `code-review:passed` or `changes-requested` label. On changes it wakes the Dev with your notes. When every reviewer passed a ticket and its CI is green, Loft closes it; when the Code reviewer passes the spec PR, Loft marks it ready to merge.",
+        "description": "As QA, Security or the Designer (on UI tickets) on a Delivery, or the Code reviewer when the project has it review each ticket: give your verdict on the ticket Loft asked you to review. As the Code reviewer: give your verdict on the whole spec PR, once every ticket is closed. Loft posts it on the spec PR as a comment with your notes and, for a ticket, a `qa-passed`, `security:passed`, `design:passed`, `code-review:passed` or `changes-requested` label. On changes, Loft waits for the other reviewers of your step, then wakes the Dev once with every reviewer's notes (and a failed CI's log) in one list. When every reviewer passed a ticket and its CI is green, Loft closes it; when the Code reviewer passes the spec PR, Loft marks it ready to merge.",
         "inputSchema": { "type": "object", "properties": {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number, or its Loft issue id in a plan kept in Loft; for the Code reviewer, the spec PR's number, or the spec's Loft issue id." },
             "verdict": { "type": "string", "enum": ["pass", "changes"], "description": "\"changes\" for any finding; \"pass\" only when nothing is left to fix." },
@@ -3241,6 +3302,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
             let fixes = t.log.iter().any(|e| e.what == "changes");
             t.logged("dev", if fixes { "fixed" } else { "built" }, "");
             t.verdicts = reviewers.iter().map(|(r, _)| (r.to_string(), "pending".to_string())).collect();
+            t.asks.clear();
             t.step = 0;
             t.checks = steps.iter().map(|s| s.iter().map(|(r, _)| r.clone()).collect()).collect();
             t.reviewers.extend(reviewers.iter().map(|(r, a)| (r.clone(), a.id.clone())));
@@ -3531,8 +3593,9 @@ fn max_rounds(state: &AppState, d: &Delivery) -> u32 {
     crate::project_settings::max_rounds(state, &d.project)
 }
 
-/// `review_ticket`: a reviewer's verdict, posted on the spec PR. Changes go back to the Dev (or, on the
-/// project's last round, to the user); the last pass closes the ticket.
+/// `review_ticket`: a reviewer's verdict, posted on the spec PR. Once every reviewer of the check step gave theirs,
+/// any changes (and a CI that failed meanwhile) go back to the Dev in one Change round (or, on the project's last
+/// round, to the user); the last pass closes the ticket.
 async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result<String, String> {
     let verdict = args["verdict"].as_str().filter(|v| ["pass", "changes"].contains(v)).ok_or("verdict must be \"pass\" or \"changes\"")?;
     let notes = args["notes"].as_str().map(str::trim).unwrap_or("");
@@ -3626,70 +3689,68 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         (format!("#{on}"), labelled)
     };
 
-    if verdict == "pass" {
-        // The step's last pass hands the ticket to the next check step fixed at its submit; a role whose agent
-        // left the team since is skipped, and so is a step left with none.
-        let next = t.checks.iter().enumerate().skip(t.step + 1).find_map(|(i, roles)| {
-            let s: Vec<(String, crate::db::Agent)> = roles.iter().filter_map(|r| reviewer(state, &d, &t, r).map(|a| (r.clone(), a))).collect();
-            (!s.is_empty()).then_some((i, s))
-        });
-        let mut stepped = false;
-        let d = update(state, &slug, d.spec, |d| {
-            if let Some(t) = d.ticket_mut(n) {
-                t.verdicts.insert(role.into(), "pass".into());
-                t.logged(role, "pass", "");
-                if let Some((i, next)) = next.as_ref().filter(|_| t.verdicts.iter().all(|(r, v)| r == "ci" || v == "pass")) {
-                    t.step = *i;
-                    t.verdicts.extend(next.iter().map(|(r, _)| (r.clone(), "pending".to_string())));
-                    t.reviewers.extend(next.iter().map(|(r, a)| (r.clone(), a.id.clone())));
-                    stepped = true;
-                }
-                if waiting_for_ci(t) {
-                    t.ci_since = crate::db::now();
-                }
+    // The step's last verdict hands the ticket to the next check step fixed at its submit when every one passed; a
+    // role whose agent left the team since is skipped, and so is a step left with none. A changes verdict, or a CI
+    // that failed meanwhile, ends the step in a Change round instead, once its other reviewers' verdicts are in.
+    let next = t.checks.iter().enumerate().skip(t.step + 1).find_map(|(i, roles)| {
+        let s: Vec<(String, crate::db::Agent)> = roles.iter().filter_map(|r| reviewer(state, &d, &t, r).map(|a| (r.clone(), a))).collect();
+        (!s.is_empty()).then_some((i, s))
+    });
+    let mut stepped = false;
+    let d = update(state, &slug, d.spec, |d| {
+        if let Some(t) = d.ticket_mut(n) {
+            t.verdicts.insert(role.into(), verdict.into());
+            if verdict == "changes" {
+                t.asks.insert(role.into(), notes.into());
             }
-        })
-        .ok_or("The Delivery record couldn't be saved.")?;
-        if let Some((_, next)) = next.filter(|_| stepped) {
-            // This step is done, so a stalled Delivery carries on with the next.
-            let d = unstalled(state, d, n);
-            let t = d.ticket(n).expect("just saved");
-            for (r, a) in &next {
-                let step = Step::Review { ticket: n, role: r.clone(), round: t.rounds };
-                crate::agents::wake_on_ticket(state, &a.id, &ticket_key(&d, Some(n)), false, review_brief(state, &d, t, r).await, wake_for(&d, step));
+            t.logged(role, verdict, if verdict == "changes" { notes } else { "" });
+            let passed = t.verdicts.iter().all(|(r, v)| v == "pass" || r == "ci" && v == "pending");
+            if let Some((i, next)) = next.as_ref().filter(|_| passed) {
+                t.step = *i;
+                t.verdicts.extend(next.iter().map(|(r, _)| (r.clone(), "pending".to_string())));
+                t.reviewers.extend(next.iter().map(|(r, a)| (r.clone(), a.id.clone())));
+                stepped = true;
             }
-            return Ok(format!("Posted your pass on {on}.{labelled} Next on {name}: {} reviewing it.", reviewer_names(&next)));
+            if waiting_for_ci(t) {
+                t.ci_since = crate::db::now();
+            }
         }
-        let t = d.ticket(n).expect("just saved");
-        if t.verdicts.iter().any(|(r, v)| r != "ci" && v != "pass") {
-            // A stalled Delivery stays stalled: the verdict it waits on may be the other reviewer's.
-            return Ok(format!("Posted your pass on {on}.{labelled} {name} waits for its other reviewers."));
-        }
-        // The last reviewer's verdict: the review step is done, so a stalled Delivery carries on.
+    })
+    .ok_or("The Delivery record couldn't be saved.")?;
+    let posted = format!("Posted your {} on {on}.{labelled}", if verdict == "pass" { "pass" } else { "changes" });
+    if let Some((_, next)) = next.filter(|_| stepped) {
+        // This step is done, so a stalled Delivery carries on with the next.
         let d = unstalled(state, d, n);
-        if d.ticket(n).is_some_and(|t| t.verdicts.get("ci").is_some_and(|v| v != "pass")) {
-            // The CI may well be done by now, so it's read at once.
-            let followed = follow_ci_or(state, &d, &format!(" {name} waits for its CI: Loft closes it when the CI is green.")).await;
-            return Ok(format!("Posted your pass on {on}.{labelled}{followed}"));
+        let t = d.ticket(n).expect("just saved");
+        for (r, a) in &next {
+            let step = Step::Review { ticket: n, role: r.clone(), round: t.rounds };
+            crate::agents::wake_on_ticket(state, &a.id, &ticket_key(&d, Some(n)), false, review_brief(state, &d, t, r).await, wake_for(&d, step));
         }
-        let closed = finish(state, &d, n).await?;
-        return Ok(format!("Posted your pass on {on}.{labelled}{closed}"));
+        return Ok(format!("{posted} Next on {name}: {} reviewing it.", reviewer_names(&next)));
     }
-
-    // Changes end the review step for every reviewer: the ticket goes back to the Dev (or the user).
+    let t = d.ticket(n).expect("just saved");
+    if step_open(t) {
+        // A stalled Delivery stays stalled: the verdict it waits on may be the other reviewer's.
+        let list = if asks_changes(t) { " Loft sends the Dev one list with every reviewer's notes once their verdicts are in." } else { "" };
+        return Ok(format!("{posted} {name} waits for its other reviewers.{list}"));
+    }
+    // The step's last verdict: the review step is done, so a stalled Delivery carries on.
     let d = unstalled(state, d, n);
-    let (rounds, limit) = (t.rounds + 1, max_rounds(state, &d));
-    if rounds >= limit {
-        let why = to_user(state, &d, &t, role, rounds, notes, notes).await?;
-        return Ok(format!("Posted your changes on {on}.{labelled} That's round {rounds} of changes on {name}, so it waits for the user now{why}."));
+    if d.ticket(n).is_some_and(asks_changes) {
+        let back = change_round(state, &d, n).await?;
+        return Ok(format!("{posted}{back}"));
     }
-    let brief = changes_brief(state, &d, &t, rounds, &format!("{} ({label})", me.name), notes);
-    let back = send_back(state, &d, n, (role, notes), rounds, notes, brief).await?;
-    Ok(format!("Posted your changes on {on}.{labelled}{back}"))
+    if d.ticket(n).is_some_and(|t| t.verdicts.get("ci").is_some_and(|v| v != "pass")) {
+        // The CI may well be done by now, so it's read at once.
+        let followed = follow_ci_or(state, &d, &format!(" {name} waits for its CI: Loft closes it when the CI is green.")).await;
+        return Ok(format!("{posted}{followed}"));
+    }
+    let closed = finish(state, &d, n).await?;
+    Ok(format!("{posted}{closed}"))
 }
 
-/// The wake that sends ticket `t` back to the Dev for changes round `rounds`, asked for by `who` (a reviewer,
-/// or the CI) with `notes`. It names the ticket and the commits it judged, so it stands on its own after a
+/// The wake that sends ticket `t` back to the Dev for Change round `rounds`, asked for by `who` (its reviewers,
+/// and the CI) with `notes`, the round's one list. It names the ticket and the commits it judged, so it stands on its own after a
 /// cleared context.
 fn changes_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, rounds: u32, who: &str, notes: &str) -> String {
     let limit = max_rounds(state, &d);
@@ -4481,10 +4542,10 @@ async fn ci_passed(state: &AppState, repo: &str, spec: i64, n: i64, why: &str) -
     Ok(format!("\n{name}: {why}.{closed}"))
 }
 
-/// The CI failed on commit `head`, which includes ticket `t`: a changes round for `t`, with the failure's
-/// log for the Dev, counted against `max_rounds` like a reviewer's. The lines for the reply.
+/// The CI failed on commit `head`, which includes ticket `t`: posted on the PR, and the failure's log is the CI's part
+/// of `t`'s Change round. While its reviews run it waits for them, so the Dev gets one list with their notes; once
+/// every reviewer passed it's a Change round of its own. The lines for the reply.
 async fn ci_failed(state: &AppState, d: &Delivery, t: &DeliveryTicket, head: &str, names: &[String], log: &str) -> Result<String, String> {
-    let limit = max_rounds(state, &d);
     let (n, name) = (t.number, tag(d, t));
     let checks = names.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>().join(", ");
     let mut posted = String::new();
@@ -4495,13 +4556,20 @@ async fn ci_failed(state: &AppState, d: &Delivery, t: &DeliveryTicket, head: &st
             Err(e) => format!(" Couldn't post it on #{pr}: {e}."),
         };
     }
-    let rounds = t.rounds + 1;
     let notes = format!("The CI failed on `{}`, the newest commit of the {} `{}`, which includes the ticket. Failed: {checks}.\n\n{log}", short(head), branch_name(d), d.branch);
-    if rounds >= limit {
-        let why = to_user(state, d, t, "ci", rounds, &notes, &format!("the CI failed: {checks}")).await?;
-        return Ok(format!("\nThe CI failed on {name} ({checks}).{posted} That's round {rounds} of changes, so it waits for the user now{why}."));
+    let d = update(state, &d.repo, d.spec, |d| {
+        if let Some(t) = d.ticket_mut(n) {
+            t.verdicts.insert("ci".into(), "changes".into());
+            t.asks.insert("ci".into(), notes.clone());
+            t.logged("ci", "changes", &format!("Failed: {checks}"));
+            t.ci_since.clear();
+        }
+    })
+    .ok_or("The Delivery record couldn't be saved.")?;
+    if d.ticket(n).is_some_and(step_open) {
+        return Ok(format!("\nThe CI failed on {name} ({checks}).{posted} It waits for its reviewers: the Dev gets the failure with their notes, in one list."));
     }
-    let back = send_back(state, d, n, ("ci", &format!("Failed: {checks}")), rounds, &notes, changes_brief(state, d, t, rounds, "The CI", &notes)).await?;
+    let back = change_round(state, &d, n).await?;
     Ok(format!("\nThe CI failed on {name} ({checks}).{posted}{back}"))
 }
 
@@ -5392,7 +5460,10 @@ async fn resume_ticket(state: &AppState, repo: &str, spec: i64, t: &DeliveryTick
                         t.reviewers.extend(reviewers.iter().map(|(r, a)| (r.to_string(), a.id.clone())));
                     }
                 })?;
-                if reviewers.is_empty() && t.verdicts.get("ci").is_some_and(|v| v != "pass") {
+                if reviewers.is_empty() && asks_changes(&t) {
+                    // Every verdict is in and some asked for changes: the step ends in its Change round.
+                    change_round(state, &d, t.number).await?
+                } else if reviewers.is_empty() && t.verdicts.get("ci").is_some_and(|v| v != "pass") {
                     // Every reviewer passed it: its CI may be done by now, else Loft keeps following it.
                     follow_ci_or(state, &d, &format!(" {} waits for its CI.", tag(&d, &t))).await
                 } else if reviewers.is_empty() {

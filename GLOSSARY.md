@@ -65,7 +65,7 @@ One stage of a LoftFlow: the roles it wakes, and the label a ticket needs for it
 _Avoid_: Stage, phase, job
 
 **Change round**:
-One return of a ticket, or of the final Code Review, to the Dev, carrying one list with the notes of every reviewer of the step and any CI failure. A project's Rounds of changes limit counts these.
+One return of a ticket, or of the final Code Review, to the Dev, carrying one list with the notes of every reviewer of the step and any CI failure. Loft opens it once every reviewer of the check step gave its verdict: a changes verdict doesn't cut the others short, and a pass already given stays. A CI failure that comes while reviews run waits for them and joins the list; one that comes after they all passed is a Change round of its own. A project's Rounds of changes limit counts these, one per list.
 _Avoid_: Round (alone: that is a Planning round), review round, fix round
 
 **Priority**:
@@ -81,7 +81,7 @@ A ticket its Dev reported, with `wait_ticket`, as unable to go on until an issue
 _Avoid_: Blocked (a ticket's blockers are set when it's published), parked
 
 **Waiting for CI** (ticket):
-A ticket in review whose reviewers have all passed, so only its CI on GitHub is left. Loft follows the CI itself and closes the ticket when it is green, or sends the Dev a fix round when it fails. No agent works on it meanwhile: the Delivery shows it as waiting for CI, not as running or stalled.
+A ticket in review whose reviewers have all passed, so only its CI on GitHub is left. Loft follows the CI itself and closes the ticket when it is green, or opens a Change round of its own when it fails. No agent works on it meanwhile: the Delivery shows it as waiting for CI, not as running or stalled.
 _Avoid_: Waiting (that is a Dev's `wait_ticket`), pending, CI running
 
 **Base branch**:
@@ -93,7 +93,7 @@ A project setting for when a Delivery waits for CI: `per ticket` (each ticket cl
 _Avoid_: CI policy, CI level, light CI
 
 **Billing block**:
-GitHub refused to start a Delivery's CI jobs because the account's payments failed or its Actions spending limit was reached. Loft stalls the Delivery with a Needs you item linking the billing page, never sends the Dev a fix round for it, and reruns the failed jobs when the user resumes.
+GitHub refused to start a Delivery's CI jobs because the account's payments failed or its Actions spending limit was reached. Loft stalls the Delivery with a Needs you item linking the billing page, never opens a Change round for it, and reruns the failed jobs when the user resumes.
 _Avoid_: CI failure, quota error
 
 **Paused**:

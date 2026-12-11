@@ -4439,7 +4439,7 @@ pub(crate) mod tests {
         let w = woken(&st, &first);
         assert!(w.len() == before + 1 && w[before].contains("Off by one.") && w[before].contains("round 1 of 3"), "{w:?}");
         let d = delivery(&st, slug);
-        assert_eq!((d.ticket(41).unwrap().state.as_str(), d.ticket(41).unwrap().notes.as_str(), d.ticket(42).unwrap().state.as_str()), ("started", "Off by one.", "review"));
+        assert_eq!((d.ticket(41).unwrap().state.as_str(), d.ticket(41).unwrap().notes.as_str(), d.ticket(42).unwrap().state.as_str()), ("started", "## QA (Tester)\n\nOff by one.", "review"));
         assert!(woken(&st, &second).is_empty());
 
         // The ticket's log keeps each round for the LoftFlow's Live thread, and Live work sends it.
@@ -4532,7 +4532,7 @@ pub(crate) mod tests {
 
         tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "Second", "reassign": true })).await.unwrap();
         let brief = woken(&st, &second).last().cloned().unwrap();
-        assert!(brief.contains("build ticket #41 \"Store\"") && brief.contains("Round 1 of changes was asked:\n\nOff by one."), "{brief}");
+        assert!(brief.contains("build ticket #41 \"Store\"") && brief.contains("Round 1 of changes was asked:\n\n## QA (Tester)\n\nOff by one."), "{brief}");
     }
 
     #[tokio::test]
@@ -5592,13 +5592,15 @@ pub(crate) mod tests {
             let posted = posts(&fake, slug, "issues/500/comments");
             assert_eq!(posted.last().unwrap()["body"], format!("**QA** (qa agent) asks for changes on ticket #41 at `fed4321`.\n\nRound {round}: the total is off by one."));
             assert_eq!(posts(&fake, slug, "issues/500/labels").last().unwrap(), &json!({ "labels": ["changes-requested"] }));
-            // Security's review of this round is moot now.
-            assert!(tool(&st, &team[1], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.is_err());
+            // The Change round waits for Security's verdict on the same commits, and counts it.
+            assert!(out.ends_with("#41 waits for its other reviewers. Loft sends the Dev one list with every reviewer's notes once their verdicts are in."), "{out}");
+            assert_eq!(woken(&st, &dev).len(), before, "the Dev isn't woken before Security's verdict");
+            let out = tool(&st, &team[1], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
             if round < 3 {
                 assert!(out.ends_with(&format!("The Dev is fixing #41 (round {round} of 3).")), "{out}");
                 let w = woken(&st, &dev);
                 assert_eq!(w.len(), before + 1);
-                assert!(w.last().unwrap().contains(&format!("qa agent (QA) asked for changes on ticket #41 \"Store\" (round {round} of 3), submitted as `abc1234`, `fed4321`:\n\nRound {round}: the total is off by one.")), "{w:?}");
+                assert!(w.last().unwrap().contains(&format!("qa agent (QA) asked for changes on ticket #41 \"Store\" (round {round} of 3), submitted as `abc1234`, `fed4321`:\n\n## QA (qa agent)\n\nRound {round}: the total is off by one.")), "{w:?}");
                 assert!(w.last().unwrap().contains("call `mcp__loft__submit_ticket` again"));
             } else {
                 assert!(out.contains("That's round 3 of changes on #41, so it waits for the user now."), "{out}");
@@ -5612,6 +5614,55 @@ pub(crate) mod tests {
         let v = crate::needs_you::snapshot(&st).unwrap();
         let item = v["items"].as_array().unwrap().iter().find(|i| i["type"] == "task_blocked").unwrap_or_else(|| panic!("{v:#}"));
         assert!(item["reason"].as_str().unwrap().contains("3 rounds of changes on #41: it needs you."), "{item}");
+    }
+
+    /// #694: a Change round. Both reviewers of the step ask for changes: each verdict is posted on the PR as it comes,
+    /// the Dev gets one message with each one's notes under its role, and it counts as one round of the project's.
+    #[tokio::test]
+    async fn two_reviewers_asking_for_changes_send_the_dev_one_list_and_count_one_round() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("rv-one-list", "octo/rv-one-list");
+        let (dev, team) = building(&st, &fake, name, &["qa", "security"]).await;
+        let (qa, sec) = (&team[0], &team[1]);
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        crate::project_settings::set(&st, name, "max_rounds", &json!(2), None).unwrap();
+
+        // Round 1: Security asks first, QA's review still runs and its changes join the same list.
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        let before = woken(&st, &dev).len();
+        let out = tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "It logs the token." })).await.unwrap();
+        assert!(out.ends_with("#41 waits for its other reviewers. Loft sends the Dev one list with every reviewer's notes once their verdicts are in."), "{out}");
+        assert_eq!(woken(&st, &dev).len(), before);
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "The total is off by one." })).await.unwrap();
+        assert!(out.ends_with("The Dev is fixing #41 (round 1 of 2)."), "{out}");
+        let w = woken(&st, &dev);
+        assert_eq!(w.len(), before + 1, "one message for both");
+        assert!(
+            w.last().unwrap().contains("qa agent (QA) and security agent (Security) asked for changes on ticket #41 \"Store\" (round 1 of 2), submitted as `abc1234`, `fed4321`:\n\n## QA (qa agent)\n\nThe total is off by one.\n\n## Security (security agent)\n\nIt logs the token.\n\n"),
+            "{}",
+            w.last().unwrap()
+        );
+        let bodies: Vec<Value> = posts(&fake, slug, "issues/500/comments").iter().map(|c| c["body"].clone()).collect();
+        assert_eq!(bodies[bodies.len() - 2..], [json!("**Security** (security agent) asks for changes on ticket #41 at `fed4321`.\n\nIt logs the token."), json!("**QA** (qa agent) asks for changes on ticket #41 at `fed4321`.\n\nThe total is off by one.")]);
+        let d = delivery(&st, slug);
+        assert_eq!((d.ticket(41).unwrap().state.as_str(), d.ticket(41).unwrap().rounds), ("started", 1));
+        assert_eq!(rounds_by(&d, 41), [vec!["qa".to_string(), "security".to_string()]]);
+
+        // Round 2: QA passes and Security asks again. QA's pass stays: on the ticket and in its log.
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Fixed." })).await.unwrap();
+        let before = woken(&st, &dev).len();
+        let out = tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Still logged." })).await.unwrap();
+        assert!(out.contains("That's round 2 of changes on #41, so it waits for the user now."), "{out}");
+        assert_eq!(woken(&st, &dev).len(), before, "the project's 2 rounds count lists, not verdicts");
+        let d = delivery(&st, slug);
+        let t = d.ticket(41).unwrap();
+        assert_eq!((t.state.as_str(), t.verdicts.get("qa").map(String::as_str), t.verdicts.get("security").map(String::as_str)), ("needs_human", Some("pass"), Some("changes")));
+        assert_eq!(rounds_by(&d, 41)[1], ["security"]);
+        let log = crate::delivery::delivery_json(&st, &d)["tickets"][0]["log"].clone();
+        let lines: Vec<(&str, &str)> = log.as_array().unwrap().iter().map(|e| (e["by"].as_str().unwrap(), e["what"].as_str().unwrap())).collect();
+        assert_eq!(lines, [("dev", "built"), ("security", "changes"), ("qa", "changes"), ("dev", "fixed"), ("qa", "pass"), ("security", "changes")]);
+        assert!(st.db.get_task(&github_task(&st, slug, 41).id).unwrap().unwrap().error.contains("2 rounds of changes on #41: it needs you. Last notes: Still logged."));
     }
 
     #[tokio::test]
@@ -5936,14 +5987,18 @@ pub(crate) mod tests {
         ci_on(&fake, slug, "spec/40-rounds", json!([run("completed", Some("failure"))]));
         fake.route("GET", &format!("/repos/{slug}/actions/jobs/77/logs"), 200, json!("thread 'store::total' panicked: off by one"));
 
-        // Round 1: the CI fails before QA is done, and QA's review of that round is moot.
+        // Round 1: the CI fails before QA is done, so it waits for QA's verdict, which joins it in one list.
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         let before = woken(&st, &dev).len();
         crate::delivery::follow_all(&st).await;
+        assert_eq!(woken(&st, &dev).len(), before, "not before QA's verdict");
+        assert_eq!(standing(&st, slug, 41).0, "review");
+        let out = tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Rounds off." })).await.unwrap();
+        assert!(out.ends_with("The Dev is fixing #41 (round 1 of 3)."), "{out}");
         let w = woken(&st, &dev);
         assert_eq!(w.len(), before + 1);
         for want in [
-            "[Loft Delivery: spec #40] This is not a message from the user. The CI asked for changes on ticket #41 \"Store\" (round 1 of 3), submitted as `abc1234`, `fed4321`:",
+            "[Loft Delivery: spec #40] This is not a message from the user. qa agent (QA) and the CI asked for changes on ticket #41 \"Store\" (round 1 of 3), submitted as `abc1234`, `fed4321`:\n\n## QA (qa agent)\n\nRounds off.\n\n## CI\n\nThe CI failed on",
             "The CI failed on `c1c1c1c`, the newest commit of the spec branch `spec/40-rounds`, which includes the ticket. Failed: `test`.",
             "### `test`: failure\nhttps://github.com/octo/ci/actions/runs/1/job/77\n1 test failed\n",
             "panicked: off by one",
@@ -5952,7 +6007,9 @@ pub(crate) mod tests {
         ] {
             assert!(w.last().unwrap().contains(want), "missing {want:?} in {}", w.last().unwrap());
         }
-        assert_eq!(posts(&fake, slug, "issues/500/comments").last().unwrap()["body"], "**CI** failed on `c1c1c1c`, which includes ticket #41: `test`.");
+        // Each is posted on the PR when it comes.
+        let bodies: Vec<String> = posts(&fake, slug, "issues/500/comments").iter().map(|c| c["body"].as_str().unwrap().to_string()).collect();
+        assert_eq!(bodies[bodies.len() - 2..], ["**CI** failed on `c1c1c1c`, which includes ticket #41: `test`.".to_string(), "**QA** (qa agent) asks for changes on ticket #41 at `fed4321`.\n\nRounds off.".to_string()]);
         assert_eq!(fake.seen(&format!("/repos/{slug}/actions/jobs/77/logs")).len(), 1, "the failed job's log is downloaded once");
         assert_eq!(posts(&fake, slug, "issues/500/labels").last().unwrap(), &json!({ "labels": ["changes-requested"] }));
         assert_eq!(standing(&st, slug, 41).0, "started");
@@ -5967,13 +6024,13 @@ pub(crate) mod tests {
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         let before = woken(&st, &dev).len();
         let out = tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
-        assert!(out.contains("The CI failed on #41 (`test`). That's round 3 of changes, so it waits for the user now."), "{out}");
+        assert!(out.contains("The CI failed on #41 (`test`). That's round 3 of changes on #41, so it waits for the user now."), "{out}");
         assert_eq!(woken(&st, &dev).len(), before, "the Dev isn't woken a third time");
         assert_eq!(standing(&st, slug, 41).0, "needs_human");
         assert_eq!(posts(&fake, slug, "issues/41/labels").last().unwrap(), &json!({ "labels": ["needs-human"] }));
-        // #693: each Change round, by the CI or QA, the last one included.
-        assert_eq!(rounds_by(&delivery(&st, slug), 41), [vec!["ci".to_string()], vec!["qa".to_string()], vec!["ci".to_string()]]);
-        assert_eq!(crate::delivery::delivery_json(&st, &delivery(&st, slug))["measures"]["by"], json!({ "ci": 2, "qa": 1 }));
+        // #693: each Change round with who asked, the last one included: a CI red after every pass is a round of its own.
+        assert_eq!(rounds_by(&delivery(&st, slug), 41), [vec!["qa".to_string(), "ci".to_string()], vec!["qa".to_string()], vec!["ci".to_string()]]);
+        assert_eq!(crate::delivery::delivery_json(&st, &delivery(&st, slug))["measures"]["by"], json!({ "ci": 2, "qa": 2 }));
     }
 
     #[tokio::test]
@@ -5986,10 +6043,10 @@ pub(crate) mod tests {
         fake.route("GET", &format!("/repos/{slug}/actions/jobs/77/logs"), 200, json!("panicked"));
         let take = |st: &AppState| crate::agents::take_delivery_queue(&mut st.rt.lock().unwrap(), &qa.id);
 
-        // QA's run takes its round-0 wake, and the CI goes red while it reviews.
+        // QA's run takes its round-0 wake and asks for changes, and the Dev fixes them while that run goes on.
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         take(&st);
-        crate::delivery::follow_all(&st).await;
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Off by one." })).await.unwrap();
         assert_eq!(standing(&st, slug, 41).0, "started");
         // The Dev fixes and resubmits: QA's round-1 wake waits behind its running run.
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
@@ -6131,7 +6188,7 @@ pub(crate) mod tests {
         let in_review = |t: &mut crate::db::DeliveryTicket, commits: &[&str]| {
             t.state = "review".into();
             t.commits = commits.iter().map(|c| c.to_string()).collect();
-            t.verdicts = [("qa".to_string(), "pending".to_string()), ("ci".to_string(), "pending".to_string())].into();
+            t.verdicts = [("qa".to_string(), "pass".to_string()), ("ci".to_string(), "pending".to_string())].into();
         };
         // #41 is being fixed and #42 waits for its CI: the red CI is #41's to fix, so #42 just waits.
         crate::delivery::update(&st, slug, 40, |d| {
@@ -6337,7 +6394,7 @@ pub(crate) mod tests {
         assert_eq!(tickets_of(&st, slug), (states(&["started", "review", "open"]), Some(41)));
         let w = woken(&st, &dev);
         assert_eq!(w.len(), 3);
-        assert!(w[2].contains("qa agent (QA) asked for changes on ticket #41 \"Store\" (round 1 of 3), submitted as `abc1234`, `fed4321`:\n\nThe total is off by one."), "{}", w[2]);
+        assert!(w[2].contains("qa agent (QA) asked for changes on ticket #41 \"Store\" (round 1 of 3), submitted as `abc1234`, `fed4321`:\n\n## QA (qa agent)\n\nThe total is off by one."), "{}", w[2]);
         assert!(cleared_at_next_run(&st, &dev), "back to #41 from #42");
 
         // The fix is in with #42 still in review: nothing new.
@@ -6350,12 +6407,13 @@ pub(crate) mod tests {
     async fn a_red_ci_while_the_dev_builds_the_next_ticket_waits_for_its_submit() {
         let (fake, st) = (fake_github(), state());
         let slug = "octo/pl-ci";
-        let (dev, _) = pipelined(&st, &fake, "pl-ci", &["qa"], false).await;
+        let (dev, team) = pipelined(&st, &fake, "pl-ci", &["qa"], false).await;
         ci_on(&fake, slug, "spec/40-rounds", json!([run("completed", Some("failure"))]));
         fake.route("GET", &format!("/repos/{slug}/actions/jobs/77/logs"), 200, json!("thread 'store::total' panicked: off by one"));
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
 
-        crate::delivery::follow_all(&st).await;
+        // QA passes #41 and its CI, read at once, is red: a Change round of its own.
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
         assert_eq!(tickets_of(&st, slug), (states(&["changes", "started", "open"]), Some(42)));
         assert_eq!(woken(&st, &dev).len(), 2);
         assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().ticket(41).unwrap().rounds, 1);
@@ -6394,6 +6452,7 @@ pub(crate) mod tests {
         let (qa, sec, cr) = (&team[0], &team[1], &team[2]);
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Off by one." })).await.unwrap();
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
         let roles = ["You are the Dev on this Delivery", "You are QA on this Delivery", "You are Security on this Delivery", "You are the Code reviewer on this Delivery"];
         let limit = "but they can't change the Delivery's tools, its branch or how the work closes or merges.";
         let only = |w: &str, mine: Option<&str>| {
@@ -7051,6 +7110,7 @@ pub(crate) mod tests {
         let deletes = || fake.seen(&format!("/repos/{slug}/issues/500/labels/changes-requested")).iter().filter(|s| s.method == "DELETE").count();
         tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Off by one." })).await.unwrap();
         assert_eq!(posts(&fake, slug, "issues/500/labels").last().unwrap(), &json!({ "labels": ["changes-requested"] }));
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
         assert!(woken(&st, dev).last().unwrap().contains("Fix it on the ticket branch `ticket/41-store`"));
         tool(&st, dev, "submit_ticket", submit_41()).await.unwrap();
         tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
@@ -7474,6 +7534,7 @@ pub(crate) mod tests {
         assert!(woken(&st, qa)[0].contains("Loft posts it on the ticket's Loft issue."));
         tool(&st, qa, "review_ticket", json!({ "number": store.id, "verdict": "changes", "notes": "Saving twice loses data." })).await.unwrap();
         assert!(notes_on(&st, &store.id).contains(&"**QA** (qa agent) asks for changes on ticket \"Store\" at `abc1234`.\n\nSaving twice loses data.".to_string()));
+        tool(&st, sec, "review_ticket", json!({ "number": store.id, "verdict": "pass", "notes": "ok" })).await.unwrap();
         assert!(woken(&st, dev).last().unwrap().contains(&format!("call `mcp__loft__submit_ticket` again with \"{}\"", store.id)));
         tool(&st, dev, "submit_ticket", submit(&store.id)).await.unwrap();
         tool(&st, qa, "review_ticket", json!({ "number": store.id, "verdict": "pass", "notes": "Fixed." })).await.unwrap();
@@ -9878,7 +9939,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn changes_from_the_other_reviewer_end_the_stalled_review() {
+    async fn changes_from_the_other_reviewer_keep_the_stalled_review_waiting_for_the_late_verdict() {
         let st = state();
         let fake = own_fake(&st);
         let slug = "octo/st-changes";
@@ -9886,7 +9947,12 @@ pub(crate) mod tests {
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         run_starts(&st, &team[0]);
         crate::delivery::run_ended(&st, &team[0].id, false).await;
-        tool(&st, &team[1], "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "It leaks the token." })).await.unwrap();
+        let out = tool(&st, &team[1], "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "It leaks the token." })).await.unwrap();
+        assert!(out.ends_with("#41 waits for its other reviewers. Loft sends the Dev one list with every reviewer's notes once their verdicts are in."), "{out}");
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.tickets[0].state.as_str()), ("stalled", "review"), "QA's verdict is still owed");
+        // QA's late verdict is taken, not refused, and ends the step: back with the Dev, who is woken.
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
         let d = delivery(&st, slug);
         assert_eq!((d.state.as_str(), d.tickets[0].state.as_str()), ("running", "started"), "back with the Dev, who is woken");
     }
@@ -10393,7 +10459,7 @@ pub(crate) mod tests {
         let brief = w.last().unwrap();
         assert!(brief.contains("You are the Dev on this Delivery: build ticket #41"), "the role brief: {brief}");
         assert!(brief.contains("This is a resume: #41 waited for the user after 3 rounds of changes; they looked at it, so it gets a fresh 3 rounds, and the user pressed Resume."), "{brief}");
-        assert!(brief.contains("The last notes asking for changes, also on the spec PR https://github.com/octo/nh-ticket/pull/500:\n\nChange 3: the total is off by one."), "{brief}");
+        assert!(brief.contains("The last notes asking for changes, also on the spec PR https://github.com/octo/nh-ticket/pull/500:\n\n## QA (qa agent)\n\nChange 3: the total is off by one."), "{brief}");
         assert!(!brief.contains("Change 2:"), "only the last notes: {brief}");
 
         // A fresh set of rounds: the first two go back to the Dev, the third to the user again.
@@ -10410,7 +10476,7 @@ pub(crate) mod tests {
         assert!(out.contains("That's round 3 of changes on #41, so it waits for the user now."), "{out}");
         assert_eq!(posts(&fake, slug, "issues/41/labels").iter().filter(|l| **l == json!({ "labels": ["needs-human"] })).count(), 2);
         assert_eq!(st.db.get_task(&ticket.id).unwrap().unwrap().status, "blocked");
-        assert_eq!(delivery(&st, slug).last_notes, "Change 6.");
+        assert_eq!(delivery(&st, slug).last_notes, "## QA (qa agent)\n\nChange 6.");
     }
 
     #[tokio::test]
@@ -10482,7 +10548,7 @@ pub(crate) mod tests {
         let w = woken(&st, dev);
         assert_eq!(w.len(), before + 1);
         let brief = w.last().unwrap();
-        assert!(brief.contains(&format!("The last notes asking for changes, also on its Loft issue {}:\n\nRound 3: saving twice loses data.", store.id)), "{brief}");
+        assert!(brief.contains(&format!("The last notes asking for changes, also on its Loft issue {}:\n\n## QA (qa agent)\n\nRound 3: saving twice loses data.", store.id)), "{brief}");
         assert!(fake.seen("/").is_empty(), "nothing is labelled: no GitHub at all");
     }
 
@@ -13708,9 +13774,9 @@ pub(crate) mod tests {
         fake.route("GET", &format!("/repos/{slug}/actions/jobs/77/logs"), 200, json!("panicked: off by one"));
         crate::project_settings::set(&st, name, "max_rounds", &json!(2), None).unwrap();
 
-        // Round 1 of the project's 2.
+        // Round 1 of the project's 2: the CI's, once QA passes.
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
-        crate::delivery::follow_all(&st).await;
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
         assert!(woken(&st, &dev).last().unwrap().contains("The CI asked for changes on ticket #41 \"Store\" (round 1 of 2)"), "{:?}", woken(&st, &dev));
         assert_eq!(standing(&st, slug, 41).0, "started");
 
@@ -13718,7 +13784,7 @@ pub(crate) mod tests {
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         let before = woken(&st, &dev).len();
         let out = tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
-        assert!(out.contains("The CI failed on #41 (`test`). That's round 2 of changes, so it waits for the user now."), "{out}");
+        assert!(out.contains("The CI failed on #41 (`test`). That's round 2 of changes on #41, so it waits for the user now."), "{out}");
         assert_eq!((standing(&st, slug, 41).0.as_str(), woken(&st, &dev).len()), ("needs_human", before));
     }
 
