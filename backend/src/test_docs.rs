@@ -82,8 +82,20 @@ const PATTERNS: &[Pattern] = &[
 /// agents do, so they are never tests or docs, whatever else matches.
 const NEVER: &[&str] = &["CLAUDE.md", "AGENTS.md", "SKILL.md", "DESIGN.md", ".claude/", ".github/"];
 
+/// Extensions of source code and scripts. A docs folder (`docs/`, `doc/`) holds docs, but also the scripts that build
+/// them, or a site's pages (Next.js `app/docs/page.tsx`): a file with one of these isn't docs because of its folder.
+/// A docs name row (`*.md`) and the test rows still apply to it.
+const CODE: &[&str] = &[
+    "rs", "py", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "vue", "svelte", "astro", "swift", "m", "mm", "go",
+    "rb", "java", "kt", "kts", "scala", "cs", "fs", "c", "h", "cc", "cpp", "hpp", "php", "ex", "exs", "dart", "lua", "pl",
+    "sh", "bash", "zsh", "fish", "ps1", "bat",
+];
+
 impl Pattern {
     fn matches(&self, path: &str) -> bool {
+        if self.kind == Kind::Docs && self.path.ends_with('/') && is_code(path) {
+            return false;
+        }
         matches(self.path, path)
     }
 }
@@ -102,6 +114,12 @@ fn matches(pattern: &str, path: &str) -> bool {
     }
 }
 
+/// Whether `path`'s file name ends with one of [`CODE`]'s extensions.
+fn is_code(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').is_some_and(|(_, ext)| CODE.iter().any(|c| ext.eq_ignore_ascii_case(c)))
+}
+
 /// Whether `name` matches `pattern`, whose every `*` matches any run of characters.
 fn glob(pattern: &str, name: &str) -> bool {
     let mut parts = pattern.split('*');
@@ -118,7 +136,8 @@ fn glob(pattern: &str, name: &str) -> bool {
     rest.len() >= last.len() && rest.ends_with(last)
 }
 
-/// What the changed file `path` is: [`NEVER`] first, then the first row of [`PATTERNS`] it matches.
+/// What the changed file `path` is: [`NEVER`] first, then the first row of [`PATTERNS`] it matches (a docs folder row
+/// never matches source code, see [`CODE`]).
 pub(crate) fn kind(path: &str) -> Kind {
     let path = path.replace('\\', "/");
     if NEVER.iter().any(|p| matches(p, &path)) {
@@ -145,6 +164,13 @@ mod tests {
         ("manual.adoc", Kind::Docs),
         ("docs/fixtures/needs-you.json", Kind::Docs),
         ("doc/diagram.png", Kind::Docs),
+        // Source code under a docs folder is code: a script that builds the docs, a site's page.
+        ("docs/showcase/tools/build.py", Kind::Other),
+        ("docs/showcase/tools/shoot_web.js", Kind::Other),
+        ("app/docs/page.tsx", Kind::Other),
+        ("doc/gen.SH", Kind::Other),
+        ("docs/api/store.test.ts", Kind::Test),
+        ("docs/showcase/notes.md", Kind::Docs),
         ("backend/tests/delivery.rs", Kind::Test),
         ("test/helpers.js", Kind::Test),
         ("web/e2e/login.ts", Kind::Test),

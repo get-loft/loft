@@ -29,7 +29,7 @@ from a run woken before the commit is refused. With changes, no verdict of their
 keeps a pass at the Dev's next submit: they review it again even when the fix changes only tests and docs.
 
 What counts as a test or docs file is one table, `PATTERNS` in `backend/src/test_docs.rs`, and the files that never
-do, `NEVER`. Nothing else in Loft names a test or docs path.
+do, `NEVER`, and the source code a docs folder doesn't cover, `CODE`. Nothing else in Loft names a test or docs path.
 
 ## A row
 
@@ -49,7 +49,7 @@ test("src/test/"),   // a run of folders, at any depth
 
 | Stack | Tests | Docs |
 | --- | --- | --- |
-| Any | `tests/`, `test/`, `e2e/` | `*.md`, `*.mdx`, `*.markdown`, `*.rst`, `*.adoc`, `docs/`, `doc/` |
+| Any | `tests/`, `test/`, `e2e/` | `*.md`, `*.mdx`, `*.markdown`, `*.rst`, `*.adoc`, `docs/`, `doc/` (no source code) |
 | JavaScript, TypeScript | `*.test.*`, `*.spec.*`, `__tests__/`, `__snapshots__/`, `__mocks__/` | |
 | Python | `test_*.py`, `*_test.py`, `conftest.py` | |
 | Go | `*_test.go`, `testdata/` | |
@@ -59,6 +59,11 @@ test("src/test/"),   // a run of folders, at any depth
 | Elixir | `*_test.exs` | |
 | PHP | `*Test.php` | |
 | Dart, Flutter | `*_test.dart`, `integration_test/` | |
+
+A docs folder row (`docs/`, `doc/`) never matches source code or a script: a file whose extension is in `CODE`
+(`.py`, `.js`, `.ts`, `.tsx`, `.rs`, `.swift`, `.go`, `.rb`, `.sh`…) isn't docs because of its folder. So
+`docs/tools/build.py` and Next.js `app/docs/page.tsx` are product, while `docs/guide.md` and `docs/fixtures/a.json`
+are docs and `docs/api/store.test.ts` is a test (the other rows still apply).
 
 ## Never tests or docs
 
