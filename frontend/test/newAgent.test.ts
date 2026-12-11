@@ -1,7 +1,7 @@
 // Run with `pnpm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { BLANK_CUSTOM, CAN_FIX, EMPTY_FORM, FRESH_CONTEXT, applyPick, canFixForRole, canFixOptions, isReviewer, createPayload, currentPick, pickLocked, pickNumber, pickerFooter, pickerKey, refillTemplate, rolePicks, withTeam, type AgentTemplate } from "../src/lib/newAgent.ts";
+import { BLANK_CUSTOM, CAN_FIX, EMPTY_FORM, FRESH_CONTEXT, applyPick, canFixOptions, isReviewer, ownFix, shownFix, createPayload, currentPick, pickLocked, pickNumber, pickerFooter, pickerKey, refillTemplate, rolePicks, withTeam, type AgentTemplate } from "../src/lib/newAgent.ts";
 
 // What `GET /api/agent-templates` serves, in its order, cut down.
 const tpl = (key: string, name: string, role: string, model = "sonnet", interval_minutes = 0, project = "site"): AgentTemplate => ({
@@ -162,9 +162,14 @@ test("What this reviewer can fix: three values for the four reviewer roles, the 
   for (const p of [...team, ...solo]) assert.ok(!("can_fix" in createPayload(applyPick(EMPTY_FORM, p, served()))), p.key);
 });
 
-test("changing the role carries the old role's default to the new one's; a value of its own stays", () => {
-  assert.equal(canFixForRole("tests_docs", "qa", "security"), "nothing");
-  assert.equal(canFixForRole("nothing", "security", "code_reviewer"), "tests_docs");
-  assert.equal(canFixForRole("anything", "qa", "security"), "anything");
-  assert.equal(canFixForRole("tests_docs", "security", "designer"), "tests_docs");
+test("the role's default follows the role, and a value of its own survives a role round trip", () => {
+  // Following QA's default: Security's, then QA's again.
+  const follows = ownFix("tests_docs", "qa");
+  assert.equal(follows, "");
+  assert.deepEqual(["security", "dev", "qa"].map((r) => shownFix(follows, r)), ["nothing", "nothing", "tests_docs"]);
+  // QA's own Nothing (QA round 1): through Dev and back it stays Nothing, and so does Any file.
+  for (const v of ["nothing", "anything"]) {
+    const own = ownFix(v, "qa");
+    assert.deepEqual(["dev", "security", "qa"].map((r) => shownFix(own, r)), [v, v, v], v);
+  }
 });

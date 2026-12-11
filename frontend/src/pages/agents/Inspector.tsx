@@ -11,7 +11,7 @@ import { Sticker } from "../../components/Sticker";
 import { PermissionCard } from "./PermissionCard";
 import { GroupInput, ProjectsField } from "./ProjectsField";
 import { projectsOf, withTyped } from "../../lib/team";
-import { CAN_FIX_HINT, FRESH_CONTEXT, canFixForRole, canFixOptions, isReviewer, roleFixes } from "../../lib/newAgent";
+import { CAN_FIX_HINT, FRESH_CONTEXT, canFixOptions, isReviewer, ownFix, shownFix } from "../../lib/newAgent";
 import { agentFile, agentFileName } from "../../lib/agentFile";
 import { AutonomyTab } from "./AutonomyTab";
 import { MemoryTab } from "./MemoryTab";
@@ -131,14 +131,17 @@ export const FRESH_CONTEXT_HINT =
   "Before Delivery starts it on a new ticket, Loft clears its context like Clear context does: always, or with Above 80k (the smart zone) or a higher threshold only once its context reaches it. Long-term memory carries over, /resume brings the old session back, and review rounds of the same ticket keep their context.";
 
 
-type Draft = { group: string; projects: string[] } & Pick<Agent, "name" | "personality" | "prompt" | "model" | "effort" | "subagent_model" | "max_subagents" | "role" | "fresh_context" | "permission_mode"> & { can_fix: string };
+type Draft = { group: string; projects: string[] } & Pick<Agent, "name" | "personality" | "prompt" | "model" | "effort" | "subagent_model" | "max_subagents" | "role" | "fresh_context" | "permission_mode"> & {
+  /** What the reviewer can fix, its own value: "" follows its role's default, through role changes too. */
+  can_fix: string;
+};
 
 function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: Agent; groups: string[]; projects: string[]; lastOfTeam: boolean; onCleared: () => void }) {
   const initial = useMemo<Draft>(
     () => ({
       name: agent.name, group: agent.group ?? "", projects: projectsOf(agent), personality: agent.personality, prompt: agent.prompt,
       model: agent.model, effort: agent.effort, subagent_model: agent.subagent_model ?? "", max_subagents: agent.max_subagents ?? null, role: agent.role || "custom", fresh_context: agent.fresh_context ?? "above_80k", permission_mode: agent.permission_mode,
-      can_fix: agent.can_fix ?? roleFixes(agent.role || "custom"),
+      can_fix: ownFix(agent.can_fix ?? "", agent.role),
     }),
     [agent],
   );
@@ -164,8 +167,6 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
   const dirty = (Object.keys(initial) as (keyof Draft)[]).some((k) => JSON.stringify(initial[k]) !== JSON.stringify(draft[k]));
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const discard = () => (setDraft(initial), setTyped(""));
-  // A reviewer that kept its role's default takes the new role's.
-  const setRole = (role: string) => setDraft((d) => ({ ...d, role, can_fix: canFixForRole(d.can_fix, d.role, role) }));
   const team = draft.group.trim();
 
   const save = () => {
@@ -174,7 +175,7 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
     return saving.run(async () => {
       // What a reviewer can fix goes only with a reviewer's role.
       const { can_fix, ...rest } = draft;
-      const saved = await api.updateAgent(agent.id, isReviewer(draft.role) ? { ...rest, can_fix } : rest);
+      const saved = await api.updateAgent(agent.id, isReviewer(draft.role) ? { ...rest, can_fix: shownFix(can_fix, draft.role) } : rest);
       setTyped("");
       setNotice(saved.notice ?? null);
     });
@@ -266,7 +267,7 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
       </div>
 
       <Field label="Role" hint={roleHint(team)}>
-        <select className="input" value={draft.role} onChange={(e) => setRole(e.target.value)}>
+        <select className="input" value={draft.role} onChange={(e) => set("role", e.target.value)}>
           {ROLES.map((r) => (
             <option key={r.value} value={r.value} disabled={r.value === "lead" && !team && draft.role !== "lead"}>
               {r.label}: {r.hint}
@@ -286,7 +287,7 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
 
       {isReviewer(draft.role) && (
         <Field label="What this reviewer can fix" hint={CAN_FIX_HINT}>
-          <select className="input" value={draft.can_fix} onChange={(e) => set("can_fix", e.target.value)}>
+          <select className="input" value={shownFix(draft.can_fix, draft.role)} onChange={(e) => set("can_fix", ownFix(e.target.value, draft.role))}>
             {canFixOptions(draft.role, roleLabel(draft.role)).map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
           </select>
         </Field>

@@ -47,8 +47,11 @@ export const roleFixes = (role = "") => (role === "qa" || role === "code_reviewe
 export const canFixOptions = (role: string | undefined, label: string) =>
   CAN_FIX.map((o) => ({ value: o.value, label: o.value === roleFixes(role) ? `${o.label} (${label} default)` : o.label }));
 
-/** The value once the role changes from `from` to `to`: the old role's default becomes the new one's, a value of its own stays. */
-export const canFixForRole = (can: string, from: string | undefined, to: string) => (can === roleFixes(from) ? roleFixes(to) : can);
+/** The agent's own value, as the backend keeps it: "" when `value` is `role`'s default, so it follows its role through role changes. */
+export const ownFix = (value: string, role?: string) => (value === roleFixes(role) ? "" : value);
+
+/** What it can fix as an agent of `role`: its own value, else the role's default. */
+export const shownFix = (own: string, role?: string) => own || roleFixes(role);
 
 /** An Agent template, as `GET /api/agent-templates` serves it: the same list `loft` creates agents from, its instructions filled in for the project asked for. */
 export type AgentTemplate = {
