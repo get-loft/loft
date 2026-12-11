@@ -7077,6 +7077,91 @@ pub(crate) mod tests {
         assert_eq!(crate::agents::client_json(&st.db.get_agent(&qa.id).unwrap().unwrap())["can_fix"], "tests_docs");
     }
 
+    // ---- What this reviewer can fix (#697) ----
+
+    #[tokio::test]
+    async fn a_pass_with_a_product_commit_from_a_reviewer_that_fixes_any_file_wakes_the_roles_that_passed() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fx-any", "octo/fx-any");
+        let (dev, team) = building(&st, &fake, name, &["qa", "security"]).await;
+        let (qa, sec) = (&team[0], &team[1]);
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        let (devs, secs) = (woken(&st, &dev).len(), woken(&st, sec).len());
+
+        // The settings change QA to Any file, and Security to Tests and docs only: each holds from the next verdict and brief.
+        st.db.update_agent(&qa.id, |a| a.can_fix = "anything".into()).unwrap();
+        st.db.update_agent(&sec.id, |a| a.can_fix = "tests_docs".into()).unwrap();
+        let qa = st.db.get_agent(&qa.id).unwrap().unwrap();
+
+        // A test-only commit wakes nobody, as with Tests and docs only.
+        commit_files(&fake, slug, "1234567abc", &["backend/tests/store.rs"]);
+        commit_files(&fake, slug, "0123abcd", &["backend/src/store.rs"]);
+        let out = tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Fixed the empty store.", "commits": ["1234567abc", "0123abcd"] })).await.unwrap();
+        assert_eq!(
+            out,
+            "Posted your pass, with your commits `1234567` (`backend/tests/store.rs`), `0123abc` (`backend/src/store.rs`) on #500. Your commits change product code, so security agent (Security) reviews #41 again: it waits for its verdict."
+        );
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pass", "security": "pending" }));
+        assert_eq!(woken(&st, &dev).len(), devs, "the Dev isn't woken");
+        let again = woken(&st, sec);
+        assert_eq!(again.len(), secs + 1, "Security is woken to review again");
+        let brief = again.last().unwrap();
+        assert!(brief.contains("submitted as `abc1234`, `fed4321`, `1234567`, `0123abc`"), "{brief}");
+        assert!(brief.contains("- What you can fix yourself is only tests and docs"), "the new limit: {brief}");
+        assert!(pr_comments(&fake, slug).last().unwrap().ends_with("It changes product code, so Security reviews it again now."), "{:?}", pr_comments(&fake, slug));
+
+        // Security passes again: the ticket waits only for its CI, then closes.
+        ci_on(&fake, slug, "spec/40-rounds", json!([run("completed", Some("success"))]));
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Still ok." })).await.unwrap();
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+    }
+
+    #[tokio::test]
+    async fn changes_with_a_product_commit_drop_the_other_roles_pass_so_they_review_the_next_submit() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fx-any-changes", "octo/fx-any-changes");
+        let (dev, team) = building(&st, &fake, name, &["qa", "security"]).await;
+        let (qa, sec) = (&team[0], &team[1]);
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        st.db.update_agent(&qa.id, |a| a.can_fix = "anything".into()).unwrap();
+        let qa = st.db.get_agent(&qa.id).unwrap().unwrap();
+        let secs = woken(&st, sec).len();
+
+        commit_files(&fake, slug, "0123abcd", &["backend/src/store.rs"]);
+        let out = tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "The API still drops the error.", "commits": ["0123abcd"] })).await.unwrap();
+        assert!(out.starts_with("Posted your changes, with your commits `0123abc` (`backend/src/store.rs`) on #500."), "{out}");
+        assert_eq!(woken(&st, sec).len(), secs, "nobody reviews it again before the Dev's fix");
+        assert_eq!(verdicts(&st, slug, 41), json!({ "qa": "changes" }), "Security's pass is gone");
+        assert!(pr_comments(&fake, slug).last().unwrap().ends_with("It changes product code, so Security reviews it again with the Dev's fix."));
+
+        // The Dev's fix changes only a test, yet Security reviews it: its pass came before QA's product commit.
+        commit_files(&fake, slug, "1234567abc", &["backend/tests/api.rs"]);
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "0123abcd", "1234567abc"] })).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) and security agent (Security) are reviewing it"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_set_to_nothing_has_any_commit_refused() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fx-nothing", "octo/fx-nothing");
+        let (dev, team) = building(&st, &fake, name, &["qa", "security"]).await;
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        st.db.update_agent(&team[0].id, |a| a.can_fix = "nothing".into()).unwrap();
+        let qa = st.db.get_agent(&team[0].id).unwrap().unwrap();
+        commit_files(&fake, slug, "1234567abc", &["backend/tests/store.rs"]);
+        let err = tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok", "commits": ["1234567abc"] })).await.unwrap_err();
+        assert!(err.starts_with("You can't commit fixes yourself: as QA, what you can fix is nothing."), "{err}");
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pending", "security": "pending" }));
+    }
+
     /// `building` for both tickets: closing #42 is routed too.
     async fn building_both(st: &AppState, fake: &Fake, name: &str, roles: &[&str]) -> (Agent, Vec<Agent>) {
         let out = building(st, fake, name, roles).await;

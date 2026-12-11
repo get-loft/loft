@@ -18,7 +18,13 @@ in Loft, with `git diff` in the project's own repo.
 The same table locks what a reviewer commits itself. An agent's "What this reviewer can fix" is nothing, tests and docs
 (the default for QA and the Code reviewer), or any file; Security and the Designer default to nothing. A reviewer lists
 its own commits with its verdict (`review_ticket`'s `commits`), and Loft refuses the verdict, naming the files, when a
-commit isn't on the branch or changes a file the agent can't fix. Nothing is posted then.
+commit isn't on the branch or changes a file the agent can't fix. Nothing is posted then. The option is in the agent's
+Config tab, for those four roles only (`PATCH /api/agents/<id>` with `can_fix`: `nothing`, `tests_docs` or
+`anything`), and holds from its next verdict and brief.
+
+A reviewer set to any file whose commits change another file than tests and docs fixed the ticket like the Dev would,
+so the same rule applies: every other role that passed the ticket reviews it again. With a pass, Loft wakes them at
+once and the ticket waits for their verdicts; with changes, their pass is dropped and they review the Dev's next submit.
 
 What counts as a test or docs file is one table, `PATTERNS` in `backend/src/test_docs.rs`, and the files that never
 do, `NEVER`. Nothing else in Loft names a test or docs path.

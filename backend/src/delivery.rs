@@ -2682,7 +2682,7 @@ fn short(sha: &str) -> &str {
 fn what_you_fix(d: &Delivery, fixes: &str, refs: &str) -> String {
     let what = match fixes {
         "nothing" => return "What you can fix yourself is nothing: say in `notes` what's wrong, and the Dev fixes it.".into(),
-        "anything" => "any file",
+        "anything" => "any file: a commit to product code has the ticket's other reviewers check it again",
         _ => "only tests and docs: a missing or wrong test, a line of docs",
     };
     format!(
@@ -4110,6 +4110,17 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     }
     // Tests and docs the reviewer committed itself, checked before anything is posted.
     let mine = reviewer_commits(state, &d, Some(&t), me, args).await?;
+    // A commit to product code, from a reviewer that can fix any file, is a fix like the Dev's: by the rule of who
+    // reviews a fix again, every other role that passed the ticket checks it again. With a pass, now; with changes, on the
+    // Dev's next submit.
+    let product = mine.iter().any(|(_, files)| !crate::test_docs::only_tests_or_docs(files));
+    let again: Vec<(String, crate::db::Agent)> = if product {
+        let passed = t.checks.iter().flatten().filter(|r| r.as_str() != role && t.verdicts.get(*r).is_some_and(|v| v == "pass"));
+        passed.filter_map(|r| reviewer(state, &d, &t, r).map(|a| (r.clone(), a))).collect()
+    } else {
+        vec![]
+    };
+    let again_roles = list_of(&again.iter().map(|(r, _)| crate::planning::role_label(r).to_string()).collect::<Vec<_>>());
     if t.reviewers.get(role) != Some(&me.id) {
         // A teammate of a reviewer that left takes the review over, with its later rounds.
         let record = |d: &mut Delivery| {
@@ -4131,6 +4142,12 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let body = if notes.is_empty() { head } else { format!("{head}\n\n{notes}") };
     let shown = committed(&mine);
     let body = if mine.is_empty() { body } else { format!("{body}\n\nCommitted on the {} `{}`: {shown}.", branch_name(&d), d.branch) };
+    let body = if again.is_empty() {
+        body
+    } else {
+        let when = if verdict == "pass" { "now" } else { "with the Dev's fix" };
+        format!("{body} It changes product code, so {again_roles} {} it again {when}.", if again.len() == 1 { "reviews" } else { "review" })
+    };
     let (on, labelled) = if d.local {
         // A plan kept in Loft: the verdict is a note on the ticket's Loft issue.
         note(state, &t.id, &me.id, &body);
@@ -4176,6 +4193,16 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
                 t.asks.remove("ci");
                 t.no_ci.clear();
             }
+            // The roles that passed before a product commit: with a pass they review it now, with changes their pass
+            // is gone, so the Dev's next submit has them review again.
+            for (r, a) in &again {
+                if verdict == "pass" {
+                    t.verdicts.insert(r.clone(), "pending".into());
+                    t.reviewers.insert(r.clone(), a.id.clone());
+                } else {
+                    t.verdicts.remove(r);
+                }
+            }
             t.logged(role, verdict, if verdict == "changes" { notes } else { "" });
             let passed = t.verdicts.iter().all(|(r, v)| v == "pass" || r == "ci" && v == "pending");
             if let Some((i, next)) = next.as_ref().filter(|_| passed) {
@@ -4203,6 +4230,13 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         return Ok(format!("{posted} Next on {name}: {} reviewing it.", reviewer_names(&next)));
     }
     let t = d.ticket(n).expect("just saved");
+    if verdict == "pass" && !again.is_empty() {
+        for (r, a) in &again {
+            let step = Step::Review { ticket: n, role: r.clone(), round: t.rounds };
+            crate::agents::wake_on_ticket(state, &a.id, &ticket_key(&d, Some(n)), false, review_brief(state, &d, t, r).await, wake_for(&d, step));
+        }
+        return Ok(format!("{posted} Your commits change product code, so {} {} {name} again: it waits for {}.", reviewer_names(&again), if again.len() == 1 { "reviews" } else { "review" }, if again.len() == 1 { "its verdict" } else { "their verdicts" }));
+    }
     if step_open(t) {
         // A stalled Delivery stays stalled: the verdict it waits on may be the other reviewer's.
         let list = if asks_changes(t) { " Loft sends the Dev one list with every reviewer's notes once their verdicts are in." } else { "" };

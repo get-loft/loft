@@ -54,6 +54,8 @@ export type Agent = {
   fresh_context?: string;
   /** Whether that setting applies: to every agent but a Lead that only coordinates (its team has a Dev). */
   fresh_context_applies?: boolean;
+  /** What it can fix in a Delivery review: "nothing", "tests_docs" or "anything", its role's default when it has none of its own. */
+  can_fix?: string;
   avatar: Avatar;
   status: "idle" | "running" | "waiting" | "error" | string;
   status_text: string;
