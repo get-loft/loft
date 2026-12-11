@@ -88,6 +88,18 @@ _Avoid_: Target branch, trunk
 A project setting for when a Delivery waits for CI: `per ticket` (each ticket closes only with its CI green, the default) or `at the end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready). It changes only what Loft waits for, never which workflows GitHub runs.
 _Avoid_: CI policy, CI level, light CI
 
+**Loft CI**:
+Loft running a project's checks itself, on the machine it runs on, for a Delivery's tickets, instead of waiting for the repo's CI on GitHub.
+_Avoid_: Local CI, native CI, runner, checks (alone)
+
+**CI recipe**:
+The commands of a project that the Loft CI runs.
+_Avoid_: Workflow (that is a GitHub Actions workflow), pipeline, script
+
+**CI run**:
+One execution of a project's CI recipe by the Loft CI, recorded for one exact content of the code rather than for a commit, so the same content is never run twice.
+_Avoid_: Run (alone: that is an agent's), check run (that is GitHub's), job
+
 **Billing block**:
 GitHub refused to start a Delivery's CI jobs because the account's payments failed or its Actions spending limit was reached. Loft stalls the Delivery with a Needs you item linking the billing page, never sends the Dev a fix round for it, and reruns the failed jobs when the user resumes.
 _Avoid_: CI failure, quota error
