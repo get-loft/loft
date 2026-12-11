@@ -2683,7 +2683,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["ticket", "dev"] }
     }), json!({
         "name": "submit_ticket",
-        "description": "As the Dev on a Delivery: hand in the ticket Loft gave you once its commits are pushed to the spec branch and your local tests pass. Don't wait for the CI: Loft follows it. Loft wakes the project's ticket reviewers (its QA, its Security and, on a UI ticket, its Designer, unless its Project settings say otherwise) to review them, hands you the next unblocked ticket meanwhile, and closes the ticket when they pass and, unless the project's CI mode is `at the end`, the CI is green. On changes or a red CI, Loft waits for every reviewer's verdict, then wakes you once with one list: each reviewer's notes and the failure's log, after you submit the ticket you're building. Fix with new commits and submit again. A ticket with acceptance criteria needs your criterion → test map: for each criterion, the test that proves it, or `manual` with the steps when no test fits. Loft refuses a submit that leaves a criterion without proof, posts the map on the spec PR, and its QA starts from it. Submitting a fix, the last map stands unless you give a new one. Fixes asked for in the final Code Review are submitted with the spec PR's number, with no map.",
+        "description": "As the Dev on a Delivery: hand in the ticket Loft gave you once its commits are pushed to the spec branch and your local tests pass. Don't wait for the CI: Loft follows it. Loft wakes the project's ticket reviewers (its QA, its Security and, on a UI ticket, its Designer, unless its Project settings say otherwise) to review them, hands you the next unblocked ticket meanwhile, and closes the ticket when they pass and, unless the project's CI mode is `at the end`, the CI is green. On changes or a red CI, Loft waits for every reviewer's verdict, then wakes you once with one list: each reviewer's notes and the failure's log, after you submit the ticket you're building. Fix with new commits and submit again: when they change only tests and docs, only the reviewers that didn't pass review them again. A ticket with acceptance criteria needs your criterion → test map: for each criterion, the test that proves it, or `manual` with the steps when no test fits. Loft refuses a submit that leaves a criterion without proof, posts the map on the spec PR, and its QA starts from it. Submitting a fix, the last map stands unless you give a new one. Fixes asked for in the final Code Review are submitted with the spec PR's number, with no map.",
         "inputSchema": { "type": "object", "properties": {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number, or its Loft issue id in a plan kept in Loft; for final Code Review fixes, the spec PR's number, or the spec's Loft issue id." },
             "commits": { "type": "array", "items": { "type": "string" }, "description": "The SHAs of all the ticket's commits, oldest first." },
@@ -3278,8 +3278,62 @@ fn in_progress(state: &AppState, slug: &str) -> String {
     if names.is_empty() { "No ticket is being built there now.".into() } else { format!("Being built there now: {}.", names.join(", ")) }
 }
 
+/// GitHub lists at most this many of a commit's files: one with as many may have more Loft doesn't see.
+const COMMIT_FILES: usize = 300;
+
+/// The files ticket `t`'s fix changed: those of each of its `commits` that its last submit didn't have. None when Loft
+/// can't tell: no new commit (the same ones handed in again), or one whose files it couldn't read.
+async fn fix_files(state: &AppState, d: &Delivery, t: &DeliveryTicket, commits: &[String]) -> Option<Vec<String>> {
+    let same = |a: &str, b: &str| a.starts_with(b) || b.starts_with(a);
+    let new: Vec<&String> = commits.iter().filter(|c| !t.commits.iter().any(|o| same(&o.to_ascii_lowercase(), c))).collect();
+    if new.is_empty() {
+        return None;
+    }
+    let mut files = vec![];
+    for sha in new {
+        files.extend(commit_files(state, d, t, sha).await?);
+    }
+    Some(files)
+}
+
+/// The files commit `sha` of ticket `t` changed, from its first parent, a renamed file under both names. None when Loft
+/// can't read them.
+async fn commit_files(state: &AppState, d: &Delivery, t: &DeliveryTicket, sha: &str) -> Option<Vec<String>> {
+    if d.local {
+        let dir = repo_dir(state, &d.project, &t.repo).ok()?;
+        let out = git(&dir, &["diff", "--name-only", "--no-renames", &format!("{sha}^1"), sha]).await;
+        return out.map(|o| o.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()).inspect_err(|e| tracing::warn!("delivery {}: couldn't read the files of `{}`: {e}", d.repo, short(sha))).ok();
+    }
+    let repo = if t.repo.is_empty() { &d.repo } else { &t.repo };
+    let v = match crate::github::get(state, &format!("/repos/{repo}/commits/{sha}")).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("delivery {}#{}: couldn't read the files of `{}`: {e}", d.repo, d.spec, short(sha));
+            return None;
+        }
+    };
+    let files = v["files"].as_array().filter(|fs| fs.len() < COMMIT_FILES)?;
+    let names = files.iter().flat_map(|f| [&f["filename"], &f["previous_filename"]]).filter_map(Value::as_str);
+    Some(names.map(String::from).collect())
+}
+
+/// What a fix that changed `files` changed when they are only tests and docs: "tests", "docs" or "tests and docs".
+fn only_of(files: &[String]) -> Option<&'static str> {
+    use crate::test_docs::{kind, Kind};
+    if !crate::test_docs::only_tests_or_docs(files) {
+        return None;
+    }
+    let (tests, docs) = (files.iter().any(|f| kind(f) == Kind::Test), files.iter().any(|f| kind(f) == Kind::Docs));
+    Some(match (tests, docs) {
+        (true, true) => "tests and docs",
+        (true, false) => "tests",
+        _ => "docs",
+    })
+}
+
 /// `submit_ticket`: the Dev hands in its commits, and Loft wakes the team's reviewers (or closes the ticket
-/// when the team has none).
+/// when the team has none). A fix after a Change round that changes only tests and docs ([`crate::test_docs`]) is
+/// reviewed again only by the roles that didn't pass it.
 async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result<String, String> {
     let commits = crate::planning::commits_in(args)?;
     if let Some(out) = final_submit(state, me, args, &commits).await {
@@ -3316,7 +3370,17 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     refuse_unpushed(state, &d, &commits).await?;
     // The LoftFlow's first check step that applies to it reviews it first; each next one once that one passed.
     let steps = check_steps(state, &d, t);
-    let reviewers = steps.first().cloned().unwrap_or_default();
+    // A fix that changes only tests and docs keeps the passes given before it: only the roles that asked for changes
+    // (and those whose step it hadn't reached) review it again, and a step left with none is skipped.
+    let passed: Vec<String> = steps.iter().flatten().filter(|(r, _)| t.verdicts.get(r).is_some_and(|v| v == "pass")).map(|(r, _)| r.clone()).collect();
+    let fix = if passed.is_empty() { None } else { fix_files(state, &d, t, &commits).await };
+    let (kept, what) = match fix.as_deref().and_then(only_of) {
+        Some(what) => (passed, what),
+        None => (vec![], ""),
+    };
+    let again = |s: &Vec<(String, crate::db::Agent)>| s.iter().filter(|(r, _)| !kept.contains(r)).cloned().collect::<Vec<_>>();
+    let first = steps.iter().position(|s| !again(s).is_empty());
+    let reviewers = first.map(|i| again(&steps[i])).unwrap_or_default();
     // A plan kept in Loft has no GitHub CI to follow, and with the CI mode `at the end` it's followed once the PR is ready.
     let ci = ci_per_ticket(state, &d);
     let d = unstalled(state, d, n);
@@ -3329,9 +3393,10 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
             // A resumed ticket starts its rounds over but keeps its log: a fix answers any changes asked before.
             let fixes = t.log.iter().any(|e| e.what == "changes");
             t.logged("dev", if fixes { "fixed" } else { "built" }, "");
-            t.verdicts = reviewers.iter().map(|(r, _)| (r.to_string(), "pending".to_string())).collect();
+            t.verdicts = kept.iter().map(|r| (r.clone(), "pass".to_string())).collect();
+            t.verdicts.extend(reviewers.iter().map(|(r, _)| (r.to_string(), "pending".to_string())));
             t.asks.clear();
-            t.step = 0;
+            t.step = first.unwrap_or(steps.len().saturating_sub(1));
             t.checks = steps.iter().map(|s| s.iter().map(|(r, _)| r.clone()).collect()).collect();
             t.reviewers.extend(reviewers.iter().map(|(r, a)| (r.clone(), a.id.clone())));
             if ci {
@@ -3346,9 +3411,19 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     })
     .ok_or("The Delivery record couldn't be saved.")?;
     let mapped = if given.is_some() { post_map(state, &d, n, me).await } else { String::new() };
+    let keep = if kept.is_empty() {
+        String::new()
+    } else {
+        let roles: Vec<String> = kept.iter().map(|r| crate::planning::role_label(r).to_string()).collect();
+        let (verb, whose) = if kept.len() == 1 { ("keeps", "its") } else { ("keep", "their") };
+        format!("{} {verb} {whose} pass", list_of(&roles))
+    };
     if reviewers.is_empty() && !ci {
         let closed = finish(state, &d, n).await?;
         let end = if d.local { "" } else { " (the CI mode is `at the end`: Loft checks the CI once the PR is ready)" };
+        if !kept.is_empty() {
+            return Ok(format!("Submitted {name}. The fix changes only {what}, so {keep} and it passed as submitted{end}.{mapped}{closed}"));
+        }
         return Ok(format!("Submitted {name}. No reviewer reviews each ticket here, so it passed as submitted{end}.{mapped}{closed}"));
     }
     // Free of #n: the Dev moves on while it's reviewed, in a run of its own.
@@ -3358,6 +3433,9 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     }
     if reviewers.is_empty() {
         let followed = follow_ci_or(state, &d, " Loft closes it when the CI is green, and wakes you if it fails.").await;
+        if !kept.is_empty() {
+            return Ok(format!("Submitted {name}. The fix changes only {what}, so {keep} and only its CI is waited for.{mapped}{followed}{next}"));
+        }
         return Ok(format!("Submitted {name}. No reviewer reviews each ticket here, so only its CI is waited for.{mapped}{followed}{next}"));
     }
     let t = d.ticket(n).expect("just saved");
@@ -3366,9 +3444,11 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         crate::agents::wake_on_ticket(state, &a.id, &ticket_key(&d, Some(n)), false, review_brief(state, &d, t, role).await, wake_for(&d, step));
     }
     let names = reviewer_names(&reviewers);
-    let then: String = steps[1..].iter().map(|s| format!(" Then {} review it.", s.iter().map(|(r, _)| crate::planning::role_label(r)).collect::<Vec<_>>().join(" and "))).collect();
+    let later = steps.iter().skip(first.map_or(steps.len(), |i| i + 1)).map(again).filter(|s| !s.is_empty());
+    let then: String = later.map(|s| format!(" Then {} review it.", s.iter().map(|(r, _)| crate::planning::role_label(r)).collect::<Vec<_>>().join(" and "))).collect();
     let (and_ci, fails, green) = if ci { (", and Loft follows its CI", " or the CI fails", " and the CI is green") } else { ("", "", "") };
-    Ok(format!("Submitted {name}: {names} are reviewing it{and_ci}.{then} Loft wakes you if they ask for changes{fails}, and closes it when they pass{green}.{mapped}{next}"))
+    let keep = if kept.is_empty() { String::new() } else { format!(" {keep}: the fix changes only {what}.") };
+    Ok(format!("Submitted {name}: {names} are reviewing it{and_ci}.{keep}{then} Loft wakes you if they ask for changes{fails}, and closes it when they pass{green}.{mapped}{next}"))
 }
 
 /// The acceptance criteria of a ticket's Markdown `body`: the items of its `## Acceptance criteria` section (any heading
@@ -3877,7 +3957,9 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     // role whose agent left the team since is skipped, and so is a step left with none. A changes verdict, or a CI
     // that failed meanwhile, ends the step in a Change round instead, once its other reviewers' verdicts are in.
     let next = t.checks.iter().enumerate().skip(t.step + 1).find_map(|(i, roles)| {
-        let s: Vec<(String, crate::db::Agent)> = roles.iter().filter_map(|r| reviewer(state, &d, &t, r).map(|a| (r.clone(), a))).collect();
+        // A role whose pass a fix of only tests and docs kept is passed already.
+        let again = roles.iter().filter(|r| t.verdicts.get(*r).is_none_or(|v| v != "pass"));
+        let s: Vec<(String, crate::db::Agent)> = again.filter_map(|r| reviewer(state, &d, &t, r).map(|a| (r.clone(), a))).collect();
         (!s.is_empty()).then_some((i, s))
     });
     let mut stepped = false;

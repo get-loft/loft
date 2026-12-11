@@ -6591,6 +6591,183 @@ pub(crate) mod tests {
         assert_eq!(st.db.get_delivery(slug, 40).unwrap().unwrap().ticket(42).unwrap().rounds, 0);
     }
 
+    // ---- Who reviews a fix again (#695) ----
+
+    /// Commit `sha` of `slug` on the fake GitHub, changing `files`.
+    fn commit_files(fake: &Fake, slug: &str, sha: &str, files: &[&str]) {
+        let files: Vec<Value> = files.iter().map(|f| json!({ "filename": f, "status": "modified" })).collect();
+        fake.route("GET", &format!("/repos/{slug}/commits/{sha}"), 200, json!({ "sha": sha, "files": files }));
+    }
+
+    #[tokio::test]
+    async fn a_fix_of_only_tests_and_docs_wakes_only_who_asked_and_a_product_fix_wakes_every_role() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("rr-rule", "octo/rr-rule");
+        let (dev, team) = building(&st, &fake, name, &["qa", "security"]).await;
+        let (qa, sec) = (&team[0], &team[1]);
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "No test for an empty store." })).await.unwrap();
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!((woken(&st, qa).len(), woken(&st, sec).len()), (1, 1));
+
+        // The fix adds a test and a line of docs: only QA, who asked, reviews it again; Security's pass stands. Its CI is
+        // still waited for.
+        commit_files(&fake, slug, "1234567abc", &["frontend/src/store.test.ts", "README.md"]);
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "1234567abc"] })).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) are reviewing it, and Loft follows its CI. Security keeps its pass: the fix changes only tests and docs. Loft wakes you"), "{out}");
+        assert_eq!((woken(&st, qa).len(), woken(&st, sec).len()), (2, 1));
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pending", "security": "pass" }));
+        assert_eq!(
+            tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "x" })).await.unwrap_err(),
+            "You already passed #41 in this round: nothing was posted."
+        );
+        // QA's changes are a Change round of their own: Security's kept pass doesn't wait for anything.
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "store.rs:9 still panics on empty." })).await.unwrap();
+        assert!(out.ends_with("The Dev is fixing #41 (round 2 of 3)."), "{out}");
+        assert_eq!(rounds_by(&delivery(&st, slug), 41), [vec!["qa".to_string()], vec!["qa".to_string()]]);
+
+        // The fix changes product code: every role that reviewed the ticket reviews it again.
+        commit_files(&fake, slug, "0123abcd", &["backend/src/store.rs", "backend/tests/store.rs"]);
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "1234567abc", "0123abcd"] })).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) and security agent (Security) are reviewing it, and Loft follows its CI. Loft wakes you"), "{out}");
+        assert_eq!((woken(&st, qa).len(), woken(&st, sec).len()), (3, 2));
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pending", "security": "pending" }));
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        let out = tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert!(out.contains("Closed #41"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn in_a_flow_of_several_check_steps_only_the_steps_with_a_role_to_repeat_run_again() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("rr-steps", "octo/rr-steps");
+        let (dev, team) = building_both(&st, &fake, name, &["qa", "security", "code_reviewer"]).await;
+        let (qa, sec, cr) = (&team[0], &team[1], &team[2]);
+        let build = json!({ "kind": "build", "roles": [{ "role": "dev" }] });
+        loftflow(&st, name, json!([build, check(json!([{ "role": "qa" }])), check(json!([{ "role": "security" }])), check(json!([{ "role": "code_reviewer" }]))])).await;
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Prove the token is never logged." })).await.unwrap();
+
+        // A test-only fix skips QA's step: Security reviews it, then the Code reviewer, whose step it never reached.
+        commit_files(&fake, slug, "1234567abc", &["backend/tests/no_token_in_logs.rs"]);
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "1234567abc"] })).await.unwrap();
+        assert!(out.starts_with("Submitted #41: security agent (Security) are reviewing it, and Loft follows its CI. QA keeps its pass: the fix changes only tests. Then Code reviewer review it."), "{out}");
+        assert_eq!((woken(&st, qa).len(), woken(&st, sec).len(), woken(&st, cr).len()), (1, 2, 0));
+        let out = tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(out, "Posted your pass on #500. Next on #41: code_reviewer agent (Code reviewer) reviewing it.");
+        tool(&st, cr, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Say in the docs that tokens are redacted." })).await.unwrap();
+
+        // A docs-only fix: only the last step runs.
+        commit_files(&fake, slug, "0123abcd", &["docs/security.md"]);
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "1234567abc", "0123abcd"] })).await.unwrap();
+        assert!(out.starts_with("Submitted #41: code_reviewer agent (Code reviewer) are reviewing it, and Loft follows its CI. QA and Security keep their pass: the fix changes only docs. Loft wakes you"), "{out}");
+        assert_eq!((woken(&st, qa).len(), woken(&st, sec).len(), woken(&st, cr).len()), (1, 2, 2));
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "code_reviewer": "pending", "qa": "pass", "security": "pass" }));
+        let out = tool(&st, cr, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert!(out.contains("Closed #41"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_ci_round_fixed_by_a_test_wakes_no_reviewer_and_waits_for_the_new_ci() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("rr-ci", "octo/rr-ci");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        let qa = &team[0];
+        ci_on(&fake, slug, "spec/40-rounds", json!([run("completed", Some("failure"))]));
+        fake.route("GET", &format!("/repos/{slug}/actions/jobs/77/logs"), 200, json!("panicked"));
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert!(out.ends_with("The Dev is fixing #41 (round 1 of 3)."), "{out}");
+        assert_eq!(rounds_by(&delivery(&st, slug), 41), [vec!["ci".to_string()]]);
+
+        commit_files(&fake, slug, "1234567abc", &["backend/tests/flaky.rs"]);
+        ci_on(&fake, slug, "spec/40-rounds", json!([run("in_progress", None)]));
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "1234567abc"] })).await.unwrap();
+        assert!(out.starts_with("Submitted #41. The fix changes only tests, so QA keeps its pass and only its CI is waited for."), "{out}");
+        assert_eq!(woken(&st, qa).len(), 1);
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pass" }));
+        assert_eq!(standing(&st, slug, 41).0, "review");
+    }
+
+    #[tokio::test]
+    async fn every_role_reviews_again_when_loft_cant_tell_what_the_fix_changed() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("rr-unread", "octo/rr-unread");
+        let (dev, team) = building(&st, &fake, name, &["qa", "security"]).await;
+        let (qa, sec) = (&team[0], &team[1]);
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        crate::project_settings::set(&st, name, "max_rounds", &json!(5), None).unwrap();
+        let mut commits = vec!["abc1234def".to_string(), "fed4321abc".to_string()];
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": commits })).await.unwrap();
+        let many: Vec<String> = (0..300).map(|i| format!("tests/t{i}.rs")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        // GitHub can't give the commit's files, gives 300 (there may be more), or the Dev hands in the same commits.
+        let cases: [(&str, Option<(u16, Value)>); 3] = [
+            ("1234567abc", Some((500, json!({ "message": "Server Error" })))),
+            ("0123abcd", None),
+            ("", None),
+        ];
+        for (round, (sha, reply)) in cases.into_iter().enumerate() {
+            let (q, s) = (woken(&st, qa).len(), woken(&st, sec).len());
+            tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "A test is missing." })).await.unwrap();
+            tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+            match (sha, reply) {
+                ("", _) => {}
+                (sha, Some((status, body))) => {
+                    fake.route("GET", &format!("/repos/{slug}/commits/{sha}"), status, body);
+                    commits.push(sha.into());
+                }
+                (sha, None) => {
+                    commit_files(&fake, slug, sha, &many);
+                    commits.push(sha.into());
+                }
+            }
+            let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": commits })).await.unwrap();
+            assert!(out.starts_with("Submitted #41: qa agent (QA) and security agent (Security) are reviewing it"), "case {round}: {out}");
+            assert_eq!((woken(&st, qa).len(), woken(&st, sec).len()), (q + 1, s + 1), "case {round}");
+            assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pending", "security": "pending" }), "case {round}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_role_with_no_agent_on_the_team_is_never_woken_with_the_rule_or_without_it() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("rr-gone", "octo/rr-gone");
+        let (dev, team) = building(&st, &fake, name, &["qa", "security", "code_reviewer"]).await;
+        let (qa, sec, cr) = (&team[0], &team[1], &team[2]);
+        let build = json!({ "kind": "build", "roles": [{ "role": "dev" }] });
+        loftflow(&st, name, json!([build, check(json!([{ "role": "qa" }, { "role": "security" }])), check(json!([{ "role": "code_reviewer" }]))])).await;
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "A test is missing." })).await.unwrap();
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+
+        // The Code reviewer leaves the team. A product fix wakes QA and Security, not its step: no agent, no wake.
+        st.db.delete_agent(&cr.id).unwrap();
+        commit_files(&fake, slug, "1234567abc", &["backend/src/store.rs"]);
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "1234567abc"] })).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) and security agent (Security) are reviewing it, and Loft follows its CI. Loft wakes you"), "{out}");
+        assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pending", "security": "pending" }));
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Still missing." })).await.unwrap();
+        tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+
+        // A test-only fix: QA reviews, Security keeps its pass, and QA's pass closes it with no Code reviewer woken.
+        commit_files(&fake, slug, "0123abcd", &["backend/tests/store.rs"]);
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "1234567abc", "0123abcd"] })).await.unwrap();
+        assert!(out.starts_with("Submitted #41: qa agent (QA) are reviewing it, and Loft follows its CI. Security keeps its pass: the fix changes only tests. Loft wakes you"), "{out}");
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert!(out.contains("Closed #41"), "{out}");
+        assert_eq!((woken(&st, sec).len(), woken(&st, cr).len()), (2, 0));
+    }
+
     /// `building` for both tickets: closing #42 is routed too.
     async fn building_both(st: &AppState, fake: &Fake, name: &str, roles: &[&str]) -> (Agent, Vec<Agent>) {
         let out = building(st, fake, name, roles).await;
@@ -7643,6 +7820,42 @@ pub(crate) mod tests {
         assert_eq!(noted, ["**Criterion → test map** for ticket \"Store\" at `abc1234`, from dev agent (Dev):\n\n1. Saves a note.\n   - Test `saves_a_note` in `src/store.rs`\n2. Lists the notes.\n   - Manual: Open Notes."]);
         let brief = woken(&st, qa).last().unwrap().clone();
         assert!(brief.contains("- Start with the Dev's criterion → test map, below and on the ticket's Loft issue: ") && brief.contains("  2. Lists the notes.\n     - Manual: Open Notes.\n"), "{brief}");
+        assert!(fake.seen("/").is_empty(), "no GitHub at all");
+    }
+
+    /// #695: in a plan kept in Loft, the files a fix changed come from `git` in the project's own repo.
+    #[tokio::test]
+    async fn a_plan_kept_in_loft_reads_what_a_fix_changed_from_its_own_repo() {
+        let st = state();
+        let fake = own_fake(&st);
+        let project = "rr-local";
+        let (a, m, team, dir) = local_plan(&st, project, &["dev", "qa", "security"]).await;
+        let (dev, qa, sec) = (&team[0], &team[1], &team[2]);
+        press(&st, &a, &m).await.unwrap();
+        let store = loft_ticket(&st, project, "Store");
+        let commit = |file: &str| {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("{file}\n")).unwrap();
+            git_in(&dir, &["add", "."]);
+            git_in(&dir, &["commit", "-q", "-m", file]);
+            git_in(&dir, &["rev-parse", "HEAD"])
+        };
+        let mut commits = vec![commit("src/store.rs")];
+        tool(&st, dev, "submit_ticket", json!({ "number": store.id, "commits": commits })).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": store.id, "verdict": "changes", "notes": "A test is missing." })).await.unwrap();
+        tool(&st, sec, "review_ticket", json!({ "number": store.id, "verdict": "pass", "notes": "ok" })).await.unwrap();
+
+        commits.push(commit("tests/store.rs"));
+        let out = tool(&st, dev, "submit_ticket", json!({ "number": store.id, "commits": commits })).await.unwrap();
+        assert!(out.contains("qa agent (QA) are reviewing it. Security keeps its pass: the fix changes only tests."), "{out}");
+        assert_eq!((woken(&st, qa).len(), woken(&st, sec).len()), (2, 1));
+        tool(&st, qa, "review_ticket", json!({ "number": store.id, "verdict": "changes", "notes": "It doesn't fail without the fix." })).await.unwrap();
+
+        commits.push(commit("src/store_helpers.rs"));
+        let out = tool(&st, dev, "submit_ticket", json!({ "number": store.id, "commits": commits })).await.unwrap();
+        assert!(out.contains("qa agent (QA) and security agent (Security) are reviewing it."), "{out}");
+        assert_eq!((woken(&st, qa).len(), woken(&st, sec).len()), (3, 2));
         assert!(fake.seen("/").is_empty(), "no GitHub at all");
     }
 

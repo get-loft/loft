@@ -65,7 +65,7 @@ One stage of a LoftFlow: the roles it wakes, and the label a ticket needs for it
 _Avoid_: Stage, phase, job
 
 **Change round**:
-One return of a ticket, or of the final Code Review, to the Dev, carrying one list with the notes of every reviewer of the step and any CI failure. Loft opens it once every reviewer of the check step gave its verdict: a changes verdict doesn't cut the others short, and a pass already given stays. A CI failure that comes while reviews run waits for them and joins the list; one that comes after they all passed is a Change round of its own. A project's Rounds of changes limit counts these, one per list.
+One return of a ticket, or of the final Code Review, to the Dev, carrying one list with the notes of every reviewer of the step and any CI failure. Loft opens it once every reviewer of the check step gave its verdict: a changes verdict doesn't cut the others short, and a pass already given stays. A CI failure that comes while reviews run waits for them and joins the list; one that comes after they all passed is a Change round of its own. A project's Rounds of changes limit counts these, one per list. Once the Dev submits the fix, Loft looks at the files it changed: only test or docs files (by Loft's own table, docs/test-and-docs-files.md) and only the roles that didn't pass review it again; any other file, or a fix Loft can't read, and every role that reviews the ticket does, step by step. A role with no agent on the team is never woken, and the CI of the fix is waited for as always.
 _Avoid_: Round (alone: that is a Planning round), review round, fix round
 
 **Criterion → test map**:

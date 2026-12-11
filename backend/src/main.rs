@@ -69,6 +69,7 @@ mod system;
 mod tailnet;
 mod tags;
 mod tasks;
+mod test_docs;
 #[cfg(test)]
 mod testdir;
 mod updater;
