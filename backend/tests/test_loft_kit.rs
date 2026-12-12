@@ -192,6 +192,40 @@ fn a_test_loft_comes_up_in_its_folder_talks_to_the_fakes_and_goes_down_with_no_p
     assert_eq!(listing(&machine), before);
 }
 
+/// `down` on a folder `up` never made a test Loft of (a typo, the parent of one, a workspace) stops nothing: it
+/// fails, and leaves the processes naming files in that folder, and the test Lofts under it, running.
+#[test]
+fn down_on_a_folder_that_isnt_a_test_loft_stops_nothing() {
+    let machine = testdir::TempDir::new("kit-machine3");
+    let scratch = testdir::TempDir::new("kit3");
+    let scratch = scratch.canonicalize().unwrap();
+    let plain = scratch.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    // Somebody else's process, whose command line names a file in the folder.
+    let mut other = Command::new("python3").args(["-c", "import time; time.sleep(120)", plain.join("work.txt").to_str().unwrap()]).spawn().unwrap();
+    let up = Up::new(&machine, scratch.join("a"));
+
+    let mut succeeded = Vec::new();
+    for folder in [&plain, &scratch] {
+        let out = Command::new("bash")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("scripts").join("test-loft.sh"))
+            .args(["down", folder.to_str().unwrap()])
+            .env("HOME", &*machine)
+            .output()
+            .unwrap();
+        if out.status.success() {
+            succeeded.push(format!("{}: {}", folder.display(), String::from_utf8_lossy(&out.stdout).trim()));
+        }
+    }
+    let alive = other.try_wait().unwrap().is_none();
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(succeeded, Vec::<String>::new(), "down on folders that aren't a test Loft succeeded");
+    assert!(alive, "down on a folder that isn't a test Loft stopped a process naming a file in it");
+    assert_eq!(http(up.port, "GET", "/api/info", None).0, 200, "down on its parent folder stopped the test Loft");
+    up.down();
+}
+
 #[test]
 fn two_test_lofts_in_their_own_folders_and_ports_run_side_by_side() {
     let machine = testdir::TempDir::new("kit-machine2");
