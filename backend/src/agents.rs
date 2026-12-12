@@ -1242,8 +1242,9 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
             if !throwaway && (trigger == "compact" || prompt.trim_start().starts_with("/compact")) {
                 flush_memory(&state, &agent_id, kill.clone(), true).await;
             }
-            // Automatic recall: the memories relevant to this message go with it.
-            let full = if !throwaway && !is_command(&prompt) && !matches!(trigger, "avatar" | "grill" | "compact") { with_recall(&state, &agent_id, full).await } else { full };
+            // Automatic recall: the memories relevant to this message go with it. Not with a heartbeat's: its prompt is
+            // Loft's same text every time, which only matches memories about heartbeats (#1206).
+            let full = if !throwaway && !is_command(&prompt) && !matches!(trigger, "avatar" | "grill" | "compact" | "schedule") { with_recall(&state, &agent_id, full).await } else { full };
             let mut delivered = false;
             let failed = match run_once(&state, &agent_id, &full, trigger, for_user, throwaway, kill.clone(), &mut delivered).await {
                 Ok(error) => error,
@@ -4263,10 +4264,29 @@ esac
         assert!(!p.contains("Pizza"), "only what's relevant: {p}");
         let chip = st.db.list_messages(&a.id, 50, None).unwrap().into_iter().find(|m| m.kind == "remembered").expect("a Remembered chip");
         assert_eq!(chip.meta["memories"][0]["id"], deploys.id);
-        assert_eq!(st.db.list_memories(&a.id).unwrap().iter().find(|m| m.id == deploys.id).unwrap().use_count, 1, "attaching it counts as a use");
+        // Attaching isn't a use: the index ranks by use, and a message only happened to match it (#1206).
+        let used = |st: &AppState| st.db.list_memories(&a.id).unwrap().into_iter().find(|m| m.id == deploys.id).unwrap();
+        assert_eq!((used(&st).use_count, used(&st).last_used_at), (0, None));
         // The same Session already has it.
         run(&st, &a.id, "And the staging deploys on Fridays?", 2).await;
         assert_eq!(prompts().matches("<remembered>").count(), 1, "{}", prompts());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_heartbeat_gets_no_memories_but_a_message_from_an_agent_does() {
+        let (st, a) = fake_claude_state();
+        let deploys = st.db.add_memory(&a.id, "Deploys go through staging", "Every deploy waits for the staging smoke tests.", "").unwrap();
+        let prompts = || std::fs::read_to_string(workspace(&st, &a.id).join("prompts.log")).unwrap_or_default();
+        // Loft's heartbeat text, here about staging deploys so it would match.
+        heartbeat_wake(&st, &a.id, "Heartbeat: check the staging deploys.".into());
+        until("the heartbeat", 60, || !is_running(&st, &a.id) && memory_parts(&st, &a.id).len() == 1).await;
+        assert!(!prompts().contains("<remembered>"), "{}", prompts());
+        wake(&st, &a.id, "How do the staging deploys work here?".into(), "agent");
+        until("the agent's message", 60, || !is_running(&st, &a.id) && memory_parts(&st, &a.id).len() == 2).await;
+        let p = prompts();
+        assert_eq!(p.matches("<remembered>").count(), 1, "{p}");
+        assert!(p.contains(&format!("<memory id=\"{}\"", deploys.id)), "{p}");
     }
 
     #[cfg(unix)]

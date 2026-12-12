@@ -1081,8 +1081,8 @@ fn flow_group(state: &AppState, d: &Delivery) -> String {
 /// `group`'s LoftFlow turned its Design step off: its running Deliveries' UI tickets that waited for a design start
 /// now, as for a project's ([`flow_changed`]).
 pub async fn group_flow_changed(state: &AppState, group: &str) {
-    let agents = state.db.list_agents().unwrap_or_default();
-    let running: Vec<(String, i64)> = state.db.all_deliveries().unwrap_or_default().into_iter().filter(|d| d.state == "running" && team_group(&agents, d) == group.trim()).map(|d| (d.repo, d.spec)).collect();
+    // The rule the Design step reads: a Delivery runs its recorded group's flow even after its agents moved.
+    let running: Vec<(String, i64)> = state.db.all_deliveries().unwrap_or_default().into_iter().filter(|d| d.state == "running" && flow_group(state, d) == group.trim()).map(|d| (d.repo, d.spec)).collect();
     for (repo, spec) in running {
         design_settled(state, &repo, spec).await;
     }

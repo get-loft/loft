@@ -232,7 +232,7 @@ pub fn all() -> Vec<Component> {
         lofts("permission", "Permission", "Asks you to allow a tool call, with Allow and Deny."),
         lofts("question", "Question buttons", "The answers under a question an agent asks you."),
         lofts("plan", "Plan", "A plan an agent proposes, for you to approve."),
-        lofts("grill_round", "Grill round", "A round of questions in a grill."),
+        lofts("grill_round", "Grill round", "A round of questions in a grill, with mockups to compare and your answers under each question once sent."),
         lofts("end_of_planning", "End of planning", "The card that closes planning and starts a Delivery."),
     ]
 }
@@ -795,5 +795,7 @@ mod tests {
         assert_eq!(table["fields"][2]["description"], "A line above the table.");
         let permission = list.as_array().unwrap().iter().find(|c| c["name"] == "permission").unwrap();
         assert_eq!((permission["title"].as_str(), permission["agents"].as_bool(), permission["fields"].as_array().map(Vec::len)), (Some("Permission"), Some(false), Some(0)));
+        let grill = list.as_array().unwrap().iter().find(|c| c["name"] == "grill_round").unwrap();
+        assert_eq!(grill["purpose"], "A round of questions in a grill, with mockups to compare and your answers under each question once sent.");
     }
 }

@@ -599,7 +599,9 @@ fn relevant(h: &Hit, nwords: usize) -> bool {
     }
 }
 
-/// The memories relevant to `prompt` that this Session hasn't been given yet, at most `RECALL_MAX`.
+/// The memories relevant to `prompt` that this Session hasn't been given yet, at most `RECALL_MAX`. Attaching one isn't
+/// a use: neither `use_count` nor `last_used_at` moves, since the index ranks by both and a message only happened to
+/// match it. The agent's own `recall` counts.
 pub async fn recall_for_prompt(state: &AppState, a: &Agent, prompt: &str) -> Vec<Memory> {
     let text: String = prompt.chars().take(2000).collect();
     let nwords = query_words(&text).len();
@@ -608,11 +610,7 @@ pub async fn recall_for_prompt(state: &AppState, a: &Agent, prompt: &str) -> Vec
     }
     let (db, team) = ctx(state, &a.id);
     let hits = search(&db, &a.id, &team, &Query { text: &text, limit: 12, ..Default::default() }).await.unwrap_or_default();
-    let picked: Vec<Memory> = hits.into_iter().filter(|h| relevant(h, nwords) && !a.recalled.contains(&h.m.id)).take(RECALL_MAX).map(|h| h.m).collect();
-    if !picked.is_empty() {
-        let _ = db.touch_memories(&picked.iter().map(|m| m.id).collect::<Vec<_>>());
-    }
-    picked
+    hits.into_iter().filter(|h| relevant(h, nwords) && !a.recalled.contains(&h.m.id)).take(RECALL_MAX).map(|h| h.m).collect()
 }
 
 fn source_label(m: &Memory) -> &'static str {
@@ -1112,6 +1110,23 @@ mod tests {
 
     fn saved_id(r: &str) -> i64 {
         r.trim_start_matches("Saved memory #").split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_automatic_attach_isnt_a_use_but_the_agents_recall_is() {
+        let st = crate::tasks::tests::state();
+        let a = untyped_agent(&st);
+        let r = tool(&st, &a, "remember", json!({ "title": "Deploys go through staging", "content": "Every deploy waits for the staging smoke tests.", "type": "procedure" })).await.unwrap();
+        let id = saved_id(&r);
+        let found = recall_for_prompt(&st, &a, "How do the staging deploys work here?").await;
+        assert_eq!(found.iter().map(|m| m.id).collect::<Vec<_>>(), [id]);
+        let m = mem(&st, &a, id);
+        assert_eq!((m.use_count, m.last_used_at), (0, None), "attached, not used");
+        let out = tool(&st, &a, "recall", json!({ "query": "staging deploys" })).await.unwrap();
+        assert!(out.contains("Deploys go through staging"), "{out}");
+        let m = mem(&st, &a, id);
+        assert_eq!(m.use_count, 1);
+        assert!(m.last_used_at.is_some());
     }
 
     #[tokio::test]
