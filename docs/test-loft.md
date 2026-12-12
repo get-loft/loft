@@ -21,8 +21,10 @@ scripts/test-loft.sh down <folder>
   names another binary.
 
 `up` prints the addresses and returns once Loft answers. `down` stops every process `up` started (Loft, the fake
-GitHub, Vite) and the ones they started (agent runs), and fails if one is left. The folder stays: `up` again
-carries on with the same data, and deleting the folder starts over. Two test Lofts in different folders and ports
+GitHub, Vite) and the ones they started (agent runs), and fails if one is left. `up` marks the folder with a
+`test-loft` file and refuses a folder that has files but no mark; `down` refuses, stopping nothing, a folder without
+the mark, such as a typo or the parent of a test Loft. The folder stays: `up` again carries on with the same data, and
+deleting the folder starts over. Two test Lofts in different folders and ports
 run side by side. Mac and Linux.
 
 ## What it sets up

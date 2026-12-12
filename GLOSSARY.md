@@ -342,6 +342,10 @@ _Avoid_: Cleanup page, disk manager
 Loft's read-only git check of a clone or worktree: it is safe to delete only when nothing in it (uncommitted, unpushed or stashed work, tags) exists outside GitHub or another remote. A worktree's Check looks only at what deleting the worktree would lose: its uncommitted, untracked and ignored files (not build output), and a detached HEAD's commits no ref of the clone holds. Branches, tags and the stash live in the clone, whose Check answers for them, the worktree's own branch included. A worktree whose clone isn't at the top of the same workspace, or can't be read, gets the whole Check.
 _Avoid_: Git scan, lock check
 
+**Test Loft**:
+A second Loft an agent starts from its clone with `scripts/test-loft.sh` to try a change: its own folder, port, fake GitHub, fake Claude and sample projects, isolated from the user's Loft. `down` stops only what `up` started in that folder.
+_Avoid_: Test instance, dev Loft, sandbox Loft
+
 ## Platforms
 
 **Mac-only feature**:

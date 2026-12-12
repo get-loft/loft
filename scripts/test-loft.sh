@@ -9,8 +9,8 @@
 # folder, a fake Claude (scripts/test-loft/fake_claude.py) as every agent's `claude`, the sample projects
 # (scripts/test-loft/projects, their GitHub remotes being local bare repos) and a Dev agent. Loft reads the
 # embedding model the machine already has, never downloading or copying it. --web also starts Vite on that port.
-# `down` stops every process `up` started, and those they started; the folder stays, so `up` carries on from it.
-# Mac and Linux.
+# `down` stops every process `up` started, and those they started; the folder stays, so `up` carries on from it. It
+# refuses a folder `up` didn't make (no `test-loft` mark in it), stopping nothing. Mac and Linux.
 set -euo pipefail
 
 kit=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
@@ -80,6 +80,8 @@ down() {
   local dir=$1 left
   [ -d "$dir" ] || die "$dir isn't a folder"
   dir=$(cd "$dir" && pwd -P)
+  # Only a folder `up` made: a typo, a workspace or the parent of a test Loft would stop processes that aren't its.
+  [ -f "$dir/test-loft" ] || die "$dir isn't a test Loft (\`up\` didn't make it): nothing stopped"
   left=$(processes "$dir")
   if [ -n "$left" ]; then
     kill -TERM $left 2>/dev/null || true
@@ -125,6 +127,9 @@ up() {
   [ -f "$seed" ] || die "no GitHub seed at $seed"
   mkdir -p "$dir"
   dir=$(cd "$dir" && pwd -P)
+  [ -f "$dir/test-loft" ] || [ -z "$(ls -A "$dir")" ] || die "$dir isn't empty and isn't a test Loft: pick a new folder"
+  # The mark `down` looks for before stopping anything here.
+  echo "A test Loft: scripts/test-loft.sh (docs/test-loft.md)" > "$dir/test-loft"
   seed=$(cd "$(dirname "$seed")" && pwd -P)/$(basename "$seed")
   for f in "$dir"/pids/*; do
     [ -f "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && die "a test Loft is already up in $dir: run down first"
