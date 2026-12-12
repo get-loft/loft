@@ -46,7 +46,9 @@
 //! A clone or worktree at the top of a workspace whose newest file is as old as Settings → Disk's clone days say (7 by
 //! default, `idle_clone_days`) goes whole when Check ([`crate::git_check`]), asked just before, says it is safe, as in
 //! Clean: anything uncommitted, unpushed, stashed or tagged only locally keeps it, with Check's reason in the log. Its
-//! agent clones the project again on its next ticket. Worktrees go first, so their base clone can follow in the same run.
+//! agent clones the project again on its next ticket. Worktrees go first, so their base clone can follow in the same run:
+//! a worktree's Check looks only at its own files, so a clean one goes, and its clone stays while a branch it left (or
+//! the stash) isn't pushed.
 //! `notes/`, `uploads/` and `scratch/` entries aren't taken for clones.
 //!
 //! Xcode's DerivedData entries made from a workspace's projects ([`crate::derived_data`]) follow build output's days, and
@@ -6110,6 +6112,23 @@ mod tests {
             assert!(l.skipped.contains(&skip(&a.id, rel, &format!("kept: {why}"))), "{rel}: {:?}", l.skipped);
             assert!(ws.join(rel).join("a.txt").exists(), "{rel}");
         }
+    }
+
+    /// A clean idle worktree goes even when its branch isn't pushed; its clone, Checked once it's gone, stays for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_clean_worktree_goes_and_its_clone_stays_for_the_branch_it_left() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let loft = pushed_clone(&ws, &origin, "loft");
+        git(&loft, &["worktree", "add", "-q", "../wt", "-b", "feat"]);
+        commit_in(&ws.join("wt"), "f.txt");
+        age_by(&ws, WEEK_AND_A_DAY);
+
+        let l = run(&st, None, Some(&a.id), None).await;
+        assert_eq!(removed_rels(&l), ["wt"], "{:?}", l.skipped);
+        assert!(!ws.join("wt").exists());
+        assert!(l.skipped.contains(&skip(&a.id, "loft", "kept: 1 commit not pushed (feat)")), "{:?}", l.skipped);
+        git(&loft, &["log", "-1", "feat"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

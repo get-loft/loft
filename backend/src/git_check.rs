@@ -2,7 +2,10 @@
 //! user clicks Check (`POST /api/workspaces/clean/check`). The sweep also asks, before it deletes a build folder
 //! in a clone, whether git tracks any file in it ([`tracks`]), the same way. A folder at the top of a workspace that
 //! holds repos gets the same check on every repo in it, at any depth ([`folder`]). A `scratch/` entry gets none: it is
-//! Disposable (ADR 0013).
+//! Disposable (ADR 0013). A worktree at the top of a workspace whose clone is there too looks only at what deleting
+//! the worktree would lose ([`clone_at_top`]): its uncommitted, untracked and ignored files, and a detached HEAD's
+//! commits no ref of the clone holds. Its branches, tags and stash live in the clone, whose Check answers for them; a
+//! worktree whose clone is elsewhere, or can't be read, gets the whole Check.
 //!
 //! The agent owns the repo and its config, and git runs as Loft, so Loft finds the git folders itself and reads
 //! their config files first, and runs nothing when they hold any key outside a short allowlist (filter drivers,
@@ -362,7 +365,7 @@ async fn checked(storage: &Path, agent: &str, rel: &str, projects: &[String], qu
         Ok(p) => p,
         Err(why) => return unknown(why),
     };
-    let mut c = check_repo(&ws, storage, &repo, quick).await;
+    let mut c = check_repo(&ws, storage, &repo, quick, true).await;
     // Clean's Delete anyway lists it whatever else keeps it; the sweep only needs it of a safe one.
     if (c.state == "safe" || !quick) && lends(storage, &repo).await {
         lent_too(&mut c);
@@ -406,7 +409,7 @@ async fn repos_check(storage: &Path, entry: &Path, name: &str, shown: &str) -> G
     let (mut state, mut lines, mut loses) = ("safe", vec![], Loses::default());
     for repo in &repos {
         // Its branches have no work tree to compare: it stays unless the user deletes it.
-        let c = if is_bare(repo) { unknown("a bare repo: its branches aren't checked") } else { check_repo(&entry, storage, repo, false).await };
+        let c = if is_bare(repo) { unknown("a bare repo: its branches aren't checked") } else { check_repo(&entry, storage, repo, false, false).await };
         if c.state == "safe" {
             continue;
         }
@@ -479,18 +482,21 @@ pub(crate) fn repos_under(dir: &Path, max: usize) -> Option<Vec<PathBuf>> {
 
 /// The repo's check, its git folders all inside `within` (the workspace, or a folder in it). A remote anywhere in
 /// agent storage `storage` doesn't count: the same pass may remove its folder, and the agents can delete it. `quick`
-/// returns as soon as a local reason keeps it (see [`for_sweep`]).
-async fn check_repo(within: &Path, storage: &Path, repo: &Path, quick: bool) -> GitCheck {
+/// returns as soon as a local reason keeps it (see [`for_sweep`]). `top`: the repo is at the top of workspace
+/// `within`, so a worktree of a clone there gets only its own check.
+async fn check_repo(within: &Path, storage: &Path, repo: &Path, quick: bool, top: bool) -> GitCheck {
     let Ok(goes) = storage.canonical() else { return unknown("can't find agent storage") };
     let goes = goes.as_path();
     let dirs = match plain_config(within, repo) {
         Ok(d) => d,
         Err(why) => return unknown(why),
     };
+    // A worktree whose clone answers for its branches, tags and stash.
+    let clone = if top && dirs.dir != dirs.common { clone_at_top(within, &dirs.common) } else { None };
     let Some(remotes) = remotes(repo, &dirs, goes) else { return unknown("unusual remote name") };
     let Ok(packed) = read_small(&dirs.common.join("packed-refs")) else { return unknown("can't read its refs") };
     let packed = packed.unwrap_or_default();
-    let refs = match local_refs(&dirs.common, &packed) {
+    let refs = match if clone.is_some() { Ok(vec![]) } else { local_refs(&dirs.common, &packed) } {
         Ok(r) => r,
         Err(why) => return unknown(why),
     };
@@ -517,7 +523,7 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path, quick: bool) -> 
     r.files_count = changed + hidden_n;
     files.truncate(MAX_LISTED);
     r.files = files;
-    r.stashes = stash_count(&dirs.common, &packed);
+    r.stashes = if clone.is_some() { 0 } else { stash_count(&dirs.common, &packed) };
     if dirs.dir == dirs.common && has_worktrees(&dirs.common) {
         r.worktrees = worktree_names(&dirs.common);
     }
@@ -538,10 +544,30 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path, quick: bool) -> 
     let mut refs: Vec<(String, String)> = refs.into_iter().map(|r| (r.clone(), r.strip_prefix("refs/heads/").unwrap_or(&r).to_string())).collect();
     // A detached HEAD's commits are on no branch.
     let Ok(Some(head)) = read_small(&dirs.dir.join("HEAD")) else { return unknown("can't read its HEAD") };
+    // In a worktree whose clone stays, only the commits no ref of the clone holds: the rest stay with it.
+    let clone_refs = ["--branches", "--tags", "--remotes"];
     if !head.starts_with("ref:") {
-        refs.push(("HEAD".into(), "detached HEAD".into()));
+        let only_here = match clone {
+            Some(_) => {
+                let args: Vec<&str> = ["rev-list", "--count", "--not"].into_iter().chain(clone_refs).chain(["--not", "--end-of-options", "HEAD"]).collect();
+                match git(repo, &dirs, &args).await.and_then(|n| n.trim().parse::<usize>().ok()) {
+                    Some(n) => n > 0,
+                    None => return unknown("git failed"),
+                }
+            }
+            None => true,
+        };
+        if only_here {
+            refs.push(("HEAD".into(), "detached HEAD".into()));
+        }
     }
-    let Some(tags) = git(repo, &dirs, &["for-each-ref", "--format=%(objectname) %(refname)", "refs/tags"]).await else { return unknown("git failed") };
+    let tags = match clone {
+        Some(_) => String::new(),
+        None => match git(repo, &dirs, &["for-each-ref", "--format=%(objectname) %(refname)", "refs/tags"]).await {
+            Some(t) => t,
+            None => return unknown("git failed"),
+        },
+    };
     // Pushed means what the remotes that stay say now (`ls-remote`), never the remote-tracking refs, which go stale.
     // Each remote's branch and tag tips, as (remote, ref, sha).
     let mut named = vec![];
@@ -586,6 +612,9 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path, quick: bool) -> 
     let fetched_not: Vec<(&str, &str)> = named.iter().filter(|n| !known.contains(&n.2)).map(|n| (n.0.as_str(), n.1.as_str())).collect();
     let mut not = vec!["--not".to_string()];
     not.extend(known);
+    if clone.is_some() {
+        not.extend(clone_refs.map(String::from));
+    }
     // The refs with commits the remotes' tips this clone has don't hold: (name, how many, tip).
     let mut open = vec![];
     for (r, name) in refs.into_iter().filter(|_| unreachable.is_none()) {
@@ -698,7 +727,21 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path, quick: bool) -> 
     if let Some(name) = unreachable {
         return GitCheck { state: "unknown", lines: vec![format!("Can't check: remote {name} can't be reached")], loses };
     }
-    GitCheck { state: "safe", lines: vec!["Clean, all pushed: safe to delete".into()], loses: Loses::default() }
+    let line = match clone {
+        Some(name) => format!("Nothing uncommitted: safe to delete (its branches stay in {name})"),
+        None => "Clean, all pushed: safe to delete".into(),
+    };
+    GitCheck { state: "safe", lines: vec![line], loses: Loses::default() }
+}
+
+/// The name of the clone at the top of workspace `ws` whose git folder is `common`, a worktree's base: that clone's
+/// own Check answers for the branches, tags and stash they share. None for one elsewhere (in `scratch/`, which goes
+/// without a Check, or in a folder), and for a bare repo.
+fn clone_at_top(ws: &Path, common: &Path) -> Option<String> {
+    let clone = common.parent()?;
+    let name = clone.file_name()?.to_str()?;
+    let top = common.file_name() == Some(".git".as_ref()) && clone.parent() == Some(ws) && !["notes", "uploads", "scratch"].contains(&name);
+    (top && common.symlink_metadata().is_ok_and(|m| m.is_dir())).then(|| name.to_string())
 }
 
 /// The files `git status --porcelain -z` names, each once: a rename's or copy's new name, not its old one.
@@ -1592,14 +1635,115 @@ mod tests {
         assert_eq!(run(&storage, "a", "loft", &[]).await, c);
     }
 
+    const WT_SAFE: &str = "Nothing uncommitted: safe to delete (its branches stay in loft)";
+
+    /// A clean worktree isn't kept by another branch of its clone: deleting it leaves the branch where it is.
     #[tokio::test]
-    async fn a_worktree_is_checked_through_its_base_clone() {
+    async fn a_clean_worktree_is_safe_whatever_another_branch_of_its_clone_holds() {
+        let (storage, loft) = setup();
+        sh(&loft, &["switch", "-q", "-c", "feat"]);
+        commit(&loft, "f.txt");
+        sh(&loft, &["switch", "-q", "main"]);
+        sh(&loft, &["worktree", "add", "-q", "../wt", "-b", "wt-branch"]);
+        assert_eq!(run(&storage, "a", "wt", &[]).await, GitCheck { state: "safe", lines: vec![WT_SAFE.into()], loses: Default::default() });
+        assert_eq!(said(run(&storage, "a", "loft", &[]).await).lines, ["1 commit not pushed (feat)", "Has worktrees: delete them first"]);
+    }
+
+    /// The worktree's own branch is the clone's: the clone's Check answers for its commits, the worktree's doesn't.
+    #[tokio::test]
+    async fn a_clean_worktree_whose_own_branch_isnt_pushed_is_safe_and_its_clone_stays_locked_by_it() {
         let (storage, loft) = setup();
         sh(&loft, &["worktree", "add", "-q", "../wt", "-b", "wt-branch"]);
         let wt = storage.join("a/wt");
         assert_eq!(run(&storage, "a", "wt", &[]).await.state, "safe");
         commit(&wt, "w.txt");
-        assert_eq!(run(&storage, "a", "wt", &[]).await.lines, ["1 commit not pushed (wt-branch)"]);
+        assert_eq!(run(&storage, "a", "wt", &[]).await, GitCheck { state: "safe", lines: vec![WT_SAFE.into()], loses: Default::default() });
+        let c = run(&storage, "a", "loft", &[]).await;
+        assert_eq!(c.state, "unsafe");
+        assert_eq!(c.lines, ["1 commit not pushed (wt-branch)", "Has worktrees: delete them first"]);
+        assert_eq!(c.loses.repos[0].commits.iter().map(|c| c.branch.as_str()).collect::<Vec<_>>(), ["wt-branch"]);
+        // The sweep's check of the worktree says the same.
+        assert_eq!(for_sweep(&storage, "a", "wt", &[]).await.state, "safe");
+    }
+
+    /// What deleting the worktree loses still keeps it: changed, untracked and ignored files (not build output).
+    #[tokio::test]
+    async fn a_worktree_with_a_changed_untracked_or_ignored_file_stays_locked_saying_what_would_go() {
+        let (storage, loft) = setup();
+        sh(&loft, &["worktree", "add", "-q", "../wt", "-b", "wt-branch"]);
+        let wt = storage.join("a/wt");
+        fs::write(wt.join("a.txt"), "changed").unwrap();
+        let c = run(&storage, "a", "wt", &[]).await;
+        assert_eq!((c.state, c.lines.clone()), ("unsafe", vec!["Uncommitted changes (1 file)".to_string()]));
+        assert_eq!(c.loses.repos[0].files, ["a.txt"]);
+        sh(&wt, &["checkout", "--", "a.txt"]);
+        fs::write(wt.join("new.txt"), "new").unwrap();
+        let c = run(&storage, "a", "wt", &[]).await;
+        assert_eq!((c.state, c.loses.repos[0].files.clone()), ("unsafe", vec!["new.txt".to_string()]));
+        fs::remove_file(wt.join("new.txt")).unwrap();
+        // Ignored through the clone's `info/exclude`, which its worktrees share; build output isn't work.
+        fs::create_dir_all(loft.join(".git/info")).unwrap();
+        fs::write(loft.join(".git/info/exclude"), "secret.env\nnode_modules/\n").unwrap();
+        fs::write(wt.join("secret.env"), "k=v").unwrap();
+        fs::create_dir_all(wt.join("node_modules/x")).unwrap();
+        fs::write(wt.join("package.json"), "{}").unwrap();
+        sh(&wt, &["add", "package.json"]);
+        sh(&wt, &["commit", "-q", "-m", "p"]);
+        fs::write(wt.join("node_modules/x/i.js"), "x").unwrap();
+        let c = run(&storage, "a", "wt", &[]).await;
+        assert_eq!((c.state, c.lines.clone()), ("unsafe", vec!["Ignored files that aren't build output (secret.env)".to_string()]));
+        assert_eq!(c.loses.repos[0].ignored, ["secret.env"]);
+    }
+
+    /// The stash is the clone's: it locks the clone, not the worktree it was made in.
+    #[tokio::test]
+    async fn the_stash_locks_the_clone_and_not_its_worktree() {
+        let (storage, loft) = setup();
+        sh(&loft, &["worktree", "add", "-q", "../wt", "-b", "wt-branch"]);
+        let wt = storage.join("a/wt");
+        fs::write(wt.join("a.txt"), "changed").unwrap();
+        sh(&wt, &["stash", "-q"]);
+        assert_eq!(run(&storage, "a", "wt", &[]).await, GitCheck { state: "safe", lines: vec![WT_SAFE.into()], loses: Default::default() });
+        let c = run(&storage, "a", "loft", &[]).await;
+        assert_eq!(c.lines, ["Stashed changes", "Has worktrees: delete them first"]);
+        assert_eq!(c.loses.repos[0].stashes, 1);
+    }
+
+    /// A detached HEAD's commits no ref of the clone holds go with the worktree; those a branch holds stay.
+    #[tokio::test]
+    async fn a_worktree_s_detached_head_counts_only_what_no_ref_of_its_clone_holds() {
+        let (storage, loft) = setup();
+        sh(&loft, &["switch", "-q", "-c", "feat"]);
+        commit(&loft, "f.txt");
+        sh(&loft, &["switch", "-q", "main"]);
+        sh(&loft, &["worktree", "add", "-q", "--detach", "../wt", "feat"]);
+        assert_eq!(run(&storage, "a", "wt", &[]).await.lines, [WT_SAFE]);
+        commit(&storage.join("a/wt"), "w.txt");
+        let c = run(&storage, "a", "wt", &[]).await;
+        assert_eq!((c.state, c.lines), ("unsafe", vec!["1 commit not pushed (detached HEAD)".to_string()]));
+    }
+
+    /// A worktree whose clone isn't a clone at the top of the workspace (in `scratch/`, which goes without a Check, or
+    /// in another agent's workspace) gets the whole Check.
+    #[tokio::test]
+    async fn a_worktree_whose_clone_isnt_in_the_workspace_keeps_the_whole_check() {
+        let (storage, loft) = setup();
+        let ws = storage.join("a");
+        fs::create_dir_all(ws.join("scratch/412")).unwrap();
+        sh(&ws.join("scratch/412"), &["clone", "-q", loft.join(".git").to_str().unwrap(), "repo"]);
+        let repo = ws.join("scratch/412/repo");
+        sh(&repo, &["worktree", "add", "-q", "../../../wt", "-b", "b"]);
+        let wt = ws.join("wt");
+        sh(&wt, &["config", "user.name", "T"]);
+        sh(&wt, &["config", "user.email", "t@example.com"]);
+        commit(&wt, "w.txt");
+        // Its remote is `loft`, in agent storage: nothing counts as pushed to it, and the clone's main is checked too.
+        let c = run(&storage, "a", "wt", &[]).await;
+        assert_eq!((c.state, &c.lines[..2]), ("unsafe", &["2 commits not pushed (b)".to_string(), "1 commit not pushed (main)".to_string()][..]), "{:?}", c.lines);
+        // A clone in another agent's workspace can't be read from this one.
+        fs::create_dir_all(storage.join("b")).unwrap();
+        sh(&loft, &["worktree", "add", "-q", storage.join("b/wt").to_str().unwrap(), "-b", "other"]);
+        assert_eq!(said(run(&storage, "b", "wt", &[]).await), said(unknown(OUTSIDE)));
     }
 
     #[tokio::test]
