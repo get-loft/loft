@@ -3093,7 +3093,7 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Counts a use of each memory (recalled, or attached to a run): it is fresh again.
+    /// Counts a use of each memory (found with the agent's `recall`): it is fresh again.
     pub fn touch_memories(&self, ids: &[i64]) -> Result<()> {
         let c = self.0.lock().unwrap();
         let t = now();
