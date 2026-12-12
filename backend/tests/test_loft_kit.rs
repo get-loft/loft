@@ -1,0 +1,215 @@
+//! The test Loft kit (scripts/test-loft.sh, docs/test-loft.md): a test Loft comes up in the folder and on the port
+//! asked, answers, keeps what it writes in that folder, talks to its fake GitHub and fake Claude, and goes down
+//! with every process it started. Mac and Linux: the kit is a bash script.
+#![cfg(unix)]
+
+#[path = "../src/testdir.rs"]
+#[allow(dead_code)]
+mod testdir;
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// Runs the kit as a caller on a machine whose home is `machine` (no embedding model there, so the test Loft runs
+/// without one and nothing is downloaded), with the binary these tests built.
+fn kit(machine: &Path, args: &[&str]) -> String {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("scripts").join("test-loft.sh");
+    let out = Command::new("bash")
+        .arg(script)
+        .args(args)
+        .env("LOFT_BIN", env!("CARGO_BIN_EXE_loft"))
+        .env("HOME", machine)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("LOFT_MODELS_DIR")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "test-loft.sh {args:?} failed:\n{text}");
+    text
+}
+
+/// A test Loft that is brought down when the test ends, even when it fails.
+struct Up<'a> {
+    machine: &'a Path,
+    folder: PathBuf,
+    port: u16,
+}
+
+impl<'a> Up<'a> {
+    fn new(machine: &'a Path, folder: PathBuf) -> Self {
+        let port = free_port();
+        kit(machine, &["up", folder.to_str().unwrap(), &port.to_string(), "--no-build"]);
+        let folder = folder.canonicalize().unwrap();
+        Up { machine, folder, port }
+    }
+
+    fn down(&self) {
+        kit(self.machine, &["down", self.folder.to_str().unwrap()]);
+    }
+}
+
+impl Drop for Up<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.down()));
+        }
+    }
+}
+
+/// (status, body) of one request to the test Loft on `port`.
+fn http(port: u16, method: &str, path: &str, body: Option<&Value>) -> (u16, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let (kind, body) = match body {
+        Some(b) => ("Content-Type: application/json\r\n", b.to_string()),
+        None => ("", String::new()),
+    };
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{kind}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status = text.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let (head, rest) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    // A chunked body, as axum sends JSON without a length: the chunks joined.
+    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        let mut out = String::new();
+        let mut rest = rest;
+        while let Some((size, after)) = rest.split_once("\r\n") {
+            let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            out.push_str(&after[..n]);
+            rest = after[n..].trim_start_matches("\r\n");
+        }
+        out
+    } else {
+        rest.to_string()
+    };
+    (status, body)
+}
+
+fn json(port: u16, method: &str, path: &str, body: Option<Value>) -> Value {
+    let (status, text) = http(port, method, path, body.as_ref());
+    assert!((200..300).contains(&status), "{method} {path}: {status} {text}");
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{method} {path}: {e}: {text}"))
+}
+
+fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !ok() {
+        assert!(Instant::now() < end, "waited 30 s for {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The processes whose command line names a file in `folder`, and `pids` still alive.
+fn running(folder: &Path, pids: &[String]) -> Vec<String> {
+    let out = Command::new("ps").args(["-A", "-ww", "-o", "pid=", "-o", "command="]).output().unwrap();
+    let mut left: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.contains(&format!("{}/", folder.display()))).map(String::from).collect();
+    for pid in pids {
+        if Command::new("kill").args(["-0", pid]).status().unwrap().success() {
+            left.push(format!("{pid} (recorded by up)"));
+        }
+    }
+    left
+}
+
+/// Every file and folder under `dir`, as paths relative to it.
+fn listing(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            out.push(e.path().strip_prefix(dir).unwrap().to_path_buf());
+            if e.file_type().unwrap().is_dir() {
+                todo.push(e.path());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn agents(port: u16) -> Vec<Value> {
+    json(port, "GET", "/api/agents", None).as_array().unwrap().clone()
+}
+
+#[test]
+fn a_test_loft_comes_up_in_its_folder_talks_to_the_fakes_and_goes_down_with_no_process_left() {
+    let machine = testdir::TempDir::new("kit-machine");
+    std::fs::create_dir_all(machine.join(".local/share/loft")).unwrap();
+    let before = listing(&machine);
+    let scratch = testdir::TempDir::new("kit");
+    let up = Up::new(&machine, scratch.join("727"));
+    let (port, folder) = (up.port, up.folder.clone());
+
+    // It answers on the port asked, with the sample project and an agent on it.
+    assert_eq!(http(port, "GET", "/api/info", None).0, 200);
+    let repos = json(port, "GET", "/api/repos", None);
+    assert!(repos.as_array().unwrap().iter().any(|r| r["name"] == "demo"), "{repos}");
+    let all = agents(port);
+    let dev = all.iter().find(|a| a["name"] == "Dev").unwrap_or_else(|| panic!("no Dev: {all:?}"));
+    assert_eq!(dev["project"], "demo");
+
+    // Everything it keeps is in the folder: its data, its agents' workspaces; nothing went to the machine's.
+    let storage = std::fs::read_to_string(folder.join("root/.loft/storage-dir")).unwrap();
+    assert!(Path::new(storage.trim()).starts_with(folder.join("data")), "{storage}");
+    assert!(folder.join("projects/demo/.git").is_dir());
+    assert_eq!(listing(&machine), before, "the test Loft wrote in the machine's home");
+    let env = std::fs::read_to_string(folder.join("env")).unwrap();
+    assert!(env.contains("LOFT_EMBEDDINGS=off"), "no model on this machine, so none is loaded or fetched: {env}");
+
+    // Its GitHub is the fake: the issues come from the seed, and the fake logs the reads.
+    let sync = json(port, "POST", "/api/issues/sync", None);
+    assert_eq!(sync["projects"][0]["repo"], "octo/demo", "{sync}");
+    assert_eq!(sync["projects"][0]["created"], 4, "{sync}");
+    let requests = std::fs::read_to_string(folder.join("github/requests.log")).unwrap();
+    assert!(requests.contains("/repos/octo/demo/issues"), "{requests}");
+    assert!(env.contains("LOFT_GITHUB_API_URL=http://127.0.0.1:"), "{env}");
+
+    // Its Claude is the fake: a message to the Dev runs it, and its reply lands in the chat.
+    let id = dev["id"].as_str().unwrap();
+    json(port, "POST", &format!("/api/agents/{id}/messages"), Some(serde_json::json!({ "text": "Hello from the kit test" })));
+    wait_for("the fake Claude's reply", || http(port, "GET", &format!("/api/agents/{id}/messages"), None).1.contains("Fake reply to: Hello from the kit test"));
+    let calls = std::fs::read_to_string(folder.join("claude/calls.log")).unwrap();
+    assert!(calls.contains("\"agent\": \"Dev\""), "{calls}");
+
+    let pids: Vec<String> = ["loft", "github"].iter().map(|p| std::fs::read_to_string(folder.join("pids").join(p)).unwrap().trim().to_string()).collect();
+    up.down();
+    assert_eq!(running(&folder, &pids), Vec::<String>::new(), "processes of the test Loft left running");
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "something still answers on {port}");
+    assert_eq!(listing(&machine), before);
+}
+
+#[test]
+fn two_test_lofts_in_their_own_folders_and_ports_run_side_by_side() {
+    let machine = testdir::TempDir::new("kit-machine2");
+    let scratch = testdir::TempDir::new("kit2");
+    let a = Up::new(&machine, scratch.join("a"));
+    let b = Up::new(&machine, scratch.join("b"));
+    assert_ne!(a.port, b.port);
+    for up in [&a, &b] {
+        assert_eq!(http(up.port, "GET", "/api/info", None).0, 200);
+        assert!(agents(up.port).iter().any(|x| x["name"] == "Dev"));
+    }
+    let storage = |up: &Up| std::fs::read_to_string(up.folder.join("root/.loft/storage-dir")).unwrap();
+    assert!(Path::new(storage(&a).trim()).starts_with(&a.folder) && Path::new(storage(&b).trim()).starts_with(&b.folder));
+
+    // One going down leaves the other up.
+    a.down();
+    assert!(TcpStream::connect(("127.0.0.1", a.port)).is_err());
+    assert_eq!(http(b.port, "GET", "/api/info", None).0, 200);
+    b.down();
+    assert_eq!(running(&scratch.canonicalize().unwrap(), &[]), Vec::<String>::new());
+}

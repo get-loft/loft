@@ -83,6 +83,8 @@ Each agent runs headless Claude Code in its own folder under `~/.local/share/lof
 
 Run `./dev.sh` for hot reload and open http://localhost:7421. `LOFT_PORT` changes the backend port (default `7420`).
 
+To try a change without touching your own Loft, `scripts/test-loft.sh up <folder> <port>` starts a second, isolated one with a fake GitHub and a fake Claude ([docs/test-loft.md](docs/test-loft.md)).
+
 ## License
 
 MIT — see [LICENSE](LICENSE). Free to use, modify, and sell; just keep the copyright notice.

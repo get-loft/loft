@@ -362,8 +362,8 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(loops::scheduler(state.clone()));
     // Memory: the embedding model loads in the background (recall is keyword-only until then), and dreams run in
     // agents' off hours.
-    if let Ok(home) = storage::data_home() {
-        memory::start(home.join("loft").join("models"), state.db.clone());
+    if let Some(models) = memory::models_dir(storage::data_home().ok()) {
+        memory::start(models, state.db.clone());
     }
     tokio::spawn(dream::scheduler(state.clone()));
     tokio::spawn(prs::poller(state.clone()));

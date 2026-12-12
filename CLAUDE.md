@@ -19,3 +19,7 @@ What the workspace sweep and Clean count as build output is one table in `backen
 ### Agents' workspaces
 
 They live in `~/.local/share/loft/<checkout>-<hash>/agent-local-storage/`, outside any repo, never in the checkout (`backend/src/storage.rs`, ADR 0005). Code finds them through `cfg.storage_dir`, never from the checkout's path.
+
+### Test Loft
+
+To try a change in a running Loft, start a test Loft with `scripts/test-loft.sh up <your scratch folder> <your port>` and stop it with `scripts/test-loft.sh down <folder>`: its own folder, port, fake GitHub, fake Claude and sample projects, and the embedding model the machine already has. Use the kit instead of writing your own fake GitHub, fake Claude or start scripts; when it lacks something, extend it. See `docs/test-loft.md`.
