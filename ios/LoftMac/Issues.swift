@@ -455,8 +455,9 @@ private struct TicketLink: View {
             if !ticket.verdicts.isEmpty {
                 HStack(spacing: 8) {
                     ForEach(ticket.verdicts.sorted { $0.key < $1.key }, id: \.key) { role, v in
-                        Label("\(role) \(v == "pass" ? "passed" : "waiting")", systemImage: v == "pass" ? "checkmark.circle.fill" : "clock")
-                            .font(.caption2).foregroundStyle(v == "pass" ? Theme.working : .secondary)
+                        let chip = SpecViews.VerdictChip(v)
+                        Label("\(role) \(chip.word)", systemImage: chip.symbol)
+                            .font(.caption2).foregroundStyle(chip == .passed ? Theme.working : chip == .changes ? Theme.failureInk : .secondary)
                     }
                 }
             }

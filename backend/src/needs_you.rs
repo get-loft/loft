@@ -165,6 +165,18 @@ fn size_text(bytes: u64) -> String {
     if n < 10.0 { format!("{n:.1} {unit}") } else { format!("{} {unit}", n.round()) }
 }
 
+/// The id and kind of the item for Loft's total past Settings → Disk's warning.
+pub(crate) const LOFT_BIG: &str = "loft_big";
+
+/// The web app's Clean, every row shown; a path of its own where Loft has no Tailscale address to give.
+const CLEAN: &str = "/settings/mac/clean";
+
+/// The three biggest categories of `d` that take anything: "Simulator devices 16 GB · Clones 7.9 GB · scratch/ 5.3 GB".
+fn biggest(d: &crate::sweep::LoftDisk) -> String {
+    let top = d.categories.iter().filter(|c| c.bytes > 0).take(3);
+    top.map(|c| format!("{} {}", crate::sweep::category_name(c.key), size_text(c.bytes))).collect::<Vec<_>>().join(" · ")
+}
+
 fn text(s: &str, max: usize) -> String {
     clip(&redact(s), max)
 }
@@ -884,6 +896,54 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         }
     }
 
+    // Deliveries that started with LoftFlow checks nobody on the team does (#700): one item a Delivery, until each of
+    // those roles has an agent or the Delivery ends. It doesn't hold the Delivery, and Done hides it for good: one id for
+    // the whole Delivery, whose reason changes in place as roles get agents.
+    for d in crate::delivery::IN_WORK.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()) {
+        let roles = crate::delivery::still_unchecked(state, &d);
+        if roles.is_empty() {
+            continue;
+        }
+        let id = format!("checks:{}:{}", d.repo, d.spec);
+        let issue = crate::delivery::delivery_task(state, &d);
+        let title = crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()));
+        let labels: Vec<String> = roles.iter().map(|r| crate::planning::role_label(r).to_string()).collect();
+        let (them, its, checks, they) = if roles.len() > 1 { ("them", "their", "checks", "they're") } else { ("it", "its", "check", "it's") };
+        let (all, any) = (crate::delivery::list_of(&labels), crate::delivery::list_of(&labels).replace(" and ", " or "));
+        let reason = format!("No {any} on the team: the LoftFlow skips {its} {checks}. The Delivery goes on without {them}.");
+        let a = if roles.len() > 1 { "" } else { "a " };
+        let body = format!(
+            "The LoftFlow of {} has {a}{all} {checks}, and nobody on its team does {them}, so {they} skipped. Ask {setup_name} to set {them} up, or carry on without {them}.",
+            crate::delivery::subject(&d)
+        );
+        let ask = if roles.len() > 1 { format!("Ask {setup_name} for {}", crate::delivery::list_of(&labels.iter().map(|l| format!("a {l}")).collect::<Vec<_>>())) } else { format!("Ask {setup_name} for a {}", labels[0]) };
+        let message = crate::delivery::checks_setup_message(state, &d, &roles);
+        let title = format!("Checks skipped: {title}");
+        items.push(Item {
+            kind: "delivery_checks",
+            urgency: 1,
+            agent: None,
+            task_id: issue.as_ref().map(|t| t.id.clone()),
+            title: text(&title, MAX_TITLE),
+            reason: text(&reason, MAX_REASON),
+            text: text(&body, MAX_TEXT),
+            created_at: if d.started_at.is_empty() { d.created_at.clone() } else { d.started_at.clone() },
+            links: issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default(),
+            actions: vec![
+                action("check_setup", &ask, "POST", format!("/api/agents/{setup}/messages"), json!({ "text": message })),
+                open_delivery(&d, issue.as_ref()),
+                dismiss(&id),
+            ],
+            push: (title, format!("No {any} on the team.")),
+            project: Some(d.project.clone()).filter(|p| !p.is_empty()),
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            id,
+        });
+    }
+
     // Deliveries Loft marked done (the spec PR ready, or a plan kept in Loft ready to Merge), until the PR
     // merges or closes, or the plan is merged.
     let prs = state.db.list_pull_requests(None).map_err(e)?;
@@ -909,10 +969,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 Value::Null,
             ),
         };
-        let reason = match crate::delivery::minutes_line(&d) {
-            Some(m) => format!("{reason} {m}"),
-            None => reason,
-        };
+        // Its measures: short in the reason, whole (with the Change rounds by role, the Actions weights and the flaky CI jobs) in its text.
+        let reason = [Some(reason), crate::delivery::measures_short(&d)].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let measured = [crate::delivery::measures_line(&d), crate::delivery::minutes_line(&d), crate::delivery::flaky_line(&d)].into_iter().flatten().collect::<Vec<_>>().join("\n");
         let mut links: Vec<Value> = issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
         links.extend(Some(link).filter(|l| !l.is_null()));
         items.push(Item {
@@ -922,7 +981,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             task_id: issue.as_ref().map(|t| t.id.clone()),
             title: text(&format!("Delivery done: {title}"), MAX_TITLE),
             reason: text(&reason, MAX_REASON),
-            text: String::new(),
+            text: text(&measured, MAX_TEXT),
             created_at: d.done_at.clone(),
             links,
             // The issue first: it's where the push opens.
@@ -1407,6 +1466,35 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
         });
     }
 
+    // Loft's total on disk past Settings → Disk's warning, as last measured (sweep::measure_total): one item while it
+    // stays over, leading to Clean. Nothing is removed for it.
+    let total = state.rt.lock().unwrap().loft_disk.clone();
+    let warn = crate::sweep::loft_warn(&state.settings.get());
+    if let Some(d) = total.filter(|d| d.total_bytes > warn) {
+        let (size, limit) = (size_text(d.total_bytes), size_text(warn));
+        let url = crate::tailnet::web_url(state.cfg.port).map_or_else(|| CLEAN.to_string(), |web| format!("{web}{CLEAN}"));
+        let actions = vec![json!({ "kind": "open", "label": "Open Clean", "target": { "url": url } }), dismiss(LOFT_BIG)];
+        items.push(Item {
+            kind: LOFT_BIG,
+            urgency: 1,
+            agent: None,
+            task_id: None,
+            title: text(&format!("Loft takes {size}"), MAX_TITLE),
+            reason: text(&format!("Over the {limit} warning in Settings → Disk."), MAX_REASON),
+            text: text(&format!("Biggest: {}. Clean lists them: tick what to delete. Nothing is deleted for this warning; it goes once Loft is back under.", biggest(&d)), MAX_TEXT),
+            created_at: Utc::now().to_rfc3339(),
+            links: vec![],
+            actions,
+            push: (format!("Loft takes {size}"), format!("Over the {limit} warning")),
+            project: None,
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            id: LOFT_BIG.to_string(),
+        });
+    }
+
     // The agents' workspaces stayed in the checkout on start (storage.rs): until a start moves them. Not dismissible:
     // the guard asks about commands in a workspace with no clone until they move.
     let not_moved = state.rt.lock().unwrap().workspaces_not_moved.clone();
@@ -1545,11 +1633,11 @@ pub(crate) fn to_push(i: &Item) -> PushItem {
     PushItem {
         id: i.id.clone(),
         // Phones choose which kinds they get; macOS asking blocks an agent, so it goes with "stuck", and an owner's
-        // Actions quota running out stops its Deliveries' CI, so it goes with "delivery_stalled", like a PR changing workflows
-        // and a Delivery waiting for the design.
+        // Actions quota running out stops its Deliveries' CI, so it goes with "delivery_stalled", like a PR changing workflows,
+        // a Delivery waiting for the design and one skipping checks.
         kind: match i.kind {
             "mac_access" => "stuck",
-            "actions_quota" | "pr_workflows" | "push_workflows" | "delivery_design" => "delivery_stalled",
+            "actions_quota" | "pr_workflows" | "push_workflows" | "delivery_design" | "delivery_checks" => "delivery_stalled",
             k => k,
         },
         urgency: i.urgency,
@@ -1721,8 +1809,11 @@ fn fingerprint(v: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// What changes in place in an item, for its fingerprint: a design wait's action kinds.
+/// What changes in place in an item, for its fingerprint: a design wait's action kinds, and the roles skipped checks name.
 fn in_place(i: &Value) -> String {
+    if i["type"] == "delivery_checks" {
+        return format!("~{}", i["reason"].as_str().unwrap_or_default());
+    }
     if i["type"] != "delivery_design" {
         return String::new();
     }
@@ -1795,6 +1886,13 @@ mod tests {
         let list = |i: Value| json!({ "items": [i] });
         assert_ne!(fingerprint(&list(item("delivery_design", "ui_grill"))), fingerprint(&list(item("delivery_design", "team_setup"))));
         assert_eq!(fingerprint(&list(item("question", "answer"))), fingerprint(&list(item("question", "open"))));
+    }
+
+    /// #700: skipped checks keep their id as roles get agents; the reason, which names the ones left, is in the fingerprint.
+    #[test]
+    fn a_check_warning_changed_in_place_changes_the_fingerprint() {
+        let list = |reason: &str| json!({ "items": [{ "id": "checks:o/r:40", "type": "delivery_checks", "seen": true, "reason": reason, "actions": [] }] });
+        assert_ne!(fingerprint(&list("The team of spec #40 has no QA or Security")), fingerprint(&list("The team of spec #40 has no Security")));
     }
 
     /// The older build item leads with the fix: ten long error lines can't push it out of the clipped text.
@@ -2525,6 +2623,69 @@ mod tests {
         std::fs::write(bw.join("scratch/13/run.log"), vec![b'x'; 600_000]).unwrap();
         crate::sweep::measure_notes_of(&st, &big.id);
         assert_eq!(warned(&st).iter().map(|i| i.id.clone()).collect::<Vec<_>>(), vec![format!("notes_big:{}", big.id)], "a new time over the warning");
+    }
+
+    /// #726: Loft's total past Settings → Disk's warning (30 GB by default) shows one item, with the total and the
+    /// biggest categories, leading to Clean; nothing is deleted for it. Dismissed, it stays hidden while over; back
+    /// under, it goes, and the next time the total passes the warning it shows again.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn loft_s_total_past_the_warning_shows_until_it_is_back_under_and_nothing_is_deleted_for_it() {
+        use crate::simulator::tests::{data_of, device, fake_xcrun};
+        let mut st = state();
+        fake_xcrun(&mut st);
+        let a = agent(&st, "Kiln QA");
+        let ws = crate::agents::workspace(&st, &a.id);
+        std::fs::create_dir_all(ws.join("scratch/12")).unwrap();
+        std::fs::write(ws.join("scratch/12/run.log"), vec![b'x'; 600_000]).unwrap();
+        let udid = device(&st, "Kiln QA (Loft)", "Shutdown", 31_000_000_000);
+        st.db.set_agent_device(&a.id, &udid).unwrap();
+        let fill = |bytes: u64| {
+            let f = st.cfg.xcrun.parent().unwrap().join("sim").join(&udid);
+            let text = std::fs::read_to_string(&f).unwrap();
+            let mut l: Vec<String> = text.lines().map(str::to_string).collect();
+            l[3] = bytes.to_string();
+            std::fs::write(f, l.join("\n") + "\n").unwrap();
+        };
+        let warned = |st: &AppState| collect(st).unwrap().into_iter().filter(|i| i.kind == "loft_big").collect::<Vec<_>>();
+        assert!(warned(&st).is_empty(), "not measured yet");
+
+        crate::sweep::measure_total(st.clone()).await;
+        let w = warned(&st);
+        assert_eq!(w.len(), 1);
+        assert_eq!((w[0].id.as_str(), w[0].title.as_str(), w[0].urgency), ("loft_big", "Loft takes 31 GB", 1));
+        assert_eq!(w[0].reason, "Over the 30 GB warning in Settings → Disk.");
+        assert_eq!(w[0].text, "Biggest: Simulator devices 31 GB · scratch/ 0.6 MB. Clean lists them: tick what to delete. Nothing is deleted for this warning; it goes once Loft is back under.");
+        assert_eq!(w[0].push, ("Loft takes 31 GB".to_string(), "Over the 30 GB warning".to_string()));
+        assert_eq!((w[0].actions[0]["kind"].as_str(), w[0].actions[0]["label"].as_str()), (Some("open"), Some("Open Clean")));
+        assert!(w[0].actions[0]["target"]["url"].as_str().unwrap().ends_with("/settings/mac/clean"), "Clean with no filter: {:?}", w[0].actions);
+        assert!(w[0].actions.iter().any(|a| a["kind"] == "dismiss"));
+
+        // Measured again, still there: the warning deletes nothing.
+        crate::sweep::measure_total(st.clone()).await;
+        assert_eq!(warned(&st).len(), 1);
+        assert!(data_of(&st, &udid) > 0 && ws.join("scratch/12/run.log").exists(), "nothing deleted");
+
+        // Dismissed, it stays hidden while still over.
+        let _ = dismiss_item(State(st.clone()), Path("loft_big".into())).await.unwrap();
+        crate::sweep::measure_total(st.clone()).await;
+        assert!(warned(&st).is_empty(), "dismissed");
+
+        // The user's Clean erases the device: back under, the item goes.
+        fill(1_000_000);
+        crate::sweep::measure_total(st.clone()).await;
+        assert!(warned(&st).is_empty(), "under the warning");
+
+        // Filled again past it: the warning that was dismissed shows again.
+        fill(32_000_000_000);
+        crate::sweep::measure_total(st.clone()).await;
+        assert_eq!(warned(&st).iter().map(|i| i.title.clone()).collect::<Vec<_>>(), ["Loft takes 32 GB"], "a new time over the warning");
+
+        // A higher warning: under it, no item.
+        let mut s = st.settings.get();
+        s.loft_warn_gb = 40;
+        st.settings.save(s).unwrap();
+        assert!(warned(&st).is_empty());
     }
 
     #[tokio::test]

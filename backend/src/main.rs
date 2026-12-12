@@ -19,6 +19,7 @@ mod file_search;
 mod folders;
 mod devices;
 mod git_check;
+mod git_gc;
 mod github;
 mod github_inbox;
 mod greenfield;
@@ -69,6 +70,7 @@ mod system;
 mod tailnet;
 mod tags;
 mod tasks;
+mod test_docs;
 #[cfg(test)]
 mod testdir;
 mod updater;
@@ -310,6 +312,9 @@ async fn serve() -> anyhow::Result<()> {
         xcrun: "xcrun".into(),
         xcode: state::XcodeLookup::system(),
         derived_data: derived_data::dir(),
+        simulator: api::ON_MAC && !hosted::on(),
+        transcripts: sessions::claude_dir().join("projects"),
+        lofts: storage::data_home().ok().map(|h| h.join("loft")),
     };
     std::fs::create_dir_all(&cfg.storage_dir)?;
     agents::remove_old_agent_files(&cfg.storage_dir);
@@ -357,8 +362,8 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(loops::scheduler(state.clone()));
     // Memory: the embedding model loads in the background (recall is keyword-only until then), and dreams run in
     // agents' off hours.
-    if let Ok(home) = storage::data_home() {
-        memory::start(home.join("loft").join("models"), state.db.clone());
+    if let Some(models) = memory::models_dir(storage::data_home().ok()) {
+        memory::start(models, state.db.clone());
     }
     tokio::spawn(dream::scheduler(state.clone()));
     tokio::spawn(prs::poller(state.clone()));
@@ -397,10 +402,12 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));
-    // Measured again after each sweep or clean, and for an agent when its run ends.
+    // Measured again after each sweep or clean, and for an agent when its run ends; Loft's total after each sweep or
+    // clean, and when Settings → Disk or Clean asks for the sizes.
     let st = state.clone();
     tokio::task::spawn_blocking(move || sweep::measure_notes(&st));
-    if api::ON_MAC && !hosted::on() {
+    tokio::spawn(sweep::measure_total(state.clone()));
+    if state.cfg.simulator {
         tokio::spawn(simulator::tidier(state.clone()));
     }
     tokio::spawn(processes::idle_stopper(state.clone()));

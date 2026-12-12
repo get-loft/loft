@@ -85,12 +85,13 @@ public final class CleanModel {
         }
     }
 
-    /// Lists every agent's items; nothing is ticked.
+    /// Lists every agent's items; nothing is ticked. Other Lofts' data folders are left out: only the web's Clean lists
+    /// them, where deleting one asks first (#725).
     public func load() async {
         do {
             if store.info?.supports(.leftProcesses) == true { left = (try? await store.leftRunning()) ?? [:] }
             // Clones come unchecked ("Checking git…"); `checkOnOpen` checks each.
-            items = CleanItem.unlockingToCheck(try await store.cleanPreview(agentId: nil))
+            items = CleanItem.unlockingToCheck(try await store.cleanPreview(agentId: nil).filter { $0.kind != "other_loft" })
             ticked = []
             // No result from before the reload stands: each row is checked again.
             checks = [:]

@@ -1,7 +1,7 @@
 // Settings → Disk: build output days default to 3, idle clone days to 7, and both take only a whole number from 1 to 365.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, buildOutputDaysError, daysText, idleCloneDaysError } from "../src/lib/format.ts";
+import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, TRANSCRIPT_DAYS, buildOutputDaysError, daysText, idleCloneDaysError, transcriptDaysError } from "../src/lib/format.ts";
 
 test("build output days default to 3, as the sweep did before the setting", () => {
   assert.equal(BUILD_OUTPUT_DAYS.default, 3);
@@ -21,6 +21,14 @@ test("idle clone days default to 7 and take only a whole number from 1 to 365", 
   for (const ok of [1, 14, 365]) assert.equal(idleCloneDaysError(ok), null, String(ok));
   for (const bad of [0, 2.5, 366, NaN]) {
     assert.equal(idleCloneDaysError(bad), "Idle clone days must be a whole number from 1 to 365", String(bad));
+  }
+});
+
+test("transcript days default to 14 and take only a whole number from 1 to 365 (#724)", () => {
+  assert.equal(TRANSCRIPT_DAYS.default, 14);
+  for (const ok of [1, 14, 365]) assert.equal(transcriptDaysError(ok), null, String(ok));
+  for (const bad of [0, 2.5, 366, NaN]) {
+    assert.equal(transcriptDaysError(bad), "Transcript days must be a whole number from 1 to 365", String(bad));
   }
 });
 

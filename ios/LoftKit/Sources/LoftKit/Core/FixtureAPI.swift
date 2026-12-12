@@ -1002,7 +1002,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             cleanItem("a1", "loft", "clone", 9_400_000_000, hoursAgo: 0.1, label: "main clone of loft", note: Self.kept, ticked: false, blocked: "Working", opens: true),
             cleanItem("a1", ".cargo-build", "build", 3_600_000_000, hoursAgo: 0.1, ticked: false, blocked: "Working"),
         ]
-        return items.filter { agentId == nil || $0.agent == agentId }
+        // Another Loft's data folder, as Clean all lists it next to this Loft's (no agent): the iPhone and Mac leave it out.
+        let other = CleanItem(agent: "", path: "/Users/me/.local/share/loft/loft-7c1e9a04", rel: "loft-7c1e9a04", name: "loft-7c1e9a04", kind: "other_loft",
+                              bytes: 42_000_000, changed: Date().addingTimeInterval(-90 * 86400), command: "rm -rf /Users/me/.local/share/loft/loft-7c1e9a04", label: "",
+                              note: "Another Loft's data. It may still be in use and hold work.", warning: "", ticked: false, blocked: "", opens: false, toCheck: nil)
+        return items.filter { agentId == nil || $0.agent == agentId } + (agentId == nil ? [other] : [])
     }
     public func cleanFolders(agentId: String, rel: String) async throws -> [CleanItem] {
         try check()
@@ -1489,13 +1493,22 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                 return IssueDelivery(state: "planned", started: false, agentId: nil, agentName: nil, pr: nil,
                                      designWait: skipped ? nil : .init(tickets: ["#\(g.number)"], numbers: [g.number], designer: iris))
             }
+            // `-fixture-measures` (#702): its time, Change rounds and Actions minutes, live while it runs, final once done.
+            var measures: (minutes: Int, m: IssueDelivery.Measures)?
+            if args.contains("-fixture-measures"), d.state != "planned" {
+                let live = d.state == "running"
+                let secs: Double = live ? 72 * 60 : 185 * 60
+                measures = (live ? 18 : 41, .init(startedAt: JSONCoding.formatDate(Date().addingTimeInterval(live ? -secs : -86_400)),
+                                                  endedAt: live ? nil : JSONCoding.formatDate(Date().addingTimeInterval(-86_400 + secs)),
+                                                  elapsedSecs: secs, live: live, changeRounds: live ? 1 : 2))
+            }
             return IssueDelivery(state: d.state, stateLine: d.stateLine, canPause: d.state == "running", started: d.state != "planned", agentId: nil,
                                  agentName: d.agentName, pr: d.pr, checksUrl: d.checksUrl, ciSince: d.ciSince, spec: true, current: d.current.map { .init(number: $0.number, title: $0.title) },
                                  tickets: d.tickets.map { .init(number: $0.number, title: $0.title, state: $0.state, skipped: "", agentName: $0.agentName, waitingOn: $0.waitingOn,
                                                                 waitingForCi: $0.waitingForCi, ciSince: $0.ciSince) },
                                  // `-fixture-design-wait`: #44 iOS screen waits for Iris's design (#1126), not for the Lead.
                                  waitingForLead: designWait ? nil : d.waitingForLead, waitingOnYou: d.waitingOnYou, waitsOn: d.waitsOn,
-                                 designWait: d.designWait)
+                                 designWait: d.designWait, actionsMinutes: measures?.minutes, measures: measures?.m)
         }
     }
 

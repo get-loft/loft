@@ -1,0 +1,42 @@
+{
+  "user": "octo-me",
+  "repos": {
+    "octo/demo": {
+      "default_branch": "main",
+      "labels": ["spec", "ready-for-agent", "in-progress", "ui", "needs-design"],
+      "files": {
+        "README.md": "# demo\n\nThe test Loft's sample project.\n"
+      },
+      "issues": [
+        {
+          "number": 1,
+          "title": "Order form: a due date",
+          "labels": ["spec"],
+          "assignees": ["octo-me"],
+          "sub_issues": [2, 3],
+          "body": "## Problem Statement\n\nOrders have no due date.\n\n## Solution\n\nA due date on the order form, stored and listed.\n"
+        },
+        {
+          "number": 2,
+          "title": "Store the due date on orders",
+          "labels": ["ready-for-agent"],
+          "body": "## Parent\n\n#1\n\n## What to build\n\nA due_date column.\n\n## Acceptance criteria\n\n- [ ] Orders keep a due date.\n"
+        },
+        {
+          "number": 3,
+          "title": "Show the due date in the order list",
+          "labels": ["ready-for-agent", "ui"],
+          "blocked_by": [2],
+          "body": "## Parent\n\n#1\n\n## What to build\n\nA due date column in the list.\n\n## Acceptance criteria\n\n- [ ] The list shows each order's due date.\n"
+        },
+        {
+          "number": 4,
+          "title": "Fix the typo in the README",
+          "labels": ["ready-for-agent"],
+          "body": "## What to build\n\n\"demo\" is spelled \"dmeo\" somewhere.\n\n## Acceptance criteria\n\n- [ ] No typo.\n"
+        }
+      ],
+      "pulls": []
+    }
+  }
+}

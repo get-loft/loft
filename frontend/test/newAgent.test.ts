@@ -1,7 +1,7 @@
 // Run with `pnpm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { BLANK_CUSTOM, EMPTY_FORM, FRESH_CONTEXT, applyPick, createPayload, currentPick, pickLocked, pickNumber, pickerFooter, pickerKey, refillTemplate, rolePicks, withTeam, type AgentTemplate } from "../src/lib/newAgent.ts";
+import { BLANK_CUSTOM, CAN_FIX, EMPTY_FORM, FRESH_CONTEXT, applyPick, canFixOptions, isReviewer, ownFix, shownFix, createPayload, currentPick, pickLocked, pickNumber, pickerFooter, pickerKey, refillTemplate, rolePicks, withTeam, type AgentTemplate } from "../src/lib/newAgent.ts";
 
 // What `GET /api/agent-templates` serves, in its order, cut down.
 const tpl = (key: string, name: string, role: string, model = "sonnet", interval_minutes = 0, project = "site"): AgentTemplate => ({
@@ -148,4 +148,28 @@ test("the picker's footer is about the highlighted line, the Lead lock first", (
   assert.equal(pickerFooter(0, r, EMPTY_FORM), "Only an agent with a group can be Lead: set its group first. Lead about");
   assert.equal(pickerFooter(0, r, { ...EMPTY_FORM, group: "Acme" }), "Lead about");
   assert.equal(pickerFooter(0, [], EMPTY_FORM), "");
+});
+
+test("What this reviewer can fix: three values for the four reviewer roles, the role's default marked, never in the New agent dialog (#697)", () => {
+  assert.deepEqual(CAN_FIX.map((o) => o.value), ["nothing", "tests_docs", "anything"]);
+  assert.deepEqual(["lead", "dev", "code_reviewer", "qa", "security", "designer", "custom"].filter(isReviewer), ["code_reviewer", "qa", "security", "designer"]);
+  assert.deepEqual(canFixOptions("qa", "QA").map((o) => o.label), ["Nothing", "Tests and docs only (QA default)", "Any file"]);
+  assert.deepEqual(canFixOptions("code_reviewer", "Code reviewer").map((o) => o.label), ["Nothing", "Tests and docs only (Code reviewer default)", "Any file"]);
+  assert.deepEqual(canFixOptions("security", "Security").map((o) => o.label), ["Nothing (Security default)", "Tests and docs only", "Any file"]);
+  assert.deepEqual(canFixOptions("designer", "Designer").map((o) => o.label), ["Nothing (Designer default)", "Tests and docs only", "Any file"]);
+  assert.ok(!("can_fix" in EMPTY_FORM));
+  const { team, solo } = picks();
+  for (const p of [...team, ...solo]) assert.ok(!("can_fix" in createPayload(applyPick(EMPTY_FORM, p, served()))), p.key);
+});
+
+test("the role's default follows the role, and a value of its own survives a role round trip", () => {
+  // Following QA's default: Security's, then QA's again.
+  const follows = ownFix("tests_docs", "qa");
+  assert.equal(follows, "");
+  assert.deepEqual(["security", "dev", "qa"].map((r) => shownFix(follows, r)), ["nothing", "nothing", "tests_docs"]);
+  // QA's own Nothing (QA round 1): through Dev and back it stays Nothing, and so does Any file.
+  for (const v of ["nothing", "anything"]) {
+    const own = ownFix(v, "qa");
+    assert.deepEqual(["dev", "security", "qa"].map((r) => shownFix(own, r)), [v, v, v], v);
+  }
 });
