@@ -28,6 +28,31 @@ export const FRESH_CONTEXT = [
   { value: "off", label: "Off" },
 ];
 
+/** What a reviewer can fix, as the backend's `db::CAN_FIX`: set in a reviewer's settings, never in the New agent dialog (#697). */
+export const CAN_FIX = [
+  { value: "nothing", label: "Nothing" },
+  { value: "tests_docs", label: "Tests and docs only" },
+  { value: "anything", label: "Any file" },
+];
+
+export const CAN_FIX_HINT = "Files it can commit itself in a review. A commit to product code has the ticket's other reviewers check it again.";
+
+/** The roles that review a Delivery's tickets: only they have What this reviewer can fix. */
+export const isReviewer = (role = "") => ["qa", "code_reviewer", "security", "designer"].includes(role);
+
+/** What an agent of `role` can fix by default, as the backend's `db::role_fixes`. */
+export const roleFixes = (role = "") => (role === "qa" || role === "code_reviewer" ? "tests_docs" : "nothing");
+
+/** The options for an agent of `role`, its role's default marked "(QA default)" by `label`, the role's name. */
+export const canFixOptions = (role: string | undefined, label: string) =>
+  CAN_FIX.map((o) => ({ value: o.value, label: o.value === roleFixes(role) ? `${o.label} (${label} default)` : o.label }));
+
+/** The agent's own value, as the backend keeps it: "" when `value` is `role`'s default, so it follows its role through role changes. */
+export const ownFix = (value: string, role?: string) => (value === roleFixes(role) ? "" : value);
+
+/** What it can fix as an agent of `role`: its own value, else the role's default. */
+export const shownFix = (own: string, role?: string) => own || roleFixes(role);
+
 /** An Agent template, as `GET /api/agent-templates` serves it: the same list `loft` creates agents from, its instructions filled in for the project asked for. */
 export type AgentTemplate = {
   key: string;

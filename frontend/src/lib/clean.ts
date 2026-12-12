@@ -1,4 +1,4 @@
-import type { CleanItem, CleanLog, GitCheck, MeasuredSizes, WorkspaceSizes } from "./api";
+import type { CleanItem, CleanLog, DiskCategoryKey, GitCheck, LoftDisk, Loses, MeasuredSizes, WorkspaceSizes } from "./api";
 import { fmtBytes } from "./format.ts";
 import { relTime } from "./time.ts";
 
@@ -28,9 +28,15 @@ export function unlockToCheck(items: CleanItem[]): CleanItem[] {
   return items.map((i) => (i.to_check ? { ...i, blocked: "" } : i));
 }
 
-/** Clean: a log line, past tense like its header: "Removed /path (2.2 GB)" or "failed /path: why". */
+/** What the daily sweep's git cleanup of a clone says it did (sweep.rs). */
+const GIT_CLEANUP = "Cleaned up git in";
+
+/** Clean: a log line, past tense like its header: "Removed /path (2.2 GB)" or "failed /path: why"; a Delete anyway
+ * says what it lost ("Deleted anyway kiln (729 MB): lost 1 stash"), or why nothing was deleted. A git cleanup always
+ * says what it freed, nothing too. */
 export function cleanLineText(l: CleanLog["lines"][number]): string {
-  if (l.done) return l.error ? `failed: ${l.done} ${l.rel}: ${l.error}` : `${l.done} ${l.rel}${l.bytes ? ` (${fmtBytes(l.bytes)})` : ""}`;
+  if (l.anyway != null) return l.error ? `Not deleted: ${l.rel}: ${l.error}` : `Deleted anyway ${l.rel} (${fmtBytes(l.bytes)}): lost ${l.anyway}`;
+  if (l.done) return l.error ? `failed: ${l.done} ${l.rel}: ${l.error}` : `${l.done} ${l.rel}${l.bytes || l.done === GIT_CLEANUP ? ` (${fmtBytes(l.bytes)})` : ""}`;
   return l.error ? `failed ${l.path}: ${l.error}` : `Removed ${l.path} (${fmtBytes(l.bytes)})`;
 }
 
@@ -69,10 +75,19 @@ export function cleanStatus(i: CleanItem, depth: number): { text: string; locked
   return { text: "Deletable", locked: false };
 }
 
+/** What locks a main clone ("Kept") once its Check found it isn't safe: the Check's lines, joined like a listing's
+ * locked reason; "" before a Check, while it runs, when safe, or for any other row. */
+export function checkedLock(i: CleanItem, depth: number, check?: GitCheck | null): string {
+  return check && check.state !== "safe" && canCheck(i, depth) && !i.blocked && !canTick(i, depth) ? check.lines.join(" · ") : "";
+}
+
 /** Clean's Status once git is known: a clone or worktree is "Deletable · checked" only after a clean Check; it says
- * "Checking git…" while the check runs, what the check found when it isn't safe (after ❔ when it can't tell), and "Check git first" before any. Locked items and plain folders keep `cleanStatus`. */
+ * "Checking git…" while the check runs, what the check found when it isn't safe (after ❔ when it can't tell), and "Check git first" before any. A main clone stays
+ * kept, and once its Check finds something says what, like any locked row. Locked items and plain folders keep `cleanStatus`. */
 export function cleanState(i: CleanItem, depth: number, check?: GitCheck | null): { text: string; locked: boolean } {
   const s = cleanStatus(i, depth);
+  const lock = checkedLock(i, depth, check);
+  if (lock) return { text: check?.state === "unknown" ? `❔ ${lock}` : `Locked: ${lock}`, locked: true };
   if (s.locked || !canCheck(i, depth)) return s;
   if (check === null) return { text: "Checking git…", locked: false };
   if (!check) return { text: "Check git first", locked: false };
@@ -98,10 +113,19 @@ export function statusTone(i: CleanItem, locked: boolean, check?: GitCheck | nul
   return canCheck(i, 0) && check?.state !== "safe" ? "neutral" : "good";
 }
 
-/** Clean's select all: the visible rows that may be ticked (not locked, and a clone only once checked safe). */
+/** Clean's select all: the visible rows that may be ticked (not locked, and a clone only once checked safe), never
+ * another Loft's data, which may still be in use: it is ticked only one by one. */
 export function selectable(items: CleanItem[], checks: Map<string, GitCheck | null>): CleanItem[] {
-  return items.filter((i) => !cleanStatus(i, 0).locked && tickable(i, checks.get(i.path)));
+  return items.filter((i) => i.kind !== "other_loft" && !cleanStatus(i, 0).locked && tickable(i, checks.get(i.path)));
 }
+
+/** Delete selected's confirmation: one warning per other Loft's data folder chosen, after its name. */
+export function otherLoftWarnings(chosen: CleanItem[]): string[] {
+  return chosen.filter((i) => i.kind === "other_loft").map((i) => i.name);
+}
+
+/** What the warning says after the folder's name. */
+export const OTHER_LOFT_LOSES = "is another Loft's data. If that Loft is still in use, it loses its settings, chats and the agents' workspaces, with any work in them.";
 
 /** Clean's starting ticks: what the API marks ticked (test output, closed scratch) and the table may tick. A clone
  * isn't, whatever the API says, until a Check git finds it safe. */
@@ -109,13 +133,62 @@ export function initialTicks(items: CleanItem[]): Set<string> {
   return new Set(items.filter((i) => i.ticked && !cleanStatus(i, 0).locked && !canCheck(i, 0)).map((i) => i.path));
 }
 
-/** Clean's Delete anyway: the ignored files that alone keep a clone or worktree (per its row's Check when that ran,
- * else the listing's), which the confirmation lists; empty when anything else keeps it, or nothing does. */
-export function anywayFiles(i: CleanItem, depth: number, check?: GitCheck | null): string[] {
-  if (!canCheck(i, depth) || i.blocked === "Working" || check === null) return [];
-  if (check) return check.state === "safe" ? [] : (check.ignored ?? []);
-  return i.blocked ? i.ignored : [];
+/** Clean's Delete anyway on a row a git check locks, never one whose agent is Working: what its confirmation lists
+ * (per its row's Check when that ran, else the listing's), or null when there's nothing to override (safe, not locked
+ * by a check, a check running, or a main clone not checked yet: Check git comes first). */
+export function anywayOffer(i: CleanItem, depth: number, check?: GitCheck | null): Loses | null {
+  if (depth !== 0 || i.blocked === "Working" || check === null) return null;
+  if (check) return check.state === "safe" ? null : (check.loses ?? null);
+  return i.loses ?? null;
 }
+
+/** One line of what Delete anyway loses: `text`, then `mono` (a branch or remote, in mono), then `after`; `sub`
+ * under it (file names, git's error). */
+export type LostLine = { text: string; mono?: string; after?: string; sub?: string };
+
+/** Past this many names, a line of Delete anyway says how many more. */
+const NAMES = 20;
+
+/** `names`, the first NAMES of `count` (their number when not given), separated by " · ". */
+function names(xs: string[], count = xs.length): string {
+  const more = count - Math.min(xs.length, NAMES);
+  return [...xs.slice(0, NAMES), ...(more > 0 ? [`and ${more} more`] : [])].join(" · ");
+}
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** Delete anyway's confirmation: one line per kind of thing deleting the item loses, each repo of a folder named
+ * first ("demo: 1 commit not pushed on main"). */
+export function anywayLines(l: Loses): LostLine[] {
+  const out: LostLine[] = [];
+  for (const r of l.repos) {
+    const at = r.repo ? `${r.repo}: ` : "";
+    if (r.unchecked) out.push({ text: `${at}Anything in it: the Check couldn't look`, sub: r.unchecked });
+    if (r.unreachable) out.push({ text: `${at}Anything not on `, mono: r.unreachable.remote, after: ": the Check couldn't compare", sub: r.unreachable.error });
+    for (const c of r.commits) {
+      out.push(c.doubt ? { text: `${at}${plural(c.count, "commit")} Loft can't confirm ${c.count === 1 ? "is" : "are"} pushed, on `, mono: c.branch } : { text: `${at}${plural(c.count, "commit")} not pushed on `, mono: c.branch });
+    }
+    if (r.files_count > 0) out.push({ text: `${at}${plural(r.files_count, "uncommitted file")}`, sub: names(r.files, r.files_count) });
+    if (r.stashes > 0) out.push({ text: `${at}${plural(r.stashes, "stash", "stashes")}` });
+    if (r.tags.length > 0) out.push({ text: `${at}${plural(r.tags.length, "tag")} not pushed`, sub: names(r.tags) });
+    if (r.ignored.length > 0) out.push({ text: `${at}Ignored files`, sub: names(r.ignored) });
+    if (r.worktrees.length > 0) out.push({ text: `${at}The git of ${plural(r.worktrees.length, "worktree")}`, sub: names(r.worktrees) });
+  }
+  if (l.lends) out.push({ text: "The git objects a repo outside it borrows: that repo stops working" });
+  return out;
+}
+
+/** Delete anyway's sentence before the list: "in this clone", "in this worktree" or "in this folder"; when a remote
+ * couldn't be reached or the Check couldn't look, it may lose them rather than surely. */
+export function anywayIntro(i: CleanItem, l: Loses): string {
+  const where = i.kind === "clone" ? "clone" : i.kind === "worktree" ? "worktree" : "folder";
+  if (l.repos.some((r) => r.unreachable)) return "Loft couldn't reach the remote, so it can't confirm what is pushed. Deleting it may lose:";
+  if (l.repos.some((r) => r.unchecked)) return `The Check couldn't look at everything in this ${where}. Deleting it may lose:`;
+  return `The Check found work that exists only in this ${where}. Deleting it loses:`;
+}
+
+/** What Delete anyway's confirmation says under the list. */
+export const ANYWAY_NOTE = "Loft checks again just before. If it finds anything not on this list, nothing is deleted.";
 
 /** Whether a clone's checkbox can be used: only once its Check found it safe (not while it runs, not when unsafe). */
 export function tickable(i: CleanItem, check?: GitCheck | null): boolean {
@@ -166,9 +239,10 @@ export async function inBatches<T>(xs: T[], limit: number, fn: (x: T) => Promise
 }
 
 /** Clean's Type column: a clone says "git clone", build output says "build output", a spec's mockups "spec mockups", an
- * agent's entry in Xcode's DerivedData "Xcode DerivedData". */
+ * agent's entry in Xcode's DerivedData "Xcode DerivedData", an agent's Simulator device "Simulator device", another
+ * Loft's data "other Loft"; any other its kind, like "transcripts". */
 export function cleanType(i: CleanItem): string {
-  return i.kind === "clone" ? "git clone" : i.kind === "build" ? "build output" : i.kind === "mockups" ? "spec mockups" : i.kind === "derived" ? "Xcode DerivedData" : i.kind;
+  return i.kind === "clone" ? "git clone" : i.kind === "build" ? "build output" : i.kind === "mockups" ? "spec mockups" : i.kind === "derived" ? "Xcode DerivedData" : i.kind === "device" ? "Simulator device" : i.kind === "other_loft" ? "other Loft" : i.kind;
 }
 
 /** Clean's owner of a row: the agent's name, "Loft" for what no agent owns (spec mockups, `agent` empty), or a
@@ -196,7 +270,8 @@ export function reasonLines(blocked: string): string[] {
   return blocked.split(" · ").filter(Boolean);
 }
 
-export type CleanFilter = { agent: string; type: string; deletable: boolean };
+/** `category`: the Settings → Disk category it opened with ("" is all), which only its rows are in. */
+export type CleanFilter = { agent: string; type: string; category: string; deletable: boolean };
 
 /** The Agent filter's value for rows no agent owns (Loft's, like a spec's mockups): "" already means all agents, and no
  * agent id starts with a colon. */
@@ -207,9 +282,10 @@ export function cleanFilterAgent(id: string): string {
   return id || CLEAN_LOFT;
 }
 
-/** The Clean table's filters: one agent (CLEAN_LOFT for Loft's own rows), one type ("" is all), and only what can be ticked. */
+/** The Clean table's filters: one agent (CLEAN_LOFT for Loft's own rows), one type ("" is all), one Settings → Disk
+ * category ("" is all), and only what can be ticked. */
 export function filterClean(items: CleanItem[], f: CleanFilter): CleanItem[] {
-  return items.filter((i) => (!f.agent || cleanFilterAgent(i.agent) === f.agent) && (!f.type || cleanType(i) === f.type) && (!f.deletable || !cleanStatus(i, 0).locked));
+  return items.filter((i) => (!f.agent || cleanFilterAgent(i.agent) === f.agent) && (!f.type || cleanType(i) === f.type) && (!f.category || i.category === f.category) && (!f.deletable || !cleanStatus(i, 0).locked));
 }
 
 /** Clean: the agents whose notes/ + scratch/ are past Settings → Disk's warning, with what they take. */
@@ -229,7 +305,43 @@ export function notesHighlight(i: CleanItem, depth: number, over: Map<string, nu
   return depth === 0 && over.has(i.agent) && (i.rel === "notes" || i.rel === "scratch" || i.rel.startsWith("scratch/"));
 }
 
-/** Clean's filters on opening: the agent `?agent=<id>` names (Needs you links there for an agent past the warning), else all. */
+/** Clean's filters on opening: the agent `?agent=<id>` names (Needs you links there for an agent past the warning), and
+ * the category `?category=<key>` names (Settings → Disk's legend links there), else all. A key Clean has no rows of
+ * (the models) or doesn't know shows all. */
 export function initialFilter(search: string): CleanFilter {
-  return { agent: new URLSearchParams(search).get("agent") ?? "", type: "", deletable: false };
+  const q = new URLSearchParams(search);
+  const category = q.get("category") ?? "";
+  return { agent: q.get("agent") ?? "", type: "", category: category in DISK_CATEGORIES && category !== "models" ? category : "", deletable: false };
+}
+
+/** Settings → Disk's categories by key, as it and Clean's filter say them. */
+export const DISK_CATEGORIES: Record<DiskCategoryKey, string> = {
+  devices: "Simulator devices",
+  clones: "Clones",
+  scratch: "scratch/",
+  transcripts: "Transcripts",
+  models: "Models",
+  other_lofts: "Other Lofts' data",
+  derived: "DerivedData",
+  build: "Build output",
+  notes: "notes/ and uploads",
+};
+
+/** One line of Settings → Disk's legend, and its segment of the bar: its name, size, colour (by size: the five
+ * biggest `chart-1` to `chart-5`, the others `chart-other`) and where it leads, Clean with only its rows (`null` for the
+ * models, which Clean doesn't list and nothing deletes). */
+export type DiskCategory = { key: DiskCategoryKey; name: string; bytes: number; color: string; to: string | null };
+
+/** `{colors.chart-1}` to `{colors.chart-5}` in that order, written out whole so the stylesheet has them. */
+const CHART = ["bg-chart-1", "bg-chart-2", "bg-chart-3", "bg-chart-4", "bg-chart-5"];
+
+/** Settings → Disk's legend, biggest first as the server sends it. */
+export function diskCategories(d: LoftDisk): DiskCategory[] {
+  return d.categories.map((c, n) => ({
+    key: c.key,
+    name: DISK_CATEGORIES[c.key] ?? c.key,
+    bytes: c.bytes,
+    color: CHART[n] ?? "bg-chart-other",
+    to: c.key === "models" ? null : `/settings/mac/clean?category=${c.key}`,
+  }));
 }

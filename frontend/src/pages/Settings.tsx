@@ -26,7 +26,7 @@ import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
 import { LeadDeliveryOption } from "./LeadDeliveryOption";
 import { OlderBuildNotice, UpdateFrom } from "./UpdateFrom";
-import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, buildOutputDaysError, cx, idleCloneDaysError, notesWarnMbError } from "../lib/format";
+import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, LOFT_WARN_GB, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, idleCloneDaysError, loftWarnGbError, notesWarnMbError, transcriptDaysError } from "../lib/format";
 import { DiskSettings } from "./DiskSettings";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
 import { comboFromEvent, fixedShortcuts, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
@@ -607,8 +607,13 @@ export default function SettingsPage() {
               cloneDays={draft.idle_clone_days ?? IDLE_CLONE_DAYS.default}
               savedCloneDays={view.settings.idle_clone_days ?? IDLE_CLONE_DAYS.default}
               onCloneDays={(v) => set("idle_clone_days", v)}
+              transcriptDays={draft.transcript_days ?? TRANSCRIPT_DAYS.default}
+              savedTranscriptDays={view.settings.transcript_days ?? TRANSCRIPT_DAYS.default}
+              onTranscriptDays={(v) => set("transcript_days", v)}
               notesMb={draft.notes_warn_mb ?? NOTES_WARN_MB.default}
               onNotesMb={(v) => set("notes_warn_mb", v)}
+              loftGb={draft.loft_warn_gb ?? LOFT_WARN_GB.default}
+              onLoftGb={(v) => set("loft_warn_gb", v)}
             />
             {offers.voice && <VoiceOnThisMac />}
             {offers.mac_access && <MacAccess />}
@@ -639,7 +644,7 @@ export default function SettingsPage() {
     if (!draft) return;
     setErr(null);
     setFolderErr(null);
-    const daysErr = buildOutputDaysError(draft.build_output_days ?? BUILD_OUTPUT_DAYS.default) ?? idleCloneDaysError(draft.idle_clone_days ?? IDLE_CLONE_DAYS.default) ?? notesWarnMbError(draft.notes_warn_mb ?? NOTES_WARN_MB.default);
+    const daysErr = buildOutputDaysError(draft.build_output_days ?? BUILD_OUTPUT_DAYS.default) ?? idleCloneDaysError(draft.idle_clone_days ?? IDLE_CLONE_DAYS.default) ?? transcriptDaysError(draft.transcript_days ?? TRANSCRIPT_DAYS.default) ?? notesWarnMbError(draft.notes_warn_mb ?? NOTES_WARN_MB.default) ?? loftWarnGbError(draft.loft_warn_gb ?? LOFT_WARN_GB.default);
     if (daysErr) return setErr(daysErr);
     save.run(async () => {
       // The backups folder goes on its own, after the rest: a folder the server refuses fails only that field.

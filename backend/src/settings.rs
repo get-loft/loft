@@ -58,9 +58,15 @@ pub struct Settings {
     /// Days after which the sweep deletes a clone or worktree no file in has changed, when Check says it is safe
     /// ([`crate::sweep`]); within [`BUILD_OUTPUT_DAYS`].
     pub idle_clone_days: u32,
+    /// Days after which the daily sweep deletes the transcripts of agents' sessions no file of has changed, never an
+    /// agent's current session ([`crate::sessions`]); within [`BUILD_OUTPUT_DAYS`].
+    pub transcript_days: u32,
     /// Megabytes an agent's `notes/` and `scratch/` take together past which Needs you warns ([`crate::sweep::measure_notes`]);
     /// within [`NOTES_WARN_MB`]. Nothing is removed for it.
     pub notes_warn_mb: u32,
+    /// Gigabytes Loft's total on disk passes for a warning in Needs you ([`crate::sweep::measure_total`]); within
+    /// [`LOFT_WARN_GB`]. Nothing is removed for it.
+    pub loft_warn_gb: u32,
     /// Hosted, in an org: the highest risk of a colleague's hand-off that runs without asking ("none", "low",
     /// "medium" or "high"; org.rs). Riskier ones wait in Needs you.
     pub handoff_auto_approve: String,
@@ -113,7 +119,9 @@ impl Default for Settings {
             idle_timeout_hours: 4,
             build_output_days: 3,
             idle_clone_days: 7,
+            transcript_days: 14,
             notes_warn_mb: 500,
+            loft_warn_gb: 30,
             handoff_auto_approve: "low".into(),
             voice: false,
         }
@@ -134,7 +142,7 @@ pub fn runnable(bin: &str) -> bool {
     crate::sys::find_tool(bin).is_some()
 }
 
-/// The days Settings → Disk accepts for `build_output_days` and `idle_clone_days`.
+/// The days Settings → Disk accepts for `build_output_days`, `idle_clone_days` and `transcript_days`.
 pub const BUILD_OUTPUT_DAYS: std::ops::RangeInclusive<u32> = 1..=365;
 
 /// Why a value for `build_output_days` is refused: anything but a whole number in [`BUILD_OUTPUT_DAYS`].
@@ -147,6 +155,11 @@ pub fn idle_clone_days_refused(v: &serde_json::Value) -> Option<String> {
     days_refused("Idle clone days", v)
 }
 
+/// Why a value for `transcript_days` is refused, as for [`build_output_days_refused`].
+pub fn transcript_days_refused(v: &serde_json::Value) -> Option<String> {
+    days_refused("Transcript days", v)
+}
+
 /// The megabytes Settings → Disk accepts for `notes_warn_mb`: up to 1 TB.
 pub const NOTES_WARN_MB: std::ops::RangeInclusive<u32> = 1..=1_000_000;
 
@@ -154,6 +167,15 @@ pub const NOTES_WARN_MB: std::ops::RangeInclusive<u32> = 1..=1_000_000;
 pub fn notes_warn_mb_refused(v: &serde_json::Value) -> Option<String> {
     let ok = v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(|n| NOTES_WARN_MB.contains(&n));
     (!ok).then(|| format!("The notes/ + scratch/ warning must be a whole number of MB from {} to {}", NOTES_WARN_MB.start(), NOTES_WARN_MB.end()))
+}
+
+/// The gigabytes Settings → Disk accepts for `loft_warn_gb`: up to 100 TB.
+pub const LOFT_WARN_GB: std::ops::RangeInclusive<u32> = 1..=100_000;
+
+/// Why a value for `loft_warn_gb` is refused: anything but a whole number in [`LOFT_WARN_GB`].
+pub fn loft_warn_gb_refused(v: &serde_json::Value) -> Option<String> {
+    let ok = v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(|n| LOFT_WARN_GB.contains(&n));
+    (!ok).then(|| format!("Loft's total warning must be a whole number of GB from {} to {}", LOFT_WARN_GB.start(), LOFT_WARN_GB.end()))
 }
 
 fn days_refused(what: &str, v: &serde_json::Value) -> Option<String> {
@@ -216,7 +238,7 @@ impl Store {
         if s.idle_timeout_hours == 0 {
             bail!("Idle timeout must be at least 1 hour");
         }
-        if let Some(why) = build_output_days_refused(&s.build_output_days.into()).or_else(|| idle_clone_days_refused(&s.idle_clone_days.into())).or_else(|| notes_warn_mb_refused(&s.notes_warn_mb.into())) {
+        if let Some(why) = build_output_days_refused(&s.build_output_days.into()).or_else(|| idle_clone_days_refused(&s.idle_clone_days.into())).or_else(|| transcript_days_refused(&s.transcript_days.into())).or_else(|| notes_warn_mb_refused(&s.notes_warn_mb.into())).or_else(|| loft_warn_gb_refused(&s.loft_warn_gb.into())) {
             bail!(why);
         }
         let tmp = self.path.with_extension("json.tmp");
@@ -464,6 +486,23 @@ mod tests {
         assert!(idle_clone_days_refused(&serde_json::json!(1.5)).is_some());
     }
 
+    /// #724: the transcripts' days.
+    #[test]
+    fn transcript_days_default_to_14_and_take_only_whole_numbers_from_1_to_365() {
+        let s = store(r#"{ "projects_dir": "PROJECTS" }"#);
+        assert_eq!(s.get().transcript_days, 14, "settings saved before it");
+        for bad in [0, 366] {
+            let mut b = s.get();
+            b.transcript_days = bad;
+            assert_eq!(s.save(b).unwrap_err().to_string(), "Transcript days must be a whole number from 1 to 365", "{bad}");
+        }
+        let mut two = s.get();
+        two.transcript_days = 2;
+        s.save(two).unwrap();
+        assert_eq!(s.get().transcript_days, 2);
+        assert!(transcript_days_refused(&serde_json::json!(1.5)).is_some());
+    }
+
     #[test]
     fn the_notes_warning_defaults_to_500_mb_and_takes_only_whole_numbers_from_1_to_1000000() {
         let s = store(r#"{ "projects_dir": "PROJECTS" }"#);
@@ -479,6 +518,24 @@ mod tests {
         assert_eq!(s.get().notes_warn_mb, 2000);
         assert!(notes_warn_mb_refused(&serde_json::json!(1.5)).is_some());
         assert!(notes_warn_mb_refused(&serde_json::json!("500")).is_some());
+    }
+
+    /// #726: Settings → Disk's warning on Loft's total.
+    #[test]
+    fn the_total_warning_defaults_to_30_gb_and_takes_only_whole_numbers_from_1_to_100000() {
+        let s = store(r#"{ "projects_dir": "PROJECTS" }"#);
+        assert_eq!(s.get().loft_warn_gb, 30, "settings saved before it");
+        for bad in [0, 100_001] {
+            let mut b = s.get();
+            b.loft_warn_gb = bad;
+            assert_eq!(s.save(b).unwrap_err().to_string(), "Loft's total warning must be a whole number of GB from 1 to 100000", "{bad}");
+        }
+        let mut two = s.get();
+        two.loft_warn_gb = 45;
+        s.save(two).unwrap();
+        assert_eq!(s.get().loft_warn_gb, 45);
+        assert!(loft_warn_gb_refused(&serde_json::json!(1.5)).is_some());
+        assert!(loft_warn_gb_refused(&serde_json::json!("30")).is_some());
     }
 
     #[test]

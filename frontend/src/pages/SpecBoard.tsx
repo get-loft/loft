@@ -12,8 +12,8 @@ import { parseFilters, withFilters } from "../lib/issueFilters";
 import { Sticker } from "../components/Sticker";
 import { GithubUser } from "../components/GithubUser";
 import { PriorityChip } from "../components/PriorityControl";
-import { STAGES, arrange, deliveryOf, parseBoard, specOfAgent, stageOf, ticketState, ticketsOf, withBoard, DROPPED, specMeta, type BoardOptions, type BoardType, type BoardTicket, type DeliverySummary, type SortKey, type Stage } from "../lib/specViews";
-import { Badge, Bar, STAGE_TONE, TONE_BG, TONE_TEXT, Who, progressOf, type Ctx } from "./SpecViews";
+import { STAGES, arrange, deliveryOf, parseBoard, specOfAgent, stageOf, ticketState, ticketsOf, verdictChip, withBoard, DROPPED, specMeta, type BoardOptions, type BoardType, type BoardTicket, type DeliverySummary, type SortKey, type Stage } from "../lib/specViews";
+import { Badge, Bar, CHIP_TEXT, STAGE_TONE, TONE_BG, TONE_TEXT, Who, progressOf, type Ctx } from "./SpecViews";
 
 /* The Issues page: an Issues column (issues that are no spec and no spec's ticket), then spec cards in stage columns, each with its tickets inline (expandable),
  * and the cards of standalone tickets whose Delivery started, with no tickets of their own.
@@ -36,7 +36,7 @@ const Dot = ({ t }: { t: BoardTicket }) => {
 };
 
 function Verdicts({ v }: { v: Record<string, string> }) {
-  return <>{Object.entries(v).map(([r, x]) => <span key={r} className={cx("rounded-full border border-line px-1.5 font-mono text-[10px]", x === "pass" ? "text-good" : "text-fg-3")} title={`${r}: ${x}`}>{r} {x === "pass" ? "✓" : "…"}</span>)}</>;
+  return <>{Object.entries(v).map(([r, x]) => { const c = verdictChip(x); return <span key={r} className={cx("rounded-full border border-line px-1.5 font-mono text-[10px]", CHIP_TEXT[c.tone])} title={`${r}: ${x}`}>{r} {c.mark}</span>; })}</>;
 }
 
 /** A ticket as a card: opens its own issue. */

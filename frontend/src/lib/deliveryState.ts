@@ -175,7 +175,7 @@ export function ticketRows(d: Pick<IssueDelivery, "tickets" | "waiting_for_lead"
   });
 }
 
-/** The minutes on the card's meta line ("9 min of Actions"), with what they used up of the Billing account's Included usage as its tooltip when macOS or
+/** The minutes on the card's measures line ("9 min of Actions"), with what they used up of the Billing account's Included usage as its tooltip when macOS or
  *  Windows jobs weigh more; null when the server sends none. */
 export function actionsMinutes(d: Pick<IssueDelivery, "started" | "actions_minutes" | "actions_weighted"> | null): { text: string; title?: string } | null {
   if (!d?.started || typeof d.actions_minutes !== "number") return null;

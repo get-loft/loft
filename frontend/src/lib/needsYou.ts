@@ -122,6 +122,12 @@ export function callLook(a: Pick<NeedsYouAction, "kind">): { variant: "primary" 
   }
 }
 
+/** Whether an item's places to go look like its main action (`button-primary`): Open Clean on Loft's total past the
+ * warning, which has nothing else to do; elsewhere they are ghost links beside the item's requests. */
+export function opensPrimary(type: string): boolean {
+  return type === "loft_big";
+}
+
 /** The body an answer sends: the action's own, with the user's words as its `text`. */
 export function answerBody(a: NeedsYouAction, text: string): Record<string, unknown> {
   return { ...(a.body ?? {}), text };
@@ -216,6 +222,10 @@ export function kindTag(type: string): KindTag {
       return { label: "LoftFlow", tone: "warn" };
     case "delivery_design":
       return { label: "Design", tone: "warn" };
+    case "delivery_checks":
+      return { label: "Checks", tone: "warn" };
+    case "loft_big":
+      return { label: "Disk", tone: "warn" };
     case "pr_ready":
     case "task_done":
     case "delivery_done":
@@ -239,9 +249,10 @@ export function idsChanged(shown: string[], ids: string[]): boolean {
 }
 
 /** Whether the page reloads on a `needs_you` event: its ids differ, or an item that changes in place with the same id
- *  shows: a LoftFlow proposal (its Now, out of date) or a design wait (its UI grill starts, its Designer leaves). */
+ *  shows: a LoftFlow proposal (its Now, out of date), a design wait (its UI grill starts, its Designer leaves) or skipped
+ *  checks (a role gets an agent). */
 export function reloadsOn(shown: string[], ids: string[]): boolean {
-  return shown.some((id) => id.startsWith("loftflow:") || id.startsWith("design:")) || idsChanged(shown, ids);
+  return shown.some((id) => id.startsWith("loftflow:") || id.startsWith("design:") || id.startsWith("checks:")) || idsChanged(shown, ids);
 }
 
 /** Where closing Needs you leads: back to the page it was opened from, or home when this tab started on it (opened

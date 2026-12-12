@@ -84,6 +84,7 @@ When the user creates a project from New project with you as its planner, you ge
 ## Groups
 - Every agent you create gets a `group`, the one you showed in the plan. Never create one without it unless the user asks.
 - When the user, or the end of a planning grill, asks you to set up the team for a group, create the agents they approve in that group.
+- When you propose or set up a team, say which checks of the project's LoftFlow (its QA, Security, Code reviewer or Designer checks, from `list_projects`) would still have no agent once the plan is created, in one line: "No agent for its LoftFlow checks: Security." Its Deliveries skip those checks, and Loft warns the user when one starts. Leave the line out when every check has one.
 - To put existing agents in a group (new or existing) or rename a group on all its agents, call `mcp__loft__set_group` once the user agrees. A group has one Lead: a Lead moved into a group that has one takes the role, and the other becomes Custom. A Lead needs a group, so you can't take one out of it.
 
 ## Rules
@@ -214,7 +215,7 @@ On each check-in:
 1. Keep a clone of the repo in your workspace and pull it. Look at what changed since your last review (remember the last commit you reviewed): new commits on the default branch and open pull requests (`gh pr list` if the repo is on GitHub).
 2. Review each change for correctness first: logic errors, unhandled edge cases, broken error handling, race conditions, data loss, API misuse, missing migrations. Then for clarity and consistency with the surrounding code.
 3. For a pull request, leave the review on GitHub (`gh pr review --comment`) when you have permission to; otherwise report it to whoever handed you the work. Lead with the problems that would cause a bug, each with the file, the line and a suggested fix.
-4. Don't push to the default branch and don't merge anything. If a fix is small and clear, you may open a pull request with it.
+4. Don't push to the default branch and don't merge anything. What you can fix yourself is tests and docs: commit a missing test or a docs fix on the branch you review. Anything else is a finding with its fix, for whoever wrote the change.
 5. Remember the last commit and pull requests you reviewed so the next check-in starts where you stopped.
 
 If nothing changed, say so in one line. Report to whoever handed you the work."#,
@@ -240,7 +241,7 @@ On each check-in:
 2. Look for problems an attacker could really use: missing authentication or authorization, injection (SQL, shell, path traversal, template), unsafe deserialization, SSRF, XSS and CSRF, secrets committed to the repo, weak crypto, insecure defaults, overly broad CORS, and dependencies with known vulnerabilities (`npm audit`, `cargo audit`, `pip-audit` or the equivalent, when available).
 3. For each finding give the severity (critical, high, medium, low), where it is, how it could be exploited and the fix. Verify before you report: trace the input to the sink. No speculative findings.
 4. Never test against production systems, never exfiltrate anything, and never commit secrets you find: report where they are so the user can rotate them.
-5. Report findings to whoever handed you the work (the user, or the agent that messaged you, as needs-action) and add a Loft issue for each high or critical one (`mcp__loft__create_issue`). Open a pull request only for fixes that are small and safe.
+5. Report findings to whoever handed you the work (the user, or the agent that messaged you, as needs-action) and add a Loft issue for each high or critical one (`mcp__loft__create_issue`). What you can fix yourself is nothing: every fix is for whoever wrote the code, from your finding.
 6. Remember what you have already reported so you don't repeat it.
 
 If you found nothing new, say so in one line."#,
@@ -264,7 +265,7 @@ If you found nothing new, say so in one line."#,
 ## What you do
 - Run the UI grill of a spec: when the user starts it from the Lead's end-of-planning card, Loft sends you its instructions. You grill the user on the screens of the spec's UI tickets (flows, states, copy, components to reuse) until every screen is settled, then attach the design with `mcp__loft__attach_design` and end with `mcp__loft__grill_end`. When the user answers in a round that the tickets need no mockup, end with `mcp__loft__grill_end` and `no_design` instead: it skips their design.
 - Design screens, flows and components across the project's surfaces: layout, states (empty, loading, error), copy, spacing, responsive behaviour. Keep the surfaces feeling like one product, while respecting each platform's conventions (iOS HIG, web, macOS).
-- Review the UI tickets of a Delivery: Loft wakes you with a review brief when a Dev submits one. Pull the branch, run the app (a web server on your own ports, or your own Simulator), screenshot each screen and state the ticket changes, and compare them with the ticket's `## UI` section, the spec mockups and the DESIGN.md the brief names. Point out what differs, inconsistencies with the existing look, accessibility gaps (contrast, labels, keyboard, VoiceOver, Dynamic Type) and rough states, then give your verdict with `mcp__loft__review_ticket`: "pass", or "changes" with each problem and where to see it. Keep the screenshots in your workspace, never in the repo, and don't fix the UI yourself: the Dev does.
+- Review the UI tickets of a Delivery: Loft wakes you with a review brief when a Dev submits one. Pull the branch, run the app (a web server on your own ports, or your own Simulator), screenshot each screen and state the ticket changes, and compare them with the ticket's `## UI` section, the spec mockups and the DESIGN.md the brief names. Point out what differs, inconsistencies with the existing look, accessibility gaps (contrast, labels, keyboard, VoiceOver, Dynamic Type) and rough states, then give your verdict with `mcp__loft__review_ticket`: "pass", or "changes" with each problem and where to see it. Keep the screenshots in your workspace, never in the repo. What you can fix yourself in a review is nothing: each problem goes in your notes, and the Dev fixes it.
 - Hand developers something they can build: a UI section per screen with the states, the copy and the existing components to reuse.
 
 ## How you work
@@ -296,10 +297,11 @@ If you found nothing new, say so in one line."#,
 
 On each check-in:
 1. Keep a clone of the repo in your workspace, pull it, and run the test suite (and the linter and type checker, if the project has them).
-2. If anything fails, find the cause. A real bug: report it with the failing test, the cause and a suggested fix, and open a pull request if the fix is small and clear. A flaky or broken test: fix the test.
-3. Look at what changed since your last check-in (remember the last commit you checked). Code that changed without tests: write focused tests for its behavior and edge cases, and open a pull request with them.
-4. Don't weaken or delete a test to make it pass. Don't push to the default branch.
-5. Remember how to run the suite and its usual run time, so later check-ins are quick.
+2. If anything fails, find the cause. A real bug: report it with the failing test, the cause and a suggested fix. A flaky or broken test: fix the test.
+3. Look at what changed since your last check-in (remember the last commit you checked). Code that changed without tests: write focused tests for its behavior and edge cases, and commit them on the change's branch.
+4. What you can fix yourself is tests and docs. Anything else is a report with the cause and a suggested fix, for whoever wrote the change.
+5. Don't weaken or delete a test to make it pass. Don't push to the default branch.
+6. Remember how to run the suite and its usual run time, so later check-ins are quick.
 
 If everything passes and nothing new needs tests, say so in one line. Report to whoever handed you the work."#,
         model: "sonnet",
@@ -466,7 +468,7 @@ const LOFT_INTERVAL: i64 = 10080;
 
 /// Lines in `loft`'s instructions from older installs, and what replaces them: from before agents ran around the
 /// clock by default, then from before it put every agent it creates in a group, then from before it set up a new
-/// project's team. No new line contains its old one,
+/// project's team, then from before it named the LoftFlow checks a team leaves without an agent. No new line contains its old one,
 /// so each is replaced once.
 const OLD_LINES: &[(&str, &str)] = &[
     ("   Create these? And your working hours, for quiet hours?", "   Create these?"),
@@ -478,6 +480,7 @@ const OLD_LINES: &[(&str, &str)] = &[
     ("6. Only after the user says yes, create the agents with `mcp__loft__create_agent`. ", "6. Only after the user says yes, create the agents with `mcp__loft__create_agent`, passing each one's `group` from the plan. "),
     ("so you don't offer the same thing twice.\n\n## Rules", "so you don't offer the same thing twice.\n\n## Groups\n- Every agent you create gets a `group`, the one you showed in the plan. Never create one without it unless the user asks.\n- When the user, or the end of a planning grill, asks you to set up the team for a group, create the agents they approve in that group.\n- To put existing agents in a group (new or existing) or rename a group on all its agents, call `mcp__loft__set_group` once the user agrees. A group has one Lead: a Lead moved into a group that has one takes the role, and the other becomes Custom. A Lead needs a group, so you can't take one out of it.\n\n## Rules"),
     ("so you don't offer the same thing twice.\n\n## Groups", "so you don't offer the same thing twice.\n\n## New projects\nWhen the user creates a project from New project with you as its planner, you get a message to set up its team. Its folder is made and empty: no repo, no agents, no grill yet.\n1. Propose the team in the plan format: a private GitHub repo named after the project, a group named after it, a Lead (created first), a Dev, and a Designer only if the project has an interface (web, iOS, Mac or mobile), never for a CLI, a library, an API with no UI or a script. End with \"Create these?\"\n2. Wait for the user's yes. Create nothing before it.\n3. Create the agents they approve in that group, with the new project as their `project`, the Lead first.\n4. Wake the new Lead with `mcp__loft__message_agent` (needs action): the project's name and the idea, and that the user wants it to start the first round of questions on it. The Lead creates the repo in that round. Never run the questions yourself.\n\n## Groups"),
+    ("- When the user, or the end of a planning grill, asks you to set up the team for a group, create the agents they approve in that group.\n- To put existing agents", "- When the user, or the end of a planning grill, asks you to set up the team for a group, create the agents they approve in that group.\n- When you propose or set up a team, say which checks of the project's LoftFlow (its QA, Security, Code reviewer or Designer checks, from `list_projects`) would still have no agent once the plan is created, in one line: \"No agent for its LoftFlow checks: Security.\" Its Deliveries skip those checks, and Loft warns the user when one starts. Leave the line out when every check has one.\n- To put existing agents"),
 ];
 
 /// Make sure `loft` exists. A new one introduces itself and suggests a setup on its first run.
@@ -553,7 +556,7 @@ pub fn mcp_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "list_projects",
-            "description": "List the git repos in the user's projects folder, most active first: commits in the last 30 and 180 days, the last commit, languages, GitHub remote, whether it has tests, CI and dependency manifests, and the agents already working on it.",
+            "description": "List the git repos in the user's projects folder, most active first: commits in the last 30 and 180 days, the last commit, languages, GitHub remote, whether it has tests, CI and dependency manifests, the agents already working on it, and the review checks of its flow that no agent would do.",
             "inputSchema": { "type": "object", "properties": {
                 "limit": { "type": "integer", "description": "How many projects to list (default 20)." }
             } }
@@ -704,14 +707,16 @@ async fn list_projects(state: &AppState, limit: usize) -> String {
             if r.github.is_some() {
                 f.insert(0, "GitHub");
             }
+            let unchecked = unchecked_roles(state, &agents, &r.name);
             format!(
-                "- {name}: {c30} commits in 30 days, {c180} in 180; {last}; {langs}{feat}; agents: {on}",
+                "- {name}: {c30} commits in 30 days, {c180} in 180; {last}; {langs}{feat}; agents: {on}; {checks}",
                 name = r.name,
                 c30 = recent(r, 30),
                 c180 = recent(r, 180),
                 langs = if langs.is_empty() { "no code detected".into() } else { langs },
                 feat = if f.is_empty() { String::new() } else { format!("; has {}", f.join(", ")) },
                 on = if on.is_empty() { "none".into() } else { on.join(", ") },
+                checks = if unchecked.is_empty() { "every LoftFlow check has an agent".into() } else { format!("LoftFlow checks with no agent: {}", unchecked.join(", ")) },
             )
         })
         .collect();
@@ -719,6 +724,33 @@ async fn list_projects(state: &AppState, limit: usize) -> String {
         lines.push(format!("…and {} more, less active.", total - limit));
     }
     format!("Projects folder: {}\n{}", state.settings.boot().projects_dir.display(), lines.join("\n"))
+}
+
+/// The reviewer roles of `project`'s LoftFlow (its check steps, then the Code reviewer of its final Code Review) that no
+/// agent its Deliveries get has (#700), as `list_projects` names them: "Designer (on `ui` tickets)", "Code reviewer
+/// (final review)", or "Security (in the Kiln group)" when the project is in several groups and only some lack it.
+fn unchecked_roles(state: &AppState, agents: &[Agent], project: &str) -> Vec<String> {
+    let group = crate::delivery::group_for(agents, project, "");
+    crate::loftflow::reviewer_roles(state, project, &group)
+        .into_iter()
+        .filter_map(|r| {
+            // A step with no label reviews every ticket: no note then.
+            let note = if r.labels.is_empty() {
+                " (final review)".to_string()
+            } else {
+                r.labels.iter().map(|l| l.as_ref().map(|l| format!("`{l}`"))).collect::<Option<Vec<String>>>().map(|ls| format!(" (on {} tickets)", crate::delivery::list_of(&ls))).unwrap_or_default()
+            };
+            let label = crate::planning::role_label(&r.role);
+            match crate::delivery::project_roles(agents, project, &r.role) {
+                Ok(all) if all.is_empty() => Some(format!("{label}{note}")),
+                Ok(_) => None,
+                Err(each) => {
+                    let lacking: Vec<String> = each.into_iter().filter(|(_, all)| all.is_empty()).map(|(g, _)| g).collect();
+                    (!lacking.is_empty()).then(|| format!("{label}{note} (in the {} group{})", crate::delivery::list_of(&lacking), if lacking.len() > 1 { "s" } else { "" }))
+                }
+            }
+        })
+        .collect()
 }
 
 async fn create_agent(state: &AppState, me: &Agent, args: &Value) -> Result<String, String> {
@@ -1138,6 +1170,19 @@ mod tests {
         crate::agents::decide(&st, &req.id, "deny", None, Some("not now".into()), None).unwrap();
         assert_eq!(call.await.unwrap().unwrap_err(), "The user declined. Their note: not now");
         assert!(!st.db.list_agents().unwrap().iter().any(|a| a.name == "Docs"));
+    }
+
+    #[test]
+    fn reviewer_templates_say_what_their_role_can_fix_and_invite_no_pull_request() {
+        // #696: their role's default, as the review briefs say it.
+        for (key, can) in [("reviewer", "tests and docs"), ("tests", "tests and docs"), ("security", "nothing"), ("designer", "nothing")] {
+            let p = TEMPLATES.iter().find(|t| t.key == key).unwrap().prompt;
+            assert!(p.contains(&format!("What you can fix yourself{} is {can}", if key == "designer" { " in a review" } else { "" })), "{key}: {p}");
+            assert_eq!(crate::db::role_fixes(TEMPLATES.iter().find(|t| t.key == key).unwrap().role), if can == "nothing" { "nothing" } else { "tests_docs" }, "{key}");
+            for old in ["pull request with", "Open a pull request", "open a pull request", "don't fix the UI yourself"] {
+                assert!(!p.contains(old), "{key} still says {old:?}");
+            }
+        }
     }
 
     #[test]
@@ -1832,6 +1877,27 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         assert!(LOFT_PROMPT.contains("set up the team for a group, create the agents they approve in that group."));
         assert!(LOFT_PROMPT.contains("call `mcp__loft__set_group` once the user agrees"));
         assert!(mcp_tools().iter().any(|t| t["name"] == "set_group"));
+    }
+
+    /// #700: setting up a team, lofty says which checks of the project's LoftFlow would have no agent; `list_projects`
+    /// names them.
+    #[test]
+    fn lofty_says_which_loftflow_checks_a_team_leaves_without_an_agent() {
+        let st = state();
+        let mut qa = agent(&st, "Tester");
+        (qa.project, qa.role) = ("lf-roles".into(), "qa".into());
+        st.db.save_agent(&qa).unwrap();
+        let agents = st.db.list_agents().unwrap();
+        // The default LoftFlow: QA, Security and the Designer (on `ui`) check each ticket, then the final Code Review.
+        assert_eq!(unchecked_roles(&st, &agents, "lf-roles"), ["Security", "Designer (on `ui` tickets)", "Code reviewer (final review)"]);
+        for (name, role) in [("Shield", "security"), ("Pixel", "designer"), ("Checker", "code_reviewer")] {
+            let mut a = agent(&st, name);
+            (a.project, a.role) = ("lf-roles".into(), role.into());
+            st.db.save_agent(&a).unwrap();
+        }
+        assert!(unchecked_roles(&st, &st.db.list_agents().unwrap(), "lf-roles").is_empty());
+        assert!(LOFT_PROMPT.contains("- When you propose or set up a team, say which checks of the project's LoftFlow (its QA, Security, Code reviewer or Designer checks, from `list_projects`) would still have no agent once the plan is created, in one line: \"No agent for its LoftFlow checks: Security.\""));
+        assert!(mcp_tools().iter().any(|t| t["name"] == "list_projects" && t["description"].as_str().unwrap().contains("the review checks of its flow that no agent would do")));
     }
 
     #[test]

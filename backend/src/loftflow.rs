@@ -140,6 +140,36 @@ pub fn has_final_review(state: &AppState, project: &str, group: &str) -> bool {
     flow(state, project, group).steps.iter().any(|s| s.kind == Kind::FinalReview && s.on)
 }
 
+/// A reviewer role of a flow ([`reviewer_roles`]).
+pub struct Reviewer {
+    pub role: String,
+    /// The label each of its check steps needs (None: every ticket); empty when it only does the final Code Review.
+    pub labels: Vec<Option<String>>,
+    /// The Code reviewer of the flow's final Code Review.
+    pub final_review: bool,
+}
+
+/// The reviewer roles of the flow `project` runs for `group`, each once in flow order: the roles of its check steps,
+/// then the Code reviewer when the flow ends with the final Code Review and no check step has it. A Delivery's checks
+/// with no agent and `list_projects`' both go by it (#700). The Design step isn't one.
+pub fn reviewer_roles(state: &AppState, project: &str, group: &str) -> Vec<Reviewer> {
+    let f = flow(state, project, group);
+    let mut out: Vec<Reviewer> = vec![];
+    for r in f.steps.iter().filter(|s| s.kind == Kind::Check && s.on).flat_map(|s| &s.roles) {
+        match out.iter_mut().find(|o| o.role == r.role) {
+            Some(o) => o.labels.push(r.label.clone()),
+            None => out.push(Reviewer { role: r.role.clone(), labels: vec![r.label.clone()], final_review: false }),
+        }
+    }
+    if f.steps.iter().any(|s| s.kind == Kind::FinalReview && s.on) {
+        match out.iter_mut().find(|o| o.role == "code_reviewer") {
+            Some(o) => o.final_review = true,
+            None => out.push(Reviewer { role: "code_reviewer".into(), labels: vec![], final_review: true }),
+        }
+    }
+    out
+}
+
 /// A group's own flow: the one the user saved, or the default (its projects' Ticket reviewers aside).
 fn group_flow(state: &AppState, group: &str) -> LoftFlow {
     saved(state, &group_key(group)).unwrap_or_else(|| default_flow(state, ""))
@@ -706,6 +736,23 @@ mod tests {
         crate::project_settings::set(&st, "none", "ticket_reviewers", &json!([]), None).unwrap();
         assert!(checks(&st, "none", "").is_empty());
         assert!(has_final_review(&st, "none", ""));
+    }
+
+    /// #700: one list of a flow's reviewer roles, for a Delivery's checks with no agent and for `list_projects`.
+    #[tokio::test]
+    async fn reviewer_roles_lists_each_role_once_with_the_labels_of_its_steps_then_the_final_reviewer() {
+        let st = crate::tasks::tests::state();
+        let roles = |p: &str| reviewer_roles(&st, p, "").into_iter().map(|r| (r.role, r.labels, r.final_review)).collect::<Vec<_>>();
+        let (none, ui, api) = (None::<String>, Some("ui".to_string()), Some("api".to_string()));
+        assert_eq!(roles("never-touched"), [("qa".into(), vec![none.clone()], false), ("security".into(), vec![none.clone()], false), ("designer".into(), vec![ui.clone()], false), ("code_reviewer".into(), vec![], true)]);
+        let mine = json!([
+            { "kind": "build", "roles": [{ "role": "dev" }] },
+            { "kind": "check", "roles": [{ "role": "designer", "label": "ui" }, { "role": "code_reviewer", "label": "api" }] },
+            { "kind": "check", "roles": [{ "role": "designer" }] },
+            { "kind": "final_review", "roles": [{ "role": "code_reviewer" }] },
+        ]);
+        put(&st, "mine", mine).await.ok().unwrap();
+        assert_eq!(roles("mine"), [("designer".into(), vec![ui, none], false), ("code_reviewer".into(), vec![api], true)]);
     }
 
     #[tokio::test]

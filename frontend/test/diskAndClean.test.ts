@@ -32,7 +32,15 @@ function later<T>() {
   return { promise, resolve, reject };
 }
 const flush = () => act(async () => {});
-const sizes = (agents = 2) => ({ agents: Array.from({ length: agents }, (_, n) => ({ id: `a${n}`, name: `Agent ${n}`, bytes: 1, busy: false, processes: 0, notes_bytes: 0 })), free_bytes: 50e9, low_disk_bytes: 10e9, notes_warn_bytes: 1e9, sccache: { installed: false, bytes: 0, limit_bytes: 0 } });
+/** What Loft keeps on disk, as `GET /api/workspaces` says it on a Mac: 40 GB in nine categories, one empty. */
+const LOFT = {
+  total_bytes: 40e9,
+  categories: [
+    { key: "devices", bytes: 16e9 }, { key: "clones", bytes: 8e9 }, { key: "scratch", bytes: 5e9 }, { key: "transcripts", bytes: 4e9 },
+    { key: "models", bytes: 3e9 }, { key: "other_lofts", bytes: 2e9 }, { key: "derived", bytes: 1e9 }, { key: "build", bytes: 1e9 }, { key: "notes", bytes: 0 },
+  ],
+};
+const sizes = (agents = 2) => ({ agents: Array.from({ length: agents }, (_, n) => ({ id: `a${n}`, name: `Agent ${n}`, bytes: 1, busy: false, processes: 0, notes_bytes: 0 })), free_bytes: 50e9, low_disk_bytes: 10e9, notes_warn_bytes: 1e9, loft: LOFT, loft_warn_bytes: 30e9, sccache: { installed: false, bytes: 0, limit_bytes: 0 } });
 const row = (div: Element, label: string) => div.querySelector(`[data-disk-row="${label}"]`)!;
 
 async function render(el: ReactNode) {
@@ -43,24 +51,21 @@ async function render(el: ReactNode) {
 }
 
 test("Disk shows its rows with skeleton bars at once, fills each as its own answer arrives, and an error only where it failed", async () => {
-  const [ws, log, devs] = [later<object>(), later<object>(), later<object>()];
+  const [ws, log] = [later<object>(), later<object>()];
   api.workspaces = () => ws.promise;
   api.cleanLog = () => log.promise;
-  api.agentDevices = () => devs.promise;
   const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
-  const { div, unmount } = await render(h(DiskSettings, { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, notesMb: 500, onNotesMb() {} }));
+  const { div, unmount } = await render(h(DiskSettings, { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, transcriptDays: 14, savedTranscriptDays: 14, onTranscriptDays() {}, notesMb: 500, onNotesMb() {}, loftGb: 30, onLoftGb() {} }));
   await flush();
-  for (const label of ["Free space", "Last clean", "Simulators"]) assert.ok(row(div, label).querySelector(".skeleton"), `${label} waits with a skeleton bar`);
+  for (const label of ["Free space", "Loft uses", "Last clean"]) assert.ok(row(div, label).querySelector(".skeleton"), `${label} waits with a skeleton bar`);
+  assert.equal(div.querySelector("[data-disk-bar]"), null, "no bar while it loads");
   assert.match(div.textContent!, /Measuring workspaces…/);
-
-  // The devices answer first: only their row fills in.
-  await act(async () => devs.resolve({ devices: [] }));
-  assert.equal(row(div, "Simulators").querySelector(".skeleton"), null);
-  assert.match(row(div, "Simulators").textContent!, /None/);
-  assert.ok(row(div, "Free space").querySelector(".skeleton"));
+  // #723: the agents' Simulator devices are in Clean now, not a row of their own.
+  assert.equal(div.querySelector('[data-disk-row="Simulators"]'), null);
 
   await act(async () => ws.resolve(sizes()));
   assert.match(row(div, "Free space").textContent!, /50 GB free/);
+  assert.ok(row(div, "Last clean").querySelector(".skeleton"), "the log's row waits for its own answer");
   assert.doesNotMatch(div.textContent!, /Measuring workspaces…/);
 
   // The log fails: its row says so, the others stay.
@@ -73,8 +78,136 @@ test("Disk shows its rows with skeleton bars at once, fills each as its own answ
   const fold = [...div.querySelectorAll("button")].find((b) => b.textContent === "Automatic cleanup settings")!;
   assert.equal(fold.getAttribute("aria-expanded"), "false");
   await act(async () => fold.click());
-  assert.equal(div.querySelectorAll("input[type=number]").length, 4);
+  assert.equal(div.querySelectorAll("input[type=number]").length, 6);
   unmount();
+});
+
+test("Disk's cleanup settings have the transcripts' days right after the clones', 14 by default, with the refusal under the field (#724)", async () => {
+  api.workspaces = async () => sizes();
+  api.cleanLog = async () => ({ at: null });
+  const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
+  const { TRANSCRIPT_DAYS } = await vite.ssrLoadModule("/src/lib/format.ts");
+  assert.equal(TRANSCRIPT_DAYS.default, 14);
+  const typed: number[] = [];
+  const props = { idleHours: 4, onIdleHours() {}, buildDays: 3, savedBuildDays: 3, onBuildDays() {}, cloneDays: 7, savedCloneDays: 7, onCloneDays() {}, transcriptDays: TRANSCRIPT_DAYS.default, savedTranscriptDays: 14, onTranscriptDays: (v: number) => typed.push(v), notesMb: 500, onNotesMb() {}, loftGb: 30, onLoftGb() {} };
+  const { div, unmount } = await render(h(DiskSettings, props));
+  await flush();
+  const fold = [...div.querySelectorAll("button")].find((b) => b.textContent === "Automatic cleanup settings")!;
+  await act(async () => fold.click());
+  const labels = [...div.querySelectorAll("label")].map((l) => l.textContent);
+  assert.deepEqual(labels, ["Idle timeout (hours)", "Delete build output untouched for (days)", "Delete clones untouched for (days)", "Delete transcripts untouched for (days)", "Warn when an agent's notes/ + scratch/ pass (MB)", "Warn when Loft's total passes (GB)"]);
+  const label = [...div.querySelectorAll("label")].find((l) => l.textContent === "Delete transcripts untouched for (days)")!;
+  const input = dom.window.document.getElementById(label.htmlFor) as HTMLInputElement;
+  assert.equal(input.value, "14");
+  const field = label.closest(".space-y-1\\.5")!;
+  assert.match(field.textContent!, /The daily sweep removes them\. An agent's current session always stays\./);
+  const set = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
+  await act(async () => {
+    set.call(input, "30");
+    input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  assert.deepEqual(typed, [30]);
+  unmount();
+
+  // A refused number opens the fold, and says why under its own field.
+  const bad = await render(h(DiskSettings, { ...props, transcriptDays: 0 }));
+  await flush();
+  const badLabel = [...bad.div.querySelectorAll("label")].find((l) => l.textContent === "Delete transcripts untouched for (days)")!;
+  assert.equal(badLabel.closest(".space-y-1\\.5")!.querySelector(".text-bad")!.textContent, "Transcript days must be a whole number from 1 to 365");
+  assert.equal(bad.div.querySelectorAll(".text-bad").length, 1);
+  bad.unmount();
+});
+
+test("Disk shows what Loft uses after Free space: the total, a bar segment per category with space, and a legend line each leading to Clean filtered, Models to nothing (#726)", async () => {
+  api.workspaces = async () => ({ ...sizes(), measured_at: new Date(Date.now() - 4 * 60e3).toISOString(), measuring: true });
+  api.cleanLog = async () => ({ at: null });
+  const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
+  const props = { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, transcriptDays: 14, savedTranscriptDays: 14, onTranscriptDays() {}, notesMb: 500, onNotesMb() {}, loftGb: 30, onLoftGb() {} };
+  const { div, unmount } = await render(h(DiskSettings, props));
+  await flush();
+  const rows = [...div.querySelectorAll("[data-disk-row]")].map((r) => r.getAttribute("data-disk-row"));
+  assert.deepEqual(rows.slice(0, 2), ["Free space", "Loft uses"]);
+  const uses = row(div, "Loft uses");
+  assert.match(uses.querySelector(".font-mono")!.textContent!, /^40 GB$/);
+  const bar = uses.querySelector("[data-disk-bar]")!;
+  const segments = [...bar.children] as HTMLElement[];
+  assert.deepEqual(segments.map((s) => s.className), ["bg-chart-1", "bg-chart-2", "bg-chart-3", "bg-chart-4", "bg-chart-5", "bg-chart-other", "bg-chart-other", "bg-chart-other"], "an empty category has no segment");
+  assert.deepEqual(segments.map((s) => s.style.flex.split(" ")[0]), ["16000000000", "8000000000", "5000000000", "4000000000", "3000000000", "2000000000", "1000000000", "1000000000"]);
+  const lines = [...uses.querySelectorAll("[data-disk-category]")];
+  assert.deepEqual(lines.map((l) => l.textContent), ["Simulator devices16 GB", "Clones8.0 GB", "scratch/5.0 GB", "Transcripts4.0 GB", "Models · not deletable3.0 GB", "Other Lofts' data2.0 GB", "DerivedData1.0 GB", "Build output1.0 GB", "notes/ and uploads0 bytes"]);
+  const href = (key: string) => uses.querySelector(`[data-disk-category="${key}"] a`)?.getAttribute("href") ?? null;
+  assert.equal(href("clones"), "/settings/mac/clean?category=clones");
+  assert.equal(href("devices"), "/settings/mac/clean?category=devices");
+  assert.equal(href("notes"), "/settings/mac/clean?category=notes");
+  assert.equal(href("models"), null, "the models lead nowhere");
+  assert.match(div.textContent!, /Sizes measured 4m ago · measuring again…/);
+  assert.ok([...div.querySelectorAll("a")].some((a) => a.textContent === "Check space"));
+  unmount();
+
+  // Off the Mac the server sends neither devices nor DerivedData: no line for them.
+  api.workspaces = async () => ({ ...sizes(), loft: { total_bytes: 3e9, categories: [{ key: "clones", bytes: 2e9 }, { key: "models", bytes: 1e9 }] } });
+  const off = await render(h(DiskSettings, props));
+  await flush();
+  assert.deepEqual([...off.div.querySelectorAll("[data-disk-category]")].map((l) => l.getAttribute("data-disk-category")), ["clones", "models"]);
+  off.unmount();
+
+  // The sizes fail: the row says so, like the others, with no bar.
+  api.workspaces = async () => { throw new Error("storage unreadable"); };
+  const bad = await render(h(DiskSettings, props));
+  await flush();
+  assert.match(row(bad.div, "Loft uses").querySelector("[role=alert]")!.textContent!, /storage unreadable/);
+  assert.equal(bad.div.querySelector("[data-disk-bar]"), null);
+  bad.unmount();
+});
+
+test("Disk's warning on Loft's total is last in the cleanup settings, 30 GB by default, with its hint and refusal (#726)", async () => {
+  api.workspaces = async () => sizes();
+  api.cleanLog = async () => ({ at: null });
+  const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
+  const typed: number[] = [];
+  const props = { idleHours: 4, onIdleHours() {}, buildDays: 3, savedBuildDays: 3, onBuildDays() {}, cloneDays: 7, savedCloneDays: 7, onCloneDays() {}, transcriptDays: 14, savedTranscriptDays: 14, onTranscriptDays() {}, notesMb: 500, onNotesMb() {}, loftGb: 30, onLoftGb: (v: number) => typed.push(v) };
+  const { div, unmount } = await render(h(DiskSettings, props));
+  await flush();
+  await act(async () => [...div.querySelectorAll("button")].find((b) => b.textContent === "Automatic cleanup settings")!.click());
+  const label = [...div.querySelectorAll("label")].at(-1)!;
+  assert.equal(label.textContent, "Warn when Loft's total passes (GB)");
+  const input = dom.window.document.getElementById(label.htmlFor) as HTMLInputElement;
+  assert.equal(input.value, "30");
+  assert.match(label.closest(".space-y-1\\.5")!.textContent!, /Needs you says so\. Nothing is deleted for it\./);
+  const set = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
+  await act(async () => {
+    set.call(input, "45");
+    input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  assert.deepEqual(typed, [45]);
+  unmount();
+  const bad = await render(h(DiskSettings, { ...props, loftGb: 0 }));
+  await flush();
+  assert.equal(bad.div.querySelector(".text-bad")!.textContent, "Loft's total warning must be a whole number of GB from 1 to 100000");
+  bad.unmount();
+});
+
+test("Clean's header counts Loft's whole total, and Clean opened from a category shows only its rows until its chip is cleared (#726)", async () => {
+  const item = (rel: string, kind: string, category: string) => ({ agent: "a0", path: `/s/a0/${rel}`, rel, name: rel, kind, bytes: 1e6, changed: "", command: "", label: "", note: "", warning: "", ticked: false, blocked: "", opens: false, doubt: false, ignored: [], category });
+  api.workspaces = async () => sizes(1);
+  api.leftRunning = async () => ({});
+  api.cleanPreview = async () => ({ items: [item("loft", "folder", "clones"), item("wt", "folder", "clones"), item("notes", "folder", "notes"), item("scratch/12", "folder", "scratch")], measured_at: null, measuring: false });
+  const { default: CleanPage } = await vite.ssrLoadModule("/src/pages/Clean.tsx");
+  const div = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(div);
+  await act(async () => root.render(h(MemoryRouter as any, { initialEntries: ["/settings/mac/clean?category=clones"] }, h(CleanPage))));
+  await flush();
+  await flush();
+  assert.match(div.querySelector("header")!.textContent!, /Clean up\s*40 GB/);
+  assert.match(div.querySelector("header")!.textContent!, /Everything Loft keeps on disk and what can go\. A lock protects work that isn't pushed; Delete anyway overrides it\./);
+  const names = () => [...div.querySelectorAll("tbody tr")].map((r) => r.textContent).filter((t) => /loft|wt|notes|scratch/.test(t!)).map((t) => t!.match(/loft|wt|notes|scratch\/12/)![0]);
+  assert.deepEqual(names(), ["loft", "wt"]);
+  const chip = div.querySelector("[data-clean-category]")!;
+  assert.match(chip.textContent!, /Clones/);
+  await act(async () => (chip.querySelector("button") as HTMLButtonElement).click());
+  assert.equal(div.querySelector("[data-clean-category]"), null);
+  assert.deepEqual(names().sort(), ["loft", "notes", "scratch/12", "wt"]);
+  await act(async () => root.unmount());
 });
 
 test("Clean shows a skeleton table and one status line, then each clone's git result in its row, with no spinners", async () => {
@@ -408,10 +541,9 @@ test("Settings → Disk opens the run's live log from ?log=, on load and from a 
   const asked: unknown[] = [];
   api.workspaces = async () => sizes();
   api.cleanLog = async (sweep?: boolean) => (asked.push(sweep), sweepLog);
-  api.agentDevices = async () => ({ devices: [] });
   const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
   const { Link } = await vite.ssrLoadModule("/test/withRouter.ts");
-  const props = { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, notesMb: 500, onNotesMb() {} };
+  const props = { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, transcriptDays: 14, savedTranscriptDays: 14, onTranscriptDays() {}, notesMb: 500, onNotesMb() {}, loftGb: 30, onLoftGb() {} };
   const heading = () => document.querySelector("[role=dialog] h3, dialog h3")?.textContent;
   const mount = async (at: string) => {
     const div = document.body.appendChild(document.createElement("div"));

@@ -217,6 +217,24 @@ public enum SpecViews {
         }
     }
 
+    /// A review verdict as a chip (the web's `verdictChip`): a pass, a reviewer who asked for changes (kept while
+    /// the Dev fixes), or still reviewing.
+    public enum VerdictChip: Equatable {
+        case passed, changes, waiting
+
+        public init(_ verdict: String) {
+            self = verdict == "pass" ? .passed : verdict == "changes" ? .changes : .waiting
+        }
+
+        public var word: String {
+            switch self { case .passed: "passed"; case .changes: "changes"; case .waiting: "waiting" }
+        }
+
+        public var symbol: String {
+            switch self { case .passed: "checkmark.circle.fill"; case .changes: "xmark.circle.fill"; case .waiting: "clock" }
+        }
+    }
+
     /// A spec's tickets: its Delivery's when it has them, else its sub-issues in Loft (the web's `ticketsOf`).
     public static func tickets(of spec: HBTask, _ d: DeliverySummary?, tasks: [HBTask]) -> [TicketLine] {
         if let d, !d.tickets.isEmpty {

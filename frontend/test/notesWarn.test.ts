@@ -43,6 +43,6 @@ test("the line above the agent says how big, the warning, and that nothing is de
 });
 
 test("Needs you's link opens Clean with that agent picked", () => {
-  assert.deepEqual(initialFilter("?agent=a1"), { agent: "a1", type: "", deletable: false });
-  assert.deepEqual(initialFilter(""), { agent: "", type: "", deletable: false });
+  assert.deepEqual(initialFilter("?agent=a1"), { agent: "a1", type: "", category: "", deletable: false });
+  assert.deepEqual(initialFilter(""), { agent: "", type: "", category: "", deletable: false });
 });
