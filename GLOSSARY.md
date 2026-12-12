@@ -326,12 +326,16 @@ _Avoid_: Junk, temp files
 The part of build output that only speeds up the next build of the same tree, such as Rust's `incremental` or Next.js's `.next/cache`. Deleting it costs only a slower next build, so reviewers don't keep it between tickets.
 _Avoid_: Incremental (alone), temp build
 
+**Disposable**:
+Something on disk that holds no work and can be made again: a `scratch/` entry, build output, the data of an agent's Simulator device, Loft CI's checkout. What is Disposable is decided by where it is, never by looking inside it, so Loft deletes it without a Check. Clones and worktrees are an agent's work and never Disposable; `notes/` and chat uploads are kept.
+_Avoid_: Throwaway, temp, junk
+
 **Sweep**:
-Loft's automatic cleanup of workspaces: it deletes build output, expired `scratch/` and test output, and idle clones the Check says are safe, under fixed rules, and never touches an agent that is in a run.
+Loft's automatic cleanup of what it keeps on disk: it deletes what is Disposable once its time is up (a ticket or a Delivery ended, or it sat untouched for the days in Settings → Disk), and idle clones the Check says are safe, under fixed rules, and never touches an agent that is in a run.
 _Avoid_: Garbage collection, auto-clean
 
 **Clean**:
-The page where the user sees every workspace item with its size and deletes what they tick. A clone is deletable there only after its Check says it is safe.
+The page where the user sees everything Loft keeps on disk, inside and outside the workspaces, with its size, and deletes what they tick. A lock there says what deleting the item would lose and protects against accidents, not against the user: Delete anyway overrides every lock except an agent in a run.
 _Avoid_: Cleanup page, disk manager
 
 **Check**:
