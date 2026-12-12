@@ -104,6 +104,15 @@ export function transcriptDaysError(days: number): string | null {
   return daysError("Transcript days", days, TRANSCRIPT_DAYS);
 }
 
+/** The gigabytes Settings → Disk takes for when Loft's total gets a warning in Needs you. */
+export const LOFT_WARN_GB = { min: 1, max: 100_000, default: 30 };
+
+/** Why a value typed for the warning on Loft's total can't be saved, or null when it can: a whole number of GB in range. */
+export function loftWarnGbError(gb: number): string | null {
+  const { min, max } = LOFT_WARN_GB;
+  return Number.isInteger(gb) && gb >= min && gb <= max ? null : `Loft's total warning must be a whole number of GB from ${min} to ${max}`;
+}
+
 function daysError(what: string, days: number, { min, max }: { min: number; max: number }): string | null {
   return Number.isInteger(days) && days >= min && days <= max ? null : `${what} must be a whole number from ${min} to ${max}`;
 }

@@ -14,7 +14,7 @@ import { Count, PageHeader } from "../components/PageHeader";
 import { useAgents } from "../hooks/lists";
 import { useLiveWork } from "../hooks/useLiveWork";
 import { errorText, useAction } from "../lib/useAction";
-import { answerBody, beingLookedAt, callLook, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, reloadsOn, runningLine, unseenIds, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
+import { answerBody, beingLookedAt, callLook, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, opensPrimary, reloadsOn, runningLine, unseenIds, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
 import { ThumbScroll } from "../components/ScrollThumb";
 
 
@@ -109,11 +109,11 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
           )}
           {view.open.map((o) =>
             "to" in o.place ? (
-              <Link key={o.place.to} to={o.place.to} className="btn-ghost text-[12.5px]">
+              <Link key={o.place.to} to={o.place.to} className={cx(opensPrimary(item.type) ? "btn-primary" : "btn-ghost", "text-[12.5px]")}>
                 {o.label}
               </Link>
             ) : (
-              <a key={o.place.href} href={o.place.href} target="_blank" rel="noreferrer" className="btn-ghost inline-flex items-center gap-1 text-[12.5px]">
+              <a key={o.place.href} href={o.place.href} target="_blank" rel="noreferrer" className={cx(opensPrimary(item.type) ? "btn-primary" : "btn-ghost", "inline-flex items-center gap-1 text-[12.5px]")}>
                 {o.label} <ExternalLink className="size-3" />
               </a>
             ),

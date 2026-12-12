@@ -7,8 +7,8 @@ import { SettingsField as Field } from "../components/SettingsField";
 import { HelpHint } from "../components/HelpHint";
 import { CleanLogView } from "../components/CleanLog";
 import { errorText } from "../lib/useAction";
-import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, daysText, fmtBytes, idleCloneDaysError, notesWarnMbError, transcriptDaysError } from "../lib/format";
-import { cleanOwner, followLog, sizesAge } from "../lib/clean";
+import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, LOFT_WARN_GB, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, daysText, fmtBytes, idleCloneDaysError, loftWarnGbError, notesWarnMbError, transcriptDaysError } from "../lib/format";
+import { cleanOwner, diskCategories, followLog, sizesAge, type DiskCategory } from "../lib/clean";
 import { usePoll } from "../hooks/usePoll";
 import { relTime } from "../lib/time";
 
@@ -30,6 +30,9 @@ export type DiskProps = {
   /** As for `buildDays`, the MB an agent's notes/ + scratch/ pass for a warning in Needs you. */
   notesMb: number;
   onNotesMb: (v: number) => void;
+  /** As for `buildDays`, the GB Loft's total passes for a warning in Needs you. */
+  loftGb: number;
+  onLoftGb: (v: number) => void;
 };
 
 /** A whole number (of days, of MB) typed in a field, NaN when empty, its refusal under it. */
@@ -71,9 +74,44 @@ function Row({ label, help, value, error, children }: { label: string; help?: st
   );
 }
 
-/** Settings → Disk: the free space and the last clean, each filled in when its own request answers; Check space opens
- * Clean, which lists the agents' Simulator devices too. The sweep's numbers are folded under Automatic cleanup settings. */
-export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays, onBuildDays, cloneDays, savedCloneDays, onCloneDays, transcriptDays, savedTranscriptDays, onTranscriptDays, notesMb, onNotesMb }: DiskProps) {
+/** "Loft uses": the bar of what Loft keeps on disk, a segment per category as big as it (2px apart), and under it the
+ * legend, biggest first, each line leading to Clean with only its rows; the models' leads nowhere, as nothing deletes
+ * them. */
+function LoftUses({ categories }: { categories: DiskCategory[] }) {
+  return (
+    <>
+      <div className="mt-2 flex h-2.5 gap-0.5 overflow-hidden rounded-full" aria-hidden data-disk-bar>
+        {categories.filter((c) => c.bytes > 0).map((c) => <i key={c.key} className={c.color} style={{ flex: c.bytes }} />)}
+      </div>
+      <ul className="-mx-1.5 mt-2">
+        {categories.map((c) => {
+          const line = (
+            <>
+              <span aria-hidden className={cx("size-[7px] rounded-full", c.color)} />
+              <span className="min-w-0 truncate text-fg">
+                {c.name}
+                {!c.to && <span className="text-[12px] text-fg-3"> · not deletable</span>}
+              </span>
+              <span className="text-right font-mono text-[12px] tabular-nums text-fg">{fmtBytes(c.bytes)}</span>
+              <span className="text-fg-3">{c.to && <ChevronRight className="size-3" />}</span>
+            </>
+          );
+          const grid = "grid grid-cols-[10px_minmax(0,1fr)_64px_14px] items-center gap-2.5 rounded-lg px-1.5 py-[5px] text-[13px]";
+          return (
+            <li key={c.key} data-disk-category={c.key}>
+              {c.to ? <Link to={c.to} className={cx(grid, "hover:bg-white/[0.04]")}>{line}</Link> : <div className={grid}>{line}</div>}
+            </li>
+          );
+        })}
+      </ul>
+    </>
+  );
+}
+
+/** Settings → Disk: the free space, what Loft uses by category, and the last clean, each filled in when its own request
+ * answers; Check space opens Clean, which lists the agents' Simulator devices too. The sweep's numbers are folded under
+ * Automatic cleanup settings. */
+export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays, onBuildDays, cloneDays, savedCloneDays, onCloneDays, transcriptDays, savedTranscriptDays, onTranscriptDays, notesMb, onNotesMb, loftGb, onLoftGb }: DiskProps) {
   const [s, setS] = useState<WorkspaceSizes | null>(null);
   const [sErr, setSErr] = useState<string | null>(null);
   const [last, setLast] = useState<CleanLog | null>(null);
@@ -102,7 +140,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
   usePoll(shown?.running ? () => api.cleanLog(!!shown.sweep).then((l) => { setFails(0); setShown((cur) => followLog(cur, l)); }).catch(() => setFails((n) => n + 1)) : null, 2000);
   const name = (id: string) => cleanOwner(s?.agents, id);
   const low = s?.free_bytes != null && s.free_bytes < s.low_disk_bytes;
-  const errors = [buildOutputDaysError(buildDays), idleCloneDaysError(cloneDays), transcriptDaysError(transcriptDays), notesWarnMbError(notesMb)];
+  const errors = [buildOutputDaysError(buildDays), idleCloneDaysError(cloneDays), transcriptDaysError(transcriptDays), notesWarnMbError(notesMb), loftWarnGbError(loftGb)];
   // A refused number opens the fold, so the error under it shows.
   const unfolded = open || errors.some(Boolean);
   const free = s && (s.free_bytes == null ? "Unknown" : <span className={cx(low && "text-warn")}>{fmtBytes(s.free_bytes)} free{low && " · disk almost full"}</span>);
@@ -117,6 +155,9 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
     <SettingsCard id="workspaces" title="Disk">
       <div className="divide-y divide-line border-t border-line">
         <Row label="Free space" value={free} error={sErr} />
+        <Row label="Loft uses" value={s && <span className="font-mono text-fg">{fmtBytes(s.loft.total_bytes)}</span>} error={sErr}>
+          {s && !sErr && <LoftUses categories={diskCategories(s.loft)} />}
+        </Row>
         <Row label="Last clean" value={cleaned} error={lastErr} />
         <Row
           label="Rust build cache"
@@ -156,6 +197,9 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
               </Field>
               <Field label="Warn when an agent's notes/ + scratch/ pass (MB)" hint="Needs you says so, and Clean marks the agent." help={`Measured when the agent's run ends and after each sweep or clean. A warning you dismissed shows again the next time they pass. Nothing is deleted for the warning: you pick what goes in Clean. ${NOTES_WARN_MB.default} by default.`}>
                 {(id) => <DaysInput id={id} days={notesMb} range={NOTES_WARN_MB} error={errors[3]} onDays={onNotesMb} />}
+              </Field>
+              <Field label="Warn when Loft's total passes (GB)" hint="Needs you says so. Nothing is deleted for it." help={`Loft uses, above: everything Loft keeps on disk. Measured when Loft starts, after each sweep or clean, and when this page or Clean shows the sizes. A warning you dismissed shows again the next time the total passes. It isn't a cap: you pick what goes in Clean. ${LOFT_WARN_GB.default} by default.`}>
+                {(id) => <DaysInput id={id} days={loftGb} range={LOFT_WARN_GB} error={errors[4]} onDays={onLoftGb} />}
               </Field>
             </>
           )}

@@ -402,9 +402,11 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));
-    // Measured again after each sweep or clean, and for an agent when its run ends.
+    // Measured again after each sweep or clean, and for an agent when its run ends; Loft's total after each sweep or
+    // clean, and when Settings → Disk or Clean asks for the sizes.
     let st = state.clone();
     tokio::task::spawn_blocking(move || sweep::measure_notes(&st));
+    tokio::spawn(sweep::measure_total(state.clone()));
     if state.cfg.simulator {
         tokio::spawn(simulator::tidier(state.clone()));
     }

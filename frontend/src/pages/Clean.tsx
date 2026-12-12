@@ -1,10 +1,10 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router";
-import { ArrowDown, ArrowUp, ChevronRight, TriangleAlert } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronRight, TriangleAlert, X } from "lucide-react";
 import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type Loses, type MeasuredSizes, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
 import { cx, fmtBytes } from "../lib/format";
-import { afterSafeCheck, userClean, anywayIntro, anywayLines, anywayOffer, ANYWAY_NOTE, cleanProgress, sizesAge, withSizes, statusTone, unticksAfter, canCheck, checkedLock, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, OTHER_LOFT_LOSES, otherLoftWarnings, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
+import { afterSafeCheck, userClean, anywayIntro, anywayLines, anywayOffer, ANYWAY_NOTE, cleanProgress, sizesAge, withSizes, statusTone, unticksAfter, canCheck, checkedLock, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, DISK_CATEGORIES, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, OTHER_LOFT_LOSES, otherLoftWarnings, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
@@ -105,8 +105,8 @@ export default function CleanPage() {
           <PageHeader
             back={{ to: "/settings/mac#workspaces", label: "Settings · This Mac" }}
             title="Clean up"
-            counts={s && <Count>{s.agents.length} workspaces · {fmtBytes(s.agents.reduce((n, a) => n + a.bytes, 0))}</Count>}
-            subtitle="What each agent keeps on disk and what can go. A lock protects work that isn't pushed; Delete anyway overrides it."
+            counts={s && <Count>{fmtBytes(s.loft.total_bytes)}</Count>}
+            subtitle="Everything Loft keeps on disk and what can go. A lock protects work that isn't pushed; Delete anyway overrides it."
             actions={<span role="status" className="min-w-0 text-[12.5px] text-fg-3">{[cleanProgress(checking, s ? s.agents.length : null, git), sizesAge(sizes)].filter(Boolean).join(" · ")}</span>}
           />
         </div>
@@ -389,6 +389,15 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
             <option value="">All types</option>
             {types.map((x) => <option key={x} value={x}>{x}</option>)}
           </select>
+          {filter.category && (
+            // Settings → Disk's category this Clean opened with: only its rows, until cleared.
+            <span className="chip text-fg" data-clean-category={filter.category}>
+              {DISK_CATEGORIES[filter.category as keyof typeof DISK_CATEGORIES]}
+              <button type="button" aria-label="Show every category" className="-mr-1 rounded-full p-0.5 text-fg-3 hover:text-fg" disabled={holding} onClick={() => changeFilter({ ...filter, category: "" })}>
+                <X className="size-3" />
+              </button>
+            </span>
+          )}
           <label className="flex w-full items-center gap-1.5 sm:w-auto">
             <input type="checkbox" disabled={holding} checked={filter.deletable} onChange={(e) => changeFilter({ ...filter, deletable: e.target.checked })} />
             Deletable only

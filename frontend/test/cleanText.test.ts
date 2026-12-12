@@ -85,7 +85,7 @@ test("an agent's Simulator device is its own type, a filter value of its own, un
   const device = { ...item({ note: "Erases its data; the device stays." }), kind: "device" as const, agent: "qa", name: "Kiln QA (Loft)", rel: "Kiln QA (Loft)", path: "/sim/A1", command: "xcrun simctl erase A1" };
   const working = { ...device, agent: "dev", name: "Kiln Dev (Loft)", path: "/sim/B2", blocked: "Working" };
   assert.equal(cleanType(device), "Simulator device");
-  const all = { agent: "", type: "", deletable: false };
+  const all = { agent: "", type: "", category: "", deletable: false };
   const rows = [device, working, { ...item(), name: "loft" }];
   assert.deepEqual([...new Set(rows.map(cleanType))], ["Simulator device", "git clone"], "the Type filter offers it");
   assert.deepEqual(filterClean(rows, { ...all, type: "Simulator device" }).map((i) => i.name), ["Kiln QA (Loft)", "Kiln Dev (Loft)"]);
@@ -101,7 +101,7 @@ test("an agent's transcripts are one row of their own type, a filter value of th
   const fern = { ...item({ note: "21 sessions · the current one stays" }), kind: "transcripts" as const, agent: "fern", name: "transcripts", rel: "transcripts", path: "/claude/projects/-ws-fern" };
   const kiln = { ...fern, agent: "kiln", path: "/claude/projects/-ws-kiln", blocked: "Working" };
   assert.equal(cleanType(fern), "transcripts");
-  const all = { agent: "", type: "", deletable: false };
+  const all = { agent: "", type: "", category: "", deletable: false };
   const rows = [fern, kiln, { ...item(), name: "loft" }];
   assert.deepEqual([...new Set(rows.map(cleanType))], ["transcripts", "git clone"], "the Type filter offers it");
   assert.deepEqual(filterClean(rows, { ...all, type: "transcripts" }).map((i) => i.agent), ["fern", "kiln"]);
@@ -166,7 +166,7 @@ test("a locked reason splits into its lines, and the filters keep one agent, one
   assert.deepEqual(reasonLines(""), []);
   const a = { ...item(), agent: "a", name: "x" };
   const b = { ...item(), agent: "b", name: "y", kind: "build", blocked: "Working" };
-  const all = { agent: "", type: "", deletable: false };
+  const all = { agent: "", type: "", category: "", deletable: false };
   assert.equal(filterClean([a, b], all).length, 2);
   assert.deepEqual(filterClean([a, b], { ...all, agent: "b" }).map((i) => i.name), ["y"]);
   assert.deepEqual(filterClean([a, b], { ...all, type: "build output" }).map((i) => i.name), ["y"]);
@@ -177,7 +177,7 @@ test("the Agent filter's Loft keeps only the rows no agent owns, not every row",
   const { filterClean, cleanFilterAgent } = await import("../src/lib/clean.ts");
   const mine = { ...item(), agent: "a", name: "x" };
   const loft = { ...item(), agent: "", name: "spec-1", kind: "mockups" };
-  const all = { agent: "", type: "", deletable: false };
+  const all = { agent: "", type: "", category: "", deletable: false };
   assert.notEqual(cleanFilterAgent(""), "");
   assert.equal(cleanFilterAgent("a"), "a");
   assert.deepEqual(filterClean([mine, loft], { ...all, agent: cleanFilterAgent("") }).map((i) => i.name), ["spec-1"]);
@@ -201,7 +201,7 @@ test("a clone is Deletable only after a clean check; select all skips unchecked 
   checks.set(working.path, { state: "safe", lines: [] });
   assert.deepEqual(selectable([clone, folder, working], checks).map((i) => i.path), ["/s/a/loft", "/s/a/out"]);
   // Only what the filters show is offered.
-  const shown = filterClean([clone, folder, { ...folder, path: "/s/z", agent: "z" }], { agent: "a", type: "", deletable: false });
+  const shown = filterClean([clone, folder, { ...folder, path: "/s/z", agent: "z" }], { agent: "a", type: "", category: "", deletable: false });
   assert.equal(selectable(shown, checks).length, 2);
 });
 

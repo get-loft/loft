@@ -1,4 +1,4 @@
-import type { CleanItem, CleanLog, GitCheck, Loses, MeasuredSizes, WorkspaceSizes } from "./api";
+import type { CleanItem, CleanLog, DiskCategoryKey, GitCheck, LoftDisk, Loses, MeasuredSizes, WorkspaceSizes } from "./api";
 import { fmtBytes } from "./format.ts";
 import { relTime } from "./time.ts";
 
@@ -270,7 +270,8 @@ export function reasonLines(blocked: string): string[] {
   return blocked.split(" · ").filter(Boolean);
 }
 
-export type CleanFilter = { agent: string; type: string; deletable: boolean };
+/** `category`: the Settings → Disk category it opened with ("" is all), which only its rows are in. */
+export type CleanFilter = { agent: string; type: string; category: string; deletable: boolean };
 
 /** The Agent filter's value for rows no agent owns (Loft's, like a spec's mockups): "" already means all agents, and no
  * agent id starts with a colon. */
@@ -281,9 +282,10 @@ export function cleanFilterAgent(id: string): string {
   return id || CLEAN_LOFT;
 }
 
-/** The Clean table's filters: one agent (CLEAN_LOFT for Loft's own rows), one type ("" is all), and only what can be ticked. */
+/** The Clean table's filters: one agent (CLEAN_LOFT for Loft's own rows), one type ("" is all), one Settings → Disk
+ * category ("" is all), and only what can be ticked. */
 export function filterClean(items: CleanItem[], f: CleanFilter): CleanItem[] {
-  return items.filter((i) => (!f.agent || cleanFilterAgent(i.agent) === f.agent) && (!f.type || cleanType(i) === f.type) && (!f.deletable || !cleanStatus(i, 0).locked));
+  return items.filter((i) => (!f.agent || cleanFilterAgent(i.agent) === f.agent) && (!f.type || cleanType(i) === f.type) && (!f.category || i.category === f.category) && (!f.deletable || !cleanStatus(i, 0).locked));
 }
 
 /** Clean: the agents whose notes/ + scratch/ are past Settings → Disk's warning, with what they take. */
@@ -303,7 +305,43 @@ export function notesHighlight(i: CleanItem, depth: number, over: Map<string, nu
   return depth === 0 && over.has(i.agent) && (i.rel === "notes" || i.rel === "scratch" || i.rel.startsWith("scratch/"));
 }
 
-/** Clean's filters on opening: the agent `?agent=<id>` names (Needs you links there for an agent past the warning), else all. */
+/** Clean's filters on opening: the agent `?agent=<id>` names (Needs you links there for an agent past the warning), and
+ * the category `?category=<key>` names (Settings → Disk's legend links there), else all. A key Clean has no rows of
+ * (the models) or doesn't know shows all. */
 export function initialFilter(search: string): CleanFilter {
-  return { agent: new URLSearchParams(search).get("agent") ?? "", type: "", deletable: false };
+  const q = new URLSearchParams(search);
+  const category = q.get("category") ?? "";
+  return { agent: q.get("agent") ?? "", type: "", category: category in DISK_CATEGORIES && category !== "models" ? category : "", deletable: false };
+}
+
+/** Settings → Disk's categories by key, as it and Clean's filter say them. */
+export const DISK_CATEGORIES: Record<DiskCategoryKey, string> = {
+  devices: "Simulator devices",
+  clones: "Clones",
+  scratch: "scratch/",
+  transcripts: "Transcripts",
+  models: "Models",
+  other_lofts: "Other Lofts' data",
+  derived: "DerivedData",
+  build: "Build output",
+  notes: "notes/ and uploads",
+};
+
+/** One line of Settings → Disk's legend, and its segment of the bar: its name, size, colour (by size: the five
+ * biggest `chart-1` to `chart-5`, the others `chart-other`) and where it leads, Clean with only its rows (`null` for the
+ * models, which Clean doesn't list and nothing deletes). */
+export type DiskCategory = { key: DiskCategoryKey; name: string; bytes: number; color: string; to: string | null };
+
+/** `{colors.chart-1}` to `{colors.chart-5}` in that order, written out whole so the stylesheet has them. */
+const CHART = ["bg-chart-1", "bg-chart-2", "bg-chart-3", "bg-chart-4", "bg-chart-5"];
+
+/** Settings → Disk's legend, biggest first as the server sends it. */
+export function diskCategories(d: LoftDisk): DiskCategory[] {
+  return d.categories.map((c, n) => ({
+    key: c.key,
+    name: DISK_CATEGORIES[c.key] ?? c.key,
+    bytes: c.bytes,
+    color: CHART[n] ?? "bg-chart-other",
+    to: c.key === "models" ? null : `/settings/mac/clean?category=${c.key}`,
+  }));
 }

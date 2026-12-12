@@ -785,6 +785,8 @@ export type Settings = {
   transcript_days: number;
   /** MB an agent's notes/ + scratch/ take together past which Needs you warns and Clean shows the agent: 500 by default. */
   notes_warn_mb: number;
+  /** GB Loft's total on disk passes for a warning in Needs you; nothing is deleted for it: 30 by default. */
+  loft_warn_gb: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
   /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */
@@ -809,12 +811,19 @@ export type WorkspaceSizes = {
   low_disk_bytes: number;
   /** Past this, an agent's notes/ + scratch/ get a warning: Settings → Disk's MB. */
   notes_warn_bytes: number;
+  /** What Loft keeps on disk by category, biggest first, adding up to the total; past `loft_warn_bytes`, Needs you warns. */
+  loft: LoftDisk;
+  loft_warn_bytes: number;
   /** The shared Rust build cache: whether sccache is installed, what its cache takes, and its cap. */
   sccache: { installed: boolean; bytes: number; limit_bytes: number };
 } & MeasuredSizes;
 
 /** The sizes are the last measured: when the oldest shown was (null: just now), and whether old ones are being
  * measured again (asked again once done, they show the new ones). */
+/** Settings → Disk's categories: the agents' Simulator devices and DerivedData only on the Mac. */
+export type DiskCategoryKey = "devices" | "clones" | "scratch" | "transcripts" | "models" | "other_lofts" | "derived" | "build" | "notes";
+export type LoftDisk = { total_bytes: number; categories: { key: DiskCategoryKey; bytes: number }[] };
+
 export type MeasuredSizes = { measured_at: string | null; measuring: boolean };
 /** A process an idle agent left running, listed in Clean; `age_secs` is how long ago it started. */
 export type LeftProcess = { pid: number; command: string; age_secs: number };
@@ -848,6 +857,8 @@ export type CleanItem = {
   doubt: boolean;
   /** What the git check that locks it found deleting it would lose, for Delete anyway; null when no check locks it. */
   loses?: Loses | null;
+  /** The category of Settings → Disk it is in, which Clean filters by (`?category=`); "" for none. */
+  category?: DiskCategoryKey | "";
 };
 /** What deleting a clone, worktree or folder of repos would lose, as the Check found it: one entry per repo with
  * something to lose (`repo` "" for a clone or worktree, its path in a folder), and whether a repo outside it borrows

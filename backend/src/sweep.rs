@@ -254,6 +254,8 @@ pub struct Item {
     /// What the git check that locks it found deleting it would lose, for Clean's Delete anyway; None when no
     /// check locks it.
     pub loses: Option<crate::git_check::Loses>,
+    /// The category of Settings → Disk it is in ([`category`]), which Clean filters by; empty for none.
+    pub category: &'static str,
     /// A top-level folder with git repos in it: locked until the git check clears it.
     #[serde(skip)]
     holds_repos: bool,
@@ -367,7 +369,8 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 
 /// `GET /api/workspaces`: every agent's workspace size, whether it is busy (in a run, so Clean can't remove its
 /// items), how many processes it left running and what its `notes/` + `scratch/` take as last measured, the disk's
-/// free space, and the size past which `notes/` + `scratch/` gets a warning. The sizes are the last measured
+/// free space, the size past which `notes/` + `scratch/` gets a warning, and what Loft keeps on disk by category
+/// (`loft`, [`LoftDisk`]) with the total past which it gets one. The sizes are the last measured
 /// (`measured_at`, the oldest's time): one walk of agent-local-storage the first time, then again in the background
 /// once old (`measuring`).
 pub async fn sizes(axum::extract::State(state): axum::extract::State<AppState>) -> crate::api::ApiResult<serde_json::Value> {
@@ -404,9 +407,16 @@ pub async fn sizes(axum::extract::State(state): axum::extract::State<AppState>) 
     })
     .await
     .map_err(|e| crate::api::ApiError(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let (loft, seen) = loft_disk(&state).await;
+    let mut shown = shown;
+    shown.add(seen);
+    keep_total(&state, loft.clone());
+    let dir = state.settings.dir().to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || save_sizes(&dir)).await;
     remeasure(&state, shown.stale);
     let measured_at = shown.oldest.map(DateTime::<Local>::from);
-    Ok(axum::Json(serde_json::json!({ "agents": rows, "free_bytes": free, "low_disk_bytes": LOW_DISK, "notes_warn_bytes": notes_warn, "sccache": sccache, "measured_at": measured_at, "measuring": MEASURING.load(Ordering::Relaxed) })))
+    let loft_warn = loft_warn(&state.settings.get());
+    Ok(axum::Json(serde_json::json!({ "agents": rows, "free_bytes": free, "low_disk_bytes": LOW_DISK, "notes_warn_bytes": notes_warn, "loft": loft, "loft_warn_bytes": loft_warn, "sccache": sccache, "measured_at": measured_at, "measuring": MEASURING.load(Ordering::Relaxed) })))
 }
 
 /// Each agent's projects by id, main first.
@@ -481,6 +491,9 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
         items.extend(others);
         seen.add(s);
     }
+    for i in &mut items {
+        i.category = category(i);
+    }
     let dir = state.settings.dir().to_path_buf();
     let _ = tokio::task::spawn_blocking(move || save_sizes(&dir)).await;
     remeasure(&state, seen.stale);
@@ -537,6 +550,7 @@ fn device_item(d: &serde_json::Value, agent: &str, busy: bool) -> Item {
         to_check: false,
         doubt: false,
         loses: None,
+        category: "",
         holds_repos: false,
     }
 }
@@ -603,6 +617,7 @@ fn transcripts_item(st: &AppState, id: &str, busy: bool) -> Option<Item> {
         to_check: false,
         doubt: false,
         loses: None,
+        category: "",
         holds_repos: false,
     })
 }
@@ -1083,6 +1098,7 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
     })
     .await
     .unwrap_or_default();
+    tokio::spawn(measure_total(state.clone()));
     axum::Json(log)
 }
 
@@ -1241,6 +1257,7 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
     .await
     .unwrap_or_default();
     tracing::info!("sweep freed {} bytes in {} folders, {} failed", log.freed_bytes, log.removed, log.failed);
+    tokio::spawn(measure_total(state.clone()));
     log
 }
 
@@ -1277,6 +1294,149 @@ fn daily() -> tokio::time::Interval {
 /// Bytes past which `notes/` + `scratch/` gets Needs you's warning: Settings → Disk's megabytes.
 pub fn notes_warn(s: &crate::settings::Settings) -> u64 {
     u64::from(s.notes_warn_mb) * 1_000_000
+}
+
+/// Bytes past which Loft's total gets Needs you's warning: Settings → Disk's gigabytes.
+pub fn loft_warn(s: &crate::settings::Settings) -> u64 {
+    u64::from(s.loft_warn_gb) * 1_000_000_000
+}
+
+/// Settings → Disk's categories of what Loft keeps on disk, in the order a tie keeps: the agents' Simulator devices
+/// (the Mac only), clones and worktrees, `scratch/`, transcripts, the embedding models, other Lofts' data, Xcode's
+/// DerivedData of agents' builds (the Mac only), build output, and `notes/` with `uploads/`.
+pub const CATEGORIES: [&str; 9] = ["devices", "clones", "scratch", "transcripts", "models", "other_lofts", "derived", "build", "notes"];
+
+/// What Loft keeps on disk: each category's bytes, biggest first, which add up to `total_bytes`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct LoftDisk {
+    pub total_bytes: u64,
+    pub categories: Vec<Category>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Category {
+    pub key: &'static str,
+    pub bytes: u64,
+}
+
+/// A category's name, as Settings → Disk and Needs you say it.
+pub fn category_name(key: &str) -> &'static str {
+    match key {
+        "devices" => "Simulator devices",
+        "clones" => "Clones",
+        "scratch" => "scratch/",
+        "transcripts" => "Transcripts",
+        "models" => "Models",
+        "other_lofts" => "Other Lofts' data",
+        "derived" => "DerivedData",
+        "build" => "Build output",
+        "notes" => "notes/ and uploads",
+        _ => "",
+    }
+}
+
+/// The category of Settings → Disk Clean's row `i` is in, which Clean filters by (`?category=`): "" for a spec's
+/// mockups and for a file or folder at a workspace's top that is none of these (`.cargo`). A folder holding repos is a
+/// clone's; build output below a workspace's top is build output, but in `notes/` or `scratch/` it is theirs.
+pub(crate) fn category(i: &Item) -> &'static str {
+    match i.kind {
+        "device" => "devices",
+        "transcripts" => "transcripts",
+        "derived" => "derived",
+        "other_loft" => "other_lofts",
+        "mockups" => "",
+        _ if i.rel.starts_with("scratch/") => "scratch",
+        "clone" | "worktree" => "clones",
+        _ if i.rel == "notes" || i.rel.starts_with("notes/") || i.rel == "uploads" => "notes",
+        "build" => "build",
+        "folder" if i.holds_repos => "clones",
+        _ => "",
+    }
+}
+
+/// Of a row Clean all lists below a workspace's top (build output in a folder, test output in `notes/`), the
+/// top-level row of the same workspace it is in, whose size counts it already; None for any other row.
+fn counted_in<'a>(items: &'a [Item], i: &Item) -> Option<&'a Item> {
+    let in_workspace = matches!(i.kind, "clone" | "worktree" | "build" | "folder" | "file" | "symlink");
+    if !in_workspace || i.rel.starts_with("scratch/") {
+        return None;
+    }
+    let (top, _) = i.rel.split_once('/')?;
+    items.iter().find(|p| p.agent == i.agent && p.rel == top)
+}
+
+/// Loft's total by category from what Clean all lists (`items`) and the embedding models' `models` bytes: a row below
+/// a workspace's top moves its bytes out of its top-level row's category into its own, so nothing counts twice. The
+/// Simulator devices' category is there only with `devices`, DerivedData's only with `derived`: on the Mac.
+pub(crate) fn totals(items: &[Item], models: u64, devices: bool, derived: bool) -> LoftDisk {
+    let on = |k: &str| (devices || k != "devices") && (derived || k != "derived");
+    let mut by: Vec<(&'static str, u64)> = CATEGORIES.into_iter().filter(|k| on(k)).map(|k| (k, 0)).collect();
+    let mut add = |key: &str, bytes: i128| {
+        if let Some((_, b)) = by.iter_mut().find(|(k, _)| *k == key) {
+            *b = (*b as i128 + bytes).max(0) as u64;
+        }
+    };
+    add("models", i128::from(models));
+    for i in items {
+        let key = category(i);
+        match counted_in(items, i) {
+            None => add(key, i128::from(i.bytes)),
+            Some(top) if category(top) == key => {}
+            Some(top) => {
+                add(category(top), -i128::from(i.bytes));
+                add(key, i128::from(i.bytes));
+            }
+        }
+    }
+    // Biggest first; a tie keeps CATEGORIES' order (a stable sort).
+    by.sort_by_key(|c| std::cmp::Reverse(c.1));
+    LoftDisk { total_bytes: by.iter().map(|(_, b)| b).sum(), categories: by.into_iter().map(|(key, bytes)| Category { key, bytes }).collect() }
+}
+
+/// What Loft keeps on disk now, by category: everything Clean all lists (without the git check or GitHub, which don't
+/// change a size) and the embedding models, each with its last measure ([`shown`]).
+async fn loft_disk(state: &AppState) -> (LoftDisk, Shown) {
+    let devices = crate::simulator::clean_devices(state, None).await;
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || {
+        load_sizes(st.settings.dir());
+        let projects = projects(&st);
+        let of = |id: &str| projects.get(id).cloned().unwrap_or_default();
+        // Who works changes what can be ticked, never a size.
+        let idle = |_: &str| false;
+        shown(|| {
+            let mut items = listing(&st.cfg.storage_dir, None, &of, &idle);
+            if let Some(dir) = derived_root(&st) {
+                items.extend(derived_items(&dir, &st.cfg.storage_dir, None, &idle));
+            }
+            items.extend(devices.iter().map(|(d, a)| device_item(d, a, false)));
+            items.extend(st.db.list_agents().unwrap_or_default().iter().filter_map(|a| transcripts_item(&st, &a.id, false)));
+            if let Some((l, mine)) = lofts(&st) {
+                items.extend(other_lofts(&l, &mine).into_iter().map(other_loft_item));
+            }
+            let models = st.cfg.lofts.as_ref().map_or(0, |l| size(&l.join("models")));
+            totals(&items, models, st.cfg.simulator, st.cfg.derived_data.is_some())
+        })
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Keeps `d` for Needs you; back under the warning, a dismissed `loft_big` is forgotten, so when the total passes it
+/// again, it shows again.
+fn keep_total(state: &AppState, d: LoftDisk) {
+    if d.total_bytes <= loft_warn(&state.settings.get()) {
+        let _ = state.db.undismiss_needs_you(crate::needs_you::LOFT_BIG);
+    }
+    state.rt.lock().unwrap().loft_disk = Some(d);
+}
+
+/// Measures Loft's total by category into the runtime state Needs you's warning reads: when Loft starts and after each
+/// sweep or clean, and each time `GET /api/workspaces` answers. Old sizes are measured again in the background.
+pub async fn measure_total(state: AppState) {
+    let (d, seen) = loft_disk(&state).await;
+    keep_total(&state, d);
+    remeasure(&state, seen.stale);
 }
 
 /// Measures what `notes/` and `scratch/` take together in each agent's workspace, symlinks not followed, into the
@@ -1989,6 +2149,7 @@ fn item(agent: &str, rel: String, path: PathBuf) -> Item {
         to_check: false,
         doubt: false,
         loses: None,
+        category: "",
         holds_repos: false,
     }
 }
@@ -7758,5 +7919,132 @@ mod tests {
         assert!(log.lines.is_empty(), "{log:?}");
         assert_eq!(log.skipped[0], skip("", "link-eeeeeeee", "symlink"));
         assert!(lofts.join("link-eeeeeeee").symlink_metadata().unwrap().is_symlink() && outside.join("keep.txt").exists() && outside.join(crate::storage::NAME).is_dir());
+    }
+
+    /// A workspace with something in each of Settings → Disk's categories of the workspaces: a clone, a worktree, a
+    /// folder of repos with build output below it (`repos/.venv`), build output at the top, two scratch entries,
+    /// notes with test output in them, uploads, and `.cargo`, which is in none.
+    fn every_category(st: &AppState, id: &str) -> PathBuf {
+        let ws = crate::agents::workspace(st, id);
+        for (f, bytes) in [
+            ("loft/.git/HEAD", 20_000),
+            ("wt/.git", 10),
+            ("wt/src.rs", 9000),
+            ("repos/demo/.git/HEAD", 3000),
+            ("repos/.venv/pyvenv.cfg", 10),
+            ("repos/.venv/lib.so", 12_000),
+            (".cargo-build/debug/app", 15_000),
+            ("scratch/589r2/out.bin", 7000),
+            ("scratch/12/x.bin", 2000),
+            ("notes/report.md", 400),
+            ("notes/run.log", 6000),
+            ("uploads/img.png", 3000),
+            (".cargo/config.toml", 100),
+        ] {
+            fs::create_dir_all(ws.join(f).parent().unwrap()).unwrap();
+            fs::write(ws.join(f), vec![b'x'; bytes]).unwrap();
+        }
+        ws
+    }
+
+    /// #726: Settings → Disk's total is the sum of its categories: the agents' Simulator devices, clones (a worktree
+    /// and a folder of repos too), scratch/, transcripts (but the current session), the models, other Lofts' data,
+    /// DerivedData of agents' builds, build output (below a folder too, taken out of that folder's), and notes/ with
+    /// uploads/; spec mockups and a stray `.cargo` are in none. Each Clean row says its category, which Clean filters
+    /// by. `GET /api/workspaces` answers with it and the 30 GB warning, and the sizes keep saying when they were taken.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn loft_s_total_is_the_sum_of_its_categories_and_each_clean_row_says_its_category() {
+        use crate::simulator::tests::{device, fake_xcrun};
+        let (mut st, lofts) = beside_other_lofts();
+        fake_xcrun(&mut st);
+        let (a, transcripts) = with_session(&st, "Kiln Dev", Some("c0c0-0001"));
+        session(&transcripts, "0001-aaaa", 50_000, false, 1);
+        session(&transcripts, "c0c0-0001", 90_000, false, 0);
+        let ws = every_category(&st, &a.id);
+        let udid = device(&st, "Kiln Dev (Loft)", "Shutdown", 4_000_000);
+        st.db.set_agent_device(&a.id, &udid).unwrap();
+        let derived = st.cfg.derived_data.clone().unwrap();
+        let entry = crate::derived_data::tests::entry(&derived, "Loft-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", &ws.join("loft/Loft.xcodeproj"));
+
+        let axum::Json(v) = super::sizes(axum::extract::State(st.clone())).await.ok().unwrap();
+        let d: Vec<(String, u64)> = v["loft"]["categories"].as_array().unwrap().iter().map(|c| (c["key"].as_str().unwrap().to_string(), c["bytes"].as_u64().unwrap())).collect();
+        let of = |k: &str| d.iter().find(|(key, _)| key == k).map(|(_, b)| *b).unwrap_or_else(|| panic!("no {k}: {d:?}"));
+        let at = |rel: &str| size(&ws.join(rel));
+        let others = size(&lofts.join("root-aaaaaaaa")) + size(&lofts.join("wt-bbbbbbbb"));
+        assert_eq!(of("devices"), 4_000_000);
+        assert_eq!(of("clones"), at("loft") + at("wt") + at("repos") - at("repos/.venv"), "a folder of repos is a clone's, but not its build output");
+        assert_eq!(of("build"), at(".cargo-build") + at("repos/.venv"));
+        assert_eq!(of("scratch"), at("scratch/589r2") + at("scratch/12"));
+        assert_eq!(of("notes"), at("notes") + at("uploads"), "test output in notes/ is notes'");
+        assert_eq!(of("transcripts"), 50_000, "the current session isn't Clean's to delete");
+        assert_eq!(of("models"), size(&lofts.join("models")));
+        assert_eq!(of("other_lofts"), others);
+        assert_eq!(of("derived"), size(&entry));
+        assert!(d.iter().all(|(_, b)| *b > 0), "{d:?}");
+        let sum: u64 = d.iter().map(|(_, b)| b).sum();
+        assert_eq!(v["loft"]["total_bytes"].as_u64(), Some(sum), "the categories add up to the total");
+        assert_eq!(d.len(), 9, "{d:?}");
+        assert!(d.windows(2).all(|w| w[0].1 >= w[1].1), "biggest first: {d:?}");
+        assert_eq!(v["loft_warn_bytes"].as_u64(), Some(30_000_000_000));
+        assert!(v["measured_at"].is_string(), "{v}");
+        assert_eq!(st.rt.lock().unwrap().loft_disk.as_ref().map(|d| d.total_bytes), Some(sum), "kept for Needs you");
+
+        // Clean's rows, each with its category.
+        let mut rows: Vec<(String, &str)> = preview_of(&st, None).await.into_iter().map(|i| (i.rel, i.category)).collect();
+        rows.sort();
+        let mut want = vec![
+            (".cargo", ""),
+            (".cargo-build", "build"),
+            ("DerivedData/Loft-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", "derived"),
+            ("Kiln Dev (Loft)", "devices"),
+            ("loft", "clones"),
+            ("notes", "notes"),
+            ("notes/run.log", "notes"),
+            ("repos", "clones"),
+            ("repos/.venv", "build"),
+            ("root-aaaaaaaa", "other_lofts"),
+            ("scratch/12", "scratch"),
+            ("scratch/589r2", "scratch"),
+            ("transcripts", "transcripts"),
+            ("uploads", "notes"),
+            ("wt", "clones"),
+            ("wt-bbbbbbbb", "other_lofts"),
+        ];
+        want.sort();
+        assert_eq!(rows.iter().map(|(r, c)| (r.as_str(), *c)).collect::<Vec<_>>(), want);
+    }
+
+    /// #726: off the Mac, Loft's total has no Simulator devices' nor DerivedData's category, and still adds up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn off_the_mac_the_total_has_no_simulator_devices_or_derived_data() {
+        let mut st = crate::tasks::tests::state();
+        let c = &st.cfg;
+        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), root: c.root.clone(), derived_data: None, simulator: false, transcripts: c.transcripts.clone(), lofts: c.lofts.clone() });
+        let a = crate::tasks::tests::agent(&st, "Kiln Dev");
+        every_category(&st, &a.id);
+        let axum::Json(v) = super::sizes(axum::extract::State(st.clone())).await.ok().unwrap();
+        let keys: Vec<&str> = v["loft"]["categories"].as_array().unwrap().iter().map(|c| c["key"].as_str().unwrap()).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(sorted, ["build", "clones", "models", "notes", "other_lofts", "scratch", "transcripts"]);
+        let sum: u64 = v["loft"]["categories"].as_array().unwrap().iter().map(|c| c["bytes"].as_u64().unwrap()).sum();
+        assert_eq!(v["loft"]["total_bytes"].as_u64(), Some(sum));
+    }
+
+    /// #726: a row below a workspace's top moves its bytes from its top-level row's category to its own, and one in
+    /// the same category (test output in notes/) counts once; rows in no category count nowhere.
+    #[test]
+    fn a_row_below_the_top_counts_once() {
+        let row = |rel: &str, kind: &'static str, bytes: u64, repos: bool| {
+            let mut i = item("a", rel.into(), PathBuf::from("/nowhere").join(rel));
+            (i.kind, i.bytes, i.holds_repos) = (kind, bytes, repos);
+            i
+        };
+        let items = [row("repos", "folder", 100, true), row("repos/.venv", "build", 30, false), row("notes", "folder", 50, false), row("notes/run.log", "file", 20, false), row("misc", "folder", 70, false), row("misc/target", "build", 5, false)];
+        let d = totals(&items, 1, false, false);
+        let of = |k: &str| d.categories.iter().find(|c| c.key == k).unwrap().bytes;
+        assert_eq!((of("clones"), of("build"), of("notes"), of("models")), (70, 35, 50, 1));
+        assert_eq!(d.total_bytes, 156);
     }
 }
