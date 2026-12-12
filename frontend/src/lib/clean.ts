@@ -71,10 +71,19 @@ export function cleanStatus(i: CleanItem, depth: number): { text: string; locked
   return { text: "Deletable", locked: false };
 }
 
+/** What locks a main clone ("Kept") once its Check found it isn't safe: the Check's lines, joined like a listing's
+ * locked reason; "" before a Check, while it runs, when safe, or for any other row. */
+export function checkedLock(i: CleanItem, depth: number, check?: GitCheck | null): string {
+  return check && check.state !== "safe" && canCheck(i, depth) && !i.blocked && !canTick(i, depth) ? check.lines.join(" · ") : "";
+}
+
 /** Clean's Status once git is known: a clone or worktree is "Deletable · checked" only after a clean Check; it says
- * "Checking git…" while the check runs, what the check found when it isn't safe (after ❔ when it can't tell), and "Check git first" before any. Locked items and plain folders keep `cleanStatus`. */
+ * "Checking git…" while the check runs, what the check found when it isn't safe (after ❔ when it can't tell), and "Check git first" before any. A main clone stays
+ * kept, and once its Check finds something says what, like any locked row. Locked items and plain folders keep `cleanStatus`. */
 export function cleanState(i: CleanItem, depth: number, check?: GitCheck | null): { text: string; locked: boolean } {
   const s = cleanStatus(i, depth);
+  const lock = checkedLock(i, depth, check);
+  if (lock) return { text: check?.state === "unknown" ? `❔ ${lock}` : `Locked: ${lock}`, locked: true };
   if (s.locked || !canCheck(i, depth)) return s;
   if (check === null) return { text: "Checking git…", locked: false };
   if (!check) return { text: "Check git first", locked: false };
@@ -112,13 +121,12 @@ export function initialTicks(items: CleanItem[]): Set<string> {
 }
 
 /** Clean's Delete anyway on a row a git check locks, never one whose agent is Working: what its confirmation lists
- * (per its row's Check when that ran, else the listing's), "check" for a main clone whose Check hasn't run (it runs
- * first), or null when there's nothing to override (safe, not locked by a check, or a check running). */
-export function anywayOffer(i: CleanItem, depth: number, check?: GitCheck | null): Loses | "check" | null {
+ * (per its row's Check when that ran, else the listing's), or null when there's nothing to override (safe, not locked
+ * by a check, a check running, or a main clone not checked yet: Check git comes first). */
+export function anywayOffer(i: CleanItem, depth: number, check?: GitCheck | null): Loses | null {
   if (depth !== 0 || i.blocked === "Working" || check === null) return null;
   if (check) return check.state === "safe" ? null : (check.loses ?? null);
-  if (i.loses) return i.loses;
-  return canCheck(i, depth) && !i.blocked && !canTick(i, depth) ? "check" : null;
+  return i.loses ?? null;
 }
 
 /** One line of what Delete anyway loses: `text`, then `mono` (a branch or remote, in mono), then `after`; `sub`

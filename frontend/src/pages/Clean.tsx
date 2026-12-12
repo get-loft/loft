@@ -4,7 +4,7 @@ import { ArrowDown, ArrowUp, ChevronRight, TriangleAlert } from "lucide-react";
 import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type Loses, type MeasuredSizes, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
 import { cx, fmtBytes } from "../lib/format";
-import { afterSafeCheck, userClean, anywayIntro, anywayLines, anywayOffer, ANYWAY_NOTE, cleanProgress, sizesAge, withSizes, statusTone, unticksAfter, canCheck, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
+import { afterSafeCheck, userClean, anywayIntro, anywayLines, anywayOffer, ANYWAY_NOTE, cleanProgress, sizesAge, withSizes, statusTone, unticksAfter, canCheck, checkedLock, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
@@ -223,12 +223,6 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
     if (unticksAfter(c)) onTick([i.path], false);
     return c;
   };
-  // Delete anyway on a main clone not checked yet: its Check runs first, and the confirmation lists what it found.
-  // Found safe, the row just becomes deletable.
-  const deleteAnyway = async (i: CleanItem, offer: Loses | "check") => {
-    const loses = offer === "check" ? await check(i).then((c) => (c.state === "safe" ? null : (c.loses ?? null))) : offer;
-    if (loses) setAnyway({ item: i, loses });
-  };
   // The table comes first, without any git: each clone's Status then shows its result when it arrives, and the page's
   // status line counts them. A new listing starts the round; new sizes for the same rows don't.
   useEffect(() => {
@@ -292,7 +286,7 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
                   </button>
                 )}
                 {offer && (
-                  <button type="button" className={cx("text-[11.5px] text-bad hover:underline disabled:opacity-50", canCheck(i, depth) && checked !== null && "ml-3")} disabled={busy} onClick={() => deleteAnyway(i, offer)}>
+                  <button type="button" className={cx("text-[11.5px] text-bad hover:underline disabled:opacity-50", canCheck(i, depth) && checked !== null && "ml-3")} disabled={busy} onClick={() => setAnyway({ item: i, loses: offer })}>
                     Delete anyway
                   </button>
                 )}
@@ -305,7 +299,7 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
           <td className="whitespace-nowrap px-2 py-1.5 text-right tabular-nums max-sm:block max-sm:pl-[2.25rem] max-sm:text-left">{fmtBytes(i.bytes)}</td>
           <td className="hidden whitespace-nowrap px-2 py-1.5 text-fg-3 sm:table-cell">{relTime(i.changed)}</td>
           <td className={cx("px-2 py-1.5 max-sm:block max-sm:pl-[2.25rem]", { warn: "text-warn", neutral: "text-fg-3", good: "text-good" }[statusTone(i, status.locked, checked)])}>
-            {checked === null && !status.locked ? <span className="block py-0.5" title={status.text}><Bar w="w-16" /></span> : <Reason status={status} blocked={i.blocked} open={more.has(i.path)} onToggle={() => setMore((m) => { const n = new Set(m); if (!n.delete(i.path)) n.add(i.path); return n; })} />}
+            {checked === null && !status.locked ? <span className="block py-0.5" title={status.text}><Bar w="w-16" /></span> : <Reason status={status} blocked={i.blocked || checkedLock(i, depth, checked)} open={more.has(i.path)} onToggle={() => setMore((m) => { const n = new Set(m); if (!n.delete(i.path)) n.add(i.path); return n; })} />}
             {!status.locked && i.label && <span className="block text-[11.5px] text-fg-3">{i.label}</span>}
           </td>
         </tr>

@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import type { Loses, RepoLoses } from "../src/lib/api.ts";
 import assert from "node:assert/strict";
-import { afterSafeCheck, anywayIntro, anywayLines, anywayOffer, cleanProgress, statusTone, unticksAfter, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, cleanNow, followLog, gitCheckText, oneLine, sizesAge, userClean, withSizes } from "../src/lib/clean.ts";
+import { afterSafeCheck, anywayIntro, anywayLines, anywayOffer, cleanProgress, statusTone, unticksAfter, chosenRows, tickable, canCheck, checkedLock, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, cleanNow, followLog, gitCheckText, oneLine, sizesAge, userClean, withSizes } from "../src/lib/clean.ts";
 
 const item = (o: Partial<{ label: string; blocked: string; opens: boolean; ticked: boolean; to_check: boolean; path: string; doubt: boolean; loses: Loses | null }> = {}) => ({
   agent: "a", path: "/s/a/loft", rel: "loft", name: "loft", kind: "clone" as const, bytes: 1, changed: "", command: "rm -rf /s/a/loft",
@@ -169,9 +169,24 @@ test("Delete anyway is offered on every row a check locks, except a Working one"
   assert.equal(anywayOffer(locked, 0, null), null, "while it runs");
   assert.deepEqual(anywayOffer(item(), 0, { state: "unknown", lines: ["Can't check: remote origin can't be reached"], loses: ahead }), ahead);
   assert.equal(anywayOffer(locked, 0, { state: "safe", lines: [] }), null);
-  // A main clone ("Kept") not checked yet runs its Check first.
-  assert.equal(anywayOffer(item({ label: "main clone of loft", opens: true }), 0), "check");
+  // A main clone ("Kept") gets it only once its Check found something: Check git comes first.
+  const main = item({ label: "main clone of loft", opens: true });
+  assert.equal(anywayOffer(main, 0), null, "a main clone not checked yet");
+  assert.equal(anywayOffer(main, 0, { state: "safe", lines: [] }), null, "nothing at risk");
+  assert.deepEqual(anywayOffer(main, 0, { state: "unsafe", lines: ["1 commit not pushed (main)"], loses: ahead }), ahead);
   assert.equal(anywayOffer(item(), 0), null, "a clone the round will check");
+});
+
+test("a main clone's Status says what its Check found when it isn't safe, after Locked or ❔, and stays locked", () => {
+  const main = item({ label: "main clone of kiln", opens: true });
+  assert.deepEqual(cleanState(main, 0), { text: "Kept: main clone of kiln", locked: true }, "before its Check");
+  assert.deepEqual(cleanState(main, 0, null), { text: "Kept: main clone of kiln", locked: true }, "while it runs");
+  const ahead = { state: "unsafe" as const, lines: ["3 commits not pushed (fix/retry-backoff)", "1 stash"] };
+  assert.deepEqual(cleanState(main, 0, ahead), { text: "Locked: 3 commits not pushed (fix/retry-backoff) · 1 stash", locked: true });
+  assert.equal(checkedLock(main, 0, ahead), "3 commits not pushed (fix/retry-backoff) · 1 stash", "its lines, for Show all");
+  assert.deepEqual(cleanState(main, 0, { state: "unknown", lines: ["Couldn't reach the remote"] }), { text: "❔ Couldn't reach the remote", locked: true });
+  assert.equal(checkedLock(item(), 0, ahead), "", "any other clone keeps its own Status");
+  assert.equal(checkedLock(main, 0, { state: "safe", lines: [] }), "");
 });
 
 test("Select all never ticks a row a check locks: Delete anyway is one row at a time", () => {
