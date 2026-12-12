@@ -4739,7 +4739,7 @@ mod tests {
     /// a fetch) shows as a connection.
     fn silent_remote() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://127.0.0.1:{}/demo.git", l.local_addr().unwrap().port());
+        let url = format!("https://127.0.0.1:{}/demo.git", l.local_addr().unwrap().port());
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = hits.clone();
         std::thread::spawn(move || {
