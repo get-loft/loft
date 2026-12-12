@@ -161,3 +161,18 @@ test("the sender's chat draws the same card, with Delivered under it and the nam
   assert.match(head(pending).querySelector("[aria-hidden]")!.className, /\banimate-pulse\b/, "the names fade, opacity only");
   assert.doesNotMatch(head(div).querySelector("[aria-hidden]")!.className, /animate/, "a send with a result is still");
 });
+
+test("the sender's card takes a ticket the agent sent as a number, and shows none on an FYI", async () => {
+  const sent = (input: object) => {
+    const use = { id: 5, agent_id: "lead", role: "assistant", kind: "tool_use", content: "", meta: { name: "mcp__loft__message_agent", id: "u2", input: { agent: "rev", text: "Build it.", ...input } }, created_at: "" };
+    const result = { id: 6, agent_id: "lead", role: "user", kind: "tool_result", content: "Delivered. Kiln Reviewer is reading it now.", meta: { tool_use_id: "u2" }, created_at: "" };
+    const div = document.body.appendChild(document.createElement("div"));
+    act(() => createRoot(div).render(h(MemoryRouter, null, h(SentToAgent, { use, result, agent: lead, agents: [lead, reviewer] }))));
+    return div;
+  };
+  const num = sent({ kind: "needs_action", ticket: 412 });
+  await settle();
+  assert.equal(num.querySelector("a[aria-label^='Issue']")!.getAttribute("aria-label"), "Issue #412 Refunds retry three times, then ask staff");
+  assert.equal(sent({ kind: "needs_action", ticket: 0 }).querySelector(".chip")?.textContent, "issue#0", "a zero is still a ticket key, drawn as text");
+  assert.equal(sent({ kind: "fyi", ticket: "kiln/shop#412" }).querySelector(".chip"), null);
+});

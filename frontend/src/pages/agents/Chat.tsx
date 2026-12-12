@@ -1318,11 +1318,13 @@ export function SentToAgent({ use, result, agent, agents }: { use: Message; resu
   const to = findAgent(agents, input.agent);
   const toName = to?.name ?? input.agent;
   const state = sendState(result?.content, agents);
+  // The call's input as the agent sent it: a ticket may be a number (12). An FYI's ticket is ignored, so it shows none.
+  const ticket = input.kind === "fyi" || input.ticket == null || input.ticket === "" ? null : String(input.ticket);
   const mark = input.kind === "fyi" ? <span className="font-mono text-[11px] font-normal text-fg-3" title={fyiTitle(toName)}>FYI</span> : input.kind === "needs_action" ? <NeedsActionMark /> : null;
   return (
     <div className="flex pt-1">
       <div className="flex w-full min-w-0 max-w-[80%] flex-col items-start max-md:max-w-full">
-        <AgentMessageCard from={{ agent, name: agent.name }} to={{ agent: to, name: toName }} mark={mark} ticket={input.ticket} pending={!result}>
+        <AgentMessageCard from={{ agent, name: agent.name }} to={{ agent: to, name: toName }} mark={mark} ticket={ticket} pending={!result}>
           <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>{input.text ?? ""}</Markdown>
         </AgentMessageCard>
         {state && (
