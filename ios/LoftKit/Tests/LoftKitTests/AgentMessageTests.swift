@@ -3,7 +3,7 @@ import XCTest
 
 /// The agent message card (#1212, web #1210): its kind mark, the ticket chip's key, and the sender's side.
 final class AgentMessageTests: XCTestCase {
-    private func msg(_ meta: JSONValue, role: String = "user", kind: String = "text", id: Int64 = 7) -> ChatMessage {
+    private func msg(_ meta: JSONValue?, role: String = "user", kind: String = "text", id: Int64 = 7) -> ChatMessage {
         ChatMessage(id: id, agentId: "dev", runId: nil, role: role, kind: kind, content: "Please take the next ticket", meta: meta, createdAt: .now)
     }
 
@@ -56,6 +56,8 @@ final class AgentMessageTests: XCTestCase {
         XCTAssertNil(TicketKey("6a0c9a52-1c3e-4b8e-9d55-0f1e2d3c4b5a").number, "a Loft issue id")
         XCTAssertNil(TicketKey("acme#12").number, "not owner/repo")
         XCTAssertNil(TicketKey("#12a").number)
+        XCTAssertNil(TicketKey("+5").number, "digits only")
+        XCTAssertNil(TicketKey("#-0").number, "digits only")
         XCTAssertEqual(TicketKey("acme/shop#12").githubURL?.absoluteString, "https://github.com/acme/shop/issues/12")
         XCTAssertNil(TicketKey("#12").githubURL)
     }
@@ -81,6 +83,21 @@ final class AgentMessageTests: XCTestCase {
         XCTAssertEqual(TicketKey("acme/shop#12").label(issue: a), "#12 Saved list preview")
         XCTAssertEqual(TicketKey("acme/shop#12").label(issue: nil), "#12")
         XCTAssertEqual(TicketKey("c").label(issue: nil), "c")
+    }
+
+    /// What VoiceOver reads after the sender (the iPhone row's label, the Mac's spoken text).
+    func testSpokenMarkAndTicket() {
+        let t = issue("a", repo: "acme/shop", number: 43, title: "Implement backend endpoints")
+        let needs = msg(["from_agent": ["id": "be", "name": "Backend Agent"], "kind": "needs_action", "ticket": "acme/shop#43"])
+        XCTAssertEqual(needs.agentMessageSpoken(tasks: [t]), ", needs action, issue #43 Implement backend endpoints")
+        XCTAssertEqual(needs.agentMessageSpoken(tasks: []), ", needs action, issue #43")
+        XCTAssertEqual(msg(["from_agent": ["id": "be", "name": "Backend Agent"], "fyi": true]).agentMessageSpoken(tasks: []), ", FYI")
+        XCTAssertEqual(msg(["from_agent": ["id": "be", "name": "B"], "ticket": "#43", "cancelled": true]).agentMessageSpoken(tasks: []), "", "a cancelled one hides its chip")
+        XCTAssertEqual(msg(["client_id": "c"]).agentMessageSpoken(tasks: []), "")
+        XCTAssertEqual(needs.rowSpoken(agentName: "Orchestrator", tasks: [t]),
+                       "Backend Agent, needs action, issue #43 Implement backend endpoints: Please take the next ticket")
+        XCTAssertEqual(msg(["client_id": "c"]).rowSpoken(agentName: "Orchestrator", tasks: []), "You: Please take the next ticket")
+        XCTAssertEqual(msg(nil, role: "assistant").rowSpoken(agentName: "Orchestrator", tasks: []), "Orchestrator: Please take the next ticket")
     }
 
     // MARK: The sender's side

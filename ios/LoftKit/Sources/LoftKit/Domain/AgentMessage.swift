@@ -35,6 +35,26 @@ extension ChatMessage {
 
     /// The ticket it is about (`meta.ticket`, a `message_ticket_key`).
     public var ticketKey: String? { TicketKey.string(meta?["ticket"]) }
+
+    /// The iPhone chat row's VoiceOver label: who it's from (You, the agent, or the agent that sent it), an agent
+    /// message's mark and ticket, then the text.
+    public func rowSpoken(agentName: String, tasks: [HBTask]) -> String {
+        let who = role == "user" && fromAgentName == nil ? "You" : fromAgentName ?? agentName
+        let details = isAgentMessage ? agentMessageSpoken(tasks: tasks) : isFYI ? ", FYI" : ""
+        return "\(who)\(details): \(displayContent)"
+    }
+
+    /// What VoiceOver says after the sender: the mark, then the ticket unless cancelled, as the card shows them
+    /// (", needs action, issue #43 Implement backend endpoints"). Empty for any other message.
+    public func agentMessageSpoken(tasks: [HBTask]) -> String {
+        guard isAgentMessage else { return "" }
+        var s = agentMessageMark == .needsAction ? ", needs action" : agentMessageMark == .fyi ? ", FYI" : ""
+        if let t = ticketKey, !isCancelled {
+            let key = TicketKey(t)
+            s += ", issue \(key.label(issue: key.issue(in: tasks)))"
+        }
+        return s
+    }
 }
 
 /// A ticket key as `message_agent` names it: `owner/repo#N`, `#N`, `N`, or a Loft issue id.
@@ -51,7 +71,7 @@ public struct TicketKey: Equatable, Sendable {
         let digits = String(parts.last ?? "")
         let owner = parts.count == 2 ? String(parts[0]) : nil
         let repoOK = owner.map { $0.isEmpty || Self.isRepo($0) } ?? true
-        if !digits.isEmpty, digits.allSatisfy(\.isASCII), let n = Int(digits), n >= 0, repoOK {
+        if !digits.isEmpty, digits.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(digits), n >= 0, repoOK {
             number = n
             repo = owner?.isEmpty == false ? owner : nil
         } else {

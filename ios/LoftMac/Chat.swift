@@ -46,15 +46,17 @@ struct ChatView: View {
 
     /// What the chat shows: the conversation's text, errors, notices and photos, and the messages the agent sent
     /// other agents (not other tool calls or thinking).
-    private var shown: [ChatMessage] {
-        let sent = sent
-        return store.conversation(agent.id).filter { m in
-            sent[m.id] != nil || ["text", "error", "notice"].contains(m.kind) && !(m.displayContent.isEmpty && m.photos.isEmpty)
-        }
-    }
+    private var shown: [ChatMessage] { rows.shown }
 
-    /// The messages this agent sent others with `message_agent`, by their call's id (#1212).
-    private var sent: [Int64: SentAgentMessage] { SentAgentMessage.all(in: store.conversation(agent.id)) }
+    /// The shown messages, and among them those this agent sent others with `message_agent`, by their call's id
+    /// (#1212): worked out once for both.
+    private var rows: (shown: [ChatMessage], sent: [Int64: SentAgentMessage]) {
+        let all = store.conversation(agent.id)
+        let sent = SentAgentMessage.all(in: all)
+        return (all.filter { m in
+            sent[m.id] != nil || ["text", "error", "notice"].contains(m.kind) && !(m.displayContent.isEmpty && m.photos.isEmpty)
+        }, sent)
+    }
 
     /// Who a shown message is from: the user, this chat's agent, or the other agent that sent it.
     private static func speaker(_ m: ChatMessage) -> String {
@@ -78,7 +80,7 @@ struct ChatView: View {
                             .buttonStyle(.link).foregroundStyle(Theme.accent)
                             .frame(maxWidth: .infinity)
                     }
-                    let shown = shown, sent = sent
+                    let (shown, sent) = rows
                     ForEach(Array(shown.enumerated()), id: \.element.id) { i, m in
                         if let s = sent[m.id] {
                             SentAgentMessageRow(sent: s, agent: agent).id(m.id)
@@ -314,8 +316,9 @@ private struct MessageRow: View {
                             }
                         }
                     }
-                    // Selectable text isn't read by a combined element, so the label says it.
-                    .accessibilityElement(children: .ignore)
+                    // Selectable text isn't read by a combined element, so the label says it. An agent message card
+                    // keeps its ticket chip and Show all reachable inside.
+                    .accessibilityElement(children: message.isAgentMessage ? .contain : .ignore)
                     .accessibilityLabel(spoken)
                     .accessibilityAction(named: "Copy") { copy() }
                     .accessibilityAction(named: "Reply") { reply?() }
@@ -440,7 +443,9 @@ private struct MessageRow: View {
 
     private var spoken: String {
         var parts: [String] = []
-        if let from = message.fromAgentName { parts.append(message.isMentionReply ? "\(from), answering your mention" : "From \(from)") }
+        if let from = message.fromAgentName {
+            parts.append(message.isMentionReply ? "\(from), answering your mention" : "From \(from)\(message.agentMessageSpoken(tasks: store.tasks))")
+        }
         if !message.photos.isEmpty { parts.append(message.photos.count == 1 ? "Image" : "\(message.photos.count) images") }
         if let q = message.replyQuote { parts.append("Replying to \(q.authorLabel): \(q.excerpt)") }
         parts.append(message.displayContent)

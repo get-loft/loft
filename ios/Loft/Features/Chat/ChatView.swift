@@ -1259,7 +1259,7 @@ private struct MessageBubble: View {
                 if !isUser && !message.isAgentMessage { Spacer(minLength: 32) }
             }
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("\(isUser ? "You" : message.fromAgentName ?? agent.name)\(message.isFYI ? ", FYI" : ""): \(message.displayContent)")
+            .accessibilityLabel(message.rowSpoken(agentName: agent.name, tasks: store.tasks))
             .accessibilityValue(mark == .queued ? QueueMark.queuedText : mark == .held ? QueueMark.heldText : mark == .cancelled ? QueueMark.cancelledText : mark == .sentNow ? QueueMark.sentNowText : "")
             .accessibilityActions {
                 // Copy to box once cancelled. Cancel and Send now while queued come from the footer's buttons, which
