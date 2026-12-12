@@ -88,29 +88,33 @@ and as the entry itself at the top or in `scratch/`.
 A new tool's signature is one more row in `SIGNED`; add its case to
 `outside_clones_build_output_goes_by_its_signature_and_its_age_and_the_same_name_without_one_stays`.
 
-## A closed ticket's scratch folder
+## Scratch is Disposable
 
-An agent's `scratch/<n>/` is throwaway output for ticket `n`, and it sometimes holds clones: benchmarks, a throwaway
-Loft. Once `n` is closed or merged:
+An agent's `scratch/` holds throwaway output: debug logs, benchmarks, a test Loft with its fake repos. Each entry is
+Disposable ([ADR 0013](adr/0013-disposable-is-decided-by-place.md)): Loft decides by where it is, never by what is in it, so
+neither Clean nor the Sweep runs the git Check on it (no `git status`, no `git ls-remote`), whatever its repos hold:
+commits not pushed, no remote, a remote that doesn't answer, a bare repo.
 
-- build output in it goes after "Delete build output untouched for", by `SIGNED` above, as anywhere else;
-- the whole folder goes after a day untouched when the git check finds nothing to lose in its clones, as any closed
-  ticket's folder;
-- otherwise it goes once untouched for "Delete clones untouched for", with no git check: a clone on a detached HEAD,
-  with commits not pushed, or whose origin is another clone in the workspace doesn't keep it past that. It keeps the
-  git check when a repo in it has a worktree outside the folder (removing it would cut that worktree off from its
-  commits), or when `#n` is open, or can't be read, in any other project of the agent (the folder may be that ticket's).
+An entry belongs to ticket `n` when its name starts with `n`: `412`, `412r2`, `412b`. Any other name (`foo`,
+`r2-412`) is debug output.
 
-A bare repo (`seed.git`) counts as a repo: the git check can't clear its branches, so it locks the folder, and its
-worktrees count as above. So does any folder with `HEAD`, `objects` and `refs`, symlinked or not, with or without a
-`config`: a wrong guess only locks it. A git folder whose config doesn't say `bare = true` serves a work tree
-somewhere (`git init --separate-git-dir`): unless its `core.worktree` is inside the folder, that counts as a worktree
-outside. Clean's row for a locked folder says which of these the sweep will do.
+- **Sweep**: ticket `n`'s entry goes once untouched for a day after `n` (an issue or PR of the agent's main project)
+  is closed or merged, and stays while it is open. An entry with no number, one for a number GitHub doesn't know, and
+  any while GitHub can't say, goes after 7 days untouched. Just before removing it, the Sweep reads `#n` again
+  (reopened: kept), its age, and whether the agent started working.
+- **Clean**: every entry of an agent not in a run can be ticked. It starts ticked when its ticket is closed or merged,
+  or has no ticket, and unticked while its ticket is open. Deleting it runs no check.
+- An agent in a run keeps everything: its rows say "Working", and the Sweep skips it.
+- A symlink in `scratch/` (or `scratch/` itself as one) is never followed nor removed.
+- Only what deleting it would break outside it keeps an entry: a worktree outside it of a repo in it, or a repo
+  elsewhere in agent storage that borrows its git objects (alternates). The Sweep keeps such an entry and says why;
+  Clean lists it unticked with that warning, and the user may still tick it. Loft reads these from files, with no git.
 
-While `n` is open, or GitHub can't say, nothing changes: a `scratch/<n>` with repos in it goes only when the git
-check finds nothing to lose. A working agent's folder is never touched. Just before removing it, the sweep reads
-`#n` again (reopened: kept; GitHub can't say: kept as "couldn't confirm #n is closed"), its age, and whether the
-agent started working. Clean still checks git before deleting it by hand; its row says when the sweep will take it.
+Build output in an entry goes on the build output days by `SIGNED` above, as anywhere else; when the entry itself goes,
+its build output goes in the same line.
+
+A folder at the top of a workspace that isn't a clone, `notes/`, `uploads/` or `scratch/` and holds repos is still an
+agent's work: it goes only when the Check finds nothing to lose in each repo.
 
 ## Xcode DerivedData
 
