@@ -27,6 +27,15 @@ final class CleanModelTests: XCTestCase {
         XCTAssertNil(m.error)
     }
 
+    /// Another Loft's data folder, which Clean all lists, isn't shown: here Delete selected doesn't ask first (#725).
+    func testLeavesOutOtherLoftsData() async throws {
+        let api = FixtureAPI()
+        let listed = try await api.cleanPreview(agentId: nil)
+        XCTAssertTrue(listed.contains { $0.kind == "other_loft" })
+        let m = try await model(api)
+        XCTAssertFalse(m.items?.contains { $0.kind == "other_loft" } ?? true)
+    }
+
     /// A sweep going on when the user's clean ends: the sheet keeps the clean's own log, finished, so Done works (#922).
     func testTheSheetKeepsItsOwnCleansLogNotASweepGoingOnBesideIt() async throws {
         let api = FixtureAPI()
