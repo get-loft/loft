@@ -200,9 +200,9 @@ pub struct Runtime {
     /// agent id -> the tickets ("#7") whose end queued a Sweep of its workspace, run once it is out of a run
     /// (sweep::ticket_ended): one per agent, however many tickets ended meanwhile
     pub sweep_queue: Vec<(String, Vec<String>)>,
-    /// Agents of an ended Delivery's team whose Simulator device shuts down when their current run ends
+    /// Agents of an ended Delivery's team whose Simulator device is shut down and erased when their current run ends
     /// (simulator::delivery_ended)
-    pub device_shutdowns: std::collections::HashSet<String>,
+    pub device_erases: std::collections::HashSet<String>,
     /// Why the agents' workspaces didn't move out of the checkout on start (storage.rs): Needs you shows
     /// `workspaces_not_moved` with it
     pub workspaces_not_moved: Option<String>,

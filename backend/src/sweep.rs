@@ -54,7 +54,9 @@
 //! The daily sweep then cleans up git (`git gc`, [`crate::git_gc`]) in every clone left at the top of the workspace of
 //! an agent out of a run, under the Check's guards and a time limit, losing nothing a branch, tag, stash or reflog
 //! reaches; a worktree is its clone's to clean. Its log has a line per clone with what it freed or why it failed, and
-//! a skip with why for a clone it won't touch (unusual git config, or another repo borrows its objects).
+//! a skip with why for a clone it won't touch (unusual git config, or another repo borrows its objects). Last, it
+//! erases the data of each agent's Simulator device unused for the clone days ([`crate::simulator::erase_unused`]):
+//! the device stays, and the user's own devices are never touched.
 //!
 //! Xcode's DerivedData entries made from a workspace's projects ([`crate::derived_data`]) follow build output's days, and
 //! go whatever their age once their project is gone: after the idle clones, so a clone's entries go in the same run.
@@ -943,6 +945,11 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
         if what == DAILY && only.is_none() {
             let git_gc = |id: &str, rel: &str| rt.block_on(crate::git_gc::gc(&root, id, rel, crate::git_gc::TIMEOUT));
             gc_clones(&root, &busy, &git_gc, &mut log, &show);
+            // Agents' Simulator devices unused for the clone days: their data is Disposable.
+            for l in rt.block_on(crate::simulator::erase_unused(&st, clone_idle, chrono::Utc::now())) {
+                log.push(l);
+                show(&log);
+            }
         }
         // After the clones: a removed clone's entries go with it.
         sweep_derived(derived_root(&st).as_deref(), storage, only.as_deref(), &busy, SystemTime::now(), idle, &mut log, &show);

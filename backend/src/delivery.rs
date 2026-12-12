@@ -7247,16 +7247,16 @@ pub async fn summary_route(State(state): State<AppState>) -> ApiResult<Value> {
     Ok(Json(json!(out)))
 }
 
-/// `d` ended, done or settled (its PR merged or closed) for the first time: the booted Simulator devices of its team's
-/// agents shut down ([`crate::simulator::delivery_ended`]).
+/// `d` ended, done or settled (its PR merged or closed) for the first time: the Simulator devices of its team's agents
+/// are shut down and erased ([`crate::simulator::delivery_ended`]).
 fn shut_team_devices(state: &AppState, d: &Delivery) {
     let agents = state.db.list_agents().unwrap_or_default();
     let team = agents.iter().filter(|a| in_team(&agents, d, a)).map(|a| a.id.clone()).collect();
     crate::simulator::delivery_ended(state, team);
 }
 
-/// Whether agent `id` is on the team of a Delivery under way ([`under_way`]): its Simulator device stays up when another
-/// Delivery of its ends.
+/// Whether agent `id` is on the team of a Delivery under way ([`under_way`]): its Simulator device stays as it is when
+/// another Delivery of its ends.
 pub(crate) fn on_team_under_way(state: &AppState, id: &str) -> bool {
     let agents = state.db.list_agents().unwrap_or_default();
     let Some(a) = agents.iter().find(|a| a.id == id) else { return false };
@@ -8253,7 +8253,7 @@ mod tests {
         (a, udid)
     }
 
-    /// Waits for a Simulator cleanup's clean log other than `before`, which comes once every device it shuts down is
+    /// Waits for a Simulator cleanup's clean log other than `before`, which comes once every device it erases is
     /// done: its lines, as (agent, command, what was done).
     #[cfg(unix)]
     async fn cleanup_log(st: &AppState, before: &[(String, String, String)]) -> Vec<(String, String, String)> {
@@ -8269,12 +8269,13 @@ mod tests {
         panic!("no Simulator cleanup");
     }
 
-    /// #714: a Delivery that ends done shuts down its team's booted devices at once (not deleted), the one of an agent
-    /// still running when that run ends; the devices of an agent on the team of another Delivery under way, of agents
-    /// off the team and the user's own stay as they are. Each shutdown is a line of the clean log.
+    /// #714, #722: a Delivery that ends done shuts down its team's booted devices and erases them at once (not
+    /// deleted: the same UDID stays), a shut-down one with data too, the one of an agent still running when that run
+    /// ends; the devices of an agent on the team of another Delivery under way, of agents off the team and the user's
+    /// own stay as they are. Each erase is a line of the clean log, with its `simctl erase`.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_done_deliverys_team_devices_shut_down_now_or_when_their_run_ends() {
+    async fn a_done_deliverys_team_devices_are_erased_now_or_when_their_run_ends() {
         let mut st = crate::tasks::tests::state();
         crate::simulator::tests::fake_xcrun(&mut st);
         let d = prioritised(&st, "octo/sims", (10, "normal"), &[(11, "normal")]);
@@ -8282,7 +8283,7 @@ mod tests {
         let (qa, qa_udid) = with_device(&st, "Tester", "qa", &["prio"], "Booted");
         let (_, busy_udid) = with_device(&st, "Guard", "security", &["prio", "other"], "Booted");
         let (_, off_udid) = with_device(&st, "Elsewhere", "dev", &["else"], "Booted");
-        let (_, idle_udid) = with_device(&st, "Drawer", "designer", &["prio"], "Shutdown");
+        let (idle, idle_udid) = with_device(&st, "Drawer", "designer", &["prio"], "Shutdown");
         let users = crate::simulator::tests::device(&st, "iPhone 17", "Booted", 7);
         // Guard is on the team of another Delivery, still running.
         record_spec(&st, "octo/other", 20, "other", "", "spec/y");
@@ -8292,37 +8293,42 @@ mod tests {
         // Done as Loft ends it: its PR ready and its CI green.
         let d = update(&st, &d.repo, d.spec, |d| d.state = "ready".into()).unwrap();
         done(&st, &d.repo, d.spec);
-        let shut = |u: &str| format!("xcrun simctl shutdown {u}");
+        let erased = |u: &str| format!("xcrun simctl shutdown {u} && xcrun simctl erase {u}");
         let first = cleanup_log(&st, &[]).await;
-        assert_eq!(first, [(dev.id.clone(), shut(&dev_udid), "Shut down Simulator device".into())]);
+        let mut want = vec![(dev.id.clone(), erased(&dev_udid), "Erased Simulator device".into()), (idle.id.clone(), format!("xcrun simctl erase {idle_udid}"), "Erased Simulator device".into())];
+        want.sort();
+        assert_eq!(first, want);
         let state = |u: &str| crate::simulator::tests::state_of(&st, u);
-        assert_eq!(state(&dev_udid).as_deref(), Some("Shutdown"), "shut down, not deleted");
-        for u in [&qa_udid, &busy_udid, &off_udid, &users] {
-            assert_eq!(state(u).as_deref(), Some("Booted"), "{u} stays up");
+        let data = |u: &str| crate::simulator::tests::data_of(&st, u);
+        for u in [&dev_udid, &idle_udid] {
+            assert_eq!((state(u).as_deref(), data(u)), (Some("Shutdown"), 0), "{u} erased, not deleted");
         }
-        assert_eq!(state(&idle_udid).as_deref(), Some("Shutdown"));
+        assert_eq!(st.db.agent_device(&dev.id).unwrap().as_deref(), Some(dev_udid.as_str()), "the same UDID");
+        for u in [&qa_udid, &busy_udid, &off_udid, &users] {
+            assert_eq!((state(u).as_deref(), data(u) > 0), (Some("Booted"), true), "{u} stays as it is");
+        }
         let log = crate::simulator::tests::simctl_log(&st);
-        assert_eq!(log.matches("simctl shutdown").count(), 1, "nothing else shut down: {log}");
+        assert_eq!(log.matches("simctl erase").count(), 2, "nothing else erased: {log}");
         assert!(!log.contains("delete"), "{log}");
 
-        // Tester's run ends: its device goes then, not 4 hours later.
+        // Tester's run ends: its device is erased then.
         st.rt.lock().unwrap().running.remove(&qa.id);
         crate::simulator::run_left(&st, &qa.id);
-        assert_eq!(cleanup_log(&st, &first).await, [(qa.id.clone(), shut(&qa_udid), "Shut down Simulator device".into())]);
-        assert_eq!(state(&qa_udid).as_deref(), Some("Shutdown"));
-        // Once: its next run's end leaves it alone, and so does the Delivery done again.
+        assert_eq!(cleanup_log(&st, &first).await, [(qa.id.clone(), erased(&qa_udid), "Erased Simulator device".into())]);
+        assert_eq!((state(&qa_udid).as_deref(), data(&qa_udid)), (Some("Shutdown"), 0));
+        // Once: its next run's end leaves it alone, and so does the Delivery done again (nothing left to erase).
         crate::simulator::run_left(&st, &qa.id);
         done(&st, &d.repo, d.spec);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert_eq!(crate::simulator::tests::simctl_log(&st).matches("simctl shutdown").count(), 2);
+        assert_eq!(crate::simulator::tests::simctl_log(&st).matches("simctl erase").count(), 3);
         assert_eq!(state(&busy_udid).as_deref(), Some("Booted"), "the idle timeout sees to it");
     }
 
-    /// #714: the same when the Delivery is cancelled, its PR closed unmerged; an agent running then that joins another
-    /// Delivery under way before its run ends keeps its device up.
+    /// #714, #722: the same when the Delivery is cancelled, its PR closed unmerged; an agent running then that joins
+    /// another Delivery under way before its run ends keeps its device as it is.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_cancelled_deliverys_team_devices_shut_down_but_not_one_on_another_delivery() {
+    async fn a_cancelled_deliverys_team_devices_are_erased_but_not_one_on_another_delivery() {
         let mut st = crate::tasks::tests::state();
         crate::simulator::tests::fake_xcrun(&mut st);
         let d = prioritised(&st, "octo/sims", (10, "normal"), &[(11, "normal")]);
@@ -8331,8 +8337,9 @@ mod tests {
         st.rt.lock().unwrap().running.insert(qa.id.clone(), Default::default());
 
         assert!(settle(&st, &d, "closed"));
-        assert_eq!(cleanup_log(&st, &[]).await, [(dev.id.clone(), format!("xcrun simctl shutdown {dev_udid}"), "Shut down Simulator device".into())]);
+        assert_eq!(cleanup_log(&st, &[]).await, [(dev.id.clone(), format!("xcrun simctl shutdown {dev_udid} && xcrun simctl erase {dev_udid}"), "Erased Simulator device".into())]);
         assert_eq!(crate::simulator::tests::state_of(&st, &dev_udid).as_deref(), Some("Shutdown"));
+        assert_eq!(crate::simulator::tests::data_of(&st, &dev_udid), 0);
 
         // Tester joins another Delivery under way before its run ends.
         st.db.update_agent(&qa.id, |a| a.projects.push("other".into())).unwrap();
@@ -8342,14 +8349,15 @@ mod tests {
         crate::simulator::run_left(&st, &qa.id);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(crate::simulator::tests::state_of(&st, &qa_udid).as_deref(), Some("Booted"));
-        assert_eq!(crate::simulator::tests::simctl_log(&st).matches("simctl shutdown").count(), 1);
+        assert!(crate::simulator::tests::data_of(&st, &qa_udid) > 0);
+        assert_eq!(crate::simulator::tests::simctl_log(&st).matches("simctl erase").count(), 1);
     }
 
     /// #714: a ready PR closed unmerged while Loft still follows its CI, found by the CI poller before the card says so,
-    /// settles the Delivery there: its team's booted devices shut down too, each a line of the clean log.
+    /// settles the Delivery there: its team's devices are erased too, each a line of the clean log.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_ready_pr_closed_while_its_ci_is_followed_shuts_the_teams_devices() {
+    async fn a_ready_pr_closed_while_its_ci_is_followed_erases_the_teams_devices() {
         let (fake, mut st) = (crate::github::tests::fake_github(), crate::planning::tests::state());
         crate::simulator::tests::fake_xcrun(&mut st);
         let slug = "octo/sims-ready-closed";
@@ -8362,12 +8370,13 @@ mod tests {
         let said = follow_ready_ci(&st, &d).await.unwrap();
         assert!(said.contains("Loft stopped following its CI"), "{said}");
         assert_eq!(st.db.get_delivery(slug, 10).unwrap().unwrap().state, "settled");
-        assert_eq!(cleanup_log(&st, &[]).await, [(dev.id.clone(), format!("xcrun simctl shutdown {dev_udid}"), "Shut down Simulator device".into())]);
+        assert_eq!(cleanup_log(&st, &[]).await, [(dev.id.clone(), format!("xcrun simctl shutdown {dev_udid} && xcrun simctl erase {dev_udid}"), "Erased Simulator device".into())]);
         assert_eq!(crate::simulator::tests::state_of(&st, &dev_udid).as_deref(), Some("Shutdown"));
         assert_eq!(crate::simulator::tests::state_of(&st, &off_udid).as_deref(), Some("Booted"), "off the team");
+        assert!(crate::simulator::tests::data_of(&st, &off_udid) > 0, "off the team");
     }
 
-    /// #714: off the Mac (Windows, Linux) a Delivery's end never runs simctl.
+    /// #714, #722: off the Mac (Windows, Linux) neither a Delivery's end nor the daily Sweep runs simctl.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn off_the_mac_a_deliverys_end_leaves_the_simulator_alone() {
@@ -8383,6 +8392,8 @@ mod tests {
         st.rt.lock().unwrap().running.remove(&dev.id);
         crate::simulator::run_left(&st, &dev.id);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        crate::simulator::tests::used(&st, &udid, 30);
+        crate::sweep::run(&st, Some(crate::sweep::DAILY), None, None).await;
         assert_eq!(crate::simulator::tests::simctl_log(&st), "", "simctl never ran");
         assert_eq!(crate::simulator::tests::state_of(&st, &udid).as_deref(), Some("Booted"));
     }
