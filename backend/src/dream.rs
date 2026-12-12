@@ -52,7 +52,8 @@ pub fn flush_due(a: &Agent, before_compact: bool) -> bool {
 
 /// About once a day.
 const DREAM_EVERY: i64 = 20 * 60;
-/// An agent with no working hours dreams once it has been idle this long.
+/// An agent with no working hours dreams once it has been idle this long, or, when its heartbeat wakes it sooner, a
+/// quarter of its interval, so the dream starts and ends in the gap before its next wake.
 const IDLE_BEFORE: i64 = 2 * 60;
 /// Memories unused this long go stale (not deleted).
 pub const STALE_AFTER_DAYS: i64 = 90;
@@ -74,7 +75,7 @@ fn parse(t: &str) -> Option<DateTime<Utc>> {
 }
 
 /// The earliest the agent may dream: a day after its last dream, then in its off hours (outside its working hours,
-/// or, with none, once it has been idle a while).
+/// or, with none, once it has been idle a while: [`IDLE_BEFORE`], or a quarter of a shorter heartbeat interval).
 pub fn next_dream(a: &Agent, now: DateTime<Utc>) -> DateTime<Utc> {
     let last = a.last_dream_at.as_deref().and_then(parse);
     if anytime() {
@@ -83,7 +84,8 @@ pub fn next_dream(a: &Agent, now: DateTime<Utc>) -> DateTime<Utc> {
     let mut t = last.map_or(now, |l| (l + Duration::minutes(DREAM_EVERY)).max(now));
     if a.quiet_hours.is_empty() {
         if let Some(ended) = a.last_run_ended_at.as_deref().and_then(parse) {
-            t = t.max(ended + Duration::minutes(IDLE_BEFORE));
+            let idle = if (1..IDLE_BEFORE).contains(&a.interval_minutes) { a.interval_minutes * 15 } else { IDLE_BEFORE * 60 };
+            t = t.max(ended + Duration::seconds(idle));
         }
         return t;
     }
@@ -1030,6 +1032,28 @@ mod tests {
         a.quiet_hours = vec![crate::db::QuietWindow { days: vec![0, 1, 2, 3, 4, 5, 6], start: "00:00".into(), end: "00:00".into() }];
         let t = next_dream(&a, now);
         assert!(t > now, "inside working hours it waits");
+    }
+
+    #[test]
+    fn a_heartbeat_agent_dreams_between_its_wakes() {
+        let mut a: Agent = serde_json::from_value(json!({
+            "id": "a", "name": "a", "personality": "", "prompt": "", "model": "", "effort": "", "interval_minutes": 30,
+            "allowed_tools": [], "disallowed_tools": [], "mcp_servers": {}, "permission_mode": "auto", "avatar": { "svg": "" },
+            "status": "idle", "status_text": "", "session_id": null, "last_run_at": null, "next_run_at": null,
+            "total_cost_usd": 0.0, "created_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        let now = Utc::now();
+        a.last_run_ended_at = Some((now - Duration::minutes(10)).to_rfc3339());
+        assert_eq!(next_dream(&a, now), now, "woken every 30 min, idle for 10: due");
+        a.last_run_ended_at = Some(now.to_rfc3339());
+        let t = next_dream(&a, now);
+        assert!(t > now && t <= now + Duration::seconds(450), "its run just ended: a quarter interval later: {t}");
+        // A heartbeat as long as the idle rule, or none, keeps the two idle hours.
+        for every in [0, 120, 240] {
+            a.interval_minutes = every;
+            assert_eq!(next_dream(&a, now), now + Duration::minutes(IDLE_BEFORE), "every {every}");
+        }
     }
 
     #[test]
