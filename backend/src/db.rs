@@ -1367,9 +1367,11 @@ CREATE TABLE IF NOT EXISTS loftflow_proposals (
 -- Paired clients are gone: drop the table, and the token hashes in it, where an earlier build made it.
 DROP TABLE IF EXISTS paired_clients;
 -- Each agent's own Simulator device (simulator.rs); deleting the agent deletes it, and its row goes once the device has.
+-- `erased_at`: when Loft last erased its data (RFC 3339), as simctl can't tell an erased device from a used one.
 CREATE TABLE IF NOT EXISTS agent_devices (
     agent_id TEXT PRIMARY KEY,
-    udid TEXT NOT NULL
+    udid TEXT NOT NULL,
+    erased_at TEXT
 );
 -- Each project's settings changed from Loft's default (project_settings.rs): the value as JSON, and who changed it
 -- and when. `changed_by` is the agent's id, empty for the user.
@@ -1731,6 +1733,11 @@ impl Db {
         if !has_export {
             conn.execute("ALTER TABLE saved_items ADD COLUMN export_pr TEXT", [])?;
         }
+        // Agent devices made before Loft erased them have no erase time.
+        let has_erased: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('agent_devices') WHERE name = 'erased_at'", [], |r| r.get(0))?;
+        if !has_erased {
+            conn.execute("ALTER TABLE agent_devices ADD COLUMN erased_at TEXT", [])?;
+        }
         // FYIs used to wait in the agent's `data`; move any still there to their table, once.
         conn.execute_batch(
             "BEGIN;
@@ -2037,6 +2044,21 @@ impl Db {
         let c = self.0.lock().unwrap();
         c.execute("DELETE FROM agent_devices WHERE udid = ?1", [udid])?;
         Ok(())
+    }
+
+    /// Notes that Loft erased the device `udid` at `at` (RFC 3339).
+    pub fn set_agent_device_erased(&self, udid: &str, at: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE agent_devices SET erased_at = ?2 WHERE udid = ?1", params![udid, at])?;
+        Ok(())
+    }
+
+    /// When Loft last erased each agent device it erased, by UDID.
+    pub fn agent_devices_erased(&self) -> Result<HashMap<String, String>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT udid, erased_at FROM agent_devices WHERE erased_at IS NOT NULL")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     /// Every agent device, deleted agents' included until their device is gone, as (UDID, agent id).

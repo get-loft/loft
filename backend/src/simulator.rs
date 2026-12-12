@@ -324,23 +324,27 @@ pub fn run_left(state: &AppState, id: &str) {
 /// What [`erase`] logs for an erased device.
 const ERASED: &str = "Erased Simulator device";
 
-/// Whether the device holds data to erase: simctl reports no size for one erased and not booted since.
-fn has_data(d: &Value) -> bool {
-    d["dataPathSize"].as_u64().is_some_and(|b| b > 0)
+/// Whether Loft erased device `d` (at `erased`, from [`crate::db::Db::agent_devices_erased`]) and it wasn't used
+/// since: simctl can't tell, as an erase leaves its `lastUsedAt` as it was and a pristine device's data a size of its own.
+fn erased_since_used(d: &Value, erased: Option<&String>) -> bool {
+    let at = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
+    let Some(erased) = erased.and_then(|e| at(e)) else { return false };
+    d["lastUsedAt"].as_str().and_then(at).is_none_or(|u| u <= erased)
 }
 
 /// Shuts down (when booted) and erases the device of each of `agents` that isn't running again and isn't on the team
-/// of a Delivery under way, and logs it as a Simulator cleanup. One with no data left is skipped.
+/// of a Delivery under way, and logs it as a Simulator cleanup. One erased and not used since is skipped.
 async fn erase_team(state: AppState, agents: Vec<String>) {
     let mine: HashMap<String, String> = state.db.agent_devices().unwrap_or_default().into_iter().filter(|(_, a)| agents.contains(a)).collect();
     if mine.is_empty() {
         return;
     }
     let Ok(all) = simctl_json(&state, &["list", "devices"]).await else { return };
+    let erased = state.db.agent_devices_erased().unwrap_or_default();
     let mut lines = vec![];
     for (_, d) in devices(&all) {
-        let Some(agent) = d["udid"].as_str().and_then(|u| mine.get(u)) else { continue };
-        if !has_data(d) && d["state"] != "Booted" {
+        let Some((udid, agent)) = d["udid"].as_str().and_then(|u| Some((u, mine.get(u)?))) else { continue };
+        if erased_since_used(d, erased.get(udid)) && d["state"] != "Booted" {
             continue;
         }
         if crate::delivery::on_team_under_way(&state, agent) {
@@ -362,7 +366,8 @@ async fn erase_team(state: AppState, agents: Vec<String>) {
 }
 
 /// Shuts device `d` down if it is booted (an erase needs that) and erases its data, the device staying with its
-/// UDID: the clean log's line, under `agent`, with what it freed. None for a device with no valid UDID or name.
+/// UDID, and notes when: the clean log's line, under `agent`, with what it freed (its size less what simctl reports
+/// after, a pristine device having some). None for a device with no valid UDID or name.
 async fn erase(state: &AppState, d: &Value, agent: &str) -> Option<crate::sweep::Line> {
     let (udid, name) = (d["udid"].as_str().filter(|u| valid_udid(u))?, d["name"].as_str()?);
     let steps: Vec<&str> = [(d["state"] == "Booted").then_some("shutdown"), Some("erase")].into_iter().flatten().collect();
@@ -374,13 +379,18 @@ async fn erase(state: &AppState, d: &Value, agent: &str) -> Option<crate::sweep:
         }
     }
     let command = steps.iter().map(|a| format!("xcrun simctl {a} {udid}")).collect::<Vec<_>>().join(" && ");
-    let bytes = if error.is_none() { device_bytes(d) } else { 0 };
+    let mut bytes = 0;
+    if error.is_none() {
+        let _ = state.db.set_agent_device_erased(udid, &chrono::Utc::now().to_rfc3339());
+        let after = simctl_json(state, &["list", "devices"]).await.ok().and_then(|all| devices(&all).into_iter().find(|(_, a)| a["udid"] == udid).map(|(_, a)| device_bytes(a)));
+        bytes = device_bytes(d).saturating_sub(after.unwrap_or(0));
+    }
     let path = d["dataPath"].as_str().and_then(|p| Path::new(p).parent()).map_or_else(|| udid.into(), Path::to_path_buf);
     Some(crate::sweep::Line { agent: agent.to_string(), path, rel: name.to_string(), bytes, error, command, done: ERASED.into(), anyway: None })
 }
 
-/// The daily Sweep's part: erases the device of each agent out of a run that holds data and was last used longer
-/// than `idle` before `now` (simctl's `lastUsedAt`, which an erase leaves as it is), a line each for its log. A
+/// The daily Sweep's part: erases the device of each agent out of a run that was last used longer than `idle` before
+/// `now` (simctl's `lastUsedAt`, which an erase leaves as it is) and not erased since, a line each for its log. A
 /// booted device is in use; the user's own devices and those of deleted agents are never touched, and off the Mac
 /// simctl isn't run.
 pub async fn erase_unused(state: &AppState, idle: Duration, now: chrono::DateTime<chrono::Utc>) -> Vec<crate::sweep::Line> {
@@ -394,11 +404,12 @@ pub async fn erase_unused(state: &AppState, idle: Duration, now: chrono::DateTim
     }
     let Ok(all) = simctl_json(state, &["list", "devices"]).await else { return vec![] };
     let idle = chrono::Duration::from_std(idle).unwrap_or(chrono::Duration::MAX);
+    let erased = state.db.agent_devices_erased().unwrap_or_default();
     let mut lines = vec![];
     for (_, d) in devices(&all) {
-        let Some(agent) = d["udid"].as_str().and_then(|u| mine.get(u)) else { continue };
+        let Some((udid, agent)) = d["udid"].as_str().and_then(|u| Some((u, mine.get(u)?))) else { continue };
         let used = d["lastUsedAt"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
-        if d["state"] == "Booted" || !has_data(d) || used.is_none_or(|u| now.signed_duration_since(u) <= idle) {
+        if d["state"] == "Booted" || erased_since_used(d, erased.get(udid)) || used.is_none_or(|u| now.signed_duration_since(u) <= idle) {
             continue;
         }
         if state.rt.lock().unwrap().running.contains_key(agent) {
@@ -624,8 +635,9 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     /// Stands in for `xcrun simctl`: each device is a file in `sim/` beside it, named by UDID, holding its state, name,
-    /// device type, data size and when it was last used (a boot sets it; an erase empties the size and keeps it, as
-    /// simctl does). Every call is logged to `simctl.log`. One iOS runtime, whose iPhone is an iPhone 18 Pro.
+    /// device type, data size and when it was last used (a boot sets it; an erase leaves it as it was and the size a
+    /// pristine device's, [`PRISTINE`], as simctl does). Every call is logged to `simctl.log`. One iOS runtime, whose
+    /// iPhone is an iPhone 18 Pro.
     const FAKE_XCRUN: &str = r#"#!/bin/sh
 here=$(dirname "$0"); dir="$here/sim"; mkdir -p "$dir"
 echo "$*" >> "$here/simctl.log"
@@ -655,13 +667,16 @@ case "$1" in
       shutdown) { echo Shutdown; sed -n 2,5p "$f"; } > "$f.new";;
       rename) { sed -n 1p "$f"; echo "$3"; sed -n 3,5p "$f"; } > "$f.new";;
       erase) [ "$(sed -n 1p "$f")" = Booted ] && { echo "Unable to erase contents and settings in current state: Booted" >&2; exit 149; }
-        { sed -n 1,3p "$f"; echo; sed -n 5p "$f"; } > "$f.new";;
+        { sed -n 1,3p "$f"; echo 18337792; sed -n 5p "$f"; } > "$f.new";;
       delete) [ "$(sed -n 1p "$f")" = Booted ] && { echo "Unable to delete a booted device" >&2; exit 1; }; rm "$f"; exit 0;;
     esac
     mv "$f.new" "$f";;
   *) echo "unknown subcommand $1" >&2; exit 1;;
 esac
 "#;
+
+    /// The data size simctl reports for a pristine device, erased or never booted (Xcode 27, iOS 27).
+    pub(crate) const PRISTINE: u64 = 18_337_792;
 
     /// Points the state's `xcrun` at a fake of its own.
     #[cfg(unix)]
@@ -773,10 +788,10 @@ esac
         std::fs::write(f, l.join("\n") + "\n").unwrap();
     }
 
-    /// The data size the fake's device `udid` reports: 0 once erased.
+    /// The data size the fake's device `udid` reports, 0 for a pristine one's ([`PRISTINE`]): 0 once erased.
     pub(crate) fn data_of(st: &AppState, udid: &str) -> u64 {
         let text = std::fs::read_to_string(st.cfg.xcrun.parent().unwrap().join("sim").join(udid)).unwrap();
-        text.lines().nth(3).and_then(|b| b.parse().ok()).unwrap_or(0)
+        text.lines().nth(3).and_then(|b| b.parse().ok()).filter(|&b| b != PRISTINE).unwrap_or(0)
     }
 
     pub(crate) fn state_of(st: &AppState, udid: &str) -> Option<String> {
@@ -867,7 +882,8 @@ esac
 
     /// #722: the daily Sweep erases the data of an agent's device unused for longer than the clone days (7 by default),
     /// the device staying with its UDID, a line of its log each; a device used since, a booted one, a running agent's,
-    /// a deleted agent's and the user's own stay as they are, and an erased one isn't erased again.
+    /// a deleted agent's and the user's own stay as they are, and an erased one isn't erased again unless used since.
+    /// The line counts what the erase freed: the size less a pristine device's.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_daily_sweep_erases_an_agent_device_unused_for_the_clone_days_and_no_other() {
@@ -894,7 +910,7 @@ esac
         let log = sweep().await;
         let erased: Vec<_> = log.lines.iter().filter(|l| l.done == ERASED).map(|l| (l.agent.as_str(), l.rel.as_str(), l.command.as_str(), l.bytes, l.error.as_deref())).collect();
         let cmd = format!("xcrun simctl erase {old_udid}");
-        assert_eq!(erased, [(old.id.as_str(), "Builder (Loft)", cmd.as_str(), 4_900_000_000, None)], "{log:?}");
+        assert_eq!(erased, [(old.id.as_str(), "Builder (Loft)", cmd.as_str(), 4_900_000_000 - PRISTINE, None)], "{log:?}");
         assert_eq!((data_of(&st, &old_udid), state_of(&st, &old_udid).as_deref()), (0, Some("Shutdown")), "erased, not deleted");
         for u in [&recent, &booted, &running_udid, &gone_udid, &users] {
             assert!(data_of(&st, u) > 0, "{u} keeps its data");
@@ -913,6 +929,26 @@ esac
         assert_eq!(data_of(&st, &recent), 0, "unused 5 days, past 4");
         let log = simctl_log(&st);
         assert_eq!((log.matches("simctl erase").count(), log.matches(&format!("erase {old_udid}")).count()), (2, 1), "{log}");
+        sweep().await;
+        assert_eq!(simctl_log(&st).matches("simctl erase").count(), 2, "nothing erased twice");
+
+        // Used since its erase (20 days ago), and unused 8 days: erased again.
+        st.db.set_agent_device_erased(&old_udid, &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339()).unwrap();
+        used(&st, &old_udid, 8);
+        sweep().await;
+        assert_eq!(simctl_log(&st).matches(&format!("erase {old_udid}")).count(), 2, "{}", simctl_log(&st));
+    }
+
+    /// #722: a device Loft erased counts as erased until simctl says it was used after that; one never erased doesn't.
+    #[test]
+    fn a_device_is_erased_until_used_after_its_erase() {
+        let erased = Some("2026-12-12T10:00:00+00:00".to_string());
+        let d = |used: Option<&str>| json!({ "udid": "X", "dataPathSize": PRISTINE, "lastUsedAt": used });
+        assert!(erased_since_used(&d(None), erased.as_ref()), "never used");
+        assert!(erased_since_used(&d(Some("2026-12-12T09:59:59Z")), erased.as_ref()), "used before its erase");
+        assert!(erased_since_used(&d(Some("2026-12-12T10:00:00Z")), erased.as_ref()));
+        assert!(!erased_since_used(&d(Some("2026-12-12T10:00:01Z")), erased.as_ref()), "used after it");
+        assert!(!erased_since_used(&d(None), None), "never erased by Loft");
     }
 
     #[cfg(unix)]

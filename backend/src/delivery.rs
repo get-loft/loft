@@ -8316,9 +8316,11 @@ mod tests {
         crate::simulator::run_left(&st, &qa.id);
         assert_eq!(cleanup_log(&st, &first).await, [(qa.id.clone(), erased(&qa_udid), "Erased Simulator device".into())]);
         assert_eq!((state(&qa_udid).as_deref(), data(&qa_udid)), (Some("Shutdown"), 0));
-        // Once: its next run's end leaves it alone, and so does the Delivery done again (nothing left to erase).
+        // Once: its next run's end leaves it alone, and so does the Delivery done again, or another end of the team's
+        // (erased, not used since: simctl still reports a pristine device's size).
         crate::simulator::run_left(&st, &qa.id);
         done(&st, &d.repo, d.spec);
+        crate::simulator::delivery_ended(&st, vec![dev.id.clone(), qa.id.clone(), idle.id.clone()]);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(crate::simulator::tests::simctl_log(&st).matches("simctl erase").count(), 3);
         assert_eq!(state(&busy_udid).as_deref(), Some("Booted"), "the idle timeout sees to it");
