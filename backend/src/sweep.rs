@@ -407,12 +407,7 @@ pub async fn sizes(axum::extract::State(state): axum::extract::State<AppState>) 
     })
     .await
     .map_err(|e| crate::api::ApiError(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let (loft, seen) = loft_disk(&state).await;
-    let mut shown = shown;
-    shown.add(seen);
-    keep_total(&state, loft.clone());
-    let dir = state.settings.dir().to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || save_sizes(&dir)).await;
+    let loft = total(&state).await;
     remeasure(&state, shown.stale);
     let measured_at = shown.oldest.map(DateTime::<Local>::from);
     let loft_warn = loft_warn(&state.settings.get());
@@ -1432,11 +1427,39 @@ fn keep_total(state: &AppState, d: LoftDisk) {
 }
 
 /// Measures Loft's total by category into the runtime state Needs you's warning reads: when Loft starts and after each
-/// sweep or clean, and each time `GET /api/workspaces` answers. Old sizes are measured again in the background.
+/// sweep or clean, and in the background each time `GET /api/workspaces` answers. Old sizes are measured again in the
+/// background.
 pub async fn measure_total(state: AppState) {
     let (d, seen) = loft_disk(&state).await;
     keep_total(&state, d);
+    let dir = state.settings.dir().to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || save_sizes(&dir)).await;
     remeasure(&state, seen.stale);
+}
+
+/// `GET /api/workspaces`' total: the last measured ([`measure_total`]), measured again in the background, so the page
+/// doesn't wait on Clean's listing. Only before the first measure ends does it wait for one.
+async fn total(state: &AppState) -> LoftDisk {
+    let last = state.rt.lock().unwrap().loft_disk.clone();
+    if let Some(d) = last {
+        if !TOTALING.swap(true, Ordering::Relaxed) {
+            let st = state.clone();
+            tokio::spawn(async move {
+                /// Clears [`TOTALING`] even if the measure panics.
+                struct Done;
+                impl Drop for Done {
+                    fn drop(&mut self) {
+                        TOTALING.store(false, Ordering::Relaxed);
+                    }
+                }
+                let _done = Done;
+                measure_total(st).await;
+            });
+        }
+        return d;
+    }
+    measure_total(state.clone()).await;
+    state.rt.lock().unwrap().loft_disk.clone().unwrap_or_default()
 }
 
 /// Measures what `notes/` and `scratch/` take together in each agent's workspace, symlinks not followed, into the
@@ -3207,6 +3230,9 @@ static REMOVING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 const REMOVAL_POLL: Duration = Duration::from_millis(100);
 /// Whether sizes Settings showed old are being measured again ([`remeasure`]).
 static MEASURING: AtomicBool = AtomicBool::new(false);
+/// Whether `GET /api/workspaces` has Loft's total measured again in the background ([`total`]): one at a time, however
+/// often the page asks.
+static TOTALING: AtomicBool = AtomicBool::new(false);
 /// The measured sizes, in Loft's data folder: Settings shows them at once after a restart.
 const SIZES_FILE: &str = "sizes.json";
 /// Past this age, a size Settings showed is measured again in the background.
@@ -8030,6 +8056,32 @@ mod tests {
         assert_eq!(sorted, ["build", "clones", "models", "notes", "other_lofts", "scratch", "transcripts"]);
         let sum: u64 = v["loft"]["categories"].as_array().unwrap().iter().map(|c| c["bytes"].as_u64().unwrap()).sum();
         assert_eq!(v["loft"]["total_bytes"].as_u64(), Some(sum));
+    }
+
+    /// #726 (Code Review): once Loft's total was measured, `GET /api/workspaces` answers with it at once, without
+    /// building Clean's listing, and has it measured again in the background.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn workspaces_answers_with_the_last_total_and_measures_it_again_behind() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Kiln Dev");
+        every_category(&st, &a.id);
+        let kept = LoftDisk { total_bytes: 7, categories: vec![Category { key: "clones", bytes: 7 }] };
+        st.rt.lock().unwrap().loft_disk = Some(kept.clone());
+
+        let axum::Json(v) = super::sizes(axum::extract::State(st.clone())).await.ok().unwrap();
+        assert_eq!(v["loft"]["total_bytes"].as_u64(), Some(7), "the last total, not one measured now: {v}");
+        // Another test's background measure can hold the one slot: asking again starts this one's once it's free.
+        let mut measured = false;
+        for _ in 0..200 {
+            if st.rt.lock().unwrap().loft_disk.as_ref().is_some_and(|d| *d != kept) {
+                measured = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = super::sizes(axum::extract::State(st.clone())).await;
+        }
+        assert!(measured, "measured again in the background");
+        assert!(st.rt.lock().unwrap().loft_disk.as_ref().unwrap().total_bytes > 7);
     }
 
     /// #726: a row below a workspace's top moves its bytes from its top-level row's category to its own, and one in
