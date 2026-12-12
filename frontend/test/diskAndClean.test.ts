@@ -43,24 +43,20 @@ async function render(el: ReactNode) {
 }
 
 test("Disk shows its rows with skeleton bars at once, fills each as its own answer arrives, and an error only where it failed", async () => {
-  const [ws, log, devs] = [later<object>(), later<object>(), later<object>()];
+  const [ws, log] = [later<object>(), later<object>()];
   api.workspaces = () => ws.promise;
   api.cleanLog = () => log.promise;
-  api.agentDevices = () => devs.promise;
   const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
   const { div, unmount } = await render(h(DiskSettings, { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, notesMb: 500, onNotesMb() {} }));
   await flush();
-  for (const label of ["Free space", "Last clean", "Simulators"]) assert.ok(row(div, label).querySelector(".skeleton"), `${label} waits with a skeleton bar`);
+  for (const label of ["Free space", "Last clean"]) assert.ok(row(div, label).querySelector(".skeleton"), `${label} waits with a skeleton bar`);
   assert.match(div.textContent!, /Measuring workspaces…/);
-
-  // The devices answer first: only their row fills in.
-  await act(async () => devs.resolve({ devices: [] }));
-  assert.equal(row(div, "Simulators").querySelector(".skeleton"), null);
-  assert.match(row(div, "Simulators").textContent!, /None/);
-  assert.ok(row(div, "Free space").querySelector(".skeleton"));
+  // #723: the agents' Simulator devices are in Clean now, not a row of their own.
+  assert.equal(div.querySelector('[data-disk-row="Simulators"]'), null);
 
   await act(async () => ws.resolve(sizes()));
   assert.match(row(div, "Free space").textContent!, /50 GB free/);
+  assert.ok(row(div, "Last clean").querySelector(".skeleton"), "the log's row waits for its own answer");
   assert.doesNotMatch(div.textContent!, /Measuring workspaces…/);
 
   // The log fails: its row says so, the others stay.
@@ -408,7 +404,6 @@ test("Settings → Disk opens the run's live log from ?log=, on load and from a 
   const asked: unknown[] = [];
   api.workspaces = async () => sizes();
   api.cleanLog = async (sweep?: boolean) => (asked.push(sweep), sweepLog);
-  api.agentDevices = async () => ({ devices: [] });
   const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
   const { Link } = await vite.ssrLoadModule("/test/withRouter.ts");
   const props = { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, notesMb: 500, onNotesMb() {} };

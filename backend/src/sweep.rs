@@ -63,6 +63,11 @@
 //! Clean lists each under its agent, and deleting a clone in Clean deletes its entries. Every other entry, the user's
 //! own projects' included, is never touched.
 //!
+//! On the Mac, Clean also lists each agent's Simulator device ([`crate::simulator::clean_devices`]), under its agent,
+//! unticked, with the size simctl reports, and locked while the agent works. Deleting its row erases the device's data
+//! (`simctl erase`, after a shutdown when booted): the device stays. The user's own devices are never listed, and off
+//! the Mac neither Clean nor the clean runs simctl.
+//!
 //! Spec mockups ([`crate::design`]) live outside the workspaces, in Loft's storage. The daily sweep removes the folder of
 //! every spec that is closed (or no Delivery names), and Clean all lists each folder, owned by no agent: ticked when
 //! its spec is closed, locked with the reason ("spec #40 in progress") while it is open, and checked again just
@@ -213,7 +218,8 @@ pub struct Item {
     pub rel: String,
     pub name: String,
     /// "clone", "worktree", "build" (build output), "folder", "file", "symlink", "mockups" (a spec's mockups,
-    /// whose `agent` is empty) or "derived" (an entry of Xcode's DerivedData an agent's build made, outside its workspace).
+    /// whose `agent` is empty), "derived" (an entry of Xcode's DerivedData an agent's build made, outside its workspace)
+    /// or "device" (the agent's Simulator device, on the Mac: deleting it erases its data, and `path` is its folder).
     pub kind: &'static str,
     pub bytes: u64,
     /// Its newest file's change.
@@ -426,6 +432,7 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
     let defer = q.defer.as_deref() == Some("1");
     let all = q.agent.is_none();
     let agent = q.agent.clone();
+    let devices = crate::simulator::clean_devices(&state, q.agent.as_deref()).await;
     let (items, mut seen) = tokio::task::spawn_blocking(move || {
         load_sizes(st.settings.dir());
         let projects = projects(&st);
@@ -445,6 +452,8 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
     let (derived, s) = tokio::task::spawn_blocking(move || shown(|| derived_root(&st).map(|dir| derived_items(&dir, &st.cfg.storage_dir, only.as_deref(), &busy_check(&st))).unwrap_or_default())).await.unwrap_or_default();
     items.extend(derived);
     seen.add(s);
+    let busy = busy_check(&state);
+    items.extend(devices.iter().map(|(d, a)| device_item(d, a, busy(a))));
     if all {
         let leftovers = crate::design::leftovers(&state).await;
         let (mockups, s) = tokio::task::spawn_blocking(move || shown(|| leftovers.into_iter().map(mockups_item).collect::<Vec<_>>())).await.unwrap_or_default();
@@ -483,6 +492,53 @@ fn derived_items(dir: &Path, storage: &Path, only: Option<&str>, busy: &dyn Fn(&
             i
         })
         .collect()
+}
+
+/// What Clean shows for an agent's Simulator device `d` (from [`crate::simulator::clean_devices`]): unticked, its size
+/// as simctl reports it, and locked while its agent works. Deleting it erases its data; the device stays.
+fn device_item(d: &serde_json::Value, agent: &str, busy: bool) -> Item {
+    let name = d["name"].as_str().unwrap_or_default().to_string();
+    Item {
+        agent: agent.into(),
+        path: crate::simulator::device_path(d),
+        rel: name.clone(),
+        name,
+        kind: "device",
+        bytes: crate::simulator::device_bytes(d),
+        changed: crate::simulator::device_changed(d).unwrap_or_else(Local::now),
+        command: crate::simulator::erase_command(d),
+        label: String::new(),
+        note: "Erases its data; the device stays.".into(),
+        warning: String::new(),
+        ticked: false,
+        blocked: if busy { "Working".into() } else { String::new() },
+        opens: false,
+        to_check: false,
+        doubt: false,
+        loses: None,
+        holds_repos: false,
+    }
+}
+
+/// Erases into `log` the agent's Simulator device at `path` the user ticked in Clean (of `only`, or all), unless
+/// `devices`, read again now, doesn't make it an agent's, or its agent started working.
+fn clean_device(st: &AppState, rt: &tokio::runtime::Handle, path: &Path, devices: &[(serde_json::Value, String)], only: Option<&str>, busy: &dyn Fn(&str) -> bool, log: &mut Log) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match devices.iter().find(|(d, _)| crate::simulator::device_path(d) == path) {
+        None => log.skipped.push(skip("", &name, "not an agent's Simulator device")),
+        Some((d, a)) if only.is_some_and(|o| o != a) => log.skipped.push(skip(a, d["name"].as_str().unwrap_or_default(), "another agent's")),
+        Some((d, a)) => {
+            // A run waits for the mark to go, so its device isn't erased under it.
+            let _removing = Removing::mark(a);
+            if busy(a) {
+                let rel = d["name"].as_str().unwrap_or_default().to_string();
+                let line = Line { agent: a.clone(), path: path.to_path_buf(), rel, bytes: 0, error: Some("agent started working".into()), command: crate::simulator::erase_command(d), done: crate::simulator::ERASED.into(), anyway: None };
+                log.push(line);
+            } else if let Some(l) = rt.block_on(crate::simulator::erase(st, d, a)) {
+                log.push(l);
+            }
+        }
+    }
 }
 
 /// Removes into `log` a DerivedData entry of `dir` the user ticked in Clean (of `only`, or all), unless `entries`, read
@@ -725,7 +781,15 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
         let derived = derived_root(&st);
         // The agents' DerivedData entries, read once, if any was ticked, and again after a clone took its own.
         let mut entries: Option<Vec<crate::derived_data::Entry>> = None;
+        // The agents' Simulator devices, listed once, if any was ticked.
+        let mut devices: Option<Vec<(serde_json::Value, String)>> = None;
         for path in b.paths {
+            if crate::simulator::may_be_agent_device(&st, &path) {
+                let d = devices.get_or_insert_with(|| rt.block_on(crate::simulator::clean_devices(&st, None)));
+                clean_device(&st, &rt, &path, d, b.agent.as_deref(), &busy, &mut log);
+                show(&st, &log);
+                continue;
+            }
             if let Some(dir) = derived.as_deref().filter(|d| crate::derived_data::is_entry(Some(d), &path)) {
                 // One that went with its clone, ticked too, already has its line.
                 if log.lines.iter().any(|l| l.path == path) {
@@ -7128,5 +7192,94 @@ mod tests {
             }
         }
         panic!("another test replaced the cache every time");
+    }
+
+    /// #723: on the Mac, Clean (of one agent or all) lists the device of each agent that has one, with its name, size
+    /// and last use, unticked; a working agent's locked. The user's own devices, a deleted agent's and a "(Loft)" one
+    /// this Loft didn't make are never listed. Deleting a row shuts the device down if needed and erases its data, the
+    /// device staying, and the log says the command and what it freed; a working agent's device isn't touched.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_lists_each_agent_s_simulator_device_and_deleting_it_erases_its_data() {
+        use crate::simulator::tests::{PRISTINE, data_of, device, fake_xcrun, simctl_log, state_of, used};
+        let mut st = crate::tasks::tests::state();
+        fake_xcrun(&mut st);
+        let with_device = |name: &str, state: &str| {
+            let a = crate::tasks::tests::agent(&st, name);
+            let udid = device(&st, &format!("{name} (Loft)"), state, 4_900_000_000);
+            st.db.set_agent_device(&a.id, &udid).unwrap();
+            used(&st, &udid, 2);
+            (a, udid)
+        };
+        let (qa, qa_udid) = with_device("Kiln QA", "Booted");
+        let (dev, dev_udid) = with_device("Kiln Dev", "Shutdown");
+        st.rt.lock().unwrap().running.insert(dev.id.clone(), Default::default());
+        let (gone, gone_udid) = with_device("Gone", "Shutdown");
+        st.db.delete_agent(&gone.id).unwrap();
+        let users = [device(&st, "iPhone 17", "Shutdown", 7_000_000_000), device(&st, "Kiln QA (Loft)", "Shutdown", 5)];
+
+        let devices = |items: Vec<Item>| items.into_iter().filter(|i| i.kind == "device").collect::<Vec<_>>();
+        let all = devices(preview_of(&st, None).await);
+        let mut rows: Vec<_> = all.iter().map(|i| (i.agent.as_str(), i.name.as_str(), i.rel.as_str(), i.bytes, i.ticked, i.blocked.as_str(), i.note.as_str())).collect();
+        rows.sort();
+        let note = "Erases its data; the device stays.";
+        let mut want = vec![(dev.id.as_str(), "Kiln Dev (Loft)", "Kiln Dev (Loft)", 4_900_000_000, false, "Working", note), (qa.id.as_str(), "Kiln QA (Loft)", "Kiln QA (Loft)", 4_900_000_000, false, "", note)];
+        want.sort();
+        assert_eq!(rows, want, "{all:?}");
+        let qa_row = all.iter().find(|i| i.agent == qa.id).unwrap();
+        let days = (Local::now() - qa_row.changed).num_days();
+        assert_eq!(days, 2, "its last use: {:?}", qa_row.changed);
+        assert_eq!(qa_row.path, PathBuf::from(format!("/sim/{qa_udid}")));
+        assert_eq!(qa_row.command, format!("xcrun simctl shutdown {qa_udid} && xcrun simctl erase {qa_udid}"));
+        let mine = devices(preview_of(&st, Some(&qa.id)).await);
+        assert_eq!(mine.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Kiln QA (Loft)"], "an agent's Clean lists its own");
+        assert!(simctl_log(&st).lines().all(|l| l == "simctl list devices -j"), "listing only lists: {}", simctl_log(&st));
+
+        // Delete selected: the device is shut down and erased, and stays.
+        let dev_path = PathBuf::from(format!("/sim/{dev_udid}"));
+        let log = clean_paths(&st, None, vec![qa_row.path.clone(), dev_path.clone(), PathBuf::from(format!("/sim/{}", users[0])), PathBuf::from(format!("/sim/{gone_udid}"))]).await;
+        let lines: Vec<_> = log.lines.iter().map(|l| (l.agent.as_str(), l.rel.as_str(), l.done.as_str(), l.command.as_str(), l.bytes, l.error.as_deref())).collect();
+        let erase = format!("xcrun simctl shutdown {qa_udid} && xcrun simctl erase {qa_udid}");
+        let working = format!("xcrun simctl erase {dev_udid}");
+        assert_eq!(lines, [
+            (qa.id.as_str(), "Kiln QA (Loft)", crate::simulator::ERASED, erase.as_str(), 4_900_000_000 - PRISTINE, None),
+            (dev.id.as_str(), "Kiln Dev (Loft)", crate::simulator::ERASED, working.as_str(), 0, Some("agent started working")),
+        ], "{log:?}");
+        assert_eq!((log.removed, log.failed, log.freed_bytes), (1, 1, 4_900_000_000 - PRISTINE));
+        assert_eq!((data_of(&st, &qa_udid), state_of(&st, &qa_udid).as_deref()), (0, Some("Shutdown")), "erased, not deleted");
+        for u in [&dev_udid, &gone_udid, &users[0], &users[1]] {
+            assert!(data_of(&st, u) > 0, "{u} keeps its data");
+        }
+        assert_eq!(simctl_log(&st).matches("simctl erase").count(), 1, "{}", simctl_log(&st));
+        assert_eq!(log.skipped.len(), 2, "the user's device and a deleted agent's aren't erased: {:?}", log.skipped);
+        // Settings' log shows it too.
+        let axum::Json(shown) = super::log(axum::extract::State(st.clone()), Default::default()).await;
+        assert!(shown.what == "Clean all" && shown.lines.iter().any(|l| l.command == erase && l.error.is_none()), "{shown:?}");
+
+        // Another agent's Clean doesn't erase it.
+        st.rt.lock().unwrap().running.remove(&dev.id);
+        let log = clean_paths(&st, Some(&qa.id), vec![dev_path]).await;
+        assert!(log.lines.is_empty() && log.skipped == [skip(&dev.id, "Kiln Dev (Loft)", "another agent's")], "{log:?}");
+        assert!(data_of(&st, &dev_udid) > 0);
+    }
+
+    /// #723: off the Mac, Clean lists no Simulator device and nothing runs simctl, even for a device Loft knows.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn off_the_mac_clean_lists_no_simulator_device_and_never_runs_simctl() {
+        use crate::simulator::tests::{data_of, device, fake_xcrun, simctl_log};
+        let mut st = crate::tasks::tests::state();
+        fake_xcrun(&mut st);
+        let c = &st.cfg;
+        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), root: c.root.clone(), derived_data: c.derived_data.clone(), simulator: false });
+        let a = crate::tasks::tests::agent(&st, "Kiln QA");
+        let udid = device(&st, "Kiln QA (Loft)", "Shutdown", 4_900_000_000);
+        st.db.set_agent_device(&a.id, &udid).unwrap();
+
+        assert!(preview_of(&st, None).await.iter().chain(&preview_of(&st, Some(&a.id)).await).all(|i| i.kind != "device"));
+        let log = clean_paths(&st, None, vec![PathBuf::from(format!("/sim/{udid}"))]).await;
+        assert!(log.lines.is_empty(), "{log:?}");
+        assert!(data_of(&st, &udid) > 0);
+        assert_eq!(simctl_log(&st), "", "simctl never ran");
     }
 }

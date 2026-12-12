@@ -80,6 +80,22 @@ test("status says Working, why a row is locked, or Deletable", async () => {
   assert.deepEqual(cleanStatus({ ...item({ blocked: "spec #40 in progress" }), kind: "mockups" as const, agent: "" }, 0), { text: "Locked: spec #40 in progress", locked: true });
 });
 
+test("an agent's Simulator device is its own type, a filter value of its own, unticked and locked while the agent works", async () => {
+  const { cleanStatus, cleanType, filterClean, initialTicks, cleanLineText } = await import("../src/lib/clean.ts");
+  const device = { ...item({ note: "Erases its data; the device stays." }), kind: "device" as const, agent: "qa", name: "Kiln QA (Loft)", rel: "Kiln QA (Loft)", path: "/sim/A1", command: "xcrun simctl erase A1" };
+  const working = { ...device, agent: "dev", name: "Kiln Dev (Loft)", path: "/sim/B2", blocked: "Working" };
+  assert.equal(cleanType(device), "Simulator device");
+  const all = { agent: "", type: "", deletable: false };
+  const rows = [device, working, { ...item(), name: "loft" }];
+  assert.deepEqual([...new Set(rows.map(cleanType))], ["Simulator device", "git clone"], "the Type filter offers it");
+  assert.deepEqual(filterClean(rows, { ...all, type: "Simulator device" }).map((i) => i.name), ["Kiln QA (Loft)", "Kiln Dev (Loft)"]);
+  assert.deepEqual(cleanStatus(device, 0), { text: "Deletable", locked: false });
+  assert.deepEqual(cleanStatus(working, 0), { text: "Working", locked: true });
+  assert.equal(initialTicks([device, working]).size, 0, "unticked at first");
+  const erased = { agent: "qa", path: "/sim/A1", rel: "Kiln QA (Loft)", bytes: 4.88e9, error: null, command: "xcrun simctl erase A1", done: "Erased Simulator device" };
+  assert.equal(cleanLineText(erased), "Erased Simulator device Kiln QA (Loft) (4.9 GB)");
+});
+
 test("a row no agent owns, like a spec's mockups, is Loft's", async () => {
   const { cleanOwner } = await import("../src/lib/clean.ts");
   const agents = [{ id: "a1b2c3d4e5", name: "Dev" }];

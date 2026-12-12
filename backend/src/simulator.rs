@@ -5,7 +5,7 @@
 //! agent asks for it, and deletes with the agent, so two agents never install over each other. Its data is Disposable
 //! (ADR 0013): Loft erases it (`simctl erase`: the device stays, with its UDID) when a Delivery of the agent's team
 //! ends ([`delivery_ended`]), and in the daily Sweep once the device has gone unused for Settings → Disk's clone days
-//! ([`erase_unused`]).
+//! ([`erase_unused`]). Clean lists each agent's device ([`clean_devices`]), and erases it when the user deletes its row.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -282,8 +282,7 @@ pub async fn tidy(state: &AppState) -> Vec<crate::sweep::Line> {
         // An old-scheme device goes under the agent it is named for.
         let named = name.rsplit_once(' ').and_then(|(who, _)| agents.iter().find(|a| a.name == who)).map(|a| a.id.clone());
         let agent = kept.get(udid).cloned().or(named).unwrap_or_default();
-        let path = d["dataPath"].as_str().and_then(|p| Path::new(p).parent()).map_or_else(|| udid.into(), Path::to_path_buf);
-        lines.push(crate::sweep::Line { agent, path, rel: name.to_string(), bytes, error, command, done: done.into(), anyway: None });
+        lines.push(crate::sweep::Line { agent, path: device_path(d), rel: name.to_string(), bytes, error, command, done: done.into(), anyway: None });
     }
     lines
 }
@@ -322,7 +321,7 @@ pub fn run_left(state: &AppState, id: &str) {
 }
 
 /// What [`erase`] logs for an erased device.
-const ERASED: &str = "Erased Simulator device";
+pub(crate) const ERASED: &str = "Erased Simulator device";
 
 /// Whether Loft erased device `d` (at `erased`, from [`crate::db::Db::agent_devices_erased`]) and it wasn't used
 /// since: simctl can't tell, as an erase leaves its `lastUsedAt` as it was and a pristine device's data a size of its own.
@@ -368,9 +367,9 @@ async fn erase_team(state: AppState, agents: Vec<String>) {
 /// Shuts device `d` down if it is booted (an erase needs that) and erases its data, the device staying with its
 /// UDID, and notes when: the clean log's line, under `agent`, with what it freed (its size less what simctl reports
 /// after, a pristine device having some). None for a device with no valid UDID or name.
-async fn erase(state: &AppState, d: &Value, agent: &str) -> Option<crate::sweep::Line> {
+pub(crate) async fn erase(state: &AppState, d: &Value, agent: &str) -> Option<crate::sweep::Line> {
     let (udid, name) = (d["udid"].as_str().filter(|u| valid_udid(u))?, d["name"].as_str()?);
-    let steps: Vec<&str> = [(d["state"] == "Booted").then_some("shutdown"), Some("erase")].into_iter().flatten().collect();
+    let steps = erase_steps(d);
     let mut error = None;
     for step in &steps {
         if let Err(e) = simctl_ok(state, [step, udid]).await {
@@ -378,15 +377,60 @@ async fn erase(state: &AppState, d: &Value, agent: &str) -> Option<crate::sweep:
             break;
         }
     }
-    let command = steps.iter().map(|a| format!("xcrun simctl {a} {udid}")).collect::<Vec<_>>().join(" && ");
+    let command = erase_command(d);
     let mut bytes = 0;
     if error.is_none() {
         let _ = state.db.set_agent_device_erased(udid, &chrono::Utc::now().to_rfc3339());
         let after = simctl_json(state, &["list", "devices"]).await.ok().and_then(|all| devices(&all).into_iter().find(|(_, a)| a["udid"] == udid).map(|(_, a)| device_bytes(a)));
         bytes = device_bytes(d).saturating_sub(after.unwrap_or(0));
     }
-    let path = d["dataPath"].as_str().and_then(|p| Path::new(p).parent()).map_or_else(|| udid.into(), Path::to_path_buf);
-    Some(crate::sweep::Line { agent: agent.to_string(), path, rel: name.to_string(), bytes, error, command, done: ERASED.into(), anyway: None })
+    Some(crate::sweep::Line { agent: agent.to_string(), path: device_path(d), rel: name.to_string(), bytes, error, command, done: ERASED.into(), anyway: None })
+}
+
+/// What erasing device `d` runs: a shutdown first when it is booted, as an erase needs.
+fn erase_steps(d: &Value) -> Vec<&'static str> {
+    [(d["state"] == "Booted").then_some("shutdown"), Some("erase")].into_iter().flatten().collect()
+}
+
+/// The shell command equivalent to erasing device `d`: `xcrun simctl erase <udid>`, after its shutdown when booted.
+pub(crate) fn erase_command(d: &Value) -> String {
+    let udid = d["udid"].as_str().unwrap_or_default();
+    erase_steps(d).iter().map(|a| format!("xcrun simctl {a} {udid}")).collect::<Vec<_>>().join(" && ")
+}
+
+/// Where device `d` keeps its data (its folder in CoreSimulator's Devices), what the clean log and Clean name it by;
+/// its UDID when simctl doesn't say.
+pub(crate) fn device_path(d: &Value) -> PathBuf {
+    d["dataPath"].as_str().and_then(|p| Path::new(p).parent()).map_or_else(|| d["udid"].as_str().unwrap_or_default().into(), Path::to_path_buf)
+}
+
+/// When device `d` was last used, as simctl says, else when its data last changed; None when neither is known.
+pub(crate) fn device_changed(d: &Value) -> Option<chrono::DateTime<chrono::Local>> {
+    let used = d["lastUsedAt"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&chrono::Local));
+    used.or_else(|| Some(std::fs::metadata(d["dataPath"].as_str()?).ok()?.modified().ok()?.into()))
+}
+
+/// The devices Loft made for agents, each with its agent (only `only`'s, else every agent's), as simctl lists them,
+/// for Clean. Never the user's own, nor those of deleted agents (the tidy deletes them); none off the Mac, where
+/// simctl isn't run, or with no Xcode.
+pub async fn clean_devices(state: &AppState, only: Option<&str>) -> Vec<(Value, String)> {
+    if !state.cfg.simulator {
+        return vec![];
+    }
+    let live: Vec<String> = state.db.list_agents().unwrap_or_default().into_iter().map(|a| a.id).filter(|id| only.is_none_or(|o| o == id)).collect();
+    let mine: HashMap<String, String> = state.db.agent_devices().unwrap_or_default().into_iter().filter(|(_, a)| live.contains(a)).collect();
+    if mine.is_empty() {
+        return vec![];
+    }
+    let Ok(all) = simctl_json(state, &["list", "devices"]).await else { return vec![] };
+    devices(&all).into_iter().filter_map(|(_, d)| Some((d.clone(), mine.get(d["udid"].as_str().filter(|u| valid_udid(u))?)?.clone()))).collect()
+}
+
+/// Whether `path`, ticked in Clean, names a device Loft made for an agent (its folder's name is the UDID), asked
+/// without running simctl: always false off the Mac.
+pub fn may_be_agent_device(state: &AppState, path: &Path) -> bool {
+    let Some(udid) = path.file_name().and_then(|n| n.to_str()).filter(|u| valid_udid(u)) else { return false };
+    state.cfg.simulator && state.db.agent_devices().unwrap_or_default().iter().any(|(u, _)| u == udid)
 }
 
 /// The daily Sweep's part: erases the device of each agent out of a run that was last used longer than `idle` before
@@ -429,7 +473,7 @@ async fn simctl_ok<const N: usize>(state: &AppState, args: [&str; N]) -> Result<
 }
 
 /// The disk space a device takes, as simctl reports it.
-fn device_bytes(d: &Value) -> u64 {
+pub(crate) fn device_bytes(d: &Value) -> u64 {
     d["dataPathSize"].as_u64().unwrap_or(0) + d["logPathSize"].as_u64().unwrap_or(0)
 }
 
@@ -446,7 +490,7 @@ pub async fn tidier(state: AppState) {
     }
 }
 
-/// `GET /api/simulator/devices`: agents' devices for Settings → Disk, biggest first:
+/// `GET /api/simulator/devices`: agents' devices for the iPhone and Mac apps' Settings → Disk (the web lists them in Clean), biggest first:
 /// `{ devices: [{ udid, name, state, bytes, agent: { id, name } | null }] }`, none with no Xcode. An orphan (see
 /// [`owner`]) has no agent: the tidy deletes it, and Settings says so.
 pub async fn agent_devices(State(state): State<AppState>) -> Json<Value> {

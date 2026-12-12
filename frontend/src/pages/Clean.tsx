@@ -290,7 +290,7 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
                     Delete anyway
                   </button>
                 )}
-                {i.note && <span className="block text-[11.5px] text-fg-2">{i.note}</span>}
+                {i.note && <span className={cx("block text-[11.5px]", i.kind === "device" ? "text-fg-3" : "text-fg-2")}>{i.note}</span>}
                 <span className="block text-[11.5px] text-fg-3 sm:hidden">{depth === 0 && <>{name(i.agent)} · </>}{cleanType(i)} · {relTime(i.changed)}</span>
               </span>
             </div>

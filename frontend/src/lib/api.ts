@@ -826,8 +826,9 @@ export type CleanItem = {
   path: string;
   rel: string;
   name: string;
-  /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). */
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived";
+  /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). "device": the agent's
+   * Simulator device, on the Mac only: `path` is its folder, and deleting it erases its data (the device stays). */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device";
   bytes: number;
   changed: string;
   command: string;
@@ -1085,8 +1086,6 @@ export function grillError(e: unknown) {
 
 /** A booted simulator; `agent` is the agent whose device it is, null for one the user booted. */
 export type Simulator = { udid: string; name: string; runtime: string; agent: { id: string; name: string } | null };
-/** An agent's Simulator device, for Settings → Disk: its size on disk and whether it is booted. No agent: an orphan, which the tidy deletes. */
-export type AgentDevice = { udid: string; name: string; state: string; bytes: number; agent: { id: string; name: string } | null };
 /** Points are fractions of the screen, 0–1. */
 export type SimulatorInput =
   | { action: "tap"; x: number; y: number }
@@ -1100,7 +1099,6 @@ export type AgentCommand = { name: string; description: string; tag: "passthroug
 export const api = {
   simulators: () => req<{ interactive: boolean; devices: Simulator[]; error?: string }>("GET", "/simulator"),
   /** Agents' Simulator devices, biggest first; none without Xcode. */
-  agentDevices: () => req<{ devices: AgentDevice[] }>("GET", "/simulator/devices"),
   simulatorInput: (udid: string, input: SimulatorInput) => req<{ ok: boolean }>("POST", "/simulator/input", { udid, ...input }),
   info: () => req<Info>("GET", "/info"),
   /** Hosted, in an org (org.rs): `on` is false everywhere else. */

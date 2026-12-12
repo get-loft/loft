@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router";
 import { ChevronRight, TriangleAlert } from "lucide-react";
-import { api, type AgentDevice, type CleanLog, type WorkspaceSizes } from "../lib/api";
+import { api, type CleanLog, type WorkspaceSizes } from "../lib/api";
 import { SettingsCard } from "../components/SettingsCard";
 import { SettingsField as Field } from "../components/SettingsField";
 import { HelpHint } from "../components/HelpHint";
@@ -11,7 +11,6 @@ import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, buildOutputDaysError
 import { cleanOwner, followLog, sizesAge } from "../lib/clean";
 import { usePoll } from "../hooks/usePoll";
 import { relTime } from "../lib/time";
-import { useOffered } from "../hooks/useOffered";
 
 export type DiskProps = {
   idleHours: number;
@@ -68,23 +67,19 @@ function Row({ label, help, value, error, children }: { label: string; help?: st
   );
 }
 
-/** Settings → Disk: the free space, the last clean and the agents' Simulator devices, each filled in when its own
- * request answers; Check space opens Clean. The sweep's numbers are folded under Automatic cleanup settings. */
+/** Settings → Disk: the free space and the last clean, each filled in when its own request answers; Check space opens
+ * Clean, which lists the agents' Simulator devices too. The sweep's numbers are folded under Automatic cleanup settings. */
 export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays, onBuildDays, cloneDays, savedCloneDays, onCloneDays, notesMb, onNotesMb }: DiskProps) {
-  const offers = useOffered();
   const [s, setS] = useState<WorkspaceSizes | null>(null);
   const [sErr, setSErr] = useState<string | null>(null);
   const [last, setLast] = useState<CleanLog | null>(null);
   const [lastErr, setLastErr] = useState<string | null>(null);
-  const [devices, setDevices] = useState<AgentDevice[] | null>(null);
-  const [devErr, setDevErr] = useState<string | null>(null);
   // The log on screen: live while cleaning, then the summary.
   const [shown, setShown] = useState<CleanLog | null>(null);
   const [open, setOpen] = useState(false);
   useEffect(() => {
     api.workspaces().then(setS).catch((e) => setSErr(errorText(e)));
     api.cleanLog().then(setLast).catch((e) => setLastErr(errorText(e)));
-    api.agentDevices().then((d) => setDevices(d.devices)).catch((e) => setDevErr(errorText(e)));
   }, []);
   // `?log=sweep` or `?log=clean` (the update status's link while a restart waits for one): that run's log, live. On
   // each visit to the link, also when Settings is already open.
@@ -114,27 +109,11 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
       <button type="button" className="ml-2 text-accent hover:underline" onClick={() => { setFails(0); setShown(last); }}>View log</button>
     </>
   ) : "Never");
-  const simulators = devices && (devices.length === 0 ? "None" : `${devices.length} device${devices.length === 1 ? "" : "s"} · ${fmtBytes(devices.reduce((n, d) => n + d.bytes, 0))}`);
   return (
     <SettingsCard id="workspaces" title="Disk">
       <div className="divide-y divide-line border-t border-line">
         <Row label="Free space" value={free} error={sErr} />
         <Row label="Last clean" value={cleaned} error={lastErr} />
-        {offers.simulator && (
-          <Row label="Simulators" value={simulators} error={devErr}>
-            {devices && devices.length > 0 && (
-              <ul className="mt-2 space-y-1.5 text-[13px]">
-                {devices.map((d) => (
-                  <li key={d.udid} className="flex items-center gap-3">
-                    <span className="min-w-0 flex-1 truncate text-fg-2" title={d.udid}>{d.agent ? d.agent.name : `Orphaned · ${d.name}`}</span>
-                    <span className={cx("shrink-0 text-[12px]", d.state === "Booted" ? "text-good" : "text-fg-3")}>{d.state === "Booted" ? "Booted" : "Shut down"}</span>
-                    <span className="w-16 shrink-0 text-right tabular-nums text-fg">{fmtBytes(d.bytes)}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Row>
-        )}
         <Row
           label="Rust build cache"
           help="sccache, shared by agents. Off unless a project turns it on in its Project settings. Install it with brew install sccache."
@@ -152,7 +131,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
               Automatic cleanup settings
             </button>
             <HelpHint label="Automatic cleanup">
-              Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for {daysText(savedBuildDays)}, daily and in the workspaces of a ticket's agents when it ends, and the same in Xcode's DerivedData from agents' builds (your projects' entries stay), a clone untouched for {daysText(savedCloneDays)} once git says everything in it is pushed (its DerivedData goes with it), a ticket's scratch folder when its Delivery closes the ticket (once the agent's run ends), or else a day after the ticket closes, whatever its repos hold (scratch is throwaway: no git check), and other scratch and test output in notes after 7 days. Daily, it also cleans up git in agents' clones (git gc), keeping everything a branch, tag, stash or reflog reaches. An agent's Simulator device has its data erased when a Delivery of its team ends (once its run ends), and after {daysText(savedCloneDays)} unused; the device stays, and your own devices are never touched. Notes and scratch past the warning are never deleted for it: Needs you tells you, and Clean marks the agent.
+              Check space lists what's in every agent's workspace, and on a Mac each agent's Simulator device; Delete selected removes what you tick (a device has its data erased, and stays). A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for {daysText(savedBuildDays)}, daily and in the workspaces of a ticket's agents when it ends, and the same in Xcode's DerivedData from agents' builds (your projects' entries stay), a clone untouched for {daysText(savedCloneDays)} once git says everything in it is pushed (its DerivedData goes with it), a ticket's scratch folder when its Delivery closes the ticket (once the agent's run ends), or else a day after the ticket closes, whatever its repos hold (scratch is throwaway: no git check), and other scratch and test output in notes after 7 days. Daily, it also cleans up git in agents' clones (git gc), keeping everything a branch, tag, stash or reflog reaches. An agent's Simulator device has its data erased when a Delivery of its team ends (once its run ends), and after {daysText(savedCloneDays)} unused; the device stays, and your own devices are never touched. Notes and scratch past the warning are never deleted for it: Needs you tells you, and Clean marks the agent.
             </HelpHint>
           </div>
           {unfolded && (
