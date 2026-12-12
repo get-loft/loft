@@ -113,10 +113,19 @@ export function statusTone(i: CleanItem, locked: boolean, check?: GitCheck | nul
   return canCheck(i, 0) && check?.state !== "safe" ? "neutral" : "good";
 }
 
-/** Clean's select all: the visible rows that may be ticked (not locked, and a clone only once checked safe). */
+/** Clean's select all: the visible rows that may be ticked (not locked, and a clone only once checked safe), never
+ * another Loft's data, which may still be in use: it is ticked only one by one. */
 export function selectable(items: CleanItem[], checks: Map<string, GitCheck | null>): CleanItem[] {
-  return items.filter((i) => !cleanStatus(i, 0).locked && tickable(i, checks.get(i.path)));
+  return items.filter((i) => i.kind !== "other_loft" && !cleanStatus(i, 0).locked && tickable(i, checks.get(i.path)));
 }
+
+/** Delete selected's confirmation: one warning per other Loft's data folder chosen, after its name. */
+export function otherLoftWarnings(chosen: CleanItem[]): string[] {
+  return chosen.filter((i) => i.kind === "other_loft").map((i) => i.name);
+}
+
+/** What the warning says after the folder's name. */
+export const OTHER_LOFT_LOSES = "is another Loft's data. If that Loft is still in use, it loses its settings, chats and the agents' workspaces, with any work in them.";
 
 /** Clean's starting ticks: what the API marks ticked (test output, closed scratch) and the table may tick. A clone
  * isn't, whatever the API says, until a Check git finds it safe. */
@@ -230,10 +239,10 @@ export async function inBatches<T>(xs: T[], limit: number, fn: (x: T) => Promise
 }
 
 /** Clean's Type column: a clone says "git clone", build output says "build output", a spec's mockups "spec mockups", an
- * agent's entry in Xcode's DerivedData "Xcode DerivedData", an agent's Simulator device "Simulator device"; any other
- * its kind, like "transcripts". */
+ * agent's entry in Xcode's DerivedData "Xcode DerivedData", an agent's Simulator device "Simulator device", another
+ * Loft's data "other Loft"; any other its kind, like "transcripts". */
 export function cleanType(i: CleanItem): string {
-  return i.kind === "clone" ? "git clone" : i.kind === "build" ? "build output" : i.kind === "mockups" ? "spec mockups" : i.kind === "derived" ? "Xcode DerivedData" : i.kind === "device" ? "Simulator device" : i.kind;
+  return i.kind === "clone" ? "git clone" : i.kind === "build" ? "build output" : i.kind === "mockups" ? "spec mockups" : i.kind === "derived" ? "Xcode DerivedData" : i.kind === "device" ? "Simulator device" : i.kind === "other_loft" ? "other Loft" : i.kind;
 }
 
 /** Clean's owner of a row: the agent's name, "Loft" for what no agent owns (spec mockups, `agent` empty), or a

@@ -113,6 +113,23 @@ test("an agent's transcripts are one row of their own type, a filter value of th
   assert.equal(cleanLineText({ ...deleted, bytes: 0, done: "Deleted 0 of 21 sessions from", error: "agent started working" }), "failed: Deleted 0 of 21 sessions from transcripts: agent started working");
 });
 
+test("another Loft's data is Loft's row of its own type, unticked, never picked by Select all, and its deletion is warned (#725)", async () => {
+  const { cleanOwner, cleanStatus, cleanType, filterClean, initialTicks, otherLoftWarnings, OTHER_LOFT_LOSES, selectable } = await import("../src/lib/clean.ts");
+  const other = { ...item({ note: "Another Loft's data. It may still be in use and hold work." }), kind: "other_loft" as const, agent: "", name: "loft-7c1e9a04", rel: "loft-7c1e9a04", path: "/d/loft/loft-7c1e9a04", command: "rm -rf /d/loft/loft-7c1e9a04" };
+  const scratch = { ...item({ ticked: true, path: "/s/a/scratch/589r2" }), kind: "folder" as const, name: "scratch/589r2", rel: "scratch/589r2" };
+  assert.equal(cleanType(other), "other Loft");
+  assert.equal(cleanOwner([{ id: "a", name: "Dev" }], other.agent), "Loft");
+  const rows = [other, scratch];
+  assert.deepEqual([...new Set(rows.map(cleanType))], ["other Loft", "folder"], "the Type filter offers it");
+  assert.deepEqual(filterClean(rows, { agent: "", type: "other Loft", deletable: false }).map((i) => i.name), ["loft-7c1e9a04"]);
+  assert.deepEqual(cleanStatus(other, 0), { text: "Deletable", locked: false });
+  assert.deepEqual([...initialTicks(rows)], ["/s/a/scratch/589r2"], "unticked at first");
+  assert.deepEqual(selectable(rows, new Map()).map((i) => i.path), ["/s/a/scratch/589r2"], "Select all leaves it");
+  assert.deepEqual(otherLoftWarnings([scratch]), []);
+  assert.deepEqual(otherLoftWarnings([other, scratch, { ...other, name: "root-0355ed88", path: "/d/loft/root-0355ed88" }]), ["loft-7c1e9a04", "root-0355ed88"], "one warning per folder");
+  assert.equal(`${otherLoftWarnings([other])[0]} ${OTHER_LOFT_LOSES}`, "loft-7c1e9a04 is another Loft's data. If that Loft is still in use, it loses its settings, chats and the agents' workspaces, with any work in them.");
+});
+
 test("a row no agent owns, like a spec's mockups, is Loft's", async () => {
   const { cleanOwner } = await import("../src/lib/clean.ts");
   const agents = [{ id: "a1b2c3d4e5", name: "Dev" }];

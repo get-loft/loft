@@ -1338,6 +1338,8 @@ pub(crate) mod tests {
                 simulator: false,
                 // Never the user's own Claude Code folder.
                 transcripts: dir.join("claude-projects"),
+                // No other Lofts: a test that wants them points it at its own folder.
+                lofts: None,
             }),
             events: tokio::sync::broadcast::channel(64).0,
             rt: Arc::new(Mutex::new(Default::default())),

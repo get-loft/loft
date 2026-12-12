@@ -67,6 +67,9 @@ pub struct Config {
     /// Claude Code's `projects` folder, where each workspace's session transcripts are (sessions.rs). Tests point it at
     /// a temp folder.
     pub transcripts: PathBuf,
+    /// The folder that holds each Loft's data folder on this machine (`<data home>/loft`, storage.rs), where Clean all
+    /// lists the other Lofts' (sweep.rs); None when unknown. Tests point it at a temp folder.
+    pub lofts: Option<PathBuf>,
 }
 
 /// Where Xcode is looked for when `xcode-select` points at the Command Line Tools, which have no `simctl`.

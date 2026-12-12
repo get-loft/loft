@@ -314,6 +314,7 @@ async fn serve() -> anyhow::Result<()> {
         derived_data: derived_data::dir(),
         simulator: api::ON_MAC && !hosted::on(),
         transcripts: sessions::claude_dir().join("projects"),
+        lofts: storage::data_home().ok().map(|h| h.join("loft")),
     };
     std::fs::create_dir_all(&cfg.storage_dir)?;
     agents::remove_old_agent_files(&cfg.storage_dir);

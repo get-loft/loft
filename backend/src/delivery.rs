@@ -8385,7 +8385,7 @@ mod tests {
         let mut st = crate::tasks::tests::state();
         crate::simulator::tests::fake_xcrun(&mut st);
         let c = st.cfg.clone();
-        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: c.root.clone(), storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone(), simulator: false, transcripts: c.transcripts.clone() });
+        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: c.root.clone(), storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone(), simulator: false, transcripts: c.transcripts.clone(), lofts: c.lofts.clone() });
         let d = prioritised(&st, "octo/sims", (10, "normal"), &[(11, "normal")]);
         let (dev, udid) = with_device(&st, "Builder", "dev", &["prio"], "Booted");
         st.rt.lock().unwrap().running.insert(dev.id.clone(), Default::default());

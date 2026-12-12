@@ -177,6 +177,7 @@ final class CleanModelTests: XCTestCase {
         XCTAssertEqual(type("mockups"), "spec mockups")
         XCTAssertEqual(type("derived"), "Xcode DerivedData")
         XCTAssertEqual(type("device"), "Simulator device")
+        XCTAssertEqual(type("other_loft"), "other Loft")
         XCTAssertEqual(type("folder"), "folder")
     }
 }

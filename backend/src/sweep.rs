@@ -225,8 +225,9 @@ pub struct Item {
     pub name: String,
     /// "clone", "worktree", "build" (build output), "folder", "file", "symlink", "mockups" (a spec's mockups,
     /// whose `agent` is empty), "derived" (an entry of Xcode's DerivedData an agent's build made, outside its workspace)
-    /// "device" (the agent's Simulator device, on the Mac: deleting it erases its data, and `path` is its folder) or
-    /// "transcripts" (the agent's sessions but its current one: `path` is its transcripts folder, which stays).
+    /// "device" (the agent's Simulator device, on the Mac: deleting it erases its data, and `path` is its folder),
+    /// "transcripts" (the agent's sessions but its current one: `path` is its transcripts folder, which stays) or
+    /// "other_loft" (another Loft's data folder on this machine, whose `agent` is empty: Clean all only, never ticked).
     pub kind: &'static str,
     pub bytes: u64,
     /// Its newest file's change.
@@ -473,6 +474,11 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
         let leftovers = crate::design::leftovers(&state).await;
         let (mockups, s) = tokio::task::spawn_blocking(move || shown(|| leftovers.into_iter().map(mockups_item).collect::<Vec<_>>())).await.unwrap_or_default();
         items.extend(mockups);
+        seen.add(s);
+        // Other Lofts' data, beside this Loft's: Clean all only, as no agent owns it.
+        let found = lofts(&state);
+        let (others, s) = tokio::task::spawn_blocking(move || shown(|| found.map(|(l, mine)| other_lofts(&l, &mine).into_iter().map(other_loft_item).collect::<Vec<_>>()).unwrap_or_default())).await.unwrap_or_default();
+        items.extend(others);
         seen.add(s);
     }
     let dir = state.settings.dir().to_path_buf();
@@ -778,6 +784,76 @@ fn sweep_mockups(st: &AppState, planned: &[crate::design::Leftover], now: impl F
     }
 }
 
+/// What Clean says under another Loft's data folder.
+const OTHER_LOFT_NOTE: &str = "Another Loft's data. It may still be in use and hold work.";
+
+/// The folder holding each Loft's data folder ([`crate::state::Config::lofts`]) and this Loft's own in it, both at their
+/// real paths; None when this Loft's workspaces aren't in it (an older checkout's), so nothing beside them is another
+/// Loft's.
+fn lofts(st: &AppState) -> Option<(PathBuf, PathBuf)> {
+    let lofts = st.cfg.lofts.as_deref()?.canonical().ok()?;
+    let mine = st.cfg.storage_dir.canonical().ok()?.parent()?.to_path_buf();
+    (mine.parent() == Some(lofts.as_path())).then_some((lofts, mine))
+}
+
+/// Why `path` isn't another Loft's data folder in `lofts`, beside this Loft's `mine`: one is a real folder right in
+/// `lofts`, spelled as on disk, that holds a storage folder ([`crate::storage::NAME`]); never `mine`, the embedding
+/// models nor a symlink, which isn't followed.
+fn not_other_loft(lofts: &Path, mine: &Path, path: &Path) -> Option<&'static str> {
+    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    if path.parent() != Some(lofts) || name.starts_with('.') || name.contains(char::is_control) {
+        return Some("not another Loft's data");
+    }
+    let Ok(m) = path.symlink_metadata() else { return Some("no longer there") };
+    if m.is_symlink() {
+        return Some("symlink");
+    }
+    // A disk that ignores case finds `MODELS` and this Loft's folder spelled otherwise: compared as on disk.
+    if path.canonical().ok().as_deref() != Some(path) {
+        return Some("not the name on disk");
+    }
+    if path == mine {
+        return Some("this Loft's data: never deleted");
+    }
+    if name == "models" {
+        return Some("the embedding models: never deleted");
+    }
+    if !m.is_dir() || !path.join(crate::storage::NAME).symlink_metadata().is_ok_and(|s| s.is_dir()) {
+        return Some("not another Loft's data");
+    }
+    None
+}
+
+/// The data folders of the other Lofts on this machine, in `lofts` beside this Loft's `mine` ([`not_other_loft`]).
+fn other_lofts(lofts: &Path, mine: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(lofts).into_iter().flatten().flatten().map(|e| e.path());
+    let mut found: Vec<PathBuf> = entries.filter(|p| not_other_loft(lofts, mine, p).is_none()).collect();
+    found.sort();
+    found
+}
+
+/// What Clean all shows for another Loft's data folder: owned by no agent, never ticked, with the warning that it may
+/// still be in use. Blocking.
+fn other_loft_item(path: PathBuf) -> Item {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut i = item("", name, path);
+    (i.kind, i.note, i.warning, i.ticked) = ("other_loft", OTHER_LOFT_NOTE.into(), String::new(), false);
+    i
+}
+
+/// Removes into `log` another Loft's data folder the user ticked in Clean all, unless, read again now, it isn't one.
+/// The Sweep never does: a Loft can't know whether another one still uses its data. Blocking.
+fn clean_other_loft(lofts: &Path, mine: &Path, path: PathBuf, log: &mut Log) {
+    let rel = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Some(why) = not_other_loft(lofts, mine, &path) {
+        log.skipped.push(skip("", &rel, why));
+        return;
+    }
+    let (bytes, command) = (size(&path), rm_command(&path));
+    let (error, bytes) = removed(remove(lofts, &path), &path, bytes);
+    log.push(Line { agent: String::new(), path, rel, bytes, error, command, done: String::new(), anyway: None });
+}
+
 /// `items` with the git check run on each clone and worktree of an agent that isn't working, and on each top-level
 /// folder that holds git repos: a safe one can be ticked, any other is locked with what the check found. With `defer`,
 /// a clone or worktree isn't checked here, as there may be dozens and a check takes seconds: it comes back locked
@@ -893,7 +969,18 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
         let mut devices: Option<Vec<(serde_json::Value, String)>> = None;
         // Each agent's transcripts folder, and the agent: only those of this Loft's agents can be deleted from.
         let transcripts: HashMap<PathBuf, String> = names.keys().map(|id| (crate::sessions::of_agent(&st, id), id.clone())).collect();
+        // Where the Lofts' data folders are: a path right in it is another Loft's, or refused.
+        let lofts = lofts(&st);
         for path in b.paths {
+            if let Some((lofts, mine)) = lofts.as_ref().filter(|(l, _)| path.parent() == Some(l.as_path())) {
+                if b.agent.is_some() {
+                    log.skipped.push(skip("", &path.file_name().unwrap_or_default().to_string_lossy(), "not in this agent's workspace"));
+                } else {
+                    clean_other_loft(lofts, mine, path, &mut log);
+                }
+                show(&st, &log);
+                continue;
+            }
             if let Some(id) = transcripts.get(&path) {
                 if b.agent.as_ref().is_some_and(|a| a != id) {
                     log.skipped.push(skip(id, "transcripts", "another agent's"));
@@ -7393,7 +7480,7 @@ mod tests {
         let mut st = crate::tasks::tests::state();
         fake_xcrun(&mut st);
         let c = &st.cfg;
-        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), root: c.root.clone(), derived_data: c.derived_data.clone(), simulator: false, transcripts: c.transcripts.clone() });
+        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), root: c.root.clone(), derived_data: c.derived_data.clone(), simulator: false, transcripts: c.transcripts.clone(), lofts: c.lofts.clone() });
         let a = crate::tasks::tests::agent(&st, "Kiln QA");
         let udid = device(&st, "Kiln QA (Loft)", "Shutdown", 4_900_000_000);
         st.db.set_agent_device(&a.id, &udid).unwrap();
@@ -7549,5 +7636,127 @@ mod tests {
         assert_eq!(err.0, axum::http::StatusCode::NOT_FOUND);
         // Nothing left to delete but the current one: no row.
         assert!(rows(preview_of(&st, Some(&fern.id)).await).is_empty());
+    }
+
+    /// A state whose Lofts' folder is a temp `loft/` with this Loft's data folder in it (`this-11111111`, its workspaces
+    /// inside), the embedding models, and two other Lofts' data folders, a month old: `root-aaaaaaaa` (a test Loft, 3000
+    /// bytes in an agent's scratch/) and `wt-bbbbbbbb` (1000 bytes in its database). The Lofts' folder at its real path.
+    fn beside_other_lofts() -> (AppState, PathBuf) {
+        let mut st = crate::tasks::tests::state();
+        let base = crate::testdir::for_this_test("lofts");
+        fs::create_dir_all(&base).unwrap();
+        let lofts = base.canonical().unwrap().join("loft");
+        let storage = lofts.join("this-11111111").join(crate::storage::NAME);
+        fs::create_dir_all(&storage).unwrap();
+        fs::create_dir_all(lofts.join("models/models--Xenova--bge-small-en-v1.5")).unwrap();
+        fs::write(lofts.join("models/models--Xenova--bge-small-en-v1.5/model.onnx"), vec![0u8; 2000]).unwrap();
+        for (name, file, bytes) in [("root-aaaaaaaa", "agent-local-storage/ws/scratch/12/out.bin", 3000), ("wt-bbbbbbbb", "loft.db", 1000)] {
+            let dir = lofts.join(name);
+            fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+            fs::create_dir_all(dir.join(crate::storage::NAME)).unwrap();
+            fs::write(dir.join(file), vec![0u8; bytes]).unwrap();
+            age_by(&dir, Duration::from_secs(30 * 24 * 60 * 60));
+        }
+        let c = &st.cfg;
+        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: c.root.clone(), storage_dir: storage, xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone(), simulator: c.simulator, transcripts: c.transcripts.clone(), lofts: Some(lofts.clone()) });
+        (st, lofts)
+    }
+
+    /// #725: Clean all lists each other Loft's data folder beside this Loft's, owned by no agent, unticked, with its
+    /// size, last change and the warning; never this Loft's own nor the models, nor a folder that holds no Loft's data.
+    /// Clean of one agent lists none, and a Loft whose workspaces aren't in the Lofts' folder lists none either.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_all_lists_other_lofts_data_unticked_with_the_warning_and_clean_of_one_agent_doesn_t() {
+        let (st, lofts) = beside_other_lofts();
+        // Not a Loft's data: nothing in it is a storage folder.
+        fs::create_dir_all(lofts.join("notes-cccccccc/stuff")).unwrap();
+        fs::write(lofts.join("stray.txt"), "x").unwrap();
+        let a = crate::tasks::tests::agent(&st, "Kiln Dev");
+        fs::create_dir_all(crate::agents::workspace(&st, &a.id).join("scratch/9")).unwrap();
+
+        let rows = |items: Vec<Item>| items.into_iter().filter(|i| i.kind == "other_loft").collect::<Vec<_>>();
+        let all = rows(preview_of(&st, None).await);
+        let seen: Vec<_> = all.iter().map(|i| (i.agent.as_str(), i.name.as_str(), i.rel.as_str(), i.ticked, i.blocked.as_str(), i.note.as_str(), i.warning.as_str())).collect();
+        let note = "Another Loft's data. It may still be in use and hold work.";
+        assert_eq!(seen, [("", "root-aaaaaaaa", "root-aaaaaaaa", false, "", note, ""), ("", "wt-bbbbbbbb", "wt-bbbbbbbb", false, "", note, "")], "{all:?}");
+        assert_eq!(all[0].path, lofts.join("root-aaaaaaaa"));
+        assert!(all[0].bytes >= 3000 && all[1].bytes >= 1000, "{all:?}");
+        assert_eq!((Local::now() - all[0].changed).num_days(), 30, "its newest file's change");
+        assert!(all[0].command.starts_with("rm -rf ") && all[0].command.contains("root-aaaaaaaa"), "{}", all[0].command);
+        let listed = preview_of(&st, None).await;
+        assert!(!listed.iter().any(|i| i.path.starts_with(lofts.join("models")) || i.path == lofts.join("this-11111111")), "{listed:?}");
+
+        assert!(rows(preview_of(&st, Some(&a.id)).await).is_empty(), "Clean of one agent doesn't list them");
+
+        // This Loft's workspaces elsewhere (an older checkout's): nothing beside them is another Loft's.
+        let mut moved = st.clone();
+        let c = &st.cfg;
+        moved.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: c.root.clone(), storage_dir: c.root.join("agents"), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone(), simulator: c.simulator, transcripts: c.transcripts.clone(), lofts: c.lofts.clone() });
+        fs::create_dir_all(&moved.cfg.storage_dir).unwrap();
+        assert!(rows(preview_of(&moved, None).await).is_empty());
+    }
+
+    /// #725: deleting another Loft's data folder from Clean all removes it, with its line in Clean's log; from one agent's
+    /// Clean it stays. This Loft's own data folder, the models, a folder that isn't a Loft's and a path outside the
+    /// Lofts' folder are refused, whatever the API is asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_another_loft_s_data_removes_it_and_logs_it_and_this_loft_s_and_the_models_are_refused() {
+        let (st, lofts) = beside_other_lofts();
+        fs::create_dir_all(lofts.join("notes-cccccccc")).unwrap();
+        let a = crate::tasks::tests::agent(&st, "Kiln Dev");
+        fs::create_dir_all(crate::agents::workspace(&st, &a.id)).unwrap();
+        let (other, mine, models) = (lofts.join("root-aaaaaaaa"), lofts.join("this-11111111"), lofts.join("models"));
+
+        let log = clean_paths(&st, Some(&a.id), vec![other.clone()]).await;
+        assert!(log.lines.is_empty() && log.skipped == [skip("", "root-aaaaaaaa", "not in this agent's workspace")], "{log:?}");
+        assert!(other.exists());
+
+        let paths = vec![other.clone(), mine.clone(), models.clone(), lofts.join("notes-cccccccc"), lofts.clone(), lofts.join("wt-bbbbbbbb/agent-local-storage"), lofts.join("gone-dddddddd")];
+        let log = clean_paths(&st, None, paths).await;
+        let lines: Vec<_> = log.lines.iter().map(|l| (l.agent.as_str(), l.rel.as_str(), l.path.as_path(), l.error.as_deref(), l.bytes >= 3000)).collect();
+        assert_eq!(lines, [("", "root-aaaaaaaa", other.as_path(), None, true)], "{log:?}");
+        assert_eq!(log.removed, 1);
+        let skipped: Vec<_> = log.skipped.iter().map(|s| (s.rel.as_str(), s.reason.as_str())).collect();
+        assert_eq!(&skipped[..3], [("this-11111111", "this Loft's data: never deleted"), ("models", "the embedding models: never deleted"), ("notes-cccccccc", "not another Loft's data")].as_slice(), "{log:?}");
+        assert_eq!(skipped[5], ("gone-dddddddd", "no longer there"));
+        // The Lofts' folder itself, and a folder inside another Loft's, aren't in a workspace.
+        assert!(log.skipped[3..5].iter().all(|s| s.reason == "outside agent-local-storage"), "{log:?}");
+        assert!(!other.exists());
+        assert!(mine.join(crate::storage::NAME).is_dir() && models.join("models--Xenova--bge-small-en-v1.5/model.onnx").exists());
+        assert!(lofts.join("notes-cccccccc").is_dir() && lofts.join("wt-bbbbbbbb/agent-local-storage").is_dir());
+        let axum::Json(shown) = super::log(axum::extract::State(st.clone()), Default::default()).await;
+        assert!(shown.what == "Clean all" && shown.lines.iter().any(|l| l.path == other && l.error.is_none()), "{shown:?}");
+        // Gone from the list.
+        assert!(!preview_of(&st, None).await.iter().any(|i| i.path == other));
+    }
+
+    /// #725: the Sweep never deletes another Loft's data folder, however old: daily, at a ticket's end or of one agent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sweep_never_deletes_another_loft_s_data_whatever_its_age() {
+        let (st, lofts) = beside_other_lofts();
+        let a = crate::tasks::tests::agent(&st, "Kiln Dev");
+        fs::create_dir_all(crate::agents::workspace(&st, &a.id)).unwrap();
+        age_by(&lofts.join("root-aaaaaaaa"), Duration::from_secs(400 * 24 * 60 * 60));
+        let daily = run(&st, Some("Daily sweep"), None, None).await;
+        run(&st, None, Some(&a.id), Some(&[12][..])).await;
+        run(&st, None, None, Some(&[12][..])).await;
+        assert!(lofts.join("root-aaaaaaaa/agent-local-storage/ws/scratch/12/out.bin").exists() && lofts.join("wt-bbbbbbbb/loft.db").exists());
+        assert!(!daily.lines.iter().any(|l| l.path.starts_with(&lofts) && !l.path.starts_with(lofts.join("this-11111111"))), "{daily:?}");
+    }
+
+    /// #725: a symlink in the place of another Loft's data folder is neither listed, followed nor deleted.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_symlink_in_place_of_another_loft_s_data_is_not_listed_followed_or_deleted() {
+        let (st, lofts) = beside_other_lofts();
+        let outside = crate::testdir::for_this_test("elsewhere").canonical().unwrap();
+        fs::create_dir_all(outside.join(crate::storage::NAME)).unwrap();
+        fs::write(outside.join("keep.txt"), "mine").unwrap();
+        std::os::unix::fs::symlink(&outside, lofts.join("link-eeeeeeee")).unwrap();
+        assert!(!preview_of(&st, None).await.iter().any(|i| i.name == "link-eeeeeeee"));
+        let log = clean_paths(&st, None, vec![lofts.join("link-eeeeeeee"), lofts.join("link-eeeeeeee/agent-local-storage")]).await;
+        assert!(log.lines.is_empty(), "{log:?}");
+        assert_eq!(log.skipped[0], skip("", "link-eeeeeeee", "symlink"));
+        assert!(lofts.join("link-eeeeeeee").symlink_metadata().unwrap().is_symlink() && outside.join("keep.txt").exists() && outside.join(crate::storage::NAME).is_dir());
     }
 }

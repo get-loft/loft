@@ -830,8 +830,9 @@ export type CleanItem = {
   name: string;
   /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). "device": the agent's
    * Simulator device, on the Mac only: `path` is its folder, and deleting it erases its data (the device stays).
-   * "transcripts": the agent's sessions but its current one, in one row: `path` is its transcripts folder, which stays. */
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts";
+   * "transcripts": the agent's sessions but its current one, in one row: `path` is its transcripts folder, which stays.
+   * "other_loft": another Loft's data folder on this machine, in Clean all only, owned by no agent and never ticked. */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft";
   bytes: number;
   changed: string;
   command: string;

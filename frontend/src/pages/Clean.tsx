@@ -4,7 +4,7 @@ import { ArrowDown, ArrowUp, ChevronRight, TriangleAlert } from "lucide-react";
 import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type Loses, type MeasuredSizes, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
 import { cx, fmtBytes } from "../lib/format";
-import { afterSafeCheck, userClean, anywayIntro, anywayLines, anywayOffer, ANYWAY_NOTE, cleanProgress, sizesAge, withSizes, statusTone, unticksAfter, canCheck, checkedLock, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
+import { afterSafeCheck, userClean, anywayIntro, anywayLines, anywayOffer, ANYWAY_NOTE, cleanProgress, sizesAge, withSizes, statusTone, unticksAfter, canCheck, checkedLock, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, OTHER_LOFT_LOSES, otherLoftWarnings, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
@@ -290,7 +290,7 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
                     Delete anyway
                   </button>
                 )}
-                {i.note && <span className={cx("block text-[11.5px]", i.kind === "device" || i.kind === "transcripts" ? "text-fg-3" : "text-fg-2")}>{i.note}</span>}
+                {i.note && <span className={cx("block text-[11.5px]", i.kind === "other_loft" ? "text-warn" : i.kind === "device" || i.kind === "transcripts" ? "text-fg-3" : "text-fg-2")}>{i.note}</span>}
                 <span className="block text-[11.5px] text-fg-3 sm:hidden">{depth === 0 && <>{name(i.agent)} · </>}{cleanType(i)} · {relTime(i.changed)}</span>
               </span>
             </div>
@@ -469,7 +469,17 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
           title={`Delete ${chosen.length === 1 ? chosen[0].name : `${chosen.length} items`}?`}
           danger
           confirmLabel="Delete"
-          body={<p>This frees {fmtBytes(total)} and can't be undone.</p>}
+          body={
+            <>
+              <p>This frees {fmtBytes(total)} and can't be undone.</p>
+              {otherLoftWarnings(chosen).map((n) => (
+                <div key={n} role="alert" className="mt-2.5 flex gap-2 rounded-lg border border-warn/25 bg-warn/[0.08] px-2.5 py-2 text-[12.5px] text-warn [overflow-wrap:anywhere]">
+                  <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
+                  <span><span className="font-mono">{n}</span> {OTHER_LOFT_LOSES}</span>
+                </div>
+              ))}
+            </>
+          }
           onClose={() => setAsking(false)}
           onConfirm={() => {
             setAsking(false);
