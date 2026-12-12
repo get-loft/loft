@@ -58,7 +58,8 @@ import { useTagMenu } from "../../components/TagMenu";
 import { commandAt, completeCommand, highlightParts, splitCommand, enterOnMenu, stillPicked, type CommandWord } from "../../lib/commandHighlight";
 import { FyiMark } from "./FyiMark";
 import { GoalChip } from "./GoalChip";
-import { CANCELLED_MARK, HELD_MARK, QUEUED_MARK, SENT_NOW_MARK, sendState, taskText } from "../../lib/agentMessage";
+import { CANCELLED_MARK, HELD_MARK, QUEUED_MARK, SENT_NOW_MARK, fyiTitle, isFyi, sendState, taskText } from "../../lib/agentMessage";
+import { AgentMessageCard, NeedsActionMark } from "./AgentMessageCard";
 import { teamBadge, teamOf } from "../../lib/team";
 import { CHAT_LOADING_LINES, chatLoadingLine } from "../../lib/chatLoading";
 import { HoverTip, Tip } from "../../components/HoverTip";
@@ -1215,22 +1216,20 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
   if (m.role === "user" && m.meta?.from_member) return <HandoffBubble m={m} agent={agent} />;
   if (m.role === "user" && m.meta?.from_agent) {
     const from = findAgent(agents, m.meta.from_agent.id);
+    const text = taskText(m);
+    const mark = isFyi(m) ? <FyiMark m={m} agentName={agent.name} /> : m.meta.kind === "needs_action" ? <NeedsActionMark /> : null;
     return (
-      <div className="flex justify-end gap-3 pt-2">
-        <div className="flex max-w-[80%] flex-col items-end">
-          <div className="relative mb-1 flex items-center gap-1.5 font-mono text-[10.5px] uppercase tracking-wider text-fg-3">
-            <FyiMark m={m} agentName={agent.name} />
-            {from?.name ?? m.meta.from_agent.name} → {agent.name}
+      <div className="flex justify-end pt-2">
+        <div className="flex w-full max-w-[80%] flex-col items-end gap-1.5 max-md:max-w-full">
+          <div id={messageAnchor(m.id)} className="w-full" {...press}>
+            <AgentMessageCard from={{ agent: from, name: from?.name ?? m.meta.from_agent.name }} to={{ agent, name: agent.name }} mark={mark} ticket={m.meta.ticket} cancelled={!!m.meta.cancelled}>
+              <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>{text}</Markdown>
+            </AgentMessageCard>
           </div>
-          <div id={messageAnchor(m.id)} {...press}>
-            <div className={cx("whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl rounded-tr-md border border-line bg-white/[0.04] px-4 py-2.5 text-[14px]", m.meta?.cancelled && "text-fg-3 line-through")}>{taskText(m)}</div>
-          </div>
-          <div className="mt-1.5">
-            <MessageTasks m={m} />
-          </div>
+          <MessageTasks m={m} />
+          {!m.meta.cancelled && <MessagePrs text={text} project={agent.project} className="w-full" />}
           <MessageFooter m={m} side="right" reply={<>{save}{reply}</>} status={status} />
         </div>
-        {from && <Sticker avatar={from.avatar} lead={from.role === "lead"} shared={!!from.shared_by} size={26} className="mt-5" />}
       </div>
     );
   }
@@ -1314,17 +1313,20 @@ function MessageFooter({ m, side, reply, status }: { m: Message; side: "left" | 
   );
 }
 
-function SentToAgent({ use, result, agent, agents }: { use: Message; result?: Message; agent: Agent; agents: Agent[] }) {
-  const to = findAgent(agents, use.meta?.input?.agent);
+export function SentToAgent({ use, result, agent, agents }: { use: Message; result?: Message; agent: Agent; agents: Agent[] }) {
+  const input = use.meta?.input ?? {};
+  const to = findAgent(agents, input.agent);
+  const toName = to?.name ?? input.agent;
   const state = sendState(result?.content, agents);
+  // The call's input as the agent sent it: a ticket may be a number (12). An FYI's ticket is ignored, so it shows none.
+  const ticket = input.kind === "fyi" || input.ticket == null || input.ticket === "" ? null : String(input.ticket);
+  const mark = input.kind === "fyi" ? <span className="font-mono text-[11px] font-normal text-fg-3" title={fyiTitle(toName)}>FYI</span> : input.kind === "needs_action" ? <NeedsActionMark /> : null;
   return (
-    <div className="flex gap-3 pt-1">
-      <Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={26} className="mt-5" />
-      <div className="flex min-w-0 max-w-[80%] flex-col items-start">
-        <div className={cx("mb-1 flex items-center gap-1.5 font-mono text-[10.5px] uppercase tracking-wider text-fg-3", !result && "animate-pulse-soft")}>
-          {agent.name} → {to && <Sticker avatar={to.avatar} lead={to.role === "lead"} shared={!!to.shared_by} size={16} />} {to?.name ?? use.meta?.input?.agent}
-        </div>
-        <div className="whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl rounded-tl-md border border-line bg-white/[0.04] px-4 py-2.5 text-[14px]">{use.meta?.input?.text}</div>
+    <div className="flex pt-1">
+      <div className="flex w-full min-w-0 max-w-[80%] flex-col items-start max-md:max-w-full">
+        <AgentMessageCard from={{ agent, name: agent.name }} to={{ agent: to, name: toName }} mark={mark} ticket={ticket} pending={!result}>
+          <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>{input.text ?? ""}</Markdown>
+        </AgentMessageCard>
         {state && (
           <div className={cx("mt-1 flex items-center gap-1 font-mono text-[10.5px]", state === "Delivered" ? "text-fg-3" : "text-warn")}>
             {state !== "Delivered" && <Hourglass className="size-3" />} {state}
