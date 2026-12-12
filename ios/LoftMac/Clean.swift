@@ -168,7 +168,7 @@ struct CleanSheet: View {
             }
             .padding(.leading, CGFloat(depth) * 18)
             .frame(maxWidth: .infinity, alignment: .leading)
-            Text(i.typeText).foregroundStyle(.secondary).frame(width: 90, alignment: .leading)
+            Text(i.typeText).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail).frame(width: 130, alignment: .leading)
             Text(bytesText(i.bytes)).monospacedDigit().frame(width: 80, alignment: .trailing)
             Text(i.changed.shortAgo).foregroundStyle(.secondary).frame(width: 70, alignment: .leading)
             VStack(alignment: .leading, spacing: 2) {

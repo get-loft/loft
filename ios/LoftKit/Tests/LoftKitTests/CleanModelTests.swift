@@ -165,4 +165,18 @@ final class CleanModelTests: XCTestCase {
         XCTAssertEqual(m.check(of: clone.path)?.state, "unknown")
         XCTAssertEqual(m.check(of: clone.path)?.lines.first?.hasPrefix("Can't check: "), true)
     }
+
+    /// The Type column words each kind as the web does, so a Simulator device isn't just "device" (#723).
+    func testTypeTextWordsEachKindAsTheWebDoes() {
+        func type(_ kind: String) -> String {
+            CleanItem(agent: "a", path: "/w/a/\(kind)", rel: kind, name: kind, kind: kind, bytes: 1, changed: Date(), command: "",
+                      label: "", note: "", warning: "", ticked: false, blocked: "", opens: false, toCheck: nil).typeText
+        }
+        XCTAssertEqual(type("clone"), "git clone")
+        XCTAssertEqual(type("build"), "build output")
+        XCTAssertEqual(type("mockups"), "spec mockups")
+        XCTAssertEqual(type("derived"), "Xcode DerivedData")
+        XCTAssertEqual(type("device"), "Simulator device")
+        XCTAssertEqual(type("folder"), "folder")
+    }
 }
