@@ -251,7 +251,7 @@ EOF
   fi
 
   if [ -n "$web" ]; then
-    [ -x "$repo/frontend/node_modules/.bin/vite" ] || die "no Vite in frontend/node_modules: run npm install in frontend"
+    [ -x "$repo/frontend/node_modules/.bin/vite" ] || die "no Vite in frontend/node_modules: run pnpm install in frontend"
     (
       cd "$repo/frontend"
       LOFT_PORT=$port LOFT_WEB_PORT=$web nohup ./node_modules/.bin/vite --host --port "$web" --strictPort > "$dir/logs/web.log" 2>&1 &
