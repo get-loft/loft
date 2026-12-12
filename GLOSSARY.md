@@ -331,11 +331,11 @@ Something on disk that holds no work and can be made again: a `scratch/` entry, 
 _Avoid_: Throwaway, temp, junk
 
 **Sweep**:
-Loft's automatic cleanup of what it keeps on disk: it deletes what is Disposable once its time is up (a ticket or a Delivery ended, or it sat untouched for the days in Settings → Disk), and idle clones the Check says are safe, under fixed rules; once a day it also cleans up git in the clones (`git gc`), losing nothing a branch, tag, stash or reflog reaches, and deletes the agents' session transcripts untouched for Settings → Disk's days, never an agent's current session. It never touches an agent that is in a run.
+Loft's automatic cleanup of what it keeps on disk: it deletes what is Disposable once its time is up (a ticket or a Delivery ended, or it sat untouched for the days in Settings → Disk), and idle clones the Check says are safe, under fixed rules; once a day it also cleans up git in the clones (`git gc`), losing nothing a branch, tag, stash or reflog reaches, and deletes the agents' session transcripts untouched for Settings → Disk's days, never an agent's current session. It never touches an agent that is in a run, nor another Loft's data, whatever its age.
 _Avoid_: Garbage collection, auto-clean
 
 **Clean**:
-The page where the user sees everything Loft keeps on disk, inside and outside the workspaces, with its size, and deletes what they tick. A lock there says what deleting the item would lose and protects against accidents, not against the user: Delete anyway, after a confirmation that lists what would be lost, overrides every lock the Check sets; an agent in a run has no override.
+The page where the user sees everything Loft keeps on disk, inside and outside the workspaces, with its size, and deletes what they tick. A lock there says what deleting the item would lose and protects against accidents, not against the user: Delete anyway, after a confirmation that lists what would be lost, overrides every lock the Check sets; an agent in a run has no override. Clean of all agents also lists the data folders of the other Lofts on this machine (test Lofts, sometimes another real one), as Loft's, never ticked and never picked by Select all, with a warning that one may still be in use and hold work; deleting one asks first. This Loft's own data folder and the embedding models are never listed.
 _Avoid_: Cleanup page, disk manager
 
 **Check**:
