@@ -122,6 +122,12 @@ export function callLook(a: Pick<NeedsYouAction, "kind">): { variant: "primary" 
   }
 }
 
+/** Whether an item's places to go look like its main action (`button-primary`): Open Clean on Loft's total past the
+ * warning, which has nothing else to do; elsewhere they are ghost links beside the item's requests. */
+export function opensPrimary(type: string): boolean {
+  return type === "loft_big";
+}
+
 /** The body an answer sends: the action's own, with the user's words as its `text`. */
 export function answerBody(a: NeedsYouAction, text: string): Record<string, unknown> {
   return { ...(a.body ?? {}), text };
@@ -218,6 +224,8 @@ export function kindTag(type: string): KindTag {
       return { label: "Design", tone: "warn" };
     case "delivery_checks":
       return { label: "Checks", tone: "warn" };
+    case "loft_big":
+      return { label: "Disk", tone: "warn" };
     case "pr_ready":
     case "task_done":
     case "delivery_done":

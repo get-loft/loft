@@ -3344,7 +3344,7 @@ pub(crate) mod tests {
     fn a_relative_storage_folder_still_gives_git_an_absolute_ceiling() {
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Worker");
-        let cfg = crate::state::Config { port: 0, storage_dir: "agent-local-storage".into(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone(), simulator: st.cfg.simulator };
+        let cfg = crate::state::Config { port: 0, storage_dir: "agent-local-storage".into(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone(), simulator: st.cfg.simulator, transcripts: st.cfg.transcripts.clone(), lofts: st.cfg.lofts.clone() };
         let st = AppState { cfg: std::sync::Arc::new(cfg), ..st };
         let cmd = build_command(&st, &a, false).unwrap();
         let ceiling = cmd.as_std().get_envs().find(|(n, _)| *n == "GIT_CEILING_DIRECTORIES").and_then(|(_, v)| v).unwrap();
@@ -4822,10 +4822,11 @@ esac
         assert_eq!(stalled(), "no_call");
     }
 
-    /// #714: the device of an agent still running when its Delivery ends shuts down as that run ends.
+    /// #714, #722: the device of an agent still running when its Delivery ends is shut down and erased as that run
+    /// ends, not during it.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_device_an_ended_delivery_left_for_a_run_shuts_down_when_that_run_ends() {
+    async fn a_device_an_ended_delivery_left_for_a_run_is_erased_when_that_run_ends() {
         let (mut st, a) = fake_claude_state();
         crate::simulator::tests::fake_xcrun(&mut st);
         let udid = crate::simulator::tests::device(&st, "Builder (Loft)", "Booted", 9);
@@ -4836,9 +4837,11 @@ esac
         crate::simulator::delivery_ended(&st, vec![a.id.clone()]);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(crate::simulator::tests::state_of(&st, &udid).as_deref(), Some("Booted"), "not during the run");
+        assert_eq!(crate::simulator::tests::data_of(&st, &udid), 9);
         std::fs::write(ws.join("go"), "").unwrap();
         idle(&st, &a.id).await;
-        until("the shutdown at the run's end", 60, || crate::simulator::tests::state_of(&st, &udid).as_deref() == Some("Shutdown")).await;
+        until("the erase at the run's end", 60, || crate::simulator::tests::data_of(&st, &udid) == 0).await;
+        assert_eq!(crate::simulator::tests::state_of(&st, &udid).as_deref(), Some("Shutdown"));
     }
 
     #[cfg(unix)]

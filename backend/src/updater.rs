@@ -726,7 +726,7 @@ async fn ready_to_restart(state: &AppState, retry: bool, give_up: &(dyn Fn() -> 
     let held = |what| set(state, |s| s.before_restart = Some(Held { what, since: since.clone() }));
     if !retry && !swept_recently(&state.rt.lock().unwrap().sweep, chrono::Local::now()) {
         held(HeldBy::Sweeping);
-        crate::sweep::run(state, Some("Sweep before update"), None, false).await;
+        crate::sweep::run(state, Some("Sweep before update"), None, None).await;
     }
     loop {
         if give_up() {
@@ -2423,7 +2423,7 @@ mod tests {
         let (_tmp, clone, _head, _other, _dev) = two_branches();
         let mut st = crate::tasks::tests::state();
         let c = &st.cfg;
-        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: clone.clone(), storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone(), simulator: c.simulator });
+        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: clone.clone(), storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone(), simulator: c.simulator, transcripts: c.transcripts.clone(), lofts: c.lofts.clone() });
         let put = |body: serde_json::Value| crate::api::put_settings(State(st.clone()), Json(body));
         let err = put(serde_json::json!({ "update_from": "nope" })).await.unwrap_err();
         assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "There's no branch nope on origin."));
@@ -2447,7 +2447,7 @@ mod tests {
         let (_tmp, clone, _head, _other, _dev) = two_branches();
         let mut st = crate::tasks::tests::state();
         let c = &st.cfg;
-        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: clone.clone(), storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone(), simulator: c.simulator });
+        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: clone.clone(), storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone(), simulator: c.simulator, transcripts: c.transcripts.clone(), lofts: c.lofts.clone() });
         // develop can be switched to, but the save fails on another field.
         let err = crate::api::put_settings(State(st.clone()), Json(serde_json::json!({ "update_from": "develop", "idle_timeout_hours": 0 }))).await.unwrap_err();
         assert_eq!(err.1, "Idle timeout must be at least 1 hour");

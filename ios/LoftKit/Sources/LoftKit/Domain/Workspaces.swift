@@ -72,8 +72,19 @@ public struct CleanItem: Codable, Hashable, Identifiable {
     public var canTick: Bool { blocked.isEmpty && !(opens && !label.isEmpty) }
     /// The `rm -rf` shown under it; none when it can't be removed.
     public var shownCommand: String { canTick ? command : "" }
-    /// The Type column: "git clone", "build output", or the kind as it is.
-    public var typeText: String { kind == "clone" ? "git clone" : kind == "build" ? "build output" : kind }
+    /// The Type column, as the web's `cleanType` words it: "git clone", "build output", "spec mockups", "Xcode
+    /// DerivedData", "Simulator device", "other Loft", or the kind as it is.
+    public var typeText: String {
+        switch kind {
+        case "clone": "git clone"
+        case "build": "build output"
+        case "mockups": "spec mockups"
+        case "derived": "Xcode DerivedData"
+        case "device": "Simulator device"
+        case "other_loft": "other Loft"
+        default: kind
+        }
+    }
     /// The Status column: "Working", "Locked: symlink", "Kept: main clone of loft" or "Deletable", and whether it is locked.
     public var status: (text: String, locked: Bool) {
         if !blocked.isEmpty { return (blocked == "Working" ? "Working" : "Locked: \(blocked)", true) }

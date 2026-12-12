@@ -1336,6 +1336,10 @@ pub(crate) mod tests {
                 derived_data: Some(crate::sys::Canonical::canonical(crate::testdir::for_this_test("xcode").as_path()).unwrap().join("DerivedData")),
                 // No Simulator, as off the Mac: a fake `xcrun` turns it on (simulator::tests::fake_xcrun).
                 simulator: false,
+                // Never the user's own Claude Code folder.
+                transcripts: dir.join("claude-projects"),
+                // No other Lofts: a test that wants them points it at its own folder.
+                lofts: None,
             }),
             events: tokio::sync::broadcast::channel(64).0,
             rt: Arc::new(Mutex::new(Default::default())),

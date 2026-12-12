@@ -344,7 +344,7 @@ pub async fn stop_idle(state: &AppState) -> Vec<crate::sweep::Line> {
         let still_idle = move || st.db.get_agent(&agent.id).ok().flatten().is_some_and(|a| crate::agents::idle(&st, &a, std::time::SystemTime::now()));
         for (pid, _, command) in stop(&state.cfg.storage_dir, &a.id, still_idle, false).await {
             let (path, rel) = (PathBuf::from(format!("pid {pid}")), clip(&command, 200));
-            lines.push(crate::sweep::Line { agent: a.id.clone(), path, rel, bytes: 0, error: None, command: format!("kill {pid}"), done: "Stopped process".into() });
+            lines.push(crate::sweep::Line { agent: a.id.clone(), path, rel, bytes: 0, error: None, command: format!("kill {pid}"), done: "Stopped process".into(), anyway: None });
         }
     }
     lines
@@ -391,7 +391,7 @@ pub async fn stop_left_running(State(state): State<AppState>, UrlPath(id): UrlPa
     let stopped = stop(&state.cfg.storage_dir, &id, not_running, false).await;
     let lines: Vec<crate::sweep::Line> = stopped
         .iter()
-        .map(|(pid, _, command)| crate::sweep::Line { agent: id.clone(), path: PathBuf::from(format!("pid {pid}")), rel: clip(command, 200), bytes: 0, error: None, command: format!("kill {pid}"), done: "Stopped process".into() })
+        .map(|(pid, _, command)| crate::sweep::Line { agent: id.clone(), path: PathBuf::from(format!("pid {pid}")), rel: clip(command, 200), bytes: 0, error: None, command: format!("kill {pid}"), done: "Stopped process".into(), anyway: None })
         .collect();
     if !lines.is_empty() {
         crate::sweep::record(&state, "Stopped processes", lines).await;
@@ -1741,7 +1741,7 @@ mod tests {
     async fn serve_kills(st: &mut AppState) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        st.cfg = Arc::new(crate::state::Config { port, storage_dir: st.cfg.storage_dir.clone(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone(), simulator: st.cfg.simulator });
+        st.cfg = Arc::new(crate::state::Config { port, storage_dir: st.cfg.storage_dir.clone(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone(), simulator: st.cfg.simulator, transcripts: st.cfg.transcripts.clone(), lofts: st.cfg.lofts.clone() });
         let app = axum::Router::new().route("/kill/{agent_id}", axum::routing::post(handle)).with_state(st.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     }

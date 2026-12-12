@@ -26,16 +26,17 @@
 //! The daily sweep also removes Loft's own `loft.old.exe` an update set aside on Windows, if it was still in use
 //! when the new Loft started ([`crate::updater`]).
 //!
-//! Agents keep debug and test output in `scratch/<ticket>/` and reports in `notes/`. The sweep removes
-//! `scratch/<n>/` once issue or PR `<n>` of the agent's main project is closed or merged and the folder has been
-//! unchanged for a day; a `scratch/` entry with no number, one for a number GitHub doesn't know, and any when
-//! GitHub can't be reached, goes after `TEST_IDLE` unchanged. A closed ticket's `scratch/<n>/` whose git check locks
-//! it goes on the clone days ([`clone_idle`]) with no git check: it is throwaway output (docs/sweep-rules.md). A
-//! `scratch/` entry that is or holds git repos, at any depth, gets the git check on each ([`crate::git_check::scratch`]) in Clean's listing, in the sweep's plan and
-//! again just before either removes it: it goes only when none has anything uncommitted, unpushed or stashed (a
-//! `git init` with no commit has nothing), and otherwise stays locked with the repo and what it holds. Test output
-//! stray in `notes/` (`.xcresult`, `.logarchive`, `.ips`, `*.log`, `*.txt` over 10 MB) goes after `TEST_IDLE` too;
-//! Clean lists all of those ticked. Reports and images in `notes/` are never swept.
+//! Agents keep debug and test output in `scratch/<ticket>/` and reports in `notes/`. A `scratch/` entry is Disposable
+//! (ADR 0013): it goes without the git check, whatever it holds, git repos with unpushed commits included. Its name
+//! ties it to a ticket when it starts with a number (`589`, `589r2`, `589b`). When the Delivery closes ticket `n`, the
+//! Sweep at its end removes `scratch/<n>…` from the workspace of each agent that worked on it, once out of its run,
+//! whatever its age and without asking GitHub; a Change round removes nothing. Otherwise the sweep removes
+//! `scratch/<n>…` once issue or PR `<n>` of the agent's main project is closed or merged and the folder has been
+//! unchanged for a day; a `scratch/` entry with no number, one for a number GitHub doesn't know, and any when GitHub can't be reached, goes
+//! after `TEST_IDLE` unchanged. Only what deleting it would break outside it keeps one: a repo elsewhere that borrows
+//! its git objects, or a worktree outside it of a repo in it ([`scratch_breaks`]); Clean then lists it unticked with
+//! that warning. Test output stray in `notes/` (`.xcresult`, `.logarchive`, `.ips`, `*.log`, `*.txt` over 10 MB)
+//! goes after `TEST_IDLE` too; Clean lists all of those ticked. Reports and images in `notes/` are never swept.
 //!
 //! `notes/` and `scratch/` together are measured when Loft starts, after each sweep or clean ([`measure_notes`]) and
 //! for one agent when its run ends ([`run_left`]): agents only write there in their runs. An agent's past Settings →
@@ -45,13 +46,33 @@
 //! A clone or worktree at the top of a workspace whose newest file is as old as Settings → Disk's clone days say (7 by
 //! default, `idle_clone_days`) goes whole when Check ([`crate::git_check`]), asked just before, says it is safe, as in
 //! Clean: anything uncommitted, unpushed, stashed or tagged only locally keeps it, with Check's reason in the log. Its
-//! agent clones the project again on its next ticket. Worktrees go first, so their base clone can follow in the same run.
+//! agent clones the project again on its next ticket. Worktrees go first, so their base clone can follow in the same run:
+//! a worktree's Check looks only at its own files, so a clean one goes, and its clone stays while a branch it left (or
+//! the stash) isn't pushed.
 //! `notes/`, `uploads/` and `scratch/` entries aren't taken for clones.
+//!
+//! The daily sweep then cleans up git (`git gc`, [`crate::git_gc`]) in every clone left at the top of the workspace of
+//! an agent out of a run, under the Check's guards and a time limit, losing nothing a branch, tag, stash or reflog
+//! reaches; a worktree is its clone's to clean. Its log has a line per clone with what it freed or why it failed, and
+//! a skip with why for a clone it won't touch (unusual git config, or another repo borrows its objects). Last, it
+//! erases the data of each agent's Simulator device unused for the clone days ([`crate::simulator::erase_unused`]):
+//! the device stays, and the user's own devices are never touched. Then it deletes the sessions of each agent's
+//! transcripts ([`crate::sessions`]) untouched for Settings → Disk's transcript days (14 by default,
+//! `transcript_days`), but the agent's current session, whatever its age; an agent in a run keeps all of its.
 //!
 //! Xcode's DerivedData entries made from a workspace's projects ([`crate::derived_data`]) follow build output's days, and
 //! go whatever their age once their project is gone: after the idle clones, so a clone's entries go in the same run.
 //! Clean lists each under its agent, and deleting a clone in Clean deletes its entries. Every other entry, the user's
 //! own projects' included, is never touched.
+//!
+//! On the Mac, Clean also lists each agent's Simulator device ([`crate::simulator::clean_devices`]), under its agent,
+//! unticked, with the size simctl reports, and locked while the agent works. Deleting its row erases the device's data
+//! (`simctl erase`, after a shutdown when booted): the device stays. The user's own devices are never listed, and off
+//! the Mac neither Clean nor the clean runs simctl.
+//!
+//! Clean lists each agent's transcripts in one row ("transcripts"), with the sessions it has but its current one and
+//! their size, unticked, and locked while the agent works. Deleting the row deletes those sessions, read again just
+//! before; the current one, read then too, stays. Only the transcripts of this Loft's agents' workspaces are listed.
 //!
 //! Spec mockups ([`crate::design`]) live outside the workspaces, in Loft's storage. The daily sweep removes the folder of
 //! every spec that is closed (or no Delivery names), and Clean all lists each folder, owned by no agent: ticked when
@@ -173,9 +194,6 @@ pub struct Again {
     /// A `scratch/<n>` entry: it stays while ticket `n` is open, goes a day after it closed, and 7 days after its
     /// last change when GitHub can't say.
     pub ticket: Option<u64>,
-    /// A closed ticket's `scratch/<n>` with git repos in it: it goes after the clone days, with no git check, and
-    /// only while the ticket is still closed.
-    pub closed_clones: Option<Duration>,
 }
 
 /// A walk, now, of when a folder last changed.
@@ -206,7 +224,10 @@ pub struct Item {
     pub rel: String,
     pub name: String,
     /// "clone", "worktree", "build" (build output), "folder", "file", "symlink", "mockups" (a spec's mockups,
-    /// whose `agent` is empty) or "derived" (an entry of Xcode's DerivedData an agent's build made, outside its workspace).
+    /// whose `agent` is empty), "derived" (an entry of Xcode's DerivedData an agent's build made, outside its workspace)
+    /// "device" (the agent's Simulator device, on the Mac: deleting it erases its data, and `path` is its folder),
+    /// "transcripts" (the agent's sessions but its current one: `path` is its transcripts folder, which stays) or
+    /// "other_loft" (another Loft's data folder on this machine, whose `agent` is empty: Clean all only, never ticked).
     pub kind: &'static str,
     pub bytes: u64,
     /// Its newest file's change.
@@ -230,9 +251,12 @@ pub struct Item {
     /// Locked because the git check couldn't tell (state "unknown", like "Can't confirm 1 commit is pushed"), not
     /// because it found work to lose.
     pub doubt: bool,
-    /// A clone or worktree kept only by these ignored files that aren't build output: Clean offers Delete anyway.
-    pub ignored: Vec<String>,
-    /// A `scratch/` entry or a top-level folder with git repos in it: locked until the git check clears it.
+    /// What the git check that locks it found deleting it would lose, for Clean's Delete anyway; None when no
+    /// check locks it.
+    pub loses: Option<crate::git_check::Loses>,
+    /// The category of Settings → Disk it is in ([`category`]), which Clean filters by; empty for none.
+    pub category: &'static str,
+    /// A top-level folder with git repos in it: locked until the git check clears it.
     #[serde(skip)]
     holds_repos: bool,
 }
@@ -257,9 +281,14 @@ pub struct Line {
     pub error: Option<String>,
     #[serde(default)]
     pub command: String,
-    /// What was done to `rel` when it isn't a removal, like "Shut down Simulator device"; empty for a removal.
+    /// What was done to `rel` when it isn't a removal of `path`, like "Shut down Simulator device" or "Deleted 21
+    /// sessions from" (transcripts); empty for a removal.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub done: String,
+    /// A Delete anyway from Clean: what it lost ("4 commits (fix/x, main), 1 stash"), or, with `error`, empty
+    /// when it was refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anyway: Option<String>,
 }
 
 /// A run's log: each removal as it happens, what was skipped, and the totals.
@@ -297,7 +326,7 @@ impl Log {
         (l.path, l.rel) = (one_line(&l.path.to_string_lossy()).into(), one_line(&l.rel));
         if l.error.is_some() {
             self.failed += 1;
-        } else {
+        } else if l.done != GC_DONE {
             self.removed += 1;
         }
         // A removal or trim that stopped partway freed what it removed before.
@@ -340,7 +369,8 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 
 /// `GET /api/workspaces`: every agent's workspace size, whether it is busy (in a run, so Clean can't remove its
 /// items), how many processes it left running and what its `notes/` + `scratch/` take as last measured, the disk's
-/// free space, and the size past which `notes/` + `scratch/` gets a warning. The sizes are the last measured
+/// free space, the size past which `notes/` + `scratch/` gets a warning, and what Loft keeps on disk by category
+/// (`loft`, [`LoftDisk`]) with the total past which it gets one. The sizes are the last measured
 /// (`measured_at`, the oldest's time): one walk of agent-local-storage the first time, then again in the background
 /// once old (`measuring`).
 pub async fn sizes(axum::extract::State(state): axum::extract::State<AppState>) -> crate::api::ApiResult<serde_json::Value> {
@@ -377,9 +407,11 @@ pub async fn sizes(axum::extract::State(state): axum::extract::State<AppState>) 
     })
     .await
     .map_err(|e| crate::api::ApiError(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let loft = total(&state).await;
     remeasure(&state, shown.stale);
     let measured_at = shown.oldest.map(DateTime::<Local>::from);
-    Ok(axum::Json(serde_json::json!({ "agents": rows, "free_bytes": free, "low_disk_bytes": LOW_DISK, "notes_warn_bytes": notes_warn, "sccache": sccache, "measured_at": measured_at, "measuring": MEASURING.load(Ordering::Relaxed) })))
+    let loft_warn = loft_warn(&state.settings.get());
+    Ok(axum::Json(serde_json::json!({ "agents": rows, "free_bytes": free, "low_disk_bytes": LOW_DISK, "notes_warn_bytes": notes_warn, "loft": loft, "loft_warn_bytes": loft_warn, "sccache": sccache, "measured_at": measured_at, "measuring": MEASURING.load(Ordering::Relaxed) })))
 }
 
 /// Each agent's projects by id, main first.
@@ -414,6 +446,8 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
     let defer = q.defer.as_deref() == Some("1");
     let all = q.agent.is_none();
     let agent = q.agent.clone();
+    let mine = q.agent.clone();
+    let devices = crate::simulator::clean_devices(&state, q.agent.as_deref()).await;
     let (items, mut seen) = tokio::task::spawn_blocking(move || {
         load_sizes(st.settings.dir());
         let projects = projects(&st);
@@ -433,11 +467,27 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
     let (derived, s) = tokio::task::spawn_blocking(move || shown(|| derived_root(&st).map(|dir| derived_items(&dir, &st.cfg.storage_dir, only.as_deref(), &busy_check(&st))).unwrap_or_default())).await.unwrap_or_default();
     items.extend(derived);
     seen.add(s);
+    let busy = busy_check(&state);
+    items.extend(devices.iter().map(|(d, a)| device_item(d, a, busy(a))));
+    let (st, only) = (state.clone(), mine);
+    let transcripts = tokio::task::spawn_blocking(move || {
+        let ids: Vec<String> = st.db.list_agents().unwrap_or_default().into_iter().map(|a| a.id).filter(|id| only.as_ref().is_none_or(|o| o == id)).collect();
+        ids.iter().filter_map(|id| transcripts_item(&st, id, busy_check(&st)(id))).collect::<Vec<_>>()
+    });
+    items.extend(transcripts.await.unwrap_or_default());
     if all {
         let leftovers = crate::design::leftovers(&state).await;
         let (mockups, s) = tokio::task::spawn_blocking(move || shown(|| leftovers.into_iter().map(mockups_item).collect::<Vec<_>>())).await.unwrap_or_default();
         items.extend(mockups);
         seen.add(s);
+        // Other Lofts' data, beside this Loft's: Clean all only, as no agent owns it.
+        let found = lofts(&state);
+        let (others, s) = tokio::task::spawn_blocking(move || shown(|| found.map(|(l, mine)| other_lofts(&l, &mine).into_iter().map(other_loft_item).collect::<Vec<_>>()).unwrap_or_default())).await.unwrap_or_default();
+        items.extend(others);
+        seen.add(s);
+    }
+    for i in &mut items {
+        i.category = category(i);
     }
     let dir = state.settings.dir().to_path_buf();
     let _ = tokio::task::spawn_blocking(move || save_sizes(&dir)).await;
@@ -473,6 +523,148 @@ fn derived_items(dir: &Path, storage: &Path, only: Option<&str>, busy: &dyn Fn(&
         .collect()
 }
 
+/// What Clean shows for an agent's Simulator device `d` (from [`crate::simulator::clean_devices`]): unticked, its size
+/// as simctl reports it, and locked while its agent works. Deleting it erases its data; the device stays.
+fn device_item(d: &serde_json::Value, agent: &str, busy: bool) -> Item {
+    let name = d["name"].as_str().unwrap_or_default().to_string();
+    Item {
+        agent: agent.into(),
+        path: crate::simulator::device_path(d),
+        rel: name.clone(),
+        name,
+        kind: "device",
+        bytes: crate::simulator::device_bytes(d),
+        changed: crate::simulator::device_changed(d).unwrap_or_else(Local::now),
+        command: crate::simulator::erase_command(d),
+        label: String::new(),
+        note: "Erases its data; the device stays.".into(),
+        warning: String::new(),
+        ticked: false,
+        blocked: if busy { "Working".into() } else { String::new() },
+        opens: false,
+        to_check: false,
+        doubt: false,
+        loses: None,
+        category: "",
+        holds_repos: false,
+    }
+}
+
+/// Erases into `log` the agent's Simulator device at `path` the user ticked in Clean (of `only`, or all), unless
+/// `devices`, read again now, doesn't make it an agent's, or its agent started working.
+fn clean_device(st: &AppState, rt: &tokio::runtime::Handle, path: &Path, devices: &[(serde_json::Value, String)], only: Option<&str>, busy: &dyn Fn(&str) -> bool, log: &mut Log) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match devices.iter().find(|(d, _)| crate::simulator::device_path(d) == path) {
+        None => log.skipped.push(skip("", &name, "not an agent's Simulator device")),
+        Some((d, a)) if only.is_some_and(|o| o != a) => log.skipped.push(skip(a, d["name"].as_str().unwrap_or_default(), "another agent's")),
+        Some((d, a)) => {
+            // A run waits for the mark to go, so its device isn't erased under it.
+            let _removing = Removing::mark(a);
+            if busy(a) {
+                let rel = d["name"].as_str().unwrap_or_default().to_string();
+                let line = Line { agent: a.clone(), path: path.to_path_buf(), rel, bytes: 0, error: Some("agent started working".into()), command: crate::simulator::erase_command(d), done: crate::simulator::ERASED.into(), anyway: None };
+                log.push(line);
+            } else if let Some(l) = rt.block_on(crate::simulator::erase(st, d, a)) {
+                log.push(l);
+            }
+        }
+    }
+}
+
+/// Agent `id`'s current session: the one its next message resumes, which the Sweep and Clean never delete.
+fn current_session(st: &AppState, id: &str) -> Option<String> {
+    st.db.get_agent(id).ok().flatten().and_then(|a| a.session_id)
+}
+
+/// The shell command equivalent to deleting `sessions` from transcripts folder `dir`.
+fn transcripts_command(dir: &Path, sessions: &[crate::sessions::Stored]) -> String {
+    let names: Vec<String> = sessions.iter().flat_map(|s| crate::sessions::files(dir, &s.id)).filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+    format!("cd {} && rm -rf {}", quoted(dir), names.join(" "))
+}
+
+/// `n` sessions, as Clean and the log say it.
+fn sessions_text(n: usize) -> String {
+    format!("{n} session{}", if n == 1 { "" } else { "s" })
+}
+
+/// What Clean shows for agent `id`'s transcripts: one row with the sessions but its current one, unticked, and locked
+/// while it works; None when it has no other session. Blocking.
+fn transcripts_item(st: &AppState, id: &str, busy: bool) -> Option<Item> {
+    let dir = crate::sessions::of_agent(st, id);
+    let current = current_session(st, id);
+    let sessions = crate::sessions::stored(&dir, current.as_deref());
+    let changed = sessions.iter().map(|s| s.changed).max()?;
+    Some(Item {
+        agent: id.into(),
+        command: transcripts_command(&dir, &sessions),
+        path: dir,
+        rel: "transcripts".into(),
+        name: "transcripts".into(),
+        kind: "transcripts",
+        bytes: sessions.iter().map(|s| s.bytes).sum(),
+        changed: changed.into(),
+        label: String::new(),
+        note: format!("{}{}", sessions_text(sessions.len()), if current.is_some() { " · the current one stays" } else { "" }),
+        warning: String::new(),
+        ticked: false,
+        blocked: if busy { "Working".into() } else { String::new() },
+        opens: false,
+        to_check: false,
+        doubt: false,
+        loses: None,
+        category: "",
+        holds_repos: false,
+    })
+}
+
+/// Deletes into `log` agent `id`'s sessions `pick` chooses among those its transcripts hold but its current one,
+/// both read now, unless it is working; adds nothing when `pick` chooses none. Blocking.
+fn delete_transcripts(st: &AppState, id: &str, busy: &dyn Fn(&str) -> bool, pick: &dyn Fn(&crate::sessions::Stored) -> bool, log: &mut Log) {
+    // A run waits for the mark to go, so its session isn't deleted under it, nor does it change meanwhile.
+    let _removing = Removing::mark(id);
+    let dir = crate::sessions::of_agent(st, id);
+    let sessions: Vec<_> = crate::sessions::stored(&dir, current_session(st, id).as_deref()).into_iter().filter(|s| pick(s)).collect();
+    if sessions.is_empty() {
+        return;
+    }
+    let command = transcripts_command(&dir, &sessions);
+    let line = |done: String, bytes: u64, error: Option<String>| Line { agent: id.into(), path: dir.clone(), rel: "transcripts".into(), bytes, error, command: command.clone(), done, anyway: None };
+    if busy(id) {
+        log.push(line(format!("Deleted 0 of {} from", sessions_text(sessions.len())), 0, Some("agent started working".into())));
+        return;
+    }
+    let (mut gone, mut freed, mut error) = (0, 0, None);
+    for s in &sessions {
+        match crate::sessions::delete(&dir, &s.id) {
+            Ok(()) => (gone, freed) = (gone + 1, freed + s.bytes),
+            Err(e) => error = error.or(Some(e)),
+        }
+    }
+    let done = if error.is_none() { format!("Deleted {} from", sessions_text(gone)) } else { format!("Deleted {gone} of {} from", sessions_text(sessions.len())) };
+    log.push(line(done, freed, error));
+}
+
+/// Deletes into `log`, showing it after each agent, the sessions of each agent's transcripts no file of has changed
+/// for `idle` as of `now`, but its current one; an agent in a run keeps all of its.
+fn sweep_transcripts(st: &AppState, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration, log: &mut Log, show: &dyn Fn(&Log)) {
+    let old = |s: &crate::sessions::Stored| now.duration_since(s.changed).unwrap_or_default() >= idle;
+    let mut ids: Vec<String> = st.db.list_agents().unwrap_or_default().into_iter().map(|a| a.id).collect();
+    ids.sort();
+    for id in ids {
+        let dir = crate::sessions::of_agent(st, &id);
+        let n = crate::sessions::stored(&dir, current_session(st, &id).as_deref()).iter().filter(|s| old(s)).count();
+        if n == 0 {
+            continue;
+        }
+        if busy(&id) {
+            log.skipped.push(skip(&id, "transcripts", "agent is working"));
+        } else {
+            delete_transcripts(st, &id, busy, &old, log);
+        }
+        show(log);
+    }
+}
+
 /// Removes into `log` a DerivedData entry of `dir` the user ticked in Clean (of `only`, or all), unless `entries`, read
 /// again now, doesn't make it an agent's or its agent started working.
 fn clean_derived(dir: &Path, path: PathBuf, entries: &[crate::derived_data::Entry], only: Option<&str>, busy: &dyn Fn(&str) -> bool, log: &mut Log) {
@@ -490,7 +682,7 @@ fn remove_derived(dir: &Path, e: &crate::derived_data::Entry, busy: &dyn Fn(&str
     let removing = Removing::mark(&e.agent);
     let (error, bytes) = if busy(&e.agent) { (Some("agent started working".into()), 0) } else { removed(remove(dir, &e.path), &e.path, bytes) };
     drop(removing);
-    log.push(Line { agent: e.agent.clone(), path: e.path.clone(), rel: e.rel(), bytes, error, command, done: String::new() });
+    log.push(Line { agent: e.agent.clone(), path: e.path.clone(), rel: e.rel(), bytes, error, command, done: String::new(), anyway: None });
 }
 
 /// Removes into `log` the DerivedData entries of `dir` ([`derived_root`]) agents' builds made from clone `clone` of
@@ -525,6 +717,42 @@ fn sweep_derived(dir: Option<&Path>, storage: &Path, only: Option<&str>, busy: &
     }
 }
 
+/// What a git cleanup line says it did: "Cleaned up git in loft (367 MB)".
+const GC_DONE: &str = "Cleaned up git in";
+
+/// Cleans up git (`gc`, agent and clone name: [`crate::git_gc::gc`]) in every clone at the top of the workspace of an
+/// agent out of a run, with one line in `log` each saying what it freed, or why it failed; a clone `gc` won't touch is
+/// skipped with why. A worktree is its clone's to clean, and `notes/`, `uploads/` and `scratch/` hold no clone.
+fn gc_clones(root: &Path, busy: &dyn Fn(&str) -> bool, gc: &dyn Fn(&str, &str) -> crate::git_gc::Gc, log: &mut Log, show: &dyn Fn(&Log)) {
+    let mut ids: Vec<String> = std::fs::read_dir(root).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    ids.sort();
+    for id in ids.iter().filter(|id| !id.starts_with('.') && !id.contains(char::is_control)) {
+        let mut clones: Vec<(String, PathBuf)> = subdirs(&root.join(id)).filter(|(name, dir)| !["notes", "uploads", "scratch"].contains(&name.as_str()) && dir.join(".git").symlink_metadata().is_ok_and(|m| m.is_dir())).collect();
+        clones.sort();
+        for (name, dir) in clones {
+            // A run waits for the mark to go, so git isn't cleaned under it.
+            let _removing = Removing::mark(id);
+            if busy(id) {
+                break;
+            }
+            let git = dir.join(".git");
+            let before = du(&git).0;
+            let error = match gc(id, &name) {
+                crate::git_gc::Gc::Kept(why) => {
+                    log.skipped.push(skip(id, &name, &format!("no git cleanup: {why}")));
+                    show(log);
+                    continue;
+                }
+                crate::git_gc::Gc::Failed(why) => Some(why),
+                crate::git_gc::Gc::Done => None,
+            };
+            let bytes = before.saturating_sub(du(&git).0);
+            log.push(Line { agent: id.clone(), command: format!("git -C {} gc", quoted(&dir)), path: dir, rel: name, bytes, error, done: GC_DONE.into(), anyway: None });
+            show(log);
+        }
+    }
+}
+
 /// What Clean all shows for a spec mockups folder: ticked when its spec is closed, locked while it is open.
 fn mockups_item(l: crate::design::Leftover) -> Item {
     let mut i = item("", format!("spec-mockups/{}", l.name), l.path);
@@ -548,7 +776,7 @@ fn clean_mockups(st: &AppState, path: PathBuf, leftovers: &[crate::design::Lefto
             let bytes = size(&path);
             let command = rm_command(&path);
             let (error, bytes) = removed(crate::design::remove_folder(st, &path), &path, bytes);
-            log.push(Line { agent: String::new(), path, rel, bytes, error, command, done: String::new() });
+            log.push(Line { agent: String::new(), path, rel, bytes, error, command, done: String::new(), anyway: None });
         }
     }
 }
@@ -566,8 +794,78 @@ fn sweep_mockups(st: &AppState, planned: &[crate::design::Leftover], now: impl F
     }
 }
 
-/// `items` with the git check run on each clone and worktree of an agent that isn't working, and on each `scratch/`
-/// entry that holds git repos: a safe one can be ticked, any other is locked with what the check found. With `defer`,
+/// What Clean says under another Loft's data folder.
+const OTHER_LOFT_NOTE: &str = "Another Loft's data. It may still be in use and hold work.";
+
+/// The folder holding each Loft's data folder ([`crate::state::Config::lofts`]) and this Loft's own in it, both at their
+/// real paths; None when this Loft's workspaces aren't in it (an older checkout's), so nothing beside them is another
+/// Loft's.
+fn lofts(st: &AppState) -> Option<(PathBuf, PathBuf)> {
+    let lofts = st.cfg.lofts.as_deref()?.canonical().ok()?;
+    let mine = st.cfg.storage_dir.canonical().ok()?.parent()?.to_path_buf();
+    (mine.parent() == Some(lofts.as_path())).then_some((lofts, mine))
+}
+
+/// Why `path` isn't another Loft's data folder in `lofts`, beside this Loft's `mine`: one is a real folder right in
+/// `lofts`, spelled as on disk, that holds a storage folder ([`crate::storage::NAME`]); never `mine`, the embedding
+/// models nor a symlink, which isn't followed.
+fn not_other_loft(lofts: &Path, mine: &Path, path: &Path) -> Option<&'static str> {
+    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    if path.parent() != Some(lofts) || name.starts_with('.') || name.contains(char::is_control) {
+        return Some("not another Loft's data");
+    }
+    let Ok(m) = path.symlink_metadata() else { return Some("no longer there") };
+    if m.is_symlink() {
+        return Some("symlink");
+    }
+    // A disk that ignores case finds `MODELS` and this Loft's folder spelled otherwise: compared as on disk.
+    if path.canonical().ok().as_deref() != Some(path) {
+        return Some("not the name on disk");
+    }
+    if path == mine {
+        return Some("this Loft's data: never deleted");
+    }
+    if name == "models" {
+        return Some("the embedding models: never deleted");
+    }
+    if !m.is_dir() || !path.join(crate::storage::NAME).symlink_metadata().is_ok_and(|s| s.is_dir()) {
+        return Some("not another Loft's data");
+    }
+    None
+}
+
+/// The data folders of the other Lofts on this machine, in `lofts` beside this Loft's `mine` ([`not_other_loft`]).
+fn other_lofts(lofts: &Path, mine: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(lofts).into_iter().flatten().flatten().map(|e| e.path());
+    let mut found: Vec<PathBuf> = entries.filter(|p| not_other_loft(lofts, mine, p).is_none()).collect();
+    found.sort();
+    found
+}
+
+/// What Clean all shows for another Loft's data folder: owned by no agent, never ticked, with the warning that it may
+/// still be in use. Blocking.
+fn other_loft_item(path: PathBuf) -> Item {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut i = item("", name, path);
+    (i.kind, i.note, i.warning, i.ticked) = ("other_loft", OTHER_LOFT_NOTE.into(), String::new(), false);
+    i
+}
+
+/// Removes into `log` another Loft's data folder the user ticked in Clean all, unless, read again now, it isn't one.
+/// The Sweep never does: a Loft can't know whether another one still uses its data. Blocking.
+fn clean_other_loft(lofts: &Path, mine: &Path, path: PathBuf, log: &mut Log) {
+    let rel = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Some(why) = not_other_loft(lofts, mine, &path) {
+        log.skipped.push(skip("", &rel, why));
+        return;
+    }
+    let (bytes, command) = (size(&path), rm_command(&path));
+    let (error, bytes) = removed(remove(lofts, &path), &path, bytes);
+    log.push(Line { agent: String::new(), path, rel, bytes, error, command, done: String::new(), anyway: None });
+}
+
+/// `items` with the git check run on each clone and worktree of an agent that isn't working, and on each top-level
+/// folder that holds git repos: a safe one can be ticked, any other is locked with what the check found. With `defer`,
 /// a clone or worktree isn't checked here, as there may be dozens and a check takes seconds: it comes back locked
 /// ("Checking git…", `to_check`) for a client that asks `POST /api/workspaces/clean/check` for each and unlocks it
 /// when safe. Any other client leaves it locked.
@@ -589,9 +887,8 @@ async fn git_checked(state: &AppState, items: Vec<Item>, defer: bool) -> Vec<Ite
         let (storage, agent, name, projects, gate) = (storage.clone(), i.agent.clone(), i.name.clone(), projects.get(&i.agent).cloned().unwrap_or_default(), gate.clone());
         set.spawn(async move {
             let _turn = gate.acquire().await;
-            let c = match holding.as_deref().map(|r| (r, r.strip_prefix("scratch/"))) {
-                Some((_, Some(entry))) => crate::git_check::scratch(&storage, &agent, entry).await,
-                Some((rel, None)) => crate::git_check::folder(&storage, &agent, rel).await,
+            let c = match holding.as_deref() {
+                Some(rel) => crate::git_check::folder(&storage, &agent, rel).await,
                 None => crate::git_check::run(&storage, &agent, &name, &projects).await,
             };
             (n, c)
@@ -601,12 +898,11 @@ async fn git_checked(state: &AppState, items: Vec<Item>, defer: bool) -> Vec<Ite
         let i = &mut items[n];
         i.warning.clear();
         if i.holds_repos && c.state == "safe" {
-            // `ticketed` then ticks it by its ticket, as any other scratch entry.
             (i.blocked, i.note, i.ticked) = (String::new(), c.lines.join(" · "), true);
         } else if c.state == "safe" {
             (i.label, i.note) = (String::new(), c.lines.join(" · "));
         } else {
-            (i.blocked, i.note, i.ticked, i.ignored, i.doubt) = (c.lines.join(" · "), String::new(), false, c.ignored, c.state == "unknown");
+            (i.blocked, i.note, i.ticked, i.loses, i.doubt) = (c.lines.join(" · "), String::new(), false, Some(c.loses), c.state == "unknown");
         }
     }
     items
@@ -635,7 +931,7 @@ pub struct CleanBody {
     agent: Option<String>,
     /// The listed items the user ticked.
     paths: Vec<PathBuf>,
-    /// Clones the user chose to delete anyway, each with the ignored files the confirmation listed.
+    /// The items the user chose to delete anyway, each with what its confirmation listed.
     #[serde(default)]
     anyway: Vec<Anyway>,
 }
@@ -643,7 +939,7 @@ pub struct CleanBody {
 #[derive(Deserialize)]
 pub struct Anyway {
     path: PathBuf,
-    ignored: Vec<String>,
+    loses: crate::git_check::Loses,
 }
 
 /// `POST /api/workspaces/clean`: removes the items the user ticked in Clean (`agent`) or Clean all, each checked
@@ -679,7 +975,37 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
         let derived = derived_root(&st);
         // The agents' DerivedData entries, read once, if any was ticked, and again after a clone took its own.
         let mut entries: Option<Vec<crate::derived_data::Entry>> = None;
+        // The agents' Simulator devices, listed once, if any was ticked.
+        let mut devices: Option<Vec<(serde_json::Value, String)>> = None;
+        // Each agent's transcripts folder, and the agent: only those of this Loft's agents can be deleted from.
+        let transcripts: HashMap<PathBuf, String> = names.keys().map(|id| (crate::sessions::of_agent(&st, id), id.clone())).collect();
+        // Where the Lofts' data folders are: a path right in it is another Loft's, or refused.
+        let lofts = lofts(&st);
         for path in b.paths {
+            if let Some((lofts, mine)) = lofts.as_ref().filter(|(l, _)| path.parent() == Some(l.as_path())) {
+                if b.agent.is_some() {
+                    log.skipped.push(skip("", &path.file_name().unwrap_or_default().to_string_lossy(), "not in this agent's workspace"));
+                } else {
+                    clean_other_loft(lofts, mine, path, &mut log);
+                }
+                show(&st, &log);
+                continue;
+            }
+            if let Some(id) = transcripts.get(&path) {
+                if b.agent.as_ref().is_some_and(|a| a != id) {
+                    log.skipped.push(skip(id, "transcripts", "another agent's"));
+                } else {
+                    delete_transcripts(&st, id, &busy, &|_| true, &mut log);
+                }
+                show(&st, &log);
+                continue;
+            }
+            if crate::simulator::may_be_agent_device(&st, &path) {
+                let d = devices.get_or_insert_with(|| rt.block_on(crate::simulator::clean_devices(&st, None)));
+                clean_device(&st, &rt, &path, d, b.agent.as_deref(), &busy, &mut log);
+                show(&st, &log);
+                continue;
+            }
             if let Some(dir) = derived.as_deref().filter(|d| crate::derived_data::is_entry(Some(d), &path)) {
                 // One that went with its clone, ticked too, already has its line.
                 if log.lines.iter().any(|l| l.path == path) {
@@ -707,11 +1033,11 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                 }
                 Ok((id, _)) if b.agent.as_ref().is_some_and(|a| *a != id) => log.skipped.push(skip(&id, "", "another agent's")),
                 Ok((id, rel)) => {
-                    // A clone, or a scratch entry or top-level folder with repos in it, goes only when the git check, run
-                    // again now, says it is safe.
-                    let entry = rel.strip_prefix("scratch/").filter(|e| !e.contains('/') && holds_git(&path));
-                    let c = if let Some(entry) = entry {
-                        Some(rt.block_on(crate::git_check::scratch(storage, &id, entry)))
+                    // A clone, or a top-level folder with repos in it, goes only when the git check, run again now,
+                    // says it is safe. A scratch entry is Disposable: no git check, whatever it holds.
+                    let scratch = rel.strip_prefix("scratch/").is_some_and(|e| !e.contains('/'));
+                    let c = if scratch {
+                        None
                     } else if !rel.contains('/') && path.join(".git").symlink_metadata().is_ok() {
                         Some(rt.block_on(crate::git_check::run(storage, &id, &rel, projects.get(&id).map(Vec::as_slice).unwrap_or_default())))
                     } else if !rel.contains('/') && holds_git(&path) {
@@ -722,12 +1048,22 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                     } else {
                         None
                     };
-                    // Delete anyway: only ignored files keep it, every one of them in the list the user confirmed.
-                    let confirmed = |c: &crate::git_check::GitCheck| !c.ignored.is_empty() && b.anyway.iter().any(|a| a.path == path && c.ignored.iter().all(|f| a.ignored.contains(f)));
-                    if let Some(c) = c.filter(|c| c.state != "safe" && !confirmed(c)) {
-                        log.skipped.push(skip(&id, &rel, &format!("kept: {}", c.lines.join(" · "))));
-                        show(&st, &log);
-                        continue;
+                    // Delete anyway: it goes only when the check finds nothing the user's confirmation didn't list.
+                    let mut anyway = None;
+                    if let Some(c) = c.filter(|c| c.state != "safe") {
+                        let Some(a) = b.anyway.iter().find(|a| a.path == path) else {
+                            log.skipped.push(skip(&id, &rel, &format!("kept: {}", c.lines.join(" · "))));
+                            show(&st, &log);
+                            continue;
+                        };
+                        let new = c.loses.news(&a.loses);
+                        if !new.is_empty() {
+                            let error = format!("the Check now finds {}, which you didn't confirm. Look at it in Clean and delete anyway again.", new.found());
+                            log.push(Line { agent: id.clone(), command: String::new(), path, rel, bytes: 0, error: Some(error), done: String::new(), anyway: Some(String::new()) });
+                            show(&st, &log);
+                            continue;
+                        }
+                        anyway = Some(c.loses.lost());
                     }
                     let clone = !rel.contains('/') && path.join(".git").symlink_metadata().is_ok();
                     let bytes = size(&path);
@@ -737,7 +1073,7 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                     drop(removing);
                     // A clone's DerivedData entries go with it.
                     let clone = clone && error.is_none();
-                    log.push(Line { agent: id.clone(), path, rel: rel.clone(), bytes, error, command, done: String::new() });
+                    log.push(Line { agent: id.clone(), path, rel: rel.clone(), bytes, error, command, done: String::new(), anyway });
                     if clone {
                         derived_of_clone(derived.as_deref(), storage, &id, &rel, &busy, &mut log);
                         entries = None;
@@ -757,6 +1093,7 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
     })
     .await
     .unwrap_or_default();
+    ended_removing(&state);
     axum::Json(log)
 }
 
@@ -837,16 +1174,20 @@ pub static CLEANING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Removes the build output untouched for Settings → Disk's days from every workspace but those of agents in a run,
 /// or just from `only`'s, and the clones and worktrees untouched for its clone days that Check finds safe; without
-/// `only`, the mockups of closed specs too. At the end of a ticket (`ticket_end`), the
-/// Build cache of the agents whose role [`drops_build_cache`] goes too, whatever its age. With `what`, the run's log is
-/// the one Settings shows, live and saved; without, it is only returned.
-pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticket_end: bool) -> Log {
+/// `only`, the mockups of closed specs too. At the end of tickets (`ticket_end`, the numbers of those the Delivery
+/// closed), the Build cache of the agents whose role [`drops_build_cache`] goes too, whatever its age, and so do those
+/// tickets' `scratch/` entries. The daily one ([`DAILY`], of all agents) also cleans up git in the clones, erases
+/// unused Simulator devices and deletes agents' sessions untouched for the transcript days ([`sweep_transcripts`]). With
+/// `what`, the run's log is the one Settings shows, live and saved; without, it is only returned.
+pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticket_end: Option<&[u64]>) -> Log {
     let _one = RUNNING.lock().await;
     let (idle, clone_idle) = (idle(&state.settings.get()), clone_idle(&state.settings.get()));
+    let transcripts_idle = Duration::from_secs(u64::from(state.settings.get().transcript_days.max(1)) * 24 * 60 * 60);
     let reviewers: Vec<String> = match ticket_end {
-        true => state.db.list_agents().unwrap_or_default().into_iter().filter(|a| drops_build_cache(&a.role)).map(|a| a.id).collect(),
-        false => vec![],
+        Some(_) => state.db.list_agents().unwrap_or_default().into_iter().filter(|a| drops_build_cache(&a.role)).map(|a| a.id).collect(),
+        None => vec![],
     };
+    let ended = ticket_end.unwrap_or_default().to_vec();
     // Spec mockups belong to no workspace: a sweep of them all removes the closed specs'.
     let leftovers = if only.is_none() { crate::design::leftovers(state).await } else { vec![] };
     let (st, only, what) = (state.clone(), only.map(str::to_string), what.unwrap_or_default().to_string());
@@ -859,17 +1200,13 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
         let busy = busy_check(&st);
         let p = plan(storage, only.as_deref(), &busy, SystemTime::now(), idle, &|id| reviewers.iter().any(|r| r == id));
         let mut p = untracked(&rt, p);
-        let git = |id: &str, entry: &str| rt.block_on(crate::git_check::scratch(storage, id, entry));
         let repos = std::cell::RefCell::new(HashMap::new());
         let tickets = |id: &str, n: u64| {
             let repo = repos.borrow_mut().entry(id.to_string()).or_insert_with(|| rt.block_on(main_repo(&st, id))).clone();
             repo.map_or(Ticket::Unknown, |r| rt.block_on(ticket(&st, &r, n)))
         };
         let projects = projects(&st);
-        // #n open, or not known to be shut, in any other project of the agent. Asked only for a folder about to skip
-        // its git check.
-        let open_elsewhere = |id: &str, n: u64| rt.block_on(open_elsewhere(&st, id, n));
-        plan_scratch(storage, only.as_deref(), &busy, SystemTime::now(), clone_idle, &tickets, &open_elsewhere, &git, &mut p);
+        plan_scratch(storage, only.as_deref(), &busy, SystemTime::now(), &tickets, &ended, &mut p);
         plan_clones(storage, only.as_deref(), &busy, SystemTime::now(), clone_idle, &mut p);
         let clone_git = |id: &str, rel: &str| rt.block_on(crate::git_check::for_sweep(storage, id, rel, projects.get(id).map(Vec::as_slice).unwrap_or_default()));
         let what = what.as_str();
@@ -886,7 +1223,18 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
         }
         let root = storage.canonical().unwrap_or_default();
         let build_git = |path: &Path, rel: &str| rt.block_on(crate::git_check::build_folder(&root, path, rel));
-        apply(&root, p.folders, &busy, SystemTime::now(), &tickets, &git, &build_git, &clone_git, &mut log, &show);
+        apply(&root, p.folders, &busy, SystemTime::now(), &tickets, &build_git, &clone_git, &mut log, &show);
+        // After the idle clones: one that went needs no cleanup.
+        if what == DAILY && only.is_none() {
+            let git_gc = |id: &str, rel: &str| rt.block_on(crate::git_gc::gc(&root, id, rel, crate::git_gc::TIMEOUT));
+            gc_clones(&root, &busy, &git_gc, &mut log, &show);
+            // Agents' Simulator devices unused for the clone days: their data is Disposable.
+            for l in rt.block_on(crate::simulator::erase_unused(&st, clone_idle, chrono::Utc::now())) {
+                log.push(l);
+                show(&log);
+            }
+            sweep_transcripts(&st, &busy, SystemTime::now(), transcripts_idle, &mut log, &show);
+        }
         // After the clones: a removed clone's entries go with it.
         sweep_derived(derived_root(&st).as_deref(), storage, only.as_deref(), &busy, SystemTime::now(), idle, &mut log, &show);
         sweep_mockups(&st, &leftovers, || rt.block_on(crate::design::leftovers(&st)), &mut log, &show);
@@ -904,6 +1252,7 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
     .await
     .unwrap_or_default();
     tracing::info!("sweep freed {} bytes in {} folders, {} failed", log.freed_bytes, log.removed, log.failed);
+    ended_removing(state);
     log
 }
 
@@ -925,9 +1274,12 @@ pub async fn scheduler(state: AppState) {
     loop {
         tick.tick().await;
         crate::updater::sweep_set_aside();
-        run(&state, Some("Daily sweep"), None, false).await;
+        run(&state, Some(DAILY), None, None).await;
     }
 }
+
+/// The daily sweep's log name: only it cleans up git in the clones ([`gc_clones`]).
+pub const DAILY: &str = "Daily sweep";
 
 /// The day's sweep's ticks, the first `FIRST_SWEEP` from now.
 fn daily() -> tokio::time::Interval {
@@ -937,6 +1289,201 @@ fn daily() -> tokio::time::Interval {
 /// Bytes past which `notes/` + `scratch/` gets Needs you's warning: Settings → Disk's megabytes.
 pub fn notes_warn(s: &crate::settings::Settings) -> u64 {
     u64::from(s.notes_warn_mb) * 1_000_000
+}
+
+/// Bytes past which Loft's total gets Needs you's warning: Settings → Disk's gigabytes.
+pub fn loft_warn(s: &crate::settings::Settings) -> u64 {
+    u64::from(s.loft_warn_gb) * 1_000_000_000
+}
+
+/// Settings → Disk's categories of what Loft keeps on disk, in the order a tie keeps: the agents' Simulator devices
+/// (the Mac only), clones and worktrees, `scratch/`, transcripts, the embedding models, other Lofts' data, Xcode's
+/// DerivedData of agents' builds (the Mac only), build output, and `notes/` with `uploads/`.
+pub const CATEGORIES: [&str; 9] = ["devices", "clones", "scratch", "transcripts", "models", "other_lofts", "derived", "build", "notes"];
+
+/// What Loft keeps on disk: each category's bytes, biggest first, which add up to `total_bytes`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct LoftDisk {
+    pub total_bytes: u64,
+    pub categories: Vec<Category>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Category {
+    pub key: &'static str,
+    pub bytes: u64,
+}
+
+/// A category's name, as Settings → Disk and Needs you say it.
+pub fn category_name(key: &str) -> &'static str {
+    match key {
+        "devices" => "Simulator devices",
+        "clones" => "Clones",
+        "scratch" => "scratch/",
+        "transcripts" => "Transcripts",
+        "models" => "Models",
+        "other_lofts" => "Other Lofts' data",
+        "derived" => "DerivedData",
+        "build" => "Build output",
+        "notes" => "notes/ and uploads",
+        _ => "",
+    }
+}
+
+/// The category of Settings → Disk Clean's row `i` is in, which Clean filters by (`?category=`): "" for a spec's
+/// mockups and for a file or folder at a workspace's top that is none of these (`.cargo`). A folder holding repos is a
+/// clone's; build output below a workspace's top is build output, but in `notes/` or `scratch/` it is theirs.
+pub(crate) fn category(i: &Item) -> &'static str {
+    match i.kind {
+        "device" => "devices",
+        "transcripts" => "transcripts",
+        "derived" => "derived",
+        "other_loft" => "other_lofts",
+        "mockups" => "",
+        _ if i.rel.starts_with("scratch/") => "scratch",
+        "clone" | "worktree" => "clones",
+        _ if i.rel == "notes" || i.rel.starts_with("notes/") || i.rel == "uploads" => "notes",
+        "build" => "build",
+        "folder" if i.holds_repos => "clones",
+        _ => "",
+    }
+}
+
+/// Of a row Clean all lists below a workspace's top (build output in a folder, test output in `notes/`), the
+/// top-level row of the same workspace it is in, whose size counts it already; None for any other row.
+fn counted_in<'a>(items: &'a [Item], i: &Item) -> Option<&'a Item> {
+    let in_workspace = matches!(i.kind, "clone" | "worktree" | "build" | "folder" | "file" | "symlink");
+    if !in_workspace || i.rel.starts_with("scratch/") {
+        return None;
+    }
+    let (top, _) = i.rel.split_once('/')?;
+    items.iter().find(|p| p.agent == i.agent && p.rel == top)
+}
+
+/// Loft's total by category from what Clean all lists (`items`) and the embedding models' `models` bytes: a row below
+/// a workspace's top moves its bytes out of its top-level row's category into its own, so nothing counts twice. The
+/// Simulator devices' category is there only with `devices`, DerivedData's only with `derived`: on the Mac.
+pub(crate) fn totals(items: &[Item], models: u64, devices: bool, derived: bool) -> LoftDisk {
+    let on = |k: &str| (devices || k != "devices") && (derived || k != "derived");
+    let mut by: Vec<(&'static str, u64)> = CATEGORIES.into_iter().filter(|k| on(k)).map(|k| (k, 0)).collect();
+    let mut add = |key: &str, bytes: i128| {
+        if let Some((_, b)) = by.iter_mut().find(|(k, _)| *k == key) {
+            *b = (*b as i128 + bytes).max(0) as u64;
+        }
+    };
+    add("models", i128::from(models));
+    for i in items {
+        let key = category(i);
+        match counted_in(items, i) {
+            None => add(key, i128::from(i.bytes)),
+            Some(top) if category(top) == key => {}
+            Some(top) => {
+                add(category(top), -i128::from(i.bytes));
+                add(key, i128::from(i.bytes));
+            }
+        }
+    }
+    // Biggest first; a tie keeps CATEGORIES' order (a stable sort).
+    by.sort_by_key(|c| std::cmp::Reverse(c.1));
+    LoftDisk { total_bytes: by.iter().map(|(_, b)| b).sum(), categories: by.into_iter().map(|(key, bytes)| Category { key, bytes }).collect() }
+}
+
+/// What Loft keeps on disk now, by category: everything Clean all lists (without the git check or GitHub, which don't
+/// change a size) and the embedding models, each with its last measure ([`shown`]).
+async fn loft_disk(state: &AppState) -> (LoftDisk, Shown) {
+    let devices = crate::simulator::clean_devices(state, None).await;
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || {
+        load_sizes(st.settings.dir());
+        let projects = projects(&st);
+        let of = |id: &str| projects.get(id).cloned().unwrap_or_default();
+        // Who works changes what can be ticked, never a size.
+        let idle = |_: &str| false;
+        shown(|| {
+            let mut items = listing(&st.cfg.storage_dir, None, &of, &idle);
+            if let Some(dir) = derived_root(&st) {
+                items.extend(derived_items(&dir, &st.cfg.storage_dir, None, &idle));
+            }
+            items.extend(devices.iter().map(|(d, a)| device_item(d, a, false)));
+            items.extend(st.db.list_agents().unwrap_or_default().iter().filter_map(|a| transcripts_item(&st, &a.id, false)));
+            if let Some((l, mine)) = lofts(&st) {
+                items.extend(other_lofts(&l, &mine).into_iter().map(other_loft_item));
+            }
+            let models = st.cfg.lofts.as_ref().map_or(0, |l| size(&l.join("models")));
+            totals(&items, models, st.cfg.simulator, st.cfg.derived_data.is_some())
+        })
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Keeps `d` for Needs you; back under the warning, a dismissed `loft_big` is forgotten, so when the total passes it
+/// again, it shows again.
+fn keep_total(state: &AppState, d: LoftDisk) {
+    if d.total_bytes <= loft_warn(&state.settings.get()) {
+        let _ = state.db.undismiss_needs_you(crate::needs_you::LOFT_BIG);
+    }
+    state.rt.lock().unwrap().loft_disk = Some(d);
+}
+
+/// After a clean or a sweep: the total kept is older than what it removed, so `GET /api/workspaces` waits for a new one
+/// ([`total`]); one is measured now.
+fn ended_removing(state: &AppState) {
+    state.rt.lock().unwrap().removals += 1;
+    tokio::spawn(measure_total(state.clone()));
+}
+
+/// Measures Loft's total by category into the runtime state Needs you's warning reads: when Loft starts and after each
+/// sweep or clean, and in the background each time `GET /api/workspaces` answers. Old sizes are measured again in the
+/// background.
+pub async fn measure_total(state: AppState) {
+    let removals = state.rt.lock().unwrap().removals;
+    let (d, seen) = loft_disk(&state).await;
+    keep_total(&state, d);
+    {
+        let mut rt = state.rt.lock().unwrap();
+        rt.total_after = rt.total_after.max(removals);
+    }
+    let dir = state.settings.dir().to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || save_sizes(&dir)).await;
+    remeasure(&state, seen.stale);
+}
+
+/// `GET /api/workspaces`' total: the last measured ([`measure_total`]), measured again in the background, so the page
+/// doesn't wait on Clean's listing. It waits for a measure only before the first one ends and after a clean or a sweep
+/// ended since the last one began: the page reloads right after one, and would show what it removed.
+async fn total(state: &AppState) -> LoftDisk {
+    let last = {
+        let mut rt = state.rt.lock().unwrap();
+        let fresh = rt.total_after >= rt.removals;
+        let last = rt.loft_disk.clone().filter(|_| fresh);
+        if last.is_some() && !rt.totaling {
+            rt.totaling = true;
+            // Made before the task, so a task dropped before it runs frees the slot too.
+            let done = Totaling(state.clone());
+            tokio::spawn(async move {
+                let st = done.0.clone();
+                let _done = done;
+                measure_total(st).await;
+            });
+        }
+        last
+    };
+    if let Some(d) = last {
+        return d;
+    }
+    measure_total(state.clone()).await;
+    state.rt.lock().unwrap().loft_disk.clone().unwrap_or_default()
+}
+
+/// Frees the one slot `GET /api/workspaces` measures Loft's total again in ([`total`]) when dropped: after the measure,
+/// a panic, or a task never run.
+struct Totaling(AppState);
+
+impl Drop for Totaling {
+    fn drop(&mut self) {
+        self.0.rt.lock().unwrap_or_else(|e| e.into_inner()).totaling = false;
+    }
 }
 
 /// Measures what `notes/` and `scratch/` take together in each agent's workspace, symlinks not followed, into the
@@ -997,6 +1544,15 @@ pub fn ticket_ended(state: &AppState, tag: &str, agents: &[String]) {
     }
 }
 
+/// The number of the ticket `tag` names (`#7`, `owner/repo#7`), whose `scratch/` entries its Sweep removes; None
+/// for a local plan's ticket (`"its title"`), which has no number.
+fn tag_number(tag: &str) -> Option<u64> {
+    if tag.starts_with('"') {
+        return None;
+    }
+    tag.rsplit_once('#')?.1.parse().ok()
+}
+
 /// Adds `tags` to agent `id`'s queued Sweep, or queues one.
 fn queue(q: &mut Vec<(String, Vec<String>)>, id: &str, tags: &[String]) {
     let i = q.iter().position(|(a, _)| a == id).unwrap_or_else(|| {
@@ -1022,8 +1578,11 @@ pub async fn sweep_queued(state: AppState) {
         };
         let Some((id, tags)) = next else { return };
         let what = format!("Sweep at ticket end {}", tags.join(", "));
-        let log = run(&state, Some(&what), Some(&id), true).await;
-        if log.skipped.iter().any(|s| s.agent == id && s.rel.is_empty() && s.reason == "agent is working") {
+        let ended: Vec<u64> = tags.iter().filter_map(|t| tag_number(t)).collect();
+        let log = run(&state, Some(&what), Some(&id), Some(&ended)).await;
+        // A run that started after the plan left the rest too: the ended tickets' scratch waits for its end.
+        let started = log.lines.iter().any(|l| l.agent == id && l.error.as_deref() == Some("agent started working"));
+        if started || log.skipped.iter().any(|s| s.agent == id && s.rel.is_empty() && s.reason == "agent is working") {
             queue(&mut state.rt.lock().unwrap().sweep_queue, &id, &tags);
         }
     }
@@ -1082,10 +1641,15 @@ pub fn listing(storage: &Path, only: Option<&str>, projects: &dyn Fn(&str) -> Ve
                 None => "debug output".into(),
             };
             i.warning.clear();
+            // Disposable: an entry that is a repo is listed as a folder, which nothing sends to the git check.
+            if matches!(i.kind, "clone" | "worktree") {
+                i.kind = "folder";
+            }
             if working {
                 (i.blocked, i.ticked) = ("Working".into(), false);
-            } else if holds_git(&e.path()) {
-                (i.blocked, i.ticked, i.holds_repos) = ("Holds a git clone: not checked".into(), false, true);
+            } else if let Some(why) = (i.kind != "symlink").then(|| scratch_breaks(&root, &e.path())).flatten() {
+                // Disposable all the same: it can be ticked, but not by default.
+                (i.warning, i.ticked) = (format!("deleting it breaks this: {why}"), false);
             }
             items.push(i);
         }
@@ -1140,12 +1704,10 @@ impl Ticket {
     }
 }
 
-/// `n` of a `scratch/<n>` folder name.
+/// The ticket `n` a `scratch/` entry belongs to: the number its name starts with (`589`, `589r2`, `589b`).
 fn ticket_number(name: &str) -> Option<u64> {
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    name.parse().ok()
+    let digits = name.bytes().take_while(u8::is_ascii_digit).count();
+    name[..digits].parse().ok()
 }
 
 /// Issue or PR `n` of `repo` (`owner/repo`) on GitHub.
@@ -1163,36 +1725,20 @@ async fn ticket(state: &AppState, repo: &str, n: u64) -> Ticket {
     }
 }
 
-/// Whether `#n` is open, or not known to be shut, in any project of `agent` but its main one. Asked only for a closed
-/// ticket's `scratch/<n>` about to skip its git check.
-async fn open_elsewhere(state: &AppState, agent: &str, n: u64) -> bool {
-    for project in projects(state).remove(agent).unwrap_or_default().iter().skip(1) {
-        let open = match crate::repos::github_repo(state, project).await {
-            Ok(repo) => !matches!(ticket(state, &repo, n).await, Ticket::Closed | Ticket::Merged | Ticket::Unknown),
-            Err(_) => true,
-        };
-        if open {
-            return true;
-        }
-    }
-    false
-}
-
 /// The GitHub repo of an agent's main project.
 async fn main_repo(state: &AppState, agent: &str) -> Option<String> {
     let project = projects(state).remove(agent)?.into_iter().next()?;
     crate::repos::github_repo(state, &project).await.ok()
 }
 
-/// `items` with each `scratch/<n>` row saying what GitHub says about `#n`: ticked once it is closed or merged, or
-/// when GitHub doesn't know the number (it goes after 7 days), unticked while it is open. One its git check locked
-/// stays locked, saying what the sweep will do with it once `#n` is closed: the same checks as [`plan_scratch`].
+/// `items` with each `scratch/` row of ticket `n` saying what GitHub says about `#n`: ticked once it is closed or
+/// merged, or when GitHub doesn't know the number (it goes after 7 days), unticked while it is open. One whose deletion
+/// would break something outside it ([`scratch_breaks`]) stays unticked, with its warning.
 async fn ticketed(state: &AppState, mut items: Vec<Item>) -> Vec<Item> {
     let mut repos: HashMap<String, Option<String>> = HashMap::new();
     for i in items.iter_mut() {
         let Some(n) = i.rel.strip_prefix("scratch/").and_then(ticket_number) else { continue };
-        // One locked by its git check is looked up too: the sweep takes it on the clone days once #n is closed.
-        if !i.blocked.is_empty() && !i.holds_repos {
+        if !i.blocked.is_empty() {
             continue;
         }
         if !repos.contains_key(&i.agent) {
@@ -1202,31 +1748,14 @@ async fn ticketed(state: &AppState, mut items: Vec<Item>) -> Vec<Item> {
             Some(repo) => ticket(state, repo, n).await,
             None => Ticket::Unknown,
         };
-        if !i.blocked.is_empty() {
-            if t.done() {
-                let (path, root) = (i.path.clone(), state.cfg.storage_dir.clone());
-                let borrows = tokio::task::spawn_blocking(move || root.canonical().map_or(true, |r| borrowed(&lent(&r), &path)));
-                let path = i.path.clone();
-                let why = if tokio::task::spawn_blocking(move || worktree_outside(&path)).await.unwrap_or(true) {
-                    "a repo in it has a worktree outside: the sweep keeps it".to_string()
-                } else if borrows.await.unwrap_or(true) {
-                    format!("{BORROWED}: the sweep keeps it")
-                } else if open_elsewhere(state, &i.agent, n).await {
-                    format!("#{n} may be open in another project: the sweep keeps it")
-                } else {
-                    format!("#{n} closed: the daily sweep removes it once untouched for {}", days(clone_idle(&state.settings.get())))
-                };
-                i.blocked = format!("{} · {why}", i.blocked);
-            }
-            continue;
-        }
-        (i.label, i.ticked) = match t {
+        let (label, ticked) = match t {
             Ticket::Open => (format!("#{n} open"), false),
             Ticket::Closed => (format!("#{n} closed"), true),
             Ticket::Merged => (format!("#{n} merged"), true),
             Ticket::Unknown => (format!("#{n}: no ticket found, goes after 7 days"), true),
             Ticket::Unreachable => (format!("#{n}: couldn't check GitHub, goes after 7 days"), true),
         };
+        (i.label, i.ticked) = (label, ticked && i.warning.is_empty());
     }
     items
 }
@@ -1245,6 +1774,21 @@ fn is_test_output(path: &Path) -> bool {
         return true;
     }
     m.is_file() && (ends(".log") || (ends(".txt") && m.len() > BIG_TXT))
+}
+
+const WORKTREE_OUTSIDE: &str = "a repo in it has a worktree outside";
+
+/// What deleting `scratch/` entry `path` would break outside it, in agent storage `root`: a worktree outside it of a
+/// repo in it, or a repo elsewhere that borrows git objects from it ([`borrowed`]). None when it holds no git repo, or
+/// none that anything outside uses: what is in the repos themselves never keeps it. Blocking.
+fn scratch_breaks(root: &Path, path: &Path) -> Option<&'static str> {
+    if !holds_git(path) {
+        return None;
+    }
+    if worktree_outside(path) {
+        return Some(WORKTREE_OUTSIDE);
+    }
+    borrowed(&lent(root), path).then_some(BORROWED)
 }
 
 /// Whether `path` is or holds, at any depth, a `.git`: a clone, which only Clean's git check may clear. Symlinks
@@ -1476,14 +2020,14 @@ fn test_output_in(notes: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Adds to `p` what the sweep removes from `scratch/` and `notes/` as of `now`: `scratch/<n>` once `ticket` says
-/// `n` is closed or merged, other `scratch/` entries (and `scratch/<n>` of an unknown `n`) and test output in
-/// `notes/` once unchanged for `TEST_IDLE`; a `scratch/` entry with git repos in it only when `git` (agent, entry)
-/// says it is safe. Workspaces of agents `busy` names are skipped.
-#[allow(clippy::too_many_arguments)]
-fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, clone_idle: Duration, ticket: &dyn Fn(&str, u64) -> Ticket, open_elsewhere: &dyn Fn(&str, u64) -> bool, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, p: &mut Plan) {
+/// Adds to `p` what the sweep removes from `scratch/` and `notes/` as of `now`: a `scratch/` entry of ticket `n`
+/// (its name starts with `n`) whatever its age when `n` is one of the tickets the Delivery just closed (`ended`), with
+/// no word from GitHub, or else a day after `ticket` says `n` is closed or merged, other `scratch/` entries (and those of
+/// an unknown `n`) and test output in `notes/` once unchanged for `TEST_IDLE`. A `scratch/` entry is Disposable: what
+/// its repos hold never keeps it, only what deleting it would break outside it ([`scratch_breaks`]). Workspaces of
+/// agents `busy` names are skipped.
+fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, ticket: &dyn Fn(&str, u64) -> Ticket, ended: &[u64], p: &mut Plan) {
     let Ok(root) = storage.canonical() else { return };
-    let lent = lent(&root);
     for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
         let id = e.file_name().to_string_lossy().to_string();
         if id.starts_with('.') || id.contains(char::is_control) || only.is_some_and(|o| o != id) || !e.file_type().is_ok_and(|t| t.is_dir()) || busy(&id) {
@@ -1491,25 +2035,19 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
         }
         let ws = e.path();
         let rel = |path: &Path| crate::sys::forward_slashes(path.strip_prefix(&ws).unwrap_or(path));
-        // A scratch entry with repos in it is planned only when the git check finds nothing to lose.
         let go = |path: PathBuf, changed: SystemTime, again: Again, p: &mut Plan| {
             // A scratch entry that is build output by its signature is already planned.
             if p.folders.iter().any(|f| f.path == path) {
                 return;
             }
-            match scratch_kept(&id, &path, git) {
-                Some(why) => p.skipped.push(skip(&id, &rel(&path), &why)),
-                None => {
-                    // Its build output found by signature goes with it: one line, its bytes counted once.
-                    p.folders.retain(|f| !f.path.starts_with(&path));
-                    folder(&root, &id, &rel(&path), path, changed, again, p);
-                }
-            }
+            // Its build output found by signature goes with it: one line, its bytes counted once.
+            p.folders.retain(|f| !f.path.starts_with(&path));
+            folder(&root, &id, &rel(&path), path, changed, again, p);
         };
         let old = |path: PathBuf, ticket: Option<u64>, p: &mut Plan| {
             let changed = changed_of(&path);
             if now.duration_since(changed).unwrap_or_default() >= TEST_IDLE {
-                go(path, changed, Again { idle: Some((TEST_IDLE, changed_now)), ticket, closed_clones: None }, p);
+                go(path, changed, Again { idle: Some((TEST_IDLE, changed_now)), ticket }, p);
             } else {
                 p.skipped.push(skip(&id, &rel(&path), "younger than 7 days"));
             }
@@ -1520,8 +2058,14 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
                 p.skipped.push(skip(&id, &rel(&path), "symlink"));
                 continue;
             }
-            if borrowed(&lent, &path) {
-                p.skipped.push(skip(&id, &rel(&path), BORROWED));
+            if let Some(why) = scratch_breaks(&root, &path) {
+                p.skipped.push(skip(&id, &rel(&path), why));
+                continue;
+            }
+            // The Delivery closed it: it goes now, its age and GitHub not asked.
+            if ticket_number(&name).is_some_and(|n| ended.contains(&n)) {
+                let changed = changed_of(&path);
+                go(path, changed, Again::default(), p);
                 continue;
             }
             match ticket_number(&name).map(|n| (n, ticket(&id, n))) {
@@ -1529,28 +2073,10 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
                 // A day unchanged too: the number may belong to another project's ticket.
                 Some((n, t)) if t.done() => {
                     let changed = changed_of(&path);
-                    let age = now.duration_since(changed).unwrap_or_default();
-                    if age < Duration::from_secs(24 * 60 * 60) {
+                    if now.duration_since(changed).unwrap_or_default() < Duration::from_secs(24 * 60 * 60) {
                         p.skipped.push(skip(&id, &rel(&path), "younger than 1 day"));
-                    } else if p.folders.iter().any(|f| f.path == path) {
-                        // Build output by its signature: already planned.
-                    } else if let Some(why) = scratch_kept(&id, &path, git) {
-                        // Its git check locks it, but its clones are throwaway once #n closed: they go after the clone
-                        // days, pushed or not. Not when a worktree outside would lose its commits, or #n may be another
-                        // project's open ticket.
-                        if worktree_outside(&path) {
-                            p.skipped.push(skip(&id, &rel(&path), &format!("{why} · a repo in it has a worktree outside")));
-                        } else if age < clone_idle {
-                            p.skipped.push(skip(&id, &rel(&path), &format!("{why} · #{n} closed: goes when untouched for {}", days(clone_idle))));
-                        } else if open_elsewhere(&id, n) {
-                            p.skipped.push(skip(&id, &rel(&path), &format!("{why} · #{n} may be open in another project")));
-                        } else {
-                            p.folders.retain(|f| !f.path.starts_with(&path));
-                            folder(&root, &id, &rel(&path), path, changed, Again { idle: Some((clone_idle, changed_now)), ticket: Some(n), closed_clones: Some(clone_idle) }, p);
-                        }
                     } else {
-                        p.folders.retain(|f| !f.path.starts_with(&path));
-                        folder(&root, &id, &rel(&path), path, changed, Again { idle: Some((Duration::from_secs(24 * 60 * 60), changed_now)), ticket: Some(n), closed_clones: None }, p);
+                        go(path, changed, Again { idle: Some((Duration::from_secs(24 * 60 * 60), changed_now)), ticket: Some(n) }, p);
                     }
                 }
                 Some((n, _)) => old(path, Some(n), p),
@@ -1589,7 +2115,7 @@ fn plan_clones(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, 
         }
         found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         for (_, name, dir, changed) in found {
-            folder(&root, &id, &name, dir, changed, Again { idle: Some((idle, newest_now)), ticket: None, closed_clones: None }, p);
+            folder(&root, &id, &name, dir, changed, Again { idle: Some((idle, newest_now)), ticket: None }, p);
         }
     }
 }
@@ -1669,7 +2195,8 @@ fn item(agent: &str, rel: String, path: PathBuf) -> Item {
         opens: false,
         to_check: false,
         doubt: false,
-        ignored: vec![],
+        loses: None,
+        category: "",
         holds_repos: false,
     }
 }
@@ -1818,37 +2345,19 @@ fn untracked(rt: &tokio::runtime::Handle, mut p: Plan) -> Plan {
     p
 }
 
-/// Why the sweep keeps `path` when it is a `scratch/` entry with git repos in it that `git` doesn't find safe; None
-/// for anything else.
-fn scratch_kept(id: &str, path: &Path, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck) -> Option<String> {
-    if !in_scratch(id, path) || !holds_git(path) {
-        return None;
-    }
-    let Some(entry) = path.file_name().and_then(|n| n.to_str()) else { return Some("holds a git clone".into()) };
-    let c = git(id, entry);
-    (c.state != "safe").then(|| format!("kept: {}", c.lines.join(" · ")))
-}
-
 /// Whether `path` is `<workspace id>/scratch/<entry>`.
 fn in_scratch(id: &str, path: &Path) -> bool {
     path.parent().is_some_and(|s| s.file_name().is_some_and(|n| n == "scratch") && s.parent().and_then(Path::file_name).is_some_and(|n| n == id))
 }
 
-/// Why the sweep keeps planned folder `f` after all, its git asked again just before it goes: a closed ticket's
-/// `scratch/<n>` whose clones go unchecked stays for a worktree outside or a repo borrowing its objects (the borrowers
-/// come from [`lent`]'s walk, reused for a minute, so one made in the last minute can be missed: a fresh walk per
-/// folder takes 13-16 s on real storage); another
-/// `scratch/` entry with git repos when `git` (agent, entry) doesn't find it safe; a build folder with git repos in it
-/// (`.venv/src/<pkg>`) when `build_git` (folder, rel) doesn't. None when it still goes.
-fn git_kept(root: &Path, f: &Folder, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, build_git: &dyn Fn(&Path, &str) -> crate::git_check::GitCheck) -> Option<String> {
-    if f.again.closed_clones.is_some() {
-        if worktree_outside(&f.path) {
-            return Some("a repo in it has a worktree outside".into());
-        }
-        return borrowed(&lent(root), &f.path).then(|| BORROWED.into());
-    }
+/// Why the sweep keeps planned folder `f` after all, asked again just before it goes: a `scratch/` entry whose
+/// deletion would now break something outside it ([`scratch_breaks`]: the borrowers come from [`lent`]'s walk, reused
+/// for a minute, so one made in the last minute can be missed: a fresh walk per folder takes 13-16 s on real storage);
+/// a build folder with git repos in it (`.venv/src/<pkg>`) when `build_git` (folder, rel) doesn't find them safe. None
+/// when it still goes.
+fn git_kept(root: &Path, f: &Folder, build_git: &dyn Fn(&Path, &str) -> crate::git_check::GitCheck) -> Option<String> {
     if in_scratch(&f.agent, &f.path) {
-        return scratch_kept(&f.agent, &f.path, git);
+        return scratch_breaks(root, &f.path).map(String::from);
     }
     if !holds_git(&f.path) {
         return None;
@@ -1896,7 +2405,7 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
     for b in signed_in(ws, &mut links) {
         let (_, changed) = measure(&b);
         if now.duration_since(changed).unwrap_or_default() >= idle {
-            folder(root, id, &rel(&b), b, changed, Again { idle: Some((idle, newest_now)), ticket: None, closed_clones: None }, p);
+            folder(root, id, &rel(&b), b, changed, Again { idle: Some((idle, newest_now)), ticket: None }, p);
         } else {
             p.skipped.push(skip(id, &rel(&b), &format!("younger than {}", days(idle))));
         }
@@ -1905,7 +2414,7 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
     for b in builds {
         let (_, changed) = measure(&b);
         if now.duration_since(changed).unwrap_or_default() >= idle {
-            folder(root, id, &rel(&b), b, changed, Again { idle: Some((idle, newest_now)), ticket: None, closed_clones: None }, p);
+            folder(root, id, &rel(&b), b, changed, Again { idle: Some((idle, newest_now)), ticket: None }, p);
             continue;
         }
         let caches = if cache { caches_in(&b) } else { vec![] };
@@ -2027,18 +2536,18 @@ fn quoted(path: &Path) -> String {
 }
 
 /// Removes the folders (or only their planned files) into `log`, showing it after each; an agent that started
-/// working keeps its, a folder with git repos in it goes only when [`git_kept`], with `git` and `build_git`, asked just
-/// before, still finds nothing to lose, and a clone or worktree only when `clone_git` (agent, its name), Check asked
+/// working keeps its, a `scratch/` entry or a build folder with git repos in it goes only when [`git_kept`], with
+/// `build_git`, asked just before, still finds nothing to lose, and a clone or worktree only when `clone_git` (agent, its name), Check asked
 /// just before, says it is safe. Clones are checked [`crate::git_check::CHECKS_AT_ONCE`] at a time, worktrees apart
 /// from base clones: a base clone is checked only once the worktrees planned before it are gone. A folder's age and
 /// ticket are read again before it goes ([`kept_now`]), as of `now` and by `ticket`: after its git check, and before
 /// `busy` is asked a last time.
 #[allow(clippy::too_many_arguments)]
-fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, now: SystemTime, ticket: &dyn Fn(&str, u64) -> Ticket, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, build_git: &dyn Fn(&Path, &str) -> crate::git_check::GitCheck, clone_git: &(dyn Fn(&str, &str) -> crate::git_check::GitCheck + Sync), log: &mut Log, show: &dyn Fn(&Log)) {
+fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, now: SystemTime, ticket: &dyn Fn(&str, u64) -> Ticket, build_git: &dyn Fn(&Path, &str) -> crate::git_check::GitCheck, clone_git: &(dyn Fn(&str, &str) -> crate::git_check::GitCheck + Sync), log: &mut Log, show: &dyn Fn(&Log)) {
     let base = |f: &Folder| f.path.join(".git").symlink_metadata().is_ok_and(|m| m.is_dir());
     let mut checks: HashMap<PathBuf, crate::git_check::GitCheck> = HashMap::new();
     // A clone whose check gave no answer (it panicked) stays, saying so.
-    let not_checked = || crate::git_check::GitCheck { state: "unknown", lines: vec!["not checked".into()], ignored: vec![] };
+    let not_checked = || crate::git_check::GitCheck { state: "unknown", lines: vec!["not checked".into()], loses: Default::default() };
     for (n, f) in folders.iter().enumerate() {
         let f = f.clone();
         let (error, bytes, done) = if !f.files.is_empty() {
@@ -2077,7 +2586,7 @@ fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, now: Sy
                 let (e, b) = removed(remove(root, &f.path), &f.path, bytes);
                 (e, b, String::new())
             }
-        } else if let Some(why) = git_kept(root, &f, git, build_git).or_else(|| kept_now(&f, now, ticket)) {
+        } else if let Some(why) = git_kept(root, &f, build_git).or_else(|| kept_now(&f, now, ticket)) {
             log.skipped.push(skip(&f.agent, &f.rel, &why));
             show(log);
             continue;
@@ -2091,7 +2600,7 @@ fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, now: Sy
                 (e, b, String::new())
             }
         };
-        log.push(Line { agent: f.agent, path: f.path, rel: f.rel, bytes, error, command: f.command, done });
+        log.push(Line { agent: f.agent, path: f.path, rel: f.rel, bytes, error, command: f.command, done, anyway: None });
         show(log);
     }
 }
@@ -2103,9 +2612,7 @@ fn kept_now(f: &Folder, now: SystemTime, ticket: &dyn Fn(&str, u64) -> Ticket) -
     if let Some(n) = f.again.ticket {
         let limit = match ticket(&f.agent, n) {
             Ticket::Open => return Some(format!("#{n} is open")),
-            t if t.done() => f.again.closed_clones.unwrap_or(Duration::from_secs(24 * 60 * 60)),
-            // Its clones go unchecked only on a closed ticket.
-            _ if f.again.closed_clones.is_some() => return Some(format!("couldn't confirm #{n} is closed")),
+            t if t.done() => Duration::from_secs(24 * 60 * 60),
             _ => TEST_IDLE,
         };
         idle = idle.map(|(_, changed)| (limit, changed));
@@ -3189,7 +3696,7 @@ mod tests {
         let p = untracked(rt.handle(), plan(storage, only, busy, now, idle, cache));
         let mut log = Log { skipped: p.skipped, ..Default::default() };
         let root = storage.canonical().unwrap();
-        apply(&root, p.folders, busy, now, &no_ticket, &no_git, &build_of(&root), &no_clone, &mut log, &|_| {});
+        apply(&root, p.folders, busy, now, &no_ticket, &build_of(&root), &no_clone, &mut log, &|_| {});
         log
     }
 
@@ -3211,15 +3718,6 @@ mod tests {
     /// A ticket's state, for a sweep with no `scratch/<n>` entry.
     fn no_ticket(id: &str, n: u64) -> Ticket {
         unreachable!("no ticket asked about for {id}/scratch/{n}")
-    }
-
-    /// The git check for a sweep with no `scratch/` entry holding repos.
-    fn no_elsewhere(_: &str, _: u64) -> bool {
-        false
-    }
-
-    fn no_git(id: &str, entry: &str) -> crate::git_check::GitCheck {
-        unreachable!("no git check for {id}/scratch/{entry}")
     }
 
     impl Log {
@@ -3788,10 +4286,10 @@ mod tests {
             .collect();
         let cached = |ws: &Path| ws.join(".cargo-build/debug/incremental").exists();
 
-        run(&st, None, None, false).await;
+        run(&st, None, None, None).await;
         assert!(ws.iter().all(|(_, ws)| cached(ws)), "the daily sweep keeps a young cache");
 
-        run(&st, None, None, true).await;
+        run(&st, None, None, Some(&[])).await;
         for (role, ws) in &ws {
             assert_eq!(cached(ws), !drops_build_cache(role), "{role}");
             assert!(ws.join(".cargo-build/debug/deps/libx.rlib").exists(), "{role}'s deps stay");
@@ -3840,6 +4338,71 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn the_scratch_of_a_ticket_the_delivery_closes_goes_once_its_agents_are_out_of_their_run_whatever_its_age() {
+        let st = crate::tasks::tests::state();
+        let (dev, dev_ws, fake) = scratch_agent(&st, "Dev");
+        let qa = crate::tasks::tests::agent(&st, "QA");
+        let qa = st.db.update_agent(&qa.id, |a| (a.project, a.projects) = ("loft".into(), vec!["loft".into()])).unwrap().unwrap();
+        let qa_ws = crate::agents::workspace(&st, &qa.id);
+        // #413 is open on GitHub: the Delivery, not GitHub, says the ticket is done. Written a moment ago.
+        for ws in [&dev_ws, &qa_ws] {
+            file(&ws.join("scratch/413/out.log"));
+            fs::write(ws.join("scratch/413/big.bin"), vec![1u8; 64 * 1024]).unwrap();
+            file(&ws.join("scratch/413r2/out.log"));
+        }
+        // Other tickets' scratch: #412 merged on GitHub with no Delivery closing it, #41 shares a prefix, and a loose one.
+        for rel in ["scratch/412/out.log", "scratch/41/out.log", "scratch/4130/out.log", "scratch/foo/out.log"] {
+            file(&dev_ws.join(rel));
+        }
+        let running = |id: &str| st.rt.lock().unwrap().running.insert(id.to_string(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        running(&dev.id);
+        running(&qa.id);
+
+        ticket_ended(&st, "octo/loft#413", &[dev.id.clone(), qa.id.clone()]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(dev_ws.join("scratch/413").exists() && qa_ws.join("scratch/413").exists(), "nothing goes while they work");
+
+        // The Dev's run ends: its scratch of #413 goes, QA's waits for QA's run.
+        st.rt.lock().unwrap().running.remove(&dev.id);
+        run_left(&st, &dev.id);
+        let start = Instant::now();
+        while dev_ws.join("scratch/413r2").exists() && start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!dev_ws.join("scratch/413").exists() && !dev_ws.join("scratch/413r2").exists());
+        for rel in ["scratch/412", "scratch/41", "scratch/4130", "scratch/foo"] {
+            assert!(dev_ws.join(rel).exists(), "{rel} keeps its own rules");
+        }
+        assert!(qa_ws.join("scratch/413").exists() && qa_ws.join("scratch/413r2").exists(), "QA still works");
+        assert!(!fake.seen("/repos/octo/loft/issues/").iter().any(|s| s.path == "/repos/octo/loft/issues/413"), "GitHub isn't asked about #413");
+        {
+            let _one = RUNNING.lock().await;
+            let axum::Json(l) = log(axum::extract::State(st.clone()), Default::default()).await;
+            assert_eq!(l.what, "Sweep at ticket end octo/loft#413");
+            assert_eq!(removed_rels(&l), ["scratch/413", "scratch/413r2"]);
+            let line = l.lines.iter().find(|x| x.rel == "scratch/413").unwrap();
+            assert!(line.bytes >= 64 * 1024 && line.agent == dev.id, "{line:?}");
+            assert!(l.skipped.contains(&skip(&dev.id, "scratch/412", "younger than 1 day")), "{:?}", l.skipped);
+        }
+
+        st.rt.lock().unwrap().running.remove(&qa.id);
+        run_left(&st, &qa.id);
+        let start = Instant::now();
+        while qa_ws.join("scratch/413r2").exists() && start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!qa_ws.join("scratch/413").exists() && !qa_ws.join("scratch/413r2").exists(), "QA's goes after its run");
+        assert!(st.rt.lock().unwrap().sweep_queue.is_empty());
+    }
+
+    #[test]
+    fn a_ticket_s_tag_gives_the_number_its_scratch_goes_by() {
+        assert_eq!(tag_number("#7"), Some(7));
+        assert_eq!(tag_number("octo/loft#589"), Some(589));
+        assert_eq!(tag_number("\"Fix #12 in the list\""), None, "a local plan's ticket has no number");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_log_says_what_happened_in_the_past_tense_with_the_agent_s_name() {
         let st = crate::tasks::tests::state();
         let (a, ws) = workspace_with_everything(&st, "Loft Tester");
@@ -3847,7 +4410,7 @@ mod tests {
         assert_eq!((l.what.as_str(), l.title.as_str()), ("Clean", "Cleaned Loft Tester"));
         let l = clean_paths(&st, None, vec![]).await;
         assert_eq!((l.what.as_str(), l.title.as_str()), ("Clean all", "Cleaned all agents"));
-        let l = run(&st, Some("Daily sweep"), None, false).await;
+        let l = run(&st, Some("Daily sweep"), None, None).await;
         assert_eq!(l.title, "Daily sweep");
         assert!(l.ended_at.is_some_and(|e| Some(e) >= l.at), "{:?}", (l.at, l.ended_at));
         // A log saved before titles still reads.
@@ -3882,7 +4445,7 @@ mod tests {
         let axum::Json(empty) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert!(empty.at.is_none());
 
-        run(&st, Some("Daily sweep"), None, false).await;
+        run(&st, Some("Daily sweep"), None, None).await;
         let axum::Json(l) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert_eq!((l.what.as_str(), l.removed, l.running), ("Daily sweep", 5, false));
         let target = ws.canonical().unwrap().join("loft/target");
@@ -3895,7 +4458,9 @@ mod tests {
         }
         let axum::Json(saved) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert_eq!((saved.what.as_str(), saved.removed, saved.freed_bytes), ("Daily sweep", 5, l.freed_bytes));
-        assert_eq!(saved.lines.len(), 5);
+        // The 5 removals, and the clone's git cleanup.
+        assert_eq!(saved.lines.len(), 6);
+        assert_eq!(saved.lines.last().map(|x| (x.rel.as_str(), x.done.as_str())), Some(("loft", GC_DONE)));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4029,7 +4594,7 @@ mod tests {
         let st = crate::tasks::tests::state();
         let gone = st.cfg.storage_dir.join("target");
         let mut log = Log::default();
-        log.push(Line { agent: "a".into(), path: gone.clone(), rel: "target".into(), bytes: 0, error: Some("no longer there".into()), command: String::new(), done: String::new() });
+        log.push(Line { agent: "a".into(), path: gone.clone(), rel: "target".into(), bytes: 0, error: Some("no longer there".into()), command: String::new(), done: String::new(), anyway: None });
         assert_eq!((log.failed, log.removed, log.lines.len()), (0, 0, 0));
         assert_eq!((log.skipped[0].rel.as_str(), log.skipped[0].reason.as_str()), ("target", "already removed"));
         // One Loft can't even look at (a parent it may not read) isn't known to be gone: a failure.
@@ -4039,14 +4604,14 @@ mod tests {
             let locked = st.cfg.storage_dir.join("locked");
             std::fs::create_dir_all(locked.join("target")).unwrap();
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-            log.push(Line { agent: "a".into(), path: locked.join("target"), rel: "locked/target".into(), bytes: 0, error: Some("Permission denied".into()), command: String::new(), done: String::new() });
+            log.push(Line { agent: "a".into(), path: locked.join("target"), rel: "locked/target".into(), bytes: 0, error: Some("Permission denied".into()), command: String::new(), done: String::new(), anyway: None });
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!((log.failed, log.skipped.len()), (1, 1), "{:?}", log.skipped);
             log = Log { skipped: log.skipped, ..Default::default() };
         }
         // One still there that couldn't be removed is a failure.
         std::fs::create_dir_all(&gone).unwrap();
-        log.push(Line { agent: "a".into(), path: gone, rel: "target".into(), bytes: 0, error: Some("Permission denied".into()), command: String::new(), done: String::new() });
+        log.push(Line { agent: "a".into(), path: gone, rel: "target".into(), bytes: 0, error: Some("Permission denied".into()), command: String::new(), done: String::new(), anyway: None });
         assert_eq!(log.failed, 1);
     }
 
@@ -4346,7 +4911,7 @@ mod tests {
         let p = deps_plan(&storage);
         fs::remove_file(deps.join("a.o")).unwrap();
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders.clone(), &|_| false, SystemTime::now(), &no_ticket, &no_git, &no_build, &no_clone, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders.clone(), &|_| false, SystemTime::now(), &no_ticket, &no_build, &no_clone, &mut log, &|_| {});
         assert_eq!((log.removed, log.failed, log.lines[0].bytes > 0), (1, 0, true), "{:?}", log.lines);
 
         let deps = deps_by_age(&storage.join("a"));
@@ -4358,7 +4923,7 @@ mod tests {
             asked.get() > 1
         };
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &busy, SystemTime::now(), &no_ticket, &no_git, &no_build, &no_clone, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &busy, SystemTime::now(), &no_ticket, &no_build, &no_clone, &mut log, &|_| {});
         assert!(!deps.join("a.o").exists() && deps.join("b.o").exists());
         assert_eq!(log.lines[0].error.as_deref(), Some("agent started working"));
         assert_eq!(log.freed_bytes, fs::metadata(deps.join("b.o")).unwrap().blocks() * 512, "the first file's freed bytes count");
@@ -4432,7 +4997,7 @@ mod tests {
         age_by(&ws, Duration::from_secs(2 * 24 * 60 * 60));
         assert_eq!(idle(&st.settings.get()), IDLE, "with nothing saved, 3 days as before");
 
-        let l = run(&st, None, Some(&a.id), false).await;
+        let l = run(&st, None, Some(&a.id), None).await;
         assert_eq!(l.removed, 0, "{:?}", l.lines);
         assert!(l.skipped.contains(&skip(&a.id, "loft/target", "younger than 3 days")), "{:?}", l.skipped);
         assert!(ws.join("loft/target/debug/app").exists());
@@ -4441,7 +5006,7 @@ mod tests {
         s.build_output_days = 1;
         st.settings.save(s).unwrap();
         file(&ws.join("loft/frontend/node_modules/fresh/index.js"));
-        let l = run(&st, None, Some(&a.id), false).await;
+        let l = run(&st, None, Some(&a.id), None).await;
         for gone in ["loft/target", "loft/ios/build", "loft/Pkg/.build"] {
             assert!(!ws.join(gone).exists(), "{gone} stays: {:?}", l.skipped);
         }
@@ -4511,10 +5076,10 @@ mod tests {
         let _anew = Anew::start();
         let mut p = untracked(rt.handle(), plan(&storage, None, &|_| false, now, IDLE, &|_| false));
         assert_eq!(p.folders.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["scratch/debug-py/py/.pytest_cache"]);
-        plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Unknown, &no_elsewhere, &no_git, &mut p);
+        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Unknown, &[], &mut p);
         assert_eq!(p.folders.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["scratch/debug-py"], "the entry takes its cache");
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &|_| false, now, &|_, _| Ticket::Unknown, &no_git, &no_build, &no_clone, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, now, &|_, _| Ticket::Unknown, &no_build, &no_clone, &mut log, &|_| {});
         assert_eq!((log.lines.len(), log.removed, log.failed), (1, 1, 0), "{:?}", log.lines);
         assert_eq!(log.freed_bytes, bytes);
         assert!(!ws.join("scratch/debug-py").exists());
@@ -4531,7 +5096,7 @@ mod tests {
         // An agent builds while the sweep is still on other folders.
         file(&ws.join("loft/target/fresh.o"));
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_git, &no_build, &no_clone, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_build, &no_clone, &mut log, &|_| {});
         assert!(log.skipped.contains(&skip("a", "loft/target", "younger than 3 days")), "{:?}", log.skipped);
         assert!(ws.join("loft/target/fresh.o").exists());
     }
@@ -4546,10 +5111,10 @@ mod tests {
         plan_clones(&storage, None, &|_| false, SystemTime::now(), Duration::from_secs(7 * 24 * 60 * 60), &mut p);
         let check = |_: &str, _: &str| {
             file(&ws.join("c1/fresh.txt"));
-            crate::git_check::GitCheck { state: "safe", lines: vec![], ignored: vec![] }
+            crate::git_check::GitCheck { state: "safe", lines: vec![], loses: Default::default() }
         };
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_git, &no_build, &check, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_build, &check, &mut log, &|_| {});
         assert_eq!(log.skipped, [skip("a", "c1", "younger than 7 days")]);
         assert!(ws.join("c1/fresh.txt").exists());
     }
@@ -4561,14 +5126,14 @@ mod tests {
         file(&ws.join("scratch/412/run.log"));
         let now = SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60);
         let mut p = Plan::default();
-        plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Merged, &no_elsewhere, &no_git, &mut p);
+        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Merged, &[], &mut p);
         let started = std::cell::Cell::new(false);
         let ticket = |_: &str, _: u64| {
             started.set(true);
             Ticket::Merged
         };
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &|_| started.get(), now, &ticket, &no_git, &no_build, &no_clone, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &|_| started.get(), now, &ticket, &no_build, &no_clone, &mut log, &|_| {});
         assert_eq!(log.lines[0].error.as_deref(), Some("agent started working"));
         assert!(ws.join("scratch/412/run.log").exists());
     }
@@ -4587,7 +5152,7 @@ mod tests {
         let debug = ws.join("loft/target/debug");
         fs::set_permissions(&debug, fs::Permissions::from_mode(0o000)).unwrap();
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_git, &no_build, &no_clone, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_build, &no_clone, &mut log, &|_| {});
         fs::set_permissions(&debug, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(log.skipped.iter().any(|s| s.rel == "loft/target" && s.reason.starts_with("couldn't read it")), "{:?}", log.skipped);
         assert!(debug.join("old.o").exists());
@@ -4600,15 +5165,15 @@ mod tests {
         file(&ws.join("scratch/412/run.log"));
         let now = SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60);
         let mut p = Plan::default();
-        plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Merged, &no_elsewhere, &no_git, &mut p);
+        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Merged, &[], &mut p);
         assert_eq!(planned(&p), ["scratch/412"]);
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders.clone(), &|_| false, now, &|_, _| Ticket::Open, &no_git, &no_build, &no_clone, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders.clone(), &|_| false, now, &|_, _| Ticket::Open, &no_build, &no_clone, &mut log, &|_| {});
         assert_eq!(log.skipped, [skip("a", "scratch/412", "#412 is open")]);
         assert!(ws.join("scratch/412/run.log").exists());
         // Still closed: it goes as planned.
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &|_| false, now, &|_, _| Ticket::Merged, &no_git, &no_build, &no_clone, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, now, &|_, _| Ticket::Merged, &no_build, &no_clone, &mut log, &|_| {});
         assert_eq!(removed_rels(&log), ["scratch/412"]);
     }
 
@@ -4679,7 +5244,7 @@ mod tests {
         }
         file(&ws.join("scratch/loose.txt"));
 
-        let l = run(&st, None, None, false).await;
+        let l = run(&st, None, None, None).await;
         // Fresh folders stay, even for a closed ticket (it may be another project's number).
         assert!(l.lines.is_empty(), "{:?}", l.lines);
         assert!(l.skipped.contains(&skip(&a.id, "scratch/413", "#413 is open")));
@@ -4693,13 +5258,13 @@ mod tests {
         // moving `now` on, not their mtime.
         let mut p = Plan::default();
         let later = SystemTime::now() + Duration::from_secs(2 * 24 * 3600);
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, later, WEEK, &ticket_of, &no_elsewhere, &git_of(&st.cfg.storage_dir), &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, later, &ticket_of, &[], &mut p);
         assert_eq!(planned(&p), ["scratch/412", "scratch/414"]);
 
         // A week unchanged: all but the open ticket's.
         let mut p = Plan::default();
         let week = SystemTime::now() + Duration::from_secs(8 * 24 * 3600);
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, week, WEEK, &ticket_of, &no_elsewhere, &git_of(&st.cfg.storage_dir), &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, week, &ticket_of, &[], &mut p);
         assert_eq!(planned(&p), ["scratch/412", "scratch/414", "scratch/415", "scratch/999", "scratch/foo", "scratch/loose.txt"]);
     }
 
@@ -4733,175 +5298,163 @@ mod tests {
         file(&ws.join("notes/new.log"));
 
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), WEEK, &ticket_of, &no_elsewhere, &git_of(&st.cfg.storage_dir), &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &ticket_of, &[], &mut p);
         let mut want: Vec<String> = ["a.xcresult", "big.txt", "dev.log", "logs.logarchive", "new.log", "qa/crash.ips", "runs/1/maestro.log"].iter().map(|f| format!("notes/{f}")).collect();
         want.sort();
         assert_eq!(planned(&p), want);
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), WEEK, &ticket_of, &no_elsewhere, &git_of(&st.cfg.storage_dir), &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), &ticket_of, &[], &mut p);
         assert!(p.folders.is_empty(), "young test output stays: {:?}", p.folders);
         // Run for real: nothing is removed, and no report is ever.
-        run(&st, None, None, false).await;
+        run(&st, None, None, None).await;
         for f in keep {
             assert!(ws.join("notes").join(f).exists(), "{f}");
         }
         let _ = a;
     }
 
-    /// The sweep's git check of a scratch entry, on a runtime of its own: the test's own can't block on it.
-    fn git_of(storage: &Path) -> impl Fn(&str, &str) -> crate::git_check::GitCheck + '_ {
-        move |id, entry| std::thread::scope(|s| s.spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(crate::git_check::scratch(storage, id, entry))).join().unwrap())
-    }
-
     // One of the repos has a `.git` symlink: Unix only.
     #[cfg(unix)]
-    /// Scratch entries holding git repos in `ws`: those with nothing to lose, and those to keep with their reason.
-    fn scratch_repos(ws: &Path) -> (Vec<&'static str>, Vec<(&'static str, String)>) {
+    /// Scratch entries holding git repos in `ws`, as test Lofts and benchmarks leave them: work committed and not
+    /// pushed, uncommitted or stashed, a bare repo, a remote `remote` names, a `.git` symlink. Every entry's name.
+    fn scratch_repos(ws: &Path, remote: &str) -> Vec<&'static str> {
         let s = ws.join("scratch");
         let config = |dir: &Path| {
             for kv in [["user.name", "T"], ["user.email", "t@example.com"]] {
                 git(dir, &["config", kv[0], kv[1]]);
             }
         };
+        let committed = |dir: &Path| {
+            git(dir, &["init", "-q", "-b", "main"]);
+            config(dir);
+            commit_in(dir, "a.txt");
+        };
         // A test Loft's fake project: `git init`, a made-up remote, no commit.
         git(&s.join("412/projects/demo"), &["init", "-q", "-b", "main"]);
-        git(&s.join("412/projects/demo"), &["remote", "add", "origin", "https://127.0.0.1:1/demo.git"]);
+        git(&s.join("412/projects/demo"), &["remote", "add", "origin", remote]);
         file(&s.join("412/out.log"));
+        // A commit for an open ticket, its remote the one `remote` names.
+        committed(&s.join("413/repo"));
+        git(&s.join("413/repo"), &["remote", "add", "origin", remote]);
         git(&s.join("no-remote"), &["init", "-q"]);
-        git(&s.join("deep/a/b/c/d/repo"), &["init", "-q"]);
-        // Everything committed and pushed, to a remote outside agent storage; and to one inside it, which can go too.
-        let pushed_to = |entry: &str, remote: &Path| {
-            git(remote, &["init", "-q", "--bare", "-b", "main"]);
-            git(&s.join(entry), &["clone", "-q", remote.to_str().unwrap(), "repo"]);
-            let repo = s.join(entry).join("repo");
-            config(&repo);
-            git(&repo, &["switch", "-q", "-c", "main"]);
-            commit_in(&repo, "a.txt");
-            git(&repo, &["push", "-q", "-u", "origin", "main"]);
-            repo
-        };
-        // The remote is outside agent storage, so it outlasts the folder.
-        let remote = temp().join("remote.git");
-        pushed_to("pushed", &remote);
-        pushed_to("inside", &s.join("inside/origin.git"));
+        committed(&s.join("deep/a/b/c/d/repo"));
+        // Everything committed and pushed to a remote outside agent storage.
+        let outside = temp().join("remote.git");
+        git(&outside, &["init", "-q", "--bare", "-b", "main"]);
+        git(&s.join("pushed"), &["clone", "-q", outside.to_str().unwrap(), "repo"]);
+        config(&s.join("pushed/repo"));
         file(&s.join("plain/out.log"));
-
         git(&s.join("dirty/projects/demo"), &["init", "-q", "-b", "main"]);
         file(&s.join("dirty/projects/demo/new.txt"));
-        git(&s.join("local/repo"), &["init", "-q", "-b", "main"]);
-        config(&s.join("local/repo"));
-        commit_in(&s.join("local/repo"), "a.txt");
-        git(&s.join("stashed"), &["clone", "-q", remote.to_str().unwrap(), "repo"]);
-        let stashed = s.join("stashed/repo");
-        config(&stashed);
-        fs::write(stashed.join("a.txt"), "changed").unwrap();
-        git(&stashed, &["stash", "-q"]);
-        git(&s.join("self"), &["init", "-q", "-b", "main"]);
-        config(&s.join("self"));
-        commit_in(&s.join("self"), "a.txt");
+        committed(&s.join("unpushed/repo"));
+        git(&s.join("unpushed/repo"), &["remote", "add", "origin", remote]);
+        committed(&s.join("stashed/repo"));
+        fs::write(s.join("stashed/repo/a.txt"), "changed").unwrap();
+        git(&s.join("stashed/repo"), &["stash", "-q"]);
+        committed(&s.join("self"));
+        git(&s.join("bare/seed.git"), &["init", "-q", "--bare", "-b", "main"]);
+        git(&s.join("self"), &["push", "-q", s.join("bare/seed.git").to_str().unwrap(), "main"]);
         // A worktree of a clone outside the folder, and a `.git` symlink.
-        let base = ws.join("base");
-        git(&base, &["init", "-q", "-b", "main"]);
-        config(&base);
-        commit_in(&base, "a.txt");
+        committed(&ws.join("base"));
         fs::create_dir_all(s.join("away")).unwrap();
-        git(&base, &["worktree", "add", "-q", "--detach", s.join("away/wt").to_str().unwrap()]);
+        git(&ws.join("base"), &["worktree", "add", "-q", "--detach", s.join("away/wt").to_str().unwrap()]);
         git(&s.join("linked/real"), &["init", "-q"]);
         fs::create_dir_all(s.join("linked/repo")).unwrap();
         std::os::unix::fs::symlink(s.join("linked/real/.git"), s.join("linked/repo/.git")).unwrap();
-        let kept = vec![
-            ("dirty", "projects/demo: Uncommitted changes (1 file)".to_string()),
-            ("inside", "origin.git: Can't check: a bare repo: its branches aren't checked · repo: 1 commit not pushed (main) · repo: Remote origin is inside agent storage: it can go too".into()),
-            ("local", "repo: 1 commit not pushed (main)".into()),
-            ("stashed", "repo: Stashed changes".into()),
-            ("self", "self: 1 commit not pushed (main)".into()),
-            ("away", "wt: Can't check: git folder outside scratch/away".into()),
-            ("linked", "repo: Can't check: its .git is a symlink".into()),
-        ];
-        (vec!["412", "deep", "no-remote", "plain", "pushed"], kept)
+        vec!["412", "413", "away", "bare", "deep", "dirty", "linked", "no-remote", "plain", "pushed", "self", "stashed", "unpushed"]
+    }
+
+    /// A remote that never answers, and how many times anything connected to it: git asking it (`git ls-remote`,
+    /// a fetch) shows as a connection.
+    fn silent_remote() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://127.0.0.1:{}/demo.git", l.local_addr().unwrap().port());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        std::thread::spawn(move || {
+            let mut held = vec![];
+            for c in l.incoming().flatten() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                held.push(c);
+            }
+        });
+        (url, hits)
     }
 
     // One of the repos has a `.git` symlink: Unix only.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn clean_lists_scratch_repos_with_nothing_to_lose_ticked_and_locks_the_others_with_the_repo_and_reason() {
+    async fn clean_lists_every_scratch_entry_unlocked_whatever_its_repos_hold_and_deletes_it_with_no_check() {
         let st = crate::tasks::tests::state();
         let (a, ws, _fake) = scratch_agent(&st, "Cloner");
-        let (safe, kept) = scratch_repos(&ws);
+        let (remote, hits) = silent_remote();
+        let entries = scratch_repos(&ws, &remote);
         git(&ws.join("notes/clone"), &["init", "-q"]);
         file(&ws.join("notes/clone/dev.log"));
 
         let items = preview_of(&st, Some(&a.id)).await;
         let by = |n: &str| items.iter().find(|i| i.rel == format!("scratch/{n}")).unwrap_or_else(|| panic!("no {n}")).clone();
-        for n in &safe {
+        // None locked, nothing to check: ticked by its ticket, an open one's unticked.
+        for n in &entries {
             let i = by(n);
-            assert!(i.ticked && i.blocked.is_empty(), "{n}: {i:?}");
+            assert!(i.blocked.is_empty() && i.warning.is_empty() && !i.to_check, "{n}: {i:?}");
+            assert_eq!(i.ticked, *n != "413", "{n}: {i:?}");
         }
         assert_eq!(by("412").label, "#412 merged");
-        assert_eq!(by("412").note, "1 git repo in it with nothing uncommitted, unpushed or stashed: safe to delete");
-        for (n, why) in &kept {
-            let i = by(n);
-            assert_eq!((i.ticked, i.blocked.as_str()), (false, why.as_str()), "{n}");
-        }
+        assert_eq!(by("413").label, "#413 open");
+        assert_eq!(by("unpushed").label, "debug output");
         assert!(!items.iter().any(|i| i.rel.starts_with("notes/clone/")), "a clone in notes isn't opened");
         // A log inside a clone in notes/ can't be removed by path.
         let log = clean_paths(&st, Some(&a.id), vec![ws.join("notes/clone/dev.log")]).await;
         assert!(log.lines.iter().all(|l| l.error.is_some()) && ws.join("notes/clone/dev.log").exists(), "{:?}", log.lines);
 
-        // Checked again at removal: one that gained a file since the table loaded stays.
+        // Ticked, the open ticket's too: all go, with no check, though their remote never answers.
         file(&ws.join("scratch/no-remote/new.txt"));
-        let paths = safe.iter().chain(kept.iter().map(|(n, _)| n)).map(|n| ws.join("scratch").join(n)).collect();
-        let log = clean_paths(&st, Some(&a.id), paths).await;
-        let mut want: Vec<String> = safe.iter().filter(|n| **n != "no-remote").map(|n| format!("scratch/{n}")).collect();
-        want.sort();
+        let paths = entries.iter().map(|n| ws.join("scratch").join(n)).collect();
+        let log = tokio::time::timeout(Duration::from_secs(30), clean_paths(&st, Some(&a.id), paths)).await.expect("the clean waited on a remote");
+        let want: Vec<String> = entries.iter().map(|n| format!("scratch/{n}")).collect();
         assert_eq!(removed_rels(&log), want, "{:?}", log.skipped);
-        assert!(log.skipped.contains(&skip(&a.id, "scratch/no-remote", "kept: no-remote: Uncommitted changes (1 file)")));
-        for (n, why) in &kept {
-            assert!(log.skipped.contains(&skip(&a.id, &format!("scratch/{n}"), &format!("kept: {why}"))), "{n}: {:?}", log.skipped);
-            assert!(ws.join("scratch").join(n).exists(), "{n}");
-        }
+        assert!(log.skipped.is_empty(), "{:?}", log.skipped);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "no git asked the remote");
+        assert!(!ws.join("scratch/unpushed").exists() && ws.join("base/a.txt").exists() && reads(&ws.join("base")));
     }
 
     // One of the repos has a `.git` symlink: Unix only.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_sweep_removes_scratch_repos_with_nothing_to_lose_by_the_usual_rules_and_keeps_the_others() {
+    async fn the_sweep_removes_scratch_repos_by_the_usual_rules_whatever_they_hold() {
         let st = crate::tasks::tests::state();
         let (a, ws, _fake) = scratch_agent(&st, "Sweeper");
-        let (safe, kept) = scratch_repos(&ws);
-        let git_check = git_of(&st.cfg.storage_dir);
+        let (remote, hits) = silent_remote();
+        let entries = scratch_repos(&ws, &remote);
         let plan_at = |now: SystemTime| {
             let mut p = Plan::default();
-            plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, now, WEEK, &ticket_of, &no_elsewhere, &git_check, &mut p);
+            plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, now, &ticket_of, &[], &mut p);
             p
         };
         // Fresh: #412 is merged, but a day unchanged has to pass.
         let p = plan_at(SystemTime::now());
         assert!(p.folders.is_empty(), "{:?}", p.folders);
         assert!(p.skipped.contains(&skip(&a.id, "scratch/412", "younger than 1 day")));
-        // Two days on: #412 goes, its repo having nothing to lose.
+        // Two days on: #412 goes.
         assert_eq!(planned(&plan_at(SystemTime::now() + Duration::from_secs(2 * 24 * 3600))), ["scratch/412"]);
-        // A week on: every one with nothing to lose, at any depth; the rest are kept with the repo and reason.
+        // A week on: every one but the open ticket's, whatever its repos hold.
         let p = plan_at(SystemTime::now() + Duration::from_secs(8 * 24 * 3600));
-        let want: Vec<String> = safe.iter().map(|n| format!("scratch/{n}")).collect();
+        let want: Vec<String> = entries.iter().filter(|n| **n != "413").map(|n| format!("scratch/{n}")).collect();
         assert_eq!(planned(&p), want, "{:?}", p.skipped);
-        for (n, why) in &kept {
-            assert!(p.skipped.contains(&skip(&a.id, &format!("scratch/{n}"), &format!("kept: {why}"))), "{n}: {:?}", p.skipped);
-        }
-        // Checked again just before removal: a commit made since the plan keeps its folder.
+        assert_eq!(p.skipped, [skip(&a.id, "scratch/413", "#413 is open")]);
+        // A commit made since the plan doesn't keep it either.
         let demo = ws.join("scratch/412/projects/demo");
         for kv in [["user.name", "T"], ["user.email", "t@example.com"]] {
             git(&demo, &["config", kv[0], kv[1]]);
         }
         commit_in(&demo, "a.txt");
         let mut log = Log::default();
-        apply(&st.cfg.storage_dir.canonical().unwrap(), p.folders, &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &ticket_of, &git_check, &no_build, &no_clone, &mut log, &|_| {});
-        assert_eq!(log.skipped, [skip(&a.id, "scratch/412", "kept: projects/demo: Can't check: remote origin can't be reached")]);
-        assert_eq!(removed_rels(&log), ["scratch/deep", "scratch/no-remote", "scratch/plain", "scratch/pushed"]);
-        assert!(demo.join("a.txt").exists());
-        for (n, _) in &kept {
-            assert!(ws.join("scratch").join(n).exists(), "{n}");
-        }
+        apply(&st.cfg.storage_dir.canonical().unwrap(), p.folders, &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &ticket_of, &no_build, &no_clone, &mut log, &|_| {});
+        assert_eq!(removed_rels(&log), want, "{:?}", log.skipped);
+        assert!(log.skipped.is_empty(), "{:?}", log.skipped);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "no git asked the remote");
+        assert!(ws.join("scratch/413/repo/a.txt").exists() && reads(&ws.join("base")));
     }
 
     /// `scratch/<n>` as #326 left it: a clone on a detached HEAD with untracked build output, one whose origin is a
@@ -4928,7 +5481,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn clean_says_when_the_sweep_takes_a_closed_ticket_s_scratch_its_git_check_locks() {
+    async fn clean_ticks_a_closed_ticket_s_scratch_with_unpushed_clones_and_not_an_open_one_s() {
         let st = crate::tasks::tests::state();
         let (a, ws, _fake) = scratch_agent(&st, "Bench");
         for n in [413, 414] {
@@ -4937,32 +5490,27 @@ mod tests {
         let items = preview_of(&st, Some(&a.id)).await;
         let row = |rel: &str| items.iter().find(|i| i.rel == rel).unwrap();
         let closed = row("scratch/414");
-        assert!(!closed.ticked && closed.blocked.ends_with(" · #414 closed: the daily sweep removes it once untouched for 7 days"), "{:?}", closed.blocked);
+        assert!(closed.ticked && closed.blocked.is_empty() && closed.label == "#414 closed", "{closed:?}");
         let open = row("scratch/413");
-        assert!(!open.ticked && !open.blocked.contains("daily sweep"), "{:?}", open.blocked);
+        assert!(!open.ticked && open.blocked.is_empty() && open.label == "#413 open", "{open:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn clean_says_when_the_sweep_keeps_a_closed_ticket_s_locked_scratch() {
+    async fn clean_leaves_unticked_with_a_warning_a_scratch_whose_repo_has_a_worktree_outside() {
         let st = crate::tasks::tests::state();
-        let (a, ws, fake) = scratch_agent(&st, "Keeper");
-        // A second project, where #414 is open.
-        let hosted = st.settings.boot().projects_dir.join("hosted");
-        fs::create_dir_all(&hosted).unwrap();
-        git(&hosted, &["init", "-q"]);
-        git(&hosted, &["remote", "add", "origin", "git@github.com:octo/hosted.git"]);
-        fake.route("GET", "/repos/octo/hosted/issues/412", 404, serde_json::json!({ "message": "Not Found" }));
-        fake.route("GET", "/repos/octo/hosted/issues/414", 200, serde_json::json!({ "state": "open" }));
-        st.db.update_agent(&a.id, |a| a.projects = vec!["loft".into(), "hosted".into()]).unwrap();
+        let (a, ws, _fake) = scratch_agent(&st, "Keeper");
         for n in [412, 414] {
             benchmark_scratch(&ws, n);
         }
         let outside = ws.join("wt-out");
         git(&ws.join("scratch/412/local"), &["worktree", "add", "-q", "-b", "feature", outside.to_str().unwrap()]);
         let items = preview_of(&st, Some(&a.id)).await;
-        let row = |rel: &str| items.iter().find(|i| i.rel == rel).unwrap().blocked.clone();
-        assert!(row("scratch/412").ends_with(" · a repo in it has a worktree outside: the sweep keeps it"), "{}", row("scratch/412"));
-        assert!(row("scratch/414").ends_with(" · #414 may be open in another project: the sweep keeps it"), "{}", row("scratch/414"));
+        let row = |rel: &str| items.iter().find(|i| i.rel == rel).unwrap().clone();
+        // Not locked: the user may still tick it.
+        let kept = row("scratch/412");
+        assert!(!kept.ticked && kept.blocked.is_empty() && kept.warning == format!("deleting it breaks this: {WORKTREE_OUTSIDE}"), "{kept:?}");
+        let other = row("scratch/414");
+        assert!(other.ticked && other.warning.is_empty(), "{other:?}");
     }
 
     /// `scratch/<n>/seed.git`, a bare repo with a commit not on any remote.
@@ -4980,38 +5528,32 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_ticket_s_scratch_with_a_bare_repo_gets_the_git_check_and_its_outside_worktrees_keep_it() {
+    fn a_closed_ticket_s_scratch_with_a_bare_repo_goes_after_a_day_unless_it_has_a_worktree_outside() {
         let storage = temp();
         let ws = storage.join("a");
         let seed = bare_scratch(&ws, 330);
-        let check = git_of(&storage);
         let at = |now: SystemTime| {
             let mut p = Plan::default();
-            plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Closed, &no_elsewhere, &check, &mut p);
+            plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &[], &mut p);
             p
         };
         let reason = |p: &Plan| p.skipped.iter().find(|k| k.rel == "scratch/330").map(|k| k.reason.clone()).unwrap_or_default();
-        // Two days on: not on the 1-day rule, as for a clone its git check locks.
-        let p = at(SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60));
-        assert!(p.folders.is_empty(), "{:?}", p.folders);
-        assert!(reason(&p).starts_with("kept: seed.git: Can't check: a bare repo") && reason(&p).ends_with(" · #330 closed: goes when untouched for 7 days"), "{}", reason(&p));
-        // The clone days on: it goes.
-        assert_eq!(planned(&at(SystemTime::now() + WEEK_AND_A_DAY)), ["scratch/330"]);
+        // Two days on: it goes on the 1-day rule, its commit on no remote.
+        assert_eq!(planned(&at(SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60))), ["scratch/330"]);
         // A worktree of it outside the folder keeps it.
         git(&seed, &["worktree", "add", "-q", "-b", "feature", ws.join("wt-out").to_str().unwrap()]);
         let p = at(SystemTime::now() + WEEK_AND_A_DAY);
-        assert!(p.folders.is_empty() && reason(&p).ends_with(" · a repo in it has a worktree outside"), "{}", reason(&p));
+        assert!(p.folders.is_empty() && reason(&p) == WORKTREE_OUTSIDE, "{}", reason(&p));
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_closed_ticket_s_scratch_keeps_a_bare_repo_with_symlinks_or_no_config_and_a_separate_git_dir_whose_tree_is_outside() {
+    fn a_closed_ticket_s_scratch_keeps_a_bare_repo_with_no_config_and_a_separate_git_dir_whose_tree_is_outside() {
         let storage = temp();
         let ws = storage.join("a");
-        let check = git_of(&storage);
         let at = |now: SystemTime| {
             let mut p = Plan::default();
-            plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Closed, &no_elsewhere, &check, &mut p);
+            plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &[], &mut p);
             p
         };
         let move_out = |seed: &Path, f: &str, n: u64| {
@@ -5033,18 +5575,12 @@ mod tests {
         }
         commit_in(&tree, "a.txt");
         let reason = |p: &Plan, n: u64| p.skipped.iter().find(|k| k.rel == format!("scratch/{n}")).map(|k| k.reason.clone()).unwrap_or_default();
-        // Two days on: none goes on the 1-day rule; each is a repo the git check can't clear.
+        // Two days on: the shared-objects, HEAD and refs ones go; the one with no config and the separate git dir stay,
+        // their work tree maybe outside.
         let p = at(SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60));
-        assert!(p.folders.is_empty(), "{:?}", p.folders);
-        for n in 331..=335 {
-            assert!(reason(&p, n).starts_with("kept: ") && reason(&p, n).contains("Can't check: a bare repo"), "{n}: {}", reason(&p, n));
-        }
-        // The clone days on: the shared-objects, HEAD and refs ones go; the one with no config and the separate git dir
-        // stay, their work tree maybe outside.
-        let p = at(SystemTime::now() + WEEK_AND_A_DAY);
         assert_eq!(planned(&p), ["scratch/331", "scratch/332", "scratch/333"], "{:?}", p.skipped);
         for n in [334, 335] {
-            assert!(reason(&p, n).ends_with(" · a repo in it has a worktree outside"), "{n}: {}", reason(&p, n));
+            assert!(reason(&p, n) == WORKTREE_OUTSIDE, "{n}: {}", reason(&p, n));
         }
         // A git dir whose core.worktree is inside the entry is no worktree outside.
         let gd = ws.join("scratch/335/gd");
@@ -5064,14 +5600,14 @@ mod tests {
             let storage = storage.to_path_buf();
             std::thread::spawn(move || {
                 let mut p = Plan::default();
-                plan_scratch(&storage, None, &|_| false, SystemTime::now() + WEEK_AND_A_DAY, WEEK, &|_, _| Ticket::Closed, &no_elsewhere, &git_of(&storage), &mut p);
+                plan_scratch(&storage, None, &|_| false, SystemTime::now() + WEEK_AND_A_DAY, &|_, _| Ticket::Closed, &[], &mut p);
                 tx.send(p)
             });
             rx.recv_timeout(Duration::from_secs(30)).expect("the sweep's plan stalled")
         };
         let reason = |p: &Plan| p.skipped.iter().find(|k| k.rel == "scratch/336").map(|k| k.reason.clone()).unwrap_or_default();
         let local = s.join("local");
-        // Its work tree inside the entry, relative to its git folder or absolute: it goes after the clone days, as before.
+        // Its work tree inside the entry, relative to its git folder or absolute: it goes.
         for inside in ["..", local.to_str().unwrap()] {
             git(&local, &["config", "core.worktree", inside]);
             assert!(!worktree_outside(&s), "{inside}");
@@ -5082,7 +5618,7 @@ mod tests {
         git(&local, &["config", "core.worktree", ws.join("tree-336").to_str().unwrap()]);
         assert!(worktree_outside(&s));
         let p = plan_now(&storage);
-        assert!(p.folders.is_empty() && reason(&p).ends_with(" · a repo in it has a worktree outside"), "{:?}", p.skipped);
+        assert!(p.folders.is_empty() && reason(&p) == WORKTREE_OUTSIDE, "{:?}", p.skipped);
         git(&local, &["config", "--unset", "core.worktree"]);
         // The same with the key on its section's line, as git reads it too.
         let config = fs::read_to_string(local.join(".git/config")).unwrap();
@@ -5098,7 +5634,7 @@ mod tests {
             fs::remove_file(local.join(f)).unwrap();
             assert!(crate::sys::command("mkfifo").arg(local.join(f)).status().unwrap().success());
             let p = plan_now(&storage);
-            assert!(p.folders.is_empty() && reason(&p).ends_with(" · a repo in it has a worktree outside"), "{f}: {:?}", p.skipped);
+            assert!(p.folders.is_empty() && reason(&p) == WORKTREE_OUTSIDE, "{f}: {:?}", p.skipped);
         }
     }
 
@@ -5109,17 +5645,17 @@ mod tests {
         let ws = storage.join("a");
         let s = benchmark_scratch(&ws, 337);
         let local = s.join("local");
-        let (now, check) = (SystemTime::now() + WEEK_AND_A_DAY, git_of(&storage));
+        let now = SystemTime::now() + WEEK_AND_A_DAY;
         let at = || {
             let mut p = Plan::default();
-            plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Closed, &no_elsewhere, &check, &mut p);
+            plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &[], &mut p);
             p
         };
         let reason = |p: &Plan| p.skipped.iter().find(|k| k.rel == "scratch/337").map(|k| k.reason.clone()).unwrap_or_default();
-        let kept = |p: &Plan| p.folders.is_empty() && reason(p).ends_with(" · a repo in it has a worktree outside");
+        let kept = |p: &Plan| p.folders.is_empty() && reason(p) == WORKTREE_OUTSIDE;
         let tree = ws.join("tree-337");
         fs::create_dir_all(&tree).unwrap();
-        // Per-worktree config on, with a linked worktree inside the entry: it goes after the clone days, as before.
+        // Per-worktree config on, with a linked worktree inside the entry: it goes.
         git(&local, &["config", "extensions.worktreeConfig", "true"]);
         git(&local, &["worktree", "add", "-q", "-b", "inside", s.join("wt").to_str().unwrap()]);
         git(&s.join("wt"), &["config", "--worktree", "core.sparseCheckout", "false"]);
@@ -5162,80 +5698,65 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_ticket_s_scratch_goes_with_its_clones_after_the_clone_days_and_its_build_output_after_the_build_days() {
+    fn a_closed_ticket_s_scratch_goes_after_a_day_with_its_unpushed_clones_and_its_build_output_in_one_line() {
         let storage = temp();
         let ws = storage.join("a");
         let s = benchmark_scratch(&ws, 326);
         age_by(&ws, Duration::from_secs(4 * 24 * 60 * 60));
-        let git = git_of(&storage);
         let closed = |_: &str, _: u64| Ticket::Closed;
-        let plan_at = |now: SystemTime, clone_days: u64| {
+        let plan_at = |now: SystemTime| {
             let mut p = plan(&storage, None, &|_| false, now, IDLE, &|_| false);
-            plan_scratch(&storage, None, &|_| false, now, Duration::from_secs(clone_days * 24 * 60 * 60), &closed, &no_elsewhere, &git, &mut p);
+            plan_scratch(&storage, None, &|_| false, now, &closed, &[], &mut p);
             p
         };
-        // 4 days untouched by mtime, 2 by ctime: its build output goes on the 3 build days; the folder, its git check
-        // locking it, waits for the 7 clone days.
-        let p = plan_at(SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60), 7);
+        // Under a day untouched by ctime: only its build output goes, on the 3 build days by mtime.
+        let p = plan_at(SystemTime::now());
         assert_eq!(planned(&p), ["scratch/326/bench/target", "scratch/326/local/.cargo-build"], "{:?}", p.skipped);
-        let kept = p.skipped.iter().find(|k| k.rel == "scratch/326").unwrap();
-        assert!(kept.reason.starts_with("kept: ") && kept.reason.ends_with(" · #326 closed: goes when untouched for 7 days"), "{:?}", kept.reason);
-        // 8 days on (ctimes are today's): all of it, its build output in the same line, though no repo in it is pushed.
-        let later = SystemTime::now() + WEEK_AND_A_DAY;
-        assert_eq!(planned(&plan_at(later, 7)), ["scratch/326"]);
-        // With 14 clone days it still waits.
-        assert_eq!(planned(&plan_at(later, 14)), ["scratch/326/bench/target", "scratch/326/local/.cargo-build"]);
-
-        let p = plan_at(later, 7);
+        assert!(p.skipped.contains(&skip("a", "scratch/326", "younger than 1 day")), "{:?}", p.skipped);
+        // Two days on: all of it, its build output in the same line, though no repo in it is pushed.
+        let later = SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60);
+        let p = plan_at(later);
+        assert_eq!(planned(&p), ["scratch/326"]);
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &|_| false, later, &closed, &no_git, &no_build, &no_clone, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, later, &closed, &no_build, &no_clone, &mut log, &|_| {});
         assert_eq!(removed_rels(&log), ["scratch/326"], "{:?}", log.skipped);
         assert!(!s.exists() && ws.join("pra-326/a.txt").exists());
     }
 
     #[test]
-    fn a_closed_ticket_s_scratch_keeps_its_git_check_when_a_worktree_is_outside_it_or_n_may_be_open_elsewhere() {
+    fn a_scratch_entry_whose_repo_has_a_worktree_outside_stays_and_one_inside_goes_with_it() {
         let storage = temp();
         let ws = storage.join("a");
         let s = benchmark_scratch(&ws, 326);
-        let (now, check) = (SystemTime::now() + WEEK_AND_A_DAY, git_of(&storage));
-        let asked = std::cell::RefCell::new(vec![]);
-        let at = |elsewhere: bool| {
+        let now = SystemTime::now() + WEEK_AND_A_DAY;
+        let at = || {
             let mut p = Plan::default();
-            let open_elsewhere = |id: &str, n: u64| {
-                asked.borrow_mut().push((id.to_string(), n));
-                elsewhere
-            };
-            plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Closed, &open_elsewhere, &check, &mut p);
+            plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &[], &mut p);
             p
         };
         let reason = |p: &Plan| p.skipped.iter().find(|k| k.rel == "scratch/326").map(|k| k.reason.clone()).unwrap_or_default();
         // A worktree of its clone inside the entry goes with it.
         git(&s.join("local"), &["worktree", "add", "-q", "-b", "inside", s.join("wt").to_str().unwrap()]);
-        assert_eq!(planned(&at(false)), ["scratch/326"]);
-        assert_eq!(*asked.borrow(), [("a".to_string(), 326)]);
-        // #326 may be another project's open ticket: the git check stands.
-        let p = at(true);
-        assert!(p.folders.is_empty() && reason(&p).starts_with("kept: ") && reason(&p).ends_with(" · #326 may be open in another project"), "{:?}", p.skipped);
+        assert_eq!(planned(&at()), ["scratch/326"]);
         // A worktree outside the entry with a commit of its own: kept, whatever GitHub says.
         let outside = ws.join("wt-out");
         git(&s.join("local"), &["worktree", "add", "-q", "-b", "feature", outside.to_str().unwrap()]);
         commit_in(&outside, "c.txt");
-        let p = at(false);
-        assert!(p.folders.is_empty() && reason(&p).ends_with(" · a repo in it has a worktree outside"), "{:?}", p.skipped);
+        let p = at();
+        assert!(p.folders.is_empty() && reason(&p) == WORKTREE_OUTSIDE, "{:?}", p.skipped);
         assert!(worktree_outside(&s) && !worktree_outside(&ws.join("pra-326")));
     }
 
     #[test]
-    fn a_closed_ticket_s_scratch_with_clones_stays_while_it_is_open_or_its_agent_works_or_it_reopens() {
+    fn a_closed_ticket_s_scratch_with_clones_stays_while_it_is_open_or_its_agent_works_or_it_reopens_and_goes_on_7_days_when_github_can_t_say() {
         let storage = temp();
         let ws = storage.join("a");
         let s = benchmark_scratch(&ws, 326);
         // A week and a day on: ctimes are today's.
-        let (now, git) = (SystemTime::now() + WEEK_AND_A_DAY, git_of(&storage));
+        let now = SystemTime::now() + WEEK_AND_A_DAY;
         let at = |busy: &dyn Fn(&str) -> bool, t: Ticket| {
             let mut p = Plan::default();
-            plan_scratch(&storage, None, busy, now, WEEK, &|_, _| t, &no_elsewhere, &git, &mut p);
+            plan_scratch(&storage, None, busy, now, &|_, _| t, &[], &mut p);
             p
         };
         // Open: kept, and its build output is left to the build rule.
@@ -5243,21 +5764,26 @@ mod tests {
         // A working agent's: not looked at.
         let p = at(&|_| true, Ticket::Closed);
         assert!(p.folders.is_empty() && p.skipped.is_empty(), "{:?}", p.skipped);
-        // GitHub can't say: the git check decides, as before, and this one has work it can't confirm.
-        let p = at(&|_| false, Ticket::Unreachable);
-        assert!(p.folders.is_empty() && p.skipped.iter().any(|k| k.rel == "scratch/326" && k.reason.starts_with("kept: ")), "{:?}", p.skipped);
+        // GitHub can't say: it goes on the 7 days, its unpushed clones too, and stays before them.
+        assert_eq!(planned(&at(&|_| false, Ticket::Unreachable)), ["scratch/326"]);
+        let two_days = SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60);
+        let mut p = Plan::default();
+        plan_scratch(&storage, None, &|_| false, two_days, &|_, _| Ticket::Unreachable, &[], &mut p);
+        assert!(p.folders.is_empty() && p.skipped.contains(&skip("a", "scratch/326", "younger than 7 days")), "{:?}", p.skipped);
 
-        // Closed when planned, then reopened, or not known, when removed: kept.
-        let p = at(&|_| false, Ticket::Closed);
-        assert_eq!(planned(&p), ["scratch/326"]);
-        for (t, why) in [(Ticket::Open, "#326 is open"), (Ticket::Unreachable, "couldn't confirm #326 is closed")] {
+        // Closed when planned, then reopened when removed: kept. Not known when removed: the 7 days apply.
+        let mut early = Plan::default();
+        plan_scratch(&storage, None, &|_| false, two_days, &|_, _| Ticket::Closed, &[], &mut early);
+        assert_eq!(planned(&early), ["scratch/326"]);
+        for (t, why) in [(Ticket::Open, "#326 is open"), (Ticket::Unreachable, "younger than 7 days")] {
             let mut log = Log::default();
-            apply(&storage.canonical().unwrap(), p.folders.clone(), &|_| false, now, &|_, _| t, &no_git, &no_build, &no_clone, &mut log, &|_| {});
+            apply(&storage.canonical().unwrap(), early.folders.clone(), &|_| false, two_days, &|_, _| t, &no_build, &no_clone, &mut log, &|_| {});
             assert_eq!(log.skipped, [skip("a", "scratch/326", why)]);
         }
+        let p = at(&|_| false, Ticket::Closed);
         // Its agent starts working before the removal: kept.
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &|_| true, now, &|_, _| Ticket::Closed, &no_git, &no_build, &no_clone, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &|_| true, now, &|_, _| Ticket::Closed, &no_build, &no_clone, &mut log, &|_| {});
         assert_eq!(log.lines[0].error.as_deref(), Some("agent started working"));
         assert!(s.join("local/b.txt").exists());
     }
@@ -5271,7 +5797,7 @@ mod tests {
         file(&elsewhere.join("412/out.log"));
         std::os::unix::fs::symlink(&elsewhere, ws.join("scratch")).unwrap();
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(30 * 24 * 3600), WEEK, &ticket_of, &no_elsewhere, &git_of(&st.cfg.storage_dir), &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(30 * 24 * 3600), &ticket_of, &[], &mut p);
         assert!(p.folders.is_empty() && p.skipped.is_empty(), "{:?}", p.folders);
         let items = preview_of(&st, Some(&a.id)).await;
         assert!(!items.iter().any(|i| i.rel.starts_with("scratch/")), "{:?}", items.iter().map(|i| &i.rel).collect::<Vec<_>>());
@@ -5281,7 +5807,7 @@ mod tests {
         file(&ws.join("scratch/misc/out.log"));
         age_by(&ws.join("scratch/misc"), Duration::from_secs(8 * 24 * 3600));
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), WEEK, &ticket_of, &no_elsewhere, &git_of(&st.cfg.storage_dir), &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), &ticket_of, &[], &mut p);
         assert!(p.folders.is_empty(), "{:?}", p.folders);
     }
 
@@ -5298,6 +5824,81 @@ mod tests {
         assert_eq!(by("scratch/999"), "#999: no ticket found, goes after 7 days");
     }
 
+    #[test]
+    fn a_scratch_entry_s_ticket_is_the_number_its_name_starts_with() {
+        for (name, n) in [("589", Some(589)), ("589r2", Some(589)), ("589b", Some(589)), ("589-bench", Some(589)), ("r2-589", None), ("foo", None), ("", None)] {
+            assert_eq!(ticket_number(name), n, "{name}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scratch_entries_named_after_a_ticket_follow_it_in_clean_and_the_sweep() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, _fake) = scratch_agent(&st, "Rounds");
+        for n in ["412r2", "412b", "413b", "r2-412"] {
+            file(&ws.join(format!("scratch/{n}/out.log")));
+        }
+        let items = preview_of(&st, Some(&a.id)).await;
+        let by = |rel: &str| items.iter().find(|i| i.rel == rel).map(|i| (i.label.clone(), i.ticked)).unwrap_or_else(|| panic!("no {rel}"));
+        assert_eq!(by("scratch/412r2"), ("#412 merged".into(), true));
+        assert_eq!(by("scratch/412b"), ("#412 merged".into(), true));
+        assert_eq!(by("scratch/413b"), ("#413 open".into(), false));
+        assert_eq!(by("scratch/r2-412"), ("debug output".into(), true));
+        // Two days on: #412's go on the 1-day rule, #413's stays, the one with no number waits for its 7 days.
+        let mut p = Plan::default();
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(2 * 24 * 3600), &ticket_of, &[], &mut p);
+        assert_eq!(planned(&p), ["scratch/412b", "scratch/412r2"]);
+        assert!(p.skipped.contains(&skip(&a.id, "scratch/413b", "#413 is open")), "{:?}", p.skipped);
+        assert!(p.skipped.contains(&skip(&a.id, "scratch/r2-412", "younger than 7 days")), "{:?}", p.skipped);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_in_a_run_keeps_its_scratch_repos_locked_in_clean_and_out_of_the_sweep() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, _fake) = scratch_agent(&st, "Running");
+        let repo = ws.join("scratch/412/repo");
+        git(&repo, &["init", "-q", "-b", "main"]);
+        for kv in [["user.name", "T"], ["user.email", "t@example.com"]] {
+            git(&repo, &["config", kv[0], kv[1]]);
+        }
+        commit_in(&repo, "a.txt");
+        let idle = preview_of(&st, Some(&a.id)).await;
+        assert!(idle.iter().any(|i| i.rel == "scratch/412" && i.ticked && i.blocked.is_empty()), "{idle:?}");
+        st.rt.lock().unwrap().running.insert(a.id.clone(), Default::default());
+        let items = preview_of(&st, Some(&a.id)).await;
+        let row = items.iter().find(|i| i.rel == "scratch/412").unwrap();
+        assert!(row.blocked == "Working" && !row.ticked, "{row:?}");
+        let l = clean_paths(&st, Some(&a.id), vec![ws.join("scratch/412")]).await;
+        assert_eq!(l.lines[0].error.as_deref(), Some("agent started working"));
+        let mut p = Plan::default();
+        plan_scratch(&st.cfg.storage_dir, None, &|id| id == a.id, SystemTime::now() + WEEK_AND_A_DAY, &ticket_of, &[], &mut p);
+        assert!(p.folders.is_empty(), "{:?}", p.folders);
+        let l = run(&st, None, Some(&a.id), None).await;
+        assert!(l.lines.is_empty() && repo.join("a.txt").exists(), "{:?}", l.lines);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_symlink_in_scratch_is_never_followed_nor_removed() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, _fake) = scratch_agent(&st, "Linked");
+        let outside = temp().join("work");
+        git(&outside.join("repo"), &["init", "-q"]);
+        file(&outside.join("repo/keep.txt"));
+        file(&ws.join("scratch/412/out.log"));
+        std::os::unix::fs::symlink(&outside, ws.join("scratch/412-link")).unwrap();
+        let items = preview_of(&st, Some(&a.id)).await;
+        let row = items.iter().find(|i| i.rel == "scratch/412-link").unwrap();
+        assert!(row.kind == "symlink" && row.blocked == "symlink" && !row.ticked && row.warning.is_empty(), "{row:?}");
+        let l = clean_paths(&st, Some(&a.id), vec![ws.join("scratch/412-link")]).await;
+        assert!(l.lines.is_empty() && l.skipped == [skip(&a.id, "scratch/412-link", "symlink")], "{:?}", l);
+        let mut p = Plan::default();
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + WEEK_AND_A_DAY, &ticket_of, &[], &mut p);
+        assert_eq!(planned(&p), ["scratch/412"]);
+        assert!(p.skipped.contains(&skip(&a.id, "scratch/412-link", "symlink")), "{:?}", p.skipped);
+        assert!(ws.join("scratch/412-link").symlink_metadata().is_ok() && outside.join("repo/keep.txt").exists());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_agent_in_a_run_keeps_its_scratch_and_test_output() {
         let st = crate::tasks::tests::state();
@@ -5306,9 +5907,9 @@ mod tests {
         file(&ws.join("notes/old.log"));
         age_by(&ws.join("notes"), Duration::from_secs(8 * 24 * 3600));
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, None, &|id| id == a.id, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), WEEK, &|_, _| Ticket::Merged, &no_elsewhere, &git_of(&st.cfg.storage_dir), &mut p);
+        plan_scratch(&st.cfg.storage_dir, None, &|id| id == a.id, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &|_, _| Ticket::Merged, &[], &mut p);
         assert!(p.folders.is_empty());
-        plan_scratch(&st.cfg.storage_dir, None, &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), WEEK, &|_, _| Ticket::Merged, &no_elsewhere, &git_of(&st.cfg.storage_dir), &mut p);
+        plan_scratch(&st.cfg.storage_dir, None, &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &|_, _| Ticket::Merged, &[], &mut p);
         assert_eq!(p.folders.len(), 2);
     }
 
@@ -5395,13 +5996,13 @@ mod tests {
 
         // In a run, its dev server is its own.
         st.rt.lock().unwrap().running.insert(server.id.clone(), Default::default());
-        run(&st, None, None, false).await;
+        run(&st, None, None, None).await;
         assert!(crate::agents::workspace(&st, &server.id).join("loft/target").exists(), "an agent in a run lost its build output");
         assert!(!crate::agents::workspace(&st, &idle.id).join("loft/target").exists());
 
         // Out of the run, a leftover server doesn't lock it.
         st.rt.lock().unwrap().running.remove(&server.id);
-        run(&st, None, None, false).await;
+        run(&st, None, None, None).await;
         let _ = dev.kill();
         let _ = dev.wait();
         assert!(!crate::agents::workspace(&st, &server.id).join("loft/target").exists());
@@ -5414,10 +6015,10 @@ mod tests {
         let ws = crate::agents::workspace(&st, &a.id);
         clone(&ws.join("loft"));
         age(&ws);
-        let one = run(&st, None, Some(&a.id), false).await;
+        let one = run(&st, None, Some(&a.id), None).await;
         assert!(one.removed > 0);
         assert!(st.rt.lock().unwrap().sweep.at.is_none(), "the last log is a deleted agent's");
-        run(&st, Some("Daily sweep"), None, false).await;
+        run(&st, Some("Daily sweep"), None, None).await;
         assert!(st.rt.lock().unwrap().sweep.at.is_some());
     }
 
@@ -5894,8 +6495,6 @@ mod tests {
         git(dir, &["commit", "-q", "-m", f]);
     }
 
-    /// The clone days with nothing saved.
-    const WEEK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
     const WEEK_AND_A_DAY: Duration = Duration::from_secs(8 * 24 * 60 * 60);
 
     // The GitHub remote is a local folder named like its url (`/…/github.com/octo/r.git`): a Unix path.
@@ -5919,7 +6518,7 @@ mod tests {
         // Its Xcode DerivedData entry, built from just now: it goes with the clone.
         let dd = crate::derived_data::tests::entry(st.cfg.derived_data.as_ref().unwrap(), "Loft-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", &loft.join("ios/Loft.xcodeproj"));
 
-        let l = run(&st, Some("Daily sweep"), Some(&a.id), false).await;
+        let l = run(&st, Some("Daily sweep"), Some(&a.id), None).await;
         assert_eq!(removed_rels(&l), ["DerivedData/Loft-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", "loft", "wt"], "{:?}", l.skipped);
         assert_eq!(l.lines.iter().map(|x| x.rel.as_str()).collect::<Vec<_>>(), ["wt", "loft", "DerivedData/Loft-aaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "the worktree first, so its base clone can follow");
         assert!(!dd.exists());
@@ -5948,10 +6547,10 @@ mod tests {
             now.fetch_sub(1, Ordering::SeqCst);
             // As Check says: a base clone with worktrees isn't safe.
             let safe = rel != "base" || worktrees.iter().all(|w| !ws.join(w).exists());
-            crate::git_check::GitCheck { state: if safe { "safe" } else { "unsafe" }, lines: vec![], ignored: vec![] }
+            crate::git_check::GitCheck { state: if safe { "safe" } else { "unsafe" }, lines: vec![], loses: Default::default() }
         };
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_git, &no_build, &check, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_build, &check, &mut log, &|_| {});
         assert_eq!(most.into_inner(), crate::git_check::CHECKS_AT_ONCE);
         assert_eq!(log.lines.iter().map(|l| l.rel.as_str()).collect::<Vec<_>>(), ["w1", "w2", "w3", "w4", "w5", "base"], "{:?}", log.skipped);
     }
@@ -5977,10 +6576,10 @@ mod tests {
                 age_by(&storage.join("r/c1"), WEEK_AND_A_DAY);
             }
             let safe = id != "r" || !commit.exists();
-            crate::git_check::GitCheck { state: if safe { "safe" } else { "unsafe" }, lines: vec![], ignored: vec![] }
+            crate::git_check::GitCheck { state: if safe { "safe" } else { "unsafe" }, lines: vec![], loses: Default::default() }
         };
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &busy, SystemTime::now(), &no_ticket, &no_git, &no_build, &check, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &busy, SystemTime::now(), &no_ticket, &no_build, &check, &mut log, &|_| {});
         assert!(commit.exists(), "{:?}", log.lines);
         assert_eq!(log.skipped, [skip("r", "c1", "kept: ")]);
     }
@@ -6001,12 +6600,88 @@ mod tests {
             asked.borrow_mut().push(marked());
             false
         };
-        let check = |_: &str, _: &str| crate::git_check::GitCheck { state: "safe", lines: vec![], ignored: vec![] };
+        let check = |_: &str, _: &str| crate::git_check::GitCheck { state: "safe", lines: vec![], loses: Default::default() };
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &busy, SystemTime::now(), &no_ticket, &no_git, &no_build, &check, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &busy, SystemTime::now(), &no_ticket, &no_build, &check, &mut log, &|_| {});
         assert!(!storage.join(id).join("c1").exists(), "{:?}", log.skipped);
         assert_eq!(asked.borrow().last(), Some(&true), "the last ask came before the mark");
         assert!(!marked(), "the mark outlived the removal");
+    }
+
+    /// The git cleanup runs in each clone at the top of a workspace of an agent out of a run, with a line each
+    /// saying what it freed or why it failed, and a skip with why for one it won't touch; never in a worktree (its
+    /// clone's), `notes/`, `uploads/` or `scratch/`, nor in a working agent's clones. It counts as no removal.
+    #[test]
+    fn the_git_cleanup_logs_each_clone_and_leaves_working_agents_alone() {
+        let storage = temp().join("storage");
+        for c in ["a/c1", "a/c2", "a/c3", "a/notes", "a/uploads", "a/scratch", "b/c1"] {
+            file(&storage.join(c).join(".git/HEAD"));
+        }
+        // A worktree: its `.git` is a file.
+        file(&storage.join("a/wt/.git"));
+        let root = storage.canonical().unwrap();
+        let asked = std::cell::RefCell::new(vec![]);
+        let gc = |id: &str, rel: &str| {
+            asked.borrow_mut().push(format!("{id}/{rel}"));
+            match rel {
+                "c1" => {
+                    fs::remove_file(root.join(id).join(rel).join(".git/HEAD")).unwrap();
+                    crate::git_gc::Gc::Done
+                }
+                "c2" => crate::git_gc::Gc::Kept("unusual git config".into()),
+                _ => crate::git_gc::Gc::Failed("stopped after 5 min: past its time limit".into()),
+            }
+        };
+        let mut log = Log::default();
+        gc_clones(&root, &|id| id == "b", &gc, &mut log, &|_| {});
+        assert_eq!(*asked.borrow(), ["a/c1", "a/c2", "a/c3"]);
+        let lines: Vec<_> = log.lines.iter().map(|l| (l.rel.as_str(), l.done.as_str(), l.bytes > 0, l.error.as_deref())).collect();
+        assert_eq!(lines, [("c1", GC_DONE, true, None), ("c3", GC_DONE, false, Some("stopped after 5 min: past its time limit"))]);
+        assert_eq!(log.skipped, [skip("a", "c2", "no git cleanup: unusual git config")]);
+        assert_eq!((log.removed, log.failed, log.freed_bytes), (0, 1, log.lines[0].bytes));
+        assert_eq!(log.lines[0].command, format!("git -C {} gc", quoted(&root.join("a").join("c1"))));
+        assert!(storage.join("b/c1/.git/HEAD").exists());
+    }
+
+    /// The daily sweep cleans up git in an agent's clone, losing nothing reachable, and leaves a working agent's
+    /// clone as it is; a sweep of one agent, or at a ticket's end, doesn't clean up git.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_daily_sweep_cleans_up_git_in_idle_agents_clones_only() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let b = crate::tasks::tests::agent(&st, "Busy Tester");
+        let wb = crate::agents::workspace(&st, &b.id);
+        let junk = temp().join("junk");
+        fs::write(&junk, crate::git_gc::tests::noise(500_000, 7)).unwrap();
+        let out = |dir: &Path, args: &[&str]| {
+            let o = crate::sys::command("git").arg("-C").arg(dir).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+            (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_string())
+        };
+        let mut clones = vec![];
+        for w in [&ws, &wb] {
+            git(w, &["clone", "-q", origin.to_str().unwrap(), "loft"]);
+            let loft = w.join("loft");
+            let head = out(&loft, &["rev-parse", "HEAD"]).1;
+            let blob = out(&loft, &["hash-object", "-w", junk.to_str().unwrap()]).1;
+            crate::git_gc::tests::age(&loft.join(".git/objects"));
+            clones.push((loft, head, blob));
+        }
+        st.rt.lock().unwrap().running.insert(b.id.clone(), Default::default());
+
+        let l = run(&st, Some("Sweep at ticket end #1"), Some(&a.id), Some(&[1])).await;
+        assert!(l.lines.iter().all(|x| x.done != GC_DONE), "{:?}", l.lines);
+        let l = run(&st, Some(DAILY), None, None).await;
+        let gcs: Vec<_> = l.lines.iter().filter(|x| x.done == GC_DONE).collect();
+        assert_eq!(gcs.iter().map(|x| (x.agent.as_str(), x.rel.as_str(), x.error.as_deref())).collect::<Vec<_>>(), [(a.id.as_str(), "loft", None)]);
+        assert!(gcs[0].bytes > 100_000, "{:?}", gcs[0]);
+        let (loft, head, blob) = &clones[0];
+        assert!(out(loft, &["cat-file", "-e", head]).0);
+        assert!(!out(loft, &["cat-file", "-e", blob]).0, "the unreachable blob is still there");
+        assert!(out(loft, &["fsck", "--no-progress"]).0);
+        // The working agent's clone keeps even its garbage.
+        let (loft, _, blob) = &clones[1];
+        assert!(out(loft, &["cat-file", "-e", blob]).0);
+        st.rt.lock().unwrap().running.remove(&b.id);
     }
 
     /// The first daily sweep isn't due the moment Loft starts.
@@ -6024,7 +6699,7 @@ mod tests {
         plan_clones(&storage, None, &|_| false, SystemTime::now(), Duration::from_secs(7 * 24 * 60 * 60), &mut p);
         let check = |_: &str, _: &str| -> crate::git_check::GitCheck { panic!("the check failed") };
         let mut log = Log::default();
-        apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_git, &no_build, &check, &mut log, &|_| {});
+        apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_build, &check, &mut log, &|_| {});
         assert_eq!(log.skipped, [skip("a", "c1", "kept: not checked")]);
         assert!(storage.join("a/c1").exists());
     }
@@ -6045,13 +6720,30 @@ mod tests {
         let safe = pushed_clone(&ws, &origin, "safe");
         age_by(&ws, WEEK_AND_A_DAY);
 
-        let l = run(&st, None, Some(&a.id), false).await;
+        let l = run(&st, None, Some(&a.id), None).await;
         assert_eq!(removed_rels(&l), ["safe"], "{:?}", l.skipped);
         assert!(!safe.exists());
         for (rel, why) in [("committed", "1 commit not pushed (main)"), ("changed", "Uncommitted changes (1 file)"), ("stashed", "Stashed changes"), ("tagged", "1 tag not pushed (v1)")] {
             assert!(l.skipped.contains(&skip(&a.id, rel, &format!("kept: {why}"))), "{rel}: {:?}", l.skipped);
             assert!(ws.join(rel).join("a.txt").exists(), "{rel}");
         }
+    }
+
+    /// A clean idle worktree goes even when its branch isn't pushed; its clone, Checked once it's gone, stays for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_clean_worktree_goes_and_its_clone_stays_for_the_branch_it_left() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let loft = pushed_clone(&ws, &origin, "loft");
+        git(&loft, &["worktree", "add", "-q", "../wt", "-b", "feat"]);
+        commit_in(&ws.join("wt"), "f.txt");
+        age_by(&ws, WEEK_AND_A_DAY);
+
+        let l = run(&st, None, Some(&a.id), None).await;
+        assert_eq!(removed_rels(&l), ["wt"], "{:?}", l.skipped);
+        assert!(!ws.join("wt").exists());
+        assert!(l.skipped.contains(&skip(&a.id, "loft", "kept: 1 commit not pushed (feat)")), "{:?}", l.skipped);
+        git(&loft, &["log", "-1", "feat"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6062,7 +6754,7 @@ mod tests {
         age_by(&ws, Duration::from_secs(2 * 24 * 60 * 60));
         assert_eq!(clone_idle(&st.settings.get()), Duration::from_secs(7 * 24 * 60 * 60), "7 days with nothing saved");
 
-        let l = run(&st, None, Some(&a.id), false).await;
+        let l = run(&st, None, Some(&a.id), None).await;
         assert!(l.lines.is_empty(), "{:?}", l.lines);
         assert!(l.skipped.contains(&skip(&a.id, "loft", "younger than 7 days")), "{:?}", l.skipped);
 
@@ -6070,13 +6762,13 @@ mod tests {
         s.idle_clone_days = 1;
         st.settings.save(s).unwrap();
         st.rt.lock().unwrap().running.insert(a.id.clone(), Default::default());
-        let l = run(&st, None, Some(&a.id), false).await;
+        let l = run(&st, None, Some(&a.id), None).await;
         assert!(l.lines.is_empty(), "{:?}", l.lines);
         assert!(l.skipped.contains(&skip(&a.id, "", "agent is working")), "{:?}", l.skipped);
         assert!(loft.join("a.txt").exists());
 
         st.rt.lock().unwrap().running.remove(&a.id);
-        let l = run(&st, None, Some(&a.id), false).await;
+        let l = run(&st, None, Some(&a.id), None).await;
         assert_eq!(removed_rels(&l), ["loft"], "{:?}", l.skipped);
     }
 
@@ -6147,11 +6839,13 @@ mod tests {
         assert_eq!(reasons, [("ahead", "kept: 1 commit not pushed (main)"), ("loft/.git", "no longer there")]);
     }
 
+    /// Every clone the Check locks lists what deleting it loses, and goes with Delete anyway once the user confirms
+    /// that list: the log says it was deleted anyway and what was lost. One the Check finds safe goes as before.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_clone_kept_only_by_ignored_files_goes_anyway_once_confirmed() {
+    async fn a_locked_clone_goes_anyway_once_its_list_is_confirmed_and_the_log_says_what_was_lost() {
         let st = crate::tasks::tests::state();
         let (a, ws, origin) = pushed_workspace(&st);
-        pushed_clone(&ws, &origin, "safe");
+        let safe = pushed_clone(&ws, &origin, "safe");
         let env = pushed_clone(&ws, &origin, "env");
         fs::write(env.join(".git/info/exclude"), ".env\nmedia/\n").unwrap();
         file(&env.join(".env"));
@@ -6162,20 +6856,76 @@ mod tests {
         commit_in(&ahead, "b.txt");
         let items = preview_of(&st, Some(&a.id)).await;
         let by = |n: &str| items.iter().find(|i| i.name == n).unwrap().clone();
-        assert!(by("safe").blocked.is_empty() && by("safe").ignored.is_empty() && !by("safe").doubt);
+        assert!(by("safe").blocked.is_empty() && by("safe").loses.is_none() && !by("safe").doubt);
         assert!(!by("env").doubt && !by("ahead").doubt);
-        assert_eq!(by("env").ignored, [".env", "media/"]);
         assert_eq!(by("env").blocked, "Ignored files that aren't build output (.env, media/)");
-        assert!(by("ahead").ignored.is_empty(), "a commit not pushed too");
-        // Without the confirmation, or with a list that misses a file, it stays.
-        let l = clean_anyway(&st, Some(&a.id), vec![env.clone()], vec![Anyway { path: env.clone(), ignored: vec![".env".into()] }]).await;
-        assert_eq!(l.removed, 0, "{l:?}");
-        assert_eq!(l.skipped[0].reason, "kept: Ignored files that aren't build output (.env, media/)");
-        let all = || vec![".env".to_string(), "media/".into()];
-        let l = clean_anyway(&st, Some(&a.id), vec![env.clone(), ahead.clone()], vec![Anyway { path: env.clone(), ignored: all() }, Anyway { path: ahead.clone(), ignored: vec![".env".into()] }]).await;
-        assert_eq!(l.removed, 1, "{l:?}");
-        assert!(!env.exists());
-        assert!(ahead.join("b.txt").exists(), "Delete anyway never covers commits not pushed");
+        let (env_loses, ahead_loses) = (by("env").loses.unwrap(), by("ahead").loses.unwrap());
+        assert_eq!(env_loses.repos[0].ignored, [".env", "media/"]);
+        assert_eq!((ahead_loses.repos[0].commits[0].branch.as_str(), ahead_loses.repos[0].commits[0].count), ("main", 1));
+        // Without the confirmation it stays, as before.
+        let l = clean_paths(&st, Some(&a.id), vec![ahead.clone()]).await;
+        assert_eq!((l.removed, l.skipped[0].reason.as_str()), (0, "kept: 1 commit not pushed (main) · Ignored files that aren't build output (.env)"));
+        let anyway = |path: &Path, loses: &crate::git_check::Loses| Anyway { path: path.to_path_buf(), loses: loses.clone() };
+        let l = clean_anyway(&st, Some(&a.id), vec![env.clone(), ahead.clone(), safe.clone()], vec![anyway(&env, &env_loses), anyway(&ahead, &ahead_loses)]).await;
+        assert_eq!((l.removed, l.failed), (3, 0), "{l:?}");
+        assert!(!env.exists() && !ahead.exists() && !safe.exists());
+        let lost: Vec<(&str, Option<&str>)> = l.lines.iter().map(|l| (l.rel.as_str(), l.anyway.as_deref())).collect();
+        assert_eq!(lost, [("env", Some("ignored .env, media/")), ("ahead", Some("1 commit (main), ignored .env")), ("safe", None)]);
+    }
+
+    /// When the Check, run again just before, finds something the confirmation didn't list, nothing is deleted, and
+    /// the log says what is new, counted as failed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_anyway_is_refused_when_the_check_finds_something_not_confirmed() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let kiln = pushed_clone(&ws, &origin, "kiln");
+        fs::write(kiln.join("a.txt"), "changed").unwrap();
+        let confirmed = checked(&st, &a.id, "kiln").await.loses;
+        assert_eq!(confirmed.repos[0].files, ["a.txt"]);
+        commit_in(&kiln, "b.txt");
+        let l = clean_anyway(&st, Some(&a.id), vec![kiln.clone()], vec![Anyway { path: kiln.clone(), loses: confirmed }]).await;
+        assert_eq!((l.removed, l.failed, l.freed_bytes), (0, 1, 0), "{l:?}");
+        assert_eq!(l.lines[0].error.as_deref(), Some("the Check now finds 1 commit not pushed on main, which you didn't confirm. Look at it in Clean and delete anyway again."));
+        assert_eq!(l.lines[0].anyway.as_deref(), Some(""));
+        assert!(kiln.join("b.txt").exists());
+    }
+
+    /// A working agent's clone has nothing to delete anyway: its rows are locked "Working", and a confirmation sent
+    /// for it through the API removes nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_anyway_never_removes_a_working_agent_s_clone() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let kiln = pushed_clone(&ws, &origin, "kiln");
+        commit_in(&kiln, "b.txt");
+        let loses = checked(&st, &a.id, "kiln").await.loses;
+        st.rt.lock().unwrap().running.insert(a.id.clone(), Default::default());
+        let row = preview_of(&st, Some(&a.id)).await.into_iter().find(|i| i.name == "kiln").unwrap();
+        assert!(row.blocked == "Working" && row.loses.is_none(), "{row:?}");
+        let l = clean_anyway(&st, Some(&a.id), vec![kiln.clone()], vec![Anyway { path: kiln.clone(), loses }]).await;
+        st.rt.lock().unwrap().running.remove(&a.id);
+        assert_eq!((l.removed, l.failed), (0, 1), "{l:?}");
+        assert_eq!(l.lines[0].error.as_deref(), Some("agent started working"));
+        assert!(kiln.join("b.txt").exists());
+    }
+
+    /// A folder at the top of the workspace with repos in it lists each repo's losses by its path, and goes anyway too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_of_repos_goes_anyway_with_each_repo_s_losses_named() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let projects = ws.join("projects");
+        fs::create_dir_all(&projects).unwrap();
+        let demo = pushed_clone(&projects, &origin, "demo");
+        commit_in(&demo, "b.txt");
+        let row = preview_of(&st, Some(&a.id)).await.into_iter().find(|i| i.name == "projects").unwrap();
+        assert_eq!(row.blocked, "demo: 1 commit not pushed (main)");
+        let loses = row.loses.unwrap();
+        assert_eq!(loses.repos[0].repo, "demo");
+        let l = clean_anyway(&st, Some(&a.id), vec![projects.clone()], vec![Anyway { path: projects.clone(), loses }]).await;
+        assert_eq!((l.removed, l.lines[0].anyway.as_deref()), (1, Some("demo: 1 commit (main)")), "{l:?}");
+        assert!(!projects.exists());
     }
 
     /// Whether git can read `repo`'s history: a repo whose borrowed objects went can't.
@@ -6183,10 +6933,10 @@ mod tests {
         crate::sys::command("git").arg("-C").arg(repo).args(["log", "--oneline"]).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap().status.success()
     }
 
-    /// A clone kept only by ignored files that another repo borrows objects from isn't offered to Delete anyway, and
-    /// a confirmation sent for it doesn't remove it.
+    /// A clone another repo borrows objects from lists that in what Delete anyway loses: a confirmation that doesn't
+    /// list it removes nothing, and one that does removes it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn delete_anyway_keeps_a_clone_another_repo_borrows_objects_from() {
+    async fn delete_anyway_lists_the_repo_that_borrows_a_clone_s_objects() {
         let st = crate::tasks::tests::state();
         let (a, ws, origin) = pushed_workspace(&st);
         let lender = pushed_clone(&ws, &origin, "lender");
@@ -6200,12 +6950,16 @@ mod tests {
         file(&lender.join(".env"));
         *LENT.lock().unwrap() = None;
         let items = preview_of(&st, Some(&a.id)).await;
-        let i = items.iter().find(|i| i.name == "lender").unwrap();
-        assert!(i.ignored.is_empty(), "offered Delete anyway: {:?}", i.ignored);
-        let l = clean_anyway(&st, Some(&a.id), vec![lender.clone()], vec![Anyway { path: lender.clone(), ignored: vec![".env".into()] }]).await;
-        assert_eq!(l.removed, 0, "{l:?}");
-        assert_eq!(l.skipped[0].reason, format!("kept: {}", crate::git_check::LENDS));
+        let loses = items.iter().find(|i| i.name == "lender").unwrap().loses.clone().unwrap();
+        assert!(loses.lends && loses.repos[0].ignored == [".env"], "{loses:?}");
+        let only_env = crate::git_check::Loses { lends: false, ..loses.clone() };
+        let l = clean_anyway(&st, Some(&a.id), vec![lender.clone()], vec![Anyway { path: lender.clone(), loses: only_env }]).await;
+        assert_eq!((l.removed, l.failed), (0, 1), "{l:?}");
+        assert!(l.lines[0].error.as_deref().unwrap().starts_with("the Check now finds that a repo outside it borrows its git objects"));
         assert!(lender.exists() && reads(&borrower));
+        let l = clean_anyway(&st, Some(&a.id), vec![lender.clone()], vec![Anyway { path: lender.clone(), loses }]).await;
+        assert_eq!(l.removed, 1, "{l:?}");
+        assert_eq!(l.lines[0].anyway.as_deref(), Some("ignored .env, the git objects a repo outside it borrows"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6497,7 +7251,7 @@ mod tests {
         assert!(!dirs[1].exists() && dirs[0].exists());
 
         // The daily sweep removes what is left of closed specs and keeps the open ones'.
-        let l = run(&st, Some("Daily sweep"), None, false).await;
+        let l = run(&st, Some("Daily sweep"), None, None).await;
         let mut gone = l.removed_paths();
         gone.sort();
         let mut want = vec![d42.clone(), stray.clone(), done.clone(), dirs[4].clone()];
@@ -6507,9 +7261,9 @@ mod tests {
         assert!(l.skipped.iter().any(|s| s.rel.ends_with(&*dirs[0].file_name().unwrap().to_string_lossy()) && s.reason == "spec #40 in progress"), "{:?}", l.skipped);
         // A sweep of one workspace leaves them.
         fake.route("GET", &format!("/repos/{repo}/issues/40"), 200, serde_json::json!({ "number": 40, "state": "closed" }));
-        run(&st, None, Some("someone"), false).await;
+        run(&st, None, Some("someone"), None).await;
         assert!(dirs[0].exists());
-        run(&st, None, None, false).await;
+        run(&st, None, None, None).await;
         assert!(!dirs[0].exists());
     }
 
@@ -6564,7 +7318,7 @@ mod tests {
         assert_eq!(row(&d41), (true, "ticket #41 closed", ""));
         assert_eq!(row(&d42), (false, "", "ticket #42 in progress"));
         // The daily sweep removes the closed ticket's.
-        let l = run(&st, Some("Daily sweep"), None, false).await;
+        let l = run(&st, Some("Daily sweep"), None, None).await;
         assert_eq!(l.removed_paths(), [d41.clone()]);
         assert!(!d41.exists() && d42.exists());
     }
@@ -6607,7 +7361,7 @@ mod tests {
         }
         st.rt.lock().unwrap().running.insert(b.id.clone(), Default::default());
 
-        let l = run(&st, Some("Daily sweep"), None, false).await;
+        let l = run(&st, Some("Daily sweep"), None, None).await;
         assert_eq!(derived_lines(&l), [(a.id.clone(), "DerivedData/App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()), (a.id.clone(), "DerivedData/Gone-cccccccccccccccccccccccccccc".into())], "{:?}", l.skipped);
         assert!(l.lines.iter().all(|x| x.bytes > 0 && x.command.starts_with("rm -rf ")), "{:?}", l.lines);
         assert!(!old.exists() && !gone.exists());
@@ -6641,7 +7395,7 @@ mod tests {
         let named = entry(&home, "Gone-cccccccccccccccccccccccccccc", &ws.join("gone/G.xcodeproj"));
         std::os::unix::fs::symlink(&home, &dd).unwrap();
 
-        let l = run(&st, Some("Daily sweep"), None, false).await;
+        let l = run(&st, Some("Daily sweep"), None, None).await;
         assert!(!l.lines.iter().any(|x| x.rel.starts_with("DerivedData/")) && !l.skipped.iter().any(|x| x.rel.starts_with("DerivedData/")), "{:?} {:?}", l.lines, l.skipped);
         assert!(checkout.join(".git/HEAD").exists() && named.join("Build").exists());
         let listed = preview_of(&st, None).await;
@@ -6749,7 +7503,7 @@ mod tests {
         git(&seed, &["init", "-q"]);
         let at = |now: SystemTime| {
             let mut p = Plan::default();
-            plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Closed, &no_elsewhere, &git_of(&storage), &mut p);
+            plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &[], &mut p);
             p
         };
         let reason = |p: &Plan, n: u64| p.skipped.iter().find(|k| k.rel == format!("scratch/{n}")).map(|k| k.reason.clone()).unwrap_or_default();
@@ -6773,20 +7527,20 @@ mod tests {
         let config = s.join("local/.git/config");
         fs::write(&config, format!("{}[include]\n\tpath = ../../elsewhere.cfg\n", fs::read_to_string(&config).unwrap())).unwrap();
         let p = at(SystemTime::now() + WEEK_AND_A_DAY);
-        assert!(!planned(&p).contains(&"scratch/341".to_string()) && reason(&p, 341).ends_with(" · a repo in it has a worktree outside"), "{:?}", p.skipped);
+        assert!(!planned(&p).contains(&"scratch/341".to_string()) && reason(&p, 341) == WORKTREE_OUTSIDE, "{:?}", p.skipped);
     }
 
-    /// A closed ticket's scratch whose clones go unchecked is asked again just before it goes: a repo that borrowed
-    /// its objects, or a worktree outside made after the plan, keeps it. The borrowers come from the walk, reused for a
+    /// A closed ticket's scratch is asked again just before it goes: a repo that borrowed its objects, or a worktree
+    /// outside made after the plan, keeps it. The borrowers come from the walk, reused for a
     /// minute: one made in the last minute is missed while that walk is cached.
     #[test]
     fn a_closed_ticket_s_scratch_is_asked_for_borrowers_and_worktrees_again_before_it_goes() {
         let storage = temp().canonical().unwrap();
         let ws = storage.join("a");
         let (lends, has_worktree) = (benchmark_scratch(&ws, 326), benchmark_scratch(&ws, 327));
-        let (now, git_check) = (SystemTime::now() + WEEK_AND_A_DAY, git_of(&storage));
+        let now = SystemTime::now() + WEEK_AND_A_DAY;
         let mut p = Plan::default();
-        plan_scratch(&storage, None, &|_| false, now, WEEK, &|_, _| Ticket::Closed, &no_elsewhere, &git_check, &mut p);
+        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &[], &mut p);
         assert_eq!(planned(&p), ["scratch/326", "scratch/327"]);
         let before = walk_lent(&storage);
         git(&ws, &["clone", "-q", "--shared", lends.join("local").to_str().unwrap(), "loft2"]);
@@ -6798,11 +7552,11 @@ mod tests {
         // Once the cache is over, a fresh walk sees the borrower.
         *LENT.lock().unwrap() = None;
         let mut log = Log::default();
-        apply(&storage, p.folders, &|_| false, now, &|_, _| Ticket::Closed, &git_check, &no_build, &no_clone, &mut log, &|_| {});
+        apply(&storage, p.folders, &|_| false, now, &|_, _| Ticket::Closed, &no_build, &no_clone, &mut log, &|_| {});
         assert!(log.lines.is_empty(), "{:?}", log.lines);
         let mut kept = log.skipped.clone();
         kept.sort_by(|a, b| a.rel.cmp(&b.rel));
-        assert_eq!(kept, [skip("a", "scratch/326", BORROWED), skip("a", "scratch/327", "a repo in it has a worktree outside")]);
+        assert_eq!(kept, [skip("a", "scratch/326", BORROWED), skip("a", "scratch/327", WORKTREE_OUTSIDE)]);
         assert!(lends.exists() && has_worktree.exists() && reads(&ws.join("loft2")) && reads(&ws.join("wt327")));
     }
 
@@ -6826,7 +7580,7 @@ mod tests {
         commit_in(&pkg, "a.py");
         let root = storage.canonical().unwrap();
         let mut log = Log::default();
-        apply(&root, p.folders, &|_| false, later(), &no_ticket, &no_git, &build_of(&root), &no_clone, &mut log, &|_| {});
+        apply(&root, p.folders, &|_| false, later(), &no_ticket, &build_of(&root), &no_clone, &mut log, &|_| {});
         assert!(pkg.join("a.py").exists() && !repo.join("target").exists());
         assert!(log.skipped.contains(&skip("a", "loft/.venv", "kept: src/pkg: 1 commit not pushed (main)")), "{:?}", log.skipped);
     }
@@ -6855,5 +7609,549 @@ mod tests {
             }
         }
         panic!("another test replaced the cache every time");
+    }
+
+    /// #723: on the Mac, Clean (of one agent or all) lists the device of each agent that has one, with its name, size
+    /// and last use, unticked; a working agent's locked. The user's own devices, a deleted agent's and a "(Loft)" one
+    /// this Loft didn't make are never listed. Deleting a row shuts the device down if needed and erases its data, the
+    /// device staying, and the log says the command and what it freed; a working agent's device isn't touched.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_lists_each_agent_s_simulator_device_and_deleting_it_erases_its_data() {
+        use crate::simulator::tests::{PRISTINE, data_of, device, fake_xcrun, simctl_log, state_of, used};
+        let mut st = crate::tasks::tests::state();
+        fake_xcrun(&mut st);
+        let with_device = |name: &str, state: &str| {
+            let a = crate::tasks::tests::agent(&st, name);
+            let udid = device(&st, &format!("{name} (Loft)"), state, 4_900_000_000);
+            st.db.set_agent_device(&a.id, &udid).unwrap();
+            used(&st, &udid, 2);
+            (a, udid)
+        };
+        let (qa, qa_udid) = with_device("Kiln QA", "Booted");
+        let (dev, dev_udid) = with_device("Kiln Dev", "Shutdown");
+        st.rt.lock().unwrap().running.insert(dev.id.clone(), Default::default());
+        let (gone, gone_udid) = with_device("Gone", "Shutdown");
+        st.db.delete_agent(&gone.id).unwrap();
+        let users = [device(&st, "iPhone 17", "Shutdown", 7_000_000_000), device(&st, "Kiln QA (Loft)", "Shutdown", 5)];
+
+        let devices = |items: Vec<Item>| items.into_iter().filter(|i| i.kind == "device").collect::<Vec<_>>();
+        let all = devices(preview_of(&st, None).await);
+        let mut rows: Vec<_> = all.iter().map(|i| (i.agent.as_str(), i.name.as_str(), i.rel.as_str(), i.bytes, i.ticked, i.blocked.as_str(), i.note.as_str())).collect();
+        rows.sort();
+        let note = "Erases its data; the device stays.";
+        let mut want = vec![(dev.id.as_str(), "Kiln Dev (Loft)", "Kiln Dev (Loft)", 4_900_000_000, false, "Working", note), (qa.id.as_str(), "Kiln QA (Loft)", "Kiln QA (Loft)", 4_900_000_000, false, "", note)];
+        want.sort();
+        assert_eq!(rows, want, "{all:?}");
+        let qa_row = all.iter().find(|i| i.agent == qa.id).unwrap();
+        let days = (Local::now() - qa_row.changed).num_days();
+        assert_eq!(days, 2, "its last use: {:?}", qa_row.changed);
+        assert_eq!(qa_row.path, PathBuf::from(format!("/sim/{qa_udid}")));
+        assert_eq!(qa_row.command, format!("xcrun simctl shutdown {qa_udid} && xcrun simctl erase {qa_udid}"));
+        let mine = devices(preview_of(&st, Some(&qa.id)).await);
+        assert_eq!(mine.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Kiln QA (Loft)"], "an agent's Clean lists its own");
+        assert!(simctl_log(&st).lines().all(|l| l == "simctl list devices -j"), "listing only lists: {}", simctl_log(&st));
+
+        // Delete selected: the device is shut down and erased, and stays.
+        let dev_path = PathBuf::from(format!("/sim/{dev_udid}"));
+        let log = clean_paths(&st, None, vec![qa_row.path.clone(), dev_path.clone(), PathBuf::from(format!("/sim/{}", users[0])), PathBuf::from(format!("/sim/{gone_udid}"))]).await;
+        let lines: Vec<_> = log.lines.iter().map(|l| (l.agent.as_str(), l.rel.as_str(), l.done.as_str(), l.command.as_str(), l.bytes, l.error.as_deref())).collect();
+        let erase = format!("xcrun simctl shutdown {qa_udid} && xcrun simctl erase {qa_udid}");
+        let working = format!("xcrun simctl erase {dev_udid}");
+        assert_eq!(lines, [
+            (qa.id.as_str(), "Kiln QA (Loft)", crate::simulator::ERASED, erase.as_str(), 4_900_000_000 - PRISTINE, None),
+            (dev.id.as_str(), "Kiln Dev (Loft)", crate::simulator::ERASED, working.as_str(), 0, Some("agent started working")),
+        ], "{log:?}");
+        assert_eq!((log.removed, log.failed, log.freed_bytes), (1, 1, 4_900_000_000 - PRISTINE));
+        assert_eq!((data_of(&st, &qa_udid), state_of(&st, &qa_udid).as_deref()), (0, Some("Shutdown")), "erased, not deleted");
+        for u in [&dev_udid, &gone_udid, &users[0], &users[1]] {
+            assert!(data_of(&st, u) > 0, "{u} keeps its data");
+        }
+        assert_eq!(simctl_log(&st).matches("simctl erase").count(), 1, "{}", simctl_log(&st));
+        assert_eq!(log.skipped.len(), 2, "the user's device and a deleted agent's aren't erased: {:?}", log.skipped);
+        // Settings' log shows it too.
+        let axum::Json(shown) = super::log(axum::extract::State(st.clone()), Default::default()).await;
+        assert!(shown.what == "Clean all" && shown.lines.iter().any(|l| l.command == erase && l.error.is_none()), "{shown:?}");
+
+        // Another agent's Clean doesn't erase it.
+        st.rt.lock().unwrap().running.remove(&dev.id);
+        let log = clean_paths(&st, Some(&qa.id), vec![dev_path]).await;
+        assert!(log.lines.is_empty() && log.skipped == [skip(&dev.id, "Kiln Dev (Loft)", "another agent's")], "{log:?}");
+        assert!(data_of(&st, &dev_udid) > 0);
+    }
+
+    /// #723: off the Mac, Clean lists no Simulator device and nothing runs simctl, even for a device Loft knows.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn off_the_mac_clean_lists_no_simulator_device_and_never_runs_simctl() {
+        use crate::simulator::tests::{data_of, device, fake_xcrun, simctl_log};
+        let mut st = crate::tasks::tests::state();
+        fake_xcrun(&mut st);
+        let c = &st.cfg;
+        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), root: c.root.clone(), derived_data: c.derived_data.clone(), simulator: false, transcripts: c.transcripts.clone(), lofts: c.lofts.clone() });
+        let a = crate::tasks::tests::agent(&st, "Kiln QA");
+        let udid = device(&st, "Kiln QA (Loft)", "Shutdown", 4_900_000_000);
+        st.db.set_agent_device(&a.id, &udid).unwrap();
+
+        assert!(preview_of(&st, None).await.iter().chain(&preview_of(&st, Some(&a.id)).await).all(|i| i.kind != "device"));
+        let log = clean_paths(&st, None, vec![PathBuf::from(format!("/sim/{udid}"))]).await;
+        assert!(log.lines.is_empty(), "{log:?}");
+        assert!(data_of(&st, &udid) > 0);
+        assert_eq!(simctl_log(&st), "", "simctl never ran");
+    }
+
+    /// A session of `id` in transcripts folder `dir`, with a first message (so `/resume` lists it), `bytes` long, and a
+    /// `<id>/` folder of tool output when `folder`; all of it last changed `days` ago.
+    fn session(dir: &Path, id: &str, bytes: usize, folder: bool, days: u64) {
+        let line = format!(r#"{{"type":"user","timestamp":"2026-11-01T09:00:00Z","message":{{"content":"Session {id}"}}}}"#);
+        crate::sessions::tests::write(dir, id, &[&line, &"x".repeat(bytes.saturating_sub(line.len() + 1))]);
+        if folder {
+            fs::create_dir_all(dir.join(id).join("tool-results")).unwrap();
+            fs::write(dir.join(id).join("tool-results/out.txt"), "y".repeat(1000)).unwrap();
+            age_by(&dir.join(id), Duration::from_secs(days * 24 * 60 * 60));
+        }
+        crate::testdir::set_modified(&dir.join(format!("{id}.jsonl")), SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60));
+    }
+
+    /// An agent with its workspace made, and with `current` as its current session.
+    fn with_session(st: &AppState, name: &str, current: Option<&str>) -> (crate::db::Agent, PathBuf) {
+        let a = crate::tasks::tests::agent(st, name);
+        fs::create_dir_all(crate::agents::workspace(st, &a.id)).unwrap();
+        st.db.update_agent(&a.id, |x| x.session_id = current.map(Into::into)).unwrap();
+        let dir = crate::sessions::of_agent(st, &a.id);
+        (a, dir)
+    }
+
+    /// #724: the daily Sweep deletes an agent's sessions untouched for Settings → Disk's transcript days (14 by
+    /// default), and a new value counts from the next Sweep. The agent's current session stays whatever its age, and so
+    /// do `memory/`, a working agent's sessions, and transcripts of folders that aren't this Loft's workspaces (the
+    /// user's own projects, a folder inside a workspace). A sweep of one agent, or at a ticket's end, deletes none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_daily_sweep_deletes_transcripts_untouched_for_the_days_but_the_current_session() {
+        let st = crate::tasks::tests::state();
+        assert_eq!(st.settings.get().transcript_days, 14);
+        let (a, dir) = with_session(&st, "Fern Designer", Some("c0c0-0001"));
+        session(&dir, "0001-aaaa", 300_000, true, 20);
+        session(&dir, "0002-bbbb", 200_000, false, 3);
+        session(&dir, "c0c0-0001", 100_000, true, 40);
+        fs::create_dir_all(dir.join("memory")).unwrap();
+        fs::write(dir.join("memory/MEMORY.md"), "- a fact").unwrap();
+        age_by(&dir.join("memory"), Duration::from_secs(40 * 24 * 60 * 60));
+        let (busy, busy_dir) = with_session(&st, "Kiln Dev", None);
+        session(&busy_dir, "0003-cccc", 1000, false, 30);
+        st.rt.lock().unwrap().running.insert(busy.id.clone(), Default::default());
+        // Not this Loft's workspaces: the user's own project, and a folder an agent ran claude in inside its workspace.
+        let project = st.settings.get().projects_dir.join("mine");
+        fs::create_dir_all(&project).unwrap();
+        let theirs = crate::sessions::transcripts_dir_in(&st.cfg.transcripts, &project);
+        session(&theirs, "0004-dddd", 1000, true, 90);
+        let inner = crate::agents::workspace(&st, &a.id).join("scratch/12");
+        fs::create_dir_all(&inner).unwrap();
+        let inner = crate::sessions::transcripts_dir_in(&st.cfg.transcripts, &inner);
+        session(&inner, "0005-eeee", 1000, false, 90);
+
+        for l in [run(&st, Some("Sweep at ticket end #1"), Some(&a.id), Some(&[1])).await, run(&st, Some("Clean"), Some(&a.id), None).await] {
+            assert!(l.lines.iter().all(|x| x.rel != "transcripts"), "{:?}", l.lines);
+        }
+        assert!(dir.join("0001-aaaa.jsonl").exists());
+
+        let l = run(&st, Some(DAILY), None, None).await;
+        let lines: Vec<_> = l.lines.iter().filter(|x| x.rel == "transcripts").map(|x| (x.agent.as_str(), x.done.as_str(), x.bytes, x.error.as_deref())).collect();
+        assert_eq!(lines, [(a.id.as_str(), "Deleted 1 session from", 301_000, None)], "{:?}", l.lines);
+        let line = l.lines.iter().find(|x| x.rel == "transcripts").unwrap();
+        assert_eq!(line.command, format!("cd {} && rm -rf 0001-aaaa.jsonl 0001-aaaa", quoted(&dir)));
+        assert!(l.skipped.contains(&skip(&busy.id, "transcripts", "agent is working")), "{:?}", l.skipped);
+        assert!(!dir.join("0001-aaaa.jsonl").exists() && !dir.join("0001-aaaa").exists(), "the old session and its folder went");
+        for kept in [dir.join("0002-bbbb.jsonl"), dir.join("c0c0-0001.jsonl"), dir.join("c0c0-0001/tool-results/out.txt"), dir.join("memory/MEMORY.md"), busy_dir.join("0003-cccc.jsonl"), theirs.join("0004-dddd.jsonl"), theirs.join("0004-dddd"), inner.join("0005-eeee.jsonl")] {
+            assert!(kept.exists(), "{} stays", kept.display());
+        }
+
+        // Two days now: the next Sweep goes by them.
+        let mut s = st.settings.get();
+        s.transcript_days = 2;
+        st.settings.save(s).unwrap();
+        let l = run(&st, Some(DAILY), None, None).await;
+        assert!(l.lines.iter().any(|x| x.agent == a.id && x.done == "Deleted 1 session from" && x.bytes == 200_000), "{:?}", l.lines);
+        assert!(!dir.join("0002-bbbb.jsonl").exists());
+        assert!(dir.join("c0c0-0001.jsonl").exists() && dir.join("memory/MEMORY.md").exists(), "the current session and memory stay");
+    }
+
+    /// #724: Clean (of one agent or all) lists each agent's transcripts in one row, with the sessions but its current
+    /// one and their size, unticked; a working agent's locked, and none for an agent with only its current session.
+    /// Deleting the row deletes those sessions, the current one staying, and the log says what it freed; they leave
+    /// `/resume`'s list, and resuming one says it's gone. A working agent's, or another agent's from its Clean, stay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_lists_each_agent_s_transcripts_and_deleting_the_row_keeps_the_current_session() {
+        let st = crate::tasks::tests::state();
+        let (fern, dir) = with_session(&st, "Fern Designer", Some("c0c0-0001"));
+        session(&dir, "0001-aaaa", 300_000, true, 20);
+        session(&dir, "0002-bbbb", 200_000, false, 2);
+        session(&dir, "c0c0-0001", 100_000, false, 1);
+        fs::create_dir_all(dir.join("memory")).unwrap();
+        fs::write(dir.join("memory/MEMORY.md"), "- a fact").unwrap();
+        let (kiln, kiln_dir) = with_session(&st, "Kiln Dev", None);
+        session(&kiln_dir, "0003-cccc", 5000, false, 1);
+        session(&kiln_dir, "0004-dddd", 5000, false, 0);
+        st.rt.lock().unwrap().running.insert(kiln.id.clone(), Default::default());
+        let (_only_current, solo) = with_session(&st, "Solo", Some("c0c0-0002"));
+        session(&solo, "c0c0-0002", 1000, false, 30);
+
+        let rows = |items: Vec<Item>| items.into_iter().filter(|i| i.kind == "transcripts").collect::<Vec<_>>();
+        let all = rows(preview_of(&st, None).await);
+        let mut seen: Vec<_> = all.iter().map(|i| (i.agent.as_str(), i.name.as_str(), i.note.as_str(), i.bytes, i.ticked, i.blocked.as_str())).collect();
+        seen.sort();
+        let mut want = vec![(fern.id.as_str(), "transcripts", "2 sessions · the current one stays", 501_000, false, ""), (kiln.id.as_str(), "transcripts", "2 sessions", 10_000, false, "Working")];
+        want.sort();
+        assert_eq!(seen, want, "{all:?}");
+        let row = all.iter().find(|i| i.agent == fern.id).unwrap();
+        assert_eq!((row.path.as_path(), row.rel.as_str()), (dir.as_path(), "transcripts"));
+        assert_eq!((Local::now() - row.changed).num_days(), 2, "its newest session's change");
+        assert_eq!(rows(preview_of(&st, Some(&fern.id)).await).iter().map(|i| i.agent.as_str()).collect::<Vec<_>>(), [fern.id.as_str()]);
+
+        let resumable = |id: String| {
+            let st = st.clone();
+            async move {
+                let axum::Json(v) = crate::api::list_sessions(axum::extract::State(st), axum::extract::Path(id)).await.ok().unwrap();
+                let mut ids: Vec<String> = v["sessions"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect();
+                ids.sort();
+                ids
+            }
+        };
+        assert_eq!(resumable(fern.id.clone()).await, ["0001-aaaa", "0002-bbbb", "c0c0-0001"]);
+
+        // Another agent's Clean doesn't delete them.
+        let log = clean_paths(&st, Some(&kiln.id), vec![dir.clone()]).await;
+        assert!(log.lines.is_empty() && log.skipped == [skip(&fern.id, "transcripts", "another agent's")], "{log:?}");
+        assert!(dir.join("0001-aaaa.jsonl").exists());
+
+        let log = clean_paths(&st, None, vec![dir.clone(), kiln_dir.clone()]).await;
+        let lines: Vec<_> = log.lines.iter().map(|l| (l.agent.as_str(), l.rel.as_str(), l.done.as_str(), l.bytes, l.error.as_deref())).collect();
+        assert_eq!(lines, [
+            (fern.id.as_str(), "transcripts", "Deleted 2 sessions from", 501_000, None),
+            (kiln.id.as_str(), "transcripts", "Deleted 0 of 2 sessions from", 0, Some("agent started working")),
+        ], "{log:?}");
+        assert_eq!((log.removed, log.failed, log.freed_bytes), (1, 1, 501_000));
+        assert!(!dir.join("0001-aaaa.jsonl").exists() && !dir.join("0001-aaaa").exists() && !dir.join("0002-bbbb.jsonl").exists());
+        assert!(dir.join("c0c0-0001.jsonl").exists() && dir.join("memory/MEMORY.md").exists(), "the current session and memory stay");
+        assert!(kiln_dir.join("0003-cccc.jsonl").exists() && kiln_dir.join("0004-dddd.jsonl").exists(), "a working agent's stay");
+        let axum::Json(shown) = super::log(axum::extract::State(st.clone()), Default::default()).await;
+        assert!(shown.what == "Clean all" && shown.lines.iter().any(|l| l.agent == fern.id && l.done == "Deleted 2 sessions from" && l.bytes == 501_000), "{shown:?}");
+
+        // Gone from /resume, without an error; asking for one says so.
+        assert_eq!(resumable(fern.id.clone()).await, ["c0c0-0001"]);
+        let body = axum::Json(serde_json::from_value(serde_json::json!({ "session_id": "0001-aaaa" })).unwrap());
+        let err = crate::api::resume_session(axum::extract::State(st.clone()), axum::extract::Path(fern.id.clone()), body).await.unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::NOT_FOUND);
+        // Nothing left to delete but the current one: no row.
+        assert!(rows(preview_of(&st, Some(&fern.id)).await).is_empty());
+    }
+
+    /// A state whose Lofts' folder is a temp `loft/` with this Loft's data folder in it (`this-11111111`, its workspaces
+    /// inside), the embedding models, and two other Lofts' data folders, a month old: `root-aaaaaaaa` (a test Loft, 3000
+    /// bytes in an agent's scratch/) and `wt-bbbbbbbb` (1000 bytes in its database). The Lofts' folder at its real path.
+    fn beside_other_lofts() -> (AppState, PathBuf) {
+        let mut st = crate::tasks::tests::state();
+        let base = crate::testdir::for_this_test("lofts");
+        fs::create_dir_all(&base).unwrap();
+        let lofts = base.canonical().unwrap().join("loft");
+        let storage = lofts.join("this-11111111").join(crate::storage::NAME);
+        fs::create_dir_all(&storage).unwrap();
+        fs::create_dir_all(lofts.join("models/models--Xenova--bge-small-en-v1.5")).unwrap();
+        fs::write(lofts.join("models/models--Xenova--bge-small-en-v1.5/model.onnx"), vec![0u8; 2000]).unwrap();
+        for (name, file, bytes) in [("root-aaaaaaaa", "agent-local-storage/ws/scratch/12/out.bin", 3000), ("wt-bbbbbbbb", "loft.db", 1000)] {
+            let dir = lofts.join(name);
+            fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+            fs::create_dir_all(dir.join(crate::storage::NAME)).unwrap();
+            fs::write(dir.join(file), vec![0u8; bytes]).unwrap();
+            age_by(&dir, Duration::from_secs(30 * 24 * 60 * 60));
+        }
+        let c = &st.cfg;
+        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: c.root.clone(), storage_dir: storage, xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone(), simulator: c.simulator, transcripts: c.transcripts.clone(), lofts: Some(lofts.clone()) });
+        (st, lofts)
+    }
+
+    /// #725: Clean all lists each other Loft's data folder beside this Loft's, owned by no agent, unticked, with its
+    /// size, last change and the warning; never this Loft's own nor the models, nor a folder that holds no Loft's data.
+    /// Clean of one agent lists none, and a Loft whose workspaces aren't in the Lofts' folder lists none either.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_all_lists_other_lofts_data_unticked_with_the_warning_and_clean_of_one_agent_doesn_t() {
+        let (st, lofts) = beside_other_lofts();
+        // Not a Loft's data: nothing in it is a storage folder.
+        fs::create_dir_all(lofts.join("notes-cccccccc/stuff")).unwrap();
+        fs::write(lofts.join("stray.txt"), "x").unwrap();
+        let a = crate::tasks::tests::agent(&st, "Kiln Dev");
+        fs::create_dir_all(crate::agents::workspace(&st, &a.id).join("scratch/9")).unwrap();
+
+        let rows = |items: Vec<Item>| items.into_iter().filter(|i| i.kind == "other_loft").collect::<Vec<_>>();
+        let all = rows(preview_of(&st, None).await);
+        let seen: Vec<_> = all.iter().map(|i| (i.agent.as_str(), i.name.as_str(), i.rel.as_str(), i.ticked, i.blocked.as_str(), i.note.as_str(), i.warning.as_str())).collect();
+        let note = "Another Loft's data. It may still be in use and hold work.";
+        assert_eq!(seen, [("", "root-aaaaaaaa", "root-aaaaaaaa", false, "", note, ""), ("", "wt-bbbbbbbb", "wt-bbbbbbbb", false, "", note, "")], "{all:?}");
+        assert_eq!(all[0].path, lofts.join("root-aaaaaaaa"));
+        assert!(all[0].bytes >= 3000 && all[1].bytes >= 1000, "{all:?}");
+        assert_eq!((Local::now() - all[0].changed).num_days(), 30, "its newest file's change");
+        assert!(all[0].command.starts_with("rm -rf ") && all[0].command.contains("root-aaaaaaaa"), "{}", all[0].command);
+        let listed = preview_of(&st, None).await;
+        assert!(!listed.iter().any(|i| i.path.starts_with(lofts.join("models")) || i.path == lofts.join("this-11111111")), "{listed:?}");
+
+        assert!(rows(preview_of(&st, Some(&a.id)).await).is_empty(), "Clean of one agent doesn't list them");
+
+        // This Loft's workspaces elsewhere (an older checkout's): nothing beside them is another Loft's.
+        let mut moved = st.clone();
+        let c = &st.cfg;
+        moved.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: c.root.clone(), storage_dir: c.root.join("agents"), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone(), simulator: c.simulator, transcripts: c.transcripts.clone(), lofts: c.lofts.clone() });
+        fs::create_dir_all(&moved.cfg.storage_dir).unwrap();
+        assert!(rows(preview_of(&moved, None).await).is_empty());
+    }
+
+    /// #725: deleting another Loft's data folder from Clean all removes it, with its line in Clean's log; from one agent's
+    /// Clean it stays. This Loft's own data folder, the models, a folder that isn't a Loft's and a path outside the
+    /// Lofts' folder are refused, whatever the API is asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_another_loft_s_data_removes_it_and_logs_it_and_this_loft_s_and_the_models_are_refused() {
+        let (st, lofts) = beside_other_lofts();
+        fs::create_dir_all(lofts.join("notes-cccccccc")).unwrap();
+        let a = crate::tasks::tests::agent(&st, "Kiln Dev");
+        fs::create_dir_all(crate::agents::workspace(&st, &a.id)).unwrap();
+        let (other, mine, models) = (lofts.join("root-aaaaaaaa"), lofts.join("this-11111111"), lofts.join("models"));
+
+        let log = clean_paths(&st, Some(&a.id), vec![other.clone()]).await;
+        assert!(log.lines.is_empty() && log.skipped == [skip("", "root-aaaaaaaa", "not in this agent's workspace")], "{log:?}");
+        assert!(other.exists());
+
+        let paths = vec![other.clone(), mine.clone(), models.clone(), lofts.join("notes-cccccccc"), lofts.clone(), lofts.join("wt-bbbbbbbb/agent-local-storage"), lofts.join("gone-dddddddd")];
+        let log = clean_paths(&st, None, paths).await;
+        let lines: Vec<_> = log.lines.iter().map(|l| (l.agent.as_str(), l.rel.as_str(), l.path.as_path(), l.error.as_deref(), l.bytes >= 3000)).collect();
+        assert_eq!(lines, [("", "root-aaaaaaaa", other.as_path(), None, true)], "{log:?}");
+        assert_eq!(log.removed, 1);
+        let skipped: Vec<_> = log.skipped.iter().map(|s| (s.rel.as_str(), s.reason.as_str())).collect();
+        assert_eq!(&skipped[..3], [("this-11111111", "this Loft's data: never deleted"), ("models", "the embedding models: never deleted"), ("notes-cccccccc", "not another Loft's data")].as_slice(), "{log:?}");
+        assert_eq!(skipped[5], ("gone-dddddddd", "no longer there"));
+        // The Lofts' folder itself, and a folder inside another Loft's, aren't in a workspace.
+        assert!(log.skipped[3..5].iter().all(|s| s.reason == "outside agent-local-storage"), "{log:?}");
+        assert!(!other.exists());
+        assert!(mine.join(crate::storage::NAME).is_dir() && models.join("models--Xenova--bge-small-en-v1.5/model.onnx").exists());
+        assert!(lofts.join("notes-cccccccc").is_dir() && lofts.join("wt-bbbbbbbb/agent-local-storage").is_dir());
+        let axum::Json(shown) = super::log(axum::extract::State(st.clone()), Default::default()).await;
+        assert!(shown.what == "Clean all" && shown.lines.iter().any(|l| l.path == other && l.error.is_none()), "{shown:?}");
+        // Gone from the list.
+        assert!(!preview_of(&st, None).await.iter().any(|i| i.path == other));
+    }
+
+    /// #725: the Sweep never deletes another Loft's data folder, however old: daily, at a ticket's end or of one agent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sweep_never_deletes_another_loft_s_data_whatever_its_age() {
+        let (st, lofts) = beside_other_lofts();
+        let a = crate::tasks::tests::agent(&st, "Kiln Dev");
+        fs::create_dir_all(crate::agents::workspace(&st, &a.id)).unwrap();
+        age_by(&lofts.join("root-aaaaaaaa"), Duration::from_secs(400 * 24 * 60 * 60));
+        let daily = run(&st, Some("Daily sweep"), None, None).await;
+        run(&st, None, Some(&a.id), Some(&[12][..])).await;
+        run(&st, None, None, Some(&[12][..])).await;
+        assert!(lofts.join("root-aaaaaaaa/agent-local-storage/ws/scratch/12/out.bin").exists() && lofts.join("wt-bbbbbbbb/loft.db").exists());
+        assert!(!daily.lines.iter().any(|l| l.path.starts_with(&lofts) && !l.path.starts_with(lofts.join("this-11111111"))), "{daily:?}");
+    }
+
+    /// #725: a symlink in the place of another Loft's data folder is neither listed, followed nor deleted.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_symlink_in_place_of_another_loft_s_data_is_not_listed_followed_or_deleted() {
+        let (st, lofts) = beside_other_lofts();
+        let outside = crate::testdir::for_this_test("elsewhere").canonical().unwrap();
+        fs::create_dir_all(outside.join(crate::storage::NAME)).unwrap();
+        fs::write(outside.join("keep.txt"), "mine").unwrap();
+        std::os::unix::fs::symlink(&outside, lofts.join("link-eeeeeeee")).unwrap();
+        assert!(!preview_of(&st, None).await.iter().any(|i| i.name == "link-eeeeeeee"));
+        let log = clean_paths(&st, None, vec![lofts.join("link-eeeeeeee"), lofts.join("link-eeeeeeee/agent-local-storage")]).await;
+        assert!(log.lines.is_empty(), "{log:?}");
+        assert_eq!(log.skipped[0], skip("", "link-eeeeeeee", "symlink"));
+        assert!(lofts.join("link-eeeeeeee").symlink_metadata().unwrap().is_symlink() && outside.join("keep.txt").exists() && outside.join(crate::storage::NAME).is_dir());
+    }
+
+    /// A workspace with something in each of Settings → Disk's categories of the workspaces: a clone, a worktree, a
+    /// folder of repos with build output below it (`repos/.venv`), build output at the top, two scratch entries,
+    /// notes with test output in them, uploads, and `.cargo`, which is in none.
+    fn every_category(st: &AppState, id: &str) -> PathBuf {
+        let ws = crate::agents::workspace(st, id);
+        for (f, bytes) in [
+            ("loft/.git/HEAD", 20_000),
+            ("wt/.git", 10),
+            ("wt/src.rs", 9000),
+            ("repos/demo/.git/HEAD", 3000),
+            ("repos/.venv/pyvenv.cfg", 10),
+            ("repos/.venv/lib.so", 12_000),
+            (".cargo-build/debug/app", 15_000),
+            ("scratch/589r2/out.bin", 7000),
+            ("scratch/12/x.bin", 2000),
+            ("notes/report.md", 400),
+            ("notes/run.log", 6000),
+            ("uploads/img.png", 3000),
+            (".cargo/config.toml", 100),
+        ] {
+            fs::create_dir_all(ws.join(f).parent().unwrap()).unwrap();
+            fs::write(ws.join(f), vec![b'x'; bytes]).unwrap();
+        }
+        ws
+    }
+
+    /// #726: Settings → Disk's total is the sum of its categories: the agents' Simulator devices, clones (a worktree
+    /// and a folder of repos too), scratch/, transcripts (but the current session), the models, other Lofts' data,
+    /// DerivedData of agents' builds, build output (below a folder too, taken out of that folder's), and notes/ with
+    /// uploads/; spec mockups and a stray `.cargo` are in none. Each Clean row says its category, which Clean filters
+    /// by. `GET /api/workspaces` answers with it and the 30 GB warning, and the sizes keep saying when they were taken.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn loft_s_total_is_the_sum_of_its_categories_and_each_clean_row_says_its_category() {
+        use crate::simulator::tests::{device, fake_xcrun};
+        let (mut st, lofts) = beside_other_lofts();
+        fake_xcrun(&mut st);
+        let (a, transcripts) = with_session(&st, "Kiln Dev", Some("c0c0-0001"));
+        session(&transcripts, "0001-aaaa", 50_000, false, 1);
+        session(&transcripts, "c0c0-0001", 90_000, false, 0);
+        let ws = every_category(&st, &a.id);
+        let udid = device(&st, "Kiln Dev (Loft)", "Shutdown", 4_000_000);
+        st.db.set_agent_device(&a.id, &udid).unwrap();
+        let derived = st.cfg.derived_data.clone().unwrap();
+        let entry = crate::derived_data::tests::entry(&derived, "Loft-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", &ws.join("loft/Loft.xcodeproj"));
+
+        let axum::Json(v) = super::sizes(axum::extract::State(st.clone())).await.ok().unwrap();
+        let d: Vec<(String, u64)> = v["loft"]["categories"].as_array().unwrap().iter().map(|c| (c["key"].as_str().unwrap().to_string(), c["bytes"].as_u64().unwrap())).collect();
+        let of = |k: &str| d.iter().find(|(key, _)| key == k).map(|(_, b)| *b).unwrap_or_else(|| panic!("no {k}: {d:?}"));
+        let at = |rel: &str| size(&ws.join(rel));
+        let others = size(&lofts.join("root-aaaaaaaa")) + size(&lofts.join("wt-bbbbbbbb"));
+        assert_eq!(of("devices"), 4_000_000);
+        assert_eq!(of("clones"), at("loft") + at("wt") + at("repos") - at("repos/.venv"), "a folder of repos is a clone's, but not its build output");
+        assert_eq!(of("build"), at(".cargo-build") + at("repos/.venv"));
+        assert_eq!(of("scratch"), at("scratch/589r2") + at("scratch/12"));
+        assert_eq!(of("notes"), at("notes") + at("uploads"), "test output in notes/ is notes'");
+        assert_eq!(of("transcripts"), 50_000, "the current session isn't Clean's to delete");
+        assert_eq!(of("models"), size(&lofts.join("models")));
+        assert_eq!(of("other_lofts"), others);
+        assert_eq!(of("derived"), size(&entry));
+        assert!(d.iter().all(|(_, b)| *b > 0), "{d:?}");
+        let sum: u64 = d.iter().map(|(_, b)| b).sum();
+        assert_eq!(v["loft"]["total_bytes"].as_u64(), Some(sum), "the categories add up to the total");
+        assert_eq!(d.len(), 9, "{d:?}");
+        assert!(d.windows(2).all(|w| w[0].1 >= w[1].1), "biggest first: {d:?}");
+        assert_eq!(v["loft_warn_bytes"].as_u64(), Some(30_000_000_000));
+        assert!(v["measured_at"].is_string(), "{v}");
+        assert_eq!(st.rt.lock().unwrap().loft_disk.as_ref().map(|d| d.total_bytes), Some(sum), "kept for Needs you");
+
+        // Clean's rows, each with its category.
+        let mut rows: Vec<(String, &str)> = preview_of(&st, None).await.into_iter().map(|i| (i.rel, i.category)).collect();
+        rows.sort();
+        let mut want = vec![
+            (".cargo", ""),
+            (".cargo-build", "build"),
+            ("DerivedData/Loft-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", "derived"),
+            ("Kiln Dev (Loft)", "devices"),
+            ("loft", "clones"),
+            ("notes", "notes"),
+            ("notes/run.log", "notes"),
+            ("repos", "clones"),
+            ("repos/.venv", "build"),
+            ("root-aaaaaaaa", "other_lofts"),
+            ("scratch/12", "scratch"),
+            ("scratch/589r2", "scratch"),
+            ("transcripts", "transcripts"),
+            ("uploads", "notes"),
+            ("wt", "clones"),
+            ("wt-bbbbbbbb", "other_lofts"),
+        ];
+        want.sort();
+        assert_eq!(rows.iter().map(|(r, c)| (r.as_str(), *c)).collect::<Vec<_>>(), want);
+    }
+
+    /// #726: off the Mac, Loft's total has no Simulator devices' nor DerivedData's category, and still adds up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn off_the_mac_the_total_has_no_simulator_devices_or_derived_data() {
+        let mut st = crate::tasks::tests::state();
+        let c = &st.cfg;
+        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), root: c.root.clone(), derived_data: None, simulator: false, transcripts: c.transcripts.clone(), lofts: c.lofts.clone() });
+        let a = crate::tasks::tests::agent(&st, "Kiln Dev");
+        every_category(&st, &a.id);
+        let axum::Json(v) = super::sizes(axum::extract::State(st.clone())).await.ok().unwrap();
+        let keys: Vec<&str> = v["loft"]["categories"].as_array().unwrap().iter().map(|c| c["key"].as_str().unwrap()).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(sorted, ["build", "clones", "models", "notes", "other_lofts", "scratch", "transcripts"]);
+        let sum: u64 = v["loft"]["categories"].as_array().unwrap().iter().map(|c| c["bytes"].as_u64().unwrap()).sum();
+        assert_eq!(v["loft"]["total_bytes"].as_u64(), Some(sum));
+    }
+
+    /// #726 (Code Review): once Loft's total was measured, `GET /api/workspaces` answers with it at once, without
+    /// building Clean's listing, and has it measured again in the background, one at a time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn workspaces_answers_with_the_last_total_and_measures_it_again_behind() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Kiln Dev");
+        every_category(&st, &a.id);
+        let kept = LoftDisk { total_bytes: 7, categories: vec![Category { key: "clones", bytes: 7 }] };
+        st.rt.lock().unwrap().loft_disk = Some(kept.clone());
+
+        let axum::Json(v) = super::sizes(axum::extract::State(st.clone())).await.ok().unwrap();
+        assert_eq!(v["loft"]["total_bytes"].as_u64(), Some(7), "the last total, not one measured now: {v}");
+        let mut measured = false;
+        for _ in 0..600 {
+            if st.rt.lock().unwrap().loft_disk.as_ref().is_some_and(|d| *d != kept) {
+                measured = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(measured, "measured again in the background");
+        assert!(st.rt.lock().unwrap().loft_disk.as_ref().unwrap().total_bytes > 7);
+        for _ in 0..600 {
+            if !st.rt.lock().unwrap().totaling {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!st.rt.lock().unwrap().totaling, "the slot is free once the measure ends");
+    }
+
+    /// #726 (Code Review): a measure that never ran (its runtime gone first) still frees the slot.
+    #[test]
+    fn a_background_measure_dropped_before_it_runs_frees_the_slot() {
+        let st = crate::tasks::tests::state();
+        st.rt.lock().unwrap().loft_disk = Some(LoftDisk::default());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(total(&st));
+        assert!(st.rt.lock().unwrap().totaling, "a measure was started");
+        drop(rt);
+        assert!(!st.rt.lock().unwrap().totaling, "and its slot freed with the task");
+    }
+
+    /// #726 (Code Review): right after a clean, `GET /api/workspaces` shows the total without what it removed, though
+    /// the measure the clean started may not have ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_a_clean_workspaces_shows_the_total_without_what_it_removed() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Kiln Dev");
+        let ws = every_category(&st, &a.id);
+        let axum::Json(v) = super::sizes(axum::extract::State(st.clone())).await.ok().unwrap();
+        let before = v["loft"]["total_bytes"].as_u64().unwrap();
+
+        let log = clean_paths(&st, Some(&a.id), vec![ws.join("scratch/589r2").canonical().unwrap()]).await;
+        assert_eq!(log.removed, 1, "{:?}", log.lines);
+        assert!(log.freed_bytes >= 7000, "{:?}", log.lines);
+        let axum::Json(v) = super::sizes(axum::extract::State(st.clone())).await.ok().unwrap();
+        assert_eq!(v["loft"]["total_bytes"].as_u64(), Some(before - log.freed_bytes), "{v}");
+    }
+
+    /// #726: a row below a workspace's top moves its bytes from its top-level row's category to its own, and one in
+    /// the same category (test output in notes/) counts once; rows in no category count nowhere.
+    #[test]
+    fn a_row_below_the_top_counts_once() {
+        let row = |rel: &str, kind: &'static str, bytes: u64, repos: bool| {
+            let mut i = item("a", rel.into(), PathBuf::from("/nowhere").join(rel));
+            (i.kind, i.bytes, i.holds_repos) = (kind, bytes, repos);
+            i
+        };
+        let items = [row("repos", "folder", 100, true), row("repos/.venv", "build", 30, false), row("notes", "folder", 50, false), row("notes/run.log", "file", 20, false), row("misc", "folder", 70, false), row("misc/target", "build", 5, false)];
+        let d = totals(&items, 1, false, false);
+        let of = |k: &str| d.categories.iter().find(|c| c.key == k).unwrap().bytes;
+        assert_eq!((of("clones"), of("build"), of("notes"), of("models")), (70, 35, 50, 1));
+        assert_eq!(d.total_bytes, 156);
     }
 }

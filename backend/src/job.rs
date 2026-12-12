@@ -108,6 +108,49 @@ async fn join_with(storage: &Path, agent_id: &str, child: &tokio::process::Child
     tokio::task::spawn_blocking(move || join_blocking(&storage, &agent_id, &process, resume)).await.map_err(std::io::Error::other)?
 }
 
+/// A job of its own for a child Loft started suspended (with [`CREATION_FLAGS`]), not an agent's: it and every
+/// process it starts end together with [`Own::end`], as a Unix process group does. The Sweep's `git gc` (git_gc.rs)
+/// runs in one, so a time limit ends the `git repack` and `git pack-objects` it starts too.
+pub struct Own(Handle);
+
+impl Own {
+    /// Ends every process in the job, and waits (up to 5 s) until they have: Windows ends them after it returns, and
+    /// until then they still hold their files. Blocks.
+    pub fn end(&self) {
+        // SAFETY: Loft's open handle on the job.
+        unsafe { TerminateJobObject(self.0.0, STOPPED) };
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !process_ids(&self.0).is_empty() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Puts the suspended `child` in a new job of its own, then lets it run. On an error the child has been ended (the
+/// caller still waits on it).
+pub async fn own(child: &tokio::process::Child) -> std::io::Result<Own> {
+    let process = child.raw_handle().and_then(|h| duplicate(h.cast())).ok_or_else(|| std::io::Error::other("it exited before it started"))?;
+    tokio::task::spawn_blocking(move || {
+        let owned = (|| {
+            // SAFETY: no security attributes and no name, both of which may be null.
+            let job = Handle::new(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) }).ok_or_else(std::io::Error::last_os_error)?;
+            // SAFETY: both handles are Loft's own and open.
+            if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            resume(&process)?;
+            Ok(Own(job))
+        })();
+        if owned.is_err() {
+            // SAFETY: Loft's own open handle on the child, with the access tokio's has (all of it).
+            unsafe { TerminateProcess(process.0, STOPPED) };
+        }
+        owned
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 /// A handle on the process `h` refers to, of Loft's own and with the same access.
 fn duplicate(h: HANDLE) -> Option<Handle> {
     let mut copy: HANDLE = std::ptr::null_mut();

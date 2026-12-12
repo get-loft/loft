@@ -181,7 +181,7 @@ The fixed set of local ports Loft gives one agent for its dev servers, the same 
 _Avoid_: Port pool, port block
 
 **Agent device**:
-The iOS Simulator device Loft creates for one agent the first time it needs one, named after the agent. The agent installs and runs apps only on its own device; the user picks which agent's device to watch. Loft shuts a booted one down after the idle timeout with no run, and when a Delivery ends (done, or its PR merged or closed) for each agent of its team: at once, or as the run of one still running ends, but never while the agent is on the team of another Delivery under way. Each shutdown is a line of the Simulator cleanup log.
+The iOS Simulator device Loft creates for one agent the first time it needs one, named after the agent. The agent installs and runs apps only on its own device; the user picks which agent's device to watch. Loft shuts a booted one down after the idle timeout with no run. Its data is Disposable: when a Delivery ends (done, or its PR merged or closed) Loft shuts down and erases (`simctl erase`) the device of each agent of its team, at once, or as the run of one still running ends, but never while the agent is on the team of another Delivery under way; the daily Sweep erases one unused for Settings → Disk's clone days. An erase keeps the device and its UDID, and Loft notes when it erased it: a device isn't erased again until it has been used since. Clean lists it under its agent, with its size, and deleting its row erases it too. Each shutdown and erase is a line of the clean log.
 _Avoid_: Booted device, shared simulator
 
 **Sticker**:
@@ -326,17 +326,25 @@ _Avoid_: Junk, temp files
 The part of build output that only speeds up the next build of the same tree, such as Rust's `incremental` or Next.js's `.next/cache`. Deleting it costs only a slower next build, so reviewers don't keep it between tickets.
 _Avoid_: Incremental (alone), temp build
 
+**Disposable**:
+Something on disk that holds no work and can be made again: a `scratch/` entry, build output, the data of an agent's Simulator device, Loft CI's checkout. What is Disposable is decided by where it is, never by looking inside it, so Loft deletes it without a Check. Clones and worktrees are an agent's work and never Disposable; `notes/` and chat uploads are kept.
+_Avoid_: Throwaway, temp, junk
+
 **Sweep**:
-Loft's automatic cleanup of workspaces: it deletes build output, expired `scratch/` and test output, and idle clones the Check says are safe, under fixed rules, and never touches an agent that is in a run.
+Loft's automatic cleanup of what it keeps on disk: it deletes what is Disposable once its time is up (a ticket or a Delivery ended, or it sat untouched for the days in Settings → Disk), and idle clones the Check says are safe, under fixed rules; once a day it also cleans up git in the clones (`git gc`), losing nothing a branch, tag, stash or reflog reaches, and deletes the agents' session transcripts untouched for Settings → Disk's days, never an agent's current session. It never touches an agent that is in a run, nor another Loft's data, whatever its age.
 _Avoid_: Garbage collection, auto-clean
 
 **Clean**:
-The page where the user sees every workspace item with its size and deletes what they tick. A clone is deletable there only after its Check says it is safe.
+The page where the user sees everything Loft keeps on disk, inside and outside the workspaces, with its size, and deletes what they tick. A lock there says what deleting the item would lose and protects against accidents, not against the user: Delete anyway, after a confirmation that lists what would be lost, overrides every lock the Check sets; an agent in a run has no override. Clean of all agents also lists the data folders of the other Lofts on this machine (test Lofts, sometimes another real one), as Loft's, never ticked and never picked by Select all, with a warning that one may still be in use and hold work; deleting one asks first. This Loft's own data folder and the embedding models are never listed.
 _Avoid_: Cleanup page, disk manager
 
 **Check**:
-Loft's read-only git check of a clone or worktree: it is safe to delete only when nothing in it (uncommitted, unpushed or stashed work, tags) exists outside GitHub or another remote.
+Loft's read-only git check of a clone or worktree: it is safe to delete only when nothing in it (uncommitted, unpushed or stashed work, tags) exists outside GitHub or another remote. A worktree's Check looks only at what deleting the worktree would lose: its uncommitted, untracked and ignored files (not build output), and a detached HEAD's commits no ref of the clone holds. Branches, tags and the stash live in the clone, whose Check answers for them, the worktree's own branch included. A worktree whose clone isn't at the top of the same workspace, or can't be read, gets the whole Check.
 _Avoid_: Git scan, lock check
+
+**Test Loft**:
+A second Loft an agent starts from its clone with `scripts/test-loft.sh` to try a change: its own folder, port, fake GitHub, fake Claude and sample projects, isolated from the user's Loft. `down` stops only what `up` started in that folder.
+_Avoid_: Test instance, dev Loft, sandbox Loft
 
 ## Platforms
 

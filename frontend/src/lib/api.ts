@@ -781,8 +781,12 @@ export type Settings = {
   build_output_days: number;
   /** Days with no change after which the sweep deletes a clone or worktree git says is safe: a whole number from 1 to 365, 7 by default. */
   idle_clone_days: number;
+  /** Days with no change after which the daily sweep deletes an agent's session transcripts, never its current one: a whole number from 1 to 365, 14 by default. */
+  transcript_days: number;
   /** MB an agent's notes/ + scratch/ take together past which Needs you warns and Clean shows the agent: 500 by default. */
   notes_warn_mb: number;
+  /** GB Loft's total on disk passes for a warning in Needs you; nothing is deleted for it: 30 by default. */
+  loft_warn_gb: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
   /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */
@@ -807,12 +811,19 @@ export type WorkspaceSizes = {
   low_disk_bytes: number;
   /** Past this, an agent's notes/ + scratch/ get a warning: Settings → Disk's MB. */
   notes_warn_bytes: number;
+  /** What Loft keeps on disk by category, biggest first, adding up to the total; past `loft_warn_bytes`, Needs you warns. */
+  loft: LoftDisk;
+  loft_warn_bytes: number;
   /** The shared Rust build cache: whether sccache is installed, what its cache takes, and its cap. */
   sccache: { installed: boolean; bytes: number; limit_bytes: number };
 } & MeasuredSizes;
 
 /** The sizes are the last measured: when the oldest shown was (null: just now), and whether old ones are being
  * measured again (asked again once done, they show the new ones). */
+/** Settings → Disk's categories: the agents' Simulator devices and DerivedData only on the Mac. */
+export type DiskCategoryKey = "devices" | "clones" | "scratch" | "transcripts" | "models" | "other_lofts" | "derived" | "build" | "notes";
+export type LoftDisk = { total_bytes: number; categories: { key: DiskCategoryKey; bytes: number }[] };
+
 export type MeasuredSizes = { measured_at: string | null; measuring: boolean };
 /** A process an idle agent left running, listed in Clean; `age_secs` is how long ago it started. */
 export type LeftProcess = { pid: number; command: string; age_secs: number };
@@ -826,8 +837,11 @@ export type CleanItem = {
   path: string;
   rel: string;
   name: string;
-  /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). */
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived";
+  /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). "device": the agent's
+   * Simulator device, on the Mac only: `path` is its folder, and deleting it erases its data (the device stays).
+   * "transcripts": the agent's sessions but its current one, in one row: `path` is its transcripts folder, which stays.
+   * "other_loft": another Loft's data folder on this machine, in Clean all only, owned by no agent and never ticked. */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft";
   bytes: number;
   changed: string;
   command: string;
@@ -841,15 +855,37 @@ export type CleanItem = {
   to_check?: boolean;
   /** Locked because the git check couldn't tell ("Can't confirm…", "Can't check…"), not for work it found. */
   doubt: boolean;
-  /** A clone or worktree kept only by these ignored files that aren't build output: it offers Delete anyway. */
+  /** What the git check that locks it found deleting it would lose, for Delete anyway; null when no check locks it. */
+  loses?: Loses | null;
+  /** The category of Settings → Disk it is in, which Clean filters by (`?category=`); "" for none. */
+  category?: DiskCategoryKey | "";
+};
+/** What deleting a clone, worktree or folder of repos would lose, as the Check found it: one entry per repo with
+ * something to lose (`repo` "" for a clone or worktree, its path in a folder), and whether a repo outside it borrows
+ * its git objects. */
+export type Loses = { repos: RepoLoses[]; lends: boolean };
+export type RepoLoses = {
+  repo: string;
+  /** Commits not pushed (or that it can't confirm are, `doubt`) by branch, with the branch's last commit. */
+  commits: { branch: string; count: number; tip: string; doubt: boolean }[];
+  /** Files whose changes are only in the work tree, the first ones by name, and how many there are. */
+  files: string[];
+  files_count: number;
+  stashes: number;
+  tags: string[];
   ignored: string[];
+  worktrees: string[];
+  /** A remote that couldn't be reached, with git's error. */
+  unreachable: { remote: string; error: string } | null;
+  /** Why the Check couldn't look: anything in it may be lost. */
+  unchecked: string | null;
 };
 /** Clean's Check of a clone or worktree: "safe" (clean and pushed), "unsafe" (unpushed commits or uncommitted
- * changes) or "unknown" (Loft wouldn't run git there, or commits it can't confirm are pushed), and what to say.
- * `ignored`: the ignored files that alone keep it, for Delete anyway. */
-export type GitCheck = { state: "safe" | "unsafe" | "unknown"; lines: string[]; ignored?: string[] };
-/** A clone to delete anyway, with the ignored files its confirmation listed. */
-export type CleanAnyway = { path: string; ignored: string[] };
+ * changes) or "unknown" (Loft wouldn't run git there, or commits it can't confirm are pushed), what to say, and what
+ * deleting it would lose, for Delete anyway. */
+export type GitCheck = { state: "safe" | "unsafe" | "unknown"; lines: string[]; loses?: Loses };
+/** An item to delete anyway, with what its confirmation listed. */
+export type CleanAnyway = { path: string; loses: Loses };
 /** A clean's log, live while `running`: each removal (or its error), what was skipped, and the totals. */
 export type CleanLog = {
   at: string | null;
@@ -861,8 +897,9 @@ export type CleanLog = {
   sweep?: boolean;
   /** When it finished; missing while it runs and from older Loft versions. */
   ended_at?: string | null;
-  /** `done` is what was done when it isn't a removal, like "Shut down" a Simulator device (`rel` is its name). */
-  lines: { agent: string; path: string; rel: string; bytes: number; error: string | null; command: string; done?: string }[];
+  /** `done` is what was done when it isn't a removal, like "Shut down" a Simulator device (`rel` is its name).
+   * `anyway`: a Delete anyway, with what it lost, or "" (with `error`) when it was refused. */
+  lines: { agent: string; path: string; rel: string; bytes: number; error: string | null; command: string; done?: string; anyway?: string }[];
   skipped: CleanSkip[];
   freed_bytes: number;
   removed: number;
@@ -1064,8 +1101,6 @@ export function grillError(e: unknown) {
 
 /** A booted simulator; `agent` is the agent whose device it is, null for one the user booted. */
 export type Simulator = { udid: string; name: string; runtime: string; agent: { id: string; name: string } | null };
-/** An agent's Simulator device, for Settings → Disk: its size on disk and whether it is booted. No agent: an orphan, which the tidy deletes. */
-export type AgentDevice = { udid: string; name: string; state: string; bytes: number; agent: { id: string; name: string } | null };
 /** Points are fractions of the screen, 0–1. */
 export type SimulatorInput =
   | { action: "tap"; x: number; y: number }
@@ -1078,8 +1113,6 @@ export type AgentCommand = { name: string; description: string; tag: "passthroug
 
 export const api = {
   simulators: () => req<{ interactive: boolean; devices: Simulator[]; error?: string }>("GET", "/simulator"),
-  /** Agents' Simulator devices, biggest first; none without Xcode. */
-  agentDevices: () => req<{ devices: AgentDevice[] }>("GET", "/simulator/devices"),
   simulatorInput: (udid: string, input: SimulatorInput) => req<{ ok: boolean }>("POST", "/simulator/input", { udid, ...input }),
   info: () => req<Info>("GET", "/info"),
   /** Hosted, in an org (org.rs): `on` is false everywhere else. */

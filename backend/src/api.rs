@@ -135,7 +135,7 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     let Value::Object(mut body) = body else { return Err(bad("settings must be an object")) };
     let token = body.remove("github_token");
     // Checked before the merge, so a fraction or a negative number gets the field's own message, not serde's.
-    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)).or_else(|| body.get("notes_warn_mb").and_then(crate::settings::notes_warn_mb_refused)) {
+    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)).or_else(|| body.get("transcript_days").and_then(crate::settings::transcript_days_refused)).or_else(|| body.get("notes_warn_mb").and_then(crate::settings::notes_warn_mb_refused)).or_else(|| body.get("loft_warn_gb").and_then(crate::settings::loft_warn_gb_refused)) {
         return Err(bad(why));
     }
     // Keys a client leaves out keep their saved value, so a client can send only what it changed.
@@ -589,7 +589,7 @@ pub async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>,
     } else {
         // Its files stay: its clones' build output goes once they're idle.
         let (state, id) = (state.clone(), id.clone());
-        tokio::spawn(async move { crate::sweep::run(&state, None, Some(&id), false).await });
+        tokio::spawn(async move { crate::sweep::run(&state, None, Some(&id), None).await });
     }
     state.emit(Event::AgentDeleted { agent_id: id });
     Ok(Json(json!({ "ok": true })))
@@ -825,7 +825,7 @@ pub async fn compact_session(State(state): State<AppState>, Path(id): Path<Strin
 /// `/resume`: the agent's past Sessions, from Claude Code's transcripts for its workspace, newest first.
 pub async fn list_sessions(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
     let a = state.db.get_agent(&id)?.ok_or_else(not_found)?;
-    let dir = crate::sessions::transcripts_dir(&workspace(&state, &id));
+    let dir = crate::sessions::of_agent(&state, &id);
     let sessions = tokio::task::spawn_blocking(move || crate::sessions::list(&dir)).await.unwrap_or_default();
     Ok(Json(json!({ "sessions": sessions, "current": a.session_id })))
 }
@@ -837,7 +837,7 @@ pub struct ResumeSession {
 
 /// Makes a past Session the agent's own: its next run resumes it.
 pub async fn resume_session(State(state): State<AppState>, Path(id): Path<String>, Json(b): Json<ResumeSession>) -> ApiResult<Value> {
-    let dir = crate::sessions::transcripts_dir(&workspace(&state, &id));
+    let dir = crate::sessions::of_agent(&state, &id);
     resume_from(&state, &id, dir, b.session_id).await
 }
 
@@ -1512,6 +1512,21 @@ pub(crate) mod tests {
         assert_eq!((v["settings"]["idle_clone_days"].as_u64(), st.settings.get().idle_clone_days), (Some(14), 14));
     }
 
+    /// #724: Settings → Disk's transcripts days.
+    #[tokio::test]
+    async fn transcript_days_take_only_a_whole_number_from_1_to_365() {
+        use axum::{Json, extract::State};
+        let st = crate::tasks::tests::state();
+        let put = |body: serde_json::Value| super::put_settings(State(st.clone()), Json(body));
+        for bad in [serde_json::json!(0), serde_json::json!(366), serde_json::json!(2.5), serde_json::json!("14")] {
+            let err = put(serde_json::json!({ "transcript_days": bad })).await.unwrap_err();
+            assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "Transcript days must be a whole number from 1 to 365"), "{bad}");
+        }
+        assert_eq!(st.settings.get().transcript_days, 14);
+        let Json(v) = put(serde_json::json!({ "transcript_days": 30 })).await.ok().unwrap();
+        assert_eq!((v["settings"]["transcript_days"].as_u64(), st.settings.get().transcript_days), (Some(30), 30));
+    }
+
     #[tokio::test]
     async fn the_notes_warning_takes_only_a_whole_number_of_mb() {
         use axum::{Json, extract::State};
@@ -1524,6 +1539,21 @@ pub(crate) mod tests {
         assert_eq!(st.settings.get().notes_warn_mb, 500);
         let Json(v) = put(serde_json::json!({ "notes_warn_mb": 750 })).await.ok().unwrap();
         assert_eq!((v["settings"]["notes_warn_mb"].as_u64(), st.settings.get().notes_warn_mb), (Some(750), 750));
+    }
+
+    /// #726: Settings → Disk's warning on Loft's total.
+    #[tokio::test]
+    async fn the_total_warning_takes_only_a_whole_number_of_gb() {
+        use axum::{Json, extract::State};
+        let st = crate::tasks::tests::state();
+        let put = |body: serde_json::Value| super::put_settings(State(st.clone()), Json(body));
+        for bad in [serde_json::json!(0), serde_json::json!(2.5), serde_json::json!("30"), serde_json::json!(100_001)] {
+            let err = put(serde_json::json!({ "loft_warn_gb": bad })).await.unwrap_err();
+            assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "Loft's total warning must be a whole number of GB from 1 to 100000"), "{bad}");
+        }
+        assert_eq!(st.settings.get().loft_warn_gb, 30);
+        let Json(v) = put(serde_json::json!({ "loft_warn_gb": 50 })).await.ok().unwrap();
+        assert_eq!((v["settings"]["loft_warn_gb"].as_u64(), st.settings.get().loft_warn_gb), (Some(50), 50));
     }
 
     #[tokio::test]

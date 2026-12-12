@@ -1002,7 +1002,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             cleanItem("a1", "loft", "clone", 9_400_000_000, hoursAgo: 0.1, label: "main clone of loft", note: Self.kept, ticked: false, blocked: "Working", opens: true),
             cleanItem("a1", ".cargo-build", "build", 3_600_000_000, hoursAgo: 0.1, ticked: false, blocked: "Working"),
         ]
-        return items.filter { agentId == nil || $0.agent == agentId }
+        // Another Loft's data folder, as Clean all lists it next to this Loft's (no agent): the iPhone and Mac leave it out.
+        let other = CleanItem(agent: "", path: "/Users/me/.local/share/loft/loft-7c1e9a04", rel: "loft-7c1e9a04", name: "loft-7c1e9a04", kind: "other_loft",
+                              bytes: 42_000_000, changed: Date().addingTimeInterval(-90 * 86400), command: "rm -rf /Users/me/.local/share/loft/loft-7c1e9a04", label: "",
+                              note: "Another Loft's data. It may still be in use and hold work.", warning: "", ticked: false, blocked: "", opens: false, toCheck: nil)
+        return items.filter { agentId == nil || $0.agent == agentId } + (agentId == nil ? [other] : [])
     }
     public func cleanFolders(agentId: String, rel: String) async throws -> [CleanItem] {
         try check()

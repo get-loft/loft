@@ -162,7 +162,7 @@ test("Inspector: a failed workspace size says so with Try again, not '…' forev
   unmount();
 });
 
-const sizes = { agents: [{ id: "a0", name: "Agent 0", bytes: 1, busy: false, processes: 0, notes_bytes: 0 }], free_bytes: 50e9, low_disk_bytes: 10e9, notes_warn_bytes: 1e9, sccache: { installed: false, bytes: 0, limit_bytes: 0 } };
+const sizes = { agents: [{ id: "a0", name: "Agent 0", bytes: 1, busy: false, processes: 0, notes_bytes: 0 }], free_bytes: 50e9, low_disk_bytes: 10e9, notes_warn_bytes: 1e9, loft: { total_bytes: 1, categories: [{ key: "clones", bytes: 1 }] }, loft_warn_bytes: 30e9, sccache: { installed: false, bytes: 0, limit_bytes: 0 } };
 const item = (n: number) => ({ agent: "a0", path: `/s/a0/b${n}`, rel: `b${n}`, name: `b${n}`, kind: "build", bytes: 2e9, changed: "", command: "", label: "", note: "", warning: "", ticked: true, blocked: "", opens: false, doubt: false, ignored: [], to_check: false });
 
 test("Clean: a failed measure says so with Try again", async () => {
