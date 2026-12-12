@@ -17279,6 +17279,33 @@ pub(crate) mod tests {
         crate::loftflow::put_route(State(st.clone()), Json(json!({ "group": group, "steps": flow["steps"], "follow": follow }))).await.ok().unwrap().0;
     }
 
+    /// #1196: a Delivery planned in group A whose planner then moved to group B still runs A's flow, so turning the
+    /// Design step off on A wakes its Lead to hand out the held UI ticket.
+    #[tokio::test]
+    async fn the_design_step_turned_off_on_a_groups_flow_wakes_its_deliveries_whose_planner_moved_group() {
+        let (fake, st) = (fake_github(), state());
+        let lead = held_for_design(&st, &fake, "moved", None, Some(true)).await;
+        let d = st.db.get_delivery("octo/moved", 40).unwrap().unwrap();
+        let mut planner = st.db.list_agents().unwrap().into_iter().find(|a| a.id == d.planner).unwrap();
+        planner.group = "elsewhere".into();
+        st.db.save_agent(&planner).unwrap();
+        group_design(&st, "moved", false, json!([])).await;
+        handed_out(&st, &lead);
+    }
+
+    /// #1196: a Design-off save on another group's flow, or on the Delivery's group while its project has its own flow
+    /// with Design on, leaves its held UI ticket waiting.
+    #[tokio::test]
+    async fn the_design_step_turned_off_on_a_groups_flow_leaves_deliveries_of_other_flows_held() {
+        let (fake, st) = (fake_github(), state());
+        let lead = held_for_design(&st, &fake, "other-flow", None, Some(true)).await;
+        group_design(&st, "another", false, json!([])).await;
+        assert!(woken(&st, &lead).is_empty(), "another group's save doesn't wake it");
+        let lead = held_for_design(&st, &fake, "own-flow", Some(true), Some(true)).await;
+        group_design(&st, "own-flow", false, json!([])).await;
+        assert!(woken(&st, &lead).is_empty(), "the project's own flow still holds it");
+    }
+
     fn handed_out(st: &AppState, lead: &Agent) {
         let w = woken(st, lead);
         assert_eq!(w.len(), 1, "{w:?}");
