@@ -56,7 +56,9 @@
 //! reaches; a worktree is its clone's to clean. Its log has a line per clone with what it freed or why it failed, and
 //! a skip with why for a clone it won't touch (unusual git config, or another repo borrows its objects). Last, it
 //! erases the data of each agent's Simulator device unused for the clone days ([`crate::simulator::erase_unused`]):
-//! the device stays, and the user's own devices are never touched.
+//! the device stays, and the user's own devices are never touched. Then it deletes the sessions of each agent's
+//! transcripts ([`crate::sessions`]) untouched for Settings → Disk's transcript days (14 by default,
+//! `transcript_days`), but the agent's current session, whatever its age; an agent in a run keeps all of its.
 //!
 //! Xcode's DerivedData entries made from a workspace's projects ([`crate::derived_data`]) follow build output's days, and
 //! go whatever their age once their project is gone: after the idle clones, so a clone's entries go in the same run.
@@ -67,6 +69,10 @@
 //! unticked, with the size simctl reports, and locked while the agent works. Deleting its row erases the device's data
 //! (`simctl erase`, after a shutdown when booted): the device stays. The user's own devices are never listed, and off
 //! the Mac neither Clean nor the clean runs simctl.
+//!
+//! Clean lists each agent's transcripts in one row ("transcripts"), with the sessions it has but its current one and
+//! their size, unticked, and locked while the agent works. Deleting the row deletes those sessions, read again just
+//! before; the current one, read then too, stays. Only the transcripts of this Loft's agents' workspaces are listed.
 //!
 //! Spec mockups ([`crate::design`]) live outside the workspaces, in Loft's storage. The daily sweep removes the folder of
 //! every spec that is closed (or no Delivery names), and Clean all lists each folder, owned by no agent: ticked when
@@ -219,7 +225,8 @@ pub struct Item {
     pub name: String,
     /// "clone", "worktree", "build" (build output), "folder", "file", "symlink", "mockups" (a spec's mockups,
     /// whose `agent` is empty), "derived" (an entry of Xcode's DerivedData an agent's build made, outside its workspace)
-    /// or "device" (the agent's Simulator device, on the Mac: deleting it erases its data, and `path` is its folder).
+    /// "device" (the agent's Simulator device, on the Mac: deleting it erases its data, and `path` is its folder) or
+    /// "transcripts" (the agent's sessions but its current one: `path` is its transcripts folder, which stays).
     pub kind: &'static str,
     pub bytes: u64,
     /// Its newest file's change.
@@ -271,7 +278,8 @@ pub struct Line {
     pub error: Option<String>,
     #[serde(default)]
     pub command: String,
-    /// What was done to `rel` when it isn't a removal, like "Shut down Simulator device"; empty for a removal.
+    /// What was done to `rel` when it isn't a removal of `path`, like "Shut down Simulator device" or "Deleted 21
+    /// sessions from" (transcripts); empty for a removal.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub done: String,
     /// A Delete anyway from Clean: what it lost ("4 commits (fix/x, main), 1 stash"), or, with `error`, empty
@@ -432,6 +440,7 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
     let defer = q.defer.as_deref() == Some("1");
     let all = q.agent.is_none();
     let agent = q.agent.clone();
+    let mine = q.agent.clone();
     let devices = crate::simulator::clean_devices(&state, q.agent.as_deref()).await;
     let (items, mut seen) = tokio::task::spawn_blocking(move || {
         load_sizes(st.settings.dir());
@@ -454,6 +463,12 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
     seen.add(s);
     let busy = busy_check(&state);
     items.extend(devices.iter().map(|(d, a)| device_item(d, a, busy(a))));
+    let (st, only) = (state.clone(), mine);
+    let transcripts = tokio::task::spawn_blocking(move || {
+        let ids: Vec<String> = st.db.list_agents().unwrap_or_default().into_iter().map(|a| a.id).filter(|id| only.as_ref().is_none_or(|o| o == id)).collect();
+        ids.iter().filter_map(|id| transcripts_item(&st, id, busy_check(&st)(id))).collect::<Vec<_>>()
+    });
+    items.extend(transcripts.await.unwrap_or_default());
     if all {
         let leftovers = crate::design::leftovers(&state).await;
         let (mockups, s) = tokio::task::spawn_blocking(move || shown(|| leftovers.into_iter().map(mockups_item).collect::<Vec<_>>())).await.unwrap_or_default();
@@ -538,6 +553,99 @@ fn clean_device(st: &AppState, rt: &tokio::runtime::Handle, path: &Path, devices
                 log.push(l);
             }
         }
+    }
+}
+
+/// Agent `id`'s current session: the one its next message resumes, which the Sweep and Clean never delete.
+fn current_session(st: &AppState, id: &str) -> Option<String> {
+    st.db.get_agent(id).ok().flatten().and_then(|a| a.session_id)
+}
+
+/// The shell command equivalent to deleting `sessions` from transcripts folder `dir`.
+fn transcripts_command(dir: &Path, sessions: &[crate::sessions::Stored]) -> String {
+    let names: Vec<String> = sessions.iter().flat_map(|s| crate::sessions::files(dir, &s.id)).filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+    format!("cd {} && rm -rf {}", quoted(dir), names.join(" "))
+}
+
+/// `n` sessions, as Clean and the log say it.
+fn sessions_text(n: usize) -> String {
+    format!("{n} session{}", if n == 1 { "" } else { "s" })
+}
+
+/// What Clean shows for agent `id`'s transcripts: one row with the sessions but its current one, unticked, and locked
+/// while it works; None when it has no other session. Blocking.
+fn transcripts_item(st: &AppState, id: &str, busy: bool) -> Option<Item> {
+    let dir = crate::sessions::of_agent(st, id);
+    let current = current_session(st, id);
+    let sessions = crate::sessions::stored(&dir, current.as_deref());
+    let changed = sessions.iter().map(|s| s.changed).max()?;
+    Some(Item {
+        agent: id.into(),
+        command: transcripts_command(&dir, &sessions),
+        path: dir,
+        rel: "transcripts".into(),
+        name: "transcripts".into(),
+        kind: "transcripts",
+        bytes: sessions.iter().map(|s| s.bytes).sum(),
+        changed: changed.into(),
+        label: String::new(),
+        note: format!("{}{}", sessions_text(sessions.len()), if current.is_some() { " · the current one stays" } else { "" }),
+        warning: String::new(),
+        ticked: false,
+        blocked: if busy { "Working".into() } else { String::new() },
+        opens: false,
+        to_check: false,
+        doubt: false,
+        loses: None,
+        holds_repos: false,
+    })
+}
+
+/// Deletes into `log` agent `id`'s sessions `pick` chooses among those its transcripts hold but its current one,
+/// both read now, unless it is working; adds nothing when `pick` chooses none. Blocking.
+fn delete_transcripts(st: &AppState, id: &str, busy: &dyn Fn(&str) -> bool, pick: &dyn Fn(&crate::sessions::Stored) -> bool, log: &mut Log) {
+    // A run waits for the mark to go, so its session isn't deleted under it, nor does it change meanwhile.
+    let _removing = Removing::mark(id);
+    let dir = crate::sessions::of_agent(st, id);
+    let sessions: Vec<_> = crate::sessions::stored(&dir, current_session(st, id).as_deref()).into_iter().filter(|s| pick(s)).collect();
+    if sessions.is_empty() {
+        return;
+    }
+    let command = transcripts_command(&dir, &sessions);
+    let line = |done: String, bytes: u64, error: Option<String>| Line { agent: id.into(), path: dir.clone(), rel: "transcripts".into(), bytes, error, command: command.clone(), done, anyway: None };
+    if busy(id) {
+        log.push(line(format!("Deleted 0 of {} from", sessions_text(sessions.len())), 0, Some("agent started working".into())));
+        return;
+    }
+    let (mut gone, mut freed, mut error) = (0, 0, None);
+    for s in &sessions {
+        match crate::sessions::delete(&dir, &s.id) {
+            Ok(()) => (gone, freed) = (gone + 1, freed + s.bytes),
+            Err(e) => error = error.or(Some(e)),
+        }
+    }
+    let done = if error.is_none() { format!("Deleted {} from", sessions_text(gone)) } else { format!("Deleted {gone} of {} from", sessions_text(sessions.len())) };
+    log.push(line(done, freed, error));
+}
+
+/// Deletes into `log`, showing it after each agent, the sessions of each agent's transcripts no file of has changed
+/// for `idle` as of `now`, but its current one; an agent in a run keeps all of its.
+fn sweep_transcripts(st: &AppState, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration, log: &mut Log, show: &dyn Fn(&Log)) {
+    let old = |s: &crate::sessions::Stored| now.duration_since(s.changed).unwrap_or_default() >= idle;
+    let mut ids: Vec<String> = st.db.list_agents().unwrap_or_default().into_iter().map(|a| a.id).collect();
+    ids.sort();
+    for id in ids {
+        let dir = crate::sessions::of_agent(st, &id);
+        let n = crate::sessions::stored(&dir, current_session(st, &id).as_deref()).iter().filter(|s| old(s)).count();
+        if n == 0 {
+            continue;
+        }
+        if busy(&id) {
+            log.skipped.push(skip(&id, "transcripts", "agent is working"));
+        } else {
+            delete_transcripts(st, &id, busy, &old, log);
+        }
+        show(log);
     }
 }
 
@@ -783,7 +891,18 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
         let mut entries: Option<Vec<crate::derived_data::Entry>> = None;
         // The agents' Simulator devices, listed once, if any was ticked.
         let mut devices: Option<Vec<(serde_json::Value, String)>> = None;
+        // Each agent's transcripts folder, and the agent: only those of this Loft's agents can be deleted from.
+        let transcripts: HashMap<PathBuf, String> = names.keys().map(|id| (crate::sessions::of_agent(&st, id), id.clone())).collect();
         for path in b.paths {
+            if let Some(id) = transcripts.get(&path) {
+                if b.agent.as_ref().is_some_and(|a| a != id) {
+                    log.skipped.push(skip(id, "transcripts", "another agent's"));
+                } else {
+                    delete_transcripts(&st, id, &busy, &|_| true, &mut log);
+                }
+                show(&st, &log);
+                continue;
+            }
             if crate::simulator::may_be_agent_device(&st, &path) {
                 let d = devices.get_or_insert_with(|| rt.block_on(crate::simulator::clean_devices(&st, None)));
                 clean_device(&st, &rt, &path, d, b.agent.as_deref(), &busy, &mut log);
@@ -959,11 +1078,13 @@ pub static CLEANING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// or just from `only`'s, and the clones and worktrees untouched for its clone days that Check finds safe; without
 /// `only`, the mockups of closed specs too. At the end of tickets (`ticket_end`, the numbers of those the Delivery
 /// closed), the Build cache of the agents whose role [`drops_build_cache`] goes too, whatever its age, and so do those
-/// tickets' `scratch/` entries. With `what`, the run's log is the one Settings shows, live and saved; without, it is
-/// only returned.
+/// tickets' `scratch/` entries. The daily one ([`DAILY`], of all agents) also cleans up git in the clones, erases
+/// unused Simulator devices and deletes agents' sessions untouched for the transcript days ([`sweep_transcripts`]). With
+/// `what`, the run's log is the one Settings shows, live and saved; without, it is only returned.
 pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticket_end: Option<&[u64]>) -> Log {
     let _one = RUNNING.lock().await;
     let (idle, clone_idle) = (idle(&state.settings.get()), clone_idle(&state.settings.get()));
+    let transcripts_idle = Duration::from_secs(u64::from(state.settings.get().transcript_days.max(1)) * 24 * 60 * 60);
     let reviewers: Vec<String> = match ticket_end {
         Some(_) => state.db.list_agents().unwrap_or_default().into_iter().filter(|a| drops_build_cache(&a.role)).map(|a| a.id).collect(),
         None => vec![],
@@ -1014,6 +1135,7 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
                 log.push(l);
                 show(&log);
             }
+            sweep_transcripts(&st, &busy, SystemTime::now(), transcripts_idle, &mut log, &show);
         }
         // After the clones: a removed clone's entries go with it.
         sweep_derived(derived_root(&st).as_deref(), storage, only.as_deref(), &busy, SystemTime::now(), idle, &mut log, &show);
@@ -7271,7 +7393,7 @@ mod tests {
         let mut st = crate::tasks::tests::state();
         fake_xcrun(&mut st);
         let c = &st.cfg;
-        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), root: c.root.clone(), derived_data: c.derived_data.clone(), simulator: false });
+        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), root: c.root.clone(), derived_data: c.derived_data.clone(), simulator: false, transcripts: c.transcripts.clone() });
         let a = crate::tasks::tests::agent(&st, "Kiln QA");
         let udid = device(&st, "Kiln QA (Loft)", "Shutdown", 4_900_000_000);
         st.db.set_agent_device(&a.id, &udid).unwrap();
@@ -7281,5 +7403,151 @@ mod tests {
         assert!(log.lines.is_empty(), "{log:?}");
         assert!(data_of(&st, &udid) > 0);
         assert_eq!(simctl_log(&st), "", "simctl never ran");
+    }
+
+    /// A session of `id` in transcripts folder `dir`, with a first message (so `/resume` lists it), `bytes` long, and a
+    /// `<id>/` folder of tool output when `folder`; all of it last changed `days` ago.
+    fn session(dir: &Path, id: &str, bytes: usize, folder: bool, days: u64) {
+        let line = format!(r#"{{"type":"user","timestamp":"2026-11-01T09:00:00Z","message":{{"content":"Session {id}"}}}}"#);
+        crate::sessions::tests::write(dir, id, &[&line, &"x".repeat(bytes.saturating_sub(line.len() + 1))]);
+        if folder {
+            fs::create_dir_all(dir.join(id).join("tool-results")).unwrap();
+            fs::write(dir.join(id).join("tool-results/out.txt"), "y".repeat(1000)).unwrap();
+            age_by(&dir.join(id), Duration::from_secs(days * 24 * 60 * 60));
+        }
+        crate::testdir::set_modified(&dir.join(format!("{id}.jsonl")), SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60));
+    }
+
+    /// An agent with its workspace made, and with `current` as its current session.
+    fn with_session(st: &AppState, name: &str, current: Option<&str>) -> (crate::db::Agent, PathBuf) {
+        let a = crate::tasks::tests::agent(st, name);
+        fs::create_dir_all(crate::agents::workspace(st, &a.id)).unwrap();
+        st.db.update_agent(&a.id, |x| x.session_id = current.map(Into::into)).unwrap();
+        let dir = crate::sessions::of_agent(st, &a.id);
+        (a, dir)
+    }
+
+    /// #724: the daily Sweep deletes an agent's sessions untouched for Settings → Disk's transcript days (14 by
+    /// default), and a new value counts from the next Sweep. The agent's current session stays whatever its age, and so
+    /// do `memory/`, a working agent's sessions, and transcripts of folders that aren't this Loft's workspaces (the
+    /// user's own projects, a folder inside a workspace). A sweep of one agent, or at a ticket's end, deletes none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_daily_sweep_deletes_transcripts_untouched_for_the_days_but_the_current_session() {
+        let st = crate::tasks::tests::state();
+        assert_eq!(st.settings.get().transcript_days, 14);
+        let (a, dir) = with_session(&st, "Fern Designer", Some("c0c0-0001"));
+        session(&dir, "0001-aaaa", 300_000, true, 20);
+        session(&dir, "0002-bbbb", 200_000, false, 3);
+        session(&dir, "c0c0-0001", 100_000, true, 40);
+        fs::create_dir_all(dir.join("memory")).unwrap();
+        fs::write(dir.join("memory/MEMORY.md"), "- a fact").unwrap();
+        age_by(&dir.join("memory"), Duration::from_secs(40 * 24 * 60 * 60));
+        let (busy, busy_dir) = with_session(&st, "Kiln Dev", None);
+        session(&busy_dir, "0003-cccc", 1000, false, 30);
+        st.rt.lock().unwrap().running.insert(busy.id.clone(), Default::default());
+        // Not this Loft's workspaces: the user's own project, and a folder an agent ran claude in inside its workspace.
+        let project = st.settings.get().projects_dir.join("mine");
+        fs::create_dir_all(&project).unwrap();
+        let theirs = crate::sessions::transcripts_dir_in(&st.cfg.transcripts, &project);
+        session(&theirs, "0004-dddd", 1000, true, 90);
+        let inner = crate::agents::workspace(&st, &a.id).join("scratch/12");
+        fs::create_dir_all(&inner).unwrap();
+        let inner = crate::sessions::transcripts_dir_in(&st.cfg.transcripts, &inner);
+        session(&inner, "0005-eeee", 1000, false, 90);
+
+        for l in [run(&st, Some("Sweep at ticket end #1"), Some(&a.id), Some(&[1])).await, run(&st, Some("Clean"), Some(&a.id), None).await] {
+            assert!(l.lines.iter().all(|x| x.rel != "transcripts"), "{:?}", l.lines);
+        }
+        assert!(dir.join("0001-aaaa.jsonl").exists());
+
+        let l = run(&st, Some(DAILY), None, None).await;
+        let lines: Vec<_> = l.lines.iter().filter(|x| x.rel == "transcripts").map(|x| (x.agent.as_str(), x.done.as_str(), x.bytes, x.error.as_deref())).collect();
+        assert_eq!(lines, [(a.id.as_str(), "Deleted 1 session from", 301_000, None)], "{:?}", l.lines);
+        let line = l.lines.iter().find(|x| x.rel == "transcripts").unwrap();
+        assert_eq!(line.command, format!("cd {} && rm -rf 0001-aaaa.jsonl 0001-aaaa", quoted(&dir)));
+        assert!(l.skipped.contains(&skip(&busy.id, "transcripts", "agent is working")), "{:?}", l.skipped);
+        assert!(!dir.join("0001-aaaa.jsonl").exists() && !dir.join("0001-aaaa").exists(), "the old session and its folder went");
+        for kept in [dir.join("0002-bbbb.jsonl"), dir.join("c0c0-0001.jsonl"), dir.join("c0c0-0001/tool-results/out.txt"), dir.join("memory/MEMORY.md"), busy_dir.join("0003-cccc.jsonl"), theirs.join("0004-dddd.jsonl"), theirs.join("0004-dddd"), inner.join("0005-eeee.jsonl")] {
+            assert!(kept.exists(), "{} stays", kept.display());
+        }
+
+        // Two days now: the next Sweep goes by them.
+        let mut s = st.settings.get();
+        s.transcript_days = 2;
+        st.settings.save(s).unwrap();
+        let l = run(&st, Some(DAILY), None, None).await;
+        assert!(l.lines.iter().any(|x| x.agent == a.id && x.done == "Deleted 1 session from" && x.bytes == 200_000), "{:?}", l.lines);
+        assert!(!dir.join("0002-bbbb.jsonl").exists());
+        assert!(dir.join("c0c0-0001.jsonl").exists() && dir.join("memory/MEMORY.md").exists(), "the current session and memory stay");
+    }
+
+    /// #724: Clean (of one agent or all) lists each agent's transcripts in one row, with the sessions but its current
+    /// one and their size, unticked; a working agent's locked, and none for an agent with only its current session.
+    /// Deleting the row deletes those sessions, the current one staying, and the log says what it freed; they leave
+    /// `/resume`'s list, and resuming one says it's gone. A working agent's, or another agent's from its Clean, stay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_lists_each_agent_s_transcripts_and_deleting_the_row_keeps_the_current_session() {
+        let st = crate::tasks::tests::state();
+        let (fern, dir) = with_session(&st, "Fern Designer", Some("c0c0-0001"));
+        session(&dir, "0001-aaaa", 300_000, true, 20);
+        session(&dir, "0002-bbbb", 200_000, false, 2);
+        session(&dir, "c0c0-0001", 100_000, false, 1);
+        fs::create_dir_all(dir.join("memory")).unwrap();
+        fs::write(dir.join("memory/MEMORY.md"), "- a fact").unwrap();
+        let (kiln, kiln_dir) = with_session(&st, "Kiln Dev", None);
+        session(&kiln_dir, "0003-cccc", 5000, false, 1);
+        session(&kiln_dir, "0004-dddd", 5000, false, 0);
+        st.rt.lock().unwrap().running.insert(kiln.id.clone(), Default::default());
+        let (_only_current, solo) = with_session(&st, "Solo", Some("c0c0-0002"));
+        session(&solo, "c0c0-0002", 1000, false, 30);
+
+        let rows = |items: Vec<Item>| items.into_iter().filter(|i| i.kind == "transcripts").collect::<Vec<_>>();
+        let all = rows(preview_of(&st, None).await);
+        let mut seen: Vec<_> = all.iter().map(|i| (i.agent.as_str(), i.name.as_str(), i.note.as_str(), i.bytes, i.ticked, i.blocked.as_str())).collect();
+        seen.sort();
+        let mut want = vec![(fern.id.as_str(), "transcripts", "2 sessions · the current one stays", 501_000, false, ""), (kiln.id.as_str(), "transcripts", "2 sessions", 10_000, false, "Working")];
+        want.sort();
+        assert_eq!(seen, want, "{all:?}");
+        let row = all.iter().find(|i| i.agent == fern.id).unwrap();
+        assert_eq!((row.path.as_path(), row.rel.as_str()), (dir.as_path(), "transcripts"));
+        assert_eq!((Local::now() - row.changed).num_days(), 2, "its newest session's change");
+        assert_eq!(rows(preview_of(&st, Some(&fern.id)).await).iter().map(|i| i.agent.as_str()).collect::<Vec<_>>(), [fern.id.as_str()]);
+
+        let resumable = |id: String| {
+            let st = st.clone();
+            async move {
+                let axum::Json(v) = crate::api::list_sessions(axum::extract::State(st), axum::extract::Path(id)).await.ok().unwrap();
+                let mut ids: Vec<String> = v["sessions"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect();
+                ids.sort();
+                ids
+            }
+        };
+        assert_eq!(resumable(fern.id.clone()).await, ["0001-aaaa", "0002-bbbb", "c0c0-0001"]);
+
+        // Another agent's Clean doesn't delete them.
+        let log = clean_paths(&st, Some(&kiln.id), vec![dir.clone()]).await;
+        assert!(log.lines.is_empty() && log.skipped == [skip(&fern.id, "transcripts", "another agent's")], "{log:?}");
+        assert!(dir.join("0001-aaaa.jsonl").exists());
+
+        let log = clean_paths(&st, None, vec![dir.clone(), kiln_dir.clone()]).await;
+        let lines: Vec<_> = log.lines.iter().map(|l| (l.agent.as_str(), l.rel.as_str(), l.done.as_str(), l.bytes, l.error.as_deref())).collect();
+        assert_eq!(lines, [
+            (fern.id.as_str(), "transcripts", "Deleted 2 sessions from", 501_000, None),
+            (kiln.id.as_str(), "transcripts", "Deleted 0 of 2 sessions from", 0, Some("agent started working")),
+        ], "{log:?}");
+        assert_eq!((log.removed, log.failed, log.freed_bytes), (1, 1, 501_000));
+        assert!(!dir.join("0001-aaaa.jsonl").exists() && !dir.join("0001-aaaa").exists() && !dir.join("0002-bbbb.jsonl").exists());
+        assert!(dir.join("c0c0-0001.jsonl").exists() && dir.join("memory/MEMORY.md").exists(), "the current session and memory stay");
+        assert!(kiln_dir.join("0003-cccc.jsonl").exists() && kiln_dir.join("0004-dddd.jsonl").exists(), "a working agent's stay");
+        let axum::Json(shown) = super::log(axum::extract::State(st.clone()), Default::default()).await;
+        assert!(shown.what == "Clean all" && shown.lines.iter().any(|l| l.agent == fern.id && l.done == "Deleted 2 sessions from" && l.bytes == 501_000), "{shown:?}");
+
+        // Gone from /resume, without an error; asking for one says so.
+        assert_eq!(resumable(fern.id.clone()).await, ["c0c0-0001"]);
+        let body = axum::Json(serde_json::from_value(serde_json::json!({ "session_id": "0001-aaaa" })).unwrap());
+        let err = crate::api::resume_session(axum::extract::State(st.clone()), axum::extract::Path(fern.id.clone()), body).await.unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::NOT_FOUND);
+        // Nothing left to delete but the current one: no row.
+        assert!(rows(preview_of(&st, Some(&fern.id)).await).is_empty());
     }
 }

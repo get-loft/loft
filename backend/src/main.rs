@@ -313,6 +313,7 @@ async fn serve() -> anyhow::Result<()> {
         xcode: state::XcodeLookup::system(),
         derived_data: derived_data::dir(),
         simulator: api::ON_MAC && !hosted::on(),
+        transcripts: sessions::claude_dir().join("projects"),
     };
     std::fs::create_dir_all(&cfg.storage_dir)?;
     agents::remove_old_agent_files(&cfg.storage_dir);

@@ -64,6 +64,9 @@ pub struct Config {
     pub derived_data: Option<PathBuf>,
     /// Whether this Loft runs agents' Simulator devices: on a Mac, not hosted. Tests with a fake `xcrun` turn it on.
     pub simulator: bool,
+    /// Claude Code's `projects` folder, where each workspace's session transcripts are (sessions.rs). Tests point it at
+    /// a temp folder.
+    pub transcripts: PathBuf,
 }
 
 /// Where Xcode is looked for when `xcode-select` points at the Command Line Tools, which have no `simctl`.

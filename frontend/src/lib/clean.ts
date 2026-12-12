@@ -230,7 +230,8 @@ export async function inBatches<T>(xs: T[], limit: number, fn: (x: T) => Promise
 }
 
 /** Clean's Type column: a clone says "git clone", build output says "build output", a spec's mockups "spec mockups", an
- * agent's entry in Xcode's DerivedData "Xcode DerivedData", an agent's Simulator device "Simulator device". */
+ * agent's entry in Xcode's DerivedData "Xcode DerivedData", an agent's Simulator device "Simulator device"; any other
+ * its kind, like "transcripts". */
 export function cleanType(i: CleanItem): string {
   return i.kind === "clone" ? "git clone" : i.kind === "build" ? "build output" : i.kind === "mockups" ? "spec mockups" : i.kind === "derived" ? "Xcode DerivedData" : i.kind === "device" ? "Simulator device" : i.kind;
 }

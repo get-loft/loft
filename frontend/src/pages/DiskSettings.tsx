@@ -7,7 +7,7 @@ import { SettingsField as Field } from "../components/SettingsField";
 import { HelpHint } from "../components/HelpHint";
 import { CleanLogView } from "../components/CleanLog";
 import { errorText } from "../lib/useAction";
-import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, buildOutputDaysError, cx, daysText, fmtBytes, idleCloneDaysError, notesWarnMbError } from "../lib/format";
+import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, daysText, fmtBytes, idleCloneDaysError, notesWarnMbError, transcriptDaysError } from "../lib/format";
 import { cleanOwner, followLog, sizesAge } from "../lib/clean";
 import { usePoll } from "../hooks/usePoll";
 import { relTime } from "../lib/time";
@@ -23,6 +23,10 @@ export type DiskProps = {
   cloneDays: number;
   savedCloneDays: number;
   onCloneDays: (v: number) => void;
+  /** As for `buildDays`, the days until the daily sweep deletes an agent's session transcripts, never its current one. */
+  transcriptDays: number;
+  savedTranscriptDays: number;
+  onTranscriptDays: (v: number) => void;
   /** As for `buildDays`, the MB an agent's notes/ + scratch/ pass for a warning in Needs you. */
   notesMb: number;
   onNotesMb: (v: number) => void;
@@ -69,7 +73,7 @@ function Row({ label, help, value, error, children }: { label: string; help?: st
 
 /** Settings → Disk: the free space and the last clean, each filled in when its own request answers; Check space opens
  * Clean, which lists the agents' Simulator devices too. The sweep's numbers are folded under Automatic cleanup settings. */
-export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays, onBuildDays, cloneDays, savedCloneDays, onCloneDays, notesMb, onNotesMb }: DiskProps) {
+export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays, onBuildDays, cloneDays, savedCloneDays, onCloneDays, transcriptDays, savedTranscriptDays, onTranscriptDays, notesMb, onNotesMb }: DiskProps) {
   const [s, setS] = useState<WorkspaceSizes | null>(null);
   const [sErr, setSErr] = useState<string | null>(null);
   const [last, setLast] = useState<CleanLog | null>(null);
@@ -98,7 +102,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
   usePoll(shown?.running ? () => api.cleanLog(!!shown.sweep).then((l) => { setFails(0); setShown((cur) => followLog(cur, l)); }).catch(() => setFails((n) => n + 1)) : null, 2000);
   const name = (id: string) => cleanOwner(s?.agents, id);
   const low = s?.free_bytes != null && s.free_bytes < s.low_disk_bytes;
-  const errors = [buildOutputDaysError(buildDays), idleCloneDaysError(cloneDays), notesWarnMbError(notesMb)];
+  const errors = [buildOutputDaysError(buildDays), idleCloneDaysError(cloneDays), transcriptDaysError(transcriptDays), notesWarnMbError(notesMb)];
   // A refused number opens the fold, so the error under it shows.
   const unfolded = open || errors.some(Boolean);
   const free = s && (s.free_bytes == null ? "Unknown" : <span className={cx(low && "text-warn")}>{fmtBytes(s.free_bytes)} free{low && " · disk almost full"}</span>);
@@ -131,7 +135,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
               Automatic cleanup settings
             </button>
             <HelpHint label="Automatic cleanup">
-              Check space lists what's in every agent's workspace, and on a Mac each agent's Simulator device; Delete selected removes what you tick (a device has its data erased, and stays). A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for {daysText(savedBuildDays)}, daily and in the workspaces of a ticket's agents when it ends, and the same in Xcode's DerivedData from agents' builds (your projects' entries stay), a clone untouched for {daysText(savedCloneDays)} once git says everything in it is pushed (its DerivedData goes with it), a ticket's scratch folder when its Delivery closes the ticket (once the agent's run ends), or else a day after the ticket closes, whatever its repos hold (scratch is throwaway: no git check), and other scratch and test output in notes after 7 days. Daily, it also cleans up git in agents' clones (git gc), keeping everything a branch, tag, stash or reflog reaches. An agent's Simulator device has its data erased when a Delivery of its team ends (once its run ends), and after {daysText(savedCloneDays)} unused; the device stays, and your own devices are never touched. Notes and scratch past the warning are never deleted for it: Needs you tells you, and Clean marks the agent.
+              Check space lists what's in every agent's workspace, and on a Mac each agent's Simulator device; Delete selected removes what you tick (a device has its data erased, and stays). A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for {daysText(savedBuildDays)}, daily and in the workspaces of a ticket's agents when it ends, and the same in Xcode's DerivedData from agents' builds (your projects' entries stay), a clone untouched for {daysText(savedCloneDays)} once git says everything in it is pushed (its DerivedData goes with it), a ticket's scratch folder when its Delivery closes the ticket (once the agent's run ends), or else a day after the ticket closes, whatever its repos hold (scratch is throwaway: no git check), and other scratch and test output in notes after 7 days. Daily, it also cleans up git in agents' clones (git gc), keeping everything a branch, tag, stash or reflog reaches. An agent's Simulator device has its data erased when a Delivery of its team ends (once its run ends), and after {daysText(savedCloneDays)} unused; the device stays, and your own devices are never touched. Agents' session transcripts untouched for {daysText(savedTranscriptDays)} go daily too, never an agent's current session, nor your own sessions in your projects. Notes and scratch past the warning are never deleted for it: Needs you tells you, and Clean marks the agent.
             </HelpHint>
           </div>
           {unfolded && (
@@ -147,8 +151,11 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
               <Field label="Delete clones untouched for (days)" hint="Once git says everything in the clone is pushed." help={`The daily sweep deletes a clone or worktree in an agent's workspace. Git is checked again just before: anything uncommitted, unpushed, stashed or tagged only locally keeps the clone, and the log says why. A working agent's clones stay. The agent clones the project again on its next ticket. Scratch folders don't wait for these days: a ticket's goes when its Delivery closes it, or a day after it closes otherwise, with no git check. An agent's Simulator device unused this long has its data erased (the device stays). ${IDLE_CLONE_DAYS.default} by default.`}>
                 {(id) => <DaysInput id={id} days={cloneDays} range={IDLE_CLONE_DAYS} error={errors[1]} onDays={onCloneDays} />}
               </Field>
+              <Field label="Delete transcripts untouched for (days)" hint="The daily sweep removes them. An agent's current session always stays." help={`Claude Code's transcripts of the agents' past sessions, kept only to resume one. A working agent's stay, and so do your own sessions in your projects. Clean lists each agent's in one row. ${TRANSCRIPT_DAYS.default} by default.`}>
+                {(id) => <DaysInput id={id} days={transcriptDays} range={TRANSCRIPT_DAYS} error={errors[2]} onDays={onTranscriptDays} />}
+              </Field>
               <Field label="Warn when an agent's notes/ + scratch/ pass (MB)" hint="Needs you says so, and Clean marks the agent." help={`Measured when the agent's run ends and after each sweep or clean. A warning you dismissed shows again the next time they pass. Nothing is deleted for the warning: you pick what goes in Clean. ${NOTES_WARN_MB.default} by default.`}>
-                {(id) => <DaysInput id={id} days={notesMb} range={NOTES_WARN_MB} error={errors[2]} onDays={onNotesMb} />}
+                {(id) => <DaysInput id={id} days={notesMb} range={NOTES_WARN_MB} error={errors[3]} onDays={onNotesMb} />}
               </Field>
             </>
           )}

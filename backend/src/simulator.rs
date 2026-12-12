@@ -730,7 +730,7 @@ esac
         let bin = dir.join("xcrun");
         std::fs::write(&bin, FAKE_XCRUN).unwrap();
         std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        st.cfg = Arc::new(crate::state::Config { port: st.cfg.port, storage_dir: st.cfg.storage_dir.clone(), xcrun: bin, xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone(), simulator: true });
+        st.cfg = Arc::new(crate::state::Config { port: st.cfg.port, storage_dir: st.cfg.storage_dir.clone(), xcrun: bin, xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone(), simulator: true, transcripts: st.cfg.transcripts.clone() });
     }
 
     /// A fake `xcode-select` printing `selected` for `-p` and logging each call, and a temp root for /Applications and
@@ -744,7 +744,7 @@ esac
         std::fs::write(&bin, format!("#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/xcode-select.log\"\necho '{selected}'\n")).unwrap();
         std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let xcode = XcodeLookup { developer_dir, xcode_select: bin, root: root.clone() };
-        st.cfg = Arc::new(crate::state::Config { port: st.cfg.port, storage_dir: st.cfg.storage_dir.clone(), xcrun: st.cfg.xcrun.clone(), xcode, root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone(), simulator: st.cfg.simulator });
+        st.cfg = Arc::new(crate::state::Config { port: st.cfg.port, storage_dir: st.cfg.storage_dir.clone(), xcrun: st.cfg.xcrun.clone(), xcode, root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone(), simulator: st.cfg.simulator, transcripts: st.cfg.transcripts.clone() });
         st.xcode = Default::default();
         root
     }

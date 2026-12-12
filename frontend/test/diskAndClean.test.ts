@@ -47,7 +47,7 @@ test("Disk shows its rows with skeleton bars at once, fills each as its own answ
   api.workspaces = () => ws.promise;
   api.cleanLog = () => log.promise;
   const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
-  const { div, unmount } = await render(h(DiskSettings, { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, notesMb: 500, onNotesMb() {} }));
+  const { div, unmount } = await render(h(DiskSettings, { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, transcriptDays: 14, savedTranscriptDays: 14, onTranscriptDays() {}, notesMb: 500, onNotesMb() {} }));
   await flush();
   for (const label of ["Free space", "Last clean"]) assert.ok(row(div, label).querySelector(".skeleton"), `${label} waits with a skeleton bar`);
   assert.match(div.textContent!, /Measuring workspaces…/);
@@ -69,8 +69,44 @@ test("Disk shows its rows with skeleton bars at once, fills each as its own answ
   const fold = [...div.querySelectorAll("button")].find((b) => b.textContent === "Automatic cleanup settings")!;
   assert.equal(fold.getAttribute("aria-expanded"), "false");
   await act(async () => fold.click());
-  assert.equal(div.querySelectorAll("input[type=number]").length, 4);
+  assert.equal(div.querySelectorAll("input[type=number]").length, 5);
   unmount();
+});
+
+test("Disk's cleanup settings have the transcripts' days right after the clones', 14 by default, with the refusal under the field (#724)", async () => {
+  api.workspaces = async () => sizes();
+  api.cleanLog = async () => ({ at: null });
+  const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
+  const { TRANSCRIPT_DAYS } = await vite.ssrLoadModule("/src/lib/format.ts");
+  assert.equal(TRANSCRIPT_DAYS.default, 14);
+  const typed: number[] = [];
+  const props = { idleHours: 4, onIdleHours() {}, buildDays: 3, savedBuildDays: 3, onBuildDays() {}, cloneDays: 7, savedCloneDays: 7, onCloneDays() {}, transcriptDays: TRANSCRIPT_DAYS.default, savedTranscriptDays: 14, onTranscriptDays: (v: number) => typed.push(v), notesMb: 500, onNotesMb() {} };
+  const { div, unmount } = await render(h(DiskSettings, props));
+  await flush();
+  const fold = [...div.querySelectorAll("button")].find((b) => b.textContent === "Automatic cleanup settings")!;
+  await act(async () => fold.click());
+  const labels = [...div.querySelectorAll("label")].map((l) => l.textContent);
+  assert.deepEqual(labels, ["Idle timeout (hours)", "Delete build output untouched for (days)", "Delete clones untouched for (days)", "Delete transcripts untouched for (days)", "Warn when an agent's notes/ + scratch/ pass (MB)"]);
+  const label = [...div.querySelectorAll("label")].find((l) => l.textContent === "Delete transcripts untouched for (days)")!;
+  const input = dom.window.document.getElementById(label.htmlFor) as HTMLInputElement;
+  assert.equal(input.value, "14");
+  const field = label.closest(".space-y-1\\.5")!;
+  assert.match(field.textContent!, /The daily sweep removes them\. An agent's current session always stays\./);
+  const set = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
+  await act(async () => {
+    set.call(input, "30");
+    input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  assert.deepEqual(typed, [30]);
+  unmount();
+
+  // A refused number opens the fold, and says why under its own field.
+  const bad = await render(h(DiskSettings, { ...props, transcriptDays: 0 }));
+  await flush();
+  const badLabel = [...bad.div.querySelectorAll("label")].find((l) => l.textContent === "Delete transcripts untouched for (days)")!;
+  assert.equal(badLabel.closest(".space-y-1\\.5")!.querySelector(".text-bad")!.textContent, "Transcript days must be a whole number from 1 to 365");
+  assert.equal(bad.div.querySelectorAll(".text-bad").length, 1);
+  bad.unmount();
 });
 
 test("Clean shows a skeleton table and one status line, then each clone's git result in its row, with no spinners", async () => {
@@ -406,7 +442,7 @@ test("Settings → Disk opens the run's live log from ?log=, on load and from a 
   api.cleanLog = async (sweep?: boolean) => (asked.push(sweep), sweepLog);
   const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
   const { Link } = await vite.ssrLoadModule("/test/withRouter.ts");
-  const props = { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, notesMb: 500, onNotesMb() {} };
+  const props = { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, transcriptDays: 14, savedTranscriptDays: 14, onTranscriptDays() {}, notesMb: 500, onNotesMb() {} };
   const heading = () => document.querySelector("[role=dialog] h3, dialog h3")?.textContent;
   const mount = async (at: string) => {
     const div = document.body.appendChild(document.createElement("div"));

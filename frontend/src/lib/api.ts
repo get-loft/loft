@@ -781,6 +781,8 @@ export type Settings = {
   build_output_days: number;
   /** Days with no change after which the sweep deletes a clone or worktree git says is safe: a whole number from 1 to 365, 7 by default. */
   idle_clone_days: number;
+  /** Days with no change after which the daily sweep deletes an agent's session transcripts, never its current one: a whole number from 1 to 365, 14 by default. */
+  transcript_days: number;
   /** MB an agent's notes/ + scratch/ take together past which Needs you warns and Clean shows the agent: 500 by default. */
   notes_warn_mb: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
@@ -827,8 +829,9 @@ export type CleanItem = {
   rel: string;
   name: string;
   /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). "device": the agent's
-   * Simulator device, on the Mac only: `path` is its folder, and deleting it erases its data (the device stays). */
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device";
+   * Simulator device, on the Mac only: `path` is its folder, and deleting it erases its data (the device stays).
+   * "transcripts": the agent's sessions but its current one, in one row: `path` is its transcripts folder, which stays. */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts";
   bytes: number;
   changed: string;
   command: string;

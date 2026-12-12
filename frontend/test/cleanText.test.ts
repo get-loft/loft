@@ -96,6 +96,23 @@ test("an agent's Simulator device is its own type, a filter value of its own, un
   assert.equal(cleanLineText(erased), "Erased Simulator device Kiln QA (Loft) (4.9 GB)");
 });
 
+test("an agent's transcripts are one row of their own type, a filter value of their own, unticked and locked while the agent works (#724)", async () => {
+  const { cleanStatus, cleanType, filterClean, initialTicks, cleanLineText } = await import("../src/lib/clean.ts");
+  const fern = { ...item({ note: "21 sessions · the current one stays" }), kind: "transcripts" as const, agent: "fern", name: "transcripts", rel: "transcripts", path: "/claude/projects/-ws-fern" };
+  const kiln = { ...fern, agent: "kiln", path: "/claude/projects/-ws-kiln", blocked: "Working" };
+  assert.equal(cleanType(fern), "transcripts");
+  const all = { agent: "", type: "", deletable: false };
+  const rows = [fern, kiln, { ...item(), name: "loft" }];
+  assert.deepEqual([...new Set(rows.map(cleanType))], ["transcripts", "git clone"], "the Type filter offers it");
+  assert.deepEqual(filterClean(rows, { ...all, type: "transcripts" }).map((i) => i.agent), ["fern", "kiln"]);
+  assert.deepEqual(cleanStatus(fern, 0), { text: "Deletable", locked: false });
+  assert.deepEqual(cleanStatus(kiln, 0), { text: "Working", locked: true });
+  assert.equal(initialTicks([fern, kiln]).size, 0, "unticked at first");
+  const deleted = { agent: "fern", path: fern.path, rel: "transcripts", bytes: 6.4e8, error: null, command: "cd /claude/projects/-ws-fern && rm -rf a.jsonl", done: "Deleted 21 sessions from" };
+  assert.equal(cleanLineText(deleted), "Deleted 21 sessions from transcripts (640 MB)");
+  assert.equal(cleanLineText({ ...deleted, bytes: 0, done: "Deleted 0 of 21 sessions from", error: "agent started working" }), "failed: Deleted 0 of 21 sessions from transcripts: agent started working");
+});
+
 test("a row no agent owns, like a spec's mockups, is Loft's", async () => {
   const { cleanOwner } = await import("../src/lib/clean.ts");
   const agents = [{ id: "a1b2c3d4e5", name: "Dev" }];

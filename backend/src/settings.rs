@@ -58,6 +58,9 @@ pub struct Settings {
     /// Days after which the sweep deletes a clone or worktree no file in has changed, when Check says it is safe
     /// ([`crate::sweep`]); within [`BUILD_OUTPUT_DAYS`].
     pub idle_clone_days: u32,
+    /// Days after which the daily sweep deletes the transcripts of agents' sessions no file of has changed, never an
+    /// agent's current session ([`crate::sessions`]); within [`BUILD_OUTPUT_DAYS`].
+    pub transcript_days: u32,
     /// Megabytes an agent's `notes/` and `scratch/` take together past which Needs you warns ([`crate::sweep::measure_notes`]);
     /// within [`NOTES_WARN_MB`]. Nothing is removed for it.
     pub notes_warn_mb: u32,
@@ -113,6 +116,7 @@ impl Default for Settings {
             idle_timeout_hours: 4,
             build_output_days: 3,
             idle_clone_days: 7,
+            transcript_days: 14,
             notes_warn_mb: 500,
             handoff_auto_approve: "low".into(),
             voice: false,
@@ -134,7 +138,7 @@ pub fn runnable(bin: &str) -> bool {
     crate::sys::find_tool(bin).is_some()
 }
 
-/// The days Settings → Disk accepts for `build_output_days` and `idle_clone_days`.
+/// The days Settings → Disk accepts for `build_output_days`, `idle_clone_days` and `transcript_days`.
 pub const BUILD_OUTPUT_DAYS: std::ops::RangeInclusive<u32> = 1..=365;
 
 /// Why a value for `build_output_days` is refused: anything but a whole number in [`BUILD_OUTPUT_DAYS`].
@@ -145,6 +149,11 @@ pub fn build_output_days_refused(v: &serde_json::Value) -> Option<String> {
 /// Why a value for `idle_clone_days` is refused, as for [`build_output_days_refused`].
 pub fn idle_clone_days_refused(v: &serde_json::Value) -> Option<String> {
     days_refused("Idle clone days", v)
+}
+
+/// Why a value for `transcript_days` is refused, as for [`build_output_days_refused`].
+pub fn transcript_days_refused(v: &serde_json::Value) -> Option<String> {
+    days_refused("Transcript days", v)
 }
 
 /// The megabytes Settings → Disk accepts for `notes_warn_mb`: up to 1 TB.
@@ -216,7 +225,7 @@ impl Store {
         if s.idle_timeout_hours == 0 {
             bail!("Idle timeout must be at least 1 hour");
         }
-        if let Some(why) = build_output_days_refused(&s.build_output_days.into()).or_else(|| idle_clone_days_refused(&s.idle_clone_days.into())).or_else(|| notes_warn_mb_refused(&s.notes_warn_mb.into())) {
+        if let Some(why) = build_output_days_refused(&s.build_output_days.into()).or_else(|| idle_clone_days_refused(&s.idle_clone_days.into())).or_else(|| transcript_days_refused(&s.transcript_days.into())).or_else(|| notes_warn_mb_refused(&s.notes_warn_mb.into())) {
             bail!(why);
         }
         let tmp = self.path.with_extension("json.tmp");
@@ -462,6 +471,23 @@ mod tests {
         s.save(two).unwrap();
         assert_eq!(s.get().idle_clone_days, 2);
         assert!(idle_clone_days_refused(&serde_json::json!(1.5)).is_some());
+    }
+
+    /// #724: the transcripts' days.
+    #[test]
+    fn transcript_days_default_to_14_and_take_only_whole_numbers_from_1_to_365() {
+        let s = store(r#"{ "projects_dir": "PROJECTS" }"#);
+        assert_eq!(s.get().transcript_days, 14, "settings saved before it");
+        for bad in [0, 366] {
+            let mut b = s.get();
+            b.transcript_days = bad;
+            assert_eq!(s.save(b).unwrap_err().to_string(), "Transcript days must be a whole number from 1 to 365", "{bad}");
+        }
+        let mut two = s.get();
+        two.transcript_days = 2;
+        s.save(two).unwrap();
+        assert_eq!(s.get().transcript_days, 2);
+        assert!(transcript_days_refused(&serde_json::json!(1.5)).is_some());
     }
 
     #[test]
