@@ -17,15 +17,19 @@ struct AgentMessageCard: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    who(from)
-                    Text("→").foregroundStyle(WebTheme.fg3)
-                    who(to)
+            // The mark wraps under the names when they don't fit, then the recipient under the sender; a name is
+            // never cut, a very long one wraps (#1210).
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { HStack(spacing: 8) { who(from); arrow; who(to) }.pulsing(pending); Spacer(minLength: 8); markView }
+                VStack(alignment: .leading, spacing: 4) { HStack(spacing: 8) { who(from); arrow; who(to) }.pulsing(pending); markView }
+                VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) { who(from, wraps: true); arrow }
+                        who(to, wraps: true)
+                    }
+                    .pulsing(pending)
+                    markView
                 }
-                .phaseAnimator(pending ? [1, 0.4] : [1]) { v, o in v.opacity(o) } animation: { _ in .easeInOut(duration: 0.8) }
-                Spacer(minLength: 8)
-                markView
             }
             .font(.system(size: 13, weight: .medium))
             .foregroundStyle(WebTheme.fg)
@@ -45,12 +49,15 @@ struct AgentMessageCard: View {
         .accessibilityIdentifier("agentMessageCard")
     }
 
-    private func who(_ p: (id: String, name: String)) -> some View {
-        HStack(spacing: 6) {
+    private var arrow: some View { Text("→").foregroundStyle(WebTheme.fg3) }
+
+    /// An agent's sticker and name: on one line, or wrapping when `wraps` (the stacked head's last resort).
+    private func who(_ p: (id: String, name: String), wraps: Bool = false) -> some View {
+        HStack(alignment: .top, spacing: 6) {
             if let a = store.agent(p.id) ?? store.agents.first(where: { $0.name == p.name }) {
                 AgentSticker(agent: a, size: 16)
             }
-            Text(p.name).lineLimit(1)
+            Text(p.name).fixedSize(horizontal: !wraps, vertical: true)
         }
     }
 
@@ -167,5 +174,12 @@ struct SentAgentMessageRow: View {
                     .accessibilityIdentifier("sendState")
             }
         }
+    }
+}
+
+private extension View {
+    /// The names' pulse while a send has no result yet: opacity only, so nothing moves.
+    func pulsing(_ on: Bool) -> some View {
+        phaseAnimator(on ? [1, 0.4] : [1]) { v, o in v.opacity(o) } animation: { _ in .easeInOut(duration: 0.8) }
     }
 }

@@ -32,31 +32,35 @@ struct AgentMessageCard: View {
         .accessibilityIdentifier("agentMessageCard")
     }
 
-    /// Both agents, then the mark at the right; the mark wraps under the names when they don't fit.
+    /// Both agents, then the mark at the right. When they don't fit the mark wraps under the names, then the
+    /// recipient under the sender; a name is never cut, a very long one wraps (#1210).
     private var head: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) { names; Spacer(minLength: 8); markView }
-            VStack(alignment: .leading, spacing: 4) { names; markView }
+            HStack(spacing: 8) { HStack(spacing: 6) { who(from); arrow; who(to) }.pulsing(pending); Spacer(minLength: 8); markView }
+            VStack(alignment: .leading, spacing: 4) { HStack(spacing: 6) { who(from); arrow; who(to) }.pulsing(pending); markView }
+            VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) { who(from, wraps: true); arrow }
+                    who(to, wraps: true)
+                }
+                .pulsing(pending)
+                markView
+            }
         }
         .font(.footnote.weight(.medium))
         .padding(.horizontal, 14).padding(.vertical, 8)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Message from \(from.name) to \(to.name)\(mark == .needsAction ? ", needs action" : mark == .fyi ? ", FYI" : "")")
+        .accessibilityHint(mark == .fyi ? AgentMessageMark.fyiNote(to.name) : "")
     }
 
-    private var names: some View {
-        HStack(spacing: 6) {
-            who(from)
-            Text("→").foregroundStyle(.tertiary)
-            who(to)
-        }
-        .phaseAnimator(pending ? [1, 0.4] : [1]) { v, o in v.opacity(o) } animation: { _ in .easeInOut(duration: 0.8) }
-    }
+    private var arrow: some View { Text("→").foregroundStyle(.tertiary) }
 
-    private func who(_ p: (id: String, name: String)) -> some View {
-        HStack(spacing: 5) {
+    /// An agent's sticker and name: on one line, or wrapping when `wraps` (the stacked head's last resort).
+    private func who(_ p: (id: String, name: String), wraps: Bool = false) -> some View {
+        HStack(alignment: .top, spacing: 5) {
             AgentAvatar(name: p.name, id: p.id, size: 18)
-            Text(p.name).lineLimit(1)
+            Text(p.name).fixedSize(horizontal: !wraps, vertical: true)
         }
     }
 
@@ -89,7 +93,7 @@ private struct FyiMark: View {
             .font(.caption.monospaced())
             .foregroundStyle(.secondary)
             .buttonStyle(.plain)
-            .frame(minHeight: 28)
+            .hitArea44()
             .popover(isPresented: $open) {
                 Text(note).font(.footnote).padding(12).frame(maxWidth: 280).fixedSize(horizontal: false, vertical: true)
                     .presentationCompactAdaptation(.popover)
@@ -124,6 +128,7 @@ private struct TicketChip: View {
             }
         }
         .buttonStyle(.plain)
+        .hitArea44()
         .foregroundStyle(.primary)
         .accessibilityLabel("Issue \(label)")
         .accessibilityIdentifier("ticketChip")
@@ -162,7 +167,7 @@ private struct CutText: View {
             if cut {
                 Button("Show all") { withAnimation(.snappy) { all = true } }
                     .font(.caption.weight(.semibold))
-                    .frame(minHeight: 32)
+                    .hitArea44()
                     .accessibilityIdentifier("showAll")
             }
         }
@@ -188,5 +193,17 @@ struct SentAgentMessageRow: View {
                     .accessibilityIdentifier("sendState")
             }
         }
+    }
+}
+
+private extension View {
+    /// The names' pulse while a send has no result yet: opacity only, so nothing moves.
+    func pulsing(_ on: Bool) -> some View {
+        phaseAnimator(on ? [1, 0.4] : [1]) { v, o in v.opacity(o) } animation: { _ in .easeInOut(duration: 0.8) }
+    }
+
+    /// A 44pt tall touch area around a smaller control, without changing its size in the layout.
+    func hitArea44() -> some View {
+        padding(.vertical, 10).contentShape(Rectangle()).padding(.vertical, -10)
     }
 }
