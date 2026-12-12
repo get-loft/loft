@@ -30,12 +30,14 @@ let vite: ViteDevServer;
 let MessageRow: (p: object) => ReactNode;
 let SentToAgent: (p: object) => ReactNode;
 let MemoryRouter: (p: object) => ReactNode;
+let PrsContext: import("react").Context<object[]>;
 let createRoot: typeof import("react-dom/client").createRoot;
 before(async () => {
   ({ createRoot } = await import("react-dom/client"));
   vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
   ({ MessageRow, SentToAgent } = await vite.ssrLoadModule("/src/pages/agents/Chat.tsx"));
   ({ MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts"));
+  ({ PrsContext } = await vite.ssrLoadModule("/src/pages/agents/TaggedPrs.tsx"));
 });
 after(() => vite.close());
 
@@ -175,4 +177,24 @@ test("the sender's card takes a ticket the agent sent as a number, and shows non
   assert.equal(num.querySelector("a[aria-label^='Issue']")!.getAttribute("aria-label"), "Issue #412 Refunds retry three times, then ask staff");
   assert.equal(sent({ kind: "needs_action", ticket: 0 }).querySelector(".chip")?.textContent, "issue#0", "a zero is still a ticket key, drawn as text");
   assert.equal(sent({ kind: "fyi", ticket: "kiln/shop#412" }).querySelector(".chip"), null);
+});
+
+test("a PR the message names gets its card under the message card, and none once the message is cancelled", () => {
+  const pr = {
+    id: "p415", agent_id: "dev", slug: "kiln/shop", number: 415, title: "Retry refunds", url: "https://github.com/kiln/shop/pull/415",
+    state: "open", draft: false, mergeable: true, mergeable_state: "clean", head_ref: "b415", base_ref: "main", checked_at: new Date().toISOString(),
+    checks: null, labels: [], merge_method: "squash", merge_methods: ["squash"], additions: 5, deletions: 2, changed_files: 1, commits: 1, comments: 0,
+    behind_by: 0, merged_by: null, merged_at: null, closed_at: null, error: null,
+  };
+  const drawWithPrs = (m: object) => {
+    const div = document.body.appendChild(document.createElement("div"));
+    const row = h(MessageRow, { m, agent: reviewer, agents: [lead, reviewer], grill: null, onClearWith: async () => {}, onReply: noop, onCopy: noop, onJump: noop });
+    act(() => createRoot(div).render(h(MemoryRouter, null, h(PrsContext.Provider, { value: [pr] }, row))));
+    return div;
+  };
+  const live = drawWithPrs(msg({ kind: "needs_action" }));
+  const text = live.textContent!;
+  assert.ok(text.includes("Retry refunds"), "the PR card shows");
+  assert.ok(text.indexOf("Retry refunds") > text.indexOf("report back."), "under the message text");
+  assert.ok(!drawWithPrs(msg({ kind: "needs_action", cancelled: true })).textContent!.includes("Retry refunds"));
 });
