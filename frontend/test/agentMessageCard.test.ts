@@ -110,6 +110,15 @@ test("a long message is cut with Show all, which opens it in place and moves foc
     if (tall) Object.defineProperty(dom.window.HTMLElement.prototype, "scrollHeight", tall);
     else delete (dom.window.HTMLElement.prototype as any).scrollHeight;
   }
+  const nearly = Object.getOwnPropertyDescriptor(dom.window.HTMLElement.prototype, "scrollHeight");
+  Object.defineProperty(dom.window.HTMLElement.prototype, "scrollHeight", { configurable: true, get() { return 230; } });
+  try {
+    const div = draw(msg({ kind: "needs_action" }));
+    assert.ok(![...div.querySelectorAll("button")].some((b) => b.textContent === "Show all"), "a message just over the limit shows whole");
+  } finally {
+    if (nearly) Object.defineProperty(dom.window.HTMLElement.prototype, "scrollHeight", nearly);
+    else delete (dom.window.HTMLElement.prototype as any).scrollHeight;
+  }
   const short = draw(msg({ kind: "needs_action" }));
   assert.ok(![...short.querySelectorAll("button")].some((b) => b.textContent === "Show all"), "a message that fits has no bar");
 });
@@ -138,7 +147,7 @@ test("a cancelled message stays, muted without strike-through and without its ti
   assert.match(div.textContent!, /Copy to box/);
 });
 
-test("the sender's chat draws the same card, with Delivered under it and the head pulsing until the result", () => {
+test("the sender's chat draws the same card, with Delivered under it and the names fading until the result", () => {
   const use = { id: 3, agent_id: "lead", role: "assistant", kind: "tool_use", content: "", meta: { name: "mcp__loft__message_agent", id: "u1", input: { agent: "rev", kind: "needs_action", ticket: "kiln/shop#412", text: TEXT } }, created_at: "" };
   const result = { id: 4, agent_id: "lead", role: "user", kind: "tool_result", content: "Queued: Kiln Reviewer is busy and will read it when its current run ends (message 7).", meta: { tool_use_id: "u1" }, created_at: "" };
   const div = document.body.appendChild(document.createElement("div"));
@@ -148,5 +157,7 @@ test("the sender's chat draws the same card, with Delivered under it and the hea
   assert.match(div.textContent!, /Delivered$/);
   const pending = document.body.appendChild(document.createElement("div"));
   act(() => createRoot(pending).render(h(MemoryRouter, null, h(SentToAgent, { use, agent: lead, agents: [lead, reviewer] }))));
-  assert.match(head(pending).className, /animate-pulse-soft/);
+  assert.doesNotMatch(head(pending).className, /animate/, "the head line and its rule never scale or fade");
+  assert.match(head(pending).querySelector("[aria-hidden]")!.className, /\banimate-pulse\b/, "the names fade, opacity only");
+  assert.doesNotMatch(head(div).querySelector("[aria-hidden]")!.className, /animate/, "a send with a result is still");
 });

@@ -9,6 +9,8 @@ import { ShowAll } from "./Components";
 
 /** Past this height (about 8 lines of chat text) a message is cut, with a fade and Show all. */
 const SHORT_HEIGHT = 184;
+/** Only a message clearly taller than that is cut, so Show all never opens a line or two. */
+const CUT_SLACK = 60;
 
 /** A message one agent sent another (`message_agent`), as a card (#1210): a head line with both agents and the kind
  *  mark, the ticket it is about, then its text (`children`, the chat's Markdown), cut past about 8 lines with Show all.
@@ -21,7 +23,7 @@ export function AgentMessageCard({ from, to, mark, ticket, cancelled = false, pe
   /** The `message_ticket_key` it names: `owner/repo#N`, `#N`, or a Loft issue id. */
   ticket?: string | null;
   cancelled?: boolean;
-  /** The send has no result yet: the head line pulses. */
+  /** The send has no result yet: the names pulse (opacity only, so the head line and its rule stay put). */
   pending?: boolean;
   children: ReactNode;
 }) {
@@ -29,7 +31,7 @@ export function AgentMessageCard({ from, to, mark, ticket, cancelled = false, pe
   const [all, setAll] = useState(false);
   const [long, setLong] = useState(false);
   useLayoutEffect(() => {
-    if (body.current) setLong(body.current.scrollHeight > SHORT_HEIGHT);
+    if (body.current) setLong(body.current.scrollHeight > SHORT_HEIGHT + CUT_SLACK);
   }, [children]);
   const cut = long && !all;
   const who = (p: { agent?: Agent; name: string }) => (
@@ -40,9 +42,9 @@ export function AgentMessageCard({ from, to, mark, ticket, cancelled = false, pe
   );
   return (
     <ComponentFrame className="w-full overflow-hidden">
-      <div className={cx("relative flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line px-3.5 py-2 text-[13px] font-medium", pending && "animate-pulse-soft")}>
+      <div className="relative flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line px-3.5 py-2 text-[13px] font-medium">
         <span className="sr-only">Message from {from.name} to {to.name}{mark ? "," : ""}</span>
-        <span aria-hidden className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <span aria-hidden className={cx("flex flex-wrap items-center gap-x-2 gap-y-1", pending && "animate-pulse")}>
           {who(from)}
           <span className="font-normal text-fg-3">→</span>
           {who(to)}
