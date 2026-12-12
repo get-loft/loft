@@ -28,11 +28,15 @@ export function unlockToCheck(items: CleanItem[]): CleanItem[] {
   return items.map((i) => (i.to_check ? { ...i, blocked: "" } : i));
 }
 
+/** What the daily sweep's git cleanup of a clone says it did (sweep.rs). */
+const GIT_CLEANUP = "Cleaned up git in";
+
 /** Clean: a log line, past tense like its header: "Removed /path (2.2 GB)" or "failed /path: why"; a Delete anyway
- * says what it lost ("Deleted anyway kiln (729 MB): lost 1 stash"), or why nothing was deleted. */
+ * says what it lost ("Deleted anyway kiln (729 MB): lost 1 stash"), or why nothing was deleted. A git cleanup always
+ * says what it freed, nothing too. */
 export function cleanLineText(l: CleanLog["lines"][number]): string {
   if (l.anyway != null) return l.error ? `Not deleted: ${l.rel}: ${l.error}` : `Deleted anyway ${l.rel} (${fmtBytes(l.bytes)}): lost ${l.anyway}`;
-  if (l.done) return l.error ? `failed: ${l.done} ${l.rel}: ${l.error}` : `${l.done} ${l.rel}${l.bytes ? ` (${fmtBytes(l.bytes)})` : ""}`;
+  if (l.done) return l.error ? `failed: ${l.done} ${l.rel}: ${l.error}` : `${l.done} ${l.rel}${l.bytes || l.done === GIT_CLEANUP ? ` (${fmtBytes(l.bytes)})` : ""}`;
   return l.error ? `failed ${l.path}: ${l.error}` : `Removed ${l.path} (${fmtBytes(l.bytes)})`;
 }
 

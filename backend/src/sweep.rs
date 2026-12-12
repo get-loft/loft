@@ -51,6 +51,11 @@
 //! the stash) isn't pushed.
 //! `notes/`, `uploads/` and `scratch/` entries aren't taken for clones.
 //!
+//! The daily sweep then cleans up git (`git gc`, [`crate::git_gc`]) in every clone left at the top of the workspace of
+//! an agent out of a run, under the Check's guards and a time limit, losing nothing a branch, tag, stash or reflog
+//! reaches; a worktree is its clone's to clean. Its log has a line per clone with what it freed or why it failed, and
+//! a skip with why for a clone it won't touch (unusual git config, or another repo borrows its objects).
+//!
 //! Xcode's DerivedData entries made from a workspace's projects ([`crate::derived_data`]) follow build output's days, and
 //! go whatever their age once their project is gone: after the idle clones, so a clone's entries go in the same run.
 //! Clean lists each under its agent, and deleting a clone in Clean deletes its entries. Every other entry, the user's
@@ -302,7 +307,7 @@ impl Log {
         (l.path, l.rel) = (one_line(&l.path.to_string_lossy()).into(), one_line(&l.rel));
         if l.error.is_some() {
             self.failed += 1;
-        } else {
+        } else if l.done != GC_DONE {
             self.removed += 1;
         }
         // A removal or trim that stopped partway freed what it removed before.
@@ -531,6 +536,42 @@ fn sweep_derived(dir: Option<&Path>, storage: &Path, only: Option<&str>, busy: &
 }
 
 /// What Clean all shows for a spec mockups folder: ticked when its spec is closed, locked while it is open.
+/// What a git cleanup line says it did: "Cleaned up git in loft (367 MB)".
+const GC_DONE: &str = "Cleaned up git in";
+
+/// Cleans up git (`gc`, agent and clone name: [`crate::git_gc::gc`]) in every clone at the top of the workspace of an
+/// agent out of a run, with one line in `log` each saying what it freed, or why it failed; a clone `gc` won't touch is
+/// skipped with why. A worktree is its clone's to clean, and `notes/`, `uploads/` and `scratch/` hold no clone.
+fn gc_clones(root: &Path, busy: &dyn Fn(&str) -> bool, gc: &dyn Fn(&str, &str) -> crate::git_gc::Gc, log: &mut Log, show: &dyn Fn(&Log)) {
+    let mut ids: Vec<String> = std::fs::read_dir(root).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    ids.sort();
+    for id in ids.iter().filter(|id| !id.starts_with('.') && !id.contains(char::is_control)) {
+        let mut clones: Vec<(String, PathBuf)> = subdirs(&root.join(id)).filter(|(name, dir)| !["notes", "uploads", "scratch"].contains(&name.as_str()) && dir.join(".git").symlink_metadata().is_ok_and(|m| m.is_dir())).collect();
+        clones.sort();
+        for (name, dir) in clones {
+            // A run waits for the mark to go, so git isn't cleaned under it.
+            let _removing = Removing::mark(id);
+            if busy(id) {
+                break;
+            }
+            let git = dir.join(".git");
+            let before = du(&git).0;
+            let error = match gc(id, &name) {
+                crate::git_gc::Gc::Kept(why) => {
+                    log.skipped.push(skip(id, &name, &format!("no git cleanup: {why}")));
+                    show(log);
+                    continue;
+                }
+                crate::git_gc::Gc::Failed(why) => Some(why),
+                crate::git_gc::Gc::Done => None,
+            };
+            let bytes = before.saturating_sub(du(&git).0);
+            log.push(Line { agent: id.clone(), command: format!("git -C {} gc", quoted(&dir)), path: dir, rel: name, bytes, error, done: GC_DONE.into(), anyway: None });
+            show(log);
+        }
+    }
+}
+
 fn mockups_item(l: crate::design::Leftover) -> Item {
     let mut i = item("", format!("spec-mockups/{}", l.name), l.path);
     i.kind = "mockups";
@@ -898,6 +939,11 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
         let root = storage.canonical().unwrap_or_default();
         let build_git = |path: &Path, rel: &str| rt.block_on(crate::git_check::build_folder(&root, path, rel));
         apply(&root, p.folders, &busy, SystemTime::now(), &tickets, &build_git, &clone_git, &mut log, &show);
+        // After the idle clones: one that went needs no cleanup.
+        if what == DAILY && only.is_none() {
+            let git_gc = |id: &str, rel: &str| rt.block_on(crate::git_gc::gc(&root, id, rel, crate::git_gc::TIMEOUT));
+            gc_clones(&root, &busy, &git_gc, &mut log, &show);
+        }
         // After the clones: a removed clone's entries go with it.
         sweep_derived(derived_root(&st).as_deref(), storage, only.as_deref(), &busy, SystemTime::now(), idle, &mut log, &show);
         sweep_mockups(&st, &leftovers, || rt.block_on(crate::design::leftovers(&st)), &mut log, &show);
@@ -936,9 +982,12 @@ pub async fn scheduler(state: AppState) {
     loop {
         tick.tick().await;
         crate::updater::sweep_set_aside();
-        run(&state, Some("Daily sweep"), None, None).await;
+        run(&state, Some(DAILY), None, None).await;
     }
 }
+
+/// The daily sweep's log name: only it cleans up git in the clones ([`gc_clones`]).
+pub const DAILY: &str = "Daily sweep";
 
 /// The day's sweep's ticks, the first `FIRST_SWEEP` from now.
 fn daily() -> tokio::time::Interval {
@@ -3921,7 +3970,9 @@ mod tests {
         }
         let axum::Json(saved) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert_eq!((saved.what.as_str(), saved.removed, saved.freed_bytes), ("Daily sweep", 5, l.freed_bytes));
-        assert_eq!(saved.lines.len(), 5);
+        // The 5 removals, and the clone's git cleanup.
+        assert_eq!(saved.lines.len(), 6);
+        assert_eq!(saved.lines.last().map(|x| (x.rel.as_str(), x.done.as_str())), Some(("loft", GC_DONE)));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6067,6 +6118,82 @@ mod tests {
         assert!(!storage.join(id).join("c1").exists(), "{:?}", log.skipped);
         assert_eq!(asked.borrow().last(), Some(&true), "the last ask came before the mark");
         assert!(!marked(), "the mark outlived the removal");
+    }
+
+    /// The git cleanup runs in each clone at the top of a workspace of an agent out of a run, with a line each
+    /// saying what it freed or why it failed, and a skip with why for one it won't touch; never in a worktree (its
+    /// clone's), `notes/`, `uploads/` or `scratch/`, nor in a working agent's clones. It counts as no removal.
+    #[test]
+    fn the_git_cleanup_logs_each_clone_and_leaves_working_agents_alone() {
+        let storage = temp().join("storage");
+        for c in ["a/c1", "a/c2", "a/c3", "a/notes", "a/uploads", "a/scratch", "b/c1"] {
+            file(&storage.join(c).join(".git/HEAD"));
+        }
+        // A worktree: its `.git` is a file.
+        file(&storage.join("a/wt/.git"));
+        let root = storage.canonical().unwrap();
+        let asked = std::cell::RefCell::new(vec![]);
+        let gc = |id: &str, rel: &str| {
+            asked.borrow_mut().push(format!("{id}/{rel}"));
+            match rel {
+                "c1" => {
+                    fs::remove_file(root.join(id).join(rel).join(".git/HEAD")).unwrap();
+                    crate::git_gc::Gc::Done
+                }
+                "c2" => crate::git_gc::Gc::Kept("unusual git config".into()),
+                _ => crate::git_gc::Gc::Failed("stopped after 5 min: past its time limit".into()),
+            }
+        };
+        let mut log = Log::default();
+        gc_clones(&root, &|id| id == "b", &gc, &mut log, &|_| {});
+        assert_eq!(*asked.borrow(), ["a/c1", "a/c2", "a/c3"]);
+        let lines: Vec<_> = log.lines.iter().map(|l| (l.rel.as_str(), l.done.as_str(), l.bytes > 0, l.error.as_deref())).collect();
+        assert_eq!(lines, [("c1", GC_DONE, true, None), ("c3", GC_DONE, false, Some("stopped after 5 min: past its time limit"))]);
+        assert_eq!(log.skipped, [skip("a", "c2", "no git cleanup: unusual git config")]);
+        assert_eq!((log.removed, log.failed, log.freed_bytes), (0, 1, log.lines[0].bytes));
+        assert!(log.lines[0].command.starts_with("git -C ") && log.lines[0].command.ends_with("c1 gc"), "{}", log.lines[0].command);
+        assert!(storage.join("b/c1/.git/HEAD").exists());
+    }
+
+    /// The daily sweep cleans up git in an agent's clone, losing nothing reachable, and leaves a working agent's
+    /// clone as it is; a sweep of one agent, or at a ticket's end, doesn't clean up git.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_daily_sweep_cleans_up_git_in_idle_agents_clones_only() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let b = crate::tasks::tests::agent(&st, "Busy Tester");
+        let wb = crate::agents::workspace(&st, &b.id);
+        let junk = temp().join("junk");
+        fs::write(&junk, crate::git_gc::tests::noise(500_000, 7)).unwrap();
+        let out = |dir: &Path, args: &[&str]| {
+            let o = crate::sys::command("git").arg("-C").arg(dir).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+            (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_string())
+        };
+        let mut clones = vec![];
+        for w in [&ws, &wb] {
+            git(w, &["clone", "-q", origin.to_str().unwrap(), "loft"]);
+            let loft = w.join("loft");
+            let head = out(&loft, &["rev-parse", "HEAD"]).1;
+            let blob = out(&loft, &["hash-object", "-w", junk.to_str().unwrap()]).1;
+            crate::git_gc::tests::age(&loft.join(".git/objects"));
+            clones.push((loft, head, blob));
+        }
+        st.rt.lock().unwrap().running.insert(b.id.clone(), Default::default());
+
+        let l = run(&st, Some("Sweep at ticket end #1"), Some(&a.id), Some(&[1])).await;
+        assert!(l.lines.iter().all(|x| x.done != GC_DONE), "{:?}", l.lines);
+        let l = run(&st, Some(DAILY), None, None).await;
+        let gcs: Vec<_> = l.lines.iter().filter(|x| x.done == GC_DONE).collect();
+        assert_eq!(gcs.iter().map(|x| (x.agent.as_str(), x.rel.as_str(), x.error.as_deref())).collect::<Vec<_>>(), [(a.id.as_str(), "loft", None)]);
+        assert!(gcs[0].bytes > 100_000, "{:?}", gcs[0]);
+        let (loft, head, blob) = &clones[0];
+        assert!(out(loft, &["cat-file", "-e", head]).0);
+        assert!(!out(loft, &["cat-file", "-e", blob]).0, "the unreachable blob is still there");
+        assert!(out(loft, &["fsck", "--no-progress"]).0);
+        // The working agent's clone keeps even its garbage.
+        let (loft, _, blob) = &clones[1];
+        assert!(out(loft, &["cat-file", "-e", blob]).0);
+        st.rt.lock().unwrap().running.remove(&b.id);
     }
 
     /// The first daily sweep isn't due the moment Loft starts.

@@ -36,6 +36,13 @@ test("Simulator device and process lines say what was done to which one", () => 
   assert.equal(cleanLineText({ ...line, path: "pid 42", rel: "node vite --port 20070", bytes: 0, command: "kill 42", done: "Stopped process" }), "Stopped process node vite --port 20070");
 });
 
+test("the daily sweep's git cleanup line says what it freed, nothing too, or why it stopped", () => {
+  const gc = { agent: "a", path: "/s/a/loft", rel: "loft", bytes: 0, error: null, command: "git -C /s/a/loft gc", done: "Cleaned up git in" };
+  assert.equal(cleanLineText({ ...gc, bytes: 367e6 }), "Cleaned up git in loft (367 MB)");
+  assert.equal(cleanLineText(gc), "Cleaned up git in loft (0 bytes)");
+  assert.equal(cleanLineText({ ...gc, error: "stopped after 5 min: past its time limit" }), "failed: Cleaned up git in loft: stopped after 5 min: past its time limit");
+});
+
 test("a name keeps to its one line in Copy commands", () => {
   assert.equal(oneLine("Deleted agent \nrm -r ~\r\t\u0085x"), "Deleted agent rm -r ~x");
   assert.equal(oneLine("Loft Dev"), "Loft Dev");

@@ -28,7 +28,8 @@
 //! the clone hasn't fetched, is "Can't confirm" (state "unknown"), not "not pushed"; one GitHub doesn't have at all
 //! stays "not pushed". Check fetches nothing and writes nothing. With hooks and fsmonitor off, no lazy fetch and no optional locks
 //! (status doesn't refresh the index), and only https, ssh, git and file urls followed, never asking for a password. The config
-//! files are read again after git: changed meanwhile, the answer is "unknown". Not while the agent runs.
+//! files are read again after git: changed meanwhile, the answer is "unknown". Not while the agent runs. The daily
+//! Sweep's git cleanup ([`crate::git_gc`]) writes, and runs under the same guards.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -335,9 +336,9 @@ pub async fn ignores(ws: &Path, repo: &Path, folder: &Path) -> Option<bool> {
 
 /// The repo's git folders, found by Loft: `dir` (the clone's `.git`, or a worktree's folder in its base clone) and
 /// `common` (the folder with the refs and config: the same, or the base clone's `.git`).
-struct GitDirs {
-    dir: PathBuf,
-    common: PathBuf,
+pub(crate) struct GitDirs {
+    pub(crate) dir: PathBuf,
+    pub(crate) common: PathBuf,
     /// The config files read, and what they held (None: not there), to compare after git.
     configs: Vec<(PathBuf, Option<String>)>,
 }
@@ -439,7 +440,7 @@ pub(crate) const LENDS: &str = "A repo outside it uses its git objects (alternat
 /// Whether a repo anywhere in agent storage `storage`, outside `folder`, borrows git objects from inside it
 /// (`git clone --shared` or `--reference`): deleting `folder` would leave that repo unreadable. True when it can't
 /// tell.
-async fn lends(storage: &Path, folder: &Path) -> bool {
+pub(crate) async fn lends(storage: &Path, folder: &Path) -> bool {
     let (Ok(root), Ok(folder)) = (storage.canonical(), folder.canonical()) else { return true };
     tokio::task::spawn_blocking(move || crate::sweep::borrowed(&crate::sweep::lent(&root), &folder)).await.unwrap_or(true)
 }
@@ -1035,7 +1036,7 @@ async fn github(slug: &str, query: &str) -> Result<serde_json::Value, &'static s
 }
 
 /// The agent's workspace and the repo: a real folder at the top of it, spelled as on disk, not a symlink.
-fn place(storage: &Path, agent: &str, rel: &str) -> Result<(PathBuf, PathBuf), &'static str> {
+pub(crate) fn place(storage: &Path, agent: &str, rel: &str) -> Result<(PathBuf, PathBuf), &'static str> {
     if !plain(agent) || agent.starts_with('.') || !plain(rel) {
         return Err("not in a workspace");
     }
@@ -1063,7 +1064,7 @@ fn plain(s: &str) -> bool {
 /// The repo's git folders, inside `within`, when its own config files (the clone's, or a worktree's and its base
 /// clone's) hold only plain keys. Read as files, before any git runs. The user's global and system config are theirs,
 /// and stay out of it.
-fn plain_config(within: &Path, repo: &Path) -> Result<GitDirs, &'static str> {
+pub(crate) fn plain_config(within: &Path, repo: &Path) -> Result<GitDirs, &'static str> {
     let dot_git = repo.join(".git");
     let m = dot_git.symlink_metadata().map_err(|_| "not a git repo")?;
     let (dir, common) = if m.is_symlink() {

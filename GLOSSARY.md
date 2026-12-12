@@ -331,7 +331,7 @@ Something on disk that holds no work and can be made again: a `scratch/` entry, 
 _Avoid_: Throwaway, temp, junk
 
 **Sweep**:
-Loft's automatic cleanup of what it keeps on disk: it deletes what is Disposable once its time is up (a ticket or a Delivery ended, or it sat untouched for the days in Settings → Disk), and idle clones the Check says are safe, under fixed rules, and never touches an agent that is in a run.
+Loft's automatic cleanup of what it keeps on disk: it deletes what is Disposable once its time is up (a ticket or a Delivery ended, or it sat untouched for the days in Settings → Disk), and idle clones the Check says are safe, under fixed rules; once a day it also cleans up git in the clones (`git gc`), losing nothing a branch, tag, stash or reflog reaches. It never touches an agent that is in a run.
 _Avoid_: Garbage collection, auto-clean
 
 **Clean**:

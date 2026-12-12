@@ -19,6 +19,7 @@ mod file_search;
 mod folders;
 mod devices;
 mod git_check;
+mod git_gc;
 mod github;
 mod github_inbox;
 mod greenfield;

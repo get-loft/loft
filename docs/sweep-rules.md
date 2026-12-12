@@ -120,6 +120,27 @@ its build output goes in the same line.
 A folder at the top of a workspace that isn't a clone, `notes/`, `uploads/` or `scratch/` and holds repos is still an
 agent's work: it goes only when the Check finds nothing to lose in each repo.
 
+## Git cleanup in clones
+
+Clones keep objects nothing uses any more (branches deleted after a merge, old fetches): one measured 451 MB, 84 MB
+after `git gc`. The daily Sweep runs `git gc` (`backend/src/git_gc.rs`) in every clone left at the top of the
+workspace of an agent out of a run, after removing idle clones. A worktree isn't cleaned apart: its clone's cleanup
+counts its HEAD and index. `notes/`, `uploads/` and `scratch/` hold no clone. A Sweep at a ticket's end doesn't clean.
+
+- **Nothing reachable is lost**: reflogs never expire (the stash is one), worktree records stay, and only objects
+  nothing reaches that are over an hour old go. Every commit a branch, tag, stash or reflog reaches stays.
+- **The Check's guards**: git runs only when the clone's config files hold no key outside the Check's allowlist,
+  on exactly the git folder Loft found, with neither the user's global nor the system config, and with hooks and
+  fsmonitor off. A clone another repo borrows objects from (alternates) is left alone. Either one is a skip in the log
+  with why ("no git cleanup: unusual git config").
+- **Time limit**: 5 minutes per clone. Past it git is stopped with everything it started (its process group, SIGTERM
+  first, on Unix; its own job on Windows), and a lock or temporary file it left is removed. Git writes each new pack
+  and ref file whole before removing the old one, so the repo stays readable. The log line says it was stopped.
+- An agent that starts a run waits for the cleanup of the clone in progress, as for a removal.
+
+The log has a line per clone with what it freed ("Cleaned up git in loft (367 MB)"); it counts in the freed total,
+not as a removal.
+
 ## Xcode DerivedData
 
 Agents build iOS apps into Xcode's global DerivedData folder (`~/Library/Developer/Xcode/DerivedData`, or the absolute
