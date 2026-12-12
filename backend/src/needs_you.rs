@@ -884,6 +884,54 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         }
     }
 
+    // Deliveries that started with LoftFlow checks nobody on the team does (#700): one item a Delivery, until each of
+    // those roles has an agent or the Delivery ends. It doesn't hold the Delivery, and Done hides it for good: one id for
+    // the whole Delivery, whose reason changes in place as roles get agents.
+    for d in crate::delivery::IN_WORK.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()) {
+        let roles = crate::delivery::still_unchecked(state, &d);
+        if roles.is_empty() {
+            continue;
+        }
+        let id = format!("checks:{}:{}", d.repo, d.spec);
+        let issue = crate::delivery::delivery_task(state, &d);
+        let title = crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()));
+        let labels: Vec<String> = roles.iter().map(|r| crate::planning::role_label(r).to_string()).collect();
+        let (them, its, checks, they) = if roles.len() > 1 { ("them", "their", "checks", "they're") } else { ("it", "its", "check", "it's") };
+        let (all, any) = (crate::delivery::list_of(&labels), crate::delivery::list_of(&labels).replace(" and ", " or "));
+        let reason = format!("No {any} on the team: the LoftFlow skips {its} {checks}. The Delivery goes on without {them}.");
+        let a = if roles.len() > 1 { "" } else { "a " };
+        let body = format!(
+            "The LoftFlow of {} has {a}{all} {checks}, and nobody on its team does {them}, so {they} skipped. Ask {setup_name} to set {them} up, or carry on without {them}.",
+            crate::delivery::subject(&d)
+        );
+        let ask = if roles.len() > 1 { format!("Ask {setup_name} for {}", crate::delivery::list_of(&labels.iter().map(|l| format!("a {l}")).collect::<Vec<_>>())) } else { format!("Ask {setup_name} for a {}", labels[0]) };
+        let message = crate::delivery::checks_setup_message(state, &d, &roles);
+        let title = format!("Checks skipped: {title}");
+        items.push(Item {
+            kind: "delivery_checks",
+            urgency: 1,
+            agent: None,
+            task_id: issue.as_ref().map(|t| t.id.clone()),
+            title: text(&title, MAX_TITLE),
+            reason: text(&reason, MAX_REASON),
+            text: text(&body, MAX_TEXT),
+            created_at: if d.started_at.is_empty() { d.created_at.clone() } else { d.started_at.clone() },
+            links: issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default(),
+            actions: vec![
+                action("check_setup", &ask, "POST", format!("/api/agents/{setup}/messages"), json!({ "text": message })),
+                open_delivery(&d, issue.as_ref()),
+                dismiss(&id),
+            ],
+            push: (title, format!("No {any} on the team.")),
+            project: Some(d.project.clone()).filter(|p| !p.is_empty()),
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            id,
+        });
+    }
+
     // Deliveries Loft marked done (the spec PR ready, or a plan kept in Loft ready to Merge), until the PR
     // merges or closes, or the plan is merged.
     let prs = state.db.list_pull_requests(None).map_err(e)?;
@@ -909,10 +957,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 Value::Null,
             ),
         };
-        let reason = match crate::delivery::minutes_line(&d) {
-            Some(m) => format!("{reason} {m}"),
-            None => reason,
-        };
+        // Its measures: short in the reason, whole (with the Change rounds by role, the Actions weights and the flaky CI jobs) in its text.
+        let reason = [Some(reason), crate::delivery::measures_short(&d)].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let measured = [crate::delivery::measures_line(&d), crate::delivery::minutes_line(&d), crate::delivery::flaky_line(&d)].into_iter().flatten().collect::<Vec<_>>().join("\n");
         let mut links: Vec<Value> = issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
         links.extend(Some(link).filter(|l| !l.is_null()));
         items.push(Item {
@@ -922,7 +969,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             task_id: issue.as_ref().map(|t| t.id.clone()),
             title: text(&format!("Delivery done: {title}"), MAX_TITLE),
             reason: text(&reason, MAX_REASON),
-            text: String::new(),
+            text: text(&measured, MAX_TEXT),
             created_at: d.done_at.clone(),
             links,
             // The issue first: it's where the push opens.
@@ -1545,11 +1592,11 @@ pub(crate) fn to_push(i: &Item) -> PushItem {
     PushItem {
         id: i.id.clone(),
         // Phones choose which kinds they get; macOS asking blocks an agent, so it goes with "stuck", and an owner's
-        // Actions quota running out stops its Deliveries' CI, so it goes with "delivery_stalled", like a PR changing workflows
-        // and a Delivery waiting for the design.
+        // Actions quota running out stops its Deliveries' CI, so it goes with "delivery_stalled", like a PR changing workflows,
+        // a Delivery waiting for the design and one skipping checks.
         kind: match i.kind {
             "mac_access" => "stuck",
-            "actions_quota" | "pr_workflows" | "push_workflows" | "delivery_design" => "delivery_stalled",
+            "actions_quota" | "pr_workflows" | "push_workflows" | "delivery_design" | "delivery_checks" => "delivery_stalled",
             k => k,
         },
         urgency: i.urgency,
@@ -1721,8 +1768,11 @@ fn fingerprint(v: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// What changes in place in an item, for its fingerprint: a design wait's action kinds.
+/// What changes in place in an item, for its fingerprint: a design wait's action kinds, and the roles skipped checks name.
 fn in_place(i: &Value) -> String {
+    if i["type"] == "delivery_checks" {
+        return format!("~{}", i["reason"].as_str().unwrap_or_default());
+    }
     if i["type"] != "delivery_design" {
         return String::new();
     }
@@ -1795,6 +1845,13 @@ mod tests {
         let list = |i: Value| json!({ "items": [i] });
         assert_ne!(fingerprint(&list(item("delivery_design", "ui_grill"))), fingerprint(&list(item("delivery_design", "team_setup"))));
         assert_eq!(fingerprint(&list(item("question", "answer"))), fingerprint(&list(item("question", "open"))));
+    }
+
+    /// #700: skipped checks keep their id as roles get agents; the reason, which names the ones left, is in the fingerprint.
+    #[test]
+    fn a_check_warning_changed_in_place_changes_the_fingerprint() {
+        let list = |reason: &str| json!({ "items": [{ "id": "checks:o/r:40", "type": "delivery_checks", "seen": true, "reason": reason, "actions": [] }] });
+        assert_ne!(fingerprint(&list("The team of spec #40 has no QA or Security")), fingerprint(&list("The team of spec #40 has no Security")));
     }
 
     /// The older build item leads with the fix: ten long error lines can't push it out of the clipped text.

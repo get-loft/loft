@@ -109,12 +109,19 @@ public struct DeliveryWidgetSnapshot: Equatable {
         case "final_fixes": .failed
         default: .pending
         }
-        // Not the spec PR's labels: a ticket's pass labels stay on it for the tickets after. A ticket sent back has
-        // its verdicts cleared and reads as changes (which reviewer asked isn't kept).
+        // Not the spec PR's labels: a ticket's pass labels stay on it for the tickets after. A ticket keeps each
+        // reviewer's verdict through its Change round: "changes" from the ones that asked, "pass" from the others.
+        // A ticket sent back with no verdicts (from a Loft before that) reads as changes from both.
         if status.finished {
             (qa, security) = (.passed, .passed)
         } else if let t = counted.first(where: { ["review", "changes", "closing"].contains($0.state) }) {
-            func verdict(_ role: String) -> Verdict { t.state == "changes" ? .failed : t.verdicts?[role] == "pass" ? .passed : .pending }
+            func verdict(_ role: String) -> Verdict {
+                switch t.verdicts?[role] {
+                case "pass": .passed
+                case "changes": .failed
+                default: t.state == "changes" && (t.verdicts ?? [:]).isEmpty ? .failed : .pending
+                }
+            }
             (qa, security) = (verdict("qa"), verdict("security"))
         }
     }

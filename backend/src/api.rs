@@ -347,6 +347,11 @@ fn apply_patch(state: &AppState, a: &mut Agent, p: &Value) -> Result<(), ApiErro
     if let Some(v) = p.get("role") {
         a.role = v.as_str().filter(|r| crate::planning::is_role(r)).ok_or_else(|| bad("role must be one of lead, dev, code_reviewer, qa, security, designer or custom"))?.into();
     }
+    // What a reviewer can fix: its role's default is kept as none of its own, so a new role brings its own default.
+    if let Some(v) = p.get("can_fix") {
+        let v = v.as_str().filter(|v| crate::db::CAN_FIX.contains(v)).ok_or_else(|| bad(format!("can_fix must be one of {}", crate::db::CAN_FIX.join(", "))))?;
+        a.can_fix = if v == crate::db::role_fixes(&a.role) { String::new() } else { v.into() };
+    }
     if let Some(v) = str_field("permission_mode") {
         const MODES: &[&str] = &["default", "acceptEdits", "auto", "bypassPermissions", "dontAsk", "plan", "manual"];
         if !MODES.contains(&v.as_str()) {
@@ -463,6 +468,7 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
         next_dream_at: None,
         role: "custom".into(),
         fresh_context: crate::db::NEW_AGENT_FRESH_CONTEXT.into(),
+        can_fix: String::new(),
         delivery_ticket: None,
         avatar: Avatar::generate(&id),
         status: "idle".into(),
@@ -1689,6 +1695,29 @@ pub(crate) mod tests {
             assert_eq!(a.fresh_context, *v);
         }
         assert!(apply_patch(&st, &mut a, &serde_json::json!({ "fresh_context": "above_90k" })).is_err());
+    }
+
+    #[test]
+    fn what_a_reviewer_can_fix_takes_one_of_three_values_and_its_roles_default_follows_the_role() {
+        let st = crate::tasks::tests::state();
+        let (mut a, _) = super::new_agent(&st, uuid::Uuid::new_v4().to_string(), &serde_json::json!({ "name": "QA", "role": "qa" }), None).unwrap();
+        assert_eq!((a.can_fix.as_str(), a.fixes()), ("", "tests_docs"), "a new reviewer has its role's default");
+        for v in crate::db::CAN_FIX {
+            apply_patch(&st, &mut a, &serde_json::json!({ "can_fix": v })).unwrap();
+            assert_eq!(a.fixes(), *v);
+        }
+        for bad in [serde_json::json!("everything"), serde_json::json!(""), serde_json::json!(null), serde_json::json!(2)] {
+            let err = apply_patch(&st, &mut a, &serde_json::json!({ "can_fix": bad })).unwrap_err();
+            assert_eq!(err.1, "can_fix must be one of nothing, tests_docs, anything", "{bad}");
+            assert_eq!(a.fixes(), "anything", "a refused value changes nothing");
+        }
+        // The role's own default is kept as none: a new role brings its own.
+        apply_patch(&st, &mut a, &serde_json::json!({ "can_fix": "tests_docs" })).unwrap();
+        assert_eq!(a.can_fix, "");
+        apply_patch(&st, &mut a, &serde_json::json!({ "role": "security", "can_fix": "tests_docs" })).unwrap();
+        assert_eq!((a.can_fix.as_str(), a.fixes()), ("tests_docs", "tests_docs"), "against Security's default, it's its own");
+        apply_patch(&st, &mut a, &serde_json::json!({ "can_fix": "nothing" })).unwrap();
+        assert_eq!((a.can_fix.as_str(), a.fixes()), ("", "nothing"));
     }
 
     #[test]

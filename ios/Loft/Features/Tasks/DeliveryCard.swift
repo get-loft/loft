@@ -35,24 +35,34 @@ struct DeliveryCardSection: View {
                 if let waiting = SpecViews.waitingLine(d?.waitingForLead) {
                     Text(waiting).font(.subheadline).foregroundStyle(Theme.attentionInk).accessibilityIdentifier("deliveryWaiting")
                 }
-                if let d, d.line != nil, d.designHolds == nil {
-                    // Waiting for CI counts its minutes, and opens the Checks tab on GitHub.
+                if let d, (d.line != nil && d.designHolds == nil) || d.measuresLine() != nil {
+                    // Waiting for CI counts its minutes, and opens the Checks tab on GitHub. Its measures go under it, their
+                    // time moving with the same clock while it runs.
                     TimelineView(.periodic(from: .now, by: 30)) { tl in
-                        if let line = d.line(now: tl.date) {
-                            if let url = d.lineLink {
-                                Link(destination: url) {
-                                    HStack(spacing: 4) { Text(line.text); Image(systemName: "arrow.up.right.square").imageScale(.small) }
-                                }
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(color(line.tone))
-                                .buttonStyle(.borderless)
-                                .accessibilityHint("Opens the CI checks on GitHub")
-                                .accessibilityIdentifier("deliveryState")
-                            } else {
-                                Text(line.text)
+                        VStack(alignment: .leading, spacing: 2) {
+                            if d.designHolds == nil, let line = d.line(now: tl.date) {
+                                if let url = d.lineLink {
+                                    Link(destination: url) {
+                                        HStack(spacing: 4) { Text(line.text); Image(systemName: "arrow.up.right.square").imageScale(.small) }
+                                    }
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(color(line.tone))
+                                    .buttonStyle(.borderless)
+                                    .accessibilityHint("Opens the CI checks on GitHub")
                                     .accessibilityIdentifier("deliveryState")
+                                } else {
+                                    Text(line.text)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(color(line.tone))
+                                        .accessibilityIdentifier("deliveryState")
+                                }
+                            }
+                            if let measures = d.measuresLine(now: tl.date) {
+                                // Wraps at the larger text sizes rather than cutting.
+                                Text(measures)
+                                    .font(.footnote).foregroundStyle(.secondary).monospacedDigit()
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityIdentifier("deliveryMeasures")
                             }
                         }
                     }

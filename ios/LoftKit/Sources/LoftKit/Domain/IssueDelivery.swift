@@ -64,6 +64,52 @@ public struct IssueDelivery: Codable, Hashable {
     public var uiGrill: UIGrillRunning? = nil
     /// UI tickets that only wait for the design (the LoftFlow's Design step); nil when none does, or from an older backend.
     public var designWait: DesignWait? = nil
+    /// Its Actions minutes so far; nil in a plan kept in Loft, before it started, or from an older backend.
+    public var actionsMinutes: Int? = nil
+    /// Its time and Change rounds; nil before it started, or from an older backend.
+    public var measures: Measures? = nil
+
+    /// A Delivery's measures (backend delivery.rs `measures_json`). `startedAt` and `elapsedSecs` are nil for one
+    /// started before Loft measured them; `elapsedSecs` runs to `endedAt`, or to the read while it's `live`.
+    /// `changeRounds`: all of them, its tickets' and its final review's.
+    public struct Measures: Codable, Hashable {
+        public var startedAt: String? = nil
+        public var endedAt: String? = nil
+        public var elapsedSecs: Double? = nil
+        public var live: Bool? = nil
+        public var changeRounds: Int
+
+        public init(startedAt: String? = nil, endedAt: String? = nil, elapsedSecs: Double? = nil, live: Bool? = nil, changeRounds: Int) {
+            self.startedAt = startedAt
+            self.endedAt = endedAt
+            self.elapsedSecs = elapsedSecs
+            self.live = live
+            self.changeRounds = changeRounds
+        }
+    }
+
+    /// The card's measures line at `now`, like the web's `measuresLine` (#701): "1h 12m so far · 1 Change round ·
+    /// 18 min of Actions" while it runs, "Took 3h 5m · …" once it ended. Nil for a Delivery with no measures or none
+    /// from its start; a plan kept in Loft has no Actions part. While `live`, the time runs to `now`.
+    public func measuresLine(now: Date = Date()) -> String? {
+        guard started, let m = measures, let since = m.startedAt, let elapsed = m.elapsedSecs else { return nil }
+        let at = JSONCoding.parseDate(since)
+        let secs = m.live == true ? max(elapsed, at.map { now.timeIntervalSince($0) } ?? elapsed) : elapsed
+        let time = Self.span(secs)
+        var parts = [m.live == true ? "\(time) so far" : "Took \(time)", "\(m.changeRounds) Change round\(m.changeRounds == 1 ? "" : "s")"]
+        if let minutes = actionsMinutes { parts.append("\(minutes) min of Actions") }
+        return parts.joined(separator: " · ")
+    }
+
+    /// A long span of `secs` seconds, to its two largest units, like the web's `fmtSpan`: "45s", "12m", "3h 5m", "3h",
+    /// "2d 4h", "2d". A negative span (clock skew) reads as "0s".
+    public static func span(_ secs: Double) -> String {
+        let s = Int(max(0, secs.rounded(.down)))
+        let d = s / 86400, h = s % 86400 / 3600, m = s % 3600 / 60
+        if d > 0 { return h > 0 ? "\(d)d \(h)h" : "\(d)d" }
+        if h > 0 { return m > 0 ? "\(h)h \(m)m" : "\(h)h" }
+        return m > 0 ? "\(m)m" : "\(s)s"
+    }
 
     /// Tickets waiting for the design (`#41`, or a plan kept in Loft's titles in quotes), and the project's Designer
     /// (nil once its UI grill started, or with none). Backend delivery.rs `design_wait`, the web's DesignWait.tsx.

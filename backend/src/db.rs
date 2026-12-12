@@ -98,6 +98,22 @@ pub struct Delivery {
     /// item and the planner's wake, once. Empty before.
     #[serde(default)]
     pub done_at: String,
+    /// When the user started it (RFC 3339): the start of its time, by the clock. Empty while planned, and for one
+    /// started before Loft measured Deliveries, which then shows no time or Change rounds.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+    /// When its time stopped (RFC 3339): Loft marked its PR ready and its CI is green (with `done_at`), or its PR merged
+    /// or closed before. Empty while it runs: a reopen, or a ticket started on the ready PR, clears it again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ended_at: String,
+    /// The Change rounds of its final Code Review and of its ready PR's CI, oldest first. Kept across reopens, as the
+    /// tickets' are, though `final_rounds` (what the limit counts) starts over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub final_change_rounds: Vec<ChangeRound>,
+    /// The roles of its LoftFlow's check steps and final Code Review that nobody on its team had when it started, in
+    /// flow order (#700): their checks are skipped. Needs you warns of the ones still without an agent until it ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<String>,
     /// The ready-for-review call failed: the mirror retries it on its next poll.
     #[serde(default)]
     pub ready_retry: bool,
@@ -157,6 +173,14 @@ pub struct Delivery {
     /// failed to start, stale, or failed with no log), and Loft's re-run of it. A second one on the same commit stalls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub infra: Option<InfraFailure>,
+    /// The last red CI Loft re-ran once before a Change round: its failed jobs, on one commit. Kept once done, so a
+    /// commit never gets a second re-run, and so a pass on it is marked flaky once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_rerun: Option<CiRerun>,
+    /// The CI jobs that failed and then passed on Loft's re-run (instabilities), oldest first: the done summary and the
+    /// API list them, so an intermittent bug isn't hidden. Kept across reopens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flaky: Vec<Flaky>,
     /// While a job of the CI Loft follows sits queued with none running: since when (RFC 3339), the later of when it
     /// queued and when the CI last moved, or when Resume gave it another `CI_QUEUE_MINUTES`. Empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -276,6 +300,21 @@ impl Delivery {
     }
 }
 
+/// A Change round: when (RFC 3339) a ticket or the final Code Review went back to the Dev, and who asked for it: the
+/// reviewing roles ("qa", "security", "designer", "code_reviewer") and "ci" for a CI failure.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChangeRound {
+    pub at: String,
+    pub by: Vec<String>,
+}
+
+impl ChangeRound {
+    /// A Change round asked for by `by`, now.
+    pub fn now(by: &[&str]) -> Self {
+        ChangeRound { at: now(), by: by.iter().map(|b| b.to_string()).collect() }
+    }
+}
+
 /// One resume of a Delivery by the Lead.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LeadResumed {
@@ -312,6 +351,43 @@ pub struct InfraFailure {
     /// When Loft (or Resume) asked GitHub to re-run them (RFC 3339); empty while the Delivery is stalled for it.
     #[serde(default)]
     pub rerun_at: String,
+}
+
+/// See [`Delivery::ci_rerun`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CiRerun {
+    /// The commit whose CI failed.
+    pub head: String,
+    /// The workflow runs whose failed jobs Loft re-ran.
+    pub runs: Vec<i64>,
+    /// The failed check runs: the re-run gives its jobs new ones, and until then the CI still runs.
+    pub checks: Vec<i64>,
+    /// The failed jobs, each with the link to its failed run: what a pass marks flaky.
+    pub jobs: Vec<FlakyJob>,
+    /// When Loft asked GitHub to re-run them (RFC 3339).
+    pub rerun_at: String,
+    /// The re-run passed: its jobs are in `Delivery::flaky`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passed: bool,
+}
+
+/// A CI job: its name, and the link to its run on GitHub.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlakyJob {
+    pub name: String,
+    pub url: String,
+}
+
+/// See [`Delivery::flaky`]: a CI job that failed on commit `head` and passed on Loft's re-run, at `at` (RFC 3339), with
+/// the link to its failed run. `tickets` are those waiting for that CI; empty for the ready PR's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Flaky {
+    pub at: String,
+    pub head: String,
+    pub job: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tickets: Vec<i64>,
 }
 
 /// See [`Delivery::billing`].
@@ -378,16 +454,27 @@ pub struct DeliveryTicket {
     /// retried), "needs_human" (too many changes rounds), "elsewhere" (being built outside this Delivery:
     /// never handed out, and done when it closes) or "closed".
     pub state: String,
-    /// Changes-requested rounds so far.
+    /// Change rounds so far: what the project's Rounds of changes limit counts. Resume starts it over.
     #[serde(default)]
     pub rounds: u32,
+    /// Its Change rounds, oldest first, with who asked for each: never started over, for the Delivery's measures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub change_rounds: Vec<ChangeRound>,
     /// The commits last submitted, oldest first.
     #[serde(default)]
     pub commits: Vec<String>,
     /// This round's verdict per reviewing role ("qa", "security", "designer"), and "ci" for the CI Loft follows on GitHub:
-    /// "pending" or "pass".
+    /// "pending", "pass" or "changes". They stay through the Change round they end, until the next submit.
     #[serde(default)]
     pub verdicts: std::collections::BTreeMap<String, String>,
+    /// The notes of this round's changes verdicts by role, and "ci" for a failed CI: gathered until every reviewer of
+    /// the check step gave its verdict, then sent to the Dev as the Change round's one list.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub asks: std::collections::BTreeMap<String, String>,
+    /// The roles that review its next submit again, whatever it changes: those a reviewer's commit to product code
+    /// reached with changes, before or after their own verdict (#697). Cleared by the submit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recheck: Vec<String>,
     /// The LoftFlow check step its verdicts are from this round: its place in `checks`, from 0. A submit starts it at
     /// the first.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -425,7 +512,8 @@ pub struct DeliveryTicket {
     /// The Dev building it: the Lead assigned it (`assign_ticket`), or Loft handed it to the team's Dev.
     #[serde(default)]
     pub agent: String,
-    /// The notes of the last changes verdict on this ticket (what a reassigned Dev starts from).
+    /// The list of its last Change round: every changes verdict's notes and any CI failure (what a reassigned Dev
+    /// starts from).
     #[serde(default)]
     pub notes: String,
     /// What a "started" ticket waits on, after its Dev called `wait_ticket`: an issue as `owner/repo#N`, or an
@@ -456,6 +544,24 @@ pub struct DeliveryTicket {
     /// The agent each reviewing role sent its reviews to (role → agent id): its later rounds go to the same one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub reviewers: std::collections::BTreeMap<String, String>,
+    /// The Dev's criterion → test map from the last submit that gave one: what proves each of the ticket's acceptance
+    /// criteria, in their order. A later submit without a map keeps it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proofs: Vec<Proof>,
+}
+
+/// What proves acceptance criterion number `criterion` (from 1, in the ticket's list) whose text is `text`: the test
+/// `test` in `file`, or, when no test fits, `manual`: the steps to check it by hand.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Proof {
+    pub criterion: usize,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub test: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub manual: String,
 }
 
 /// Who skipped a ticket's design ([`DeliveryTicket::design_skipped`]) and when (RFC 3339): "user", from the Skip design
@@ -583,6 +689,10 @@ pub struct Agent {
     /// building the tickets.
     #[serde(default = "default_fresh_context")]
     pub fresh_context: String,
+    /// What this reviewer can fix: the files it may commit itself in a Delivery review, one of [`CAN_FIX`]. Empty
+    /// is its role's default ([`Agent::fixes`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub can_fix: String,
     /// The ticket it last worked on (`<repo>#<ticket>`, a Loft issue id in a plan kept in Loft, or
     /// `<repo>#<spec>/final` for the spec PR's final review), from a Delivery wake or an agent's message
     /// naming it: one about another ticket is a ticket boundary, where Fresh context applies.
@@ -636,7 +746,23 @@ pub fn default_fresh_context() -> String {
 /// ticket costs less than carrying ~96k tokens of context through every call (measured on a 12-ticket spec).
 pub const NEW_AGENT_FRESH_CONTEXT: &str = "always";
 
+/// What a reviewer can fix ([`Agent::can_fix`]): nothing, only test and docs files ([`crate::test_docs`]), or any file.
+pub const CAN_FIX: &[&str] = &["nothing", "tests_docs", "anything"];
+
+/// What an agent of `role` can fix by default: tests and docs for QA and the Code reviewer, nothing for every other role.
+pub fn role_fixes(role: &str) -> &'static str {
+    if ["qa", "code_reviewer"].contains(&role) { "tests_docs" } else { "nothing" }
+}
+
 impl Agent {
+    /// What it can fix in a Delivery review, one of [`CAN_FIX`]: its own setting, or its role's default ([`role_fixes`]).
+    pub fn fixes(&self) -> &str {
+        match self.can_fix.as_str() {
+            set if CAN_FIX.contains(&set) => set,
+            _ => role_fixes(&self.role),
+        }
+    }
+
     /// Its team's name: its group. Empty: it has no team.
     pub fn team(&self) -> &str {
         self.group.trim()
@@ -2468,6 +2594,10 @@ impl Db {
                 kept_label: vec![],
                 opened: false,
                 done_at: String::new(),
+                started_at: String::new(),
+                ended_at: String::new(),
+                final_change_rounds: vec![],
+                unchecked: vec![],
                 ready_retry: has(&retry),
                 merge_closed: false,
                 tickets,
@@ -2483,6 +2613,8 @@ impl Db {
                 draft_again: None,
                 billing: None,
                 infra: None,
+                ci_rerun: None,
+                flaky: vec![],
                 ci_queued_since: String::new(),
                 ci_head: String::new(),
                 ci_head_seen: String::new(),

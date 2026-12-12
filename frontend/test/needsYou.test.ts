@@ -146,6 +146,7 @@ test("a LoftFlow proposal on the page reloads it on any event: its Now changes i
   assert.equal(reloadsOn(["a", "b"], ["a", "b"]), false);
   assert.equal(reloadsOn(["a", "b"], ["a"]), true);
   assert.equal(reloadsOn(["loftflow:7", "a"], ["loftflow:7", "a"]), true);
+  assert.equal(reloadsOn(["checks:octo/api:40"], ["checks:octo/api:40"]), true, "skipped checks change in place as roles get agents");
 });
 
 test("the icon opens Needs you from any page and closes it while it's open", () => {
@@ -196,6 +197,7 @@ test("each kind of item gets a tag in its colour", () => {
   assert.deepEqual(kindTag("permission"), { label: "Permission", tone: "warn" });
   assert.deepEqual(kindTag("pr_workflows"), { label: "CI warning", tone: "warn" });
   assert.deepEqual(kindTag("pr_review"), { label: "Review", tone: "info" });
+  assert.deepEqual(kindTag("delivery_checks"), { label: "Checks", tone: "warn" });
   assert.equal(kindTag("something_new").label, "Heads-up", "every item still has a tag");
 });
 

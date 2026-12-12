@@ -54,6 +54,8 @@ export type Agent = {
   fresh_context?: string;
   /** Whether that setting applies: to every agent but a Lead that only coordinates (its team has a Dev). */
   fresh_context_applies?: boolean;
+  /** What it can fix in a Delivery review: "nothing", "tests_docs" or "anything", its role's default when it has none of its own. */
+  can_fix?: string;
   avatar: Avatar;
   status: "idle" | "running" | "waiting" | "error" | string;
   status_text: string;
@@ -189,13 +191,15 @@ export type IssueDelivery = {
   actions_minutes?: number | null;
   /** `actions_minutes` as they use up the Billing account's Included usage (each job by its runner's price over Linux's: macOS about 10.3×, Windows about 1.67×); null when `actions_minutes` is. An older server doesn't send it. */
   actions_weighted?: number | null;
+  /** Its time and Change rounds; null before it started. An older server doesn't send it. */
+  measures?: DeliveryMeasures | null;
   spec?: boolean;
   current?: { number: number; title: string } | null;
   /** What the spec's tickets wait on outside it: starting it before those close leaves them waiting. */
   waits_on?: WaitsOn[];
   /** `waiting_for_ci`: its reviewers all passed, only its CI is left (no agent on it), since `ci_since` (RFC 3339).
    *  `rounds`: its changes rounds so far; `log`: each submit, verdict and CI result, oldest first (an older server sends neither). */
-  tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; step?: string | null; rounds?: number; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
+  tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; step?: string | null; rounds?: number; change_rounds?: ChangeRound[]; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
   /** With a Lead on the team: the ready tickets nobody has yet, while the Lead hands them out. */
   waiting_for_lead?: number[];
   /** Tickets that had too many rounds of changes: no agent runs them until the user resumes. */
@@ -221,6 +225,27 @@ export type IssueDelivery = {
   /** Not started, nobody planned it, and agents of more than one group work in its project: the groups Start delivery
    *  asks the user to pick from. An older server doesn't send it. */
   groups?: string[];
+};
+
+/** A Change round: when it opened and who asked for it, each a role ("qa", "security", "designer", "code_reviewer") or "ci". */
+export type ChangeRound = { at: string; by: string[] };
+
+/** A CI job that failed on commit `head` and passed on Loft's re-run, at `at`, with the link to its failed run.
+ *  `tickets`: those waiting for that CI; none for the ready spec PR's. */
+export type FlakyJob = { at: string; head: string; job: string; url: string; tickets?: number[] };
+
+/** A Delivery's measures. `started_at` and `elapsed_secs` are null for one started before Loft measured them;
+ *  `elapsed_secs` runs to `ended_at`, or to the read while it's `live`. `change_rounds`: all of them, its tickets' and
+ *  its final review's; `by`: how many each role (or "ci") asked for; `final`: the final review's own. */
+export type DeliveryMeasures = {
+  started_at: string | null;
+  ended_at: string | null;
+  elapsed_secs: number | null;
+  live: boolean;
+  change_rounds: number;
+  by: Record<string, number>;
+  final?: ChangeRound[];
+  flaky?: FlakyJob[];
 };
 
 /** A spec's ticket as GitHub has it, on someone else's spec. `repo`: set when it isn't in the spec's repo (Take over

@@ -285,6 +285,72 @@ pub async fn tidy(state: &AppState) -> Vec<crate::sweep::Line> {
     lines
 }
 
+/// A Delivery ended, done or settled: shuts down the booted devices of `agents`, its team, without waiting for the
+/// idle timeout, each now or, for an agent still running, once that run ends ([`run_left`]). An agent on the team of
+/// another Delivery under way keeps its device up: the idle timeout sees to it then. Only the devices Loft made for
+/// these agents are touched, and only where there's a Simulator; each shutdown is a line of the clean log.
+pub fn delivery_ended(state: &AppState, agents: Vec<String>) {
+    if !state.cfg.simulator {
+        return;
+    }
+    let mut now = vec![];
+    {
+        let mut rt = state.rt.lock().unwrap();
+        for a in agents {
+            if rt.running.contains_key(&a) {
+                rt.device_shutdowns.insert(a);
+            } else {
+                now.push(a);
+            }
+        }
+    }
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+        h.spawn(shut_down(state.clone(), now));
+    }
+}
+
+/// Agent `id` is out of a run: its device shuts down now if an ended Delivery's team left it for then
+/// ([`delivery_ended`]).
+pub fn run_left(state: &AppState, id: &str) {
+    if !state.rt.lock().unwrap().device_shutdowns.remove(id) {
+        return;
+    }
+    tokio::spawn(shut_down(state.clone(), vec![id.to_string()]));
+}
+
+/// Shuts down the booted device of each of `agents` that isn't running again and isn't on the team of a Delivery
+/// under way, and logs it as a Simulator cleanup.
+async fn shut_down(state: AppState, agents: Vec<String>) {
+    let mine: HashMap<String, String> = state.db.agent_devices().unwrap_or_default().into_iter().filter(|(_, a)| agents.contains(a)).collect();
+    if mine.is_empty() {
+        return;
+    }
+    let Ok(all) = simctl_json(&state, &["list", "devices"]).await else { return };
+    let mut lines = vec![];
+    for (_, d) in devices(&all) {
+        let (Some(udid), Some(name)) = (d["udid"].as_str(), d["name"].as_str()) else { continue };
+        let Some(agent) = mine.get(udid).filter(|_| valid_udid(udid) && d["state"] == "Booted") else { continue };
+        if crate::delivery::on_team_under_way(&state, agent) {
+            continue;
+        }
+        // Asked again right here: a run that started since keeps its device until it ends.
+        {
+            let mut rt = state.rt.lock().unwrap();
+            if rt.running.contains_key(agent) {
+                rt.device_shutdowns.insert(agent.clone());
+                continue;
+            }
+        }
+        let error = simctl_ok(&state, ["shutdown", udid]).await.err();
+        let path = d["dataPath"].as_str().and_then(|p| Path::new(p).parent()).map_or_else(|| udid.into(), Path::to_path_buf);
+        let command = format!("xcrun simctl shutdown {udid}");
+        lines.push(crate::sweep::Line { agent: agent.clone(), path, rel: name.to_string(), bytes: 0, error, command, done: "Shut down Simulator device".into() });
+    }
+    if !lines.is_empty() {
+        crate::sweep::record(&state, "Simulator cleanup", lines).await;
+    }
+}
+
 /// Runs a `simctl` subcommand, its error output as the error.
 async fn simctl_ok<const N: usize>(state: &AppState, args: [&str; N]) -> Result<(), String> {
     match run_simctl(state, args).await? {
@@ -543,7 +609,7 @@ esac
         let bin = dir.join("xcrun");
         std::fs::write(&bin, FAKE_XCRUN).unwrap();
         std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        st.cfg = Arc::new(crate::state::Config { port: st.cfg.port, storage_dir: st.cfg.storage_dir.clone(), xcrun: bin, xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone() });
+        st.cfg = Arc::new(crate::state::Config { port: st.cfg.port, storage_dir: st.cfg.storage_dir.clone(), xcrun: bin, xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone(), simulator: true });
     }
 
     /// A fake `xcode-select` printing `selected` for `-p` and logging each call, and a temp root for /Applications and
@@ -557,7 +623,7 @@ esac
         std::fs::write(&bin, format!("#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/xcode-select.log\"\necho '{selected}'\n")).unwrap();
         std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let xcode = XcodeLookup { developer_dir, xcode_select: bin, root: root.clone() };
-        st.cfg = Arc::new(crate::state::Config { port: st.cfg.port, storage_dir: st.cfg.storage_dir.clone(), xcrun: st.cfg.xcrun.clone(), xcode, root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone() });
+        st.cfg = Arc::new(crate::state::Config { port: st.cfg.port, storage_dir: st.cfg.storage_dir.clone(), xcrun: st.cfg.xcrun.clone(), xcode, root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone(), simulator: st.cfg.simulator });
         st.xcode = Default::default();
         root
     }
@@ -587,13 +653,15 @@ esac
         p
     }
 
-    /// The fake's devices, as (UDID, state, name, device type).
+    /// The fake's devices, as (UDID, state, name, device type). A `<udid>.new` the fake is still writing (it moves it
+    /// over the device's file once written) isn't one: read while a boot or shutdown runs, it may be half written.
     pub(crate) fn fake_devices(st: &AppState) -> Vec<(String, String, String, String)> {
         let dir = st.cfg.xcrun.parent().unwrap().join("sim");
         let mut out: Vec<_> = std::fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
+            .filter(|e| e.path().extension().is_none_or(|x| x != "new"))
             .map(|e| {
                 let text = std::fs::read_to_string(e.path()).unwrap();
                 let l: Vec<&str> = text.lines().collect();
@@ -627,14 +695,14 @@ esac
     }
 
     /// A device in the fake as if made outside Loft: its UDID.
-    fn device(st: &AppState, name: &str, state: &str, bytes: u64) -> String {
+    pub(crate) fn device(st: &AppState, name: &str, state: &str, bytes: u64) -> String {
         let udid = uuid::Uuid::new_v4().to_string().to_uppercase();
         let dir = mkdir(st.cfg.xcrun.parent().unwrap().join("sim"));
         std::fs::write(dir.join(&udid), format!("{state}\n{name}\ncom.apple.CoreSimulator.SimDeviceType.iPhone-17\n{bytes}\n")).unwrap();
         udid
     }
 
-    fn state_of(st: &AppState, udid: &str) -> Option<String> {
+    pub(crate) fn state_of(st: &AppState, udid: &str) -> Option<String> {
         fake_devices(st).into_iter().find(|d| d.0 == udid).map(|d| d.1)
     }
 

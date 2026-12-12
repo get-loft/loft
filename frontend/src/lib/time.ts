@@ -49,6 +49,16 @@ export function fmtDuration(span: number): string {
   return `${s}s`;
 }
 
+/** A long span of `secs` seconds, to its two largest units: "45s", "12m", "3h 5m", "3h", "2d 4h", "2d". Negative
+ *  spans (clock skew) read as "0s". */
+export function fmtSpan(secs: number): string {
+  const s = Math.max(0, Math.floor(secs));
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  if (d) return h ? `${d}d ${h}h` : `${d}d`;
+  if (h) return m ? `${h}h ${m}m` : `${h}h`;
+  return m ? `${m}m` : `${s}s`;
+}
+
 /** "14:05" or "2:05 PM"; with `seconds`, "14:05:09". */
 export function fmtClock(at: At, opts: { seconds?: boolean; locale?: string } = {}): string {
   return new Date(ms(at)).toLocaleTimeString(opts.locale, { hour: "numeric", minute: "2-digit", ...(opts.seconds ? { second: "2-digit" } : {}) });
