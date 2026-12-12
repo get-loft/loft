@@ -16,6 +16,8 @@ import { GithubUser } from "../components/GithubUser";
 import { StatusChips, sum } from "../components/ProjectCard";
 import { byContributor, initial, monthOnly, projectDeliveries, projectSettingsHref, resetDay, codeParts, shortPath } from "../lib/projectPage";
 import { percentText, usagePercent, usageTone } from "../lib/includedUsage";
+import { ThumbScroll } from "../components/ScrollThumb";
+import { OPEN } from "../lib/openLabels";
 
 /** A read a panel waits on: null while loading, then its value or why it failed. */
 type Read<T> = { value: T | null; failed: string | null };
@@ -45,7 +47,7 @@ export default function ProjectPage() {
   const gh = github.gh[name];
 
   return (
-    <div className="motion-calm h-full overflow-y-auto">
+    <ThumbScroll frame="h-full" className="motion-calm">
       <div className="mx-auto max-w-[1600px] space-y-6 px-4 pb-28 pt-8 sm:px-5">
         <header>
           <div className="flex flex-wrap items-end justify-between gap-4">
@@ -64,7 +66,7 @@ export default function ProjectPage() {
               </Link>
               {r?.github && (
                 <a href={`https://github.com/${r.github}`} target="_blank" rel="noreferrer" className="btn text-[12.5px]">
-                  Open on GitHub <ArrowUpRight className="size-3.5" />
+                  {OPEN.repository} <ArrowUpRight className="size-3.5" />
                 </a>
               )}
             </div>
@@ -82,7 +84,7 @@ export default function ProjectPage() {
           <OverviewSkeleton />
         )}
       </div>
-    </div>
+    </ThumbScroll>
   );
 }
 

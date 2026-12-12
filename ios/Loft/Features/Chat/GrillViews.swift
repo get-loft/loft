@@ -51,6 +51,7 @@ struct GrillRoundCard: View {
                             }
                             .padding(.leading, 14)
                         }
+                        if q.hasWebPreview { WebPreviewLine().padding(.leading, 14) }
                     }
                 }
             }
@@ -152,6 +153,7 @@ struct GrillQuestionCard: View {
             }
             CollapsibleText(text: "\(number). \(q.text)").font(.body.weight(.medium))
             if let p = q.preview { GrillPreviewThumb(agentId: agent.id, preview: GrillPreview(file: p, option: nil), size: compact ? .small : .question) }
+            if q.hasWebPreview { WebPreviewLine() }
             if !q.recommendation.isEmpty { recommendation }
             if let o = q.options, !o.isEmpty { chips(o) }
             answerField
@@ -384,6 +386,16 @@ struct GrillPreviewThumb: View {
             .accessibilityIdentifier(preview.option.map { "grillOptionPreview-\($0)" } ?? "grillPreview")
             .fullScreenCover(isPresented: $full) { FullScreenPhoto(url: url, title: preview.option) }
         }
+    }
+}
+
+/// The line a question with an HTML mockup shows in place of it: only the web draws those.
+struct WebPreviewLine: View {
+    var body: some View {
+        Label("Preview on the web", systemImage: "globe")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .accessibilityIdentifier("grillWebPreview")
     }
 }
 
@@ -747,7 +759,7 @@ private struct EndCardSpecView: View {
     @State private var startingGrill = false
     @State private var grillError: String?
 
-    /// While its Delivery hasn't started, the card follows the Deliveries list (a UI grill that starts or ends changes it).
+    /// The card follows the Deliveries list (a UI grill that starts or ends changes it, and so does the design wait).
     @State private var watching = false
 
     /// What the spec's tickets wait on in another spec, from the Deliveries list.
@@ -762,6 +774,50 @@ private struct EndCardSpecView: View {
         return store.deliverySummaries.values.first { $0.repo == d.repo && $0.spec == d.spec }?.uiGrillHold
     }
 
+    /// The spec's tickets waiting for the design, from the Deliveries list: the card says who waits, with UI grill and Skip
+    /// design, before and after Start delivery.
+    private var live: DeliverySummary? {
+        guard let d = spec.delivery else { return nil }
+        return store.deliverySummaries.values.first { $0.repo == d.repo && $0.spec == d.spec }
+    }
+
+    /// The design wait's line: above Start delivery before it started; once started, under "Needs you" when the wait is all
+    /// that holds the Delivery (the line says who waits), else with who waits. The card's own UI grill takes the wait's
+    /// until it started; Skip design frees a standalone ticket, or every ticket of the spec that waits.
+    @ViewBuilder private func designWait(_ d: EndCard.Delivery, _ live: DeliverySummary, _ wait: IssueDelivery.DesignWait) -> some View {
+        let started = d.started != nil || live.state != "planned"
+        let offer = spec.uiGrill.flatMap { $0.sentAt == nil ? $0 : nil }
+        VStack(alignment: .leading, spacing: 4) {
+            if started && live.designHolds {
+                Text(live.stateLine?.text ?? "Needs you: \(wait.reason(started: true))")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(Theme.attentionInk)
+                    .accessibilityIdentifier("endCardState")
+            }
+            DesignWaitRow(wait: wait, text: started && live.designHolds ? nil : wait.text(started: started, standalone: live.isStandalone),
+                          spec: spec.repo.isEmpty ? nil : d.spec, ownGrill: offer.map { _ in AnyView(grillButton) }, showGrill: spec.uiGrill == nil,
+                          openChat: { router.open(.chat(agentId: $0)) },
+                          onSkip: { try await store.skipDesign(repo: d.repo, spec: d.spec) })
+                .font(.footnote)
+        }
+        .accessibilityIdentifier("endCardDesignWait")
+    }
+
+    /// The card's UI grill: starts the Designer's grill on this spec's screens once.
+    private var grillButton: some View {
+        Button { startGrill() } label: {
+            Label {
+                Text(startingGrill ? "Starting…" : "UI grill")
+            } icon: {
+                if startingGrill { ProgressView().controlSize(.mini) } else { Image(systemName: "paintpalette") }
+            }
+        }
+        .buttonStyle(.bordered)
+        .font(.footnote)
+        .disabled(startingGrill || busy)
+        .accessibilityIdentifier("endCardUIGrill")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if showRepo {
@@ -771,15 +827,18 @@ private struct EndCardSpecView: View {
             ForEach(spec.tickets, id: \.number) { issue($0, symbol: "circle.dotted") }
             if let teamNote { EndCardTeamNote(text: teamNote) }
             if let d = spec.delivery {
+                let wait = live?.designWait
                 if let s = d.started {
                     Label(s.label(local: d.local == true), systemImage: "play.circle")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("endCardStarted")
+                    if let live, let wait { designWait(d, live, wait) }
                 } else if warn, !waits.isEmpty {
                     StartWarning(waits: waits, onStart: { warn = false; start(d, initGit: false) }, onCancel: { warn = false },
                                  onStarted: { store.loadDeliveries() })
                 } else {
+                    if let live, let wait { designWait(d, live, wait) }
                     Button { if waits.isEmpty { start(d, initGit: false) } else { warn = true } } label: {
                         Label {
                             Text(starting ? "Starting delivery…" : "Start delivery")
@@ -808,8 +867,9 @@ private struct EndCardSpecView: View {
                     }
                 }
             }
-            // While it runs, the line under Start delivery links to the Designer's chat already.
-            if let g = spec.uiGrill, hold == nil {
+            // While it runs, the line under Start delivery links to the Designer's chat already; while tickets wait for the
+            // design, its UI grill sits on their line.
+            if let g = spec.uiGrill, hold == nil, g.sentAt != nil || live?.designWait == nil {
                 if g.sentAt != nil {
                     Button { router.open(.chat(agentId: g.agentId)) } label: {
                         Label("UI grill started · open \(g.agentName)'s chat", systemImage: "paintpalette")
@@ -818,26 +878,16 @@ private struct EndCardSpecView: View {
                     .font(.footnote)
                     .accessibilityIdentifier("endCardUIGrillStarted")
                 } else {
-                    Button { startGrill() } label: {
-                        Label {
-                            Text(startingGrill ? "Starting…" : "UI grill")
-                        } icon: {
-                            if startingGrill { ProgressView().controlSize(.mini) } else { Image(systemName: "paintpalette") }
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .font(.footnote)
-                    .disabled(startingGrill || busy)
-                    .accessibilityIdentifier("endCardUIGrill")
+                    grillButton
                     if let grillError {
                         Text("Not started: \(grillError)").font(.caption2).foregroundStyle(.red)
                     }
                 }
             }
         }
-        // Reads what its tickets wait on, and whether its UI grill runs, before Start delivery is tapped, and follows it.
+        // Reads what its tickets wait on, whether its UI grill runs and which tickets wait for the design, and follows it.
         .onAppear {
-            guard spec.delivery.map({ $0.started == nil }) == true, !watching else { return }
+            guard spec.delivery != nil, !watching else { return }
             watching = true
             store.deliveryWatchers += 1
             store.loadDeliveries()

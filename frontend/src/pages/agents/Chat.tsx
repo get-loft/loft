@@ -20,6 +20,7 @@ import { memberLabel, useOrg } from "../../lib/org";
 import { PermissionCard } from "./PermissionCard";
 import { PullRequestCard } from "./PullRequestCard";
 import { MessagePrs, PrsContext } from "./TaggedPrs";
+import { MD_CODE, MessageComponents, placedRefs, splitComponents } from "./Components";
 import { MessageIssues } from "./IssueCard";
 import { useTasks } from "../../hooks/lists";
 import { issueIdFrom } from "../../lib/issueLinks";
@@ -71,6 +72,7 @@ import { AskButtons } from "./AskButtons";
 import { useOffered } from "../../hooks/useOffered";
 import { foldCost, foldQuiet, fmtRange, type Fold } from "../../lib/quietRuns";
 import { QUOTE_GONE_NOTE, jumpStep, messageAnchor, quotable, quoteGone, quoteOf, replyLabel, replyOf, copiedToBox } from "../../lib/reply";
+import { ThumbScroll } from "../../components/ScrollThumb";
 
 type Item =
   | { t: "msg"; m: Message }
@@ -124,7 +126,7 @@ function IssueAnchor({ id, href, children, ...rest }: { id: string; href?: strin
   return known ? <Link to={`/issues/${id}`} onClick={onClick} {...rest}>{children}</Link> : <a href={href} {...rest}>{children}</a>;
 }
 
-/** How chat Markdown renders links: Loft issue links in the app, other issue links as chips, others reachable from the phone, external ones in a new tab. */
+/** How chat Markdown renders links: Loft issue links in the app, other issue links as chips, others reachable from the phone, external ones in a new tab. Code blocks get a copy button. */
 export const MD_COMPONENTS: Components = {
   a: ({ node: _node, href: raw, children, ...rest }) => {
     const issue = issueIdFrom(raw);
@@ -139,6 +141,7 @@ export const MD_COMPONENTS: Components = {
       </a>
     );
   },
+  ...MD_CODE,
 };
 
 const SUGGESTIONS = [
@@ -698,9 +701,9 @@ export function Chat({
       )}
 
       {/* transcript */}
-      <div
+      <ThumbScroll
         ref={scroller}
-        className="min-h-0 flex-1 overflow-y-auto"
+        frame="min-h-0 flex-1"
         onScroll={(e) => {
           const el = e.currentTarget;
           stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
@@ -743,7 +746,7 @@ export function Chat({
             lastRun && <RunIndicator running={false} durationMs={lastRun.durationMs} endedAt={lastRun.endedAt} />
           )}
         </div>
-      </div>
+      </ThumbScroll>
 
       {/* composer */}
       <div className="border-t border-line px-6 py-4">
@@ -1192,6 +1195,23 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
   if (m.kind === "remembered") return <Remembered m={m} />;
   if (m.kind === "thinking") return <Thinking m={m} />;
   if (m.meta?.grill?.role === "round") return <GrillRound m={m} agentId={agent.id} session={grill} />;
+  // Your answers to a round, sent since its card shows them: one line. Older ones, without the count, stay a bubble.
+  if (m.role === "user" && m.meta?.grill?.role === "answers" && m.meta.grill.total != null) {
+    const g = m.meta.grill;
+    return (
+      <div id={messageAnchor(m.id)} data-round-sent className="flex min-h-7 flex-wrap items-center justify-end gap-x-1 gap-y-0.5 pt-2 font-mono text-[11px] text-fg-3" {...press}>
+        <Check className="size-3.5 shrink-0 text-good" aria-hidden />
+        <span className="px-1">
+          You sent round {g.round}
+          <span aria-hidden> ·</span>
+          <span className="sr-only">,</span> {g.answered} of {g.total} answered
+        </span>
+        <time dateTime={m.created_at} title={fmtDateTime(m.created_at)} className="px-1 tabular-nums">{fmtClock(m.created_at)}</time>
+        {save}
+        {reply}
+      </div>
+    );
+  }
   if (m.role === "user" && m.meta?.from_member) return <HandoffBubble m={m} agent={agent} />;
   if (m.role === "user" && m.meta?.from_agent) {
     const from = findAgent(agents, m.meta.from_agent.id);
@@ -1260,6 +1280,8 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
   // A mentioned agent's reply, copied into this chat.
   const replier = m.meta?.mention_reply ? findAgent(agents, m.meta.from_agent?.id) : undefined;
   const asked = askQuestion(m);
+  const split = splitComponents(m.content ?? "", m.meta);
+  const placed = placedRefs(split.drawn);
   return (
     <div id={messageAnchor(m.id)} className="flex gap-3 pt-1" {...press}>
       <Sticker avatar={(replier ?? agent).avatar} lead={(replier ?? agent).role === "lead"} shared={!!(replier ?? agent).shared_by} size={26} className="mt-0.5" />
@@ -1268,11 +1290,12 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
         {m.meta?.mention_reply && (
           <div className="mb-1 font-mono text-[10.5px] uppercase tracking-wider text-fg-3">{replier?.name ?? m.meta.from_agent?.name} · answering your mention</div>
         )}
-        <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>{m.content}</Markdown>
+        <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>{split.text}</Markdown>
       </div>
+      <MessageComponents list={split.drawn} project={agent.project} from={(replier ?? agent).name} className={split.text ? "mt-2" : ""} />
       {asked && onAnswer && <AskButtons q={asked} chosen={chosen} onAnswer={onAnswer} />}
-      <MessagePrs text={m.content ?? ""} project={agent.project} className="mt-2" />
-      <MessageIssues text={m.content ?? ""} className="mt-2" />
+      <MessagePrs text={split.text} project={agent.project} skip={placed.prs} className="mt-2" />
+      <MessageIssues text={split.text} skip={placed.issues} className="mt-2" />
       <MessageFooter m={m} side="left" reply={<>{reply}{save}</>} />
       </div>
     </div>

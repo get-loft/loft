@@ -294,7 +294,7 @@ pub fn ticket_reviewers(state: &AppState, project: &str) -> Vec<&'static str> {
 
 /// Agents in one role as the pages show them: the first one's id and face, every one's name and every one's id. None
 /// for none.
-fn shown(all: &[crate::db::Agent]) -> Option<Value> {
+pub(crate) fn shown(all: &[crate::db::Agent]) -> Option<Value> {
     let names = all.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
     all.first().map(|a| json!({ "id": a.id, "ids": all.iter().map(|a| &a.id).collect::<Vec<_>>(), "name": names, "avatar": a.avatar }))
 }

@@ -10,10 +10,19 @@ export type FlowStep = { kind: StepKind; roles: StepRole[]; on: boolean };
  *  group delivering, `agent` has every group's (each name with its group) and `groups` each group's. */
 export type FlowAgent = { id: string; ids: string[]; name: string; avatar: Avatar };
 export type FlowRole = { role: string; label: string; agent: FlowAgent | null; groups?: { group: string; agent: FlowAgent | null }[] | null };
-/** `note`: an approved Lead's proposal's reason (`by` is "lead"). */
+/** `note`: an approved Lead's proposal's reason (`by` is "lead"), or the group a project's own flow came from or went back
+ *  to (#1188). */
 export type FlowLogEntry = { at: string; by: string; before: { steps: FlowStep[] } | null; after: { steps: FlowStep[] } | null; note?: string };
-/** `lead`: the project's Lead, who drafts a flow from a description (none: the describe box says so). */
-export type LoftFlowView = { project: string; flow: { steps: FlowStep[] }; default: boolean; log: FlowLogEntry[]; roles: FlowRole[]; lead?: { id: string; name: string; avatar: Avatar } | null };
+/** `lead`: the project's (or the group's) Lead, who drafts a flow from a description (none: the describe box says
+ *  so). A group's (#1187) has `group`, and the projects that `follows` it and those with their `own` flow; `default`
+ *  there means the group has no flow yet. */
+export type LoftFlowView = {
+  project?: string; group?: string; flow: { steps: FlowStep[] }; default: boolean; log: FlowLogEntry[]; roles: FlowRole[]; lead?: { id: string; name: string; avatar: Avatar } | null;
+  follows?: string[]; own?: string[];
+  /** A project's (#1188): whether it has its own flow, and the flows of the groups working in it that have one. With
+   *  none of its own it follows them. */
+  own_flow?: boolean; group_flows?: { group: string; flow: { steps: FlowStep[] } }[];
+};
 
 /** The roles a check step takes. */
 export const CHECK_ROLES = ["qa", "security", "designer", "code_reviewer"];
@@ -84,7 +93,7 @@ const canon = (v: unknown) =>
 /** Whether two flows (or steps) are the same, whatever order their keys come in. */
 export const same = (a: unknown, b: unknown) => canon(a) === canon(b);
 
-/** What one change did, as "added Designer to Check": the editor saves one change at a time. A template that changes
+/** What one change did, as "added Designer to Check": one line of the draft bar, or of a saved change. A template that changes
  *  more than one part of the flow (the Design step, the check steps, the Code Review) is "used the Quick template". */
 export function describeChange(before: FlowStep[], after: FlowStep[], roleName: (role: string) => string = (r) => r): string {
   const list = (s: FlowStep) => s.roles.map((r) => roleName(r.role)).join(", ");
@@ -130,12 +139,41 @@ export function describeChange(before: FlowStep[], after: FlowStep[], roleName: 
 export function changeLine(e: FlowLogEntry, roleName?: (role: string) => string): string {
   if (e.by === "lead") return `Lead's proposal, approved by you: "${e.note ?? ""}"`;
   const who = e.by === "user" ? "You" : e.by;
+  // A project's own flow removed, its note naming the group it follows from then on (#1188); a group's flow removed (#1187).
+  if (!e.after) return e.note ? `${who} made it follow ${e.note}'s flow` : `${who} removed the flow`;
+  // A project's first flow of its own, copied from the group's it followed (#1188).
+  if (e.note) return `${who} gave it its own flow, from ${e.note}'s${same(e.before?.steps ?? [], e.after.steps) ? "" : `, and ${describeChange(e.before?.steps ?? [], e.after.steps, roleName)}`}`;
   return `${who} ${describeChange(e.before?.steps ?? [], e.after?.steps ?? [], roleName)}`;
 }
 
 /** A Lead's proposed LoftFlow, as its Needs you item carries it: the flow now, the proposed one, and whether the user
- *  changed the flow after the Lead proposed. */
-export type FlowProposal = { id: number; project: string; now: { steps: FlowStep[] }; proposed: { steps: FlowStep[] }; stale: boolean; roles: FlowRole[]; lead_avatar: Avatar | null };
+ *  changed the flow after the Lead proposed. A group's (#1189) has `group` and how many `projects` follow it, and an
+ *  empty `project`; a project's that follows its group names the group in `follows`. */
+export type FlowProposal = {
+  id: number;
+  project: string;
+  group?: string;
+  projects?: number;
+  follows?: string | null;
+  now: { steps: FlowStep[] };
+  proposed: { steps: FlowStep[] };
+  stale: boolean;
+  roles: FlowRole[];
+  lead_avatar: Avatar | null;
+};
+
+/** A proposal's chip: "LoftFlow change", with the group's name on a group's. */
+export const proposalChip = (p: FlowProposal) => (p.group ? `LoftFlow change · ${p.group}` : "LoftFlow change");
+
+/** The line under a proposal's title: what approving reaches, a group's projects or a following project's own flow. */
+export function proposalReach(p: FlowProposal): string | null {
+  if (p.group) return `For ${p.group}'s ${p.projects ?? 0} ${p.projects === 1 ? "project" : "projects"}`;
+  if (p.follows) return `Approving gives ${p.project} its own flow.`;
+  return null;
+}
+
+/** Whether a Needs you item is the proposal a LoftFlow card shows: its group's, or its project's. */
+export const proposalFor = (p: FlowProposal | null | undefined, project: string, group?: string) => !!p && (group ? p.group === group : !p.group && p.project === project);
 
 /** The steps a read-only list shows: those that run (the Design step only when it's on). */
 export const runningSteps = (steps: FlowStep[]) => steps.filter((s) => s.on);
@@ -233,11 +271,14 @@ const and = (names: string[]) => (names.length < 2 ? names.join("") : `${names.s
 
 /** The flow as the "In plain words" list says it: every step in order, those switched off (the Design step, no Code
  *  Review) dimmed with what that means, each check step saying who reviews what, and always who looks at the screens. */
-export function plainWords(steps: FlowStep[], roles: FlowRole[]): PlainStep[] {
+export function plainWords(steps: FlowStep[], roles: FlowRole[], group?: string): PlainStep[] {
   const role = (r: string) => roles.find((x) => x.role === r);
   const who = (r: string) => (PERSON.includes(r) ? "the " : "") + (role(r)?.label ?? r);
   const has = (r: string) => !!role(r)?.agent;
-  const skippedOf = (s: FlowStep) => s.roles.filter((r) => !has(r.role)).map((r) => `${upper(who(r.role))} is skipped: no agent on this team has that role.`);
+  // A group's flow: a project's own agent in the role steps in (#1187).
+  const missing = (r: string) =>
+    group ? `No ${role(r)?.label ?? r} in ${group}: a project's ${role(r)?.label ?? r} steps in when it has one.` : `${upper(who(r))} is skipped: no agent on this team has that role.`;
+  const skippedOf = (s: FlowStep) => s.roles.filter((r) => !has(r.role)).map((r) => missing(r.role));
   // "UI tickets", or "tickets labelled <chip>".
   const tickets = (label: string): PlainPart[] => (label === "ui" ? ["UI tickets"] : ["tickets labelled ", { label }]);
   const verb = (names: string[], one: string, many: string) => `${and(names)} ${names.length > 1 ? many : one}`;
@@ -330,6 +371,3 @@ export const TEMPLATES: Template[] = [
 
 /** The template `steps` is, if it is one. */
 export const templateOf = (steps: FlowStep[]) => TEMPLATES.find((t) => same(t.steps, steps)) ?? null;
-
-/** Whether a template would replace work of the user's: a flow they saved that isn't a template. */
-export const asksFirst = (view: LoftFlowView, steps: FlowStep[]) => !view.default && !templateOf(steps);

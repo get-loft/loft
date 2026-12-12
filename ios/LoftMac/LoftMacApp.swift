@@ -542,6 +542,15 @@ func renderWindow(store: LoftStore, nav: MacNav, focus: FocusController, to fold
             png("issue-design-wait")
             nav.issuePath = []
         }
+        // A standalone ticket waiting for the design (#684): before Start delivery (`-fixture-design-wait`), or started and
+        // held only by it (`-fixture-design-holds`).
+        if args.contains("-fixture-design-wait") || args.contains("-fixture-design-holds") {
+            nav.section = .issues
+            nav.issuePath = ["t2"]
+            try? await Task.sleep(for: .seconds(2))
+            png(args.contains("-fixture-design-holds") ? "issue-design-holds" : "ticket-design-wait")
+            nav.issuePath = []
+        }
         // Saved (spec #675): an item's page, its edit form and the Save form for a chat message.
         nav.section = .saved
         nav.savedPath = [1]

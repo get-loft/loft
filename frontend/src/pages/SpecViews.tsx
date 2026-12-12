@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { Check, CircleDot, ExternalLink, GitPullRequest, Play, TriangleAlert, UserCheck } from "lucide-react";
 import { api, type Agent, type IssueDelivery, type Task } from "../lib/api";
@@ -6,25 +6,29 @@ import { cx } from "../lib/format";
 import { Sticker } from "../components/Sticker";
 import { GithubUser } from "../components/GithubUser";
 import { specProgress } from "../lib/issueOrder";
-import { badgeText, deliveryWaits, deliveryOf, elsewhereNote, githubProgress, panelBadge, specOwner, stageOf, takeOverConfirm, ticketState, ticketsOf, waitsForYou, type BoardTicket, type DeliverySummary, type Stage } from "../lib/specViews";
+import { badgeText, deliveryWaits, deliveryOf, elsewhereNote, githubProgress, panelBadge, specOwner, stageOf, takeOverConfirm, ticketState, ticketsOf, verdictChip, waitsForYou, type BoardTicket, type DeliverySummary, type Stage } from "../lib/specViews";
 import { barSegments, deliveryHeader, deliveryStateLine, ticketRows, type Segment, type Who } from "../lib/deliveryState";
 import { isDeliverableSpec } from "../lib/standaloneTicket";
 import { startDeliveryLabel, startGroups, startStep } from "../lib/startDelivery";
 import { uiGrillHold } from "../lib/uiGrill";
 import { useAction } from "../lib/useAction";
 import { DeliveryLine } from "../components/DeliveryLine";
+import { MeasuresLine } from "../components/MeasuresLine";
+import { flakyLine, roundsByWho, roundsText } from "../lib/measures";
 import { ActionButton } from "../components/ActionButton";
 import { Callout, ErrorLine } from "../components/Callout";
 import { DesignWait } from "../components/DesignWait";
 import { StartWarning } from "../components/StartWarning";
 import { GroupChoice } from "../components/GroupChoice";
 import { WorkflowLine } from "../components/WorkflowWarnings";
-import { AgentLink, DeliveryButtons, SaidLine, useDeliveryActions } from "./TaskActions";
+import { AgentLink, announceIssueDelivery, DeliveryButtons, SaidLine, useDeliveryActions } from "./TaskActions";
 
 /* Pieces shared by the Issues page's Specs board (./SpecBoard) and a spec's own page, which opens with its Delivery timeline (`SpecPanel`). */
 
 export const STAGE_TONE: Record<Stage, string> = { planned: "text-fg-3", delivery: "text-accent", ready: "text-warn", shipped: "text-merged", dropped: "text-fg-3" };
 export const TONE_TEXT = { good: "text-good", accent: "text-accent", warn: "text-warn", muted: "text-fg-3" } as const;
+/** A verdict chip's text colour by its tone. */
+export const CHIP_TEXT = { good: "text-good", bad: "text-bad", muted: "text-fg-3" } as const;
 export const TONE_BG = { good: "bg-good", accent: "bg-accent", warn: "bg-warn", muted: "bg-fg-3/40" } as const;
 
 export type Ctx = { tasks: Task[]; deliveries: DeliverySummary[]; agentById: Map<string, Agent> };
@@ -48,6 +52,41 @@ export function Bar({ done, total, stage }: { done: number; total: number; stage
         <div className={cx("h-full rounded-full", stage === "shipped" ? "bg-merged" : stage === "dropped" ? "bg-fg-3" : stage === "ready" ? "bg-warn" : "bg-accent")} style={{ width: `${total ? Math.round((done / total) * 100) : 0}%` }} />
       </div>
       <span className="shrink-0 font-mono text-[10.5px] text-fg-2">{done}/{total}</span>
+    </div>
+  );
+}
+
+/** Under a spec's tickets: its Change rounds by who asked, its tickets' and final review's together, after a rule
+ *  (only with a round), then a line per CI job that passed only on Loft's re-run, linked to its failed run. */
+function RoundsDetail({ m }: { m: IssueDelivery["measures"] }) {
+  const by = roundsByWho(m?.by);
+  const flaky = (m?.flaky ?? []).map(flakyLine);
+  if (!by.length && !flaky.length) return null;
+  return (
+    <div className="grid gap-2.5">
+      {by.length > 0 && (
+        <div className="flex flex-wrap items-baseline gap-x-1.5 border-t border-line pt-2.5 text-[12.5px] text-fg-3" data-rounds-by>
+          Change rounds by who asked
+          {by.map((b) => (
+            <Fragment key={b.who}>
+              <span aria-hidden>·</span>
+              <span>
+                {b.who} <span className="font-mono text-[12px] text-fg-2 tabular-nums">{b.count}</span>
+              </span>
+            </Fragment>
+          ))}
+        </div>
+      )}
+      {flaky.length > 0 && (
+        <ul className="grid gap-1 text-[12px] text-fg-3" aria-label="Flaky CI">
+          {flaky.map((f, i) => (
+            <li key={i} className="[overflow-wrap:anywhere]" data-flaky>
+              <span className="text-warn">✓ flaky</span> <span className="font-mono text-fg-2">{f.job}</span> on <span className="font-mono">{f.head}</span> {f.of}{" "}
+              {f.url && <a href={f.url} target="_blank" rel="noreferrer" className="whitespace-nowrap text-fg-2 hover:text-fg hover:underline">job ↗</a>}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
@@ -126,7 +165,7 @@ function useSpecOwner(spec: Task, key: string, on: boolean) {
  *  delivers it and what moves, it makes you the Owner, and Start delivery shows. One with no Owner says it's open to
  *  the team. When agents of more than one group work in its project and nobody planned it, Start delivery first asks
  *  which group delivers it. */
-export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task; openTicket: (id: string) => void; reload: () => void }) {
+export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task; openTicket: (id: string) => void; reload: () => unknown }) {
   const d = deliveryOf(spec, c.deliveries), stage = stageOf(spec, d), url = prUrl(spec, d);
   const controls = isDeliverableSpec(spec);
   const children = c.tasks.filter((x) => x.parent_id === spec.id).map((x) => `${x.id}:${x.state}:${x.labels.join(",")}`).join(" ");
@@ -149,6 +188,14 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
       })
     : other ? [] : ticketsOf(spec, d, c.tasks); // d.tickets' order when it has them, else the spec's sub-issues
   const a = useDeliveryActions(spec, reload);
+  // Skip design frees every ticket that waits at once: it breathes until the page has read the new state, and a refusal
+  // (a state that moved on) is said under the wait line, beside what the page reads again.
+  const skipDesign = async () => {
+    await api.skipIssueDesign(spec.id).finally(() => {
+      announceIssueDelivery(spec);
+      return reload();
+    });
+  };
   const starting = useAction();
   // What Start asks before it starts: which group delivers it, then whether to start with tickets that wait.
   const [ask, setAsk] = useState<"group" | "warn" | null>(null);
@@ -218,6 +265,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
   const line = deliveryStateLine(d);
   // A running Delivery's rows say what each ticket waits on: no reason line.
   const reason = line && line.tone !== "ci" && line.tone !== "running" && stage === "delivery" ? deliveryHeader(line).reason : "";
+  const holds = !!(d?.design_wait?.holds && reason);
   const segments: Segment[] = gh ? gh.segments : other ? [] : d?.tickets.length ? barSegments(d) : p ? Array.from({ length: p.total }, (_, i) => (i < p.done ? "done" : "todo")) : [];
   // Paused or stalled, the tickets in play don't move.
   const still = ["paused", "stalled"].includes(d?.state_line?.tone ?? d?.state ?? "");
@@ -267,7 +315,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
       {stage === "planned" && !hold && !other && owner?.kind === "open" && <div className="-mt-1.5 text-[12.5px] text-fg-3" data-spec-owner-line>Open to the team: it has no Owner on GitHub. Start delivery makes you its Owner.</div>}
       {stage === "planned" && !hold && !other && !reading && owner?.kind !== "open" && <div className="-mt-1.5 text-[12.5px] text-fg-3">Not started: no ticket has been handed to an agent yet.</div>}
       {/* Another Owner's Loft runs its design, as it delivers it: none of it here until Take over. */}
-      {d?.design_wait && !other && <DesignWait wait={d.design_wait} spec={spec.github?.number} started={d.started} className="-mt-1.5" />}
+      {d?.design_wait && !other && !holds && <DesignWait wait={d.design_wait} spec={spec.github?.number} started={d.started} onSkip={controls ? skipDesign : undefined} className="-mt-1.5" />}
       {controls && hold && (
         <Link to={`/agents/${hold.agent_id}`} title={hold.title} className="-mt-1.5 text-[12.5px] text-accent hover:underline" data-ui-grill-hold>
           {hold.label}
@@ -279,6 +327,8 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
           {line?.href ? <a href={line.href} target="_blank" rel="noreferrer" className="underline">{reason}</a> : reason}
         </div>
       )}
+      {/* Only the design holds it: the reason line says who waits, and the wait's buttons go under it. */}
+      {d?.design_wait && !other && holds && <DesignWait wait={d.design_wait} spec={spec.github?.number} started onSkip={controls ? skipDesign : undefined} text={false} className="-mt-1.5" />}
       {stage === "ready" && <div className="-mt-1.5 text-[12.5px] text-warn">{d?.can_reopen ? "Done, but tickets published since are open: Reopen delivery builds them." : "Marked ready: waiting for you to merge."}</div>}
       {asked && (
         <Callout tone="accent" icon={<UserCheck />} className="-mt-0.5">
@@ -337,6 +387,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
           <span className="shrink-0 font-mono text-[10.5px] text-fg-2">{p?.done ?? 0}/{segments.length}</span>
         </div>
       )}
+      {!other && !reading && <MeasuresLine d={d} />}
       {rows.length > 0 && (
         <ol className="ml-2 grid border-l border-line pl-4">
           {rows.map(({ x, who, l: onGithub }) => {
@@ -355,7 +406,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                 )}
                 {verdicts.length > 0 && (
                   <span className="col-[3/-1] flex flex-wrap gap-x-2 font-mono text-[10px] @min-[521px]:col-auto">
-                    {verdicts.map(([role, v]) => <span key={role} className={cx("whitespace-nowrap", v === "pass" ? "text-good" : "text-fg-3")} title={`${role}: ${v}`}>{role} {v === "pass" ? "✓" : "…"}</span>)}
+                    {verdicts.map(([role, v]) => { const c = verdictChip(v); return <span key={role} className={cx("whitespace-nowrap", CHIP_TEXT[c.tone])} title={`${role}: ${v}`}>{role} {c.mark}</span>; })}
                   </span>
                 )}
                 <span className={cx("col-[3/-1] font-mono text-[10.5px] @min-[521px]:col-[5/6]", TONE_TEXT[still && l.tone === "accent" ? "muted" : l.tone])} title={x.waiting ?? undefined}>{l.text}</span>
@@ -373,11 +424,13 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                 </span>
                 {x.waiting && <span className="col-[3/-1] text-[12px] text-fg-3">{x.waiting}</span>}
                 {x.state === "elsewhere" && x.skipped && <span className="col-[3/-1] text-[12px] text-fg-3">{elsewhereNote(x.skipped)}</span>}
+                {!other && x.change_rounds?.length ? <span className="col-[3/-1] text-[12px] text-fg-3" data-ticket-rounds>{roundsText(x.change_rounds)}</span> : null}
               </li>
             );
           })}
         </ol>
       )}
+      {!other && !reading && d?.started && <RoundsDetail m={d.measures} />}
       {d?.workflows && <WorkflowLine check={d.workflows} />}
     </section>
   );

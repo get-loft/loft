@@ -31,6 +31,9 @@ const MAX_PERMISSION_REASON: usize = 400;
 const MAX_TEXT: usize = 2000;
 /// A command or tool input Needs you can't show exactly: allowed from the chat, so the card keeps a few lines.
 const MAX_INEXACT: usize = 300;
+/// The one wording for opening a pull request, issue or repository, the same in every app (#1159): no host named.
+const OPEN_PULL_REQUEST: &str = "Open pull request";
+const OPEN_ISSUE: &str = "Open issue";
 
 pub(crate) struct Item {
     id: String,
@@ -162,6 +165,18 @@ fn size_text(bytes: u64) -> String {
     if n < 10.0 { format!("{n:.1} {unit}") } else { format!("{} {unit}", n.round()) }
 }
 
+/// The id and kind of the item for Loft's total past Settings → Disk's warning.
+pub(crate) const LOFT_BIG: &str = "loft_big";
+
+/// The web app's Clean, every row shown; a path of its own where Loft has no Tailscale address to give.
+const CLEAN: &str = "/settings/mac/clean";
+
+/// The three biggest categories of `d` that take anything: "Simulator devices 16 GB · Clones 7.9 GB · scratch/ 5.3 GB".
+fn biggest(d: &crate::sweep::LoftDisk) -> String {
+    let top = d.categories.iter().filter(|c| c.bytes > 0).take(3);
+    top.map(|c| format!("{} {}", crate::sweep::category_name(c.key), size_text(c.bytes))).collect::<Vec<_>>().join(" · ")
+}
+
 fn text(s: &str, max: usize) -> String {
     clip(&redact(s), max)
 }
@@ -180,14 +195,14 @@ fn open_chat(agent_id: &str) -> Value {
 }
 
 fn open_task(task_id: &str) -> Value {
-    json!({ "kind": "open", "label": "Open issue", "target": { "screen": "task", "task_id": task_id } })
+    json!({ "kind": "open", "label": OPEN_ISSUE, "target": { "screen": "task", "task_id": task_id } })
 }
 
 /// Opens a Delivery's spec (or standalone ticket): its Loft issue, else its issue on GitHub.
 fn open_delivery(d: &crate::db::Delivery, issue: Option<&Task>) -> Value {
     match issue {
         Some(t) => open_task(&t.id),
-        None if !d.local => json!({ "kind": "open", "label": "Open issue", "target": { "url": format!("https://github.com/{}/issues/{}", d.repo, d.spec) } }),
+        None if !d.local => json!({ "kind": "open", "label": OPEN_ISSUE, "target": { "url": format!("https://github.com/{}/issues/{}", d.repo, d.spec) } }),
         None => json!({ "kind": "open", "label": "Open Needs you", "target": { "screen": "needs_you" } }),
     }
 }
@@ -394,7 +409,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             actions: vec![json!({ "kind": "open", "label": "Review in Loft", "target": { "url": review } })],
             // Fixed text: the reason is the agent's own words, and a push leaves the machine.
             push: (format!("{who} proposes a LoftFlow change"), "Review it in Needs you in Loft on the web".into()),
-            project: Some(p.project.clone()),
+            // A group's has no project: its card names the group and its reach.
+            project: crate::loftflow::proposal_group(&p).is_none().then(|| p.project.clone()),
             pr: None,
             loftflow: Some(crate::loftflow::proposal_view(state, &p)),
             command: None,
@@ -656,11 +672,14 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             let quiet = age_secs(&last) / 60;
             let since = run["waiting_since"].as_str().map(String::from).unwrap_or(last.clone());
             let reason = if !waiting.is_empty() && age_secs(&since) / 60 >= QUIET_MINUTES {
-                Some(format!("Waiting on a background task for {} min: {}", age_secs(&since) / 60, waiting.join(", ")))
+                // Redact before the clip, or a secret cut in half slips past it. A clipped list already ends in "…", so no full stop after it.
+                let list = clip(&redact(&waiting.join(", ")), 80);
+                let stop = if list.ends_with('…') { "" } else { "." };
+                Some(format!("Waiting on a background task for {} min: {list}{stop}", age_secs(&since) / 60))
             } else if waiting.is_empty() && !last.is_empty() && quiet >= QUIET_MINUTES {
                 let restarts = state.rt.lock().unwrap().auto_restarts.get(&a.id).copied().unwrap_or(0);
                 Some(if restarts >= crate::agents::MAX_AUTO_RESTARTS {
-                    format!("No activity for {quiet} min, after {restarts} automatic restarts. Loft won't restart it again.")
+                    format!("No activity for {quiet} min, after {restarts} automatic restarts. Loft won't restart it on its own again.")
                 } else {
                     format!("No activity for {quiet} min.")
                 })
@@ -668,6 +687,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 None
             };
             if let Some(reason) = reason {
+                // The button just says Restart (it fits on a phone); the reason says what it keeps.
+                let reason = format!("{reason} Restart keeps queued messages.");
                 let id = format!("stuck:{}:{}", a.id, a.last_run_at.clone().unwrap_or_default());
                 items.push(Item {
                     kind: "stuck",
@@ -680,7 +701,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     created_at: since,
                     links: vec![],
                     actions: vec![
-                        action("restart", "Restart (keeps queued messages)", "POST", format!("/api/agents/{}/restart", a.id), json!({})),
+                        action("restart", "Restart", "POST", format!("/api/agents/{}/restart", a.id), json!({})),
                         open_chat(&a.id),
                         dismiss(&id),
                     ],
@@ -815,6 +836,114 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         });
     }
 
+    // Started Deliveries with tickets waiting for the design (#683): one item a ticket, until its design is approved or
+    // skipped, or it starts. Not dismissible: only the design or Skip design takes it out. One id for the whole wait: a UI
+    // grill that starts or a Designer who leaves changes its reason and actions in place, so it isn't new or pushed again.
+    let mut started = state.db.deliveries_in_state("running").map_err(e)?;
+    started.extend(state.db.deliveries_in_state("paused").map_err(e)?);
+    let setup = crate::setup::LOFT_ID;
+    let setup_name = crate::delivery::setup_name(state);
+    for d in started {
+        let Some(w) = crate::delivery::design_waiting(state, &d) else { continue };
+        let names: Vec<String> = w.tickets.iter().map(|(_, n, _)| n.clone()).collect();
+        for (t, tag, issue) in &w.tickets {
+            let id = format!("design:{}:{}:{}", d.repo, d.spec, t.number);
+            let waits = format!("{tag} waits for your design approval");
+            let reason = match (&w.grill, w.no_designer) {
+                (Some((_, who)), _) => format!("{waits}. Its Delivery builds it once you approve the mockups in {who}'s UI grill, or skip the design."),
+                (None, true) => format!("{waits}, and the team has no Designer. Ask {setup_name} for one to run its UI grill, or skip the design."),
+                (None, false) => format!("{waits}. Its Delivery builds it once you approve the mockups in a UI grill, or skip the design."),
+            };
+            let mut actions = Vec::new();
+            if let Some(a) = w.designer.as_ref().filter(|_| !d.local) {
+                actions.push(action("ui_grill", "UI grill", "POST", format!("/api/agents/{}/ui-grill", a.id), json!({ "topic": format!("#{}", d.spec) })));
+            }
+            if w.no_designer {
+                let text = crate::delivery::designer_setup_message(state, &d, &crate::delivery::list_of(&names));
+                actions.push(action("team_setup", &format!("Ask {setup_name} for a Designer"), "POST", format!("/api/agents/{setup}/messages"), json!({ "text": text })));
+            }
+            actions.push(action("skip", "Skip design", "POST", "/api/deliveries/skip-design".into(), json!({ "repo": d.repo, "spec": d.spec, "ticket": t.number })));
+            // The ticket's issue first: it's where the push opens.
+            let repo = if t.repo.is_empty() { &d.repo } else { &t.repo };
+            actions.push(match issue {
+                Some(x) => open_task(&x.id),
+                None if !d.local => json!({ "kind": "open", "label": OPEN_ISSUE, "target": { "url": format!("https://github.com/{repo}/issues/{}", t.number) } }),
+                None => open_delivery(&d, crate::delivery::delivery_task(state, &d).as_ref()),
+            });
+            if let Some((agent_id, who)) = &w.grill {
+                actions.push(json!({ "kind": "open", "label": format!("Open {who}'s chat"), "target": { "screen": "chat", "agent_id": agent_id } }));
+            }
+            let title = format!("Waits for your design: {}", t.title);
+            items.push(Item {
+                kind: "delivery_design",
+                urgency: 2,
+                agent: w.grill.clone().or_else(|| w.designer.as_ref().map(|a| (a.id.clone(), a.name.clone()))),
+                task_id: issue.as_ref().map(|x| x.id.clone()),
+                title: text(&title, MAX_TITLE),
+                reason: text(&reason, MAX_REASON),
+                text: String::new(),
+                created_at: d.created_at.clone(),
+                links: issue.as_ref().map(|x| vec![json!({ "label": "Issue", "path": format!("/issues/{}", x.id) })]).unwrap_or_default(),
+                actions,
+                push: (title, format!("{waits}.")),
+                project: Some(d.project.clone()).filter(|p| !p.is_empty()),
+                pr: None,
+                loftflow: None,
+                command: None,
+                tool: None,
+                id,
+            });
+        }
+    }
+
+    // Deliveries that started with LoftFlow checks nobody on the team does (#700): one item a Delivery, until each of
+    // those roles has an agent or the Delivery ends. It doesn't hold the Delivery, and Done hides it for good: one id for
+    // the whole Delivery, whose reason changes in place as roles get agents.
+    for d in crate::delivery::IN_WORK.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()) {
+        let roles = crate::delivery::still_unchecked(state, &d);
+        if roles.is_empty() {
+            continue;
+        }
+        let id = format!("checks:{}:{}", d.repo, d.spec);
+        let issue = crate::delivery::delivery_task(state, &d);
+        let title = crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()));
+        let labels: Vec<String> = roles.iter().map(|r| crate::planning::role_label(r).to_string()).collect();
+        let (them, its, checks, they) = if roles.len() > 1 { ("them", "their", "checks", "they're") } else { ("it", "its", "check", "it's") };
+        let (all, any) = (crate::delivery::list_of(&labels), crate::delivery::list_of(&labels).replace(" and ", " or "));
+        let reason = format!("No {any} on the team: the LoftFlow skips {its} {checks}. The Delivery goes on without {them}.");
+        let a = if roles.len() > 1 { "" } else { "a " };
+        let body = format!(
+            "The LoftFlow of {} has {a}{all} {checks}, and nobody on its team does {them}, so {they} skipped. Ask {setup_name} to set {them} up, or carry on without {them}.",
+            crate::delivery::subject(&d)
+        );
+        let ask = if roles.len() > 1 { format!("Ask {setup_name} for {}", crate::delivery::list_of(&labels.iter().map(|l| format!("a {l}")).collect::<Vec<_>>())) } else { format!("Ask {setup_name} for a {}", labels[0]) };
+        let message = crate::delivery::checks_setup_message(state, &d, &roles);
+        let title = format!("Checks skipped: {title}");
+        items.push(Item {
+            kind: "delivery_checks",
+            urgency: 1,
+            agent: None,
+            task_id: issue.as_ref().map(|t| t.id.clone()),
+            title: text(&title, MAX_TITLE),
+            reason: text(&reason, MAX_REASON),
+            text: text(&body, MAX_TEXT),
+            created_at: if d.started_at.is_empty() { d.created_at.clone() } else { d.started_at.clone() },
+            links: issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default(),
+            actions: vec![
+                action("check_setup", &ask, "POST", format!("/api/agents/{setup}/messages"), json!({ "text": message })),
+                open_delivery(&d, issue.as_ref()),
+                dismiss(&id),
+            ],
+            push: (title, format!("No {any} on the team.")),
+            project: Some(d.project.clone()).filter(|p| !p.is_empty()),
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            id,
+        });
+    }
+
     // Deliveries Loft marked done (the spec PR ready, or a plan kept in Loft ready to Merge), until the PR
     // merges or closes, or the plan is merged.
     let prs = state.db.list_pull_requests(None).map_err(e)?;
@@ -831,7 +960,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         let (reason, act, link) = match &pr_url {
             Some(url) if !d.local => (
                 format!("Every ticket is closed and its reviews passed: {} #{} is ready for review.", if d.standalone { "PR" } else { "spec PR" }, d.pr.unwrap_or_default()),
-                json!({ "kind": "open", "label": "Open PR", "target": { "url": url } }),
+                json!({ "kind": "open", "label": OPEN_PULL_REQUEST, "target": { "url": url } }),
                 json!({ "label": "Pull request", "url": url }),
             ),
             _ => (
@@ -840,10 +969,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 Value::Null,
             ),
         };
-        let reason = match crate::delivery::minutes_line(&d) {
-            Some(m) => format!("{reason} {m}"),
-            None => reason,
-        };
+        // Its measures: short in the reason, whole (with the Change rounds by role, the Actions weights and the flaky CI jobs) in its text.
+        let reason = [Some(reason), crate::delivery::measures_short(&d)].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let measured = [crate::delivery::measures_line(&d), crate::delivery::minutes_line(&d), crate::delivery::flaky_line(&d)].into_iter().flatten().collect::<Vec<_>>().join("\n");
         let mut links: Vec<Value> = issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
         links.extend(Some(link).filter(|l| !l.is_null()));
         items.push(Item {
@@ -853,7 +981,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             task_id: issue.as_ref().map(|t| t.id.clone()),
             title: text(&format!("Delivery done: {title}"), MAX_TITLE),
             reason: text(&reason, MAX_REASON),
-            text: String::new(),
+            text: text(&measured, MAX_TEXT),
             created_at: d.done_at.clone(),
             links,
             // The issue first: it's where the push opens.
@@ -932,19 +1060,28 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         });
     }
 
-    // Pull requests ready to merge: open, not a draft, mergeable, checks green. First the ones agents
-    // opened here (they can be merged from the app), then the user's other ready PRs and review
-    // requests found on GitHub (github_inbox).
-    let mut seen_prs: HashSet<(String, i64)> = HashSet::new();
+    // Pull requests ready to merge: open, not a draft, mergeable, checks green, and no verdict its LoftFlow needs
+    // still waiting or failed (prs::verdicts_hold, as the PR card reads it). First the ones agents opened here (they
+    // can be merged from the app), then the user's other ready PRs and review requests found on GitHub
+    // (github_inbox); a tracked PR its verdicts hold isn't listed from there either. Held by PR, not by row: when any
+    // agent's open row of it is held, so are the others' shares of it. A row whose files weren't read for its head
+    // doesn't know what it needs yet, so it holds the PR too.
+    let pr_key = |p: &crate::db::PullRequest| (p.slug.to_lowercase(), p.number);
+    let held_prs: HashSet<(String, i64)> =
+        prs.iter().filter(|p| p.state == "open" && (p.kind_sha != p.head_sha || crate::prs::verdicts_hold(p))).map(pr_key).collect();
+    let mut seen_prs = held_prs.clone();
     for p in &prs {
         let checks = &p.checks;
         let n = |k: &str| checks[k].as_i64().unwrap_or(0);
-        let ready = p.state == "open" && !p.draft && p.mergeable == Some(true) && ["clean", "unstable", "has_hooks"].contains(&p.mergeable_state.as_str()) && n("failed") == 0 && n("pending") == 0;
+        let held = held_prs.contains(&pr_key(p));
+        let ready = p.state == "open" && !p.draft && p.mergeable == Some(true) && ["clean", "unstable", "has_hooks"].contains(&p.mergeable_state.as_str()) && n("failed") == 0 && n("pending") == 0 && !held;
         if !ready {
             continue;
         }
         seen_prs.insert((p.slug.to_lowercase(), p.number));
         let id = format!("pr:{}:{}", p.id, p.head_sha);
+        // When it became ready: the first time this item (this PR at this head) was listed, which the pusher marks.
+        let ready_at = state.db.push_seen_at(&id).map_err(e)?.unwrap_or_else(crate::db::now);
         let who = name(&p.agent_id);
         // The project's merge method (#468), as the PR's last read set it.
         let method = Some(p.merge_method.clone()).filter(|m| !m.is_empty()).or_else(|| p.merge_methods.first().cloned()).unwrap_or_else(|| "squash".into());
@@ -957,11 +1094,11 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             text: text(&format!("{} → {} · +{} −{} in {} files", p.head_ref, p.base_ref, p.additions, p.deletions, p.changed_files), MAX_TEXT),
             agent: who,
             task_id: None,
-            created_at: p.created_at.clone(),
+            created_at: ready_at,
             links: vec![json!({ "label": "Pull request", "url": p.url })],
             actions: vec![
-                action("merge", "Merge", "POST", format!("/api/pull-requests/{}/merge", p.id), json!({ "method": method })),
-                json!({ "kind": "open", "label": "Open pull request", "target": { "url": p.url } }),
+                action("merge", "Merge", "POST", format!("/api/pull-requests/{}/merge", p.id), json!({ "method": method, "sha": p.head_sha })),
+                json!({ "kind": "open", "label": OPEN_PULL_REQUEST, "target": { "url": p.url } }),
                 dismiss(&id),
             ],
             push: ("Ready to merge".to_string(), format!("{}#{}: {}", p.slug, p.number, p.title)),
@@ -1066,7 +1203,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             task_id: None,
             created_at: g.created_at.clone(),
             links: vec![json!({ "label": "Pull request", "url": g.url })],
-            actions: vec![json!({ "kind": "open", "label": "Open pull request", "target": { "url": g.url } }), dismiss(&id)],
+            actions: vec![json!({ "kind": "open", "label": OPEN_PULL_REQUEST, "target": { "url": g.url } }), dismiss(&id)],
             push: (if g.review_requested { "Review requested" } else { "Ready to merge" }.to_string(), format!("{}#{}: {}", g.repo, g.number, g.title)),
             project: Some(repo_name.clone()),
             pr: Some(pr_fields(&g.repo, &repo_name, g.number, &g.title, &g.url, &g.author, checks, g.review_requested)),
@@ -1329,6 +1466,35 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
         });
     }
 
+    // Loft's total on disk past Settings → Disk's warning, as last measured (sweep::measure_total): one item while it
+    // stays over, leading to Clean. Nothing is removed for it.
+    let total = state.rt.lock().unwrap().loft_disk.clone();
+    let warn = crate::sweep::loft_warn(&state.settings.get());
+    if let Some(d) = total.filter(|d| d.total_bytes > warn) {
+        let (size, limit) = (size_text(d.total_bytes), size_text(warn));
+        let url = crate::tailnet::web_url(state.cfg.port).map_or_else(|| CLEAN.to_string(), |web| format!("{web}{CLEAN}"));
+        let actions = vec![json!({ "kind": "open", "label": "Open Clean", "target": { "url": url } }), dismiss(LOFT_BIG)];
+        items.push(Item {
+            kind: LOFT_BIG,
+            urgency: 1,
+            agent: None,
+            task_id: None,
+            title: text(&format!("Loft takes {size}"), MAX_TITLE),
+            reason: text(&format!("Over the {limit} warning in Settings → Disk."), MAX_REASON),
+            text: text(&format!("Biggest: {}. Clean lists them: tick what to delete. Nothing is deleted for this warning; it goes once Loft is back under.", biggest(&d)), MAX_TEXT),
+            created_at: Utc::now().to_rfc3339(),
+            links: vec![],
+            actions,
+            push: (format!("Loft takes {size}"), format!("Over the {limit} warning")),
+            project: None,
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            id: LOFT_BIG.to_string(),
+        });
+    }
+
     // The agents' workspaces stayed in the checkout on start (storage.rs): until a start moves them. Not dismissible:
     // the guard asks about commands in a workspace with no clone until they move.
     let not_moved = state.rt.lock().unwrap().workspaces_not_moved.clone();
@@ -1467,10 +1633,11 @@ pub(crate) fn to_push(i: &Item) -> PushItem {
     PushItem {
         id: i.id.clone(),
         // Phones choose which kinds they get; macOS asking blocks an agent, so it goes with "stuck", and an owner's
-        // Actions quota running out stops its Deliveries' CI, so it goes with "delivery_stalled", like a PR changing workflows.
+        // Actions quota running out stops its Deliveries' CI, so it goes with "delivery_stalled", like a PR changing workflows,
+        // a Delivery waiting for the design and one skipping checks.
         kind: match i.kind {
             "mac_access" => "stuck",
-            "actions_quota" | "pr_workflows" | "push_workflows" => "delivery_stalled",
+            "actions_quota" | "pr_workflows" | "push_workflows" | "delivery_design" | "delivery_checks" => "delivery_stalled",
             k => k,
         },
         urgency: i.urgency,
@@ -1633,12 +1800,25 @@ pub async fn mark_seen(State(state): State<AppState>, Json(body): Json<Value>) -
     Ok(Json(json!({ "ok": true, "new": v["new"], "new_urgent": v["new_urgent"] })))
 }
 
-/// The ids, and which are seen, last sent, so the watcher only emits on a change.
+/// The ids, and which are seen, last sent, so the watcher only emits on a change. A design wait's item changes in place
+/// (its UI grill starts, its Designer leaves): its actions count too, so clients showing it hear of it.
 fn fingerprint(v: &Value) -> String {
     v["items"]
         .as_array()
-        .map(|a| a.iter().filter_map(|i| Some(format!("{}{}", i["id"].as_str()?, if i["seen"] == true { "+" } else { "" }))).collect::<Vec<_>>().join("|"))
+        .map(|a| a.iter().filter_map(|i| Some(format!("{}{}{}", i["id"].as_str()?, if i["seen"] == true { "+" } else { "" }, in_place(i)))).collect::<Vec<_>>().join("|"))
         .unwrap_or_default()
+}
+
+/// What changes in place in an item, for its fingerprint: a design wait's action kinds, and the roles skipped checks name.
+fn in_place(i: &Value) -> String {
+    if i["type"] == "delivery_checks" {
+        return format!("~{}", i["reason"].as_str().unwrap_or_default());
+    }
+    if i["type"] != "delivery_design" {
+        return String::new();
+    }
+    let kinds: Vec<&str> = i["actions"].as_array().map(|a| a.iter().filter_map(|x| x["kind"].as_str()).collect()).unwrap_or_default();
+    format!("~{}", kinds.join(","))
 }
 
 fn emit(state: &AppState, v: &Value) {
@@ -1698,6 +1878,23 @@ mod tests {
     use crate::db::{PermissionRequest, PullRequest, now};
     use crate::tasks::tests::{agent, state};
 
+    /// #683: a design wait's item keeps its id when what the user can do changes, so clients still hear of the change:
+    /// its actions are in the fingerprint. Other items go by their ids and seen marks alone.
+    #[test]
+    fn a_design_wait_changed_in_place_changes_the_fingerprint() {
+        let item = |kind: &str, first: &str| json!({ "id": "x", "type": kind, "seen": true, "actions": [{ "kind": first }, { "kind": "skip" }] });
+        let list = |i: Value| json!({ "items": [i] });
+        assert_ne!(fingerprint(&list(item("delivery_design", "ui_grill"))), fingerprint(&list(item("delivery_design", "team_setup"))));
+        assert_eq!(fingerprint(&list(item("question", "answer"))), fingerprint(&list(item("question", "open"))));
+    }
+
+    /// #700: skipped checks keep their id as roles get agents; the reason, which names the ones left, is in the fingerprint.
+    #[test]
+    fn a_check_warning_changed_in_place_changes_the_fingerprint() {
+        let list = |reason: &str| json!({ "items": [{ "id": "checks:o/r:40", "type": "delivery_checks", "seen": true, "reason": reason, "actions": [] }] });
+        assert_ne!(fingerprint(&list("The team of spec #40 has no QA or Security")), fingerprint(&list("The team of spec #40 has no Security")));
+    }
+
     /// The older build item leads with the fix: ten long error lines can't push it out of the clipped text.
     #[test]
     fn the_older_build_item_puts_the_fix_before_the_error() {
@@ -1734,6 +1931,42 @@ mod tests {
         }
         assert!(r.contains("password=[redacted]") && r.contains("--api-key=[redacted]") && r.ends_with(" ok"), "{r}");
         assert_eq!(redact("Monthly pricing, 8 dollars? Yes."), "Monthly pricing, 8 dollars? Yes.");
+    }
+
+    /// The stuck item's button fits on a phone ("Restart"); its reason says what a restart keeps, even after a long task list.
+    #[test]
+    fn a_stuck_run_offers_restart_and_says_it_keeps_queued_messages() {
+        let st = state();
+        let ago = (chrono::Utc::now() - chrono::Duration::minutes(14)).to_rfc3339();
+        let stuck_reason = |name: &str, waiting_on: Vec<String>, restarts: u32| {
+            let a = agent(&st, name);
+            {
+                let mut rt = st.rt.lock().unwrap();
+                rt.running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+                rt.auto_restarts.insert(a.id.clone(), restarts);
+                rt.runs.insert(a.id.clone(), crate::state::RunInfo {
+                    last_output_at: ago.clone(), waiting_on, waiting_since: Some(ago.clone()), ..Default::default()
+                });
+            }
+            let items = collect(&st).unwrap();
+            let stuck = items.iter().find(|i| i.kind == "stuck" && i.agent.as_ref().is_some_and(|(id, _)| *id == a.id)).expect("a stuck item");
+            assert_eq!(stuck.actions[0]["label"], "Restart");
+            stuck.reason.clone()
+        };
+        // A short list ends with a full stop.
+        assert_eq!(stuck_reason("Dev", vec!["npm test".into()], 0), "Waiting on a background task for 14 min: npm test. Restart keeps queued messages.");
+        // A clipped list ends with its "…", and no full stop after it.
+        let long = stuck_reason("Builder", vec!["x".repeat(200)], 0);
+        assert!(long.starts_with("Waiting on a background task for 14 min: xxx"), "{long}");
+        assert!(long.ends_with("x… Restart keeps queued messages."), "{long}");
+        // A secret the clip would cut in half is still redacted.
+        let secret = stuck_reason("Tester", vec![format!("{} GH=ghp_abcdefghijklmnopqrstuvwxyz123456", "a".repeat(65))], 0);
+        assert!(!secret.contains("ghp_"), "{secret}");
+        // After its automatic restarts, it says Loft won't restart it on its own, so the Restart button still makes sense.
+        assert_eq!(
+            stuck_reason("Quiet", vec![], crate::agents::MAX_AUTO_RESTARTS),
+            "No activity for 14 min, after 2 automatic restarts. Loft won't restart it on its own again. Restart keeps queued messages."
+        );
     }
 
     #[tokio::test]
@@ -2109,6 +2342,65 @@ mod tests {
         assert_eq!(reason("short"), format!("{sentence}\n“Look at CI”"));
     }
 
+    /// A PR is ready to merge only once every verdict its LoftFlow needs passed on its head (#1170), as its card says;
+    /// the item's time is when it became ready, not when the PR was opened.
+    #[tokio::test]
+    async fn a_pr_is_ready_only_when_its_needed_verdicts_passed_on_its_head() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        let pr = |n: i64, needs: &[&str], labels: &[&str], passes_sha: &str| PullRequest {
+            id: format!("pr{n}"), agent_id: dev.id.clone(), slug: "o/r".into(), number: n, url: format!("https://github.com/o/r/pull/{n}"), title: format!("PR {n}"),
+            state: "open".into(), mergeable: Some(true), mergeable_state: "clean".into(), head_sha: "head1".into(), kind_sha: "head1".into(), passes_sha: passes_sha.into(),
+            needs: needs.iter().map(|k| k.to_string()).collect(), labels: labels.iter().map(|l| l.to_string()).collect(),
+            checks: json!({ "total": 1, "passed": 1, "failed": 0, "pending": 0 }), created_at: "2026-01-01T00:00:00+00:00".into(), ..Default::default()
+        };
+        let both = ["tests", "security"];
+        st.db.save_pull_request(&pr(1, &both, &["tests:green"], "head1")).unwrap(); // waits for Security
+        st.db.save_pull_request(&pr(2, &both, &["tests:green", "security:passed"], "head0")).unwrap(); // passed on an older head
+        st.db.save_pull_request(&pr(3, &both, &["tests:green", "security:passed", "qa:failed"], "head1")).unwrap(); // a failure blocks
+        st.db.save_pull_request(&pr(4, &both, &["tests:green", "security:passed"], "head1")).unwrap(); // all passed on its head
+        st.db.save_pull_request(&pr(5, &[], &[], "")).unwrap(); // needs none: GitHub's terms decide
+        // GitHub's inbox also sees the waiting one as ready: a tracked PR's verdicts still hold it.
+        st.rt.lock().unwrap().github_inbox = vec![crate::github_inbox::GhPr {
+            repo: "o/r".into(), number: 1, title: "PR 1".into(), url: "https://github.com/o/r/pull/1".into(), author: "octocat".into(),
+            head_sha: "head1".into(), created_at: now(), checks: "SUCCESS".into(), review_requested: false,
+        }];
+        let ready = |v: &Value| v["items"].as_array().unwrap().iter().filter(|i| i["type"] == "pr_ready").map(|i| i["pr"]["number"].as_i64().unwrap()).collect::<Vec<_>>();
+        let v = snapshot(&st).unwrap();
+        let mut numbers = ready(&v);
+        numbers.sort();
+        assert_eq!(numbers, [4, 5], "{v:#}");
+        let merge = &v["items"].as_array().unwrap().iter().find(|i| i["pr"]["number"] == 4).unwrap()["actions"][0];
+        assert_eq!(merge["body"]["sha"], "head1", "Merge merges only the head it was shown for");
+        let at = |v: &Value, n: i64| v["items"].as_array().unwrap().iter().find(|i| i["pr"]["number"] == n).unwrap()["created_at"].as_str().unwrap().to_string();
+        assert_ne!(at(&v, 4), "2026-01-01T00:00:00+00:00", "listed for the first time now, not when it was opened");
+        // Once listed (the pusher marks it), it keeps the moment it became ready.
+        st.db.mark_push_seen("pr:pr4:head1").unwrap();
+        let since = st.db.push_seen_at("pr:pr4:head1").unwrap().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(at(&snapshot(&st).unwrap(), 4), since);
+    }
+
+    /// A PR is held as a whole (Security on #1170): another agent's share of it isn't listed while the opener's row is
+    /// held, and a row whose files weren't read for its head (needs unknown) holds it too.
+    #[tokio::test]
+    async fn a_pr_held_on_any_of_its_rows_or_with_unread_files_isnt_ready() {
+        let st = state();
+        let (dev, qa) = (agent(&st, "Dev"), agent(&st, "QA"));
+        let row = |id: &str, agent_id: &str, slug: &str, n: i64, needs: &[&str], kind_sha: &str| PullRequest {
+            id: id.into(), agent_id: agent_id.into(), slug: slug.into(), number: n, url: format!("https://github.com/{slug}/pull/{n}"), title: format!("PR {n}"),
+            state: "open".into(), mergeable: Some(true), mergeable_state: "clean".into(), head_sha: "head1".into(), kind_sha: kind_sha.into(),
+            needs: needs.iter().map(|k| k.to_string()).collect(), checks: json!({ "total": 0, "passed": 0, "failed": 0, "pending": 0 }), created_at: now(), ..Default::default()
+        };
+        st.db.save_pull_request(&row("open1", &dev.id, "o/r", 1, &["tests"], "head1")).unwrap(); // the opener's row waits for Tests
+        st.db.save_pull_request(&row("share1", &qa.id, "O/R", 1, &[], "head1")).unwrap(); // a share with no needs
+        st.db.save_pull_request(&row("unread2", &dev.id, "o/r", 2, &[], "head0")).unwrap(); // files read for an older head
+        st.db.save_pull_request(&row("ok3", &dev.id, "o/r", 3, &[], "head1")).unwrap();
+        let v = snapshot(&st).unwrap();
+        let ready: Vec<&str> = v["items"].as_array().unwrap().iter().filter(|i| i["type"] == "pr_ready").map(|i| i["id"].as_str().unwrap()).collect();
+        assert_eq!(ready, ["pr:ok3:head1"], "{v:#}");
+    }
+
     #[tokio::test]
     async fn gathers_everything_waiting_on_the_user_in_order() {
         let st = state();
@@ -2143,7 +2435,7 @@ mod tests {
         // A PR ready to merge, and one with failing checks (not ready).
         let pr = |id: &str, failed: i64| PullRequest {
             id: id.into(), agent_id: dev.id.clone(), slug: "o/r".into(), number: 7 + failed, url: "https://github.com/o/r/pull/7".into(), title: "Fix it".into(),
-            state: "open".into(), mergeable: Some(true), mergeable_state: "clean".into(), merge_methods: vec!["squash".into()], head_sha: "abc".into(),
+            state: "open".into(), mergeable: Some(true), mergeable_state: "clean".into(), merge_methods: vec!["squash".into()], head_sha: "abc".into(), kind_sha: "abc".into(),
             checks: json!({ "total": 3, "passed": 3 - failed, "failed": failed, "pending": 0 }), created_at: now(), ..Default::default()
         };
         st.db.save_pull_request(&pr("pr1", 0)).unwrap();
@@ -2199,7 +2491,9 @@ mod tests {
         assert_eq!((prs[0]["actions"][1]["label"].clone(), prs[2]["actions"][0]["label"].clone()), (json!("Open pull request"), json!("Open pull request")), "it opens the PR, so it says so");
         assert_eq!(prs[0]["links"][0]["url"], json!("https://github.com/o/r/pull/7"), "links are kept apart from the text");
 
-        // The watcher reads everything once per tick: its push items and snapshot match separate reads.
+        // The watcher reads everything once per tick: its push items and snapshot match separate reads. Its pusher has
+        // marked the ready PR listed, which fixes the item's time (when it became ready).
+        st.db.mark_push_seen("pr:pr1:abc").unwrap();
         let (push, once) = tick_lists(&st).unwrap();
         let shown = |p: &[PushItem]| p.iter().map(|i| json!([i.id, i.kind, i.urgency, i.agent_id, i.task_id, i.title, i.body, i.target])).collect::<Vec<_>>();
         assert_eq!(shown(&push), shown(&collect(&st).unwrap().iter().map(to_push).collect::<Vec<_>>()));
@@ -2329,6 +2623,69 @@ mod tests {
         std::fs::write(bw.join("scratch/13/run.log"), vec![b'x'; 600_000]).unwrap();
         crate::sweep::measure_notes_of(&st, &big.id);
         assert_eq!(warned(&st).iter().map(|i| i.id.clone()).collect::<Vec<_>>(), vec![format!("notes_big:{}", big.id)], "a new time over the warning");
+    }
+
+    /// #726: Loft's total past Settings → Disk's warning (30 GB by default) shows one item, with the total and the
+    /// biggest categories, leading to Clean; nothing is deleted for it. Dismissed, it stays hidden while over; back
+    /// under, it goes, and the next time the total passes the warning it shows again.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn loft_s_total_past_the_warning_shows_until_it_is_back_under_and_nothing_is_deleted_for_it() {
+        use crate::simulator::tests::{data_of, device, fake_xcrun};
+        let mut st = state();
+        fake_xcrun(&mut st);
+        let a = agent(&st, "Kiln QA");
+        let ws = crate::agents::workspace(&st, &a.id);
+        std::fs::create_dir_all(ws.join("scratch/12")).unwrap();
+        std::fs::write(ws.join("scratch/12/run.log"), vec![b'x'; 600_000]).unwrap();
+        let udid = device(&st, "Kiln QA (Loft)", "Shutdown", 31_000_000_000);
+        st.db.set_agent_device(&a.id, &udid).unwrap();
+        let fill = |bytes: u64| {
+            let f = st.cfg.xcrun.parent().unwrap().join("sim").join(&udid);
+            let text = std::fs::read_to_string(&f).unwrap();
+            let mut l: Vec<String> = text.lines().map(str::to_string).collect();
+            l[3] = bytes.to_string();
+            std::fs::write(f, l.join("\n") + "\n").unwrap();
+        };
+        let warned = |st: &AppState| collect(st).unwrap().into_iter().filter(|i| i.kind == "loft_big").collect::<Vec<_>>();
+        assert!(warned(&st).is_empty(), "not measured yet");
+
+        crate::sweep::measure_total(st.clone()).await;
+        let w = warned(&st);
+        assert_eq!(w.len(), 1);
+        assert_eq!((w[0].id.as_str(), w[0].title.as_str(), w[0].urgency), ("loft_big", "Loft takes 31 GB", 1));
+        assert_eq!(w[0].reason, "Over the 30 GB warning in Settings → Disk.");
+        assert_eq!(w[0].text, "Biggest: Simulator devices 31 GB · scratch/ 0.6 MB. Clean lists them: tick what to delete. Nothing is deleted for this warning; it goes once Loft is back under.");
+        assert_eq!(w[0].push, ("Loft takes 31 GB".to_string(), "Over the 30 GB warning".to_string()));
+        assert_eq!((w[0].actions[0]["kind"].as_str(), w[0].actions[0]["label"].as_str()), (Some("open"), Some("Open Clean")));
+        assert!(w[0].actions[0]["target"]["url"].as_str().unwrap().ends_with("/settings/mac/clean"), "Clean with no filter: {:?}", w[0].actions);
+        assert!(w[0].actions.iter().any(|a| a["kind"] == "dismiss"));
+
+        // Measured again, still there: the warning deletes nothing.
+        crate::sweep::measure_total(st.clone()).await;
+        assert_eq!(warned(&st).len(), 1);
+        assert!(data_of(&st, &udid) > 0 && ws.join("scratch/12/run.log").exists(), "nothing deleted");
+
+        // Dismissed, it stays hidden while still over.
+        let _ = dismiss_item(State(st.clone()), Path("loft_big".into())).await.unwrap();
+        crate::sweep::measure_total(st.clone()).await;
+        assert!(warned(&st).is_empty(), "dismissed");
+
+        // The user's Clean erases the device: back under, the item goes.
+        fill(1_000_000);
+        crate::sweep::measure_total(st.clone()).await;
+        assert!(warned(&st).is_empty(), "under the warning");
+
+        // Filled again past it: the warning that was dismissed shows again.
+        fill(32_000_000_000);
+        crate::sweep::measure_total(st.clone()).await;
+        assert_eq!(warned(&st).iter().map(|i| i.title.clone()).collect::<Vec<_>>(), ["Loft takes 32 GB"], "a new time over the warning");
+
+        // A higher warning: under it, no item.
+        let mut s = st.settings.get();
+        s.loft_warn_gb = 40;
+        st.settings.save(s).unwrap();
+        assert!(warned(&st).is_empty());
     }
 
     #[tokio::test]

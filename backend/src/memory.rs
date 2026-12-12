@@ -225,6 +225,16 @@ fn load_model(files: Vec<Vec<u8>>) -> Result<fastembed::TextEmbedding, String> {
 /// bge wants this before a query (not before the passages it is compared with).
 const QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
 
+/// Where the embedding model is kept: `LOFT_MODELS_DIR` when it holds a full path (a test Loft reads the machine's
+/// copy there instead of downloading its own, scripts/test-loft.sh), else `<data home>/loft/models`.
+pub fn models_dir(data_home: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    models_dir_of(std::env::var_os("LOFT_MODELS_DIR"), data_home)
+}
+
+fn models_dir_of(var: Option<std::ffi::OsString>, data_home: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    var.map(std::path::PathBuf::from).filter(|p| p.is_absolute()).or_else(|| data_home.map(|h| h.join("loft").join("models")))
+}
+
 /// Loads the embedding model in the background (downloading it once into `dir`, about 130 MB), then embeds the
 /// memories in `db` that need it. Until it's ready, or if it fails, recall is keyword-only.
 pub fn start(dir: std::path::PathBuf, db: Db) {
@@ -694,7 +704,7 @@ pub fn mcp_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "remember",
-            "description": "Save a durable long-term memory. It persists across conversations and session resets. First check your memory index (and recall): if a memory already covers this fact, change it with update instead of saving a near-copy. Pick its type: `user` (who the user is, their preferences), `feedback` (how the user wants you to work: corrections and confirmed approaches), `project` (facts and decisions about the work; dated, they age), `reference` (pointers: URLs, dashboards, where things live), `episode` (what happened in one run, worth keeping a while), `procedure` (a multi-step way of doing something that worked). Write dates as absolute dates, never 'yesterday' or 'next week'.",
+            "description": "Save a durable long-term memory. It persists across conversations and session resets. First check your memory index (and recall): if a memory already covers this fact, change it with update instead of saving a near-copy. Pick its type: `user` (who the user is, their preferences), `feedback` (how the user wants you to work: corrections and confirmed approaches), `project` (facts and decisions about the work; dated, they age), `reference` (pointers: URLs, dashboards, where things live), `episode` (what happened in one run, worth keeping a while), `procedure` (a multi-step way of doing something that worked). Write dates as absolute dates, never 'yesterday' or 'next week'. Don't save pull request or verdict status (a head commit, a pass or fail, ready, merged): GitHub has it, and a dream ends such memories once their pull request merges or closes. Save decisions and why, procedures and how the code works instead.",
             "inputSchema": { "type": "object", "properties": {
                 "title": { "type": "string", "description": "One line that says what the memory is about, under 80 chars." },
                 "content": { "type": "string", "description": "The body: the fact to remember, short and self-contained." },
@@ -1009,6 +1019,19 @@ pub fn import_markdown(db: &Db, agent_id: &str, team: &str, md: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_model_folder_is_loft_models_dir_when_it_holds_a_full_path() {
+        // Full paths on every system (a Windows one starts with its drive).
+        let home = std::env::temp_dir().join("home").join(".local").join("share");
+        let machine = std::env::temp_dir().join("machine").join("loft").join("models");
+        let default = home.join("loft").join("models");
+        assert_eq!(models_dir_of(Some(machine.clone().into()), Some(home.clone())), Some(machine));
+        assert_eq!(models_dir_of(None, Some(home.clone())), Some(default.clone()));
+        // A relative path would be read from wherever Loft started: the default instead.
+        assert_eq!(models_dir_of(Some("models".into()), Some(home)), Some(default));
+        assert_eq!(models_dir_of(None, None), None);
+    }
     use std::path::Path;
 
     fn at(s: &str) -> DateTime<Utc> {
@@ -1257,6 +1280,13 @@ mod tests {
         assert_eq!(db.memory_history("a", "", m.id).unwrap().len(), 2);
         // An old version can't be edited or forgotten: the agent is pointed at the memory.
         assert_eq!(db.forget_memory("a", "", hist[0].id, "forgotten", None).unwrap(), Err(MemoryGone::Ended(Some(m.id))));
+    }
+
+    #[test]
+    fn remember_asks_for_no_pull_request_status() {
+        let tools = mcp_tools();
+        let d = tools.iter().find(|t| t["name"] == "remember").unwrap()["description"].as_str().unwrap();
+        assert!(d.contains("Don't save pull request or verdict status"));
     }
 
     #[test]

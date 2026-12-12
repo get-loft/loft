@@ -35,6 +35,8 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     /// The Designers a fixture `/grill-ui` started a UI grill on: another one is refused while it runs.
     private var uiGrilling: Set<String> = []
     public private(set) var deliveriesStarted = 0
+    /// Skip design the app sent, as "octo/loft#43" (a whole Delivery) or "octo/loft#42:44" (one ticket), for tests to check.
+    public private(set) var designSkips: [String] = []
     /// The chat header's actions the app sent, as "stop:a1", "wake:a1"…, for tests to check.
     public private(set) var agentActionsSent: [String] = []
     private func sent(_ action: String, _ agentId: String) { locked { agentActionsSent.append("\(action):\(agentId)") } }
@@ -170,8 +172,9 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         taskList[0].github = .init(repo: "octo/loft", number: 42, url: "https://github.com/octo/loft/issues/42", state: "open", subTotal: 4, subDone: 1)
         taskList[1].labels = ["ready-for-agent"]
         taskList[1].github = .init(repo: "octo/loft", number: 43, url: "https://github.com/octo/loft/issues/43", state: "closed")
-        // `-fixture-design-wait`: t2 is an open standalone ticket whose Delivery hasn't started and waits for the design (#1126).
-        if args.contains("-fixture-design-wait") {
+        // `-fixture-design-wait`: t2 is an open standalone ticket whose Delivery hasn't started and waits for the design (#1126);
+        // `-fixture-design-holds`: it started, and only the design holds it (#684).
+        if args.contains("-fixture-design-wait") || args.contains("-fixture-design-holds") {
             taskList[1].github?.state = "open"
             taskList[1].parentId = nil
         }
@@ -233,6 +236,14 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                 deliveryList[0].stateLine = .init(tone: "ci", text: "Waiting for CI on #45")
                 deliveryList[0].checksUrl = "https://github.com/octo/loft/pull/47/checks"
                 deliveryList[0].ciSince = docs.ciSince
+            }
+            // `-fixture-design-wait`: #42's iOS screen waits for Iris's design, and so does the end card's Yearly toggle (#684).
+            if ProcessInfo.processInfo.arguments.contains("-fixture-design-wait") {
+                let iris = IssueDelivery.DesignWait.Designer(agentId: "designer", agentName: "Iris")
+                deliveryList[0].designWait = .init(tickets: ["#44"], numbers: [44], designer: iris)
+                if let i = deliveryList.firstIndex(where: { $0.repo == "octo/site" && $0.spec == 40 }) {
+                    deliveryList[i].designWait = .init(tickets: ["#42"], numbers: [42], designer: iris)
+                }
             }
         }
         func m(_ id: Int64, _ agent: String, _ role: String, _ kind: String, _ content: String, _ minutes: Double, meta: JSONValue? = nil) -> ChatMessage {
@@ -478,7 +489,8 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         }
         let carried = qs.filter { $0.state == .open }.enumerated().map { i, q in
             GrillQuestion(id: "r\(n + 1)c\(i)", text: q.text, speak: q.speak, kind: q.kind, options: q.options,
-                          optionPreviews: q.optionPreviews, preview: q.preview, recommendation: q.recommendation, fromRound: q.fromRound ?? n)
+                          optionPreviews: q.optionPreviews, preview: q.preview, htmlPreview: q.htmlPreview,
+                          optionHtmlPreviews: q.optionHtmlPreviews, recommendation: q.recommendation, fromRound: q.fromRound ?? n)
         }
         let next = carried + [GrillQuestion(id: "r\(n + 1)q", text: "What's the one thing a visitor must understand within five seconds?",
                                            recommendation: "That Loft runs your agents on your own Mac")]
@@ -990,7 +1002,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             cleanItem("a1", "loft", "clone", 9_400_000_000, hoursAgo: 0.1, label: "main clone of loft", note: Self.kept, ticked: false, blocked: "Working", opens: true),
             cleanItem("a1", ".cargo-build", "build", 3_600_000_000, hoursAgo: 0.1, ticked: false, blocked: "Working"),
         ]
-        return items.filter { agentId == nil || $0.agent == agentId }
+        // Another Loft's data folder, as Clean all lists it next to this Loft's (no agent): the iPhone and Mac leave it out.
+        let other = CleanItem(agent: "", path: "/Users/me/.local/share/loft/loft-7c1e9a04", rel: "loft-7c1e9a04", name: "loft-7c1e9a04", kind: "other_loft",
+                              bytes: 42_000_000, changed: Date().addingTimeInterval(-90 * 86400), command: "rm -rf /Users/me/.local/share/loft/loft-7c1e9a04", label: "",
+                              note: "Another Loft's data. It may still be in use and hold work.", warning: "", ticked: false, blocked: "", opens: false, toCheck: nil)
+        return items.filter { agentId == nil || $0.agent == agentId } + (agentId == nil ? [other] : [])
     }
     public func cleanFolders(agentId: String, rel: String) async throws -> [CleanItem] {
         try check()
@@ -1143,6 +1159,18 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                                            ageSeconds: 300, links: [], actions: [
                                             NeedsYouAction(kind: "open", label: "Review in Loft", target: .init(url: "http://loft.local:7777/needs-you"))],
                                            project: "loft", pr: nil), at: 0)
+        }
+        // `-fixture-loftflow-group`: a Lead's proposal for its own group, named with its reach (#1189).
+        if ProcessInfo.processInfo.arguments.contains("-fixture-loftflow-group") {
+            var item = NeedsYouItem(id: "loftflow:2", type: "loftflow", urgency: 2, agent: .init(id: "kiln-lead", name: "Kiln Lead"), taskId: nil,
+                                    title: "Security only on login and payment tickets",
+                                    reason: "Most Kiln tickets touch neither; Security found nothing on the last twelve.",
+                                    text: "Most Kiln tickets touch neither; Security found nothing on the last twelve.", createdAt: Date().addingTimeInterval(-120),
+                                    ageSeconds: 120, links: [], actions: [
+                                        NeedsYouAction(kind: "open", label: "Review in Loft", target: .init(url: "http://loft.local:7777/needs-you"))],
+                                    project: nil, pr: nil)
+            item.loftflow = .init(group: "Kiln", projects: 6)
+            list.items.insert(item, at: 0)
         }
         // `-fixture-probe-permission`: the probe's item, with its command in its own field (#620).
         if ProcessInfo.processInfo.arguments.contains("-fixture-probe-permission"), let p = list.items.first(where: { $0.id == "permission:p1" }) {
@@ -1445,10 +1473,34 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         try check()
         return locked {
             guard let t = taskList.first(where: { $0.id == taskId }), let g = t.github else { return nil }
-            let designWait = ProcessInfo.processInfo.arguments.contains("-fixture-design-wait")
+            let args = ProcessInfo.processInfo.arguments
+            let designWait = args.contains("-fixture-design-wait")
+            let iris = IssueDelivery.DesignWait.Designer(agentId: "designer", agentName: "Iris")
             guard let d = deliveryList.first(where: { !$0.local && $0.repo == g.repo && $0.spec == g.number }) else {
-                guard designWait, t.isStandaloneTicket else { return nil }
-                return IssueDelivery(state: "planned", started: false, agentId: nil, agentName: nil, pr: nil, designWait: .init(tickets: ["#\(g.number)"]))
+                guard t.isStandaloneTicket else { return nil }
+                // Once its design is skipped it's built at once, or waits for Start delivery with nothing else.
+                let skipped = designSkips.contains("\(g.repo)#\(g.number)")
+                if args.contains("-fixture-design-holds") {
+                    if skipped {
+                        return IssueDelivery(state: "running", stateLine: .init(tone: "running", text: "Running."), canPause: true, started: true,
+                                             agentId: "be", agentName: "Backend Agent", pr: g.number + 5)
+                    }
+                    return IssueDelivery(state: "running", stateLine: .init(tone: "needs_you", text: "Needs you: #\(g.number) waits for your design approval"),
+                                         canPause: true, started: true, agentId: nil, agentName: nil, pr: g.number + 5,
+                                         designWait: .init(tickets: ["#\(g.number)"], numbers: [g.number], holds: true, designer: iris))
+                }
+                guard designWait else { return nil }
+                return IssueDelivery(state: "planned", started: false, agentId: nil, agentName: nil, pr: nil,
+                                     designWait: skipped ? nil : .init(tickets: ["#\(g.number)"], numbers: [g.number], designer: iris))
+            }
+            // `-fixture-measures` (#702): its time, Change rounds and Actions minutes, live while it runs, final once done.
+            var measures: (minutes: Int, m: IssueDelivery.Measures)?
+            if args.contains("-fixture-measures"), d.state != "planned" {
+                let live = d.state == "running"
+                let secs: Double = live ? 72 * 60 : 185 * 60
+                measures = (live ? 18 : 41, .init(startedAt: JSONCoding.formatDate(Date().addingTimeInterval(live ? -secs : -86_400)),
+                                                  endedAt: live ? nil : JSONCoding.formatDate(Date().addingTimeInterval(-86_400 + secs)),
+                                                  elapsedSecs: secs, live: live, changeRounds: live ? 1 : 2))
             }
             return IssueDelivery(state: d.state, stateLine: d.stateLine, canPause: d.state == "running", started: d.state != "planned", agentId: nil,
                                  agentName: d.agentName, pr: d.pr, checksUrl: d.checksUrl, ciSince: d.ciSince, spec: true, current: d.current.map { .init(number: $0.number, title: $0.title) },
@@ -1456,8 +1508,46 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                                                                 waitingForCi: $0.waitingForCi, ciSince: $0.ciSince) },
                                  // `-fixture-design-wait`: #44 iOS screen waits for Iris's design (#1126), not for the Lead.
                                  waitingForLead: designWait ? nil : d.waitingForLead, waitingOnYou: d.waitingOnYou, waitsOn: d.waitsOn,
-                                 designWait: designWait ? .init(tickets: ["#44"], designer: .init(agentId: "designer", agentName: "Iris")) : nil)
+                                 designWait: d.designWait, actionsMinutes: measures?.minutes, measures: measures?.m)
         }
+    }
+
+    /// Adds a Delivery to the list (tests).
+    func addDelivery(_ d: DeliverySummary) { locked { deliveryList.append(d) } }
+
+    /// Skip design on an issue page: a standalone ticket's own, or every ticket of a spec that waits.
+    public func skipIssueDesign(taskId: String) async throws -> IssueDeliveryReply {
+        try check()
+        try await Task.sleep(for: .milliseconds(600))
+        guard let g = locked({ taskList.first(where: { $0.id == taskId })?.github }) else { throw APIError.server(status: 404, message: "not found") }
+        return try await skipDesign(repo: g.repo, spec: g.number, ticket: nil)
+    }
+
+    /// Skip design on a chat card or a spec's ticket page: refused when nothing of it waits for the design.
+    public func skipDesign(repo: String, spec: Int, ticket: Int?) async throws -> IssueDeliveryReply {
+        try check()
+        let taskId: String? = try locked {
+            let key = "\(repo)#\(spec)"
+            if let i = deliveryList.firstIndex(where: { !$0.local && $0.repo == repo && $0.spec == spec }) {
+                guard var w = deliveryList[i].designWait, ticket.map({ (w.numbers ?? []).contains($0) }) ?? true else {
+                    throw APIError.server(status: 400, message: "No ticket of spec #\(spec) waits for the design.")
+                }
+                if let ticket, let at = w.numbers?.firstIndex(of: ticket) {
+                    w.tickets.remove(at: at)
+                    w.numbers?.remove(at: at)
+                }
+                deliveryList[i].designWait = ticket == nil || w.tickets.isEmpty ? nil : w
+                designSkips.append(ticket.map { "\(key):\($0)" } ?? key)
+            } else {
+                guard !designSkips.contains(key) else { throw APIError.server(status: 400, message: "#\(spec) doesn't wait for the design.") }
+                designSkips.append(key)
+            }
+            return taskList.first { $0.github?.repo == repo && $0.github?.number == spec }?.id
+        }
+        var d: IssueDelivery?
+        if let taskId { d = try await issueDelivery(taskId: taskId) }
+        return IssueDeliveryReply(delivery: d ?? IssueDelivery(state: "running", started: true, agentId: nil, agentName: nil, pr: nil),
+                                  message: "Skipped the design: the Delivery builds it now, without mockups.")
     }
     /// Start delivery on an open spec without a started Delivery (none, or a planned one): it starts on the Backend Agent
     /// with one ticket.

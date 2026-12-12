@@ -68,6 +68,36 @@ export function deliveryButtons(d: Pick<IssueDelivery, "started" | "can_pause" |
   return { pause: started && !!d?.can_pause, resume: started && !!d?.can_resume, reopen: started && !!d?.can_reopen };
 }
 
+/** The one action a chat card offers for a Delivery (the grill's end card), the same as its spec's page: Start delivery
+ *  before it started, Resume when it stopped, Reopen delivery when it's done and tickets published since are open.
+ *  Null when none applies (running, done with nothing new, its spec PR merged): only its state line shows. `live` is
+ *  the Delivery's summary, undefined before it's read and null when the server has none: what the card saw
+ *  (`startedOnCard`) stands in. Pause stays on the spec's page. */
+export function cardAction(live: Pick<IssueDelivery, "started" | "can_pause" | "can_resume" | "can_reopen"> | null | undefined, startedOnCard: boolean): "start" | "resume" | "reopen" | null {
+  if (!(live ? live.started : startedOnCard)) return "start";
+  const show = deliveryButtons(live ?? null);
+  return show.reopen ? "reopen" : show.resume ? "resume" : null;
+}
+
+/** The action on a spec's issue card in the chat: [`cardAction`] from its Delivery as the card read it (`d`: undefined
+ *  until read, null when it has none yet, so Start makes it). Nothing until it's read, and no Start on a spec someone
+ *  else owns (`ownedElsewhere`), as on its page; once started, Resume or Reopen delivery whoever owns it. */
+export function issueCardAction(d: Pick<IssueDelivery, "started" | "can_pause" | "can_resume" | "can_reopen"> | null | undefined, ownedElsewhere: boolean): "start" | "resume" | "reopen" | null {
+  if (d === undefined) return null;
+  const action = cardAction(d, false);
+  return action === "start" && ownedElsewhere ? null : action;
+}
+
+/** The colour of the dot before a chat card's state line: its tone's, but `warn` when it's done with tickets to build
+ *  (Reopen delivery waits on the user) and `merged` once its spec PR merged. */
+export type StateDot = "accent" | "bad" | "muted" | "warn" | "good" | "merged";
+
+export function stateDot(live: Pick<IssueDelivery, "state" | "can_reopen" | "pr_merged">, tone: DeliveryTone): StateDot {
+  if (live.state === "merged" || live.pr_merged) return "merged";
+  if (tone === "done") return live.can_reopen ? "warn" : "good";
+  return ({ running: "accent", ci: "accent", final: "accent", stalled: "bad", paused: "muted", needs_you: "warn" } as const)[tone];
+}
+
 /** The title a started Delivery's card shows for each tone. */
 export const TONE_TITLE: Record<DeliveryTone, string> = {
   running: "Running",
@@ -118,11 +148,11 @@ type Ticket = NonNullable<IssueDelivery["tickets"]>[number];
 /** A segment of the progress bar: done, in play, waiting for CI, needs you, or still to do (open, built elsewhere). */
 export type Segment = "done" | "active" | "ci" | "you" | "todo";
 
-/** One segment per ticket, in ticket order. */
-export function barSegments(d: Pick<IssueDelivery, "tickets" | "waiting_on_you"> | null): Segment[] {
+/** One segment per ticket, in ticket order. A ticket waiting for the user's design approval needs them too. */
+export function barSegments(d: Pick<IssueDelivery, "tickets" | "waiting_on_you" | "design_wait"> | null): Segment[] {
   return (d?.tickets ?? []).map((t) => {
     if (t.state === "closed") return "done";
-    if (t.state === "needs_human" || d?.waiting_on_you?.includes(t.number)) return "you";
+    if (t.state === "needs_human" || d?.waiting_on_you?.includes(t.number) || d?.design_wait?.numbers?.includes(t.number)) return "you";
     if (t.waiting_for_ci) return "ci";
     if (["started", "review", "changes", "closing"].includes(t.state)) return "active";
     return "todo";
@@ -145,7 +175,7 @@ export function ticketRows(d: Pick<IssueDelivery, "tickets" | "waiting_for_lead"
   });
 }
 
-/** The minutes on the card's meta line ("9 min of Actions"), with what they used up of the Billing account's Included usage as its tooltip when macOS or
+/** The minutes on the card's measures line ("9 min of Actions"), with what they used up of the Billing account's Included usage as its tooltip when macOS or
  *  Windows jobs weigh more; null when the server sends none. */
 export function actionsMinutes(d: Pick<IssueDelivery, "started" | "actions_minutes" | "actions_weighted"> | null): { text: string; title?: string } | null {
   if (!d?.started || typeof d.actions_minutes !== "number") return null;

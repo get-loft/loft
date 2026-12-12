@@ -108,6 +108,10 @@ struct NeedsYouRow: View {
                 Spacer(minLength: 0)
                 if let age = item.createdAt { Text(age.shortAgo).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(WebTheme.fg3) }
             }
+            // A Lead's LoftFlow proposal: who and for what, a group with its reach, as on the iPhone.
+            if let by = item.proposedBy {
+                Text(by).font(.system(size: 12.5, weight: .medium)).foregroundStyle(WebTheme.fg2).accessibilityIdentifier("needsYouProposedBy")
+            }
             if let s = assist?.summary {
                 Label(s, systemImage: "sparkles").accessibilityLabel("Summary: \(s)")
             }
@@ -167,13 +171,19 @@ struct NeedsYouRow: View {
         switch a.kind {
         case "open":
             if let t = a.target {
-                Button(a.label) {
+                Button {
                     if let s = t.url {
                         if let u = PushDestination.needsYouLink(s, loftHost: store.api?.baseURL.host(), tailnetHost: store.info?.host) { openURL(u) }
                     } else if t.screen == "task" {
                         nav.section = .issues
                     } else if let id = t.agentId {
                         nav.openChat(id)
+                    }
+                } label: {
+                    // ↗ when it leaves the app for a web page.
+                    HStack(spacing: 3) {
+                        Text(a.label)
+                        if t.url != nil { Image(systemName: "arrow.up.right").imageScale(.small).accessibilityHidden(true) }
                     }
                 }
             }

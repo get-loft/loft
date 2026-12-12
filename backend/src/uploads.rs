@@ -42,6 +42,20 @@ const TYPES: [(&str, &str); 7] = [
     ("webm", "video/webm"),
 ];
 
+/// An HTML grill preview's or spec mockup's limit, in characters; also the html Component's `maxLength`.
+pub const MAX_HTML_CHARS: usize = 200_000;
+
+/// Whether a local path the agent gave (a grill preview, a spec mockup) is an HTML page: a `.html` name, any case.
+pub fn is_html_path(path: &str) -> bool {
+    std::path::Path::new(path.trim()).extension().is_some_and(|e| e.eq_ignore_ascii_case("html"))
+}
+
+/// A stored HTML preview's name (`<uuid>.html`). Kept out of `TYPES`: it's never an image in a message, and it's
+/// served as text, never as a page on Loft's origin.
+fn is_html(file: &str) -> bool {
+    file.split_once('.').is_some_and(|(stem, ext)| ext == "html" && uuid::Uuid::parse_str(stem).is_ok())
+}
+
 fn is_video(file: &str) -> bool {
     media_type(file).is_some_and(|t| t.starts_with("video/"))
 }
@@ -139,6 +153,33 @@ pub fn import_image(state: &AppState, agent_id: &str, path: &str) -> Result<Stri
     Ok(file)
 }
 
+/// Copies an HTML page the agent made (a grill preview) into its uploads, at most `MAX_HTML_CHARS` of UTF-8, and
+/// returns the stored name. A relative path is taken from the agent's workspace.
+pub fn import_html(state: &AppState, agent_id: &str, path: &str) -> Result<String, String> {
+    let text = read_html(state, agent_id, path)?;
+    let file = format!("{}.html", uuid::Uuid::new_v4());
+    let d = dir(state, agent_id);
+    std::fs::create_dir_all(&d).and_then(|_| std::fs::write(d.join(&file), text)).map_err(|e| format!("can't copy {path}: {e}"))?;
+    Ok(file)
+}
+
+/// Reads an HTML page the agent made (a grill preview or a spec mockup): at most `MAX_HTML_CHARS` of UTF-8. A
+/// relative path is taken from the agent's workspace.
+pub fn read_html(state: &AppState, agent_id: &str, path: &str) -> Result<String, String> {
+    let too_big = || format!("{path} is over {MAX_HTML_CHARS} characters");
+    let bytes = read_file(state, agent_id, path, (MAX_HTML_CHARS * 4) as u64).map_err(|e| match e {
+        ReadError::Missing => format!("no file at {path}"),
+        ReadError::TooBig(_) => too_big(),
+        ReadError::Outside => format!("{path} isn't in your workspace: Loft reads files only there"),
+        ReadError::Io(e) => format!("can't read {path}: {e}"),
+    })?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("{path} isn't UTF-8 text"))?;
+    if text.chars().count() > MAX_HTML_CHARS {
+        return Err(too_big());
+    }
+    Ok(text)
+}
+
 /// Reads an image file the agent made, under the same filter and limit as an uploaded image: its bytes and the
 /// extension its bytes call for. A relative path is taken from the agent's workspace.
 pub fn read_image(state: &AppState, agent_id: &str, path: &str) -> Result<(Vec<u8>, &'static str), String> {
@@ -185,7 +226,7 @@ pub fn read_file(state: &AppState, agent_id: &str, path: &str, max_bytes: u64) -
 
 /// Removes uploads by name, e.g. previews copied for a round that was then refused.
 pub fn remove(state: &AppState, agent_id: &str, files: &[String]) {
-    for f in files.iter().filter(|f| media_type(f).is_some()) {
+    for f in files.iter().filter(|f| media_type(f).is_some() || is_html(f)) {
         let _ = std::fs::remove_file(dir(state, agent_id).join(f));
     }
 }
@@ -214,7 +255,9 @@ pub async fn get(State(state): State<AppState>, Path((id, file)): Path<(String, 
     if !crate::api::is_plain_id(&id) {
         return not_found().into_response();
     }
-    let Some(ty) = media_type(&file) else { return not_found().into_response() };
+    // An HTML preview goes out as plain text, which the web draws in a sealed frame: never a page on Loft's origin.
+    let html = is_html(&file);
+    let Some(ty) = media_type(&file).or(html.then_some("text/plain; charset=utf-8")) else { return not_found().into_response() };
     let path = dir(&state, &id).join(&file);
     if !path.is_file() {
         return not_found().into_response();
@@ -224,6 +267,10 @@ pub async fn get(State(state): State<AppState>, Path((id, file)): Path<(String, 
         Ok(mut r) => {
             // Names are random and never reused, so the bytes behind one never change.
             r.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("private, max-age=31536000, immutable"));
+            if html {
+                r.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+                r.headers_mut().insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static("sandbox"));
+            }
             r.map(axum::body::Body::new).into_response()
         }
         Err(_) => not_found().into_response(),
@@ -601,6 +648,16 @@ mod tests {
             assert!(matches!(read(p), Err(ReadError::Outside)), "{p}");
         }
         assert!(matches!(read("docs/none.md"), Err(ReadError::Missing)));
+    }
+
+    #[test]
+    fn is_html_path_trims_and_ignores_case() {
+        for p in ["home.html", "Home-Full.HTML", "mocks/home.html ", " home.Html"] {
+            assert!(is_html_path(p), "{p}");
+        }
+        for p in ["home.png", "home.htm", "html", "home.html.png", ""] {
+            assert!(!is_html_path(p), "{p}");
+        }
     }
 
     #[cfg(windows)]

@@ -54,6 +54,8 @@ export type Agent = {
   fresh_context?: string;
   /** Whether that setting applies: to every agent but a Lead that only coordinates (its team has a Dev). */
   fresh_context_applies?: boolean;
+  /** What it can fix in a Delivery review: "nothing", "tests_docs" or "anything", its role's default when it has none of its own. */
+  can_fix?: string;
   avatar: Avatar;
   status: "idle" | "running" | "waiting" | "error" | string;
   status_text: string;
@@ -165,6 +167,8 @@ export type IssueDelivery = {
   can_resume?: boolean;
   /** Reopen delivery applies: it's done, and tickets published into the spec since are open. */
   can_reopen?: boolean;
+  /** Its spec PR merged, and Loft closed the spec and its tickets. An older server doesn't send it. */
+  pr_merged?: boolean;
   /** A ticket, or the final review, waits for the user after too many changes rounds. */
   needs_human?: boolean;
   started: boolean;
@@ -187,13 +191,15 @@ export type IssueDelivery = {
   actions_minutes?: number | null;
   /** `actions_minutes` as they use up the Billing account's Included usage (each job by its runner's price over Linux's: macOS about 10.3×, Windows about 1.67×); null when `actions_minutes` is. An older server doesn't send it. */
   actions_weighted?: number | null;
+  /** Its time and Change rounds; null before it started. An older server doesn't send it. */
+  measures?: DeliveryMeasures | null;
   spec?: boolean;
   current?: { number: number; title: string } | null;
   /** What the spec's tickets wait on outside it: starting it before those close leaves them waiting. */
   waits_on?: WaitsOn[];
   /** `waiting_for_ci`: its reviewers all passed, only its CI is left (no agent on it), since `ci_since` (RFC 3339).
    *  `rounds`: its changes rounds so far; `log`: each submit, verdict and CI result, oldest first (an older server sends neither). */
-  tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; step?: string | null; rounds?: number; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
+  tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; step?: string | null; rounds?: number; change_rounds?: ChangeRound[]; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
   /** With a Lead on the team: the ready tickets nobody has yet, while the Lead hands them out. */
   waiting_for_lead?: number[];
   /** Tickets that had too many rounds of changes: no agent runs them until the user resumes. */
@@ -219,6 +225,27 @@ export type IssueDelivery = {
   /** Not started, nobody planned it, and agents of more than one group work in its project: the groups Start delivery
    *  asks the user to pick from. An older server doesn't send it. */
   groups?: string[];
+};
+
+/** A Change round: when it opened and who asked for it, each a role ("qa", "security", "designer", "code_reviewer") or "ci". */
+export type ChangeRound = { at: string; by: string[] };
+
+/** A CI job that failed on commit `head` and passed on Loft's re-run, at `at`, with the link to its failed run.
+ *  `tickets`: those waiting for that CI; none for the ready spec PR's. */
+export type FlakyJob = { at: string; head: string; job: string; url: string; tickets?: number[] };
+
+/** A Delivery's measures. `started_at` and `elapsed_secs` are null for one started before Loft measured them;
+ *  `elapsed_secs` runs to `ended_at`, or to the read while it's `live`. `change_rounds`: all of them, its tickets' and
+ *  its final review's; `by`: how many each role (or "ci") asked for; `final`: the final review's own. */
+export type DeliveryMeasures = {
+  started_at: string | null;
+  ended_at: string | null;
+  elapsed_secs: number | null;
+  live: boolean;
+  change_rounds: number;
+  by: Record<string, number>;
+  final?: ChangeRound[];
+  flaky?: FlakyJob[];
 };
 
 /** A spec's ticket as GitHub has it, on someone else's spec. `repo`: set when it isn't in the spec's repo (Take over
@@ -313,6 +340,12 @@ export type GrillQuestion = {
   option_previews?: (string | null)[];
   /** An image shown with the question (an upload's name): a mockup or a diagram. Missing when there's none. */
   preview?: string | null;
+  /** An HTML mockup shown with the question (an upload's name, `.html`), drawn in a sealed frame. Missing when there's none. */
+  html_preview?: string | null;
+  /** An HTML mockup per option, like `option_previews`. Missing when no option has one. */
+  option_html_previews?: (string | null)[];
+  /** The width the HTML previews are designed at: 1440 (desktop) or 390 (phone). Only with an HTML preview. */
+  preview_width?: number | null;
   /** The agent's proposed answer; "yes" accepts it. */
   recommendation: string;
   /** discuss: the answer is a comment, not a decision; decided: left to the agent, its recommendation stands; carried: sent unanswered. */
@@ -375,8 +408,22 @@ export type EndCard = CardSpec & {
   setup: { agent_id: string; message: string; sent_at?: string } | null;
 };
 
-/** UI tickets waiting for the design (`#41`, or a plan kept in Loft's titles in quotes), and the project's Designer, null once its UI grill started or with no Designer. */
-export type DesignWait = { tickets: string[]; designer: { agent_id: string; agent_name: string } | null };
+/** Tickets waiting for the design (`#41`, or a plan kept in Loft's titles in quotes), and the project's Designer, null
+ *  once its UI grill started or with no Designer.
+ *  `numbers`: the same tickets by number, so a spec's ticket's own page knows it waits.
+ *  `holds`: the wait is all that holds the started Delivery, so its state line says who waits (Needs you): the cards show
+ *  only the wait's buttons.
+ *  `no_designer`: the team has none to run the UI grill, so the cards offer asking `setup` (the setup agent, with its
+ *  message) for one in its place.
+ *  An older server sends none of `numbers`, `holds`, `no_designer` and `setup`. */
+export type DesignWait = {
+  tickets: string[];
+  numbers?: number[];
+  holds?: boolean;
+  designer: { agent_id: string; agent_name: string } | null;
+  no_designer?: boolean;
+  setup?: { agent_id: string; agent_name: string; message: string } | null;
+};
 
 /** `design`: started with only UI tickets waiting for the design (`ticket` is then 0). */
 export type DeliveryStarted = { ticket: number; title?: string; agent_id: string; agent_name: string; at: string; design?: string[] };
@@ -600,8 +647,14 @@ export type PullRequest = {
   error: string | null;
   checked_at: string | null;
   created_at: string;
-  /** Label names, as GitHub has them (the verdicts are tests:green, qa:passed, security:passed and their failures). */
+  /** Label names, as GitHub has them (the verdicts are tests:green, qa:passed, security:passed, design:passed and
+   *  their failures). */
   labels?: string[];
+  /** The verdict kinds it needs passed on its head (tests, qa, security, design), from its project's LoftFlow. A kind
+   *  has passed on the head when its pass label is in `labels` and `passes_sha` is `head_sha`. An older server doesn't
+   *  send them. */
+  needs?: string[];
+  passes_sha?: string;
   /** Commits on the base the branch doesn't have; 0 when up to date. An older server doesn't send it. */
   behind_by?: number;
   /** Some head of it changed `.github/workflows/` or `.github/actions/`, which run with the repo's secrets; it stays
@@ -728,8 +781,12 @@ export type Settings = {
   build_output_days: number;
   /** Days with no change after which the sweep deletes a clone or worktree git says is safe: a whole number from 1 to 365, 7 by default. */
   idle_clone_days: number;
+  /** Days with no change after which the daily sweep deletes an agent's session transcripts, never its current one: a whole number from 1 to 365, 14 by default. */
+  transcript_days: number;
   /** MB an agent's notes/ + scratch/ take together past which Needs you warns and Clean shows the agent: 500 by default. */
   notes_warn_mb: number;
+  /** GB Loft's total on disk passes for a warning in Needs you; nothing is deleted for it: 30 by default. */
+  loft_warn_gb: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
   /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */
@@ -754,12 +811,19 @@ export type WorkspaceSizes = {
   low_disk_bytes: number;
   /** Past this, an agent's notes/ + scratch/ get a warning: Settings → Disk's MB. */
   notes_warn_bytes: number;
+  /** What Loft keeps on disk by category, biggest first, adding up to the total; past `loft_warn_bytes`, Needs you warns. */
+  loft: LoftDisk;
+  loft_warn_bytes: number;
   /** The shared Rust build cache: whether sccache is installed, what its cache takes, and its cap. */
   sccache: { installed: boolean; bytes: number; limit_bytes: number };
 } & MeasuredSizes;
 
 /** The sizes are the last measured: when the oldest shown was (null: just now), and whether old ones are being
  * measured again (asked again once done, they show the new ones). */
+/** Settings → Disk's categories: the agents' Simulator devices and DerivedData only on the Mac. */
+export type DiskCategoryKey = "devices" | "clones" | "scratch" | "transcripts" | "models" | "other_lofts" | "derived" | "build" | "notes";
+export type LoftDisk = { total_bytes: number; categories: { key: DiskCategoryKey; bytes: number }[] };
+
 export type MeasuredSizes = { measured_at: string | null; measuring: boolean };
 /** A process an idle agent left running, listed in Clean; `age_secs` is how long ago it started. */
 export type LeftProcess = { pid: number; command: string; age_secs: number };
@@ -773,8 +837,11 @@ export type CleanItem = {
   path: string;
   rel: string;
   name: string;
-  /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). */
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived";
+  /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). "device": the agent's
+   * Simulator device, on the Mac only: `path` is its folder, and deleting it erases its data (the device stays).
+   * "transcripts": the agent's sessions but its current one, in one row: `path` is its transcripts folder, which stays.
+   * "other_loft": another Loft's data folder on this machine, in Clean all only, owned by no agent and never ticked. */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft";
   bytes: number;
   changed: string;
   command: string;
@@ -788,15 +855,37 @@ export type CleanItem = {
   to_check?: boolean;
   /** Locked because the git check couldn't tell ("Can't confirm…", "Can't check…"), not for work it found. */
   doubt: boolean;
-  /** A clone or worktree kept only by these ignored files that aren't build output: it offers Delete anyway. */
+  /** What the git check that locks it found deleting it would lose, for Delete anyway; null when no check locks it. */
+  loses?: Loses | null;
+  /** The category of Settings → Disk it is in, which Clean filters by (`?category=`); "" for none. */
+  category?: DiskCategoryKey | "";
+};
+/** What deleting a clone, worktree or folder of repos would lose, as the Check found it: one entry per repo with
+ * something to lose (`repo` "" for a clone or worktree, its path in a folder), and whether a repo outside it borrows
+ * its git objects. */
+export type Loses = { repos: RepoLoses[]; lends: boolean };
+export type RepoLoses = {
+  repo: string;
+  /** Commits not pushed (or that it can't confirm are, `doubt`) by branch, with the branch's last commit. */
+  commits: { branch: string; count: number; tip: string; doubt: boolean }[];
+  /** Files whose changes are only in the work tree, the first ones by name, and how many there are. */
+  files: string[];
+  files_count: number;
+  stashes: number;
+  tags: string[];
   ignored: string[];
+  worktrees: string[];
+  /** A remote that couldn't be reached, with git's error. */
+  unreachable: { remote: string; error: string } | null;
+  /** Why the Check couldn't look: anything in it may be lost. */
+  unchecked: string | null;
 };
 /** Clean's Check of a clone or worktree: "safe" (clean and pushed), "unsafe" (unpushed commits or uncommitted
- * changes) or "unknown" (Loft wouldn't run git there, or commits it can't confirm are pushed), and what to say.
- * `ignored`: the ignored files that alone keep it, for Delete anyway. */
-export type GitCheck = { state: "safe" | "unsafe" | "unknown"; lines: string[]; ignored?: string[] };
-/** A clone to delete anyway, with the ignored files its confirmation listed. */
-export type CleanAnyway = { path: string; ignored: string[] };
+ * changes) or "unknown" (Loft wouldn't run git there, or commits it can't confirm are pushed), what to say, and what
+ * deleting it would lose, for Delete anyway. */
+export type GitCheck = { state: "safe" | "unsafe" | "unknown"; lines: string[]; loses?: Loses };
+/** An item to delete anyway, with what its confirmation listed. */
+export type CleanAnyway = { path: string; loses: Loses };
 /** A clean's log, live while `running`: each removal (or its error), what was skipped, and the totals. */
 export type CleanLog = {
   at: string | null;
@@ -808,8 +897,9 @@ export type CleanLog = {
   sweep?: boolean;
   /** When it finished; missing while it runs and from older Loft versions. */
   ended_at?: string | null;
-  /** `done` is what was done when it isn't a removal, like "Shut down" a Simulator device (`rel` is its name). */
-  lines: { agent: string; path: string; rel: string; bytes: number; error: string | null; command: string; done?: string }[];
+  /** `done` is what was done when it isn't a removal, like "Shut down" a Simulator device (`rel` is its name).
+   * `anyway`: a Delete anyway, with what it lost, or "" (with `error`) when it was refused. */
+  lines: { agent: string; path: string; rel: string; bytes: number; error: string | null; command: string; done?: string; anyway?: string }[];
   skipped: CleanSkip[];
   freed_bytes: number;
   removed: number;
@@ -967,6 +1057,16 @@ export type ProjectSetting =
   | (ProjectSettingBase & { kind: "choice" | "branch" | "merge_method"; default: string; value: string })
   | (ProjectSettingBase & { kind: "reviewers"; default: string[]; value: string[]; reviewers: ReviewerRow[] })
   | (ProjectSettingBase & { kind: "number"; default: number; value: number; min: number; max: number; unit: string });
+/** One entry of the Component registry: what an agent can `show` (`agents`), or a card only Loft places. Its
+ * fields are its data's, in words, required ones first. */
+export type RegistryComponent = {
+  name: string;
+  title: string;
+  purpose: string;
+  agents: boolean;
+  example: unknown;
+  fields: { name: string; type: string; optional: boolean; description: string | null }[];
+};
 export type ProjectSettingsView = { project: string; settings: ProjectSetting[] };
 /** The team defaults new agents of a project start on, shown together with "Apply to the team now". */
 export const TEAM_SETTINGS = ["team_model", "team_effort", "team_subagent_model"];
@@ -1001,8 +1101,6 @@ export function grillError(e: unknown) {
 
 /** A booted simulator; `agent` is the agent whose device it is, null for one the user booted. */
 export type Simulator = { udid: string; name: string; runtime: string; agent: { id: string; name: string } | null };
-/** An agent's Simulator device, for Settings → Disk: its size on disk and whether it is booted. No agent: an orphan, which the tidy deletes. */
-export type AgentDevice = { udid: string; name: string; state: string; bytes: number; agent: { id: string; name: string } | null };
 /** Points are fractions of the screen, 0–1. */
 export type SimulatorInput =
   | { action: "tap"; x: number; y: number }
@@ -1015,8 +1113,6 @@ export type AgentCommand = { name: string; description: string; tag: "passthroug
 
 export const api = {
   simulators: () => req<{ interactive: boolean; devices: Simulator[]; error?: string }>("GET", "/simulator"),
-  /** Agents' Simulator devices, biggest first; none without Xcode. */
-  agentDevices: () => req<{ devices: AgentDevice[] }>("GET", "/simulator/devices"),
   simulatorInput: (udid: string, input: SimulatorInput) => req<{ ok: boolean }>("POST", "/simulator/input", { udid, ...input }),
   info: () => req<Info>("GET", "/info"),
   /** Hosted, in an org (org.rs): `on` is false everywhere else. */
@@ -1054,6 +1150,8 @@ export const api = {
   voiceChoose: (model: WhisperModelId) => req<Whisper>("PUT", "/voice/model", { model }),
   voiceRemove: () => req<Whisper>("DELETE", "/voice/model"),
   settings: () => req<SettingsView>("GET", "/settings"),
+  /** The Component registry, for Settings → Components. */
+  components: () => req<RegistryComponent[]>("GET", "/components"),
   /** github_token: undefined keeps the saved token, "" removes it. */
   saveSettings: (s: Omit<Settings, "github_token" | "backup_dir"> & { github_token?: string; backup_dir?: string }) => req<SettingsView>("PUT", "/settings", s),
   /** The project's option "the Lead can start and resume Deliveries", its limits and the log of changes. */
@@ -1110,8 +1208,14 @@ export const api = {
   projectMergeMethods: (project: string) => req<ProjectMergeMethods>("GET", `/project-settings/merge-methods?project=${encodeURIComponent(project)}`),
   projectLabels: (project: string) => req<{ repo: string; labels: string[] }>("GET", `/project-settings/labels?project=${encodeURIComponent(project)}`),
   loftflow: (project: string) => req<LoftFlowView>("GET", `/projects/loftflow?project=${encodeURIComponent(project)}`),
-  setLoftflow: (project: string, steps: FlowStep[]) => req<LoftFlowView>("PUT", "/projects/loftflow", { project, steps }),
+  setLoftflow: (project: string, steps: FlowStep[], from?: string) => req<LoftFlowView>("PUT", "/projects/loftflow", { project, steps, from }),
+  removeLoftflow: (project: string) => req<LoftFlowView>("DELETE", `/projects/loftflow?project=${encodeURIComponent(project)}`),
   draftLoftflow: (project: string, text: string) => req<{ lead: { id: string; name: string; avatar: Avatar } }>("POST", "/projects/loftflow/draft", { project, text }),
+  /** A group's LoftFlow (#1187): read, saved and removed by the group's name. */
+  groupLoftflow: (group: string) => req<LoftFlowView>("GET", `/projects/loftflow?group=${encodeURIComponent(group)}`),
+  setGroupLoftflow: (group: string, steps: FlowStep[], follow: string[] = []) => req<LoftFlowView>("PUT", "/projects/loftflow", { group, steps, follow }),
+  removeGroupLoftflow: (group: string) => req<LoftFlowView>("DELETE", `/projects/loftflow?group=${encodeURIComponent(group)}`),
+  draftGroupLoftflow: (group: string, text: string) => req<{ lead: { id: string; name: string; avatar: Avatar } }>("POST", "/projects/loftflow/draft", { group, text }),
   decideLoftflow: (id: number, decision: "approve" | "reject") => req<LoftFlowView>("POST", `/projects/loftflow/proposals/${id}`, { decision }),
 
   agents: () => req<Agent[]>("GET", "/agents"),
@@ -1125,7 +1229,7 @@ export const api = {
   needsYouClearAll: (ids: string[]) => req<{ ok: boolean; cleared: number }>("POST", "/needs-you/dismiss-all", { ids }),
   /** Sends one of a Needs you item's actions as the item gives it; its path starts with `/api`. */
   needsYouCall: (a: NeedsYouAction, body?: Record<string, unknown>) =>
-    req<{ delivered_to?: unknown }>(a.method ?? "POST", (a.path ?? "").replace(/^\/api(?=\/)/, ""), body ?? a.body ?? {}),
+    req<{ delivered_to?: unknown; busy?: boolean }>(a.method ?? "POST", (a.path ?? "").replace(/^\/api(?=\/)/, ""), body ?? a.body ?? {}),
   agentsSummary: () => req<AgentsSummary>("GET", "/agents/summary?totals=true"),
   /** The Home's Stats tab: this calendar week and the 11 before it. */
   weekStats: () => req<import("./weekStats").WeekStats>("GET", "/stats/weeks"),
@@ -1150,12 +1254,19 @@ export const api = {
     req<{ ok: boolean; duplicate?: boolean; message: Message }>("POST", `/agents/${id}/messages/${messageId}/ui-grill?entry=${entry}`),
   /** "Start delivery" on an end-of-planning card: starts the spec's first ready ticket on the team's Dev, once. */
   startDelivery: (id: string, messageId: number, repo: string, spec: number, initGit = false) =>
-    req<{ ok: boolean; duplicate?: boolean; needs_git?: boolean; dir?: string; message: Message }>("POST", `/agents/${id}/messages/${messageId}/start-delivery?repo=${encodeURIComponent(repo)}&spec=${spec}${initGit ? "&init_git=true" : ""}`),
+    req<{ ok: boolean; needs_git?: boolean; dir?: string; message: Message }>("POST", `/agents/${id}/messages/${messageId}/start-delivery?repo=${encodeURIComponent(repo)}&spec=${spec}${initGit ? "&init_git=true" : ""}`),
   /** Where a Delivery stands: for a plan kept in Loft, "ready" means Merge can run. */
   deliveryState: (repo: string, spec: number) =>
     req<{ state: string; local: boolean; branch: string; base: string }>("GET", `/deliveries/state?repo=${encodeURIComponent(repo)}&spec=${spec}`),
   /** Merge for a plan kept in Loft: its spec branch into the project's checked-out base, when the tree is clean. */
   mergeDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/merge", { repo, spec }),
+  /** Resume on a chat card: a stalled or paused Delivery (or one waiting for the user) carries on. */
+  resumeDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/resume", { repo, spec }),
+  /** Skip design on a chat card: the ticket that waits for the design is built without one, at once. `ticket` left out
+   *  skips a standalone ticket's own, or on a spec every ticket that waits. */
+  skipDesign: (repo: string, spec: number, ticket?: number) => req<IssueDelivery & { ok: boolean; message: string }>("POST", "/deliveries/skip-design", { repo, spec, ticket }),
+  /** Reopen delivery on a chat card: a done Delivery builds the tickets published since; its spec PR goes back to draft. */
+  reopenDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/reopen", { repo, spec }),
   /** Stores a pasted image for the next message; send its `file` in `send`'s images. */
   upload: async (id: string, image: Blob) => {
     const res = await fetch(`/api/agents/${id}/uploads`, { method: "POST", body: image });
@@ -1222,6 +1333,9 @@ export const api = {
   startIssueDelivery: (id: string, group?: string) => req<IssueDelivery & { ok: boolean; duplicate: boolean; ticket: number }>("POST", `/issues/${id}/start-delivery${group ? `?group=${encodeURIComponent(group)}` : ""}`),
   /** Resume on a stalled or paused Delivery: Loft checks what was done meanwhile, then wakes only the agent its step waits on. */
   resumeIssueDelivery: (id: string) => req<IssueDelivery & { ok: boolean; message: string }>("POST", `/issues/${id}/resume-delivery`),
+  /** Skip design on a standalone ticket's issue, or on a spec's page every ticket that waits: built without a design, at
+   *  once (on Start delivery, before it). */
+  skipIssueDesign: (id: string) => req<IssueDelivery & { ok: boolean; message: string }>("POST", `/issues/${id}/skip-design`),
   /** Take over on a spec someone else owns: you become the Owner of the spec and its open tickets on GitHub, so this Loft delivers it. */
   takeOverSpec: (id: string) => req<{ ok: boolean; already: boolean; owner: string; previous: string | null; mockups_elsewhere: boolean; message: string }>("POST", `/issues/${id}/take-over`, {}),
   /** Pause on a running Delivery: Loft stops the run working on it and sends no more wakes until Resume. */
@@ -1307,7 +1421,8 @@ export const api = {
   pullRequests: (agentId?: string) => req<PullRequest[]>("GET", `/pull-requests${agentId ? `?agent_id=${agentId}` : ""}`),
   refreshPullRequest: (id: string) => req<PullRequest>("POST", `/pull-requests/${id}/refresh`),
   /** Merges with the project's merge method. */
-  mergePullRequest: (id: string) => req<PullRequest>("POST", `/pull-requests/${id}/merge`, {}),
+  // `sha`: the head shown, so a PR that moved on since isn't merged.
+  mergePullRequest: (id: string, sha?: string) => req<PullRequest>("POST", `/pull-requests/${id}/merge`, { sha }),
   /** `answers` answers an `AskUserQuestion` prompt: the pick per question text. */
   decide: (id: string, decision: "allow_once" | "allow_always" | "deny", rule?: string, answers?: Record<string, string>) =>
     req<PermissionRequest>("POST", `/permissions/${id}`, { decision, rule, answers }),

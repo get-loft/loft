@@ -32,6 +32,18 @@ const AFTER = task("spec-5", { title: "After it", labels: ["spec"], project: "de
 const PEDRO = task("spec-6", { title: "Pedro's spec", labels: ["spec"], github: { repo: "octo/loft", number: 60, url: "", state: "open", updated_at: "", sub_total: 1 } });
 const MINE = task("spec-7", { title: "My spec", labels: ["spec"], github: { repo: "octo/loft", number: 70, url: "", state: "open", updated_at: "", sub_total: 1 } });
 const designWait = { tickets: ["octo/loft#61"], designer: { agent_id: "des", agent_name: "Designer" } };
+// A standalone ticket that waits for the design (#680).
+const ALONE = task("tick-9", { title: "Date field", labels: ["ready-for-agent", "ui", "needs-design"], github: { repo: "octo/loft", number: 971, url: "", state: "open", updated_at: "" } });
+// #682: a started spec whose #81 waits for the design, all that holds it while `heldOnly`.
+const HELD = task("spec-8", { title: "Held spec", labels: ["spec"], github: { repo: "octo/loft", number: 80, url: "", state: "open", updated_at: "", sub_total: 2 } });
+let heldOnly = true;
+const heldDelivery = () => ({
+  state: "running", started: true, owner: "octo-me", owner_is_you: true, can_pause: true, can_resume: false, can_reopen: false,
+  state_line: heldOnly ? { tone: "needs_you", text: "Needs you: #81 waits for your design approval" } : { tone: "running", text: "Running." },
+  design_wait: { tickets: ["#81"], numbers: [81], holds: heldOnly, designer: { agent_id: "des", agent_name: "Designer" } },
+});
+let aloneSkipped = false;
+let mineSkipped = false;
 const waitsOnPick = [{ blocker: "octo/demo#21", delivery: { repo: "octo/demo", spec: 20, project: "demo", started: false, issue_id: "spec-4", groups: GROUPS } }];
 
 let calls: { method: string; url: string }[] = [];
@@ -39,9 +51,13 @@ let started = false;
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   const method = init?.method ?? "GET";
   calls.push({ method, url });
-  const body = url.endsWith("/api/issues") ? [SPEC, TICKET, FRESH, LOCAL, ...KIDS, PICK, AFTER, PEDRO, MINE]
+  const body = url.endsWith("/api/issues") ? [SPEC, TICKET, FRESH, LOCAL, ...KIDS, PICK, AFTER, PEDRO, MINE, ALONE, HELD]
+    : url.endsWith("/spec-8/delivery") ? heldDelivery()
     : url.endsWith("/spec-6/delivery") ? { state: "planned", started: false, owner: "pedro", owner_is_you: false, design_wait: designWait }
-    : url.endsWith("/spec-7/delivery") ? { state: "planned", started: false, owner: "octo-me", owner_is_you: true, design_wait: designWait }
+    : url.endsWith("/spec-7/skip-design") ? ((mineSkipped = true), { ok: true, message: "Skipped.", state: "planned", started: false })
+    : url.endsWith("/spec-7/delivery") ? { state: "planned", started: false, owner: "octo-me", owner_is_you: true, ...(mineSkipped ? {} : { design_wait: designWait }) }
+    : url.endsWith("/tick-9/skip-design") ? ((aloneSkipped = true), { ok: true, message: "Skipped.", state: "planned", started: false })
+    : url.endsWith("/tick-9/delivery") ? (aloneSkipped ? { state: "planned", started: false } : { state: "planned", started: false, design_wait: { tickets: ["#971"], designer: { agent_id: "des", agent_name: "Designer" } } })
     : url.endsWith("/spec-4/delivery") ? { state: "planned", started: false, groups: GROUPS }
     : url.endsWith("/spec-5/delivery") ? { state: "planned", started: false, waits_on: waitsOnPick }
     : url.includes("/start-delivery?group=") ? { ok: true, duplicate: false, ticket: 21, state: "running", started: true }
@@ -165,6 +181,8 @@ test("a spec waiting for its Delivery shows its fields and Start delivery, which
   assert.ok(card, div.innerHTML);
   const text = card.textContent!;
   for (const s of ["Spec", "octo/loft#798", "Loft issue links", "loft", "0 of 4 tickets done", "Start delivery"]) assert.ok(text.includes(s), `${s} in ${text}`);
+  // #1159: `#number title` is the link, as on pull request cards.
+  assert.equal(card.querySelector('a[href="/issues/spec-1"]')!.textContent, "#798 Loft issue links");
   const startBtn = [...card.querySelectorAll("button")].find((b) => b.textContent === "Start delivery")!;
   act(() => startBtn.click());
   await settle();
@@ -304,4 +322,85 @@ test("the issue modal links to the Issues page, keeps links between issues in it
   click(dialog().querySelector('button[aria-label="Close"]')!);
   assert.equal(closed, 1);
   act(() => root.unmount());
+});
+
+test("a standalone ticket waiting for the design says “This ticket” on its card, and Skip design takes the wait away", async () => {
+  const { div, unmount } = await message("See [the ticket](/issues/tick-9) and [mine](/issues/spec-7).");
+  try {
+    const card = div.querySelector('[data-issue-card="tick-9"]')!;
+    const line = card.querySelector("[data-design-wait]")!;
+    assert.equal(line.querySelector("span")!.textContent, "This ticket waits for your design approval.");
+    assert.deepEqual([...line.querySelectorAll("button")].map((b) => b.textContent), ["UI grill", "Skip design"]);
+    assert.ok(!button(card, "Start delivery"), "the card adds no Start of its own");
+    await act(async () => button(card, "Skip design")!.click());
+    await settle();
+    assert.deepEqual(calls.filter((c) => c.method === "POST").map((c) => c.url), ["/api/issues/tick-9/skip-design"]);
+    assert.equal(card.querySelector("[data-design-wait]"), null);
+  } finally {
+    unmount();
+  }
+});
+
+test("a spec's card has one Skip design beside UI grill, which skips every ticket of the spec that waits (#681)", async () => {
+  mineSkipped = false;
+  const { div, unmount } = await message("See [mine](/issues/spec-7).");
+  try {
+    const card = div.querySelector('[data-issue-card="spec-7"]')!;
+    const line = card.querySelector("[data-design-wait]")!;
+    assert.deepEqual([...line.querySelectorAll("button")].map((b) => b.textContent), ["UI grill", "Skip design"]);
+    await act(async () => button(card, "Skip design")!.click());
+    await settle();
+    assert.deepEqual(calls.filter((c) => c.method === "POST").map((c) => c.url), ["/api/issues/spec-7/skip-design"]);
+    assert.equal(card.querySelector("[data-design-wait]"), null);
+  } finally {
+    unmount();
+  }
+});
+
+test("a spec's card reads its Delivery again when another card on the page skipped its design, the stream closed or not", async () => {
+  mineSkipped = false;
+  const { announce } = await vite.ssrLoadModule("/src/lib/events.ts");
+  const { div, unmount } = await message("See [mine](/issues/spec-7).");
+  try {
+    const card = div.querySelector('[data-issue-card="spec-7"]')!;
+    assert.ok(card.querySelector("[data-design-wait]"));
+    // The end card above it skipped the spec's design.
+    mineSkipped = true;
+    act(() => announce({ type: "delivery", repo: "octo/loft", spec: 70 }));
+    await act(() => new Promise((r) => setTimeout(r, 400)));
+    assert.equal(card.querySelector("[data-design-wait]"), null, card.textContent!);
+  } finally {
+    unmount();
+  }
+});
+
+test("a started spec held only by the design says so in its state line, with only the wait's buttons under it (#682)", async () => {
+  heldOnly = true;
+  const { div, unmount } = await message("See [held](/issues/spec-8).");
+  try {
+    const card = div.querySelector('[data-issue-card="spec-8"]')!;
+    const state = card.querySelector("[data-delivery-state]")!;
+    assert.equal(state.getAttribute("data-delivery-state"), "needs_you");
+    assert.equal(state.textContent, "Needs you: #81 waits for your design approval");
+    assert.ok(state.querySelector(".bg-warn"), "an amber dot");
+    const wait = card.querySelector("[data-design-wait]")!;
+    assert.equal(wait.getAttribute("data-design-wait"), "buttons");
+    assert.deepEqual([...wait.querySelectorAll("button")].map((b) => b.textContent), ["UI grill", "Skip design"]);
+    assert.equal(card.textContent!.match(/waits for your design approval/g)!.length, 1, "said once");
+  } finally {
+    unmount();
+  }
+});
+
+test("a started spec building another ticket runs, and its wait line keeps its words (#682)", async () => {
+  heldOnly = false;
+  const { div, unmount } = await message("See [held](/issues/spec-8).");
+  try {
+    const card = div.querySelector('[data-issue-card="spec-8"]')!;
+    assert.equal(card.querySelector("[data-delivery-state]")!.textContent, "Running.");
+    assert.equal(card.querySelector("[data-design-wait] span")!.textContent, "#81 waits for your design approval.");
+  } finally {
+    heldOnly = true;
+    unmount();
+  }
 });

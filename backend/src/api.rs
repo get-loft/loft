@@ -135,7 +135,7 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     let Value::Object(mut body) = body else { return Err(bad("settings must be an object")) };
     let token = body.remove("github_token");
     // Checked before the merge, so a fraction or a negative number gets the field's own message, not serde's.
-    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)).or_else(|| body.get("notes_warn_mb").and_then(crate::settings::notes_warn_mb_refused)) {
+    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)).or_else(|| body.get("transcript_days").and_then(crate::settings::transcript_days_refused)).or_else(|| body.get("notes_warn_mb").and_then(crate::settings::notes_warn_mb_refused)).or_else(|| body.get("loft_warn_gb").and_then(crate::settings::loft_warn_gb_refused)) {
         return Err(bad(why));
     }
     // Keys a client leaves out keep their saved value, so a client can send only what it changed.
@@ -347,6 +347,11 @@ fn apply_patch(state: &AppState, a: &mut Agent, p: &Value) -> Result<(), ApiErro
     if let Some(v) = p.get("role") {
         a.role = v.as_str().filter(|r| crate::planning::is_role(r)).ok_or_else(|| bad("role must be one of lead, dev, code_reviewer, qa, security, designer or custom"))?.into();
     }
+    // What a reviewer can fix: its role's default is kept as none of its own, so a new role brings its own default.
+    if let Some(v) = p.get("can_fix") {
+        let v = v.as_str().filter(|v| crate::db::CAN_FIX.contains(v)).ok_or_else(|| bad(format!("can_fix must be one of {}", crate::db::CAN_FIX.join(", "))))?;
+        a.can_fix = if v == crate::db::role_fixes(&a.role) { String::new() } else { v.into() };
+    }
     if let Some(v) = str_field("permission_mode") {
         const MODES: &[&str] = &["default", "acceptEdits", "auto", "bypassPermissions", "dontAsk", "plan", "manual"];
         if !MODES.contains(&v.as_str()) {
@@ -463,6 +468,7 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
         next_dream_at: None,
         role: "custom".into(),
         fresh_context: crate::db::NEW_AGENT_FRESH_CONTEXT.into(),
+        can_fix: String::new(),
         delivery_ticket: None,
         avatar: Avatar::generate(&id),
         status: "idle".into(),
@@ -583,7 +589,7 @@ pub async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>,
     } else {
         // Its files stay: its clones' build output goes once they're idle.
         let (state, id) = (state.clone(), id.clone());
-        tokio::spawn(async move { crate::sweep::run(&state, None, Some(&id), false).await });
+        tokio::spawn(async move { crate::sweep::run(&state, None, Some(&id), None).await });
     }
     state.emit(Event::AgentDeleted { agent_id: id });
     Ok(Json(json!({ "ok": true })))
@@ -819,7 +825,7 @@ pub async fn compact_session(State(state): State<AppState>, Path(id): Path<Strin
 /// `/resume`: the agent's past Sessions, from Claude Code's transcripts for its workspace, newest first.
 pub async fn list_sessions(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
     let a = state.db.get_agent(&id)?.ok_or_else(not_found)?;
-    let dir = crate::sessions::transcripts_dir(&workspace(&state, &id));
+    let dir = crate::sessions::of_agent(&state, &id);
     let sessions = tokio::task::spawn_blocking(move || crate::sessions::list(&dir)).await.unwrap_or_default();
     Ok(Json(json!({ "sessions": sessions, "current": a.session_id })))
 }
@@ -831,7 +837,7 @@ pub struct ResumeSession {
 
 /// Makes a past Session the agent's own: its next run resumes it.
 pub async fn resume_session(State(state): State<AppState>, Path(id): Path<String>, Json(b): Json<ResumeSession>) -> ApiResult<Value> {
-    let dir = crate::sessions::transcripts_dir(&workspace(&state, &id));
+    let dir = crate::sessions::of_agent(&state, &id);
     resume_from(&state, &id, dir, b.session_id).await
 }
 
@@ -1210,6 +1216,8 @@ pub async fn refresh_pull_request(State(state): State<AppState>, Path(id): Path<
 pub struct MergeBody {
     /// None: the project's merge method (#468).
     method: Option<String>,
+    /// The head the user saw: a PR that moved on since isn't merged.
+    sha: Option<String>,
 }
 
 pub async fn merge_pull_request(State(state): State<AppState>, Path(id): Path<String>, Json(b): Json<MergeBody>) -> ApiResult<Value> {
@@ -1217,7 +1225,7 @@ pub async fn merge_pull_request(State(state): State<AppState>, Path(id): Path<St
     if method.as_deref().is_some_and(|m| !["squash", "merge", "rebase"].contains(&m)) {
         return Err(bad("method must be squash | merge | rebase"));
     }
-    let pr = crate::prs::merge(&state, &id, method.as_deref()).await.map_err(|e| bad(e.to_string()))?;
+    let pr = crate::prs::merge(&state, &id, method.as_deref(), b.sha.as_deref()).await.map_err(|e| bad(e.to_string()))?;
     Ok(Json(json!(pr)))
 }
 
@@ -1504,6 +1512,21 @@ pub(crate) mod tests {
         assert_eq!((v["settings"]["idle_clone_days"].as_u64(), st.settings.get().idle_clone_days), (Some(14), 14));
     }
 
+    /// #724: Settings → Disk's transcripts days.
+    #[tokio::test]
+    async fn transcript_days_take_only_a_whole_number_from_1_to_365() {
+        use axum::{Json, extract::State};
+        let st = crate::tasks::tests::state();
+        let put = |body: serde_json::Value| super::put_settings(State(st.clone()), Json(body));
+        for bad in [serde_json::json!(0), serde_json::json!(366), serde_json::json!(2.5), serde_json::json!("14")] {
+            let err = put(serde_json::json!({ "transcript_days": bad })).await.unwrap_err();
+            assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "Transcript days must be a whole number from 1 to 365"), "{bad}");
+        }
+        assert_eq!(st.settings.get().transcript_days, 14);
+        let Json(v) = put(serde_json::json!({ "transcript_days": 30 })).await.ok().unwrap();
+        assert_eq!((v["settings"]["transcript_days"].as_u64(), st.settings.get().transcript_days), (Some(30), 30));
+    }
+
     #[tokio::test]
     async fn the_notes_warning_takes_only_a_whole_number_of_mb() {
         use axum::{Json, extract::State};
@@ -1516,6 +1539,21 @@ pub(crate) mod tests {
         assert_eq!(st.settings.get().notes_warn_mb, 500);
         let Json(v) = put(serde_json::json!({ "notes_warn_mb": 750 })).await.ok().unwrap();
         assert_eq!((v["settings"]["notes_warn_mb"].as_u64(), st.settings.get().notes_warn_mb), (Some(750), 750));
+    }
+
+    /// #726: Settings → Disk's warning on Loft's total.
+    #[tokio::test]
+    async fn the_total_warning_takes_only_a_whole_number_of_gb() {
+        use axum::{Json, extract::State};
+        let st = crate::tasks::tests::state();
+        let put = |body: serde_json::Value| super::put_settings(State(st.clone()), Json(body));
+        for bad in [serde_json::json!(0), serde_json::json!(2.5), serde_json::json!("30"), serde_json::json!(100_001)] {
+            let err = put(serde_json::json!({ "loft_warn_gb": bad })).await.unwrap_err();
+            assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "Loft's total warning must be a whole number of GB from 1 to 100000"), "{bad}");
+        }
+        assert_eq!(st.settings.get().loft_warn_gb, 30);
+        let Json(v) = put(serde_json::json!({ "loft_warn_gb": 50 })).await.ok().unwrap();
+        assert_eq!((v["settings"]["loft_warn_gb"].as_u64(), st.settings.get().loft_warn_gb), (Some(50), 50));
     }
 
     #[tokio::test]
@@ -1687,6 +1725,29 @@ pub(crate) mod tests {
             assert_eq!(a.fresh_context, *v);
         }
         assert!(apply_patch(&st, &mut a, &serde_json::json!({ "fresh_context": "above_90k" })).is_err());
+    }
+
+    #[test]
+    fn what_a_reviewer_can_fix_takes_one_of_three_values_and_its_roles_default_follows_the_role() {
+        let st = crate::tasks::tests::state();
+        let (mut a, _) = super::new_agent(&st, uuid::Uuid::new_v4().to_string(), &serde_json::json!({ "name": "QA", "role": "qa" }), None).unwrap();
+        assert_eq!((a.can_fix.as_str(), a.fixes()), ("", "tests_docs"), "a new reviewer has its role's default");
+        for v in crate::db::CAN_FIX {
+            apply_patch(&st, &mut a, &serde_json::json!({ "can_fix": v })).unwrap();
+            assert_eq!(a.fixes(), *v);
+        }
+        for bad in [serde_json::json!("everything"), serde_json::json!(""), serde_json::json!(null), serde_json::json!(2)] {
+            let err = apply_patch(&st, &mut a, &serde_json::json!({ "can_fix": bad })).unwrap_err();
+            assert_eq!(err.1, "can_fix must be one of nothing, tests_docs, anything", "{bad}");
+            assert_eq!(a.fixes(), "anything", "a refused value changes nothing");
+        }
+        // The role's own default is kept as none: a new role brings its own.
+        apply_patch(&st, &mut a, &serde_json::json!({ "can_fix": "tests_docs" })).unwrap();
+        assert_eq!(a.can_fix, "");
+        apply_patch(&st, &mut a, &serde_json::json!({ "role": "security", "can_fix": "tests_docs" })).unwrap();
+        assert_eq!((a.can_fix.as_str(), a.fixes()), ("tests_docs", "tests_docs"), "against Security's default, it's its own");
+        apply_patch(&st, &mut a, &serde_json::json!({ "can_fix": "nothing" })).unwrap();
+        assert_eq!((a.can_fix.as_str(), a.fixes()), ("", "nothing"));
     }
 
     #[test]

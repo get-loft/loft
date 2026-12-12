@@ -53,12 +53,24 @@ Loft running a spec's tickets, or one standalone ticket, from published to merge
 _Avoid_: Build, run, pipeline
 
 **LoftFlow**:
-A project's ordered list of steps that its Deliveries run: design before the build for specs with UI tickets, then the build, then the checks, then the final Code Review. Each step names one or more roles that run together, and may apply only to tickets with a given label (such as `ui`). The user edits it in Project settings; an agent can only propose a change, which waits for the user's approval.
+An ordered list of steps that Deliveries run: design before the build for the tickets that Need design, then the build, then the checks, then the final Code Review. Each step names one or more roles that run together, and may apply only to tickets with a given label (such as `ui`). A project can have its own LoftFlow, and a group can have one: a Delivery runs its project's own LoftFlow, else its own group's, else Loft's default. The user edits a project's in Project settings and a group's from the group's header on the Agents page; edits change a draft that only Save writes. An agent can only propose a change, which waits for the user's approval.
 _Avoid_: Workflow (that is a GitHub Actions workflow), pipeline, ticket flow
 
+**Follows**:
+A project with no LoftFlow of its own follows its group's: its Deliveries run the group's flow, and a change to that flow reaches it at once. Changing the flow for that project only gives it its own LoftFlow, a copy it then edits.
+_Avoid_: Inherits, linked, synced
+
 **Step**:
-One stage of a LoftFlow: the roles it wakes, and the label a ticket needs for it to apply. A step whose role has no agent on the team is skipped.
+One stage of a LoftFlow: the roles it wakes, and the label a ticket needs for it to apply. A step whose role has no agent on the team is skipped, except the Design step: with no Designer, a ticket that Needs design waits, offering Skip design and setting up the team. A Delivery that starts with a check step or the final Code Review missing its role still runs, and Needs you warns of it once per Delivery, naming the roles, with a button that asks lofty to set them up.
 _Avoid_: Stage, phase, job
+
+**Change round**:
+One return of a ticket, or of the final Code Review, to the Dev, carrying one list with the notes of every reviewer of the step and any CI failure. Loft opens it once every reviewer of the check step gave its verdict: a changes verdict doesn't cut the others short, and a pass already given stays. A CI failure on GitHub Actions is first re-run once (see Flaky CI job), and only a failure on that re-run, or one Loft can't re-run, counts: one that comes while reviews run waits for them and joins the list; one that comes after they all passed is a Change round of its own. A project's Rounds of changes limit counts these, one per list. Once the Dev submits the fix, Loft looks at the files it changed: only test or docs files (by Loft's own table, docs/test-and-docs-files.md) and only the roles that didn't pass review it again; any other file, or a fix Loft can't read, and every role that reviews the ticket does, step by step. A role with no agent on the team is never woken, and the CI of the fix is waited for as always. A reviewer may commit what its agent can fix itself, set per agent in its Config tab as What this reviewer can fix: Nothing, Tests and docs only or Any file (by default tests and docs for QA and the Code reviewer, nothing for Security and the Designer), and list those commits with its verdict: a pass with them ends its part without a Change round and waits for their CI (a CI that went red before them is dropped from the round), and changes with a failing test committed reach the Dev in the list, pointing at it. Loft refuses a verdict whose commits aren't on the branch or change a file the agent can't fix. With Any file, a reviewer commit that changes product code has every other role reviewing the ticket that round, those that passed and those still reviewing, review it again: at once with a pass (a verdict from a run woken before the commit is refused), or on the Dev's next submit with changes, even when that fix changes only tests and docs.
+_Avoid_: Round (alone: that is a Planning round), review round, fix round
+
+**Criterion → test map**:
+What the Dev gives with `submit_ticket` for a ticket with acceptance criteria: for each criterion, by its number, the test that proves it (file and name) or the manual steps to check it. Loft refuses a submit that leaves a criterion without proof, posts the map on the spec PR (in a plan kept in Loft, on the ticket's Loft issue), and the QA starts its review from it. A fix's submit keeps the last map unless it gives a new one, which replaces it whole.
+_Avoid_: Test plan, proof list, coverage map
 
 **Priority**:
 How soon a ticket or a spec should be built: high, normal (the default) or low, shown on GitHub as a `priority:high` or `priority:low` label. Free Devs take the highest-priority ready ticket of the highest-priority spec first.
@@ -73,7 +85,7 @@ A ticket its Dev reported, with `wait_ticket`, as unable to go on until an issue
 _Avoid_: Blocked (a ticket's blockers are set when it's published), parked
 
 **Waiting for CI** (ticket):
-A ticket in review whose reviewers have all passed, so only its CI on GitHub is left. Loft follows the CI itself and closes the ticket when it is green, or sends the Dev a fix round when it fails. No agent works on it meanwhile: the Delivery shows it as waiting for CI, not as running or stalled.
+A ticket in review whose reviewers have all passed, so only its CI on GitHub is left. Loft follows the CI itself and closes the ticket when it is green, or opens a Change round of its own when it fails, after re-running the failed jobs once. No agent works on it meanwhile: the Delivery shows it as waiting for CI, not as running or stalled.
 _Avoid_: Waiting (that is a Dev's `wait_ticket`), pending, CI running
 
 **Base branch**:
@@ -84,8 +96,12 @@ _Avoid_: Target branch, trunk
 A project setting for when a Delivery waits for CI: `per ticket` (each ticket closes only with its CI green, the default) or `at the end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready). It changes only what Loft waits for, never which workflows GitHub runs.
 _Avoid_: CI policy, CI level, light CI
 
+**Flaky CI job**:
+A CI job that failed on GitHub Actions and passed when Loft re-ran it. On a red CI, of a ticket or of the ready PR, Loft re-runs the failed jobs once per commit before any Change round opens; if they pass the Delivery goes on and keeps the job and the link to its failed run, listed in its done summary and its API (`measures.flaky`); if they fail again, the Change round opens with the re-run's log. A failure that isn't an Actions job, a commit already re-run, a Billing block and a failure of GitHub's infrastructure keep their own rules. The re-run's minutes count in the Delivery's Actions minutes.
+_Avoid_: Retry, intermittent test, instability
+
 **Billing block**:
-GitHub refused to start a Delivery's CI jobs because the account's payments failed or its Actions spending limit was reached. Loft stalls the Delivery with a Needs you item linking the billing page, never sends the Dev a fix round for it, and reruns the failed jobs when the user resumes.
+GitHub refused to start a Delivery's CI jobs because the account's payments failed or its Actions spending limit was reached. Loft stalls the Delivery with a Needs you item linking the billing page, never opens a Change round for it, and reruns the failed jobs when the user resumes.
 _Avoid_: CI failure, quota error
 
 **Paused**:
@@ -95,6 +111,10 @@ _Avoid_: Stopped, cancelled, on hold
 **Resume**:
 The action that restarts a stalled or paused Delivery, or a ticket that needs the user after too many change rounds: Loft first checks GitHub for what is already done, then wakes only the agent the step still waits on. The user may always resume; the Lead may resume a transient stall, never a paused Delivery or one waiting on the user, and only within the project's limits (ADR 0006).
 _Avoid_: Retry, restart
+
+**Reopen** (Delivery):
+The action that restarts a done Delivery (ready or settled) to build the tickets published to its spec since: the spec PR goes back to draft and the next ticket starts. Only while the spec PR is not merged or closed; after that, new tickets go in a new spec. Every card that offers a spec's Delivery (the end-of-planning card, the issue card, the spec's page) offers Reopen in the same way.
+_Avoid_: Re-open, restart, start again
 
 **Role brief**:
 The fixed instructions Loft writes for a role and sends with that role's wake in a Delivery. An agent's standing instructions add to it but can't change how the Delivery works.
@@ -125,7 +145,7 @@ Ending a memory, by the agent (`forget`) or the user (in its Memory tab), when i
 _Avoid_: Delete, remove
 
 **Consolidation**:
-Loft keeping an agent's memories tidy without the user: before a session is summarised, a quiet turn asks the agent to save what's worth keeping, and in its off hours, about once a day when its memory changed, a dream merges near-duplicates, supersedes contradicted facts and makes relative dates absolute. Its only trace is each memory's history.
+Loft keeping an agent's memories tidy without the user: before a session is summarised, a quiet turn asks the agent to save what's worth keeping, and in its off hours, about once a day when its memory changed, a dream merges near-duplicates, supersedes contradicted facts and makes relative dates absolute, and, once every pull request a memory names has merged or closed, ends it if it records only their status, or rewrites it without the status (Loft picks the memories, the dream's model makes the call). Its only trace is each memory's history.
 _Avoid_: Cleanup, compaction (that is the session's), pruning
 
 **Agent export**:
@@ -161,7 +181,7 @@ The fixed set of local ports Loft gives one agent for its dev servers, the same 
 _Avoid_: Port pool, port block
 
 **Agent device**:
-The iOS Simulator device Loft creates for one agent the first time it needs one, named after the agent. The agent installs and runs apps only on its own device; the user picks which agent's device to watch.
+The iOS Simulator device Loft creates for one agent the first time it needs one, named after the agent. The agent installs and runs apps only on its own device; the user picks which agent's device to watch. Loft shuts a booted one down after the idle timeout with no run. Its data is Disposable: when a Delivery ends (done, or its PR merged or closed) Loft shuts down and erases (`simctl erase`) the device of each agent of its team, at once, or as the run of one still running ends, but never while the agent is on the team of another Delivery under way; the daily Sweep erases one unused for Settings → Disk's clone days. An erase keeps the device and its UDID, and Loft notes when it erased it: a device isn't erased again until it has been used since. Clean lists it under its agent, with its size, and deleting its row erases it too. Each shutdown and erase is a line of the clean log.
 _Avoid_: Booted device, shared simulator
 
 **Sticker**:
@@ -175,6 +195,14 @@ _Avoid_: Sub-agent, child agent, worker
 **Agent message**:
 A message one agent sends another through Loft, as opposed to a message from the user. It says whether the recipient must act on it (needs action) or only needs to know (FYI), and it follows the messaging rules Loft gives every agent.
 _Avoid_: Ping, DM, hand-off
+
+**Component**:
+A kind of content Loft draws in an agent's reply in the chat, filled with the agent's data: a pull request list, an issue card, a table, a checklist, an image, highlighted code, or the agent's own HTML in a sealed frame. Loft keeps the list, shows it in Settings → Components, and every component also has a plain-text version.
+_Avoid_: Card, Block, Widget
+
+**show**:
+The tool an agent calls to place a component in its reply.
+_Avoid_: render, display
 
 **Mention**:
 An `@` reference in a message: `@name` points at an agent, `@path` at a file or folder, read relative to the agent's project folder. As the user types after `@`, Loft suggests matching agents and files.
@@ -223,8 +251,16 @@ A grill on screens: flows, states and copy, decided with the user over mockup pr
 _Avoid_: Design grill, design review, UI round
 
 **UI ticket**:
-A ticket the Lead marks as touching the UI when it publishes it (the `ui` label). Only UI tickets get the UI grill's UI section and the Designer's review.
+A ticket the Lead marks as touching the UI when it publishes it (the `ui` label). Only UI tickets get the UI grill's UI section and the Designer's review. Being a UI ticket doesn't make it wait for the design: only Needs design does.
 _Avoid_: Frontend ticket, design ticket
+
+**Needs design**:
+A UI ticket's mark that it waits for the user's design approval in a UI grill before the Delivery builds it, when the project's LoftFlow has its Design step on. The Lead proposes it per ticket and the user confirms it in the breakdown round. Once its Delivery started, a ticket waiting for it shows in Needs you, with UI grill and Skip design. A UI ticket without it is built and reviewed against DESIGN.md and the existing screens, with no mockups.
+_Avoid_: Design ticket, design required
+
+**Skip design**:
+The user's decision that a ticket which Needs design is built without one: from the Skip design button beside UI grill wherever the wait shows, or by ending its UI grill with "no design". The ticket starts at once, its thread records who skipped and when, and it stays a UI ticket. Only before the ticket is being built, and only the user.
+_Avoid_: Waive, bypass, cancel the design
 
 **Spec mockups**:
 The final mockups of a spec's UI grill, kept by Loft in a temporary folder per spec (per standalone UI ticket, for a UI grill on a free topic), never in the repo. The Dev and reviewers get their paths in the brief, and Loft deletes them when the spec or ticket ends (its PR merged or its Delivery closed).
@@ -290,17 +326,25 @@ _Avoid_: Junk, temp files
 The part of build output that only speeds up the next build of the same tree, such as Rust's `incremental` or Next.js's `.next/cache`. Deleting it costs only a slower next build, so reviewers don't keep it between tickets.
 _Avoid_: Incremental (alone), temp build
 
+**Disposable**:
+Something on disk that holds no work and can be made again: a `scratch/` entry, build output, the data of an agent's Simulator device, Loft CI's checkout. What is Disposable is decided by where it is, never by looking inside it, so Loft deletes it without a Check. Clones and worktrees are an agent's work and never Disposable; `notes/` and chat uploads are kept.
+_Avoid_: Throwaway, temp, junk
+
 **Sweep**:
-Loft's automatic cleanup of workspaces: it deletes build output, expired `scratch/` and test output, and idle clones the Check says are safe, under fixed rules, and never touches an agent that is in a run.
+Loft's automatic cleanup of what it keeps on disk: it deletes what is Disposable once its time is up (a ticket or a Delivery ended, or it sat untouched for the days in Settings → Disk), and idle clones the Check says are safe, under fixed rules; once a day it also cleans up git in the clones (`git gc`), losing nothing a branch, tag, stash or reflog reaches, and deletes the agents' session transcripts untouched for Settings → Disk's days, never an agent's current session. It never touches an agent that is in a run, nor another Loft's data, whatever its age.
 _Avoid_: Garbage collection, auto-clean
 
 **Clean**:
-The page where the user sees every workspace item with its size and deletes what they tick. A clone is deletable there only after its Check says it is safe.
+The page where the user sees everything Loft keeps on disk, inside and outside the workspaces, with its size, and deletes what they tick. A lock there says what deleting the item would lose and protects against accidents, not against the user: Delete anyway, after a confirmation that lists what would be lost, overrides every lock the Check sets; an agent in a run has no override. Clean of all agents also lists the data folders of the other Lofts on this machine (test Lofts, sometimes another real one), as Loft's, never ticked and never picked by Select all, with a warning that one may still be in use and hold work; deleting one asks first. This Loft's own data folder and the embedding models are never listed.
 _Avoid_: Cleanup page, disk manager
 
 **Check**:
-Loft's read-only git check of a clone or worktree: it is safe to delete only when nothing in it (uncommitted, unpushed or stashed work, tags) exists outside GitHub or another remote.
+Loft's read-only git check of a clone or worktree: it is safe to delete only when nothing in it (uncommitted, unpushed or stashed work, tags) exists outside GitHub or another remote. A worktree's Check looks only at what deleting the worktree would lose: its uncommitted, untracked and ignored files (not build output), and a detached HEAD's commits no ref of the clone holds. Branches, tags and the stash live in the clone, whose Check answers for them, the worktree's own branch included. A worktree whose clone isn't at the top of the same workspace, or can't be read, gets the whole Check.
 _Avoid_: Git scan, lock check
+
+**Test Loft**:
+A second Loft an agent starts from its clone with `scripts/test-loft.sh` to try a change: its own folder, port, fake GitHub, fake Claude and sample projects, isolated from the user's Loft. `down` stops only what `up` started in that folder.
+_Avoid_: Test instance, dev Loft, sandbox Loft
 
 ## Platforms
 

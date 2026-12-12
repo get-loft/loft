@@ -303,7 +303,7 @@ struct IssueOriginMark: View {
         .font(.caption.weight(.semibold))
         .foregroundStyle(link.state == "closed" ? Color.secondary : Theme.accent)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("On GitHub, \(link.shortName)\(link.state == "closed" ? ", closed" : "")")
+        .accessibilityLabel("\(link.shortName)\(link.state == "closed" ? ", closed" : "")")
     }
 }
 

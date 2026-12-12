@@ -14,16 +14,18 @@ import { ActionButton } from "../components/ActionButton";
 import { useCopied } from "../lib/useCopied";
 import { Disclosure, WorkflowLine } from "../components/WorkflowWarnings";
 import { Callout, ErrorLine, ResultLine } from "../components/Callout";
-import { actionsMinutes, ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, type DeliveryTone } from "../lib/deliveryState";
+import { ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, type DeliveryTone } from "../lib/deliveryState";
 import { Sticker } from "../components/Sticker";
 import { useNow } from "../lib/useNow";
-import { useServerEvents, type ServerEvent } from "../lib/events";
+import { MeasuresLine } from "../components/MeasuresLine";
+import { announce, useServerEvents, type ServerEvent } from "../lib/events";
+import { ticketDesignWait, type DeliverySummary } from "../lib/specViews";
 import { latestOnly } from "../lib/latest";
 import { startDeliveryLabel, startGroups } from "../lib/startDelivery";
 import { GroupChoice } from "../components/GroupChoice";
 import { useAction } from "../lib/useAction";
 import { uiGrillHold } from "../lib/uiGrill";
-import { DesignWait } from "../components/DesignWait";
+import { DesignWait, DesignWaitButtons, useDesignWait } from "../components/DesignWait";
 
 const ACTIVE = ["in_progress", "blocked", "waiting_approval"];
 const FINISHED = ["done", "failed", "cancelled"];
@@ -140,21 +142,25 @@ export function HandOffCard({ task: t, agents }: { task: Task; agents: Agent[] }
 
 /** The issue's Delivery, loaded once and again whenever the server says it changed (here, on another device,
  *  or from Loft moving it on), so the card stays live. Only the newest load or action answer is shown, and
- *  nothing after unmount: one Resume saves the Delivery several times, and an older answer mustn't land last.
- *  A burst of events makes one reload, 150 ms after the last. */
+ *  nothing after unmount: one Resume saves the Delivery several times, and an older answer mustn't land last. */
 function useIssueDelivery(t: Task) {
   const [d, setD] = useState<IssueDelivery | null>(null);
   const [latest] = useState(() => latestOnly<IssueDelivery | null>(setD));
-  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const reload = useCallback(() => latest.load(api.issueDelivery(t.id)), [t.id, latest]);
   useEffect(() => {
     latest.start();
     reload();
-    return () => {
-      clearTimeout(timer.current);
-      latest.stop();
-    };
+    return () => latest.stop();
   }, [latest, reload]);
+  useIssueDeliveryEvents(t, reload);
+  return [d, latest.set, reload] as const;
+}
+
+/** Calls `reload` whenever the server says issue `t`'s Delivery changed (`on`: only while it applies). A burst of
+ *  events makes one call, 150 ms after the last. */
+export function useIssueDeliveryEvents(t: Task, reload: () => void, on = true) {
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
   const repo = t.github?.repo.toLowerCase();
   const number = t.github?.number;
   // A Loft issue's Delivery is numbered in its project (`loft:<project>`): any of the project's reloads it.
@@ -162,14 +168,42 @@ function useIssueDelivery(t: Task) {
   useServerEvents(
     useCallback(
       (e: ServerEvent) => {
-        if (e.type !== "delivery" || (local ? e.repo !== local : e.repo.toLowerCase() !== repo || e.spec !== number)) return;
+        if (!on || e.type !== "delivery" || (local ? e.repo !== local : e.repo.toLowerCase() !== repo || e.spec !== number)) return;
         clearTimeout(timer.current);
         timer.current = setTimeout(reload, 150);
       },
-      [repo, number, local, reload],
+      [on, repo, number, local, reload],
     ),
   );
-  return [d, latest.set, reload] as const;
+}
+
+/** Tells the page's other cards that issue `t`'s Delivery changed (as `useIssueDeliveryEvents` hears it), so they read it
+ *  again at once, the event stream open or not. */
+export function announceIssueDelivery(t: Task) {
+  announce({ type: "delivery", repo: t.github ? t.github.repo : `loft:${t.project.trim()}`, spec: t.github?.number ?? 0 });
+}
+
+/** On a spec's ticket's own page, while it waits for the design (and for nothing else): the wait line, with the spec's UI
+ *  grill and a Skip design that frees only this ticket (the spec's page frees them all). */
+export function SpecTicketWait({ task: t, deliveries, reload }: { task: Task; deliveries: DeliverySummary[]; reload: () => unknown }) {
+  const found = ticketDesignWait(t, deliveries);
+  if (!found?.d.design_wait) return null;
+  const { d, number } = found;
+  const wait = d.design_wait!;
+  const tag = wait.tickets[wait.numbers?.indexOf(number) ?? -1] ?? `#${number}`;
+  // It breathes until the page has read the new state; a refusal (a state that moved on) says why under the line.
+  const skip = async () => {
+    await api.skipDesign(d.repo, d.spec, number).finally(async () => {
+      announce({ type: "delivery", repo: d.repo, spec: d.spec });
+      await reload();
+    });
+  };
+  return (
+    <section className="panel p-4" aria-label="Delivery" data-ticket-design-wait>
+      <div className="eyebrow">Delivery</div>
+      <DesignWait wait={{ ...wait, tickets: [tag] }} spec={d.local ? null : d.spec} started={false} standalone onSkip={skip} className="mt-2" />
+    </section>
+  );
 }
 
 const TONE_CARD: Record<DeliveryTone, string> = {
@@ -198,8 +232,9 @@ function ToneIcon({ tone }: { tone: DeliveryTone }) {
 }
 
 /** A started Delivery card's frame: its title is the state (Waiting for CI adds how long, linked to the checks), the
- *  reason under it, the button the server allows on the right, then the last action's result and the rest. */
-function StartedCard({ d, a, children }: { d: IssueDelivery; a: ReturnType<typeof useDeliveryActions>; children?: ReactNode }) {
+ *  reason under it, the button the server allows on the right (or `buttons` in its place; `below` puts them under the
+ *  reason at every width, at the text's start from `sm` up), then the last action's result and the rest. */
+function StartedCard({ d, a, buttons, below, children }: { d: IssueDelivery; a: ReturnType<typeof useDeliveryActions>; buttons?: ReactNode; below?: boolean; children?: ReactNode }) {
   const line = deliveryStateLine(d);
   const now = useNow(30_000, line?.tone === "ci");
   if (!line) return null;
@@ -228,8 +263,8 @@ function StartedCard({ d, a, children }: { d: IssueDelivery; a: ReturnType<typeo
           )}
         </div>
         {/* On a phone the buttons get their own row, so the reason isn't squeezed beside them. */}
-        <div className="flex items-center gap-2.5 empty:hidden max-sm:basis-full">
-          <DeliveryButtons d={d} a={a} />
+        <div className={cx("flex items-center gap-2.5 empty:hidden", below ? "basis-full sm:pl-9" : "max-sm:basis-full")}>
+          {buttons ?? <DeliveryButtons d={d} a={a} />}
         </div>
       </div>
       <SaidLine said={a.said} />
@@ -317,24 +352,30 @@ export function useDeliveryActions(t: Task, setD: (d: IssueDelivery) => void) {
   };
 }
 
-/** `secondary`: Resume and Reopen as secondary buttons, where the row's own action isn't the section's main one (the Home's Live work). */
-export function DeliveryButtons({ d, a, secondary = false }: { d: Parameters<typeof deliveryButtons>[0]; a: ReturnType<typeof useDeliveryActions>; secondary?: boolean }) {
+/** What the Delivery buttons call and whether each is pending: [`useDeliveryActions`] on an issue's page, the
+ *  card's own calls by repo and spec on the grill's end card. */
+export type DeliveryActions = Pick<ReturnType<typeof useDeliveryActions>, "pause" | "resume" | "reopen" | "pending" | "busy">;
+
+/** `secondary`: Resume and Reopen as secondary buttons, where the row's own action isn't the section's main one (the Home's Live work).
+ *  `pause={false}`: no Pause, as on the grill's end card, which leaves it to the spec's page. */
+export function DeliveryButtons({ d, a, secondary = false, pause = true, className }: { d: Parameters<typeof deliveryButtons>[0]; a: DeliveryActions; secondary?: boolean; pause?: boolean; className?: string }) {
   const show = deliveryButtons(d);
+  if (!pause) show.pause = false;
   const variant = secondary ? "secondary" : "primary";
   return (
     <>
       {show.pause && (
-        <ActionButton variant="ghost" icon={<Pause className="size-3.5" />} pending={a.pending.pause} pendingLabel="Pausing…" disabled={a.busy} onClick={a.pause}>
+        <ActionButton variant="ghost" className={className} icon={<Pause className="size-3.5" />} pending={a.pending.pause} pendingLabel="Pausing…" disabled={a.busy} onClick={a.pause}>
           Pause
         </ActionButton>
       )}
       {show.resume && (
-        <ActionButton variant={variant} icon={<Play className="size-3.5" />} pending={a.pending.resume} pendingLabel="Resuming…" disabled={a.busy} onClick={a.resume}>
+        <ActionButton variant={variant} className={className} icon={<Play className="size-3.5" />} pending={a.pending.resume} pendingLabel="Resuming…" disabled={a.busy} onClick={a.resume}>
           Resume
         </ActionButton>
       )}
       {show.reopen && (
-        <ActionButton variant={variant} icon={<RotateCcw className="size-3.5" />} pending={a.pending.reopen} pendingLabel="Reopening…" disabled={a.busy} onClick={a.reopen} title="Build the tickets published since; the spec PR goes back to draft">
+        <ActionButton variant={variant} className={className} icon={<RotateCcw className="size-3.5" />} pending={a.pending.reopen} pendingLabel="Reopening…" disabled={a.busy} onClick={a.reopen} title="Build the tickets published since; the spec PR goes back to draft">
           Reopen delivery
         </ActionButton>
       )}
@@ -358,23 +399,32 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
   // Started before (here, on another device or from the end-of-planning card): say who has it.
   const [d, setD] = useIssueDelivery(t);
   const r = useDeliveryActions(t, setD);
+  const wait = useDesignWait();
   const n = t.github?.number;
+  // Skip design: the Delivery as it stands after, so the wait goes.
+  const skipDesign = async () => {
+    setD(await api.skipIssueDesign(t.id));
+    announceIssueDelivery(t);
+  };
   if (d?.started) {
-    const minutes = actionsMinutes(d);
     const parts = [
       !d.agent_id && !d.design_wait && <span key="gone">The agent building it is gone</span>,
       d.agent_id && <span key="who" className="inline-flex items-center gap-1.5">with <AgentLink id={d.agent_id} name={d.agent_name ?? "An agent"} agentById={agentById} /></span>,
       d.pr && <PrLink key="pr" repo={t.github?.repo} pr={d.pr}>PR #{d.pr}</PrLink>,
-      minutes && <span key="min" title={minutes.title} data-delivery-minutes>{minutes.text}</span>,
     ].filter(Boolean);
+    // Only the design holds it: the header says who waits (Needs you), and its buttons take the card's. With no
+    // Designer the reason is long, so its buttons go under it.
+    const holds = d.design_wait?.holds ? d.design_wait : null;
     return (
-      <StartedCard d={d} a={r}>
+      <StartedCard d={d} a={r} buttons={holds ? <DesignWaitButtons acts={wait} wait={holds} spec={n} onSkip={skipDesign} /> : undefined} below={!!holds?.no_designer}>
+        {holds && <ErrorLine error={wait.error} />}
         {parts.length > 0 && (
-          <div className="flex flex-wrap items-center gap-x-1.5 text-[12.5px] text-fg-3">
+          <div className="flex flex-wrap items-center gap-x-1.5 pl-9 text-[12.5px] text-fg-3">
             {parts.flatMap((x, i) => (i ? [<span key={`dot${i}`}>·</span>, x] : [x]))}
           </div>
         )}
-        {d.design_wait && <DesignWait wait={d.design_wait} spec={n} started />}
+        <MeasuresLine d={d} className="pl-9" />
+        {d.design_wait && !holds && <DesignWait wait={d.design_wait} spec={n} started onSkip={skipDesign} />}
         {!n && <div className="text-[12.5px] text-fg-3">Done when you merge it from Loft.</div>}
       </StartedCard>
     );
@@ -407,7 +457,7 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
           </ActionButton>
         )}
       </div>
-      {d?.design_wait && <DesignWait wait={d.design_wait} spec={n} started={false} standalone className="mt-2" />}
+      {d?.design_wait && <DesignWait wait={d.design_wait} spec={n} started={false} standalone onSkip={skipDesign} className="mt-2" />}
       {asking && groups && (
         <div className="mt-3">
           <GroupChoice

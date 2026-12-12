@@ -122,11 +122,12 @@ private struct TicketRow: View {
             if !ticket.shownVerdicts.isEmpty {
                 HStack(spacing: 8) {
                     ForEach(ticket.shownVerdicts, id: \.role) { role, v in
+                        let chip = SpecViews.VerdictChip(v)
                         HStack(spacing: 3) {
-                            Image(systemName: v == "pass" ? "checkmark.circle.fill" : "clock")
-                            Text("\(role) \(v == "pass" ? "passed" : "waiting")")
+                            Image(systemName: chip.symbol)
+                            Text("\(role) \(chip.word)")
                         }
-                        .font(.caption2).foregroundStyle(v == "pass" ? Theme.workingInk : .secondary)
+                        .font(.caption2).foregroundStyle(chip == .passed ? Theme.workingInk : chip == .changes ? Theme.failureInk : .secondary)
                     }
                 }
             }

@@ -497,6 +497,7 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/{id}/pause-delivery", post(crate::delivery::pause_from_issue))
         .route("/{id}/reopen-delivery", post(crate::delivery::reopen_from_issue))
         .route("/{id}/take-over", post(crate::delivery::take_over_from_issue))
+        .route("/{id}/skip-design", post(crate::delivery::skip_design_from_issue))
         .route("/{id}/delivery", at_get(crate::delivery::issue_delivery))
         .route("/{id}/comments/{cid}/approve", post(crate::mirror::approve_route))
         .route("/{id}/comments/{cid}/keep", post(crate::mirror::keep_route))
@@ -1333,6 +1334,12 @@ pub(crate) mod tests {
                 xcode: crate::state::XcodeLookup { developer_dir: None, xcode_select: dir.join("no-xcode-select"), root: dir.clone() },
                 // Never the user's own; outside the checkout and at its real path, as the Sweep requires.
                 derived_data: Some(crate::sys::Canonical::canonical(crate::testdir::for_this_test("xcode").as_path()).unwrap().join("DerivedData")),
+                // No Simulator, as off the Mac: a fake `xcrun` turns it on (simulator::tests::fake_xcrun).
+                simulator: false,
+                // Never the user's own Claude Code folder.
+                transcripts: dir.join("claude-projects"),
+                // No other Lofts: a test that wants them points it at its own folder.
+                lofts: None,
             }),
             events: tokio::sync::broadcast::channel(64).0,
             rt: Arc::new(Mutex::new(Default::default())),

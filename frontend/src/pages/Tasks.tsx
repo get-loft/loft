@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { Link, useLocation, useNavigate, type To, useParams, useSearchParams } from "react-router";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { MD_CODE } from "./agents/Components";
 import { ArrowLeft, ChevronRight, CircleCheck, CircleDot, ExternalLink, ListFilter, MessageSquare, NotebookPen, Plus, RefreshCw, Search, X } from "lucide-react";
 import { api, type MirrorSync, type Agent, type Task, type TaskComment } from "../lib/api";
 import { parseFilters, resolveFrom, withFilters, type IssueFilters, type Source } from "../lib/issueFilters";
@@ -14,7 +15,7 @@ import { Sticker } from "../components/Sticker";
 import { GithubUser } from "../components/GithubUser";
 import { createdByMe, filterIssues, SOURCES } from "../lib/issueFilter";
 import { isStandaloneTicket } from "../lib/standaloneTicket";
-import { ClosedOnGithubCard, CommentBox, DeliveryCard, HandOffCard, NewTaskDialog, PublishCard, StuckCard, TaskActions } from "./TaskActions";
+import { ClosedOnGithubCard, CommentBox, DeliveryCard, HandOffCard, NewTaskDialog, PublishCard, SpecTicketWait, StuckCard, TaskActions } from "./TaskActions";
 import { isSpec } from "../lib/issueOrder";
 import { SpecPanel } from "./SpecViews";
 import { BoardPage, boardSpecs } from "./SpecBoard";
@@ -63,7 +64,7 @@ export default function TasksPage() {
   );
   const [deliveries, setDeliveries] = useState<DeliverySummary[]>([]);
   const [deliveriesLoaded, setDeliveriesLoaded] = useState(false);
-  const loadDeliveries = useCallback(() => { api.deliverySummaries().then(setDeliveries).catch(() => {}).finally(() => setDeliveriesLoaded(true)); }, []);
+  const loadDeliveries = useCallback(() => api.deliverySummaries().then(setDeliveries).catch(() => {}).finally(() => setDeliveriesLoaded(true)), []);
   useEffect(() => { loadDeliveries(); }, [loadDeliveries]);
   const [query, setQuery] = useState(filters.q);
   // Back/forward to another search shows it in the box.
@@ -214,7 +215,7 @@ export default function TasksPage() {
           <BoardPage filter={filterMenu} kept={kept} issues={issues} tasks={tasks} deliveries={deliveries} loaded={deliveriesLoaded} agentById={agentById} params={params} setParams={(n) => setParams(n)} openSpec={(id) => openOnBoard(id)} openTicket={(id) => openOnBoard(id)} />
         )}
       </div>
-      {openId && <Dialog title="Issue" size="page" onClose={() => openOnBoard(null)}>{detail}</Dialog>}
+      {openId && <Dialog title="Issue" size="page" thumb onClose={() => openOnBoard(null)}>{detail}</Dialog>}
       {creating && <NewTaskDialog agents={agents} projects={projects} onClose={() => setCreating(false)} />}
     </div>
   );
@@ -231,11 +232,11 @@ export function IssueModal({ id: first, onClose }: { id: string; onClose: () => 
   const repoList = useRepos().items;
   const repos = Object.fromEntries((repoList ?? []).filter((r) => r.github).map((r) => [r.name, r.github!]));
   const [deliveries, setDeliveries] = useState<DeliverySummary[]>([]);
-  const loadDeliveries = useCallback(() => { api.deliverySummaries().then(setDeliveries).catch(() => {}); }, []);
-  useEffect(loadDeliveries, [loadDeliveries]);
+  const loadDeliveries = useCallback(() => api.deliverySummaries().then(setDeliveries).catch(() => {}), []);
+  useEffect(() => { loadDeliveries(); }, [loadDeliveries]);
   const t = tasks?.find((x) => x.id === id);
   return (
-    <Dialog title="Issue" size="page" onClose={onClose}>
+    <Dialog title="Issue" size="page" thumb onClose={onClose}>
       <OpenIssue.Provider value={setId}>
         {t ? (
           <TaskDetail task={t} tasks={tasks ?? []} agents={agents} agentById={agentById} repos={repos} deliveries={deliveries} reloadDeliveries={loadDeliveries}
@@ -249,7 +250,7 @@ export function IssueModal({ id: first, onClose }: { id: string; onClose: () => 
 }
 
 /** An issue's page. In the board it's the modal over it: `onClose` is its ✕, `onBack` the arrow to the spec it was opened from. `to` is where a link to another issue goes. Over another page (`inIssues` false) the header links to the Issues page. */
-function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, reloadDeliveries, to, openTicket, onClose, onBack, inIssues = true }: { task: Task; tasks: Task[]; agents: Agent[]; agentById: Map<string, Agent>; repos: Record<string, string>; deliveries: DeliverySummary[]; reloadDeliveries: () => void; to: (id: string) => To; openTicket: (id: string) => void; onClose?: () => void; onBack?: () => void; inIssues?: boolean }) {
+function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, reloadDeliveries, to, openTicket, onClose, onBack, inIssues = true }: { task: Task; tasks: Task[]; agents: Agent[]; agentById: Map<string, Agent>; repos: Record<string, string>; deliveries: DeliverySummary[]; reloadDeliveries: () => unknown; to: (id: string) => To; openTicket: (id: string) => void; onClose?: () => void; onBack?: () => void; inIssues?: boolean }) {
   const [thread, setThread] = useState<TaskComment[] | null>(null);
   const [threadError, setThreadError] = useState<string | null>(null);
   const [editAsked, setEditAsked] = useState(0);
@@ -363,6 +364,7 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
       {(t.status === "blocked" || t.status === "failed") && <StuckCard task={t} agents={agents} />}
       {isSpec(t) && <SpecPanel key={t.id} spec={t} tasks={tasks} deliveries={deliveries} agentById={agentById} openTicket={openTicket} reload={reloadDeliveries} />}
       {isStandaloneTicket(t) && <DeliveryCard key={t.id} task={t} agentById={agentById} />}
+      {t.state === "open" && !isSpec(t) && !isStandaloneTicket(t) && <SpecTicketWait key={`wait-${t.id}`} task={t} deliveries={deliveries} reload={reloadDeliveries} />}
       {t.state === "open" && !t.agent_id && !isSpec(t) && !isStandaloneTicket(t) && agents.length > 0 && <HandOffCard key={t.id} task={t} agents={agents} />}
       {t.state === "open" && !t.github && <PublishCard task={t} repo={repos[t.project]} onEdit={() => setEditAsked((n) => n + 1)} />}
       {t.github && <OwnedBy task={t} agent={agent} deps={deps} prioritised={prioritised} />}
@@ -512,7 +514,7 @@ function Block({ title, text, tone }: { title: string; text: string; tone?: stri
     <section>
       <div className={cx("eyebrow mb-2", tone)}>{title}</div>
       <div className="prose-chat text-fg-2">
-        <Markdown remarkPlugins={[remarkGfm]}>{text}</Markdown>
+        <Markdown remarkPlugins={[remarkGfm]} components={MD_CODE}>{text}</Markdown>
       </div>
     </section>
   );
@@ -553,7 +555,7 @@ function ThreadEntry({ c, agent, agents }: { c: TaskComment; agent?: Agent; agen
           </div>
           {extra && (
             <div className={cx("prose-chat mt-1 text-[13px]", c.meta.error ? "text-bad" : "text-fg-2")}>
-              <Markdown remarkPlugins={[remarkGfm]}>{extra}</Markdown>
+              <Markdown remarkPlugins={[remarkGfm]} components={MD_CODE}>{extra}</Markdown>
             </div>
           )}
         </div>
@@ -582,7 +584,7 @@ function ThreadEntry({ c, agent, agents }: { c: TaskComment; agent?: Agent; agen
           <span>· {when}</span>
         </div>
         <div className="prose-chat text-[13.5px]">
-          <Markdown remarkPlugins={[remarkGfm]} components={{ a: (p) => <MentionChip {...p} agents={agents} /> }}>{linkMentions(c.text, agents)}</Markdown>
+          <Markdown remarkPlugins={[remarkGfm]} components={{ ...MD_CODE, a: (p) => <MentionChip {...p} agents={agents} /> }}>{linkMentions(c.text, agents)}</Markdown>
         </div>
         {gh === "pending" && !c.meta.github?.auto && <Approval c={c} />}
       </div>

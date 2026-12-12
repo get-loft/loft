@@ -189,7 +189,7 @@ public enum FixtureNeedsYou {
    },
    "task_id": null,
    "title": "Backend Agent may be stuck",
-   "reason": "Waiting on a background task for 14 min: cargo test --release",
+   "reason": "Waiting on a background task for 14 min: cargo test --release. Restart keeps queued messages.",
    "text": "Waiting on: cargo test --release",
    "created_at": "2026-10-23T14:37:36.763087+00:00",
    "age_seconds": 840,
@@ -197,7 +197,7 @@ public enum FixtureNeedsYou {
    "actions": [
     {
      "kind": "restart",
-     "label": "Restart (keeps queued messages)",
+     "label": "Restart",
      "method": "POST",
      "path": "/api/agents/be/restart",
      "body": {}
@@ -268,7 +268,8 @@ public enum FixtureNeedsYou {
    "actions": [
     {
      "body": {
-      "method": "squash"
+      "method": "squash",
+      "sha": "abc"
      },
      "kind": "merge",
      "label": "Merge",

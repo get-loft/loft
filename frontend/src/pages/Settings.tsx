@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link, Navigate, useLocation, useParams } from "react-router";
-import { CircleUser, Download, Keyboard, Monitor, RotateCw, SlidersHorizontal, Smartphone, TriangleAlert, type LucideIcon } from "lucide-react";
+import { Blocks, CircleUser, Download, Keyboard, Monitor, RotateCw, SlidersHorizontal, Smartphone, TriangleAlert, type LucideIcon } from "lucide-react";
 import { api, type ActionsAccount, type ActionsAccounts, type AgentsSummary, type BackupStatus, type GithubBudget, type Settings, type SettingsView } from "../lib/api";
 import { ESTIMATE_COMMAND, limitLine, monthName, parseMinutes, planLabel, percentText, resetLine, usageLine, usagePercent, usageTone, type PlanName } from "../lib/includedUsage";
 import { exactDollars } from "../lib/usage";
@@ -26,7 +26,7 @@ import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
 import { LeadDeliveryOption } from "./LeadDeliveryOption";
 import { OlderBuildNotice, UpdateFrom } from "./UpdateFrom";
-import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, buildOutputDaysError, cx, idleCloneDaysError, notesWarnMbError } from "../lib/format";
+import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, LOFT_WARN_GB, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, idleCloneDaysError, loftWarnGbError, notesWarnMbError, transcriptDaysError } from "../lib/format";
 import { DiskSettings } from "./DiskSettings";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
 import { comboFromEvent, fixedShortcuts, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
@@ -36,6 +36,7 @@ import { useInfo, useMachine, useOffered } from "../hooks/useOffered";
 import { useOrg, type RiskLimit } from "../lib/org";
 import { RiskSlider } from "../components/RiskSlider";
 import { PageHeader } from "../components/PageHeader";
+import { ComponentsGallery } from "./ComponentsGallery";
 
 const LABELS: Record<string, string> = { projects_dir: "Projects folder" };
 
@@ -425,7 +426,7 @@ function Readings({ inBar, onChange }: { inBar: boolean; onChange: (inBar: boole
   );
 }
 
-const ICONS: Record<SettingsPageId, LucideIcon> = { general: SlidersHorizontal, updates: Download, accounts: CircleUser, mac: Monitor, devices: Smartphone, shortcuts: Keyboard };
+const ICONS: Record<SettingsPageId, LucideIcon> = { general: SlidersHorizontal, updates: Download, accounts: CircleUser, mac: Monitor, devices: Smartphone, shortcuts: Keyboard, components: Blocks };
 
 /** Under the list: where the settings Loft keeps per project and per agent live. */
 function Elsewhere() {
@@ -450,7 +451,7 @@ export function OldSettings() {
   return <Navigate to={{ pathname: settingsHref(settingsPageOf(hash.slice(1))), search, hash }} replace />;
 }
 
-/** `/settings/:page`: one of Settings' six pages. The draft and its Save bar span the pages, so a change on one is
+/** `/settings/:page`: one of Settings' seven pages. The draft and its Save bar span the pages, so a change on one is
  *  kept while another is open. A page it doesn't know opens General. */
 export default function SettingsPage() {
   const offers = useOffered();
@@ -493,6 +494,8 @@ export default function SettingsPage() {
   const named = (s: string) => s.replace("Mac", mac);
 
   const body = () => {
+    // A gallery to read: it doesn't wait for the settings.
+    if (page.id === "components") return <ComponentsGallery />;
     if (!view || !draft) return err ? <ErrorLine error={err} /> : <div className="skeleton h-96 rounded-2xl" />;
     const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setDraft({ ...draft, [k]: v });
     switch (page.id) {
@@ -604,8 +607,13 @@ export default function SettingsPage() {
               cloneDays={draft.idle_clone_days ?? IDLE_CLONE_DAYS.default}
               savedCloneDays={view.settings.idle_clone_days ?? IDLE_CLONE_DAYS.default}
               onCloneDays={(v) => set("idle_clone_days", v)}
+              transcriptDays={draft.transcript_days ?? TRANSCRIPT_DAYS.default}
+              savedTranscriptDays={view.settings.transcript_days ?? TRANSCRIPT_DAYS.default}
+              onTranscriptDays={(v) => set("transcript_days", v)}
               notesMb={draft.notes_warn_mb ?? NOTES_WARN_MB.default}
               onNotesMb={(v) => set("notes_warn_mb", v)}
+              loftGb={draft.loft_warn_gb ?? LOFT_WARN_GB.default}
+              onLoftGb={(v) => set("loft_warn_gb", v)}
             />
             {offers.voice && <VoiceOnThisMac />}
             {offers.mac_access && <MacAccess />}
@@ -636,7 +644,7 @@ export default function SettingsPage() {
     if (!draft) return;
     setErr(null);
     setFolderErr(null);
-    const daysErr = buildOutputDaysError(draft.build_output_days ?? BUILD_OUTPUT_DAYS.default) ?? idleCloneDaysError(draft.idle_clone_days ?? IDLE_CLONE_DAYS.default) ?? notesWarnMbError(draft.notes_warn_mb ?? NOTES_WARN_MB.default);
+    const daysErr = buildOutputDaysError(draft.build_output_days ?? BUILD_OUTPUT_DAYS.default) ?? idleCloneDaysError(draft.idle_clone_days ?? IDLE_CLONE_DAYS.default) ?? transcriptDaysError(draft.transcript_days ?? TRANSCRIPT_DAYS.default) ?? notesWarnMbError(draft.notes_warn_mb ?? NOTES_WARN_MB.default) ?? loftWarnGbError(draft.loft_warn_gb ?? LOFT_WARN_GB.default);
     if (daysErr) return setErr(daysErr);
     save.run(async () => {
       // The backups folder goes on its own, after the rest: a folder the server refuses fails only that field.
