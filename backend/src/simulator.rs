@@ -653,13 +653,15 @@ esac
         p
     }
 
-    /// The fake's devices, as (UDID, state, name, device type).
+    /// The fake's devices, as (UDID, state, name, device type). A `<udid>.new` the fake is still writing (it moves it
+    /// over the device's file once written) isn't one: read while a boot or shutdown runs, it may be half written.
     pub(crate) fn fake_devices(st: &AppState) -> Vec<(String, String, String, String)> {
         let dir = st.cfg.xcrun.parent().unwrap().join("sim");
         let mut out: Vec<_> = std::fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
+            .filter(|e| e.path().extension().is_none_or(|x| x != "new"))
             .map(|e| {
                 let text = std::fs::read_to_string(e.path()).unwrap();
                 let l: Vec<&str> = text.lines().collect();
