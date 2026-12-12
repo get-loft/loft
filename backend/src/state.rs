@@ -206,6 +206,12 @@ pub struct Runtime {
     /// What Loft keeps on disk by category, as sweep::measure_total last measured: Needs you shows `loft_big` once its
     /// total passes Settings → Disk's `loft_warn_gb`
     pub loft_disk: Option<crate::sweep::LoftDisk>,
+    /// How many cleans and sweeps have ended; `total_after`, how many had when the kept `loft_disk`'s measure began.
+    /// Behind, `GET /api/workspaces` waits for a new total rather than show one from before a removal (sweep::total)
+    pub removals: u64,
+    pub total_after: u64,
+    /// `GET /api/workspaces` is measuring Loft's total again in the background: one at a time, however often it's asked
+    pub totaling: bool,
     /// agent id -> the tickets ("#7") whose end queued a Sweep of its workspace, run once it is out of a run
     /// (sweep::ticket_ended): one per agent, however many tickets ended meanwhile
     pub sweep_queue: Vec<(String, Vec<String>)>,
