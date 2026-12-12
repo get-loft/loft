@@ -98,8 +98,12 @@ commits not pushed, no remote, a remote that doesn't answer, a bare repo.
 An entry belongs to ticket `n` when its name starts with `n`: `412`, `412r2`, `412b`. Any other name (`foo`,
 `r2-412`) is debug output.
 
-- **Sweep**: ticket `n`'s entry goes once untouched for a day after `n` (an issue or PR of the agent's main project)
-  is closed or merged, and stays while it is open. An entry with no number, one for a number GitHub doesn't know, and
+- **Sweep at a ticket's end**: when the Delivery closes ticket `n`, its entries go from the workspace of its Dev and
+  of each reviewer whose verdict it has, each once that agent is out of its run, whatever their age and without
+  asking GitHub: the Delivery is what says the ticket is done. A Change round removes nothing. The log lists each entry
+  with its size.
+- **Sweep**: an entry of a ticket no Delivery closed goes once untouched for a day after `n` (an issue or PR of the
+  agent's main project) is closed or merged, and stays while it is open. An entry with no number, one for a number GitHub doesn't know, and
   any while GitHub can't say, goes after 7 days untouched. Just before removing it, the Sweep reads `#n` again
   (reopened: kept), its age, and whether the agent started working.
 - **Clean**: every entry of an agent not in a run can be ticked. It starts ticked when its ticket is closed or merged,

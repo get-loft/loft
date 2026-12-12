@@ -28,9 +28,11 @@
 //!
 //! Agents keep debug and test output in `scratch/<ticket>/` and reports in `notes/`. A `scratch/` entry is Disposable
 //! (ADR 0013): it goes without the git check, whatever it holds, git repos with unpushed commits included. Its name
-//! ties it to a ticket when it starts with a number (`589`, `589r2`, `589b`). The sweep removes `scratch/<n>…` once
-//! issue or PR `<n>` of the agent's main project is closed or merged and the folder has been unchanged for a day; a
-//! `scratch/` entry with no number, one for a number GitHub doesn't know, and any when GitHub can't be reached, goes
+//! ties it to a ticket when it starts with a number (`589`, `589r2`, `589b`). When the Delivery closes ticket `n`, the
+//! Sweep at its end removes `scratch/<n>…` from the workspace of each agent that worked on it, once out of its run,
+//! whatever its age and without asking GitHub; a Change round removes nothing. Otherwise the sweep removes
+//! `scratch/<n>…` once issue or PR `<n>` of the agent's main project is closed or merged and the folder has been
+//! unchanged for a day; a `scratch/` entry with no number, one for a number GitHub doesn't know, and any when GitHub can't be reached, goes
 //! after `TEST_IDLE` unchanged. Only what deleting it would break outside it keeps one: a repo elsewhere that borrows
 //! its git objects, or a worktree outside it of a repo in it ([`scratch_breaks`]); Clean then lists it unticked with
 //! that warning. Test output stray in `notes/` (`.xcresult`, `.logarchive`, `.ips`, `*.log`, `*.txt` over 10 MB)
@@ -846,16 +848,18 @@ pub static CLEANING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Removes the build output untouched for Settings → Disk's days from every workspace but those of agents in a run,
 /// or just from `only`'s, and the clones and worktrees untouched for its clone days that Check finds safe; without
-/// `only`, the mockups of closed specs too. At the end of a ticket (`ticket_end`), the
-/// Build cache of the agents whose role [`drops_build_cache`] goes too, whatever its age. With `what`, the run's log is
-/// the one Settings shows, live and saved; without, it is only returned.
-pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticket_end: bool) -> Log {
+/// `only`, the mockups of closed specs too. At the end of tickets (`ticket_end`, the numbers of those the Delivery
+/// closed), the Build cache of the agents whose role [`drops_build_cache`] goes too, whatever its age, and so do those
+/// tickets' `scratch/` entries. With `what`, the run's log is the one Settings shows, live and saved; without, it is
+/// only returned.
+pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticket_end: Option<&[u64]>) -> Log {
     let _one = RUNNING.lock().await;
     let (idle, clone_idle) = (idle(&state.settings.get()), clone_idle(&state.settings.get()));
     let reviewers: Vec<String> = match ticket_end {
-        true => state.db.list_agents().unwrap_or_default().into_iter().filter(|a| drops_build_cache(&a.role)).map(|a| a.id).collect(),
-        false => vec![],
+        Some(_) => state.db.list_agents().unwrap_or_default().into_iter().filter(|a| drops_build_cache(&a.role)).map(|a| a.id).collect(),
+        None => vec![],
     };
+    let ended = ticket_end.unwrap_or_default().to_vec();
     // Spec mockups belong to no workspace: a sweep of them all removes the closed specs'.
     let leftovers = if only.is_none() { crate::design::leftovers(state).await } else { vec![] };
     let (st, only, what) = (state.clone(), only.map(str::to_string), what.unwrap_or_default().to_string());
@@ -874,7 +878,7 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
             repo.map_or(Ticket::Unknown, |r| rt.block_on(ticket(&st, &r, n)))
         };
         let projects = projects(&st);
-        plan_scratch(storage, only.as_deref(), &busy, SystemTime::now(), &tickets, &mut p);
+        plan_scratch(storage, only.as_deref(), &busy, SystemTime::now(), &tickets, &ended, &mut p);
         plan_clones(storage, only.as_deref(), &busy, SystemTime::now(), clone_idle, &mut p);
         let clone_git = |id: &str, rel: &str| rt.block_on(crate::git_check::for_sweep(storage, id, rel, projects.get(id).map(Vec::as_slice).unwrap_or_default()));
         let what = what.as_str();
@@ -930,7 +934,7 @@ pub async fn scheduler(state: AppState) {
     loop {
         tick.tick().await;
         crate::updater::sweep_set_aside();
-        run(&state, Some("Daily sweep"), None, false).await;
+        run(&state, Some("Daily sweep"), None, None).await;
     }
 }
 
@@ -1002,6 +1006,15 @@ pub fn ticket_ended(state: &AppState, tag: &str, agents: &[String]) {
     }
 }
 
+/// The number of the ticket `tag` names (`#7`, `owner/repo#7`), whose `scratch/` entries its Sweep removes; None
+/// for a local plan's ticket (`"its title"`), which has no number.
+fn tag_number(tag: &str) -> Option<u64> {
+    if tag.starts_with('"') {
+        return None;
+    }
+    tag.rsplit_once('#')?.1.parse().ok()
+}
+
 /// Adds `tags` to agent `id`'s queued Sweep, or queues one.
 fn queue(q: &mut Vec<(String, Vec<String>)>, id: &str, tags: &[String]) {
     let i = q.iter().position(|(a, _)| a == id).unwrap_or_else(|| {
@@ -1027,8 +1040,11 @@ pub async fn sweep_queued(state: AppState) {
         };
         let Some((id, tags)) = next else { return };
         let what = format!("Sweep at ticket end {}", tags.join(", "));
-        let log = run(&state, Some(&what), Some(&id), true).await;
-        if log.skipped.iter().any(|s| s.agent == id && s.rel.is_empty() && s.reason == "agent is working") {
+        let ended: Vec<u64> = tags.iter().filter_map(|t| tag_number(t)).collect();
+        let log = run(&state, Some(&what), Some(&id), Some(&ended)).await;
+        // A run that started after the plan left the rest too: the ended tickets' scratch waits for its end.
+        let started = log.lines.iter().any(|l| l.agent == id && l.error.as_deref() == Some("agent started working"));
+        if started || log.skipped.iter().any(|s| s.agent == id && s.rel.is_empty() && s.reason == "agent is working") {
             queue(&mut state.rt.lock().unwrap().sweep_queue, &id, &tags);
         }
     }
@@ -1467,11 +1483,12 @@ fn test_output_in(notes: &Path) -> Vec<PathBuf> {
 }
 
 /// Adds to `p` what the sweep removes from `scratch/` and `notes/` as of `now`: a `scratch/` entry of ticket `n`
-/// (its name starts with `n`) a day after `ticket` says `n` is closed or merged, other `scratch/` entries (and those of
+/// (its name starts with `n`) whatever its age when `n` is one of the tickets the Delivery just closed (`ended`), with
+/// no word from GitHub, or else a day after `ticket` says `n` is closed or merged, other `scratch/` entries (and those of
 /// an unknown `n`) and test output in `notes/` once unchanged for `TEST_IDLE`. A `scratch/` entry is Disposable: what
 /// its repos hold never keeps it, only what deleting it would break outside it ([`scratch_breaks`]). Workspaces of
 /// agents `busy` names are skipped.
-fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, ticket: &dyn Fn(&str, u64) -> Ticket, p: &mut Plan) {
+fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, ticket: &dyn Fn(&str, u64) -> Ticket, ended: &[u64], p: &mut Plan) {
     let Ok(root) = storage.canonical() else { return };
     for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
         let id = e.file_name().to_string_lossy().to_string();
@@ -1505,6 +1522,12 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
             }
             if let Some(why) = scratch_breaks(&root, &path) {
                 p.skipped.push(skip(&id, &rel(&path), why));
+                continue;
+            }
+            // The Delivery closed it: it goes now, its age and GitHub not asked.
+            if ticket_number(&name).is_some_and(|n| ended.contains(&n)) {
+                let changed = changed_of(&path);
+                go(path, changed, Again::default(), p);
                 continue;
             }
             match ticket_number(&name).map(|n| (n, ticket(&id, n))) {
@@ -3724,10 +3747,10 @@ mod tests {
             .collect();
         let cached = |ws: &Path| ws.join(".cargo-build/debug/incremental").exists();
 
-        run(&st, None, None, false).await;
+        run(&st, None, None, None).await;
         assert!(ws.iter().all(|(_, ws)| cached(ws)), "the daily sweep keeps a young cache");
 
-        run(&st, None, None, true).await;
+        run(&st, None, None, Some(&[])).await;
         for (role, ws) in &ws {
             assert_eq!(cached(ws), !drops_build_cache(role), "{role}");
             assert!(ws.join(".cargo-build/debug/deps/libx.rlib").exists(), "{role}'s deps stay");
@@ -3776,6 +3799,71 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn the_scratch_of_a_ticket_the_delivery_closes_goes_once_its_agents_are_out_of_their_run_whatever_its_age() {
+        let st = crate::tasks::tests::state();
+        let (dev, dev_ws, fake) = scratch_agent(&st, "Dev");
+        let qa = crate::tasks::tests::agent(&st, "QA");
+        let qa = st.db.update_agent(&qa.id, |a| (a.project, a.projects) = ("loft".into(), vec!["loft".into()])).unwrap().unwrap();
+        let qa_ws = crate::agents::workspace(&st, &qa.id);
+        // #413 is open on GitHub: the Delivery, not GitHub, says the ticket is done. Written a moment ago.
+        for ws in [&dev_ws, &qa_ws] {
+            file(&ws.join("scratch/413/out.log"));
+            fs::write(ws.join("scratch/413/big.bin"), vec![1u8; 64 * 1024]).unwrap();
+            file(&ws.join("scratch/413r2/out.log"));
+        }
+        // Other tickets' scratch: #412 merged on GitHub with no Delivery closing it, #41 shares a prefix, and a loose one.
+        for rel in ["scratch/412/out.log", "scratch/41/out.log", "scratch/4130/out.log", "scratch/foo/out.log"] {
+            file(&dev_ws.join(rel));
+        }
+        let running = |id: &str| st.rt.lock().unwrap().running.insert(id.to_string(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        running(&dev.id);
+        running(&qa.id);
+
+        ticket_ended(&st, "octo/loft#413", &[dev.id.clone(), qa.id.clone()]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(dev_ws.join("scratch/413").exists() && qa_ws.join("scratch/413").exists(), "nothing goes while they work");
+
+        // The Dev's run ends: its scratch of #413 goes, QA's waits for QA's run.
+        st.rt.lock().unwrap().running.remove(&dev.id);
+        run_left(&st, &dev.id);
+        let start = Instant::now();
+        while dev_ws.join("scratch/413r2").exists() && start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!dev_ws.join("scratch/413").exists() && !dev_ws.join("scratch/413r2").exists());
+        for rel in ["scratch/412", "scratch/41", "scratch/4130", "scratch/foo"] {
+            assert!(dev_ws.join(rel).exists(), "{rel} keeps its own rules");
+        }
+        assert!(qa_ws.join("scratch/413").exists() && qa_ws.join("scratch/413r2").exists(), "QA still works");
+        assert!(!fake.seen("/repos/octo/loft/issues/").iter().any(|s| s.path == "/repos/octo/loft/issues/413"), "GitHub isn't asked about #413");
+        {
+            let _one = RUNNING.lock().await;
+            let axum::Json(l) = log(axum::extract::State(st.clone()), Default::default()).await;
+            assert_eq!(l.what, "Sweep at ticket end octo/loft#413");
+            assert_eq!(removed_rels(&l), ["scratch/413", "scratch/413r2"]);
+            let line = l.lines.iter().find(|x| x.rel == "scratch/413").unwrap();
+            assert!(line.bytes >= 64 * 1024 && line.agent == dev.id, "{line:?}");
+            assert!(l.skipped.contains(&skip(&dev.id, "scratch/412", "younger than 1 day")), "{:?}", l.skipped);
+        }
+
+        st.rt.lock().unwrap().running.remove(&qa.id);
+        run_left(&st, &qa.id);
+        let start = Instant::now();
+        while qa_ws.join("scratch/413r2").exists() && start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!qa_ws.join("scratch/413").exists() && !qa_ws.join("scratch/413r2").exists(), "QA's goes after its run");
+        assert!(st.rt.lock().unwrap().sweep_queue.is_empty());
+    }
+
+    #[test]
+    fn a_ticket_s_tag_gives_the_number_its_scratch_goes_by() {
+        assert_eq!(tag_number("#7"), Some(7));
+        assert_eq!(tag_number("octo/loft#589"), Some(589));
+        assert_eq!(tag_number("\"Fix #12 in the list\""), None, "a local plan's ticket has no number");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_log_says_what_happened_in_the_past_tense_with_the_agent_s_name() {
         let st = crate::tasks::tests::state();
         let (a, ws) = workspace_with_everything(&st, "Loft Tester");
@@ -3783,7 +3871,7 @@ mod tests {
         assert_eq!((l.what.as_str(), l.title.as_str()), ("Clean", "Cleaned Loft Tester"));
         let l = clean_paths(&st, None, vec![]).await;
         assert_eq!((l.what.as_str(), l.title.as_str()), ("Clean all", "Cleaned all agents"));
-        let l = run(&st, Some("Daily sweep"), None, false).await;
+        let l = run(&st, Some("Daily sweep"), None, None).await;
         assert_eq!(l.title, "Daily sweep");
         assert!(l.ended_at.is_some_and(|e| Some(e) >= l.at), "{:?}", (l.at, l.ended_at));
         // A log saved before titles still reads.
@@ -3818,7 +3906,7 @@ mod tests {
         let axum::Json(empty) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert!(empty.at.is_none());
 
-        run(&st, Some("Daily sweep"), None, false).await;
+        run(&st, Some("Daily sweep"), None, None).await;
         let axum::Json(l) = log(axum::extract::State(st.clone()), Default::default()).await;
         assert_eq!((l.what.as_str(), l.removed, l.running), ("Daily sweep", 5, false));
         let target = ws.canonical().unwrap().join("loft/target");
@@ -4368,7 +4456,7 @@ mod tests {
         age_by(&ws, Duration::from_secs(2 * 24 * 60 * 60));
         assert_eq!(idle(&st.settings.get()), IDLE, "with nothing saved, 3 days as before");
 
-        let l = run(&st, None, Some(&a.id), false).await;
+        let l = run(&st, None, Some(&a.id), None).await;
         assert_eq!(l.removed, 0, "{:?}", l.lines);
         assert!(l.skipped.contains(&skip(&a.id, "loft/target", "younger than 3 days")), "{:?}", l.skipped);
         assert!(ws.join("loft/target/debug/app").exists());
@@ -4377,7 +4465,7 @@ mod tests {
         s.build_output_days = 1;
         st.settings.save(s).unwrap();
         file(&ws.join("loft/frontend/node_modules/fresh/index.js"));
-        let l = run(&st, None, Some(&a.id), false).await;
+        let l = run(&st, None, Some(&a.id), None).await;
         for gone in ["loft/target", "loft/ios/build", "loft/Pkg/.build"] {
             assert!(!ws.join(gone).exists(), "{gone} stays: {:?}", l.skipped);
         }
@@ -4447,7 +4535,7 @@ mod tests {
         let _anew = Anew::start();
         let mut p = untracked(rt.handle(), plan(&storage, None, &|_| false, now, IDLE, &|_| false));
         assert_eq!(p.folders.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["scratch/debug-py/py/.pytest_cache"]);
-        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Unknown, &mut p);
+        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Unknown, &[], &mut p);
         assert_eq!(p.folders.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["scratch/debug-py"], "the entry takes its cache");
         let mut log = Log::default();
         apply(&storage.canonical().unwrap(), p.folders, &|_| false, now, &|_, _| Ticket::Unknown, &no_build, &no_clone, &mut log, &|_| {});
@@ -4497,7 +4585,7 @@ mod tests {
         file(&ws.join("scratch/412/run.log"));
         let now = SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60);
         let mut p = Plan::default();
-        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Merged, &mut p);
+        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Merged, &[], &mut p);
         let started = std::cell::Cell::new(false);
         let ticket = |_: &str, _: u64| {
             started.set(true);
@@ -4536,7 +4624,7 @@ mod tests {
         file(&ws.join("scratch/412/run.log"));
         let now = SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60);
         let mut p = Plan::default();
-        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Merged, &mut p);
+        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Merged, &[], &mut p);
         assert_eq!(planned(&p), ["scratch/412"]);
         let mut log = Log::default();
         apply(&storage.canonical().unwrap(), p.folders.clone(), &|_| false, now, &|_, _| Ticket::Open, &no_build, &no_clone, &mut log, &|_| {});
@@ -4615,7 +4703,7 @@ mod tests {
         }
         file(&ws.join("scratch/loose.txt"));
 
-        let l = run(&st, None, None, false).await;
+        let l = run(&st, None, None, None).await;
         // Fresh folders stay, even for a closed ticket (it may be another project's number).
         assert!(l.lines.is_empty(), "{:?}", l.lines);
         assert!(l.skipped.contains(&skip(&a.id, "scratch/413", "#413 is open")));
@@ -4629,13 +4717,13 @@ mod tests {
         // moving `now` on, not their mtime.
         let mut p = Plan::default();
         let later = SystemTime::now() + Duration::from_secs(2 * 24 * 3600);
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, later, &ticket_of, &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, later, &ticket_of, &[], &mut p);
         assert_eq!(planned(&p), ["scratch/412", "scratch/414"]);
 
         // A week unchanged: all but the open ticket's.
         let mut p = Plan::default();
         let week = SystemTime::now() + Duration::from_secs(8 * 24 * 3600);
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, week, &ticket_of, &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, week, &ticket_of, &[], &mut p);
         assert_eq!(planned(&p), ["scratch/412", "scratch/414", "scratch/415", "scratch/999", "scratch/foo", "scratch/loose.txt"]);
     }
 
@@ -4669,15 +4757,15 @@ mod tests {
         file(&ws.join("notes/new.log"));
 
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &ticket_of, &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &ticket_of, &[], &mut p);
         let mut want: Vec<String> = ["a.xcresult", "big.txt", "dev.log", "logs.logarchive", "new.log", "qa/crash.ips", "runs/1/maestro.log"].iter().map(|f| format!("notes/{f}")).collect();
         want.sort();
         assert_eq!(planned(&p), want);
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), &ticket_of, &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), &ticket_of, &[], &mut p);
         assert!(p.folders.is_empty(), "young test output stays: {:?}", p.folders);
         // Run for real: nothing is removed, and no report is ever.
-        run(&st, None, None, false).await;
+        run(&st, None, None, None).await;
         for f in keep {
             assert!(ws.join("notes").join(f).exists(), "{f}");
         }
@@ -4800,7 +4888,7 @@ mod tests {
         let entries = scratch_repos(&ws, &remote);
         let plan_at = |now: SystemTime| {
             let mut p = Plan::default();
-            plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, now, &ticket_of, &mut p);
+            plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, now, &ticket_of, &[], &mut p);
             p
         };
         // Fresh: #412 is merged, but a day unchanged has to pass.
@@ -4905,7 +4993,7 @@ mod tests {
         let seed = bare_scratch(&ws, 330);
         let at = |now: SystemTime| {
             let mut p = Plan::default();
-            plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &mut p);
+            plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &[], &mut p);
             p
         };
         let reason = |p: &Plan| p.skipped.iter().find(|k| k.rel == "scratch/330").map(|k| k.reason.clone()).unwrap_or_default();
@@ -4924,7 +5012,7 @@ mod tests {
         let ws = storage.join("a");
         let at = |now: SystemTime| {
             let mut p = Plan::default();
-            plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &mut p);
+            plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &[], &mut p);
             p
         };
         let move_out = |seed: &Path, f: &str, n: u64| {
@@ -4971,7 +5059,7 @@ mod tests {
             let storage = storage.to_path_buf();
             std::thread::spawn(move || {
                 let mut p = Plan::default();
-                plan_scratch(&storage, None, &|_| false, SystemTime::now() + WEEK_AND_A_DAY, &|_, _| Ticket::Closed, &mut p);
+                plan_scratch(&storage, None, &|_| false, SystemTime::now() + WEEK_AND_A_DAY, &|_, _| Ticket::Closed, &[], &mut p);
                 tx.send(p)
             });
             rx.recv_timeout(Duration::from_secs(30)).expect("the sweep's plan stalled")
@@ -5019,7 +5107,7 @@ mod tests {
         let now = SystemTime::now() + WEEK_AND_A_DAY;
         let at = || {
             let mut p = Plan::default();
-            plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &mut p);
+            plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &[], &mut p);
             p
         };
         let reason = |p: &Plan| p.skipped.iter().find(|k| k.rel == "scratch/337").map(|k| k.reason.clone()).unwrap_or_default();
@@ -5077,7 +5165,7 @@ mod tests {
         let closed = |_: &str, _: u64| Ticket::Closed;
         let plan_at = |now: SystemTime| {
             let mut p = plan(&storage, None, &|_| false, now, IDLE, &|_| false);
-            plan_scratch(&storage, None, &|_| false, now, &closed, &mut p);
+            plan_scratch(&storage, None, &|_| false, now, &closed, &[], &mut p);
             p
         };
         // Under a day untouched by ctime: only its build output goes, on the 3 build days by mtime.
@@ -5102,7 +5190,7 @@ mod tests {
         let now = SystemTime::now() + WEEK_AND_A_DAY;
         let at = || {
             let mut p = Plan::default();
-            plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &mut p);
+            plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &[], &mut p);
             p
         };
         let reason = |p: &Plan| p.skipped.iter().find(|k| k.rel == "scratch/326").map(|k| k.reason.clone()).unwrap_or_default();
@@ -5127,7 +5215,7 @@ mod tests {
         let now = SystemTime::now() + WEEK_AND_A_DAY;
         let at = |busy: &dyn Fn(&str) -> bool, t: Ticket| {
             let mut p = Plan::default();
-            plan_scratch(&storage, None, busy, now, &|_, _| t, &mut p);
+            plan_scratch(&storage, None, busy, now, &|_, _| t, &[], &mut p);
             p
         };
         // Open: kept, and its build output is left to the build rule.
@@ -5139,12 +5227,12 @@ mod tests {
         assert_eq!(planned(&at(&|_| false, Ticket::Unreachable)), ["scratch/326"]);
         let two_days = SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60);
         let mut p = Plan::default();
-        plan_scratch(&storage, None, &|_| false, two_days, &|_, _| Ticket::Unreachable, &mut p);
+        plan_scratch(&storage, None, &|_| false, two_days, &|_, _| Ticket::Unreachable, &[], &mut p);
         assert!(p.folders.is_empty() && p.skipped.contains(&skip("a", "scratch/326", "younger than 7 days")), "{:?}", p.skipped);
 
         // Closed when planned, then reopened when removed: kept. Not known when removed: the 7 days apply.
         let mut early = Plan::default();
-        plan_scratch(&storage, None, &|_| false, two_days, &|_, _| Ticket::Closed, &mut early);
+        plan_scratch(&storage, None, &|_| false, two_days, &|_, _| Ticket::Closed, &[], &mut early);
         assert_eq!(planned(&early), ["scratch/326"]);
         for (t, why) in [(Ticket::Open, "#326 is open"), (Ticket::Unreachable, "younger than 7 days")] {
             let mut log = Log::default();
@@ -5168,7 +5256,7 @@ mod tests {
         file(&elsewhere.join("412/out.log"));
         std::os::unix::fs::symlink(&elsewhere, ws.join("scratch")).unwrap();
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(30 * 24 * 3600), &ticket_of, &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(30 * 24 * 3600), &ticket_of, &[], &mut p);
         assert!(p.folders.is_empty() && p.skipped.is_empty(), "{:?}", p.folders);
         let items = preview_of(&st, Some(&a.id)).await;
         assert!(!items.iter().any(|i| i.rel.starts_with("scratch/")), "{:?}", items.iter().map(|i| &i.rel).collect::<Vec<_>>());
@@ -5178,7 +5266,7 @@ mod tests {
         file(&ws.join("scratch/misc/out.log"));
         age_by(&ws.join("scratch/misc"), Duration::from_secs(8 * 24 * 3600));
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), &ticket_of, &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), &ticket_of, &[], &mut p);
         assert!(p.folders.is_empty(), "{:?}", p.folders);
     }
 
@@ -5217,7 +5305,7 @@ mod tests {
         assert_eq!(by("scratch/r2-412"), ("debug output".into(), true));
         // Two days on: #412's go on the 1-day rule, #413's stays, the one with no number waits for its 7 days.
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(2 * 24 * 3600), &ticket_of, &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(2 * 24 * 3600), &ticket_of, &[], &mut p);
         assert_eq!(planned(&p), ["scratch/412b", "scratch/412r2"]);
         assert!(p.skipped.contains(&skip(&a.id, "scratch/413b", "#413 is open")), "{:?}", p.skipped);
         assert!(p.skipped.contains(&skip(&a.id, "scratch/r2-412", "younger than 7 days")), "{:?}", p.skipped);
@@ -5242,9 +5330,9 @@ mod tests {
         let l = clean_paths(&st, Some(&a.id), vec![ws.join("scratch/412")]).await;
         assert_eq!(l.lines[0].error.as_deref(), Some("agent started working"));
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, None, &|id| id == a.id, SystemTime::now() + WEEK_AND_A_DAY, &ticket_of, &mut p);
+        plan_scratch(&st.cfg.storage_dir, None, &|id| id == a.id, SystemTime::now() + WEEK_AND_A_DAY, &ticket_of, &[], &mut p);
         assert!(p.folders.is_empty(), "{:?}", p.folders);
-        let l = run(&st, None, Some(&a.id), false).await;
+        let l = run(&st, None, Some(&a.id), None).await;
         assert!(l.lines.is_empty() && repo.join("a.txt").exists(), "{:?}", l.lines);
     }
 
@@ -5264,7 +5352,7 @@ mod tests {
         let l = clean_paths(&st, Some(&a.id), vec![ws.join("scratch/412-link")]).await;
         assert!(l.lines.is_empty() && l.skipped == [skip(&a.id, "scratch/412-link", "symlink")], "{:?}", l);
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + WEEK_AND_A_DAY, &ticket_of, &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + WEEK_AND_A_DAY, &ticket_of, &[], &mut p);
         assert_eq!(planned(&p), ["scratch/412"]);
         assert!(p.skipped.contains(&skip(&a.id, "scratch/412-link", "symlink")), "{:?}", p.skipped);
         assert!(ws.join("scratch/412-link").symlink_metadata().is_ok() && outside.join("repo/keep.txt").exists());
@@ -5278,9 +5366,9 @@ mod tests {
         file(&ws.join("notes/old.log"));
         age_by(&ws.join("notes"), Duration::from_secs(8 * 24 * 3600));
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, None, &|id| id == a.id, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &|_, _| Ticket::Merged, &mut p);
+        plan_scratch(&st.cfg.storage_dir, None, &|id| id == a.id, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &|_, _| Ticket::Merged, &[], &mut p);
         assert!(p.folders.is_empty());
-        plan_scratch(&st.cfg.storage_dir, None, &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &|_, _| Ticket::Merged, &mut p);
+        plan_scratch(&st.cfg.storage_dir, None, &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &|_, _| Ticket::Merged, &[], &mut p);
         assert_eq!(p.folders.len(), 2);
     }
 
@@ -5367,13 +5455,13 @@ mod tests {
 
         // In a run, its dev server is its own.
         st.rt.lock().unwrap().running.insert(server.id.clone(), Default::default());
-        run(&st, None, None, false).await;
+        run(&st, None, None, None).await;
         assert!(crate::agents::workspace(&st, &server.id).join("loft/target").exists(), "an agent in a run lost its build output");
         assert!(!crate::agents::workspace(&st, &idle.id).join("loft/target").exists());
 
         // Out of the run, a leftover server doesn't lock it.
         st.rt.lock().unwrap().running.remove(&server.id);
-        run(&st, None, None, false).await;
+        run(&st, None, None, None).await;
         let _ = dev.kill();
         let _ = dev.wait();
         assert!(!crate::agents::workspace(&st, &server.id).join("loft/target").exists());
@@ -5386,10 +5474,10 @@ mod tests {
         let ws = crate::agents::workspace(&st, &a.id);
         clone(&ws.join("loft"));
         age(&ws);
-        let one = run(&st, None, Some(&a.id), false).await;
+        let one = run(&st, None, Some(&a.id), None).await;
         assert!(one.removed > 0);
         assert!(st.rt.lock().unwrap().sweep.at.is_none(), "the last log is a deleted agent's");
-        run(&st, Some("Daily sweep"), None, false).await;
+        run(&st, Some("Daily sweep"), None, None).await;
         assert!(st.rt.lock().unwrap().sweep.at.is_some());
     }
 
@@ -5889,7 +5977,7 @@ mod tests {
         // Its Xcode DerivedData entry, built from just now: it goes with the clone.
         let dd = crate::derived_data::tests::entry(st.cfg.derived_data.as_ref().unwrap(), "Loft-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", &loft.join("ios/Loft.xcodeproj"));
 
-        let l = run(&st, Some("Daily sweep"), Some(&a.id), false).await;
+        let l = run(&st, Some("Daily sweep"), Some(&a.id), None).await;
         assert_eq!(removed_rels(&l), ["DerivedData/Loft-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", "loft", "wt"], "{:?}", l.skipped);
         assert_eq!(l.lines.iter().map(|x| x.rel.as_str()).collect::<Vec<_>>(), ["wt", "loft", "DerivedData/Loft-aaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "the worktree first, so its base clone can follow");
         assert!(!dd.exists());
@@ -6015,7 +6103,7 @@ mod tests {
         let safe = pushed_clone(&ws, &origin, "safe");
         age_by(&ws, WEEK_AND_A_DAY);
 
-        let l = run(&st, None, Some(&a.id), false).await;
+        let l = run(&st, None, Some(&a.id), None).await;
         assert_eq!(removed_rels(&l), ["safe"], "{:?}", l.skipped);
         assert!(!safe.exists());
         for (rel, why) in [("committed", "1 commit not pushed (main)"), ("changed", "Uncommitted changes (1 file)"), ("stashed", "Stashed changes"), ("tagged", "1 tag not pushed (v1)")] {
@@ -6032,7 +6120,7 @@ mod tests {
         age_by(&ws, Duration::from_secs(2 * 24 * 60 * 60));
         assert_eq!(clone_idle(&st.settings.get()), Duration::from_secs(7 * 24 * 60 * 60), "7 days with nothing saved");
 
-        let l = run(&st, None, Some(&a.id), false).await;
+        let l = run(&st, None, Some(&a.id), None).await;
         assert!(l.lines.is_empty(), "{:?}", l.lines);
         assert!(l.skipped.contains(&skip(&a.id, "loft", "younger than 7 days")), "{:?}", l.skipped);
 
@@ -6040,13 +6128,13 @@ mod tests {
         s.idle_clone_days = 1;
         st.settings.save(s).unwrap();
         st.rt.lock().unwrap().running.insert(a.id.clone(), Default::default());
-        let l = run(&st, None, Some(&a.id), false).await;
+        let l = run(&st, None, Some(&a.id), None).await;
         assert!(l.lines.is_empty(), "{:?}", l.lines);
         assert!(l.skipped.contains(&skip(&a.id, "", "agent is working")), "{:?}", l.skipped);
         assert!(loft.join("a.txt").exists());
 
         st.rt.lock().unwrap().running.remove(&a.id);
-        let l = run(&st, None, Some(&a.id), false).await;
+        let l = run(&st, None, Some(&a.id), None).await;
         assert_eq!(removed_rels(&l), ["loft"], "{:?}", l.skipped);
     }
 
@@ -6529,7 +6617,7 @@ mod tests {
         assert!(!dirs[1].exists() && dirs[0].exists());
 
         // The daily sweep removes what is left of closed specs and keeps the open ones'.
-        let l = run(&st, Some("Daily sweep"), None, false).await;
+        let l = run(&st, Some("Daily sweep"), None, None).await;
         let mut gone = l.removed_paths();
         gone.sort();
         let mut want = vec![d42.clone(), stray.clone(), done.clone(), dirs[4].clone()];
@@ -6539,9 +6627,9 @@ mod tests {
         assert!(l.skipped.iter().any(|s| s.rel.ends_with(&*dirs[0].file_name().unwrap().to_string_lossy()) && s.reason == "spec #40 in progress"), "{:?}", l.skipped);
         // A sweep of one workspace leaves them.
         fake.route("GET", &format!("/repos/{repo}/issues/40"), 200, serde_json::json!({ "number": 40, "state": "closed" }));
-        run(&st, None, Some("someone"), false).await;
+        run(&st, None, Some("someone"), None).await;
         assert!(dirs[0].exists());
-        run(&st, None, None, false).await;
+        run(&st, None, None, None).await;
         assert!(!dirs[0].exists());
     }
 
@@ -6596,7 +6684,7 @@ mod tests {
         assert_eq!(row(&d41), (true, "ticket #41 closed", ""));
         assert_eq!(row(&d42), (false, "", "ticket #42 in progress"));
         // The daily sweep removes the closed ticket's.
-        let l = run(&st, Some("Daily sweep"), None, false).await;
+        let l = run(&st, Some("Daily sweep"), None, None).await;
         assert_eq!(l.removed_paths(), [d41.clone()]);
         assert!(!d41.exists() && d42.exists());
     }
@@ -6639,7 +6727,7 @@ mod tests {
         }
         st.rt.lock().unwrap().running.insert(b.id.clone(), Default::default());
 
-        let l = run(&st, Some("Daily sweep"), None, false).await;
+        let l = run(&st, Some("Daily sweep"), None, None).await;
         assert_eq!(derived_lines(&l), [(a.id.clone(), "DerivedData/App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()), (a.id.clone(), "DerivedData/Gone-cccccccccccccccccccccccccccc".into())], "{:?}", l.skipped);
         assert!(l.lines.iter().all(|x| x.bytes > 0 && x.command.starts_with("rm -rf ")), "{:?}", l.lines);
         assert!(!old.exists() && !gone.exists());
@@ -6673,7 +6761,7 @@ mod tests {
         let named = entry(&home, "Gone-cccccccccccccccccccccccccccc", &ws.join("gone/G.xcodeproj"));
         std::os::unix::fs::symlink(&home, &dd).unwrap();
 
-        let l = run(&st, Some("Daily sweep"), None, false).await;
+        let l = run(&st, Some("Daily sweep"), None, None).await;
         assert!(!l.lines.iter().any(|x| x.rel.starts_with("DerivedData/")) && !l.skipped.iter().any(|x| x.rel.starts_with("DerivedData/")), "{:?} {:?}", l.lines, l.skipped);
         assert!(checkout.join(".git/HEAD").exists() && named.join("Build").exists());
         let listed = preview_of(&st, None).await;
@@ -6781,7 +6869,7 @@ mod tests {
         git(&seed, &["init", "-q"]);
         let at = |now: SystemTime| {
             let mut p = Plan::default();
-            plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &mut p);
+            plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &[], &mut p);
             p
         };
         let reason = |p: &Plan, n: u64| p.skipped.iter().find(|k| k.rel == format!("scratch/{n}")).map(|k| k.reason.clone()).unwrap_or_default();
@@ -6818,7 +6906,7 @@ mod tests {
         let (lends, has_worktree) = (benchmark_scratch(&ws, 326), benchmark_scratch(&ws, 327));
         let now = SystemTime::now() + WEEK_AND_A_DAY;
         let mut p = Plan::default();
-        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &mut p);
+        plan_scratch(&storage, None, &|_| false, now, &|_, _| Ticket::Closed, &[], &mut p);
         assert_eq!(planned(&p), ["scratch/326", "scratch/327"]);
         let before = walk_lent(&storage);
         git(&ws, &["clone", "-q", "--shared", lends.join("local").to_str().unwrap(), "loft2"]);

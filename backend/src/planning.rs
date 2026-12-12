@@ -5582,6 +5582,28 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_change_round_queues_no_sweep_and_only_the_ticket_s_close_does() {
+        let (fake, st) = (fake_github(), state());
+        let slug = "octo/rv-round-sweep";
+        let (dev, team) = building(&st, &fake, "rv-round-sweep", &["qa"]).await;
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        let out = tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "The total is off by one." })).await.unwrap();
+        assert!(out.ends_with("The Dev is fixing #41 (round 1 of 3)."), "{out}");
+        // Its scratch stays: only the Delivery closing the ticket queues the Sweep that removes it.
+        assert!(st.rt.lock().unwrap().sweep_queue.is_empty(), "a Change round isn't the ticket's end");
+
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+        let mut queued = st.rt.lock().unwrap().sweep_queue.clone();
+        queued.sort();
+        let mut want: Vec<(String, Vec<String>)> = [&dev, &team[0]].iter().map(|a| (a.id.clone(), vec!["#41".to_string()])).collect();
+        want.sort();
+        assert_eq!(queued, want);
+    }
+
+    #[tokio::test]
     async fn changes_go_back_to_the_dev_and_the_third_round_needs_the_user() {
         let (fake, st) = (fake_github(), state());
         let slug = "octo/rv-changes";

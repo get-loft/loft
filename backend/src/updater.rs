@@ -726,7 +726,7 @@ async fn ready_to_restart(state: &AppState, retry: bool, give_up: &(dyn Fn() -> 
     let held = |what| set(state, |s| s.before_restart = Some(Held { what, since: since.clone() }));
     if !retry && !swept_recently(&state.rt.lock().unwrap().sweep, chrono::Local::now()) {
         held(HeldBy::Sweeping);
-        crate::sweep::run(state, Some("Sweep before update"), None, false).await;
+        crate::sweep::run(state, Some("Sweep before update"), None, None).await;
     }
     loop {
         if give_up() {
