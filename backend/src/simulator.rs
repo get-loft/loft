@@ -280,7 +280,7 @@ pub async fn tidy(state: &AppState) -> Vec<crate::sweep::Line> {
         let named = name.rsplit_once(' ').and_then(|(who, _)| agents.iter().find(|a| a.name == who)).map(|a| a.id.clone());
         let agent = kept.get(udid).cloned().or(named).unwrap_or_default();
         let path = d["dataPath"].as_str().and_then(|p| Path::new(p).parent()).map_or_else(|| udid.into(), Path::to_path_buf);
-        lines.push(crate::sweep::Line { agent, path, rel: name.to_string(), bytes, error, command, done: done.into() });
+        lines.push(crate::sweep::Line { agent, path, rel: name.to_string(), bytes, error, command, done: done.into(), anyway: None });
     }
     lines
 }
@@ -344,7 +344,7 @@ async fn shut_down(state: AppState, agents: Vec<String>) {
         let error = simctl_ok(&state, ["shutdown", udid]).await.err();
         let path = d["dataPath"].as_str().and_then(|p| Path::new(p).parent()).map_or_else(|| udid.into(), Path::to_path_buf);
         let command = format!("xcrun simctl shutdown {udid}");
-        lines.push(crate::sweep::Line { agent: agent.clone(), path, rel: name.to_string(), bytes: 0, error, command, done: "Shut down Simulator device".into() });
+        lines.push(crate::sweep::Line { agent: agent.clone(), path, rel: name.to_string(), bytes: 0, error, command, done: "Shut down Simulator device".into(), anyway: None });
     }
     if !lines.is_empty() {
         crate::sweep::record(&state, "Simulator cleanup", lines).await;

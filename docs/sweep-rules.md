@@ -153,8 +153,8 @@ that isn't unmistakably a build tool's (`node_modules`, `.gradle`, `DerivedData`
 ## Clean's Check uses the same table
 
 Clean's Check (`backend/src/git_check.rs`) keeps a clone that holds ignored files, except build output by this table
-(and `.DS_Store`): a `dist/` or `*.tsbuildinfo` it matches doesn't lock a clone. A clone kept only by other ignored
-files (`.env`, local media, a test instance's `.loft/`) offers Delete anyway, which lists them first.
+(and `.DS_Store`): a `dist/` or `*.tsbuildinfo` it matches doesn't lock a clone. Other ignored files (`.env`, local
+media, a test instance's `.loft/`) do, and Delete anyway lists them by name, beside whatever else the Check found.
 
 ## Never a folder git tracks
 

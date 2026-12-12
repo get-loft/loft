@@ -1,10 +1,10 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router";
 import { ArrowDown, ArrowUp, ChevronRight, TriangleAlert } from "lucide-react";
-import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type MeasuredSizes, type WorkspaceSizes } from "../lib/api";
+import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type Loses, type MeasuredSizes, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
 import { cx, fmtBytes } from "../lib/format";
-import { afterSafeCheck, userClean, anywayFiles, cleanProgress, sizesAge, withSizes, statusTone, unticksAfter, canCheck, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
+import { afterSafeCheck, userClean, anywayIntro, anywayLines, anywayOffer, ANYWAY_NOTE, cleanProgress, sizesAge, withSizes, statusTone, unticksAfter, canCheck, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
@@ -106,7 +106,7 @@ export default function CleanPage() {
             back={{ to: "/settings/mac#workspaces", label: "Settings · This Mac" }}
             title="Clean up"
             counts={s && <Count>{s.agents.length} workspaces · {fmtBytes(s.agents.reduce((n, a) => n + a.bytes, 0))}</Count>}
-            subtitle="What each agent keeps on disk and what can go. Loft never deletes work that isn't pushed."
+            subtitle="What each agent keeps on disk and what can go. A lock protects work that isn't pushed; Delete anyway overrides it."
             actions={<span role="status" className="min-w-0 text-[12.5px] text-fg-3">{[cleanProgress(checking, s ? s.agents.length : null, git), sizesAge(sizes)].filter(Boolean).join(" · ")}</span>}
           />
         </div>
@@ -185,8 +185,8 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
   const [filter, setFilter] = useState<CleanFilter>(() => initialFilter(search));
   // Locked reasons opened to their full list, by path.
   const [more, setMore] = useState<Set<string>>(new Set());
-  // The clone Delete anyway asks about, and the ignored files that go with it.
-  const [anyway, setAnyway] = useState<{ item: CleanItem; files: string[] } | null>(null);
+  // The item Delete anyway asks about, and what its Check found deleting it loses.
+  const [anyway, setAnyway] = useState<{ item: CleanItem; loses: Loses } | null>(null);
   // Delete selected asks first, like every other destructive action.
   const [asking, setAsking] = useState(false);
   const { items, ticked } = table;
@@ -210,7 +210,7 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
       setErr(errorText(e));
     }
   };
-  const check = async (i: CleanItem) => {
+  const check = async (i: CleanItem): Promise<GitCheck> => {
     setChecks((cur) => new Map(cur).set(i.path, null));
     let c: GitCheck;
     try {
@@ -221,6 +221,13 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
     setChecks((cur) => new Map(cur).set(i.path, c));
     // A safe result leaves the tick as it is; any other unticks the row.
     if (unticksAfter(c)) onTick([i.path], false);
+    return c;
+  };
+  // Delete anyway on a main clone not checked yet: its Check runs first, and the confirmation lists what it found.
+  // Found safe, the row just becomes deletable.
+  const deleteAnyway = async (i: CleanItem, offer: Loses | "check") => {
+    const loses = offer === "check" ? await check(i).then((c) => (c.state === "safe" ? null : (c.loses ?? null))) : offer;
+    if (loses) setAnyway({ item: i, loses });
   };
   // The table comes first, without any git: each clone's Status then shows its result when it arrives, and the page's
   // status line counts them. A new listing starts the round; new sizes for the same rows don't.
@@ -235,7 +242,7 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
   const checkAll = async () => {
     const todo = shown.filter((i) => canCheck(i, 0) && !cleanState(i, 0).locked && checks.get(i.path)?.state !== "safe");
     setRound({ done: 0, total: todo.length, all: true });
-    await inBatches(todo, 3, check, (done) => setRound({ done, total: todo.length, all: true }));
+    await inBatches(todo, 3, async (i) => { await check(i); }, (done) => setRound({ done, total: todo.length, all: true }));
     setRound(null);
   };
   const holding = round?.all === true;
@@ -259,7 +266,7 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
     const checked = checks.get(i.path);
     const on = ticked.has(i.path);
     const status = cleanState(i, depth, checked);
-    const ignored = anywayFiles(i, depth, checked);
+    const offer = anywayOffer(i, depth, checked);
     const big = notesHighlight(i, depth, notes.over);
     return (
       <Fragment key={i.path}>
@@ -284,8 +291,8 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
                     {checked ? "Check again" : "Check git"}
                   </button>
                 )}
-                {ignored.length > 0 && (
-                  <button type="button" className="ml-3 text-[11.5px] text-bad hover:underline disabled:opacity-50" disabled={busy} onClick={() => setAnyway({ item: i, files: ignored })}>
+                {offer && (
+                  <button type="button" className={cx("text-[11.5px] text-bad hover:underline disabled:opacity-50", canCheck(i, depth) && checked !== null && "ml-3")} disabled={busy} onClick={() => deleteAnyway(i, offer)}>
                     Delete anyway
                   </button>
                 )}
@@ -443,17 +450,23 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
           confirmLabel="Delete anyway"
           body={
             <>
-              <p>Nothing in it is unpushed, uncommitted or stashed, but these ignored files aren't build output and go with it:</p>
-              <ul className="mt-2 max-h-48 space-y-0.5 overflow-auto rounded-lg border border-line p-2 font-mono text-[12px] text-fg">
-                {anyway.files.map((f) => <li key={f} className="break-all">{f}</li>)}
+              <p>{anywayIntro(anyway.item, anyway.loses)}</p>
+              <ul className="mt-2 grid max-h-60 gap-1 overflow-auto rounded-lg border border-line px-2.5 py-2 text-[12.5px]">
+                {anywayLines(anyway.loses).map((l, n) => (
+                  <li key={n} className="min-w-0">
+                    <span className="text-fg">{l.text}{l.mono && <span className="font-mono">{l.mono}</span>}{l.after}</span>
+                    {l.sub && <span className="block break-all font-mono text-[11.5px] text-fg-3">{l.sub}</span>}
+                  </li>
+                ))}
               </ul>
+              <p className="mt-2.5 text-[12px] text-fg-3">{ANYWAY_NOTE}</p>
             </>
           }
           onClose={() => setAnyway(null)}
           onConfirm={() => {
-            const { item, files } = anyway;
+            const { item, loses } = anyway;
             setAnyway(null);
-            onConfirm([item.path], [{ path: item.path, ignored: files }]);
+            onConfirm([item.path], [{ path: item.path, loses }]);
           }}
         />
       )}

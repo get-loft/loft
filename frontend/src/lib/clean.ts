@@ -1,4 +1,4 @@
-import type { CleanItem, CleanLog, GitCheck, MeasuredSizes, WorkspaceSizes } from "./api";
+import type { CleanItem, CleanLog, GitCheck, Loses, MeasuredSizes, WorkspaceSizes } from "./api";
 import { fmtBytes } from "./format.ts";
 import { relTime } from "./time.ts";
 
@@ -28,8 +28,10 @@ export function unlockToCheck(items: CleanItem[]): CleanItem[] {
   return items.map((i) => (i.to_check ? { ...i, blocked: "" } : i));
 }
 
-/** Clean: a log line, past tense like its header: "Removed /path (2.2 GB)" or "failed /path: why". */
+/** Clean: a log line, past tense like its header: "Removed /path (2.2 GB)" or "failed /path: why"; a Delete anyway
+ * says what it lost ("Deleted anyway kiln (729 MB): lost 1 stash"), or why nothing was deleted. */
 export function cleanLineText(l: CleanLog["lines"][number]): string {
+  if (l.anyway != null) return l.error ? `Not deleted: ${l.rel}: ${l.error}` : `Deleted anyway ${l.rel} (${fmtBytes(l.bytes)}): lost ${l.anyway}`;
   if (l.done) return l.error ? `failed: ${l.done} ${l.rel}: ${l.error}` : `${l.done} ${l.rel}${l.bytes ? ` (${fmtBytes(l.bytes)})` : ""}`;
   return l.error ? `failed ${l.path}: ${l.error}` : `Removed ${l.path} (${fmtBytes(l.bytes)})`;
 }
@@ -109,13 +111,63 @@ export function initialTicks(items: CleanItem[]): Set<string> {
   return new Set(items.filter((i) => i.ticked && !cleanStatus(i, 0).locked && !canCheck(i, 0)).map((i) => i.path));
 }
 
-/** Clean's Delete anyway: the ignored files that alone keep a clone or worktree (per its row's Check when that ran,
- * else the listing's), which the confirmation lists; empty when anything else keeps it, or nothing does. */
-export function anywayFiles(i: CleanItem, depth: number, check?: GitCheck | null): string[] {
-  if (!canCheck(i, depth) || i.blocked === "Working" || check === null) return [];
-  if (check) return check.state === "safe" ? [] : (check.ignored ?? []);
-  return i.blocked ? i.ignored : [];
+/** Clean's Delete anyway on a row a git check locks, never one whose agent is Working: what its confirmation lists
+ * (per its row's Check when that ran, else the listing's), "check" for a main clone whose Check hasn't run (it runs
+ * first), or null when there's nothing to override (safe, not locked by a check, or a check running). */
+export function anywayOffer(i: CleanItem, depth: number, check?: GitCheck | null): Loses | "check" | null {
+  if (depth !== 0 || i.blocked === "Working" || check === null) return null;
+  if (check) return check.state === "safe" ? null : (check.loses ?? null);
+  if (i.loses) return i.loses;
+  return canCheck(i, depth) && !i.blocked && !canTick(i, depth) ? "check" : null;
 }
+
+/** One line of what Delete anyway loses: `text`, then `mono` (a branch or remote, in mono), then `after`; `sub`
+ * under it (file names, git's error). */
+export type LostLine = { text: string; mono?: string; after?: string; sub?: string };
+
+/** Past this many names, a line of Delete anyway says how many more. */
+const NAMES = 20;
+
+/** `names`, the first NAMES of `count` (their number when not given), separated by " · ". */
+function names(xs: string[], count = xs.length): string {
+  const more = count - Math.min(xs.length, NAMES);
+  return [...xs.slice(0, NAMES), ...(more > 0 ? [`and ${more} more`] : [])].join(" · ");
+}
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** Delete anyway's confirmation: one line per kind of thing deleting the item loses, each repo of a folder named
+ * first ("demo: 1 commit not pushed on main"). */
+export function anywayLines(l: Loses): LostLine[] {
+  const out: LostLine[] = [];
+  for (const r of l.repos) {
+    const at = r.repo ? `${r.repo}: ` : "";
+    if (r.unchecked) out.push({ text: `${at}Anything in it: the Check couldn't look`, sub: r.unchecked });
+    if (r.unreachable) out.push({ text: `${at}Anything not on `, mono: r.unreachable.remote, after: ": the Check couldn't compare", sub: r.unreachable.error });
+    for (const c of r.commits) {
+      out.push(c.doubt ? { text: `${at}${plural(c.count, "commit")} Loft can't confirm ${c.count === 1 ? "is" : "are"} pushed, on `, mono: c.branch } : { text: `${at}${plural(c.count, "commit")} not pushed on `, mono: c.branch });
+    }
+    if (r.files_count > 0) out.push({ text: `${at}${plural(r.files_count, "uncommitted file")}`, sub: names(r.files, r.files_count) });
+    if (r.stashes > 0) out.push({ text: `${at}${plural(r.stashes, "stash", "stashes")}` });
+    if (r.tags.length > 0) out.push({ text: `${at}${plural(r.tags.length, "tag")} not pushed`, sub: names(r.tags) });
+    if (r.ignored.length > 0) out.push({ text: `${at}Ignored files`, sub: names(r.ignored) });
+    if (r.worktrees.length > 0) out.push({ text: `${at}The git of ${plural(r.worktrees.length, "worktree")}`, sub: names(r.worktrees) });
+  }
+  if (l.lends) out.push({ text: "The git objects a repo outside it borrows: that repo stops working" });
+  return out;
+}
+
+/** Delete anyway's sentence before the list: "in this clone", "in this worktree" or "in this folder"; when a remote
+ * couldn't be reached or the Check couldn't look, it may lose them rather than surely. */
+export function anywayIntro(i: CleanItem, l: Loses): string {
+  const where = i.kind === "clone" ? "clone" : i.kind === "worktree" ? "worktree" : "folder";
+  if (l.repos.some((r) => r.unreachable)) return "Loft couldn't reach the remote, so it can't confirm what is pushed. Deleting it may lose:";
+  if (l.repos.some((r) => r.unchecked)) return `The Check couldn't look at everything in this ${where}. Deleting it may lose:`;
+  return `The Check found work that exists only in this ${where}. Deleting it loses:`;
+}
+
+/** What Delete anyway's confirmation says under the list. */
+export const ANYWAY_NOTE = "Loft checks again just before. If it finds anything not on this list, nothing is deleted.";
 
 /** Whether a clone's checkbox can be used: only once its Check found it safe (not while it runs, not when unsafe). */
 export function tickable(i: CleanItem, check?: GitCheck | null): boolean {

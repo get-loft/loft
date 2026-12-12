@@ -841,15 +841,35 @@ export type CleanItem = {
   to_check?: boolean;
   /** Locked because the git check couldn't tell ("Can't confirm…", "Can't check…"), not for work it found. */
   doubt: boolean;
-  /** A clone or worktree kept only by these ignored files that aren't build output: it offers Delete anyway. */
+  /** What the git check that locks it found deleting it would lose, for Delete anyway; null when no check locks it. */
+  loses?: Loses | null;
+};
+/** What deleting a clone, worktree or folder of repos would lose, as the Check found it: one entry per repo with
+ * something to lose (`repo` "" for a clone or worktree, its path in a folder), and whether a repo outside it borrows
+ * its git objects. */
+export type Loses = { repos: RepoLoses[]; lends: boolean };
+export type RepoLoses = {
+  repo: string;
+  /** Commits not pushed (or that it can't confirm are, `doubt`) by branch, with the branch's last commit. */
+  commits: { branch: string; count: number; tip: string; doubt: boolean }[];
+  /** Files whose changes are only in the work tree, the first ones by name, and how many there are. */
+  files: string[];
+  files_count: number;
+  stashes: number;
+  tags: string[];
   ignored: string[];
+  worktrees: string[];
+  /** A remote that couldn't be reached, with git's error. */
+  unreachable: { remote: string; error: string } | null;
+  /** Why the Check couldn't look: anything in it may be lost. */
+  unchecked: string | null;
 };
 /** Clean's Check of a clone or worktree: "safe" (clean and pushed), "unsafe" (unpushed commits or uncommitted
- * changes) or "unknown" (Loft wouldn't run git there, or commits it can't confirm are pushed), and what to say.
- * `ignored`: the ignored files that alone keep it, for Delete anyway. */
-export type GitCheck = { state: "safe" | "unsafe" | "unknown"; lines: string[]; ignored?: string[] };
-/** A clone to delete anyway, with the ignored files its confirmation listed. */
-export type CleanAnyway = { path: string; ignored: string[] };
+ * changes) or "unknown" (Loft wouldn't run git there, or commits it can't confirm are pushed), what to say, and what
+ * deleting it would lose, for Delete anyway. */
+export type GitCheck = { state: "safe" | "unsafe" | "unknown"; lines: string[]; loses?: Loses };
+/** An item to delete anyway, with what its confirmation listed. */
+export type CleanAnyway = { path: string; loses: Loses };
 /** A clean's log, live while `running`: each removal (or its error), what was skipped, and the totals. */
 export type CleanLog = {
   at: string | null;
@@ -861,8 +881,9 @@ export type CleanLog = {
   sweep?: boolean;
   /** When it finished; missing while it runs and from older Loft versions. */
   ended_at?: string | null;
-  /** `done` is what was done when it isn't a removal, like "Shut down" a Simulator device (`rel` is its name). */
-  lines: { agent: string; path: string; rel: string; bytes: number; error: string | null; command: string; done?: string }[];
+  /** `done` is what was done when it isn't a removal, like "Shut down" a Simulator device (`rel` is its name).
+   * `anyway`: a Delete anyway, with what it lost, or "" (with `error`) when it was refused. */
+  lines: { agent: string; path: string; rel: string; bytes: number; error: string | null; command: string; done?: string; anyway?: string }[];
   skipped: CleanSkip[];
   freed_bytes: number;
   removed: number;

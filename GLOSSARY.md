@@ -335,7 +335,7 @@ Loft's automatic cleanup of what it keeps on disk: it deletes what is Disposable
 _Avoid_: Garbage collection, auto-clean
 
 **Clean**:
-The page where the user sees everything Loft keeps on disk, inside and outside the workspaces, with its size, and deletes what they tick. A lock there says what deleting the item would lose and protects against accidents, not against the user: Delete anyway overrides every lock except an agent in a run.
+The page where the user sees everything Loft keeps on disk, inside and outside the workspaces, with its size, and deletes what they tick. A lock there says what deleting the item would lose and protects against accidents, not against the user: Delete anyway, after a confirmation that lists what would be lost, overrides every lock the Check sets; an agent in a run has no override.
 _Avoid_: Cleanup page, disk manager
 
 **Check**:

@@ -226,8 +226,9 @@ pub struct Item {
     /// Locked because the git check couldn't tell (state "unknown", like "Can't confirm 1 commit is pushed"), not
     /// because it found work to lose.
     pub doubt: bool,
-    /// A clone or worktree kept only by these ignored files that aren't build output: Clean offers Delete anyway.
-    pub ignored: Vec<String>,
+    /// What the git check that locks it found deleting it would lose, for Clean's Delete anyway; None when no
+    /// check locks it.
+    pub loses: Option<crate::git_check::Loses>,
     /// A top-level folder with git repos in it: locked until the git check clears it.
     #[serde(skip)]
     holds_repos: bool,
@@ -256,6 +257,10 @@ pub struct Line {
     /// What was done to `rel` when it isn't a removal, like "Shut down Simulator device"; empty for a removal.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub done: String,
+    /// A Delete anyway from Clean: what it lost ("4 commits (fix/x, main), 1 stash"), or, with `error`, empty
+    /// when it was refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anyway: Option<String>,
 }
 
 /// A run's log: each removal as it happens, what was skipped, and the totals.
@@ -486,7 +491,7 @@ fn remove_derived(dir: &Path, e: &crate::derived_data::Entry, busy: &dyn Fn(&str
     let removing = Removing::mark(&e.agent);
     let (error, bytes) = if busy(&e.agent) { (Some("agent started working".into()), 0) } else { removed(remove(dir, &e.path), &e.path, bytes) };
     drop(removing);
-    log.push(Line { agent: e.agent.clone(), path: e.path.clone(), rel: e.rel(), bytes, error, command, done: String::new() });
+    log.push(Line { agent: e.agent.clone(), path: e.path.clone(), rel: e.rel(), bytes, error, command, done: String::new(), anyway: None });
 }
 
 /// Removes into `log` the DerivedData entries of `dir` ([`derived_root`]) agents' builds made from clone `clone` of
@@ -544,7 +549,7 @@ fn clean_mockups(st: &AppState, path: PathBuf, leftovers: &[crate::design::Lefto
             let bytes = size(&path);
             let command = rm_command(&path);
             let (error, bytes) = removed(crate::design::remove_folder(st, &path), &path, bytes);
-            log.push(Line { agent: String::new(), path, rel, bytes, error, command, done: String::new() });
+            log.push(Line { agent: String::new(), path, rel, bytes, error, command, done: String::new(), anyway: None });
         }
     }
 }
@@ -600,7 +605,7 @@ async fn git_checked(state: &AppState, items: Vec<Item>, defer: bool) -> Vec<Ite
         } else if c.state == "safe" {
             (i.label, i.note) = (String::new(), c.lines.join(" · "));
         } else {
-            (i.blocked, i.note, i.ticked, i.ignored, i.doubt) = (c.lines.join(" · "), String::new(), false, c.ignored, c.state == "unknown");
+            (i.blocked, i.note, i.ticked, i.loses, i.doubt) = (c.lines.join(" · "), String::new(), false, Some(c.loses), c.state == "unknown");
         }
     }
     items
@@ -629,7 +634,7 @@ pub struct CleanBody {
     agent: Option<String>,
     /// The listed items the user ticked.
     paths: Vec<PathBuf>,
-    /// Clones the user chose to delete anyway, each with the ignored files the confirmation listed.
+    /// The items the user chose to delete anyway, each with what its confirmation listed.
     #[serde(default)]
     anyway: Vec<Anyway>,
 }
@@ -637,7 +642,7 @@ pub struct CleanBody {
 #[derive(Deserialize)]
 pub struct Anyway {
     path: PathBuf,
-    ignored: Vec<String>,
+    loses: crate::git_check::Loses,
 }
 
 /// `POST /api/workspaces/clean`: removes the items the user ticked in Clean (`agent`) or Clean all, each checked
@@ -716,12 +721,22 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                     } else {
                         None
                     };
-                    // Delete anyway: only ignored files keep it, every one of them in the list the user confirmed.
-                    let confirmed = |c: &crate::git_check::GitCheck| !c.ignored.is_empty() && b.anyway.iter().any(|a| a.path == path && c.ignored.iter().all(|f| a.ignored.contains(f)));
-                    if let Some(c) = c.filter(|c| c.state != "safe" && !confirmed(c)) {
-                        log.skipped.push(skip(&id, &rel, &format!("kept: {}", c.lines.join(" · "))));
-                        show(&st, &log);
-                        continue;
+                    // Delete anyway: it goes only when the check finds nothing the user's confirmation didn't list.
+                    let mut anyway = None;
+                    if let Some(c) = c.filter(|c| c.state != "safe") {
+                        let Some(a) = b.anyway.iter().find(|a| a.path == path) else {
+                            log.skipped.push(skip(&id, &rel, &format!("kept: {}", c.lines.join(" · "))));
+                            show(&st, &log);
+                            continue;
+                        };
+                        let new = c.loses.news(&a.loses);
+                        if !new.is_empty() {
+                            let error = format!("the Check now finds {}, which you didn't confirm. Look at it in Clean and delete anyway again.", new.found());
+                            log.push(Line { agent: id.clone(), command: String::new(), path, rel, bytes: 0, error: Some(error), done: String::new(), anyway: Some(String::new()) });
+                            show(&st, &log);
+                            continue;
+                        }
+                        anyway = Some(c.loses.lost());
                     }
                     let clone = !rel.contains('/') && path.join(".git").symlink_metadata().is_ok();
                     let bytes = size(&path);
@@ -731,7 +746,7 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                     drop(removing);
                     // A clone's DerivedData entries go with it.
                     let clone = clone && error.is_none();
-                    log.push(Line { agent: id.clone(), path, rel: rel.clone(), bytes, error, command, done: String::new() });
+                    log.push(Line { agent: id.clone(), path, rel: rel.clone(), bytes, error, command, done: String::new(), anyway });
                     if clone {
                         derived_of_clone(derived.as_deref(), storage, &id, &rel, &busy, &mut log);
                         entries = None;
@@ -1619,7 +1634,7 @@ fn item(agent: &str, rel: String, path: PathBuf) -> Item {
         opens: false,
         to_check: false,
         doubt: false,
-        ignored: vec![],
+        loses: None,
         holds_repos: false,
     }
 }
@@ -1970,7 +1985,7 @@ fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, now: Sy
     let base = |f: &Folder| f.path.join(".git").symlink_metadata().is_ok_and(|m| m.is_dir());
     let mut checks: HashMap<PathBuf, crate::git_check::GitCheck> = HashMap::new();
     // A clone whose check gave no answer (it panicked) stays, saying so.
-    let not_checked = || crate::git_check::GitCheck { state: "unknown", lines: vec!["not checked".into()], ignored: vec![] };
+    let not_checked = || crate::git_check::GitCheck { state: "unknown", lines: vec!["not checked".into()], loses: Default::default() };
     for (n, f) in folders.iter().enumerate() {
         let f = f.clone();
         let (error, bytes, done) = if !f.files.is_empty() {
@@ -2023,7 +2038,7 @@ fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, now: Sy
                 (e, b, String::new())
             }
         };
-        log.push(Line { agent: f.agent, path: f.path, rel: f.rel, bytes, error, command: f.command, done });
+        log.push(Line { agent: f.agent, path: f.path, rel: f.rel, bytes, error, command: f.command, done, anyway: None });
         show(log);
     }
 }
@@ -3950,7 +3965,7 @@ mod tests {
         let st = crate::tasks::tests::state();
         let gone = st.cfg.storage_dir.join("target");
         let mut log = Log::default();
-        log.push(Line { agent: "a".into(), path: gone.clone(), rel: "target".into(), bytes: 0, error: Some("no longer there".into()), command: String::new(), done: String::new() });
+        log.push(Line { agent: "a".into(), path: gone.clone(), rel: "target".into(), bytes: 0, error: Some("no longer there".into()), command: String::new(), done: String::new(), anyway: None });
         assert_eq!((log.failed, log.removed, log.lines.len()), (0, 0, 0));
         assert_eq!((log.skipped[0].rel.as_str(), log.skipped[0].reason.as_str()), ("target", "already removed"));
         // One Loft can't even look at (a parent it may not read) isn't known to be gone: a failure.
@@ -3960,14 +3975,14 @@ mod tests {
             let locked = st.cfg.storage_dir.join("locked");
             std::fs::create_dir_all(locked.join("target")).unwrap();
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-            log.push(Line { agent: "a".into(), path: locked.join("target"), rel: "locked/target".into(), bytes: 0, error: Some("Permission denied".into()), command: String::new(), done: String::new() });
+            log.push(Line { agent: "a".into(), path: locked.join("target"), rel: "locked/target".into(), bytes: 0, error: Some("Permission denied".into()), command: String::new(), done: String::new(), anyway: None });
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!((log.failed, log.skipped.len()), (1, 1), "{:?}", log.skipped);
             log = Log { skipped: log.skipped, ..Default::default() };
         }
         // One still there that couldn't be removed is a failure.
         std::fs::create_dir_all(&gone).unwrap();
-        log.push(Line { agent: "a".into(), path: gone, rel: "target".into(), bytes: 0, error: Some("Permission denied".into()), command: String::new(), done: String::new() });
+        log.push(Line { agent: "a".into(), path: gone, rel: "target".into(), bytes: 0, error: Some("Permission denied".into()), command: String::new(), done: String::new(), anyway: None });
         assert_eq!(log.failed, 1);
     }
 
@@ -4467,7 +4482,7 @@ mod tests {
         plan_clones(&storage, None, &|_| false, SystemTime::now(), Duration::from_secs(7 * 24 * 60 * 60), &mut p);
         let check = |_: &str, _: &str| {
             file(&ws.join("c1/fresh.txt"));
-            crate::git_check::GitCheck { state: "safe", lines: vec![], ignored: vec![] }
+            crate::git_check::GitCheck { state: "safe", lines: vec![], loses: Default::default() }
         };
         let mut log = Log::default();
         apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_build, &check, &mut log, &|_| {});
@@ -5903,7 +5918,7 @@ mod tests {
             now.fetch_sub(1, Ordering::SeqCst);
             // As Check says: a base clone with worktrees isn't safe.
             let safe = rel != "base" || worktrees.iter().all(|w| !ws.join(w).exists());
-            crate::git_check::GitCheck { state: if safe { "safe" } else { "unsafe" }, lines: vec![], ignored: vec![] }
+            crate::git_check::GitCheck { state: if safe { "safe" } else { "unsafe" }, lines: vec![], loses: Default::default() }
         };
         let mut log = Log::default();
         apply(&storage.canonical().unwrap(), p.folders, &|_| false, SystemTime::now(), &no_ticket, &no_build, &check, &mut log, &|_| {});
@@ -5932,7 +5947,7 @@ mod tests {
                 age_by(&storage.join("r/c1"), WEEK_AND_A_DAY);
             }
             let safe = id != "r" || !commit.exists();
-            crate::git_check::GitCheck { state: if safe { "safe" } else { "unsafe" }, lines: vec![], ignored: vec![] }
+            crate::git_check::GitCheck { state: if safe { "safe" } else { "unsafe" }, lines: vec![], loses: Default::default() }
         };
         let mut log = Log::default();
         apply(&storage.canonical().unwrap(), p.folders, &busy, SystemTime::now(), &no_ticket, &no_build, &check, &mut log, &|_| {});
@@ -5956,7 +5971,7 @@ mod tests {
             asked.borrow_mut().push(marked());
             false
         };
-        let check = |_: &str, _: &str| crate::git_check::GitCheck { state: "safe", lines: vec![], ignored: vec![] };
+        let check = |_: &str, _: &str| crate::git_check::GitCheck { state: "safe", lines: vec![], loses: Default::default() };
         let mut log = Log::default();
         apply(&storage.canonical().unwrap(), p.folders, &busy, SystemTime::now(), &no_ticket, &no_build, &check, &mut log, &|_| {});
         assert!(!storage.join(id).join("c1").exists(), "{:?}", log.skipped);
@@ -6102,11 +6117,13 @@ mod tests {
         assert_eq!(reasons, [("ahead", "kept: 1 commit not pushed (main)"), ("loft/.git", "no longer there")]);
     }
 
+    /// Every clone the Check locks lists what deleting it loses, and goes with Delete anyway once the user confirms
+    /// that list: the log says it was deleted anyway and what was lost. One the Check finds safe goes as before.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_clone_kept_only_by_ignored_files_goes_anyway_once_confirmed() {
+    async fn a_locked_clone_goes_anyway_once_its_list_is_confirmed_and_the_log_says_what_was_lost() {
         let st = crate::tasks::tests::state();
         let (a, ws, origin) = pushed_workspace(&st);
-        pushed_clone(&ws, &origin, "safe");
+        let safe = pushed_clone(&ws, &origin, "safe");
         let env = pushed_clone(&ws, &origin, "env");
         fs::write(env.join(".git/info/exclude"), ".env\nmedia/\n").unwrap();
         file(&env.join(".env"));
@@ -6117,20 +6134,76 @@ mod tests {
         commit_in(&ahead, "b.txt");
         let items = preview_of(&st, Some(&a.id)).await;
         let by = |n: &str| items.iter().find(|i| i.name == n).unwrap().clone();
-        assert!(by("safe").blocked.is_empty() && by("safe").ignored.is_empty() && !by("safe").doubt);
+        assert!(by("safe").blocked.is_empty() && by("safe").loses.is_none() && !by("safe").doubt);
         assert!(!by("env").doubt && !by("ahead").doubt);
-        assert_eq!(by("env").ignored, [".env", "media/"]);
         assert_eq!(by("env").blocked, "Ignored files that aren't build output (.env, media/)");
-        assert!(by("ahead").ignored.is_empty(), "a commit not pushed too");
-        // Without the confirmation, or with a list that misses a file, it stays.
-        let l = clean_anyway(&st, Some(&a.id), vec![env.clone()], vec![Anyway { path: env.clone(), ignored: vec![".env".into()] }]).await;
-        assert_eq!(l.removed, 0, "{l:?}");
-        assert_eq!(l.skipped[0].reason, "kept: Ignored files that aren't build output (.env, media/)");
-        let all = || vec![".env".to_string(), "media/".into()];
-        let l = clean_anyway(&st, Some(&a.id), vec![env.clone(), ahead.clone()], vec![Anyway { path: env.clone(), ignored: all() }, Anyway { path: ahead.clone(), ignored: vec![".env".into()] }]).await;
-        assert_eq!(l.removed, 1, "{l:?}");
-        assert!(!env.exists());
-        assert!(ahead.join("b.txt").exists(), "Delete anyway never covers commits not pushed");
+        let (env_loses, ahead_loses) = (by("env").loses.unwrap(), by("ahead").loses.unwrap());
+        assert_eq!(env_loses.repos[0].ignored, [".env", "media/"]);
+        assert_eq!((ahead_loses.repos[0].commits[0].branch.as_str(), ahead_loses.repos[0].commits[0].count), ("main", 1));
+        // Without the confirmation it stays, as before.
+        let l = clean_paths(&st, Some(&a.id), vec![ahead.clone()]).await;
+        assert_eq!((l.removed, l.skipped[0].reason.as_str()), (0, "kept: 1 commit not pushed (main) · Ignored files that aren't build output (.env)"));
+        let anyway = |path: &Path, loses: &crate::git_check::Loses| Anyway { path: path.to_path_buf(), loses: loses.clone() };
+        let l = clean_anyway(&st, Some(&a.id), vec![env.clone(), ahead.clone(), safe.clone()], vec![anyway(&env, &env_loses), anyway(&ahead, &ahead_loses)]).await;
+        assert_eq!((l.removed, l.failed), (3, 0), "{l:?}");
+        assert!(!env.exists() && !ahead.exists() && !safe.exists());
+        let lost: Vec<(&str, Option<&str>)> = l.lines.iter().map(|l| (l.rel.as_str(), l.anyway.as_deref())).collect();
+        assert_eq!(lost, [("env", Some("ignored .env, media/")), ("ahead", Some("1 commit (main), ignored .env")), ("safe", None)]);
+    }
+
+    /// When the Check, run again just before, finds something the confirmation didn't list, nothing is deleted, and
+    /// the log says what is new, counted as failed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_anyway_is_refused_when_the_check_finds_something_not_confirmed() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let kiln = pushed_clone(&ws, &origin, "kiln");
+        fs::write(kiln.join("a.txt"), "changed").unwrap();
+        let confirmed = checked(&st, &a.id, "kiln").await.loses;
+        assert_eq!(confirmed.repos[0].files, ["a.txt"]);
+        commit_in(&kiln, "b.txt");
+        let l = clean_anyway(&st, Some(&a.id), vec![kiln.clone()], vec![Anyway { path: kiln.clone(), loses: confirmed }]).await;
+        assert_eq!((l.removed, l.failed, l.freed_bytes), (0, 1, 0), "{l:?}");
+        assert_eq!(l.lines[0].error.as_deref(), Some("the Check now finds 1 commit not pushed on main, which you didn't confirm. Look at it in Clean and delete anyway again."));
+        assert_eq!(l.lines[0].anyway.as_deref(), Some(""));
+        assert!(kiln.join("b.txt").exists());
+    }
+
+    /// A working agent's clone has nothing to delete anyway: its rows are locked "Working", and a confirmation sent
+    /// for it through the API removes nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_anyway_never_removes_a_working_agent_s_clone() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let kiln = pushed_clone(&ws, &origin, "kiln");
+        commit_in(&kiln, "b.txt");
+        let loses = checked(&st, &a.id, "kiln").await.loses;
+        st.rt.lock().unwrap().running.insert(a.id.clone(), Default::default());
+        let row = preview_of(&st, Some(&a.id)).await.into_iter().find(|i| i.name == "kiln").unwrap();
+        assert!(row.blocked == "Working" && row.loses.is_none(), "{row:?}");
+        let l = clean_anyway(&st, Some(&a.id), vec![kiln.clone()], vec![Anyway { path: kiln.clone(), loses }]).await;
+        st.rt.lock().unwrap().running.remove(&a.id);
+        assert_eq!((l.removed, l.failed), (0, 1), "{l:?}");
+        assert_eq!(l.lines[0].error.as_deref(), Some("agent started working"));
+        assert!(kiln.join("b.txt").exists());
+    }
+
+    /// A folder at the top of the workspace with repos in it lists each repo's losses by its path, and goes anyway too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_of_repos_goes_anyway_with_each_repo_s_losses_named() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        let projects = ws.join("projects");
+        fs::create_dir_all(&projects).unwrap();
+        let demo = pushed_clone(&projects, &origin, "demo");
+        commit_in(&demo, "b.txt");
+        let row = preview_of(&st, Some(&a.id)).await.into_iter().find(|i| i.name == "projects").unwrap();
+        assert_eq!(row.blocked, "demo: 1 commit not pushed (main)");
+        let loses = row.loses.unwrap();
+        assert_eq!(loses.repos[0].repo, "demo");
+        let l = clean_anyway(&st, Some(&a.id), vec![projects.clone()], vec![Anyway { path: projects.clone(), loses }]).await;
+        assert_eq!((l.removed, l.lines[0].anyway.as_deref()), (1, Some("demo: 1 commit (main)")), "{l:?}");
+        assert!(!projects.exists());
     }
 
     /// Whether git can read `repo`'s history: a repo whose borrowed objects went can't.
@@ -6138,10 +6211,10 @@ mod tests {
         crate::sys::command("git").arg("-C").arg(repo).args(["log", "--oneline"]).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap().status.success()
     }
 
-    /// A clone kept only by ignored files that another repo borrows objects from isn't offered to Delete anyway, and
-    /// a confirmation sent for it doesn't remove it.
+    /// A clone another repo borrows objects from lists that in what Delete anyway loses: a confirmation that doesn't
+    /// list it removes nothing, and one that does removes it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn delete_anyway_keeps_a_clone_another_repo_borrows_objects_from() {
+    async fn delete_anyway_lists_the_repo_that_borrows_a_clone_s_objects() {
         let st = crate::tasks::tests::state();
         let (a, ws, origin) = pushed_workspace(&st);
         let lender = pushed_clone(&ws, &origin, "lender");
@@ -6155,12 +6228,16 @@ mod tests {
         file(&lender.join(".env"));
         *LENT.lock().unwrap() = None;
         let items = preview_of(&st, Some(&a.id)).await;
-        let i = items.iter().find(|i| i.name == "lender").unwrap();
-        assert!(i.ignored.is_empty(), "offered Delete anyway: {:?}", i.ignored);
-        let l = clean_anyway(&st, Some(&a.id), vec![lender.clone()], vec![Anyway { path: lender.clone(), ignored: vec![".env".into()] }]).await;
-        assert_eq!(l.removed, 0, "{l:?}");
-        assert_eq!(l.skipped[0].reason, format!("kept: {}", crate::git_check::LENDS));
+        let loses = items.iter().find(|i| i.name == "lender").unwrap().loses.clone().unwrap();
+        assert!(loses.lends && loses.repos[0].ignored == [".env"], "{loses:?}");
+        let only_env = crate::git_check::Loses { lends: false, ..loses.clone() };
+        let l = clean_anyway(&st, Some(&a.id), vec![lender.clone()], vec![Anyway { path: lender.clone(), loses: only_env }]).await;
+        assert_eq!((l.removed, l.failed), (0, 1), "{l:?}");
+        assert!(l.lines[0].error.as_deref().unwrap().starts_with("the Check now finds that a repo outside it borrows its git objects"));
         assert!(lender.exists() && reads(&borrower));
+        let l = clean_anyway(&st, Some(&a.id), vec![lender.clone()], vec![Anyway { path: lender.clone(), loses }]).await;
+        assert_eq!(l.removed, 1, "{l:?}");
+        assert_eq!(l.lines[0].anyway.as_deref(), Some("ignored .env, the git objects a repo outside it borrows"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

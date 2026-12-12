@@ -1,17 +1,31 @@
 // Run with `pnpm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
+import type { Loses, RepoLoses } from "../src/lib/api.ts";
 import assert from "node:assert/strict";
-import { afterSafeCheck, anywayFiles, cleanProgress, statusTone, unticksAfter, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, cleanNow, followLog, gitCheckText, oneLine, sizesAge, userClean, withSizes } from "../src/lib/clean.ts";
+import { afterSafeCheck, anywayIntro, anywayLines, anywayOffer, cleanProgress, statusTone, unticksAfter, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, cleanNow, followLog, gitCheckText, oneLine, sizesAge, userClean, withSizes } from "../src/lib/clean.ts";
 
-const item = (o: Partial<{ label: string; blocked: string; opens: boolean; ticked: boolean; to_check: boolean; path: string; doubt: boolean; ignored: string[] }> = {}) => ({
+const item = (o: Partial<{ label: string; blocked: string; opens: boolean; ticked: boolean; to_check: boolean; path: string; doubt: boolean; loses: Loses | null }> = {}) => ({
   agent: "a", path: "/s/a/loft", rel: "loft", name: "loft", kind: "clone" as const, bytes: 1, changed: "", command: "rm -rf /s/a/loft",
-  label: "", note: "", warning: "", ticked: false, blocked: "", opens: false, doubt: false, ignored: [] as string[], ...o,
+  label: "", note: "", warning: "", ticked: false, blocked: "", opens: false, doubt: false, loses: null as Loses | null, ...o,
+});
+
+/** What a Check found a clone loses: one repo, with `o` in it. */
+const loses = (o: Partial<RepoLoses> = {}, lends = false): Loses => ({
+  repos: [{ repo: "", commits: [], files: [], files_count: 0, stashes: 0, tags: [], ignored: [], worktrees: [], unreachable: null, unchecked: null, ...o }],
+  lends,
 });
 
 test("log lines read past tense, like their header", () => {
   const line = { agent: "a", path: "/s/a/old", rel: "old", bytes: 2_200_000_000, error: null, command: "rm -rf /s/a/old" };
   assert.equal(cleanLineText(line), "Removed /s/a/old (2.2 GB)");
   assert.equal(cleanLineText({ ...line, error: "Permission denied" }), "failed /s/a/old: Permission denied");
+});
+
+test("a Delete anyway's log line says what was lost, or why nothing was deleted", () => {
+  const line = { agent: "a", path: "/s/a/kiln-2", rel: "kiln-2", bytes: 729_000_000, error: null, command: "rm -rf /s/a/kiln-2", anyway: "4 commits (fix/retry-backoff, main), 2 uncommitted files, 1 stash, ignored .env.local" };
+  assert.equal(cleanLineText(line), "Deleted anyway kiln-2 (729 MB): lost 4 commits (fix/retry-backoff, main), 2 uncommitted files, 1 stash, ignored .env.local");
+  const refused = { ...line, rel: "kiln", bytes: 0, anyway: "", error: "the Check now finds 1 commit not pushed on main, which you didn't confirm. Look at it in Clean and delete anyway again." };
+  assert.equal(cleanLineText(refused), "Not deleted: kiln: the Check now finds 1 commit not pushed on main, which you didn't confirm. Look at it in Clean and delete anyway again.");
 });
 
 test("Simulator device and process lines say what was done to which one", () => {
@@ -142,21 +156,58 @@ test("a check that can't confirm reads after ❔ and the clone can't be ticked; 
   assert.equal(cleanState(clone, 0, { state: "unsafe", lines: ["1 commit not pushed (main)"] }).text, "1 commit not pushed (main)");
 });
 
-test("Delete anyway is offered only for a clone kept by nothing but ignored files", () => {
-  const files = [".env", ".loft/"];
-  const env = item({ blocked: "Ignored files that aren't build output (.env, .loft/)", ignored: files });
-  assert.deepEqual(anywayFiles(env, 0), files);
-  assert.deepEqual(anywayFiles(item({ blocked: "1 commit not pushed (main) · Ignored files that aren't build output (.env)" }), 0), [], "commits too");
-  assert.deepEqual(anywayFiles(item({ blocked: "Can't confirm 1 commit is pushed (main)" }), 0), []);
-  assert.deepEqual(anywayFiles(item({ blocked: "Working", ignored: files }), 0), []);
-  assert.deepEqual(anywayFiles({ ...env, kind: "folder" as const }, 0), [], "only a clone or worktree");
-  assert.deepEqual(anywayFiles(env, 1), []);
+test("Delete anyway is offered on every row a check locks, except a Working one", () => {
+  const ahead = loses({ commits: [{ branch: "main", count: 1, tip: "abc", doubt: false }] });
+  const locked = item({ blocked: "1 commit not pushed (main)", loses: ahead });
+  assert.deepEqual(anywayOffer(locked, 0), ahead, "commits, from the listing");
+  const folder = { ...item({ blocked: "demo: 1 commit not pushed (main)", loses: loses({ repo: "demo" }) }), kind: "folder" as const };
+  assert.deepEqual(anywayOffer(folder, 0), folder.loses, "a folder of repos");
+  assert.equal(anywayOffer(item({ blocked: "Working", loses: ahead }), 0), null);
+  assert.equal(anywayOffer(item({ blocked: "symlink" }), 0), null, "not locked by a check");
+  assert.equal(anywayOffer(locked, 1), null);
   // Its own Check, once it ran, decides.
-  assert.deepEqual(anywayFiles(env, 0, null), [], "while it runs");
-  assert.deepEqual(anywayFiles(env, 0, { state: "unsafe", lines: [], ignored: [".env"] }), [".env"]);
-  assert.deepEqual(anywayFiles(env, 0, { state: "unsafe", lines: ["Stashed changes"] }), []);
-  assert.deepEqual(anywayFiles(env, 0, { state: "safe", lines: [] }), []);
-  assert.deepEqual(anywayFiles(item(), 0, { state: "unsafe", lines: [], ignored: [".env"] }), [".env"], "found by a row's Check");
+  assert.equal(anywayOffer(locked, 0, null), null, "while it runs");
+  assert.deepEqual(anywayOffer(item(), 0, { state: "unknown", lines: ["Can't check: remote origin can't be reached"], loses: ahead }), ahead);
+  assert.equal(anywayOffer(locked, 0, { state: "safe", lines: [] }), null);
+  // A main clone ("Kept") not checked yet runs its Check first.
+  assert.equal(anywayOffer(item({ label: "main clone of loft", opens: true }), 0), "check");
+  assert.equal(anywayOffer(item(), 0), null, "a clone the round will check");
+});
+
+test("Select all never ticks a row a check locks: Delete anyway is one row at a time", () => {
+  const ahead = loses({ commits: [{ branch: "main", count: 1, tip: "abc", doubt: false }] });
+  const rows = [item({ path: "/s/a/ahead", blocked: "1 commit not pushed (main)", loses: ahead }), item({ path: "/s/a/safe" }), item({ path: "/s/a/checked" })];
+  const checks = new Map([["/s/a/safe", { state: "safe" as const, lines: [] }], ["/s/a/checked", { state: "unsafe" as const, lines: ["Stashed changes"], loses: loses({ stashes: 1 }) }]]);
+  assert.deepEqual(selectable(rows, checks).map((i) => i.path), ["/s/a/safe"]);
+});
+
+test("Delete anyway's confirmation lists what is lost by kind, counts only", () => {
+  const l = loses({
+    commits: [{ branch: "fix/retry-backoff", count: 3, tip: "a", doubt: false }, { branch: "main", count: 1, tip: "b", doubt: false }],
+    files: ["src/queue.ts", "src/retry.ts"], files_count: 2, stashes: 1, tags: ["v1"], ignored: [".env.local"],
+  });
+  assert.deepEqual(anywayLines(l), [
+    { text: "3 commits not pushed on ", mono: "fix/retry-backoff" },
+    { text: "1 commit not pushed on ", mono: "main" },
+    { text: "2 uncommitted files", sub: "src/queue.ts · src/retry.ts" },
+    { text: "1 stash" },
+    { text: "1 tag not pushed", sub: "v1" },
+    { text: "Ignored files", sub: ".env.local" },
+  ]);
+  assert.equal(anywayIntro(item(), l), "The Check found work that exists only in this clone. Deleting it loses:");
+  assert.equal(anywayIntro({ ...item(), kind: "worktree" }, l), "The Check found work that exists only in this worktree. Deleting it loses:");
+  assert.equal(anywayIntro({ ...item(), kind: "folder" }, l), "The Check found work that exists only in this folder. Deleting it loses:");
+  // Past 20 names, how many more.
+  const many = Array.from({ length: 25 }, (_, n) => `f${n}`);
+  assert.equal(anywayLines(loses({ files: many, files_count: 30 }))[0].sub, [...many.slice(0, 20), "and 10 more"].join(" · "));
+  // A folder's repos are named.
+  assert.deepEqual(anywayLines(loses({ repo: "demo", stashes: 2 }, true)), [{ text: "demo: 2 stashes" }, { text: "The git objects a repo outside it borrows: that repo stops working" }]);
+});
+
+test("Delete anyway with a remote that couldn't be reached says it can't confirm what is pushed", () => {
+  const l = loses({ unreachable: { remote: "origin", error: "git@github.com: Could not resolve host" } });
+  assert.equal(anywayIntro(item(), l), "Loft couldn't reach the remote, so it can't confirm what is pushed. Deleting it may lose:");
+  assert.deepEqual(anywayLines(l), [{ text: "Anything not on ", mono: "origin", after: ": the Check couldn't compare", sub: "git@github.com: Could not resolve host" }]);
 });
 
 test("inBatches runs at most `limit` at once and reports progress", async () => {
