@@ -537,7 +537,6 @@ fn sweep_derived(dir: Option<&Path>, storage: &Path, only: Option<&str>, busy: &
     }
 }
 
-/// What Clean all shows for a spec mockups folder: ticked when its spec is closed, locked while it is open.
 /// What a git cleanup line says it did: "Cleaned up git in loft (367 MB)".
 const GC_DONE: &str = "Cleaned up git in";
 
@@ -574,6 +573,7 @@ fn gc_clones(root: &Path, busy: &dyn Fn(&str) -> bool, gc: &dyn Fn(&str, &str) -
     }
 }
 
+/// What Clean all shows for a spec mockups folder: ticked when its spec is closed, locked while it is open.
 fn mockups_item(l: crate::design::Leftover) -> Item {
     let mut i = item("", format!("spec-mockups/{}", l.name), l.path);
     i.kind = "mockups";
@@ -6158,7 +6158,7 @@ mod tests {
         assert_eq!(lines, [("c1", GC_DONE, true, None), ("c3", GC_DONE, false, Some("stopped after 5 min: past its time limit"))]);
         assert_eq!(log.skipped, [skip("a", "c2", "no git cleanup: unusual git config")]);
         assert_eq!((log.removed, log.failed, log.freed_bytes), (0, 1, log.lines[0].bytes));
-        assert!(log.lines[0].command.starts_with("git -C ") && log.lines[0].command.ends_with("c1 gc"), "{}", log.lines[0].command);
+        assert_eq!(log.lines[0].command, format!("git -C {} gc", quoted(&root.join("a").join("c1"))));
         assert!(storage.join("b/c1/.git/HEAD").exists());
     }
 

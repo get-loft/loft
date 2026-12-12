@@ -56,11 +56,29 @@ pub async fn gc(storage: &Path, agent: &str, rel: &str, limit: Duration) -> Gc {
     let r = run(&repo, &dirs.common, limit).await;
     if r.is_err() {
         // Stopped or failed partway: what it left locked would stop the agent's next git.
-        for f in leftovers(&dirs.common).into_iter().filter(|f| !before.contains(f)) {
-            let _ = std::fs::remove_file(f);
-        }
+        clear(&dirs.common, &before).await;
     }
     r.map_or_else(Gc::Failed, |()| Gc::Done)
+}
+
+/// How long [`clear`] keeps trying to remove a leftover something still holds.
+const CLEAR_FOR: Duration = Duration::from_secs(5);
+
+/// Removes the lock and temporary files in git folder `git` that aren't in `before`. On Windows a stopped process may
+/// hold its files a moment after it has left its job (a file still open, or mapped, can't be removed, or stays listed
+/// until it is let go), so it tries again until none is left or [`CLEAR_FOR`] has passed.
+async fn clear(git: &Path, before: &[PathBuf]) {
+    let until = std::time::Instant::now() + CLEAR_FOR;
+    loop {
+        let left: Vec<_> = leftovers(git).into_iter().filter(|f| !before.contains(f)).collect();
+        for f in &left {
+            let _ = std::fs::remove_file(f);
+        }
+        if left.is_empty() || std::time::Instant::now() >= until {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// The `-c` settings that keep everything reachable, after [`crate::repos::SAFE_GIT`]'s.
@@ -68,7 +86,6 @@ const KEEP: [&str; 8] = ["-c", "gc.reflogExpire=never", "-c", "gc.reflogExpireUn
 
 /// Runs `git gc` on git folder `git` of work tree `repo`, stopped past `limit`.
 async fn run(repo: &Path, git: &Path, limit: Duration) -> Result<(), String> {
-    use tokio::io::AsyncReadExt;
     let mut cmd = crate::sys::async_command("git");
     cmd.current_dir(repo)
         .args(crate::repos::SAFE_GIT)
@@ -86,9 +103,19 @@ async fn run(repo: &Path, git: &Path, limit: Duration) -> Result<(), String> {
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        .stdout(std::process::Stdio::null());
+    let (status, err) = limited(cmd, limit).await?;
+    if status.success() {
+        return Ok(());
+    }
+    let why = String::from_utf8_lossy(&err).lines().map(str::trim).rfind(|l| !l.is_empty()).map(|l| l.chars().take(300).collect());
+    Err(why.unwrap_or_else(|| "git gc failed".into()))
+}
+
+/// Runs `cmd` to its end, with the first 8 KB of its errors; past `limit` it is stopped, with every process it started.
+async fn limited(mut cmd: tokio::process::Command, limit: Duration) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+    use tokio::io::AsyncReadExt;
+    cmd.stderr(std::process::Stdio::piped()).kill_on_drop(true);
     // Its own process group (a job on Windows), so the time limit reaches every git it starts.
     #[cfg(unix)]
     cmd.process_group(0);
@@ -127,11 +154,7 @@ async fn run(repo: &Path, git: &Path, limit: Duration) -> Result<(), String> {
             return Err(format!("stopped after {}: past its time limit", took(limit)));
         }
     };
-    if status.success() {
-        return Ok(());
-    }
-    let why = String::from_utf8_lossy(&err).lines().map(str::trim).rfind(|l| !l.is_empty()).map(|l| l.chars().take(300).collect());
-    Err(why.unwrap_or_else(|| "git gc failed".into()))
+    Ok((status, err))
 }
 
 /// Ends `child`'s process group: SIGTERM, then SIGKILL to whatever is left after [`GRACE`].
@@ -377,6 +400,23 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(gc(&storage, "a", "loft", TIMEOUT).await, Gc::Done);
+    }
+
+    /// The stop reaches every process the command started, as it does the `git repack` and `git pack-objects` that
+    /// `git gc` starts: a loop its shell left running in the background writes nothing more once it is stopped.
+    #[tokio::test]
+    async fn a_stop_ends_every_process_the_command_started() {
+        let dir = crate::testdir::for_this_test("gitgc-stop").canonical().unwrap();
+        let ticks = dir.join("ticks");
+        let tick = format!("alias.tick=!while :; do echo x >> '{}'; sleep 0.1; done & wait", crate::sys::forward_slashes(&ticks));
+        let mut cmd = crate::sys::async_command("git");
+        cmd.current_dir(&dir).env("GIT_CONFIG_GLOBAL", "/dev/null").args(["-c", &tick, "tick"]);
+        let r = limited(cmd, Duration::from_secs(3)).await;
+        assert_eq!(r.err().as_deref(), Some("stopped after 3 s: past its time limit"));
+        let then = fs::metadata(&ticks).map(|m| m.len()).unwrap_or(0);
+        assert!(then > 0, "the loop never ran");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(fs::metadata(&ticks).unwrap().len(), then, "a process it started still runs");
     }
 
     #[test]
