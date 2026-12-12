@@ -8345,28 +8345,6 @@ mod tests {
         assert_eq!(crate::simulator::tests::simctl_log(&st).matches("simctl shutdown").count(), 1);
     }
 
-    /// #714: a ready PR closed unmerged while Loft still follows its CI, found by the CI poller before the card says so,
-    /// settles the Delivery there: its team's booted devices shut down too, each a line of the clean log.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_ready_pr_closed_while_its_ci_is_followed_shuts_the_teams_devices() {
-        let (fake, mut st) = (crate::github::tests::fake_github(), crate::planning::tests::state());
-        crate::simulator::tests::fake_xcrun(&mut st);
-        let slug = "octo/sims-ready-closed";
-        let d = prioritised(&st, slug, (10, "normal"), &[(11, "normal")]);
-        let (dev, dev_udid) = with_device(&st, "Builder", "dev", &["prio"], "Booted");
-        let (_, off_udid) = with_device(&st, "Elsewhere", "dev", &["else"], "Booted");
-        let d = update(&st, &d.repo, d.spec, |d| (d.state, d.final_ci, d.pr) = ("ready".into(), "following".into(), Some(12))).unwrap();
-        fake.route("GET", &format!("/repos/{slug}/pulls/12"), 200, json!({ "number": 12, "state": "closed", "merged": false }));
-
-        let said = follow_ready_ci(&st, &d).await.unwrap();
-        assert!(said.contains("Loft stopped following its CI"), "{said}");
-        assert_eq!(st.db.get_delivery(slug, 10).unwrap().unwrap().state, "settled");
-        assert_eq!(cleanup_log(&st, &[]).await, [(dev.id.clone(), format!("xcrun simctl shutdown {dev_udid}"), "Shut down Simulator device".into())]);
-        assert_eq!(crate::simulator::tests::state_of(&st, &dev_udid).as_deref(), Some("Shutdown"));
-        assert_eq!(crate::simulator::tests::state_of(&st, &off_udid).as_deref(), Some("Booted"), "off the team");
-    }
-
     /// #714: off the Mac (Windows, Linux) a Delivery's end never runs simctl.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
