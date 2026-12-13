@@ -227,7 +227,8 @@ fn down_on_a_folder_that_isnt_a_test_loft_stops_nothing() {
 }
 
 /// `down` stops a recorded pid only while its start time is the one `up` recorded: a pid file that outlived its
-/// process (a reboot, a crash) may name somebody else's process now, which it leaves running.
+/// process (a reboot, a crash) may name somebody else's process now, which it leaves running, and an older kit's
+/// one-line file naming a process that ended doesn't keep `down` from finishing.
 #[test]
 fn down_stops_a_recorded_pid_only_while_its_start_time_matches() {
     let machine = testdir::TempDir::new("kit-machine5");
@@ -245,6 +246,8 @@ fn down_stops_a_recorded_pid_only_while_its_start_time_matches() {
     let (mine, reused) = (sleep(), sleep());
     std::fs::write(folder.join("pids/loft"), format!("{mine}\n{}", start(&mine))).unwrap();
     std::fs::write(folder.join("pids/github"), format!("{reused}\nThu Jan  1 00:00:00 1970\n")).unwrap();
+    let ended = String::from_utf8(Command::new("sh").args(["-c", "echo $$"]).output().unwrap().stdout).unwrap();
+    std::fs::write(folder.join("pids/web"), ended).unwrap();
 
     kit(&machine, &["down", folder.to_str().unwrap()]);
     let (mine_left, reused_left) = (alive(&mine), alive(&reused));

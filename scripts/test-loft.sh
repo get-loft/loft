@@ -42,15 +42,17 @@ tree() {
   return 0
 }
 
-# Records the process $1 in the pid file $2: its pid, then its start time, which `down` checks before stopping it.
-record() { { echo "$1"; ps -o lstart= -p "$1"; } > "$2"; }
+# Records the process $1 in the pid file $2: its pid, then its start time, which `down` checks before stopping it. A
+# process that already ended has none: the file then never matches.
+record() { { echo "$1"; ps -o lstart= -p "$1" || true; } > "$2"; }
 
 # The pid recorded in the pid file $1 while that process still runs; nothing once it ended, even when its pid now
-# belongs to another process (the files outlive a reboot or a crash).
+# belongs to another process (the files outlive a reboot or a crash), or the file has no start time (an older kit's).
 recorded() {
-  local pid
+  local pid start
   pid=$(head -1 "$1")
-  [ -n "$pid" ] && [ "$(ps -o lstart= -p "$pid" 2>/dev/null)" = "$(sed -n 2p "$1")" ] && echo "$pid"
+  start=$(sed -n 2p "$1")
+  [ -n "$pid" ] && [ -n "$start" ] && [ "$(ps -o lstart= -p "$pid" 2>/dev/null)" = "$start" ] && echo "$pid"
   return 0
 }
 
