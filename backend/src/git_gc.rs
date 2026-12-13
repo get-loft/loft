@@ -70,12 +70,20 @@ pub async fn gc(storage: &Path, agent: &str, rel: &str, limit: Duration) -> Gc {
 const STOPPED: &str = "a merge or rebase stopped partway";
 
 /// Whether a merge or rebase stopped partway in git folder `git` or one of its worktrees' folders: its autostash, and
-/// the commits a rebase already made, are reached only by files there.
+/// the commits a rebase already made, are reached only by files there. A worktrees folder it can't read counts as one.
 fn stopped(git: &Path) -> bool {
-    let worktrees = std::fs::read_dir(git.join("worktrees")).into_iter().flatten().flatten().map(|e| e.path());
-    std::iter::once(git.to_path_buf())
-        .chain(worktrees)
-        .any(|d| ["MERGE_HEAD", "MERGE_AUTOSTASH", "rebase-merge", "rebase-apply"].iter().any(|f| d.join(f).symlink_metadata().is_ok()))
+    let mut dirs = vec![git.to_path_buf()];
+    match std::fs::read_dir(git.join("worktrees")) {
+        Ok(entries) => {
+            for e in entries {
+                let Ok(e) = e else { return true };
+                dirs.push(e.path());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return true,
+    }
+    dirs.iter().any(|d| ["MERGE_HEAD", "MERGE_AUTOSTASH", "rebase-merge", "rebase-apply"].iter().any(|f| d.join(f).symlink_metadata().is_ok()))
 }
 
 /// How long [`clear`] keeps trying to remove a leftover something still holds.
@@ -395,6 +403,35 @@ pub(crate) mod tests {
         sh(&loft, &["merge", "--abort"]);
         assert_eq!(fs::read_to_string(loft.join("c.txt")).unwrap(), "merge work");
         assert_eq!(gc(&storage, "a", "loft", TIMEOUT).await, Gc::Done);
+    }
+
+    /// Each mark of a stopped merge or rebase keeps the clone on its own: `rebase-apply` (`git am`, or an old rebase)
+    /// and `MERGE_AUTOSTASH`, left without `MERGE_HEAD`.
+    #[tokio::test]
+    async fn rebase_apply_or_merge_autostash_alone_keeps_the_clone() {
+        let (storage, loft, _) = clone_with_garbage();
+        let git = loft.join(".git");
+        fs::create_dir(git.join("rebase-apply")).unwrap();
+        assert_eq!(gc(&storage, "a", "loft", TIMEOUT).await, Gc::Kept(STOPPED.into()));
+        fs::remove_dir(git.join("rebase-apply")).unwrap();
+        fs::write(git.join("MERGE_AUTOSTASH"), git_out(&loft, &["rev-parse", "stash"])).unwrap();
+        assert_eq!(gc(&storage, "a", "loft", TIMEOUT).await, Gc::Kept(STOPPED.into()));
+        fs::remove_file(git.join("MERGE_AUTOSTASH")).unwrap();
+        assert_eq!(gc(&storage, "a", "loft", TIMEOUT).await, Gc::Done);
+    }
+
+    /// A worktrees folder that can't be read may hide a stopped rebase: the clone is kept.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_worktrees_folder_keeps_the_clone() {
+        use std::os::unix::fs::PermissionsExt;
+        let (storage, loft, _) = clone_with_garbage();
+        sh(&loft, &["worktree", "add", "-q", "--detach", "../wt"]);
+        let worktrees = loft.join(".git/worktrees");
+        fs::set_permissions(&worktrees, fs::Permissions::from_mode(0o000)).unwrap();
+        let r = gc(&storage, "a", "loft", TIMEOUT).await;
+        fs::set_permissions(&worktrees, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(r, Gc::Kept(STOPPED.into()));
     }
 
     /// No hook runs: neither the clone's own `.git/hooks` nor a folder its config names in `core.hooksPath`.
