@@ -29,27 +29,28 @@ from a run woken before the commit is refused. With changes, no verdict of their
 keeps a pass at the Dev's next submit: they review it again even when the fix changes only tests and docs.
 
 What counts as a test or docs file is one table, `PATTERNS` in `backend/src/test_docs.rs`, and the files that never
-do, `NEVER`, and the source code a docs folder doesn't cover, `CODE`. Nothing else in Loft names a test or docs path.
+do, `NEVER`, and the images, `IMAGES`, the only files a docs folder covers by itself. Nothing else in Loft names a test or docs path.
 
 ## A row
 
 ```rust
 docs("*.md"),        // a file name, in any folder
 test("*.test.*"),    // every `*` is any run of characters inside one name
-test("tests/"),      // a folder, at any depth: every file under it
+test("/tests/"),     // a folder at the repo root: every file under it
 test("src/test/"),   // a run of folders, at any depth
 ```
 
 - **A name** (no `/` at the end) matches the file's own name, wherever it is: `*_test.go` matches `pkg/store_test.go`.
-- **A folder** (ending with `/`) matches every file under a folder of that name at any depth: `tests/` matches
-  `backend/tests/delivery.rs`, never a file called `tests` or a folder called `testing/`. A run of folders
-  (`src/test/`) needs them one inside the other.
+- **A folder** (ending with `/`) matches every file under a folder of that name at any depth: `__tests__/` matches
+  `src/__tests__/card.js`, never a file called `__tests__` or a folder called `__testing__/`. A run of folders
+  (`src/test/`) needs them one inside the other. A leading `/` keeps it to the repo root: `/tests/` matches
+  `tests/delivery.rs`, not `backend/tests/delivery.rs`.
 - `test(…)` and `docs(…)` read the same to the rule; the kind only changes what Loft tells the Dev ("the fix changes
   only tests and docs").
 
 | Stack | Tests | Docs |
 | --- | --- | --- |
-| Any | `tests/`, `test/`, `e2e/` | `*.md`, `*.mdx`, `*.markdown`, `*.rst`, `*.adoc`, `docs/`, `doc/` (no source code) |
+| Any | `/tests/`, `/test/`, `/e2e/` (repo root only) | `*.md`, `*.markdown`, `*.rst`, `*.adoc`, `docs/`, `doc/` (images only) |
 | JavaScript, TypeScript | `*.test.*`, `*.spec.*`, `__tests__/`, `__snapshots__/`, `__mocks__/` | |
 | Python | `test_*.py`, `*_test.py`, `conftest.py` | |
 | Go | `*_test.go`, `testdata/` | |
@@ -60,16 +61,22 @@ test("src/test/"),   // a run of folders, at any depth
 | PHP | `*Test.php` | |
 | Dart, Flutter | `*_test.dart`, `integration_test/` | |
 
-A docs folder row (`docs/`, `doc/`) never matches source code or a script: a file whose extension is in `CODE`
-(`.py`, `.js`, `.ts`, `.tsx`, `.rs`, `.swift`, `.go`, `.rb`, `.sh`…) isn't docs because of its folder. So
-`docs/tools/build.py` and Next.js `app/docs/page.tsx` are product, while `docs/guide.md` and `docs/fixtures/a.json`
-are docs and `docs/api/store.test.ts` is a test (the other rows still apply).
+A docs folder row (`docs/`, `doc/`) matches only images (`IMAGES`: `.png`, `.jpg`, `.jpeg`, `.gif`, `.svg`, `.webp`):
+a docs folder also holds what builds or serves the docs. So `docs/tools/build.py`, Next.js `app/docs/page.tsx`,
+`docs/index.html`, `docs/package.json`, `docs/Makefile` and `docs/fixtures/a.json` are product, while `docs/guide.md`
+(its name row) and `docs/shots/home.png` are docs, and `docs/api/store.test.ts` is a test (the other rows still apply).
+MDX (`*.mdx`) is never docs: it's a page that runs code.
+
+The test folders `tests/`, `test/` and `e2e/` count only at the repo root. Deeper, a folder of those names may be the
+app's own (a Next.js route `app/tests/page.tsx`), so a file there is a test only by its name (`*.test.*`, `*.spec.*`,
+`test_*.py`, `*_test.go`…). A Rust crate's integration tests in a subfolder (`backend/tests/delivery.rs`) are then
+product: one more review, never a product change nobody reviewed.
 
 ## Never tests or docs
 
-Some files match a row but change what the product or its agents do: `CLAUDE.md`, `AGENTS.md`, `SKILL.md`,
-`DESIGN.md`, and anything under `.claude/` or `.github/` (workflows, PR templates). `NEVER` is read first, with the
-same syntax: a file it matches is product, whatever else matches.
+Some files match a row but change what the product or its agents do: `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
+`SKILL.md`, `DESIGN.md`, and anything under `.claude/` or `.github/` (workflows, PR templates). `NEVER` is read first,
+with the same syntax but ignoring case (`claude.md`, `.Claude/`): a file it matches is product, whatever else matches.
 
 ## What the table can't see
 
