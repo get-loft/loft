@@ -24,12 +24,22 @@ const LOCK: &str = "loft.lock";
 
 /// Locks [`LOCK`] beside the storage folder `storage`, for as long as the file returned stays open: Loft keeps it for
 /// its whole life, and the system lets go when the process ends, however it ends (an `exec` restart too: std opens
-/// files close-on-exec). Errors when another process holds it.
+/// files close-on-exec). Another Loft's Clean all holds it for an instant ([`in_use`]), so a taken lock is tried again
+/// every 50 ms for about a second; errors when another process holds it longer.
 pub fn hold_lock(storage: &Path) -> std::io::Result<std::fs::File> {
     let dir = storage.parent().ok_or_else(|| std::io::Error::other("the storage folder has no parent"))?;
     let f = crate::owner_only::options().create(true).truncate(false).write(true).open(dir.join(LOCK))?;
-    f.try_lock()?;
-    Ok(f)
+    let mut tries = 0;
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(std::fs::TryLockError::WouldBlock) if tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 /// Whether a running Loft holds [`LOCK`] in the Loft's data folder `dir`: false only when there's no such file, or it
@@ -464,6 +474,26 @@ mod tests {
         assert!(in_use(&dir), "held by this one now");
         drop(held);
         assert!(!in_use(&dir));
+    }
+
+    /// #1215: a Loft starting while another Loft's Clean all probes its lock (a shared lock, held for an instant) still
+    /// takes it, as it tries again for about a second.
+    #[test]
+    fn the_data_folder_lock_is_taken_once_a_probe_of_it_lets_go() {
+        let dir = crate::testdir::TempDir::new("lock");
+        let storage = dir.join(NAME);
+        std::fs::create_dir_all(&storage).unwrap();
+        std::fs::write(dir.join(LOCK), "").unwrap();
+        let probe = std::fs::File::open(dir.join(LOCK)).unwrap();
+        probe.try_lock_shared().unwrap();
+        let probing = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(probe);
+        });
+        let held = hold_lock(&storage).unwrap();
+        probing.join().unwrap();
+        assert!(in_use(&dir));
+        drop(held);
     }
 
     /// A temporary home with the user's loft checkout at `dev/loft`, a git repository.

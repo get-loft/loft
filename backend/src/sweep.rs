@@ -7984,7 +7984,8 @@ mod tests {
         let (st, lofts) = beside_other_lofts();
         let (live, exited) = (lofts.join("root-aaaaaaaa"), lofts.join("wt-bbbbbbbb"));
         let held = crate::storage::hold_lock(&live.join(crate::storage::NAME)).unwrap();
-        drop(crate::storage::hold_lock(&exited.join(crate::storage::NAME)).unwrap());
+        // A lock file no one holds: its Loft exited.
+        fs::write(exited.join("loft.lock"), "").unwrap();
 
         let rows: Vec<_> = preview_of(&st, None).await.into_iter().filter(|i| i.kind == "other_loft").map(|i| (i.name, i.blocked, i.ticked)).collect();
         assert_eq!(rows, [("root-aaaaaaaa".into(), "in use by a running Loft".into(), false), ("wt-bbbbbbbb".into(), String::new(), false)]);
