@@ -70,7 +70,7 @@ pub async fn gc(storage: &Path, agent: &str, rel: &str, limit: Duration) -> Gc {
 const STOPPED: &str = "a merge or rebase stopped partway";
 
 /// Whether a merge or rebase stopped partway in git folder `git` or one of its worktrees' folders: its autostash, and
-/// the commits a rebase already made, are reached only by files there. A worktrees folder it can't read counts as one.
+/// the commits a rebase already made, are reached only by files there. A folder it can't read counts as one.
 fn stopped(git: &Path) -> bool {
     let mut dirs = vec![git.to_path_buf()];
     match std::fs::read_dir(git.join("worktrees")) {
@@ -83,7 +83,11 @@ fn stopped(git: &Path) -> bool {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return true,
     }
-    dirs.iter().any(|d| ["MERGE_HEAD", "MERGE_AUTOSTASH", "rebase-merge", "rebase-apply"].iter().any(|f| d.join(f).symlink_metadata().is_ok()))
+    dirs.iter().any(|d| {
+        ["MERGE_HEAD", "MERGE_AUTOSTASH", "rebase-merge", "rebase-apply"]
+            .iter()
+            .any(|f| d.join(f).symlink_metadata().map_or_else(|e| e.kind() != std::io::ErrorKind::NotFound, |_| true))
+    })
 }
 
 /// How long [`clear`] keeps trying to remove a leftover something still holds.
@@ -431,6 +435,20 @@ pub(crate) mod tests {
         fs::set_permissions(&worktrees, fs::Permissions::from_mode(0o000)).unwrap();
         let r = gc(&storage, "a", "loft", TIMEOUT).await;
         fs::set_permissions(&worktrees, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(r, Gc::Kept(STOPPED.into()));
+    }
+
+    /// So does one worktree's record that can't be read: its stopped rebase can't be seen.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_worktree_record_keeps_the_clone() {
+        use std::os::unix::fs::PermissionsExt;
+        let (storage, loft, _) = clone_with_garbage();
+        sh(&loft, &["worktree", "add", "-q", "--detach", "../wt"]);
+        let record = loft.join(".git/worktrees/wt");
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o000)).unwrap();
+        let r = gc(&storage, "a", "loft", TIMEOUT).await;
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(r, Gc::Kept(STOPPED.into()));
     }
 

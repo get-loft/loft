@@ -132,7 +132,7 @@ counts its HEAD and index. `notes/`, `uploads/` and `scratch/` hold no clone. A 
   reaches stays.
 - **A stopped merge or rebase**: a clone with `MERGE_HEAD`, `MERGE_AUTOSTASH`, `rebase-merge` or `rebase-apply` in its
   git folder or in any of its worktrees' folders is kept as it is: its autostash is reached only by a file there,
-  which `git gc` doesn't read. So is a clone whose worktrees folder can't be read. The log says why ("no git cleanup:
+  which `git gc` doesn't read. So is a clone whose worktrees folder, or one worktree's record in it, can't be read. The log says why ("no git cleanup:
   a merge or rebase stopped partway").
 - **The Check's guards**: git runs only when the clone's config files hold no key outside the Check's allowlist,
   on exactly the git folder Loft found, with neither the user's global nor the system config, and with hooks and
