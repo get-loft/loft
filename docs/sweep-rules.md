@@ -128,7 +128,12 @@ workspace of an agent out of a run, after removing idle clones. A worktree isn't
 counts its HEAD and index. `notes/`, `uploads/` and `scratch/` hold no clone. A Sweep at a ticket's end doesn't clean.
 
 - **Nothing reachable is lost**: reflogs never expire (the stash is one), worktree records stay, and only objects
-  nothing reaches that are over an hour old go. Every commit a branch, tag, stash or reflog reaches stays.
+  nothing reaches that are over two weeks old (git's own default) go. Every commit a branch, tag, stash or reflog
+  reaches stays.
+- **A stopped merge or rebase**: a clone with `MERGE_HEAD`, `MERGE_AUTOSTASH`, `rebase-merge` or `rebase-apply` in its
+  git folder or in any of its worktrees' folders is kept as it is: its autostash is reached only by a file there,
+  which `git gc` doesn't read. So is a clone whose worktrees folder, or one worktree's record in it, can't be read. The log says why ("no git cleanup:
+  a merge or rebase stopped partway").
 - **The Check's guards**: git runs only when the clone's config files hold no key outside the Check's allowlist,
   on exactly the git folder Loft found, with neither the user's global nor the system config, and with hooks and
   fsmonitor off. A clone another repo borrows objects from (alternates) is left alone. Either one is a skip in the log

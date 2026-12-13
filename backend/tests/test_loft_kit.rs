@@ -185,7 +185,7 @@ fn a_test_loft_comes_up_in_its_folder_talks_to_the_fakes_and_goes_down_with_no_p
     let calls = std::fs::read_to_string(folder.join("claude/calls.log")).unwrap();
     assert!(calls.contains("\"agent\": \"Dev\""), "{calls}");
 
-    let pids: Vec<String> = ["loft", "github"].iter().map(|p| std::fs::read_to_string(folder.join("pids").join(p)).unwrap().trim().to_string()).collect();
+    let pids: Vec<String> = ["loft", "github"].iter().map(|p| std::fs::read_to_string(folder.join("pids").join(p)).unwrap().lines().next().unwrap().to_string()).collect();
     up.down();
     assert_eq!(running(&folder, &pids), Vec::<String>::new(), "processes of the test Loft left running");
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "something still answers on {port}");
@@ -224,6 +224,53 @@ fn down_on_a_folder_that_isnt_a_test_loft_stops_nothing() {
     assert!(alive, "down on a folder that isn't a test Loft stopped a process naming a file in it");
     assert_eq!(http(up.port, "GET", "/api/info", None).0, 200, "down on its parent folder stopped the test Loft");
     up.down();
+}
+
+/// `down` stops a recorded pid only while its start time is the one `up` recorded: a pid file that outlived its
+/// process (a reboot, a crash) may name somebody else's process now, which it leaves running, and an older kit's
+/// one-line file naming a process that ended doesn't keep `down` from finishing.
+#[test]
+fn down_stops_a_recorded_pid_only_while_its_start_time_matches() {
+    let machine = testdir::TempDir::new("kit-machine5");
+    let folder = testdir::TempDir::new("kit5");
+    let folder = folder.canonicalize().unwrap();
+    std::fs::write(folder.join("test-loft"), "A test Loft").unwrap();
+    std::fs::create_dir_all(folder.join("pids")).unwrap();
+    // Detached, so init reaps them: a child of this test would stay a zombie that still looks alive once stopped.
+    let sleep = || {
+        let out = Command::new("sh").args(["-c", "sleep 120 >/dev/null 2>&1 & echo $!"]).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let start = |pid: &str| String::from_utf8(Command::new("ps").args(["-o", "lstart=", "-p", pid]).env("LC_ALL", "C").env("TZ", "UTC").output().unwrap().stdout).unwrap();
+    let alive = |pid: &str| Command::new("kill").args(["-0", pid]).status().unwrap().success();
+    let (mine, reused) = (sleep(), sleep());
+    std::fs::write(folder.join("pids/loft"), format!("{mine}\n{}", start(&mine))).unwrap();
+    std::fs::write(folder.join("pids/github"), format!("{reused}\nThu Jan  1 00:00:00 1970\n")).unwrap();
+    let ended = String::from_utf8(Command::new("sh").args(["-c", "echo $$"]).output().unwrap().stdout).unwrap();
+    std::fs::write(folder.join("pids/web"), ended).unwrap();
+
+    kit(&machine, &["down", folder.to_str().unwrap()]);
+    let (mine_left, reused_left) = (alive(&mine), alive(&reused));
+    let _ = Command::new("kill").args([&mine, &reused]).status();
+    assert!(!mine_left, "down left the process up recorded running");
+    assert!(reused_left, "down stopped a process whose pid was reused");
+
+    // `down` in a shell with another locale and time zone than `up`'s still knows the process.
+    std::fs::create_dir_all(folder.join("pids")).unwrap();
+    let mine = sleep();
+    std::fs::write(folder.join("pids/loft"), format!("{mine}\n{}", start(&mine))).unwrap();
+    let out = Command::new("bash")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("scripts").join("test-loft.sh"))
+        .args(["down", folder.to_str().unwrap()])
+        .env("HOME", &*machine)
+        .env("LANG", "pt_BR.UTF-8")
+        .env("TZ", "Pacific/Auckland")
+        .output()
+        .unwrap();
+    let mine_left = alive(&mine);
+    let _ = Command::new("kill").arg(&mine).status();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!mine_left, "down in another locale and time zone left the process up recorded running");
 }
 
 #[test]

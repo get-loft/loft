@@ -14,8 +14,8 @@ pub(crate) enum Kind {
 }
 
 /// A path pattern of [`Kind`] `kind`. A pattern ending with `/` is a folder, or a run of folders (`src/test/`), at any
-/// depth: every file under it matches. Any other pattern is a file name, in any folder. A `*` matches any run of
-/// characters inside one name (`*.test.*`, `test_*.py`, `*Tests/`).
+/// depth: every file under it matches. A leading `/` keeps it to the repo root (`/tests/`). Any other pattern is a file
+/// name, in any folder. A `*` matches any run of characters inside one name (`*.test.*`, `test_*.py`, `*Tests/`).
 struct Pattern {
     path: &'static str,
     kind: Kind,
@@ -34,16 +34,16 @@ const fn docs(path: &'static str) -> Pattern {
 const PATTERNS: &[Pattern] = &[
     // Any stack: docs
     docs("*.md"),
-    docs("*.mdx"),
     docs("*.markdown"),
     docs("*.rst"),
     docs("*.adoc"),
     docs("docs/"),
     docs("doc/"),
-    // Any stack: test folders (Rust's integration tests, Python, Ruby, Elixir, PHP, Dart, Node…)
-    test("tests/"),
-    test("test/"),
-    test("e2e/"),
+    // Any stack: test folders at the repo root (Rust's integration tests, Python, Ruby, Elixir, PHP, Dart, Node…). Deeper,
+    // a folder of these names may be the app's own (Next.js `app/tests/page.tsx`): a file there is a test by its name.
+    test("/tests/"),
+    test("/test/"),
+    test("/e2e/"),
     // JavaScript, TypeScript (Jest, Vitest, Mocha, Playwright)
     test("*.test.*"),
     test("*.spec.*"),
@@ -80,20 +80,17 @@ const PATTERNS: &[Pattern] = &[
 
 /// Files that steer agents, the look or the CI: they match `PATTERNS` (`*.md`) but change what the product or its
 /// agents do, so they are never tests or docs, whatever else matches.
-const NEVER: &[&str] = &["CLAUDE.md", "AGENTS.md", "SKILL.md", "DESIGN.md", ".claude/", ".github/"];
+/// Read ignoring case: `claude.md` and `.Claude/` steer agents just the same.
+const NEVER: &[&str] = &["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "SKILL.md", "DESIGN.md", ".claude/", ".github/"];
 
-/// Extensions of source code and scripts. A docs folder (`docs/`, `doc/`) holds docs, but also the scripts that build
-/// them, or a site's pages (Next.js `app/docs/page.tsx`): a file with one of these isn't docs because of its folder.
-/// A docs name row (`*.md`) and the test rows still apply to it.
-const CODE: &[&str] = &[
-    "rs", "py", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "vue", "svelte", "astro", "swift", "m", "mm", "go",
-    "rb", "java", "kt", "kts", "scala", "cs", "fs", "c", "h", "cc", "cpp", "hpp", "php", "ex", "exs", "dart", "lua", "pl",
-    "sh", "bash", "zsh", "fish", "ps1", "bat",
-];
+/// Extensions of images. A docs folder (`docs/`, `doc/`) holds docs, but also what builds or serves them (scripts, a
+/// site's pages and its `package.json`, a `Makefile`): only an image is docs because of its folder. Markdown there is
+/// docs by its own name row (`*.md`), and the test rows still apply.
+const IMAGES: &[&str] = &["png", "jpg", "jpeg", "gif", "svg", "webp"];
 
 impl Pattern {
     fn matches(&self, path: &str) -> bool {
-        if self.kind == Kind::Docs && self.path.ends_with('/') && is_code(path) {
+        if self.kind == Kind::Docs && self.path.ends_with('/') && !is_image(path) {
             return false;
         }
         matches(self.path, path)
@@ -107,17 +104,23 @@ fn matches(pattern: &str, path: &str) -> bool {
     let Some((file, folders)) = names.split_last() else { return false };
     match pattern.strip_suffix('/') {
         Some(run) => {
+            let (root, run) = run.strip_prefix('/').map_or((false, run), |r| (true, r));
             let parts: Vec<&str> = run.split('/').collect();
-            folders.windows(parts.len()).any(|w| w.iter().zip(&parts).all(|(n, p)| glob(p, n)))
+            let same = |w: &[&str]| w.iter().zip(&parts).all(|(n, p)| glob(p, n));
+            if root {
+                folders.len() >= parts.len() && same(&folders[..parts.len()])
+            } else {
+                folders.windows(parts.len()).any(same)
+            }
         }
         None => glob(pattern, file),
     }
 }
 
-/// Whether `path`'s file name ends with one of [`CODE`]'s extensions.
-fn is_code(path: &str) -> bool {
+/// Whether `path`'s file name ends with one of [`IMAGES`]' extensions.
+fn is_image(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    name.rsplit_once('.').is_some_and(|(_, ext)| CODE.iter().any(|c| ext.eq_ignore_ascii_case(c)))
+    name.rsplit_once('.').is_some_and(|(_, ext)| IMAGES.iter().any(|c| ext.eq_ignore_ascii_case(c)))
 }
 
 /// Whether `name` matches `pattern`, whose every `*` matches any run of characters.
@@ -136,11 +139,12 @@ fn glob(pattern: &str, name: &str) -> bool {
     rest.len() >= last.len() && rest.ends_with(last)
 }
 
-/// What the changed file `path` is: [`NEVER`] first, then the first row of [`PATTERNS`] it matches (a docs folder row
-/// never matches source code, see [`CODE`]).
+/// What the changed file `path` is: [`NEVER`] first, ignoring case, then the first row of [`PATTERNS`] it matches (a
+/// docs folder row matches only images, see [`IMAGES`]).
 pub(crate) fn kind(path: &str) -> Kind {
     let path = path.replace('\\', "/");
-    if NEVER.iter().any(|p| matches(p, &path)) {
+    let lower = path.to_lowercase();
+    if NEVER.iter().any(|p| matches(&p.to_lowercase(), &lower)) {
         return Kind::Other;
     }
     PATTERNS.iter().find(|p| p.matches(&path)).map_or(Kind::Other, |p| p.kind)
@@ -158,22 +162,36 @@ mod tests {
     /// One case per row of `PATTERNS` at least: a path and what it is.
     const CASES: &[(&str, Kind)] = &[
         ("README.md", Kind::Docs),
-        ("frontend/docs/guide.mdx", Kind::Docs),
         ("NOTES.markdown", Kind::Docs),
         ("python/docs/index.rst", Kind::Docs),
         ("manual.adoc", Kind::Docs),
-        ("docs/fixtures/needs-you.json", Kind::Docs),
-        ("doc/diagram.png", Kind::Docs),
-        // Source code under a docs folder is code: a script that builds the docs, a site's page.
+        ("docs/shots/home.PNG", Kind::Docs),
+        ("doc/diagram.svg", Kind::Docs),
+        // Under a docs folder, anything but Markdown and images builds or serves the docs: a script, a site's page, its
+        // package, a Makefile, a fixture.
         ("docs/showcase/tools/build.py", Kind::Other),
         ("docs/showcase/tools/shoot_web.js", Kind::Other),
         ("app/docs/page.tsx", Kind::Other),
         ("doc/gen.SH", Kind::Other),
+        ("docs/index.html", Kind::Other),
+        ("docs/package.json", Kind::Other),
+        ("docs/Makefile", Kind::Other),
+        ("doc/Dockerfile", Kind::Other),
+        ("docs/fixtures/needs-you.json", Kind::Other),
+        // MDX is a page that runs code, wherever it is.
+        ("frontend/docs/guide.mdx", Kind::Other),
+        ("blog/post.mdx", Kind::Other),
         ("docs/api/store.test.ts", Kind::Test),
         ("docs/showcase/notes.md", Kind::Docs),
-        ("backend/tests/delivery.rs", Kind::Test),
+        ("tests/delivery.rs", Kind::Test),
         ("test/helpers.js", Kind::Test),
-        ("web/e2e/login.ts", Kind::Test),
+        ("e2e/login.ts", Kind::Test),
+        // A deeper folder of those names may be the app's own: a file there is a test only by its name.
+        ("app/tests/page.tsx", Kind::Other),
+        ("backend/tests/delivery.rs", Kind::Other),
+        ("web/e2e/login.ts", Kind::Other),
+        ("web/e2e/login.spec.ts", Kind::Test),
+        ("pkg/tests/test_store.py", Kind::Test),
         ("frontend/src/forYou.test.ts", Kind::Test),
         ("src/app.spec.tsx", Kind::Test),
         ("src/__tests__/card.js", Kind::Test),
@@ -223,6 +241,13 @@ mod tests {
             "backend/AGENTS.md",
             ".claude/skills/run/SKILL.md",
             "DESIGN.md",
+            // Any case, and the local CLAUDE.md.
+            "claude.md",
+            "Agents.md",
+            ".Claude/notes.md",
+            "docs/.GitHub/a.png",
+            "CLAUDE.local.md",
+            "frontend/claude.LOCAL.md",
             // A file named like a folder pattern is somebody's file, and `testing/` isn't `test/`.
             "src/tests",
             "src/testing/store.rs",
@@ -232,7 +257,7 @@ mod tests {
             assert_eq!(kind(path), Kind::Other, "{path}");
         }
         // Windows separators and a leading `./` read the same.
-        assert_eq!(kind("backend\\tests\\a.rs"), Kind::Test);
+        assert_eq!(kind("tests\\a.rs"), Kind::Test);
         assert_eq!(kind("./docs/a.png"), Kind::Docs);
     }
 

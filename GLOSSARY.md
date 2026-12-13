@@ -335,7 +335,7 @@ Loft's automatic cleanup of what it keeps on disk: it deletes what is Disposable
 _Avoid_: Garbage collection, auto-clean
 
 **Clean**:
-The page where the user sees everything Loft keeps on disk, inside and outside the workspaces, with its size, and deletes what they tick. A lock there says what deleting the item would lose and protects against accidents, not against the user: Delete anyway, after a confirmation that lists what would be lost, overrides every lock the Check sets; an agent in a run has no override. Clean of all agents also lists the data folders of the other Lofts on this machine (test Lofts, sometimes another real one), as Loft's, never ticked and never picked by Select all, with a warning that one may still be in use and hold work; deleting one asks first. This Loft's own data folder and the embedding models are never listed.
+The page where the user sees everything Loft keeps on disk, inside and outside the workspaces, with its size, and deletes what they tick. A lock there says what deleting the item would lose and protects against accidents, not against the user: Delete anyway, after a confirmation that lists what would be lost, overrides every lock the Check sets; an agent in a run has no override. Clean of all agents also lists the data folders of the other Lofts on this machine (test Lofts, sometimes another real one), as Loft's, never ticked and never picked by Select all, with a warning that one may still be in use and hold work; deleting one asks first. One whose Loft is running (it holds a lock on `loft.lock` in its folder for its whole life) is locked and never deleted. This Loft's own data folder and the embedding models are never listed.
 _Avoid_: Cleanup page, disk manager
 
 **Check**:

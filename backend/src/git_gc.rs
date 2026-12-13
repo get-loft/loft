@@ -7,9 +7,11 @@
 //! first and runs nothing when they hold a key outside the Check's allowlist; git is then told that exact folder
 //! (`GIT_DIR`) and reads neither the user's global nor the system config, with hooks and fsmonitor off and no lazy
 //! fetch. A clone another repo borrows objects from (alternates) is left alone: its unreachable objects may be that
-//! repo's. Nothing reachable is lost: reflogs never expire (the stash is one), so every commit a branch, tag, stash or
-//! reflog reaches stays, and only objects nothing reaches that are over an hour old go. Worktree records stay, even
-//! for a worktree whose folder is gone.
+//! repo's. So is a clone where a merge or rebase stopped partway, in its own folder or any of its worktrees: what it
+//! autostashed is reached only by a file there, which `git gc` doesn't read. Nothing reachable is lost: reflogs never
+//! expire (the stash is one), so every commit a branch, tag, stash or reflog reaches stays, and only objects nothing
+//! reaches that are over two weeks old (git's own default) go. Worktree records stay, even for a worktree whose folder
+//! is gone.
 //!
 //! It is stopped past [`TIMEOUT`], with every git it started: on Unix its process group, SIGTERM first, so git
 //! removes its own lock files; on Windows its own job (job.rs). A lock or temporary file it left is removed then,
@@ -49,6 +51,9 @@ pub async fn gc(storage: &Path, agent: &str, rel: &str, limit: Duration) -> Gc {
     if dirs.dir != dirs.common {
         return Gc::Kept("a worktree: its clone's cleanup covers it".into());
     }
+    if stopped(&dirs.common) {
+        return Gc::Kept(STOPPED.into());
+    }
     if crate::git_check::lends(storage, &repo).await {
         return Gc::Kept(crate::git_check::LENDS.into());
     }
@@ -59,6 +64,30 @@ pub async fn gc(storage: &Path, agent: &str, rel: &str, limit: Duration) -> Gc {
         clear(&dirs.common, &before).await;
     }
     r.map_or_else(Gc::Failed, |()| Gc::Done)
+}
+
+/// Why a clone with a merge or rebase stopped partway is kept.
+const STOPPED: &str = "a merge or rebase stopped partway";
+
+/// Whether a merge or rebase stopped partway in git folder `git` or one of its worktrees' folders: its autostash, and
+/// the commits a rebase already made, are reached only by files there. A folder it can't read counts as one.
+fn stopped(git: &Path) -> bool {
+    let mut dirs = vec![git.to_path_buf()];
+    match std::fs::read_dir(git.join("worktrees")) {
+        Ok(entries) => {
+            for e in entries {
+                let Ok(e) = e else { return true };
+                dirs.push(e.path());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return true,
+    }
+    dirs.iter().any(|d| {
+        ["MERGE_HEAD", "MERGE_AUTOSTASH", "rebase-merge", "rebase-apply"]
+            .iter()
+            .any(|f| d.join(f).symlink_metadata().map_or_else(|e| e.kind() != std::io::ErrorKind::NotFound, |_| true))
+    })
 }
 
 /// How long [`clear`] keeps trying to remove a leftover something still holds.
@@ -82,7 +111,7 @@ async fn clear(git: &Path, before: &[PathBuf]) {
 }
 
 /// The `-c` settings that keep everything reachable, after [`crate::repos::SAFE_GIT`]'s.
-const KEEP: [&str; 8] = ["-c", "gc.reflogExpire=never", "-c", "gc.reflogExpireUnreachable=never", "-c", "gc.worktreePruneExpire=never", "-c", "gc.pruneExpire=1.hour.ago"];
+const KEEP: [&str; 6] = ["-c", "gc.reflogExpire=never", "-c", "gc.reflogExpireUnreachable=never", "-c", "gc.worktreePruneExpire=never"];
 
 /// Runs `git gc` on git folder `git` of work tree `repo`, stopped past `limit`.
 async fn run(repo: &Path, git: &Path, limit: Duration) -> Result<(), String> {
@@ -251,9 +280,9 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Every file under `dir` changed two hours ago: older than the cleanup's hour.
+    /// Every file under `dir` changed three weeks ago: older than the cleanup's two weeks.
     pub(crate) fn age(dir: &Path) {
-        let then = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        let then = SystemTime::now() - Duration::from_secs(21 * 24 * 60 * 60);
         for e in fs::read_dir(dir).unwrap().flatten() {
             if e.file_type().unwrap().is_dir() {
                 age(&e.path());
@@ -268,7 +297,7 @@ pub(crate) mod tests {
     }
 
     /// Agent storage with agent `a`'s clone `loft`: commits on `main`, on branch `side`, under tag `v1`, in the stash,
-    /// and one only the reflog reaches, all made long ago, and a 1 MB blob nothing reaches, written two hours ago.
+    /// and one only the reflog reaches, all made long ago, and a 1 MB blob nothing reaches, written three weeks ago.
     /// The storage and the reachable commits.
     fn clone_with_garbage() -> (PathBuf, PathBuf, Vec<String>) {
         let base = crate::testdir::for_this_test("gitgc").canonical().unwrap();
@@ -304,7 +333,7 @@ pub(crate) mod tests {
         (storage, loft, vec![main, side, tagged, reflog_only, stash])
     }
 
-    /// Nothing a branch, tag, stash or reflog reaches is lost, even when old; an hour-old blob nothing reaches goes.
+    /// Nothing a branch, tag, stash or reflog reaches is lost, even when old; a blob nothing reaches goes once over two weeks old.
     #[tokio::test]
     async fn the_cleanup_drops_old_garbage_and_keeps_everything_reachable() {
         let (storage, loft, kept) = clone_with_garbage();
@@ -321,15 +350,106 @@ pub(crate) mod tests {
         sh(&loft, &["fsck", "--no-progress"]);
     }
 
-    /// A blob nothing reaches that is under an hour old stays: something may be about to use it.
+    /// A blob nothing reaches that is under two weeks old stays, even a day old: something may still want it.
     #[tokio::test]
     async fn a_fresh_unreachable_object_stays() {
         let (storage, loft, _) = clone_with_garbage();
         fs::write(storage.join("fresh"), noise(10_000, 3)).unwrap();
         let fresh = git_out(&loft, &["hash-object", "-w", storage.join("fresh").to_str().unwrap()]);
         fs::remove_file(storage.join("fresh")).unwrap();
+        let dir = loft.join(".git/objects").join(&fresh[..2]);
+        crate::testdir::set_modified(&dir.join(&fresh[2..]), SystemTime::now() - Duration::from_secs(24 * 60 * 60));
         assert_eq!(gc(&storage, "a", "loft", TIMEOUT).await, Gc::Done);
         sh(&loft, &["cat-file", "-e", &fresh]);
+    }
+
+    /// A rebase stopped on a conflict with `--autostash`: the autostash is reached only by `rebase-merge/autostash`,
+    /// so the cleanup leaves the clone as it is, and the agent's change is still there to finish the rebase with.
+    /// The same in a worktree of the clone, and for a stopped merge's `MERGE_AUTOSTASH`.
+    #[tokio::test]
+    async fn a_clone_with_a_stopped_rebase_or_merge_is_not_cleaned() {
+        let (storage, loft, _) = clone_with_garbage();
+        sh(&loft, &["stash", "drop", "-q"]);
+        // Two branches changing a.txt, and an uncommitted change to c.txt to autostash.
+        sh(&loft, &["switch", "-q", "-c", "theirs"]);
+        old_commit(&loft, "a.txt", "theirs");
+        sh(&loft, &["switch", "-q", "main"]);
+        old_commit(&loft, "a.txt", "ours");
+        fs::write(loft.join("c.txt"), "work in progress").unwrap();
+        let out = crate::sys::command("git").arg("-C").arg(&loft).args(["rebase", "--autostash", "theirs"]).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        assert!(!out.status.success(), "the rebase should stop on its conflict");
+        let autostash = fs::read_to_string(loft.join(".git/rebase-merge/autostash")).unwrap().trim().to_string();
+        // Old enough for any prune to take.
+        age(&loft.join(".git/objects"));
+        let before = size(&loft.join(".git"));
+        assert_eq!(gc(&storage, "a", "loft", TIMEOUT).await, Gc::Kept(STOPPED.into()));
+        assert_eq!(size(&loft.join(".git")), before);
+        sh(&loft, &["cat-file", "-e", &autostash]);
+        sh(&loft, &["rebase", "--abort"]);
+        assert_eq!(fs::read_to_string(loft.join("c.txt")).unwrap(), "work in progress");
+
+        // In a worktree: its own git folder holds the stopped rebase.
+        sh(&loft, &["worktree", "add", "-q", "--detach", "../wt", "main"]);
+        let wt = storage.join("a/wt");
+        fs::write(wt.join("c.txt"), "worktree work").unwrap();
+        let out = crate::sys::command("git").arg("-C").arg(&wt).args(["rebase", "--autostash", "theirs"]).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        assert!(!out.status.success());
+        assert_eq!(gc(&storage, "a", "loft", TIMEOUT).await, Gc::Kept(STOPPED.into()));
+        sh(&wt, &["rebase", "--abort"]);
+        sh(&loft, &["worktree", "remove", "--force", "../wt"]);
+
+        // A stopped merge.
+        fs::write(loft.join("c.txt"), "merge work").unwrap();
+        let out = crate::sys::command("git").arg("-C").arg(&loft).args(["merge", "--autostash", "theirs"]).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        assert!(!out.status.success());
+        assert!(loft.join(".git/MERGE_AUTOSTASH").exists());
+        assert_eq!(gc(&storage, "a", "loft", TIMEOUT).await, Gc::Kept(STOPPED.into()));
+        sh(&loft, &["merge", "--abort"]);
+        assert_eq!(fs::read_to_string(loft.join("c.txt")).unwrap(), "merge work");
+        assert_eq!(gc(&storage, "a", "loft", TIMEOUT).await, Gc::Done);
+    }
+
+    /// Each mark of a stopped merge or rebase keeps the clone on its own: `rebase-apply` (`git am`, or an old rebase)
+    /// and `MERGE_AUTOSTASH`, left without `MERGE_HEAD`.
+    #[tokio::test]
+    async fn rebase_apply_or_merge_autostash_alone_keeps_the_clone() {
+        let (storage, loft, _) = clone_with_garbage();
+        let git = loft.join(".git");
+        fs::create_dir(git.join("rebase-apply")).unwrap();
+        assert_eq!(gc(&storage, "a", "loft", TIMEOUT).await, Gc::Kept(STOPPED.into()));
+        fs::remove_dir(git.join("rebase-apply")).unwrap();
+        fs::write(git.join("MERGE_AUTOSTASH"), git_out(&loft, &["rev-parse", "stash"])).unwrap();
+        assert_eq!(gc(&storage, "a", "loft", TIMEOUT).await, Gc::Kept(STOPPED.into()));
+        fs::remove_file(git.join("MERGE_AUTOSTASH")).unwrap();
+        assert_eq!(gc(&storage, "a", "loft", TIMEOUT).await, Gc::Done);
+    }
+
+    /// A worktrees folder that can't be read may hide a stopped rebase: the clone is kept.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_worktrees_folder_keeps_the_clone() {
+        use std::os::unix::fs::PermissionsExt;
+        let (storage, loft, _) = clone_with_garbage();
+        sh(&loft, &["worktree", "add", "-q", "--detach", "../wt"]);
+        let worktrees = loft.join(".git/worktrees");
+        fs::set_permissions(&worktrees, fs::Permissions::from_mode(0o000)).unwrap();
+        let r = gc(&storage, "a", "loft", TIMEOUT).await;
+        fs::set_permissions(&worktrees, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(r, Gc::Kept(STOPPED.into()));
+    }
+
+    /// So does one worktree's record that can't be read: its stopped rebase can't be seen.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_worktree_record_keeps_the_clone() {
+        use std::os::unix::fs::PermissionsExt;
+        let (storage, loft, _) = clone_with_garbage();
+        sh(&loft, &["worktree", "add", "-q", "--detach", "../wt"]);
+        let record = loft.join(".git/worktrees/wt");
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o000)).unwrap();
+        let r = gc(&storage, "a", "loft", TIMEOUT).await;
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(r, Gc::Kept(STOPPED.into()));
     }
 
     /// No hook runs: neither the clone's own `.git/hooks` nor a folder its config names in `core.hooksPath`.
