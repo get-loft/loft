@@ -317,6 +317,8 @@ async fn serve() -> anyhow::Result<()> {
         lofts: storage::data_home().ok().map(|h| h.join("loft")),
     };
     std::fs::create_dir_all(&cfg.storage_dir)?;
+    // Held until Loft exits, so another Loft's Clean all never offers this Loft's data folder (sweep.rs).
+    let _lock = storage::hold_lock(&cfg.storage_dir).inspect_err(|e| tracing::warn!("data folder lock not taken: {e}"));
     agents::remove_old_agent_files(&cfg.storage_dir);
 
     let (events, _) = broadcast::channel(1024);

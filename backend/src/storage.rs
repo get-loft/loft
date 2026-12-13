@@ -17,6 +17,31 @@ const MARKER: &str = "moving-workspaces";
 const DB_COPY: &str = "loft.db.before-0005";
 /// Files bigger than this in a workspace aren't notes to rewrite.
 const TEXT_MAX: u64 = 1_000_000;
+/// Beside the storage folder, in the folder Clean all lists as a Loft's data (`<data home>/loft/loft-1a2b3c4d`): the
+/// file a running Loft holds locked for its whole life ([`hold_lock`]), so another Loft's Clean all knows that folder is
+/// in use ([`in_use`]).
+const LOCK: &str = "loft.lock";
+
+/// Locks [`LOCK`] beside the storage folder `storage`, for as long as the file returned stays open: Loft keeps it for
+/// its whole life, and the system lets go when the process ends, however it ends (an `exec` restart too: std opens
+/// files close-on-exec). Errors when another process holds it.
+pub fn hold_lock(storage: &Path) -> std::io::Result<std::fs::File> {
+    let dir = storage.parent().ok_or_else(|| std::io::Error::other("the storage folder has no parent"))?;
+    let f = crate::owner_only::options().create(true).truncate(false).write(true).open(dir.join(LOCK))?;
+    f.try_lock()?;
+    Ok(f)
+}
+
+/// Whether a running Loft holds [`LOCK`] in the Loft's data folder `dir`: false only when there's no such file, or it
+/// can be locked now, so a lock that can't be tested counts as held. Never follows a symlink nor opens anything but a
+/// file.
+pub fn in_use(dir: &Path) -> bool {
+    let lock = dir.join(LOCK);
+    if !lock.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    std::fs::File::open(&lock).map_or(true, |f| f.try_lock_shared().is_err())
+}
 
 /// The storage folder of the Loft checkout at `root`: `<data home>/loft/<root's name>-<hash of its path>/agent-local-storage`
 /// (`loft-1a2b3c4d`). One per checkout, so a copy of Loft an agent runs from its own clone keeps workspaces of its own,
@@ -413,6 +438,32 @@ mod tests {
     fn ok(out: std::process::Output) -> String {
         assert!(out.status.success(), "{out:?}");
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// #1215: a data folder's lock held by another process (perl's `flock`, the call Rust's lock makes) makes it in use
+    /// and can't be taken; once that process is killed, the system has let go and it can.
+    #[cfg(unix)]
+    #[test]
+    fn the_data_folder_lock_is_held_across_processes_and_let_go_when_its_holder_is_killed() {
+        use std::io::BufRead;
+        let dir = crate::testdir::TempDir::new("lock");
+        let storage = dir.join(NAME);
+        std::fs::create_dir_all(&storage).unwrap();
+        assert!(!in_use(&dir), "no lock file: no Loft ran here");
+        let hold = "$| = 1; open F, '>>', $ARGV[0] or die; flock F, LOCK_EX or die; print qq(held\n); sleep 60";
+        let mut child = crate::sys::command("perl").args(["-MFcntl=:flock", "-e", hold]).arg(dir.join(LOCK)).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(line, "held\n");
+        assert!(in_use(&dir));
+        assert!(hold_lock(&storage).is_err(), "taken by the other process");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!in_use(&dir), "let go when its holder ended");
+        let held = hold_lock(&storage).unwrap();
+        assert!(in_use(&dir), "held by this one now");
+        drop(held);
+        assert!(!in_use(&dir));
     }
 
     /// A temporary home with the user's loft checkout at `dev/loft`, a git repository.
