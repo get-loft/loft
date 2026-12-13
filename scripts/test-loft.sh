@@ -44,7 +44,11 @@ tree() {
 
 # Records the process $1 in the pid file $2: its pid, then its start time, which `down` checks before stopping it. A
 # process that already ended has none: the file then never matches.
-record() { { echo "$1"; ps -o lstart= -p "$1" 2>/dev/null || true; } > "$2"; }
+record() { { echo "$1"; started "$1" || true; } > "$2"; }
+
+# The start time of process $1, written the same whatever the caller's locale and time zone (`up` and `down` may
+# run in different shells).
+started() { LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null; }
 
 # The pid recorded in the pid file $1 while that process still runs; nothing once it ended, even when its pid now
 # belongs to another process (the files outlive a reboot or a crash), or the file has no start time (an older kit's).
@@ -52,7 +56,7 @@ recorded() {
   local pid start
   pid=$(head -1 "$1")
   start=$(sed -n 2p "$1")
-  [ -n "$pid" ] && [ -n "$start" ] && [ "$(ps -o lstart= -p "$pid" 2>/dev/null)" = "$start" ] && echo "$pid"
+  [ -n "$pid" ] && [ -n "$start" ] && [ "$(started "$pid")" = "$start" ] && echo "$pid"
   return 0
 }
 

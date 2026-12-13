@@ -241,7 +241,7 @@ fn down_stops_a_recorded_pid_only_while_its_start_time_matches() {
         let out = Command::new("sh").args(["-c", "sleep 120 >/dev/null 2>&1 & echo $!"]).output().unwrap();
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
-    let start = |pid: &str| String::from_utf8(Command::new("ps").args(["-o", "lstart=", "-p", pid]).output().unwrap().stdout).unwrap();
+    let start = |pid: &str| String::from_utf8(Command::new("ps").args(["-o", "lstart=", "-p", pid]).env("LC_ALL", "C").env("TZ", "UTC").output().unwrap().stdout).unwrap();
     let alive = |pid: &str| Command::new("kill").args(["-0", pid]).status().unwrap().success();
     let (mine, reused) = (sleep(), sleep());
     std::fs::write(folder.join("pids/loft"), format!("{mine}\n{}", start(&mine))).unwrap();
@@ -254,6 +254,23 @@ fn down_stops_a_recorded_pid_only_while_its_start_time_matches() {
     let _ = Command::new("kill").args([&mine, &reused]).status();
     assert!(!mine_left, "down left the process up recorded running");
     assert!(reused_left, "down stopped a process whose pid was reused");
+
+    // `down` in a shell with another locale and time zone than `up`'s still knows the process.
+    std::fs::create_dir_all(folder.join("pids")).unwrap();
+    let mine = sleep();
+    std::fs::write(folder.join("pids/loft"), format!("{mine}\n{}", start(&mine))).unwrap();
+    let out = Command::new("bash")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("scripts").join("test-loft.sh"))
+        .args(["down", folder.to_str().unwrap()])
+        .env("HOME", &*machine)
+        .env("LANG", "pt_BR.UTF-8")
+        .env("TZ", "Pacific/Auckland")
+        .output()
+        .unwrap();
+    let mine_left = alive(&mine);
+    let _ = Command::new("kill").arg(&mine).status();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!mine_left, "down in another locale and time zone left the process up recorded running");
 }
 
 #[test]
