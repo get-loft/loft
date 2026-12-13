@@ -277,7 +277,7 @@ private struct MessageRow: View {
                         if message.isAgentMessage, let from = message.fromAgentName {
                             AgentMessageCard(from: (message.fromAgentId ?? from, from), to: (agent.id, agent.name),
                                              mark: message.agentMessageMark, ticket: message.ticketKey, text: message.displayContent,
-                                             cancelled: message.isCancelled)
+                                             cancelled: message.isCancelled, spokenByRow: true)
                         } else if let from = message.fromAgentName {
                             Text(message.isMentionReply ? "\(from) · answering your mention" : "From \(from)")
                                 .font(.system(size: 10.5, design: .monospaced))

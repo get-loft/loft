@@ -13,6 +13,9 @@ struct AgentMessageCard: View {
     var cancelled = false
     /// The send has no result yet: the names pulse.
     var pending = false
+    /// The row around it already says who sent it and the text (the received message's VoiceOver label): only the
+    /// ticket chip and Show all stay elements, so VoiceOver doesn't read the message twice.
+    var spokenByRow = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -36,11 +39,12 @@ struct AgentMessageCard: View {
             .padding(.horizontal, 14).padding(.vertical, 8)
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Message from \(from.name) to \(to.name)\(mark == .needsAction ? ", needs action" : mark == .fyi ? ", FYI" : "")")
+            .accessibilityHidden(spokenByRow)
             Rectangle().fill(WebTheme.line).frame(height: 1)
             if let ticket, !cancelled {
                 TicketChip(key: TicketKey(ticket)).padding(.horizontal, 14).padding(.top, 10)
             }
-            CutText(text: text, cancelled: cancelled)
+            CutText(text: text, cancelled: cancelled, textHidden: spokenByRow)
                 .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 12)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -124,6 +128,7 @@ private struct TicketChip: View {
 private struct CutText: View {
     let text: String
     let cancelled: Bool
+    var textHidden = false
     @State private var all = false
     @State private var fullHeight: CGFloat = 0
     /// About 8 lines of 14pt chat text, as the web's 184px.
@@ -134,6 +139,7 @@ private struct CutText: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             MarkdownView(text)
+                .accessibilityHidden(textHidden)
                 .foregroundStyle(cancelled ? WebTheme.fg3 : WebTheme.fg)
                 .fixedSize(horizontal: false, vertical: true)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }

@@ -99,7 +99,8 @@ private struct FyiMark: View {
             .foregroundStyle(.secondary)
             .buttonStyle(.plain)
             .popover(isPresented: $open) {
-                Text(note).font(.footnote).padding(12).frame(maxWidth: 280).fixedSize(horizontal: false, vertical: true)
+                // A set width lets the note take the height it needs at any text size.
+                Text(note).font(.footnote).frame(width: 260, alignment: .leading).fixedSize(horizontal: false, vertical: true).padding(14)
                     .presentationCompactAdaptation(.popover)
             }
             .accessibilityHint(note)
