@@ -69,6 +69,12 @@ final class AgentMessageTests: XCTestCase {
         XCTAssertNil(msg(["from_agent": ["id": "l", "name": "L"]]).ticketKey)
     }
 
+    func testAHugeOrFractionalNumberIsNoKey() {
+        XCTAssertNil(msg(["from_agent": ["id": "l", "name": "L"], "ticket": .number(1e20)]).ticketKey)
+        XCTAssertNil(msg(["from_agent": ["id": "l", "name": "L"], "ticket": .number(-1e20)]).ticketKey)
+        XCTAssertNil(msg(["from_agent": ["id": "l", "name": "L"], "ticket": .number(12.5)]).ticketKey)
+    }
+
     func testFindsTheIssueByNumberRepoOrId() {
         let a = issue("a", repo: "acme/shop", number: 12), b = issue("b", repo: "acme/blog", number: 12), c = issue("c", repo: nil, number: nil)
         XCTAssertEqual(TicketKey("ACME/Shop#12").issue(in: [a, b, c])?.id, "a")
@@ -137,6 +143,12 @@ final class AgentMessageTests: XCTestCase {
         XCTAssertEqual(queued?.state(in: [try agent(queued: [])]), "Delivered")
         XCTAssertNil(SentAgentMessage(use: call, result: result("Sent to Tester."))?.state(in: [try agent(queued: [15])]))
         XCTAssertNil(SentAgentMessage(use: call, result: nil)?.state(in: []))
+    }
+
+    func testAMarkerRightAfterQueuedIsNoState() throws {
+        let call = use(["agent": "Tester", "text": "Go"])
+        let odd = SentAgentMessage(use: call, result: result("Queued: is busy and will read it when its current run ends (message 15)."))
+        XCTAssertNil(odd?.state(in: [try agent(queued: [15])]))
     }
 
     func testFindsTheRecipientByIdOrName() throws {
