@@ -91,7 +91,7 @@ public struct TicketKey: Equatable, Sendable {
     static func string(_ v: JSONValue?) -> String? {
         switch v {
         case .string(let s)? where !s.trimmingCharacters(in: .whitespaces).isEmpty: s
-        case .number(let n)? where n == n.rounded(): String(Int(n))
+        case .number(let n)?: Int(exactly: n).map(String.init)
         default: nil
         }
     }
@@ -161,8 +161,9 @@ public struct SentAgentMessage: Hashable, Sendable {
     public func state(in agents: [Agent]) -> String? {
         guard let result, result.hasPrefix("Queued: "), result.hasSuffix(").") else { return nil }
         let marker = " is busy and will read it when its current run ends (message "
-        guard let r = result.range(of: marker) else { return nil }
-        let name = result[result.index(result.startIndex, offsetBy: 8)..<r.lowerBound]
+        let start = result.index(result.startIndex, offsetBy: 8)
+        guard let r = result.range(of: marker, range: start..<result.endIndex) else { return nil }
+        let name = result[start..<r.lowerBound]
         guard !name.isEmpty, let id = Int64(result[r.upperBound..<result.index(result.endIndex, offsetBy: -2)]) else { return nil }
         return agents.contains { $0.queuedMessages?.contains(id) == true } ? "Queued: \(name) is busy" : "Delivered"
     }
