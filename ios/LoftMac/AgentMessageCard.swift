@@ -49,7 +49,7 @@ struct AgentMessageCard: View {
         .accessibilityIdentifier("agentMessageCard")
     }
 
-    private var arrow: some View { Text("→").foregroundStyle(WebTheme.fg3) }
+    private var arrow: some View { Text("→").foregroundStyle(WebTheme.fg3).fixedSize() }
 
     /// An agent's sticker and name: on one line, or wrapping when `wraps` (the stacked head's last resort).
     private func who(_ p: (id: String, name: String), wraps: Bool = false) -> some View {
@@ -76,6 +76,7 @@ struct AgentMessageCard: View {
             Text("FYI")
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(WebTheme.fg3)
+                .fixedSize()
                 .help(AgentMessageMark.fyiNote(to.name))
                 .accessibilityIdentifier("fyiMark")
         case nil:

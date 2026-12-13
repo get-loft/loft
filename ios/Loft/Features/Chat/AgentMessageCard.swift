@@ -18,13 +18,13 @@ struct AgentMessageCard: View {
         VStack(alignment: .leading, spacing: 0) {
             head
             Divider()
+            // The chip's 44pt touch area spaces it from the divider and the text.
             if let ticket, !cancelled {
-                TicketChip(key: TicketKey(ticket))
-                    .padding(.horizontal, 14).padding(.top, 10)
+                TicketChip(key: TicketKey(ticket)).padding(.horizontal, 14)
             }
             CutText(text: text)
                 .foregroundStyle(cancelled ? .secondary : .primary)
-                .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 12)
+                .padding(.horizontal, 14).padding(.top, ticket != nil && !cancelled ? 0 : 10).padding(.bottom, 12)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
@@ -33,11 +33,14 @@ struct AgentMessageCard: View {
     }
 
     /// Both agents, then the mark at the right. When they don't fit the mark wraps under the names, then the
-    /// recipient under the sender; a name is never cut, a very long one wraps (#1210).
+    /// recipient under the sender; a name is never cut, a very long one wraps (#1210). One line is 44pt tall, the
+    /// FYI mark's touch area.
     private var head: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) { HStack(spacing: 6) { who(from); arrow; who(to) }.pulsing(pending); Spacer(minLength: 8); markView }
+                .frame(minHeight: 44)
             VStack(alignment: .leading, spacing: 4) { HStack(spacing: 6) { who(from); arrow; who(to) }.pulsing(pending); markView }
+                .padding(.vertical, 8)
             VStack(alignment: .leading, spacing: 4) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) { who(from, wraps: true); arrow }
@@ -46,15 +49,17 @@ struct AgentMessageCard: View {
                 .pulsing(pending)
                 markView
             }
+            .padding(.vertical, 8)
         }
         .font(.footnote.weight(.medium))
-        .padding(.horizontal, 14).padding(.vertical, 8)
+        .padding(.horizontal, 14)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Message from \(from.name) to \(to.name)\(mark == .needsAction ? ", needs action" : mark == .fyi ? ", FYI" : "")")
         .accessibilityHint(mark == .fyi ? AgentMessageMark.fyiNote(to.name) : "")
     }
 
-    private var arrow: some View { Text("→").foregroundStyle(.tertiary) }
+    /// Never squeezed away when the line is just tight enough: the layout that doesn't fit is then skipped.
+    private var arrow: some View { Text("→").foregroundStyle(.tertiary).fixedSize() }
 
     /// An agent's sticker and name: on one line, or wrapping when `wraps` (the stacked head's last resort).
     private func who(_ p: (id: String, name: String), wraps: Bool = false) -> some View {
@@ -89,11 +94,10 @@ private struct FyiMark: View {
     @State private var open = false
 
     var body: some View {
-        Button("FYI") { open = true }
+        Button { open = true } label: { Text("FYI").fixedSize().tapArea() }
             .font(.caption.monospaced())
             .foregroundStyle(.secondary)
             .buttonStyle(.plain)
-            .hitArea44()
             .popover(isPresented: $open) {
                 Text(note).font(.footnote).padding(12).frame(maxWidth: 280).fixedSize(horizontal: false, vertical: true)
                     .presentationCompactAdaptation(.popover)
@@ -118,6 +122,7 @@ private struct TicketChip: View {
         }
         .padding(.horizontal, 8).padding(.vertical, 4)
         .background(Color.secondary.opacity(0.12), in: Capsule())
+        .tapArea()
         Group {
             if let issue {
                 NavigationLink(value: TaskRoute(id: issue.id)) { chip }
@@ -128,7 +133,6 @@ private struct TicketChip: View {
             }
         }
         .buttonStyle(.plain)
-        .hitArea44()
         .foregroundStyle(.primary)
         .accessibilityLabel("Issue \(label)")
         .accessibilityIdentifier("ticketChip")
@@ -147,7 +151,7 @@ private struct CutText: View {
     private var cut: Bool { long && !all }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 0) {
             Text(Markdown.render(text))
                 .font(.body)
                 .lineLimit(cut ? 8 : nil)
@@ -165,9 +169,8 @@ private struct CutText: View {
                     }
                 }
             if cut {
-                Button("Show all") { withAnimation(.snappy) { all = true } }
+                Button { withAnimation(.snappy) { all = true } } label: { Text("Show all").tapArea() }
                     .font(.caption.weight(.semibold))
-                    .hitArea44()
                     .accessibilityIdentifier("showAll")
             }
         }
@@ -202,8 +205,8 @@ private extension View {
         phaseAnimator(on ? [1, 0.4] : [1]) { v, o in v.opacity(o) } animation: { _ in .easeInOut(duration: 0.8) }
     }
 
-    /// A 44pt tall touch area around a smaller control, without changing its size in the layout.
-    func hitArea44() -> some View {
-        padding(.vertical, 10).contentShape(Rectangle()).padding(.vertical, -10)
+    /// A button label grown to a 44pt tall touch area (the card's spacing around it is taken from that).
+    func tapArea() -> some View {
+        frame(minHeight: 44).contentShape(Rectangle())
     }
 }
