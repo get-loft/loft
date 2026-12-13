@@ -26,7 +26,7 @@ export function FyiMark({ m, agentName }: { m: Message; agentName: string }) {
     <span ref={root} className="flex">
       <button
         type="button"
-        className="rounded border border-line px-1 py-px text-[9.5px] uppercase text-fg-2 hover:text-fg"
+        className="rounded font-mono text-[11px] font-normal text-fg-3 hover:text-fg-2"
         aria-expanded={open}
         aria-describedby={noteId}
         onPointerDown={(e) => (pointer.current = e.pointerType)}

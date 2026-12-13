@@ -44,11 +44,18 @@ struct ChatView: View {
         return m
     }
 
-    /// What the chat shows: the conversation's text, errors, notices and photos (not tool calls or thinking).
-    private var shown: [ChatMessage] {
-        store.conversation(agent.id).filter { m in
-            ["text", "error", "notice"].contains(m.kind) && !(m.displayContent.isEmpty && m.photos.isEmpty)
-        }
+    /// What the chat shows: the conversation's text, errors, notices and photos, and the messages the agent sent
+    /// other agents (not other tool calls or thinking).
+    private var shown: [ChatMessage] { rows.shown }
+
+    /// The shown messages, and among them those this agent sent others with `message_agent`, by their call's id
+    /// (#1212): worked out once for both.
+    private var rows: (shown: [ChatMessage], sent: [Int64: SentAgentMessage]) {
+        let all = store.conversation(agent.id)
+        let sent = SentAgentMessage.all(in: all)
+        return (all.filter { m in
+            sent[m.id] != nil || ["text", "error", "notice"].contains(m.kind) && !(m.displayContent.isEmpty && m.photos.isEmpty)
+        }, sent)
     }
 
     /// Who a shown message is from: the user, this chat's agent, or the other agent that sent it.
@@ -73,8 +80,11 @@ struct ChatView: View {
                             .buttonStyle(.link).foregroundStyle(Theme.accent)
                             .frame(maxWidth: .infinity)
                     }
-                    let shown = shown
+                    let (shown, sent) = rows
                     ForEach(Array(shown.enumerated()), id: \.element.id) { i, m in
+                        if let s = sent[m.id] {
+                            SentAgentMessageRow(sent: s, agent: agent).id(m.id)
+                        } else {
                         // The sticker shows once per run of replies from the same agent.
                         MessageRow(message: m, agent: agent, showsSticker: i == 0 || Self.speaker(shown[i - 1]) != Self.speaker(m),
                                    reply: store.info?.supports(.reply) == true && m.isQuotable && !m.isCancelled
@@ -89,6 +99,7 @@ struct ChatView: View {
                                        }
                                    })
                             .id(m.id)
+                        }
                     }
                     ForEach(store.pending(for: agent.id)) { PendingRow(message: $0) }
                     if let a = shownQuickAck { QuickAckRow(text: a) }
@@ -245,7 +256,8 @@ private struct MessageRow: View {
             HStack(alignment: .top, spacing: 10) {
                 if isUser {
                     Spacer(minLength: 80)
-                } else {
+                } else if !message.isAgentMessage {
+                    // An agent message card carries both agents' stickers itself.
                     Group {
                         if !showsSticker {
                             Color.clear
@@ -262,7 +274,11 @@ private struct MessageRow: View {
                 VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
                     // The message as one element; the footer below stays out of it, so its buttons are reachable.
                     VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
-                        if let from = message.fromAgentName {
+                        if message.isAgentMessage, let from = message.fromAgentName {
+                            AgentMessageCard(from: (message.fromAgentId ?? from, from), to: (agent.id, agent.name),
+                                             mark: message.agentMessageMark, ticket: message.ticketKey, text: message.displayContent,
+                                             cancelled: message.isCancelled, spokenByRow: true)
+                        } else if let from = message.fromAgentName {
                             Text(message.isMentionReply ? "\(from) · answering your mention" : "From \(from)")
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(Theme.accent)
@@ -274,7 +290,7 @@ private struct MessageRow: View {
                         if let q = message.replyQuote {
                             QuoteBlock(quote: q) { jump(q.id) }
                         }
-                        if !message.displayContent.isEmpty {
+                        if !message.displayContent.isEmpty, !message.isAgentMessage {
                             if isUser {
                                 // As on the web: your messages in a faint bubble on the right.
                                 Text(MarkdownView.inline(message.displayContent))
@@ -300,8 +316,9 @@ private struct MessageRow: View {
                             }
                         }
                     }
-                    // Selectable text isn't read by a combined element, so the label says it.
-                    .accessibilityElement(children: .ignore)
+                    // Selectable text isn't read by a combined element, so the label says it. An agent message card
+                    // keeps its ticket chip and Show all reachable inside.
+                    .accessibilityElement(children: message.isAgentMessage ? .contain : .ignore)
                     .accessibilityLabel(spoken)
                     .accessibilityAction(named: "Copy") { copy() }
                     .accessibilityAction(named: "Reply") { reply?() }
@@ -426,7 +443,9 @@ private struct MessageRow: View {
 
     private var spoken: String {
         var parts: [String] = []
-        if let from = message.fromAgentName { parts.append(message.isMentionReply ? "\(from), answering your mention" : "From \(from)") }
+        if let from = message.fromAgentName {
+            parts.append(message.isMentionReply ? "\(from), answering your mention" : "From \(from)\(message.agentMessageSpoken(tasks: store.tasks))")
+        }
         if !message.photos.isEmpty { parts.append(message.photos.count == 1 ? "Image" : "\(message.photos.count) images") }
         if let q = message.replyQuote { parts.append("Replying to \(q.authorLabel): \(q.excerpt)") }
         parts.append(message.displayContent)

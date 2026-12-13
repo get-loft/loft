@@ -228,7 +228,7 @@ export function QuoteComponent({ data }: { data: { text: string; by: string; whe
 
 /** The Show all bar under a cut table or code block. The bar goes once the rest opens: keyboard focus moves to
  *  `area` first, without moving the chat. */
-function ShowAll({ label, area, onOpen }: { label: string; area: RefObject<HTMLElement | null>; onOpen: () => void }) {
+export function ShowAll({ label, area, onOpen }: { label: string; area: RefObject<HTMLElement | null>; onOpen: () => void }) {
   return (
     <button
       type="button"

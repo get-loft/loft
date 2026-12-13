@@ -1037,6 +1037,8 @@ pub fn message_on_ticket(state: &AppState, from: &Agent, to: &Agent, text: &str,
         }
     }
     meta["from_agent"] = json!({ "id": from.id, "name": from.name });
+    // It wakes the recipient: the chat marks it Needs action (an FYI, `fyi_from_agent`, is marked `fyi`).
+    meta["kind"] = json!("needs_action");
     let msg = add_msg(state, &to.id, None, "user", "text", text, meta).map(|m| m.id);
     let mut prompt = format!(
         "[Message from agent {name} (id {id}), not from the user]\n{text}\n\n[Your replies in this chat are seen by the user, not by {name}. To answer {name}, call `mcp__loft__message_agent` with agent \"{id}\".]",
@@ -4438,6 +4440,21 @@ esac
         assert!(st.rt.lock().unwrap().fresh_before.contains(&to.id));
         assert_eq!(st.db.get_agent(&to.id).unwrap().unwrap().delivery_ticket.as_deref(), Some("o/r#12"));
         assert!(st.rt.lock().unwrap().queued.get(&to.id).is_none_or(|q| q.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn an_agent_message_stores_its_kind_for_the_chat_card() {
+        let st = crate::tasks::tests::state();
+        let from = crate::tasks::tests::agent(&st, "Lead");
+        let to = crate::tasks::tests::agent(&st, "Dev");
+        st.rt.lock().unwrap().running.insert(to.id.clone(), Arc::new(Notify::new()));
+        let id = message_on_ticket(&st, &from, &to, "Build #12", json!({}), Some("o/r#12"), true).expect("queued");
+        let meta = st.db.get_message(&to.id, id).unwrap().unwrap().meta;
+        assert_eq!(meta["kind"], "needs_action");
+        assert_eq!(meta["ticket"], "o/r#12");
+        fyi_from_agent(&st, &from, &to, "The build is green.");
+        let fyi = st.db.list_messages(&to.id, 10, None).unwrap().into_iter().find(|m| m.content == "The build is green.").unwrap();
+        assert!(fyi.meta["kind"].is_null() && fyi.meta["fyi"] == true, "an FYI keeps its own mark: {}", fyi.meta);
     }
 
     #[tokio::test]

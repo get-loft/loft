@@ -269,9 +269,15 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                   meta: ["task_id": "t6", "task_role": "brief"]),
                 m(7, "orch", "user", "text", "[Task t2] “Implement backend endpoints”, which you delegated to me, is now done: All 4 endpoints are in, with tests.", 12,
                   meta: ["task_id": "t2", "task_role": "report", "task_status": "done", "from_agent": ["id": "be", "name": "Backend Agent"]]),
-                // Agent messages: needs action, and an FYI read on the next run (#112).
-                m(12, "orch", "user", "text", "Please review PR #41 before I merge it.", 9, meta: ["from_agent": ["id": "be", "name": "Backend Agent"]]),
+                // Agent messages: needs action on a ticket, and an FYI read on the next run (#112, #1212).
+                m(12, "orch", "user", "text", "Please review PR #41 before I merge it.", 9,
+                  meta: ["from_agent": ["id": "be", "name": "Backend Agent"], "kind": "needs_action", "ticket": "octo/loft#43"]),
                 m(13, "orch", "user", "text", "Merged #40 on main; the endpoints are live.", 8, meta: ["from_agent": ["id": "be", "name": "Backend Agent"], "fyi": true]),
+                // A message the Orchestrator sent with `message_agent`, queued behind QA Agent's run (#1212).
+                m(17, "orch", "assistant", "tool_use", "Messaging QA Agent", 7, meta: ["name": "mcp__loft__message_agent", "id": "tu17", "input": [
+                    "agent": "QA Agent", "kind": "needs_action", "ticket": "octo/loft#42",
+                    "text": "The settings screen and its endpoints are in. Please run the full flow on the iPhone:\n\n1. Open **Settings** from the agent list.\n2. Turn on dark mode and check every row.\n3. Change the refresh interval and relaunch.\n4. Sign out and back in.\n5. Try it at the largest text size.\n6. Try it with VoiceOver on.\n7. Check the iPad layout is unchanged.\n8. Check the widget still updates.\n9. Check the Mac app reads the same settings.\n10. Report back here with what failed."]]),
+                m(18, "orch", "user", "tool_result", "Queued: QA Agent is busy and will read it when its current run ends (message 90).", 7, meta: ["tool_use_id": "tu17"]),
                 m(8, "orch", "user", "text", "[Task t4] “Test the integrated flow”, which you delegated to me, is now blocked: Waiting for the backend and iOS work", 6,
                   meta: ["task_id": "t4", "task_role": "report", "task_status": "blocked", "from_agent": ["id": "qa", "name": "QA Agent"]]),
             ],
@@ -285,6 +291,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                             meta: ["duration_ms": .number(143_000)], createdAt: ago(93).addingTimeInterval(143)),
             ],
         ]
+        if let qa = agentList.firstIndex(where: { $0.id == "qa" }) { agentList[qa].queuedMessages = [90] }
         // `-fixture-queued`: two messages typed while the Orchestrator's run goes on, one still queued, one cancelled (#668).
         if queued || args.contains("-fixture-queued") {
             msgs["orch", default: []] += [

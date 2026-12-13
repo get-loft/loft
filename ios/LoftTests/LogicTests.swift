@@ -167,6 +167,19 @@ final class ChatItemTests: XCTestCase {
         XCTAssertEqual(items.map(\.id), ["m1", "m3"], "no tool row for a tool lookup alone")
     }
 
+    /// #1212: a message to another agent is its own card between the tool rows, unless sending failed.
+    func testAMessageToAnotherAgentIsACard() {
+        func call(_ id: Int64, _ use: String) -> ChatMessage {
+            ChatMessage(id: id, agentId: "a", runId: nil, role: "assistant", kind: "tool_use", content: "Messaging QA",
+                        meta: ["name": "mcp__loft__message_agent", "id": .string(use), "input": ["agent": "QA", "text": "Go"]], createdAt: .now)
+        }
+        let failed = ChatMessage(id: 7, agentId: "a", runId: nil, role: "user", kind: "tool_result", content: "No such agent",
+                                 meta: ["tool_use_id": "u6", "is_error": true], createdAt: .now)
+        let items = ChatItem.build([m(1, "tool_use"), call(2, "u2"), m(3, "tool_use"), call(6, "u6"), failed])
+        XCTAssertEqual(items.map(\.id), ["t1", "m2", "t3"])
+        if case .tools(_, let calls) = items[2] { XCTAssertEqual(calls.map(\.id), [3, 6], "a failed send stays a tool call") } else { XCTFail() }
+    }
+
     func testResumeMarkerShowsTheLocalDay() {
         // 22:30 on Oct 20 in São Paulo is already Oct 21 in UTC, the day the stored text names.
         let resume = ChatMessage(id: 5, agentId: "a", runId: nil, role: "system", kind: "resume", content: "Resumed the Session from 2026-10-21.",
