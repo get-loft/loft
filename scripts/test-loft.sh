@@ -9,8 +9,9 @@
 # folder, a fake Claude (scripts/test-loft/fake_claude.py) as every agent's `claude`, the sample projects
 # (scripts/test-loft/projects, their GitHub remotes being local bare repos) and a Dev agent. Loft reads the
 # embedding model the machine already has, never downloading or copying it. --web also starts Vite on that port.
-# `down` stops every process `up` started, and those they started; the folder stays, so `up` carries on from it. It
-# refuses a folder `up` didn't make (no `test-loft` mark in it), stopping nothing. Mac and Linux.
+# `down` stops every process `up` started, and those they started; the folder stays, so `up` carries on from it. A
+# recorded pid is stopped only while its start time still matches, so a pid reused since is left alone. It refuses a
+# folder `up` didn't make (no `test-loft` mark in it), stopping nothing. Mac and Linux.
 set -euo pipefail
 
 kit=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
@@ -41,6 +42,24 @@ tree() {
   return 0
 }
 
+# Records the process $1 in the pid file $2: its pid, then its start time, which `down` checks before stopping it. A
+# process that already ended has none: the file then never matches.
+record() { { echo "$1"; started "$1" || true; } > "$2"; }
+
+# The start time of process $1, written the same whatever the caller's locale and time zone (`up` and `down` may
+# run in different shells).
+started() { LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null; }
+
+# The pid recorded in the pid file $1 while that process still runs; nothing once it ended, even when its pid now
+# belongs to another process (the files outlive a reboot or a crash), or the file has no start time (an older kit's).
+recorded() {
+  local pid start
+  pid=$(head -1 "$1")
+  start=$(sed -n 2p "$1")
+  [ -n "$pid" ] && [ -n "$start" ] && [ "$(started "$pid")" = "$start" ] && echo "$pid"
+  return 0
+}
+
 # This shell and the processes above it, never stopped by `down` (a caller may have the folder in its arguments).
 ancestors() {
   local p=$$
@@ -57,8 +76,8 @@ processes() {
   {
     for f in "$dir"/pids/*; do
       [ -f "$f" ] || continue
-      pid=$(cat "$f")
-      kill -0 "$pid" 2>/dev/null && tree "$pid"
+      pid=$(recorded "$f")
+      [ -n "$pid" ] && tree "$pid"
     done
     # The folder through the environment, so awk's own command line doesn't match; this script's subshells skipped.
     ps -A -ww -o pid= -o command= | D="$dir/" awk 'index($0, ENVIRON["D"]) && !index($0, "test-loft.sh") { print $1 }'
@@ -132,7 +151,7 @@ up() {
   echo "A test Loft: scripts/test-loft.sh (docs/test-loft.md)" > "$dir/test-loft"
   seed=$(cd "$(dirname "$seed")" && pwd -P)/$(basename "$seed")
   for f in "$dir"/pids/*; do
-    [ -f "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && die "a test Loft is already up in $dir: run down first"
+    [ -f "$f" ] && [ -n "$(recorded "$f")" ] && die "a test Loft is already up in $dir: run down first"
   done
   rm -rf "$dir/pids"
   listening "$port" && die "port $port is taken"
@@ -195,7 +214,7 @@ EOF
   rm -f "$dir/github/port"
   nohup python3 "$kit/test-loft/fake_github.py" --dir "$dir/github" --seed "$seed" --port-file "$dir/github/port" \
     > "$dir/logs/github.log" 2>&1 &
-  echo $! > "$dir/pids/github"
+  record $! "$dir/pids/github"
   for _ in $(seq 1 100); do [ -s "$dir/github/port" ] && break; sleep 0.1; done
   [ -s "$dir/github/port" ] || { cat "$dir/logs/github.log" >&2; down "$dir" >/dev/null || true; die "the fake GitHub didn't start"; }
   local github=http://127.0.0.1:$(cat "$dir/github/port")
@@ -227,10 +246,10 @@ EOF
     nohup env -u GH_TOKEN -u GITHUB_TOKEN -u GH_HOST -u LOFT_MODE -u LOFT_AGENT_PORTS -u LOFT_RESTART_BY_EXIT \
       -u HERDR_SOCKET_PATH -u NEEDS_YOU_FIXTURE -u LOFT_DREAM_ANYTIME -u LOFT_MODELS_DIR "${env[@]}" "$bin" \
       >> "$dir/logs/loft.log" 2>&1 &
-    echo $! > "$dir/pids/loft"
+    record $! "$dir/pids/loft"
   )
   local loft
-  loft=$(cat "$dir/pids/loft")
+  loft=$(head -1 "$dir/pids/loft")
   for _ in $(seq 1 600); do
     [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/info")" = 200 ] && break
     kill -0 "$loft" 2>/dev/null || break
@@ -255,7 +274,7 @@ EOF
     (
       cd "$repo/frontend"
       LOFT_PORT=$port LOFT_WEB_PORT=$web nohup ./node_modules/.bin/vite --host --port "$web" --strictPort > "$dir/logs/web.log" 2>&1 &
-      echo $! > "$dir/pids/web"
+      record $! "$dir/pids/web"
     )
     for _ in $(seq 1 150); do listening "$web" && break; sleep 0.2; done
     listening "$web" || { tail -20 "$dir/logs/web.log" >&2; down "$dir" >/dev/null || true; die "Vite didn't start on port $web"; }

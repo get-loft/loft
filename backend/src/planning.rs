@@ -6651,7 +6651,7 @@ pub(crate) mod tests {
         assert_eq!(rounds_by(&delivery(&st, slug), 41), [vec!["qa".to_string()], vec!["qa".to_string()]]);
 
         // The fix changes product code: every role that reviewed the ticket reviews it again.
-        commit_files(&fake, slug, "0123abcd", &["backend/src/store.rs", "backend/tests/store.rs"]);
+        commit_files(&fake, slug, "0123abcd", &["backend/src/store.rs", "tests/store.rs"]);
         let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "1234567abc", "0123abcd"] })).await.unwrap();
         assert!(out.starts_with("Submitted #41: qa agent (QA) and security agent (Security) are reviewing it, and Loft follows its CI. Loft wakes you"), "{out}");
         assert_eq!((woken(&st, qa).len(), woken(&st, sec).len()), (3, 2));
@@ -6676,7 +6676,7 @@ pub(crate) mod tests {
         tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Prove the token is never logged." })).await.unwrap();
 
         // A test-only fix skips QA's step: Security reviews it, then the Code reviewer, whose step it never reached.
-        commit_files(&fake, slug, "1234567abc", &["backend/tests/no_token_in_logs.rs"]);
+        commit_files(&fake, slug, "1234567abc", &["tests/no_token_in_logs.rs"]);
         let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "1234567abc"] })).await.unwrap();
         assert!(out.starts_with("Submitted #41: security agent (Security) are reviewing it, and Loft follows its CI. QA keeps its pass: the fix changes only tests. Then Code reviewer review it."), "{out}");
         assert_eq!((woken(&st, qa).len(), woken(&st, sec).len(), woken(&st, cr).len()), (1, 2, 0));
@@ -6708,7 +6708,7 @@ pub(crate) mod tests {
         assert!(out.ends_with("The Dev is fixing #41 (round 1 of 3)."), "{out}");
         assert_eq!(rounds_by(&delivery(&st, slug), 41), [vec!["ci".to_string()]]);
 
-        commit_files(&fake, slug, "1234567abc", &["backend/tests/flaky.rs"]);
+        commit_files(&fake, slug, "1234567abc", &["tests/flaky.rs"]);
         ci_on(&fake, slug, "spec/40-rounds", json!([run("in_progress", None)]));
         let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "1234567abc"] })).await.unwrap();
         assert!(out.starts_with("Submitted #41. The fix changes only tests, so QA keeps its pass and only its CI is waited for."), "{out}");
@@ -6782,7 +6782,7 @@ pub(crate) mod tests {
         tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
 
         // A test-only fix: QA reviews, Security keeps its pass, and QA's pass closes it with no Code reviewer woken.
-        commit_files(&fake, slug, "0123abcd", &["backend/tests/store.rs"]);
+        commit_files(&fake, slug, "0123abcd", &["tests/store.rs"]);
         let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "1234567abc", "0123abcd"] })).await.unwrap();
         assert!(out.starts_with("Submitted #41: qa agent (QA) are reviewing it, and Loft follows its CI. Security keeps its pass: the fix changes only tests. Loft wakes you"), "{out}");
         let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
@@ -6814,16 +6814,16 @@ pub(crate) mod tests {
 
         // QA adds the missing test itself: its pass, with the commit, ends its part. Nobody else is woken, and the new
         // commit's CI is waited for.
-        commit_files(&fake, slug, "1234567abc", &["backend/tests/store.rs", "README.md"]);
+        commit_files(&fake, slug, "1234567abc", &["tests/store.rs", "README.md"]);
         ci_on(&fake, slug, "spec/40-rounds", json!([run("in_progress", None)]));
         let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Added the empty-store test.", "commits": ["1234567abc"] })).await.unwrap();
-        assert!(out.starts_with("Posted your pass, with your commits `1234567` (`backend/tests/store.rs`, `README.md`) on #500."), "{out}");
+        assert!(out.starts_with("Posted your pass, with your commits `1234567` (`tests/store.rs`, `README.md`) on #500."), "{out}");
         assert!(out.contains("#41 waits for its CI"), "{out}");
         assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pass", "security": "pass" }));
         assert_eq!((woken(&st, &dev).len(), woken(&st, sec).len()), (devs, secs));
         assert_eq!(delivery(&st, slug).ticket(41).unwrap().commits, ["abc1234def", "fed4321abc", "1234567abc"], "the reviewer's commit is the ticket's too");
         let posted = pr_comments(&fake, slug);
-        assert!(posted.last().unwrap().ends_with("Added the empty-store test.\n\nCommitted on the spec branch `spec/40-rounds`: `1234567` (`backend/tests/store.rs`, `README.md`)."), "{posted:?}");
+        assert!(posted.last().unwrap().ends_with("Added the empty-store test.\n\nCommitted on the spec branch `spec/40-rounds`: `1234567` (`tests/store.rs`, `README.md`)."), "{posted:?}");
 
         // Green on the new commit: the ticket closes.
         ci_on(&fake, slug, "spec/40-rounds", json!([run("completed", Some("success"))]));
@@ -6841,8 +6841,8 @@ pub(crate) mod tests {
         fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         let before = pr_comments(&fake, slug).len();
-        commit_files(&fake, slug, "1234567abc", &["backend/tests/store.rs"]);
-        commit_files(&fake, slug, "0123abcd", &["backend/src/store.rs", "backend/tests/store.rs", "CLAUDE.md"]);
+        commit_files(&fake, slug, "1234567abc", &["tests/store.rs"]);
+        commit_files(&fake, slug, "0123abcd", &["backend/src/store.rs", "tests/store.rs", "CLAUDE.md"]);
 
         // Tests and docs only (QA's default): a commit to product code, or to a file that steers agents, is refused,
         // naming those files.
@@ -6866,7 +6866,7 @@ pub(crate) mod tests {
         st.db.update_agent(&qa.id, |a| a.can_fix = "anything".into()).unwrap();
         let qa = st.db.get_agent(&qa.id).unwrap().unwrap();
         let out = tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok", "commits": ["0123abcd"] })).await.unwrap();
-        assert!(out.starts_with("Posted your pass, with your commits `0123abc` (`backend/src/store.rs`, `backend/tests/store.rs`, `CLAUDE.md`) on #500."), "{out}");
+        assert!(out.starts_with("Posted your pass, with your commits `0123abc` (`backend/src/store.rs`, `tests/store.rs`, `CLAUDE.md`) on #500."), "{out}");
     }
 
     /// QA round 1: a CI that went red before the reviewer's commit didn't run it, so a pass with the commit waits for
@@ -6888,7 +6888,7 @@ pub(crate) mod tests {
         let devs = woken(&st, &dev).len();
 
         // QA fixes the wrong test: the red CI is moot, and the new commit's CI is waited for.
-        commit_files(&fake, slug, "1234567abc", &["backend/tests/store.rs"]);
+        commit_files(&fake, slug, "1234567abc", &["tests/store.rs"]);
         ci_on(&fake, slug, "spec/40-rounds", json!([run("in_progress", None)]));
         let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Fixed the test.", "commits": ["1234567abc"] })).await.unwrap();
         assert!(out.contains("#41 waits for its CI"), "{out}");
@@ -6923,7 +6923,7 @@ pub(crate) mod tests {
         assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pass", "qa": "pending", "security": "pending" }));
 
         // QA commits a test that shows the bug, and asks for changes: the test is #41's, so its CI is waited for again.
-        commit_files(&fake, slug, "1234567abc", &["backend/tests/store.rs"]);
+        commit_files(&fake, slug, "1234567abc", &["tests/store.rs"]);
         tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Empty store panics.", "commits": ["1234567abc"] })).await.unwrap();
         assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "changes", "security": "pending" }));
         tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
@@ -6966,9 +6966,9 @@ pub(crate) mod tests {
         assert_eq!(delivery(&st, slug).ticket(41).unwrap().commits, ["abc1234def", "fed4321abc"]);
 
         // A test commit sent the same way goes through.
-        commit_files(&fake, slug, "1234567abc", &["backend/tests/store.rs"]);
+        commit_files(&fake, slug, "1234567abc", &["tests/store.rs"]);
         let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok", "commits": "[\"1234567abc\"]" })).await.unwrap();
-        assert!(out.starts_with("Posted your pass, with your commits `1234567` (`backend/tests/store.rs`) on #500."), "{out}");
+        assert!(out.starts_with("Posted your pass, with your commits `1234567` (`tests/store.rs`) on #500."), "{out}");
     }
 
     /// QA round 1: in a plan kept in Loft, a reviewer's commit is checked with `git` in the project's own repo: one on
@@ -7028,15 +7028,15 @@ pub(crate) mod tests {
         let (qa, sec) = (&team[0], &team[1]);
         fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
-        commit_files(&fake, slug, "1234567abc", &["backend/tests/empty_store.rs"]);
+        commit_files(&fake, slug, "1234567abc", &["tests/empty_store.rs"]);
         let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "An empty store panics: see `empty_store_lists_nothing`.", "commits": ["1234567abc"] })).await.unwrap();
-        assert!(out.starts_with("Posted your changes, with your commits `1234567` (`backend/tests/empty_store.rs`) on #500."), "{out}");
+        assert!(out.starts_with("Posted your changes, with your commits `1234567` (`tests/empty_store.rs`) on #500."), "{out}");
         tool(&st, sec, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
 
         // The Change round's one list carries QA's notes and the test it committed.
         let brief = woken(&st, &dev).last().unwrap().clone();
         assert!(
-            brief.contains("## QA (qa agent)\n\nAn empty store panics: see `empty_store_lists_nothing`.\n\nqa agent committed on the spec branch `spec/40-rounds`: `1234567` (`backend/tests/empty_store.rs`). Pull it before you fix."),
+            brief.contains("## QA (qa agent)\n\nAn empty store panics: see `empty_store_lists_nothing`.\n\nqa agent committed on the spec branch `spec/40-rounds`: `1234567` (`tests/empty_store.rs`). Pull it before you fix."),
             "{brief}"
         );
         assert!(brief.contains("submitted as `abc1234`, `fed4321`, `1234567`"), "{brief}");
@@ -7060,11 +7060,11 @@ pub(crate) mod tests {
         assert!(woken(&st, cr)[0].contains("What you can fix yourself is only tests and docs"), "{}", woken(&st, cr)[0]);
 
         // Changes with a failing test: the Dev's brief points at it.
-        commit_files(&fake, slug, "1234567abc", &["backend/tests/api.rs"]);
+        commit_files(&fake, slug, "1234567abc", &["tests/api.rs"]);
         let out = tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "api.rs:3 drops the error.", "commits": ["1234567abc"] })).await.unwrap();
         assert!(out.ends_with("The Dev is fixing them (round 1 of 3); the spec PR stays a draft."), "{out}");
         let brief = woken(&st, &dev).last().unwrap().clone();
-        assert!(brief.contains("api.rs:3 drops the error.\n\ncode_reviewer agent committed on the spec branch `spec/40-rounds`: `1234567` (`backend/tests/api.rs`). Pull it before you fix."), "{brief}");
+        assert!(brief.contains("api.rs:3 drops the error.\n\ncode_reviewer agent committed on the spec branch `spec/40-rounds`: `1234567` (`tests/api.rs`). Pull it before you fix."), "{brief}");
         let out = tool(&st, &dev, "submit_ticket", json!({ "number": 500, "commits": ["feed1234"] })).await.unwrap();
         assert_eq!(out, "Submitted the fixes for spec PR #500: code_reviewer agent (Code reviewer) is looking again.");
 
@@ -7119,12 +7119,12 @@ pub(crate) mod tests {
         let qa = st.db.get_agent(&qa.id).unwrap().unwrap();
 
         // A test-only commit wakes nobody, as with Tests and docs only.
-        commit_files(&fake, slug, "1234567abc", &["backend/tests/store.rs"]);
+        commit_files(&fake, slug, "1234567abc", &["tests/store.rs"]);
         commit_files(&fake, slug, "0123abcd", &["backend/src/store.rs"]);
         let out = tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Fixed the empty store.", "commits": ["1234567abc", "0123abcd"] })).await.unwrap();
         assert_eq!(
             out,
-            "Posted your pass, with your commits `1234567` (`backend/tests/store.rs`), `0123abc` (`backend/src/store.rs`) on #500. Your commits change product code, so security agent (Security) reviews #41 again: it waits for its verdict."
+            "Posted your pass, with your commits `1234567` (`tests/store.rs`), `0123abc` (`backend/src/store.rs`) on #500. Your commits change product code, so security agent (Security) reviews #41 again: it waits for its verdict."
         );
         assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pass", "security": "pending" }));
         assert_eq!(woken(&st, &dev).len(), devs, "the Dev isn't woken");
@@ -7165,7 +7165,7 @@ pub(crate) mod tests {
         assert!(pr_comments(&fake, slug).last().unwrap().ends_with("It changes product code, so Security reviews it again with the Dev's fix."));
 
         // The Dev's fix changes only a test, yet Security reviews it: its pass came before QA's product commit.
-        commit_files(&fake, slug, "1234567abc", &["backend/tests/api.rs"]);
+        commit_files(&fake, slug, "1234567abc", &["tests/api.rs"]);
         let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "0123abcd", "1234567abc"] })).await.unwrap();
         assert!(out.starts_with("Submitted #41: qa agent (QA) and security agent (Security) are reviewing it"), "{out}");
         assert!(delivery(&st, slug).ticket(41).unwrap().recheck.is_empty(), "the submit clears it");
@@ -7228,7 +7228,7 @@ pub(crate) mod tests {
         assert_eq!(verdicts(&st, slug, 41), json!({ "qa": "changes", "security": "pass" }));
 
         // The Dev's fix changes only a test: Security still reviews it, and so QA's product commit.
-        commit_files(&fake, slug, "1234567abc", &["backend/tests/api.rs"]);
+        commit_files(&fake, slug, "1234567abc", &["tests/api.rs"]);
         let secs = woken(&st, sec).len();
         let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc", "0123abcd", "1234567abc"] })).await.unwrap();
         assert!(out.starts_with("Submitted #41: qa agent (QA) and security agent (Security) are reviewing it"), "{out}");
@@ -7245,7 +7245,7 @@ pub(crate) mod tests {
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         st.db.update_agent(&team[0].id, |a| a.can_fix = "nothing".into()).unwrap();
         let qa = st.db.get_agent(&team[0].id).unwrap().unwrap();
-        commit_files(&fake, slug, "1234567abc", &["backend/tests/store.rs"]);
+        commit_files(&fake, slug, "1234567abc", &["tests/store.rs"]);
         let err = tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok", "commits": ["1234567abc"] })).await.unwrap_err();
         assert!(err.starts_with("You can't commit fixes yourself: as QA, what you can fix is nothing."), "{err}");
         assert_eq!(verdicts(&st, slug, 41), json!({ "ci": "pending", "qa": "pending", "security": "pending" }));
