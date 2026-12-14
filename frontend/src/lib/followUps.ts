@@ -1,6 +1,6 @@
 // Follow-ups (spec #733): issues an agent hands in about a problem the ticket under work didn't cause. Their mark,
 // severity, who found them and on which ticket, how they're ordered on the board, and whether the board shows them.
-import { roleLabel, type FollowUp, type Task } from "./api.ts";
+import { roleLabel, type FollowUp, type LeftFollowUp, type Task } from "./api.ts";
 
 /** The label that marks a Loft issue as a Follow-up. */
 export const FOLLOW_UP_LABEL = "follow-up";
@@ -14,9 +14,11 @@ export const isFollowUp = (t: Task): boolean => t.labels.some((l) => l.toLowerCa
 
 /** A Follow-up's severity: low when it has none (one labelled by hand) or an unknown one. */
 export function severityOf(t: Task): Severity {
-  const s = t.follow_up?.severity;
-  return s === "high" || s === "medium" ? s : "low";
+  return asSeverity(t.follow_up?.severity);
 }
+
+/** A severity as the server sent it: low when it's none or an unknown one. */
+export const asSeverity = (s: string | null | undefined): Severity => (s === "high" || s === "medium" ? s : "low");
 
 export const severityWord = (s: Severity): string => SEVERITIES.find(([k]) => k === s)![1];
 
@@ -57,6 +59,14 @@ export function closingOf(t: Task): Closing {
   if (c?.by === "user") return { kind: "dismissed", reason: c.reason, at: c.at || t.completed_at || t.updated_at };
   if (c?.commit) return { kind: "no_longer", by: c.by, name: c.by_name, role: c.role, commit: c.commit.slice(0, 7) };
   return t.status === "cancelled" ? { kind: "dismissed", reason: "", at: t.completed_at || t.updated_at } : { kind: "closed" };
+}
+
+/** Who found a Follow-up a Delivery left, and where, on its spec page: "QA on #417", "QA on “Store”" (a plan kept in
+ *  Loft), or the role alone (the final review). */
+export function leftOn(f: Pick<LeftFollowUp, "role" | "ticket" | "ticket_title">): string {
+  const who = f.role ? roleLabel(f.role) : "An agent";
+  if (f.ticket) return `${who} on #${f.ticket}`;
+  return f.ticket_title ? `${who} on “${f.ticket_title}”` : who;
 }
 
 const SHOW_KEY = "loft.issues.followUps";

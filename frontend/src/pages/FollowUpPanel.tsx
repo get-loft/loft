@@ -105,13 +105,14 @@ export function FollowUpPanel({ task: t, tasks, agentById }: { task: Task; tasks
           <X className="size-3.5" /> Dismiss
         </button>
       </div>
-      {asking && <DismissDialog task={t} onClose={() => setAsking(false)} />}
+      {asking && <DismissDialog id={t.id} onClose={() => setAsking(false)} />}
     </section>
   );
 }
 
-/** Dismiss asks first: it closes the Follow-up as not planned and takes it out of Needs you, with the reason, maybe none. */
-function DismissDialog({ task: t, onClose }: { task: Task; onClose: () => void }) {
+/** Dismiss asks first: it closes the Follow-up as not planned and takes it out of Needs you, with the reason, maybe none.
+ *  The same from its page and from its Needs you item; `onDismissed` runs once it's closed. */
+export function DismissDialog({ id, onClose, onDismissed }: { id: string; onClose: () => void; onDismissed?: () => void }) {
   const [reason, setReason] = useState("");
   const dismiss = useAction();
   return (
@@ -121,7 +122,7 @@ function DismissDialog({ task: t, onClose }: { task: Task; onClose: () => void }
       <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={2} placeholder="Why (optional)" aria-label="Why (optional)" className={FIELD} />
       <div className="flex justify-end gap-2">
         <button className="btn-ghost" onClick={onClose}>Cancel</button>
-        <ActionButton pending={dismiss.busy} pendingLabel="Dismissing…" onClick={() => dismiss.run(async () => { await api.dismissFollowUp(t.id, reason.trim()); onClose(); })}>
+        <ActionButton pending={dismiss.busy} pendingLabel="Dismissing…" onClick={() => dismiss.run(async () => { await api.dismissFollowUp(id, reason.trim()); onClose(); onDismissed?.(); })}>
           Dismiss
         </ActionButton>
       </div>

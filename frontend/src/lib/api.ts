@@ -246,7 +246,13 @@ export type DeliveryMeasures = {
   by: Record<string, number>;
   final?: ChangeRound[];
   flaky?: FlakyJob[];
+  /** The Follow-ups it left, highest severity first: only on a spec's or standalone ticket's own page. */
+  follow_ups?: LeftFollowUp[];
 };
+
+/** A Follow-up a Delivery left: who found it (`role`) and on which ticket (0 in the final review; a plan kept in Loft
+ *  names it by `ticket_title`). */
+export type LeftFollowUp = { id: string; title: string; severity: string; role: string; ticket: number; ticket_title?: string; state?: string };
 
 /** A spec's ticket as GitHub has it, on someone else's spec. `repo`: set when it isn't in the spec's repo (Take over
  *  leaves its Owner as it is). */

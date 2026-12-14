@@ -37,6 +37,8 @@ export type NeedsYouItem = {
   description?: string | null;
   /** Permission items: the tool asked about (the title may be clipped). */
   tool?: string | null;
+  /** Follow-up items: its severity (only medium and high ones are items). */
+  severity?: "high" | "medium" | null;
   /** Seen on some client (the list was opened there). Seen items stay listed, less prominent. */
   seen?: boolean;
 };
@@ -80,6 +82,8 @@ type ItemView = {
   calls: NeedsYouAction[];
   answer: NeedsYouAction | null;
   dismiss: NeedsYouAction | null;
+  /** A Follow-up's Dismiss: it asks why first, as on its page. */
+  dismissFollowUp: NeedsYouAction | null;
 };
 
 export function itemView(i: NeedsYouItem, host: string): ItemView {
@@ -98,9 +102,10 @@ export function itemView(i: NeedsYouItem, host: string): ItemView {
   return {
     command: i.type === "permission" ? (i.command ?? null) : null,
     open,
-    calls: i.actions.filter((a) => http(a) && a.kind !== "answer" && a.kind !== "dismiss"),
+    calls: i.actions.filter((a) => http(a) && a.kind !== "answer" && a.kind !== "dismiss" && a.kind !== "dismiss_follow_up"),
     answer: i.actions.find((a) => http(a) && a.kind === "answer") ?? null,
     dismiss: i.actions.find((a) => http(a) && a.kind === "dismiss") ?? null,
+    dismissFollowUp: i.actions.find((a) => http(a) && a.kind === "dismiss_follow_up") ?? null,
   };
 }
 
@@ -224,6 +229,8 @@ export function kindTag(type: string): KindTag {
       return { label: "Design", tone: "warn" };
     case "delivery_checks":
       return { label: "Checks", tone: "warn" };
+    case "follow_up":
+      return { label: "Follow-up", tone: "warn" };
     case "loft_big":
       return { label: "Disk", tone: "warn" };
     case "pr_ready":
@@ -249,10 +256,10 @@ export function idsChanged(shown: string[], ids: string[]): boolean {
 }
 
 /** Whether the page reloads on a `needs_you` event: its ids differ, or an item that changes in place with the same id
- *  shows: a LoftFlow proposal (its Now, out of date), a design wait (its UI grill starts, its Designer leaves) or skipped
- *  checks (a role gets an agent). */
+ *  shows: a LoftFlow proposal (its Now, out of date), a design wait (its UI grill starts, its Designer leaves), skipped
+ *  checks (a role gets an agent) or a Follow-up (its severity changes). */
 export function reloadsOn(shown: string[], ids: string[]): boolean {
-  return shown.some((id) => id.startsWith("loftflow:") || id.startsWith("design:") || id.startsWith("checks:")) || idsChanged(shown, ids);
+  return shown.some((id) => id.startsWith("loftflow:") || id.startsWith("design:") || id.startsWith("checks:") || id.startsWith("follow_up:")) || idsChanged(shown, ids);
 }
 
 /** Where closing Needs you leads: back to the page it was opened from, or home when this tab started on it (opened

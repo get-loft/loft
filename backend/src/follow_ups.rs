@@ -460,10 +460,177 @@ pub fn open_of(state: &AppState, project: &str) -> Vec<Task> {
     open
 }
 
+/// A Follow-up's severity: low when it has none (one labelled by hand) or an unknown one.
+pub fn severity_of(t: &Task) -> &str {
+    t.follow_up.as_ref().map(|f| f.severity.as_str()).filter(|s| SEVERITIES.contains(s)).unwrap_or("low")
+}
+
+/// The severity as a word that opens a line: "High", "Medium" or "Low".
+fn severity_word(t: &Task) -> &'static str {
+    match severity_of(t) {
+        "high" => "High",
+        "medium" => "Medium",
+        _ => "Low",
+    }
+}
+
+/// Whether `t` shows in Needs you: an open Follow-up, medium or high. A low one doesn't interrupt; one leaves when it
+/// turns low, is dismissed, closes or becomes a ticket (it loses the `follow-up` label).
+pub fn interrupts(t: &Task) -> bool {
+    is_follow_up(t) && t.state() == "open" && severity_of(t) != "low"
+}
+
+/// Where a Follow-up was found, for its Needs you item: "Found on #416 of spec Offline sync.", "Found on #416." (a
+/// standalone ticket's Delivery), "Found in the final review of spec Offline sync." or, outside a Delivery, "Found
+/// during a check-in.". `tasks` is where the spec's title is looked up.
+pub fn found_line(state: &AppState, t: &Task, tasks: &[Task]) -> String {
+    let Some(fu) = t.follow_up.as_ref().filter(|f| !f.delivery_repo.is_empty() || !f.spec_id.is_empty()) else {
+        return "Found during a check-in.".into();
+    };
+    let d = state.db.get_delivery(&fu.delivery_repo, fu.delivery_spec).ok().flatten();
+    let issue = tasks.iter().find(|x| !fu.spec_id.is_empty() && x.id == fu.spec_id);
+    let mut on = match () {
+        _ if fu.ticket > 0 => format!("#{}", fu.ticket),
+        _ if !fu.ticket_title.is_empty() => format!("“{}”", fu.ticket_title),
+        _ => String::new(),
+    };
+    let spec = match &d {
+        Some(d) if d.standalone => {
+            // A standalone ticket's own final review: it was found on that ticket.
+            if on.is_empty() && !d.local {
+                on = format!("#{}", d.spec);
+            }
+            None
+        }
+        // "spec Offline sync", or "spec #40" while its issue isn't here.
+        Some(d) => Some(issue.filter(|_| !d.local).map_or_else(|| crate::delivery::subject(d).replace('"', ""), |i| format!("spec {}", i.title))),
+        None => issue.map(|i| format!("spec {}", i.title)),
+    };
+    match (on.is_empty(), spec) {
+        (false, Some(s)) => format!("Found on {on} of {s}."),
+        (false, None) => format!("Found on {on}."),
+        (true, Some(s)) => format!("Found in the final review of {s}."),
+        (true, None) => "Found in a Delivery's final review.".into(),
+    }
+}
+
+/// The first sentence of a Follow-up's What's wrong (the description Loft wrote for it), or of its description when
+/// it has no such part (one labelled by hand, or edited). Empty when there's nothing.
+pub fn first_problem_sentence(t: &Task) -> String {
+    let d = t.description.as_str();
+    let part = d.split_once("**What's wrong**").map_or(d, |(_, r)| r);
+    let part = part.split("**How to see it**").next().unwrap_or_default();
+    let para = part.split("\n\n").map(str::trim).find(|p| !p.is_empty()).unwrap_or_default();
+    let para = para.split_whitespace().collect::<Vec<_>>().join(" ");
+    let end = para.char_indices().find(|&(i, c)| matches!(c, '.' | '!' | '?') && para[i + c.len_utf8()..].starts_with(' ')).map(|(i, c)| i + c.len_utf8());
+    end.map_or(para.clone(), |e| para[..e].to_string())
+}
+
+/// The Follow-ups handed in during Delivery `d` (on its tickets and in its final review), open or not, as long as they
+/// are still Follow-ups (one rewritten as a ticket isn't): highest severity first, then in the order they came.
+pub fn left_by(state: &AppState, d: &crate::db::Delivery) -> Vec<Task> {
+    let mut left: Vec<Task> = state
+        .db
+        .list_tasks()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| is_follow_up(t) && t.follow_up.as_ref().is_some_and(|f| f.delivery_repo == d.repo && f.delivery_spec == d.spec && !f.delivery_repo.is_empty()))
+        .collect();
+    let rank = |t: &Task| SEVERITIES.iter().position(|s| *s == severity_of(t)).unwrap_or(0);
+    left.sort_by(|a, b| rank(b).cmp(&rank(a)).then_with(|| a.created_at.cmp(&b.created_at)));
+    left
+}
+
+/// The done summary's short line about the Follow-ups a Delivery `left` ([`left_by`]): "Left 3 Follow-ups: 1 high,
+/// 1 medium, 1 low.", naming only the severities there are. None when it left none.
+pub fn left_short(left: &[Task]) -> Option<String> {
+    if left.is_empty() {
+        return None;
+    }
+    let counts: Vec<String> = SEVERITIES.iter().rev().filter_map(|s| Some(left.iter().filter(|t| severity_of(t) == *s).count()).filter(|n| *n > 0).map(|n| format!("{n} {s}"))).collect();
+    let n = left.len();
+    Some(format!("Left {n} Follow-up{}: {}.", if n == 1 { "" } else { "s" }, counts.join(", ")))
+}
+
+/// Who found a Follow-up and where, for the done summary: "Security on #416", "QA on “Title”", or the role alone
+/// (in the final review).
+fn found_by_on(t: &Task) -> String {
+    let Some(f) = t.follow_up.as_ref() else { return String::new() };
+    let who = if f.role.is_empty() { f.found_by_name.clone() } else { crate::planning::role_label(&f.role).to_string() };
+    match () {
+        _ if f.ticket > 0 => format!("{who} on #{}", f.ticket),
+        _ if !f.ticket_title.is_empty() => format!("{who} on “{}”", f.ticket_title),
+        _ => who,
+    }
+}
+
+/// The done summary's list of the Follow-ups a Delivery `left`, one line each with its severity, its title (`link`
+/// makes it a link, or leaves it as it is) and who found it where, under a heading. None when it left none.
+pub fn left_list(left: &[Task], link: impl Fn(&Task) -> String) -> Option<String> {
+    if left.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = left
+        .iter()
+        .map(|t| {
+            let by = found_by_on(t);
+            format!("- {}: {}{}", severity_word(t), link(t), if by.is_empty() { String::new() } else { format!(" ({by})") })
+        })
+        .collect();
+    Some(format!("Follow-ups it left ({}):\n{}", left.len(), lines.join("\n")))
+}
+
+/// The Follow-ups a Delivery left, for its spec page: each one's id, title, severity, who found it (role) and on which
+/// ticket (0 in the final review), in [`left_by`]'s order.
+pub fn left_json(left: &[Task]) -> Value {
+    json!(left
+        .iter()
+        .map(|t| {
+            let f = t.follow_up.clone().unwrap_or_default();
+            json!({ "id": t.id, "title": t.title, "severity": severity_of(t), "role": f.role, "ticket": f.ticket, "ticket_title": f.ticket_title, "state": t.state() })
+        })
+        .collect::<Vec<_>>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn follow_up(severity: &str, description: &str) -> Task {
+        Task { title: "T".into(), labels: vec![LABEL.into()], status: "inbox".into(), description: description.into(), follow_up: Some(FollowUp { severity: severity.into(), ..Default::default() }), ..Default::default() }
+    }
+
+    #[test]
+    fn the_first_sentence_of_whats_wrong() {
+        let t = follow_up("high", "**What's wrong**\n\nThe sync worker logs the token on every retry. It's in sync.log v1.2.\n\n**How to see it**\n\nRun it.");
+        assert_eq!(first_problem_sentence(&t), "The sync worker logs the token on every retry.");
+        let t = follow_up("high", "**What's wrong**\n\nVersion 1.2 breaks\nthe build\n\n**How to see it**\n\nx");
+        assert_eq!(first_problem_sentence(&t), "Version 1.2 breaks the build");
+        assert_eq!(first_problem_sentence(&follow_up("high", "Written by hand. More.")), "Written by hand.");
+    }
+
+    #[test]
+    fn only_an_open_medium_or_high_follow_up_interrupts() {
+        assert!(interrupts(&follow_up("high", "")));
+        assert!(interrupts(&follow_up("medium", "")));
+        assert!(!interrupts(&follow_up("low", "")));
+        assert!(!interrupts(&follow_up("", "")), "one with no severity is low");
+        let mut closed = follow_up("high", "");
+        closed.status = "cancelled".into();
+        assert!(!interrupts(&closed));
+        let mut ticket = follow_up("high", "");
+        ticket.labels = vec!["ready-for-agent".into()];
+        assert!(!interrupts(&ticket), "one rewritten as a ticket is no longer a Follow-up");
+    }
+
+    #[test]
+    fn the_short_line_names_only_the_severities_there_are() {
+        assert_eq!(left_short(&[]), None);
+        assert_eq!(left_short(&[follow_up("low", "")]).unwrap(), "Left 1 Follow-up: 1 low.");
+        let left = [follow_up("high", ""), follow_up("high", ""), follow_up("low", "")];
+        assert_eq!(left_short(&left).unwrap(), "Left 3 Follow-ups: 2 high, 1 low.");
+    }
 
     #[test]
     fn a_title_on_several_lines_is_put_on_one() {

@@ -12884,6 +12884,55 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_done_summary_lists_the_follow_ups_the_delivery_left_with_their_severity() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fu-done", "octo/fu-done");
+        let (dev, team) = building_both(&st, &fake, name, &["qa", "code_reviewer"]).await;
+        let (qa, cr) = (&team[0], &team[1]);
+        let planner = planner_of(&st, slug);
+        let spec = spec_issue(&st, &fake, name, slug);
+        // One of another Delivery isn't listed.
+        saved_follow_up(&st, name, "From elsewhere", "high", "inbox");
+
+        // QA hands in a high one on #41, the Dev a medium one with #42, and the final Code Review a low one.
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok", "follow_ups": [follow_up("Stale cache", "high")] })).await.unwrap();
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"], "follow_ups": [follow_up("Flaky login test", "medium")] })).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "pass", "notes": "Clean.", "follow_ups": [follow_up("Old N+1 query", "low")] })).await.unwrap();
+        let d = delivery(&st, slug);
+        assert!(d.state == "ready" && !d.done_at.is_empty(), "{d:?}");
+        let fus = follow_ups_of(&st, name);
+        let id = |title: &str| fus.iter().find(|t| t.title == title).unwrap().id.clone();
+
+        // The Lead's done brief: one line each, highest first, with its severity, its link and who found it where.
+        let w = woken(&st, &planner);
+        assert_eq!(w.len(), 1, "{w:?}");
+        let want = format!(
+            "\n- Follow-ups it left (3):\n  - High: [Stale cache](/issues/{}) (QA on #41)\n  - Medium: [Flaky login test](/issues/{}) (Dev on #42)\n  - Low: [Old N+1 query](/issues/{}) (Code reviewer)\n",
+            id("Stale cache"),
+            id("Flaky login test"),
+            id("Old N+1 query")
+        );
+        assert!(w[0].contains(&want), "missing {want:?} in {}", w[0]);
+        assert!(!w[0].contains("From elsewhere"), "{}", w[0]);
+
+        // The Delivery done item: how many of each at the end of its reason, one line each in its Details.
+        let item = done_items(&st)[0].clone();
+        let reason = item["reason"].as_str().unwrap();
+        assert!(reason.starts_with("Every ticket is closed and its reviews passed: spec PR #500") && reason.ends_with(" min of GitHub Actions. Left 3 Follow-ups: 1 high, 1 medium, 1 low."), "{reason}");
+        assert!(item["text"].as_str().unwrap().ends_with("\nFollow-ups it left (3):\n- High: Stale cache (QA on #41)\n- Medium: Flaky login test (Dev on #42)\n- Low: Old N+1 query (Code reviewer)"), "{item:#}");
+
+        // The spec's page: each with its severity, who found it and on which ticket, highest first.
+        let v = crate::delivery::issue_delivery(State(st.clone()), axum::extract::Path(spec.id.clone())).await.unwrap().0;
+        let left = v["measures"]["follow_ups"].as_array().unwrap();
+        let got: Vec<(Value, Value, Value, Value)> = left.iter().map(|f| (f["title"].clone(), f["severity"].clone(), f["role"].clone(), f["ticket"].clone())).collect();
+        assert_eq!(got, [(json!("Stale cache"), json!("high"), json!("qa"), json!(41)), (json!("Flaky login test"), json!("medium"), json!("dev"), json!(42)), (json!("Old N+1 query"), json!("low"), json!("code_reviewer"), json!(0))]);
+        assert_eq!(left[0]["id"], json!(id("Stale cache")));
+    }
+
+    #[tokio::test]
     async fn a_delivery_started_before_measures_opens_with_only_what_it_recorded() {
         let st = state();
         let fake = own_fake(&st);

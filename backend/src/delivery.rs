@@ -7233,6 +7233,10 @@ pub async fn issue_delivery(State(state): State<AppState>, Path(id): Path<String
     for more in [owner, groups].into_iter().flatten() {
         set_fields(&mut v, more);
     }
+    // The Follow-ups it left, for its page's measures: only here, as the board's summary reads every Delivery at once.
+    if v["measures"].is_object() {
+        v["measures"]["follow_ups"] = crate::follow_ups::left_json(&crate::follow_ups::left_by(&state, &d));
+    }
     Ok(Json(v))
 }
 
@@ -8109,7 +8113,8 @@ pub(crate) fn flaky_line(d: &Delivery) -> Option<String> {
     (!each.is_empty()).then(|| format!("Flaky CI (failed, then passed on Loft's re-run): {}.", each.join("; ")))
 }
 
-/// The summary the done wake carries: the spec, its PR (or branch), and the tickets closed.
+/// The summary the done wake carries: the spec, its PR (or branch), the tickets closed, its measures and the Follow-ups it
+/// left.
 fn done_brief(state: &AppState, d: &Delivery, lead: bool) -> String {
     let issue = delivery_task(state, d);
     let title = title_of(d, issue.as_ref().map(|t| t.title.as_str()));
@@ -8127,8 +8132,11 @@ fn done_brief(state: &AppState, d: &Delivery, lead: bool) -> String {
     let measured = measures_line(d).map(|m| format!("\n- {m}")).unwrap_or_default();
     let minutes = minutes_line(d).map(|m| format!("\n- {m}")).unwrap_or_default();
     let flaky = flaky_line(d).map(|m| format!("\n- {m}")).unwrap_or_default();
+    // The Follow-ups it left, each a link to its Loft issue.
+    let left = crate::follow_ups::left_list(&crate::follow_ups::left_by(state, d), |t| format!("[{}](/issues/{})", t.title, t.id));
+    let left = left.map(|l| format!("\n- {}", l.replace("\n- ", "\n  - "))).unwrap_or_default();
     format!(
-        "[Loft Delivery: {about}] This is not a message from the user. The Delivery of {named} is done.{lead}\n- {ready}{closed}{measured}{minutes}{flaky}\n\
+        "[Loft Delivery: {about}] This is not a message from the user. The Delivery of {named} is done.{lead}\n- {ready}{closed}{measured}{minutes}{flaky}{left}\n\
          Nothing is left to build: tell the user in a line or two."
     )
 }
