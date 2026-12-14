@@ -16,13 +16,15 @@ let owner: { owner: string | null; owner_is_you: boolean } = { owner: "pedro", o
 const designWait = { tickets: ["octo/loft#61"], designer: { agent_id: "des", agent_name: "Designer" } };
 const posted: string[] = [];
 let refuse: string | null = null;
+// What the spec's own Delivery read adds (#739): the Follow-ups it left, which the board's summary never carries.
+let issueExtra: object = {};
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   if (init?.method === "POST") {
     posted.push(url);
     if (refuse) return new Response(JSON.stringify({ error: refuse }), { status: 400 });
     return new Response(JSON.stringify({ ok: true, message: "Skipped.", state: "planned", started: false }), { status: 200 });
   }
-  const body = url.endsWith("/issues/spec-6/delivery") ? { state: "planned", started: false, ...owner, github_tickets: [], design_wait: designWait } : [];
+  const body = url.endsWith("/issues/spec-6/delivery") ? { state: "planned", started: false, ...owner, github_tickets: [], design_wait: designWait, ...issueExtra } : [];
   return new Response(JSON.stringify(body), { status: 200 });
 }) as typeof fetch;
 
@@ -134,6 +136,29 @@ test("started and held only by the design, the page says so in warn with the wai
     assert.deepEqual([...wait.querySelectorAll("button")].map((b) => b.textContent), ["UI grill", "Skip design"]);
     assert.ok(reason!.compareDocumentPosition(wait) & Node.DOCUMENT_POSITION_FOLLOWING, "the buttons go under the reason");
   } finally {
+    unmount();
+  }
+});
+
+test("a done Delivery's page lists the Follow-ups it left, which only the spec's own Delivery read carries (#739)", async () => {
+  owner = { owner: "octo-me", owner_is_you: true };
+  const measures = { started_at: "2026-12-14T12:00:00Z", ended_at: "2026-12-14T15:05:00Z", elapsed_secs: 11100, live: false, change_rounds: 2, by: { qa: 1, ci: 1 }, final: [], flaky: [] };
+  const follow_ups = [
+    { id: "fu-h", title: "Session token written in plain text to sync.log", severity: "high", role: "security", ticket: 61, ticket_title: "", state: "open" },
+    { id: "fu-l", title: "Settings sheet clips long project names", severity: "low", role: "designer", ticket: 0, ticket_title: "", state: "open" },
+  ];
+  // As the server answers: GET /api/issues/<spec>/delivery adds measures.follow_ups; GET /api/deliveries/summary doesn't.
+  issueExtra = { state: "ready", started: true, measures: { ...measures, follow_ups } };
+  const done = { ...summary, state: "ready", started: true, design_wait: null, measures, tickets: [{ number: 61, title: "Empty state", state: "closed", skipped: "" }] };
+  const { div, unmount } = await render(done);
+  try {
+    assert.match(div.textContent!, /Change rounds by who asked/);
+    const box = div.querySelector("[data-follow-ups-left]");
+    assert.ok(box, `no "Follow-ups it left" on the spec's page: ${div.textContent}`);
+    assert.match(box!.textContent!, /Follow-ups it left · 2/);
+    assert.deepEqual([...box!.querySelectorAll("li a")].map((a) => a.getAttribute("href")), ["/issues/fu-h", "/issues/fu-l"]);
+  } finally {
+    issueExtra = {};
     unmount();
   }
 });
