@@ -1951,7 +1951,7 @@ pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket
          {design}{design_md}- {work}\n\
          - {push}\n\
          - One or more commits, each message ending with `{refs}`.\n\
-         - {own}\n\
+         {follow_ups}- {own}\n\
          - When the commits are on GitHub and your local tests pass, call `mcp__loft__submit_ticket` with {arg} and all the ticket's commit SHAs, oldest first{map}. Don't wait for the CI: Loft follows it. Loft hands the commits to the team's reviewers and closes the ticket when they pass{green}: never close it yourself.\n\
          - If the ticket can't go on until another issue closes or another agent answers, commit what you have, without pushing it, and call `mcp__loft__wait_ticket` with {arg}, what it waits on and why, then end your run. Never end your run mid-ticket without `submit_ticket` or `wait_ticket`: Loft would report the Delivery as stalled. Loft wakes you on the ticket when that issue closes or that agent messages you.",
         about = subject(d),
@@ -1965,6 +1965,7 @@ pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket
         refs = refs(d, t),
         arg = ticket_arg(d, t),
         own = own_rules("build and check the work"),
+        follow_ups = follow_up_rules(d, "mcp__loft__submit_ticket", "ticket", None),
         push = one_push(state, d, Some(t)),
         map = match criteria_of(state, d, t).await.len() {
             0 => String::new(),
@@ -2688,6 +2689,29 @@ fn what_you_fix(d: &Delivery, fixes: &str, refs: &str) -> String {
     )
 }
 
+/// The Follow-up rules every role brief carries (spec #733), as brief lines: what a Follow-up is and the field of
+/// `tool` it goes in, that a problem the `work` (ticket or spec) brought is changes, that nobody opens an issue during
+/// a Delivery, and who fixes a test that was already broken. `fixes`: what the reviewer's agent can fix; None for the Dev.
+fn follow_up_rules(d: &Delivery, tool: &str, work: &str, fixes: Option<&str>) -> String {
+    let (with, on) = if fixes.is_some() { ("your verdict", " whatever your verdict") } else { ("your submit", "") };
+    let branch = format!("the {} `{}`", branch_name(d), d.branch);
+    let broken = match fixes {
+        None => format!("a reviewer whose agent can fix tests fixes it on the spot, on {branch}, when the fix changes only test or docs files; when it needs product code, hand it in as a Follow-up."),
+        Some("nothing") => "you can't fix tests, so hand it in as a Follow-up.".to_string(),
+        Some(_) => format!("fix it now yourself, on {branch}, when the fix changes only test or docs files, and list those commits in `commits`; when it needs product code, hand it in as a Follow-up."),
+    };
+    let brought = match fixes {
+        None => format!("it's `changes` a reviewer would ask for in a Change round, so fix it in this {work}"),
+        Some(_) => "it's `changes`, and the Dev fixes it in a Change round".to_string(),
+    };
+    format!(
+        "- A Follow-up is a problem you found that this {work} didn't cause (an older bug, a weakness in code it didn't touch): hand it in with {with}, in `follow_ups` of `{tool}`, each with its `title`, `severity` (low, medium or high), `problem`, `how_to_see` and `fix`. It doesn't hold the {work}{on}.\n\
+         - A problem in the code this {work} brought, however small, is never a Follow-up: {brought}.\n\
+         - During a Delivery you create no issue, neither with `mcp__loft__create_issue` nor with `gh`: Loft creates one from each Follow-up.\n\
+         - A test that was already broken or flaky: {broken}\n"
+    )
+}
+
 /// The ticket reviewers' role briefs (QA, Security, the Designer on UI tickets and, when the project turns it on,
 /// the Code reviewer), sent with the wake that asks for a ticket's review.
 pub(crate) async fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, role: &str) -> String {
@@ -2709,13 +2733,14 @@ pub(crate) async fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTic
         "[Loft Delivery: {about}] This is not a message from the user. You are {who} on this Delivery: review ticket {ticket}, submitted as {commits} on the {bname} `{branch}`{place}{pr}.\n\
          - Pull the branch and read the ticket and only these commits. {job}\n\
          {map}{design}{design_md}- {fix}\n\
-         - {own}\n\
+         {follow_ups}- {own}\n\
          - When you're done, call `mcp__loft__review_ticket` with {arg}, `verdict` \"pass\" or \"changes\", and `notes`: what you checked and, for changes, each problem and how to see it. Loft posts it {posted}.",
         about = subject(d),
         bname = branch_name(d),
         ticket = ticket_ref(d, t),
         arg = ticket_arg(d, t),
         fix = what_you_fix(d, fixes, &refs(d, t)),
+        follow_ups = follow_up_rules(d, "mcp__loft__review_ticket", "ticket", Some(fixes)),
         branch = d.branch,
         map = if role == "qa" && !t.proofs.is_empty() {
             format!(
@@ -7532,8 +7557,9 @@ pub(crate) fn begin_final_review(state: &AppState, d: &Delivery) -> Option<Strin
 }
 
 /// The Code reviewer role brief, sent with the wake that asks for the final review of the spec PR.
-fn final_brief(state: &AppState, d: &Delivery, cr: &crate::db::Agent) -> String {
+pub(crate) fn final_brief(state: &AppState, d: &Delivery, cr: &crate::db::Agent) -> String {
     let fix = what_you_fix(d, cr.fixes(), &if d.local { format!("Refs {}", d.spec_id) } else { format!("Refs #{}", d.spec) });
+    let follow_ups = follow_up_rules(d, "mcp__loft__review_ticket", if d.standalone { "ticket" } else { "spec" }, Some(cr.fixes()));
     let repo = &d.repo;
     let pr = d.pr.unwrap_or_default();
     let tickets = d.tickets.iter().map(|t| format!("#{}", t.number)).collect::<Vec<_>>().join(", ");
@@ -7559,7 +7585,7 @@ fn final_brief(state: &AppState, d: &Delivery, cr: &crate::db::Agent) -> String 
             "[Loft Delivery: {about}] This is not a message from the user. You are the Code reviewer on this Delivery: {done}, and you review the whole {bname} `{branch}` once, {place}.\n\
              - Review the whole diff: correctness first (logic errors, edge cases, error handling, data loss, races), then what only shows across tickets: pieces that don't fit together, duplication, gaps in the tests.{again}\n\
              - {fix}\n\
-             - {own}\n\
+             {follow_ups}- {own}\n\
              - When you're done, call `mcp__loft__review_ticket` with \"{spec_id}\": `verdict` \"changes\" if you found anything, however small (every finding in `notes`, each with its file, line and fix: the Dev fixes them all on this PR), otherwise \"pass\", which means nothing is left to fix, and `notes` saying what you checked.",
             about = subject(d),
             done = if d.standalone { format!("ticket \"{}\" (Loft issue {}) passed QA and Security", d.title, d.spec_id) } else { format!("every ticket of the spec (Loft issue {}) is done", d.spec_id) },
@@ -7580,7 +7606,7 @@ fn final_brief(state: &AppState, d: &Delivery, cr: &crate::db::Agent) -> String 
         "[Loft Delivery: {about}] This is not a message from the user. You are the Code reviewer on this Delivery: {done}, and you review the whole {pname} https://github.com/{repo}/pull/{pr} once, on the {bname} `{branch}`.\n\
          - {scope}: correctness first (logic errors, edge cases, error handling, data loss, races), then what only shows across tickets: pieces that don't fit together, duplication, gaps in the tests.{again}\n\
          - {fix}\n\
-         - {own}\n\
+         {follow_ups}- {own}\n\
          - When you're done, call `mcp__loft__review_ticket` with {pr}: `verdict` \"changes\" if you found anything, however small (every finding in `notes`, each with its file, line and fix: the Dev fixes them all on this PR), otherwise \"pass\", which means nothing is left to fix, and `notes` saying what you checked.",
         about = subject(d),
         pname = pr_name(d),

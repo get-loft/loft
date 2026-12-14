@@ -7274,6 +7274,97 @@ pub(crate) mod tests {
         assert!(notes_on(&st, &store.id).contains(&note), "{:?}", notes_on(&st, &store.id));
     }
 
+    // ---- Briefs: Follow-up or changes, and an already broken test is fixed on the spot (#736) ----
+
+    /// The four Follow-up rules in brief `b`: what one is and the field it goes in on `tool`, that a problem the work
+    /// brought is changes, that nobody opens an issue, and what to do with an already broken test.
+    fn has_follow_up_rules(b: &str, tool: &str) {
+        assert!(b.contains("- A Follow-up is a problem you found that this ") && b.contains(&format!("in `follow_ups` of `{tool}`")), "what a Follow-up is, on {tool}: {b}");
+        assert!(b.contains("however small, is never a Follow-up: it's `changes`"), "changes: {b}");
+        assert!(b.contains("- During a Delivery you create no issue, neither with `mcp__loft__create_issue` nor with `gh`"), "no issues: {b}");
+        assert!(b.contains("- A test that was already broken or flaky: "), "broken test: {b}");
+    }
+
+    const FIX_BROKEN: &str = "- A test that was already broken or flaky: fix it now yourself, on the spec branch `spec/40-rounds`, when the fix changes only test or docs files, and list those commits in `commits`; when it needs product code, hand it in as a Follow-up.";
+    const HAND_IN_BROKEN: &str = "- A test that was already broken or flaky: you can't fix tests, so hand it in as a Follow-up.";
+
+    #[tokio::test]
+    async fn every_role_brief_carries_the_follow_up_rules_with_its_tools_field() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/fu-briefs";
+        let (dev, team) = building_both(&st, &fake, "fu-briefs", &["qa", "security", "code_reviewer"]).await;
+        let (qa, sec, cr) = (&team[0], &team[1], &team[2]);
+        let dw = woken(&st, &dev)[0].clone();
+        has_follow_up_rules(&dw, "mcp__loft__submit_ticket");
+        assert!(dw.contains("hand it in with your submit") && dw.contains("so fix it in this ticket."), "{dw}");
+        assert!(dw.contains("- A test that was already broken or flaky: a reviewer whose agent can fix tests fixes it on the spot, on the spec branch `spec/40-rounds`, when the fix changes only test or docs files; when it needs product code, hand it in as a Follow-up."), "{dw}");
+
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        let (q, s) = (woken(&st, qa)[0].clone(), woken(&st, sec)[0].clone());
+        // The Designer and the per-ticket Code reviewer get the same review brief, with their own role.
+        let d = delivery(&st, slug);
+        let t = d.ticket(41).unwrap();
+        let designer = crate::delivery::review_brief(&st, &d, t, "designer").await;
+        let per_ticket = crate::delivery::review_brief(&st, &d, t, "code_reviewer").await;
+        for b in [&q, &s, &designer, &per_ticket] {
+            has_follow_up_rules(b, "mcp__loft__review_ticket");
+            assert!(b.contains("hand it in with your verdict") && b.contains("It doesn't hold the ticket whatever your verdict."), "{b}");
+        }
+        assert!(designer.contains("You are Designer on this Delivery") && per_ticket.contains("You are Code reviewer on this Delivery"));
+
+        // The final review, on the whole spec.
+        for r in [qa, sec] {
+            tool(&st, r, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        }
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        for r in [qa, sec] {
+            tool(&st, r, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        }
+        let fin = woken(&st, cr)[0].clone();
+        assert!(fin.contains("You are the Code reviewer on this Delivery"), "{fin}");
+        has_follow_up_rules(&fin, "mcp__loft__review_ticket");
+        assert!(fin.contains("a problem you found that this spec didn't cause") && fin.contains("It doesn't hold the spec whatever your verdict."), "{fin}");
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_that_can_fix_tests_fixes_a_broken_one_on_the_spot_and_one_that_cant_hands_it_in() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/fu-broken";
+        let (dev, team) = building_both(&st, &fake, "fu-broken", &["qa", "security", "code_reviewer"]).await;
+        let (qa, sec, cr) = (&team[0], &team[1], &team[2]);
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        // The roles' defaults: QA fixes tests and docs, Security nothing.
+        let (q, s) = (woken(&st, qa)[0].clone(), woken(&st, sec)[0].clone());
+        assert!(q.contains(FIX_BROKEN) && !q.contains(HAND_IN_BROKEN), "{q}");
+        assert!(s.contains(HAND_IN_BROKEN) && !s.contains(FIX_BROKEN), "{s}");
+        // The agent's own setting decides: Any file fixes it too, Nothing hands it in.
+        st.db.update_agent(&sec.id, |a| a.can_fix = "anything".into()).unwrap();
+        st.db.update_agent(&qa.id, |a| a.can_fix = "nothing".into()).unwrap();
+        let d = delivery(&st, slug);
+        let t = d.ticket(41).unwrap();
+        assert!(crate::delivery::review_brief(&st, &d, t, "security").await.contains(FIX_BROKEN));
+        assert!(crate::delivery::review_brief(&st, &d, t, "qa").await.contains(HAND_IN_BROKEN));
+        // A Designer with no agent of its own can't fix anything.
+        assert!(crate::delivery::review_brief(&st, &d, t, "designer").await.contains(HAND_IN_BROKEN));
+
+        // The final Code reviewer: its default fixes it; set to Nothing, it hands it in.
+        for r in [qa, sec] {
+            tool(&st, r, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        }
+        st.db.update_agent(&cr.id, |a| a.can_fix = "nothing".into()).unwrap();
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        for r in [qa, sec] {
+            tool(&st, r, "review_ticket", json!({ "number": 42, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        }
+        let fin = woken(&st, cr)[0].clone();
+        assert!(fin.contains(HAND_IN_BROKEN) && !fin.contains(FIX_BROKEN), "{fin}");
+        st.db.update_agent(&cr.id, |a| a.can_fix = String::new()).unwrap();
+        let cr = st.db.get_agent(&cr.id).unwrap().unwrap();
+        assert!(crate::delivery::final_brief(&st, &delivery(&st, slug), &cr).contains(FIX_BROKEN));
+    }
+
     #[tokio::test]
     async fn each_reviewers_brief_says_what_it_can_fix() {
         let st = state();
