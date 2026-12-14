@@ -58,7 +58,7 @@ pub fn handed_in(args: &Value, after: &str) -> Result<Vec<Handed>, String> {
     let mut wrong = Vec::new();
     for (i, e) in list.iter().enumerate() {
         let field = |k: &str| e[k].as_str().map(str::trim).unwrap_or_default().to_string();
-        let h = Handed { title: field("title"), severity: field("severity").to_lowercase(), problem: field("problem"), how_to_see: field("how_to_see"), fix: field("fix") };
+        let h = Handed { title: field("title").split_whitespace().collect::<Vec<_>>().join(" "), severity: field("severity").to_lowercase(), problem: field("problem"), how_to_see: field("how_to_see"), fix: field("fix") };
         let fields = [("title", &h.title), ("severity", &h.severity), ("problem", &h.problem), ("how_to_see", &h.how_to_see), ("fix", &h.fix)];
         let missing: Vec<&str> = fields.into_iter().filter(|(_, v)| v.is_empty()).map(|(k, _)| k).collect();
         let name = if h.title.is_empty() { format!("Follow-up {}", i + 1) } else { format!("Follow-up {} (\"{}\")", i + 1, h.title) };
@@ -167,5 +167,18 @@ pub fn answer(made: &[Task]) -> String {
         0 => String::new(),
         1 => format!(" Loft created the Follow-up \"{}\" (Loft issue {}): it holds nothing up.", made[0].title, made[0].id),
         n => format!(" Loft created {n} Follow-ups ({}): they hold nothing up.", made.iter().map(|t| format!("\"{}\" ({})", t.title, t.id)).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_title_on_several_lines_is_put_on_one() {
+        let e = json!({ "follow_ups": [{ "title": " Cache\n  never\r\nexpires ", "severity": "HIGH", "problem": "p", "how_to_see": "h", "fix": "f" }] });
+        let h = handed_in(&e, "").unwrap();
+        assert_eq!((h[0].title.as_str(), h[0].severity.as_str()), ("Cache never expires", "high"));
     }
 }

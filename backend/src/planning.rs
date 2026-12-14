@@ -7215,6 +7215,12 @@ pub(crate) mod tests {
         assert_eq!(fus.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["From the Dev", "From the QA"]);
         assert!(fus.iter().all(|t| t.github.is_none()), "never published");
         assert_eq!(created(), before + 1, "no Follow-up reached GitHub");
+
+        // An issue made by hand with the `follow-up` label stays off GitHub too.
+        let (hand, _) = crate::tasks::create(&st, &json!({ "title": "Hand-labelled", "project": name, "labels": ["follow-up"] }), "user").unwrap();
+        wait().await;
+        assert!(st.db.get_task(&hand.id).unwrap().unwrap().github.is_none(), "a hand-labelled Follow-up is never published");
+        assert_eq!(created(), before + 1, "no Follow-up reached GitHub");
     }
 
     #[tokio::test]
