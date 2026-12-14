@@ -31,13 +31,16 @@ const AGENTS = [agent("sec", "Kiln Security", "security"), agent("qa", "Kiln QA"
 
 let calls: { method: string; url: string; body: any }[] = [];
 let refuse: string | null = null;
+/** `GET /api/repos`: the projects with a GitHub repo. */
+let repos: object[] = [];
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   const method = init?.method ?? "GET", body = init?.body ? JSON.parse(String(init.body)) : undefined;
   if (method !== "GET") calls.push({ method, url, body });
   if (refuse && method !== "GET") return new Response(JSON.stringify({ error: refuse }), { status: 500 });
   const out = /\/api\/agents$/.test(url) ? AGENTS
     : /\/api\/issues$/.test(url) ? [SPEC, HIGH, MEDIUM, LOW, PLAIN]
-    : /\/api\/(repos|deliveries\/summary)$/.test(url) || /\/comments(\?|$)/.test(url) ? []
+    : /\/api\/repos$/.test(url) ? repos
+    : /\/api\/deliveries\/summary$/.test(url) || /\/comments(\?|$)/.test(url) ? []
     : /\/dismiss$/.test(url) ? { ...HIGH, state: "closed", status: "cancelled" }
     : {};
   return new Response(JSON.stringify(out), { status: 200 });
@@ -52,7 +55,7 @@ before(async () => {
   ({ FollowUpPanel } = await vite.ssrLoadModule("/src/pages/FollowUpPanel.tsx"));
 });
 after(() => { vite.close(); dom.window.close(); });
-afterEach(() => { calls = []; refuse = null; document.body.innerHTML = ""; localStorage.clear(); });
+afterEach(() => { calls = []; refuse = null; repos = []; document.body.innerHTML = ""; localStorage.clear(); });
 
 /** The Issues page at `url`. */
 async function page(url: string) {
@@ -182,6 +185,22 @@ test("a Follow-up's page: its chips, only Edit, Copy link and Delete, and the pa
     assert.ok(fuPanel.classList.contains("border-accent/25") && fuPanel.classList.contains("bg-accent/[0.05]"));
     assert.doesNotMatch(text(d), /Hand this issue to an agent|Run with/);
   } finally { await done(); }
+});
+
+test("a Follow-up's page never offers to publish it on GitHub, even when its project has a repo", async () => {
+  // A Follow-up lives only in Loft, whatever the project's publish setting (GLOSSARY, spec #733): its page says "Only in
+  // Loft" and the mockup has no Publish card. An open issue of the same project still gets one.
+  repos = [{ name: "kiln", github: "octo/kiln" }];
+  let p = await page("/issues?open=fu-high");
+  try {
+    const d = document.querySelector("[role=dialog]")!;
+    assert.match(text(d), /Only in Loft/);
+    assert.doesNotMatch(text(d), /Publish as a GitHub issue|Publish to GitHub/);
+    assert.equal(buttons(d).find((b) => /Publish to GitHub/.test(b.textContent ?? "")), undefined);
+    await p.done();
+    p = await page("/issues?open=plain");
+    assert.match(text(document.querySelector("[role=dialog]")), /Publish to GitHub/, "another issue of the project still can be published");
+  } finally { await p.done(); }
 });
 
 test("the panel says who found it, on which ticket of which spec, and how often; on a phone the sightings get their own line", async () => {
