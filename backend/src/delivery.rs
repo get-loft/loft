@@ -5749,7 +5749,8 @@ async fn build_done(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> Vec<S
 
 /// The Dev brief for the final Code Review's fixes, for a Resume: the Code reviewer's notes are on the spec
 /// PR (or the spec's Loft issue), since Loft doesn't keep them.
-fn fixes_brief(state: &AppState, d: &Delivery) -> String {
+pub(crate) fn fixes_brief(state: &AppState, d: &Delivery) -> String {
+    let follow_ups = follow_up_rules(state, d, "mcp__loft__submit_ticket", if d.standalone { "ticket" } else { "spec" }, None);
     let limit = max_rounds(state, &d);
     // None yet after a Resume on a final review that waited for the user: its rounds start over.
     let rounds = if d.final_rounds > 0 { format!(" (round {} of {limit})", d.final_rounds) } else { String::new() };
@@ -5757,7 +5758,7 @@ fn fixes_brief(state: &AppState, d: &Delivery) -> String {
         let notes = if d.last_notes.trim().is_empty() { String::new() } else { format!("\n\n{}", d.last_notes.trim()) };
         return format!(
             "[Loft Delivery: {about}] This is not a message from the user. You are the Dev on this Delivery: the CI failed on the {pname} https://github.com/{repo}/pull/{pr} after Loft marked it ready, so this is a final round of changes{rounds}, like one from the final Code Review.{notes}\n\n\
-             Fix it on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first. The PR stays ready; Loft follows its CI again until it's green.\n{own}",
+             Fix it on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first. The PR stays ready; Loft follows its CI again until it's green.\n{follow_ups}- {own}",
             about = subject(d),
             pname = pr_name(d),
             repo = d.repo,
@@ -5772,7 +5773,7 @@ fn fixes_brief(state: &AppState, d: &Delivery) -> String {
     if d.local {
         return format!(
             "[Loft Delivery: {about}] This is not a message from the user. You are the Dev on this Delivery: fix what the Code reviewer asked for on the spec branch `{branch}`{rounds}. Its notes are its last note on the spec's Loft issue {spec_id}.\n\
-             Fix them on that branch with new commits, each ending with `Refs {spec_id}`. {push} Then call `mcp__loft__submit_ticket` with \"{spec_id}\" and the new commits, oldest first.\n{own}",
+             Fix them on that branch with new commits, each ending with `Refs {spec_id}`. {push} Then call `mcp__loft__submit_ticket` with \"{spec_id}\" and the new commits, oldest first.\n{follow_ups}- {own}",
             about = subject(d),
             branch = d.branch,
             spec_id = d.spec_id,
@@ -5783,7 +5784,7 @@ fn fixes_brief(state: &AppState, d: &Delivery) -> String {
     let pr = d.pr.unwrap_or_default();
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. You are the Dev on this Delivery: fix what the Code reviewer asked for on the {pname} https://github.com/{repo}/pull/{pr}{rounds}. Its notes are its last comment there.\n\
-         Fix them on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first.\n{own}",
+         Fix them on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first.\n{follow_ups}- {own}",
         about = subject(d),
         pname = pr_name(d),
         repo = d.repo,

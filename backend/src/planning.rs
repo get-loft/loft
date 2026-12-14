@@ -7506,6 +7506,26 @@ pub(crate) mod tests {
         assert!(fin.contains("You are the Code reviewer on this Delivery"), "{fin}");
         has_follow_up_rules(&fin, "mcp__loft__review_ticket");
         assert!(fin.contains("a problem you found that this spec didn't cause") && fin.contains("It doesn't hold the spec whatever your verdict."), "{fin}");
+
+        // #736 QA r1: the final review of a plan kept in Loft has its own brief, for a spec and for a standalone ticket.
+        let mut local = delivery(&st, slug);
+        (local.local, local.spec_id) = (true, "loft-spec-id".into());
+        for (standalone, work) in [(false, "spec"), (true, "ticket")] {
+            local.standalone = standalone;
+            let b = crate::delivery::final_brief(&st, &local, cr);
+            assert!(b.contains("You are the Code reviewer on this Delivery") && b.contains("call `mcp__loft__review_ticket` with \"loft-spec-id\""), "a plan kept in Loft: {b}");
+            has_follow_up_rules(&b, "mcp__loft__review_ticket");
+            assert!(b.contains(&format!("a problem you found that this {work} didn't cause")) && b.contains(&format!("It doesn't hold the {work} whatever your verdict.")), "{b}");
+        }
+
+        // The Dev's rounds after the final Code Review carry them too, read again after a Resume or a cleared context.
+        for d in [delivery(&st, slug), local] {
+            let b = crate::delivery::fixes_brief(&st, &d);
+            has_follow_up_rules(&b, "mcp__loft__submit_ticket");
+        }
+        let mut ci = delivery(&st, slug);
+        ci.final_ci = "fixing".into();
+        has_follow_up_rules(&crate::delivery::fixes_brief(&st, &ci), "mcp__loft__submit_ticket");
     }
 
     #[tokio::test]
