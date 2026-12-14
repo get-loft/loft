@@ -7125,12 +7125,13 @@ pub(crate) mod tests {
         assert!(verdict.contains("Ran the suite.\n\n**Follow-ups** handed in (1), each a Loft issue:\n- **high** "), "{verdict}");
         assert!(verdict.contains("Stale cache") && verdict.contains(&fu.id), "{verdict}");
 
-        // The API carries it, and it isn't a ticket: Start delivery refuses it.
+        // The API carries it, and it isn't a ticket: Start delivery makes no Delivery for it as it is (it goes to the
+        // project's Lead to rewrite, #740, and this project has none).
         let got = crate::tasks::get(State(st.clone()), axum::extract::Path(fu.id.clone())).await.unwrap().0;
         assert_eq!((got["follow_up"]["severity"].clone(), got["follow_up"]["ticket"].clone(), got["labels"].clone()), (json!("high"), json!(41), json!(["follow-up"])));
         let deliveries = st.db.all_deliveries().unwrap().len();
         let err = crate::delivery::start_from_issue(State(st.clone()), axum::extract::Path(fu.id.clone())).await.unwrap_err();
-        assert_eq!(err.1, "This is a Follow-up, not a ticket (an issue labelled `ready-for-agent`), so it has no Delivery.");
+        assert_eq!(err.1, "fu-pass has no Lead to check it and rewrite it as a ticket: add a Lead to its team, or Dismiss it.");
         assert_eq!(st.db.all_deliveries().unwrap().len(), deliveries, "no Delivery was made for it");
         assert!(crate::delivery::local_of_issue(&st, &fu.id).is_none());
     }
@@ -7524,6 +7525,220 @@ pub(crate) mod tests {
         let posted = pr_comments(&fake, slug).pop().unwrap();
         assert!(posted.starts_with("**Dev** (Builder) submitted fixes for spec PR #500.\n\n**Follow-ups** that no longer happen, closed (1):\n- ") && posted.ends_with(", checked at `feed123`"), "{posted}");
         assert_eq!(follow_ups_of(&st, name).len(), 2, "no new issue");
+    }
+
+    // ---- Start delivery on a Follow-up: the Lead rewrites it as a ticket (#740) ----
+
+    /// A project `name` on GitHub (`octo/<name>`) with its Lead (the planner, named `name`), a Dev "Builder" and QA,
+    /// all busy, and a high Follow-up "Stale cache" QA handed in on #41.
+    fn follow_up_project(st: &AppState, name: &str) -> (Agent, Agent, Agent, crate::db::Task) {
+        let mut lead = planner_on(st, name, Some(&format!("git@github.com:octo/{name}.git")));
+        lead.role = "lead".into();
+        st.db.save_agent(&lead).unwrap();
+        st.rt.lock().unwrap().running.insert(lead.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let dev = busy(st, "Builder", name, "dev");
+        let qa = busy(st, "qa agent", name, "qa");
+        let mut fu = saved_follow_up(st, name, "Stale cache", "high", "inbox");
+        fu.created_by = qa.id.clone();
+        fu.description = "**What's wrong**\n\nThe cache never expires.\n\n**How to see it**\n\nRun it twice.\n\n**Suggested fix**\n\nGive the cache a TTL.".into();
+        let f = fu.follow_up.as_mut().unwrap();
+        (f.found_by, f.found_by_name, f.role, f.ticket) = (qa.id.clone(), qa.name.clone(), "qa".into(), 41);
+        st.db.save_task(&fu).unwrap();
+        (lead, dev, qa, fu)
+    }
+
+    async fn rewrite_tool(st: &AppState, a: &Agent, args: Value) -> Result<String, String> {
+        crate::follow_ups::mcp_call(st, a, "rewrite_follow_up", &args).await.unwrap()
+    }
+
+    fn needs_you_item(st: &AppState, id: &str) -> Option<Value> {
+        crate::needs_you::snapshot(st).unwrap()["items"].as_array().unwrap().iter().find(|i| i["id"] == id).cloned()
+    }
+
+    const TICKET_BODY: &str = "## What to build\n\nGive the cache a TTL.\n\n## Acceptance criteria\n\n- [ ] A second run reads fresh data.";
+
+    #[tokio::test]
+    async fn start_delivery_on_a_follow_up_wakes_the_lead_once_with_the_rewrite_brief() {
+        let st = state();
+        let fake = own_fake(&st);
+        let name = "fu-start";
+        let (lead, dev, _, fu) = follow_up_project(&st, name);
+        let item = needs_you_item(&st, &format!("follow_up:{}", fu.id)).unwrap();
+        assert_eq!((&item["actions"][0]["kind"], &item["actions"][0]["label"], &item["actions"][0]["path"]), (&json!("start_follow_up"), &json!("Start delivery"), &json!(format!("/api/issues/{}/start-delivery", fu.id))), "{item:#}");
+
+        let press = || crate::delivery::start_from_issue(State(st.clone()), Path(fu.id.clone()));
+        let v = press().await.unwrap().0;
+        assert_eq!((&v["ok"], &v["duplicate"], &v["rewriting"], &v["agent_name"]), (&json!(true), &json!(false), &json!(true), &json!(name)), "{v:#}");
+        let w = woken(&st, &lead);
+        assert_eq!(w.len(), 1);
+        for want in [
+            format!("[Task {}] Follow-up → ticket: Stale cache", fu.id),
+            "The user pressed Start delivery on this Follow-up of fu-start (high).".to_string(),
+            "1. Check that the problem still happens".to_string(),
+            "hand it in with `rewrite_follow_up` (`outcome` \"ticket\")".to_string(),
+            "`outcome` \"no_longer_happens\" and the `reason`".to_string(),
+            "`update_issue` with status `blocked` and the question in `error`".to_string(),
+            "The cache never expires.".to_string(),
+        ] {
+            assert!(w[0].contains(&want), "missing {want:?} in {}", w[0]);
+        }
+
+        // Pressed again, twice at once: nobody else is woken, and the answers say it's under way.
+        let (a, b) = tokio::join!(press(), press());
+        assert_eq!((a.unwrap().0["duplicate"].clone(), b.unwrap().0["duplicate"].clone()), (json!(true), json!(true)));
+        assert_eq!(woken(&st, &lead).len(), 1, "woken once");
+        assert!(woken(&st, &dev).is_empty());
+
+        let t = st.db.get_task(&fu.id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.agent_id.as_deref()), ("in_progress", Some(lead.id.as_str())));
+        assert_eq!(t.follow_up.unwrap().rewrite.unwrap().lead, lead.id);
+        assert_eq!(status_lines(&st, &fu.id), [("user".to_string(), "Start delivery: sent to fu-start by you, to check it still happens and rewrite it as a ticket".to_string())]);
+        // Decided: it leaves Needs you. Nothing is built, nor published yet.
+        assert!(needs_you_item(&st, &format!("follow_up:{}", fu.id)).is_none());
+        assert!(st.db.all_deliveries().unwrap().is_empty());
+        assert!(fake.seen("/repos/octo/fu-start/issues").is_empty());
+
+        // A project with no Lead: refused, and nothing changes.
+        let alone = saved_follow_up(&st, "fu-nolead", "Slow boot", "low", "inbox");
+        let err = crate::delivery::start_from_issue(State(st.clone()), Path(alone.id.clone())).await.unwrap_err();
+        assert_eq!(err.1, "fu-nolead has no Lead to check it and rewrite it as a ticket: add a Lead to its team, or Dismiss it.");
+        assert_eq!(st.db.get_task(&alone.id).unwrap().unwrap().status, "inbox");
+    }
+
+    #[tokio::test]
+    async fn the_leads_ticket_makes_the_same_issue_a_standalone_ticket_on_github_and_starts_its_delivery() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fu-ticket", "octo/fu-ticket");
+        let (lead, dev, qa, fu) = follow_up_project(&st, name);
+        spec_pr_on(&fake, slug);
+        fake.route("POST", &format!("/repos/{slug}/issues"), 201, gh_ticket(slug, 60, "open", TICKET_BODY));
+        fake.route("GET", &format!("/repos/{slug}/issues/60"), 200, gh_ticket(slug, 60, "open", TICKET_BODY));
+        fake.route("POST", &format!("/repos/{slug}/issues/60/labels"), 200, json!([]));
+        crate::delivery::start_from_issue(State(st.clone()), Path(fu.id.clone())).await.unwrap();
+
+        // A ticket needs its acceptance criteria: refused, and it stays a Follow-up.
+        let err = rewrite_tool(&st, &lead, json!({ "id": fu.id, "outcome": "ticket", "title": "Expire the cache", "body": "## What to build\n\nA TTL." })).await.unwrap_err();
+        assert_eq!(err, "The ticket needs acceptance criteria in its `body` (a `## Acceptance criteria` section with a `- [ ]` list). Nothing changed: it's still a Follow-up.");
+        assert!(st.db.get_task(&fu.id).unwrap().unwrap().labels.contains(&"follow-up".to_string()));
+
+        let out = rewrite_tool(&st, &lead, json!({ "id": fu.id, "outcome": "ticket", "title": "Expire the cache", "body": TICKET_BODY })).await.unwrap();
+        assert_eq!(out, "\"Expire the cache\" is a Standalone ticket now (#60 on octo/fu-ticket), and its Delivery started: Loft wakes you to hand it to a Dev.");
+        // The same issue, now a ticket: its new title and body, `ready-for-agent` for `follow-up`, on GitHub.
+        let t = st.db.get_task(&fu.id).unwrap().unwrap();
+        assert_eq!((t.title.as_str(), t.description.as_str(), t.labels.clone()), ("Expire the cache", TICKET_BODY, vec!["ready-for-agent".to_string()]));
+        assert_eq!(t.github.as_ref().map(|g| (g.repo.as_str(), g.number)), Some((slug, 60)));
+        assert_eq!(posts(&fake, slug, "issues"), [json!({ "title": "Expire the cache", "body": TICKET_BODY, "labels": ["ready-for-agent"] })]);
+        assert_eq!(crate::delivery::acceptance_criteria(&t.description), ["A second run reads fresh data."]);
+        // Its Delivery started with no second press: the Dev builds it on its own branch and draft PR.
+        let d = st.db.get_delivery(slug, 60).unwrap().unwrap();
+        assert_eq!((d.standalone, d.state.as_str(), d.pr), (true, "running", Some(500)));
+        assert_eq!(posts(&fake, slug, "pulls")[0]["body"], "Closes #60");
+        // The team has a Lead and a Dev: the Lead hands it out, as any Delivery's first step, and the Dev builds it.
+        let w = woken(&st, &lead);
+        assert!(w.len() == 2 && w[1].contains("#60"), "{w:?}");
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 60, "dev": "Builder" })).await.unwrap();
+        assert!(woken(&st, &dev).last().is_some_and(|w| w.contains("build ticket #60")), "{:?}", woken(&st, &dev));
+        let shown = crate::delivery::issue_delivery(State(st.clone()), Path(fu.id.clone())).await.unwrap().0;
+        assert_eq!((&shown["started"], &shown["agent_name"]), (&json!(true), &json!("Builder")));
+        // Its thread keeps where it came from.
+        let lines = status_lines(&st, &fu.id);
+        assert!(lines.contains(&(lead.id.clone(), "fu-ticket rewrote this Follow-up as a ticket. Found by qa agent on #41.".to_string())), "{lines:?}");
+        assert!(lines.contains(&(lead.id.clone(), "Published to GitHub as #60".to_string())), "{lines:?}");
+        // No longer a Follow-up: not in the column, nor in Needs you, and the finder hears nothing.
+        assert!(follow_ups_of(&st, name).is_empty());
+        assert!(needs_you_item(&st, &format!("follow_up:{}", fu.id)).is_none());
+        assert!(woken(&st, &qa).is_empty());
+        // Done once: the Lead can't do it twice.
+        assert!(rewrite_tool(&st, &lead, json!({ "id": fu.id, "outcome": "ticket", "title": "x", "body": TICKET_BODY })).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_lead_says_it_no_longer_happens_and_the_follow_up_closes_with_nothing_on_github() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fu-gone-lead", "octo/fu-gone-lead");
+        let (lead, _, _, fu) = follow_up_project(&st, name);
+        crate::delivery::start_from_issue(State(st.clone()), Path(fu.id.clone())).await.unwrap();
+        let err = rewrite_tool(&st, &lead, json!({ "id": fu.id, "outcome": "no_longer_happens" })).await.unwrap_err();
+        assert!(err.starts_with("no_longer_happens needs its `reason`"), "{err}");
+
+        let reason = "Since #421 the worker no longer logs requests.";
+        let out = rewrite_tool(&st, &lead, json!({ "id": fu.id, "outcome": "no_longer_happens", "reason": reason })).await.unwrap();
+        assert_eq!(out, "Closed the Follow-up \"Stale cache\" as no longer happening, with your reason. Nothing went to GitHub.");
+        let t = st.db.get_task(&fu.id).unwrap().unwrap();
+        // Closed as not planned, by the Lead with its reason, still a Follow-up, with nobody on it.
+        assert_eq!((t.status.as_str(), t.state(), t.agent_id.clone(), t.labels.clone()), ("cancelled", "closed", None, vec!["follow-up".to_string()]));
+        let f = t.follow_up.unwrap();
+        let c = f.closed.unwrap();
+        assert_eq!((c.by.as_str(), c.by_name.as_str(), c.role.as_str(), c.reason.as_str(), c.commit.as_str()), (lead.id.as_str(), name, "lead", reason, ""));
+        assert!(f.rewrite.is_none());
+        assert_eq!(status_lines(&st, &fu.id).last().unwrap(), &(lead.id.clone(), format!("Closed by {name} (Lead): it no longer happens. {reason}")));
+        assert!(fake.seen(&format!("/repos/{slug}")).is_empty(), "nothing went to GitHub");
+        assert!(st.db.all_deliveries().unwrap().is_empty());
+
+        // The user reopens it: open again, and Start delivery can be pressed again.
+        let api = crate::tasks::update(State(st.clone()), Path(fu.id.clone()), Json(json!({ "status": "inbox" }))).await.unwrap().0;
+        assert_eq!((&api["state"], &api["follow_up"]["closed"], &api["follow_up"]["rewrite"]), (&json!("open"), &Value::Null, &Value::Null));
+        assert_eq!(crate::delivery::start_from_issue(State(st.clone()), Path(fu.id.clone())).await.unwrap().0["duplicate"], false);
+    }
+
+    #[tokio::test]
+    async fn the_lead_asks_and_the_question_waits_in_needs_you_with_no_delivery() {
+        let st = state();
+        let _fake = own_fake(&st);
+        let name = "fu-ask";
+        let (lead, _, qa, fu) = follow_up_project(&st, name);
+        crate::delivery::start_from_issue(State(st.clone()), Path(fu.id.clone())).await.unwrap();
+        let q = "Redact only the cookie, or drop request logging?";
+        let out = crate::tasks::mcp_call(&st, &lead, "update_issue", &json!({ "id": fu.id, "status": "blocked", "error": q }), |_| Err("none".into())).unwrap().unwrap();
+        assert_eq!(out, format!("Task {} is blocked.", fu.id));
+
+        let item = needs_you_item(&st, &format!("task:{}:blocked", fu.id)).unwrap();
+        assert_eq!((&item["type"], &item["reason"], &item["title"]), (&json!("task_blocked"), &json!(format!("{name} asks: {q}")), &json!("Stale cache")), "{item:#}");
+        assert!(item["actions"].as_array().unwrap().iter().any(|a| a["kind"] == "answer"), "{item:#}");
+        assert!(needs_you_item(&st, &format!("follow_up:{}", fu.id)).is_none(), "one item: the question");
+        // Nothing starts meanwhile, it's still a Follow-up the Lead has, and the finder isn't told.
+        assert!(st.db.all_deliveries().unwrap().is_empty());
+        let t = st.db.get_task(&fu.id).unwrap().unwrap();
+        assert!(crate::follow_ups::rewriting(&t) && t.labels == ["follow-up"]);
+        assert!(woken(&st, &qa).is_empty());
+        assert!(st.db.list_messages(&qa.id, 10, None).unwrap().is_empty());
+
+        // The user answers from Needs you: back to the Lead, and the item leaves.
+        let body: crate::tasks::CommentBody = serde_json::from_value(json!({ "text": "Redact only the token.", "send": true })).unwrap();
+        crate::tasks::add_comment(State(st.clone()), Path(fu.id.clone()), Json(body)).await.unwrap();
+        let t = st.db.get_task(&fu.id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.agent_id.as_deref()), ("in_progress", Some(lead.id.as_str())));
+        assert!(needs_you_item(&st, &format!("task:{}:blocked", fu.id)).is_none());
+        assert!(st.db.all_deliveries().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_agent_starts_a_follow_ups_delivery_by_tool() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fu-agents", "octo/fu-agents");
+        let (lead, dev, _, fu) = follow_up_project(&st, name);
+        let only_user = "\"Stale cache\" isn't a Follow-up the user handed you to rewrite: only the user starts this, with Start delivery on its page, and Loft then hands it to the project's Lead.";
+        // Before the user's press, the Lead can't rewrite it.
+        assert_eq!(rewrite_tool(&st, &lead, json!({ "id": fu.id, "outcome": "ticket", "title": "x", "body": TICKET_BODY })).await.unwrap_err(), only_user);
+        // Nor start it, even where the Lead may start Deliveries.
+        lead_may_resume(&st, name, true).await;
+        assert!(lead_tool_names(&st, &lead).contains(&"start_delivery".into()));
+        let err = tool(&st, &lead, "start_delivery", json!({ "ticket": fu.id })).await.unwrap_err();
+        assert_eq!(err, "\"Stale cache\" is a Follow-up: only the user starts it, with Start delivery on its page. Loft then hands it to you to rewrite as a ticket.");
+        assert!(woken(&st, &lead).is_empty());
+        // Once the user pressed it, only that Lead hands it in.
+        crate::delivery::start_from_issue(State(st.clone()), Path(fu.id.clone())).await.unwrap();
+        assert_eq!(rewrite_tool(&st, &dev, json!({ "id": fu.id, "outcome": "no_longer_happens", "reason": "x" })).await.unwrap_err(), only_user);
+        let t = st.db.get_task(&fu.id).unwrap().unwrap();
+        assert_eq!((t.state(), t.labels.clone()), ("open", vec!["follow-up".to_string()]));
+        assert!(st.db.all_deliveries().unwrap().is_empty());
+        assert!(fake.seen(&format!("/repos/{slug}")).is_empty());
+        // The tool is listed for agents to answer with; no tool starts it.
+        let names: Vec<String> = crate::mcp::tools(&st).as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
+        assert!(names.contains(&"rewrite_follow_up".to_string()));
     }
 
     // ---- Briefs: Follow-up or changes, and an already broken test is fixed on the spot (#736) ----

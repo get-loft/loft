@@ -1110,6 +1110,18 @@ pub struct FollowUp {
     /// How it was closed: the user dismissed it, or an agent saw it no longer happens. None while it's open, and
     /// again once it's reopened.
     pub closed: Option<FollowUpClosed>,
+    /// Start delivery (#740): the Lead the user handed it to, to check it still happens and rewrite it as a ticket.
+    /// None until the user presses it, and again once the Lead closes it or the user reopens it.
+    pub rewrite: Option<FollowUpRewrite>,
+}
+
+/// The Lead rewriting a Follow-up as a ticket: its id, its name then, and when the user pressed Start delivery.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct FollowUpRewrite {
+    pub lead: String,
+    pub lead_name: String,
+    pub at: String,
 }
 
 /// How a Follow-up was closed: by the user (`by` "user", with the reason they gave, maybe none) or by an agent saying

@@ -457,7 +457,8 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
 
 /// Report a subtask's outcome to the agent that delegated it.
 fn tell_delegator(state: &AppState, t: &Task, from: &Agent) {
-    if t.created_by == "user" || t.created_by == from.id {
+    // A Follow-up (or the ticket the Lead rewrote it as) was handed in by its finder, not delegated to anyone.
+    if t.created_by == "user" || t.created_by == from.id || t.follow_up.is_some() {
         return;
     }
     let Ok(Some(delegator)) = state.db.get_agent(&t.created_by) else { return };

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { ArrowRight, Check, ExternalLink, Inbox, Palette, Send, SkipForward, X } from "lucide-react";
+import { ArrowRight, Check, ExternalLink, Inbox, Palette, Play, Send, SkipForward, X } from "lucide-react";
 import { api } from "../lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
@@ -94,7 +94,7 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
                 type="button"
                 variant={look.variant}
                 className={cx(look.icon && "hit-44", look.breathe && pending(a) && "animate-breathe")}
-                icon={look.icon === "palette" ? <Palette className="size-3.5" /> : look.icon === "skip" ? <SkipForward className="size-3.5" /> : undefined}
+                icon={look.icon === "palette" ? <Palette className="size-3.5" /> : look.icon === "skip" ? <SkipForward className="size-3.5" /> : look.icon === "play" ? <Play className="size-3.5" /> : undefined}
                 pending={pending(a)}
                 pendingLabel={look.pendingLabel}
                 disabled={busy}

@@ -1,14 +1,17 @@
-import { useState } from "react";
-import { RotateCcw, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Link } from "react-router";
+import { Play, RotateCcw, UserRound, X } from "lucide-react";
 import { api, type Agent, type Task } from "../lib/api";
-import { closingOf, SEVERITIES, seenTimes, severityOf, type Severity } from "../lib/followUps";
+import { answerPath, closingOf, rewriteOf, SEVERITIES, seenTimes, severityOf, type Severity } from "../lib/followUps";
 import { isSpec } from "../lib/issueOrder";
 import { relTime } from "../lib/time";
+import { cx } from "../lib/format";
 import { useAction } from "../lib/useAction";
 import { ActionButton } from "../components/ActionButton";
 import { ErrorLine } from "../components/Callout";
 import { Dialog } from "../components/Dialog";
 import { SavedSegmented } from "../components/PriorityControl";
+import { RunIndicator } from "../components/RunTimer";
 import { severityText } from "../components/SeverityChip";
 import { Sticker } from "../components/Sticker";
 
@@ -26,12 +29,21 @@ function Finder({ id, name, agentById }: { id: string; name: string; agentById: 
 }
 
 /** A Follow-up's panel on its page, under the header. Open: who found it, on which ticket of which spec, how many times it was
- *  seen, its severity (saved at once, into the thread) and Dismiss, which asks why. Closed: how (dismissed by the user, with
- *  their reason, or closed by an agent that saw it no longer happen), and Reopen. */
-export function FollowUpPanel({ task: t, tasks, agentById }: { task: Task; tasks: Task[]; agentById: Map<string, Agent> }) {
+ *  seen, its severity (saved at once, into the thread), Start delivery and Dismiss, which asks why. After Start delivery
+ *  (#740), while the project's Lead checks it and writes the ticket: what it's doing, or its question for the user. Closed:
+ *  how (dismissed by the user, with their reason, closed by an agent that saw it no longer happen, or by the Lead after
+ *  Start delivery, with why), and Reopen. Once the Lead wrote the ticket it isn't a Follow-up, and its page shows the
+ *  ticket's Delivery instead. */
+export function FollowUpPanel({ task, tasks, agentById }: { task: Task; tasks: Task[]; agentById: Map<string, Agent> }) {
   const [asking, setAsking] = useState(false);
   const reopen = useAction();
+  const start = useAction();
+  // Start's answer, shown until the page's copy of the issue catches up (the server's event).
+  const [started, setStarted] = useState<Task | null>(null);
+  useEffect(() => setStarted(null), [task.updated_at]);
+  const t = started && !task.follow_up?.rewrite && task.state === "open" ? started : task;
   const f = t.follow_up;
+  const rewrite = rewriteOf(t);
 
   if (t.state === "closed") {
     const c = closingOf(t);
@@ -45,6 +57,8 @@ export function FollowUpPanel({ task: t, tasks, agentById }: { task: Task; tasks
                 c.reason ? <>You dismissed it {relTime(c.at)}: {`“${c.reason}”`}</> : <>You dismissed it {relTime(c.at)}.</>
               ) : c.kind === "no_longer" ? (
                 <><Finder id={c.by} name={c.name} agentById={agentById} /> says it no longer happens, at <span className="font-mono text-fg-2">{c.commit}</span>.</>
+              ) : c.kind === "lead" ? (
+                <><Finder id={c.by} name={c.name} agentById={agentById} />: {c.reason}</>
               ) : (
                 <>Closed {relTime(t.completed_at ?? t.updated_at)}.</>
               )}
@@ -55,6 +69,35 @@ export function FollowUpPanel({ task: t, tasks, agentById }: { task: Task; tasks
           </ActionButton>
         </div>
         <ErrorLine error={reopen.error} className="mt-2" />
+      </section>
+    );
+  }
+
+  if (rewrite?.phase === "working") {
+    return (
+      <section className="rounded-2xl border border-accent/25 bg-accent/[0.05] p-4" aria-label="Follow-up" data-rewrite="working">
+        <div className="text-[14px] font-medium">Follow-up → ticket</div>
+        <div className="mt-1">
+          <RunIndicator running startedAt={rewrite.at} status={`${agentById.get(rewrite.lead)?.name ?? (rewrite.leadName || "The Lead")} is checking it still happens and writing the ticket…`} wrap />
+        </div>
+        <div className="text-[12.5px] text-fg-3">The Delivery starts on its own when the ticket is ready.</div>
+      </section>
+    );
+  }
+
+  if (rewrite?.phase === "asking") {
+    return (
+      <section className="panel border-warn/35 p-4" aria-label="Follow-up" data-rewrite="asking">
+        <div className="flex items-start gap-2.5">
+          <UserRound className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden />
+          <div className="min-w-0 flex-1">
+            <div className="text-[14px] font-medium text-warn">Needs you</div>
+            <div className="mt-0.5 text-[12.5px] text-fg-2 [overflow-wrap:anywhere]">
+              {agentById.get(rewrite.lead)?.name ?? (rewrite.leadName || "The Lead")} asks: {rewrite.question || "it needs your answer."}
+            </div>
+            <Link to={answerPath(t)} className="btn mt-2.5 hit-44 max-md:h-11">Answer in Needs you</Link>
+          </div>
+        </div>
       </section>
     );
   }
@@ -101,10 +144,21 @@ export function FollowUpPanel({ task: t, tasks, agentById }: { task: Task; tasks
         />
       </div>
       <div className="mt-3.5 flex flex-wrap gap-2">
-        <button className="btn-ghost hit-44 max-md:h-11" onClick={() => setAsking(true)}>
+        <ActionButton
+          className={cx("max-md:h-11", start.busy && "animate-breathe")}
+          icon={<Play className="size-3.5" />}
+          pending={start.busy}
+          pendingLabel="Starting…"
+          onClick={() => start.run(async () => setStarted((await api.startFollowUp(t.id)).task))}
+        >
+          Start delivery
+        </ActionButton>
+        <button className="btn-ghost hit-44 max-md:h-11" disabled={start.busy} onClick={() => setAsking(true)}>
           <X className="size-3.5" /> Dismiss
         </button>
       </div>
+      <div className="mt-2 text-[12.5px] text-fg-3">Start delivery: the Lead checks it still happens, rewrites it as a ticket and its Delivery starts.</div>
+      <ErrorLine error={start.error} className="mt-2" />
       {asking && <DismissDialog id={t.id} onClose={() => setAsking(false)} />}
     </section>
   );

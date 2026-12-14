@@ -1451,6 +1451,13 @@ fn groups_in(agents: &[crate::db::Agent], project: &str) -> Vec<String> {
     groups
 }
 
+/// The Lead of the team that delivers work of `project` that `planner` planned ([`group_for`]): the one of that group
+/// or, with no group, one that works in the project (the first by name when there are several). None with no Lead.
+pub(crate) fn lead_in(agents: &[crate::db::Agent], project: &str, planner: &str) -> Option<crate::db::Agent> {
+    let group = group_for(agents, project, planner);
+    agents.iter().filter(|a| a.role == "lead" && on_team(agents, &group, project, a)).min_by_key(|a| a.name.to_lowercase()).cloned()
+}
+
 /// The groups the user picks from to deliver a Delivery of `project` that `planner` planned: with no planner (or one
 /// gone) and agents of more than one group in the project, those groups. Empty when the group is plain.
 pub(crate) fn group_choices(agents: &[crate::db::Agent], project: &str, planner: &str) -> Vec<String> {
@@ -3018,6 +3025,9 @@ async fn start_by_lead(state: &AppState, me: &crate::db::Agent, args: &Value, no
         return Err("That number is on more than one of your projects' issues: name it by its Loft issue id.".into());
     }
     let t = found.pop().ok_or("That isn't a spec or ticket of a project you lead.")?;
+    if crate::follow_ups::is_follow_up(&t) {
+        return Err(format!("\"{}\" is a Follow-up: only the user starts it, with Start delivery on its page. Loft then hands it to you to rewrite as a ticket.", t.title));
+    }
     let project = t.project.trim().to_string();
     // Checked again on every call: turning the option off refuses the next call at once.
     let opts = crate::lead_delivery::options(state, &project);
@@ -6528,11 +6538,12 @@ pub async fn start_from_issue_route(State(state): State<AppState>, Path(id): Pat
     start_issue(&state, &id, q.group.as_deref()).await
 }
 
-async fn start_issue(state: &AppState, id: &str, group: Option<&str>) -> ApiResult<Value> {
+pub(crate) async fn start_issue(state: &AppState, id: &str, group: Option<&str>) -> ApiResult<Value> {
     let t = state.db.get_task(id)?.ok_or_else(not_found)?;
-    // A Follow-up is never built as it is (spec #733).
+    // A Follow-up is never built as it is (spec #733): the user's Start hands it to the Lead to rewrite as a ticket
+    // (#740), and that ticket's Delivery starts then. The Lead's own `start_delivery` refuses it before this.
     if crate::follow_ups::is_follow_up(&t) {
-        return Err(bad("This is a Follow-up, not a ticket (an issue labelled `ready-for-agent`), so it has no Delivery."));
+        return Box::pin(crate::follow_ups::start(state, id)).await;
     }
     // Asked before anything is made for it: the spec branch and PR, or a standalone ticket's record.
     let choices = start_choices(state, &state.db.list_agents()?, &t);

@@ -502,6 +502,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         }
         let (urgency, reason) = match t.status.as_str() {
             "waiting_approval" => (3, if t.note.is_empty() { "Waiting for your approval.".to_string() } else { t.note.clone() }),
+            // The Lead rewriting a Follow-up as a ticket asks the user something (#740).
+            "blocked" if crate::follow_ups::rewriting(t) && !t.error.is_empty() => (2, format!("{} asks: {}", t.agent_id.as_deref().map_or("The Lead".to_string(), who_name), first_line(&t.error))),
             "blocked" => (2, if t.error.is_empty() { "Blocked: needs your input.".to_string() } else { format!("Blocked: {}", first_line(&t.error)) }),
             "failed" => (1, if t.error.is_empty() { "Failed.".to_string() } else { format!("Failed: {}", first_line(&t.error)) }),
             _ => continue,
@@ -634,6 +636,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             created_at: t.created_at.clone(),
             links: vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })],
             actions: vec![
+                // The Lead checks it still happens and rewrites it as a ticket, whose Delivery then starts (#740).
+                action("start_follow_up", "Start delivery", "POST", format!("/api/issues/{}/start-delivery", t.id), json!({})),
                 action("dismiss_follow_up", "Dismiss", "POST", format!("/api/issues/{}/dismiss", t.id), json!({ "reason": "" })),
                 open_task(&t.id),
             ],
@@ -2939,11 +2943,12 @@ mod tests {
         assert_eq!((&i["id"], &i["urgency"], &i["severity"], &i["title"], &i["task_id"]), (&json!(format!("follow_up:{}", high.id)), &json!(2), &json!("high"), &json!("Session cookie logged on retry"), &json!(high.id)));
         assert_eq!((&i["agent"]["name"], &i["project"]), (&json!("Kiln Security"), &json!("kiln")));
         assert_eq!(i["reason"], json!("Found on #416 of spec Offline sync. The sync worker logs the session cookie on every retry."));
-        // Dismiss and Open issue; no Done: it leaves only when the Follow-up does.
+        // Start delivery (#740), Dismiss and Open issue; no Done: it leaves only when the Follow-up does.
         let kinds: Vec<&str> = i["actions"].as_array().unwrap().iter().map(|a| a["kind"].as_str().unwrap()).collect();
-        assert_eq!(kinds, ["dismiss_follow_up", "open"]);
-        assert_eq!((&i["actions"][0]["path"], &i["actions"][0]["label"]), (&json!(format!("/api/issues/{}/dismiss", high.id)), &json!("Dismiss")));
-        assert_eq!(i["actions"][1]["target"], json!({ "screen": "task", "task_id": high.id }));
+        assert_eq!(kinds, ["start_follow_up", "dismiss_follow_up", "open"]);
+        assert_eq!((&i["actions"][0]["path"], &i["actions"][0]["label"]), (&json!(format!("/api/issues/{}/start-delivery", high.id)), &json!("Start delivery")));
+        assert_eq!((&i["actions"][1]["path"], &i["actions"][1]["label"]), (&json!(format!("/api/issues/{}/dismiss", high.id)), &json!("Dismiss")));
+        assert_eq!(i["actions"][2]["target"], json!({ "screen": "task", "task_id": high.id }));
         let push = to_push(collect(&st).unwrap().iter().find(|i| i.kind == "follow_up").unwrap());
         assert_eq!((push.kind, push.title.as_str(), push.body.as_str()), ("task_approval", "High Follow-up: Session cookie logged on retry", "Found on #416 of spec Offline sync."));
 

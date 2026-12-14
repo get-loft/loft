@@ -310,7 +310,8 @@ export type Sighting = { by: string; by_name: string; role: string; ticket: numb
 /** What a Follow-up keeps: its severity (low | medium | high), the agent that found it (its id, its name then, its role
  *  on the Delivery), the ticket it was found on (0: the final review, or a plan kept in Loft), the spec's Loft issue id
  *  (empty for a standalone ticket), how many times it was seen and each time after the first, and how it was closed:
- *  `by` "user" when the user dismissed it (with `reason`), an agent's id when it saw it no longer happen (at `commit`). */
+ *  `by` "user" when the user dismissed it (with `reason`), an agent's id when it saw it no longer happen (at `commit`), or
+ *  the Lead's, with its `reason`, when the Lead found it no longer happens after Start delivery. */
 export type FollowUp = {
   severity: string;
   found_by: string;
@@ -322,6 +323,8 @@ export type FollowUp = {
   seen: number;
   seen_again: Sighting[];
   closed?: { by: string; by_name: string; role: string; commit: string; reason: string; at: string } | null;
+  /** Start delivery (#740): the Lead the user handed it to, to rewrite it as a ticket, and when. */
+  rewrite?: { lead: string; lead_name: string; at: string } | null;
 };
 
 /** One entry in a task's thread. */
@@ -1353,6 +1356,9 @@ export const api = {
   setSeverity: (id: string, severity: string) => req<Task>("PATCH", `/issues/${id}`, { severity }),
   /** Dismiss a Follow-up: it closes as not planned, with the reason given (maybe none). */
   dismissFollowUp: (id: string, reason: string) => req<Task>("POST", `/issues/${id}/dismiss`, { reason }),
+  /** Start delivery on a Follow-up (#740): the project's Lead checks it and rewrites it as a ticket. Pressed again while the
+   *  Lead has it, `duplicate` and nobody else is woken. */
+  startFollowUp: (id: string) => req<{ ok: boolean; duplicate: boolean; rewriting: boolean; agent_id: string; agent_name: string; task: Task }>("POST", `/issues/${id}/start-delivery`),
   cancelTask: (id: string, stopRun: boolean) => req<{ task: Task; stopped: boolean }>("POST", `/issues/${id}/cancel`, { stop_run: stopRun }),
   deleteTask: (id: string) => req<{ ok: boolean }>("DELETE", `/issues/${id}`),
   /** Publish to GitHub: creates the GitHub issue for a Loft-only issue and links them. */

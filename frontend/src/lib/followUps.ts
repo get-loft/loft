@@ -51,13 +51,20 @@ export function seenTimes(f: FollowUp | undefined): string | null {
 }
 
 /** How a closed Follow-up reads on its page: dismissed by the user (with their reason), closed by an agent that saw it
- *  no longer happen (at a commit), or closed some other way (marked done, or before Loft kept how). */
-export type Closing = { kind: "dismissed"; reason: string; at: string } | { kind: "no_longer"; by: string; name: string; role: string; commit: string } | { kind: "closed" };
+ *  no longer happen (at a commit), by the Lead that found it no longer happens after Start delivery (with its reason),
+ *  or closed some other way (marked done, or before Loft kept how). */
+export type Closing =
+  | { kind: "dismissed"; reason: string; at: string }
+  | { kind: "no_longer"; by: string; name: string; role: string; commit: string }
+  | { kind: "lead"; by: string; name: string; reason: string }
+  | { kind: "closed" };
 
 export function closingOf(t: Task): Closing {
   const c = t.follow_up?.closed;
   if (c?.by === "user") return { kind: "dismissed", reason: c.reason, at: c.at || t.completed_at || t.updated_at };
   if (c?.commit) return { kind: "no_longer", by: c.by, name: c.by_name, role: c.role, commit: c.commit.slice(0, 7) };
+  // The Lead, after Start delivery (#740): it no longer happens, and why.
+  if (c?.by && c.reason) return { kind: "lead", by: c.by, name: c.by_name, reason: c.reason };
   return t.status === "cancelled" ? { kind: "dismissed", reason: "", at: t.completed_at || t.updated_at } : { kind: "closed" };
 }
 
@@ -90,3 +97,19 @@ export function rememberFollowUps(on: boolean, storage?: Storage): void {
     // Site data blocked: the choice lasts until the page closes.
   }
 }
+
+/** Start delivery on a Follow-up (#740), while the Lead has it: checking it and writing the ticket (`working`, since `at`),
+ *  or waiting for the user's answer to its `question` (`asking`). Null before the user pressed it and once it's done. */
+export type Rewrite = { phase: "working" | "asking"; lead: string; leadName: string; at: string; question: string };
+
+export function rewriteOf(t: Task): Rewrite | null {
+  const r = t.follow_up?.rewrite;
+  if (!r || t.state === "closed" || !isFollowUp(t)) return null;
+  const base = { lead: r.lead, leadName: r.lead_name, at: r.at };
+  if (t.status === "in_progress") return { phase: "working", ...base, question: "" };
+  if (t.status === "blocked") return { phase: "asking", ...base, question: t.error.trim() };
+  return null;
+}
+
+/** Where "Answer in Needs you" goes: the Lead's question, its item ringed in the list. */
+export const answerPath = (t: Pick<Task, "id">): string => `/needs-you?item=${encodeURIComponent(`task:${t.id}:blocked`)}`;

@@ -198,3 +198,28 @@ test("who found a left Follow-up and where", () => {
   assert.equal(leftOn({ role: "qa", ticket: 0, ticket_title: "Store" }), "QA on “Store”");
   assert.equal(leftOn({ role: "code_reviewer", ticket: 0 }), "Code reviewer");
 });
+
+test("Start delivery on a Follow-up's item (#740): first, primary with its play icon, one click that breathes, then the list reloads", async () => {
+  const start = { kind: "start_follow_up", label: "Start delivery", method: "POST", path: "/api/issues/fu1/start-delivery", body: {} };
+  const i = item({ actions: [start, ...item().actions] });
+  const r = render(i);
+  try {
+    const row = r.div.querySelector("li > div > div:last-of-type")!;
+    const labels = [...row.querySelectorAll("button, a")].map((b) => text(b));
+    assert.deepEqual(labels, ["Start delivery", "Dismiss", "Open issue"]);
+    const b = button(r.div, /Start delivery/);
+    assert.match(b.className, /btn-primary/);
+    assert.ok(b.querySelector("svg"), "its play icon");
+    let release = () => {};
+    const held = new Promise<void>((res) => (release = res));
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (url: string, init?: RequestInit) => { await held; return real(url, init); }) as typeof fetch;
+    act(() => { b.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })); });
+    const waiting = button(r.div, /Starting…/);
+    assert.ok(waiting.disabled && /animate-breathe/.test(waiting.className), waiting.className);
+    await act(async () => { release(); await new Promise((res) => setTimeout(res, 20)); });
+    globalThis.fetch = real;
+    assert.deepEqual(calls.map((c) => [c.method, c.url]), [["POST", "/api/issues/fu1/start-delivery"]], "no confirmation");
+    assert.equal(r.done(), 1, "the list reloads: the item leaves");
+  } finally { r.unmount(); }
+});

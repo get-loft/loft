@@ -253,6 +253,7 @@ pub fn issues(d: &Delivery, t: Option<&DeliveryTicket>, by: &crate::db::Agent, r
                 seen: 1,
                 seen_again: vec![],
                 closed: None,
+                rewrite: None,
             }),
             ..Default::default()
         })
@@ -387,6 +388,7 @@ pub fn set_severity(t: &mut Task, severity: &str) -> Result<Option<String>, Stri
 pub fn reopened(t: &mut Task) {
     if let Some(fu) = t.follow_up.as_mut() {
         fu.closed = None;
+        fu.rewrite = None;
     }
 }
 
@@ -426,6 +428,212 @@ pub async fn dismiss_route(
     }
     crate::mirror::write_through(&state, &before, &t).await;
     Ok(axum::Json(json!(state.db.get_task(&id)?.unwrap_or(t))))
+}
+
+/// Whether a Lead is rewriting `t` as a ticket now: the user pressed Start delivery, and it's in the Lead's hands
+/// (working on it, or waiting for the user's answer to its question).
+pub fn rewriting(t: &Task) -> bool {
+    is_follow_up(t) && t.state() == "open" && crate::tasks::is_active(t) && t.follow_up.as_ref().is_some_and(|f| f.rewrite.is_some())
+}
+
+/// " Found by Kiln Security on #416.": who found a Follow-up and where, for the line that says it became a ticket.
+fn found_by_line(t: &Task) -> String {
+    let Some(f) = t.follow_up.as_ref().filter(|f| !f.found_by_name.is_empty()) else { return String::new() };
+    let on = match () {
+        _ if f.ticket > 0 => format!(" on #{}", f.ticket),
+        _ if !f.ticket_title.is_empty() => format!(" on “{}”", f.ticket_title),
+        _ => String::new(),
+    };
+    format!(" Found by {}{on}.", f.found_by_name)
+}
+
+/// Start delivery on a Follow-up (#740), from its page or its Needs you item: only the user presses it (no tool does).
+/// Loft hands it to the project's Lead with the rewrite brief: check the problem still happens, then rewrite it as a
+/// Standalone ticket (`rewrite_follow_up`), whose Delivery starts at once. Pressed again while the Lead has it, it
+/// wakes nobody: the answer says so (`duplicate`). Refused with no Lead, and on a closed Follow-up.
+pub async fn start(state: &AppState, id: &str) -> crate::api::ApiResult<Value> {
+    use crate::api::{ApiError, bad};
+    use axum::http::StatusCode;
+    // One press at a time: a second one waits, then finds it under way.
+    let _held = state.publish_locks.of(&format!("follow-up:{id}")).lock_owned().await;
+    let mut t = state.db.get_task(id)?.ok_or_else(crate::api::not_found)?;
+    let lead_of = |t: &Task| t.follow_up.as_ref().and_then(|f| f.rewrite.clone()).unwrap_or_default();
+    if rewriting(&t) {
+        let r = lead_of(&t);
+        return Ok(axum::Json(json!({ "ok": true, "duplicate": true, "rewriting": true, "agent_id": r.lead, "agent_name": r.lead_name, "task": t })));
+    }
+    if !is_follow_up(&t) {
+        return Err(bad("This isn't a Follow-up any more: reload its page."));
+    }
+    if t.state() == "closed" {
+        return Err(ApiError(StatusCode::CONFLICT, format!("This Follow-up is closed ({}): reopen it first.", t.status)));
+    }
+    if crate::tasks::is_active(&t) {
+        return Err(ApiError(StatusCode::CONFLICT, "An agent is working on this issue. Cancel it first.".into()));
+    }
+    let project = t.project.trim().to_string();
+    if project.is_empty() {
+        return Err(bad("Pick a project first: the project's Lead rewrites a Follow-up as a ticket."));
+    }
+    let agents = state.db.list_agents()?;
+    let finder = t.follow_up.as_ref().map(|f| f.found_by.clone()).unwrap_or_default();
+    let lead = crate::delivery::lead_in(&agents, &project, &finder).ok_or_else(|| bad(format!("{project} has no Lead to check it and rewrite it as a ticket: add a Lead to its team, or Dismiss it.")))?;
+    let ts = crate::db::now();
+    let fu = t.follow_up.get_or_insert_with(|| FollowUp { severity: "low".into(), seen: 1, ..Default::default() });
+    fu.rewrite = Some(crate::db::FollowUpRewrite { lead: lead.id.clone(), lead_name: lead.name.clone(), at: ts.clone() });
+    t.agent_id = Some(lead.id.clone());
+    t.status = "in_progress".into();
+    t.error = String::new();
+    t.started_at = Some(ts.clone());
+    t.completed_at = None;
+    t.updated_at = ts;
+    state.db.save_task(&t)?;
+    crate::tasks::emit(state, &t);
+    crate::tasks::log_status(state, &t, "user", &format!("Start delivery: sent to {} by you, to check it still happens and rewrite it as a ticket", lead.name));
+    crate::agents::enqueue_with(state, &lead.id, Some(rewrite_brief(state, &t)), json!({ "task_id": t.id, "task_role": "brief" }), "user");
+    Ok(axum::Json(json!({ "ok": true, "duplicate": false, "rewriting": true, "agent_id": lead.id, "agent_name": lead.name, "task": t })))
+}
+
+/// The Lead's brief for a Follow-up the user pressed Start delivery on.
+fn rewrite_brief(state: &AppState, t: &Task) -> String {
+    let found = found_line(state, t, &state.db.list_tasks().unwrap_or_default());
+    format!(
+        "[Task {id}] Follow-up → ticket: {title}\n\n\
+The user pressed Start delivery on this Follow-up of {project} ({severity}). {found} As the project's Lead:\n\
+1. Check that the problem still happens, on the project's code as it is now: read the code, and do what \"How to see it\" says.\n\
+2. If it still happens, rewrite it as a Standalone ticket and hand it in with `rewrite_follow_up` (`outcome` \"ticket\"): a short `title`, and a `body` that says what to build (`## What to build`) and how to know it's done (`## Acceptance criteria`, a `- [ ]` list), as `planning_guide`'s ticket template does. Loft makes this same issue the ticket (it loses `follow-up` and gets `ready-for-agent`), publishes it on GitHub when the project has a repo, and starts its Delivery: the user already said yes.\n\
+3. If it no longer happens, call `rewrite_follow_up` with `outcome` \"no_longer_happens\" and the `reason`, in one sentence: Loft closes the Follow-up, and nothing goes to GitHub.\n\
+4. If it needs a decision only the user can make (what to build, or whether to), stop and ask: `update_issue` with status `blocked` and the question in `error`. It shows in Needs you, and the user's answer comes back to you here. Start nothing meanwhile.\n\n\
+The Follow-up as it was handed in:\n\n{description}\n\n\
+[Task id {id}: pass it as `id` to `rewrite_follow_up`.]",
+        id = t.id,
+        title = t.title,
+        project = t.project.trim(),
+        severity = severity_of(t),
+        description = t.description.trim(),
+    )
+}
+
+/// The `rewrite_follow_up` tool: the Lead hands in what Start delivery on a Follow-up asked of it.
+pub fn mcp_tools() -> Vec<Value> {
+    vec![json!({
+        "name": "rewrite_follow_up",
+        "description": "As the Lead, after the user pressed Start delivery on a Follow-up and Loft handed it to you: hand in what you found. `ticket`: it still happens, so Loft makes this same issue a Standalone ticket with your `title` and `body` (it needs its acceptance criteria), publishes it on GitHub when the project has a repo, and starts its Delivery. `no_longer_happens`: Loft closes the Follow-up with your `reason`, and nothing goes to GitHub. Refused for a Follow-up the user didn't hand you: only the user starts this.",
+        "inputSchema": { "type": "object", "properties": {
+            "id": { "type": "string", "description": "The Follow-up's Loft issue id, from your brief." },
+            "outcome": { "type": "string", "enum": ["ticket", "no_longer_happens"] },
+            "title": { "type": "string", "description": "For a ticket: its title, a few words." },
+            "body": { "type": "string", "description": "For a ticket: what to build and its `## Acceptance criteria`, a `- [ ]` list, in Markdown." },
+            "reason": { "type": "string", "description": "For no_longer_happens: why it no longer happens, in one sentence." }
+        }, "required": ["id", "outcome"] }
+    })]
+}
+
+/// Handle `rewrite_follow_up`. None for any other tool.
+pub async fn mcp_call(state: &AppState, me: &crate::db::Agent, name: &str, args: &Value) -> Option<Result<String, String>> {
+    (name == "rewrite_follow_up").then_some(())?;
+    Some(Box::pin(rewrite(state, me, args)).await)
+}
+
+async fn rewrite(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result<String, String> {
+    let arg = |k: &str| args[k].as_str().map(str::trim).unwrap_or_default().to_string();
+    let id = arg("id");
+    let _held = state.publish_locks.of(&format!("follow-up:{id}")).lock_owned().await;
+    let t = state.db.get_task(&id).map_err(|e| e.to_string())?.ok_or_else(|| format!("`{id}` isn't a Loft issue."))?;
+    let handed = t.follow_up.as_ref().and_then(|f| f.rewrite.as_ref()).is_some_and(|r| r.lead == me.id);
+    if !rewriting(&t) || !handed || t.agent_id.as_deref() != Some(me.id.as_str()) {
+        return Err(format!("\"{}\" isn't a Follow-up the user handed you to rewrite: only the user starts this, with Start delivery on its page, and Loft then hands it to the project's Lead.", t.title));
+    }
+    match arg("outcome").as_str() {
+        "ticket" => as_ticket(state, me, t, &arg("title"), &arg("body")).await,
+        "no_longer_happens" => {
+            let reason = arg("reason");
+            if reason.is_empty() {
+                return Err("no_longer_happens needs its `reason`: why it no longer happens, in one sentence. Nothing was closed.".into());
+            }
+            let mut t = t;
+            let before = t.clone();
+            let reason: String = reason.chars().take(2000).collect();
+            let fu = t.follow_up.get_or_insert_with(Default::default);
+            fu.rewrite = None;
+            fu.closed = Some(FollowUpClosed { by: me.id.clone(), by_name: me.name.clone(), role: "lead".into(), reason: reason.clone(), at: crate::db::now(), ..Default::default() });
+            t.agent_id = None;
+            t.summary = format!("No longer happens: {reason}");
+            let line = format!("Closed by {} (Lead): it no longer happens. {reason}", me.name);
+            if !crate::tasks::set_status(state, &mut t, "cancelled", &me.id, Some(&line)) {
+                return Err("Loft couldn't save the issue: try again.".into());
+            }
+            crate::mirror::write_through(state, &before, &t).await;
+            Ok(format!("Closed the Follow-up \"{}\" as no longer happening, with your reason. Nothing went to GitHub.", t.title))
+        }
+        o => Err(format!("outcome is \"{o}\": it must be ticket or no_longer_happens.")),
+    }
+}
+
+/// The `ticket` outcome: `t` becomes a Standalone ticket with `title` and `body`, the same issue, published on GitHub
+/// when its project has a repo, and its Delivery starts, delivered by `lead`'s group.
+async fn as_ticket(state: &AppState, lead: &crate::db::Agent, t: Task, title: &str, body: &str) -> Result<String, String> {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut missing = vec![];
+    if title.is_empty() {
+        missing.push("its `title`");
+    }
+    if body.is_empty() {
+        missing.push("its `body`");
+    } else if crate::delivery::acceptance_criteria(body).is_empty() {
+        missing.push("acceptance criteria in its `body` (a `## Acceptance criteria` section with a `- [ ]` list)");
+    }
+    if !missing.is_empty() {
+        return Err(format!("The ticket needs {}. Nothing changed: it's still a Follow-up.", missing.join(" and ")));
+    }
+    let before = t.clone();
+    let mut t = t;
+    t.title = title.chars().take(200).collect();
+    t.description = body.to_string();
+    t.labels.retain(|l| !l.eq_ignore_ascii_case(LABEL));
+    t.labels.push("ready-for-agent".into());
+    if let Some(fu) = t.follow_up.as_mut() {
+        fu.rewrite = None;
+    }
+    t.agent_id = None;
+    t.status = "inbox".into();
+    t.started_at = None;
+    t.error = String::new();
+    t.updated_at = crate::db::now();
+    state.db.save_task(&t).map_err(|e| e.to_string())?;
+    crate::tasks::emit(state, &t);
+    crate::tasks::log_status(state, &t, &lead.id, &format!("{} rewrote this Follow-up as a ticket.{}", lead.name, found_by_line(&before)));
+    state.emit(crate::state::Event::Issues { project: t.project.clone() });
+    // Published once already (Publish to GitHub): GitHub takes the new title, body and labels.
+    crate::mirror::write_through(state, &before, &t).await;
+    let (id, title) = (t.id.clone(), t.title.clone());
+    let not_started = |why: String| -> Result<String, String> {
+        let why = if why.ends_with('.') { why } else { format!("{why}.") };
+        if let Ok(Some(x)) = state.db.get_task(&id) {
+            crate::tasks::log_status(state, &x, &lead.id, &format!("Its Delivery didn't start: {why}"));
+        }
+        Ok(format!("\"{title}\" is a Standalone ticket now, but its Delivery didn't start: {why} The user can start it from its page."))
+    };
+    if t.github.is_none() && crate::repos::github_repo(state, &t.project).await.is_ok()
+        && let Err(e) = crate::mirror::publish(state, &t.id, &lead.id).await
+    {
+        return not_started(format!("it couldn't be published on GitHub: {e}"));
+    }
+    let agents = state.db.list_agents().unwrap_or_default();
+    let fresh = state.db.get_task(&t.id).map_err(|e| e.to_string())?.unwrap_or(t);
+    let group = (!crate::delivery::start_choices(state, &agents, &fresh).is_empty()).then(|| lead.team().to_string());
+    match Box::pin(crate::delivery::start_issue(state, &fresh.id, group.as_deref())).await {
+        Ok(v) => {
+            let on = fresh.github.as_ref().map_or_else(|| format!("Loft issue {}", fresh.id), |g| format!("#{} on {}", g.number, g.repo));
+            // With a Dev on the team, its first step is the Lead's own: handing the ticket out.
+            let next = match v.0["agent_id"].as_str() {
+                Some(id) if id == lead.id => "Loft wakes you to hand it to a Dev".to_string(),
+                _ => format!("{} has it", v.0["agent_name"].as_str().unwrap_or("the team")),
+            };
+            Ok(format!("\"{}\" is a Standalone ticket now ({on}), and its Delivery started: {next}.", fresh.title))
+        }
+        Err(e) => not_started(e.1),
+    }
 }
 
 /// The brief lines that list the open Follow-ups of `project`, highest severity first, then the most recently seen,
@@ -475,9 +683,10 @@ fn severity_word(t: &Task) -> &'static str {
 }
 
 /// Whether `t` shows in Needs you: an open Follow-up, medium or high. A low one doesn't interrupt; one leaves when it
-/// turns low, is dismissed, closes or becomes a ticket (it loses the `follow-up` label).
+/// turns low, is dismissed, closes or becomes a ticket (it loses the `follow-up` label), and while the Lead rewrites it
+/// (Start delivery): the Lead's question, if it asks one, is its own item.
 pub fn interrupts(t: &Task) -> bool {
-    is_follow_up(t) && t.state() == "open" && severity_of(t) != "low"
+    is_follow_up(t) && t.state() == "open" && severity_of(t) != "low" && !crate::tasks::is_active(t)
 }
 
 /// Where a Follow-up was found, for its Needs you item: "Found on #416 of spec Offline sync.", "Found on #416." (a

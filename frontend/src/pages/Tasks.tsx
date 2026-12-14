@@ -15,7 +15,7 @@ import { Sticker } from "../components/Sticker";
 import { GithubUser } from "../components/GithubUser";
 import { createdByMe, filterIssues, SOURCES } from "../lib/issueFilter";
 import { isStandaloneTicket } from "../lib/standaloneTicket";
-import { FOLLOW_UP_LABEL, isFollowUp } from "../lib/followUps";
+import { FOLLOW_UP_LABEL, isFollowUp, rewriteOf } from "../lib/followUps";
 import { FollowUpPanel } from "./FollowUpPanel";
 import { ClosedOnGithubCard, CommentBox, DeliveryCard, HandOffCard, NewTaskDialog, PublishCard, SpecTicketWait, StuckCard, TaskActions } from "./TaskActions";
 import { isSpec } from "../lib/issueOrder";
@@ -370,7 +370,8 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
 
       {followUp && <FollowUpPanel key={t.id} task={t} tasks={tasks} agentById={agentById} />}
       {t.state === "open" && t.github?.state === "closed" && ["in_progress", "blocked", "waiting_approval"].includes(t.status) && <ClosedOnGithubCard task={t} />}
-      {(t.status === "blocked" || t.status === "failed") && <StuckCard task={t} agents={agents} />}
+      {/* The Lead's question on a Follow-up it rewrites is in the Follow-up panel (#740). */}
+      {(t.status === "blocked" || t.status === "failed") && !(followUp && rewriteOf(t)) && <StuckCard task={t} agents={agents} />}
       {isSpec(t) && <SpecPanel key={t.id} spec={t} tasks={tasks} deliveries={deliveries} agentById={agentById} openTicket={openTicket} reload={reloadDeliveries} />}
       {isStandaloneTicket(t) && <DeliveryCard key={t.id} task={t} agentById={agentById} />}
       {t.state === "open" && !followUp && !isSpec(t) && !isStandaloneTicket(t) && <SpecTicketWait key={`wait-${t.id}`} task={t} deliveries={deliveries} reload={reloadDeliveries} />}

@@ -114,8 +114,11 @@ export function itemView(i: NeedsYouItem, host: string): ItemView {
  *  request is primary, and Deny secondary. */
 /** `says`: whether the card says "<label>: sent." once it answers; UI grill and Skip design don't, as the item changes in
  *  place (its Designer's chat to open) or leaves. */
-export function callLook(a: Pick<NeedsYouAction, "kind">): { variant: "primary" | "secondary"; icon: "palette" | "skip" | null; pendingLabel: string; breathe: boolean; says: boolean } {
+export function callLook(a: Pick<NeedsYouAction, "kind">): { variant: "primary" | "secondary"; icon: "palette" | "skip" | "play" | null; pendingLabel: string; breathe: boolean; says: boolean } {
   switch (a.kind) {
+    // A Follow-up's Start delivery (#740): the Lead rewrites it as a ticket, and the item leaves.
+    case "start_follow_up":
+      return { variant: "primary", icon: "play", pendingLabel: "Starting…", breathe: true, says: false };
     case "ui_grill":
       return { variant: "primary", icon: "palette", pendingLabel: "Starting…", breathe: false, says: false };
     case "team_setup":

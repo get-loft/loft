@@ -1,6 +1,7 @@
 // Follow-ups on the web (#738), in jsdom against a fake API: their own column on the Issues board, with the severity, who
 // found them, the ticket and the sightings on each card; the Follow-ups chip that hides and shows the column, remembered in
-// the browser; and the Issue page's Follow-up panel: severity, Dismiss (with its reason) and Reopen.
+// the browser; and the Issue page's Follow-up panel: severity, Dismiss (with its reason) and Reopen. Start delivery (#740):
+// the Lead checking it and writing the ticket, its question, its "no longer happens", and the ticket it becomes.
 import { after, afterEach, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
@@ -27,18 +28,35 @@ const MEDIUM = task("fu-medium", { title: "Retry test fails at midnight", labels
 const LOW = task("fu-low", { title: "Settings sheet clips long names", labels: ["follow-up"], created_at: ago(5), follow_up: fu({ severity: "low", found_by: "des", role: "designer", ticket: 418 }) });
 const PLAIN = task("plain", { title: "Crash when the export folder is missing" });
 const agent = (id: string, name: string, role: string) => ({ id, name, project: "kiln", group: "kiln", role, avatar: { svg: "<svg/>" }, status: "idle", status_text: "", running: false, interval_minutes: 0 });
-const AGENTS = [agent("sec", "Kiln Security", "security"), agent("qa", "Kiln QA", "qa"), agent("des", "Kiln Designer", "designer")];
+const AGENTS = [agent("sec", "Kiln Security", "security"), agent("qa", "Kiln QA", "qa"), agent("des", "Kiln Designer", "designer"), agent("lead", "Kiln Lead", "lead"), agent("dev", "Kiln Dev", "dev")];
+/** HIGH after Start delivery: the Lead has it since 72s ago. */
+const REWRITE = { lead: "lead", lead_name: "Kiln Lead", at: new Date(Date.now() - 72_000).toISOString() };
+const WORKING = { ...HIGH, status: "in_progress", agent_id: "lead", follow_up: { ...HIGH.follow_up, rewrite: REWRITE } };
 
 let calls: { method: string; url: string; body: any }[] = [];
 let refuse: string | null = null;
+/** Holds the next POST's answer until it's called: what the screen shows while the server works. */
+let hold: { release: () => void; wait: Promise<void> } | null = null;
+const holdNext = () => {
+  let release = () => {};
+  const wait = new Promise<void>((r) => (release = r));
+  hold = { release, wait };
+  return hold;
+};
+/** Issues `GET /api/issues` gives besides the usual ones, and the issue page's Delivery (`/delivery`). */
+let extra: object[] = [];
+let delivery: object | null = null;
 /** `GET /api/repos`: the projects with a GitHub repo. */
 let repos: object[] = [];
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   const method = init?.method ?? "GET", body = init?.body ? JSON.parse(String(init.body)) : undefined;
   if (method !== "GET") calls.push({ method, url, body });
+  if (hold && method !== "GET") { const h = hold; hold = null; await h.wait; }
   if (refuse && method !== "GET") return new Response(JSON.stringify({ error: refuse }), { status: 500 });
   const out = /\/api\/agents$/.test(url) ? AGENTS
-    : /\/api\/issues$/.test(url) ? [SPEC, HIGH, MEDIUM, LOW, PLAIN]
+    : /\/api\/issues$/.test(url) ? [SPEC, HIGH, MEDIUM, LOW, PLAIN, ...extra]
+    : /\/start-delivery$/.test(url) ? { ok: true, duplicate: false, rewriting: true, agent_id: "lead", agent_name: "Kiln Lead", task: WORKING }
+    : /\/delivery$/.test(url) ? delivery
     : /\/api\/repos$/.test(url) ? repos
     : /\/api\/deliveries\/summary$/.test(url) || /\/comments(\?|$)/.test(url) ? []
     : /\/dismiss$/.test(url) ? { ...HIGH, state: "closed", status: "cancelled" }
@@ -55,11 +73,13 @@ before(async () => {
   ({ FollowUpPanel } = await vite.ssrLoadModule("/src/pages/FollowUpPanel.tsx"));
 });
 after(() => { vite.close(); dom.window.close(); });
-afterEach(() => { calls = []; refuse = null; repos = []; document.body.innerHTML = ""; localStorage.clear(); });
+afterEach(() => { calls = []; refuse = null; hold = null; extra = []; delivery = null; repos = []; document.body.innerHTML = ""; localStorage.clear(); });
 
-/** The Issues page at `url`. */
+/** The Issues page at `url`. The issues are read again: the live list keeps them across tests. */
 async function page(url: string) {
   const { createRoot } = await import("react-dom/client");
+  const { tasksList } = await vite.ssrLoadModule("/src/hooks/lists.ts");
+  await act(() => tasksList.reload());
   const { Routes, Route } = await vite.ssrLoadModule("/test/withRouter.ts");
   const { default: TasksPage } = await vite.ssrLoadModule("/src/pages/Tasks.tsx");
   const div = document.body.appendChild(document.createElement("div"));
@@ -294,5 +314,92 @@ test("a refused Dismiss keeps the dialog open with the error", async () => {
     const dlg = document.querySelector("[role=dialog]")!;
     assert.ok(dlg);
     assert.match(text(dlg), /This Follow-up is already closed \(cancelled\)\./);
+  } finally { await done(); }
+});
+
+test("Start delivery is one click: the button breathes while the server answers, then the Lead is writing the ticket", async () => {
+  const { div, done } = await panel(HIGH);
+  try {
+    assert.match(text(div), /Start delivery: the Lead checks it still happens, rewrites it as a ticket and its Delivery starts\./);
+    const startBtn = button(div, /Start delivery/);
+    assert.match(startBtn.className, /btn-primary/);
+    assert.ok(startBtn.querySelector("svg"), "its play icon");
+    const h = holdNext();
+    await click(startBtn);
+    assert.deepEqual(calls, [{ method: "POST", url: "/api/issues/fu-high/start-delivery", body: undefined }], "no confirmation first");
+    const waiting = button(div, /Starting…/);
+    assert.ok(waiting.disabled && /animate-breathe/.test(waiting.className), waiting.className);
+    await act(async () => { h.release(); await new Promise((r) => setTimeout(r, 10)); });
+    const s = div.querySelector("section")!;
+    assert.equal(s.getAttribute("data-rewrite"), "working");
+    assert.match(text(s), /^Follow-up → ticket ✻ 1m 1\d ?s · Kiln Lead is checking it still happens and writing the ticket… The Delivery starts on its own when the ticket is ready\.$/);
+    assert.equal(buttons(div).length, 0, "nothing to press again");
+  } finally { await done(); }
+});
+
+test("a refused Start delivery says what failed and the panel stays as it was", async () => {
+  const { div, done } = await panel(HIGH);
+  try {
+    refuse = "kiln has no Lead to check it and rewrite it as a ticket: add a Lead to its team, or Dismiss it.";
+    await click(button(div, /Start delivery/));
+    assert.match(text(div), /kiln has no Lead to check it and rewrite it as a ticket: add a Lead to its team, or Dismiss it\./);
+    assert.ok(button(div, /Start delivery/) && button(div, /Dismiss/), "the panel is back to normal");
+    assert.equal(div.querySelector("[data-rewrite]"), null);
+  } finally { await done(); }
+});
+
+test("the Lead's question: the panel needs you, with the question and Answer in Needs you, and the page has no Blocked card", async () => {
+  const q = "redact only the token, or drop request logging?";
+  const asking = { ...WORKING, status: "blocked", error: q };
+  const { div, done } = await panel(asking);
+  try {
+    const s = div.querySelector("section")!;
+    assert.equal(s.getAttribute("data-rewrite"), "asking");
+    assert.ok(s.classList.contains("border-warn/35"), s.className);
+    assert.equal(text(s), `Needs you Kiln Lead asks: ${q} Answer in Needs you`);
+    assert.match(text(s).slice(0, 9), /Needs you/);
+    assert.ok([...s.querySelectorAll("div")].some((d) => d.textContent === "Needs you" && d.classList.contains("text-warn")));
+    const link = s.querySelector("a")!;
+    assert.equal(link.getAttribute("href"), "/needs-you?item=task%3Afu-high%3Ablocked");
+    assert.match(link.className, /\bbtn\b/);
+  } finally { await done(); }
+  extra = [{ ...asking, id: "fu-asking" }];
+  const p = await page("/issues?open=fu-asking");
+  try {
+    const d = document.querySelector("[role=dialog]")!;
+    assert.doesNotMatch(text(d), /Blocked|Send to…/, "one place to answer");
+    assert.match(text(d), /Kiln Lead asks:/);
+  } finally { await p.done(); }
+});
+
+test("closed by the Lead: Closed · not planned, the Lead's reason, and Reopen", async () => {
+  const reason = "it no longer happens since #421 moved logging off the worker.";
+  const closed = { ...HIGH, id: "fu-gone", state: "closed", status: "cancelled", agent_id: null, completed_at: ago(3), follow_up: { ...HIGH.follow_up, closed: { by: "lead", by_name: "Kiln Lead", role: "lead", commit: "", reason, at: ago(3) } } };
+  const { div, done } = await panel(closed);
+  try {
+    const s = div.querySelector("section")!;
+    assert.ok(s.classList.contains("panel"));
+    assert.equal(text(s), `Follow-up · closed Kiln Lead: ${reason} Reopen`);
+    assert.equal(s.querySelectorAll("img").length, 1, "the Lead's sticker");
+    await click(button(div, /Reopen/));
+    assert.deepEqual(calls, [{ method: "PATCH", url: "/api/issues/fu-gone", body: { status: "inbox" } }]);
+  } finally { await done(); }
+  extra = [closed];
+  const p = await page("/issues?open=fu-gone");
+  try {
+    assert.match(text(document.querySelector("[role=dialog] header h1 + div")), /^Closed · not planned Follow-up/);
+  } finally { await p.done(); }
+});
+
+test("rewritten as a ticket, the page is a Standalone ticket's: no Follow-up chip or panel, its started Delivery card", async () => {
+  extra = [task("fu-ticket", { title: "Redact the session token in sync.log", labels: ["ready-for-agent"], created_by: "sec", follow_up: { ...HIGH.follow_up, rewrite: null } })];
+  delivery = { state: "running", started: true, standalone: true, can_pause: true, state_line: { tone: "running", text: "Running." }, agent_id: "dev", agent_name: "Kiln Dev", pr: 431 };
+  const { done } = await page("/issues?open=fu-ticket");
+  try {
+    const d = document.querySelector("[role=dialog]")!;
+    assert.doesNotMatch(text(d.querySelector("header h1 + div")), /Follow-up/);
+    assert.equal(d.querySelector("section[aria-label='Follow-up']"), null);
+    assert.match(text(d), /with Kiln Dev/);
+    assert.match(text(d), /PR # ?431/);
   } finally { await done(); }
 });
