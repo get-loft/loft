@@ -360,6 +360,8 @@ async fn serve() -> anyhow::Result<()> {
     // Before any run starts: the runs Deliveries were waiting on were lost with the last process.
     // The work the last process held for its restart, which also says whether it restarted on purpose.
     let held = agents::take_held(&state);
+    // A Follow-up's rewrite whose Lead's run was lost goes back to open (#740).
+    follow_ups::lost_on_restart(&state, &held);
     let lost = delivery::stall_lost_runs(&state);
     tokio::spawn(agents::scheduler(state.clone()));
     tokio::spawn(loops::scheduler(state.clone()));

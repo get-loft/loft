@@ -1265,6 +1265,7 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
                 }
             };
             crate::delivery::run_ended_with(&state, &agent_id, failed.as_deref()).await;
+            crate::follow_ups::run_ended(&state, &agent_id).await;
             // Test browsers the run left open hold gigabytes of memory: stop them, and say so in the next run.
             let closed = crate::processes::stop_test_browsers(&state.cfg.storage_dir, &agent_id).await;
             // On Windows, what a Loft that restarts will know of the agent's job (see job.rs).

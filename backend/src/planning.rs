@@ -7715,6 +7715,62 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_lead_run_ending_with_no_answer_or_a_restart_puts_the_follow_up_back_to_open() {
+        let st = state();
+        let _fake = own_fake(&st);
+        let name = "fu-lost";
+        let (lead, _, _, fu) = follow_up_project(&st, name);
+        let press = || crate::delivery::start_from_issue(State(st.clone()), Path(fu.id.clone()));
+        let get = || st.db.get_task(&fu.id).unwrap().unwrap();
+        let open = |t: &crate::db::Task| (t.status.clone(), t.agent_id.clone(), t.follow_up.as_ref().unwrap().rewrite.is_none());
+        let ended = format!("{name}'s run ended without rewriting it as a ticket or closing it: it's a Follow-up again");
+        press().await.unwrap();
+
+        // An earlier run of the Lead ends while the one with the brief is queued: it carries on.
+        crate::follow_ups::run_ended(&st, &lead.id).await;
+        assert_eq!(get().status, "in_progress");
+        // The run with the brief ends with neither answer: it's a Follow-up again, in Needs you, and Start works again.
+        st.rt.lock().unwrap().queued.remove(&lead.id);
+        crate::follow_ups::run_ended(&st, &lead.id).await;
+        assert_eq!(open(&get()), ("inbox".to_string(), None, true));
+        assert_eq!(status_lines(&st, &fu.id).last().unwrap(), &(lead.id.clone(), ended.clone()));
+        assert!(needs_you_item(&st, &format!("follow_up:{}", fu.id)).is_some(), "back in Needs you");
+        assert_eq!(press().await.unwrap().0["duplicate"], false);
+        assert_eq!(woken(&st, &lead).len(), 1, "woken again");
+
+        // Asking the user isn't a run with no answer: it waits for the user.
+        crate::tasks::mcp_call(&st, &lead, "update_issue", &json!({ "id": fu.id, "status": "blocked", "error": "Which log?" }), |_| Err("none".into())).unwrap().unwrap();
+        st.rt.lock().unwrap().queued.remove(&lead.id);
+        crate::follow_ups::run_ended(&st, &lead.id).await;
+        assert_eq!(get().status, "blocked");
+
+        // A restart: kept when the last process held a run of the Lead for it, else back to open.
+        let body: crate::tasks::CommentBody = serde_json::from_value(json!({ "text": "The sync log.", "send": true })).unwrap();
+        crate::tasks::add_comment(State(st.clone()), Path(fu.id.clone()), Json(body)).await.unwrap();
+        let held = crate::agents::HeldRun { agent_id: lead.id.clone(), prompt: "x".into(), trigger: "user".into(), for_user: true, fresh: false, delivery: None, msg: None, throwaway: false };
+        crate::follow_ups::lost_on_restart(&st, &[held]);
+        assert_eq!(get().status, "in_progress");
+        crate::follow_ups::lost_on_restart(&st, &[]);
+        assert_eq!(open(&get()), ("inbox".to_string(), None, true));
+        assert_eq!(status_lines(&st, &fu.id).last().unwrap(), &(lead.id.clone(), format!("Loft restarted while {name} was rewriting it: it's a Follow-up again")));
+        // Dismiss works again.
+        assert!(crate::follow_ups::dismiss_route(State(st.clone()), Path(fu.id.clone()), None).await.is_ok());
+
+        // A run lost some other way (the Lead isn't running and nothing put it back): pressed again, it's new.
+        crate::tasks::update(State(st.clone()), Path(fu.id.clone()), Json(json!({ "status": "inbox" }))).await.unwrap();
+        press().await.unwrap();
+        {
+            let mut rt = st.rt.lock().unwrap();
+            rt.queued.remove(&lead.id);
+            rt.running.remove(&lead.id);
+        }
+        let v = press().await.unwrap().0;
+        assert_eq!((&v["duplicate"], &v["rewriting"]), (&json!(false), &json!(true)));
+        assert_eq!(get().status, "in_progress");
+        assert!(status_lines(&st, &fu.id).iter().rev().nth(1).is_some_and(|l| l.1 == ended), "{:?}", status_lines(&st, &fu.id));
+    }
+
+    #[tokio::test]
     async fn no_agent_starts_a_follow_ups_delivery_by_tool() {
         let st = state();
         let fake = own_fake(&st);

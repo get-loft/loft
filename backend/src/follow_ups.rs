@@ -460,7 +460,15 @@ pub async fn start(state: &AppState, id: &str) -> crate::api::ApiResult<Value> {
     let lead_of = |t: &Task| t.follow_up.as_ref().and_then(|f| f.rewrite.clone()).unwrap_or_default();
     if rewriting(&t) {
         let r = lead_of(&t);
-        return Ok(axum::Json(json!({ "ok": true, "duplicate": true, "rewriting": true, "agent_id": r.lead, "agent_name": r.lead_name, "task": t })));
+        // Under way only while the Lead's run is alive (or it asked the user): one whose run ended without an answer
+        // and wasn't put back yet is pressed again as new.
+        if t.status != "in_progress" || crate::agents::is_running(state, &r.lead) {
+            return Ok(axum::Json(json!({ "ok": true, "duplicate": true, "rewriting": true, "agent_id": r.lead, "agent_name": r.lead_name, "task": t })));
+        }
+        let line = format!("{}'s run ended without rewriting it as a ticket or closing it: it's a Follow-up again", r.lead_name);
+        if !back_to_open(state, &mut t, &line) {
+            return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "couldn't save the issue".into()));
+        }
     }
     if !is_follow_up(&t) {
         return Err(bad("This isn't a Follow-up any more: reload its page."));
@@ -492,6 +500,59 @@ pub async fn start(state: &AppState, id: &str) -> crate::api::ApiResult<Value> {
     crate::tasks::log_status(state, &t, "user", &format!("Start delivery: sent to {} by you, to check it still happens and rewrite it as a ticket", lead.name));
     crate::agents::enqueue_with(state, &lead.id, Some(rewrite_brief(state, &t)), json!({ "task_id": t.id, "task_role": "brief" }), "user");
     Ok(axum::Json(json!({ "ok": true, "duplicate": false, "rewriting": true, "agent_id": lead.id, "agent_name": lead.name, "task": t })))
+}
+
+/// Puts a Follow-up whose rewrite went nowhere back to open, as it was before Start delivery: nobody on it, no rewrite,
+/// in the Inbox (and in Needs you again when it's medium or high), with `line` in its thread. False when it couldn't
+/// be saved.
+fn back_to_open(state: &AppState, t: &mut Task, line: &str) -> bool {
+    let by = t.follow_up.as_ref().and_then(|f| f.rewrite.as_ref()).map(|r| r.lead.clone()).unwrap_or_default();
+    if let Some(fu) = t.follow_up.as_mut() {
+        fu.rewrite = None;
+    }
+    t.agent_id = None;
+    t.started_at = None;
+    t.error = String::new();
+    crate::tasks::set_status(state, t, "inbox", &by, Some(line))
+}
+
+/// The Follow-ups `lead` is rewriting and hasn't answered yet: working on them, not waiting for the user's answer.
+fn unanswered(state: &AppState, lead: Option<&str>) -> Vec<Task> {
+    state
+        .db
+        .list_tasks()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| rewriting(t) && t.status == "in_progress")
+        .filter(|t| t.follow_up.as_ref().and_then(|f| f.rewrite.as_ref()).is_some_and(|r| lead.is_none_or(|l| r.lead == l)))
+        .collect()
+}
+
+/// A run of `agent_id` ended: each Follow-up it was rewriting that it left with no answer (neither `rewrite_follow_up`
+/// nor a question with `update_issue` blocked) goes back to open, so the user can press Start delivery again or
+/// Dismiss it, and it's back in Needs you. Not while another run of the agent is queued: that one carries on.
+pub async fn run_ended(state: &AppState, agent_id: &str) {
+    if state.rt.lock().unwrap().queued.get(agent_id).is_some_and(|q| !q.is_empty()) {
+        return;
+    }
+    for t in unanswered(state, Some(agent_id)) {
+        let _held = state.publish_locks.of(&format!("follow-up:{}", t.id)).lock_owned().await;
+        let Some(mut t) = state.db.get_task(&t.id).ok().flatten().filter(|t| rewriting(t) && t.status == "in_progress") else { continue };
+        let name = t.follow_up.as_ref().and_then(|f| f.rewrite.as_ref()).map(|r| r.lead_name.clone()).unwrap_or_default();
+        back_to_open(state, &mut t, &format!("{name}'s run ended without rewriting it as a ticket or closing it: it's a Follow-up again"));
+    }
+}
+
+/// At start-up, before any run: the Follow-ups whose Lead's run was lost with the last process go back to open, unless
+/// the last process `held` a run of that Lead for its restart (it carries on, and [`run_ended`] follows it).
+pub fn lost_on_restart(state: &AppState, held: &[crate::agents::HeldRun]) {
+    for mut t in unanswered(state, None) {
+        let r = t.follow_up.as_ref().and_then(|f| f.rewrite.clone()).unwrap_or_default();
+        if held.iter().any(|h| h.agent_id == r.lead) {
+            continue;
+        }
+        back_to_open(state, &mut t, &format!("Loft restarted while {} was rewriting it: it's a Follow-up again", r.lead_name));
+    }
 }
 
 /// The Lead's brief for a Follow-up the user pressed Start delivery on.
