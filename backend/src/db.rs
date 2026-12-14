@@ -1103,6 +1103,34 @@ pub struct FollowUp {
     pub delivery_repo: String,
     pub delivery_spec: i64,
     pub spec_id: String,
+    /// How many times agents found it, the first included (0 on a record kept before it was counted: once).
+    pub seen: u32,
+    /// Each time an agent found it again after it was handed in, oldest first.
+    pub seen_again: Vec<Sighting>,
+}
+
+impl FollowUp {
+    /// How many times agents found it, the first included.
+    pub fn times_seen(&self) -> u32 {
+        self.seen.max(1)
+    }
+}
+
+/// A Follow-up found again: by which agent (its name then and its role), on which ticket, and when.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct Sighting {
+    pub by: String,
+    pub by_name: String,
+    pub role: String,
+    /// The ticket's number (0 in the final review of the spec PR, or a plan kept in Loft), Loft issue id, title and repo.
+    pub ticket: i64,
+    pub ticket_id: String,
+    pub ticket_title: String,
+    pub ticket_repo: String,
+    pub delivery_repo: String,
+    pub delivery_spec: i64,
+    pub at: String,
 }
 
 fn read_agent(c: &Connection, id: &str) -> Result<Option<Agent>> {
