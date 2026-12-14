@@ -394,6 +394,8 @@ test("an update that waits for the click: the pill says so (its dot below 1280),
     assert.deepEqual(installs, [sha, sha]);
     assert.equal(button.textContent, "Updating…");
   } finally {
+    // The click holds every Update to button until the status moves on (#731): it does, so the next test starts clean.
+    (await vite.ssrLoadModule("/src/components/UpdateStatus.tsx")).settleUpdate(waiting);
     done();
     act(() => toaster.unmount());
     update = waiting;
