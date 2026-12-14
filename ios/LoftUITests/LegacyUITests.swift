@@ -1329,6 +1329,18 @@ final class LoftLegacyUITests: XCTestCase {
         XCTAssertLessThan(delete.frame.minY - confirm.frame.maxY, 150, "the confirmation sits just above Delete agent")
     }
 
+    /// An agent message card's ticket chip opens the issue from the bottom of its 44pt touch area too (#1222): the
+    /// selectable text just under it took those taps.
+    func testTicketChipOpensFromTheBottomOfItsTouchArea() {
+        let app = launch()
+        openOrchestratorChat(app)
+        let chip = app.buttons["Issue #42 Implement settings functionality"].firstMatch
+        XCTAssertTrue(chip.appears(timeout: 5))
+        XCTAssertEqual(chip.frame.height, 44, accuracy: 1)
+        chip.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.9)).tap()
+        XCTAssertTrue(chip.disappears(timeout: 3), "the issue opens")
+    }
+
     private func wait(_ done: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(5)
         while !done(), Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.2)) }
