@@ -20,7 +20,7 @@ import { memberLabel, useOrg } from "../../lib/org";
 import { PermissionCard } from "./PermissionCard";
 import { PullRequestCard } from "./PullRequestCard";
 import { MessagePrs, PrsContext } from "./TaggedPrs";
-import { MD_CODE, MessageComponents, placedRefs, splitComponents } from "./Components";
+import { CutText, MD_CODE, MessageComponents, placedRefs, splitComponents } from "./Components";
 import { MessageIssues } from "./IssueCard";
 import { useTasks } from "../../hooks/lists";
 import { issueIdFrom } from "../../lib/issueLinks";
@@ -1254,7 +1254,9 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
           </div>
         )}
         {m.content && (
-          <div className={cx("min-w-0 max-w-[80%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl rounded-br-md bg-white/[0.07] px-4 py-2.5 text-[14px]", m.meta?.cancelled && "text-fg-3 line-through")}>{taskText(m)}</div>
+          <div className="min-w-0 max-w-[80%] overflow-hidden rounded-2xl rounded-br-md bg-white/[0.07]">
+            <CutText className={cx("whitespace-pre-wrap [overflow-wrap:anywhere] px-4 py-2.5 text-[14px]", m.meta?.cancelled && "text-fg-3 line-through")}>{taskText(m)}</CutText>
+          </div>
         )}
         <MessageTasks m={m} />
         <MessageTags m={m} />
