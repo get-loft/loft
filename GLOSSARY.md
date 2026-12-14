@@ -100,6 +100,10 @@ _Avoid_: CI policy, CI level, light CI
 A CI job that failed on GitHub Actions and passed when Loft re-ran it. On a red CI, of a ticket or of the ready PR, Loft re-runs the failed jobs once per commit before any Change round opens; if they pass the Delivery goes on and keeps the job and the link to its failed run, listed in its done summary and its API (`measures.flaky`); if they fail again, the Change round opens with the re-run's log. A failure that isn't an Actions job, a commit already re-run, a Billing block and a failure of GitHub's infrastructure keep their own rules. The re-run's minutes count in the Delivery's Actions minutes.
 _Avoid_: Retry, intermittent test, instability
 
+**Follow-up**:
+A problem found during a Delivery that the ticket under work didn't cause, so it doesn't hold the ticket: an older bug, a test that was already broken or flaky, a weakness in code the ticket didn't touch. Every role hands its Follow-ups to Loft, which keeps the record: a reviewer with its verdict, the Dev with its submit. No agent opens an issue for one during a Delivery. A problem in the code the ticket brought is never a Follow-up, however small: it is a change to ask for, and goes in the Change round. A test that was already broken or flaky, when fixing it changes only test or docs files, is fixed on the spot by a reviewer whose agent can fix those, on the spec branch, and isn't a Follow-up.
+_Avoid_: Finding, tech debt, out-of-scope issue, pendência
+
 **Billing block**:
 GitHub refused to start a Delivery's CI jobs because the account's payments failed or its Actions spending limit was reached. Loft stalls the Delivery with a Needs you item linking the billing page, never opens a Change round for it, and reruns the failed jobs when the user resumes.
 _Avoid_: CI failure, quota error
