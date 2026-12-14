@@ -7455,6 +7455,73 @@ pub(crate) mod tests {
         assert_eq!(status_lines(&st, &fu.id).last().unwrap(), &(dev.id.clone(), "Closed: Builder (Dev) says it no longer happens, checked at commit `0123abc` on ticket #42 \"API\", in the Delivery of spec #40".to_string()));
     }
 
+    #[tokio::test]
+    async fn a_hand_labelled_follow_up_seen_again_starts_its_record_and_is_counted() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fu-hand", "octo/fu-hand");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        let qa = &team[0];
+        // Labelled by hand: no Follow-up record, listed as low.
+        let (hand, _) = crate::tasks::create(&st, &json!({ "title": "Hand-labelled", "project": name, "labels": ["follow-up"] }), "user").unwrap();
+        assert!(hand.follow_up.is_none());
+        assert!(crate::follow_ups::open_in_brief(&st, name, "x").contains(&format!("  - low: \"Hand-labelled\" (`{}`)\n", hand.id)));
+
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def", "fed4321abc"], "seen_again": [hand.id] })).await.unwrap();
+        assert!(out.contains("Loft counted the Follow-up \"Hand-labelled\" as seen again."), "{out}");
+        let rec = st.db.get_task(&hand.id).unwrap().unwrap().follow_up.unwrap();
+        assert_eq!((rec.seen, rec.severity.as_str(), rec.seen_again.len(), rec.seen_again[0].by.as_str(), rec.seen_again[0].ticket), (2, "low", 1, dev.id.as_str(), 41));
+        let posted = pr_comments(&fake, slug);
+        assert!(posted[0].contains("**Follow-ups** seen again (1):\n- **low** ") && posted[0].contains(&hand.id) && posted[0].ends_with(": seen 2×"), "{}", posted[0]);
+
+        // Counted again from there, by a verdict.
+        tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok", "seen_again": [hand.id] })).await.unwrap();
+        let rec = st.db.get_task(&hand.id).unwrap().unwrap().follow_up.unwrap();
+        assert_eq!((rec.seen, rec.seen_again.len(), rec.seen_again[1].role.as_str()), (3, 2, "qa"));
+        let verdict = pr_comments(&fake, slug).into_iter().find(|c| c.starts_with("**QA** (qa agent) passed ticket #41")).unwrap();
+        assert!(verdict.contains("**Follow-ups** seen again (1):\n- **low** ") && verdict.ends_with(": seen 3×"), "{verdict}");
+        assert_eq!(
+            status_lines(&st, &hand.id)[1..],
+            [
+                (dev.id.clone(), "Seen again by Builder (Dev) on ticket #41 \"Store\", in the Delivery of spec #40: seen 2×".to_string()),
+                (qa.id.clone(), "Seen again by qa agent (QA) on ticket #41 \"Store\", in the Delivery of spec #40: seen 3×".to_string()),
+            ]
+        );
+        assert!(crate::follow_ups::open_in_brief(&st, name, "x").contains(&format!("  - low: \"Hand-labelled\" (`{}`, seen 3×)", hand.id)));
+    }
+
+    #[tokio::test]
+    async fn the_final_review_sees_a_follow_up_again_and_its_fixes_close_one() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fu-final-seen", "octo/fu-final-seen");
+        let (dev, team) = building_both(&st, &fake, name, &["code_reviewer"]).await;
+        let cr = &team[0];
+        let seen = saved_follow_up(&st, name, "Flaky login test", "medium", "inbox");
+        let gone = saved_follow_up(&st, name, "Stale cache", "high", "inbox");
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        assert_eq!(delivery(&st, slug).state, "final_review");
+
+        let out = tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "api.rs:3 drops the error.", "seen_again": [seen.id] })).await.unwrap();
+        assert!(out.contains("Loft counted the Follow-up \"Flaky login test\" as seen again."), "{out}");
+        let rec = st.db.get_task(&seen.id).unwrap().unwrap().follow_up.unwrap();
+        let s = &rec.seen_again[0];
+        assert_eq!((rec.seen, s.role.as_str(), s.ticket, s.ticket_id.as_str(), s.delivery_spec), (2, "code_reviewer", 0, "", 40));
+        assert_eq!(status_lines(&st, &seen.id), [(cr.id.clone(), "Seen again by code_reviewer agent (Code reviewer) on the final review of spec PR #500, in the Delivery of spec #40: seen 2×".to_string())]);
+        let verdict = pr_comments(&fake, slug).pop().unwrap();
+        assert!(verdict.starts_with("**Code reviewer** (code_reviewer agent) asks for changes on the spec PR.\n\napi.rs:3 drops the error.\n\n**Follow-ups** seen again (1):\n- **medium** ") && verdict.ends_with(": seen 2×"), "{verdict}");
+
+        // The Dev's fixes for the spec PR close one that no longer happens.
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 500, "commits": ["feed1234"], "no_longer_happens": [{ "id": gone.id, "commit": "feed1234" }] })).await.unwrap();
+        assert!(out.contains("Loft closed the Follow-up \"Stale cache\": it no longer happens."), "{out}");
+        assert_eq!(st.db.get_task(&gone.id).unwrap().unwrap().status, "done");
+        assert_eq!(status_lines(&st, &gone.id), [(dev.id.clone(), "Closed: Builder (Dev) says it no longer happens, checked at commit `feed123` on the final review of spec PR #500, in the Delivery of spec #40".to_string())]);
+        let posted = pr_comments(&fake, slug).pop().unwrap();
+        assert!(posted.starts_with("**Dev** (Builder) submitted fixes for spec PR #500.\n\n**Follow-ups** that no longer happen, closed (1):\n- ") && posted.ends_with(", checked at `feed123`"), "{posted}");
+        assert_eq!(follow_ups_of(&st, name).len(), 2, "no new issue");
+    }
+
     // ---- Briefs: Follow-up or changes, and an already broken test is fixed on the spot (#736) ----
 
     /// The four Follow-up rules in brief `b`: what one is and the field it goes in on `tool`, that a problem the work

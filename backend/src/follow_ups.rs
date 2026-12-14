@@ -282,7 +282,8 @@ pub async fn save(state: &AppState, made: &Made) {
     for (f, sighting) in &made.seen {
         // Read again: it may have changed since it was checked.
         let Some(mut t) = state.db.get_task(&f.id).ok().flatten() else { continue };
-        let Some(fu) = t.follow_up.as_mut() else { continue };
+        // One labelled by hand has no record yet: it starts one, found once and low, as the brief listed it.
+        let fu = t.follow_up.get_or_insert_with(|| FollowUp { severity: "low".into(), seen: 1, ..Default::default() });
         fu.seen = fu.times_seen() + 1;
         fu.seen_again.push(sighting.clone());
         let times = fu.seen;
@@ -321,7 +322,7 @@ pub fn listed(state: &AppState, made: &Made, local: bool) -> String {
         Some(web) => format!("[{}]({web}/issues/{})", t.title, t.id),
         None => format!("{} (Loft issue `{}`)", t.title, t.id),
     };
-    let sev = |t: &Task| t.follow_up.as_ref().map_or("low", |f| f.severity.as_str()).to_string();
+    let sev = |t: &Task| t.follow_up.as_ref().map(|f| f.severity.as_str()).filter(|s| SEVERITIES.contains(s)).unwrap_or("low").to_string();
     let mut parts = vec![];
     if !made.new.is_empty() {
         let lines: Vec<String> = made.new.iter().map(|t| format!("- **{}** {}", sev(t), link(t))).collect();
