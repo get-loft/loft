@@ -524,6 +524,7 @@ async fn follow_renames(state: &AppState, project: &str, repo: &str, report: &mu
         .collect();
     others.sort_by_key(|r| r.to_lowercase());
     others.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    let mut relinked = false;
     for other in others {
         match renamed_to(state, &other).await {
             Ok(Some(now)) if now.eq_ignore_ascii_case(repo) => {}
@@ -542,8 +543,13 @@ async fn follow_renames(state: &AppState, project: &str, repo: &str, report: &mu
                 crate::tasks::emit(state, &t);
                 crate::tasks::log_status(state, &t, FROM_GITHUB, &format!("{was} is {repo}#{n} now: its repo was renamed or moved"));
                 report.updated += 1;
+                relinked = true;
             }
         }
+    }
+    // Planning or a Delivery may have brought one in under the new name already: the two join.
+    if relinked {
+        join_duplicates(state);
     }
     Ok(())
 }
@@ -2799,6 +2805,76 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_loft_edit_on_its_way_to_github_is_never_closed_by_a_read_meanwhile() {
+        let st = state();
+        let fake = own_fake(&st);
+        let repo = "octo/on-its-way";
+        project(&st, "on-its-way", Some("https://github.com/octo/on-its-way"));
+        let at = "2026-10-02T00:00:00Z";
+        // Closed on GitHub; the user just reopened it in Loft, and the reopen isn't on GitHub yet.
+        let t = Task {
+            id: "reopened".into(),
+            title: "#1".into(),
+            kind: "todo".into(),
+            status: "inbox".into(),
+            project: "on-its-way".into(),
+            github: Some(link(repo, &gh(repo, 1, "#1", "closed", at))),
+            ..Default::default()
+        };
+        st.db.save_task(&t).unwrap();
+        fake.route("GET", "/repos/octo/on-its-way/issues", 200, json!([]));
+        fake.route("GET", "/repos/octo/on-its-way/issues/1", 200, gh(repo, 1, "#1", "closed", at));
+
+        let writing = Writing::new(&st, &t.id);
+        for full in [true, false] {
+            let r = sync_project(&st, "on-its-way", full).await.unwrap();
+            assert_eq!((st.db.get_task(&t.id).unwrap().unwrap().status.as_str(), r.updated), ("inbox", 0), "full read: {full}");
+        }
+
+        // Had the write failed, GitHub wins: the next read closes it, as GitHub closed it.
+        drop(writing);
+        let r = sync_project(&st, "on-its-way", false).await.unwrap();
+        assert_eq!((st.db.get_task(&t.id).unwrap().unwrap().status.as_str(), r.updated), ("done", 1));
+    }
+
+    #[tokio::test]
+    async fn a_full_read_settles_left_open_issues_linked_to_another_repo() {
+        let st = state();
+        let fake = own_fake(&st);
+        let other = "octo/elsewhere";
+        project(&st, "here", Some("https://github.com/octo/here"));
+        let at = "2026-10-02T00:00:00Z";
+        // Linked to a repo other than the project's, closed on GitHub, open in Loft, and nobody works on them.
+        for n in [1, 2] {
+            st.db
+                .save_task(&Task {
+                    id: format!("elsewhere-{n}"),
+                    title: format!("#{n}"),
+                    kind: "todo".into(),
+                    status: "inbox".into(),
+                    project: "here".into(),
+                    github: Some(link(other, &gh(other, n, &format!("#{n}"), "closed", at))),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        fake.route("GET", "/repos/octo/here/issues", 200, json!([]));
+        fake.route("GET", "/repos/octo/elsewhere", 200, json!({ "full_name": other }));
+        // #1 was reopened on GitHub since; #2 is still closed, as not planned.
+        fake.route("GET", "/repos/octo/elsewhere/issues/1", 200, gh(other, 1, "#1", "open", "2026-10-03T00:00:00Z"));
+        let mut dropped = gh(other, 2, "#2", "closed", "2026-10-03T00:00:00Z");
+        dropped["state_reason"] = json!("not_planned");
+        fake.route("GET", "/repos/octo/elsewhere/issues/2", 200, dropped);
+
+        let r = sync_project(&st, "here", true).await.unwrap();
+        assert_eq!(r.error, None);
+        let task = |n: i64| st.db.get_task(&format!("elsewhere-{n}")).unwrap().unwrap();
+        assert_eq!((task(1).status.as_str(), task(1).github.unwrap().state.as_str()), ("inbox", "open"), "reopened on GitHub: open on both sides");
+        assert_eq!((task(2).status.as_str(), task(2).github.unwrap().state_reason.as_str()), ("cancelled", "not_planned"), "closed as GitHub closed it");
+        assert!(st.db.list_task_comments("elsewhere-2", 20, None).unwrap().iter().any(|c| c.text == "Closed on GitHub as not planned"));
+    }
+
+    #[tokio::test]
     async fn a_full_read_reads_closed_links_of_open_issues_again_and_settles_them() {
         let st = state();
         let fake = own_fake(&st);
@@ -2866,6 +2942,35 @@ pub(crate) mod tests {
         assert!(mirrored(&st, old).is_empty());
         assert_eq!(st.db.list_tasks().unwrap().len(), 2, "no second Loft issue for the same GitHub issue");
         assert!(st.db.list_task_comments(&before[0], 20, None).unwrap().iter().any(|c| c.text == "octo/ren-old#1 is octo/ren-new#1 now: its repo was renamed or moved"));
+    }
+
+    #[tokio::test]
+    async fn an_issue_brought_in_under_the_repos_new_name_before_its_first_read_joins_the_old_one() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (old, new) = ("octo/early-old", "octo/early-new");
+        project(&st, "early", Some("https://github.com/octo/early-old"));
+        let at = "2026-10-02T00:00:00Z";
+        fake.route("GET", "/repos/octo/early-old/issues", 200, json!([gh(old, 1, "One", "open", at)]));
+        sync_project(&st, "early", true).await.unwrap();
+        let first = mirrored(&st, old)[0]["id"].as_str().unwrap().to_string();
+        st.db.add_task_comment(&first, "user", "comment", "Seen this on staging too", json!({})).unwrap();
+
+        // The origin follows the new name, and a Delivery brings #1 in under it before the mirror reads it.
+        let dir = st.settings.boot().projects_dir.join("early");
+        assert!(crate::sys::command("git").arg("-C").arg(&dir).args(["remote", "set-url", "origin", "https://github.com/octo/early-new"]).output().unwrap().status.success());
+        let (second, made) = bring_in(&st, "early", new, &gh(new, 1, "One", "open", at)).unwrap();
+        assert!(made);
+
+        fake.route("GET", "/repos/octo/early-old", 200, json!({ "full_name": new }));
+        fake.route("GET", "/repos/octo/early-new/issues", 200, json!([gh(new, 1, "One", "open", at)]));
+        let r = sync_project(&st, "early", true).await.unwrap();
+        assert_eq!((r.created, r.error), (0, None));
+        let all = st.db.list_tasks().unwrap();
+        assert_eq!(all.len(), 1, "one Loft issue for #1");
+        assert!([first.as_str(), second.id.as_str()].contains(&all[0].id.as_str()));
+        let thread: Vec<String> = st.db.list_task_comments(&all[0].id, 20, None).unwrap().into_iter().map(|c| c.text).collect();
+        assert!(thread.contains(&"Seen this on staging too".to_string()), "{thread:?}");
     }
 
     #[tokio::test]
@@ -2950,6 +3055,15 @@ pub(crate) mod tests {
         child.parent_id = Some("dup-plain".into());
         let mut dependent = issue("dependent", 7, "open", "inbox", "github", at);
         dependent.depends_on = vec!["dup-plain".into()];
+        // #8 came in twice and both copies are being worked on; #9 too, and a Delivery holds both: none go.
+        let worked = |id: &str, n: i64| Task { agent_id: Some("an-agent".into()), ..issue(id, n, "open", "in_progress", "github", at) };
+        let held = |id: &str| issue(id, 9, "open", "inbox", "github", at);
+        let delivery: crate::db::Delivery = serde_json::from_value(json!({
+            "repo": repo, "spec": 10, "state": "running", "created_at": at, "spec_id": "",
+            "tickets": [{ "number": 9, "id": "held-a", "state": "open" }, { "number": 9, "id": "held-b", "state": "open" }],
+        }))
+        .unwrap();
+        st.db.save_delivery(&delivery).unwrap();
         for t in [
             // #1 came in twice: the copy an agent has stays, the untouched one joins it.
             issue("dup-plain", 1, "open", "inbox", "github", at),
@@ -2963,6 +3077,10 @@ pub(crate) mod tests {
             working,
             child,
             dependent,
+            worked("worked-a", 8),
+            worked("worked-b", 8),
+            held("held-a"),
+            held("held-b"),
         ] {
             st.db.save_task(&t).unwrap();
         }
@@ -2971,7 +3089,7 @@ pub(crate) mod tests {
         dropped["state_reason"] = json!("not_planned");
         fake.route("GET", "/repos/octo/mend/issues/2", 200, dropped);
         fake.route("GET", "/repos/octo/mend/issues/3", 200, gh(repo, 3, "#3", "open", "2026-10-04T00:00:00Z"));
-        let untouched = |st: &AppState| ["right-done", "left-working"].map(|id| json!(st.db.get_task(id).unwrap().unwrap()));
+        let untouched = |st: &AppState| ["right-done", "left-working", "worked-a", "worked-b", "held-a", "held-b"].map(|id| json!(st.db.get_task(id).unwrap().unwrap()));
         let before = untouched(&st);
 
         mend_once(&st).await;
