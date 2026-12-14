@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate, type To, useParams, useSearchParams } f
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { MD_CODE } from "./agents/Components";
-import { ArrowLeft, ChevronRight, CircleCheck, CircleDot, ExternalLink, ListFilter, MessageSquare, NotebookPen, Plus, RefreshCw, Search, X } from "lucide-react";
+import { ArrowLeft, ChevronRight, CircleCheck, CircleDot, ExternalLink, House, ListFilter, MessageSquare, NotebookPen, Plus, RefreshCw, Search, X } from "lucide-react";
 import { api, type MirrorSync, type Agent, type Task, type TaskComment } from "../lib/api";
 import { parseFilters, resolveFrom, withFilters, type IssueFilters, type Source } from "../lib/issueFilters";
 import { useServerEvents, type ServerEvent } from "../lib/events";
@@ -333,7 +333,7 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
               {t.github.repo}#{t.github.number} <ExternalLink className="size-3" />
             </a>
           )}
-          {followUp && !t.github && <span className="chip">Only in Loft</span>}
+          {followUp && !t.github && <span className="chip gap-1"><House className="size-3" aria-hidden />Only in Loft</span>}
           {!inIssues && (
             <Link to={`/issues/${t.id}`} className="chip gap-1 hover:text-fg" title="Open this issue on the Issues page">
               Open in Issues <ChevronRight className="size-3" />

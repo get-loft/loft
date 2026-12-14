@@ -97,6 +97,8 @@ test("Follow-ups have their own column after Issues, high first, each card with 
   try {
     const names = [...div.querySelectorAll("section[aria-label]")].map((s) => s.getAttribute("aria-label"));
     assert.deepEqual(names.slice(0, 2), ["Issues", "Follow-ups"]);
+    // Each column keeps its 240px, so when they don't fit the board scrolls sideways instead of overlapping (6 columns here).
+    assert.match(div.querySelector("section[aria-label=Issues]")!.parentElement!.className, /grid-cols-\[repeat\(6,minmax\(240px,1fr\)\)\]/);
     const col = column(div, "Follow-ups")!;
     assert.match(text(col.firstElementChild), /^Follow-ups 3$/i);
     const cards = [...col.querySelectorAll("[data-follow-up]")];
@@ -187,20 +189,26 @@ test("a Follow-up's page: its chips, only Edit, Copy link and Delete, and the pa
   } finally { await done(); }
 });
 
-test("a Follow-up's page never offers to publish it on GitHub, even when its project has a repo", async () => {
-  // A Follow-up lives only in Loft, whatever the project's publish setting (GLOSSARY, spec #733): its page says "Only in
-  // Loft" and the mockup has no Publish card. An open issue of the same project still gets one.
+test("a Follow-up's page keeps Publish to GitHub: it goes there only when the user asks", async () => {
+  // Spec #733 (GitHub): a Follow-up is never published on its own, whatever the project's publish setting; it goes to
+  // GitHub when the user presses Start delivery or Publish to GitHub. Until then its page says "Only in Loft".
   repos = [{ name: "kiln", github: "octo/kiln" }];
-  let p = await page("/issues?open=fu-high");
+  const { reposList } = await vite.ssrLoadModule("/src/hooks/lists.ts");
+  await act(() => reposList.reload());
+  const p = await page("/issues?open=fu-high");
   try {
     const d = document.querySelector("[role=dialog]")!;
     assert.match(text(d), /Only in Loft/);
-    assert.doesNotMatch(text(d), /Publish as a GitHub issue|Publish to GitHub/);
-    assert.equal(buttons(d).find((b) => /Publish to GitHub/.test(b.textContent ?? "")), undefined);
+    assert.ok(!calls.some((c) => /\/publish$/.test(c.url)), "opening it publishes nothing");
+    const publish = buttons(d).find((b) => /Publish to GitHub/.test(b.textContent ?? ""));
+    assert.ok(publish, "the user can still publish it by hand");
+    await click(publish!);
+    assert.deepEqual(calls.filter((c) => /\/publish$/.test(c.url)).map((c) => c.url), ["/api/issues/fu-high/publish"]);
+  } finally {
     await p.done();
-    p = await page("/issues?open=plain");
-    assert.match(text(document.querySelector("[role=dialog]")), /Publish to GitHub/, "another issue of the project still can be published");
-  } finally { await p.done(); }
+    repos = [];
+    await act(() => reposList.reload());
+  }
 });
 
 test("the panel says who found it, on which ticket of which spec, and how often; on a phone the sightings get their own line", async () => {
@@ -248,6 +256,7 @@ test("Dismiss asks why, sends the reason and closes the dialog; dismissed, the p
     const why = dlg.querySelector("textarea")!;
     assert.equal(why.getAttribute("placeholder"), "Why (optional)");
     assert.equal(why.getAttribute("rows"), "2");
+    assert.equal(document.activeElement, why, "the reason field has focus");
     assert.deepEqual(buttons(dlg).map((b) => b.textContent), ["Cancel", "Dismiss"]);
     await act(async () => {
       Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(why, "  Only debug builds log this. ");

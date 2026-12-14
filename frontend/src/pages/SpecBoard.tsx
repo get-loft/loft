@@ -30,8 +30,18 @@ const CAP = 12;
 const sections = (specs: Task[], byProject: boolean) =>
   byProject ? [...new Set(specs.map((s) => s.project || "No project"))].sort().map((label) => ({ label, specs: specs.filter((s) => (s.project || "No project") === label) })) : [{ label: null, specs }];
 
-/** Grid columns by how many columns show (at least the Issues column or a spec stage). */
-const GRID = ["", "grid-cols-1", "grid-cols-2", "grid-cols-3", "grid-cols-4", "grid-cols-5", "grid-cols-6", "grid-cols-7"];
+/** Grid columns by how many columns show (at least the Issues column or a spec stage). Each keeps its 240px: when they
+ *  don't all fit, the board scrolls sideways instead of drawing columns over each other. */
+const GRID = [
+  "",
+  "grid-cols-[repeat(1,minmax(240px,1fr))]",
+  "grid-cols-[repeat(2,minmax(240px,1fr))]",
+  "grid-cols-[repeat(3,minmax(240px,1fr))]",
+  "grid-cols-[repeat(4,minmax(240px,1fr))]",
+  "grid-cols-[repeat(5,minmax(240px,1fr))]",
+  "grid-cols-[repeat(6,minmax(240px,1fr))]",
+  "grid-cols-[repeat(7,minmax(240px,1fr))]",
+];
 
 const Dot = ({ t }: { t: BoardTicket }) => {
   const l = ticketState(t);
@@ -102,8 +112,7 @@ function FollowUpCard({ t, dense, agentById, open }: { t: Task; dense: boolean; 
         <span className={cx("min-w-0 flex-1 leading-snug", dense ? "truncate text-[12.5px]" : "text-[13px] [overflow-wrap:anywhere]", closed && "text-fg-3")}>{t.title}</span>
       </div>
       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10.5px] text-fg-3">
-        <span>{["Follow-up", t.project, relTimeShort(t.created_at)].filter(Boolean).join(" · ")}</span>
-        {closed && <span>{t.status === "cancelled" ? "Dismissed" : "Closed"}</span>}
+        <span>{["Follow-up", t.project, relTimeShort(t.created_at), closed && (t.status === "cancelled" ? "Dismissed" : "Closed")].filter(Boolean).join(" · ")}</span>
         {f && (
           <span className="ml-auto inline-flex min-w-0 items-center gap-1 text-fg-2">
             {a && <Sticker avatar={a.avatar} lead={a.role === "lead"} shared={!!a.shared_by} size={14} />}

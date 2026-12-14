@@ -119,7 +119,7 @@ export function DismissDialog({ id, onClose, onDismissed }: { id: string; onClos
     <Dialog title="Dismiss this Follow-up?" size="sm" onClose={onClose} className="space-y-4 p-5">
       <h3 className="text-[15px] font-medium">Dismiss this Follow-up?</h3>
       <p className="text-[13px] text-fg-2">It closes as not planned and leaves Needs you. You can reopen it.</p>
-      <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={2} placeholder="Why (optional)" aria-label="Why (optional)" className={FIELD} />
+      <textarea autoFocus value={reason} onChange={(e) => setReason(e.target.value)} rows={2} placeholder="Why (optional)" aria-label="Why (optional)" className={FIELD} />
       <div className="flex justify-end gap-2">
         <button className="btn-ghost" onClick={onClose}>Cancel</button>
         <ActionButton pending={dismiss.busy} pendingLabel="Dismissing…" onClick={() => dismiss.run(async () => { await api.dismissFollowUp(id, reason.trim()); onClose(); onDismissed?.(); })}>
