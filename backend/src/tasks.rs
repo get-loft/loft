@@ -487,6 +487,7 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/{id}", at_get(get).patch(update).delete(delete))
         .route("/{id}/execute", post(execute_task))
         .route("/{id}/cancel", post(cancel))
+        .route("/{id}/dismiss", post(crate::follow_ups::dismiss_route))
         .route("/{id}/comments", at_get(list_comments).post(add_comment))
         .route("/{id}/plan", at_get(plan))
         .route("/{id}/publish", post(crate::mirror::publish_route))
@@ -544,6 +545,11 @@ pub async fn update(State(state): State<AppState>, Path(id): Path<String>, Json(
     if t.github.is_some() {
         sync_priority(&before, &mut t);
     }
+    // A Follow-up's severity, from its page: its thread says so.
+    let severity = match p.get("severity") {
+        Some(v) => crate::follow_ups::set_severity(&mut t, v.as_str().unwrap_or_default()).map_err(bad)?,
+        None => None,
+    };
     if let Some(s) = p.get("status").and_then(|v| v.as_str())
         && s != t.status
     {
@@ -555,10 +561,16 @@ pub async fn update(State(state): State<AppState>, Path(id): Path<String>, Json(
         }
         t.status = s.into();
         t.completed_at = (s == "done").then(now);
+        if is_closed(&before) && !is_closed(&t) {
+            crate::follow_ups::reopened(&mut t);
+        }
     }
     t.updated_at = now();
     state.db.save_task(&t)?;
     emit(&state, &t);
+    if let Some(line) = &severity {
+        log_status(&state, &t, "user", line);
+    }
     if t.status != before.status {
         let text = match t.status.as_str() {
             "done" => "Marked done by you".to_string(),
@@ -1855,6 +1867,57 @@ pub(crate) mod tests {
         assert_eq!(st.db.list_task_comments(&t.id, 50, None).unwrap().last().unwrap().text, "Cancelled by you");
         let _ = delete(State(st.clone()), Path(t.id.clone())).await.unwrap();
         assert!(st.db.list_task_comments(&t.id, 50, None).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_follow_ups_severity_dismiss_and_reopen_from_its_page_are_in_its_thread() {
+        let st = state();
+        let app = axum::Router::new().nest("/api/issues", routes()).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let (mut fu, _) = create(&st, &json!({ "title": "Stale cache", "labels": ["follow-up"] }), "user").unwrap();
+        fu.follow_up = Some(crate::db::FollowUp { severity: "low".into(), found_by_name: "Kiln QA".into(), role: "qa".into(), ticket: 41, seen: 1, ..Default::default() });
+        st.db.save_task(&fu).unwrap();
+        let (plain, _) = create(&st, &json!({ "title": "Plain" }), "user").unwrap();
+        let lines = |id: &str| st.db.list_task_comments(id, 50, None).unwrap().into_iter().filter(|c| c.kind == "status").map(|c| c.text).collect::<Vec<_>>();
+
+        // The severity saves at once and its thread says so; the same again says nothing.
+        let r = http.patch(format!("{base}/api/issues/{}", fu.id)).json(&json!({ "severity": "high" })).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!((&v["follow_up"]["severity"], &v["follow_up"]["found_by_name"], &v["follow_up"]["ticket"]), (&json!("high"), &json!("Kiln QA"), &json!(41)));
+        let _ = http.patch(format!("{base}/api/issues/{}", fu.id)).json(&json!({ "severity": "high" })).send().await.unwrap();
+        assert_eq!(lines(&fu.id).last().unwrap(), "Severity changed from low to high by you");
+        assert_eq!(lines(&fu.id).iter().filter(|l| l.starts_with("Severity")).count(), 1);
+        // One that isn't a severity, or on an issue that isn't a Follow-up, is refused and changes nothing.
+        let r = http.patch(format!("{base}/api/issues/{}", fu.id)).json(&json!({ "severity": "urgent" })).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert_eq!(http.patch(format!("{base}/api/issues/{}", plain.id)).json(&json!({ "severity": "high" })).send().await.unwrap().status(), 400);
+        assert_eq!(st.db.get_task(&fu.id).unwrap().unwrap().follow_up.unwrap().severity, "high");
+
+        // Dismiss closes it as not planned with the reason, in its record and its thread.
+        let r = http.post(format!("{base}/api/issues/{}/dismiss", fu.id)).json(&json!({ "reason": "  Only debug builds log this. " })).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!((&v["status"], &v["state"]), (&json!("cancelled"), &json!("closed")));
+        assert_eq!((&v["follow_up"]["closed"]["by"], &v["follow_up"]["closed"]["reason"]), (&json!("user"), &json!("Only debug builds log this.")));
+        assert!(v["follow_up"]["closed"]["at"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(lines(&fu.id).last().unwrap(), "Dismissed by you: “Only debug builds log this.”");
+        // Once closed it can't be dismissed again, and an issue that isn't a Follow-up never is.
+        assert_eq!(http.post(format!("{base}/api/issues/{}/dismiss", fu.id)).json(&json!({})).send().await.unwrap().status(), 409);
+        assert_eq!(http.post(format!("{base}/api/issues/{}/dismiss", plain.id)).json(&json!({})).send().await.unwrap().status(), 400);
+        assert_eq!(st.db.get_task(&plain.id).unwrap().unwrap().status, "inbox");
+
+        // Reopen brings it back whole, and the thread says so.
+        let v: Value = http.patch(format!("{base}/api/issues/{}", fu.id)).json(&json!({ "status": "inbox" })).send().await.unwrap().json().await.unwrap();
+        assert_eq!((&v["state"], &v["follow_up"]["closed"], &v["follow_up"]["severity"]), (&json!("open"), &Value::Null, &json!("high")));
+        assert_eq!(lines(&fu.id).last().unwrap(), "Reopened by you");
+        // Dismissed with no reason, the thread says just that.
+        let v: Value = http.post(format!("{base}/api/issues/{}/dismiss", fu.id)).send().await.unwrap().json().await.unwrap();
+        assert_eq!((&v["status"], &v["follow_up"]["closed"]["reason"]), (&json!("cancelled"), &json!("")));
+        assert_eq!(lines(&fu.id).last().unwrap(), "Dismissed by you");
     }
 
     #[test]

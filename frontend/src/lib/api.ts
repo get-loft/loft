@@ -294,6 +294,28 @@ export type Task = {
   updated_at: string;
   started_at: string | null;
   completed_at: string | null;
+  /** A Follow-up's record (an issue labelled `follow-up`): its severity, who found it and where. Absent on other issues. */
+  follow_up?: FollowUp;
+};
+
+/** A Follow-up found again: by which agent (its name then and its role), on which ticket (0: none numbered), and when. */
+export type Sighting = { by: string; by_name: string; role: string; ticket: number; ticket_title: string; at: string };
+
+/** What a Follow-up keeps: its severity (low | medium | high), the agent that found it (its id, its name then, its role
+ *  on the Delivery), the ticket it was found on (0: the final review, or a plan kept in Loft), the spec's Loft issue id
+ *  (empty for a standalone ticket), how many times it was seen and each time after the first, and how it was closed:
+ *  `by` "user" when the user dismissed it (with `reason`), an agent's id when it saw it no longer happen (at `commit`). */
+export type FollowUp = {
+  severity: string;
+  found_by: string;
+  found_by_name: string;
+  role: string;
+  ticket: number;
+  ticket_title: string;
+  spec_id: string;
+  seen: number;
+  seen_again: Sighting[];
+  closed?: { by: string; by_name: string; role: string; commit: string; reason: string; at: string } | null;
 };
 
 /** One entry in a task's thread. */
@@ -1321,6 +1343,10 @@ export const api = {
   createTask: (t: Partial<Task> & { title: string }) => req<Task>("POST", "/issues", { ...t, id: newId() }),
   updateTask: (id: string, p: Partial<Omit<Task, "owner">> & { owner?: string | null }) => req<Task>("PATCH", `/issues/${id}`, p),
   runTask: (id: string, agentId?: string, note = "") => req<{ task: Task; queued: boolean }>("POST", `/issues/${id}/execute`, { agent_id: agentId, note }),
+  /** A Follow-up's severity, from its page. */
+  setSeverity: (id: string, severity: string) => req<Task>("PATCH", `/issues/${id}`, { severity }),
+  /** Dismiss a Follow-up: it closes as not planned, with the reason given (maybe none). */
+  dismissFollowUp: (id: string, reason: string) => req<Task>("POST", `/issues/${id}/dismiss`, { reason }),
   cancelTask: (id: string, stopRun: boolean) => req<{ task: Task; stopped: boolean }>("POST", `/issues/${id}/cancel`, { stop_run: stopRun }),
   deleteTask: (id: string) => req<{ ok: boolean }>("DELETE", `/issues/${id}`),
   /** Publish to GitHub: creates the GitHub issue for a Loft-only issue and links them. */

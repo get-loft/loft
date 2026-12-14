@@ -7437,6 +7437,9 @@ pub(crate) mod tests {
         let got = st.db.get_task(&fu.id).unwrap().unwrap();
         assert_eq!((got.status.as_str(), got.state(), got.completed_at.is_some()), ("done", "closed", true));
         assert_eq!(got.summary, "No longer happens: qa agent (QA) checked it at `fed4321`.");
+        // Its page says who closed it and at which commit (#738).
+        let closed = got.follow_up.as_ref().and_then(|f| f.closed.clone()).unwrap();
+        assert_eq!((closed.by.as_str(), closed.by_name.as_str(), closed.role.as_str(), closed.commit.as_str(), closed.reason.as_str()), (qa.id.as_str(), "qa agent", "qa", "fed4321abc", ""));
         assert_eq!(status_lines(&st, &fu.id), [(qa.id.clone(), "Closed: qa agent (QA) says it no longer happens, checked at commit `fed4321` on ticket #41 \"Store\", in the Delivery of spec #40".to_string())]);
         let verdict = pr_comments(&fake, slug).into_iter().find(|c| c.starts_with("**QA** (qa agent) passed ticket #41")).unwrap();
         assert!(verdict.contains("ok\n\n**Follow-ups** that no longer happen, closed (1):\n- ") && verdict.ends_with(", checked at `fed4321`"), "{verdict}");
@@ -7446,6 +7449,7 @@ pub(crate) mod tests {
         let api = crate::tasks::update(State(st.clone()), axum::extract::Path(fu.id.clone()), axum::Json(json!({ "status": "inbox" }))).await.unwrap().0;
         assert_eq!((api["status"].clone(), api["state"].clone()), (json!("inbox"), json!("open")));
         assert_eq!(status_lines(&st, &fu.id).last().unwrap(), &("user".to_string(), "Reopened by you".to_string()));
+        assert_eq!(api["follow_up"]["closed"], Value::Null, "reopened, it forgets how it was closed");
         assert!(crate::follow_ups::open_in_brief(&st, name, "x").contains(&fu.id), "listed again");
 
         // The Dev's submit closes it the same way.

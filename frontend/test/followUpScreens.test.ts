@@ -1,0 +1,270 @@
+// Follow-ups on the web (#738), in jsdom against a fake API: their own column on the Issues board, with the severity, who
+// found them, the ticket and the sightings on each card; the Follow-ups chip that hides and shows the column, remembered in
+// the browser; and the Issue page's Follow-up panel: severity, Dismiss (with its reason) and Reopen.
+import { after, afterEach, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { JSDOM } from "jsdom";
+import { createServer, type ViteDevServer } from "vite";
+import { act, createElement as h, type ReactNode } from "react";
+
+const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/", pretendToBeVisual: true });
+Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
+for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "KeyboardEvent", "CustomEvent", "localStorage", "matchMedia", "getComputedStyle"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
+Object.assign(globalThis, { EventSource: class { addEventListener() {} removeEventListener() {} close() {} }, ResizeObserver: class { observe() {} unobserve() {} disconnect() {} } });
+
+const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
+const task = (id: string, o: object) => ({
+  id, title: id, description: "", labels: [], owner: "", state: "open", github: null, kind: "todo", status: "inbox", priority: "normal",
+  project: "kiln", agent_id: null, parent_id: null, depends_on: [], due_at: null, created_by: "user", note: "", summary: "", error: "",
+  created_at: ago(60), updated_at: ago(60), started_at: null, completed_at: null, ...o,
+});
+const fu = (o: object) => ({ severity: "low", found_by: "qa", found_by_name: "Kiln QA", role: "qa", ticket: 417, ticket_title: "", spec_id: "", seen: 1, seen_again: [], closed: null, ...o });
+const sighting = (ticket: number, min: number) => ({ by: "qa", by_name: "Kiln QA", role: "qa", ticket, ticket_title: "", at: ago(min) });
+const SPEC = task("spec", { title: "Offline sync", labels: ["spec"] });
+const HIGH = task("fu-high", { title: "Session token written in plain text", labels: ["follow-up"], created_by: "sec", created_at: ago(40),
+  follow_up: fu({ severity: "high", found_by: "sec", found_by_name: "Kiln Security", role: "security", ticket: 416, spec_id: "spec", seen: 3, seen_again: [sighting(418, 30), sighting(419, 12)] }) });
+const MEDIUM = task("fu-medium", { title: "Retry test fails at midnight", labels: ["follow-up"], created_by: "qa", created_at: ago(120), follow_up: fu({ severity: "medium", seen: 4, seen_again: [sighting(418, 50)] }) });
+const LOW = task("fu-low", { title: "Settings sheet clips long names", labels: ["follow-up"], created_at: ago(5), follow_up: fu({ severity: "low", found_by: "des", role: "designer", ticket: 418 }) });
+const PLAIN = task("plain", { title: "Crash when the export folder is missing" });
+const agent = (id: string, name: string, role: string) => ({ id, name, project: "kiln", group: "kiln", role, avatar: { svg: "<svg/>" }, status: "idle", status_text: "", running: false, interval_minutes: 0 });
+const AGENTS = [agent("sec", "Kiln Security", "security"), agent("qa", "Kiln QA", "qa"), agent("des", "Kiln Designer", "designer")];
+
+let calls: { method: string; url: string; body: any }[] = [];
+let refuse: string | null = null;
+globalThis.fetch = (async (url: string, init?: RequestInit) => {
+  const method = init?.method ?? "GET", body = init?.body ? JSON.parse(String(init.body)) : undefined;
+  if (method !== "GET") calls.push({ method, url, body });
+  if (refuse && method !== "GET") return new Response(JSON.stringify({ error: refuse }), { status: 500 });
+  const out = /\/api\/agents$/.test(url) ? AGENTS
+    : /\/api\/issues$/.test(url) ? [SPEC, HIGH, MEDIUM, LOW, PLAIN]
+    : /\/api\/(repos|deliveries\/summary)$/.test(url) || /\/comments(\?|$)/.test(url) ? []
+    : /\/dismiss$/.test(url) ? { ...HIGH, state: "closed", status: "cancelled" }
+    : {};
+  return new Response(JSON.stringify(out), { status: 200 });
+}) as typeof fetch;
+
+let vite: ViteDevServer;
+let MemoryRouter: (p: object) => ReactNode;
+let FollowUpPanel: (p: object) => ReactNode;
+before(async () => {
+  vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
+  ({ MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts"));
+  ({ FollowUpPanel } = await vite.ssrLoadModule("/src/pages/FollowUpPanel.tsx"));
+});
+after(() => { vite.close(); dom.window.close(); });
+afterEach(() => { calls = []; refuse = null; document.body.innerHTML = ""; localStorage.clear(); });
+
+/** The Issues page at `url`. */
+async function page(url: string) {
+  const { createRoot } = await import("react-dom/client");
+  const { Routes, Route } = await vite.ssrLoadModule("/test/withRouter.ts");
+  const { default: TasksPage } = await vite.ssrLoadModule("/src/pages/Tasks.tsx");
+  const div = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(div);
+  await act(async () => root.render(h(MemoryRouter, { initialEntries: [url] }, h(Routes, null, h(Route, { path: "/issues", element: h(TasksPage) })))));
+  await act(() => new Promise((r) => setTimeout(r, 100)));
+  return { div, done: () => act(() => root.unmount()) };
+}
+
+/** The Follow-up panel of `t`; `again(t)` shows it as the issue changed (what the server's event does on the page). */
+async function panel(t: object) {
+  const { createRoot } = await import("react-dom/client");
+  const div = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(div);
+  const agentById = new Map(AGENTS.map((a) => [a.id, a]));
+  const show = (t: object) => act(async () => root.render(h(MemoryRouter, null, h(FollowUpPanel, { task: t, tasks: [SPEC, HIGH], agentById }))));
+  await show(t);
+  return { div, again: show, done: () => act(() => root.unmount()) };
+}
+
+const column = (div: Element, name: string) => div.querySelector(`section[aria-label='${name}']`);
+const buttons = (el: Element | Document) => [...el.querySelectorAll("button")];
+const button = (el: Element | Document, name: RegExp) => buttons(el).find((b) => name.test(b.textContent ?? ""))!;
+const click = (el: Element) => act(async () => el.dispatchEvent(new window.MouseEvent("click", { bubbles: true })));
+/** What `el` reads, its text nodes joined by spaces as a screen lays them out, no space before punctuation. */
+function text(el: Element | null): string {
+  if (!el) return "";
+  const w = document.createTreeWalker(el, 4), parts: string[] = [];
+  for (let n = w.nextNode(); n; n = w.nextNode()) parts.push(n.textContent ?? "");
+  return parts.join(" ").replace(/\s+/g, " ").replace(/ ([.,:”])/g, "$1").trim();
+}
+
+test("Follow-ups have their own column after Issues, high first, each card with its severity, who found it, the ticket and the sightings", async () => {
+  const { div, done } = await page("/issues");
+  try {
+    const names = [...div.querySelectorAll("section[aria-label]")].map((s) => s.getAttribute("aria-label"));
+    assert.deepEqual(names.slice(0, 2), ["Issues", "Follow-ups"]);
+    const col = column(div, "Follow-ups")!;
+    assert.match(text(col.firstElementChild), /^Follow-ups 3$/i);
+    const cards = [...col.querySelectorAll("[data-follow-up]")];
+    assert.deepEqual(cards.map((c) => c.getAttribute("data-follow-up")), ["fu-high", "fu-medium", "fu-low"]);
+    // The severity leads the title, as a word.
+    assert.deepEqual(cards.map((c) => text(c.querySelector("[data-severity]"))), ["High", "Medium", "Low"]);
+    assert.equal(text(cards[0]), "High Session token written in plain text Follow-up · kiln · 40m Security on #416 · seen 3×");
+    assert.equal(text(cards[1]), "Medium Retry test fails at midnight Follow-up · kiln · 2h QA on #417 · seen 4×");
+    assert.equal(text(cards[2]), "Low Settings sheet clips long names Follow-up · kiln · 5m Designer on #418", "seen once: no count");
+    assert.equal(cards[0].querySelectorAll("img").length, 1, "the finder's sticker");
+    // The Issues column keeps the other issues, their card unchanged.
+    const issues = column(div, "Issues")!;
+    assert.deepEqual([...issues.querySelectorAll("button")].map((b) => b.querySelector("span")?.textContent), ["Crash when the export folder is missing"]);
+    assert.equal(issues.querySelector("[data-severity]"), null);
+    assert.match(text(issues), /Loft kiln .* Inbox/);
+  } finally { await done(); }
+});
+
+test("the severities differ by their word, not only by colour", async () => {
+  const { div, done } = await page("/issues");
+  try {
+    for (const chip of div.querySelectorAll("[data-severity]")) {
+      const s = chip.getAttribute("data-severity")!;
+      assert.equal(chip.textContent, s[0].toUpperCase() + s.slice(1));
+      assert.ok(chip.querySelector("[aria-hidden]"), "with its dot");
+    }
+    const cls = (s: string) => div.querySelector(`[data-severity=${s}]`)!.className;
+    assert.match(cls("high"), /text-bad border-bad\/45/);
+    assert.match(cls("medium"), /text-warn border-warn\/45/);
+    assert.match(cls("low"), /text-fg-2 border-line-strong/);
+  } finally { await done(); }
+});
+
+test("the Follow-ups chip hides and shows the column, keeps the count, and the board remembers it on the next visit", async () => {
+  let p = await page("/issues");
+  const chip = () => button(p.div, /^Follow-ups/);
+  try {
+    assert.equal(chip().getAttribute("aria-pressed"), "true", "on at first");
+    assert.match(chip().className, /border-accent\/40 text-accent/);
+    // Beside Needs you, before it.
+    assert.match(chip().nextElementSibling!.textContent!, /^Needs you$/);
+    await click(chip());
+    assert.equal(column(p.div, "Follow-ups"), null);
+    assert.equal(text(chip()), "Follow-ups 3", "it keeps the count");
+    assert.equal(chip().getAttribute("aria-pressed"), "false");
+    assert.ok(column(p.div, "Issues"));
+    await p.done();
+
+    p = await page("/issues");
+    assert.equal(column(p.div, "Follow-ups"), null, "remembered");
+    await click(chip());
+    assert.ok(column(p.div, "Follow-ups"));
+    await p.done();
+    p = await page("/issues");
+    assert.ok(column(p.div, "Follow-ups"), "shown again, remembered too");
+  } finally { await p.done(); }
+});
+
+test("on a phone the columns stack, Follow-ups after Issues, and a card's second line wraps", async () => {
+  const { div, done } = await page("/issues");
+  try {
+    const grid = column(div, "Issues")!.parentElement!;
+    assert.ok(["max-md:flex", "max-md:flex-col", "max-md:overflow-y-auto"].every((c) => grid.classList.contains(c)), grid.className);
+    const col = column(div, "Follow-ups")!;
+    assert.equal(col.previousElementSibling, column(div, "Issues"));
+    assert.ok(col.classList.contains("max-md:shrink-0") && col.querySelector(".max-md\\:overflow-visible"));
+    const line = col.querySelector("[data-follow-up] > div:nth-child(2)")!;
+    assert.ok(line.classList.contains("flex-wrap"), line.className);
+  } finally { await done(); }
+});
+
+test("a Follow-up's page: its chips, only Edit, Copy link and Delete, and the panel under the header before the description", async () => {
+  const { done } = await page("/issues?open=fu-high");
+  try {
+    const d = document.querySelector("[role=dialog]")!;
+    const header = d.querySelector("header")!;
+    const chips = text(header.querySelector("h1 + div"));
+    assert.match(chips, /^Open Follow-up kiln Only in Loft created by Kiln Security · 40 ?m(in)? ago$/);
+    assert.doesNotMatch(chips, /Inbox|normal/);
+    assert.doesNotMatch(text(header), /Labels/, "the follow-up label is the chip");
+    const actions = buttons(header).map((b) => b.textContent!.trim() || b.getAttribute("title"));
+    assert.deepEqual(actions, ["Edit", "Copy link", "Delete this issue"]);
+    // The panel comes right after the header, and no hand-off card.
+    const fuPanel = header.nextElementSibling!;
+    assert.equal(fuPanel.getAttribute("aria-label"), "Follow-up");
+    assert.ok(fuPanel.classList.contains("border-accent/25") && fuPanel.classList.contains("bg-accent/[0.05]"));
+    assert.doesNotMatch(text(d), /Hand this issue to an agent|Run with/);
+  } finally { await done(); }
+});
+
+test("the panel says who found it, on which ticket of which spec, and how often; on a phone the sightings get their own line", async () => {
+  const { div, again, done } = await panel(HIGH);
+  try {
+    const line = div.querySelector("section > div > div > div:nth-child(2)")!;
+    assert.match(text(line), /^Found by Kiln Security on #416 of spec Offline sync · seen 3 times, last on #419 12 ?m(in)? ago$/);
+    assert.equal(line.querySelectorAll("img").length, 1, "the finder's sticker");
+    const seen = [...line.querySelectorAll("span")].find((s) => s.classList.contains("max-md:block"))!;
+    assert.ok(seen.classList.contains("max-md:first-letter:uppercase") && /^seen 3 times/.test(text(seen)));
+    // Severity and its control take their own row on a phone, one at each end; Dismiss is 44px tall.
+    const sev = div.querySelector("[role=group]")!.parentElement!;
+    assert.ok(sev.classList.contains("max-md:justify-between") && sev.parentElement!.classList.contains("max-md:w-full"), sev.className);
+    assert.match(button(div, /Dismiss/).className, /max-md:h-11/);
+    await again(task("x", { follow_up: fu({ found_by: "des", role: "designer", ticket: 418 }) }));
+    assert.equal(text(div.querySelector("section > div > div > div:nth-child(2)")), "Found by Kiln Designer on #418", "seen once, no spec: it ends there");
+  } finally { await done(); }
+});
+
+test("the severity saves at once, its word in its colour, and goes back if the save fails", async () => {
+  const { div, done } = await panel(MEDIUM);
+  try {
+    const item = (w: string) => button(div.querySelector("[role=group]")!, new RegExp(`^${w}$`));
+    assert.deepEqual(buttons(div.querySelector("[role=group]")!).map((b) => b.textContent), ["Low", "Medium", "High"]);
+    assert.equal(item("Medium").getAttribute("aria-pressed"), "true");
+    assert.match(item("Medium").className, /text-warn/);
+    await click(item("High"));
+    assert.deepEqual(calls, [{ method: "PATCH", url: "/api/issues/fu-medium", body: { severity: "high" } }]);
+    assert.equal(item("High").getAttribute("aria-pressed"), "true");
+    assert.match(item("High").className, /text-bad/);
+    refuse = "it broke";
+    await click(item("Low"));
+    assert.equal(item("High").getAttribute("aria-pressed"), "true", "back to what it was");
+    assert.match(text(div), /Couldn't save the severity: it broke\./);
+  } finally { await done(); }
+});
+
+test("Dismiss asks why, sends the reason and closes the dialog; dismissed, the panel says so and Reopen opens it again", async () => {
+  const { div, again, done } = await panel(HIGH);
+  try {
+    await click(button(div, /Dismiss/));
+    const dlg = document.querySelector("[role=dialog]")!;
+    assert.equal(text(dlg.querySelector("h3")), "Dismiss this Follow-up?");
+    assert.match(text(dlg), /It closes as not planned and leaves Needs you\. You can reopen it\./);
+    const why = dlg.querySelector("textarea")!;
+    assert.equal(why.getAttribute("placeholder"), "Why (optional)");
+    assert.equal(why.getAttribute("rows"), "2");
+    assert.deepEqual(buttons(dlg).map((b) => b.textContent), ["Cancel", "Dismiss"]);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(why, "  Only debug builds log this. ");
+      why.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click(button(dlg, /^Dismiss$/));
+    assert.deepEqual(calls, [{ method: "POST", url: "/api/issues/fu-high/dismiss", body: { reason: "Only debug builds log this." } }]);
+    assert.equal(document.querySelector("[role=dialog]"), null);
+
+    const closed = { state: "closed", status: "cancelled", completed_at: ago(2 * 24 * 60) };
+    await again({ ...HIGH, ...closed, follow_up: { ...HIGH.follow_up, closed: { by: "user", by_name: "", role: "", commit: "", reason: "Only debug builds log this.", at: ago(2 * 24 * 60) } } });
+    const s = div.querySelector("section")!;
+    assert.ok(s.classList.contains("panel"));
+    assert.match(text(s), /^Follow-up · dismissed You dismissed it 2 ?d(ays)? ago: “Only debug builds log this\.” Reopen$/);
+    calls = [];
+    await click(button(div, /Reopen/));
+    assert.deepEqual(calls, [{ method: "PATCH", url: "/api/issues/fu-high", body: { status: "inbox" } }]);
+
+    await again({ ...HIGH, ...closed, follow_up: { ...HIGH.follow_up, closed: { by: "user", by_name: "", role: "", commit: "", reason: "", at: ago(2 * 24 * 60) } } });
+    assert.match(text(div.querySelector("section")), /You dismissed it 2 ?d(ays)? ago\. Reopen$/);
+    await again({ ...HIGH, state: "closed", status: "done", follow_up: { ...HIGH.follow_up, closed: { by: "qa", by_name: "Kiln QA", role: "qa", commit: "a1b2c3d4e5f6", reason: "", at: ago(5) } } });
+    assert.equal(text(div.querySelector("section")), "Follow-up · closed Kiln QA says it no longer happens, at a1b2c3d. Reopen");
+    // Reopened, the full panel is back.
+    await again(HIGH);
+    assert.ok(div.querySelector("section")!.classList.contains("border-accent/25") && button(div, /Dismiss/));
+  } finally { await done(); }
+});
+
+test("a refused Dismiss keeps the dialog open with the error", async () => {
+  const { div, done } = await panel(HIGH);
+  try {
+    await click(button(div, /Dismiss/));
+    refuse = "This Follow-up is already closed (cancelled).";
+    await click(button(document.querySelector("[role=dialog]")!, /^Dismiss$/));
+    const dlg = document.querySelector("[role=dialog]")!;
+    assert.ok(dlg);
+    assert.match(text(dlg), /This Follow-up is already closed \(cancelled\)\./);
+  } finally { await done(); }
+});

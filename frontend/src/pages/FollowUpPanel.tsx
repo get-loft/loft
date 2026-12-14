@@ -1,0 +1,131 @@
+import { useState } from "react";
+import { RotateCcw, X } from "lucide-react";
+import { api, type Agent, type Task } from "../lib/api";
+import { closingOf, SEVERITIES, seenTimes, severityOf, type Severity } from "../lib/followUps";
+import { isSpec } from "../lib/issueOrder";
+import { relTime } from "../lib/time";
+import { useAction } from "../lib/useAction";
+import { ActionButton } from "../components/ActionButton";
+import { ErrorLine } from "../components/Callout";
+import { Dialog } from "../components/Dialog";
+import { SavedSegmented } from "../components/PriorityControl";
+import { severityText } from "../components/SeverityChip";
+import { Sticker } from "../components/Sticker";
+
+const FIELD = "w-full resize-none rounded-xl border border-line-strong bg-ink-850 px-3 py-2 text-[13px] outline-none placeholder:text-fg-3";
+
+/** An agent's sticker and name, as it's called now (or was then, when it's gone). */
+function Finder({ id, name, agentById }: { id: string; name: string; agentById: Map<string, Agent> }) {
+  const a = agentById.get(id);
+  return (
+    <>
+      {a && <Sticker avatar={a.avatar} lead={a.role === "lead"} shared={!!a.shared_by} size={14} className="mx-0.5 inline-block align-[-2px]" />}
+      <span className="text-fg-2">{a?.name ?? (name || "an agent")}</span>
+    </>
+  );
+}
+
+/** A Follow-up's panel on its page, under the header. Open: who found it, on which ticket of which spec, how many times it was
+ *  seen, its severity (saved at once, into the thread) and Dismiss, which asks why. Closed: how (dismissed by the user, with
+ *  their reason, or closed by an agent that saw it no longer happen), and Reopen. */
+export function FollowUpPanel({ task: t, tasks, agentById }: { task: Task; tasks: Task[]; agentById: Map<string, Agent> }) {
+  const [asking, setAsking] = useState(false);
+  const reopen = useAction();
+  const f = t.follow_up;
+
+  if (t.state === "closed") {
+    const c = closingOf(t);
+    return (
+      <section className="panel p-4" aria-label="Follow-up">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+          <div className="min-w-0 flex-1">
+            <div className="text-[14px] font-medium">Follow-up · {c.kind === "dismissed" ? "dismissed" : "closed"}</div>
+            <div className="mt-0.5 text-[12.5px] text-fg-3 [overflow-wrap:anywhere]">
+              {c.kind === "dismissed" ? (
+                c.reason ? <>You dismissed it {relTime(c.at)}: {`“${c.reason}”`}</> : <>You dismissed it {relTime(c.at)}.</>
+              ) : c.kind === "no_longer" ? (
+                <><Finder id={c.by} name={c.name} agentById={agentById} /> says it no longer happens, at <span className="font-mono text-fg-2">{c.commit}</span>.</>
+              ) : (
+                <>Closed {relTime(t.completed_at ?? t.updated_at)}.</>
+              )}
+            </div>
+          </div>
+          <ActionButton variant="secondary" className="max-md:h-11" icon={<RotateCcw className="size-3.5" />} pending={reopen.busy} pendingLabel="Reopening…" onClick={() => reopen.run(() => api.updateTask(t.id, { status: "inbox" }))}>
+            Reopen
+          </ActionButton>
+        </div>
+        <ErrorLine error={reopen.error} className="mt-2" />
+      </section>
+    );
+  }
+
+  const spec = f?.spec_id ? tasks.find((x) => x.id === f.spec_id) : undefined;
+  const seen = seenTimes(f);
+  const last = f?.seen_again?.at(-1);
+  return (
+    <section className="rounded-2xl border border-accent/25 bg-accent/[0.05] p-4" aria-label="Follow-up">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-1 max-md:basis-full">
+          <div className="text-[14px] font-medium">Follow-up</div>
+          <div className="mt-0.5 text-[12.5px] text-fg-3 [overflow-wrap:anywhere]">
+            {f?.found_by || f?.found_by_name ? (
+              <span>
+                Found by <Finder id={f.found_by} name={f.found_by_name} agentById={agentById} />
+                {f.ticket > 0 && <> on <span className="font-mono text-fg-2">{`#${f.ticket}`}</span></>}
+                {spec && isSpec(spec) && <> of spec {spec.title}</>}
+              </span>
+            ) : (
+              <span>Handed in {relTime(t.created_at)}</span>
+            )}
+            {seen && (
+              <>
+                <span className="max-md:hidden"> · </span>
+                {/* On a phone it has its own line: "Seen 3 times, last on #419 12m ago". */}
+                <span className="max-md:block max-md:first-letter:uppercase">
+                  {seen}
+                  {last && <>, last{last.ticket > 0 && <> on <span className="font-mono text-fg-2">{`#${last.ticket}`}</span></>} {relTime(last.at)}</>}
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+        <SavedSegmented<Severity>
+          label="Severity"
+          what="severity"
+          options={SEVERITIES}
+          value={severityOf(t)}
+          save={(s) => api.setSeverity(t.id, s)}
+          tone={severityText}
+          rowClassName="gap-x-2 max-md:justify-between"
+          className="max-md:w-full"
+        />
+      </div>
+      <div className="mt-3.5 flex flex-wrap gap-2">
+        <button className="btn-ghost hit-44 max-md:h-11" onClick={() => setAsking(true)}>
+          <X className="size-3.5" /> Dismiss
+        </button>
+      </div>
+      {asking && <DismissDialog task={t} onClose={() => setAsking(false)} />}
+    </section>
+  );
+}
+
+/** Dismiss asks first: it closes the Follow-up as not planned and takes it out of Needs you, with the reason, maybe none. */
+function DismissDialog({ task: t, onClose }: { task: Task; onClose: () => void }) {
+  const [reason, setReason] = useState("");
+  const dismiss = useAction();
+  return (
+    <Dialog title="Dismiss this Follow-up?" size="sm" onClose={onClose} className="space-y-4 p-5">
+      <h3 className="text-[15px] font-medium">Dismiss this Follow-up?</h3>
+      <p className="text-[13px] text-fg-2">It closes as not planned and leaves Needs you. You can reopen it.</p>
+      <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={2} placeholder="Why (optional)" aria-label="Why (optional)" className={FIELD} />
+      <div className="flex justify-end gap-2">
+        <button className="btn-ghost" onClick={onClose}>Cancel</button>
+        <ActionButton pending={dismiss.busy} pendingLabel="Dismissing…" onClick={() => dismiss.run(async () => { await api.dismissFollowUp(t.id, reason.trim()); onClose(); })}>
+          Dismiss
+        </ActionButton>
+      </div>
+      <ErrorLine error={dismiss.error} />
+    </Dialog>
+  );
+}

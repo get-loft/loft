@@ -5,7 +5,7 @@
 //! An agent that meets an open Follow-up of the project again names it in `seen_again` instead, and Loft counts the
 //! sighting; one that sees it no longer happens names it in `no_longer_happens`, and Loft closes it.
 
-use crate::db::{Delivery, DeliveryTicket, FollowUp, Sighting, Task};
+use crate::db::{Delivery, DeliveryTicket, FollowUp, FollowUpClosed, Sighting, Task};
 use crate::state::AppState;
 use serde_json::{Value, json};
 
@@ -159,8 +159,10 @@ pub fn handed_in(args: &Value, after: &str) -> Result<Vec<Handed>, String> {
 /// Follow-ups seen again and those that no longer happen, with the commit they were checked at.
 #[derive(Debug, Clone, Default)]
 pub struct Made {
-    /// The agent that handed them in.
+    /// The agent that handed them in, its name and its role.
     pub by: String,
+    by_name: String,
+    role: String,
     pub new: Vec<Task>,
     pub seen: Vec<(Task, Sighting)>,
     pub no_longer: Vec<(Task, String)>,
@@ -214,7 +216,7 @@ pub fn made(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>, by: &cra
             wrong.join("; ")
         ));
     }
-    Ok(Made { by: by.id.clone(), new: issues(d, t, by, role, &given.new), seen, no_longer, on: on_line(d, t), who: format!("{} ({})", by.name, crate::planning::role_label(role)) })
+    Ok(Made { by: by.id.clone(), by_name: by.name.clone(), role: role.into(), new: issues(d, t, by, role, &given.new), seen, no_longer, on: on_line(d, t), who: format!("{} ({})", by.name, crate::planning::role_label(role)) })
 }
 
 /// The Loft issues for Follow-ups `handed` by `by` (in `role`) on ticket `t` of `d` (None: the whole spec PR, in the
@@ -250,6 +252,7 @@ pub fn issues(d: &Delivery, t: Option<&DeliveryTicket>, by: &crate::db::Agent, r
                 spec_id: d.spec_id.clone(),
                 seen: 1,
                 seen_again: vec![],
+                closed: None,
             }),
             ..Default::default()
         })
@@ -304,6 +307,8 @@ pub async fn save(state: &AppState, made: &Made) {
         let short = &commit[..commit.len().min(7)];
         t.summary = format!("No longer happens: {} checked it at `{short}`.", made.who);
         let line = format!("Closed: {} says it no longer happens, checked at commit `{short}` on {}", made.who, made.on);
+        let fu = t.follow_up.get_or_insert_with(|| FollowUp { severity: "low".into(), seen: 1, ..Default::default() });
+        fu.closed = Some(FollowUpClosed { by: made.by.clone(), by_name: made.by_name.clone(), role: made.role.clone(), commit: commit.clone(), at: crate::db::now(), ..Default::default() });
         if crate::tasks::set_status(state, &mut t, "done", &made.by, Some(&line)) {
             crate::mirror::write_through(state, &before, &t).await;
         }
@@ -359,6 +364,68 @@ pub fn answer(made: &Made) -> String {
         n => out += &format!(" Loft closed {n} Follow-ups that no longer happen: {}.", names(made.no_longer.iter().map(|(t, _)| t).collect())),
     }
     out
+}
+
+/// The user changes a Follow-up's severity from its page: `t` takes it (not saved), and the answer is the line its
+/// thread gets once it's saved, None when it was already that. A hand-labelled one starts its record, found once and
+/// low. Err on an issue that isn't a Follow-up, or a severity that isn't low, medium or high.
+pub fn set_severity(t: &mut Task, severity: &str) -> Result<Option<String>, String> {
+    if !is_follow_up(t) {
+        return Err("only a Follow-up has a severity".into());
+    }
+    let severity = severity.trim().to_lowercase();
+    if !SEVERITIES.contains(&severity.as_str()) {
+        return Err(format!("severity must be one of {}", SEVERITIES.join(" | ")));
+    }
+    let fu = t.follow_up.get_or_insert_with(|| FollowUp { severity: "low".into(), seen: 1, ..Default::default() });
+    let was = if SEVERITIES.contains(&fu.severity.as_str()) { fu.severity.clone() } else { "low".into() };
+    fu.severity = severity.clone();
+    Ok((was != severity).then(|| format!("Severity changed from {was} to {severity} by you")))
+}
+
+/// A Follow-up reopened (by the user, as any issue): it forgets how it was closed, so its page shows it whole again.
+pub fn reopened(t: &mut Task) {
+    if let Some(fu) = t.follow_up.as_mut() {
+        fu.closed = None;
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub struct DismissBody {
+    /// Why, in the user's words: optional.
+    reason: String,
+}
+
+/// Dismiss: the user closes an open Follow-up as not planned (cancelled), with the reason they give, maybe none. Its
+/// thread says so, its page shows who dismissed it and why, and Reopen brings it back.
+pub async fn dismiss_route(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    body: Option<axum::Json<DismissBody>>,
+) -> Result<axum::Json<Value>, crate::api::ApiError> {
+    use axum::http::StatusCode;
+    use crate::api::ApiError;
+    let reason: String = body.map(|b| b.0.reason).unwrap_or_default().trim().chars().take(2000).collect();
+    let mut t = state.db.get_task(&id)?.ok_or_else(crate::api::not_found)?;
+    if !is_follow_up(&t) {
+        return Err(crate::api::bad("Only a Follow-up is dismissed: cancel this issue instead."));
+    }
+    if t.state() == "closed" {
+        return Err(ApiError(StatusCode::CONFLICT, format!("This Follow-up is already closed ({}).", t.status)));
+    }
+    if crate::tasks::is_active(&t) {
+        return Err(ApiError(StatusCode::CONFLICT, "An agent is working on this issue. Cancel it first.".into()));
+    }
+    let before = t.clone();
+    let fu = t.follow_up.get_or_insert_with(|| FollowUp { severity: "low".into(), seen: 1, ..Default::default() });
+    fu.closed = Some(FollowUpClosed { by: "user".into(), reason: reason.clone(), at: crate::db::now(), ..Default::default() });
+    let line = if reason.is_empty() { "Dismissed by you".to_string() } else { format!("Dismissed by you: “{reason}”") };
+    if !crate::tasks::set_status(&state, &mut t, "cancelled", "user", Some(&line)) {
+        return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "couldn't save the issue".into()));
+    }
+    crate::mirror::write_through(&state, &before, &t).await;
+    Ok(axum::Json(json!(state.db.get_task(&id)?.unwrap_or(t))))
 }
 
 /// The brief lines that list the open Follow-ups of `project`, highest severity first, then the most recently seen,

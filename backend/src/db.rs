@@ -1107,6 +1107,22 @@ pub struct FollowUp {
     pub seen: u32,
     /// Each time an agent found it again after it was handed in, oldest first.
     pub seen_again: Vec<Sighting>,
+    /// How it was closed: the user dismissed it, or an agent saw it no longer happens. None while it's open, and
+    /// again once it's reopened.
+    pub closed: Option<FollowUpClosed>,
+}
+
+/// How a Follow-up was closed: by the user (`by` "user", with the reason they gave, maybe none) or by an agent saying
+/// it no longer happens (its id, name then and role, and the commit it checked at).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct FollowUpClosed {
+    pub by: String,
+    pub by_name: String,
+    pub role: String,
+    pub commit: String,
+    pub reason: String,
+    pub at: String,
 }
 
 impl FollowUp {

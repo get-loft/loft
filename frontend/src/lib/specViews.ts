@@ -1,6 +1,7 @@
 /** The Issues page's spec views: which Delivery a spec (or a standalone ticket) has and where it stands. Pure, so the board, its URL options and a spec's own page agree. */
 import type { ChangeRound, GithubTicket, IssueDelivery, Task, TaskStatus } from "./api";
 import { NEEDS_YOU_LABEL } from "./taskStatus.ts";
+import { byFollowUpOrder, isFollowUp } from "./followUps.ts";
 import { deliveryHeader, deliveryStateLine } from "./deliveryState.ts";
 
 /** `GET /api/deliveries/summary`: a spec's Delivery, with the spec it belongs to, or a standalone ticket's (`spec` is then the ticket's number, `spec_id` its Loft issue, and it has no `tickets`). */
@@ -262,12 +263,19 @@ export function ticketDesignWait(t: Task, deliveries: DeliverySummary[]): { d: D
   return null;
 }
 
-/** The Issues column: the issues (of `tasks`, already through the shared filters) that are no spec, no spec's ticket and no standalone ticket in Delivery (that one is in the stage columns). Closed ones only when asked for, open ones first, then the most recently updated.
+/** The Issues column: the issues (of `tasks`, already through the shared filters) that are no spec, no spec's ticket, no standalone ticket in Delivery (that one is in the stage columns) and no Follow-up (those have their own column, see boardFollowUps). Closed ones only when asked for, open ones first, then the most recently updated.
  * Whether an issue is a spec's ticket is only known once the Deliveries have loaded, so until then the column is empty. */
 export function boardIssues(tasks: Task[], deliveries: DeliverySummary[], loaded: boolean, o: BoardOptions, showClosed: boolean): Task[] {
   if (!loaded) return [];
   const closed = (t: Task) => t.state === "closed";
   return tasks
-    .filter((t) => !t.labels.some((l) => l.toLowerCase() === "spec") && !isSpecTicket(t, deliveries) && !standaloneOnStages(t, deliveries) && (showClosed || !closed(t)) && (!o.needsMe || NEEDS_YOU.includes(t.status)))
+    .filter((t) => !isFollowUp(t) && !t.labels.some((l) => l.toLowerCase() === "spec") && !isSpecTicket(t, deliveries) && !standaloneOnStages(t, deliveries) && (showClosed || !closed(t)) && (!o.needsMe || NEEDS_YOU.includes(t.status)))
     .sort((a, b) => Number(closed(a)) - Number(closed(b)) || b.updated_at.localeCompare(a.updated_at));
+}
+
+/** The Follow-ups column: the Follow-ups of `tasks` (already through the shared filters), closed ones only when asked for, by
+ *  severity (high first) and then the most recently seen. Empty until the Deliveries load, like the Issues column. */
+export function boardFollowUps(tasks: Task[], loaded: boolean, o: BoardOptions, showClosed: boolean): Task[] {
+  if (!loaded) return [];
+  return tasks.filter((t) => isFollowUp(t) && (showClosed || t.state !== "closed") && (!o.needsMe || NEEDS_YOU.includes(t.status))).sort(byFollowUpOrder);
 }
