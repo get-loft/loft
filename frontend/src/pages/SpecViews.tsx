@@ -448,7 +448,8 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
           })}
         </ol>
       )}
-      {!other && !reading && d?.started && <RoundsDetail m={d.measures} />}
+      {/* The Follow-ups it left from the spec's own read, read again as it moves; the board's once the spec is closed. */}
+      {!other && !reading && d?.started && <RoundsDetail m={d.measures && { ...d.measures, follow_ups: info?.measures?.follow_ups ?? d.measures.follow_ups }} />}
       {d?.workflows && <WorkflowLine check={d.workflows} />}
     </section>
   );

@@ -12877,7 +12877,8 @@ pub(crate) mod tests {
         assert_eq!(m["elapsed_secs"], json!(took), "from Start to done, not to now");
         let line = format!("Took {took} s, from Start to its spec PR ready with a green CI. 2 Change rounds: Code reviewer 1, QA 1.");
         let w = woken(&st, &planner);
-        assert!(w.len() == 1 && w[0].contains(&format!("\n- {line}\n- GitHub Actions: 0 min of jobs on its spec branch `{}`.\n", d.branch)), "{w:?}");
+        // It left no Follow-up: nothing comes between its last line and the end of the brief.
+        assert!(w.len() == 1 && w[0].contains(&format!("\n- {line}\n- GitHub Actions: 0 min of jobs on its spec branch `{}`.\nNothing is left to build", d.branch)), "{w:?}");
         let item = done_items(&st)[0].clone();
         assert_eq!(item["reason"], json!(format!("Every ticket is closed and its reviews passed: spec PR #500 is ready for review. Took {took} s, 2 Change rounds, 0 min of GitHub Actions.")));
         assert_eq!(item["text"], json!(format!("{line}\nGitHub Actions: 0 min of jobs on its spec branch `{}`.", d.branch)));
@@ -12930,6 +12931,10 @@ pub(crate) mod tests {
         let got: Vec<(Value, Value, Value, Value)> = left.iter().map(|f| (f["title"].clone(), f["severity"].clone(), f["role"].clone(), f["ticket"].clone())).collect();
         assert_eq!(got, [(json!("Stale cache"), json!("high"), json!("qa"), json!(41)), (json!("Flaky login test"), json!("medium"), json!("dev"), json!(42)), (json!("Old N+1 query"), json!("low"), json!("code_reviewer"), json!(0))]);
         assert_eq!(left[0]["id"], json!(id("Stale cache")));
+        // The board's summary carries the same list: once the spec PR is merged, the page reads only that.
+        let all = crate::delivery::summary_route(State(st.clone())).await.unwrap().0;
+        let mine = all.as_array().unwrap().iter().find(|v| v["repo"] == slug).unwrap();
+        assert_eq!(&mine["measures"]["follow_ups"], &v["measures"]["follow_ups"]);
     }
 
     #[tokio::test]

@@ -7233,7 +7233,7 @@ pub async fn issue_delivery(State(state): State<AppState>, Path(id): Path<String
     for more in [owner, groups].into_iter().flatten() {
         set_fields(&mut v, more);
     }
-    // The Follow-ups it left, for its page's measures: only here, as the board's summary reads every Delivery at once.
+    // The Follow-ups it left, for its page's measures.
     if v["measures"].is_object() {
         v["measures"]["follow_ups"] = crate::follow_ups::left_json(&crate::follow_ups::left_by(&state, &d));
     }
@@ -7294,10 +7294,15 @@ async fn spec_owner(state: &AppState, t: &crate::db::Task) -> Option<Value> {
 /// whether it is waiting for CI, since when). A standalone ticket's sends no tickets, like its own page: its card has none.
 pub async fn summary_route(State(state): State<AppState>) -> ApiResult<Value> {
     let ds = state.db.all_deliveries()?;
+    // Read once for every Delivery's Follow-ups: a merged spec's page has only this read to show them.
+    let tasks = state.db.list_tasks().unwrap_or_default();
     let out: Vec<Value> = ds
         .iter()
         .map(|d| {
             let mut v = delivery_json(&state, d);
+            if v["measures"].is_object() {
+                v["measures"]["follow_ups"] = crate::follow_ups::left_json(&crate::follow_ups::left_in(&tasks, d));
+            }
             v["repo"] = json!(d.repo);
             v["spec"] = json!(d.spec);
             v["spec_id"] = json!(d.spec_id);

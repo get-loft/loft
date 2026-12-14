@@ -529,12 +529,15 @@ pub fn first_problem_sentence(t: &Task) -> String {
 /// The Follow-ups handed in during Delivery `d` (on its tickets and in its final review), open or not, as long as they
 /// are still Follow-ups (one rewritten as a ticket isn't): highest severity first, then in the order they came.
 pub fn left_by(state: &AppState, d: &crate::db::Delivery) -> Vec<Task> {
-    let mut left: Vec<Task> = state
-        .db
-        .list_tasks()
-        .unwrap_or_default()
-        .into_iter()
+    left_in(&state.db.list_tasks().unwrap_or_default(), d)
+}
+
+/// [`left_by`] out of `tasks`, the Loft issues already read: the board's summary reads them once for every Delivery.
+pub fn left_in(tasks: &[Task], d: &crate::db::Delivery) -> Vec<Task> {
+    let mut left: Vec<Task> = tasks
+        .iter()
         .filter(|t| is_follow_up(t) && t.follow_up.as_ref().is_some_and(|f| f.delivery_repo == d.repo && f.delivery_spec == d.spec && !f.delivery_repo.is_empty()))
+        .cloned()
         .collect();
     let rank = |t: &Task| SEVERITIES.iter().position(|s| *s == severity_of(t)).unwrap_or(0);
     left.sort_by(|a, b| rank(b).cmp(&rank(a)).then_with(|| a.created_at.cmp(&b.created_at)));
