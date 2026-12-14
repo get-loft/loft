@@ -1201,6 +1201,57 @@ pub fn left_json(left: &[Task]) -> Value {
         .collect::<Vec<_>>())
 }
 
+/// The one-time marking of the issues agents opened for their findings before spec #733 ([`mark_old_once`]), as
+/// `done_once` marks it.
+const MARK_OLD: &str = "follow_ups_mark_733";
+
+/// Whether `t` is what an agent opened for a finding before Follow-ups existed: a Loft issue an agent created (not the
+/// user, not the mirror), in the Inbox, with no owner and no agent, never on GitHub, and neither a spec, a ticket nor
+/// a Follow-up already.
+fn old_finding(t: &Task) -> bool {
+    let by = t.created_by.trim();
+    !by.is_empty()
+        && by != "user"
+        && by != crate::mirror::FROM_GITHUB
+        && t.status == "inbox"
+        && t.owner.trim().is_empty()
+        && t.agent_id.is_none()
+        && t.github.is_none()
+        && !t.was_on_github
+        && !crate::tasks::has_priority_label(&t.labels)
+        && !is_follow_up(t)
+}
+
+/// Once, on the first start after the update (spec #733): each [`old_finding`] becomes a low Follow-up, found by the
+/// agent that created it, and its thread says the update marked it. The user sets its severity from its page.
+/// Nothing else is touched, and a second start changes nothing.
+pub fn mark_old_once(state: &AppState) {
+    if state.db.done_once(MARK_OLD).unwrap_or(true) {
+        return;
+    }
+    let mut marked = 0;
+    for mut t in state.db.list_tasks().unwrap_or_default().into_iter().filter(old_finding) {
+        let by = state.db.get_agent(&t.created_by).ok().flatten();
+        let role = by.as_ref().map(|a| if a.role.is_empty() { "custom".to_string() } else { a.role.clone() }).unwrap_or_default();
+        t.labels.push(LABEL.into());
+        t.follow_up = Some(FollowUp { severity: "low".into(), found_by: t.created_by.clone(), found_by_name: by.map(|a| a.name).unwrap_or_default(), role, seen: 1, ..Default::default() });
+        t.updated_at = crate::db::now();
+        if let Err(e) = state.db.save_task(&t) {
+            tracing::warn!("follow-up \"{}\": couldn't mark it: {e}", t.title);
+            continue;
+        }
+        crate::tasks::emit(state, &t);
+        crate::tasks::log_status(state, &t, "loft", "Marked as a Follow-up, severity low, by the update: an agent created it and it waited in the Inbox with no owner. Set its severity here.");
+        marked += 1;
+    }
+    if let Err(e) = state.db.mark_done_once(MARK_OLD) {
+        tracing::warn!("follow-ups: couldn't mark the one-time marking done: {e}");
+    }
+    if marked > 0 {
+        tracing::info!("follow-ups: marked {marked} older Loft issues agents created as low Follow-ups");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1246,5 +1297,67 @@ mod tests {
         let e = json!({ "follow_ups": [{ "title": " Cache\n  never\r\nexpires ", "severity": "HIGH", "problem": "p", "how_to_see": "h", "fix": "f" }] });
         let h = handed_in(&e, "").unwrap();
         assert_eq!((h[0].title.as_str(), h[0].severity.as_str()), ("Cache never expires", "high"));
+    }
+
+    #[test]
+    fn the_update_marks_once_only_the_inbox_issues_agents_opened_with_no_owner_and_no_github() {
+        let st = crate::tasks::tests::state();
+        let qa = crate::tasks::tests::agent(&st, "Sieve");
+        let at = "2026-12-05T00:00:00Z";
+        let issue = |id: &str, by: &str| Task {
+            id: id.into(),
+            title: format!("Flaky test {id}"),
+            kind: "work".into(),
+            status: "inbox".into(),
+            priority: "normal".into(),
+            project: "loft".into(),
+            created_by: by.into(),
+            created_at: at.into(),
+            updated_at: at.into(),
+            ..Default::default()
+        };
+        let linked = crate::db::GithubLink { repo: "octo/loft".into(), number: 12, state: "open".into(), ..Default::default() };
+        let gone_agent = issue("by-a-gone-agent", "agent-deleted-since");
+        let others = [
+            issue("by-the-user", "user"),
+            issue("from-github", crate::mirror::FROM_GITHUB),
+            Task { github: Some(linked), ..issue("published", &qa.id) },
+            Task { was_on_github: true, ..issue("once-published", &qa.id) },
+            Task { owner: "octo-cat".into(), ..issue("owned", &qa.id) },
+            Task { agent_id: Some(qa.id.clone()), ..issue("assigned", &qa.id) },
+            Task { status: "ready".into(), ..issue("ready", &qa.id) },
+            Task { status: "done".into(), ..issue("done", &qa.id) },
+            Task { labels: vec!["spec".into()], ..issue("spec", &qa.id) },
+            Task { labels: vec!["ready-for-agent".into()], ..issue("ticket", &qa.id) },
+            Task { labels: vec![LABEL.into()], follow_up: Some(FollowUp { severity: "high".into(), seen: 3, ..Default::default() }), ..issue("follow-up", &qa.id) },
+        ];
+        for t in std::iter::once(issue("by-qa", &qa.id)).chain([gone_agent]).chain(others.iter().cloned()) {
+            st.db.save_task(&t).unwrap();
+        }
+        let ids: Vec<String> = others.iter().map(|t| t.id.clone()).collect();
+        let snapshot = |st: &AppState, ids: &[String]| ids.iter().map(|id| json!(st.db.get_task(id).unwrap().unwrap())).collect::<Vec<_>>();
+        let before = snapshot(&st, &ids);
+
+        mark_old_once(&st);
+        let t = st.db.get_task("by-qa").unwrap().unwrap();
+        assert!(is_follow_up(&t) && t.labels == [LABEL]);
+        let fu = t.follow_up.clone().unwrap();
+        assert_eq!((fu.severity.as_str(), fu.found_by.as_str(), fu.found_by_name.as_str(), fu.role.as_str(), fu.times_seen()), ("low", qa.id.as_str(), "Sieve", "custom", 1));
+        assert_eq!((t.status.as_str(), t.title.as_str(), t.agent_id.as_ref(), t.github.as_ref()), ("inbox", "Flaky test by-qa", None, None));
+        assert!(!interrupts(&t), "a low one doesn't reach Needs you");
+        let thread: Vec<String> = st.db.list_task_comments("by-qa", 20, None).unwrap().into_iter().map(|c| c.text).collect();
+        assert_eq!(thread, ["Marked as a Follow-up, severity low, by the update: an agent created it and it waited in the Inbox with no owner. Set its severity here."]);
+        let gone = st.db.get_task("by-a-gone-agent").unwrap().unwrap();
+        assert_eq!((severity_of(&gone), gone.follow_up.as_ref().unwrap().found_by.as_str()), ("low", "agent-deleted-since"), "an agent deleted since still created it");
+        assert_eq!(snapshot(&st, &ids), before, "the user's, GitHub's, owned, assigned, outside the Inbox, specs, tickets and Follow-ups stay as they are");
+
+        // Again: nothing changes, not even an issue an agent opened since, which takes the new way.
+        let marked = snapshot(&st, &["by-qa".into(), "by-a-gone-agent".into()]);
+        st.db.save_task(&issue("after", &qa.id)).unwrap();
+        mark_old_once(&st);
+        assert_eq!(snapshot(&st, &["by-qa".into(), "by-a-gone-agent".into()]), marked);
+        assert_eq!(st.db.list_task_comments("by-qa", 20, None).unwrap().len(), 1);
+        assert!(!is_follow_up(&st.db.get_task("after").unwrap().unwrap()));
+        assert_eq!(snapshot(&st, &ids), before);
     }
 }

@@ -362,6 +362,8 @@ async fn serve() -> anyhow::Result<()> {
     let held = agents::take_held(&state);
     // A Follow-up's rewrite whose Lead's run was lost goes back to open (#740).
     follow_ups::lost_on_restart(&state, &held);
+    // Once after the update: the Inbox issues agents opened for their findings become low Follow-ups (#743).
+    follow_ups::mark_old_once(&state);
     let lost = delivery::stall_lost_runs(&state);
     tokio::spawn(agents::scheduler(state.clone()));
     tokio::spawn(loops::scheduler(state.clone()));
