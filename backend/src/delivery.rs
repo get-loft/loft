@@ -7727,34 +7727,40 @@ pub async fn reopen(state: &AppState, repo: &str, spec: i64) -> Result<String, S
     Ok(format!("Reopened: spec PR #{pr} is a draft again, and {} is building #{n}.", agent.name))
 }
 
-/// The final Code Review of `d` passed (or passed and couldn't mark the spec PR ready), but a ticket joined the spec
-/// meanwhile (Fix in this Delivery, #741): the spec PR stays a draft and the Delivery builds again, as after Reopen
-/// delivery, and its next final review covers only the commits after the branch's head now. None when every ticket is
-/// closed. The caller holds the repo's publish lock. The line for the reply.
+/// The final Code Review of `d` passed (or passed and couldn't mark the spec PR ready), or the Dev fixed the ready spec
+/// PR's red CI, but a ticket joined the spec meanwhile (Fix in this Delivery, #741): instead of being ready, the Delivery
+/// builds again, as after Reopen delivery, and its next final review covers only the commits after the branch's head
+/// now. A spec PR marked ready already stops being followed, and goes back to draft when the ticket starts ([`begin`]).
+/// None when every ticket is closed. The caller holds the repo's publish lock. The line for the reply.
 pub(crate) async fn build_again(state: &AppState, d: &Delivery) -> Option<String> {
     let d = state.db.get_delivery(&d.repo, d.spec).ok().flatten().filter(|d| !d.local)?;
     let open: Vec<String> = d.tickets.iter().filter(|t| t.state != "closed").map(|t| tag(&d, t)).collect();
     if open.is_empty() {
         return None;
     }
+    let ready = !d.final_ci.is_empty();
     // What passed. Without GitHub's answer, the next final review covers the whole PR again.
     let head = branch_head(state, &d).await.ok();
     let d = update(state, &d.repo, d.spec, |d| {
+        if d.state == "stalled" {
+            d.unstall();
+        }
         d.state = "running".into();
         (d.ready_retry, d.final_rounds, d.current) = (false, 0, None);
+        (d.final_ci, d.final_ci_since, d.final_ci_fix) = (String::new(), String::new(), String::new());
+        d.final_no_ci.clear();
         if let Some(head) = &head {
             d.reviewed_to = head.clone();
         }
     })?;
     tracing::info!("delivery {}#{}: building again for {} after its final review", d.repo, d.spec, open.join(", "));
     let next = Box::pin(advance(state, &d.repo, d.spec)).await;
-    let them = if open.len() == 1 { "it" } else { "them" };
-    Some(format!(
-        " {} joined the spec during the final Code Review, so {} #{} stays a draft: the Delivery builds {them} first, and the next final review covers only what comes after.{next}",
-        list_of(&open),
-        pr_name(&d),
-        d.pr.unwrap_or_default(),
-    ))
+    let (them, pr) = (if open.len() == 1 { "it" } else { "them" }, format!("{} #{}", pr_name(&d), d.pr.unwrap_or_default()));
+    Some(if ready {
+        format!(" {} joined the spec while its CI was red, so the Delivery builds {them} before {pr} can be merged: the PR goes back to draft when {} starts, and the next final review covers only what comes after.{next}", list_of(&open), if open.len() == 1 { "it" } else { "the first" })
+    } else {
+        format!(" {} joined the spec during the final Code Review, so {pr} stays a draft: the Delivery builds {them} first, and the next final review covers only what comes after.{next}", list_of(&open))
+    })
 }
 
 /// Puts the PR `p` (as GitHub's pulls API gives it) back to draft. What GitHub said when it refused.
@@ -7849,6 +7855,11 @@ async fn final_submit(state: &AppState, me: &crate::db::Agent, args: &Value, com
     if d.final_ci == "fixing" {
         if let Err(e) = refuse_unpushed(state, &d, commits).await {
             return Some(Err(e));
+        }
+        // A ticket joined the spec while the Dev fixed it (Fix in this Delivery): it's built before the PR can be merged.
+        if let Some(again) = Box::pin(build_again(state, &d)).await {
+            let fu = final_follow_ups(state, &d, me, &made).await;
+            return Some(Ok(format!("Submitted the CI fixes for the ready {}: {shas}.{again}{fu}", final_tag(&d))));
         }
         let Some(d) = update(state, &slug, d.spec, |d| {
             d.unstall();

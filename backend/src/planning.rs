@@ -8029,6 +8029,11 @@ pub(crate) mod tests {
         assert_eq!(kinds, ["start_follow_up", "fix_follow_up", "dismiss_follow_up", "open"]);
         assert_eq!((&item["actions"][1]["label"], &item["actions"][1]["path"], &item["actions"][1]["body"]), (&json!("Fix in this Delivery"), &json!(format!("/api/issues/{}/fix-in-delivery", fu.id)), &json!({ "repo": slug, "spec": 40 })));
 
+        // Found outside a Delivery: the specs still running come before the done ones, which Loft would reopen.
+        let outside = saved_follow_up(&st, name, "Slow export", "high", "inbox");
+        let order: Vec<(i64, bool)> = fix_choices_of(&st, &outside.id).await.iter().map(|c| (c["spec"].as_i64().unwrap(), c["found_it"].as_bool().unwrap())).collect();
+        assert_eq!(order, [(40, false), (50, false)]);
+
         // With no spec PR open in its project, it isn't offered.
         let alone = saved_follow_up(&st, "fix-none", "Slow boot", "high", "inbox");
         assert!(fix_choices_of(&st, &alone.id).await.is_empty());
@@ -8277,6 +8282,72 @@ pub(crate) mod tests {
         let d = delivery(&st, slug);
         assert_eq!((d.state.as_str(), d.final_rounds, d.ticket(60).map(|x| x.state.as_str())), ("running", 0, Some("open")));
         assert!(woken(&st, &lead).last().unwrap().contains("Ready to hand out now: #60."));
+    }
+
+    #[tokio::test]
+    async fn fix_after_a_pass_that_couldnt_mark_the_spec_pr_ready_is_built_at_once() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fix-retry", "octo/fix-retry");
+        let (dev, team) = building_both(&st, &fake, name, &["code_reviewer"]).await;
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        // The Code reviewer passes, but GitHub refuses to mark the spec PR ready: the mirror would try again.
+        fake.route("POST", "/graphql", 502, json!({ "message": "Bad Gateway" }));
+        let out = tool(&st, &team[0], "review_ticket", json!({ "number": 500, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert!(out.contains("Loft tries again on its next poll."), "{out}");
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.ready_retry), ("final_review", true));
+
+        let (lead, fu) = lead_and_follow_up(&st, name, &dev);
+        ticket_60_on(&fake, slug);
+        press_fix(&st, &fu.id, slug, 40).await.unwrap();
+        let wakes = woken(&st, &lead).len();
+        let out = rewrite_tool(&st, &lead, json!({ "id": fu.id, "outcome": "ticket", "title": "Expire the cache", "body": TICKET_BODY })).await.unwrap();
+        assert_eq!(out, format!("\"Expire the cache\" is a ticket of spec #40 now (#60 on {slug}). #60 joined the spec during the final Code Review, so spec PR #500 stays a draft: the Delivery builds it first, and the next final review covers only what comes after.\nReady: #60. {name} hands them out."));
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.ready_retry, d.reviewed_to.as_str()), ("running", false, CI_HEAD));
+        assert_eq!(woken(&st, &lead).len(), wakes + 1);
+        assert!(woken(&st, &lead).last().unwrap().contains("Ready to hand out now: #60."));
+    }
+
+    #[tokio::test]
+    async fn fix_while_the_ready_spec_prs_ci_is_fixed_is_built_before_it_can_be_merged() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fix-redci", "octo/fix-redci");
+        let runs = format!("/repos/{slug}/commits/{CI_HEAD}/check-runs");
+        let (dev, _) = ready_with_ci(&st, &fake, name, json!([run("in_progress", None)])).await;
+        fake.route("GET", &runs, 200, json!({ "check_runs": [run("completed", Some("failure"))] }));
+        crate::delivery::follow_all(&st).await;
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.final_ci.as_str()), ("final_fixes", "fixing"));
+
+        // Offered, and the Lead's ticket says what will happen.
+        let (lead, fu) = lead_and_follow_up(&st, name, &dev);
+        ticket_60_on(&fake, slug);
+        press_fix(&st, &fu.id, slug, 40).await.unwrap();
+        let out = rewrite_tool(&st, &lead, json!({ "id": fu.id, "outcome": "ticket", "title": "Expire the cache", "body": TICKET_BODY })).await.unwrap();
+        assert_eq!(out, format!("\"Expire the cache\" is a ticket of spec #40 now (#60 on {slug}). Spec PR #500 is ready and the Dev is fixing its red CI: once that fix is in, the Delivery builds this ticket before the PR can be merged, and the PR goes back to draft when it starts."));
+        assert_eq!(delivery(&st, slug).state, "final_fixes");
+
+        // The CI fix: the Delivery builds #60 instead of following the ready PR's CI.
+        branch_at(&fake, slug, "spec/40-rounds", "feed1234", FIX_HEAD);
+        let wakes = woken(&st, &lead).len();
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 500, "commits": ["feed1234"] })).await.unwrap();
+        assert_eq!(out, format!("Submitted the CI fixes for the ready spec PR #500: `feed123`. #60 joined the spec while its CI was red, so the Delivery builds it before spec PR #500 can be merged: the PR goes back to draft when it starts, and the next final review covers only what comes after.\nReady: #60. {name} hands them out."));
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.final_ci.as_str(), d.reviewed_to.as_str(), d.ticket(60).map(|t| t.state.as_str())), ("running", "", FIX_HEAD, Some("open")));
+        assert_eq!(woken(&st, &lead).len(), wakes + 1);
+        assert!(woken(&st, &lead).last().unwrap().contains("Ready to hand out now: #60."));
+
+        // #60 starts: the ready spec PR goes back to draft.
+        pr_at(&fake, slug, FIX_HEAD, json!([]));
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 60, "dev": "Builder" })).await.unwrap();
+        let drafted = fake.seen("/graphql").into_iter().filter(|r| r.method == "POST" && r.body["query"].as_str().is_some_and(|q| q.contains("convertPullRequestToDraft"))).count();
+        assert_eq!(drafted, 1);
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.ticket(60).map(|t| t.state.as_str()), d.draft_again.as_ref().map(|a| a.ok)), ("running", Some("started"), Some(true)));
     }
 
     // ---- Briefs: Follow-up or changes, and an already broken test is fixed on the spot (#736) ----
