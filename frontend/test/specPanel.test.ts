@@ -50,10 +50,10 @@ const summary = {
   tickets: [{ number: 61, title: "Empty state", state: "open", skipped: "" }],
 };
 const settle = () => act(() => new Promise((r) => setTimeout(r, 150)));
-async function render(s: object = summary) {
+async function render(s: object = summary, sp: object = spec) {
   const div = document.body.appendChild(document.createElement("div"));
   const root = createRoot(div);
-  const props = (deliveries: object[]) => ({ spec, tasks: [], deliveries, agentById: new Map(), openTicket: () => {}, reload: () => reloads.push(rerender) });
+  const props = (deliveries: object[]) => ({ spec: sp, tasks: [], deliveries, agentById: new Map(), openTicket: () => {}, reload: () => reloads.push(rerender) });
   // The page's reload reads the summaries again: here, the Delivery as the fake now has it.
   const reloads: (() => void)[] = [];
   let now: object = s;
@@ -159,6 +159,24 @@ test("a done Delivery's page lists the Follow-ups it left, which only the spec's
     assert.deepEqual([...box!.querySelectorAll("li a")].map((a) => a.getAttribute("href")), ["/issues/fu-h", "/issues/fu-l"]);
   } finally {
     issueExtra = {};
+    unmount();
+  }
+});
+
+test("a merged spec's page still lists the Follow-ups its Delivery left, from the board's summary (#739)", async () => {
+  // Once its spec PR is merged the spec is closed on GitHub: the page no longer reads its own Delivery, so the
+  // Follow-ups come from GET /api/deliveries/summary, which carries them in measures.follow_ups.
+  const merged = { ...spec, state: "closed", status: "done", github: { ...spec.github, state: "closed" } };
+  const follow_ups = [{ id: "fu-m", title: "Retry test fails at midnight", severity: "medium", role: "qa", ticket: 61, ticket_title: "", state: "open" }];
+  const measures = { started_at: "2026-12-14T12:00:00Z", ended_at: "2026-12-14T15:05:00Z", elapsed_secs: 11100, live: false, change_rounds: 1, by: { qa: 1 }, final: [], flaky: [], follow_ups };
+  const shipped = { ...summary, state: "merged", started: true, design_wait: null, measures, tickets: [{ number: 61, title: "Empty state", state: "closed", skipped: "" }] };
+  const { div, unmount } = await render(shipped, merged);
+  try {
+    const box = div.querySelector("[data-follow-ups-left]");
+    assert.ok(box, `no "Follow-ups it left" on the merged spec's page: ${div.textContent}`);
+    assert.match(box!.textContent!, /Follow-ups it left · 1/);
+    assert.deepEqual([...box!.querySelectorAll("li a")].map((a) => a.getAttribute("href")), ["/issues/fu-m"]);
+  } finally {
     unmount();
   }
 });
