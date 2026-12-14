@@ -1068,7 +1068,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "create_issue",
-            "description": "Create a Loft issue on the user's list, optionally a subtask (`parent_id`) assigned to another agent. With `start: true` the agent gets it right away; you're messaged when it is done, failed or blocked.",
+            "description": "Create a Loft issue on the user's list, optionally a subtask (`parent_id`) assigned to another agent. With `start: true` the agent gets it right away; you're messaged when it is done, failed or blocked. It's for delegating work: to report a problem you found, use `report_follow_ups` instead.",
             "inputSchema": { "type": "object", "properties": {
                 "title": { "type": "string" },
                 "description": { "type": "string" },

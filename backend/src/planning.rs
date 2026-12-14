@@ -7797,6 +7797,146 @@ pub(crate) mod tests {
         assert!(names.contains(&"rewrite_follow_up".to_string()));
     }
 
+    // ---- Follow-ups outside a Delivery: report_follow_ups on a check-in (#742) ----
+
+    /// An agent of `role` whose main project is `project`, saved.
+    fn checking_in(st: &AppState, name: &str, role: &str, project: &str) -> Agent {
+        let mut a = crate::tasks::tests::agent(st, name);
+        (a.role, a.project) = (role.into(), project.into());
+        st.db.save_agent(&a).unwrap();
+        a
+    }
+
+    async fn report(st: &AppState, a: &Agent, args: Value) -> Result<String, String> {
+        crate::follow_ups::mcp_call(st, a, "report_follow_ups", &args).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_reported_on_a_check_in_is_an_issue_marked_with_who_found_it_and_no_ticket() {
+        let st = state();
+        let name = "fu-check-in";
+        let sec = checking_in(&st, "Kiln", "security", name);
+
+        // Listed for every agent.
+        let names: Vec<String> = crate::mcp::tools(&st).as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
+        assert!(names.contains(&"report_follow_ups".to_string()));
+
+        let out = report(&st, &sec, json!({ "follow_ups": [follow_up("Stale cache", "high")] })).await.unwrap();
+        let fus = follow_ups_of(&st, name);
+        assert_eq!(fus.len(), 1);
+        let fu = &fus[0];
+        assert_eq!(out, format!("Loft created the Follow-up \"Stale cache\" (Loft issue {}): it holds nothing up.", fu.id));
+        // A Follow-up of the agent's main project: in the Inbox, with no agent, no owner, no `ready-for-agent`, not on GitHub.
+        assert_eq!((fu.labels.clone(), fu.status.as_str(), fu.agent_id.clone(), fu.owner.as_str(), fu.github.clone()), (vec!["follow-up".to_string()], "inbox", None, "", None));
+        assert_eq!(fu.created_by, sec.id);
+        // Marked with who found it, and no ticket nor Delivery.
+        let rec = fu.follow_up.clone().unwrap();
+        assert_eq!((rec.severity.as_str(), rec.found_by.as_str(), rec.found_by_name.as_str(), rec.role.as_str(), rec.seen), ("high", sec.id.as_str(), "Kiln", "security", 1));
+        assert_eq!((rec.ticket, rec.ticket_id.as_str(), rec.ticket_title.as_str(), rec.delivery_repo.as_str(), rec.delivery_spec, rec.spec_id.as_str()), (0, "", "", "", 0, ""));
+        assert!(fu.description.ends_with("**Suggested fix**\n\nGive the cache a TTL.\n\n---\n\nFound by Kiln (Security) during a check-in."), "{}", fu.description);
+        assert_eq!(status_lines(&st, &fu.id), [(sec.id.clone(), "Follow-up handed in by Kiln (Security), severity high".to_string())]);
+
+        // High: it needs the user at once, found during a check-in.
+        let items = crate::needs_you::snapshot(&st).unwrap();
+        let item = items["items"].as_array().unwrap().iter().find(|i| i["type"] == "follow_up").cloned().unwrap();
+        assert_eq!((&item["task_id"], &item["severity"]), (&json!(fu.id), &json!("high")));
+        assert_eq!(item["reason"], json!("Found during a check-in. The cache never expires."));
+
+        // Another project of its own, by name; a Custom agent is named without a role.
+        let mut triage = checking_in(&st, "Triage", "custom", name);
+        triage.projects = vec![name.into(), "fu-other".into()];
+        st.db.save_agent(&triage).unwrap();
+        report(&st, &triage, json!({ "project": "fu-other", "follow_ups": [follow_up("Slow boot", "low")] })).await.unwrap();
+        let other = follow_ups_of(&st, "fu-other");
+        assert_eq!(other.len(), 1);
+        assert!(other[0].description.ends_with("Found by Triage during a check-in."), "{}", other[0].description);
+        assert_eq!(other[0].follow_up.as_ref().unwrap().role, "custom");
+    }
+
+    #[tokio::test]
+    async fn a_check_in_lists_the_open_follow_ups_counts_one_seen_again_and_closes_one_that_no_longer_happens() {
+        let st = state();
+        let name = "fu-check-seen";
+        let sec = checking_in(&st, "Kiln", "security", name);
+        assert_eq!(report(&st, &sec, json!({})).await.unwrap(), "fu-check-seen has no open Follow-ups. Hand a problem in with `follow_ups`.");
+        let low = saved_follow_up(&st, name, "Slow boot", "low", "inbox");
+        let high = saved_follow_up(&st, name, "Stale cache", "high", "inbox");
+        let done = saved_follow_up(&st, name, "Fixed already", "high", "done");
+        saved_follow_up(&st, "elsewhere", "Other project", "high", "inbox");
+
+        // With nothing to hand in, the open ones of its project, highest first, with their ids.
+        let out = report(&st, &sec, json!({})).await.unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "The open Follow-ups of fu-check-seen, highest severity first:\n  - high: \"Stale cache\" (`{}`)\n  - low: \"Slow boot\" (`{}`)\nOne you meet again goes in `seen_again`, by its id; one you checked no longer happens in `no_longer_happens`, with the commit you checked it at; a new problem in `follow_ups`.",
+                high.id, low.id
+            )
+        );
+        assert!(!out.contains(&done.id));
+
+        // Seen again: counted, no new issue.
+        let out = report(&st, &sec, json!({ "seen_again": [high.id] })).await.unwrap();
+        assert_eq!(out, "Loft counted the Follow-up \"Stale cache\" as seen again.");
+        let got = st.db.get_task(&high.id).unwrap().unwrap();
+        let rec = got.follow_up.clone().unwrap();
+        assert_eq!((rec.seen, rec.seen_again.len(), got.status.as_str()), (2, 1, "inbox"));
+        let s = &rec.seen_again[0];
+        assert_eq!((s.by.as_str(), s.by_name.as_str(), s.role.as_str(), s.ticket, s.delivery_repo.as_str()), (sec.id.as_str(), "Kiln", "security", 0, ""));
+        assert_eq!(follow_ups_of(&st, name).len(), 3, "no new issue");
+        assert!(report(&st, &sec, json!({})).await.unwrap().contains(&format!("  - high: \"Stale cache\" (`{}`, seen 2×)", high.id)));
+
+        // No longer happens: closed, saying who told Loft and at which commit.
+        let out = report(&st, &sec, json!({ "no_longer_happens": [{ "id": low.id, "commit": "ABC1234DEF" }] })).await.unwrap();
+        assert_eq!(out, "Loft closed the Follow-up \"Slow boot\": it no longer happens.");
+        let got = st.db.get_task(&low.id).unwrap().unwrap();
+        assert_eq!((got.status.as_str(), got.summary.as_str()), ("done", "No longer happens: Kiln (Security) checked it at `abc1234`."));
+        let closed = got.follow_up.unwrap().closed.unwrap();
+        assert_eq!((closed.by.as_str(), closed.by_name.as_str(), closed.role.as_str(), closed.commit.as_str()), (sec.id.as_str(), "Kiln", "security", "abc1234def"));
+        assert_eq!(
+            status_lines(&st, &high.id).last().unwrap(),
+            &(sec.id.clone(), "Seen again by Kiln (Security) during a check-in: seen 2×".to_string())
+        );
+        assert!(status_lines(&st, &low.id).last().unwrap().1.starts_with("Closed: Kiln (Security) says it no longer happens, checked at commit `abc1234` during a check-in"), "{:?}", status_lines(&st, &low.id));
+    }
+
+    #[tokio::test]
+    async fn a_check_in_follow_up_that_is_incomplete_or_names_a_wrong_id_is_refused_and_nothing_is_taken_in() {
+        let st = state();
+        let name = "fu-check-wrong";
+        let sec = checking_in(&st, "Kiln", "security", name);
+        let open = saved_follow_up(&st, name, "Open one", "low", "inbox");
+        let done = saved_follow_up(&st, name, "Fixed already", "high", "done");
+        const AFTER: &str = "Loft took nothing in: call report_follow_ups again.";
+
+        // A Follow-up with a field missing, or a severity that isn't one, refuses the whole call: the complete one too.
+        let err = report(&st, &sec, json!({ "follow_ups": [follow_up("Complete", "low"), { "title": "No fix", "severity": "high", "problem": "p", "how_to_see": "h" }, { "title": "Critical", "severity": "critical", "problem": "p", "how_to_see": "h", "fix": "f" }], "seen_again": [open.id] })).await.unwrap_err();
+        assert_eq!(
+            err,
+            format!("Follow-up 2 (\"No fix\") has no `fix`; Follow-up 3 (\"Critical\")'s `severity` is \"critical\": it must be low, medium or high. Every Follow-up needs its `title`, `severity` (low, medium or high), `problem` (what's wrong), `how_to_see` and `fix` (the fix you suggest). {AFTER}")
+        );
+        // An id that isn't an open Follow-up of the project, and a no_longer_happens with no commit.
+        let err = report(&st, &sec, json!({ "follow_ups": [follow_up("Complete", "low")], "seen_again": [done.id] })).await.unwrap_err();
+        assert_eq!(err, format!("`seen_again` names \"Fixed already\" (`{}`), a Follow-up that is closed (done). Only the project's open Follow-ups, listed by `report_follow_ups`, can be seen again or closed: hand a new problem in with `follow_ups`. {AFTER}", done.id));
+        let err = report(&st, &sec, json!({ "no_longer_happens": [{ "id": open.id }] })).await.unwrap_err();
+        assert_eq!(err, format!("no_longer_happens 1 (`{}`) has no `commit`. {AFTER}", open.id));
+        // A project that isn't its own, and no project at all.
+        let mut pinned = checking_in(&st, "Pinned", "security", name);
+        pinned.projects = vec![name.into()];
+        st.db.save_agent(&pinned).unwrap();
+        let err = report(&st, &pinned, json!({ "project": "elsewhere", "follow_ups": [follow_up("Complete", "low")] })).await.unwrap_err();
+        assert_eq!(err, format!("You don't work in elsewhere, so you can't report Follow-ups there. Your projects: {name}. {AFTER}"));
+        let nowhere = checking_in(&st, "Nowhere", "custom", "");
+        let err = report(&st, &nowhere, json!({ "follow_ups": [follow_up("Complete", "low")] })).await.unwrap_err();
+        assert_eq!(err, format!("Say which project the problems are in with `project`: you have no main project. {AFTER}"));
+
+        // Nothing was taken in.
+        assert_eq!(follow_ups_of(&st, name).len(), 2);
+        assert!(follow_ups_of(&st, "elsewhere").is_empty() && follow_ups_of(&st, "").is_empty());
+        let rec = st.db.get_task(&open.id).unwrap().unwrap();
+        assert_eq!((rec.status.as_str(), rec.follow_up.unwrap().seen), ("inbox", 1));
+    }
+
     // ---- Briefs: Follow-up or changes, and an already broken test is fixed on the spot (#736) ----
 
     /// The four Follow-up rules in brief `b`: what one is and the field it goes in on `tool`, that a problem the work

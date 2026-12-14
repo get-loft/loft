@@ -3,7 +3,8 @@
 //! as a Loft issue labelled `follow-up`: a kind of issue that is never built as it is, so it has no
 //! `ready-for-agent`, no agent and no owner, and is never published to GitHub on its own (`mirror::auto_publish`).
 //! An agent that meets an open Follow-up of the project again names it in `seen_again` instead, and Loft counts the
-//! sighting; one that sees it no longer happens names it in `no_longer_happens`, and Loft closes it.
+//! sighting; one that sees it no longer happens names it in `no_longer_happens`, and Loft closes it. Outside a Delivery
+//! (a check-in), any agent does all three with `report_follow_ups` (#742).
 
 use crate::db::{Delivery, DeliveryTicket, FollowUp, FollowUpClosed, Sighting, Task};
 use crate::state::AppState;
@@ -166,7 +167,7 @@ pub struct Made {
     pub new: Vec<Task>,
     pub seen: Vec<(Task, Sighting)>,
     pub no_longer: Vec<(Task, String)>,
-    /// Where it was found: `ticket #7 "Title", in the Delivery of spec #3`.
+    /// Where it was found: `on ticket #7 "Title", in the Delivery of spec #3`, or `during a check-in`.
     on: String,
     who: String,
 }
@@ -182,7 +183,46 @@ impl Made {
 /// seen again or no longer happening must be an open Follow-up of `d`'s project: otherwise the error names each that
 /// isn't, and why, ending with `after`.
 pub fn made(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>, by: &crate::db::Agent, role: &str, given: &Given, after: &str) -> Result<Made, String> {
-    let project = d.project.trim();
+    let sighting = Sighting {
+        by: by.id.clone(),
+        by_name: by.name.clone(),
+        role: role.into(),
+        ticket: t.map_or(0, |t| t.number),
+        ticket_id: t.map(|t| t.id.clone()).unwrap_or_default(),
+        ticket_title: t.map(|t| t.title.clone()).unwrap_or_default(),
+        ticket_repo: t.map(|t| if t.repo.is_empty() { d.repo.clone() } else { t.repo.clone() }).unwrap_or_default(),
+        delivery_repo: d.repo.clone(),
+        delivery_spec: d.spec,
+        at: crate::db::now(),
+    };
+    let (seen, no_longer) = open_ones(state, d.project.trim(), &sighting, given, "listed in your brief", after)?;
+    Ok(Made { by: by.id.clone(), by_name: by.name.clone(), role: role.into(), new: issues(d, t, by, role, &given.new), seen, no_longer, on: format!("on {}", on_line(d, t)), who: who(&by.name, role) })
+}
+
+/// The Follow-ups `given` by `by` on a check-in, outside any Delivery, for `project` (#742): as [`made`], with no
+/// ticket and no Delivery, and the agent's own role.
+pub fn made_on_check_in(state: &AppState, project: &str, by: &crate::db::Agent, given: &Given, after: &str) -> Result<Made, String> {
+    let role = if by.role.is_empty() { "custom" } else { by.role.as_str() };
+    let sighting = Sighting { by: by.id.clone(), by_name: by.name.clone(), role: role.into(), at: crate::db::now(), ..Default::default() };
+    let (seen, no_longer) = open_ones(state, project.trim(), &sighting, given, &format!("listed by `{TOOL}`"), after)?;
+    let on = "during a check-in";
+    let base = FollowUp { found_by: by.id.clone(), found_by_name: by.name.clone(), role: role.into(), ..Default::default() };
+    Ok(Made { by: by.id.clone(), by_name: by.name.clone(), role: role.into(), new: new_issues(project.trim(), by, &who(&by.name, role), on, &base, &given.new), seen, no_longer, on: on.into(), who: who(&by.name, role) })
+}
+
+/// "Kiln (Security)": an agent and its role, or its name alone for a Custom one.
+fn who(name: &str, role: &str) -> String {
+    match role {
+        "" | "custom" => name.to_string(),
+        r => format!("{name} ({})", crate::planning::role_label(r)),
+    }
+}
+
+/// The open Follow-ups of `project` that `given` names seen again (each with `sighting`) and no longer happening (each
+/// with its commit). Every id must be one: otherwise the error names each that isn't, and why, saying where the open
+/// ones are `listed` and ending with `after`.
+#[allow(clippy::type_complexity)]
+fn open_ones(state: &AppState, project: &str, sighting: &Sighting, given: &Given, listed: &str, after: &str) -> Result<(Vec<(Task, Sighting)>, Vec<(Task, String)>), String> {
     let mut wrong = vec![];
     let mut open = |id: &str, field: &str| -> Option<Task> {
         let why = match state.db.get_task(id).ok().flatten() {
@@ -195,10 +235,23 @@ pub fn made(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>, by: &cra
         wrong.push(why);
         None
     };
-    let at = crate::db::now();
-    let sighting = Sighting {
-        by: by.id.clone(),
-        by_name: by.name.clone(),
+    let seen: Vec<(Task, Sighting)> = given.seen_again.iter().filter_map(|id| open(id, "seen_again")).map(|f| (f, sighting.clone())).collect();
+    let no_longer: Vec<(Task, String)> = given.no_longer.iter().filter_map(|(id, c)| open(id, "no_longer_happens").map(|f| (f, c.clone()))).collect();
+    if !wrong.is_empty() {
+        return Err(format!(
+            "{}. Only the project's open Follow-ups, {listed}, can be seen again or closed: hand a new problem in with `follow_ups`. {after}",
+            wrong.join("; ")
+        ));
+    }
+    Ok((seen, no_longer))
+}
+
+/// The Loft issues for Follow-ups `handed` by `by` (in `role`) on ticket `t` of `d` (None: the whole spec PR, in the
+/// final review), not saved yet.
+pub fn issues(d: &Delivery, t: Option<&DeliveryTicket>, by: &crate::db::Agent, role: &str, handed: &[Handed]) -> Vec<Task> {
+    let base = FollowUp {
+        found_by: by.id.clone(),
+        found_by_name: by.name.clone(),
         role: role.into(),
         ticket: t.map_or(0, |t| t.number),
         ticket_id: t.map(|t| t.id.clone()).unwrap_or_default(),
@@ -206,24 +259,17 @@ pub fn made(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>, by: &cra
         ticket_repo: t.map(|t| if t.repo.is_empty() { d.repo.clone() } else { t.repo.clone() }).unwrap_or_default(),
         delivery_repo: d.repo.clone(),
         delivery_spec: d.spec,
-        at,
+        spec_id: d.spec_id.clone(),
+        ..Default::default()
     };
-    let seen: Vec<(Task, Sighting)> = given.seen_again.iter().filter_map(|id| open(id, "seen_again")).map(|f| (f, sighting.clone())).collect();
-    let no_longer: Vec<(Task, String)> = given.no_longer.iter().filter_map(|(id, c)| open(id, "no_longer_happens").map(|f| (f, c.clone()))).collect();
-    if !wrong.is_empty() {
-        return Err(format!(
-            "{}. Only the project's open Follow-ups, listed in your brief, can be seen again or closed: hand a new problem in with `follow_ups`. {after}",
-            wrong.join("; ")
-        ));
-    }
-    Ok(Made { by: by.id.clone(), by_name: by.name.clone(), role: role.into(), new: issues(d, t, by, role, &given.new), seen, no_longer, on: on_line(d, t), who: format!("{} ({})", by.name, crate::planning::role_label(role)) })
+    new_issues(d.project.trim(), by, &who(&by.name, role), &format!("on {}", on_line(d, t)), &base, handed)
 }
 
-/// The Loft issues for Follow-ups `handed` by `by` (in `role`) on ticket `t` of `d` (None: the whole spec PR, in the
-/// final review), not saved yet.
-pub fn issues(d: &Delivery, t: Option<&DeliveryTicket>, by: &crate::db::Agent, role: &str, handed: &[Handed]) -> Vec<Task> {
+/// The Loft issues for Follow-ups `handed` by `by` (`who`, as its thread names it) in `project`, found `on` (`on ticket
+/// #7 …`, `during a check-in`), each with `base`'s record and its own severity: not saved yet.
+fn new_issues(project: &str, by: &crate::db::Agent, who: &str, on: &str, base: &FollowUp, handed: &[Handed]) -> Vec<Task> {
     let ts = crate::db::now();
-    let found = format!("Found by {} ({}) on {}.", by.name, crate::planning::role_label(role), on_line(d, t));
+    let found = format!("Found by {who} {on}.");
     handed
         .iter()
         .map(|h| Task {
@@ -234,33 +280,17 @@ pub fn issues(d: &Delivery, t: Option<&DeliveryTicket>, by: &crate::db::Agent, r
             kind: "todo".into(),
             status: "inbox".into(),
             priority: "normal".into(),
-            project: d.project.trim().to_string(),
+            project: project.to_string(),
             created_by: by.id.clone(),
             created_at: ts.clone(),
             updated_at: ts.clone(),
-            follow_up: Some(FollowUp {
-                severity: h.severity.clone(),
-                found_by: by.id.clone(),
-                found_by_name: by.name.clone(),
-                role: role.into(),
-                ticket: t.map_or(0, |t| t.number),
-                ticket_id: t.map(|t| t.id.clone()).unwrap_or_default(),
-                ticket_title: t.map(|t| t.title.clone()).unwrap_or_default(),
-                ticket_repo: t.map(|t| if t.repo.is_empty() { d.repo.clone() } else { t.repo.clone() }).unwrap_or_default(),
-                delivery_repo: d.repo.clone(),
-                delivery_spec: d.spec,
-                spec_id: d.spec_id.clone(),
-                seen: 1,
-                seen_again: vec![],
-                closed: None,
-                rewrite: None,
-            }),
+            follow_up: Some(FollowUp { severity: h.severity.clone(), seen: 1, ..base.clone() }),
             ..Default::default()
         })
         .collect()
 }
 
-/// `ticket #7 "Title", in the Delivery of spec #3`: where a Follow-up was found.
+/// `ticket #7 "Title", in the Delivery of spec #3`: where a Follow-up was found in a Delivery.
 fn on_line(d: &Delivery, t: Option<&DeliveryTicket>) -> String {
     let on = match t {
         Some(t) if d.local => format!("ticket \"{}\"", t.title),
@@ -297,7 +327,7 @@ pub async fn save(state: &AppState, made: &Made) {
             continue;
         }
         crate::tasks::emit(state, &t);
-        crate::tasks::log_status(state, &t, &made.by, &format!("Seen again by {} on {}: seen {times}×", made.who, made.on));
+        crate::tasks::log_status(state, &t, &made.by, &format!("Seen again by {} {}: seen {times}×", made.who, made.on));
     }
     for (f, commit) in &made.no_longer {
         let Some(mut t) = state.db.get_task(&f.id).ok().flatten() else { continue };
@@ -307,7 +337,7 @@ pub async fn save(state: &AppState, made: &Made) {
         let before = t.clone();
         let short = &commit[..commit.len().min(7)];
         t.summary = format!("No longer happens: {} checked it at `{short}`.", made.who);
-        let line = format!("Closed: {} says it no longer happens, checked at commit `{short}` on {}", made.who, made.on);
+        let line = format!("Closed: {} says it no longer happens, checked at commit `{short}` {}", made.who, made.on);
         let fu = t.follow_up.get_or_insert_with(|| FollowUp { severity: "low".into(), seen: 1, ..Default::default() });
         fu.closed = Some(FollowUpClosed { by: made.by.clone(), by_name: made.by_name.clone(), role: made.role.clone(), commit: commit.clone(), at: crate::db::now(), ..Default::default() });
         if crate::tasks::set_status(state, &mut t, "done", &made.by, Some(&line)) {
@@ -575,9 +605,25 @@ The Follow-up as it was handed in:\n\n{description}\n\n\
     )
 }
 
-/// The `rewrite_follow_up` tool: the Lead hands in what Start delivery on a Follow-up asked of it.
+/// The tool any agent reports Follow-ups with outside a Delivery, on a check-in (#742).
+pub const TOOL: &str = "report_follow_ups";
+
+/// The `rewrite_follow_up` tool: the Lead hands in what Start delivery on a Follow-up asked of it. And
+/// `report_follow_ups`: any agent's way, outside a Delivery, to hand in Follow-ups, mark open ones seen again, and say
+/// which no longer happen.
 pub fn mcp_tools() -> Vec<Value> {
+    let mut no_longer = no_longer_schema();
+    no_longer["description"] = json!("The project's open Follow-ups that you checked no longer happen: Loft closes each, saying in its thread who told it and at which commit. Loft refuses the whole call, and takes nothing in, when an id isn't an open Follow-up of the project.");
     vec![json!({
+        "name": TOOL,
+        "description": "Outside a Delivery (on a check-in, or when the user or another agent hands you work): report a problem you found as a Follow-up, the one way to report one. Loft creates a Loft issue labelled `follow-up` for each in `follow_ups`, marked with who found it and its severity, in the Inbox with no agent: only the user decides what happens to it. Call it with no `follow_ups`, `seen_again` or `no_longer_happens` first to list the project's open Follow-ups and their ids: one you meet again goes in `seen_again` (Loft counts it, no new issue), one you checked no longer happens in `no_longer_happens` (Loft closes it). Never create an issue to report a problem: `create_issue` is for delegating work. During a Delivery, hand Follow-ups in with your verdict (`review_ticket`) or your submit (`submit_ticket`) instead.",
+        "inputSchema": { "type": "object", "properties": {
+            "project": { "type": "string", "description": "The project the problems are in: one of yours. Defaults to your main project." },
+            "follow_ups": schema(),
+            "seen_again": { "type": "array", "items": { "type": "string" }, "description": "The ids of the project's open Follow-ups (this tool lists them) that you met again: Loft counts each sighting on the Follow-up that exists instead of creating another. Loft refuses the whole call, and takes nothing in, when an id isn't an open Follow-up of the project." },
+            "no_longer_happens": no_longer
+        } }
+    }), json!({
         "name": "rewrite_follow_up",
         "description": "As the Lead, after the user pressed Start delivery on a Follow-up and Loft handed it to you: hand in what you found. `ticket`: it still happens, so Loft makes this same issue a Standalone ticket with your `title` and `body` (it needs its acceptance criteria), publishes it on GitHub when the project has a repo, and starts its Delivery. `no_longer_happens`: Loft closes the Follow-up with your `reason`, and nothing goes to GitHub. Refused for a Follow-up the user didn't hand you: only the user starts this.",
         "inputSchema": { "type": "object", "properties": {
@@ -590,10 +636,45 @@ pub fn mcp_tools() -> Vec<Value> {
     })]
 }
 
-/// Handle `rewrite_follow_up`. None for any other tool.
+/// Handle `rewrite_follow_up` and `report_follow_ups`. None for any other tool.
 pub async fn mcp_call(state: &AppState, me: &crate::db::Agent, name: &str, args: &Value) -> Option<Result<String, String>> {
-    (name == "rewrite_follow_up").then_some(())?;
-    Some(Box::pin(rewrite(state, me, args)).await)
+    match name {
+        "rewrite_follow_up" => Some(Box::pin(rewrite(state, me, args)).await),
+        TOOL => Some(report(state, me, args).await),
+        _ => None,
+    }
+}
+
+/// `report_follow_ups`: Follow-ups handed in, seen again or no longer happening outside a Delivery, with the same rules
+/// as on a verdict or a submit, checked whole before anything is saved. With none of them, the project's open ones.
+async fn report(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result<String, String> {
+    const AFTER: &str = "Loft took nothing in: call report_follow_ups again.";
+    let project = match args["project"].as_str().map(str::trim).unwrap_or_default() {
+        "" => me.project.trim().to_string(),
+        p => p.to_string(),
+    };
+    if project.is_empty() {
+        return Err(format!("Say which project the problems are in with `project`: you have no main project. {AFTER}"));
+    }
+    // An agent with projects reports only in them, as it creates issues.
+    if !me.projects.is_empty() && !me.has_project(&project) && me.project.trim() != project {
+        return Err(format!("You don't work in {project}, so you can't report Follow-ups there. Your projects: {}. {AFTER}", me.projects.join(", ")));
+    }
+    let given = given(args, AFTER)?;
+    if given == Given::default() {
+        let open = open_of(state, &project);
+        if open.is_empty() {
+            return Ok(format!("{project} has no open Follow-ups. Hand a problem in with `follow_ups`."));
+        }
+        let lines: Vec<String> = open.iter().map(|t| format!("  - {}", open_line(t))).collect();
+        return Ok(format!(
+            "The open Follow-ups of {project}, highest severity first:\n{}\nOne you meet again goes in `seen_again`, by its id; one you checked no longer happens in `no_longer_happens`, with the commit you checked it at; a new problem in `follow_ups`.",
+            lines.join("\n")
+        ));
+    }
+    let made = made_on_check_in(state, &project, me, &given, AFTER)?;
+    save(state, &made).await;
+    Ok(answer(&made).trim_start().to_string())
 }
 
 async fn rewrite(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result<String, String> {
@@ -704,19 +785,18 @@ pub fn open_in_brief(state: &AppState, project: &str, tool: &str) -> String {
     if open.is_empty() {
         return String::new();
     }
-    let lines: Vec<String> = open
-        .iter()
-        .map(|t| {
-            let fu = t.follow_up.clone().unwrap_or_default();
-            let sev = if SEVERITIES.contains(&fu.severity.as_str()) { fu.severity.as_str() } else { "low" };
-            let times = if fu.times_seen() > 1 { format!(", seen {}×", fu.times_seen()) } else { String::new() };
-            format!("  - {sev}: \"{}\" (`{}`{times})", t.title, t.id)
-        })
-        .collect();
+    let lines: Vec<String> = open.iter().map(|t| format!("  - {}", open_line(t))).collect();
     format!(
         "- The project's open Follow-ups are below. One you meet again isn't handed in again: put its id in `seen_again` of `{tool}`, and Loft counts it. One you see no longer happens goes in `no_longer_happens`, with its id and the commit you checked it at, and Loft closes it.\n{}\n",
         lines.join("\n")
     )
+}
+
+/// `high: "Stale cache" (`<id>`, seen 3×)`: an open Follow-up as a list of them names it.
+fn open_line(t: &Task) -> String {
+    let times = t.follow_up.as_ref().map_or(1, |f| f.times_seen());
+    let times = if times > 1 { format!(", seen {times}×") } else { String::new() };
+    format!("{}: \"{}\" (`{}`{times})", severity_of(t), t.title, t.id)
 }
 
 /// The open Follow-ups of `project`: highest severity first, then the most recently seen.
