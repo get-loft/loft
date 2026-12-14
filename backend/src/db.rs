@@ -1176,6 +1176,10 @@ pub struct GithubLink {
     /// The login of who opened the issue on GitHub (Loft's token's user for one Loft published).
     /// Empty on a link saved before it was kept, until the issue is read again.
     pub author: String,
+    /// Why GitHub closed it (`completed`, `not_planned`), as GitHub last said; empty while it's open, and on a link
+    /// saved before it was kept.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub state_reason: String,
 }
 
 impl Task {
@@ -1326,6 +1330,11 @@ CREATE TABLE IF NOT EXISTS published_issues (
     number INTEGER NOT NULL,
     created_at TEXT NOT NULL,
     PRIMARY KEY(slug, kind, key)
+);
+-- One-time fixes of stored data that need more than SQL (the mirror's, mirror.rs): each runs once, then is marked here.
+CREATE TABLE IF NOT EXISTS done_once (
+    name TEXT PRIMARY KEY,
+    done_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS deliveries (
     repo TEXT NOT NULL,
@@ -2184,6 +2193,26 @@ impl Db {
              ON CONFLICT(id) DO UPDATE SET data = excluded.data, status = excluded.status",
             params![s.id, s.agent_id, serde_json::to_string(s)?, s.created_at, s.status],
         )?;
+        Ok(())
+    }
+
+    /// Whether the one-time fix `name` already ran.
+    pub fn done_once(&self, name: &str) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM done_once WHERE name = ?1)", [name], |r| r.get(0))?)
+    }
+
+    /// Marks the one-time fix `name` as done.
+    pub fn mark_done_once(&self, name: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("INSERT OR IGNORE INTO done_once (name, done_at) VALUES (?1, ?2)", params![name, now()])?;
+        Ok(())
+    }
+
+    /// Moves every comment of Loft issue `from` to `to`'s thread (merging a duplicate into it).
+    pub fn move_task_comments(&self, from: &str, to: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE task_comments SET task_id = ?2 WHERE task_id = ?1", params![from, to])?;
         Ok(())
     }
 
