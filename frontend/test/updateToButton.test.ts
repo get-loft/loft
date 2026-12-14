@@ -126,3 +126,16 @@ test("a status still offering the clicked commit past the limit turns Update to 
   await p.status({ ...offer(d), phase: "updating" });
   await p.unmount();
 });
+
+test("a refused click turns every Update to back on, with the refusal as a toast", async () => {
+  const why = "Not installed: develop moved on. Loft now offers fffffff.";
+  api.installUpdate = async () => {
+    throw new Error(why);
+  };
+  const e = "e".repeat(40);
+  const p = await page(offer(e));
+  await act(async () => void p.bar()!.click());
+  for (const x of [p.settings()!, p.bar()!]) assert.deepEqual([x.textContent, x.disabled], ["Update to eeeeeee", false]);
+  assert.deepEqual(p.toasts(), [why]);
+  await p.unmount();
+});
