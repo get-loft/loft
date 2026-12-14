@@ -84,6 +84,7 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
                 unchecked: vec![],
                 ready_retry: false,
                 merge_closed: false,
+                pr_ended: String::new(),
                 tickets: vec![],
                 current: None,
                 dev: String::new(),
@@ -7726,6 +7727,36 @@ pub async fn reopen(state: &AppState, repo: &str, spec: i64) -> Result<String, S
     Ok(format!("Reopened: spec PR #{pr} is a draft again, and {} is building #{n}.", agent.name))
 }
 
+/// The final Code Review of `d` passed (or passed and couldn't mark the spec PR ready), but a ticket joined the spec
+/// meanwhile (Fix in this Delivery, #741): the spec PR stays a draft and the Delivery builds again, as after Reopen
+/// delivery, and its next final review covers only the commits after the branch's head now. None when every ticket is
+/// closed. The caller holds the repo's publish lock. The line for the reply.
+pub(crate) async fn build_again(state: &AppState, d: &Delivery) -> Option<String> {
+    let d = state.db.get_delivery(&d.repo, d.spec).ok().flatten().filter(|d| !d.local)?;
+    let open: Vec<String> = d.tickets.iter().filter(|t| t.state != "closed").map(|t| tag(&d, t)).collect();
+    if open.is_empty() {
+        return None;
+    }
+    // What passed. Without GitHub's answer, the next final review covers the whole PR again.
+    let head = branch_head(state, &d).await.ok();
+    let d = update(state, &d.repo, d.spec, |d| {
+        d.state = "running".into();
+        (d.ready_retry, d.final_rounds, d.current) = (false, 0, None);
+        if let Some(head) = &head {
+            d.reviewed_to = head.clone();
+        }
+    })?;
+    tracing::info!("delivery {}#{}: building again for {} after its final review", d.repo, d.spec, open.join(", "));
+    let next = Box::pin(advance(state, &d.repo, d.spec)).await;
+    let them = if open.len() == 1 { "it" } else { "them" };
+    Some(format!(
+        " {} joined the spec during the final Code Review, so {} #{} stays a draft: the Delivery builds {them} first, and the next final review covers only what comes after.{next}",
+        list_of(&open),
+        pr_name(&d),
+        d.pr.unwrap_or_default(),
+    ))
+}
+
 /// Puts the PR `p` (as GitHub's pulls API gives it) back to draft. What GitHub said when it refused.
 async fn to_draft(state: &AppState, p: &Value) -> Result<(), String> {
     let query = "mutation($id: ID!) { convertPullRequestToDraft(input: { pullRequestId: $id }) { pullRequest { isDraft } } }";
@@ -7923,6 +7954,10 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
             return Ok(format!("Posted your pass on {on}.{ready}{fu}"));
         }
         let _ = crate::github::request(state, reqwest::Method::DELETE, &format!("/repos/{slug}/issues/{pr}/labels/changes-requested"), None).await;
+        // A ticket joined the spec during the review (Fix in this Delivery): it's built before the PR is ready.
+        if let Some(again) = Box::pin(build_again(state, &d)).await {
+            return Ok(format!("Posted your pass on {on}.{again}{fu}"));
+        }
         let what = if d.standalone { "PR" } else { "Spec PR" };
         let ready = match crate::planning::ready_if_done(state, &d).await {
             Ok(Some(_)) => format!(" {what} #{pr} is ready for review now, and the user is told it can be merged once its CI is green."),

@@ -552,22 +552,35 @@ async fn hand_to_lead(state: &AppState, id: &str, to: Option<(&str, i64)>) -> cr
 }
 
 /// Fix in this Delivery (#741): the specs of `t`'s project it can join as one more ticket, each spec's Delivery on
-/// GitHub whose spec PR is open, not known to be merged or closed. The Delivery that found it first, then the newest.
-/// None for an issue that isn't an open Follow-up, or one the Lead has already.
+/// GitHub whose spec PR is open, not known to be merged or closed. The Delivery that found it first, then the ones not
+/// done (a done one is reopened), the newest first. None for an issue that isn't an open Follow-up, or one the Lead has
+/// already.
 pub fn fix_choices(state: &AppState, t: &Task) -> Vec<Delivery> {
     let project = t.project.trim();
     if !is_follow_up(t) || t.state() != "open" || crate::tasks::is_active(t) || project.is_empty() {
         return vec![];
     }
     let mut ds: Vec<Delivery> = state.db.all_deliveries().unwrap_or_default().into_iter().filter(|d| d.project.trim() == project && takes_fixes(state, d)).collect();
-    ds.sort_by_key(|d| (!found_in(t, d), std::cmp::Reverse(d.spec)));
+    ds.sort_by_key(|d| (!found_in(t, d), done(d), std::cmp::Reverse(d.spec)));
     ds
 }
 
 /// Whether `d` can take a Follow-up as one more ticket: a spec's Delivery on GitHub with its spec PR, and that PR isn't
-/// known to be merged or closed.
+/// known to be merged or closed, by its card or by what Loft last read on GitHub (`pr_ended`).
 fn takes_fixes(state: &AppState, d: &Delivery) -> bool {
-    !d.local && !d.standalone && d.pr.is_some() && d.state != "merged" && crate::delivery::tracked_pr(state, d).is_none_or(|p| p.state == "open" && !p.gone)
+    !d.local && !d.standalone && d.pr.is_some() && d.state != "merged" && d.pr_ended.is_empty() && crate::delivery::tracked_pr(state, d).is_none_or(|p| p.state == "open" && !p.gone)
+}
+
+/// GitHub says `d`'s spec PR is merged or closed now (`how`): Loft keeps it on the Delivery, and its card (when it has
+/// one) is read again, so Fix in this Delivery stops offering the spec.
+async fn spec_pr_ended(state: &AppState, d: &Delivery, how: &str) {
+    crate::delivery::update(state, &d.repo, d.spec, |d| d.pr_ended = how.into());
+    crate::delivery::track_pr(state, d).await;
+}
+
+/// "merged" or "closed" when GitHub's PR `p` is, None while it's open.
+fn ended_how(p: &Value) -> Option<&'static str> {
+    (p["state"] != "open").then(|| if p["merged"] == true || p["merged_at"].is_string() { "merged" } else { "closed" })
 }
 
 /// Whether Follow-up `t` was found in `d`.
@@ -622,21 +635,28 @@ pub async fn fix_route(axum::extract::State(state): axum::extract::State<AppStat
 }
 
 /// The Delivery of spec #spec on `repo` that `t` can join, its spec PR read again on GitHub (a merge since Loft last
-/// read it refuses it too); when GitHub doesn't answer, what Loft knows. Why not otherwise.
+/// read it refuses it too, and is kept on the Delivery); when GitHub doesn't answer, what Loft knows. Why not otherwise.
 async fn fix_target(state: &AppState, t: &Task, repo: &str, spec: i64) -> Result<Delivery, String> {
     let d = state.db.get_delivery(repo, spec).ok().flatten().filter(|d| !d.local && !d.standalone && d.project.trim() == t.project.trim());
-    let Some(d) = d else { return Err(format!("Spec #{spec} isn't a spec of {} on GitHub: pick one of the specs Fix in this Delivery lists.", t.project.trim())) };
+    let Some(mut d) = d else { return Err(format!("Spec #{spec} isn't a spec of {} on GitHub: pick one of the specs Fix in this Delivery lists.", t.project.trim())) };
     let pr = d.pr.ok_or_else(|| format!("Spec #{spec} has no spec PR yet: a Follow-up joins a spec whose PR is open."))?;
     let ended = |how: &str| format!("Spec PR #{pr} is {how}, so spec #{spec} takes no more tickets. Start delivery makes this Follow-up a ticket of its own.");
-    if let Ok(p) = crate::github::get(state, &format!("/repos/{}/pulls/{pr}", d.repo)).await
-        && p["state"] != "open"
-    {
-        // Loft hears of it now: the choice leaves its page.
-        crate::delivery::track_pr(state, &d).await;
-        return Err(ended(if p["merged"] == true { "merged" } else { "closed" }));
+    match crate::github::get(state, &format!("/repos/{}/pulls/{pr}", d.repo)).await {
+        Ok(p) => match ended_how(&p) {
+            Some(how) => {
+                spec_pr_ended(state, &d, how).await;
+                return Err(ended(how));
+            }
+            // Open again (a closed PR reopened on GitHub): it takes tickets again.
+            None if !d.pr_ended.is_empty() => d = crate::delivery::update(state, repo, spec, |d| d.pr_ended.clear()).unwrap_or(d),
+            None => {}
+        },
+        Err(e) if crate::github::is_gone(&e) => return Err(ended("gone from GitHub")),
+        Err(_) => {}
     }
     if !takes_fixes(state, &d) {
-        let known = crate::delivery::tracked_pr(state, &d).map(|p| p.state).filter(|s| s == "closed").unwrap_or_else(|| "merged".into());
+        let card = crate::delivery::tracked_pr(state, &d).map(|p| p.state).filter(|s| s == "closed");
+        let known = Some(d.pr_ended.clone()).filter(|s| !s.is_empty()).or(card).unwrap_or_else(|| "merged".into());
         return Err(ended(&known));
     }
     Ok(d)
@@ -936,13 +956,10 @@ async fn into_spec(state: &AppState, lead: &crate::db::Agent, t: Task, title: &s
     };
     let Some(d) = state.db.get_delivery(repo, spec).ok().flatten() else { return back("its Delivery is gone".into()) };
     let Some(pr) = d.pr else { return back("it has no spec PR".into()) };
-    match crate::github::get(state, &format!("/repos/{repo}/pulls/{pr}")).await {
-        Ok(p) if p["state"] != "open" => {
-            crate::delivery::track_pr(state, &d).await;
-            return back(format!("its spec PR #{pr} is {} now", if p["merged"] == true { "merged" } else { "closed" }));
-        }
-        Ok(_) => {}
-        Err(e) => return Err(format!("Loft couldn't read spec PR #{pr} on {repo}: {e}. Nothing changed: it's still a Follow-up. Call rewrite_follow_up again.")),
+    let p = crate::github::get(state, &format!("/repos/{repo}/pulls/{pr}")).await.map_err(|e| format!("Loft couldn't read spec PR #{pr} on {repo}: {e}. Nothing changed: it's still a Follow-up. Call rewrite_follow_up again."))?;
+    if let Some(how) = ended_how(&p) {
+        spec_pr_ended(state, &d, how).await;
+        return back(format!("its spec PR #{pr} is {how} now"));
     }
     let on = match &t.github {
         Some(g) => g.repo.clone(),
@@ -1027,6 +1044,12 @@ async fn into_spec(state: &AppState, lead: &crate::db::Agent, t: Task, title: &s
             let out = Box::pin(crate::delivery::advance(state, repo, spec)).await;
             format!("Its Delivery is running and builds it as its other tickets.{}", if out.trim().is_empty() { String::new() } else { format!(" {}", out.trim()) })
         }
+        // The Code reviewer passed the spec PR already, and Loft couldn't mark it ready yet: it builds this one first.
+        "final_review" if d.ready_retry => {
+            let _held = state.publish_locks.of(repo).lock_owned().await;
+            Box::pin(crate::delivery::build_again(state, &d)).await.map_or_else(|| "Its Delivery builds it as its other tickets.".into(), |l| l.trim().to_string())
+        }
+        "final_review" | "final_fixes" => "Its Delivery is in its final Code Review: once the Code reviewer passes the spec PR, the Delivery builds this ticket before the PR is marked ready.".into(),
         "planned" => "Its Delivery hasn't started: it builds it with the other tickets once the user starts it.".into(),
         s => format!("Its Delivery builds it once it carries on (it's {s} now)."),
     };

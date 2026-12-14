@@ -121,6 +121,10 @@ pub struct Delivery {
     /// done once. A close that failed leaves it false, so the next tick tries again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merge_closed: bool,
+    /// "merged" or "closed" once Loft read on GitHub that its spec PR ended, which its PR card may not know (a Delivery
+    /// with no agent to own the card has none): Fix in this Delivery no longer offers the spec (#741). Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pr_ended: String,
     /// Its tickets, blockers first.
     #[serde(default)]
     pub tickets: Vec<DeliveryTicket>,
@@ -153,8 +157,9 @@ pub struct Delivery {
     /// the minutes each took: what the Delivery spent on Actions so far. See `crate::actions`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub actions_runs: std::collections::BTreeMap<String, crate::actions::RunMinutes>,
-    /// After Reopen delivery: the spec branch's newest commit when it reopened. Its commits passed a final
-    /// review already, so the next one reviews only what came after. Empty before any reopen.
+    /// After Reopen delivery: the spec branch's newest commit when it reopened (or when its final review passed with a
+    /// ticket added meanwhile, #741). Its commits passed a final review already, so the next one reviews only what came
+    /// after. Empty before any reopen.
     #[serde(default)]
     pub reviewed_to: String,
     /// A ticket started while its spec PR was ready for review: whether Loft put the PR back to draft, and the
@@ -2748,6 +2753,7 @@ impl Db {
                 unchecked: vec![],
                 ready_retry: has(&retry),
                 merge_closed: false,
+                pr_ended: String::new(),
                 tickets,
                 current: None,
                 dev: String::new(),

@@ -473,20 +473,35 @@ test("Fix in this Delivery asks which spec: the one that found it first and pick
   } finally { await done(); }
 });
 
-test("a refused Fix in this Delivery (the spec PR merged meanwhile) keeps the dialog open with the server's reason", async () => {
+test("a refused Fix in this Delivery (the spec PR merged meanwhile) keeps the dialog open with the server's reason, and the refused spec leaves", async () => {
   fixChoices = CHOICES;
   const { div, done } = await panel(HIGH);
   try {
     await click(button(div, /Fix in this Delivery/));
     refuse = "Spec PR #413 is merged, so spec #412 takes no more tickets. Start delivery makes this Follow-up a ticket of its own.";
+    // Loft knows it from the refusal on: the server no longer lists #412.
+    fixChoices = [CHOICES[1]];
     const d = document.querySelector("[role=dialog]")!;
-    await click(buttons(d).find((b) => text(b) === "Fix in this Delivery")!);
+    const go = () => buttons(d).find((b) => text(b) === "Fix in this Delivery")!;
+    await click(go());
+    await act(() => new Promise((r) => setTimeout(r, 10)));
     assert.ok(document.querySelector("[role=dialog]"), "the dialog stays");
     assert.match(text(d), /Spec PR #413 is merged, so spec #412 takes no more tickets\. Start delivery makes this Follow-up a ticket of its own\./);
     assert.equal(div.querySelector("[data-rewrite]"), null);
-    // Cancel closes it, and the panel is as it was.
+    // Read again: only #420 is left, and it isn't picked for the user.
+    const rows = [...d.querySelectorAll("[data-fix-choice]")];
+    assert.deepEqual(rows.map((r) => r.getAttribute("data-fix-choice")), ["420"]);
+    assert.equal((rows[0].querySelector("input[type=radio]") as HTMLInputElement).checked, false);
+    assert.ok(go().disabled, "nothing picked");
+    // #420's PR merged too: no choice is left, and once the dialog is closed the panel no longer offers Fix.
+    refuse = "Spec PR #425 is merged, so spec #420 takes no more tickets. Start delivery makes this Follow-up a ticket of its own.";
+    fixChoices = [];
+    await click(rows[0].querySelector("input[type=radio]")!);
+    await click(go());
+    await act(() => new Promise((r) => setTimeout(r, 10)));
+    assert.match(text(d), /No spec of this project has its PR open any more\..*Spec PR #425 is merged/);
     await click(button(d, /Cancel/));
     assert.equal(document.querySelector("[role=dialog]"), null);
-    assert.ok(button(div, /Fix in this Delivery/));
+    assert.deepEqual(buttons(div).map((b) => text(b)).slice(3), ["Start delivery", "Dismiss"]);
   } finally { await done(); }
 });

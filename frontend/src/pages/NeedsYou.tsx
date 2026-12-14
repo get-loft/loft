@@ -176,7 +176,7 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
         {msg && <p className="text-[12px] text-good">{msg}</p>}
         <ErrorLine error={act.error} />
         {dismissing && item.task_id && <DismissDialog id={item.task_id} onClose={() => setDismissing(false)} onDismissed={onDone} />}
-        {fixing && item.task_id && <FixDialog id={item.task_id} onClose={() => setFixing(false)} onFixed={onDone} />}
+        {fixing && item.task_id && <FixDialog id={item.task_id} onClose={() => setFixing(false)} onFixed={onDone} onRefused={onDone} />}
       </div>
     </li>
   );

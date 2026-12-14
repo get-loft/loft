@@ -247,6 +247,26 @@ test("Fix in this Delivery on a Follow-up's item (#741): after Start delivery, s
   } finally { globalThis.fetch = real; r.unmount(); }
 });
 
+test("a refused Fix in this Delivery on a Follow-up's item (#741): the reason stays in the dialog, whose choices are read again, and the list reloads", async () => {
+  const fix = { kind: "fix_follow_up", label: "Fix in this Delivery", method: "POST", path: "/api/issues/fu1/fix-in-delivery", body: { repo: "octo/kiln", spec: 412 } };
+  let choices = [{ repo: "octo/kiln", spec: 412, title: "Offline sync", pr: 413, line: "#412 · In Delivery · 3 of 5 tickets", found_it: true, reopens: false }];
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    /\/fix-choices$/.test(url) ? new Response(JSON.stringify({ choices }), { status: 200 }) : real(url, init)) as typeof fetch;
+  const r = render(item({ actions: [fix, ...item().actions] }));
+  try {
+    await click(button(r.div, /Fix in this Delivery/));
+    const d = document.querySelector("[role=dialog]")!;
+    refuse = "Spec PR #413 is merged, so spec #412 takes no more tickets. Start delivery makes this Follow-up a ticket of its own.";
+    choices = [];
+    await click(buttons(d).find((b) => text(b) === "Fix in this Delivery")!);
+    await act(() => new Promise((res) => setTimeout(res, 10)));
+    assert.ok(document.querySelector("[role=dialog]"), "the dialog stays");
+    assert.match(text(d), /No spec of this project has its PR open any more\..*Spec PR #413 is merged, so spec #412 takes no more tickets\./);
+    assert.equal(r.done(), 1, "the list reloads: the item no longer offers it");
+  } finally { globalThis.fetch = real; r.unmount(); }
+});
+
 test("an item with no spec PR open has no Fix in this Delivery", () => {
   const view = itemView(item(), "localhost");
   assert.equal(view.fixFollowUp, null);

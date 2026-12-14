@@ -46,8 +46,10 @@ export function FollowUpPanel({ task, tasks, agentById }: { task: Task; tasks: T
   const t = started && !task.follow_up?.rewrite && task.state === "open" ? started : task;
   const f = t.follow_up;
   const rewrite = rewriteOf(t);
-  // Fix in this Delivery shows only while a spec of the project has its PR open: read again as the issue changes.
+  // Fix in this Delivery shows only while a spec of the project has its PR open: read again as the issue changes, and
+  // after a refusal (the spec PR merged meanwhile).
   const [choices, setChoices] = useState<FixChoice[]>([]);
+  const [reads, setReads] = useState(0);
   const offers = t.state === "open" && !rewrite;
   useEffect(() => {
     if (!offers) return setChoices([]);
@@ -56,7 +58,7 @@ export function FollowUpPanel({ task, tasks, agentById }: { task: Task; tasks: T
     return () => {
       live = false;
     };
-  }, [task.id, task.updated_at, offers]);
+  }, [task.id, task.updated_at, offers, reads]);
 
   if (t.state === "closed") {
     const c = closingOf(t);
@@ -183,7 +185,7 @@ export function FollowUpPanel({ task, tasks, agentById }: { task: Task; tasks: T
       <div className="mt-2 text-[12.5px] text-fg-3">Start delivery: the Lead checks it still happens, rewrites it as a ticket and its Delivery starts.</div>
       <ErrorLine error={start.error} className="mt-2" />
       {asking && <DismissDialog id={t.id} onClose={() => setAsking(false)} />}
-      {fixing && <FixDialog id={t.id} onClose={() => setFixing(false)} onFixed={setStarted} />}
+      {fixing && <FixDialog id={t.id} onClose={() => setFixing(false)} onFixed={setStarted} onRefused={() => setReads((n) => n + 1)} />}
     </section>
   );
 }
@@ -192,11 +194,14 @@ const choiceKey = (c: FixChoice) => `${c.repo}#${c.spec}`;
 
 /** Fix in this Delivery (#741) always asks which spec: one choice per spec of the project whose PR is open, the one whose
  *  Delivery found it first and picked, each with where its Delivery is. The same from its page and its Needs you item;
- *  `onFixed` gets the issue as the Lead has it. A refusal (the spec PR merged meanwhile) stays in the dialog. */
-export function FixDialog({ id, onClose, onFixed }: { id: string; onClose: () => void; onFixed?: (t: Task) => void }) {
+ *  `onFixed` gets the issue as the Lead has it. A refusal (the spec PR merged meanwhile) stays in the dialog, whose
+ *  choices are read again (the refused spec leaves, and nothing else is picked for the user), and `onRefused` has the
+ *  page or Needs you read theirs again. */
+export function FixDialog({ id, onClose, onFixed, onRefused }: { id: string; onClose: () => void; onFixed?: (t: Task) => void; onRefused?: () => void }) {
   const [choices, setChoices] = useState<FixChoice[] | null>(null);
   const [unread, setUnread] = useState<string | null>(null);
   const [picked, setPicked] = useState<string | null>(null);
+  const [reads, setReads] = useState(0);
   const fix = useAction();
   useEffect(() => {
     let live = true;
@@ -205,14 +210,14 @@ export function FixDialog({ id, onClose, onFixed }: { id: string; onClose: () =>
         if (!live) return;
         const cs = r.choices ?? [];
         setChoices(cs);
-        setPicked((p) => p ?? (cs[0] ? choiceKey(cs[0]) : null));
+        setPicked((p) => (p === null ? (reads === 0 && cs[0] ? choiceKey(cs[0]) : null) : cs.some((c) => choiceKey(c) === p) ? p : null));
       },
       (e) => live && (setChoices([]), setUnread(errorText(e))),
     );
     return () => {
       live = false;
     };
-  }, [id]);
+  }, [id, reads]);
   const choice = choices?.find((c) => choiceKey(c) === picked);
   return (
     <Dialog title="Fix in which Delivery?" onClose={onClose} className="space-y-4 p-5">
@@ -249,7 +254,11 @@ export function FixDialog({ id, onClose, onFixed }: { id: string; onClose: () =>
           onClick={() =>
             choice &&
             fix.run(async () => {
-              const r = await api.fixFollowUp(id, choice.repo, choice.spec);
+              const r = await api.fixFollowUp(id, choice.repo, choice.spec).catch((e) => {
+                setReads((n) => n + 1);
+                onRefused?.();
+                throw e;
+              });
               onClose();
               onFixed?.(r.task);
             })
