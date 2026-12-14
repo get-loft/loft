@@ -2436,7 +2436,7 @@ async fn begin(state: &AppState, d: &Delivery, n: i64, agent: &crate::db::Agent)
 /// back for changes): a fix waiting in its queue first, then the next unblocked ticket while at most one
 /// of its tickets is in review. Nothing while it builds or fixes one, so a run is never interrupted, and
 /// no new ticket while one waits for the user. The caller holds the repo's publish lock. A line for the reply.
-async fn advance(state: &AppState, repo: &str, spec: i64) -> String {
+pub(crate) async fn advance(state: &AppState, repo: &str, spec: i64) -> String {
     let Some(d) = state.db.get_delivery(repo, spec).ok().flatten() else { return String::new() };
     let mut out = String::new();
     // Fixes first: each Dev's oldest, once that Dev isn't building another ticket.
@@ -3315,7 +3315,7 @@ fn refuse_paused(d: &Delivery) -> Result<(), String> {
 }
 
 /// The PR Loft tracks for the Delivery, if it has one on GitHub.
-fn tracked_pr(state: &AppState, d: &Delivery) -> Option<crate::db::PullRequest> {
+pub(crate) fn tracked_pr(state: &AppState, d: &Delivery) -> Option<crate::db::PullRequest> {
     let n = d.pr.filter(|_| !d.local)?;
     state.db.list_pull_requests(None).ok()?.into_iter().find(|p| p.slug == d.repo && p.number == n)
 }

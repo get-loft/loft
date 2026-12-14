@@ -635,12 +635,18 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             text: String::new(),
             created_at: t.created_at.clone(),
             links: vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })],
-            actions: vec![
+            actions: [
                 // The Lead checks it still happens and rewrites it as a ticket, whose Delivery then starts (#740).
-                action("start_follow_up", "Start delivery", "POST", format!("/api/issues/{}/start-delivery", t.id), json!({})),
-                action("dismiss_follow_up", "Dismiss", "POST", format!("/api/issues/{}/dismiss", t.id), json!({ "reason": "" })),
-                open_task(&t.id),
-            ],
+                Some(action("start_follow_up", "Start delivery", "POST", format!("/api/issues/{}/start-delivery", t.id), json!({}))),
+                // While a spec of the project has its PR open, one more ticket of it (#741). The body names the first
+                // choice, the Delivery that found it when it can: the web asks which in a dialog.
+                crate::follow_ups::fix_choices(state, t).first().map(|d| action("fix_follow_up", "Fix in this Delivery", "POST", format!("/api/issues/{}/fix-in-delivery", t.id), json!({ "repo": d.repo, "spec": d.spec }))),
+                Some(action("dismiss_follow_up", "Dismiss", "POST", format!("/api/issues/{}/dismiss", t.id), json!({ "reason": "" }))),
+                Some(open_task(&t.id)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             push: (format!("{} Follow-up: {}", if severity == "high" { "High" } else { "Medium" }, t.title), found),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,

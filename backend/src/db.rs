@@ -1115,13 +1115,18 @@ pub struct FollowUp {
     pub rewrite: Option<FollowUpRewrite>,
 }
 
-/// The Lead rewriting a Follow-up as a ticket: its id, its name then, and when the user pressed Start delivery.
+/// The Lead rewriting a Follow-up as a ticket: its id, its name then, and when the user pressed Start delivery. After
+/// Fix in this Delivery (#741), the spec it joins as one more ticket: its repo, number and title then; with Start
+/// delivery, `spec` is 0 and it becomes a Standalone ticket.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct FollowUpRewrite {
     pub lead: String,
     pub lead_name: String,
     pub at: String,
+    pub repo: String,
+    pub spec: i64,
+    pub spec_title: String,
 }
 
 /// How a Follow-up was closed: by the user (`by` "user", with the reason they gave, maybe none) or by an agent saying

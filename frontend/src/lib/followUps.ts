@@ -99,13 +99,15 @@ export function rememberFollowUps(on: boolean, storage?: Storage): void {
 }
 
 /** Start delivery on a Follow-up (#740), while the Lead has it: checking it and writing the ticket (`working`, since `at`),
- *  or waiting for the user's answer to its `question` (`asking`). Null before the user pressed it and once it's done. */
-export type Rewrite = { phase: "working" | "asking"; lead: string; leadName: string; at: string; question: string };
+ *  or waiting for the user's answer to its `question` (`asking`). After Fix in this Delivery (#741), `spec` names the spec
+ *  it joins (its title, else "spec #N"); null with Start delivery. Null before the user pressed it and once it's done. */
+export type Rewrite = { phase: "working" | "asking"; lead: string; leadName: string; at: string; question: string; spec: string | null };
 
 export function rewriteOf(t: Task): Rewrite | null {
   const r = t.follow_up?.rewrite;
   if (!r || t.state === "closed" || !isFollowUp(t)) return null;
-  const base = { lead: r.lead, leadName: r.lead_name, at: r.at };
+  const spec = r.spec ? r.spec_title?.trim() || `spec #${r.spec}` : null;
+  const base = { lead: r.lead, leadName: r.lead_name, at: r.at, spec };
   if (t.status === "in_progress") return { phase: "working", ...base, question: "" };
   if (t.status === "blocked") return { phase: "asking", ...base, question: t.error.trim() };
   return null;

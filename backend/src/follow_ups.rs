@@ -482,6 +482,12 @@ fn found_by_line(t: &Task) -> String {
 /// Standalone ticket (`rewrite_follow_up`), whose Delivery starts at once. Pressed again while the Lead has it, it
 /// wakes nobody: the answer says so (`duplicate`). Refused with no Lead, and on a closed Follow-up.
 pub async fn start(state: &AppState, id: &str) -> crate::api::ApiResult<Value> {
+    hand_to_lead(state, id, None).await
+}
+
+/// The press of Start delivery (`to` None) or of Fix in this Delivery (`to` the spec's repo and number, #741): the
+/// project's Lead gets the Follow-up with the brief for it.
+async fn hand_to_lead(state: &AppState, id: &str, to: Option<(&str, i64)>) -> crate::api::ApiResult<Value> {
     use crate::api::{ApiError, bad};
     use axum::http::StatusCode;
     // One press at a time: a second one waits, then finds it under way.
@@ -513,12 +519,21 @@ pub async fn start(state: &AppState, id: &str) -> crate::api::ApiResult<Value> {
     if project.is_empty() {
         return Err(bad("Pick a project first: the project's Lead rewrites a Follow-up as a ticket."));
     }
+    // Fix in this Delivery: the spec must still take tickets, by GitHub's word when it answers.
+    let into = match to {
+        Some((repo, spec)) => Some(fix_target(state, &t, repo, spec).await.map_err(|e| ApiError(StatusCode::CONFLICT, e))?),
+        None => None,
+    };
     let agents = state.db.list_agents()?;
     let finder = t.follow_up.as_ref().map(|f| f.found_by.clone()).unwrap_or_default();
     let lead = crate::delivery::lead_in(&agents, &project, &finder).ok_or_else(|| bad(format!("{project} has no Lead to check it and rewrite it as a ticket: add a Lead to its team, or Dismiss it.")))?;
     let ts = crate::db::now();
+    let mut r = crate::db::FollowUpRewrite { lead: lead.id.clone(), lead_name: lead.name.clone(), at: ts.clone(), ..Default::default() };
+    if let Some(d) = &into {
+        (r.repo, r.spec, r.spec_title) = (d.repo.clone(), d.spec, spec_title(state, d));
+    }
     let fu = t.follow_up.get_or_insert_with(|| FollowUp { severity: "low".into(), seen: 1, ..Default::default() });
-    fu.rewrite = Some(crate::db::FollowUpRewrite { lead: lead.id.clone(), lead_name: lead.name.clone(), at: ts.clone() });
+    fu.rewrite = Some(r);
     t.agent_id = Some(lead.id.clone());
     t.status = "in_progress".into();
     t.error = String::new();
@@ -527,9 +542,133 @@ pub async fn start(state: &AppState, id: &str) -> crate::api::ApiResult<Value> {
     t.updated_at = ts;
     state.db.save_task(&t)?;
     crate::tasks::emit(state, &t);
-    crate::tasks::log_status(state, &t, "user", &format!("Start delivery: sent to {} by you, to check it still happens and rewrite it as a ticket", lead.name));
-    crate::agents::enqueue_with(state, &lead.id, Some(rewrite_brief(state, &t)), json!({ "task_id": t.id, "task_role": "brief" }), "user");
+    let (line, brief) = match &into {
+        Some(d) => (format!("Fix in this Delivery: sent to {} by you, to check it still happens and add it to spec #{}", lead.name, d.spec), fix_brief(state, &t, d)),
+        None => (format!("Start delivery: sent to {} by you, to check it still happens and rewrite it as a ticket", lead.name), rewrite_brief(state, &t)),
+    };
+    crate::tasks::log_status(state, &t, "user", &line);
+    crate::agents::enqueue_with(state, &lead.id, Some(brief), json!({ "task_id": t.id, "task_role": "brief" }), "user");
     Ok(axum::Json(json!({ "ok": true, "duplicate": false, "rewriting": true, "agent_id": lead.id, "agent_name": lead.name, "task": t })))
+}
+
+/// Fix in this Delivery (#741): the specs of `t`'s project it can join as one more ticket, each spec's Delivery on
+/// GitHub whose spec PR is open, not known to be merged or closed. The Delivery that found it first, then the newest.
+/// None for an issue that isn't an open Follow-up, or one the Lead has already.
+pub fn fix_choices(state: &AppState, t: &Task) -> Vec<Delivery> {
+    let project = t.project.trim();
+    if !is_follow_up(t) || t.state() != "open" || crate::tasks::is_active(t) || project.is_empty() {
+        return vec![];
+    }
+    let mut ds: Vec<Delivery> = state.db.all_deliveries().unwrap_or_default().into_iter().filter(|d| d.project.trim() == project && takes_fixes(state, d)).collect();
+    ds.sort_by_key(|d| (!found_in(t, d), std::cmp::Reverse(d.spec)));
+    ds
+}
+
+/// Whether `d` can take a Follow-up as one more ticket: a spec's Delivery on GitHub with its spec PR, and that PR isn't
+/// known to be merged or closed.
+fn takes_fixes(state: &AppState, d: &Delivery) -> bool {
+    !d.local && !d.standalone && d.pr.is_some() && d.state != "merged" && crate::delivery::tracked_pr(state, d).is_none_or(|p| p.state == "open" && !p.gone)
+}
+
+/// Whether Follow-up `t` was found in `d`.
+fn found_in(t: &Task, d: &Delivery) -> bool {
+    t.follow_up.as_ref().is_some_and(|f| f.delivery_spec == d.spec && f.delivery_repo.eq_ignore_ascii_case(&d.repo))
+}
+
+/// Whether `d` is done (its spec PR marked or found ready): a Follow-up joining it reopens it.
+fn done(d: &Delivery) -> bool {
+    matches!(d.state.as_str(), "ready" | "settled")
+}
+
+/// The title of `d`'s spec, from its Loft issue; its subject ("spec #40") when Loft has none.
+fn spec_title(state: &AppState, d: &Delivery) -> String {
+    let issue = state.db.task_of_issue(&d.repo, d.spec).ok().flatten();
+    crate::delivery::title_of(d, issue.as_ref().map(|t| t.title.as_str()))
+}
+
+/// One choice of Fix in this Delivery's dialog: the spec, a line on where its Delivery is ("#412 · In Delivery · 3 of
+/// 5 tickets", "#420 · Done, PR #425 not merged · Loft reopens it"), and whether it's the one that found it.
+fn choice_json(state: &AppState, t: &Task, d: &Delivery) -> Value {
+    let pr = d.pr.unwrap_or_default();
+    let total = d.tickets.len();
+    let line = match d.state.as_str() {
+        _ if done(d) => format!("#{} · Done, PR #{pr} not merged · Loft reopens it", d.spec),
+        "planned" => format!("#{} · Not started · {total} ticket{}", d.spec, if total == 1 { "" } else { "s" }),
+        _ => format!("#{} · In Delivery · {} of {total} tickets", d.spec, d.tickets.iter().filter(|x| x.state == "closed").count()),
+    };
+    json!({ "repo": d.repo, "spec": d.spec, "title": spec_title(state, d), "pr": pr, "line": line, "found_it": found_in(t, d), "reopens": done(d) })
+}
+
+/// `GET /api/issues/{id}/fix-choices`: the specs Fix in this Delivery offers for a Follow-up (#741). Empty when there's
+/// none, and then its page and Needs you item don't offer it.
+pub async fn fix_choices_route(axum::extract::State(state): axum::extract::State<AppState>, axum::extract::Path(id): axum::extract::Path<String>) -> crate::api::ApiResult<Value> {
+    let t = state.db.get_task(&id)?.ok_or_else(crate::api::not_found)?;
+    let choices: Vec<Value> = fix_choices(&state, &t).iter().map(|d| choice_json(&state, &t, d)).collect();
+    Ok(axum::Json(json!({ "choices": choices })))
+}
+
+#[derive(serde::Deserialize)]
+pub struct FixBody {
+    pub repo: String,
+    pub spec: i64,
+}
+
+/// `POST /api/issues/{id}/fix-in-delivery` with `{ repo, spec }`: Fix in this Delivery (#741), from the Follow-up's
+/// page or its Needs you item. The project's Lead checks it still happens and adds it as one more ticket of that spec
+/// (`rewrite_follow_up`): a running Delivery builds it with its other tickets, a done one is reopened. Refused once the
+/// spec PR is merged or closed, and otherwise as Start delivery is.
+pub async fn fix_route(axum::extract::State(state): axum::extract::State<AppState>, axum::extract::Path(id): axum::extract::Path<String>, axum::Json(b): axum::Json<FixBody>) -> crate::api::ApiResult<Value> {
+    hand_to_lead(&state, &id, Some((b.repo.trim(), b.spec))).await
+}
+
+/// The Delivery of spec #spec on `repo` that `t` can join, its spec PR read again on GitHub (a merge since Loft last
+/// read it refuses it too); when GitHub doesn't answer, what Loft knows. Why not otherwise.
+async fn fix_target(state: &AppState, t: &Task, repo: &str, spec: i64) -> Result<Delivery, String> {
+    let d = state.db.get_delivery(repo, spec).ok().flatten().filter(|d| !d.local && !d.standalone && d.project.trim() == t.project.trim());
+    let Some(d) = d else { return Err(format!("Spec #{spec} isn't a spec of {} on GitHub: pick one of the specs Fix in this Delivery lists.", t.project.trim())) };
+    let pr = d.pr.ok_or_else(|| format!("Spec #{spec} has no spec PR yet: a Follow-up joins a spec whose PR is open."))?;
+    let ended = |how: &str| format!("Spec PR #{pr} is {how}, so spec #{spec} takes no more tickets. Start delivery makes this Follow-up a ticket of its own.");
+    if let Ok(p) = crate::github::get(state, &format!("/repos/{}/pulls/{pr}", d.repo)).await
+        && p["state"] != "open"
+    {
+        // Loft hears of it now: the choice leaves its page.
+        crate::delivery::track_pr(state, &d).await;
+        return Err(ended(if p["merged"] == true { "merged" } else { "closed" }));
+    }
+    if !takes_fixes(state, &d) {
+        let known = crate::delivery::tracked_pr(state, &d).map(|p| p.state).filter(|s| s == "closed").unwrap_or_else(|| "merged".into());
+        return Err(ended(&known));
+    }
+    Ok(d)
+}
+
+/// The Lead's brief for a Follow-up the user pressed Fix in this Delivery on, to join spec `d`.
+fn fix_brief(state: &AppState, t: &Task, d: &Delivery) -> String {
+    let found = found_line(state, t, &state.db.list_tasks().unwrap_or_default());
+    let builds = if done(d) {
+        format!("The Delivery is done and spec PR #{} isn't merged: Loft reopens it to build the ticket.", d.pr.unwrap_or_default())
+    } else {
+        "Its Delivery builds it as its other tickets.".into()
+    };
+    format!(
+        "[Task {id}] Follow-up → ticket of spec #{spec}: {title}\n\n\
+The user pressed Fix in this Delivery on this Follow-up of {project} ({severity}): it becomes one more ticket of spec #{spec} \"{spec_title}\" on {repo}. {found} As the project's Lead:\n\
+1. Check that the problem still happens, on {branch} as it is now: read the code, and do what \"How to see it\" says.\n\
+2. If it still happens, rewrite it as a ticket of that spec and hand it in with `rewrite_follow_up` (`outcome` \"ticket\"): a short `title`, and a `body` that says what to build (`## What to build`) and how to know it's done (`## Acceptance criteria`, a `- [ ]` list), as `planning_guide`'s ticket template does. Loft makes this same issue the ticket (it loses `follow-up` and gets `ready-for-agent`), publishes it on GitHub as a sub-issue of spec #{spec} on its branch, and hands it to the Delivery: the user already said yes. {builds}\n\
+3. If it no longer happens, call `rewrite_follow_up` with `outcome` \"no_longer_happens\" and the `reason`, in one sentence: Loft closes the Follow-up, and nothing goes to GitHub.\n\
+4. If it needs a decision only the user can make (what to build, or whether to), stop and ask: `update_issue` with status `blocked` and the question in `error`. It shows in Needs you, and the user's answer comes back to you here. Change nothing meanwhile.\n\n\
+The Follow-up as it was handed in:\n\n{description}\n\n\
+[Task id {id}: pass it as `id` to `rewrite_follow_up`.]",
+        id = t.id,
+        title = t.title,
+        spec = d.spec,
+        spec_title = spec_title(state, d),
+        repo = d.repo,
+        branch = if d.branch.is_empty() { "the spec branch".to_string() } else { format!("the spec branch `{}`", d.branch) },
+        project = t.project.trim(),
+        severity = severity_of(t),
+        description = t.description.trim(),
+    )
 }
 
 /// Puts a Follow-up whose rewrite went nowhere back to open, as it was before Start delivery: nobody on it, no rewrite,
@@ -625,7 +764,7 @@ pub fn mcp_tools() -> Vec<Value> {
         } }
     }), json!({
         "name": "rewrite_follow_up",
-        "description": "As the Lead, after the user pressed Start delivery on a Follow-up and Loft handed it to you: hand in what you found. `ticket`: it still happens, so Loft makes this same issue a Standalone ticket with your `title` and `body` (it needs its acceptance criteria), publishes it on GitHub when the project has a repo, and starts its Delivery. `no_longer_happens`: Loft closes the Follow-up with your `reason`, and nothing goes to GitHub. Refused for a Follow-up the user didn't hand you: only the user starts this.",
+        "description": "As the Lead, after the user pressed Start delivery or Fix in this Delivery on a Follow-up and Loft handed it to you: hand in what you found. `ticket`: it still happens, so Loft makes this same issue a ticket with your `title` and `body` (it needs its acceptance criteria): after Start delivery a Standalone ticket, published on GitHub when the project has a repo, whose Delivery starts; after Fix in this Delivery one more ticket of the spec your brief names, a sub-issue of it on GitHub, which its Delivery builds (a done one reopens). `no_longer_happens`: Loft closes the Follow-up with your `reason`, and nothing goes to GitHub. Refused for a Follow-up the user didn't hand you: only the user starts this.",
         "inputSchema": { "type": "object", "properties": {
             "id": { "type": "string", "description": "The Follow-up's Loft issue id, from your brief." },
             "outcome": { "type": "string", "enum": ["ticket", "no_longer_happens"] },
@@ -728,6 +867,10 @@ async fn as_ticket(state: &AppState, lead: &crate::db::Agent, t: Task, title: &s
     if !missing.is_empty() {
         return Err(format!("The ticket needs {}. Nothing changed: it's still a Follow-up.", missing.join(" and ")));
     }
+    // Fix in this Delivery (#741): one more ticket of that spec.
+    if let Some(r) = t.follow_up.as_ref().and_then(|f| f.rewrite.clone()).filter(|r| r.spec > 0) {
+        return into_spec(state, lead, t, &title, body, &r).await;
+    }
     let before = t.clone();
     let mut t = t;
     t.title = title.chars().take(200).collect();
@@ -776,6 +919,119 @@ async fn as_ticket(state: &AppState, lead: &crate::db::Agent, t: Task, title: &s
         }
         Err(e) => not_started(e.1),
     }
+}
+
+/// The `ticket` outcome after Fix in this Delivery (#741): `t` becomes one more ticket of spec `r.spec`, the same issue,
+/// with `title` and `body` (its "## Parent" and the spec's "## Branch" added), published on GitHub as a sub-issue of the
+/// spec, and its Delivery takes it: a running one hands it out as its other tickets, a done one reopens. When the spec
+/// PR was merged or closed meanwhile, nothing changes on GitHub and the Follow-up goes back to the user.
+async fn into_spec(state: &AppState, lead: &crate::db::Agent, t: Task, title: &str, body: &str, r: &crate::db::FollowUpRewrite) -> Result<String, String> {
+    let (repo, spec) = (r.repo.as_str(), r.spec);
+    let (id, was) = (t.id.clone(), t.title.clone());
+    let back = |why: String| -> Result<String, String> {
+        if let Ok(Some(mut x)) = state.db.get_task(&id) {
+            back_to_open(state, &mut x, &format!("Not added to spec #{spec}: {why}. It's a Follow-up again"));
+        }
+        Err(format!("\"{was}\" can't join spec #{spec}: {why}. Nothing changed on GitHub, and Loft gave the Follow-up back to the user, who can press Start delivery or Fix in this Delivery again. Stop here."))
+    };
+    let Some(d) = state.db.get_delivery(repo, spec).ok().flatten() else { return back("its Delivery is gone".into()) };
+    let Some(pr) = d.pr else { return back("it has no spec PR".into()) };
+    match crate::github::get(state, &format!("/repos/{repo}/pulls/{pr}")).await {
+        Ok(p) if p["state"] != "open" => {
+            crate::delivery::track_pr(state, &d).await;
+            return back(format!("its spec PR #{pr} is {} now", if p["merged"] == true { "merged" } else { "closed" }));
+        }
+        Ok(_) => {}
+        Err(e) => return Err(format!("Loft couldn't read spec PR #{pr} on {repo}: {e}. Nothing changed: it's still a Follow-up. Call rewrite_follow_up again.")),
+    }
+    let on = match &t.github {
+        Some(g) => g.repo.clone(),
+        None => crate::repos::github_repo(state, &t.project).await.unwrap_or_default(),
+    };
+    if !on.eq_ignore_ascii_case(repo) {
+        return back(if on.is_empty() { format!("{} has no GitHub repo", t.project.trim()) } else { format!("it's on {on}, and the spec on {repo}") });
+    }
+    let mut body = body.trim().to_string();
+    if !body.lines().any(|l| l.trim_end() == "## Parent") {
+        body = format!("## Parent\n\n#{spec}\n\n{body}");
+    }
+    if let Ok(Some(section)) = crate::planning::branch_section(state, repo, spec).await {
+        body = crate::planning::with_branch(&body, &section);
+    }
+    let before = t.clone();
+    let mut t = t;
+    t.title = title.chars().take(200).collect();
+    t.description = body.clone();
+    t.labels.retain(|l| !l.eq_ignore_ascii_case(LABEL));
+    t.labels.push("ready-for-agent".into());
+    if let Some(parent) = state.db.task_of_issue(repo, spec).ok().flatten() {
+        t.parent_id = Some(parent.id);
+    }
+    if let Some(fu) = t.follow_up.as_mut() {
+        fu.rewrite = None;
+    }
+    t.agent_id = None;
+    t.status = "inbox".into();
+    t.started_at = None;
+    t.error = String::new();
+    t.updated_at = crate::db::now();
+    state.db.save_task(&t).map_err(|e| e.to_string())?;
+    crate::tasks::emit(state, &t);
+    crate::tasks::log_status(state, &t, &lead.id, &format!("{} rewrote this Follow-up as a ticket of spec #{spec}.{}", lead.name, found_by_line(&before)));
+    state.emit(crate::state::Event::Issues { project: t.project.clone() });
+    // Published once already (Publish to GitHub): GitHub takes the new title, body and labels.
+    crate::mirror::write_through(state, &before, &t).await;
+    let t = match &t.github {
+        Some(_) => t,
+        None => match crate::mirror::publish(state, &t.id, &lead.id).await {
+            Ok(t) => t,
+            Err(e) => {
+                // As it was, and back to the user: a ticket of the spec must be on GitHub.
+                let mut x = before.clone();
+                x.updated_at = crate::db::now();
+                let _ = state.db.save_task(&x);
+                return back(format!("it couldn't be published on GitHub ({e})"));
+            }
+        },
+    };
+    let n = t.github.as_ref().map(|g| g.number).ok_or("Loft lost the ticket's GitHub link: tell the user.")?;
+    let mut notes = vec![];
+    let lk = format!("{spec}/{n}");
+    if !matches!(state.db.published_issue(repo, "sub_issue", &lk), Ok(Some(_))) {
+        let linked = match crate::planning::issue_id(state, repo, n, None).await {
+            Ok(id) => crate::github::request(state, reqwest::Method::POST, &format!("/repos/{repo}/issues/{spec}/sub_issues"), Some(json!({ "sub_issue_id": id }))).await.map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        };
+        match linked {
+            Ok(_) => {
+                let _ = state.db.record_published_issue(repo, "sub_issue", &lk, n);
+            }
+            Err(e) => notes.push(format!("GitHub didn't make it a sub-issue of spec #{spec} ({e}), but the Delivery has it.")),
+        }
+    }
+    crate::delivery::record_ticket_waiting(state, repo, spec, n, &t.title, vec![], vec![]);
+    if t.labels.iter().any(|l| l.eq_ignore_ascii_case("ui")) {
+        crate::delivery::mark_ui(state, repo, spec, n);
+    }
+    let d = state.db.get_delivery(repo, spec).ok().flatten().unwrap_or(d);
+    let next = match d.state.as_str() {
+        _ if done(&d) => match Box::pin(crate::delivery::reopen(state, repo, spec)).await {
+            Ok(m) => {
+                crate::tasks::log_status(state, &t, &lead.id, &format!("Spec #{spec}'s Delivery was done: Loft reopened it to build this ticket."));
+                format!("Its Delivery was done, so Loft reopened it. {m}")
+            }
+            Err(e) => format!("Its Delivery was done, and didn't reopen: {e} The user can press Reopen delivery on the spec's page."),
+        },
+        "running" => {
+            let _held = state.publish_locks.of(repo).lock_owned().await;
+            let out = Box::pin(crate::delivery::advance(state, repo, spec)).await;
+            format!("Its Delivery is running and builds it as its other tickets.{}", if out.trim().is_empty() { String::new() } else { format!(" {}", out.trim()) })
+        }
+        "planned" => "Its Delivery hasn't started: it builds it with the other tickets once the user starts it.".into(),
+        s => format!("Its Delivery builds it once it carries on (it's {s} now)."),
+    };
+    notes.insert(0, next);
+    Ok(format!("\"{}\" is a ticket of spec #{spec} now (#{n} on {repo}). {}", t.title, notes.join(" ")))
 }
 
 /// The brief lines that list the open Follow-ups of `project`, highest severity first, then the most recently seen,

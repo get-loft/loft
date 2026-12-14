@@ -223,3 +223,35 @@ test("Start delivery on a Follow-up's item (#740): first, primary with its play 
     assert.equal(r.done(), 1, "the list reloads: the item leaves");
   } finally { r.unmount(); }
 });
+
+test("Fix in this Delivery on a Follow-up's item (#741): after Start delivery, secondary, asks which spec in the dialog, then the list reloads", async () => {
+  const start = { kind: "start_follow_up", label: "Start delivery", method: "POST", path: "/api/issues/fu1/start-delivery", body: {} };
+  const fix = { kind: "fix_follow_up", label: "Fix in this Delivery", method: "POST", path: "/api/issues/fu1/fix-in-delivery", body: { repo: "octo/kiln", spec: 412 } };
+  const choices = [{ repo: "octo/kiln", spec: 412, title: "Offline sync", pr: 413, line: "#412 · In Delivery · 3 of 5 tickets", found_it: true, reopens: false }];
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    /\/fix-choices$/.test(url) ? new Response(JSON.stringify({ choices }), { status: 200 }) : real(url, init)) as typeof fetch;
+  const r = render(item({ actions: [start, fix, ...item().actions] }));
+  try {
+    const row = r.div.querySelector("li > div > div:last-of-type")!;
+    assert.deepEqual([...row.querySelectorAll("button, a")].map((b) => text(b)), ["Start delivery", "Fix in this Delivery", "Dismiss", "Open issue"]);
+    assert.match(button(r.div, /Fix in this Delivery/).className, /^btn\b/);
+    await click(button(r.div, /Fix in this Delivery/));
+    assert.deepEqual(calls.filter((c) => c.method !== "GET"), [], "it asks first");
+    const d = document.querySelector("[role=dialog]")!;
+    assert.match(text(d), /Fix in which Delivery\?.*Offline sync found it #412 · In Delivery · 3 of 5 tickets/);
+    await click(buttons(d).find((b) => text(b) === "Fix in this Delivery")!);
+    assert.deepEqual(calls.filter((c) => c.method !== "GET").map((c) => [c.method, c.url, c.body]), [["POST", "/api/issues/fu1/fix-in-delivery", { repo: "octo/kiln", spec: 412 }]]);
+    assert.equal(document.querySelector("[role=dialog]"), null);
+    assert.equal(r.done(), 1, "the list reloads: the item leaves");
+  } finally { globalThis.fetch = real; r.unmount(); }
+});
+
+test("an item with no spec PR open has no Fix in this Delivery", () => {
+  const view = itemView(item(), "localhost");
+  assert.equal(view.fixFollowUp, null);
+  const fix = { kind: "fix_follow_up", label: "Fix in this Delivery", method: "POST", path: "/api/issues/fu1/fix-in-delivery", body: {} };
+  const withFix = itemView(item({ actions: [fix, ...item().actions] }), "localhost");
+  assert.equal(withFix.fixFollowUp?.kind, "fix_follow_up");
+  assert.ok(!withFix.calls.some((a) => a.kind === "fix_follow_up"), "not sent with one click");
+});

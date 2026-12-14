@@ -489,6 +489,8 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/{id}/execute", post(execute_task))
         .route("/{id}/cancel", post(cancel))
         .route("/{id}/dismiss", post(crate::follow_ups::dismiss_route))
+        .route("/{id}/fix-choices", at_get(crate::follow_ups::fix_choices_route))
+        .route("/{id}/fix-in-delivery", post(crate::follow_ups::fix_route))
         .route("/{id}/comments", at_get(list_comments).post(add_comment))
         .route("/{id}/plan", at_get(plan))
         .route("/{id}/publish", post(crate::mirror::publish_route))

@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import { Play, RotateCcw, UserRound, X } from "lucide-react";
-import { api, type Agent, type Task } from "../lib/api";
+import { api, type Agent, type FixChoice, type Task } from "../lib/api";
 import { answerPath, closingOf, rewriteOf, SEVERITIES, seenTimes, severityOf, type Severity } from "../lib/followUps";
 import { isSpec } from "../lib/issueOrder";
 import { relTime } from "../lib/time";
 import { cx } from "../lib/format";
-import { useAction } from "../lib/useAction";
+import { errorText, useAction } from "../lib/useAction";
 import { ActionButton } from "../components/ActionButton";
 import { ErrorLine } from "../components/Callout";
 import { Dialog } from "../components/Dialog";
@@ -29,13 +29,15 @@ function Finder({ id, name, agentById }: { id: string; name: string; agentById: 
 }
 
 /** A Follow-up's panel on its page, under the header. Open: who found it, on which ticket of which spec, how many times it was
- *  seen, its severity (saved at once, into the thread), Start delivery and Dismiss, which asks why. After Start delivery
- *  (#740), while the project's Lead checks it and writes the ticket: what it's doing, or its question for the user. Closed:
+ *  seen, its severity (saved at once, into the thread), Start delivery, Fix in this Delivery while a spec of the project has
+ *  its PR open (#741), which asks which spec, and Dismiss, which asks why. After Start delivery (#740) or Fix, while the
+ *  project's Lead checks it and writes the ticket: what it's doing, or its question for the user. Closed:
  *  how (dismissed by the user, with their reason, closed by an agent that saw it no longer happen, or by the Lead after
  *  Start delivery, with why), and Reopen. Once the Lead wrote the ticket it isn't a Follow-up, and its page shows the
  *  ticket's Delivery instead. */
 export function FollowUpPanel({ task, tasks, agentById }: { task: Task; tasks: Task[]; agentById: Map<string, Agent> }) {
   const [asking, setAsking] = useState(false);
+  const [fixing, setFixing] = useState(false);
   const reopen = useAction();
   const start = useAction();
   // Start's answer, shown until the page's copy of the issue catches up (the server's event).
@@ -44,6 +46,17 @@ export function FollowUpPanel({ task, tasks, agentById }: { task: Task; tasks: T
   const t = started && !task.follow_up?.rewrite && task.state === "open" ? started : task;
   const f = t.follow_up;
   const rewrite = rewriteOf(t);
+  // Fix in this Delivery shows only while a spec of the project has its PR open: read again as the issue changes.
+  const [choices, setChoices] = useState<FixChoice[]>([]);
+  const offers = t.state === "open" && !rewrite;
+  useEffect(() => {
+    if (!offers) return setChoices([]);
+    let live = true;
+    api.fixChoices(task.id).then((r) => live && setChoices(r.choices ?? []), () => live && setChoices([]));
+    return () => {
+      live = false;
+    };
+  }, [task.id, task.updated_at, offers]);
 
   if (t.state === "closed") {
     const c = closingOf(t);
@@ -78,9 +91,14 @@ export function FollowUpPanel({ task, tasks, agentById }: { task: Task; tasks: T
       <section className="rounded-2xl border border-accent/25 bg-accent/[0.05] p-4" aria-label="Follow-up" data-rewrite="working">
         <div className="text-[14px] font-medium">Follow-up → ticket</div>
         <div className="mt-1">
-          <RunIndicator running startedAt={rewrite.at} status={`${agentById.get(rewrite.lead)?.name ?? (rewrite.leadName || "The Lead")} is checking it still happens and writing the ticket…`} wrap />
+          <RunIndicator
+            running
+            startedAt={rewrite.at}
+            status={`${agentById.get(rewrite.lead)?.name ?? (rewrite.leadName || "The Lead")} is checking it still happens and ${rewrite.spec ? `adding it to ${rewrite.spec}` : "writing the ticket"}…`}
+            wrap
+          />
         </div>
-        <div className="text-[12.5px] text-fg-3">The Delivery starts on its own when the ticket is ready.</div>
+        <div className="text-[12.5px] text-fg-3">{rewrite.spec ? "The spec's Delivery builds it once the ticket is written." : "The Delivery starts on its own when the ticket is ready."}</div>
       </section>
     );
   }
@@ -153,6 +171,11 @@ export function FollowUpPanel({ task, tasks, agentById }: { task: Task; tasks: T
         >
           Start delivery
         </ActionButton>
+        {choices.length > 0 && (
+          <button className="btn hit-44 max-md:h-11" disabled={start.busy} onClick={() => setFixing(true)}>
+            Fix in this Delivery
+          </button>
+        )}
         <button className="btn-ghost hit-44 max-md:h-11" disabled={start.busy} onClick={() => setAsking(true)}>
           <X className="size-3.5" /> Dismiss
         </button>
@@ -160,7 +183,83 @@ export function FollowUpPanel({ task, tasks, agentById }: { task: Task; tasks: T
       <div className="mt-2 text-[12.5px] text-fg-3">Start delivery: the Lead checks it still happens, rewrites it as a ticket and its Delivery starts.</div>
       <ErrorLine error={start.error} className="mt-2" />
       {asking && <DismissDialog id={t.id} onClose={() => setAsking(false)} />}
+      {fixing && <FixDialog id={t.id} onClose={() => setFixing(false)} onFixed={setStarted} />}
     </section>
+  );
+}
+
+const choiceKey = (c: FixChoice) => `${c.repo}#${c.spec}`;
+
+/** Fix in this Delivery (#741) always asks which spec: one choice per spec of the project whose PR is open, the one whose
+ *  Delivery found it first and picked, each with where its Delivery is. The same from its page and its Needs you item;
+ *  `onFixed` gets the issue as the Lead has it. A refusal (the spec PR merged meanwhile) stays in the dialog. */
+export function FixDialog({ id, onClose, onFixed }: { id: string; onClose: () => void; onFixed?: (t: Task) => void }) {
+  const [choices, setChoices] = useState<FixChoice[] | null>(null);
+  const [unread, setUnread] = useState<string | null>(null);
+  const [picked, setPicked] = useState<string | null>(null);
+  const fix = useAction();
+  useEffect(() => {
+    let live = true;
+    api.fixChoices(id).then(
+      (r) => {
+        if (!live) return;
+        const cs = r.choices ?? [];
+        setChoices(cs);
+        setPicked((p) => p ?? (cs[0] ? choiceKey(cs[0]) : null));
+      },
+      (e) => live && (setChoices([]), setUnread(errorText(e))),
+    );
+    return () => {
+      live = false;
+    };
+  }, [id]);
+  const choice = choices?.find((c) => choiceKey(c) === picked);
+  return (
+    <Dialog title="Fix in which Delivery?" onClose={onClose} className="space-y-4 p-5">
+      <div>
+        <h3 className="text-[15px] font-medium">Fix in which Delivery?</h3>
+        <p className="mt-1 text-[13px] text-fg-2">The Lead checks it still happens and adds it as one more ticket of that spec.</p>
+      </div>
+      <div role="radiogroup" aria-label="Spec" className="grid gap-2">
+        {choices === null && <div className="h-14 skeleton rounded-xl" />}
+        {choices?.length === 0 && !unread && <p className="text-[13px] text-fg-3">No spec of this project has its PR open any more.</p>}
+        {choices?.map((c) => {
+          const on = choiceKey(c) === picked;
+          return (
+            <label key={choiceKey(c)} className={cx("flex cursor-pointer items-start gap-2.5 rounded-xl border px-3 py-2.5", on ? "border-accent/50 bg-accent/[0.04]" : "border-line")} data-fix-choice={c.spec}>
+              <input type="radio" name={`fix-${id}`} checked={on} onChange={() => setPicked(choiceKey(c))} className="peer sr-only" />
+              <span aria-hidden className={cx("mt-0.5 size-3.5 shrink-0 rounded-full peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent", on ? "border-4 border-accent" : "border-[1.5px] border-fg-3")} />
+              <span className="min-w-0 flex-1">
+                <span className="flex items-start justify-between gap-2">
+                  <span className="text-[13px] [overflow-wrap:anywhere]">{c.title}</span>
+                  {c.found_it && <span className="chip shrink-0 text-[10.5px]">found it</span>}
+                </span>
+                <span className="mt-0.5 block font-mono text-[10.5px] text-fg-3 [overflow-wrap:anywhere]">{c.line}</span>
+              </span>
+            </label>
+          );
+        })}
+      </div>
+      <div className="flex justify-end gap-2">
+        <button className="btn-ghost" onClick={onClose}>Cancel</button>
+        <ActionButton
+          pending={fix.busy}
+          pendingLabel="Adding…"
+          disabled={!choice}
+          onClick={() =>
+            choice &&
+            fix.run(async () => {
+              const r = await api.fixFollowUp(id, choice.repo, choice.spec);
+              onClose();
+              onFixed?.(r.task);
+            })
+          }
+        >
+          Fix in this Delivery
+        </ActionButton>
+      </div>
+      <ErrorLine error={fix.error ?? unread} />
+    </Dialog>
   );
 }
 

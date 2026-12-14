@@ -84,6 +84,8 @@ type ItemView = {
   dismiss: NeedsYouAction | null;
   /** A Follow-up's Dismiss: it asks why first, as on its page. */
   dismissFollowUp: NeedsYouAction | null;
+  /** A Follow-up's Fix in this Delivery (#741): it asks which spec first, as on its page. */
+  fixFollowUp: NeedsYouAction | null;
 };
 
 export function itemView(i: NeedsYouItem, host: string): ItemView {
@@ -102,10 +104,11 @@ export function itemView(i: NeedsYouItem, host: string): ItemView {
   return {
     command: i.type === "permission" ? (i.command ?? null) : null,
     open,
-    calls: i.actions.filter((a) => http(a) && a.kind !== "answer" && a.kind !== "dismiss" && a.kind !== "dismiss_follow_up"),
+    calls: i.actions.filter((a) => http(a) && !["answer", "dismiss", "dismiss_follow_up", "fix_follow_up"].includes(a.kind)),
     answer: i.actions.find((a) => http(a) && a.kind === "answer") ?? null,
     dismiss: i.actions.find((a) => http(a) && a.kind === "dismiss") ?? null,
     dismissFollowUp: i.actions.find((a) => http(a) && a.kind === "dismiss_follow_up") ?? null,
+    fixFollowUp: i.actions.find((a) => http(a) && a.kind === "fix_follow_up") ?? null,
   };
 }
 

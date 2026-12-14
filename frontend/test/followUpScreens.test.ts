@@ -1,7 +1,8 @@
 // Follow-ups on the web (#738), in jsdom against a fake API: their own column on the Issues board, with the severity, who
 // found them, the ticket and the sightings on each card; the Follow-ups chip that hides and shows the column, remembered in
 // the browser; and the Issue page's Follow-up panel: severity, Dismiss (with its reason) and Reopen. Start delivery (#740):
-// the Lead checking it and writing the ticket, its question, its "no longer happens", and the ticket it becomes.
+// the Lead checking it and writing the ticket, its question, its "no longer happens", and the ticket it becomes. Fix in this
+// Delivery (#741): offered while a spec of the project has its PR open, its dialog, and the Lead adding it to the spec.
 import { after, afterEach, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
@@ -32,6 +33,13 @@ const AGENTS = [agent("sec", "Kiln Security", "security"), agent("qa", "Kiln QA"
 /** HIGH after Start delivery: the Lead has it since 72s ago. */
 const REWRITE = { lead: "lead", lead_name: "Kiln Lead", at: new Date(Date.now() - 72_000).toISOString() };
 const WORKING = { ...HIGH, status: "in_progress", agent_id: "lead", follow_up: { ...HIGH.follow_up, rewrite: REWRITE } };
+/** The specs Fix in this Delivery offers (#741): the one that found HIGH, running, and a done one whose PR isn't merged. */
+const CHOICES = [
+  { repo: "octo/kiln", spec: 412, title: "Offline sync", pr: 413, line: "#412 · In Delivery · 3 of 5 tickets", found_it: true, reopens: false },
+  { repo: "octo/kiln", spec: 420, title: "Export to CSV", pr: 425, line: "#420 · Done, PR #425 not merged · Loft reopens it", found_it: false, reopens: true },
+];
+/** HIGH after Fix in this Delivery into spec #420. */
+const FIXING = { ...WORKING, follow_up: { ...HIGH.follow_up, rewrite: { ...REWRITE, repo: "octo/kiln", spec: 420, spec_title: "Export to CSV" } } };
 
 let calls: { method: string; url: string; body: any }[] = [];
 let refuse: string | null = null;
@@ -48,6 +56,8 @@ let extra: object[] = [];
 let delivery: object | null = null;
 /** `GET /api/repos`: the projects with a GitHub repo. */
 let repos: object[] = [];
+/** `GET /api/issues/{id}/fix-choices`: the specs Fix in this Delivery offers. */
+let fixChoices: object[] = [];
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   const method = init?.method ?? "GET", body = init?.body ? JSON.parse(String(init.body)) : undefined;
   if (method !== "GET") calls.push({ method, url, body });
@@ -56,6 +66,8 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
   const out = /\/api\/agents$/.test(url) ? AGENTS
     : /\/api\/issues$/.test(url) ? [SPEC, HIGH, MEDIUM, LOW, PLAIN, ...extra]
     : /\/start-delivery$/.test(url) ? { ok: true, duplicate: false, rewriting: true, agent_id: "lead", agent_name: "Kiln Lead", task: WORKING }
+    : /\/fix-choices$/.test(url) ? { choices: fixChoices }
+    : /\/fix-in-delivery$/.test(url) ? { ok: true, duplicate: false, rewriting: true, agent_id: "lead", agent_name: "Kiln Lead", task: FIXING }
     : /\/delivery$/.test(url) ? delivery
     : /\/api\/repos$/.test(url) ? repos
     : /\/api\/deliveries\/summary$/.test(url) || /\/comments(\?|$)/.test(url) ? []
@@ -73,7 +85,7 @@ before(async () => {
   ({ FollowUpPanel } = await vite.ssrLoadModule("/src/pages/FollowUpPanel.tsx"));
 });
 after(() => { vite.close(); dom.window.close(); });
-afterEach(() => { calls = []; refuse = null; hold = null; extra = []; delivery = null; repos = []; document.body.innerHTML = ""; localStorage.clear(); });
+afterEach(() => { calls = []; refuse = null; hold = null; extra = []; delivery = null; repos = []; fixChoices = []; document.body.innerHTML = ""; localStorage.clear(); });
 
 /** The Issues page at `url`. The issues are read again: the live list keeps them across tests. */
 async function page(url: string) {
@@ -97,6 +109,8 @@ async function panel(t: object) {
   const agentById = new Map(AGENTS.map((a) => [a.id, a]));
   const show = (t: object) => act(async () => root.render(h(MemoryRouter, null, h(FollowUpPanel, { task: t, tasks: [SPEC, HIGH], agentById }))));
   await show(t);
+  // Its Fix in this Delivery choices are read once it's shown.
+  await act(() => new Promise((r) => setTimeout(r, 10)));
   return { div, again: show, done: () => act(() => root.unmount()) };
 }
 
@@ -401,5 +415,78 @@ test("rewritten as a ticket, the page is a Standalone ticket's: no Follow-up chi
     assert.equal(d.querySelector("section[aria-label='Follow-up']"), null);
     assert.match(text(d), /with Kiln Dev/);
     assert.match(text(d), /PR # ?431/);
+  } finally { await done(); }
+});
+
+test("Fix in this Delivery shows only while a spec of the project has its PR open, beside Start delivery", async () => {
+  const none = await panel(HIGH);
+  try {
+    assert.deepEqual(buttons(none.div).map((b) => text(b)).slice(3), ["Start delivery", "Dismiss"], "no spec PR open: no Fix (after the severity's three)");
+  } finally { await none.done(); }
+  fixChoices = CHOICES;
+  const { div, done } = await panel(HIGH);
+  try {
+    assert.deepEqual(buttons(div).map((b) => text(b)).slice(3), ["Start delivery", "Fix in this Delivery", "Dismiss"]);
+    const fix = button(div, /Fix in this Delivery/);
+    assert.match(fix.className, /^btn\b/, "button-secondary");
+    assert.ok(!fix.querySelector("svg"), "no icon");
+  } finally { await done(); }
+});
+
+test("Fix in this Delivery asks which spec: the one that found it first and picked, Adding… while it waits, then the Lead adds it to the spec", async () => {
+  fixChoices = CHOICES;
+  const { div, again, done } = await panel(HIGH);
+  try {
+    await click(button(div, /Fix in this Delivery/));
+    assert.deepEqual(calls, [], "it asks first");
+    const d = document.querySelector("[role=dialog]")!;
+    assert.match(text(d), /^Fix in which Delivery\? The Lead checks it still happens and adds it as one more ticket of that spec\./);
+    const rows = [...d.querySelectorAll("[data-fix-choice]")];
+    assert.deepEqual(rows.map((r) => text(r)), ["Offline sync found it #412 · In Delivery · 3 of 5 tickets", "Export to CSV #420 · Done, PR #425 not merged · Loft reopens it"]);
+    const radios = rows.map((r) => r.querySelector("input[type=radio]") as HTMLInputElement);
+    assert.deepEqual(radios.map((r) => r.checked), [true, false], "the one that found it is picked");
+    assert.match(rows[0].className, /border-accent\/50/);
+    assert.ok(rows[0].querySelector(".chip"), "its found it chip");
+    // Another spec: its border is the accent's now.
+    await click(radios[1]);
+    assert.deepEqual(radios.map((r) => r.checked), [false, true]);
+    assert.match(rows[1].className, /border-accent\/50/);
+    assert.doesNotMatch(rows[0].className, /border-accent/);
+    assert.deepEqual(buttons(d).map((b) => text(b)), ["Cancel", "Fix in this Delivery"]);
+    assert.match(button(d, /Cancel/).className, /btn-ghost/);
+    const go = buttons(d).find((b) => text(b) === "Fix in this Delivery")!;
+    assert.match(go.className, /btn-primary/);
+    const h = holdNext();
+    await click(go);
+    assert.ok(button(d, /Adding…/).disabled, "Adding… while the server answers");
+    await act(async () => { h.release(); await new Promise((r) => setTimeout(r, 10)); });
+    assert.deepEqual(calls, [{ method: "POST", url: "/api/issues/fu-high/fix-in-delivery", body: { repo: "octo/kiln", spec: 420 } }]);
+    assert.equal(document.querySelector("[role=dialog]"), null, "the dialog closes");
+    // The Lead has it: the same working state as Start delivery, naming the spec.
+    const s = div.querySelector("section")!;
+    assert.equal(s.getAttribute("data-rewrite"), "working");
+    assert.match(text(s), /^Follow-up → ticket ✻ 1m 1\d ?s · Kiln Lead is checking it still happens and adding it to Export to CSV… The spec's Delivery builds it once the ticket is written\.$/);
+    assert.equal(buttons(div).length, 0);
+    // As the page reads it from the server, by its spec's number when it has no title.
+    await again({ ...FIXING, follow_up: { ...FIXING.follow_up, rewrite: { ...FIXING.follow_up.rewrite, spec_title: "" } } });
+    assert.match(text(div.querySelector("section")), /Kiln Lead is checking it still happens and adding it to spec #420…/);
+  } finally { await done(); }
+});
+
+test("a refused Fix in this Delivery (the spec PR merged meanwhile) keeps the dialog open with the server's reason", async () => {
+  fixChoices = CHOICES;
+  const { div, done } = await panel(HIGH);
+  try {
+    await click(button(div, /Fix in this Delivery/));
+    refuse = "Spec PR #413 is merged, so spec #412 takes no more tickets. Start delivery makes this Follow-up a ticket of its own.";
+    const d = document.querySelector("[role=dialog]")!;
+    await click(buttons(d).find((b) => text(b) === "Fix in this Delivery")!);
+    assert.ok(document.querySelector("[role=dialog]"), "the dialog stays");
+    assert.match(text(d), /Spec PR #413 is merged, so spec #412 takes no more tickets\. Start delivery makes this Follow-up a ticket of its own\./);
+    assert.equal(div.querySelector("[data-rewrite]"), null);
+    // Cancel closes it, and the panel is as it was.
+    await click(button(d, /Cancel/));
+    assert.equal(document.querySelector("[role=dialog]"), null);
+    assert.ok(button(div, /Fix in this Delivery/));
   } finally { await done(); }
 });

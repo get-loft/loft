@@ -323,9 +323,14 @@ export type FollowUp = {
   seen: number;
   seen_again: Sighting[];
   closed?: { by: string; by_name: string; role: string; commit: string; reason: string; at: string } | null;
-  /** Start delivery (#740): the Lead the user handed it to, to rewrite it as a ticket, and when. */
-  rewrite?: { lead: string; lead_name: string; at: string } | null;
+  /** Start delivery (#740): the Lead the user handed it to, to rewrite it as a ticket, and when. After Fix in this Delivery
+   *  (#741), the spec it joins as one more ticket (`spec` 0 with Start delivery). */
+  rewrite?: { lead: string; lead_name: string; at: string; repo?: string; spec?: number; spec_title?: string } | null;
 };
+
+/** A spec Fix in this Delivery offers for a Follow-up (#741): its repo, number, title and spec PR, where its Delivery is
+ *  ("#412 · In Delivery · 3 of 5 tickets"), whether it's the Delivery that found it, and whether Loft reopens it. */
+export type FixChoice = { repo: string; spec: number; title: string; pr: number; line: string; found_it: boolean; reopens: boolean };
 
 /** One entry in a task's thread. */
 export type TaskComment = {
@@ -1359,6 +1364,10 @@ export const api = {
   /** Start delivery on a Follow-up (#740): the project's Lead checks it and rewrites it as a ticket. Pressed again while the
    *  Lead has it, `duplicate` and nobody else is woken. */
   startFollowUp: (id: string) => req<{ ok: boolean; duplicate: boolean; rewriting: boolean; agent_id: string; agent_name: string; task: Task }>("POST", `/issues/${id}/start-delivery`),
+  /** The specs Fix in this Delivery offers for a Follow-up (#741): none when no spec of its project has its PR open. */
+  fixChoices: (id: string) => req<{ choices?: FixChoice[] }>("GET", `/issues/${id}/fix-choices`),
+  /** Fix in this Delivery (#741): the project's Lead checks it and adds it as one more ticket of spec #`spec`. */
+  fixFollowUp: (id: string, repo: string, spec: number) => req<{ ok: boolean; duplicate: boolean; rewriting: boolean; agent_id: string; agent_name: string; task: Task }>("POST", `/issues/${id}/fix-in-delivery`, { repo, spec }),
   cancelTask: (id: string, stopRun: boolean) => req<{ task: Task; stopped: boolean }>("POST", `/issues/${id}/cancel`, { stop_run: stopRun }),
   deleteTask: (id: string) => req<{ ok: boolean }>("DELETE", `/issues/${id}`),
   /** Publish to GitHub: creates the GitHub issue for a Loft-only issue and links them. */

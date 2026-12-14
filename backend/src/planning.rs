@@ -774,7 +774,7 @@ async fn docs_onto(state: &AppState, slug: &str, branch: &str, docs: Option<&str
 /// The "## Branch" section of a ticket under spec #spec, when the spec has a spec PR: where to commit
 /// and where it ships, from its Delivery. None for a spec without one (published before spec PRs, or
 /// its PR failed). Only a Delivery migrated from before branches were recorded reads its branch from GitHub, once.
-async fn branch_section(state: &AppState, slug: &str, spec: i64) -> Result<Option<String>, String> {
+pub(crate) async fn branch_section(state: &AppState, slug: &str, spec: i64) -> Result<Option<String>, String> {
     let Some(d) = state.db.get_delivery(slug, spec).ok().flatten() else { return Ok(None) };
     let Some(pr) = d.pr else { return Ok(None) };
     let branch = if d.branch.is_empty() {
@@ -789,7 +789,7 @@ async fn branch_section(state: &AppState, slug: &str, spec: i64) -> Result<Optio
 }
 
 /// The ticket's body with this "## Branch" section at the end, in place of one the body already had.
-fn with_branch(body: &str, section: &str) -> String {
+pub(crate) fn with_branch(body: &str, section: &str) -> String {
     let mut kept = vec![];
     let mut skipping = false;
     for line in body.lines() {
@@ -1150,7 +1150,7 @@ fn same_repo(a: &str, b: &str) -> bool {
 }
 
 /// The database id of issue #n, which sub-issue and dependency links take instead of its number.
-async fn issue_id(state: &AppState, slug: &str, n: i64, known: Option<i64>) -> Result<i64, String> {
+pub(crate) async fn issue_id(state: &AppState, slug: &str, n: i64, known: Option<i64>) -> Result<i64, String> {
     if let Some(id) = known {
         return Ok(id);
     }
@@ -7935,6 +7935,220 @@ pub(crate) mod tests {
         assert!(follow_ups_of(&st, "elsewhere").is_empty() && follow_ups_of(&st, "").is_empty());
         let rec = st.db.get_task(&open.id).unwrap().unwrap();
         assert_eq!((rec.status.as_str(), rec.follow_up.unwrap().seen), ("inbox", 1));
+    }
+
+    // ---- Fix in this Delivery: a Follow-up becomes one more ticket of a spec whose PR isn't merged (#741) ----
+
+    /// `name`'s spec #40 Delivery running (tickets #41 and #42, Builder on #41) with its planner as the team's Lead,
+    /// busy, and a high Follow-up "Stale cache" Builder handed in on #41 of it.
+    async fn fix_project(st: &AppState, fake: &Fake, name: &str) -> (Agent, Agent, crate::db::Task) {
+        let slug = format!("octo/{name}");
+        let (dev, _) = building_both(st, fake, name, &[]).await;
+        let lead = lead_of_plan(st, name);
+        let mut fu = saved_follow_up(st, name, "Stale cache", "high", "inbox");
+        fu.description = "**What's wrong**\n\nThe cache never expires.".into();
+        let f = fu.follow_up.as_mut().unwrap();
+        (f.found_by, f.found_by_name, f.role, f.ticket, f.delivery_repo, f.delivery_spec) = (dev.id.clone(), dev.name.clone(), "dev".into(), 41, slug.clone(), 40);
+        st.db.save_task(&fu).unwrap();
+        (lead, dev, fu)
+    }
+
+    /// The planner of `name`'s plan made the team's Lead, busy.
+    fn lead_of_plan(st: &AppState, name: &str) -> Agent {
+        let mut lead = st.db.list_agents().unwrap().into_iter().find(|a| a.name == name).unwrap();
+        lead.role = "lead".into();
+        st.db.save_agent(&lead).unwrap();
+        st.rt.lock().unwrap().running.insert(lead.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        lead
+    }
+
+    /// Another spec of `slug`'s project, #n with spec PR #pr, in `state`, with one closed ticket.
+    fn other_spec(st: &AppState, slug: &str, n: i64, pr: i64, state: &str) {
+        let mut d = delivery(st, slug);
+        (d.spec, d.pr, d.state, d.branch) = (n, Some(pr), state.into(), format!("spec/{n}-other"));
+        d.tickets = vec![crate::db::DeliveryTicket::new(n + 1, "Other", vec![], "closed")];
+        st.db.save_delivery(&d).unwrap();
+    }
+
+    async fn fix_choices_of(st: &AppState, id: &str) -> Vec<Value> {
+        crate::follow_ups::fix_choices_route(State(st.clone()), Path(id.into())).await.unwrap().0["choices"].as_array().unwrap().clone()
+    }
+
+    async fn press_fix(st: &AppState, id: &str, slug: &str, spec: i64) -> Result<Value, crate::api::ApiError> {
+        let body: crate::follow_ups::FixBody = serde_json::from_value(json!({ "repo": slug, "spec": spec })).unwrap();
+        crate::follow_ups::fix_route(State(st.clone()), Path(id.into()), Json(body)).await.map(|j| j.0)
+    }
+
+    /// Loft's card of PR #n on `slug`, as the PR poller last read it.
+    fn pr_card(st: &AppState, slug: &str, n: i64, state: &str) {
+        let p = crate::db::PullRequest { id: uuid::Uuid::new_v4().to_string(), slug: slug.into(), number: n, state: state.into(), checked_at: Some(crate::db::now()), created_at: crate::db::now(), ..Default::default() };
+        st.db.save_pull_request(&p).unwrap();
+    }
+
+    /// The fake's answers for publishing the rewritten ticket as #60 on `slug` and linking it under spec #40.
+    fn ticket_60_on(fake: &Fake, slug: &str) {
+        fake.route("POST", &format!("/repos/{slug}/issues"), 201, gh_ticket(slug, 60, "open", TICKET_BODY));
+        fake.route("GET", &format!("/repos/{slug}/issues/60"), 200, gh_ticket(slug, 60, "open", TICKET_BODY));
+        fake.route("POST", &format!("/repos/{slug}/issues/40/sub_issues"), 201, json!({}));
+        for p in ["issues/60/labels", "issues/60/comments"] {
+            fake.route("POST", &format!("/repos/{slug}/{p}"), 201, json!({}));
+        }
+    }
+
+    #[tokio::test]
+    async fn fix_in_this_delivery_lists_the_specs_with_an_open_pr_the_one_that_found_it_first() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fix-offer", "octo/fix-offer");
+        let (_, _, fu) = fix_project(&st, &fake, name).await;
+        // A done spec whose PR isn't merged, one whose PR was merged, and one of another project.
+        other_spec(&st, slug, 50, 510, "ready");
+        other_spec(&st, slug, 30, 300, "settled");
+        pr_card(&st, slug, 300, "merged");
+        let mut elsewhere = delivery(&st, slug);
+        (elsewhere.spec, elsewhere.project) = (70, "another".into());
+        st.db.save_delivery(&elsewhere).unwrap();
+
+        let choices = fix_choices_of(&st, &fu.id).await;
+        assert_eq!(choices.len(), 2, "{choices:#?}");
+        assert_eq!((&choices[0]["spec"], &choices[0]["found_it"], &choices[0]["reopens"], &choices[0]["title"]), (&json!(40), &json!(true), &json!(false), &json!("Rounds")));
+        assert_eq!(choices[0]["line"], "#40 · In Delivery · 0 of 2 tickets");
+        assert_eq!((&choices[1]["spec"], &choices[1]["found_it"], &choices[1]["reopens"]), (&json!(50), &json!(false), &json!(true)));
+        assert_eq!(choices[1]["line"], "#50 · Done, PR #510 not merged · Loft reopens it");
+
+        // Its Needs you item offers it, naming the Delivery that found it.
+        let item = needs_you_item(&st, &format!("follow_up:{}", fu.id)).unwrap();
+        let kinds: Vec<&str> = item["actions"].as_array().unwrap().iter().map(|a| a["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["start_follow_up", "fix_follow_up", "dismiss_follow_up", "open"]);
+        assert_eq!((&item["actions"][1]["label"], &item["actions"][1]["path"], &item["actions"][1]["body"]), (&json!("Fix in this Delivery"), &json!(format!("/api/issues/{}/fix-in-delivery", fu.id)), &json!({ "repo": slug, "spec": 40 })));
+
+        // With no spec PR open in its project, it isn't offered.
+        let alone = saved_follow_up(&st, "fix-none", "Slow boot", "high", "inbox");
+        assert!(fix_choices_of(&st, &alone.id).await.is_empty());
+        let kinds: Vec<String> = needs_you_item(&st, &format!("follow_up:{}", alone.id)).unwrap()["actions"].as_array().unwrap().iter().map(|a| a["kind"].as_str().unwrap().to_string()).collect();
+        assert_eq!(kinds, ["start_follow_up", "dismiss_follow_up", "open"]);
+    }
+
+    #[tokio::test]
+    async fn fix_in_this_delivery_makes_the_follow_up_a_ticket_of_the_running_spec_that_its_delivery_builds() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fix-run", "octo/fix-run");
+        let (lead, dev, fu) = fix_project(&st, &fake, name).await;
+        ticket_60_on(&fake, slug);
+
+        let v = press_fix(&st, &fu.id, slug, 40).await.unwrap();
+        assert_eq!((&v["duplicate"], &v["rewriting"], &v["agent_name"]), (&json!(false), &json!(true), &json!(name)), "{v:#}");
+        assert_eq!((&v["task"]["follow_up"]["rewrite"]["spec"], &v["task"]["follow_up"]["rewrite"]["spec_title"]), (&json!(40), &json!("Rounds")));
+        let w = woken(&st, &lead);
+        assert_eq!(w.len(), 1);
+        for want in [
+            format!("[Task {}] Follow-up → ticket of spec #40: Stale cache", fu.id),
+            "The user pressed Fix in this Delivery on this Follow-up of fix-run (high): it becomes one more ticket of spec #40 \"Rounds\" on octo/fix-run.".to_string(),
+            "1. Check that the problem still happens, on the spec branch `spec/40-rounds`".to_string(),
+            "publishes it on GitHub as a sub-issue of spec #40 on its branch".to_string(),
+            "Its Delivery builds it as its other tickets.".to_string(),
+            "The cache never expires.".to_string(),
+        ] {
+            assert!(w[0].contains(&want), "missing {want:?} in {}", w[0]);
+        }
+        assert_eq!(status_lines(&st, &fu.id), [("user".to_string(), format!("Fix in this Delivery: sent to {name} by you, to check it still happens and add it to spec #40"))]);
+        assert!(fix_choices_of(&st, &fu.id).await.is_empty(), "the Lead has it");
+        // Pressed again while the Lead has it: nobody else is woken.
+        assert_eq!(press_fix(&st, &fu.id, slug, 40).await.unwrap()["duplicate"], true);
+        assert_eq!(woken(&st, &lead).len(), 1);
+
+        let issues_before = posts(&fake, slug, "issues").len();
+        let out = rewrite_tool(&st, &lead, json!({ "id": fu.id, "outcome": "ticket", "title": "Expire the cache", "body": TICKET_BODY })).await.unwrap();
+        assert!(out.starts_with("\"Expire the cache\" is a ticket of spec #40 now (#60 on octo/fix-run). Its Delivery is running and builds it as its other tickets."), "{out}");
+        // The same issue, a ticket of the spec: its Parent and the spec's Branch, on GitHub, a sub-issue of #40.
+        let t = st.db.get_task(&fu.id).unwrap().unwrap();
+        assert_eq!((t.title.as_str(), t.labels.clone()), ("Expire the cache", vec!["ready-for-agent".to_string()]));
+        assert!(t.description.starts_with("## Parent\n\n#40\n\n## What to build"), "{}", t.description);
+        assert!(t.description.ends_with("## Branch\n\nCommit on the spec branch `spec/40-rounds`. It ships in the spec PR https://github.com/octo/fix-run/pull/500."), "{}", t.description);
+        assert_eq!(t.github.as_ref().map(|g| g.number), Some(60));
+        assert_eq!(t.parent_id, st.db.task_of_issue(slug, 40).unwrap().map(|s| s.id));
+        let made = posts(&fake, slug, "issues");
+        assert_eq!(made.len(), issues_before + 1);
+        assert_eq!((&made[issues_before]["title"], &made[issues_before]["labels"]), (&json!("Expire the cache"), &json!(["ready-for-agent"])));
+        assert_eq!(posts(&fake, slug, "issues/40/sub_issues").last(), Some(&json!({ "sub_issue_id": 6000 })));
+        let lines = status_lines(&st, &fu.id);
+        assert!(lines.contains(&(lead.id.clone(), format!("{name} rewrote this Follow-up as a ticket of spec #40. Found by Builder on #41."))), "{lines:?}");
+        // No new Delivery: spec #40's has it, open, and builds it like the others.
+        assert_eq!(st.db.all_deliveries().unwrap().len(), 1);
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.ticket(60).map(|x| x.state.as_str())), ("running", Some("open")));
+        assert!(follow_ups_of(&st, name).is_empty());
+        // Builder submits #41 (no reviewers: it closes), and the Lead hands out the ready tickets, #60 among them.
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        crate::delivery::follow_all(&st).await;
+        assert!(woken(&st, &lead).last().is_some_and(|w| w.contains("#60")), "{:?}", woken(&st, &lead));
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 60, "dev": "Builder" })).await.unwrap();
+        assert!(woken(&st, &dev).last().is_some_and(|w| w.contains("build ticket #60 \"Expire the cache\"")), "{:?}", woken(&st, &dev));
+    }
+
+    #[tokio::test]
+    async fn fix_in_a_done_delivery_reopens_it_to_build_the_new_ticket() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fix-done", "octo/fix-done");
+        let (dev, _) = done_delivery(&st, &fake, name).await;
+        let lead = busy(&st, "Lofty", name, "lead");
+        let mut fu = saved_follow_up(&st, name, "Stale cache", "medium", "inbox");
+        let f = fu.follow_up.as_mut().unwrap();
+        (f.found_by, f.delivery_repo, f.delivery_spec) = (dev.id.clone(), slug.into(), 40);
+        st.db.save_task(&fu).unwrap();
+        let choices = fix_choices_of(&st, &fu.id).await;
+        assert_eq!((&choices[0]["line"], &choices[0]["reopens"]), (&json!("#40 · Done, PR #500 not merged · Loft reopens it"), &json!(true)));
+
+        ticket_60_on(&fake, slug);
+        fake.route("GET", &format!("/repos/{slug}/pulls/500"), 200, spec_pr(slug, true));
+        press_fix(&st, &fu.id, slug, 40).await.unwrap();
+        assert!(woken(&st, &lead)[0].contains("The Delivery is done and spec PR #500 isn't merged: Loft reopens it to build the ticket."));
+        let out = rewrite_tool(&st, &lead, json!({ "id": fu.id, "outcome": "ticket", "title": "Expire the cache", "body": TICKET_BODY })).await.unwrap();
+        assert_eq!(out, "\"Expire the cache\" is a ticket of spec #40 now (#60 on octo/fix-done). Its Delivery was done, so Loft reopened it. Reopened: spec PR #500 is a draft again, and Lofty hands out #60.");
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.ticket(60).map(|x| x.state.as_str())), ("running", Some("open")));
+        assert!(woken(&st, &lead).last().is_some_and(|w| w.contains("The user reopened this Delivery for tickets published after it was done: hand them out. Ready now: #60.")), "{:?}", woken(&st, &lead));
+        assert!(status_lines(&st, &fu.id).iter().any(|(_, l)| l == "Spec #40's Delivery was done: Loft reopened it to build this ticket."));
+    }
+
+    #[tokio::test]
+    async fn with_the_spec_pr_merged_or_closed_fix_in_this_delivery_goes_and_is_refused() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fix-merged", "octo/fix-merged");
+        let (lead, _, fu) = fix_project(&st, &fake, name).await;
+        ticket_60_on(&fake, slug);
+
+        // Merged since the Lead had it: nothing goes to GitHub, and the Follow-up is the user's again.
+        press_fix(&st, &fu.id, slug, 40).await.unwrap();
+        let (issues_before, links_before) = (posts(&fake, slug, "issues").len(), posts(&fake, slug, "issues/40/sub_issues").len());
+        fake.route("GET", &format!("/repos/{slug}/pulls/500"), 200, json!({ "number": 500, "state": "closed", "merged": true }));
+        let err = rewrite_tool(&st, &lead, json!({ "id": fu.id, "outcome": "ticket", "title": "Expire the cache", "body": TICKET_BODY })).await.unwrap_err();
+        assert_eq!(err, "\"Stale cache\" can't join spec #40: its spec PR #500 is merged now. Nothing changed on GitHub, and Loft gave the Follow-up back to the user, who can press Start delivery or Fix in this Delivery again. Stop here.");
+        let t = st.db.get_task(&fu.id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.agent_id.clone(), t.labels.clone(), t.title.as_str()), ("inbox", None, vec!["follow-up".to_string()], "Stale cache"));
+        assert!(t.follow_up.unwrap().rewrite.is_none());
+        assert_eq!((posts(&fake, slug, "issues").len(), posts(&fake, slug, "issues/40/sub_issues").len()), (issues_before, links_before), "nothing went to GitHub");
+        assert!(delivery(&st, slug).ticket(60).is_none());
+
+        // Pressed with the PR merged on GitHub: refused, nobody woken.
+        let before = woken(&st, &lead).len();
+        let err = press_fix(&st, &fu.id, slug, 40).await.unwrap_err();
+        assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::CONFLICT, "Spec PR #500 is merged, so spec #40 takes no more tickets. Start delivery makes this Follow-up a ticket of its own."));
+        assert_eq!(woken(&st, &lead).len(), before);
+        assert_eq!(st.db.get_task(&fu.id).unwrap().unwrap().status, "inbox");
+
+        // Once Loft knows it's merged (or closed), the page and Needs you stop offering it, and the API still refuses.
+        pr_card(&st, slug, 500, "closed");
+        assert!(fix_choices_of(&st, &fu.id).await.is_empty());
+        let item = needs_you_item(&st, &format!("follow_up:{}", fu.id)).unwrap();
+        assert!(item["actions"].as_array().unwrap().iter().all(|a| a["kind"] != "fix_follow_up"), "{item:#}");
+        fake.route("GET", &format!("/repos/{slug}/pulls/500"), 500, json!({ "message": "down" }));
+        let err = press_fix(&st, &fu.id, slug, 40).await.unwrap_err();
+        assert_eq!(err.1, "Spec PR #500 is closed, so spec #40 takes no more tickets. Start delivery makes this Follow-up a ticket of its own.");
+        assert_eq!(woken(&st, &lead).len(), before);
     }
 
     // ---- Briefs: Follow-up or changes, and an already broken test is fixed on the spot (#736) ----
