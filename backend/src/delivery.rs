@@ -1714,7 +1714,7 @@ fn ticket_arg(d: &Delivery, t: &DeliveryTicket) -> String {
 }
 
 /// How a reply names a ticket: "#7", or its title in quotes.
-fn tag(d: &Delivery, t: &DeliveryTicket) -> String {
+pub(crate) fn tag(d: &Delivery, t: &DeliveryTicket) -> String {
     if d.local {
         format!("\"{}\"", t.title)
     } else if !t.repo.is_empty() {
@@ -2752,7 +2752,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["ticket", "dev"] }
     }), json!({
         "name": "submit_ticket",
-        "description": "As the Dev on a Delivery: hand in the ticket Loft gave you once its commits are pushed to the spec branch and your local tests pass. Don't wait for the CI: Loft follows it. Loft wakes the project's ticket reviewers (its QA, its Security and, on a UI ticket, its Designer, unless its Project settings say otherwise) to review them, hands you the next unblocked ticket meanwhile, and closes the ticket when they pass and, unless the project's CI mode is `at the end`, the CI is green. On changes or a red CI, Loft waits for every reviewer's verdict, then wakes you once with one list: each reviewer's notes and the failure's log, after you submit the ticket you're building. Fix with new commits and submit again: when they change only tests and docs, only the reviewers that didn't pass review them again. A ticket with acceptance criteria needs your criterion → test map: for each criterion, the test that proves it, or `manual` with the steps when no test fits. Loft refuses a submit that leaves a criterion without proof, posts the map on the spec PR, and its QA starts from it. Submitting a fix, the last map stands unless you give a new one. Fixes asked for in the final Code Review are submitted with the spec PR's number, with no map.",
+        "description": "As the Dev on a Delivery: hand in the ticket Loft gave you once its commits are pushed to the spec branch and your local tests pass. Don't wait for the CI: Loft follows it. Loft wakes the project's ticket reviewers (its QA, its Security and, on a UI ticket, its Designer, unless its Project settings say otherwise) to review them, hands you the next unblocked ticket meanwhile, and closes the ticket when they pass and, unless the project's CI mode is `at the end`, the CI is green. On changes or a red CI, Loft waits for every reviewer's verdict, then wakes you once with one list: each reviewer's notes and the failure's log, after you submit the ticket you're building. Fix with new commits and submit again: when they change only tests and docs, only the reviewers that didn't pass review them again. A ticket with acceptance criteria needs your criterion → test map: for each criterion, the test that proves it, or `manual` with the steps when no test fits. Loft refuses a submit that leaves a criterion without proof, posts the map on the spec PR, and its QA starts from it. Submitting a fix, the last map stands unless you give a new one. Fixes asked for in the final Code Review are submitted with the spec PR's number, with no map. A problem you met that the ticket didn't cause goes in `follow_ups`: Loft creates a Loft issue labelled `follow-up` for each, and refuses the submit when one lacks a field.",
         "inputSchema": { "type": "object", "properties": {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number, or its Loft issue id in a plan kept in Loft; for final Code Review fixes, the spec PR's number, or the spec's Loft issue id." },
             "commits": { "type": "array", "items": { "type": "string" }, "description": "The SHAs of all the ticket's commits, oldest first." },
@@ -2761,7 +2761,8 @@ pub fn mcp_tools() -> Vec<Value> {
                 "file": { "type": "string", "description": "The test's file, from the repo's root." },
                 "test": { "type": "string", "description": "The test's name." },
                 "manual": { "type": "string", "description": "When no test fits: the steps that check it by hand, and what to see." }
-            }, "required": ["criterion"] } }
+            }, "required": ["criterion"] } },
+            "follow_ups": crate::follow_ups::schema()
         }, "required": ["number", "commits"] }
     }), json!({
         "name": "wait_ticket",
@@ -2773,12 +2774,13 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["number", "on", "reason"] }
     }), json!({
         "name": "review_ticket",
-        "description": "As QA, Security or the Designer (on UI tickets) on a Delivery, or the Code reviewer when the project has it review each ticket: give your verdict on the ticket Loft asked you to review. As the Code reviewer: give your verdict on the whole spec PR, once every ticket is closed. Loft posts it on the spec PR as a comment with your notes and, for a ticket, a `qa-passed`, `security:passed`, `design:passed`, `code-review:passed` or `changes-requested` label. On changes, Loft waits for the other reviewers of your step, then wakes the Dev once with every reviewer's notes (and a failed CI's log) in one list. When every reviewer passed a ticket and its CI is green, Loft closes it; when the Code reviewer passes the spec PR, Loft marks it ready to merge. What you can fix yourself, your brief says: commit it on the branch, push, and list your commits in `commits`. Loft checks each is on the branch and changes only files you can fix, and refuses the verdict otherwise. A pass with commits waits for their CI; changes with a failing test you committed show the Dev the bug.",
+        "description": "As QA, Security or the Designer (on UI tickets) on a Delivery, or the Code reviewer when the project has it review each ticket: give your verdict on the ticket Loft asked you to review. As the Code reviewer: give your verdict on the whole spec PR, once every ticket is closed. Loft posts it on the spec PR as a comment with your notes and, for a ticket, a `qa-passed`, `security:passed`, `design:passed`, `code-review:passed` or `changes-requested` label. On changes, Loft waits for the other reviewers of your step, then wakes the Dev once with every reviewer's notes (and a failed CI's log) in one list. When every reviewer passed a ticket and its CI is green, Loft closes it; when the Code reviewer passes the spec PR, Loft marks it ready to merge. What you can fix yourself, your brief says: commit it on the branch, push, and list your commits in `commits`. Loft checks each is on the branch and changes only files you can fix, and refuses the verdict otherwise. A pass with commits waits for their CI; changes with a failing test you committed show the Dev the bug. A problem you found that the ticket didn't cause goes in `follow_ups`, with either verdict: Loft creates a Loft issue labelled `follow-up` for each, lists them in the verdict's comment, and the ticket goes on as if there were none. Loft refuses the verdict, and posts nothing, when one lacks a field.",
         "inputSchema": { "type": "object", "properties": {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number, or its Loft issue id in a plan kept in Loft; for the Code reviewer, the spec PR's number, or the spec's Loft issue id." },
             "verdict": { "type": "string", "enum": ["pass", "changes"], "description": "\"changes\" for any finding; \"pass\" only when nothing is left to fix." },
             "notes": { "type": "string", "description": "What you checked; for changes, each problem and how to see it." },
-            "commits": { "type": "array", "items": { "type": "string" }, "description": "Your own commits on the branch, oldest first, when you fixed something yourself (only what your brief says you can fix): their SHAs." }
+            "commits": { "type": "array", "items": { "type": "string" }, "description": "Your own commits on the branch, oldest first, when you fixed something yourself (only what your brief says you can fix): their SHAs." },
+            "follow_ups": crate::follow_ups::schema()
         }, "required": ["number", "verdict", "notes"] }
     })]
 }
@@ -3519,7 +3521,9 @@ fn committed(mine: &[(String, Vec<String>)]) -> String {
 /// reviewed again only by the roles that didn't pass it.
 async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result<String, String> {
     let commits = crate::planning::commits_in(args)?;
-    if let Some(out) = final_submit(state, me, args, &commits).await {
+    // Follow-ups are checked whole before anything else: one missing a field refuses the submit.
+    let handed = crate::follow_ups::handed_in(args, "Loft took nothing in: call submit_ticket again.")?;
+    if let Some(out) = final_submit(state, me, args, &commits, &handed).await {
         return out;
     }
     let (slug, n, d, _held) = ticket_of(state, me, args, "submit_ticket").await?;
@@ -3595,7 +3599,9 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         }
     })
     .ok_or("The Delivery record couldn't be saved.")?;
-    let mapped = if given.is_some() { post_map(state, &d, n, me).await } else { String::new() };
+    let made = crate::follow_ups::issues(&d, d.ticket(n), me, "dev", &handed);
+    crate::follow_ups::save(state, &made);
+    let mapped = post_map(state, &d, n, me, given.is_some(), &made).await + &crate::follow_ups::answer(&made);
     let keep = if kept.is_empty() {
         String::new()
     } else {
@@ -3769,23 +3775,38 @@ fn map_text(t: &DeliveryTicket) -> String {
     out.join("\n")
 }
 
-/// Posts ticket #n's criterion → test map, just submitted by `me`: on the spec PR (with none yet, the ticket), or in a
-/// plan kept in Loft on its Loft issue. What to add to the submit's answer when GitHub refused it: the QA still gets the
-/// map in its brief.
-async fn post_map(state: &AppState, d: &Delivery, n: i64, me: &crate::db::Agent) -> String {
-    let Some(t) = d.ticket(n).filter(|t| !t.proofs.is_empty()) else { return String::new() };
+/// Posts what ticket #n's submit by `me` hands in: its criterion → test map when one was `given`, and the Follow-ups
+/// `made` from it, in one comment on the spec PR (with none yet, the ticket), or in a plan kept in Loft on its Loft
+/// issue. What to add to the submit's answer when GitHub refused it: the QA still gets the map in its brief.
+async fn post_map(state: &AppState, d: &Delivery, n: i64, me: &crate::db::Agent, given: bool, made: &[crate::db::Task]) -> String {
+    let Some(t) = d.ticket(n) else { return String::new() };
+    let map = given && !t.proofs.is_empty();
+    if !map && made.is_empty() {
+        return String::new();
+    }
     let sha = t.commits.last().map(|c| short(c).to_string()).unwrap_or_default();
-    let body = format!("**Criterion → test map** for ticket {} at `{sha}`, from {} (Dev):\n\n{}", tag(d, t), me.name, map_text(t));
+    let body = if map {
+        format!("**Criterion → test map** for ticket {} at `{sha}`, from {} (Dev):\n\n{}", tag(d, t), me.name, map_text(t))
+    } else {
+        format!("**Dev** ({}) submitted ticket {} at `{sha}`.", me.name, tag(d, t))
+    };
+    let body = if made.is_empty() { body } else { format!("{body}\n\n{}", crate::follow_ups::listed(state, made, d.local)) };
     if d.local {
         note(state, &t.id, &me.id, &body);
         return String::new();
     }
     let on = d.pr.unwrap_or(n);
+    let what = if map { "criterion → test map" } else { "Follow-ups' list" };
     match crate::github::request(state, reqwest::Method::POST, &format!("/repos/{}/issues/{on}/comments", d.repo), Some(json!({ "body": body }))).await {
-        Ok(_) => format!(" Your criterion → test map is posted on #{on}."),
+        Ok(_) if map => format!(" Your criterion → test map is posted on #{on}."),
+        Ok(_) => String::new(),
         Err(e) => {
-            tracing::warn!("delivery {}#{}: couldn't post {}'s criterion → test map on #{on}: {e}", d.repo, d.spec, tag(d, t));
-            format!(" Your criterion → test map couldn't be posted on #{on} ({e}), but the QA gets it in its brief.")
+            tracing::warn!("delivery {}#{}: couldn't post {}'s {what} on #{on}: {e}", d.repo, d.spec, tag(d, t));
+            if map {
+                format!(" Your criterion → test map couldn't be posted on #{on} ({e}), but the QA gets it in its brief.")
+            } else {
+                format!(" The Follow-ups' list couldn't be posted on #{on} ({e}), but their Loft issues are made.")
+            }
         }
     }
 }
@@ -4053,10 +4074,12 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     if args["tech_debt"].as_array().is_some_and(|a| !a.is_empty()) {
         return Err("tech_debt is gone: put every finding in `notes`, each with its file, line and fix, with verdict \"changes\". The Dev fixes them on the same PR.".into());
     }
+    // Follow-ups are checked whole before anything else: one missing a field refuses the verdict.
+    let handed = crate::follow_ups::handed_in(args, "Nothing was posted: call review_ticket again.")?;
     // The Code reviewer's verdict is on the whole spec PR, unless it names a ticket: then the project has it review
     // each ticket too.
     if me.role == "code_reviewer" && final_of(state, me, args).await.map_or(true, |(_, _, d, _)| d.is_some()) {
-        return final_review(state, me, args, verdict, notes).await;
+        return final_review(state, me, args, verdict, notes, &handed).await;
     }
     let (slug, n, d, _held) = ticket_of(state, me, args, "review_ticket").await?;
     refuse_paused(&d)?;
@@ -4163,6 +4186,9 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         let when = if verdict == "pass" { "now" } else { "with the Dev's fix" };
         format!("{body} It changes product code, so {again_roles} {} it again {when}.", if again.len() == 1 { "reviews" } else { "review" })
     };
+    // The Follow-ups' issues are saved once the verdict is posted, so a refused post leaves none behind.
+    let made = crate::follow_ups::issues(&d, Some(&t), me, role, &handed);
+    let body = if made.is_empty() { body } else { format!("{body}\n\n{}", crate::follow_ups::listed(state, &made, d.local)) };
     let (on, labelled) = if d.local {
         // A plan kept in Loft: the verdict is a note on the ticket's Loft issue.
         note(state, &t.id, &me.id, &body);
@@ -4175,6 +4201,8 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         let labelled = label_issue(state, &slug, on, label_tag).await.err().map(|e| format!(" The comment is posted, but {e}.")).unwrap_or_default();
         (format!("#{on}"), labelled)
     };
+    crate::follow_ups::save(state, &made);
+    let labelled = format!("{labelled}{}", crate::follow_ups::answer(&made));
 
     // The step's last verdict hands the ticket to the next check step fixed at its submit when every one passed; a
     // role whose agent left the team since is skipped, and so is a step left with none. A changes verdict, or a CI
@@ -6465,6 +6493,10 @@ pub async fn start_from_issue_route(State(state): State<AppState>, Path(id): Pat
 
 async fn start_issue(state: &AppState, id: &str, group: Option<&str>) -> ApiResult<Value> {
     let t = state.db.get_task(id)?.ok_or_else(not_found)?;
+    // A Follow-up is never built as it is (spec #733).
+    if crate::follow_ups::is_follow_up(&t) {
+        return Err(bad("This is a Follow-up, not a ticket (an issue labelled `ready-for-agent`), so it has no Delivery."));
+    }
     // Asked before anything is made for it: the spec branch and PR, or a standalone ticket's record.
     let choices = start_choices(state, &state.db.list_agents()?, &t);
     if !choices.is_empty() && !group.is_some_and(|g| choices.iter().any(|c| c == g.trim())) {
@@ -7707,7 +7739,7 @@ async fn final_of(state: &AppState, me: &crate::db::Agent, args: &Value) -> Resu
 /// `submit_ticket` for fixes asked for in the final Code Review: wakes the Code reviewer to look again. Fixes for
 /// the CI of the ready PR go back to Loft following it instead. None when #number isn't a spec PR waiting for
 /// fixes, so it's a ticket.
-async fn final_submit(state: &AppState, me: &crate::db::Agent, args: &Value, commits: &[String]) -> Option<Result<String, String>> {
+async fn final_submit(state: &AppState, me: &crate::db::Agent, args: &Value, commits: &[String], handed: &[crate::follow_ups::Handed]) -> Option<Result<String, String>> {
     let (slug, n, d, _held) = final_of(state, me, args).await.ok()?;
     let d = d.filter(|d| d.step_state() == "final_fixes")?;
     if let Err(e) = refuse_paused(&d) {
@@ -7735,7 +7767,8 @@ async fn final_submit(state: &AppState, me: &crate::db::Agent, args: &Value, com
             return Some(Err("The Delivery record couldn't be saved.".into()));
         };
         let followed = follow_ready_ci_or(state, &d).await;
-        return Some(Ok(format!("Submitted the CI fixes for the ready {}: {shas}. Loft follows its CI again, and tells the user it can be merged once it's green.{followed}", final_tag(&d))));
+        let fu = final_follow_ups(state, &d, me, handed).await;
+        return Some(Ok(format!("Submitted the CI fixes for the ready {}: {shas}. Loft follows its CI again, and tells the user it can be merged once it's green.{followed}{fu}", final_tag(&d))));
     }
     let Some(cr) = team_role(state, &d, "code_reviewer") else {
         return Some(Err("The team has no Code reviewer any more: ask the user to look at the spec PR.".into()));
@@ -7748,13 +7781,36 @@ async fn final_submit(state: &AppState, me: &crate::db::Agent, args: &Value, com
     };
     let step = Step::FinalReview { round: d.final_rounds };
     crate::agents::wake_on_ticket(state, &cr.id, &ticket_key(&d, None), false, format!("{}\n- The fixes: {shas}.", final_brief(state, &d, &cr)), wake_for(&d, step));
-    Some(Ok(format!("Submitted the fixes for {}: {} (Code reviewer) is looking again.", final_tag(&d), cr.name)))
+    let fu = final_follow_ups(state, &d, me, handed).await;
+    Some(Ok(format!("Submitted the fixes for {}: {} (Code reviewer) is looking again.{fu}", final_tag(&d), cr.name)))
+}
+
+/// The Follow-ups the Dev `handed` in with fixes for the spec PR: their issues, listed in a comment on the spec PR (in
+/// a plan kept in Loft, a note on the spec's Loft issue). What to add to the submit's answer.
+async fn final_follow_ups(state: &AppState, d: &Delivery, me: &crate::db::Agent, handed: &[crate::follow_ups::Handed]) -> String {
+    let made = crate::follow_ups::issues(d, None, me, "dev", handed);
+    if made.is_empty() {
+        return String::new();
+    }
+    crate::follow_ups::save(state, &made);
+    let body = format!("**Dev** ({}) submitted fixes for {}.\n\n{}", me.name, final_tag(d), crate::follow_ups::listed(state, &made, d.local));
+    let refused = if d.local {
+        note(state, &d.spec_id, &me.id, &body);
+        String::new()
+    } else {
+        let pr = d.pr.unwrap_or_default();
+        match crate::github::request(state, reqwest::Method::POST, &format!("/repos/{}/issues/{pr}/comments", d.repo), Some(json!({ "body": body }))).await {
+            Ok(_) => String::new(),
+            Err(e) => format!(" The Follow-ups' list couldn't be posted on #{pr} ({e}), but their Loft issues are made."),
+        }
+    };
+    format!("{}{refused}", crate::follow_ups::answer(&made))
 }
 
 /// `review_ticket` from the Code reviewer: its verdict on the whole spec PR. Any finding is changes, which go
 /// back to the Dev (or, on the project's last round, to the user); a pass marks the
 /// spec PR ready to merge.
-async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, verdict: &str, notes: &str) -> Result<String, String> {
+async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, verdict: &str, notes: &str, handed: &[crate::follow_ups::Handed]) -> Result<String, String> {
     let (slug, n, d, _held) = final_of(state, me, args).await?;
     let d = d.filter(|d| d.step_state() == "final_review").ok_or_else(|| format!("{n} isn't a spec PR waiting for its Code Review: the Code reviewer reviews the whole spec PR once every ticket is closed."))?;
     refuse_paused(&d)?;
@@ -7784,6 +7840,9 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
         format!("**Code reviewer** ({}) asks for changes on the {what}.", me.name)
     };
     let body = format!("{head}{}", if notes.is_empty() { String::new() } else { format!("\n\n{notes}") });
+    // The Follow-ups' issues are saved once the verdict is posted, so a refused post leaves none behind.
+    let made = crate::follow_ups::issues(&d, None, me, "code_reviewer", handed);
+    let body = if made.is_empty() { body } else { format!("{body}\n\n{}", crate::follow_ups::listed(state, &made, d.local)) };
     let on = if d.local {
         note(state, &d.spec_id, &me.id, &body);
         "the spec's Loft issue".to_string()
@@ -7793,12 +7852,14 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
             .map_err(|e| format!("Couldn't post the verdict on #{pr}: {e}. Call review_ticket again."))?;
         format!("#{pr}")
     };
+    crate::follow_ups::save(state, &made);
+    let fu = crate::follow_ups::answer(&made);
     let d = if d.state == "stalled" { update(state, &slug, d.spec, Delivery::unstall).unwrap_or(d) } else { d };
     if verdict == "pass" {
         let on = if mine.is_empty() { on } else { format!("{on}, with your commits {shown}") };
         if d.local {
             let ready = local_ready(state, &d);
-            return Ok(format!("Posted your pass on {on}.{ready}"));
+            return Ok(format!("Posted your pass on {on}.{ready}{fu}"));
         }
         let _ = crate::github::request(state, reqwest::Method::DELETE, &format!("/repos/{slug}/issues/{pr}/labels/changes-requested"), None).await;
         let what = if d.standalone { "PR" } else { "Spec PR" };
@@ -7807,7 +7868,7 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
             Ok(None) => format!(" {what} #{pr} was no longer a draft, so it was left as it is."),
             Err(e) => format!(" But {e}: Loft tries again on its next poll."),
         };
-        return Ok(format!("Posted your pass on {on}.{ready}"));
+        return Ok(format!("Posted your pass on {on}.{ready}{fu}"));
     }
     let labelled = if d.local { String::new() } else { label_issue(state, &slug, pr, "changes-requested").await.err().map(|e| format!(" The comment is posted, but {e}.")).unwrap_or_default() };
     let (rounds, limit) = (d.final_rounds + 1, max_rounds(state, &d));
@@ -7821,7 +7882,7 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
     .ok_or("The Delivery record couldn't be saved.")?;
     if stuck {
         let why = needs_human(state, &d, None, rounds, notes).await;
-        return Ok(format!("Posted your changes on {on}.{labelled} That's round {rounds} of changes on the {what}, so it waits for the user now{why}."));
+        return Ok(format!("Posted your changes on {on}.{labelled}{fu} That's round {rounds} of changes on the {what}, so it waits for the user now{why}."));
     }
     let brief = if d.local {
         format!(
@@ -7849,7 +7910,7 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
         )
     };
     crate::agents::wake_on_ticket(state, &d.dev, &ticket_key(&d, None), true, brief, wake_for(&d, Step::FinalFixes { round: rounds }));
-    Ok(format!("Posted your changes on {on}.{labelled} The Dev is fixing them (round {rounds} of {limit}); the {what} {}.", if d.local { "isn't merged" } else { "stays a draft" }))
+    Ok(format!("Posted your changes on {on}.{labelled}{fu} The Dev is fixing them (round {rounds} of {limit}); the {what} {}.", if d.local { "isn't merged" } else { "stays a draft" }))
 }
 
 /// A plan kept in Loft whose last review passed: ready for the user's Merge, which Needs you and the

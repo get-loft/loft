@@ -17,6 +17,7 @@ mod design_md;
 mod derived_data;
 mod file_search;
 mod folders;
+mod follow_ups;
 mod devices;
 mod git_check;
 mod git_gc;

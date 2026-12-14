@@ -1079,6 +1079,30 @@ pub struct Task {
     pub completed_at: Option<String>,
     /// It was linked to a GitHub issue once: it may hold text edited there, even after the link is gone.
     pub was_on_github: bool,
+    /// A Follow-up's record (an issue labelled `follow-up`, spec #733): its severity and where it was found.
+    pub follow_up: Option<FollowUp>,
+}
+
+/// What a Follow-up keeps besides its issue: how much it hurts, and who found it on which ticket of which Delivery.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct FollowUp {
+    /// low | medium | high
+    pub severity: String,
+    /// The agent that found it, its name then and its role on the Delivery (qa, security, code_reviewer, designer, dev).
+    pub found_by: String,
+    pub found_by_name: String,
+    pub role: String,
+    /// The ticket it was found on: its number (0 in the final review of the spec PR, or a plan kept in Loft), its Loft
+    /// issue id, its title and its repo.
+    pub ticket: i64,
+    pub ticket_id: String,
+    pub ticket_title: String,
+    pub ticket_repo: String,
+    /// The Delivery it was found in: its repo and spec (as Deliveries are keyed), and the spec's Loft issue id.
+    pub delivery_repo: String,
+    pub delivery_spec: i64,
+    pub spec_id: String,
 }
 
 fn read_agent(c: &Connection, id: &str) -> Result<Option<Agent>> {
@@ -1164,7 +1188,7 @@ impl Task {
 impl Serialize for Task {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut m = s.serialize_struct("Task", 27)?;
+        let mut m = s.serialize_struct("Task", 28)?;
         m.serialize_field("id", &self.id)?;
         m.serialize_field("title", &self.title)?;
         m.serialize_field("description", &self.description)?;
@@ -1189,6 +1213,9 @@ impl Serialize for Task {
         m.serialize_field("started_at", &self.started_at)?;
         m.serialize_field("completed_at", &self.completed_at)?;
         m.serialize_field("was_on_github", &self.was_on_github)?;
+        if self.follow_up.is_some() {
+            m.serialize_field("follow_up", &self.follow_up)?;
+        }
         m.end()
     }
 }

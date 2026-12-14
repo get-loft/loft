@@ -713,9 +713,10 @@ pub async fn publish_route(State(state): State<AppState>, axum::extract::Path(id
     publish(&state, &id, "user").await.map(|t| Json(json!(t))).map_err(crate::api::bad)
 }
 
-/// Publishes a new Loft issue in the background when its project's auto-publish is on.
+/// Publishes a new Loft issue in the background when its project's auto-publish is on. A Follow-up never goes on its
+/// own (spec #733).
 pub fn auto_publish(state: &AppState, t: &Task) {
-    if t.github.is_some() || !crate::project_settings::auto_publish(state, &t.project) {
+    if t.github.is_some() || crate::follow_ups::is_follow_up(t) || !crate::project_settings::auto_publish(state, &t.project) {
         return;
     }
     let Ok(rt) = tokio::runtime::Handle::try_current() else { return };

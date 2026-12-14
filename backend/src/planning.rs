@@ -7078,6 +7078,196 @@ pub(crate) mod tests {
         assert!(pr_comments(&fake, slug).last().unwrap().ends_with("ok\n\ncode_reviewer agent committed on the spec branch `spec/40-rounds`: `abc1234` (`docs/api.md`)."));
     }
 
+    /// One complete Follow-up, as an agent hands it in.
+    fn follow_up(title: &str, severity: &str) -> Value {
+        json!({ "title": title, "severity": severity, "problem": "The cache never expires.", "how_to_see": "Run `cargo test cache` twice: the second run reads stale data.", "fix": "Give the cache a TTL." })
+    }
+
+    /// The Follow-ups (issues labelled `follow-up`) of `project`, oldest first.
+    fn follow_ups_of(st: &AppState, project: &str) -> Vec<crate::db::Task> {
+        let mut v: Vec<crate::db::Task> = st.db.list_tasks().unwrap().into_iter().filter(|t| t.project == project && t.labels.iter().any(|l| l == "follow-up")).collect();
+        v.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        v
+    }
+
+    #[tokio::test]
+    async fn a_pass_with_a_follow_up_makes_a_follow_up_issue_and_the_ticket_goes_on() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fu-pass", "octo/fu-pass");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        let qa = &team[0];
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+
+        let out = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Ran the suite.", "follow_ups": [follow_up("Stale cache", "high")] })).await.unwrap();
+        let fus = follow_ups_of(&st, name);
+        assert_eq!(fus.len(), 1);
+        let fu = &fus[0];
+        assert!(out.starts_with(&format!("Posted your pass on #500. Loft created the Follow-up \"Stale cache\" (Loft issue {}): it holds nothing up.", fu.id)), "{out}");
+        // The ticket goes on as with no Follow-up: closed on the pass, and the next one handed out.
+        assert!(out.contains("Next: #42 is with Builder."), "{out}");
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+
+        // A Follow-up: in the Inbox, with no agent, no owner and no `ready-for-agent`, and where it was found.
+        assert_eq!((fu.labels.clone(), fu.status.as_str(), fu.agent_id.clone(), fu.owner.as_str(), fu.github.clone()), (vec!["follow-up".to_string()], "inbox", None, "", None));
+        assert_eq!(fu.created_by, qa.id);
+        let rec = fu.follow_up.clone().unwrap();
+        assert_eq!((rec.severity.as_str(), rec.found_by.as_str(), rec.found_by_name.as_str(), rec.role.as_str()), ("high", qa.id.as_str(), "qa agent", "qa"));
+        assert_eq!((rec.ticket, rec.ticket_title.as_str(), rec.ticket_repo.as_str(), rec.delivery_repo.as_str(), rec.delivery_spec), (41, "Store", slug, slug, 40));
+        assert_eq!(
+            fu.description,
+            "**What's wrong**\n\nThe cache never expires.\n\n**How to see it**\n\nRun `cargo test cache` twice: the second run reads stale data.\n\n**Suggested fix**\n\nGive the cache a TTL.\n\n---\n\nFound by qa agent (QA) on ticket #41 \"Store\", in the Delivery of spec #40."
+        );
+
+        // The verdict's comment lists it with its severity and its link.
+        let posted = pr_comments(&fake, slug);
+        let verdict = posted.iter().find(|c| c.starts_with("**QA** (qa agent) passed ticket #41")).unwrap();
+        assert!(verdict.contains("Ran the suite.\n\n**Follow-ups** handed in (1), each a Loft issue:\n- **high** "), "{verdict}");
+        assert!(verdict.contains("Stale cache") && verdict.contains(&fu.id), "{verdict}");
+
+        // The API carries it, and it isn't a ticket: Start delivery refuses it.
+        let got = crate::tasks::get(State(st.clone()), axum::extract::Path(fu.id.clone())).await.unwrap().0;
+        assert_eq!((got["follow_up"]["severity"].clone(), got["follow_up"]["ticket"].clone(), got["labels"].clone()), (json!("high"), json!(41), json!(["follow-up"])));
+        let deliveries = st.db.all_deliveries().unwrap().len();
+        let err = crate::delivery::start_from_issue(State(st.clone()), axum::extract::Path(fu.id.clone())).await.unwrap_err();
+        assert_eq!(err.1, "This is a Follow-up, not a ticket (an issue labelled `ready-for-agent`), so it has no Delivery.");
+        assert_eq!(st.db.all_deliveries().unwrap().len(), deliveries, "no Delivery was made for it");
+        assert!(crate::delivery::local_of_issue(&st, &fu.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_dev_submit_with_a_follow_up_makes_the_issue_the_same_way() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fu-submit", "octo/fu-submit");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        let args = json!({ "number": 41, "commits": ["abc1234def", "fed4321abc"], "follow_ups": [follow_up("Flaky login test", "medium")] });
+        let out = tool(&st, &dev, "submit_ticket", args).await.unwrap();
+        let fus = follow_ups_of(&st, name);
+        assert_eq!(fus.len(), 1);
+        let fu = &fus[0];
+        assert!(out.starts_with("Submitted #41: qa agent (QA) are reviewing it, and Loft follows its CI.") && out.contains(&format!("Loft created the Follow-up \"Flaky login test\" (Loft issue {}): it holds nothing up.", fu.id)), "{out}");
+        assert_eq!(woken(&st, &team[0]).len(), 1, "reviewed as with no Follow-up");
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().state, "review");
+
+        assert_eq!((fu.labels.clone(), fu.status.as_str(), fu.agent_id.clone(), fu.owner.as_str(), fu.created_by.as_str()), (vec!["follow-up".to_string()], "inbox", None, "", dev.id.as_str()));
+        let rec = fu.follow_up.clone().unwrap();
+        assert_eq!((rec.severity.as_str(), rec.found_by_name.as_str(), rec.role.as_str(), rec.ticket, rec.delivery_spec), ("medium", "Builder", "dev", 41, 40));
+        assert!(fu.description.ends_with("Found by Builder (Dev) on ticket #41 \"Store\", in the Delivery of spec #40."), "{}", fu.description);
+        let posted = pr_comments(&fake, slug);
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].starts_with("**Dev** (Builder) submitted ticket #41 at `fed4321`.\n\n**Follow-ups** handed in (1), each a Loft issue:\n- **medium** ") && posted[0].contains(&fu.id), "{}", posted[0]);
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_follow_up_refuses_the_verdict_or_the_submit_and_nothing_is_posted() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fu-refused", "octo/fu-refused");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        let qa = &team[0];
+        let comments = pr_comments(&fake, slug).len();
+        let gaps = json!([{ "title": "Stale cache", "severity": "high", "problem": "It never expires.", "fix": "A TTL." }, { "severity": "low", "how_to_see": "x", "fix": "y" }, follow_up("Fine", "low")]);
+        let err = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["abc1234def"], "follow_ups": gaps })).await.unwrap_err();
+        assert_eq!(err, "Follow-up 1 (\"Stale cache\") has no `how_to_see`; Follow-up 2 has no `title`, `problem`. Every Follow-up needs its `title`, `severity` (low, medium or high), `problem` (what's wrong), `how_to_see` and `fix` (the fix you suggest). Loft took nothing in: call submit_ticket again.");
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().state, "started", "a refused submit takes nothing in");
+        assert!(woken(&st, qa).is_empty());
+
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        // Sent as a JSON string, as some clients do, and with a severity that isn't one: refused all the same.
+        let odd = serde_json::to_string(&json!([{ "title": "Slow", "severity": "urgent", "problem": "p", "how_to_see": "s", "fix": "f" }])).unwrap();
+        let err = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok", "follow_ups": odd })).await.unwrap_err();
+        assert!(err.starts_with("Follow-up 1 (\"Slow\")'s `severity` is \"urgent\": it must be low, medium or high.") && err.ends_with("Nothing was posted: call review_ticket again."), "{err}");
+        let err = tool(&st, qa, "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Off by one.", "follow_ups": [{ "title": "No fix" }] })).await.unwrap_err();
+        assert!(err.starts_with("Follow-up 1 (\"No fix\") has no `severity`, `problem`, `how_to_see`, `fix`."), "{err}");
+        assert_eq!(pr_comments(&fake, slug).len(), comments, "nothing posted");
+        assert!(posts(&fake, slug, "issues/500/labels").is_empty());
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().verdicts.get("qa").map(String::as_str), Some("pending"));
+        assert!(follow_ups_of(&st, name).is_empty(), "no issue made");
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_never_goes_to_github_with_auto_publish_on() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fu-auto", "octo/fu-auto");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        crate::project_settings::set(&st, name, "auto_publish", &json!("on"), None).unwrap();
+        fake.route("POST", &format!("/repos/{slug}/issues"), 201, json!({ "number": 77, "id": 77, "html_url": format!("https://github.com/{slug}/issues/77"), "state": "open", "title": "Plain", "updated_at": "2026-12-14T10:00:00Z", "labels": [], "user": { "login": "octo" } }));
+        let wait = || async {
+            for _ in 0..50 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let created = || fake.seen(&format!("/repos/{slug}/issues")).into_iter().filter(|s| s.method == "POST" && s.path == format!("/repos/{slug}/issues")).count();
+        let before = created();
+        // A plain new issue of the project is published, so the setting is on.
+        let (plain, _) = crate::tasks::create(&st, &json!({ "title": "Plain", "project": name }), "user").unwrap();
+        wait().await;
+        assert!(st.db.get_task(&plain.id).unwrap().unwrap().github.is_some(), "auto-publish is on");
+        assert_eq!(created(), before + 1);
+
+        let with = |t: &str, s: &str| json!({ "number": 41, "commits": ["abc1234def", "fed4321abc"], "follow_ups": [follow_up(t, s)] });
+        tool(&st, &dev, "submit_ticket", with("From the Dev", "high")).await.unwrap();
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok", "follow_ups": [follow_up("From the QA", "low")] })).await.unwrap();
+        wait().await;
+        let fus = follow_ups_of(&st, name);
+        assert_eq!(fus.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["From the Dev", "From the QA"]);
+        assert!(fus.iter().all(|t| t.github.is_none()), "never published");
+        assert_eq!(created(), before + 1, "no Follow-up reached GitHub");
+    }
+
+    #[tokio::test]
+    async fn the_final_review_and_its_fixes_hand_in_follow_ups_too() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fu-final", "octo/fu-final");
+        let (dev, team) = building_both(&st, &fake, name, &["code_reviewer"]).await;
+        let cr = &team[0];
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+        assert_eq!(delivery(&st, slug).state, "final_review");
+
+        let err = tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "x", "follow_ups": [{ "title": "Half" }] })).await.unwrap_err();
+        assert!(err.ends_with("Nothing was posted: call review_ticket again."), "{err}");
+        assert!(pr_comments(&fake, slug).is_empty() && delivery(&st, slug).state == "final_review");
+
+        let out = tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "api.rs:3 drops the error.", "follow_ups": [follow_up("Old N+1 query", "low")] })).await.unwrap();
+        let fu = follow_ups_of(&st, name).pop().unwrap();
+        assert!(out.contains(&format!("Loft created the Follow-up \"Old N+1 query\" (Loft issue {}): it holds nothing up.", fu.id)) && out.ends_with("The Dev is fixing them (round 1 of 3); the spec PR stays a draft."), "{out}");
+        let rec = fu.follow_up.clone().unwrap();
+        assert_eq!((rec.role.as_str(), rec.ticket, rec.delivery_spec, rec.severity.as_str()), ("code_reviewer", 0, 40, "low"));
+        assert!(fu.description.ends_with("Found by code_reviewer agent (Code reviewer) on the final review of spec PR #500, in the Delivery of spec #40."), "{}", fu.description);
+        let verdict = pr_comments(&fake, slug).pop().unwrap();
+        assert!(verdict.starts_with("**Code reviewer** (code_reviewer agent) asks for changes on the spec PR.\n\napi.rs:3 drops the error.\n\n**Follow-ups** handed in (1), each a Loft issue:\n- **low** ") && verdict.contains(&fu.id), "{verdict}");
+
+        // The Dev's fixes for the spec PR hand one in too.
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 500, "commits": ["feed1234"], "follow_ups": [follow_up("Docs out of date", "medium")] })).await.unwrap();
+        let fu = follow_ups_of(&st, name).pop().unwrap();
+        assert!(out.starts_with("Submitted the fixes for spec PR #500: code_reviewer agent (Code reviewer) is looking again. Loft created the Follow-up \"Docs out of date\""), "{out}");
+        assert_eq!((fu.follow_up.as_ref().unwrap().role.as_str(), fu.title.as_str()), ("dev", "Docs out of date"));
+        assert!(pr_comments(&fake, slug).pop().unwrap().starts_with("**Dev** (Builder) submitted fixes for spec PR #500.\n\n**Follow-ups** handed in (1)"));
+    }
+
+    #[tokio::test]
+    async fn a_plan_kept_in_loft_lists_follow_ups_in_the_verdicts_note() {
+        let st = state();
+        let _fake = own_fake(&st);
+        let project = "fu-local";
+        let (a, m, team, _dir) = local_plan(&st, project, &["dev", "qa"]).await;
+        let (dev, qa) = (&team[0], &team[1]);
+        press(&st, &a, &m).await.unwrap();
+        let store = loft_ticket(&st, project, "Store");
+        tool(&st, dev, "submit_ticket", json!({ "number": store.id, "commits": ["abc1234def"] })).await.unwrap();
+        tool(&st, qa, "review_ticket", json!({ "number": store.id, "verdict": "pass", "notes": "ok", "follow_ups": [follow_up("Stale cache", "high")] })).await.unwrap();
+        let fu = follow_ups_of(&st, project).pop().unwrap();
+        let rec = fu.follow_up.clone().unwrap();
+        assert_eq!((rec.ticket_id.as_str(), rec.role.as_str()), (store.id.as_str(), "qa"));
+        assert!(fu.description.ends_with("Found by qa agent (QA) on ticket \"Store\", in the Delivery of spec \"Offline mode\"."), "{}", fu.description);
+        let note = format!("**QA** (qa agent) passed ticket \"Store\" at `abc1234`.\n\nok\n\n**Follow-ups** handed in (1), each a Loft issue:\n- **high** [Stale cache](/issues/{})", fu.id);
+        assert!(notes_on(&st, &store.id).contains(&note), "{:?}", notes_on(&st, &store.id));
+    }
+
     #[tokio::test]
     async fn each_reviewers_brief_says_what_it_can_fix() {
         let st = state();
