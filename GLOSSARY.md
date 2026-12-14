@@ -100,10 +100,6 @@ _Avoid_: CI policy, CI level, light CI
 A CI job that failed on GitHub Actions and passed when Loft re-ran it. On a red CI, of a ticket or of the ready PR, Loft re-runs the failed jobs once per commit before any Change round opens; if they pass the Delivery goes on and keeps the job and the link to its failed run, listed in its done summary and its API (`measures.flaky`); if they fail again, the Change round opens with the re-run's log. A failure that isn't an Actions job, a commit already re-run, a Billing block and a failure of GitHub's infrastructure keep their own rules. The re-run's minutes count in the Delivery's Actions minutes.
 _Avoid_: Retry, intermittent test, instability
 
-**Follow-up**:
-A problem found during a Delivery that the ticket under work didn't cause, so it doesn't hold the ticket: an older bug, a test that was already broken or flaky, a weakness in code the ticket didn't touch. Every role hands its Follow-ups to Loft, which keeps the record: a reviewer with its verdict, the Dev with its submit. No agent opens an issue for one during a Delivery. A problem in the code the ticket brought is never a Follow-up, however small: it is a change to ask for, and goes in the Change round. A test that was already broken or flaky, when fixing it changes only test or docs files, is fixed on the spot by a reviewer whose agent can fix those, on the spec branch, and isn't a Follow-up.
-_Avoid_: Finding, tech debt, out-of-scope issue, pendência
-
 **Billing block**:
 GitHub refused to start a Delivery's CI jobs because the account's payments failed or its Actions spending limit was reached. Loft stalls the Delivery with a Needs you item linking the billing page, never opens a Change round for it, and reruns the failed jobs when the user resumes.
 _Avoid_: CI failure, quota error
@@ -285,6 +281,10 @@ _Avoid_: Task, story, sub-task
 **Standalone ticket**:
 A ticket with no spec, labelled `ready-for-agent`. Its Delivery builds it on its own branch, `ticket/<N>-<slug>`, and its own PR, and it closes when that PR merges. Once its Delivery starts it moves through the board's stages like a spec.
 _Avoid_: Loose issue, orphan ticket, single ticket
+
+**Follow-up**:
+An issue labelled `follow-up`: the report of a problem found while working on something else, which that work didn't cause (an older bug, a weakness in code the ticket didn't touch). It is a kind of issue, like a spec or a ticket, but it is never built as it is: no agent takes it and no Delivery builds it. Loft creates it from what an agent hands in (a reviewer with its verdict, the Dev with its submit, any agent on a check-in), with a severity (low, medium or high), who found it and on which ticket; agents never open an issue for one themselves. An agent that meets an open one again marks it seen again instead of handing in another, and one that notices it no longer happens tells Loft, which closes it. Medium and high ones show in Needs you at once; low ones in the Issues list and in the Delivery's done summary. Only the user decides what happens to it: Start delivery (the Lead checks it still happens and rewrites it as a standalone ticket: the same issue changes kind, and its Delivery starts), Fix in this Delivery (it becomes one more ticket of a spec whose PR isn't merged) or Dismiss. It lives only in Loft until then, whatever the project's publish setting. A problem in the code the ticket brought is never a Follow-up, however small: it is a change to ask for. A test that was already broken or flaky, when fixing it changes only test or docs files, is fixed on the spot by a reviewer whose agent can fix those, and isn't a Follow-up either.
+_Avoid_: Finding, tech debt, out-of-scope issue, pendência
 
 **Spec branch**:
 The one branch a spec is built on, `spec/<N>-<slug>`, which Loft creates when it publishes the spec on GitHub: from the grill's docs commits when there are any, otherwise from the base branch. Every ticket of the spec is one or more commits on it.
