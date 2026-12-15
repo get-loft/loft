@@ -213,3 +213,9 @@ test("the card's state dot: the tone's colour, amber when Reopen delivery waits 
   assert.equal(stateDot({ state: "settled", pr_merged: false }, "done"), "good", "the server's wording doesn't decide it");
   assert.equal(stateDot({ state: "merged" }, "done"), "merged");
 });
+
+test("a ticket that waits only for its CI run is Loft CI's: the card says Waiting for Loft CI (#706)", () => {
+  assert.deepEqual(deliveryHeader({ tone: "ci", text: "Waiting for Loft CI on #41 · 1m 12s" }), { title: "Waiting for Loft CI", reason: "" });
+  const rows = ticketRows({ tickets: [ticket(41, "review", { waiting_for_ci: true, waiting_for_loft_ci: true }), ticket(42, "review", { waiting_for_ci: true, waiting_for_loft_ci: false })] });
+  assert.deepEqual(rows.map((r) => r.who), [{ kind: "ci", loft: true }, { kind: "ci" }]);
+});

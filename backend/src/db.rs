@@ -338,10 +338,10 @@ pub struct DraftAgain {
 }
 
 /// Whether a Delivery stalled for `reason` stalled on its CI for something only the user can fix (a Billing block, an
-/// infrastructure failure twice, or a job queued too long without starting): Resume re-runs the failed jobs, or gives
-/// the queued ones more time.
+/// infrastructure failure twice, a job queued too long without starting, or a CI run Loft CI couldn't run): Resume
+/// re-runs the failed jobs, gives the queued ones more time, or asks for the CI run again.
 pub fn ci_stall(reason: &str) -> bool {
-    matches!(reason, "billing" | "infra" | "ci_queued")
+    matches!(reason, "billing" | "infra" | "ci_queued" | "loft_ci")
 }
 
 /// See [`Delivery::infra`].
@@ -468,11 +468,12 @@ pub struct DeliveryTicket {
     /// The commits last submitted, oldest first.
     #[serde(default)]
     pub commits: Vec<String>,
-    /// This round's verdict per reviewing role ("qa", "security", "designer"), and "ci" for the CI Loft follows on GitHub:
-    /// "pending", "pass" or "changes". They stay through the Change round they end, until the next submit.
+    /// This round's verdict per reviewing role ("qa", "security", "designer"), "ci" for the CI Loft follows on GitHub and
+    /// "loft_ci" for its CI run in a project with Loft CI: "pending", "pass" or "changes". They stay through the Change
+    /// round they end, until the next submit.
     #[serde(default)]
     pub verdicts: std::collections::BTreeMap<String, String>,
-    /// The notes of this round's changes verdicts by role, and "ci" for a failed CI: gathered until every reviewer of
+    /// The notes of this round's changes verdicts by role, and "ci" or "loft_ci" for a failed CI: gathered until every reviewer of
     /// the check step gave its verdict, then sent to the Dev as the Change round's one list.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub asks: std::collections::BTreeMap<String, String>,
@@ -495,6 +496,13 @@ pub struct DeliveryTicket {
     /// submitted to a team with no reviewers. Empty otherwise: cleared when the CI passes or a changes round starts.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ci_since: String,
+    /// With Loft CI: the CI run (`loft_ci.rs`) of its last submit, or of the reviewer commits since. Empty without one,
+    /// or while Loft couldn't ask for it (`loft_ci_error` says why).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loft_ci: String,
+    /// Why Loft CI couldn't run its CI run: the Delivery stalled on it until the user's Resume asks for it again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loft_ci_error: String,
     /// The commit its CI passed on with no CI at all although the repo has active workflows: no check showed up
     /// within the CI grace (a workflow's `paths` filter can skip a commit). Empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]

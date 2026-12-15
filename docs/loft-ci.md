@@ -80,3 +80,24 @@ for content that is queued or running returns that run.
   (its last 1 MB; `log_truncated` when there was more). A running command's log is what it printed so far.
 - `GET /api/loft-ci/recipe?project=<project>` says whether the project has Loft CI (`on`), with the base branch and
   the recipe's commands, or `why` not.
+
+## In a Delivery
+
+In a project with Loft CI (its repo has the recipe on its base branch), a Delivery waits for **CI runs** instead of the
+repo's CI on GitHub, ticket by ticket:
+
+- Each submit of a ticket asks for a CI run of the commit it delivers (its last), at once, while its reviewers review
+  it. A reviewer's commits with its verdict get a CI run of their own. Content that already has a green CI run reuses
+  it.
+- The ticket closes once its reviewers passed and its CI run is green. When only the CI run is left, the Delivery
+  shows the ticket as **waiting for Loft CI**, with no agent on it.
+- A red CI run is Loft CI's part of the ticket's Change round, in the one list the Dev gets with the reviewers' notes:
+  each command that failed, its script and the last 100 lines of its log. Loft also posts it on the spec PR.
+- The repo's CI on GitHub is followed once, on the ready PR, as with the CI mode `at the end`. A project that sets its
+  CI mode to `per ticket` (Project settings) has each ticket wait for its CI on GitHub too.
+- A CI run Loft CI can't run (a recipe that isn't valid, a commit it can't fetch, a run that ended in an error) isn't
+  the code's failure: the Delivery stalls for the user, with what went wrong in Needs you, and Resume asks for the CI
+  run again. A run Loft was in the middle of when it stopped is asked for again on its own.
+
+A project whose repo is on GitHub is asked through GitHub's API whether it has the recipe, so a project without one
+gets no checkout. Without a recipe, a Delivery waits for the CI on GitHub as before.

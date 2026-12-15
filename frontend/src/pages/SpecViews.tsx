@@ -436,7 +436,8 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                     </span>
                   )}
                   {who?.kind === "agent" && <AgentLink id={who.id} name={who.name} agentById={c.agentById} />}
-                  {who?.kind === "ci" && (d?.checks_url ? <a href={d.checks_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] whitespace-nowrap text-fg-3 hover:text-fg hover:underline">GitHub checks <ExternalLink className="size-3" /></a> : <span className="text-[12px] text-fg-3">GitHub checks</span>)}
+                  {who?.kind === "ci" && who.loft && <span className="text-[12px] text-fg-3">Loft CI</span>}
+                  {who?.kind === "ci" && !who.loft && (d?.checks_url ? <a href={d.checks_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] whitespace-nowrap text-fg-3 hover:text-fg hover:underline">GitHub checks <ExternalLink className="size-3" /></a> : <span className="text-[12px] text-fg-3">GitHub checks</span>)}
                   {who?.kind === "you" && <span className="text-[12px] text-warn">You</span>}
                   {who?.kind === "lead" && <span className="text-[12px] text-fg-3">The Lead</span>}
                 </span>

@@ -334,3 +334,10 @@ test("a reviewer who asked for changes shows as changes, not as still reviewing"
   assert.deepEqual(verdictChip("changes"), { mark: "✗", tone: "bad" });
   assert.deepEqual(verdictChip("pending"), { mark: "…", tone: "muted" });
 });
+
+test("a ticket in review waiting only for its CI run reads waiting for Loft CI (#706)", () => {
+  assert.deepEqual(ticketState({ state: "review", waiting_for_ci: true, waiting_for_loft_ci: true }), { text: "waiting for Loft CI", tone: "accent" });
+  assert.deepEqual(ticketState({ state: "review", waiting_for_ci: true, waiting_for_loft_ci: true, step: "QA" }), { text: "QA · waiting for Loft CI", tone: "accent" });
+  assert.equal(badgeText("delivery", del({ state_line: { tone: "ci", text: "Waiting for Loft CI on #41" } })), "Waiting for Loft CI");
+  assert.equal(badgeText("delivery", del({ state_line: { tone: "ci", text: "Waiting for CI on #41" } })), "Waiting for CI");
+});

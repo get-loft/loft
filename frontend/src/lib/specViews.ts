@@ -61,7 +61,7 @@ export const waitsForYou = (d: Pick<DeliverySummary, "state" | "standalone" | "n
 export function badgeText(stage: Stage, d: Pick<DeliverySummary, "state" | "state_line" | "standalone" | "needs_human"> | null): string {
   const label = [...STAGES, DROPPED].find((s) => s.key === stage)!.label;
   if (stage !== "delivery") return label;
-  if (d?.state_line?.tone === "ci") return "Waiting for CI";
+  if (d?.state_line?.tone === "ci") return d.state_line.text.startsWith("Waiting for Loft CI") ? "Waiting for Loft CI" : "Waiting for CI";
   const sub = d?.state === "final_review" ? " · final review" : d?.state === "final_fixes" ? " · fixing" : waitsForYou(d) ? ` · ${NEEDS_YOU_LABEL}` : "";
   return label + sub;
 }
@@ -139,7 +139,7 @@ export function deliveryWaits(d: { waiting_on_you?: number[]; waiting_for_lead?:
 
 /** A ticket's state in a few words and a tone: the one wording and colour for the board, the spec panel and the Delivery card. An open one waiting on tickets outside its spec says which (`owner/repo#n`); one in review whose reviewers all passed is waiting for CI.
  *  In a LoftFlow step it names the step first, then the state only when that adds something: "Build", "Build · fixing", "QA + Security · waiting for CI", "Design · waiting for your mockup approval". */
-export function ticketState(t: { state: string; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean; step?: string | null }): { text: string; tone: "good" | "accent" | "warn" | "muted" } {
+export function ticketState(t: { state: string; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_loft_ci?: boolean; waiting_for_lead?: boolean; step?: string | null }): { text: string; tone: "good" | "accent" | "warn" | "muted" } {
   const l = stateOnly(t);
   if (!t.step || t.state === "closed" || t.state === "needs_human") return l;
   if (t.step === "Design") return { text: "Design · waiting for your mockup approval", tone: "muted" };
@@ -151,7 +151,7 @@ function stateOnly(t: Parameters<typeof ticketState>[0]): ReturnType<typeof tick
   // A ticket its Dev reported waiting says so (what on is in its tooltip).
   if (t.waiting && state !== "closed") return { text: "waiting", tone: "muted" };
   if (state === "open" && waitingOn.length) return { text: `waiting on ${waitingOn.join(", ")}`, tone: "warn" };
-  if (state === "review" && waitingForCi) return { text: "waiting for CI", tone: "accent" };
+  if (state === "review" && waitingForCi) return { text: t.waiting_for_loft_ci ? "waiting for Loft CI" : "waiting for CI", tone: "accent" };
   if (state === "open" && t.waiting_for_lead) return { text: "waiting for the Lead", tone: "muted" };
   switch (state) {
     case "closed": return { text: "done", tone: "good" };

@@ -269,6 +269,15 @@ pub enum Refusal {
     Failed(String),
 }
 
+impl Refusal {
+    /// What it says.
+    pub fn message(self) -> String {
+        match self {
+            Refusal::NoRecipe(m) | Refusal::Invalid(m) | Refusal::Bad(m) | Refusal::Failed(m) => m,
+        }
+    }
+}
+
 impl From<Refusal> for ApiError {
     fn from(r: Refusal) -> Self {
         match r {
@@ -305,6 +314,35 @@ async fn git(dir: &Path, remote: &Remote, args: &[&str]) -> Result<String, Strin
         return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Whether `project` has Loft CI, as cheaply as Loft can tell, so a project without a recipe never gets a checkout: for
+/// a repo on GitHub, whether GitHub has the recipe on its base branch; for any other, by reading it in Loft's checkout.
+/// A recipe that isn't valid counts, since asking for a CI run says what is wrong with it. No without a project folder
+/// with an `origin`. Err when Loft can't tell.
+pub async fn is_on(state: &AppState, project: &str) -> Result<bool, String> {
+    let project = match crate::repos::project_name(project) {
+        Ok(p) if !p.is_empty() => p,
+        _ => return Ok(false),
+    };
+    let remote = match remote_of(state, &project).await {
+        Ok(r) => r,
+        Err(Refusal::Bad(_)) => return Ok(false),
+        Err(e) => return Err(e.message()),
+    };
+    if let Some(slug) = crate::repos::github_slug(&remote.url) {
+        let at = crate::project_settings::base_branch(state, &project).map(|b| format!("?ref={}", crate::workflows::encode(&b))).unwrap_or_default();
+        return match crate::github::get(state, &format!("/repos/{slug}/contents/{RECIPE_FILE}{at}")).await {
+            Ok(f) => Ok(f.is_object()),
+            Err(e) if crate::github::is_gone(&e) => Ok(false),
+            Err(e) => Err(format!("Couldn't read {RECIPE_FILE} of {slug} on GitHub: {e}")),
+        };
+    }
+    match read_recipe(state, &project).await {
+        Ok(_) | Err(Refusal::Invalid(_)) => Ok(true),
+        Err(Refusal::NoRecipe(_) | Refusal::Bad(_)) => Ok(false),
+        Err(Refusal::Failed(e)) => Err(e),
+    }
 }
 
 /// The project folder's `origin`, as the checkout fetches it.
@@ -670,6 +708,13 @@ fn read_log(state: &AppState, id: &str, i: usize) -> (String, bool) {
     (String::from_utf8_lossy(&bytes).into_owned(), cut)
 }
 
+/// The last `lines` lines of command `i`'s log in CI run `id`.
+pub fn log_tail(state: &AppState, id: &str, i: usize, lines: usize) -> String {
+    let (log, _) = read_log(state, id, i);
+    let all: Vec<&str> = log.trim_end().lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
 /// A CI run as the API shows it: with each command's log when `logs`.
 fn run_json(state: &AppState, run: &CiRun, logs: bool) -> Value {
     let mut v = json!(run);
@@ -683,13 +728,16 @@ fn run_json(state: &AppState, run: &CiRun, logs: bool) -> Value {
     v
 }
 
+/// The `error` of a CI run Loft stopped in the middle of: not the machine's fault, so a Delivery asks for it again.
+pub const INTERRUPTED: &str = "Loft stopped before this CI run ended.";
+
 /// The CI runs Loft was running or about to run when it stopped: they never end, so they are errors.
 pub fn interrupted(state: &AppState) {
     let Ok(rows) = state.db.ci_runs_in(&["queued", "running"]) else { return };
     for data in rows {
         let Ok(mut run) = serde_json::from_str::<CiRun>(&data) else { continue };
         run.state = "error".into();
-        run.error = Some("Loft stopped before this CI run ended.".into());
+        run.error = Some(INTERRUPTED.into());
         for c in run.commands.iter_mut().filter(|c| matches!(c.state.as_str(), "waiting" | "running")) {
             c.state = "skipped".into();
         }
@@ -732,7 +780,7 @@ pub async fn recipe_route(State(state): State<AppState>, Query(q): Query<Project
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -799,34 +847,47 @@ mod tests {
     }
 
     /// A git command in `dir`, which must work: its output.
-    fn sh(dir: &Path, args: &[&str]) -> String {
+    pub(crate) fn sh(dir: &Path, args: &[&str]) -> String {
         let out = crate::sys::command("git").arg("-C").arg(dir).args(args).output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
     /// A project of `st` whose `origin` is a repo of its own, with a clone of that repo to commit and push from.
-    struct Repo {
-        work: PathBuf,
+    pub(crate) struct Repo {
+        pub(crate) work: PathBuf,
     }
 
     impl Repo {
-        fn new(st: &AppState, project: &str) -> Repo {
+        pub(crate) fn new(st: &AppState, project: &str) -> Repo {
+            let (r, origin) = Repo::started();
+            let projects = st.settings.boot().projects_dir.clone();
+            sh(&projects, &["clone", "-q", origin.to_str().unwrap(), project]);
+            r
+        }
+
+        /// A repo of its own as the `origin` of `project`'s folder, which a test made already.
+        pub(crate) fn origin_of(st: &AppState, project: &str) -> Repo {
+            let (r, origin) = Repo::started();
+            sh(&st.settings.boot().projects_dir.join(project), &["remote", "set-url", "origin", origin.to_str().unwrap()]);
+            r
+        }
+
+        /// A bare repo with one commit on `main`, and a clone of it: the clone and the bare repo's path.
+        fn started() -> (Repo, PathBuf) {
             let base = crate::testdir::for_this_test("ci-remote");
             let origin = base.join("origin.git");
             sh(&base, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]);
             let work = base.join("work");
             sh(&base, &["clone", "-q", origin.to_str().unwrap(), work.to_str().unwrap()]);
             sh(&work, &["symbolic-ref", "HEAD", "refs/heads/main"]);
-            let projects = st.settings.boot().projects_dir.clone();
             let r = Repo { work };
             r.commit(&[("README.md", "demo\n")], "Start");
-            sh(&projects, &["clone", "-q", origin.to_str().unwrap(), project]);
-            r
+            (r, origin)
         }
 
         /// Commits these files on the branch checked out, and pushes it: the commit's SHA.
-        fn commit(&self, files: &[(&str, &str)], message: &str) -> String {
+        pub(crate) fn commit(&self, files: &[(&str, &str)], message: &str) -> String {
             for (name, text) in files {
                 std::fs::write(self.work.join(name), text).unwrap();
             }
@@ -838,7 +899,7 @@ mod tests {
         }
     }
 
-    fn recipe(prepare: &[(&str, &str)], check: &[(&str, &str, &str)]) -> String {
+    pub(crate) fn recipe(prepare: &[(&str, &str)], check: &[(&str, &str, &str)]) -> String {
         let mut s = String::new();
         for (name, run) in prepare {
             s += &format!("[[prepare]]\nname = \"{name}\"\nrun = '''{run}'''\ntimeout = \"1m\"\n");

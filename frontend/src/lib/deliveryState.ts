@@ -116,7 +116,9 @@ const LEADS = ["Done, but ", "Running. ", "Running.", "Stalled: ", "Paused: ", "
  *  under it, which is the state line without its leading label, sentence-cased. Waiting for CI has none: its time
  *  goes beside the title and the rows say which tickets (on the ready spec PR it says so). */
 export function deliveryHeader(line: { tone: DeliveryTone; text: string }): { title: string; reason: string } {
-  const title = line.tone === "ci" && line.text.startsWith("CI queued, not started") ? "CI queued, not started" : TONE_TITLE[line.tone];
+  // "CI queued, not started" and "Waiting for Loft CI" keep their own.
+  const own = ["CI queued, not started", "Waiting for Loft CI"].find((t) => line.tone === "ci" && line.text.startsWith(t));
+  const title = own ?? TONE_TITLE[line.tone];
   if (line.tone === "ci") {
     // Waiting on the ready spec PR says so; waiting on tickets doesn't (the rows name them).
     const ready = line.text.match(/ on the ready [^·]*/);
@@ -159,8 +161,9 @@ export function barSegments(d: Pick<IssueDelivery, "tickets" | "waiting_on_you" 
   });
 }
 
-/** Who has a ticket in play: its agent, GitHub's checks, the user, or the Lead handing it out. */
-export type Who = { kind: "agent"; id: string; name: string } | { kind: "ci" } | { kind: "you" } | { kind: "lead" } | null;
+/** Who has a ticket in play: its agent, the CI (GitHub's checks, or Loft CI when only its CI run is left), the user,
+ *  or the Lead handing it out. */
+export type Who = { kind: "agent"; id: string; name: string } | { kind: "ci"; loft?: boolean } | { kind: "you" } | { kind: "lead" } | null;
 
 /** The card's rows: only the tickets in play, in ticket order, each with who has it. Done, not yet started and
  *  skipped tickets have no row: the bar counts them. */
@@ -170,7 +173,7 @@ export function ticketRows(d: Pick<IssueDelivery, "tickets" | "waiting_for_lead"
     const lead = t.state === "open" && !!d?.waiting_for_lead?.includes(t.number);
     const inPlay = ["started", "review", "changes", "closing"].includes(t.state) || !!t.waiting_for_ci;
     if (!you && !lead && !inPlay) return [];
-    const who: Who = t.waiting_for_ci ? { kind: "ci" } : you ? { kind: "you" } : lead ? { kind: "lead" } : t.agent_id ? { kind: "agent", id: t.agent_id, name: t.agent_name ?? "An agent" } : null;
+    const who: Who = t.waiting_for_ci ? { kind: "ci", ...(t.waiting_for_loft_ci ? { loft: true } : {}) } : you ? { kind: "you" } : lead ? { kind: "lead" } : t.agent_id ? { kind: "agent", id: t.agent_id, name: t.agent_name ?? "An agent" } : null;
     return [{ ticket: t, who, lead }];
   });
 }
