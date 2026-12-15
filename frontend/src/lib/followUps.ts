@@ -23,10 +23,10 @@ export const asSeverity = (s: string | null | undefined): Severity => (s === "hi
 export const severityWord = (s: Severity): string => SEVERITIES.find(([k]) => k === s)![1];
 
 /** How many times agents found it, the first included. */
-export const timesSeen = (f: FollowUp | undefined): number => Math.max(f?.seen ?? 1, 1);
+const timesSeen = (f: FollowUp | undefined): number => Math.max(f?.seen ?? 1, 1);
 
 /** When it was last seen: its last sighting, else when it was handed in. */
-export const lastSeen = (t: Task): string => t.follow_up?.seen_again?.at(-1)?.at || t.created_at;
+const lastSeen = (t: Task): string => t.follow_up?.seen_again?.at(-1)?.at || t.created_at;
 
 /** The Follow-ups column's order: open first, then high, medium, low, and within each the most recently seen first. */
 export function byFollowUpOrder(a: Task, b: Task): number {
@@ -35,7 +35,7 @@ export function byFollowUpOrder(a: Task, b: Task): number {
 }
 
 /** " on #416", or nothing when it was found in no numbered ticket (the final review of a spec PR, a plan kept in Loft). */
-export const onTicket = (n: number | undefined): string => (n ? ` on #${n}` : "");
+const onTicket = (n: number | undefined): string => (n ? ` on #${n}` : "");
 
 /** The right of a Follow-up's card, after the finder's sticker: "Security on #416", then " · seen 4×" from 2 sightings. */
 export function foundOn(f: FollowUp | undefined): string {
@@ -101,7 +101,7 @@ export function rememberFollowUps(on: boolean, storage?: Storage): void {
 /** Start delivery on a Follow-up (#740), while the Lead has it: checking it and writing the ticket (`working`, since `at`),
  *  or waiting for the user's answer to its `question` (`asking`). After Fix in this Delivery (#741), `spec` names the spec
  *  it joins (its title, else "spec #N"); null with Start delivery. Null before the user pressed it and once it's done. */
-export type Rewrite = { phase: "working" | "asking"; lead: string; leadName: string; at: string; question: string; spec: string | null };
+type Rewrite = { phase: "working" | "asking"; lead: string; leadName: string; at: string; question: string; spec: string | null };
 
 export function rewriteOf(t: Task): Rewrite | null {
   const r = t.follow_up?.rewrite;

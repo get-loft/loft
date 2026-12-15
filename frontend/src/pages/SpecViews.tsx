@@ -96,10 +96,10 @@ export function RoundsDetail({ m }: { m: IssueDelivery["measures"] }) {
           <div className="mb-1.5 text-[12.5px] text-fg-3">Follow-ups it left · {left.length}</div>
           <ul className="grid gap-1.5" aria-label="Follow-ups it left">
             {left.map((f) => (
-              <li key={f.id} className="flex min-w-0 items-center gap-2">
+              <li key={f.id} className="flex min-w-0 items-center gap-2" data-closed={f.state === "closed" || undefined}>
                 <SeverityChip value={asSeverity(f.severity)} />
-                <Link to={`/issues/${encodeURIComponent(f.id)}`} className="min-w-0 flex-1 truncate text-[12.5px] text-accent hover:underline" title={f.title}>{f.title}</Link>
-                <span className="shrink-0 font-mono text-[10.5px] text-fg-3">{leftOn(f)}</span>
+                <Link to={`/issues/${encodeURIComponent(f.id)}`} className={cx("min-w-0 flex-1 truncate text-[12.5px] hover:underline", f.state === "closed" ? "text-fg-3 line-through" : "text-accent")} title={f.title}>{f.title}</Link>
+                <span className="shrink-0 font-mono text-[10.5px] text-fg-3">{leftOn(f)}{f.state === "closed" && " · closed"}</span>
               </li>
             ))}
           </ul>

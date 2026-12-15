@@ -46,8 +46,9 @@ export function FollowUpPanel({ task, tasks, agentById }: { task: Task; tasks: T
   const t = started && !task.follow_up?.rewrite && task.state === "open" ? started : task;
   const f = t.follow_up;
   const rewrite = rewriteOf(t);
-  // Fix in this Delivery shows only while a spec of the project has its PR open: read again as the issue changes, and
-  // after a refusal (the spec PR merged meanwhile).
+  // Fix in this Delivery shows only while a spec of the project has its PR open: read when it can be offered again (not
+  // on every edit, like a severity save), when the project changes, and after a refusal (the spec PR merged meanwhile).
+  // Its dialog starts from these.
   const [choices, setChoices] = useState<FixChoice[]>([]);
   const [reads, setReads] = useState(0);
   const offers = t.state === "open" && !rewrite;
@@ -58,7 +59,7 @@ export function FollowUpPanel({ task, tasks, agentById }: { task: Task; tasks: T
     return () => {
       live = false;
     };
-  }, [task.id, task.updated_at, offers, reads]);
+  }, [task.id, task.project, offers, reads]);
 
   if (t.state === "closed") {
     const c = closingOf(t);
@@ -185,7 +186,7 @@ export function FollowUpPanel({ task, tasks, agentById }: { task: Task; tasks: T
       <div className="mt-2 text-[12.5px] text-fg-3">Start delivery: the Lead checks it still happens, rewrites it as a ticket and its Delivery starts.</div>
       <ErrorLine error={start.error} className="mt-2" />
       {asking && <DismissDialog id={t.id} onClose={() => setAsking(false)} />}
-      {fixing && <FixDialog id={t.id} onClose={() => setFixing(false)} onFixed={setStarted} onRefused={() => setReads((n) => n + 1)} />}
+      {fixing && <FixDialog id={t.id} first={choices} onClose={() => setFixing(false)} onFixed={setStarted} onRefused={() => setReads((n) => n + 1)} />}
     </section>
   );
 }
@@ -196,14 +197,16 @@ const choiceKey = (c: FixChoice) => `${c.repo}#${c.spec}`;
  *  Delivery found it first and picked, each with where its Delivery is. The same from its page and its Needs you item;
  *  `onFixed` gets the issue as the Lead has it. A refusal (the spec PR merged meanwhile) stays in the dialog, whose
  *  choices are read again (the refused spec leaves, and nothing else is picked for the user), and `onRefused` has the
- *  page or Needs you read theirs again. */
-export function FixDialog({ id, onClose, onFixed, onRefused }: { id: string; onClose: () => void; onFixed?: (t: Task) => void; onRefused?: () => void }) {
-  const [choices, setChoices] = useState<FixChoice[] | null>(null);
+ *  page or Needs you read theirs again. With `first` (the page's own, just read), it starts from them, and reads them
+ *  only after a refusal. */
+export function FixDialog({ id, first, onClose, onFixed, onRefused }: { id: string; first?: FixChoice[]; onClose: () => void; onFixed?: (t: Task) => void; onRefused?: () => void }) {
+  const [choices, setChoices] = useState<FixChoice[] | null>(first ?? null);
   const [unread, setUnread] = useState<string | null>(null);
-  const [picked, setPicked] = useState<string | null>(null);
+  const [picked, setPicked] = useState<string | null>(first?.[0] ? choiceKey(first[0]) : null);
   const [reads, setReads] = useState(0);
   const fix = useAction();
   useEffect(() => {
+    if (first && reads === 0) return;
     let live = true;
     api.fixChoices(id).then(
       (r) => {

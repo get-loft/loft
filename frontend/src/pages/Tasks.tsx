@@ -144,7 +144,7 @@ export default function TasksPage() {
   const specs = useMemo(() => anyAgent.filter((t) => isSpec(t) || standaloneOnStages(t, deliveries)), [anyAgent, deliveries]);
   const kept = useMemo(() => boardSpecs(specs, deliveries, tasks ?? [], parseBoard(params), agentId), [specs, deliveries, tasks, params, agentId]);
   const issues = useMemo(() => boardIssues(filtered, deliveries, deliveriesLoaded, parseBoard(params), showClosed), [filtered, deliveries, deliveriesLoaded, params, showClosed]);
-  const followUps = useMemo(() => boardFollowUps(filtered, deliveriesLoaded, parseBoard(params), showClosed), [filtered, deliveriesLoaded, params, showClosed]);
+  const followUps = useMemo(() => boardFollowUps(filtered, parseBoard(params), showClosed), [filtered, params, showClosed]);
   const count = `${issues.length} issues · ${kept.length === specs.length ? specs.length : `${kept.length} of ${specs.length}`} ${specs.some((t) => !isSpec(t)) ? "specs and tickets" : "specs"}`;
 
   // The filters the Issues and the specs share, in the toolbar's Filter menu (the board's own options are in its View menu).

@@ -174,7 +174,7 @@ function Cards(v: View) {
                 {sec.specs.map((t) => <FollowUpCard key={t.id} t={t} dense={v.o.dense} agentById={v.agentById} open={v.openTicket} />)}
               </div>
             ))}
-            {v.loaded && !followUps.length && <Empty text="Nothing here" />}
+            {!followUps.length && <Empty text="Nothing here" />}
           </div>
         </section>
       )}
@@ -240,9 +240,12 @@ function Options({ params, setParams, filter, followUps }: { params: URLSearchPa
         })}
       </div>
       <span className="mx-1 h-4 w-px bg-line max-md:hidden" />
-      <button className={chip(followUps.on)} aria-pressed={followUps.on} onClick={followUps.flip} title={followUps.on ? "Hide the Follow-ups column" : "Show the Follow-ups column"}>
-        Follow-ups <span className="font-mono text-[11px]">{followUps.count}</span>
-      </button>
+      {/* The Specs view never shows the column: nothing to flip there. */}
+      {o.type !== "specs" && (
+        <button className={chip(followUps.on)} aria-pressed={followUps.on} onClick={followUps.flip} title={followUps.on ? "Hide the Follow-ups column" : "Show the Follow-ups column"}>
+          Follow-ups <span className="font-mono text-[11px]">{followUps.count}</span>
+        </button>
+      )}
       <button className={chip(o.needsMe)} aria-pressed={o.needsMe} onClick={() => set({ needsMe: !o.needsMe })} title="Ready to merge, or something needs a human">{NEEDS_YOU_LABEL}</button>
       <div className="relative ml-auto flex items-center gap-2">
         {filter}

@@ -58,6 +58,8 @@ let delivery: object | null = null;
 let repos: object[] = [];
 /** `GET /api/issues/{id}/fix-choices`: the specs Fix in this Delivery offers. */
 let fixChoices: object[] = [];
+/** How many times fix-choices was read. */
+let choiceReads = 0;
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   const method = init?.method ?? "GET", body = init?.body ? JSON.parse(String(init.body)) : undefined;
   if (method !== "GET") calls.push({ method, url, body });
@@ -66,7 +68,7 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
   const out = /\/api\/agents$/.test(url) ? AGENTS
     : /\/api\/issues$/.test(url) ? [SPEC, HIGH, MEDIUM, LOW, PLAIN, ...extra]
     : /\/start-delivery$/.test(url) ? { ok: true, duplicate: false, rewriting: true, agent_id: "lead", agent_name: "Kiln Lead", task: WORKING }
-    : /\/fix-choices$/.test(url) ? { choices: fixChoices }
+    : /\/fix-choices$/.test(url) ? (choiceReads++, { choices: fixChoices })
     : /\/fix-in-delivery$/.test(url) ? { ok: true, duplicate: false, rewriting: true, agent_id: "lead", agent_name: "Kiln Lead", task: FIXING }
     : /\/delivery$/.test(url) ? delivery
     : /\/api\/repos$/.test(url) ? repos
@@ -85,7 +87,7 @@ before(async () => {
   ({ FollowUpPanel } = await vite.ssrLoadModule("/src/pages/FollowUpPanel.tsx"));
 });
 after(() => { vite.close(); dom.window.close(); });
-afterEach(() => { calls = []; refuse = null; hold = null; extra = []; delivery = null; repos = []; fixChoices = []; document.body.innerHTML = ""; localStorage.clear(); });
+afterEach(() => { calls = []; refuse = null; hold = null; extra = []; delivery = null; repos = []; fixChoices = []; choiceReads = 0; document.body.innerHTML = ""; localStorage.clear(); });
 
 /** The Issues page at `url`. The issues are read again: the live list keeps them across tests. */
 async function page(url: string) {
@@ -189,6 +191,17 @@ test("the Follow-ups chip hides and shows the column, keeps the count, and the b
     p = await page("/issues");
     assert.ok(column(p.div, "Follow-ups"), "shown again, remembered too");
   } finally { await p.done(); }
+});
+
+test("the Specs view, which never shows the Follow-ups column, has no Follow-ups chip to flip", async () => {
+  const p = await page("/issues?type=specs");
+  try {
+    assert.equal(buttons(p.div).find((b) => /^Follow-ups/.test(b.textContent ?? "")), undefined);
+    assert.equal(column(p.div, "Follow-ups"), null);
+    assert.ok(button(p.div, /^Needs you$/), "the other chips stay");
+  } finally { await p.done(); }
+  const all = await page("/issues");
+  try { assert.ok(button(all.div, /^Follow-ups/)); } finally { await all.done(); }
 });
 
 test("on a phone the columns stack, Follow-ups after Issues, and a card's second line wraps", async () => {
@@ -470,6 +483,20 @@ test("Fix in this Delivery asks which spec: the one that found it first and pick
     // As the page reads it from the server, by its spec's number when it has no title.
     await again({ ...FIXING, follow_up: { ...FIXING.follow_up, rewrite: { ...FIXING.follow_up.rewrite, spec_title: "" } } });
     assert.match(text(div.querySelector("section")), /Kiln Lead is checking it still happens and adding it to spec #420…/);
+  } finally { await done(); }
+});
+
+test("Fix in this Delivery's choices are read once: not again on the panel's own edits, nor when its dialog opens", async () => {
+  fixChoices = CHOICES;
+  const { div, again, done } = await panel(HIGH);
+  try {
+    assert.equal(choiceReads, 1);
+    // A severity save comes back as a newer copy of the issue: nothing to read again.
+    await again({ ...HIGH, updated_at: "2026-12-14T10:00:00Z", follow_up: { ...HIGH.follow_up, severity: "medium" } });
+    assert.equal(choiceReads, 1);
+    await click(button(div, /Fix in this Delivery/));
+    assert.equal(choiceReads, 1, "the dialog starts from the panel's");
+    assert.deepEqual([...document.querySelectorAll("[data-fix-choice] input")].map((r) => (r as HTMLInputElement).checked), [true, false]);
   } finally { await done(); }
 });
 

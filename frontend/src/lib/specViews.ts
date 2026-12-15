@@ -274,8 +274,7 @@ export function boardIssues(tasks: Task[], deliveries: DeliverySummary[], loaded
 }
 
 /** The Follow-ups column: the Follow-ups of `tasks` (already through the shared filters), closed ones only when asked for, by
- *  severity (high first) and then the most recently seen. Empty until the Deliveries load, like the Issues column. */
-export function boardFollowUps(tasks: Task[], loaded: boolean, o: BoardOptions, showClosed: boolean): Task[] {
-  if (!loaded) return [];
+ *  severity (high first) and then the most recently seen. It needs no Deliveries, so it doesn't wait for them. */
+export function boardFollowUps(tasks: Task[], o: BoardOptions, showClosed: boolean): Task[] {
   return tasks.filter((t) => isFollowUp(t) && (showClosed || t.state !== "closed") && (!o.needsMe || NEEDS_YOU.includes(t.status))).sort(byFollowUpOrder);
 }

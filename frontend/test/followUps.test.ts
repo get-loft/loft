@@ -52,10 +52,9 @@ test("Follow-ups leave the Issues column for their own, which keeps the shared f
   const plain = task("plain"), open = followUp("fu", { severity: "high" }), closed = followUp("gone", {}, { state: "closed", status: "cancelled" });
   const all = [plain, open, closed], o = parseBoard(new URLSearchParams());
   assert.deepEqual(boardIssues(all, [], true, o, true).map((t) => t.id), ["plain"]);
-  assert.deepEqual(boardFollowUps(all, true, o, false).map((t) => t.id), ["fu"]);
-  assert.deepEqual(boardFollowUps(all, true, o, true).map((t) => t.id), ["fu", "gone"]);
-  assert.deepEqual(boardFollowUps(all, false, o, true), [], "empty until the Deliveries load, like the Issues column");
-  assert.deepEqual(boardFollowUps(all, true, parseBoard(new URLSearchParams("needsme=1")), true), []);
+  assert.deepEqual(boardFollowUps(all, o, false).map((t) => t.id), ["fu"]);
+  assert.deepEqual(boardFollowUps(all, o, true).map((t) => t.id), ["fu", "gone"], "it needs no Deliveries, so it doesn't wait for them");
+  assert.deepEqual(boardFollowUps(all, parseBoard(new URLSearchParams("needsme=1")), true), []);
 });
 
 test("the board shows the Follow-ups column until it's turned off, remembered in the browser; storage that throws reads as on", () => {

@@ -160,7 +160,7 @@ test("the spec page lists the Follow-ups the Delivery left after a rule, highest
   const follow_ups = [
     { id: "a", title: "Session cookie written to sync.log on every retry", severity: "high", role: "security", ticket: 416 },
     { id: "b", title: "Retry test fails when the clock crosses midnight", severity: "medium", role: "qa", ticket: 417 },
-    { id: "c", title: "Old N+1 query", severity: "low", role: "code_reviewer", ticket: 0 },
+    { id: "c", title: "Old N+1 query", severity: "low", role: "code_reviewer", ticket: 0, state: "closed" },
   ];
   const { div, unmount } = detail({ by: { qa: 1, ci: 1 }, flaky: [{ at: "", head: "c1c1c1c1", job: "ios-tests", url: "u", tickets: [417] }], follow_ups });
   try {
@@ -174,7 +174,10 @@ test("the spec page lists the Follow-ups the Delivery left after a rule, highest
     assert.deepEqual(rows.map((r) => r.querySelector("a")!.getAttribute("href")), ["/issues/a", "/issues/b", "/issues/c"]);
     const link = rows[0].querySelector("a")!;
     assert.ok(link.className.includes("text-accent") && link.className.includes("truncate"));
-    assert.deepEqual(rows.map((r) => text(r.querySelector(".font-mono:last-child"))), ["Security on #416", "QA on #417", "Code reviewer"]);
+    assert.deepEqual(rows.map((r) => text(r.querySelector(".font-mono:last-child"))), ["Security on #416", "QA on #417", "Code reviewer · closed"]);
+    // A closed one says so: struck through, out of the accent.
+    assert.deepEqual(rows.map((r) => r.hasAttribute("data-closed")), [false, false, true]);
+    assert.ok(rows[2].querySelector("a")!.className.includes("line-through") && !rows[2].querySelector("a")!.className.includes("text-accent"));
     assert.ok(rows[0].lastElementChild!.className.includes("text-[10.5px]"));
   } finally { unmount(); }
 });
