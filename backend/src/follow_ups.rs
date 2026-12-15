@@ -230,6 +230,7 @@ fn open_ones(state: &AppState, project: &str, sighting: &Sighting, given: &Given
             Some(f) if !is_follow_up(&f) => format!("`{field}` names \"{}\" (`{id}`), which isn't a Follow-up", f.title),
             Some(f) if f.project.trim() != project => format!("`{field}` names \"{}\" (`{id}`), a Follow-up of the project {}, not of {project}", f.title, if f.project.trim().is_empty() { "(none)" } else { f.project.trim() }),
             Some(f) if f.state() == "closed" => format!("`{field}` names \"{}\" (`{id}`), a Follow-up that is closed ({})", f.title, f.status),
+            Some(f) if field == "no_longer_happens" && rewriting(&f) => format!("`{field}` names \"{}\" (`{id}`), a Follow-up the user handed to the Lead: the Lead decides whether it still happens", f.title),
             Some(f) => return Some(f),
         };
         wrong.push(why);
@@ -314,8 +315,8 @@ pub async fn save(state: &AppState, made: &Made) {
         crate::tasks::log_status(state, t, &t.created_by, &format!("Follow-up handed in by {} ({}), severity {}", fu.found_by_name, crate::planning::role_label(&fu.role), fu.severity));
     }
     for (f, sighting) in &made.seen {
-        // Read again: it may have changed since it was checked.
-        let Some(mut t) = state.db.get_task(&f.id).ok().flatten() else { continue };
+        // Read again: it may have changed since it was checked (the Lead may have rewritten it as a ticket).
+        let Some(mut t) = state.db.get_task(&f.id).ok().flatten().filter(is_follow_up) else { continue };
         // One labelled by hand has no record yet: it starts one, found once and low, as the brief listed it.
         let fu = t.follow_up.get_or_insert_with(|| FollowUp { severity: "low".into(), seen: 1, ..Default::default() });
         fu.seen = fu.times_seen() + 1;
@@ -330,8 +331,8 @@ pub async fn save(state: &AppState, made: &Made) {
         crate::tasks::log_status(state, &t, &made.by, &format!("Seen again by {} {}: seen {times}×", made.who, made.on));
     }
     for (f, commit) in &made.no_longer {
-        let Some(mut t) = state.db.get_task(&f.id).ok().flatten() else { continue };
-        if t.state() == "closed" {
+        let Some(mut t) = state.db.get_task(&f.id).ok().flatten().filter(is_follow_up) else { continue };
+        if t.state() == "closed" || rewriting(&t) {
             continue;
         }
         let before = t.clone();
@@ -721,11 +722,16 @@ fn unanswered(state: &AppState, lead: Option<&str>) -> Vec<Task> {
 /// nor a question with `update_issue` blocked) goes back to open, so the user can press Start delivery again or
 /// Dismiss it, and it's back in Needs you. Not while another run of the agent is queued: that one carries on.
 pub async fn run_ended(state: &AppState, agent_id: &str) {
-    if state.rt.lock().unwrap().queued.get(agent_id).is_some_and(|q| !q.is_empty()) {
+    let queued = || state.rt.lock().unwrap().queued.get(agent_id).is_some_and(|q| !q.is_empty());
+    if queued() {
         return;
     }
     for t in unanswered(state, Some(agent_id)) {
         let _held = state.publish_locks.of(&format!("follow-up:{}", t.id)).lock_owned().await;
+        // Start delivery may have handed the Lead a brief while this waited for the lock: that run carries on.
+        if queued() {
+            return;
+        }
         let Some(mut t) = state.db.get_task(&t.id).ok().flatten().filter(|t| rewriting(t) && t.status == "in_progress") else { continue };
         let name = t.follow_up.as_ref().and_then(|f| f.rewrite.as_ref()).map(|r| r.lead_name.clone()).unwrap_or_default();
         back_to_open(state, &mut t, &format!("{name}'s run ended without rewriting it as a ticket or closing it: it's a Follow-up again"));
@@ -1383,5 +1389,51 @@ mod tests {
         assert_eq!(st.db.list_task_comments("by-qa", 20, None).unwrap().len(), 1);
         assert!(!is_follow_up(&st.db.get_task("after").unwrap().unwrap()));
         assert_eq!(snapshot(&st, &ids), before);
+    }
+    #[tokio::test]
+    async fn one_rewritten_as_a_ticket_after_the_check_is_neither_closed_nor_counted() {
+        let st = crate::tasks::tests::state();
+        let qa = crate::tasks::tests::agent(&st, "Sieve");
+        let at = crate::db::now();
+        let fu = |id: &str| Task { id: id.into(), title: format!("Old bug {id}"), labels: vec![LABEL.into()], status: "inbox".into(), project: "loft".into(), created_at: at.clone(), updated_at: at.clone(), follow_up: Some(FollowUp { severity: "medium".into(), seen: 1, ..Default::default() }), ..Default::default() };
+        for id in ["gone", "again"] {
+            st.db.save_task(&fu(id)).unwrap();
+        }
+        let given = Given { seen_again: vec!["again".into()], no_longer: vec![("gone".into(), "abcdef1".into())], ..Default::default() };
+        let made = made_on_check_in(&st, "loft", &qa, &given, "").unwrap();
+        for id in ["gone", "again"] {
+            let mut t = st.db.get_task(id).unwrap().unwrap();
+            t.labels = vec!["ready-for-agent".into()];
+            st.db.save_task(&t).unwrap();
+        }
+        save(&st, &made).await;
+        let gone = st.db.get_task("gone").unwrap().unwrap();
+        assert_eq!((gone.state(), gone.status.as_str()), ("open", "inbox"));
+        assert!(st.db.get_task("again").unwrap().unwrap().follow_up.unwrap().seen_again.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_the_lead_is_rewriting_is_never_closed_by_another_agent() {
+        let st = crate::tasks::tests::state();
+        let qa = crate::tasks::tests::agent(&st, "Sieve");
+        let at = crate::db::now();
+        let rewrite = Some(crate::db::FollowUpRewrite { lead: "lead".into(), lead_name: "Lead".into(), ..Default::default() });
+        let t = Task { id: "held".into(), title: "Old bug".into(), labels: vec![LABEL.into()], status: "in_progress".into(), project: "loft".into(), created_at: at.clone(), updated_at: at, follow_up: Some(FollowUp { severity: "medium".into(), seen: 1, rewrite, ..Default::default() }), ..Default::default() };
+        st.db.save_task(&t).unwrap();
+        assert!(rewriting(&st.db.get_task("held").unwrap().unwrap()));
+        let given = Given { no_longer: vec![("held".into(), "abcdef1".into())], ..Default::default() };
+        let e = made_on_check_in(&st, "loft", &qa, &given, "").unwrap_err();
+        assert!(e.contains("the Lead decides whether it still happens"), "{e}");
+        // Handed to the Lead after the check: save leaves it to the Lead too.
+        let mut t = st.db.get_task("held").unwrap().unwrap();
+        let rw = t.follow_up.as_mut().unwrap().rewrite.take();
+        t.status = "inbox".into();
+        st.db.save_task(&t).unwrap();
+        let made = made_on_check_in(&st, "loft", &qa, &given, "").unwrap();
+        t.status = "in_progress".into();
+        t.follow_up.as_mut().unwrap().rewrite = rw;
+        st.db.save_task(&t).unwrap();
+        save(&st, &made).await;
+        assert_eq!(st.db.get_task("held").unwrap().unwrap().status, "in_progress");
     }
 }

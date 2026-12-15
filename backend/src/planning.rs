@@ -7771,6 +7771,26 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_brief_queued_while_run_ended_waits_for_the_follow_up_keeps_it_with_the_lead() {
+        let st = state();
+        let _fake = own_fake(&st);
+        let (lead, _, _, fu) = follow_up_project(&st, "fu-race");
+        crate::delivery::start_from_issue(State(st.clone()), Path(fu.id.clone())).await.unwrap();
+        let brief = st.rt.lock().unwrap().queued.remove(&lead.id).unwrap();
+        // Start delivery holds the Follow-up while the Lead's run ends: the brief is queued before run_ended gets it.
+        let held = st.publish_locks.of(&format!("follow-up:{}", fu.id)).lock_owned().await;
+        let ended = tokio::spawn({
+            let (st, id) = (st.clone(), lead.id.clone());
+            async move { crate::follow_ups::run_ended(&st, &id).await }
+        });
+        tokio::task::yield_now().await;
+        st.rt.lock().unwrap().queued.insert(lead.id.clone(), brief);
+        drop(held);
+        ended.await.unwrap();
+        assert_eq!(st.db.get_task(&fu.id).unwrap().unwrap().status, "in_progress");
+    }
+
+    #[tokio::test]
     async fn no_agent_starts_a_follow_ups_delivery_by_tool() {
         let st = state();
         let fake = own_fake(&st);
