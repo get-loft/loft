@@ -2095,6 +2095,8 @@ fn build_command(state: &AppState, a: &Agent, resume: bool) -> Result<Command> {
         // Workspaces live outside any repo (ADR 0005), but a home folder can be one: git in a workspace with no clone
         // stops here instead of finding it. Git ignores a relative ceiling.
         .env("GIT_CEILING_DIRECTORIES", std::path::absolute(&state.cfg.storage_dir).unwrap_or_else(|_| state.cfg.storage_dir.clone()))
+        // Git's hooks that mark the commits of a Delivery with Loft CI, so GitHub runs no workflow on them (#782).
+        .envs(crate::skip_checks::agent_env(state))
         // Vite rejects requests for hostnames it doesn't know; let dev servers answer on the tailnet name.
         .env("__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS", crate::tailnet::host().unwrap_or_default())
         .stdin(Stdio::piped())

@@ -153,6 +153,8 @@ pub struct Runtime {
     pub running: HashMap<String, Arc<Notify>>,
     /// `repo#spec` -> when Loft last read the Actions minutes of that Delivery's branch
     pub actions_read: HashMap<String, std::time::Instant>,
+    /// project -> when Loft last asked whether it has Loft CI, for the branches whose commits it marks (skip_checks.rs)
+    pub loft_ci_asked: HashMap<String, std::time::Instant>,
     /// GitHub repo, or `org:<owner>` for an org's billing -> when Loft last read its Actions minutes this month
     pub actions_month_read: HashMap<String, std::time::Instant>,
     /// agent id -> user messages that arrived while a run was in progress

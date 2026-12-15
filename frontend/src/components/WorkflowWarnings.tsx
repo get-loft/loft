@@ -1,5 +1,5 @@
 import { useId, useState } from "react";
-import { ChevronDown, GitPullRequest, TriangleAlert } from "lucide-react";
+import { ChevronDown, CircleCheck, GitPullRequest, TriangleAlert } from "lucide-react";
 import { type WorkflowCheck } from "../lib/api";
 import { codeParts } from "../lib/deliveryState";
 import { cx } from "../lib/format";
@@ -27,8 +27,18 @@ function AskForPr({ ask }: { ask: NonNullable<WorkflowCheck["ask_lead"]> }) {
 }
 
 /** The workflow check of a private repo, on the end-of-planning card: what its workflows spend on the draft spec PR
- *  for nothing, and the Actions minutes each ticket will spend. A warning only: it blocks nothing. */
+ *  for nothing, and the Actions minutes each ticket will spend. A warning only: it blocks nothing. With Loft CI marking
+ *  the Delivery's commits, a note instead: the draft spends nothing, and the workflows run once on the ready PR. */
 export function WorkflowWarnings({ check, className }: { check: WorkflowCheck; className?: string }) {
+  if (check.marks) {
+    return (
+      <Callout tone="accent" icon={<CircleCheck />} className={className}>
+        <div data-workflow-warnings data-workflows-marked>
+          <Ticks text={check.text} />
+        </div>
+      </Callout>
+    );
+  }
   return (
     <Callout tone="warn" icon={<TriangleAlert />} className={className}>
       <div data-workflow-warnings>
@@ -59,10 +69,25 @@ export function Disclosure({ open, onToggle, controls, children }: { open: boole
 
 /** The same check on the Delivery card: one line at the bottom, with each workflow's finding behind Details. A fix
  *  that is YAML is a code block that scrolls sideways instead of wrapping. With Loft CI, Details also offers to ask the
- *  Lead for the PR that has the heavy jobs skip the draft. */
+ *  Lead for the PR that has the heavy jobs skip the draft, unless Loft CI marks the commits: then the line says the
+ *  draft spends no minutes, with why behind Details. */
 export function WorkflowLine({ check }: { check: WorkflowCheck }) {
   const [open, setOpen] = useState(false);
   const id = useId();
+  if (check.marks) {
+    return (
+      <div className="grid gap-2 border-t border-line pt-2.5" data-workflow-warnings data-workflows-marked>
+        <div className="flex items-center gap-2 text-[12.5px] text-fg-2">
+          <CircleCheck className="size-3.5 shrink-0 text-good" />
+          <span className="min-w-0 flex-1">No Actions minutes on the draft: Loft CI checks it.</span>
+          <Disclosure open={open} onToggle={() => setOpen(!open)} controls={id}>Details</Disclosure>
+        </div>
+        <p id={id} hidden={!open} className="text-[12.5px] text-fg-2 @min-[440px]:pl-[22px]">
+          <Ticks text={check.text} />
+        </p>
+      </div>
+    );
+  }
   return (
     <div className="grid gap-2 border-t border-line pt-2.5" data-workflow-warnings>
       <div className="flex items-center gap-2 text-[12.5px] text-fg-2">

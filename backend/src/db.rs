@@ -145,8 +145,9 @@ pub struct Delivery {
     /// Since when Loft follows the ready PR's CI (RFC 3339): a commit with no check waits for one from then.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub final_ci_since: String,
-    /// The last commit of the fix the Dev submitted for a red CI on the ready PR: Loft follows the CI once the
-    /// PR's head includes it. Empty before any fix.
+    /// The last commit of the fix the Dev submitted for a red CI on the ready PR, or the commit without the mark Loft
+    /// pushed as it marked the PR ready (crate::skip_checks): Loft follows the CI once the PR's head includes it. Empty
+    /// otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub final_ci_fix: String,
     /// The short SHA of the ready PR's commit that passed with no CI run although the repo has workflows: a line on

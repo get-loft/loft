@@ -1,6 +1,7 @@
 // The workflow check's offer to ask the Lead for the PR that has the heavy jobs skip the draft (#712), in jsdom with
 // `api.send` stubbed: on the end-of-planning card and on the Delivery line, the button sends the Lead the server's
-// message, then links to its chat; a failed send says why and keeps the button.
+// message, then links to its chat; a failed send says why and keeps the button. With Loft CI marking the Delivery's
+// commits (#782), a note that the draft spends no minutes instead.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
@@ -66,6 +67,17 @@ for (const [where, View] of [["the end-of-planning card", () => WorkflowWarnings
     assert.match(div.textContent!, /Lena is busy/);
     assert.ok(button(div), "still offered");
     assert.doesNotMatch(div.textContent!, /Sent to Lena/);
+  });
+
+  test(`on ${where}, with Loft CI marking the commits it says the draft spends no minutes, with no warning or offer`, async () => {
+    const text = "With Loft CI the draft spends no Actions minutes: every commit the Delivery pushes ends with `skip-checks: true`, so GitHub runs no workflow on it, and Loft CI checks each ticket. The workflows run once, on the ready PR (about 7 min).";
+    const div = await render(h(View(), { check: { ...check(undefined), marks: true, text } }));
+    assert.ok(div.querySelector("[data-workflows-marked]"));
+    assert.equal(button(div), null);
+    assert.equal(div.querySelector("[role=alert]"), null, "not a warning");
+    assert.doesNotMatch(div.textContent!, /spend more Actions minutes|use extra Actions minutes|runs on the draft spec PR/);
+    assert.match(div.textContent!, /the draft spends no Actions minutes: every commit the Delivery pushes ends with skip-checks: true/);
+    assert.equal(div.querySelector("code")!.textContent, "skip-checks: true");
   });
 
   test(`on ${where}, there's no offer without a Lead to ask or without Loft CI`, async () => {

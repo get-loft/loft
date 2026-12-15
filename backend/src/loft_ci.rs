@@ -275,6 +275,12 @@ pub struct Ci {
 }
 
 impl Ci {
+    /// Whether `project` had Loft CI when [`is_on`] last could tell, with no GitHub read: None when it never could.
+    pub fn known_on(&self, project: &str) -> Option<bool> {
+        let project = crate::repos::project_name(project).ok()?;
+        self.known.lock().unwrap_or_else(|e| e.into_inner()).get(&project).copied()
+    }
+
     fn checkout_lock(&self, dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
         self.checkouts.lock().unwrap_or_else(|e| e.into_inner()).entry(dir.to_path_buf()).or_default().clone()
     }

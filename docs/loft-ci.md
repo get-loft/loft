@@ -29,11 +29,14 @@ the Loft CI steps of its planning guide (`mcp__loft__planning_guide`):
 
 Loft CI reads the recipe from the base branch, so it starts only once the user merges that PR.
 
-To cut the Actions minutes too, the heavy jobs of the workflows have to stop running on every push to the draft spec
-PR. In a project with Loft CI, the workflow check's warning about heavy jobs on the draft (on the end-of-planning card
-and the Delivery card) offers **Ask <Lead> for the PR** (`workflows.ask_lead`: the Lead and the message to send it).
-The Lead's PR changes only when those jobs run (they skip a draft PR, and a `push` trigger is limited to the base
-branch), never what they check, and the user merges it. Loft never edits the workflows itself.
+With Loft CI on, a Delivery's draft spends no Actions minutes: Loft marks its commits so GitHub runs no workflow on
+them (see [No Actions minutes before the PR is ready](#no-actions-minutes-before-the-pr-is-ready)), without editing any
+workflow. The workflow check's warning on the end-of-planning card and the Delivery card says so then (`workflows.marks`,
+and `text` with the minutes of the one run on the ready PR). Only a project that turned on **GitHub CI with Loft CI**,
+whose commits aren't marked, still gets the warning about heavy jobs on the draft with **Ask <Lead> for the PR**
+(`workflows.ask_lead`: the Lead and the message to send it): the Lead's PR changes only when those jobs run (they skip
+a draft PR, and a `push` trigger is limited to the base branch), never what they check, and the user merges it. Loft
+never edits the workflows itself.
 
 ## The CI recipe
 
@@ -234,6 +237,32 @@ A project whose repo is on GitHub is asked through GitHub's API whether it has t
 gets no checkout. Without a recipe, a Delivery waits for the CI on GitHub as before. When Loft can't tell (GitHub
 fails), it goes by what it last read since it started; with nothing read yet, the ticket's submit stalls the Delivery
 as a CI run Loft can't run, rather than let the ticket close without one, and Resume asks again.
+
+## No Actions minutes before the PR is ready
+
+The tickets of a Delivery with Loft CI close on their CI runs, yet every push to the branch of its draft PR would
+still run the repo's workflows on GitHub (`push`, and `pull_request` on the draft). So, in a project with Loft CI whose
+**GitHub CI with Loft CI** is off, from its start until its PR is ready (`backend/src/skip_checks.rs`):
+
+- **Every commit the Delivery pushes ends with GitHub's trailer `skip-checks: true`**, for which GitHub starts no
+  `push` or `pull_request` workflow. It doesn't depend on the agent remembering it: every agent's run gets two git
+  hooks through its environment (`GIT_CONFIG_*` entries for git's config-based hooks, git 2.54 or newer), which run
+  beside the repo's own. `commit-msg` adds the trailer to each commit made on the Delivery's branch, a merge of the
+  base included; `pre-push` refuses a push to it whose last commit lacks it (a rebase, a fast-forward, `--no-verify`),
+  saying how to add it. The hooks and the list of branches they mark live in `git-hooks/` beside the agents'
+  workspaces folder; Loft writes the list every minute and as a Delivery starts. The trailer, not `[skip ci]`: that
+  anywhere in a squash's message would skip the base's CI after the merge.
+- **As the PR goes ready**, its head carries the mark, so GitHub ran no CI on it: Loft marks the PR ready, then adds an
+  empty commit without the mark on top through GitHub's API ("Run the CI on the ready PR"), and follows the CI of that
+  commit before the Delivery is done. Last on the branch, it's also what a merge commit, a squash (its message ends with
+  that commit's) or a rebase leaves at the end of the base's push, so the base's CI runs after the merge.
+- **A workflow run GitHub still starts** on the branch for a push or a pull request (a commit without the mark: a git
+  older than 2.54, a push from outside Loft) is cancelled by Loft within a minute. Runs of other events (a
+  `workflow_dispatch` someone started) are left alone, and so is the ready commit's.
+
+Without Loft CI nothing is marked or cancelled, and neither is it with **GitHub CI with Loft CI** on: that project asked
+for GitHub's runs on every ticket. Once the PR is ready (and while the Dev fixes a red CI on it), commits aren't marked
+either: GitHub's CI is the one Loft follows then.
 
 ## The agents read the CI run
 

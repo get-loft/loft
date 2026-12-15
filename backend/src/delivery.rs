@@ -1699,10 +1699,12 @@ pub(crate) fn checks_setup_message(state: &AppState, d: &Delivery, roles: &[Stri
 }
 
 /// Once `d` started: logs [`outside_reviewer_lines`] on the spec's thread and records the roles it starts without
-/// ([`unchecked_roles`]) for its Needs you warning. A Start that fails and is tried again doesn't do it twice, and one
+/// ([`unchecked_roles`]) for its Needs you warning, and has the git hooks mark its commits for Loft CI from the first
+/// ([`crate::skip_checks`]). A Start that fails and is tried again doesn't do it twice, and one
 /// on a running Delivery never gets here: once per Delivery.
 fn on_started(state: &AppState, d: &Delivery) {
     log_outside_reviewers(state, d);
+    crate::skip_checks::follow_soon(state);
     let roles = unchecked_roles(state, d);
     if !roles.is_empty() {
         update(state, &d.repo, d.spec, |d| d.unchecked = roles);
@@ -2062,9 +2064,14 @@ pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket
         tested = if loft { "the tests you ran for what you built pass" } else { "your local tests pass" },
         loft_ci = if loft {
             format!(
-                "- This project has Loft CI: on each submit Loft runs its CI recipe (`{file}`: its lint, type checks and whole test suite) on your last commit, so don't run the whole suite before you submit: run only what you need to build and check your work. A red CI run comes back to you with the end of its log, and `mcp__loft__ci_run` with {arg} shows your ticket's last CI run whenever you need it.\n",
+                "- This project has Loft CI: on each submit Loft runs its CI recipe (`{file}`: its lint, type checks and whole test suite) on your last commit, so don't run the whole suite before you submit: run only what you need to build and check your work. A red CI run comes back to you with the end of its log, and `mcp__loft__ci_run` with {arg} shows your ticket's last CI run whenever you need it.{mark}\n",
                 file = crate::loft_ci::RECIPE_FILE,
                 arg = ticket_arg(d, t),
+                mark = if d.local || crate::project_settings::github_ci_with_loft_ci(state, &d.project) {
+                    String::new()
+                } else {
+                    format!(" Loft's git hooks end each commit you make on `{}` with `{}`, so GitHub runs no workflow on it before the PR is ready: leave it in, and if Loft refuses a push for a commit without it, add it as the refusal says.", d.branch, crate::skip_checks::MARK)
+                },
             )
         } else {
             String::new()
@@ -3565,7 +3572,7 @@ fn in_final_review(d: &Delivery) -> bool {
 
 /// Whether `d` runs with Loft CI, by its tickets: one has had a CI run (or Loft couldn't run it one). What the final
 /// Code Review's brief goes by, where Loft doesn't ask GitHub for the recipe.
-fn used_loft_ci(d: &Delivery) -> bool {
+pub(crate) fn used_loft_ci(d: &Delivery) -> bool {
     !d.local && d.tickets.iter().any(has_loft_ci)
 }
 
@@ -6403,6 +6410,8 @@ pub(crate) async fn follow_all(state: &AppState) {
         }
     }
     follow_minutes(state).await;
+    // The branches whose commits skip GitHub's workflows, and the runs GitHub started on them all the same.
+    crate::skip_checks::follow(state).await;
 }
 
 /// The states of a Delivery in work, besides a ready one that follows its PR's CI (see [`counts_minutes`]).

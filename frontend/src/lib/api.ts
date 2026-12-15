@@ -269,9 +269,12 @@ export type WorkflowCheck = {
   measured: boolean;
   text: string;
   checked_at: string;
-  /** In a project with Loft CI whose workflows run heavy jobs on the draft: the team's Lead and the message that asks
-   *  it for the PR making them skip the draft (null with no Lead). Loft never edits the workflows itself. Absent
-   *  otherwise, and from an older server. */
+  /** In a project with Loft CI (and GitHub CI with Loft CI off): the Delivery's commits carry `skip-checks: true`, so
+   *  the draft spends no Actions minutes, and `text` says so. Absent otherwise, and from an older server. */
+  marks?: boolean;
+  /** In a project with Loft CI whose commits aren't marked and whose workflows run heavy jobs on the draft: the team's
+   *  Lead and the message that asks it for the PR making them skip the draft (null with no Lead). Loft never edits the
+   *  workflows itself. Absent otherwise, and from an older server. */
   ask_lead?: { agent_id: string; agent_name: string; message: string } | null;
 };
 
