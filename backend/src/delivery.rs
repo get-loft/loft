@@ -1926,7 +1926,8 @@ pub(crate) fn stalled_reason(state: &AppState, d: &Delivery) -> String {
 const LOFT_CI_CANT_LOG: usize = 1000;
 
 /// A Delivery Loft CI stalled (`stall_reason` "loft_ci"), for Needs you: what it couldn't run, short, and the text
-/// with, for each ticket whose CI run failed for the machine, the command that failed and the end of its log.
+/// with, for each ticket whose CI run failed for the machine, the command that failed and the end of its log, as plain
+/// text (Needs you doesn't render Markdown).
 pub(crate) fn loft_ci_cant_run(state: &AppState, d: &Delivery) -> (String, String) {
     let tickets: Vec<&DeliveryTicket> = d.stalled_on.iter().filter_map(|n| d.ticket(*n)).filter(|t| waits_for_loft_ci(t) && !t.loft_ci_error.is_empty()).collect();
     let cant = list_of(&tickets.iter().map(|t| format!("the CI run of {}: {}", tag(d, t), t.loft_ci_error.trim_end_matches('.'))).collect::<Vec<_>>());
@@ -1945,7 +1946,10 @@ pub(crate) fn loft_ci_cant_run(state: &AppState, d: &Delivery) -> (String, Strin
                 }
                 tail = format!("… {}", &tail[at..]);
             }
-            Some(format!("{} `{}` ({}):\n```sh\n{}\n```\nThe end of its log:\n```\n{tail}\n```", tag(d, t), c.name, c.phase, c.run.trim_end()))
+            // Plain text, as Needs you shows it: each block indented, no Markdown fences.
+            let indent = |s: &str| s.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n");
+            let what = if c.phase == "prepare" { format!("the prepare command `{}`", c.name) } else { format!("`{}`", c.name) };
+            Some(format!("{}, {what}:\n{}\nThe end of its log:\n{}", tag(d, t), indent(c.run.trim_end()), indent(&tail)))
         })
         .collect();
     let text = if logs.is_empty() { stalled_reason(state, d) } else { format!("{reason}\n\n{}", logs.join("\n\n")) };

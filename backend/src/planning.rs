@@ -14661,9 +14661,9 @@ pub(crate) mod tests {
         // A prepare command that fails, a command the machine doesn't have, a command past its timeout: each passes once
         // the machine has what it needs (the file `ready`, outside the checkout).
         let cases = [
-            ("lci-env-prepare", "the prepare command `install` exited with 7", "#41 `install` (prepare)", "npm ERR! network unreachable"),
-            ("lci-env-missing", "`lint` ran a command this machine doesn't have", "#41 `lint` (check)", "command not found"),
-            ("lci-env-timeout", "`test` ran past its timeout of 1s", "#41 `test` (check)", "Loft CI stopped this command: it ran past its timeout."),
+            ("lci-env-prepare", "the prepare command `install` exited with 7", "#41, the prepare command `install`:\n    ", "\n    npm ERR! network unreachable"),
+            ("lci-env-missing", "`lint` ran a command this machine doesn't have", "#41, `lint`:\n    ", "command not found"),
+            ("lci-env-timeout", "`test` ran past its timeout of 1s", "#41, `test`:\n    ", "\n    Loft CI stopped this command: it ran past its timeout."),
         ];
         for (name, why, command, log) in cases {
             let (fake, st) = (fake_github(), state());
@@ -14702,7 +14702,8 @@ pub(crate) mod tests {
             assert_eq!(items[0]["title"], "Loft CI can't run: Rounds", "{name}");
             assert_eq!(items[0]["reason"], format!("Loft CI couldn't run the CI run of #41: {why}. Fix it, then Resume."), "{name}");
             let text = items[0]["text"].as_str().unwrap();
-            assert!(text.contains(&format!("{command}:\n```sh\n")) && text.contains("The end of its log:\n```\n") && text.contains(log), "{name}: {text}");
+            assert!(text.contains(command) && text.contains("\nThe end of its log:\n    ") && text.contains(log), "{name}: {text}");
+            assert!(!text.contains("```"), "{name}: plain text, as Needs you shows it: {text}");
             assert!(items[0]["actions"].as_array().unwrap().iter().any(|a| a["kind"] == "resume"), "{name}");
 
             // The machine gets what it lacked, and Resume runs the CI run again: green, the ticket closes.
