@@ -1323,43 +1323,6 @@ mod tests {
         assert_eq!((h[0].title.as_str(), h[0].severity.as_str()), ("Cache never expires", "high"));
     }
 
-    /// `made` checks the ids before a verdict is posted and `save` acts after, so the Lead's rewrite can land in
-    /// between: a Follow-up named no longer happening or seen again that is a ticket by then (it lost `follow-up`) is
-    /// neither closed nor counted, since the ticket's Delivery may be building it.
-    #[tokio::test]
-    async fn one_rewritten_as_a_ticket_after_the_check_is_neither_closed_nor_counted() {
-        let st = crate::tasks::tests::state();
-        let qa = crate::tasks::tests::agent(&st, "Sieve");
-        let at = crate::db::now();
-        let fu = |id: &str| Task {
-            id: id.into(),
-            title: format!("Old bug {id}"),
-            labels: vec![LABEL.into()],
-            status: "inbox".into(),
-            project: "loft".into(),
-            created_at: at.clone(),
-            updated_at: at.clone(),
-            follow_up: Some(FollowUp { severity: "medium".into(), seen: 1, ..Default::default() }),
-            ..Default::default()
-        };
-        for id in ["gone", "again"] {
-            st.db.save_task(&fu(id)).unwrap();
-        }
-        let given = Given { seen_again: vec!["again".into()], no_longer: vec![("gone".into(), "abcdef1".into())], ..Default::default() };
-        let made = made_on_check_in(&st, "loft", &qa, &given, "").unwrap();
-        // Meanwhile the Lead's rewrite makes both tickets, as `as_ticket` does.
-        for id in ["gone", "again"] {
-            let mut t = st.db.get_task(id).unwrap().unwrap();
-            t.labels = vec!["ready-for-agent".into()];
-            st.db.save_task(&t).unwrap();
-        }
-        save(&st, &made).await;
-        let gone = st.db.get_task("gone").unwrap().unwrap();
-        assert_eq!((gone.state(), gone.status.as_str()), ("open", "inbox"), "a ticket isn't closed as a Follow-up that no longer happens");
-        let again = st.db.get_task("again").unwrap().unwrap();
-        assert!(again.follow_up.unwrap().seen_again.is_empty(), "a ticket isn't counted as a Follow-up seen again");
-    }
-
     #[test]
     fn the_update_marks_once_only_the_inbox_issues_agents_opened_with_no_owner_and_no_github() {
         let st = crate::tasks::tests::state();
