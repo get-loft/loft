@@ -557,19 +557,39 @@ async fn hand_to_lead(state: &AppState, id: &str, to: Option<(&str, i64)>) -> cr
 /// done (a done one is reopened), the newest first. None for an issue that isn't an open Follow-up, or one the Lead has
 /// already.
 pub fn fix_choices(state: &AppState, t: &Task) -> Vec<Delivery> {
-    let project = t.project.trim();
-    if !is_follow_up(t) || t.state() != "open" || crate::tasks::is_active(t) || project.is_empty() {
+    if !offers_fix(t) {
         return vec![];
     }
-    let mut ds: Vec<Delivery> = state.db.all_deliveries().unwrap_or_default().into_iter().filter(|d| d.project.trim() == project && takes_fixes(state, d)).collect();
+    let (ds, prs) = fix_reads(state);
+    fix_choices_in(t, &ds, &prs)
+}
+
+/// What [`fix_choices_in`] reads: every Delivery and every PR card. Read once for many Follow-ups (Needs you).
+pub fn fix_reads(state: &AppState) -> (Vec<Delivery>, Vec<crate::db::PullRequest>) {
+    (state.db.all_deliveries().unwrap_or_default(), state.db.list_pull_requests(None).unwrap_or_default())
+}
+
+/// Whether Fix in this Delivery can be offered on `t` at all: an open Follow-up of a project the Lead doesn't have.
+fn offers_fix(t: &Task) -> bool {
+    is_follow_up(t) && t.state() == "open" && !crate::tasks::is_active(t) && !t.project.trim().is_empty()
+}
+
+/// [`fix_choices`] from Deliveries `ds` and PR cards `prs` already read.
+pub fn fix_choices_in(t: &Task, ds: &[Delivery], prs: &[crate::db::PullRequest]) -> Vec<Delivery> {
+    if !offers_fix(t) {
+        return vec![];
+    }
+    let project = t.project.trim();
+    let mut ds: Vec<Delivery> = ds.iter().filter(|d| d.project.trim() == project && takes_fixes(d, prs)).cloned().collect();
     ds.sort_by_key(|d| (!found_in(t, d), done(d), std::cmp::Reverse(d.spec)));
     ds
 }
 
 /// Whether `d` can take a Follow-up as one more ticket: a spec's Delivery on GitHub with its spec PR, and that PR isn't
-/// known to be merged or closed, by its card or by what Loft last read on GitHub (`pr_ended`).
-fn takes_fixes(state: &AppState, d: &Delivery) -> bool {
-    !d.local && !d.standalone && d.pr.is_some() && d.state != "merged" && d.pr_ended.is_empty() && crate::delivery::tracked_pr(state, d).is_none_or(|p| p.state == "open" && !p.gone)
+/// known to be merged or closed, by its card in `prs` or by what Loft last read on GitHub (`pr_ended`).
+fn takes_fixes(d: &Delivery, prs: &[crate::db::PullRequest]) -> bool {
+    let card = d.pr.and_then(|n| prs.iter().find(|p| p.slug == d.repo && p.number == n));
+    !d.local && !d.standalone && d.pr.is_some() && d.state != "merged" && d.pr_ended.is_empty() && card.is_none_or(|p| p.state == "open" && !p.gone)
 }
 
 /// GitHub says `d`'s spec PR is merged or closed now (`how`): Loft keeps it on the Delivery, and its card (when it has
@@ -655,7 +675,7 @@ async fn fix_target(state: &AppState, t: &Task, repo: &str, spec: i64) -> Result
         Err(e) if crate::github::is_gone(&e) => return Err(ended("gone from GitHub")),
         Err(_) => {}
     }
-    if !takes_fixes(state, &d) {
+    if !takes_fixes(&d, &state.db.list_pull_requests(None).unwrap_or_default()) {
         let card = crate::delivery::tracked_pr(state, &d).map(|p| p.state).filter(|s| s == "closed");
         let known = Some(d.pr_ended.clone()).filter(|s| !s.is_empty()).or(card).unwrap_or_else(|| "merged".into());
         return Err(ended(&known));

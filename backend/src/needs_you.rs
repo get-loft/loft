@@ -618,7 +618,10 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
 
     // Follow-ups, medium or high, the moment they're handed in: what the user does with each (Dismiss, or open it). No
     // Done: one leaves when it turns low, is dismissed, closes or becomes a ticket. A low one doesn't interrupt.
-    for t in tasks.iter().filter(|t| crate::follow_ups::interrupts(t)) {
+    // Read once for them all, and only when there's one: this runs every few seconds.
+    let interrupting: Vec<&crate::db::Task> = tasks.iter().filter(|t| crate::follow_ups::interrupts(t)).collect();
+    let (deliveries, prs) = if interrupting.is_empty() { Default::default() } else { crate::follow_ups::fix_reads(state) };
+    for t in interrupting {
         let fu = t.follow_up.clone().unwrap_or_default();
         let severity: &'static str = if crate::follow_ups::severity_of(t) == "high" { "high" } else { "medium" };
         let found = crate::follow_ups::found_line(state, t, &tasks);
@@ -640,7 +643,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 Some(action("start_follow_up", "Start delivery", "POST", format!("/api/issues/{}/start-delivery", t.id), json!({}))),
                 // While a spec of the project has its PR open, one more ticket of it (#741). The body names the first
                 // choice, the Delivery that found it when it can: the web asks which in a dialog.
-                crate::follow_ups::fix_choices(state, t).first().map(|d| action("fix_follow_up", "Fix in this Delivery", "POST", format!("/api/issues/{}/fix-in-delivery", t.id), json!({ "repo": d.repo, "spec": d.spec }))),
+                crate::follow_ups::fix_choices_in(t, &deliveries, &prs).first().map(|d| action("fix_follow_up", "Fix in this Delivery", "POST", format!("/api/issues/{}/fix-in-delivery", t.id), json!({ "repo": d.repo, "spec": d.spec }))),
                 Some(action("dismiss_follow_up", "Dismiss", "POST", format!("/api/issues/{}/dismiss", t.id), json!({ "reason": "" }))),
                 Some(open_task(&t.id)),
             ]
