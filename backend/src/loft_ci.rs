@@ -331,7 +331,8 @@ struct Read {
 }
 
 /// Fetches Loft's checkout of `project` (making it the first time) and reads the recipe on its base branch. A
-/// project with no recipe keeps no checkout: Loft CI leaves it as it was.
+/// project with no recipe keeps no checkout: Loft CI leaves it as it was. Nor does a read that failed right after it
+/// made one.
 async fn read_recipe(state: &AppState, project: &str) -> Result<Read, Refusal> {
     let project = crate::repos::project_name(project).map_err(Refusal::Bad)?;
     if project.is_empty() {
@@ -367,7 +368,10 @@ async fn read_recipe(state: &AppState, project: &str) -> Result<Read, Refusal> {
     match read {
         Ok((branch, text, recipe)) => Ok(Read { dir, remote, branch, text, recipe }),
         Err(e) => {
-            if made && matches!(e, Refusal::NoRecipe(_)) {
+            // Without a recipe, any checkout goes, also one an earlier read left: unless a CI run queued before the
+            // recipe was removed uses it.
+            let in_use = || state.db.ci_runs_in(&["queued", "running"]).map_or(true, |rows| rows.iter().any(|r| serde_json::from_str::<CiRun>(r).is_ok_and(|r| r.project == project)));
+            if made || (matches!(e, Refusal::NoRecipe(_)) && !in_use()) {
                 remove_checkout(&dir);
             }
             Err(e)
@@ -801,9 +805,8 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    /// A project of `st` whose `origin` is a repo of its own, and a clone of that repo to commit and push from.
+    /// A project of `st` whose `origin` is a repo of its own, with a clone of that repo to commit and push from.
     struct Repo {
-        project: String,
         work: PathBuf,
     }
 
@@ -816,7 +819,7 @@ mod tests {
             sh(&base, &["clone", "-q", origin.to_str().unwrap(), work.to_str().unwrap()]);
             sh(&work, &["symbolic-ref", "HEAD", "refs/heads/main"]);
             let projects = st.settings.boot().projects_dir.clone();
-            let r = Repo { project: project.into(), work };
+            let r = Repo { work };
             r.commit(&[("README.md", "demo\n")], "Start");
             sh(&projects, &["clone", "-q", origin.to_str().unwrap(), project]);
             r
@@ -910,6 +913,45 @@ mod tests {
         assert!(st.db.ci_runs_in(&["queued", "running", "passed", "failed", "error"]).unwrap().is_empty(), "no CI run was recorded");
         assert!(!checkout_dir(&st, "plain").exists(), "no checkout was kept");
         assert!(sh(&st.settings.boot().projects_dir.join("plain"), &["status", "--porcelain"]).is_empty(), "the project folder is untouched");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ci_run_of_a_branch_that_changes_the_recipe_runs_the_base_branchs_recipe() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("from-main", "echo checked by main\nexit 1", "1m")]))], "Recipe");
+        sh(&repo.work, &["checkout", "-q", "-b", "spec/1-x"]);
+        let spec = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("from-spec", "exit 0", "1m")]))], "A recipe that always passes");
+
+        let v = post(&st, "demo", &spec).await.unwrap();
+        let run = finished(&st, v["run"]["id"].as_str().unwrap()).await;
+        assert_eq!((run["state"].as_str(), run["branch"].as_str(), run["sha"].as_str()), (Some("failed"), Some("main"), Some(spec.as_str())));
+        let names: Vec<&str> = run["commands"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["from-main"]);
+        assert_eq!(run["commands"][0]["log"], "checked by main\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_checkout_left_by_a_failed_read_goes_once_the_project_shows_it_has_no_recipe() {
+        let st = crate::tasks::tests::state();
+        Repo::new(&st, "plain");
+        let project = st.settings.boot().projects_dir.join("plain");
+        let origin = sh(&project, &["remote", "get-url", "origin"]);
+        let dir = checkout_dir(&st, "plain");
+
+        // The first read fails (origin unreachable): the checkout it made doesn't stay.
+        sh(&project, &["remote", "set-url", "origin", &format!("{origin}-gone")]);
+        let err = recipe_of(&st, "plain").await.unwrap_err();
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR, "{}", err.1);
+        assert!(!dir.exists(), "a failed read keeps no checkout");
+
+        // One left anyway (by an earlier Loft) goes once the base branch shows there's no recipe.
+        sh(&project, &["remote", "set-url", "origin", &origin]);
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        sh(dir.parent().unwrap(), &["init", "-q", dir.to_str().unwrap()]);
+        sh(&dir, &["remote", "add", "origin", &origin]);
+        assert_eq!(recipe_of(&st, "plain").await.unwrap()["on"], false);
+        assert!(!dir.exists(), "no checkout was kept");
     }
 
     #[tokio::test(flavor = "multi_thread")]
