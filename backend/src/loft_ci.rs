@@ -1536,11 +1536,19 @@ async fn run_command(
         ("failed", None, started.elapsed())
     };
     // A recipe saved with Windows line ends would give bash a `\r` at the end of each line.
-    if let Err(e) = std::fs::write(&script, run.replace("\r\n", "\n")) {
+    let body = run.replace("\r\n", "\n");
+    // Appended to, so Loft can cut the log while the command writes to it ([`cap_log`]). Git Bash can't write to a
+    // handle opened only to append, so on Windows bash opens the log to append itself, on the script's first line so
+    // its line numbers stay the recipe's; the handle Loft gives it gets only what bash says before that.
+    #[cfg(windows)]
+    let body = format!("exec >>'{}' 2>&1; {body}", crate::sys::bash_path(&log).replace('\'', r"'\''"));
+    if let Err(e) = std::fs::write(&script, body) {
         return failed(format!("couldn't write {}: {e}", script.display()));
     }
-    // Appended to, so Loft can cut the log while the command writes to it ([`cap_log`]).
-    let out = match std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&log).and_then(|_| std::fs::OpenOptions::new().append(true).open(&log)) {
+    let created = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&log);
+    #[cfg(unix)]
+    let created = created.and_then(|_| std::fs::OpenOptions::new().append(true).open(&log));
+    let out = match created {
         Ok(f) => f,
         Err(e) => return failed(format!("couldn't write {}: {e}", log.display())),
     };
@@ -4163,7 +4171,12 @@ pub(crate) mod tests {
         let repo = Repo::new(&st, "demo");
         let marks = crate::testdir::for_this_test("ci-leader-gone");
         let m = crate::sys::bash_path(&marks);
-        let check = format!("{}\nkill -9 \"$(cat '{m}/pgid')\"", serving(&m));
+        // It waits for the placeholder to have ended (a zombie Loft hasn't reaped yet), so Loft finds it ended.
+        let check = format!(
+            "{}\np=$(cat '{m}/pgid')\nkill -9 \"$p\"\n{}",
+            serving(&m),
+            looping_for(20, "ps -o stat= -p \"$p\" | grep -qv Z", "sleep 0.05")
+        );
         let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &check, "1m")]))], "Recipe");
         let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
         assert_eq!(finished(&st, &id).await["state"], "passed");
