@@ -1,16 +1,11 @@
-import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { Link } from "react-router";
 import type { Agent, Task } from "../../lib/api";
 import { useTasks } from "../../hooks/lists";
 import { cx } from "../../lib/format";
 import { Sticker } from "../../components/Sticker";
 import { ComponentFrame } from "./ComponentFrame";
-import { ShowAll } from "./Components";
-
-/** Past this height (about 8 lines of chat text) a message is cut, with a fade and Show all. */
-const SHORT_HEIGHT = 184;
-/** Only a message clearly taller than that is cut, so Show all never opens a line or two. */
-const CUT_SLACK = 60;
+import { CutText } from "./Components";
 
 /** A message one agent sent another (`message_agent`), as a card (#1210): a head line with both agents and the kind
  *  mark, the ticket it is about, then its text (`children`, the chat's Markdown), cut past about 8 lines with Show all.
@@ -27,13 +22,6 @@ export function AgentMessageCard({ from, to, mark, ticket, cancelled = false, pe
   pending?: boolean;
   children: ReactNode;
 }) {
-  const body = useRef<HTMLDivElement>(null);
-  const [all, setAll] = useState(false);
-  const [long, setLong] = useState(false);
-  useLayoutEffect(() => {
-    if (body.current) setLong(body.current.scrollHeight > SHORT_HEIGHT + CUT_SLACK);
-  }, [children]);
-  const cut = long && !all;
   const who = (p: { agent?: Agent; name: string }) => (
     <span className="inline-flex items-center gap-1.5">
       {p.agent && <Sticker avatar={p.agent.avatar} lead={p.agent.role === "lead"} shared={!!p.agent.shared_by} size={16} />}
@@ -56,18 +44,7 @@ export function AgentMessageCard({ from, to, mark, ticket, cancelled = false, pe
           <TicketChip ticket={ticket} />
         </div>
       )}
-      <div className="relative">
-        <div
-          ref={body}
-          tabIndex={long ? -1 : undefined}
-          className={cx("prose-chat px-3.5 pt-2.5 pb-3 focus-visible:outline-none", cut && "overflow-hidden", cancelled && "text-fg-3!")}
-          style={cut ? { maxHeight: SHORT_HEIGHT } : undefined}
-        >
-          {children}
-        </div>
-        {cut && <div aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-linear-to-t from-ink-900" />}
-      </div>
-      {cut && <ShowAll label="Show all" area={body} onOpen={() => setAll(true)} />}
+      <CutText className={cx("prose-chat px-3.5 pt-2.5 pb-3", cancelled && "text-fg-3!")}>{children}</CutText>
     </ComponentFrame>
   );
 }

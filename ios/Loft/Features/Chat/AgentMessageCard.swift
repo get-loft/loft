@@ -18,9 +18,10 @@ struct AgentMessageCard: View {
         VStack(alignment: .leading, spacing: 0) {
             head
             Divider()
-            // The chip's 44pt touch area spaces it from the divider and the text.
+            // The chip's 44pt touch area spaces it from the divider and the text. In front of the text, whose
+            // selection takes taps a little above it (#1222).
             if let ticket, !cancelled {
-                TicketChip(key: TicketKey(ticket)).padding(.horizontal, 14)
+                TicketChip(key: TicketKey(ticket)).padding(.horizontal, 14).zIndex(1)
             }
             CutText(text: text)
                 .foregroundStyle(cancelled ? .secondary : .primary)
