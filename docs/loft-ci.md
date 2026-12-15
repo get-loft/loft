@@ -12,10 +12,15 @@ the Loft CI steps of its planning guide (`mcp__loft__planning_guide`):
 
 1. Reads the repo's workflows and the scripts their jobs call, and writes `loft-ci.toml` from the commands that check
    a pull request and those that prepare the machine for them.
-2. Tries it with `mcp__loft__try_ci_recipe`: Loft runs it as a CI run on the head of the base branch, with that
-   recipe in place of the branch's, and answers with each command's result and the end of the log of each that failed.
-   The run is recorded like any other (`tried: true`), so the same recipe on the same code isn't run twice, and Loft's
-   checkout goes once it ends: the project still has no recipe. Only a Lead can call it, for its own projects.
+2. Tries it with `mcp__loft__try_ci_recipe`. Every `run` in a recipe runs as you, so Loft first shows you the whole
+   recipe (**Lena wants to try a Loft CI recipe**) and runs it only once you allow it. Each new recipe is asked about;
+   there's no Always allow. A recipe with invisible characters or something that looks like a secret is refused
+   before you're asked, since the card wouldn't show all of it. Allowed, Loft runs it as a CI run on the head of the
+   base branch, with that recipe in place of the branch's, and answers with each command's result and the end of the
+   log of each that failed (its last 40 lines, at most 8 KB). The run is recorded like any other (`tried: true`), so
+   the same recipe on the same code isn't run (or asked about) twice. It runs in a checkout of its own,
+   `loft-ci/tries/<run>`, removed when it ends, so nothing it leaves reaches the checkout the project's CI runs use;
+   without a recipe on the base branch, Loft's checkout goes too. Only a Lead can call it, for its own projects.
 3. Opens a PR that adds only `loft-ci.toml`, saying which workflow step or script each command came from and how the
    CI run went. It never merges it.
 

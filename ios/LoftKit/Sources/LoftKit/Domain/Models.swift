@@ -288,8 +288,9 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
     /// Whether Always allow can save something. A Kill's rule is only ever one Loft made for a program it can
     /// name (the backend checks it), so an empty rule means none.
     public var canAlwaysAllow: Bool {
-        // A change to the user's checkout, and a new heartbeat probe or watch command, are only ever allowed once.
-        toolName != "Checkout" && toolName != "Probe" && (toolName != "Kill" || !(rule ?? "").isEmpty)
+        // A change to the user's checkout, a new heartbeat probe or watch command, and a CI recipe a Lead tries, are only
+        // ever allowed once.
+        !["Checkout", "Probe", "LoftCiTry"].contains(toolName) && (toolName != "Kill" || !(rule ?? "").isEmpty)
     }
 
     /// A new heartbeat probe or watch command: allowing it is remembered for the agent, so its button says Allow, not

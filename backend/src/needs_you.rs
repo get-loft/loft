@@ -249,6 +249,8 @@ fn permission_text(tool: &str, input: &Value) -> String {
             let p = s("processes");
             if p.is_empty() { format!("$ {}", s("command")) } else { format!("$ {}\n{p}", s("command")) }
         }
+        // A CI recipe the Lead tries: the recipe itself, every `run` in it.
+        crate::loft_ci::TRY_TOOL => s("command"),
         "Edit" | "Write" | "MultiEdit" | "Read" => s("file_path"),
         "WebFetch" => s("url"),
         crate::agents::ASK_TOOL => question_texts(input).join("\n"),
@@ -288,14 +290,19 @@ pub(crate) fn permission_command(p: &PermissionRequest) -> Option<(String, Optio
         "Kill" => Some((s("command"), Some(s("processes")).filter(|p| !p.is_empty()))),
         // A change to the user's checkout: the sentence names the folder, so the box holds the command alone.
         "Checkout" => Some((s("command"), None)),
+        // A CI recipe the Lead tries: the box holds the whole recipe, every `run` in it.
+        crate::loft_ci::TRY_TOOL => Some((s("command"), None)),
         _ => None,
     }
 }
 
 /// What a `Probe` ask is, in the user's words: a watch (its `description` is heartbeat's "watch, every …") or a
-/// heartbeat probe. The tool name means nothing to the user; any other ask keeps "wants to use <tool>". Only Loft's
+/// heartbeat probe; a `LoftCiTry` ask is a Lead trying a CI recipe. The tool name means nothing to the user; any other ask keeps "wants to use <tool>". Only Loft's
 /// own ask counts: an agent's request_permission names its tool freely ("Probe" too), and must not get Loft's title.
 fn permission_asks(p: &PermissionRequest) -> Option<&'static str> {
+    if p.tool_name == crate::loft_ci::TRY_TOOL && p.source == "prompt" && p.input["command"].is_string() {
+        return Some("try a Loft CI recipe");
+    }
     (p.tool_name == crate::heartbeat::PROBE_TOOL && p.source == "prompt" && p.input["command"].is_string())
         .then(|| if p.input["description"].as_str().is_some_and(|d| d.starts_with("watch")) { "watch a command" } else { "add a heartbeat probe" })
 }
@@ -435,7 +442,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         // ever allowed once.
         let always = match p.tool_name.as_str() {
             "Kill" => crate::processes::kill_spec(&p.rule).is_some(),
-            "Checkout" | crate::heartbeat::PROBE_TOOL => false,
+            "Checkout" | crate::heartbeat::PROBE_TOOL | crate::loft_ci::TRY_TOOL => false,
             _ => true,
         };
         // Allow only allows what the card shows: a command cut or with a part redacted is allowed from the chat,
@@ -1674,7 +1681,7 @@ fn pr_fields(repo: &str, project: &str, number: i64, title: &str, url: &str, aut
     })
 }
 
-fn to_json(i: &Item) -> Value {
+pub(crate) fn to_json(i: &Item) -> Value {
     json!({
         "id": i.id,
         "type": i.kind,

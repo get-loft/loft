@@ -220,10 +220,7 @@ async fn approve(state: &AppState, me: &Agent, command: &str, what: &str, said: 
         let message = format!("Not added, and the command didn't run: it has {lines} lines, and a probe or watch command can have at most {MAX_COMMAND_LINES}, so the user sees all of it. Shorten it.");
         return Err(Refused { kept: "too many lines", message });
     }
-    // Blank-drawing characters hide what follows them as empty space (U+2800 braille blank, Hangul fillers, a run of
-    // no-break or other wide spaces), and invisible ones change what the shown text means.
-    let blank_run = command.chars().collect::<Vec<_>>().windows(2).any(|w| w.iter().all(|c| c.is_whitespace() && !c.is_ascii()));
-    if blank_run || command.chars().any(|c| c == '\u{2800}' || crate::design::is_invisible(c)) {
+    if hides_text(command) {
         let message = "Not added, and the command didn't run: it has invisible or blank-drawing characters (zero-width, bidi, braille blank, Hangul filler, runs of no-break spaces), so the user wouldn't see all of it. Use plain text.".into();
         return Err(Refused { kept: "has invisible characters", message });
     }
@@ -256,6 +253,14 @@ async fn approve(state: &AppState, me: &Agent, command: &str, what: &str, said: 
     }
     let kept = if d.message.as_deref() == Some(agents::NO_ANSWER) { "no answer" } else { "denied" };
     Err(Refused { kept, message: format!("Not added, and the command didn't run: {}", d.message.unwrap_or_else(|| "the user denied it.".into())) })
+}
+
+/// Whether `text` has characters that would hide part of it on the user's approval card: blank-drawing ones hide what
+/// follows them as empty space (U+2800 braille blank, Hangul fillers, a run of no-break or other wide spaces), and
+/// invisible ones change what the shown text means.
+pub fn hides_text(text: &str) -> bool {
+    let blank_run = text.chars().collect::<Vec<_>>().windows(2).any(|w| w.iter().all(|c| c.is_whitespace() && !c.is_ascii()));
+    blank_run || text.chars().any(|c| c == '\u{2800}' || crate::design::is_invisible(c))
 }
 
 /// Why a probe or wake is off, as the agent hears it.

@@ -212,7 +212,7 @@ fn tool_error(t: impl Into<String>) -> Value {
 
 /// Only Loft's own asks use these names, and their cards read as Loft's (#1074): an agent can't present or request one.
 fn lofts_own_ask(tool: &str) -> bool {
-    [crate::heartbeat::PROBE_TOOL, "Kill", "Checkout"].iter().any(|t| t.eq_ignore_ascii_case(tool))
+    [crate::heartbeat::PROBE_TOOL, "Kill", "Checkout", crate::loft_ci::TRY_TOOL].iter().any(|t| t.eq_ignore_ascii_case(tool))
 }
 
 pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) -> Value {
@@ -660,7 +660,7 @@ mod tests {
     async fn approval_prompt_refuses_lofts_own_ask_names() {
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Dev");
-        for tool in [crate::heartbeat::PROBE_TOOL, "Kill", "Checkout", "kill", "CHECKOUT", "pRoBe"] {
+        for tool in [crate::heartbeat::PROBE_TOOL, "Kill", "Checkout", "kill", "CHECKOUT", "pRoBe", crate::loft_ci::TRY_TOOL, "loftcitry"] {
             // Refused at once: an ask would wait for the user.
             let r = tokio::time::timeout(Duration::from_secs(2), call_tool(&st, &a.id, "approval_prompt", json!({ "tool_name": tool, "input": { "command": "echo hi" } }))).await.expect("refused, not asked");
             assert_eq!(r["isError"], true, "{tool}: {r}");
