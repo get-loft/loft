@@ -1246,6 +1246,10 @@ pub struct GithubLink {
     /// saved before it was kept.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub state_reason: String,
+    /// The user reopened it in Loft and the write to GitHub failed: the poll doesn't close it again for GitHub's old
+    /// close, until GitHub agrees (open) or changes the issue (GitHub wins).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reopening: bool,
 }
 
 impl Task {

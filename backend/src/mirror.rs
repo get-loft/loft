@@ -581,11 +581,12 @@ fn worked_on(t: &Task) -> bool {
 /// Closed on GitHub, open in Loft, and nobody works on it: what a close on GitHub during the work leaves once the
 /// work ends.
 fn left_open(t: &Task) -> bool {
-    t.github.as_ref().is_some_and(|g| g.state == "closed") && t.state() == "open" && !worked_on(t)
+    t.github.as_ref().is_some_and(|g| g.state == "closed" && !g.reopening) && t.state() == "open" && !worked_on(t)
 }
 
 /// Closes the Loft issues of `repo` that GitHub closed and nobody works on any more ([`left_open`]), as GitHub closed
-/// them. Not one whose Loft edit is still on its way to GitHub: it may be a reopen.
+/// them. Not one whose Loft edit is still on its way to GitHub (it may be a reopen), nor one the user reopened in Loft
+/// whose write to GitHub failed (`reopening`).
 fn close_left_behind(state: &AppState, repo: &str, report: &mut Report) {
     let _one = state.mirror.applying.lock().unwrap();
     for mut t in linked(state, repo).into_iter().filter(left_open) {
@@ -761,6 +762,7 @@ fn link(repo: &str, i: &Value) -> GithubLink {
         sub_done: i["sub_issues_summary"]["completed"].as_i64().unwrap_or(0),
         author: i["user"]["login"].as_str().unwrap_or("").to_string(),
         state_reason: if i["state"] == "closed" { i["state_reason"].as_str().unwrap_or("").to_string() } else { String::new() },
+        reopening: false,
     }
 }
 
@@ -775,7 +777,8 @@ fn apply(state: &AppState, project: &str, repo: &str, i: &Value, report: &mut Re
     match existing {
         Some(mut t) => {
             let l = link(repo, i);
-            if t.github.as_ref() == Some(&l) {
+            // The same on GitHub: nothing to bring in, and a Loft reopen that didn't reach GitHub stays one.
+            if t.github.as_ref().is_some_and(|g| GithubLink { reopening: false, ..g.clone() } == l) {
                 return;
             }
             // A link saved before authors were kept, and only the author is new: nothing changed on
@@ -1143,6 +1146,7 @@ pub async fn write_through(state: &AppState, before: &Task, after: &Task) {
     let Some(g) = after.github.clone() else { return };
     let _writing = Writing::new(state, &after.id);
     let mut body = patch(before, after);
+    let reopen = body["state"] == "open";
     // Already closed on GitHub (cancelling after "closed while being worked on"): leave GitHub's reason as it is.
     if g.state == "closed" && body["state"] == "closed" {
         let o = body.as_object_mut().unwrap();
@@ -1187,6 +1191,23 @@ pub async fn write_through(state: &AppState, before: &Task, after: &Task) {
     if let Err(e) = result {
         tracing::warn!("mirror {path}: {e}");
         crate::tasks::log_status(state, after, FROM_GITHUB, &format!("Couldn't update GitHub #{}: {e}", g.number));
+        if reopen {
+            keep_reopening(state, &after.id);
+        }
+    }
+}
+
+/// The user's reopen of `id` in Loft didn't reach GitHub, which still says closed: marked on its link, so the poll
+/// doesn't close it again ([`left_open`]).
+fn keep_reopening(state: &AppState, id: &str) {
+    let Some(mut t) = state.db.get_task(id).ok().flatten() else { return };
+    if t.state() != "open" {
+        return;
+    }
+    let Some(g) = t.github.as_mut().filter(|g| g.state == "closed" && !g.reopening) else { return };
+    g.reopening = true;
+    if state.db.save_task(&t).is_ok() {
+        crate::tasks::emit(state, &t);
     }
 }
 
@@ -1260,9 +1281,12 @@ fn keep_link(state: &AppState, repo: &str, v: &Value, own: bool) {
     let Some(n) = v["number"].as_i64() else { return };
     if let Some(mut t) = linked(state, repo).into_iter().find(|t| t.github.as_ref().is_some_and(|g| g.number == n)) {
         let mut l = link(repo, v);
+        let old = t.github.as_ref().unwrap();
         if !own && l.state != t.state() {
-            l.state = t.github.as_ref().unwrap().state.clone();
+            l.state = old.state.clone();
         }
+        // A Loft reopen that hasn't reached GitHub stays one while GitHub still says closed.
+        l.reopening = old.reopening && l.state == "closed";
         t.github = Some(l);
         if state.db.save_task(&t).is_ok() {
             crate::tasks::emit(state, &t);
@@ -2831,10 +2855,45 @@ pub(crate) mod tests {
             assert_eq!((st.db.get_task(&t.id).unwrap().unwrap().status.as_str(), r.updated), ("inbox", 0), "full read: {full}");
         }
 
-        // Had the write failed, GitHub wins: the next read closes it, as GitHub closed it.
+        // Had no write been made, GitHub wins: the next read closes it, as GitHub closed it.
         drop(writing);
         let r = sync_project(&st, "on-its-way", false).await.unwrap();
         assert_eq!((st.db.get_task(&t.id).unwrap().unwrap().status.as_str(), r.updated), ("done", 1));
+    }
+
+    #[tokio::test]
+    async fn a_loft_reopen_github_refused_is_never_closed_again_until_github_changes() {
+        let st = state();
+        let fake = own_fake(&st);
+        let repo = "octo/refused";
+        project(&st, "refused", Some("https://github.com/octo/refused"));
+        let at = "2026-10-02T00:00:00Z";
+        let closed = Task { id: "reopened".into(), title: "#1".into(), kind: "todo".into(), status: "done".into(), project: "refused".into(), github: Some(link(repo, &gh(repo, 1, "#1", "closed", at))), ..Default::default() };
+        st.db.save_task(&closed).unwrap();
+        fake.route("GET", "/repos/octo/refused/issues", 200, json!([]));
+        fake.route("GET", "/repos/octo/refused/issues/1", 200, gh(repo, 1, "#1", "closed", at));
+        fake.route("PATCH", "/repos/octo/refused/issues/1", 403, json!({ "message": "Must have admin rights to Repository." }));
+
+        // The user reopens it in Loft; GitHub refuses the write.
+        let open = Task { status: "inbox".into(), ..closed.clone() };
+        st.db.save_task(&open).unwrap();
+        write_through(&st, &closed, &open).await;
+        let get = || st.db.get_task("reopened").unwrap().unwrap();
+        assert!(get().github.unwrap().reopening);
+        assert!(st.db.list_task_comments("reopened", 20, None).unwrap().iter().any(|c| c.text.starts_with("Couldn't update GitHub #1")));
+        // Reads with nothing new on GitHub, full or not, leave it open.
+        for full in [true, false, false] {
+            let r = sync_project(&st, "refused", full).await.unwrap();
+            assert_eq!((get().status.as_str(), r.updated), ("inbox", 0), "full read: {full}");
+        }
+        assert!(get().github.unwrap().reopening);
+
+        // GitHub changes the issue (closed again, later): GitHub wins, and it closes.
+        let later = gh(repo, 1, "#1", "closed", "2026-10-03T00:00:00Z");
+        fake.route("GET", "/repos/octo/refused/issues", 200, json!([later]));
+        sync_project(&st, "refused", false).await.unwrap();
+        let t = get();
+        assert_eq!((t.status.as_str(), t.github.unwrap().reopening), ("done", false));
     }
 
     #[tokio::test]
