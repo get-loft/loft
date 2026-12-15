@@ -6078,6 +6078,23 @@ async fn onto_first_recipe(state: &AppState, d: &Delivery) -> String {
     out
 }
 
+/// Whether a ticket of `d` still waits for its CI on GitHub with no CI run though the user approved `d`'s first recipe:
+/// Loft stopped between saving the approval and [`onto_first_recipe`]. A submit after the approval always gets a CI run.
+fn left_off_first_recipe(d: &Delivery) -> bool {
+    !d.local && first_recipe(d).is_some() && d.tickets.iter().any(|t| waits_for_ci(t) && !has_loft_ci(t) && !t.commits.is_empty())
+}
+
+/// What a late [`onto_first_recipe`] says before its lines.
+const MOVED: &str = "Loft CI checks this Delivery with the CI recipe you approved:";
+
+/// The lines of a late [`onto_first_recipe`], on the spec's thread.
+fn tell_moved(state: &AppState, d: &Delivery, moved: &str) {
+    tracing::info!("delivery {}#{}: {MOVED}{moved}", d.repo, d.spec);
+    if let Some(x) = delivery_task(state, d) {
+        crate::tasks::log_status(state, &x, "loft", &format!("{MOVED}{moved}"));
+    }
+}
+
 /// [`loft_ci_request`] for ticket #n of `d`, submitted before the user approved `d`'s first recipe: its commit `sha` may
 /// come before the Lead's recipe, and doesn't remove it from the branch, so a commit without one records no change.
 async fn first_recipe_request(state: &AppState, d: &Delivery, n: i64, sha: &str) -> Result<crate::loft_ci::CiRun, String> {
@@ -6601,7 +6618,17 @@ pub(crate) async fn follow_all(state: &AppState) {
         }
         let _held = state.publish_locks.of(&d.repo).lock_owned().await;
         // Read again under the lock: a submit or a review may have changed it.
-        let Some(d) = state.db.get_delivery(&d.repo, d.spec).ok().flatten() else { continue };
+        let Some(mut d) = state.db.get_delivery(&d.repo, d.spec).ok().flatten() else { continue };
+        // A ticket the approval of the first recipe didn't move (Loft stopped in the middle) moves now, before the mark
+        // cancels the CI on GitHub it waits for.
+        if left_off_first_recipe(&d) {
+            let moved = onto_first_recipe(state, &d).await;
+            if !moved.is_empty() {
+                tell_moved(state, &d, &moved);
+            }
+            let Some(fresh) = state.db.get_delivery(&d.repo, d.spec).ok().flatten().filter(|d| d.state == "running") else { continue };
+            d = fresh;
+        }
         if d.tickets.iter().any(waits_for_ci) {
             match follow_ci(state, &d).await {
                 Ok(line) if !line.is_empty() => tracing::info!("delivery {}#{}: {}", d.repo, d.spec, line.trim()),
@@ -7159,6 +7186,14 @@ async fn resume_ci(state: &AppState, d: Delivery) -> Result<String, String> {
     for n in loft_again {
         let d = state.db.get_delivery(&repo, spec).map_err(|e| e.to_string())?.ok_or("Nothing was resumed: the Delivery record is gone.")?;
         lines += &ask_loft_ci_again(state, &d, n).await?;
+    }
+    // A ticket the approval of the first recipe didn't move waited for a CI on GitHub the mark cancels: it moves now.
+    if left_off_first_recipe(&saved) {
+        let d = state.db.get_delivery(&repo, spec).map_err(|e| e.to_string())?.ok_or("Nothing was resumed: the Delivery record is gone.")?;
+        let moved = onto_first_recipe(state, &d).await;
+        if !moved.is_empty() {
+            lines += &format!("\n{}{moved}", MOVED);
+        }
     }
     let stalled = if billing {
         "the Delivery stalled while GitHub Actions was blocked by billing, and this ticket's step stopped meanwhile"
