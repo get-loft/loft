@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { arrange, badgeText, elsewhereNote, githubProgress, ownerFact, panelBadge, specOwner, takeOverConfirm, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, verdictChip, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
+import { arrange, badgeText, elsewhereNote, githubProgress, ownerFact, panelBadge, specOwner, takeOverConfirm, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, verdictChip, verdictName, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { GithubTicket, Task } from "../src/lib/api.ts";
 import { specProgress } from "../src/lib/issueOrder.ts";
 
@@ -333,6 +333,12 @@ test("a reviewer who asked for changes shows as changes, not as still reviewing"
   assert.deepEqual(verdictChip("pass"), { mark: "✓", tone: "good" });
   assert.deepEqual(verdictChip("changes"), { mark: "✗", tone: "bad" });
   assert.deepEqual(verdictChip("pending"), { mark: "…", tone: "muted" });
+});
+
+test("a verdict chip names the CI run loft-ci, as the ticket rows do (#706)", () => {
+  assert.equal(verdictName("loft_ci"), "loft-ci");
+  assert.equal(verdictName("code_reviewer"), "code-reviewer");
+  assert.equal(verdictName("qa"), "qa");
 });
 
 test("a ticket in review waiting only for its CI run reads waiting for Loft CI (#706)", () => {

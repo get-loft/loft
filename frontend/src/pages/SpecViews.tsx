@@ -6,7 +6,7 @@ import { cx } from "../lib/format";
 import { Sticker } from "../components/Sticker";
 import { GithubUser } from "../components/GithubUser";
 import { specProgress } from "../lib/issueOrder";
-import { badgeText, deliveryWaits, deliveryOf, elsewhereNote, githubProgress, panelBadge, specOwner, stageOf, takeOverConfirm, ticketState, ticketsOf, verdictChip, waitsForYou, type BoardTicket, type DeliverySummary, type Stage } from "../lib/specViews";
+import { badgeText, deliveryWaits, deliveryOf, elsewhereNote, githubProgress, panelBadge, specOwner, stageOf, takeOverConfirm, ticketState, ticketsOf, verdictChip, verdictName, waitsForYou, type BoardTicket, type DeliverySummary, type Stage } from "../lib/specViews";
 import { barSegments, deliveryHeader, deliveryStateLine, ticketRows, type Segment, type Who } from "../lib/deliveryState";
 import { isDeliverableSpec } from "../lib/standaloneTicket";
 import { startDeliveryLabel, startGroups, startStep } from "../lib/startDelivery";
@@ -424,7 +424,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                 )}
                 {verdicts.length > 0 && (
                   <span className="col-[3/-1] flex flex-wrap gap-x-2 font-mono text-[10px] @min-[521px]:col-auto">
-                    {verdicts.map(([role, v]) => { const c = verdictChip(v); return <span key={role} className={cx("whitespace-nowrap", CHIP_TEXT[c.tone])} title={`${role}: ${v}`}>{role} {c.mark}</span>; })}
+                    {verdicts.map(([role, v]) => { const c = verdictChip(v); return <span key={role} className={cx("whitespace-nowrap", CHIP_TEXT[c.tone])} title={`${verdictName(role)}: ${v}`}>{verdictName(role)} {c.mark}</span>; })}
                   </span>
                 )}
                 <span className={cx("col-[3/-1] font-mono text-[10.5px] @min-[521px]:col-[5/6]", TONE_TEXT[still && l.tone === "accent" ? "muted" : l.tone])} title={x.waiting ?? undefined}>{l.text}</span>

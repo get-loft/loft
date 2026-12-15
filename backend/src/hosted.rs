@@ -147,8 +147,10 @@ fn busy(state: &AppState, agents: &[Agent]) -> Vec<String> {
     why
 }
 
+/// Whether a running Delivery has a ticket waiting for its CI: on GitHub, or its CI run (Loft CI).
 fn waits_for_ci(state: &AppState) -> bool {
-    state.db.deliveries_in_state("running").unwrap_or_default().iter().any(|d| !d.local && d.tickets.iter().any(crate::delivery::waits_for_ci))
+    let waits = |t: &crate::db::DeliveryTicket| crate::delivery::waits_for_ci(t) || crate::delivery::waits_for_loft_ci(t);
+    state.db.deliveries_in_state("running").unwrap_or_default().iter().any(|d| !d.local && d.tickets.iter().any(waits))
 }
 
 /// `GET /api/hosted/idle`: for the supervisor on the machine (reached on localhost, never from outside).
@@ -229,6 +231,26 @@ mod tests {
     fn a_delivery_waiting_on_ci_looks_again_in_ten_minutes() {
         let r = report(vec![], &[], true, at("2026-11-27T10:00:00Z"));
         assert_eq!((r.idle, r.wake_at.as_str(), r.wake_for.as_str()), (true, "2026-11-27T10:10:00+00:00", "ci"));
+    }
+
+    #[tokio::test]
+    async fn a_ticket_waiting_for_its_ci_run_looks_again_in_ten_minutes_too() {
+        let st = state();
+        assert!(!waits_for_ci(&st));
+        let mut d: crate::db::Delivery = serde_json::from_value(serde_json::json!({ "repo": "o/r", "spec": 9, "state": "running", "created_at": "" })).unwrap();
+        let mut t = crate::db::DeliveryTicket::new(41, "Store", vec![], "review");
+        t.verdicts.insert(crate::delivery::LOFT_CI.into(), "pending".into());
+        t.verdicts.insert("qa".into(), "pass".into());
+        d.tickets.push(t);
+        st.db.save_delivery(&d).unwrap();
+        assert!(waits_for_ci(&st), "only its CI run is left");
+        let Json(r) = idle(State(st.clone())).await;
+        assert_eq!(r.wake_for, "ci");
+
+        // Green: nothing waits.
+        d.tickets[0].verdicts.insert(crate::delivery::LOFT_CI.into(), "pass".into());
+        st.db.save_delivery(&d).unwrap();
+        assert!(!waits_for_ci(&st));
     }
 
     #[tokio::test]

@@ -14467,11 +14467,23 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_project_set_to_per_ticket_waits_for_its_ci_run_and_its_ci_on_github_too() {
+    async fn a_project_with_github_ci_with_loft_ci_on_waits_for_its_ci_run_and_its_ci_on_github_too() {
         let (fake, st) = (fake_github(), state());
         let (name, slug) = ("lci-both", "octo/lci-both");
         let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        // Its own setting, apart from the CI mode: off by default, shown on the Delivery page, and the Lead sets it.
+        let read = || crate::project_settings::get(State(st.clone()), axum::extract::Query(serde_json::from_value(json!({ "project": name })).unwrap()));
+        let setting = |v: &Value| v["settings"].as_array().unwrap().iter().find(|s| s["key"] == "github_ci_with_loft_ci").unwrap().clone();
+        let s = setting(&read().await.unwrap().0);
+        assert_eq!((&s["value"], &s["default"], &s["changed"]), (&json!("off"), &json!("off"), &Value::Null));
+        assert_eq!(s["choices"].as_array().unwrap().iter().map(|c| c["label"].clone()).collect::<Vec<_>>(), vec![json!("Off"), json!("On")]);
+        assert!(!crate::project_settings::github_ci_with_loft_ci(&st, name));
         crate::project_settings::set(&st, name, "ci_mode", &json!("per_ticket"), None).unwrap();
+        assert!(!crate::project_settings::github_ci_with_loft_ci(&st, name), "a CI mode saved as per ticket doesn't count");
+        let lead = busy(&st, "Lead", name, "lead");
+        let out = settings_tool(&st, &lead, "set_project_setting", json!({ "key": "github_ci_with_loft_ci", "value": "on" })).await.unwrap();
+        assert!(out.contains("- GitHub CI with Loft CI (`github_ci_with_loft_ci`): `on`. Loft's default: `off`."), "{out}");
+        assert_eq!(setting(&read().await.unwrap().0)["changed"]["agent"]["name"], "Lead");
         let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")]));
         let sha = delivered(&fake, slug, &repo, "store.rs");
         let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
@@ -14502,6 +14514,8 @@ pub(crate) mod tests {
         let (dev, team) = building_both(&st, &fake, name, &["code_reviewer"]).await;
         spec_issue(&st, &fake, name, slug);
         let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")]));
+        // A CI mode saved as per ticket (before Loft CI) doesn't count: only `github_ci_with_loft_ci` does.
+        crate::project_settings::set(&st, name, "ci_mode", &json!("per_ticket"), None).unwrap();
         // No reviewer per ticket: each closes on its CI run, while the CI on GitHub stays in progress.
         for (n, file) in [(41, "store.rs"), (42, "api.rs")] {
             let sha = delivered(&fake, slug, &repo, file);
@@ -14571,6 +14585,40 @@ pub(crate) mod tests {
         assert_eq!(ci_run_ended(&st, slug, 41).await.state, "passed");
         crate::delivery::follow_all(&st).await;
         assert_eq!(standing(&st, slug, 41).0, "closed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reviewers_commits_get_a_ci_run_of_their_own_and_a_red_one_sends_the_dev_a_change_round() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-fix", "octo/lci-fix");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "! test -f broken_test.go", "1m")]));
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let first = ci_run_ended(&st, slug, 41).await;
+        assert_eq!(first.state, "passed");
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().verdicts.get("loft_ci").map(String::as_str), Some("pass"));
+
+        // The QA passes with a test of its own: the green run before it didn't run it, so it gets a CI run of its own.
+        let mine = repo.commit(&[("broken_test.go", "fails\n")], "A test");
+        commit_files(&fake, slug, &mine, &["broken_test.go"]);
+        fake.route("GET", &format!("/repos/{slug}/compare/{mine}...{CI_HEAD}"), 200, json!({ "status": "ahead" }));
+        let before = woken(&st, &dev).len();
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Added a test.", "commits": [mine] })).await.unwrap();
+        let t = delivery(&st, slug).ticket(41).unwrap().clone();
+        assert_ne!(t.loft_ci, first.id, "a new CI run");
+        assert_eq!((t.state.as_str(), t.verdicts.get("loft_ci").map(String::as_str)), ("review", Some("pending")));
+        assert_eq!(crate::loft_ci::get(&st, &t.loft_ci).unwrap().sha, mine, "of the reviewer's commit");
+
+        // It's red: the Dev gets Loft CI's Change round, though the QA passed.
+        assert_eq!(ci_run_ended(&st, slug, 41).await.state, "failed");
+        crate::delivery::follow_all(&st).await;
+        let w = woken(&st, &dev);
+        assert_eq!(w.len(), before + 1);
+        assert!(w.last().unwrap().contains("Loft CI asked for changes on ticket #41"), "{}", w.last().unwrap());
+        assert_eq!(rounds_by(&delivery(&st, slug), 41), [vec!["loft_ci".to_string()]]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -43,6 +43,8 @@ pub const CI_MODE: &str = "ci_mode";
 pub const PER_TICKET: &str = "per_ticket";
 /// CI mode: tickets close on their reviewers, and the CI is checked once the spec PR is ready.
 pub const AT_THE_END: &str = "at_the_end";
+/// Whether a project with Loft CI also has each Delivery ticket wait for its CI on GitHub: `off` (the default) or `on`.
+pub const GITHUB_CI_WITH_LOFT_CI: &str = "github_ci_with_loft_ci";
 /// The branch a project's next spec PRs and standalone tickets start from and merge into.
 pub const BASE_BRANCH: &str = "base_branch";
 /// The roles that review each ticket of the project's Deliveries.
@@ -93,12 +95,23 @@ const DEFS: &[Def] = &[
     Def {
         key: CI_MODE,
         label: "CI mode",
-        help: "When a Delivery waits for the CI on GitHub. It only changes what Loft waits for, never which workflows GitHub runs. With Loft CI (a CI recipe in the repo), each ticket closes on its CI run, and GitHub's CI is checked once the spec PR is ready unless you choose Per ticket here.",
+        help: "When a Delivery waits for the CI on GitHub. It only changes what Loft waits for, never which workflows GitHub runs. With Loft CI (a CI recipe in the repo), GitHub CI with Loft CI decides instead.",
         choices: &[
-            (PER_TICKET, "Per ticket", "Each ticket closes only once its CI is green. With Loft CI, only when chosen here: GitHub's CI is also waited for on every ticket."),
-            (AT_THE_END, "At the end", "Tickets close on their reviewers (and their CI run, with Loft CI); the CI on GitHub is checked once the spec PR is ready."),
+            (PER_TICKET, "Per ticket", "Each ticket closes only once its CI is green."),
+            (AT_THE_END, "At the end", "Tickets close on their reviewers; the CI is checked once the spec PR is ready."),
         ],
         default: PER_TICKET,
+        kind: Kind::Choice,
+    },
+    Def {
+        key: GITHUB_CI_WITH_LOFT_CI,
+        label: "GitHub CI with Loft CI",
+        help: "With Loft CI (a CI recipe in the repo), each ticket closes on its reviewers and its CI run. This says whether it also waits for its CI on GitHub. Without a recipe, CI mode decides.",
+        choices: &[
+            ("off", "Off", "The CI on GitHub is checked once, when the spec PR is ready."),
+            ("on", "On", "Each ticket also waits for its CI on GitHub before it closes."),
+        ],
+        default: "off",
         kind: Kind::Choice,
     },
     Def {
@@ -354,11 +367,11 @@ pub fn ci_at_the_end(state: &AppState, project: &str) -> bool {
     !project.trim().is_empty() && value_of(state, project, CI_MODE) == AT_THE_END
 }
 
-/// Whether `project`'s Delivery tickets also wait for their CI on GitHub when it has Loft CI: only when its CI mode was
-/// set to `per ticket`. Left at Loft's default, a ticket closes on its reviewers and its CI run, and the CI on GitHub
-/// is checked once the spec PR is ready.
+/// Whether `project`'s Delivery tickets also wait for their CI on GitHub when it has Loft CI: only when it turned
+/// `github_ci_with_loft_ci` on. Left at Loft's default, a ticket closes on its reviewers and its CI run, and the CI on
+/// GitHub is checked once the spec PR is ready, whatever its CI mode.
 pub fn github_ci_with_loft_ci(state: &AppState, project: &str) -> bool {
-    !project.trim().is_empty() && saved_of(state, project, CI_MODE).as_deref() == Some(PER_TICKET)
+    !project.trim().is_empty() && value_of(state, project, GITHUB_CI_WITH_LOFT_CI) == "on"
 }
 
 /// Whether `project`'s agents build Rust through sccache (when it's installed): no unless the project turned it on.
@@ -755,7 +768,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "set_project_setting",
-            "description": "As a project's Lead: change one of its Project settings, only once the user said yes to that change. Loft records you as who changed it, and when, on the project's settings page. Settings: `ci_mode` is `per_ticket` (each ticket closes only once its CI is green, the default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready); it never changes which workflows GitHub runs. In a project with Loft CI (a CI recipe in the repo) each ticket closes on its CI run, and GitHub's CI is checked once the spec PR is ready unless `ci_mode` was set to `per_ticket`. `base_branch` is one of the repo's branches, the one the next spec PRs and standalone tickets start from and merge into, or empty for the repo's default branch on GitHub (the default); Deliveries already under way keep theirs. `ticket_reviewers`, the roles that review each ticket, only the user changes. `max_rounds` is how many rounds of changes a ticket, or the final review, gets before the Delivery waits for the user, from 1 to 5 (default 3), counted from the next round on. `ci_grace_minutes` is how many minutes a commit with no check at all waits for one when the repo has workflows before Loft takes it as \"no CI ran\", from 1 to 120 (default 10). `team_model`, `team_effort` and `team_subagent_model` are what new agents of the project start on: a model (`sonnet`, `opus`, `fable`, `haiku`), an effort (`low`, `medium`, `high`, `xhigh`, `max`) and the model their subagents run on, or empty for each agent's own (the default); the agents the team has keep theirs until the user applies them to the team on the settings page. `sccache` is `off` (the default) or `on`: whether the project's agents build Rust through the shared sccache, one cache all agents share. `auto_publish` is `off` (the default) or `on`: whether each new Loft issue of the project becomes a GitHub issue as it's made. `comment_approval` is which comments on the project's GitHub issues go straight to GitHub: `ask` (every one waits for the user's approval, the default), `own` (the user's go straight, agents' wait) or `all`. You can only narrow these three (`sccache` and `auto_publish` to `off`, `comment_approval` toward `ask`): only the user widens them, on the project's settings page. `merge_method` is how Merge on the project's pull request cards merges: `squash` (the default), `merge` or `rebase`, only one the repo allows on GitHub. `design_md` is `on` (the default) or `off`: whether the Designer keeps the project's DESIGN.md and `attach_design` takes it; off, a DESIGN.md already in the repo is still read by UI tickets. Only the user turns it on. As the project's Designer, this is the one setting you change: turn `design_md` `off` when the user says no to the file.",
+            "description": "As a project's Lead: change one of its Project settings, only once the user said yes to that change. Loft records you as who changed it, and when, on the project's settings page. Settings: `ci_mode` is `per_ticket` (each ticket closes only once its CI is green, the default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready); it never changes which workflows GitHub runs. In a project with Loft CI (a CI recipe in the repo) `ci_mode` doesn't count: each ticket closes on its reviewers and its CI run, and `github_ci_with_loft_ci` is `off` (GitHub's CI is checked once the spec PR is ready, the default) or `on` (each ticket also waits for its CI on GitHub). `base_branch` is one of the repo's branches, the one the next spec PRs and standalone tickets start from and merge into, or empty for the repo's default branch on GitHub (the default); Deliveries already under way keep theirs. `ticket_reviewers`, the roles that review each ticket, only the user changes. `max_rounds` is how many rounds of changes a ticket, or the final review, gets before the Delivery waits for the user, from 1 to 5 (default 3), counted from the next round on. `ci_grace_minutes` is how many minutes a commit with no check at all waits for one when the repo has workflows before Loft takes it as \"no CI ran\", from 1 to 120 (default 10). `team_model`, `team_effort` and `team_subagent_model` are what new agents of the project start on: a model (`sonnet`, `opus`, `fable`, `haiku`), an effort (`low`, `medium`, `high`, `xhigh`, `max`) and the model their subagents run on, or empty for each agent's own (the default); the agents the team has keep theirs until the user applies them to the team on the settings page. `sccache` is `off` (the default) or `on`: whether the project's agents build Rust through the shared sccache, one cache all agents share. `auto_publish` is `off` (the default) or `on`: whether each new Loft issue of the project becomes a GitHub issue as it's made. `comment_approval` is which comments on the project's GitHub issues go straight to GitHub: `ask` (every one waits for the user's approval, the default), `own` (the user's go straight, agents' wait) or `all`. You can only narrow these three (`sccache` and `auto_publish` to `off`, `comment_approval` toward `ask`): only the user widens them, on the project's settings page. `merge_method` is how Merge on the project's pull request cards merges: `squash` (the default), `merge` or `rebase`, only one the repo allows on GitHub. `design_md` is `on` (the default) or `off`: whether the Designer keeps the project's DESIGN.md and `attach_design` takes it; off, a DESIGN.md already in the repo is still read by UI tickets. Only the user turns it on. As the project's Designer, this is the one setting you change: turn `design_md` `off` when the user says no to the file.",
             "inputSchema": { "type": "object", "properties": {
                 "project": { "type": "string", "description": "The project; your main project when omitted." },
                 "key": { "type": "string", "description": "The setting, like `ci_mode`." },

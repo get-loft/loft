@@ -116,8 +116,9 @@ repo's CI on GitHub, ticket by ticket:
   shows the ticket as **waiting for Loft CI**, with no agent on it.
 - A red CI run is Loft CI's part of the ticket's Change round, in the one list the Dev gets with the reviewers' notes:
   each command that failed, its script and the last 100 lines of its log. Loft also posts it on the spec PR.
-- The repo's CI on GitHub is followed once, on the ready PR, as with the CI mode `at the end`. A project that sets its
-  CI mode to `per ticket` (Project settings) has each ticket wait for its CI on GitHub too.
+- The repo's CI on GitHub is followed once, on the ready PR, as with the CI mode `at the end`, whatever the project's
+  CI mode. A project that turns on **GitHub CI with Loft CI** (`github_ci_with_loft_ci`, Project settings › Delivery)
+  has each ticket wait for its CI on GitHub too.
 - A CI run Loft CI can't run (a recipe that isn't valid, a commit it can't fetch, a run that ended in an error) isn't
   the code's failure: the Delivery stalls for the user, with what went wrong in Needs you, and Resume asks for the CI
   run again. A run Loft was in the middle of when it stopped is asked for again on its own.

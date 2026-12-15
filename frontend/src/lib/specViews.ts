@@ -170,6 +170,11 @@ export function verdictChip(v: string): { mark: string; tone: "good" | "bad" | "
   return v === "pass" ? { mark: "✓", tone: "good" } : v === "changes" ? { mark: "✗", tone: "bad" } : { mark: "…", tone: "muted" };
 }
 
+/** Who gave a verdict, as its chip names it: the key with dashes (`code-reviewer`, `loft-ci` for the CI run). */
+export function verdictName(by: string): string {
+  return by.replace(/_/g, "-");
+}
+
 /* ---------- the board's tickets ---------- */
 
 export type BoardTicket = { key: string; number: number | null; title: string; state: string; skipped?: string; taskId: string | null; verdicts: Record<string, string>; current: boolean; agentId: string | null; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_loft_ci?: boolean; waiting_for_lead?: boolean; priority?: Task["priority"]; step?: string | null; change_rounds?: ChangeRound[] };

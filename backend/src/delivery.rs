@@ -2005,9 +2005,12 @@ fn ci_per_ticket(state: &AppState, d: &Delivery) -> bool {
 }
 
 /// Whether `d`'s tickets each wait for their CI on GitHub when `loft`, its project has Loft CI: then only when the
-/// project's CI mode was set to `per ticket`, as each ticket waits for its CI run instead.
+/// project turned `github_ci_with_loft_ci` on, whatever its CI mode, as each ticket waits for its CI run instead.
 fn github_per_ticket(state: &AppState, d: &Delivery, loft: bool) -> bool {
-    ci_per_ticket(state, d) && (!loft || crate::project_settings::github_ci_with_loft_ci(state, &d.project))
+    match loft {
+        true => !d.local && crate::project_settings::github_ci_with_loft_ci(state, &d.project),
+        false => ci_per_ticket(state, d),
+    }
 }
 
 /// Whether `d`'s tickets wait for a CI run of Loft CI: on GitHub, in a project whose repo has a CI recipe. Err when
