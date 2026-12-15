@@ -15,6 +15,7 @@ import { PullRequestCard } from "./PullRequestCard";
 import { PrsContext, PrsFrame, Row, prKey } from "./TaggedPrs";
 import { IssueCard, githubIssue, issueFor } from "./IssueCard";
 import { ComponentFrame } from "./ComponentFrame";
+import { cx } from "../../lib/format";
 
 /** One Component as the message keeps it: its name, its data and its plain-text version. */
 export type Placed = { name: string; data: any; text: string };
@@ -241,6 +242,36 @@ export function ShowAll({ label, area, onOpen }: { label: string; area: RefObjec
       <span>{label}</span>
       <ChevronDown className="size-3.5" aria-hidden />
     </button>
+  );
+}
+
+/** Past this height (about 8 lines of chat text) [`CutText`] cuts its text, with a fade and Show all. */
+const SHORT_HEIGHT = 184;
+/** Only text clearly taller than that is cut, so Show all never opens a line or two. */
+const CUT_SLACK = 60;
+
+/** Chat text cut past about 8 lines: its last lines fade out (a mask, so it fits any background) and Show all under it
+ *  opens the rest in place, moving keyboard focus to the text. `className` styles the text's box. */
+export function CutText({ className, children }: { className?: string; children: ReactNode }) {
+  const body = useRef<HTMLDivElement>(null);
+  const [all, setAll] = useState(false);
+  const [long, setLong] = useState(false);
+  useLayoutEffect(() => {
+    if (body.current) setLong(body.current.scrollHeight > SHORT_HEIGHT + CUT_SLACK);
+  }, [children]);
+  const cut = long && !all;
+  return (
+    <>
+      <div
+        ref={body}
+        tabIndex={long ? -1 : undefined}
+        className={cx(className, "focus-visible:outline-none", cut && "overflow-hidden [mask-image:linear-gradient(to_bottom,black_calc(100%-3.5rem),transparent)]")}
+        style={cut ? { maxHeight: SHORT_HEIGHT } : undefined}
+      >
+        {children}
+      </div>
+      {cut && <ShowAll label="Show all" area={body} onOpen={() => setAll(true)} />}
+    </>
   );
 }
 
