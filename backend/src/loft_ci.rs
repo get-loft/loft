@@ -17,6 +17,10 @@
 //! - **A tried recipe** (the Lead's, before it proposes it: [`try_recipe`]) runs only once the user allowed its exact
 //!   text, and in a clone of the checkout of its own (`loft-ci/tries/<run>/`), removed when the run ends: nothing it
 //!   leaves (an ignored file among them) reaches the checkout the project's CI runs use.
+//! - **The "Loft CI" status** (ADR 0012): each commit Loft CI is asked about shows its CI run on GitHub as a commit
+//!   status, pending while it waits or runs, then green or red with what failed: a commit whose content already has a
+//!   green run gets it at once. A status GitHub refuses is tried again ([`status_poller`]). It is only for people to
+//!   see: Loft never reads it back, and decides from its own record.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -196,6 +200,8 @@ pub struct Ci {
     /// Held while a request looks for a CI run of its content and records a new one, so two requests for the same
     /// content make one.
     record: tokio::sync::Mutex<()>,
+    /// Held while Loft posts commit statuses to GitHub, so the last one posted is the run's latest state.
+    statuses: tokio::sync::Mutex<()>,
     checkouts: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -522,8 +528,9 @@ fn content_key(tree: &str, recipe: &str) -> String {
 }
 
 /// A CI run for commit `sha` of `project`: a green one already recorded for the same content (`reused`), one of it
-/// that is queued or running, or a new one, queued to run in its turn.
-pub async fn request(state: &AppState, project: &str, sha: &str) -> Result<(CiRun, bool), Refusal> {
+/// that is queued or running, or a new one, queued to run in its turn. The commit shows it on GitHub as the "Loft CI"
+/// status, on the repo `on_github` (a Delivery's), else on the project's `origin` when that is on GitHub.
+pub async fn request(state: &AppState, project: &str, sha: &str, on_github: Option<&str>) -> Result<(CiRun, bool), Refusal> {
     let sha = sha.trim();
     if sha.len() < 7 || sha.len() > 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(Refusal::Bad(format!("`{sha}` isn't a commit SHA.")));
@@ -535,7 +542,12 @@ pub async fn request(state: &AppState, project: &str, sha: &str) -> Result<(CiRu
         let _git = lock.lock().await;
         fetch_commit(&read.dir, &read.remote, sha).await?
     };
-    start(state, read, project, commit, tree).await
+    let repo = on_github.map(str::to_string).or_else(|| crate::repos::github_slug(&read.remote.url));
+    let (run, reused) = start(state, read, project, commit.clone(), tree).await?;
+    if let Some(repo) = repo {
+        show(state, &repo, &commit, &run);
+    }
+    Ok((run, reused))
 }
 
 /// The CI run of `commit` (its tree `tree`) with `read`'s recipe: the green one its content has (`reused`), the one
@@ -735,6 +747,7 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote)
     run.state = "running".into();
     run.started_at = Some(crate::db::now());
     let _ = save(state, &run);
+    post_later(state, &run.id);
     let logs = logs_dir(state, &run.id);
     let work = if run.tried { try_dir(state, &run.id) } else { dir.clone() };
     let ready = async {
@@ -785,6 +798,7 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote)
     if let Err(e) = save(state, &run) {
         tracing::warn!("couldn't record the CI run {}: {e}", run.id);
     }
+    post_later(state, &run.id);
 }
 
 /// Clones Loft's checkout `dir` into `to`, the checkout of its own a tried recipe runs in: from the local checkout, so
@@ -914,6 +928,7 @@ pub fn log_tail(state: &AppState, id: &str, i: usize, lines: usize) -> String {
 /// A CI run as the API shows it: with each command's log when `logs`.
 fn run_json(state: &AppState, run: &CiRun, logs: bool) -> Value {
     let mut v = json!(run);
+    v["github_statuses"] = json!(state.db.ci_statuses(Some(&run.id), "", "").unwrap_or_default());
     if logs && let Some(commands) = v["commands"].as_array_mut() {
         for (i, c) in commands.iter_mut().enumerate() {
             let (log, cut) = read_log(state, &run.id, i);
@@ -940,6 +955,7 @@ pub fn interrupted(state: &AppState) {
             c.state = "skipped".into();
         }
         let _ = save(state, &run);
+        post_later(state, &run.id);
     }
 }
 
@@ -952,7 +968,7 @@ pub struct RunRequest {
 /// `POST /api/loft-ci/runs {project, sha}`: a CI run for the commit, `reused` when the same content already had a
 /// green one.
 pub async fn run_route(State(state): State<AppState>, Json(req): Json<RunRequest>) -> ApiResult<Value> {
-    let (run, reused) = request(&state, &req.project, &req.sha).await?;
+    let (run, reused) = request(&state, &req.project, &req.sha, None).await?;
     Ok(Json(json!({ "reused": reused, "run": run_json(&state, &run, false) })))
 }
 
@@ -976,6 +992,115 @@ pub async fn recipe_route(State(state): State<AppState>, Query(q): Query<Project
         Err(Refusal::NoRecipe(why)) => Ok(Json(json!({ "on": false, "file": RECIPE_FILE, "why": why, "ask_lead": ask_for_recipe(&state, &q.project) }))),
         Err(e) => Err(e.into()),
     }
+}
+
+// ---- the "Loft CI" status on GitHub ------------------------------------------
+
+/// The context of the commit status each CI run shows on GitHub. Loft never reads it back.
+pub const STATUS_CONTEXT: &str = "Loft CI";
+
+/// The longest description GitHub takes on a commit status.
+const STATUS_DESCRIPTION: usize = 140;
+
+/// How long after a commit asked for its status Loft stops trying one GitHub refuses.
+const STATUS_TRIES_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The wait before trying a refused status again, doubled with each try up to [`STATUS_RETRY_MAX`].
+#[cfg(not(test))]
+const STATUS_RETRY: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const STATUS_RETRY: Duration = Duration::ZERO;
+const STATUS_RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+
+/// Commit `sha` of the GitHub repo `repo` shows CI run `run` from now on, posted in the background. A tried recipe's
+/// run shows nowhere: it isn't the project's.
+fn show(state: &AppState, repo: &str, sha: &str, run: &CiRun) {
+    if run.tried {
+        return;
+    }
+    match state.db.show_ci_status(repo, sha, &run.id, &crate::db::now()) {
+        Ok(()) => post_later(state, &run.id),
+        Err(e) => tracing::warn!("couldn't record the Loft CI status of {repo}@{sha}: {e}"),
+    }
+}
+
+/// Posts, in the background, the status of each commit that shows CI run `id`.
+fn post_later(state: &AppState, id: &str) {
+    let (st, id) = (state.clone(), id.to_string());
+    tokio::spawn(async move { crate::github::as_source("delivery", post_statuses(&st, Some(&id))).await });
+}
+
+/// Posts to GitHub the "Loft CI" status of each commit that shows CI run `run` (with None, of each commit not settled
+/// whose next try is due), when GitHub doesn't have the run's state yet. A status GitHub refuses is recorded with why,
+/// and tried again later: it never holds a Delivery, which reads only Loft's own record.
+pub async fn post_statuses(state: &AppState, run: Option<&str>) {
+    let _one = state.ci.statuses.lock().await;
+    let now = chrono::Utc::now();
+    let since = now - chrono::Duration::from_std(STATUS_TRIES_FOR).unwrap_or_default();
+    let Ok(rows) = state.db.ci_statuses(run, &now.to_rfc3339(), &since.to_rfc3339()) else { return };
+    for s in rows {
+        let Some(r) = get(state, &s.run_id) else { continue };
+        let (gh, description) = status_of(&r, &s.sha);
+        let posted = format!("{gh} {description}");
+        if s.posted == posted {
+            continue;
+        }
+        let body = json!({ "state": gh, "context": STATUS_CONTEXT, "description": description });
+        match crate::github::request(state, reqwest::Method::POST, &format!("/repos/{}/statuses/{}", s.repo, s.sha), Some(body)).await {
+            Ok(_) => {
+                let _ = state.db.ci_status_posted(&s.repo, &s.sha, &s.run_id, &posted, gh != "pending");
+            }
+            Err(e) => {
+                let wait = STATUS_RETRY.saturating_mul(1 << s.tries.clamp(0, 6)).min(STATUS_RETRY_MAX);
+                let next = now + chrono::Duration::from_std(wait).unwrap_or_default();
+                tracing::warn!("couldn't post the Loft CI status of {}@{} to GitHub, trying again later: {e}", s.repo, s.sha);
+                let _ = state.db.ci_status_failed(&s.repo, &s.sha, &s.run_id, &e.to_string(), &next.to_rfc3339());
+            }
+        }
+    }
+}
+
+/// What commit `sha` shows of CI run `run` on GitHub: the status's state and its description. Never a path or log of
+/// this machine: a run Loft couldn't run says only that.
+fn status_of(run: &CiRun, sha: &str) -> (&'static str, String) {
+    let (state, text) = match run.state.as_str() {
+        "queued" => ("pending", "Waiting for its turn".to_string()),
+        "running" => ("pending", "Running".to_string()),
+        "passed" => ("success", format!("Passed in {}", took(run.duration_ms.unwrap_or(0)))),
+        "failed" => {
+            let failed: Vec<String> = run
+                .commands
+                .iter()
+                .filter_map(|c| match c.state.as_str() {
+                    "failed" => Some(c.name.clone()),
+                    "timed_out" => Some(format!("{} (timed out)", c.name)),
+                    _ => None,
+                })
+                .collect();
+            ("failure", format!("Failed: {}", failed.join(", ")))
+        }
+        _ if run.error.as_deref() == Some(INTERRUPTED) => ("error", INTERRUPTED.trim_end_matches('.').to_string()),
+        _ => ("error", "Loft couldn't run the CI recipe: the Delivery in Loft says why".to_string()),
+    };
+    // A commit whose content another one's run already had.
+    let text = if run.sha == sha { text } else { format!("{text}, on the same code as {}", &run.sha[..7.min(run.sha.len())]) };
+    if text.chars().count() <= STATUS_DESCRIPTION {
+        return (state, text);
+    }
+    (state, text.chars().take(STATUS_DESCRIPTION - 1).chain(['…']).collect())
+}
+
+/// Tries again, once a minute, the "Loft CI" statuses GitHub refused.
+pub async fn status_poller(state: AppState) {
+    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    crate::github::as_source("delivery", async {
+        loop {
+            tick.tick().await;
+            post_statuses(&state, None).await;
+        }
+    })
+    .await
 }
 
 // ---- the Lead's first recipe ------------------------------------------------
@@ -1832,5 +1957,171 @@ pub(crate) mod tests {
         // A short log is whole.
         let out = try_it(&st, &lead, &recipe(&[], &[("short", "echo one; echo two; exit 2", "1m")])).await.unwrap();
         assert!(out.contains("The end of its log:\n```\none\ntwo\n```"), "{out}");
+    }
+
+    // ---- the "Loft CI" status on GitHub (#707) ----
+
+    /// The "Loft CI" statuses posted to commit `sha` of `slug`, as (state, description), oldest first.
+    fn statuses(fake: &crate::github::tests::Fake, slug: &str, sha: &str) -> Vec<(String, String)> {
+        let path = format!("/repos/{slug}/statuses/{sha}");
+        fake.seen(&path)
+            .into_iter()
+            .filter(|s| s.method == "POST" && s.path == path && s.body["context"] == STATUS_CONTEXT)
+            .map(|s| (s.body["state"].as_str().unwrap_or_default().to_string(), s.body["description"].as_str().unwrap_or_default().to_string()))
+            .collect()
+    }
+
+    /// Waits until the last status posted to `sha` is in `state`: the whole list then.
+    async fn status_reaches(fake: &crate::github::tests::Fake, slug: &str, sha: &str, state: &str) -> Vec<(String, String)> {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let all = statuses(fake, slug, sha);
+            if all.last().is_some_and(|(s, _)| s == state) {
+                return all;
+            }
+            assert!(Instant::now() < deadline, "no {state} status on {sha}: {all:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ci_run_shows_on_its_commit_as_the_loft_ci_status_pending_then_green_or_red_with_what_failed() {
+        let st = crate::tasks::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        let slug = "octo/lci-status";
+        let repo = Repo::new(&st, "demo");
+        let gate = "while [ ! -f gate ]; do sleep 0.05; done";
+        repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("wait", gate, "1m"), ("lint", "true", "1m"), ("test", "! test -f broken", "1m"), ("slow", "test -f broken && sleep 5 || true", "1s")]))], "Recipe");
+        let green = repo.commit(&[("a.txt", "a\n")], "Work");
+        fake.route("POST", &format!("/repos/{slug}/statuses/{green}"), 201, json!({}));
+
+        // Asked for: pending on its commit at once, while it waits its turn or runs.
+        let (run, reused) = request(&st, "demo", &green, Some(slug)).await.unwrap();
+        assert!(!reused);
+        let all = status_reaches(&fake, slug, &green, "pending").await;
+        assert!(matches!(all[0].1.as_str(), "Waiting for its turn" | "Running"), "{all:?}");
+        // The gate opens once its command runs: the checkout is cleaned before.
+        let open_gate = async |id: &str| {
+            let deadline = Instant::now() + Duration::from_secs(90);
+            while get(&st, id).unwrap().commands[0].state != "running" {
+                assert!(Instant::now() < deadline, "the gated command never started");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            std::fs::write(checkout_dir(&st, "demo").join("gate"), "").unwrap();
+        };
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while get(&st, &run.id).unwrap().commands[0].state != "running" {
+            assert!(Instant::now() < deadline, "the gated command never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while statuses(&fake, slug, &green).last().is_none_or(|(_, d)| d != "Running") {
+            assert!(Instant::now() < deadline, "never Running: {:?}", statuses(&fake, slug, &green));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Green once it ends.
+        open_gate(&run.id).await;
+        assert_eq!(finished(&st, &run.id).await["state"], "passed");
+        let (state, description) = status_reaches(&fake, slug, &green, "success").await.pop().unwrap();
+        assert!(state == "success" && description.starts_with("Passed in "), "{description}");
+
+        // Red: the commands that failed, and the one that timed out.
+        let red = repo.commit(&[("broken", "x\n")], "Break it");
+        fake.route("POST", &format!("/repos/{slug}/statuses/{red}"), 201, json!({}));
+        let (run, _) = request(&st, "demo", &red, Some(slug)).await.unwrap();
+        open_gate(&run.id).await;
+        assert_eq!(finished(&st, &run.id).await["state"], "failed");
+        let all = status_reaches(&fake, slug, &red, "failure").await;
+        assert_eq!(all.last().unwrap().1, "Failed: test, slow (timed out)");
+        assert_eq!(all.iter().filter(|(s, _)| s != "pending").count(), 1, "one end posted: {all:?}");
+        // What GitHub was told stays with the run.
+        let Json(v) = get_route(State(st.clone()), HeaderMap::new(), UrlPath(run.id.clone())).await.unwrap();
+        let shown = &v["run"]["github_statuses"][0];
+        assert_eq!((&shown["repo"], &shown["sha"], &shown["posted"], &shown["error"]), (&json!(slug), &json!(red), &json!("failure Failed: test, slow (timed out)"), &json!("")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_whose_content_already_has_a_green_run_gets_the_status_without_running_again() {
+        let st = crate::tasks::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        let slug = "octo/lci-reuse";
+        let repo = Repo::new(&st, "demo");
+        repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", "true", "1m")]))], "Recipe");
+        let first = repo.commit(&[("a.txt", "a\n")], "Work");
+        fake.route("POST", &format!("/repos/{slug}/statuses/{first}"), 201, json!({}));
+        let (run, _) = request(&st, "demo", &first, Some(slug)).await.unwrap();
+        assert_eq!(finished(&st, &run.id).await["state"], "passed");
+        status_reaches(&fake, slug, &first, "success").await;
+
+        // The same tree on another commit (a merge, an empty commit): green at once, from the same CI run.
+        let same = repo.commit(&[], "Nothing changed");
+        fake.route("POST", &format!("/repos/{slug}/statuses/{same}"), 201, json!({}));
+        let (again, reused) = request(&st, "demo", &same, Some(slug)).await.unwrap();
+        assert!(reused && again.id == run.id, "not run again");
+        let all = status_reaches(&fake, slug, &same, "success").await;
+        assert_eq!(all.len(), 1, "never pending: {all:?}");
+        assert!(all[0].1.starts_with("Passed in ") && all[0].1.ends_with(&format!(", on the same code as {}", &first[..7])), "{all:?}");
+        assert_eq!(runs(&st).len(), 1);
+        // A project whose `origin` isn't on GitHub, asked for without a repo, posts nowhere.
+        let posts = fake.seen("/repos/").iter().filter(|s| s.method == "POST").count();
+        request(&st, "demo", &same, None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(fake.seen("/repos/").iter().filter(|s| s.method == "POST").count(), posts);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_status_github_refuses_is_recorded_with_why_and_tried_again() {
+        let st = crate::tasks::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        let slug = "octo/lci-refused";
+        let repo = Repo::new(&st, "demo");
+        repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", "true", "1m")]))], "Recipe");
+        let sha = repo.commit(&[("a.txt", "a\n")], "Work");
+        let path = format!("/repos/{slug}/statuses/{sha}");
+        fake.route("POST", &path, 502, json!({ "message": "Bad Gateway" }));
+
+        // GitHub refuses every post: the CI run goes on and ends all the same.
+        let (run, _) = request(&st, "demo", &sha, Some(slug)).await.unwrap();
+        assert_eq!(finished(&st, &run.id).await["state"], "passed");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let shown = loop {
+            let s = st.db.ci_statuses(Some(&run.id), "", "").unwrap().remove(0);
+            if !s.error.is_empty() && statuses(&fake, slug, &sha).iter().any(|(s, _)| s == "success") {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "no refused success: {s:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(shown.error.starts_with("GitHub 502") && shown.posted.is_empty() && !shown.settled && shown.tries > 0, "{shown:?}");
+
+        // GitHub takes it again: the next try posts the run's end, and the status settles.
+        fake.route("POST", &path, 201, json!({}));
+        post_statuses(&st, None).await;
+        let s = st.db.ci_statuses(Some(&run.id), "", "").unwrap().remove(0);
+        assert!(s.posted.starts_with("success Passed in ") && s.error.is_empty() && s.settled, "{s:?}");
+        let posts = statuses(&fake, slug, &sha).len();
+        post_statuses(&st, None).await;
+        assert_eq!(statuses(&fake, slug, &sha).len(), posts, "nothing more to post");
+    }
+
+    #[test]
+    fn a_status_description_fits_github_and_never_shows_this_machine() {
+        let mut run: CiRun = serde_json::from_value(json!({
+            "id": "r1", "project": "demo", "sha": "abcdef0123", "tree": "t", "content": "c", "branch": "main", "state": "error",
+            "error": "Loft CI won't run there: /Users/me/secret is inside a project.", "created_at": "2026-12-15T00:00:00Z",
+            "started_at": null, "ended_at": null, "duration_ms": null, "commands": [],
+        }))
+        .unwrap();
+        let (state, text) = status_of(&run, "abcdef0123");
+        assert_eq!((state, text.as_str()), ("error", "Loft couldn't run the CI recipe: the Delivery in Loft says why"));
+        run.error = Some(INTERRUPTED.into());
+        assert_eq!(status_of(&run, "abcdef0123").1, "Loft stopped before this CI run ended");
+        run.state = "failed".into();
+        let command = |name: String| CommandRun { phase: "check".into(), name, run: "x".into(), timeout: "1m".into(), timeout_secs: 60, state: "failed".into(), exit_code: Some(1), duration_ms: None };
+        run.commands = (0..40).map(|i| command(format!("check-{i}"))).collect();
+        let (state, text) = status_of(&run, "abcdef0123");
+        assert_eq!((state, text.chars().count()), ("failure", STATUS_DESCRIPTION));
+        assert!(text.starts_with("Failed: check-0, check-1") && text.ends_with('…'), "{text}");
     }
 }

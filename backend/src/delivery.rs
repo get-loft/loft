@@ -4339,7 +4339,7 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     // and with changes a red CI run stands while a green one doesn't.
     let rerun = !mine.is_empty() && t.verdicts.get(LOFT_CI).is_some_and(|v| v == "pass" || verdict == "pass");
     let asked = match mine.last().filter(|_| rerun) {
-        Some((sha, _)) => Some(crate::loft_ci::request(state, &d.project, sha).await.map(|(run, _)| run).map_err(|e| e.message())),
+        Some((sha, _)) => Some(crate::loft_ci::request(state, &d.project, sha, github_of(&d)).await.map(|(run, _)| run).map_err(|e| e.message())),
         None => None,
     };
     let pull = format!("{notes}\n\n{} committed on the {} `{}`: {shown}. Pull it before you fix.", me.name, branch_name(&d), d.branch).trim().to_string();
@@ -4896,7 +4896,9 @@ async fn includes(state: &AppState, repo: &str, head: &str, sha: &str) -> anyhow
 async fn ci_of(state: &AppState, repo: &str, sha: &str, since: &str, grace: i64) -> anyhow::Result<Ci> {
     use crate::prs::Check;
     let (runs, statuses) = crate::prs::commit_checks(state, repo, sha).await;
-    let (runs, statuses) = (runs?, statuses?);
+    let (runs, mut statuses) = (runs?, statuses?);
+    // Loft CI's own status is only for people to see: never a check to wait for, whoever wrote it.
+    statuses.retain(|s| s["context"] != crate::loft_ci::STATUS_CONTEXT);
     // A job cancelled because a newer run took its place on the same commit isn't a result: the newer one is.
     let Some(runs) = without_superseded(state, repo, sha, runs).await? else { return Ok(Ci::Running) };
     if runs.is_empty() && statuses.is_empty() {
@@ -5384,7 +5386,12 @@ async fn ask_loft_ci(state: &AppState, d: &Delivery, sha: &str) -> Option<Result
             return None;
         }
     }
-    Some(crate::loft_ci::request(state, &d.project, sha).await.map(|(run, _)| run).map_err(|e| e.message()))
+    Some(crate::loft_ci::request(state, &d.project, sha, github_of(d)).await.map(|(run, _)| run).map_err(|e| e.message()))
+}
+
+/// The GitHub repo where `d`'s CI runs show as the "Loft CI" status: its own, unless it is local.
+fn github_of(d: &Delivery) -> Option<&str> {
+    (!d.local).then_some(d.repo.as_str())
 }
 
 /// Ticket `t` waits for CI run `run` now, or, when Loft couldn't ask for one, for the user's Resume.
@@ -5441,7 +5448,7 @@ async fn follow_loft_ci(state: &AppState, d: &Delivery) -> Result<String, String
 async fn ask_loft_ci_again(state: &AppState, d: &Delivery, n: i64) -> Result<String, String> {
     let Some(t) = d.ticket(n) else { return Ok(String::new()) };
     let Some(sha) = crate::loft_ci::get(state, &t.loft_ci).map(|r| r.sha).or_else(|| t.commits.last().cloned()) else { return Ok(String::new()) };
-    let asked = crate::loft_ci::request(state, &d.project, &sha).await.map(|(run, _)| run).map_err(|e| e.message());
+    let asked = crate::loft_ci::request(state, &d.project, &sha, github_of(d)).await.map(|(run, _)| run).map_err(|e| e.message());
     let d = update(state, &d.repo, d.spec, |d| {
         if let Some(t) = d.ticket_mut(n) {
             set_loft_ci(t, &asked);

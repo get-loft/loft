@@ -444,6 +444,20 @@ fn is_true(b: &bool) -> bool {
     *b
 }
 
+/// The "Loft CI" commit status of one commit on GitHub (the `ci_statuses` table, loft_ci.rs).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CiStatus {
+    pub repo: String,
+    pub sha: String,
+    pub run_id: String,
+    /// What GitHub was last told: "<state> <description>", empty before the first post GitHub took.
+    pub posted: String,
+    /// Why the last try failed, empty once GitHub took one.
+    pub error: String,
+    pub tries: i64,
+    pub settled: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeliveryTicket {
     pub number: i64,
@@ -1557,6 +1571,22 @@ CREATE TABLE IF NOT EXISTS ci_runs (
     data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ci_runs_content ON ci_runs (project, content, state);
+-- The "Loft CI" commit status Loft CI shows on GitHub for each commit it was asked about (loft_ci.rs): the CI run it
+-- shows, what GitHub was last told (`posted`, "<state> <description>"), and the last try's `error`, so a status GitHub
+-- refused is tried again from `next_at`. `settled` once the run's end was posted. Loft never reads the status back.
+CREATE TABLE IF NOT EXISTS ci_statuses (
+    repo TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    posted TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    tries INTEGER NOT NULL DEFAULT 0,
+    next_at TEXT NOT NULL DEFAULT '',
+    settled INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (repo, sha)
+);
+CREATE INDEX IF NOT EXISTS ci_statuses_run ON ci_statuses (run_id);
 "#;
 
 /// Run ends saved before #164 hold Claude Code's running total for the session, not the run's own cost.
@@ -2992,6 +3022,55 @@ impl Db {
         let mut st = c.prepare("SELECT data FROM ci_runs WHERE state IN (SELECT value FROM json_each(?1)) ORDER BY created_at, rowid")?;
         let rows = st.query_map([states], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(rows)
+    }
+
+    /// Commit `sha` of `repo` shows CI run `run_id` on GitHub: a commit that showed another run starts over.
+    pub fn show_ci_status(&self, repo: &str, sha: &str, run_id: &str, now: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "INSERT INTO ci_statuses (repo, sha, run_id, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (repo, sha) DO UPDATE SET run_id = ?3, posted = CASE WHEN run_id = ?3 THEN posted ELSE '' END,
+               error = '', tries = 0, next_at = '', settled = CASE WHEN run_id = ?3 THEN settled ELSE 0 END,
+               created_at = CASE WHEN run_id = ?3 THEN created_at ELSE ?4 END",
+            params![repo, sha, run_id, now],
+        )?;
+        Ok(())
+    }
+
+    /// The commit statuses that show CI run `run_id`, or with None, every one not settled whose next try is due at
+    /// `now` and that was asked for after `since`.
+    pub fn ci_statuses(&self, run_id: Option<&str>, now: &str, since: &str) -> Result<Vec<CiStatus>> {
+        let c = self.0.lock().unwrap();
+        let cols = "repo, sha, run_id, posted, error, tries, settled";
+        let row = |r: &rusqlite::Row| Ok(CiStatus { repo: r.get(0)?, sha: r.get(1)?, run_id: r.get(2)?, posted: r.get(3)?, error: r.get(4)?, tries: r.get(5)?, settled: r.get(6)? });
+        let rows = match run_id {
+            Some(id) => c.prepare(&format!("SELECT {cols} FROM ci_statuses WHERE run_id = ?1 ORDER BY created_at, rowid"))?.query_map([id], row)?.collect::<rusqlite::Result<Vec<_>>>()?,
+            None => c
+                .prepare(&format!("SELECT {cols} FROM ci_statuses WHERE settled = 0 AND next_at <= ?1 AND created_at > ?2 ORDER BY created_at, rowid"))?
+                .query_map(params![now, since], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        };
+        Ok(rows)
+    }
+
+    /// GitHub took `posted` for commit `sha` of `repo`, while it still shows CI run `run_id`.
+    pub fn ci_status_posted(&self, repo: &str, sha: &str, run_id: &str, posted: &str, settled: bool) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "UPDATE ci_statuses SET posted = ?4, settled = ?5, error = '', tries = 0, next_at = '' WHERE repo = ?1 AND sha = ?2 AND run_id = ?3",
+            params![repo, sha, run_id, posted, settled],
+        )?;
+        Ok(())
+    }
+
+    /// GitHub refused the status of commit `sha` of `repo` (`error`): tried again from `next_at`.
+    pub fn ci_status_failed(&self, repo: &str, sha: &str, run_id: &str, error: &str, next_at: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "UPDATE ci_statuses SET error = ?4, tries = tries + 1, next_at = ?5 WHERE repo = ?1 AND sha = ?2 AND run_id = ?3",
+            params![repo, sha, run_id, error, next_at],
+        )?;
+        Ok(())
     }
 
     pub fn save_workflow_push(&self, repo: &str, sha: &str, at: &str, data: &str) -> Result<()> {

@@ -96,6 +96,25 @@ recipe's text, not for the commit. Asking for a commit whose content already has
 (`reused`), even when it came from another commit (a merge, a rebase, an empty commit). A red one runs again. Asking
 for content that is queued or running returns that run.
 
+## The "Loft CI" status on GitHub
+
+Each commit Loft CI is asked about shows its CI run on GitHub as a commit status named **Loft CI**, so you and your
+colleagues see it on the PR: pending while the run waits its turn or runs, then green, or red with the commands that
+failed (`Failed: test, lint (timed out)`). A run Loft couldn't run is an error that says only that: never a path or a
+log of your machine. A commit whose content already has a green CI run gets the green status at once, without
+running again.
+
+The status is only for people to see. Loft never reads it back: a ticket closes on Loft's own record of the CI run,
+so a green "Loft CI" someone else writes on GitHub closes nothing. When Loft follows the CI on GitHub (the ready PR, or
+each ticket with GitHub CI with Loft CI), a "Loft CI" status is never one of the checks it waits for.
+
+Posting it never holds a Delivery. A status GitHub refuses (a token without the right to write statuses, GitHub down)
+is recorded with why, under the run's `github_statuses`, and tried again a minute later, then less and less often,
+for a day.
+
+The commit statuses go to the Delivery's repo, or, for a CI run asked for through the API, to the project's `origin`
+when it is on GitHub.
+
 ## API
 
 - `POST /api/loft-ci/runs` with `{ "project": "<project>", "sha": "<commit>" }` asks for a CI run of the commit (a
@@ -106,6 +125,8 @@ for content that is queued or running returns that run.
   started and ended, `duration_ms`, and each command: its `phase` (`prepare` or `check`), `name`, `run`, `timeout`,
   `state` (`waiting`, `running`, `passed`, `failed`, `timed_out` or `skipped`), `exit_code`, `duration_ms` and `log`
   (its last 1 MB; `log_truncated` when there was more). A running command's log is what it printed so far.
+  `github_statuses` lists the commits that show it on GitHub: each one's `repo`, `sha`, what GitHub was last told
+  (`posted`, empty before it took one), the last refused try's `error` and the number of `tries` since.
 - `GET /api/loft-ci/recipe?project=<project>` says whether the project has Loft CI (`on`), with the base branch and
   the recipe's commands, or `why` not.
 
