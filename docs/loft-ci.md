@@ -68,7 +68,8 @@ timeout = "20m"
 - Nothing else is allowed: an unknown key (a typo like `timout`) is an error, not ignored.
 
 Loft reads the recipe from the project's **base branch** (the `base_branch` Project setting, or the repo's default
-branch), never from the commit it checks, so a branch can't change the checks it is held to. A recipe that isn't
+branch), never from the commit it checks, so a branch can't change the checks it is held to: a change to it counts only once
+you approve it (see [A change to the recipe](#a-change-to-the-recipe)). A recipe that isn't
 valid TOML, misses a key or has a bad value is refused with what is wrong: `loft-ci.toml on `main` isn't a valid CI
 recipe: `test` has the timeout `ten minutes`, which isn't a duration like `90s`, `10m` or `1h30m``.
 
@@ -160,7 +161,8 @@ when it is on GitHub.
   started and ended, `duration_ms`, and each command: its `phase` (`prepare` or `check`), `name`, `run`, `timeout`,
   `state` (`waiting`, `running`, `passed`, `failed`, `timed_out` or `skipped`), `exit_code`, `duration_ms` and `log`
   (its last 1 MB; `log_truncated` when there was more). A running command's log is what it printed so far.
-  `environment` is `{ "command": <index>, "why": "…" }` for a run that failed for the machine, else null; `first`,
+  `environment` is `{ "command": <index>, "why": "…" }` for a run that failed for the machine, else null; `approved` is
+  true when the run used the commit's own recipe, a change you approved for its Delivery. `first`,
   for a run Loft ran again from scratch, is its first attempt's commands, each with its `log` too; `flaky` names the
   checks that failed first in a run that then passed. `github_statuses` lists the commits that show it on GitHub: each one's `repo`, `sha`, what GitHub was last told
   (`posted`, empty before it took one), the last refused try's `error` and the number of `tries` since.
@@ -197,3 +199,21 @@ repo's CI on GitHub, ticket by ticket:
 
 A project whose repo is on GitHub is asked through GitHub's API whether it has the recipe, so a project without one
 gets no checkout. Without a recipe, a Delivery waits for the CI on GitHub as before.
+
+## A change to the recipe
+
+An agent can't make its CI pass by changing the recipe in its own PR (ADR 0012). A commit a ticket delivers whose
+`loft-ci.toml` differs from the base branch's still gets its CI run with the **base branch's** recipe, and the change
+waits for you in Needs you: **Approve the CI recipe change: spec #412 Offline sync**, with the diff (the base branch's
+recipe to the branch's, whole), **Approve**, **Refuse** and the spec PR.
+
+- One item a version of the recipe: a later ticket bringing the same change isn't asked about again.
+- **Approve**: the Delivery's CI runs use that version from then on, on each commit that has it, and the spec's thread
+  says "You approved the CI recipe change: CI runs of this Delivery use it from now on." Its CI runs say `approved`.
+- **Refuse**: the base branch's recipe stays, the thread says so, and the Dev hears it in its next Change round, once,
+  with the reviewers' notes: put the recipe back as the base branch has it, and make the ticket pass with that one.
+- A new change after a decision is a new version, asked about again, and until then CI runs use the base branch's.
+- A change Loft can't ask about, because you couldn't see all of it (invisible characters, something that looks like a
+  secret the card would hide) or it can't count (it isn't a valid recipe, or the branch removes the file: a branch
+  can't turn Loft CI off), is refused by Loft itself; the Dev hears why in its next Change round.
+- Only you decide, from your own apps (`POST /api/deliveries/ci-recipe`): no agent tool approves a recipe.

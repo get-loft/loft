@@ -372,14 +372,15 @@ const SYNTAX: Record<Exclude<Kind, null>, string> = {
 /** The `code-block`: the code Component and every fenced block in a message's Markdown. A head line with the file
  * name, the language as the agent wrote it and Copy, then the code in the `syntax` colours (plain in a language the
  * highlighter doesn't know). It never wraps: it scrolls sideways inside its frame. Past 24 lines the rest fades out
- * and Show all opens it in place; Copy always copies the whole code. */
-export function CodeBlock({ code, language, file }: { code: string; language?: string; file?: string }) {
+ * and Show all opens it in place, unless it is shown `whole` (what the user approves); Copy always copies the whole
+ * code. */
+export function CodeBlock({ code, language, file, whole = false }: { code: string; language?: string; file?: string; whole?: boolean }) {
   const [all, setAll] = useState(false);
   const [copied, copy] = useCopied();
   const area = useRef<HTMLPreElement>(null);
   const lang = language?.trim();
   const lines = code.replace(/\n$/, "").split("\n");
-  const cut = !all && lines.length > SHORT_LINES;
+  const cut = !whole && !all && lines.length > SHORT_LINES;
   const shown = (cut ? lines.slice(0, SHORT_LINES) : lines).join("\n");
   const tokens = highlight(shown, lang) ?? [{ text: shown, kind: null }];
   return (

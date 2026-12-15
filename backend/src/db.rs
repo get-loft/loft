@@ -186,6 +186,10 @@ pub struct Delivery {
     /// API list them, so an intermittent bug isn't hidden. Kept across reopens.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flaky: Vec<Flaky>,
+    /// The changes its branch made to the CI recipe (spec #703), one per version of the branch's recipe, oldest first:
+    /// its CI runs keep the base branch's recipe until the user approves one in Needs you (`crate::loft_ci`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipe_changes: Vec<RecipeChange>,
     /// While a job of the CI Loft follows sits queued with none running: since when (RFC 3339), the later of when it
     /// queued and when the CI last moved, or when Resume gave it another `CI_QUEUE_MINUTES`. Empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -393,6 +397,33 @@ pub struct Flaky {
     pub url: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tickets: Vec<i64>,
+}
+
+/// See [`Delivery::recipe_changes`]: the CI recipe a commit of the Delivery's branch has, when it differs from the base
+/// branch's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecipeChange {
+    /// What tells one version from another: a hash of `text` (`crate::loft_ci::recipe_version`).
+    pub version: String,
+    /// The branch's recipe; empty when the branch removed it.
+    pub text: String,
+    /// The base branch's recipe when Loft last saw this version, and the base branch's name.
+    pub base: String,
+    pub branch: String,
+    /// The commit it was first seen on, and the ticket that commit delivered.
+    pub sha: String,
+    pub ticket: i64,
+    /// `asked` (in Needs you), `approved` (its CI runs use it from then on) or `refused`: by the user, or by Loft
+    /// for one it couldn't ask about (`why`). The base branch's recipe stays unless approved.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+    pub at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub decided_at: String,
+    /// Refused, and the Dev heard it in a Change round.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
 }
 
 /// See [`Delivery::billing`].
@@ -2822,6 +2853,7 @@ impl Db {
                 infra: None,
                 ci_rerun: None,
                 flaky: vec![],
+                recipe_changes: vec![],
                 ci_queued_since: String::new(),
                 ci_head: String::new(),
                 ci_head_seen: String::new(),

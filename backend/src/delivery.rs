@@ -100,6 +100,7 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
                 infra: None,
                 ci_rerun: None,
                 flaky: vec![],
+                recipe_changes: vec![],
                 ci_queued_since: String::new(),
                 ci_head: String::new(),
                 ci_head_seen: String::new(),
@@ -2694,7 +2695,16 @@ async fn change_round(state: &AppState, d: &Delivery, n: i64) -> Result<String, 
         (r, Some(a)) => format!("{} ({a})", crate::planning::role_label(r)),
         (r, None) => crate::planning::role_label(r).to_string(),
     };
-    let notes = by.iter().map(|r| format!("## {}\n\n{}", heading(r), t.asks[r].trim())).collect::<Vec<_>>().join("\n\n");
+    let mut notes = by.iter().map(|r| format!("## {}\n\n{}", heading(r), t.asks[r].trim())).collect::<Vec<_>>().join("\n\n");
+    // A change to the CI recipe refused since the last round: the Dev hears it once, in this one.
+    let recipe = refused_recipes(d);
+    let d = &match recipe.is_empty() {
+        true => d.clone(),
+        false => {
+            notes = format!("{notes}\n\n{recipe}");
+            update(state, &d.repo, d.spec, |d| d.recipe_changes.iter_mut().filter(|c| c.state == "refused").for_each(|c| c.told = true)).ok_or("The Delivery record couldn't be saved.")?
+        }
+    };
     let who: Vec<String> = by
         .iter()
         .map(|r| match (r.as_str(), agent(r)) {
@@ -3710,7 +3720,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     // With Loft CI its CI run starts now, on the commit delivered, beside its reviews; the one it had before is cancelled.
     let replaced = t.loft_ci.clone();
     let loft = match commits.last().filter(|_| !d.local) {
-        Some(sha) => ask_loft_ci(state, &d, sha).await,
+        Some(sha) => ask_loft_ci(state, &d, n, sha).await,
         None => None,
     };
     // A plan kept in Loft has no GitHub CI to follow, and with the CI mode `at the end`, or Loft CI, it's followed once
@@ -4405,7 +4415,7 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     // and with changes a red CI run stands while a green one doesn't.
     let rerun = !mine.is_empty() && t.verdicts.get(LOFT_CI).is_some_and(|v| v == "pass" || verdict == "pass");
     let asked = match mine.last().filter(|_| rerun) {
-        Some((sha, _)) => Some(crate::loft_ci::request(state, &d.project, sha, github_of(&d)).await.map(|(run, _)| run).map_err(|e| e.message())),
+        Some((sha, _)) => Some(loft_ci_request(state, &d, n, sha).await),
         None => None,
     };
     let pull = format!("{notes}\n\n{} committed on the {} `{}`: {shown}. Pull it before you fix.", me.name, branch_name(&d), d.branch).trim().to_string();
@@ -5447,7 +5457,7 @@ async fn ci_failed(state: &AppState, d: &Delivery, t: &DeliveryTicket, head: &st
 /// What Loft CI says to commit `sha` of a ticket of `d`: None when its project has no Loft CI, or Loft can't tell (the
 /// ticket then waits as it would without one); else its CI run (one of the same content already green, queued or
 /// running, or a new one queued), or why Loft couldn't ask for it.
-async fn ask_loft_ci(state: &AppState, d: &Delivery, sha: &str) -> Option<Result<crate::loft_ci::CiRun, String>> {
+async fn ask_loft_ci(state: &AppState, d: &Delivery, n: i64, sha: &str) -> Option<Result<crate::loft_ci::CiRun, String>> {
     match loft_ci_on(state, d).await {
         Ok(true) => {}
         Ok(false) => return None,
@@ -5456,7 +5466,125 @@ async fn ask_loft_ci(state: &AppState, d: &Delivery, sha: &str) -> Option<Result
             return None;
         }
     }
-    Some(crate::loft_ci::request(state, &d.project, sha, github_of(d)).await.map(|(run, _)| run).map_err(|e| e.message()))
+    Some(loft_ci_request(state, d, n, sha).await)
+}
+
+/// Loft CI's run of commit `sha` of `d`'s branch, which ticket #n delivers: with the base branch's recipe, or the
+/// commit's own once the user approved that change for `d`. A commit whose recipe differs from the base branch's
+/// records the change ([`note_recipe`]).
+async fn loft_ci_request(state: &AppState, d: &Delivery, n: i64, sha: &str) -> Result<crate::loft_ci::CiRun, String> {
+    // Read again: the user may have approved a change since `d` was read.
+    let changes = state.db.get_delivery(&d.repo, d.spec).ok().flatten().map_or_else(|| d.recipe_changes.clone(), |d| d.recipe_changes);
+    let approved: Vec<String> = changes.iter().filter(|c| c.state == "approved").map(|c| c.version.clone()).collect();
+    let (run, _, changed) = crate::loft_ci::request_in(state, &d.project, sha, github_of(d), &approved).await.map_err(|e| e.message())?;
+    if let Some(c) = changed {
+        note_recipe(state, d, n, &run.sha, c);
+    }
+    Ok(run)
+}
+
+/// Records the change commit `sha` (ticket #n's) makes to the CI recipe of `d`'s base branch, once per version of the
+/// recipe: asked about in Needs you, where only the user approves it, or refused by Loft when the user couldn't see all
+/// of it or it can't count (`problem`), which the Dev hears in its next Change round. A version seen before stays as it
+/// was decided; one still asked about gets the base branch's recipe as it is now, for its diff.
+fn note_recipe(state: &AppState, d: &Delivery, n: i64, sha: &str, c: crate::loft_ci::Changed) {
+    let version = c.version();
+    let saved = update(state, &d.repo, d.spec, |d| match d.recipe_changes.iter_mut().find(|x| x.version == version) {
+        Some(x) => {
+            if x.state == "asked" {
+                (x.base, x.branch) = (c.base.clone(), c.branch.clone());
+            }
+        }
+        None => d.recipe_changes.push(crate::db::RecipeChange {
+            version: version.clone(),
+            text: c.text.clone(),
+            base: c.base.clone(),
+            branch: c.branch.clone(),
+            sha: sha.into(),
+            ticket: n,
+            state: if c.problem.is_some() { "refused" } else { "asked" }.into(),
+            why: c.problem.clone().unwrap_or_default(),
+            at: crate::db::now(),
+            decided_at: if c.problem.is_some() { crate::db::now() } else { String::new() },
+            told: false,
+        }),
+    });
+    if saved.is_none() {
+        tracing::warn!("delivery {}#{}: couldn't record the change to {} on `{}`", d.repo, d.spec, crate::loft_ci::RECIPE_FILE, short(sha));
+    }
+}
+
+/// The CI recipe changes of `d` refused that its Dev hasn't heard of yet, as a section of a Change round's list; empty
+/// without one.
+fn refused_recipes(d: &Delivery) -> String {
+    let file = crate::loft_ci::RECIPE_FILE;
+    let lines: Vec<String> = d
+        .recipe_changes
+        .iter()
+        .filter(|c| c.state == "refused" && !c.told)
+        .map(|c| match c.why.as_str() {
+            "" => format!("The user refused the change to `{file}` on `{}`: CI runs of this Delivery keep the version on `{}`.", short(&c.sha), c.branch),
+            why => format!("Loft didn't ask the user about the change to `{file}` on `{}`, since {why}: CI runs of this Delivery keep the version on `{}`.", short(&c.sha), c.branch),
+        })
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let branch = d.recipe_changes.iter().rev().find(|c| c.state == "refused" && !c.told).map(|c| c.branch.as_str()).unwrap_or_default();
+    format!("## CI recipe\n\n{}\n\nPut `{file}` back as `{branch}` has it, so the PR doesn't carry the change, and make the ticket pass with that recipe.", lines.join("\n"))
+}
+
+#[derive(serde::Deserialize)]
+pub struct RecipeDecision {
+    repo: String,
+    spec: i64,
+    version: String,
+    approve: bool,
+}
+
+/// `POST /api/deliveries/ci-recipe` with `{ repo, spec, version, approve }`: Approve or Refuse on the Needs you item of
+/// a change a Delivery's branch made to the CI recipe. Only the user, from their own endpoints (ADR 0004): no agent tool
+/// calls it, so an agent can't make its own CI pass by changing the recipe. Approved, that version is the recipe of the
+/// Delivery's CI runs from then on, while its commits have it; refused, the base branch's stays, and the Dev hears it in
+/// its next Change round. Either is a line in the spec's thread. Refused, saying why, for a change that isn't asked
+/// about.
+pub async fn recipe_route(State(state): State<AppState>, Json(w): Json<RecipeDecision>) -> ApiResult<Value> {
+    let message = decide_recipe(&state, &w.repo, w.spec, &w.version, w.approve).await.map_err(bad)?;
+    Ok(Json(json!({ "ok": true, "message": message })))
+}
+
+/// See [`recipe_route`]. The line said in the spec's thread.
+pub(crate) async fn decide_recipe(state: &AppState, repo: &str, spec: i64, version: &str, approve: bool) -> Result<String, String> {
+    let _held = state.publish_locks.of(repo).lock_owned().await;
+    let d = state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.ok_or_else(|| format!("Spec #{spec} on {repo} has no Delivery."))?;
+    let file = crate::loft_ci::RECIPE_FILE;
+    let c = d.recipe_changes.iter().find(|c| c.version == version).ok_or_else(|| format!("{} has no change to {file} like that.", subject(&d)))?;
+    match c.state.as_str() {
+        "asked" => {}
+        "approved" => return Err(format!("This change to {file} was already approved.")),
+        _ => return Err(format!("This change to {file} was already refused.")),
+    }
+    if !IN_WORK.contains(&d.state.as_str()) {
+        return Err(format!("The Delivery of {} has ended, so its CI recipe no longer counts.", subject(&d)));
+    }
+    let branch = c.branch.clone();
+    let d = update(state, repo, spec, |d| {
+        if let Some(c) = d.recipe_changes.iter_mut().find(|c| c.version == version) {
+            c.state = if approve { "approved" } else { "refused" }.into();
+            c.decided_at = crate::db::now();
+        }
+    })
+    .ok_or("Nothing was saved: the Delivery record couldn't be saved.")?;
+    let line = if approve {
+        "You approved the CI recipe change: CI runs of this Delivery use it from now on.".to_string()
+    } else {
+        format!("You refused the CI recipe change: CI runs keep the version on {branch}, and the Dev hears it in the next Change round.")
+    };
+    if let Some(x) = delivery_task(state, &d) {
+        crate::tasks::log_status(state, &x, "user", &line);
+    }
+    tracing::info!("delivery {repo}#{spec}: the user {} the change to {file}", if approve { "approved" } else { "refused" });
+    Ok(line)
 }
 
 /// The GitHub repo where `d`'s CI runs show as the "Loft CI" status: its own, unless it is local.
@@ -5523,7 +5651,7 @@ async fn follow_loft_ci(state: &AppState, d: &Delivery) -> Result<String, String
 async fn ask_loft_ci_again(state: &AppState, d: &Delivery, n: i64) -> Result<String, String> {
     let Some(t) = d.ticket(n) else { return Ok(String::new()) };
     let Some(sha) = crate::loft_ci::get(state, &t.loft_ci).map(|r| r.sha).or_else(|| t.commits.last().cloned()) else { return Ok(String::new()) };
-    let asked = crate::loft_ci::request(state, &d.project, &sha, github_of(d)).await.map(|(run, _)| run).map_err(|e| e.message());
+    let asked = loft_ci_request(state, d, n, &sha).await;
     let d = update(state, &d.repo, d.spec, |d| {
         if let Some(t) = d.ticket_mut(n) {
             set_loft_ci(t, &asked);

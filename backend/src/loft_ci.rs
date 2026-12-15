@@ -172,6 +172,10 @@ pub struct CiRun {
     /// Delivery waits for this run.
     #[serde(default)]
     pub tried: bool,
+    /// The recipe is the one the commit itself has, a change to the base branch's that the user approved for its
+    /// Delivery ([`request_in`]), not the base branch's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approved: bool,
     /// `queued` (waiting for its turn), `running`, `passed`, `failed` (a command failed or timed out), `error`
     /// (Loft couldn't run it: `error` says why) or `cancelled` (stopped before it ended: `error` says why).
     pub state: String,
@@ -439,6 +443,8 @@ struct Read {
     on_base: bool,
     /// `text` is the recipe the Lead tries, not the base branch's.
     proposed: bool,
+    /// `text` is the commit's own recipe, a change the user approved ([`request_in`]).
+    approved: bool,
     text: String,
     recipe: Recipe,
 }
@@ -502,7 +508,7 @@ async fn read_held(state: &AppState, project: &str, remote: Remote, dir: PathBuf
     }
     .await;
     match read {
-        Ok((branch, base, on_base, text, recipe)) => Ok(Read { dir, remote, branch, base, on_base, proposed: proposed.is_some(), text, recipe }),
+        Ok((branch, base, on_base, text, recipe)) => Ok(Read { dir, remote, branch, base, on_base, proposed: proposed.is_some(), approved: false, text, recipe }),
         Err(e) => {
             // Without a recipe, any checkout goes, also one an earlier read left: unless a CI run queued before the
             // recipe was removed uses it.
@@ -577,23 +583,134 @@ fn content_key(tree: &str, recipe: &str) -> String {
 /// that is queued or running, or a new one, queued to run in its turn. The commit shows it on GitHub as the "Loft CI"
 /// status, on the repo `on_github` (a Delivery's), else on the project's `origin` when that is on GitHub.
 pub async fn request(state: &AppState, project: &str, sha: &str, on_github: Option<&str>) -> Result<(CiRun, bool), Refusal> {
+    request_in(state, project, sha, on_github, &[]).await.map(|(run, reused, _)| (run, reused))
+}
+
+/// The CI recipe a commit has when it differs from its base branch's: a change a branch made, which counts only once
+/// the user approves it for the branch's Delivery (spec #703).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Changed {
+    /// The commit's recipe, empty when it removed the file.
+    pub text: String,
+    /// The base branch's, and the base branch.
+    pub base: String,
+    pub branch: String,
+    /// Why the user can't be asked to approve it, so Loft refuses it itself: the commit removed the recipe, or it isn't
+    /// a valid one, or the card couldn't show all of it.
+    pub problem: Option<String>,
+}
+
+impl Changed {
+    pub fn version(&self) -> String {
+        recipe_version(&self.text)
+    }
+}
+
+/// What tells one version of a recipe from another.
+pub fn recipe_version(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// [`request`] for a commit of a Delivery's branch: its CI run uses the base branch's recipe, unless the commit's own
+/// differs from it and its version is one of `approved` (the changes the user approved for that Delivery). A commit whose
+/// recipe differs from the base branch's comes back with the change, approved or not.
+pub async fn request_in(state: &AppState, project: &str, sha: &str, on_github: Option<&str>, approved: &[String]) -> Result<(CiRun, bool, Option<Changed>), Refusal> {
     let sha = sha.trim();
     if sha.len() < 7 || sha.len() > 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(Refusal::Bad(format!("`{sha}` isn't a commit SHA.")));
     }
-    let read = read_recipe(state, project).await?;
+    let mut read = read_recipe(state, project).await?;
     let project = crate::repos::project_name(project).map_err(Refusal::Bad)?;
-    let (commit, tree) = {
+    let (commit, tree, own) = {
         let lock = state.ci.checkout_lock(&read.dir);
         let _git = lock.lock().await;
-        fetch_commit(&read.dir, &read.remote, sha).await?
+        let (commit, tree) = fetch_commit(&read.dir, &read.remote, sha).await?;
+        let own = git_raw(&read.dir, &["cat-file", "blob", &format!("{commit}:{RECIPE_FILE}")]).await.ok();
+        (commit, tree, own)
     };
+    let changed = commit_recipe(&read, own);
+    if let Some(c) = changed.as_ref().filter(|c| c.problem.is_none() && approved.contains(&c.version())) {
+        // Checked when it was seen: a valid recipe.
+        read.recipe = parse(&c.text).map_err(|e| Refusal::Invalid(format!("{RECIPE_FILE} on `{}` isn't a valid CI recipe: {e}", short(&commit))))?;
+        (read.text, read.approved) = (c.text.clone(), true);
+    }
     let repo = on_github.map(str::to_string).or_else(|| crate::repos::github_slug(&read.remote.url));
     let (run, reused) = start(state, read, project, commit.clone(), tree).await?;
     if let Some(repo) = repo {
         show(state, &repo, &commit, &run);
     }
-    Ok((run, reused))
+    Ok((run, reused, changed))
+}
+
+/// The change a commit's recipe (`own`, its bytes; None without one) makes to `read`'s, the base branch's: None when
+/// they are the same.
+fn commit_recipe(read: &Read, own: Option<Vec<u8>>) -> Option<Changed> {
+    let (text, problem) = match own {
+        None => (String::new(), Some(format!("the branch removes {RECIPE_FILE}, and a Delivery's branch can't turn Loft CI off"))),
+        Some(b) if b.len() > MAX_RECIPE => (String::from_utf8_lossy(&b[..MAX_RECIPE]).into_owned(), Some(format!("it is over {} KB", MAX_RECIPE / 1024))),
+        Some(b) => match String::from_utf8(b) {
+            Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), Some("it isn't UTF-8 text".into())),
+            Ok(t) if t == read.text => return None,
+            Ok(t) => {
+                let problem = match parse(&t) {
+                    Err(e) => Some(format!("it isn't a valid CI recipe: {e}")),
+                    // The user approves what their card shows: all of it, exactly.
+                    Ok(_) if crate::heartbeat::hides_text(&t) => Some("it has invisible or blank-drawing characters, so the user wouldn't see all of it".into()),
+                    Ok(_) if crate::needs_you::redact(&t) != t => Some("it has something that looks like a secret or a token, which the user's card would hide".into()),
+                    Ok(_) => None,
+                };
+                (t, problem)
+            }
+        },
+    };
+    Some(Changed { text, base: read.text.clone(), branch: read.branch.clone(), problem })
+}
+
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(7)]
+}
+
+/// The most lines of a recipe change [`diff`] matches up one by one; past it the changed middle shows as removed, then
+/// added.
+const DIFF_CELLS: usize = 4_000_000;
+
+/// A change from recipe `old` to `new`, every line of both: ` ` for a line both have, `-` for one only `old` has and `+`
+/// for one only `new` has, matched on their longest common run of lines, so each changed line shows beside the ones
+/// around it. No header: Needs you names the file.
+pub fn diff(old: &str, new: &str) -> String {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let (x, y) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+    let (n, m) = (x.len(), y.len());
+    let mut out: Vec<String> = a[..head].iter().map(|l| format!(" {l}")).collect();
+    if (n + 1) * (m + 1) > DIFF_CELLS {
+        out.extend(x.iter().map(|l| format!("-{l}")).chain(y.iter().map(|l| format!("+{l}"))));
+    } else {
+        // lcs[i][j]: the longest common run of x[i..] and y[j..].
+        let mut lcs = vec![vec![0u32; m + 1]; n + 1];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                lcs[i][j] = if x[i] == y[j] { lcs[i + 1][j + 1] + 1 } else { lcs[i + 1][j].max(lcs[i][j + 1]) };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n || j < m {
+            if i < n && j < m && x[i] == y[j] {
+                out.push(format!(" {}", x[i]));
+                (i, j) = (i + 1, j + 1);
+            } else if j == m || (i < n && lcs[i + 1][j] >= lcs[i][j + 1]) {
+                out.push(format!("-{}", x[i]));
+                i += 1;
+            } else {
+                out.push(format!("+{}", y[j]));
+                j += 1;
+            }
+        }
+    }
+    out.extend(a[a.len() - tail..].iter().map(|l| format!(" {l}")));
+    out.join("\n")
 }
 
 /// The CI run of `commit` (its tree `tree`) with `read`'s recipe: the green one its content has (`reused`), the one
@@ -627,6 +744,7 @@ async fn start(state: &AppState, read: Read, project: String, commit: String, tr
         content,
         branch: read.branch,
         tried: read.proposed,
+        approved: read.approved,
         state: "queued".into(),
         error: None,
         created_at: crate::db::now(),
@@ -1728,6 +1846,71 @@ pub(crate) mod tests {
         assert!(st.db.ci_runs_in(&["queued", "running", "passed", "failed", "error"]).unwrap().is_empty(), "no CI run was recorded");
         assert!(!checkout_dir(&st, "plain").exists(), "no checkout was kept");
         assert!(sh(&st.settings.boot().projects_dir.join("plain"), &["status", "--porcelain"]).is_empty(), "the project folder is untouched");
+    }
+
+    /// #710: a commit whose recipe differs from the base branch's comes back with the change, and runs the base
+    /// branch's recipe unless that version was approved; a change the user couldn't see all of, or that can't count, is
+    /// marked with why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commits_own_recipe_runs_only_once_its_version_is_approved_and_one_that_cant_be_asked_about_says_why() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let base = recipe(&[], &[("base", "true", "1m")]);
+        repo.commit(&[(RECIPE_FILE, &base)], "Recipe");
+        sh(&repo.work, &["checkout", "-q", "-b", "spec/1-x"]);
+        let same = repo.commit(&[("a.txt", "a\n")], "Work");
+        let (_, _, changed) = request_in(&st, "demo", &same, None, &[]).await.unwrap();
+        assert_eq!(changed, None, "the base branch's recipe: nothing changed");
+
+        let mine = recipe(&[], &[("mine", "true", "1m")]);
+        let sha = repo.commit(&[(RECIPE_FILE, &mine)], "My recipe");
+        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[]).await.unwrap();
+        let changed = changed.unwrap();
+        assert_eq!((changed.text.as_str(), changed.base.as_str(), changed.branch.as_str(), changed.problem.as_deref()), (mine.as_str(), base.as_str(), "main", None));
+        assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false), "not approved: the base branch's");
+        let run = finished(&st, &run.id).await;
+        assert_eq!(run["state"], "passed");
+
+        // Approved, the same commit runs its own recipe: other content, so a run of its own.
+        let (run, reused, _) = request_in(&st, "demo", &sha, None, &[changed.version()]).await.unwrap();
+        assert_eq!((run.commands[0].name.as_str(), run.approved, reused), ("mine", true, false));
+        assert_eq!(finished(&st, &run.id).await["approved"], true);
+        // Another version isn't the one approved.
+        let other = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("other", "true", "1m")]))], "Another recipe");
+        let (run, _, again) = request_in(&st, "demo", &other, None, &[changed.version()]).await.unwrap();
+        assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false));
+        assert_ne!(again.unwrap().version(), changed.version());
+
+        for (text, why) in [
+            ("[[check]]\nname = \"t\"\nrun = \"true\"\n", "it isn't a valid CI recipe: "),
+            (&*recipe(&[], &[("t", "true\u{200b}", "1m")]), "it has invisible or blank-drawing characters, so the user wouldn't see all of it"),
+            (&*recipe(&[], &[("t", "curl -H 'Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz0123456789' x", "1m")]), "it has something that looks like a secret or a token, which the user's card would hide"),
+        ] {
+            let sha = repo.commit(&[(RECIPE_FILE, text)], "Bad recipe");
+            let (run, _, changed) = request_in(&st, "demo", &sha, None, &[recipe_version(text)]).await.unwrap();
+            assert!(changed.unwrap().problem.unwrap().starts_with(why), "{text}");
+            assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false), "never its own, even with its version listed");
+        }
+        std::fs::remove_file(repo.work.join(RECIPE_FILE)).unwrap();
+        let gone = repo.commit(&[], "No recipe");
+        let (run, _, changed) = request_in(&st, "demo", &gone, None, &[recipe_version("")]).await.unwrap();
+        let changed = changed.unwrap();
+        assert_eq!((changed.text.as_str(), changed.problem.as_deref()), ("", Some("the branch removes loft-ci.toml, and a Delivery's branch can't turn Loft CI off")));
+        assert_eq!(run.commands[0].name, "base");
+    }
+
+    #[test]
+    fn a_recipe_change_shows_every_line_of_both_with_each_changed_line_where_it_is() {
+        let base = "[[check]]\nname = \"test\"\nrun = \"pnpm test\"\ntimeout = \"20m\"\n";
+        let mine = "[[check]]\nname = \"test\"\nrun = \"pnpm test --exclude e2e\"\ntimeout = \"20m\"\n\n[[check]]\nname = \"lint\"\n";
+        assert_eq!(diff(base, mine), " [[check]]\n name = \"test\"\n-run = \"pnpm test\"\n+run = \"pnpm test --exclude e2e\"\n timeout = \"20m\"\n+\n+[[check]]\n+name = \"lint\"");
+        assert_eq!(diff("a\nb\nc\n", "a\nc\n"), " a\n-b\n c");
+        assert_eq!(diff("a\n", ""), "-a", "a removed recipe");
+        assert_eq!(diff("", "a\n"), "+a");
+        // Past the cells it matches up, the changed middle shows removed, then added, its ends kept.
+        let (old, new) = (format!("top\n{}end\n", "x\n".repeat(2100)), format!("top\n{}end\n", "y\n".repeat(2100)));
+        let d = diff(&old, &new);
+        assert!(d.starts_with(" top\n-x\n") && d.contains("-x\n+y") && d.ends_with("+y\n end"), "{}", &d[..40]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

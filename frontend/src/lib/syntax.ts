@@ -101,8 +101,18 @@ const IDENT = /[A-Za-z_$][\w$]*/y;
 const NUMBER = /(0x[\da-fA-F_]+|\d[\d_]*(\.\d+)?([eE][+-]?\d+)?)\w*/y;
 const PUNCT = /[{}()[\];,.:<>=+\-*/%!&|^~?@]+/y;
 
+/** A diff's lines: a removed line in `{colors.syntax-keyword}`, an added one in `{colors.syntax-string}`, a hunk's
+ * head as a comment, and the lines around them plain. */
+function diffTokens(code: string): Token[] {
+  return code.split(/(?<=\n)/).map((line) => ({
+    text: line,
+    kind: line.startsWith("@@") ? "comment" : line.startsWith("-") ? "keyword" : line.startsWith("+") ? "string" : null,
+  }));
+}
+
 /** `code` cut into coloured pieces, or null when `language` is one it doesn't know (the code stays plain). */
 export function highlight(code: string, language?: string): Token[] | null {
+  if (["diff", "patch"].includes((language ?? "").trim().toLowerCase())) return diffTokens(code);
   const known = KNOWN.get(ALIASES[(language ?? "").trim().toLowerCase()] ?? "");
   if (!known) return null;
   const { l, keywords, constants } = known;

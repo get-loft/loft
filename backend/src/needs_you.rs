@@ -63,6 +63,8 @@ pub(crate) struct Item {
     tool: Option<String>,
     /// Follow-up items: its severity, medium or high.
     severity: Option<&'static str>,
+    /// A change to the CI recipe: the file, and the diff from the base branch's recipe, whole (never clipped).
+    diff: Option<(String, String)>,
 }
 
 fn age_secs(ts: &str) -> i64 {
@@ -355,6 +357,7 @@ fn questions_item(p: &PermissionRequest, who: Option<(String, String)>, project:
         command: None,
         tool: None,
         severity: None,
+        diff: None,
     }
 }
 
@@ -397,6 +400,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: None,
+            diff: None,
         });
     }
 
@@ -427,6 +431,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: None,
+            diff: None,
         });
     }
 
@@ -491,6 +496,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command,
             tool: Some(p.tool_name.clone()),
             severity: None,
+            diff: None,
         });
     }
 
@@ -556,6 +562,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: None,
+            diff: None,
         });
     }
 
@@ -586,6 +593,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: None,
+            diff: None,
         });
     }
 
@@ -620,6 +628,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: None,
+            diff: None,
         });
     }
 
@@ -664,6 +673,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: Some(severity),
+            diff: None,
         });
     }
 
@@ -692,6 +702,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id,
         });
     }
@@ -726,6 +737,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 command: None,
                 tool: None,
                 severity: None,
+                diff: None,
             });
         }
 
@@ -779,6 +791,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     command: None,
                     tool: None,
                     severity: None,
+                    diff: None,
                     id,
                 });
             }
@@ -824,6 +837,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     command: None,
                     tool: None,
                     severity: None,
+                    diff: None,
                     id,
                 });
             }
@@ -906,6 +920,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id,
         });
     }
@@ -966,6 +981,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 command: None,
                 tool: None,
                 severity: None,
+                diff: None,
                 id,
             });
         }
@@ -1016,8 +1032,54 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id,
         });
+    }
+
+    // A Delivery's branch changed the CI recipe (spec #703): one item a version of it, until the user approves or refuses
+    // it. Its CI runs keep the base branch's recipe meanwhile. There is no Done: only a decision takes it out.
+    for d in crate::delivery::IN_WORK.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()) {
+        for c in d.recipe_changes.iter().filter(|c| c.state == "asked") {
+            let id = format!("ci_recipe:{}:{}:{}", d.repo, d.spec, &c.version[..c.version.len().min(16)]);
+            let issue = crate::delivery::delivery_task(state, &d);
+            let what = if d.standalone { format!("#{}", d.spec) } else { format!("spec #{}", d.spec) };
+            let title = format!("Approve the CI recipe change: {what} {}", crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str())));
+            let whose = if d.standalone { "The ticket's branch" } else { "The spec branch" };
+            let reason = format!("{whose} changes the CI recipe. Until you approve it, CI runs keep using the version on {}.", c.branch);
+            let decide = |approve: bool| json!({ "repo": d.repo, "spec": d.spec, "version": c.version, "approve": approve });
+            let mut actions = vec![
+                action("approve_recipe", "Approve", "POST", "/api/deliveries/ci-recipe".into(), decide(true)),
+                action("refuse_recipe", "Refuse", "POST", "/api/deliveries/ci-recipe".into(), decide(false)),
+            ];
+            if let Some(pr) = d.pr.filter(|_| !d.local) {
+                actions.push(json!({ "kind": "open", "label": OPEN_PULL_REQUEST, "target": { "url": format!("https://github.com/{}/pull/{pr}", d.repo) } }));
+            }
+            // Whole: the user approves what it shows. The branch's recipe was checked to have nothing a redaction would
+            // hide; the base branch's lines are the user's own.
+            let diff = redact(&crate::loft_ci::diff(&c.base, &c.text));
+            items.push(Item {
+                kind: "ci_recipe",
+                urgency: 2,
+                agent: None,
+                task_id: issue.as_ref().map(|t| t.id.clone()),
+                title: text(&title, MAX_TITLE),
+                reason: text(&reason, MAX_REASON),
+                text: String::new(),
+                created_at: c.at.clone(),
+                links: vec![],
+                actions,
+                push: (title, reason),
+                project: Some(d.project.clone()).filter(|p| !p.is_empty()),
+                pr: None,
+                loftflow: None,
+                command: None,
+                tool: None,
+                severity: None,
+                diff: Some((crate::loft_ci::RECIPE_FILE.to_string(), diff)),
+                id,
+            });
+        }
     }
 
     // Deliveries Loft marked done (the spec PR ready, or a plan kept in Loft ready to Merge), until the PR
@@ -1074,6 +1136,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id,
         });
     }
@@ -1111,6 +1174,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id,
         });
     }
@@ -1140,6 +1204,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id,
         });
     }
@@ -1192,6 +1257,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id,
         });
     }
@@ -1235,6 +1301,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id,
         });
     }
@@ -1272,6 +1339,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id,
         });
     }
@@ -1298,6 +1366,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id,
         });
     }
@@ -1335,6 +1404,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id,
         });
     }
@@ -1374,6 +1444,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id,
         });
     }
@@ -1415,6 +1486,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id,
         });
     }
@@ -1479,6 +1551,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id,
         });
     }
@@ -1521,6 +1594,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id,
         });
     }
@@ -1555,6 +1629,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             agent: Some((agent_id, agent_name)),
             id: item_id,
         });
@@ -1586,6 +1661,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id: LOFT_BIG.to_string(),
         });
     }
@@ -1612,6 +1688,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id: "workspaces_not_moved".to_string(),
         });
     }
@@ -1636,6 +1713,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id: "old_workspaces_reappeared".to_string(),
         });
     }
@@ -1668,6 +1746,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             command: None,
             tool: None,
             severity: None,
+            diff: None,
             id,
         });
     }
@@ -1711,6 +1790,7 @@ pub(crate) fn to_json(i: &Item) -> Value {
         "description": i.command.as_ref().and_then(|c| c.1.as_ref()),
         "tool": i.tool,
         "severity": i.severity,
+        "diff": i.diff.as_ref().map(|(file, text)| json!({ "file": file, "text": text })),
     })
 }
 
@@ -1738,7 +1818,7 @@ pub(crate) fn to_push(i: &Item) -> PushItem {
             "mac_access" => "stuck",
             // A Follow-up waits for the user to decide what happens to it.
             "follow_up" => "task_approval",
-            "actions_quota" | "pr_workflows" | "push_workflows" | "delivery_design" | "delivery_checks" => "delivery_stalled",
+            "actions_quota" | "pr_workflows" | "push_workflows" | "delivery_design" | "delivery_checks" | "ci_recipe" => "delivery_stalled",
             k => k,
         },
         urgency: i.urgency,
