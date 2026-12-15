@@ -94,6 +94,13 @@ public protocol LoftAPI: Sendable {
     func cancelTask(id: String, stopRun: Bool) async throws -> CancelResponse
     /// Publish a Loft-only issue to its project's GitHub repo (spec #65); it comes back mirrored.
     func publishTask(id: String) async throws -> HBTask
+    /// A Follow-up's page actions (#744), on the web's routes (`FollowUpRequest`), typed by their answer: the severity,
+    /// Dismiss (with the reason, maybe none) and Reopen answer with the issue (`FollowUpEdit`); Start delivery and Fix in
+    /// this Delivery with the issue as the Lead has it (`FollowUpStart`); the specs Fix offers, none when no spec of its
+    /// project has its PR open.
+    func followUp(id: String, _ action: FollowUpEdit) async throws -> HBTask
+    func startFollowUp(id: String, _ action: FollowUpStart) async throws -> FollowUpReply
+    func fixChoices(id: String) async throws -> [FixChoice]
     /// The user opened the issue: a finished one's result leaves Needs you on every client.
     func issueOpened(id: String) async throws
     /// A Loft issue's thread, oldest first.
@@ -467,6 +474,21 @@ public struct LiveLoftAPI: LoftAPI {
         _ = try await send("POST", "/issues/\(id)/opened", body: [:])
     }
 
+    public func followUp(id: String, _ action: FollowUpEdit) async throws -> HBTask {
+        let r = action.request.request(id)
+        return try decode(HBTask.self, try await send(r.method, r.path, body: r.body ?? [:]))
+    }
+
+    public func startFollowUp(id: String, _ action: FollowUpStart) async throws -> FollowUpReply {
+        let r = action.request.request(id)
+        return try decode(FollowUpReply.self, try await send(r.method, r.path, body: r.body ?? [:], timeout: 60))
+    }
+
+    public func fixChoices(id: String) async throws -> [FixChoice] {
+        struct Choices: Decodable { var choices: [FixChoice]? }
+        return try await (get(FollowUpRequest.fixChoices.request(id).path) as Choices).choices ?? []
+    }
+
     public func taskComments(id: String) async throws -> [TaskComment] { try await get("/tasks/\(id)/comments") }
 
     public func addTaskComment(id: String, text: String, clientId: String, github: Bool?) async throws {
@@ -664,6 +686,9 @@ extension LoftAPI {
     public func skipDesign(repo: String, spec: Int, ticket: Int?) async throws -> IssueDeliveryReply { throw APIError.unsupported("Skip design") }
     public func publishTask(id: String) async throws -> HBTask { throw APIError.unsupported("Publishing to GitHub") }
     public func issueOpened(id: String) async throws {}
+    public func followUp(id: String, _ action: FollowUpEdit) async throws -> HBTask { throw APIError.unsupported("Follow-ups") }
+    public func startFollowUp(id: String, _ action: FollowUpStart) async throws -> FollowUpReply { throw APIError.unsupported("Follow-ups") }
+    public func fixChoices(id: String) async throws -> [FixChoice] { [] }
     public func mergeDelivery(repo: String, spec: Int) async throws -> String { throw APIError.unsupported("Delivery") }
     public func updateAgent(id: String, _ fields: [String: JSONValue]) async throws -> Agent { throw APIError.unsupported("Agent settings") }
     public func workspaceSize(agentId: String) async throws -> Int64 { throw APIError.unsupported("Workspace size") }

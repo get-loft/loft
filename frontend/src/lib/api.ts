@@ -54,6 +54,8 @@ export type Agent = {
   fresh_context?: string;
   /** Whether that setting applies: to every agent but a Lead that only coordinates (its team has a Dev). */
   fresh_context_applies?: boolean;
+  /** What it can fix in a Delivery review: "nothing", "tests_docs" or "anything", its role's default when it has none of its own. */
+  can_fix?: string;
   avatar: Avatar;
   status: "idle" | "running" | "waiting" | "error" | string;
   status_text: string;
@@ -189,13 +191,15 @@ export type IssueDelivery = {
   actions_minutes?: number | null;
   /** `actions_minutes` as they use up the Billing account's Included usage (each job by its runner's price over Linux's: macOS about 10.3×, Windows about 1.67×); null when `actions_minutes` is. An older server doesn't send it. */
   actions_weighted?: number | null;
+  /** Its time and Change rounds; null before it started. An older server doesn't send it. */
+  measures?: DeliveryMeasures | null;
   spec?: boolean;
   current?: { number: number; title: string } | null;
   /** What the spec's tickets wait on outside it: starting it before those close leaves them waiting. */
   waits_on?: WaitsOn[];
   /** `waiting_for_ci`: its reviewers all passed, only its CI is left (no agent on it), since `ci_since` (RFC 3339).
    *  `rounds`: its changes rounds so far; `log`: each submit, verdict and CI result, oldest first (an older server sends neither). */
-  tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; step?: string | null; rounds?: number; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
+  tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; step?: string | null; rounds?: number; change_rounds?: ChangeRound[]; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
   /** With a Lead on the team: the ready tickets nobody has yet, while the Lead hands them out. */
   waiting_for_lead?: number[];
   /** Tickets that had too many rounds of changes: no agent runs them until the user resumes. */
@@ -222,6 +226,33 @@ export type IssueDelivery = {
    *  asks the user to pick from. An older server doesn't send it. */
   groups?: string[];
 };
+
+/** A Change round: when it opened and who asked for it, each a role ("qa", "security", "designer", "code_reviewer") or "ci". */
+export type ChangeRound = { at: string; by: string[] };
+
+/** A CI job that failed on commit `head` and passed on Loft's re-run, at `at`, with the link to its failed run.
+ *  `tickets`: those waiting for that CI; none for the ready spec PR's. */
+export type FlakyJob = { at: string; head: string; job: string; url: string; tickets?: number[] };
+
+/** A Delivery's measures. `started_at` and `elapsed_secs` are null for one started before Loft measured them;
+ *  `elapsed_secs` runs to `ended_at`, or to the read while it's `live`. `change_rounds`: all of them, its tickets' and
+ *  its final review's; `by`: how many each role (or "ci") asked for; `final`: the final review's own. */
+export type DeliveryMeasures = {
+  started_at: string | null;
+  ended_at: string | null;
+  elapsed_secs: number | null;
+  live: boolean;
+  change_rounds: number;
+  by: Record<string, number>;
+  final?: ChangeRound[];
+  flaky?: FlakyJob[];
+  /** The Follow-ups it left, highest severity first: only on a spec's or standalone ticket's own page. */
+  follow_ups?: LeftFollowUp[];
+};
+
+/** A Follow-up a Delivery left: who found it (`role`) and on which ticket (0 in the final review; a plan kept in Loft
+ *  names it by `ticket_title`). */
+export type LeftFollowUp = { id: string; title: string; severity: string; role: string; ticket: number; ticket_title?: string; state?: string };
 
 /** A spec's ticket as GitHub has it, on someone else's spec. `repo`: set when it isn't in the spec's repo (Take over
  *  leaves its Owner as it is). */
@@ -269,7 +300,37 @@ export type Task = {
   updated_at: string;
   started_at: string | null;
   completed_at: string | null;
+  /** A Follow-up's record (an issue labelled `follow-up`): its severity, who found it and where. Absent on other issues. */
+  follow_up?: FollowUp;
 };
+
+/** A Follow-up found again: by which agent (its name then and its role), on which ticket (0: none numbered), and when. */
+export type Sighting = { by: string; by_name: string; role: string; ticket: number; ticket_title: string; at: string };
+
+/** What a Follow-up keeps: its severity (low | medium | high), the agent that found it (its id, its name then, its role
+ *  on the Delivery), the ticket it was found on (0: the final review, or a plan kept in Loft), the spec's Loft issue id
+ *  (empty for a standalone ticket), how many times it was seen and each time after the first, and how it was closed:
+ *  `by` "user" when the user dismissed it (with `reason`), an agent's id when it saw it no longer happen (at `commit`), or
+ *  the Lead's, with its `reason`, when the Lead found it no longer happens after Start delivery. */
+export type FollowUp = {
+  severity: string;
+  found_by: string;
+  found_by_name: string;
+  role: string;
+  ticket: number;
+  ticket_title: string;
+  spec_id: string;
+  seen: number;
+  seen_again: Sighting[];
+  closed?: { by: string; by_name: string; role: string; commit: string; reason: string; at: string } | null;
+  /** Start delivery (#740): the Lead the user handed it to, to rewrite it as a ticket, and when. After Fix in this Delivery
+   *  (#741), the spec it joins as one more ticket (`spec` 0 with Start delivery). */
+  rewrite?: { lead: string; lead_name: string; at: string; repo?: string; spec?: number; spec_title?: string } | null;
+};
+
+/** A spec Fix in this Delivery offers for a Follow-up (#741): its repo, number, title and spec PR, where its Delivery is
+ *  ("#412 · In Delivery · 3 of 5 tickets"), whether it's the Delivery that found it, and whether Loft reopens it. */
+export type FixChoice = { repo: string; spec: number; title: string; pr: number; line: string; found_it: boolean; reopens: boolean };
 
 /** One entry in a task's thread. */
 export type TaskComment = {
@@ -673,7 +734,14 @@ export type SavedItem = {
   updated_at: string | null;
   /** The pull request of its last export to docs (an id in /pull-requests). */
   export_pr: string | null;
+  /** A copy of the Components the message had (its meta's `components`); `content` still ends with their text
+   *  versions. Missing or empty for an item saved before saved items kept them. */
+  components?: { name: string; data: any; text: string }[];
 };
+
+/** A saved item as the list sends it: its Components by name only, and `preview`, its own text without their text
+ *  versions. */
+export type SavedListItem = Omit<SavedItem, "components"> & { components?: { name: string }[]; preview: string };
 
 /** The home line's figures next to the per-agent summaries (`GET /agents/summary?totals=true`). */
 export type AgentsSummary = {
@@ -756,8 +824,12 @@ export type Settings = {
   build_output_days: number;
   /** Days with no change after which the sweep deletes a clone or worktree git says is safe: a whole number from 1 to 365, 7 by default. */
   idle_clone_days: number;
+  /** Days with no change after which the daily sweep deletes an agent's session transcripts, never its current one: a whole number from 1 to 365, 14 by default. */
+  transcript_days: number;
   /** MB an agent's notes/ + scratch/ take together past which Needs you warns and Clean shows the agent: 500 by default. */
   notes_warn_mb: number;
+  /** GB Loft's total on disk passes for a warning in Needs you; nothing is deleted for it: 30 by default. */
+  loft_warn_gb: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
   /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */
@@ -782,12 +854,19 @@ export type WorkspaceSizes = {
   low_disk_bytes: number;
   /** Past this, an agent's notes/ + scratch/ get a warning: Settings → Disk's MB. */
   notes_warn_bytes: number;
+  /** What Loft keeps on disk by category, biggest first, adding up to the total; past `loft_warn_bytes`, Needs you warns. */
+  loft: LoftDisk;
+  loft_warn_bytes: number;
   /** The shared Rust build cache: whether sccache is installed, what its cache takes, and its cap. */
   sccache: { installed: boolean; bytes: number; limit_bytes: number };
 } & MeasuredSizes;
 
 /** The sizes are the last measured: when the oldest shown was (null: just now), and whether old ones are being
  * measured again (asked again once done, they show the new ones). */
+/** Settings → Disk's categories: the agents' Simulator devices and DerivedData only on the Mac. */
+export type DiskCategoryKey = "devices" | "clones" | "scratch" | "transcripts" | "models" | "other_lofts" | "derived" | "build" | "notes";
+export type LoftDisk = { total_bytes: number; categories: { key: DiskCategoryKey; bytes: number }[] };
+
 export type MeasuredSizes = { measured_at: string | null; measuring: boolean };
 /** A process an idle agent left running, listed in Clean; `age_secs` is how long ago it started. */
 export type LeftProcess = { pid: number; command: string; age_secs: number };
@@ -801,8 +880,11 @@ export type CleanItem = {
   path: string;
   rel: string;
   name: string;
-  /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). */
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived";
+  /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). "device": the agent's
+   * Simulator device, on the Mac only: `path` is its folder, and deleting it erases its data (the device stays).
+   * "transcripts": the agent's sessions but its current one, in one row: `path` is its transcripts folder, which stays.
+   * "other_loft": another Loft's data folder on this machine, in Clean all only, owned by no agent and never ticked. */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft";
   bytes: number;
   changed: string;
   command: string;
@@ -816,15 +898,37 @@ export type CleanItem = {
   to_check?: boolean;
   /** Locked because the git check couldn't tell ("Can't confirm…", "Can't check…"), not for work it found. */
   doubt: boolean;
-  /** A clone or worktree kept only by these ignored files that aren't build output: it offers Delete anyway. */
+  /** What the git check that locks it found deleting it would lose, for Delete anyway; null when no check locks it. */
+  loses?: Loses | null;
+  /** The category of Settings → Disk it is in, which Clean filters by (`?category=`); "" for none. */
+  category?: DiskCategoryKey | "";
+};
+/** What deleting a clone, worktree or folder of repos would lose, as the Check found it: one entry per repo with
+ * something to lose (`repo` "" for a clone or worktree, its path in a folder), and whether a repo outside it borrows
+ * its git objects. */
+export type Loses = { repos: RepoLoses[]; lends: boolean };
+export type RepoLoses = {
+  repo: string;
+  /** Commits not pushed (or that it can't confirm are, `doubt`) by branch, with the branch's last commit. */
+  commits: { branch: string; count: number; tip: string; doubt: boolean }[];
+  /** Files whose changes are only in the work tree, the first ones by name, and how many there are. */
+  files: string[];
+  files_count: number;
+  stashes: number;
+  tags: string[];
   ignored: string[];
+  worktrees: string[];
+  /** A remote that couldn't be reached, with git's error. */
+  unreachable: { remote: string; error: string } | null;
+  /** Why the Check couldn't look: anything in it may be lost. */
+  unchecked: string | null;
 };
 /** Clean's Check of a clone or worktree: "safe" (clean and pushed), "unsafe" (unpushed commits or uncommitted
- * changes) or "unknown" (Loft wouldn't run git there, or commits it can't confirm are pushed), and what to say.
- * `ignored`: the ignored files that alone keep it, for Delete anyway. */
-export type GitCheck = { state: "safe" | "unsafe" | "unknown"; lines: string[]; ignored?: string[] };
-/** A clone to delete anyway, with the ignored files its confirmation listed. */
-export type CleanAnyway = { path: string; ignored: string[] };
+ * changes) or "unknown" (Loft wouldn't run git there, or commits it can't confirm are pushed), what to say, and what
+ * deleting it would lose, for Delete anyway. */
+export type GitCheck = { state: "safe" | "unsafe" | "unknown"; lines: string[]; loses?: Loses };
+/** An item to delete anyway, with what its confirmation listed. */
+export type CleanAnyway = { path: string; loses: Loses };
 /** A clean's log, live while `running`: each removal (or its error), what was skipped, and the totals. */
 export type CleanLog = {
   at: string | null;
@@ -836,8 +940,9 @@ export type CleanLog = {
   sweep?: boolean;
   /** When it finished; missing while it runs and from older Loft versions. */
   ended_at?: string | null;
-  /** `done` is what was done when it isn't a removal, like "Shut down" a Simulator device (`rel` is its name). */
-  lines: { agent: string; path: string; rel: string; bytes: number; error: string | null; command: string; done?: string }[];
+  /** `done` is what was done when it isn't a removal, like "Shut down" a Simulator device (`rel` is its name).
+   * `anyway`: a Delete anyway, with what it lost, or "" (with `error`) when it was refused. */
+  lines: { agent: string; path: string; rel: string; bytes: number; error: string | null; command: string; done?: string; anyway?: string }[];
   skipped: CleanSkip[];
   freed_bytes: number;
   removed: number;
@@ -1039,8 +1144,6 @@ export function grillError(e: unknown) {
 
 /** A booted simulator; `agent` is the agent whose device it is, null for one the user booted. */
 export type Simulator = { udid: string; name: string; runtime: string; agent: { id: string; name: string } | null };
-/** An agent's Simulator device, for Settings → Disk: its size on disk and whether it is booted. No agent: an orphan, which the tidy deletes. */
-export type AgentDevice = { udid: string; name: string; state: string; bytes: number; agent: { id: string; name: string } | null };
 /** Points are fractions of the screen, 0–1. */
 export type SimulatorInput =
   | { action: "tap"; x: number; y: number }
@@ -1053,8 +1156,6 @@ export type AgentCommand = { name: string; description: string; tag: "passthroug
 
 export const api = {
   simulators: () => req<{ interactive: boolean; devices: Simulator[]; error?: string }>("GET", "/simulator"),
-  /** Agents' Simulator devices, biggest first; none without Xcode. */
-  agentDevices: () => req<{ devices: AgentDevice[] }>("GET", "/simulator/devices"),
   simulatorInput: (udid: string, input: SimulatorInput) => req<{ ok: boolean }>("POST", "/simulator/input", { udid, ...input }),
   info: () => req<Info>("GET", "/info"),
   /** Hosted, in an org (org.rs): `on` is false everywhere else. */
@@ -1256,6 +1357,17 @@ export const api = {
   createTask: (t: Partial<Task> & { title: string }) => req<Task>("POST", "/issues", { ...t, id: newId() }),
   updateTask: (id: string, p: Partial<Omit<Task, "owner">> & { owner?: string | null }) => req<Task>("PATCH", `/issues/${id}`, p),
   runTask: (id: string, agentId?: string, note = "") => req<{ task: Task; queued: boolean }>("POST", `/issues/${id}/execute`, { agent_id: agentId, note }),
+  /** A Follow-up's severity, from its page. */
+  setSeverity: (id: string, severity: string) => req<Task>("PATCH", `/issues/${id}`, { severity }),
+  /** Dismiss a Follow-up: it closes as not planned, with the reason given (maybe none). */
+  dismissFollowUp: (id: string, reason: string) => req<Task>("POST", `/issues/${id}/dismiss`, { reason }),
+  /** Start delivery on a Follow-up (#740): the project's Lead checks it and rewrites it as a ticket. Pressed again while the
+   *  Lead has it, `duplicate` and nobody else is woken. */
+  startFollowUp: (id: string) => req<{ ok: boolean; duplicate: boolean; rewriting: boolean; agent_id: string; agent_name: string; task: Task }>("POST", `/issues/${id}/start-delivery`),
+  /** The specs Fix in this Delivery offers for a Follow-up (#741): none when no spec of its project has its PR open. */
+  fixChoices: (id: string) => req<{ choices?: FixChoice[] }>("GET", `/issues/${id}/fix-choices`),
+  /** Fix in this Delivery (#741): the project's Lead checks it and adds it as one more ticket of spec #`spec`. */
+  fixFollowUp: (id: string, repo: string, spec: number) => req<{ ok: boolean; duplicate: boolean; rewriting: boolean; agent_id: string; agent_name: string; task: Task }>("POST", `/issues/${id}/fix-in-delivery`, { repo, spec }),
   cancelTask: (id: string, stopRun: boolean) => req<{ task: Task; stopped: boolean }>("POST", `/issues/${id}/cancel`, { stop_run: stopRun }),
   deleteTask: (id: string) => req<{ ok: boolean }>("DELETE", `/issues/${id}`),
   /** Publish to GitHub: creates the GitHub issue for a Loft-only issue and links them. */
@@ -1323,12 +1435,15 @@ export const api = {
   redrawAvatar: (id: string) => req<{ ok: boolean }>("POST", `/agents/${id}/avatar/redraw`),
   saveMessage: (agentId: string, messageId: number, title: string, tag: string) =>
     req<SavedItem>("POST", "/saved", { agent_id: agentId, message_id: messageId, title, tag }),
-  savedList: (q = "", tag = "") => req<{ items: SavedItem[]; tags: string[] }>("GET", `/saved?${new URLSearchParams({ q, tag })}`),
+  /** The list: each item's Components by name only (their data can be large); `savedItem` has them whole. */
+  savedList: (q = "", tag = "") => req<{ items: SavedListItem[]; tags: string[] }>("GET", `/saved?${new URLSearchParams({ q, tag })}`),
   /** `source_exists`: the message it came from is still in its agent's chat; `pr`: its last export to docs. */
   savedItem: (id: number) => req<SavedItem & { source_exists: boolean; pr: PullRequest | null }>("GET", `/saved/${id}`),
   /** Opens a pull request adding (or updating) `docs/<slug>.md` on the project's repo. */
   exportSaved: (id: number, project: string) => req<PullRequest>("POST", `/saved/${id}/export`, { project }),
-  updateSaved: (id: number, title: string, tag: string, content: string) => req<SavedItem>("PUT", `/saved/${id}`, { title, tag, content }),
+  /** `components`: the ones it keeps, out of its own (an edit can remove one, not add one); undefined keeps them all. */
+  updateSaved: (id: number, title: string, tag: string, content: string, components?: NonNullable<SavedItem["components"]>) =>
+    req<SavedItem>("PUT", `/saved/${id}`, { title, tag, content, components }),
   deleteSaved: (id: number) => req<{ ok: boolean }>("DELETE", `/saved/${id}`),
   /** Current memories (its own and its team's); with `q`, found by meaning and words, best first. */
   memories: (id: string, q = "") => req<Memory[]>("GET", `/agents/${id}/memories${q ? `?${new URLSearchParams({ q })}` : ""}`),

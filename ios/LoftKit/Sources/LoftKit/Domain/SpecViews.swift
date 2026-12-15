@@ -217,6 +217,24 @@ public enum SpecViews {
         }
     }
 
+    /// A review verdict as a chip (the web's `verdictChip`): a pass, a reviewer who asked for changes (kept while
+    /// the Dev fixes), or still reviewing.
+    public enum VerdictChip: Equatable {
+        case passed, changes, waiting
+
+        public init(_ verdict: String) {
+            self = verdict == "pass" ? .passed : verdict == "changes" ? .changes : .waiting
+        }
+
+        public var word: String {
+            switch self { case .passed: "passed"; case .changes: "changes"; case .waiting: "waiting" }
+        }
+
+        public var symbol: String {
+            switch self { case .passed: "checkmark.circle.fill"; case .changes: "xmark.circle.fill"; case .waiting: "clock" }
+        }
+    }
+
     /// A spec's tickets: its Delivery's when it has them, else its sub-issues in Loft (the web's `ticketsOf`).
     public static func tickets(of spec: HBTask, _ d: DeliverySummary?, tasks: [HBTask]) -> [TicketLine] {
         if let d, !d.tickets.isEmpty {
@@ -298,13 +316,19 @@ extension SpecViews {
         isSpec(t) || standaloneOnStages(t, index)
     }
 
-    /// The board's Issues column: the issues that are no spec, no spec's ticket and no standalone ticket in Delivery (that
-    /// one is in the stage columns), closed ones only when asked for, open ones first, then the most recently updated
-    /// (the web's `boardIssues`).
+    /// The board's Issues column: the issues that are no spec, no spec's ticket, no standalone ticket in Delivery (that
+    /// one is in the stage columns) and no Follow-up (those have their own column, see `boardFollowUps`), closed ones only
+    /// when asked for, open ones first, then the most recently updated (the web's `boardIssues`).
     public static func boardIssues(_ tasks: [HBTask], _ deliveries: [DeliverySummary], showClosed: Bool) -> [HBTask] {
         let byIssue = index(deliveries)
-        return tasks.filter { !isSpec($0) && !isSpecTicket($0, deliveries) && !standaloneOnStages($0, byIssue) && (showClosed || !$0.state.isClosed) }
+        return tasks.filter { !FollowUps.isFollowUp($0) && !isSpec($0) && !isSpecTicket($0, deliveries) && !standaloneOnStages($0, byIssue) && (showClosed || !$0.state.isClosed) }
             .sorted { a, b in a.state.isClosed != b.state.isClosed ? !a.state.isClosed : a.updatedAt > b.updatedAt }
+    }
+
+    /// The board's Follow-ups column: the Follow-ups, closed ones only when asked for, by severity (high first) and then
+    /// the most recently seen (the web's `boardFollowUps`).
+    public static func boardFollowUps(_ tasks: [HBTask], showClosed: Bool) -> [HBTask] {
+        tasks.filter { FollowUps.isFollowUp($0) && (showClosed || !$0.state.isClosed) }.sorted(by: FollowUps.order)
     }
 
     /// The specs, and the standalone tickets whose Delivery started, in one stage column, the most recently updated first.

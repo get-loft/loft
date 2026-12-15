@@ -98,6 +98,22 @@ pub struct Delivery {
     /// item and the planner's wake, once. Empty before.
     #[serde(default)]
     pub done_at: String,
+    /// When the user started it (RFC 3339): the start of its time, by the clock. Empty while planned, and for one
+    /// started before Loft measured Deliveries, which then shows no time or Change rounds.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+    /// When its time stopped (RFC 3339): Loft marked its PR ready and its CI is green (with `done_at`), or its PR merged
+    /// or closed before. Empty while it runs: a reopen, or a ticket started on the ready PR, clears it again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ended_at: String,
+    /// The Change rounds of its final Code Review and of its ready PR's CI, oldest first. Kept across reopens, as the
+    /// tickets' are, though `final_rounds` (what the limit counts) starts over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub final_change_rounds: Vec<ChangeRound>,
+    /// The roles of its LoftFlow's check steps and final Code Review that nobody on its team had when it started, in
+    /// flow order (#700): their checks are skipped. Needs you warns of the ones still without an agent until it ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<String>,
     /// The ready-for-review call failed: the mirror retries it on its next poll.
     #[serde(default)]
     pub ready_retry: bool,
@@ -105,6 +121,10 @@ pub struct Delivery {
     /// done once. A close that failed leaves it false, so the next tick tries again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merge_closed: bool,
+    /// "merged" or "closed" once Loft read on GitHub that its spec PR ended, which its PR card may not know (a Delivery
+    /// with no agent to own the card has none): Fix in this Delivery no longer offers the spec (#741). Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pr_ended: String,
     /// Its tickets, blockers first.
     #[serde(default)]
     pub tickets: Vec<DeliveryTicket>,
@@ -137,8 +157,9 @@ pub struct Delivery {
     /// the minutes each took: what the Delivery spent on Actions so far. See `crate::actions`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub actions_runs: std::collections::BTreeMap<String, crate::actions::RunMinutes>,
-    /// After Reopen delivery: the spec branch's newest commit when it reopened. Its commits passed a final
-    /// review already, so the next one reviews only what came after. Empty before any reopen.
+    /// After Reopen delivery: the spec branch's newest commit when it reopened (or when its final review passed with a
+    /// ticket added meanwhile, #741). Its commits passed a final review already, so the next one reviews only what came
+    /// after. Empty before any reopen.
     #[serde(default)]
     pub reviewed_to: String,
     /// A ticket started while its spec PR was ready for review: whether Loft put the PR back to draft, and the
@@ -157,6 +178,14 @@ pub struct Delivery {
     /// failed to start, stale, or failed with no log), and Loft's re-run of it. A second one on the same commit stalls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub infra: Option<InfraFailure>,
+    /// The last red CI Loft re-ran once before a Change round: its failed jobs, on one commit. Kept once done, so a
+    /// commit never gets a second re-run, and so a pass on it is marked flaky once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_rerun: Option<CiRerun>,
+    /// The CI jobs that failed and then passed on Loft's re-run (instabilities), oldest first: the done summary and the
+    /// API list them, so an intermittent bug isn't hidden. Kept across reopens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flaky: Vec<Flaky>,
     /// While a job of the CI Loft follows sits queued with none running: since when (RFC 3339), the later of when it
     /// queued and when the CI last moved, or when Resume gave it another `CI_QUEUE_MINUTES`. Empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -276,6 +305,21 @@ impl Delivery {
     }
 }
 
+/// A Change round: when (RFC 3339) a ticket or the final Code Review went back to the Dev, and who asked for it: the
+/// reviewing roles ("qa", "security", "designer", "code_reviewer") and "ci" for a CI failure.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChangeRound {
+    pub at: String,
+    pub by: Vec<String>,
+}
+
+impl ChangeRound {
+    /// A Change round asked for by `by`, now.
+    pub fn now(by: &[&str]) -> Self {
+        ChangeRound { at: now(), by: by.iter().map(|b| b.to_string()).collect() }
+    }
+}
+
 /// One resume of a Delivery by the Lead.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LeadResumed {
@@ -312,6 +356,43 @@ pub struct InfraFailure {
     /// When Loft (or Resume) asked GitHub to re-run them (RFC 3339); empty while the Delivery is stalled for it.
     #[serde(default)]
     pub rerun_at: String,
+}
+
+/// See [`Delivery::ci_rerun`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CiRerun {
+    /// The commit whose CI failed.
+    pub head: String,
+    /// The workflow runs whose failed jobs Loft re-ran.
+    pub runs: Vec<i64>,
+    /// The failed check runs: the re-run gives its jobs new ones, and until then the CI still runs.
+    pub checks: Vec<i64>,
+    /// The failed jobs, each with the link to its failed run: what a pass marks flaky.
+    pub jobs: Vec<FlakyJob>,
+    /// When Loft asked GitHub to re-run them (RFC 3339).
+    pub rerun_at: String,
+    /// The re-run passed: its jobs are in `Delivery::flaky`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passed: bool,
+}
+
+/// A CI job: its name, and the link to its run on GitHub.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlakyJob {
+    pub name: String,
+    pub url: String,
+}
+
+/// See [`Delivery::flaky`]: a CI job that failed on commit `head` and passed on Loft's re-run, at `at` (RFC 3339), with
+/// the link to its failed run. `tickets` are those waiting for that CI; empty for the ready PR's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Flaky {
+    pub at: String,
+    pub head: String,
+    pub job: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tickets: Vec<i64>,
 }
 
 /// See [`Delivery::billing`].
@@ -378,16 +459,27 @@ pub struct DeliveryTicket {
     /// retried), "needs_human" (too many changes rounds), "elsewhere" (being built outside this Delivery:
     /// never handed out, and done when it closes) or "closed".
     pub state: String,
-    /// Changes-requested rounds so far.
+    /// Change rounds so far: what the project's Rounds of changes limit counts. Resume starts it over.
     #[serde(default)]
     pub rounds: u32,
+    /// Its Change rounds, oldest first, with who asked for each: never started over, for the Delivery's measures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub change_rounds: Vec<ChangeRound>,
     /// The commits last submitted, oldest first.
     #[serde(default)]
     pub commits: Vec<String>,
     /// This round's verdict per reviewing role ("qa", "security", "designer"), and "ci" for the CI Loft follows on GitHub:
-    /// "pending" or "pass".
+    /// "pending", "pass" or "changes". They stay through the Change round they end, until the next submit.
     #[serde(default)]
     pub verdicts: std::collections::BTreeMap<String, String>,
+    /// The notes of this round's changes verdicts by role, and "ci" for a failed CI: gathered until every reviewer of
+    /// the check step gave its verdict, then sent to the Dev as the Change round's one list.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub asks: std::collections::BTreeMap<String, String>,
+    /// The roles that review its next submit again, whatever it changes: those a reviewer's commit to product code
+    /// reached with changes, before or after their own verdict (#697). Cleared by the submit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recheck: Vec<String>,
     /// The LoftFlow check step its verdicts are from this round: its place in `checks`, from 0. A submit starts it at
     /// the first.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -425,7 +517,8 @@ pub struct DeliveryTicket {
     /// The Dev building it: the Lead assigned it (`assign_ticket`), or Loft handed it to the team's Dev.
     #[serde(default)]
     pub agent: String,
-    /// The notes of the last changes verdict on this ticket (what a reassigned Dev starts from).
+    /// The list of its last Change round: every changes verdict's notes and any CI failure (what a reassigned Dev
+    /// starts from).
     #[serde(default)]
     pub notes: String,
     /// What a "started" ticket waits on, after its Dev called `wait_ticket`: an issue as `owner/repo#N`, or an
@@ -456,6 +549,24 @@ pub struct DeliveryTicket {
     /// The agent each reviewing role sent its reviews to (role → agent id): its later rounds go to the same one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub reviewers: std::collections::BTreeMap<String, String>,
+    /// The Dev's criterion → test map from the last submit that gave one: what proves each of the ticket's acceptance
+    /// criteria, in their order. A later submit without a map keeps it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proofs: Vec<Proof>,
+}
+
+/// What proves acceptance criterion number `criterion` (from 1, in the ticket's list) whose text is `text`: the test
+/// `test` in `file`, or, when no test fits, `manual`: the steps to check it by hand.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Proof {
+    pub criterion: usize,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub test: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub manual: String,
 }
 
 /// Who skipped a ticket's design ([`DeliveryTicket::design_skipped`]) and when (RFC 3339): "user", from the Skip design
@@ -583,6 +694,10 @@ pub struct Agent {
     /// building the tickets.
     #[serde(default = "default_fresh_context")]
     pub fresh_context: String,
+    /// What this reviewer can fix: the files it may commit itself in a Delivery review, one of [`CAN_FIX`]. Empty
+    /// is its role's default ([`Agent::fixes`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub can_fix: String,
     /// The ticket it last worked on (`<repo>#<ticket>`, a Loft issue id in a plan kept in Loft, or
     /// `<repo>#<spec>/final` for the spec PR's final review), from a Delivery wake or an agent's message
     /// naming it: one about another ticket is a ticket boundary, where Fresh context applies.
@@ -636,7 +751,23 @@ pub fn default_fresh_context() -> String {
 /// ticket costs less than carrying ~96k tokens of context through every call (measured on a 12-ticket spec).
 pub const NEW_AGENT_FRESH_CONTEXT: &str = "always";
 
+/// What a reviewer can fix ([`Agent::can_fix`]): nothing, only test and docs files ([`crate::test_docs`]), or any file.
+pub const CAN_FIX: &[&str] = &["nothing", "tests_docs", "anything"];
+
+/// What an agent of `role` can fix by default: tests and docs for QA and the Code reviewer, nothing for every other role.
+pub fn role_fixes(role: &str) -> &'static str {
+    if ["qa", "code_reviewer"].contains(&role) { "tests_docs" } else { "nothing" }
+}
+
 impl Agent {
+    /// What it can fix in a Delivery review, one of [`CAN_FIX`]: its own setting, or its role's default ([`role_fixes`]).
+    pub fn fixes(&self) -> &str {
+        match self.can_fix.as_str() {
+            set if CAN_FIX.contains(&set) => set,
+            _ => role_fixes(&self.role),
+        }
+    }
+
     /// Its team's name: its group. Empty: it has no team.
     pub fn team(&self) -> &str {
         self.group.trim()
@@ -724,6 +855,8 @@ pub struct SavedItem {
     pub updated_at: Option<String>,
     /// The pull request of its last export to a project's docs (`pull_requests.id`), if any.
     pub export_pr: Option<String>,
+    /// A copy of the Components the message had (its meta's `components`): `[]` for an item saved before them.
+    pub components: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -951,6 +1084,91 @@ pub struct Task {
     pub completed_at: Option<String>,
     /// It was linked to a GitHub issue once: it may hold text edited there, even after the link is gone.
     pub was_on_github: bool,
+    /// A Follow-up's record (an issue labelled `follow-up`, spec #733): its severity and where it was found.
+    pub follow_up: Option<FollowUp>,
+}
+
+/// What a Follow-up keeps besides its issue: how much it hurts, and who found it on which ticket of which Delivery.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct FollowUp {
+    /// low | medium | high
+    pub severity: String,
+    /// The agent that found it, its name then and its role on the Delivery (qa, security, code_reviewer, designer, dev).
+    pub found_by: String,
+    pub found_by_name: String,
+    pub role: String,
+    /// The ticket it was found on: its number (0 in the final review of the spec PR, or a plan kept in Loft), its Loft
+    /// issue id, its title and its repo.
+    pub ticket: i64,
+    pub ticket_id: String,
+    pub ticket_title: String,
+    pub ticket_repo: String,
+    /// The Delivery it was found in: its repo and spec (as Deliveries are keyed), and the spec's Loft issue id.
+    pub delivery_repo: String,
+    pub delivery_spec: i64,
+    pub spec_id: String,
+    /// How many times agents found it, the first included (0 on a record kept before it was counted: once).
+    pub seen: u32,
+    /// Each time an agent found it again after it was handed in, oldest first.
+    pub seen_again: Vec<Sighting>,
+    /// How it was closed: the user dismissed it, or an agent saw it no longer happens. None while it's open, and
+    /// again once it's reopened.
+    pub closed: Option<FollowUpClosed>,
+    /// Start delivery (#740): the Lead the user handed it to, to check it still happens and rewrite it as a ticket.
+    /// None until the user presses it, and again once the Lead closes it or the user reopens it.
+    pub rewrite: Option<FollowUpRewrite>,
+}
+
+/// The Lead rewriting a Follow-up as a ticket: its id, its name then, and when the user pressed Start delivery. After
+/// Fix in this Delivery (#741), the spec it joins as one more ticket: its repo, number and title then; with Start
+/// delivery, `spec` is 0 and it becomes a Standalone ticket.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct FollowUpRewrite {
+    pub lead: String,
+    pub lead_name: String,
+    pub at: String,
+    pub repo: String,
+    pub spec: i64,
+    pub spec_title: String,
+}
+
+/// How a Follow-up was closed: by the user (`by` "user", with the reason they gave, maybe none) or by an agent saying
+/// it no longer happens (its id, name then and role, and the commit it checked at).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct FollowUpClosed {
+    pub by: String,
+    pub by_name: String,
+    pub role: String,
+    pub commit: String,
+    pub reason: String,
+    pub at: String,
+}
+
+impl FollowUp {
+    /// How many times agents found it, the first included.
+    pub fn times_seen(&self) -> u32 {
+        self.seen.max(1)
+    }
+}
+
+/// A Follow-up found again: by which agent (its name then and its role), on which ticket, and when.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct Sighting {
+    pub by: String,
+    pub by_name: String,
+    pub role: String,
+    /// The ticket's number (0 in the final review of the spec PR, or a plan kept in Loft), Loft issue id, title and repo.
+    pub ticket: i64,
+    pub ticket_id: String,
+    pub ticket_title: String,
+    pub ticket_repo: String,
+    pub delivery_repo: String,
+    pub delivery_spec: i64,
+    pub at: String,
 }
 
 fn read_agent(c: &Connection, id: &str) -> Result<Option<Agent>> {
@@ -1024,6 +1242,14 @@ pub struct GithubLink {
     /// The login of who opened the issue on GitHub (Loft's token's user for one Loft published).
     /// Empty on a link saved before it was kept, until the issue is read again.
     pub author: String,
+    /// Why GitHub closed it (`completed`, `not_planned`), as GitHub last said; empty while it's open, and on a link
+    /// saved before it was kept.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub state_reason: String,
+    /// The user reopened it in Loft and the write to GitHub failed: the poll doesn't close it again for GitHub's old
+    /// close, until GitHub agrees (open) or changes the issue (GitHub wins).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reopening: bool,
 }
 
 impl Task {
@@ -1036,7 +1262,7 @@ impl Task {
 impl Serialize for Task {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut m = s.serialize_struct("Task", 27)?;
+        let mut m = s.serialize_struct("Task", 28)?;
         m.serialize_field("id", &self.id)?;
         m.serialize_field("title", &self.title)?;
         m.serialize_field("description", &self.description)?;
@@ -1061,6 +1287,9 @@ impl Serialize for Task {
         m.serialize_field("started_at", &self.started_at)?;
         m.serialize_field("completed_at", &self.completed_at)?;
         m.serialize_field("was_on_github", &self.was_on_github)?;
+        if self.follow_up.is_some() {
+            m.serialize_field("follow_up", &self.follow_up)?;
+        }
         m.end()
     }
 }
@@ -1172,6 +1401,11 @@ CREATE TABLE IF NOT EXISTS published_issues (
     created_at TEXT NOT NULL,
     PRIMARY KEY(slug, kind, key)
 );
+-- One-time fixes of stored data that need more than SQL (the mirror's, mirror.rs): each runs once, then is marked here.
+CREATE TABLE IF NOT EXISTS done_once (
+    name TEXT PRIMARY KEY,
+    done_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS deliveries (
     repo TEXT NOT NULL,
     spec INTEGER NOT NULL,
@@ -1241,9 +1475,11 @@ CREATE TABLE IF NOT EXISTS loftflow_proposals (
 -- Paired clients are gone: drop the table, and the token hashes in it, where an earlier build made it.
 DROP TABLE IF EXISTS paired_clients;
 -- Each agent's own Simulator device (simulator.rs); deleting the agent deletes it, and its row goes once the device has.
+-- `erased_at`: when Loft last erased its data (RFC 3339), as simctl can't tell an erased device from a used one.
 CREATE TABLE IF NOT EXISTS agent_devices (
     agent_id TEXT PRIMARY KEY,
-    udid TEXT NOT NULL
+    udid TEXT NOT NULL,
+    erased_at TEXT
 );
 -- Each project's settings changed from Loft's default (project_settings.rs): the value as JSON, and who changed it
 -- and when. `changed_by` is the agent's id, empty for the user.
@@ -1289,7 +1525,8 @@ CREATE TABLE IF NOT EXISTS saved_items (
     message_id INTEGER NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT,
-    export_pr TEXT
+    export_pr TEXT,
+    components TEXT NOT NULL DEFAULT '[]'
 );
 -- The smart heartbeat's log (heartbeat.rs): every check, whether it woke the model or not.
 CREATE TABLE IF NOT EXISTS heartbeats (
@@ -1421,7 +1658,7 @@ fn message_from_row(r: &Row) -> rusqlite::Result<Message> {
     })
 }
 
-const SAVED_COLS: &str = "id, title, tag, content, agent_id, agent_name, message_id, created_at, updated_at, export_pr";
+const SAVED_COLS: &str = "id, title, tag, content, agent_id, agent_name, message_id, created_at, updated_at, export_pr, components";
 
 fn saved_from_row(r: &Row) -> rusqlite::Result<SavedItem> {
     Ok(SavedItem {
@@ -1435,6 +1672,7 @@ fn saved_from_row(r: &Row) -> rusqlite::Result<SavedItem> {
         created_at: r.get(7)?,
         updated_at: r.get(8)?,
         export_pr: r.get(9)?,
+        components: serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_default(),
     })
 }
 
@@ -1615,6 +1853,16 @@ impl Db {
         let has_export: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('saved_items') WHERE name = 'export_pr'", [], |r| r.get(0))?;
         if !has_export {
             conn.execute("ALTER TABLE saved_items ADD COLUMN export_pr TEXT", [])?;
+        }
+        // Saved items made before they kept their message's Components have none.
+        let has_components: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('saved_items') WHERE name = 'components'", [], |r| r.get(0))?;
+        if !has_components {
+            conn.execute("ALTER TABLE saved_items ADD COLUMN components TEXT NOT NULL DEFAULT '[]'", [])?;
+        }
+        // Agent devices made before Loft erased them have no erase time.
+        let has_erased: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('agent_devices') WHERE name = 'erased_at'", [], |r| r.get(0))?;
+        if !has_erased {
+            conn.execute("ALTER TABLE agent_devices ADD COLUMN erased_at TEXT", [])?;
         }
         // FYIs used to wait in the agent's `data`; move any still there to their table, once.
         conn.execute_batch(
@@ -1924,6 +2172,21 @@ impl Db {
         Ok(())
     }
 
+    /// Notes that Loft erased the device `udid` at `at` (RFC 3339).
+    pub fn set_agent_device_erased(&self, udid: &str, at: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE agent_devices SET erased_at = ?2 WHERE udid = ?1", params![udid, at])?;
+        Ok(())
+    }
+
+    /// When Loft last erased each agent device it erased, by UDID.
+    pub fn agent_devices_erased(&self) -> Result<HashMap<String, String>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT udid, erased_at FROM agent_devices WHERE erased_at IS NOT NULL")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     /// Every agent device, deleted agents' included until their device is gone, as (UDID, agent id).
     pub fn agent_devices(&self) -> Result<Vec<(String, String)>> {
         let c = self.0.lock().unwrap();
@@ -2011,6 +2274,26 @@ impl Db {
              ON CONFLICT(id) DO UPDATE SET data = excluded.data, status = excluded.status",
             params![s.id, s.agent_id, serde_json::to_string(s)?, s.created_at, s.status],
         )?;
+        Ok(())
+    }
+
+    /// Whether the one-time fix `name` already ran.
+    pub fn done_once(&self, name: &str) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM done_once WHERE name = ?1)", [name], |r| r.get(0))?)
+    }
+
+    /// Marks the one-time fix `name` as done.
+    pub fn mark_done_once(&self, name: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("INSERT OR IGNORE INTO done_once (name, done_at) VALUES (?1, ?2)", params![name, now()])?;
+        Ok(())
+    }
+
+    /// Moves every comment of Loft issue `from` to `to`'s thread (merging a duplicate into it).
+    pub fn move_task_comments(&self, from: &str, to: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE task_comments SET task_id = ?2 WHERE task_id = ?1", params![from, to])?;
         Ok(())
     }
 
@@ -2479,8 +2762,13 @@ impl Db {
                 kept_label: vec![],
                 opened: false,
                 done_at: String::new(),
+                started_at: String::new(),
+                ended_at: String::new(),
+                final_change_rounds: vec![],
+                unchecked: vec![],
                 ready_retry: has(&retry),
                 merge_closed: false,
+                pr_ended: String::new(),
                 tickets,
                 current: None,
                 dev: String::new(),
@@ -2494,6 +2782,8 @@ impl Db {
                 draft_again: None,
                 billing: None,
                 infra: None,
+                ci_rerun: None,
+                flaky: vec![],
                 ci_queued_since: String::new(),
                 ci_head: String::new(),
                 ci_head_seen: String::new(),
@@ -3124,7 +3414,7 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Counts a use of each memory (recalled, or attached to a run): it is fresh again.
+    /// Counts a use of each memory (found with the agent's `recall`): it is fresh again.
     pub fn touch_memories(&self, ids: &[i64]) -> Result<()> {
         let c = self.0.lock().unwrap();
         let t = now();
@@ -3244,11 +3534,12 @@ impl Db {
 
     // ---- saved --------------------------------------------------------
 
-    pub fn add_saved(&self, title: &str, tag: &str, content: &str, agent_id: &str, agent_name: &str, message_id: i64) -> Result<SavedItem> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_saved(&self, title: &str, tag: &str, content: &str, components: &[Value], agent_id: &str, agent_name: &str, message_id: i64) -> Result<SavedItem> {
         let c = self.0.lock().unwrap();
         c.execute(
-            "INSERT INTO saved_items (title, tag, content, agent_id, agent_name, message_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![title, tag, content, agent_id, agent_name, message_id, now()],
+            "INSERT INTO saved_items (title, tag, content, components, agent_id, agent_name, message_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![title, tag, content, serde_json::to_string(components)?, agent_id, agent_name, message_id, now()],
         )?;
         let id = c.last_insert_rowid();
         Ok(c.query_row(&format!("SELECT {SAVED_COLS} FROM saved_items WHERE id = ?1"), [id], saved_from_row)?)
@@ -3280,10 +3571,11 @@ impl Db {
         Ok(c.query_row(&format!("SELECT {SAVED_COLS} FROM saved_items WHERE id = ?1"), [id], saved_from_row).optional()?)
     }
 
-    /// Sets the title, tag and content and stamps `updated_at`; None when there's no such item.
-    pub fn update_saved(&self, id: i64, title: &str, tag: &str, content: &str) -> Result<Option<SavedItem>> {
+    /// Sets the title, tag, content and Components and stamps `updated_at`; None when there's no such item.
+    pub fn update_saved(&self, id: i64, title: &str, tag: &str, content: &str, components: &[Value]) -> Result<Option<SavedItem>> {
         let c = self.0.lock().unwrap();
-        if c.execute("UPDATE saved_items SET title = ?2, tag = ?3, content = ?4, updated_at = ?5 WHERE id = ?1", params![id, title, tag, content, now()])? == 0 {
+        let components = serde_json::to_string(components)?;
+        if c.execute("UPDATE saved_items SET title = ?2, tag = ?3, content = ?4, components = ?5, updated_at = ?6 WHERE id = ?1", params![id, title, tag, content, components, now()])? == 0 {
             return Ok(None);
         }
         Ok(Some(c.query_row(&format!("SELECT {SAVED_COLS} FROM saved_items WHERE id = ?1"), [id], saved_from_row)?))
@@ -3693,6 +3985,24 @@ mod tests {
         db.update_agent("a", |a| a.group = "Acme".into()).unwrap();
         drop(db);
         assert_eq!(Db::open(&path).unwrap().get_agent("a").unwrap().unwrap().group, "Acme", "migrated once");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn saved_items_from_before_components_have_none() {
+        let path = crate::testdir::for_this_test("saved-components").join("saved.db");
+        {
+            let db = Db::open(&path).unwrap();
+            db.add_saved("Old", "", "Kept text", &[], "a", "Dev", 1).unwrap();
+            // As the table was before saved items kept Components.
+            db.0.lock().unwrap().execute("ALTER TABLE saved_items DROP COLUMN components", []).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let old = db.list_saved("", "").unwrap();
+        assert_eq!((old[0].content.as_str(), old[0].components.len()), ("Kept text", 0));
+        let table = serde_json::json!({ "name": "table", "data": { "columns": ["A"], "rows": [] }, "text": "No rows." });
+        let new = db.add_saved("New", "", "No rows.", std::slice::from_ref(&table), "a", "Dev", 2).unwrap();
+        assert_eq!(db.get_saved(new.id).unwrap().unwrap().components, vec![table]);
         let _ = std::fs::remove_file(&path);
     }
 

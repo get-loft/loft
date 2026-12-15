@@ -406,6 +406,9 @@ public struct HBTask: Codable, Identifiable, Hashable {
     public var owner: String? = nil
     /// The GitHub issue it mirrors; nil for a Loft-only issue.
     public var github: GitHubLink? = nil
+    /// A Follow-up's record (an issue labelled `follow-up`, spec #733): its severity, who found it and where. Nil on other
+    /// issues and from older servers.
+    public var followUp: FollowUp? = nil
 
     /// Where a mirrored Loft issue lives on GitHub (backend db.rs `GithubLink`).
     public struct GitHubLink: Codable, Hashable {

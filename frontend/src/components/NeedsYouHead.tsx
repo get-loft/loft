@@ -1,6 +1,7 @@
 import { cx } from "../lib/format";
 import { relTime } from "../lib/time";
 import { kindTag, shortTitle, urgencyOf, type NeedsYouItem } from "../lib/needsYou";
+import { SeverityChip } from "./SeverityChip";
 
 const TONE = { bad: "bg-bad", warn: "bg-warn", accent: "bg-accent", muted: "bg-fg-3/40" } as const;
 const TAG = { bad: "border-bad/40 text-bad", warn: "border-warn/40 text-warn", info: "border-info/40 text-info", good: "border-good/40 text-good" } as const;
@@ -11,8 +12,8 @@ export function UrgencyDot({ item }: { item: NeedsYouItem }) {
   return <span className={cx("mt-1.5 size-2 shrink-0 rounded-full", TONE[urgency.tone])} title={urgency.label} />;
 }
 
-/** A Needs you item's head, the same for every kind: its kind tag (`tag` in its place), title, New when not seen before
- *  this visit, and "agent · project · 1h ago". */
+/** A Needs you item's head, the same for every kind: its kind tag (`tag` in its place), a Follow-up's severity, title,
+ *  New when not seen before this visit, and "agent · project · 1h ago". */
 export function NeedsYouHead({ item, fresh, tag: label }: { item: NeedsYouItem; fresh: boolean; tag?: string }) {
   const kind = kindTag(item.type);
   const tag = label ? { ...kind, label } : kind;
@@ -20,6 +21,7 @@ export function NeedsYouHead({ item, fresh, tag: label }: { item: NeedsYouItem; 
   return (
     <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
       <span className={cx("chip self-center !text-[10px] uppercase tracking-wide", TAG[tag.tone])}>{tag.label}</span>
+      {item.severity && <SeverityChip value={item.severity} className="self-center" />}
       <h2 title={title.full} className={cx("min-w-0 text-[14px] [overflow-wrap:anywhere]", fresh ? "font-medium" : "font-normal text-fg-2")}>{title.text}</h2>
       {fresh && <span className="self-center rounded-full bg-accent/15 px-1.5 py-px font-mono text-[10px] font-medium uppercase tracking-wide text-accent">New</span>}
       <span className="font-mono text-[11px] text-fg-3">

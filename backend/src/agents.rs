@@ -79,6 +79,8 @@ pub fn client_json(a: &Agent) -> Value {
     let mut v = serde_json::to_value(a).unwrap_or(Value::Null);
     if let Some(o) = v.as_object_mut() {
         o.remove("memory_index");
+        // What it can fix, its role's default when it has none of its own.
+        o.insert("can_fix".into(), json!(a.fixes()));
     }
     v
 }
@@ -706,7 +708,7 @@ You have persistent memory that survives across conversations and session resets
 - `mcp__loft__set_status`: a short, live, present-tense line shown next to your avatar (e.g. "Reading CI logs for the API"). Update it when you start a distinct phase of work.
 - `mcp__loft__request_permission`: ask the user to grant you a tool permission (for example `Bash(npm *)`, `WebFetch`, or `mcp__github`) and explain why. Once granted, it is saved to your config. If a tool call is blocked, the user is prompted automatically, so you only need this for access you plan to use ahead of time.
 - Other agents: `mcp__loft__list_agents` lists the other Loft agents, `mcp__loft__read_agent_chat` reads any agent's chat with the user, and `mcp__loft__message_agent` sends an agent a message. Sending returns right away; the other agent answers later with a message of its own, which arrives here as a new turn. Messages from agents are marked as such; a message without that mark is from the user.
-- Loft issues: Loft keeps a shared list of Loft issues (the work items, once called tasks) that the user follows from their phone. `mcp__loft__list_issues` shows it. When you work on one (a message starting with `[Task <id>]`), report progress with `mcp__loft__update_issue`: a short `note` as you go, then `done` with a `summary`, or `failed`/`blocked` with an `error`. A message starting with `[Comment on task <id>` is the user commenting on it: answer with `mcp__loft__comment_issue` so the answer stays with the issue. To delegate part of one, call `mcp__loft__create_issue` with `parent_id`, the `agent` to do it and `start: true`; you're told when it finishes. The old `*_task` tool names still work.
+- Loft issues: Loft keeps a shared list of Loft issues (the work items, once called tasks) that the user follows from their phone. `mcp__loft__list_issues` shows it. When you work on one (a message starting with `[Task <id>]`), report progress with `mcp__loft__update_issue`: a short `note` as you go, then `done` with a `summary`, or `failed`/`blocked` with an `error`. A message starting with `[Comment on task <id>` is the user commenting on it: answer with `mcp__loft__comment_issue` so the answer stays with the issue. To delegate part of one, call `mcp__loft__create_issue` with `parent_id`, the `agent` to do it and `start: true`; you're told when it finishes. `create_issue` is for delegating work, never for reporting a problem: a problem you find that your work didn't cause (a bug, a security weakness, a broken test) is a Follow-up, which you hand to Loft with `mcp__loft__report_follow_ups` (it lists the project's open ones first, so one already reported is marked seen again, not reported twice, and one that no longer happens is closed). During a Delivery, Follow-ups go with your verdict or your submit instead. The old `*_task` tool names still work.
 - New agents: `mcp__loft__list_projects` lists the user's repos by activity, `mcp__loft__list_agent_templates` the ready-made agents, and `mcp__loft__create_agent` creates one. Only create agents the user asked for or agreed to; the user may be asked to approve each one. You can't delete agents, and must never try: only the user deletes agents.
 - Pull requests: when you open one with `gh pr create`, Loft shows the user a live PR card (status, checks, a merge button) automatically. If you opened a PR some other way, call `mcp__loft__share_pull_request` with its URL so the card appears. Always include the PR link in your reply. If you check pull requests (tests, QA or security) and are a reviewer, or review a UI pull request as the Designer (`kind` design), set your verdict with `mcp__loft__set_pr_verdict` (the PR url, `kind`, `pass` or `fail`, and the head `sha` you checked) instead of editing labels by hand.
 - `mcp__loft__get_avatar` / `mcp__loft__set_avatar`: your face is a vector sticker. When the user asks you to change your look, design a new one and call `set_avatar` with an `svg` string: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">` drawn only with path, circle, ellipse, rect, polygon, line, g, gradients and clipPath (no text, images, styles or scripts). Loft cuts a white die-cut border around your silhouette and adds the shadow, so don't draw a border or a background. The style is bold and friendly, like a sheet of stickers:
@@ -1035,6 +1037,8 @@ pub fn message_on_ticket(state: &AppState, from: &Agent, to: &Agent, text: &str,
         }
     }
     meta["from_agent"] = json!({ "id": from.id, "name": from.name });
+    // It wakes the recipient: the chat marks it Needs action (an FYI, `fyi_from_agent`, is marked `fyi`).
+    meta["kind"] = json!("needs_action");
     let msg = add_msg(state, &to.id, None, "user", "text", text, meta).map(|m| m.id);
     let mut prompt = format!(
         "[Message from agent {name} (id {id}), not from the user]\n{text}\n\n[Your replies in this chat are seen by the user, not by {name}. To answer {name}, call `mcp__loft__message_agent` with agent \"{id}\".]",
@@ -1240,8 +1244,9 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
             if !throwaway && (trigger == "compact" || prompt.trim_start().starts_with("/compact")) {
                 flush_memory(&state, &agent_id, kill.clone(), true).await;
             }
-            // Automatic recall: the memories relevant to this message go with it.
-            let full = if !throwaway && !is_command(&prompt) && !matches!(trigger, "avatar" | "grill" | "compact") { with_recall(&state, &agent_id, full).await } else { full };
+            // Automatic recall: the memories relevant to this message go with it. Not with a heartbeat's: its prompt is
+            // Loft's same text every time, which only matches memories about heartbeats (#1206).
+            let full = if !throwaway && !is_command(&prompt) && !matches!(trigger, "avatar" | "grill" | "compact" | "schedule") { with_recall(&state, &agent_id, full).await } else { full };
             let mut delivered = false;
             let failed = match run_once(&state, &agent_id, &full, trigger, for_user, throwaway, kill.clone(), &mut delivered).await {
                 Ok(error) => error,
@@ -1260,6 +1265,7 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
                 }
             };
             crate::delivery::run_ended_with(&state, &agent_id, failed.as_deref()).await;
+            crate::follow_ups::run_ended(&state, &agent_id).await;
             // Test browsers the run left open hold gigabytes of memory: stop them, and say so in the next run.
             let closed = crate::processes::stop_test_browsers(&state.cfg.storage_dir, &agent_id).await;
             // On Windows, what a Loft that restarts will know of the agent's job (see job.rs).
@@ -1351,6 +1357,7 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
         }
         // Out of its run: what it wrote to notes/ and scratch/ is measured, and its queued Sweep can run.
         crate::sweep::run_left(&state, &agent_id);
+        crate::simulator::run_left(&state, &agent_id);
         let _emit = READ_EMIT.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(Some(a)) = state.db.get_agent(&agent_id) {
             #[cfg(test)]
@@ -3341,7 +3348,7 @@ pub(crate) mod tests {
     fn a_relative_storage_folder_still_gives_git_an_absolute_ceiling() {
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Worker");
-        let cfg = crate::state::Config { port: 0, storage_dir: "agent-local-storage".into(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone() };
+        let cfg = crate::state::Config { port: 0, storage_dir: "agent-local-storage".into(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone(), simulator: st.cfg.simulator, transcripts: st.cfg.transcripts.clone(), lofts: st.cfg.lofts.clone() };
         let st = AppState { cfg: std::sync::Arc::new(cfg), ..st };
         let cmd = build_command(&st, &a, false).unwrap();
         let ceiling = cmd.as_std().get_envs().find(|(n, _)| *n == "GIT_CEILING_DIRECTORIES").and_then(|(_, v)| v).unwrap();
@@ -4260,10 +4267,29 @@ esac
         assert!(!p.contains("Pizza"), "only what's relevant: {p}");
         let chip = st.db.list_messages(&a.id, 50, None).unwrap().into_iter().find(|m| m.kind == "remembered").expect("a Remembered chip");
         assert_eq!(chip.meta["memories"][0]["id"], deploys.id);
-        assert_eq!(st.db.list_memories(&a.id).unwrap().iter().find(|m| m.id == deploys.id).unwrap().use_count, 1, "attaching it counts as a use");
+        // Attaching isn't a use: the index ranks by use, and a message only happened to match it (#1206).
+        let used = |st: &AppState| st.db.list_memories(&a.id).unwrap().into_iter().find(|m| m.id == deploys.id).unwrap();
+        assert_eq!((used(&st).use_count, used(&st).last_used_at), (0, None));
         // The same Session already has it.
         run(&st, &a.id, "And the staging deploys on Fridays?", 2).await;
         assert_eq!(prompts().matches("<remembered>").count(), 1, "{}", prompts());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_heartbeat_gets_no_memories_but_a_message_from_an_agent_does() {
+        let (st, a) = fake_claude_state();
+        let deploys = st.db.add_memory(&a.id, "Deploys go through staging", "Every deploy waits for the staging smoke tests.", "").unwrap();
+        let prompts = || std::fs::read_to_string(workspace(&st, &a.id).join("prompts.log")).unwrap_or_default();
+        // Loft's heartbeat text, here about staging deploys so it would match.
+        heartbeat_wake(&st, &a.id, "Heartbeat: check the staging deploys.".into());
+        until("the heartbeat", 60, || !is_running(&st, &a.id) && memory_parts(&st, &a.id).len() == 1).await;
+        assert!(!prompts().contains("<remembered>"), "{}", prompts());
+        wake(&st, &a.id, "How do the staging deploys work here?".into(), "agent");
+        until("the agent's message", 60, || !is_running(&st, &a.id) && memory_parts(&st, &a.id).len() == 2).await;
+        let p = prompts();
+        assert_eq!(p.matches("<remembered>").count(), 1, "{p}");
+        assert!(p.contains(&format!("<memory id=\"{}\"", deploys.id)), "{p}");
     }
 
     #[cfg(unix)]
@@ -4415,6 +4441,21 @@ esac
         assert!(st.rt.lock().unwrap().fresh_before.contains(&to.id));
         assert_eq!(st.db.get_agent(&to.id).unwrap().unwrap().delivery_ticket.as_deref(), Some("o/r#12"));
         assert!(st.rt.lock().unwrap().queued.get(&to.id).is_none_or(|q| q.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn an_agent_message_stores_its_kind_for_the_chat_card() {
+        let st = crate::tasks::tests::state();
+        let from = crate::tasks::tests::agent(&st, "Lead");
+        let to = crate::tasks::tests::agent(&st, "Dev");
+        st.rt.lock().unwrap().running.insert(to.id.clone(), Arc::new(Notify::new()));
+        let id = message_on_ticket(&st, &from, &to, "Build #12", json!({}), Some("o/r#12"), true).expect("queued");
+        let meta = st.db.get_message(&to.id, id).unwrap().unwrap().meta;
+        assert_eq!(meta["kind"], "needs_action");
+        assert_eq!(meta["ticket"], "o/r#12");
+        fyi_from_agent(&st, &from, &to, "The build is green.");
+        let fyi = st.db.list_messages(&to.id, 10, None).unwrap().into_iter().find(|m| m.content == "The build is green.").unwrap();
+        assert!(fyi.meta["kind"].is_null() && fyi.meta["fyi"] == true, "an FYI keeps its own mark: {}", fyi.meta);
     }
 
     #[tokio::test]
@@ -4817,6 +4858,28 @@ esac
         idle(&st, &a.id).await;
         until("the step's check at the run's end", 60, || !stalled().is_empty()).await;
         assert_eq!(stalled(), "no_call");
+    }
+
+    /// #714, #722: the device of an agent still running when its Delivery ends is shut down and erased as that run
+    /// ends, not during it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_an_ended_delivery_left_for_a_run_is_erased_when_that_run_ends() {
+        let (mut st, a) = fake_claude_state();
+        crate::simulator::tests::fake_xcrun(&mut st);
+        let udid = crate::simulator::tests::device(&st, "Builder (Loft)", "Booted", 9);
+        st.db.set_agent_device(&a.id, &udid).unwrap();
+        let ws = workspace(&st, &a.id);
+        start(&st, &a.id, Some("bg-chat-deaf".into()), "agent", false);
+        until("the reply", 60, || status_text(&st, &a.id).starts_with("Waiting on: Run the QA suite")).await;
+        crate::simulator::delivery_ended(&st, vec![a.id.clone()]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(crate::simulator::tests::state_of(&st, &udid).as_deref(), Some("Booted"), "not during the run");
+        assert_eq!(crate::simulator::tests::data_of(&st, &udid), 9);
+        std::fs::write(ws.join("go"), "").unwrap();
+        idle(&st, &a.id).await;
+        until("the erase at the run's end", 60, || crate::simulator::tests::data_of(&st, &udid) == 0).await;
+        assert_eq!(crate::simulator::tests::state_of(&st, &udid).as_deref(), Some("Shutdown"));
     }
 
     #[cfg(unix)]

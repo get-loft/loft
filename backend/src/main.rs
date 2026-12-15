@@ -17,8 +17,10 @@ mod design_md;
 mod derived_data;
 mod file_search;
 mod folders;
+mod follow_ups;
 mod devices;
 mod git_check;
+mod git_gc;
 mod github;
 mod github_inbox;
 mod greenfield;
@@ -70,6 +72,7 @@ mod system;
 mod tailnet;
 mod tags;
 mod tasks;
+mod test_docs;
 #[cfg(test)]
 mod testdir;
 mod updater;
@@ -314,8 +317,13 @@ async fn serve() -> anyhow::Result<()> {
         xcrun: "xcrun".into(),
         xcode: state::XcodeLookup::system(),
         derived_data: derived_data::dir(),
+        simulator: api::ON_MAC && !hosted::on(),
+        transcripts: sessions::claude_dir().join("projects"),
+        lofts: storage::data_home().ok().map(|h| h.join("loft")),
     };
     std::fs::create_dir_all(&cfg.storage_dir)?;
+    // Held until Loft exits, so another Loft's Clean all never offers this Loft's data folder (sweep.rs).
+    let _lock = storage::hold_lock(&cfg.storage_dir).inspect_err(|e| tracing::warn!("data folder lock not taken: {e}"));
     agents::remove_old_agent_files(&cfg.storage_dir);
 
     let (events, _) = broadcast::channel(1024);
@@ -359,13 +367,17 @@ async fn serve() -> anyhow::Result<()> {
     // Before any run starts: the runs Deliveries were waiting on were lost with the last process.
     // The work the last process held for its restart, which also says whether it restarted on purpose.
     let held = agents::take_held(&state);
+    // A Follow-up's rewrite whose Lead's run was lost goes back to open (#740).
+    follow_ups::lost_on_restart(&state, &held);
+    // Once after the update: the Inbox issues agents opened for their findings become low Follow-ups (#743).
+    follow_ups::mark_old_once(&state);
     let lost = delivery::stall_lost_runs(&state);
     tokio::spawn(agents::scheduler(state.clone()));
     tokio::spawn(loops::scheduler(state.clone()));
     // Memory: the embedding model loads in the background (recall is keyword-only until then), and dreams run in
     // agents' off hours.
-    if let Ok(home) = storage::data_home() {
-        memory::start(home.join("loft").join("models"), state.db.clone());
+    if let Some(models) = memory::models_dir(storage::data_home().ok()) {
+        memory::start(models, state.db.clone());
     }
     tokio::spawn(dream::scheduler(state.clone()));
     tokio::spawn(prs::poller(state.clone()));
@@ -404,10 +416,12 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));
-    // Measured again after each sweep or clean, and for an agent when its run ends.
+    // Measured again after each sweep or clean, and for an agent when its run ends; Loft's total after each sweep or
+    // clean, and when Settings → Disk or Clean asks for the sizes.
     let st = state.clone();
     tokio::task::spawn_blocking(move || sweep::measure_notes(&st));
-    if api::ON_MAC && !hosted::on() {
+    tokio::spawn(sweep::measure_total(state.clone()));
+    if state.cfg.simulator {
         tokio::spawn(simulator::tidier(state.clone()));
     }
     tokio::spawn(processes::idle_stopper(state.clone()));

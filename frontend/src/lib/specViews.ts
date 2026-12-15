@@ -1,6 +1,7 @@
 /** The Issues page's spec views: which Delivery a spec (or a standalone ticket) has and where it stands. Pure, so the board, its URL options and a spec's own page agree. */
-import type { GithubTicket, IssueDelivery, Task, TaskStatus } from "./api";
+import type { ChangeRound, GithubTicket, IssueDelivery, Task, TaskStatus } from "./api";
 import { NEEDS_YOU_LABEL } from "./taskStatus.ts";
+import { byFollowUpOrder, isFollowUp } from "./followUps.ts";
 import { deliveryHeader, deliveryStateLine } from "./deliveryState.ts";
 
 /** `GET /api/deliveries/summary`: a spec's Delivery, with the spec it belongs to, or a standalone ticket's (`spec` is then the ticket's number, `spec_id` its Loft issue, and it has no `tickets`). */
@@ -13,7 +14,7 @@ export type DeliverySummary = Omit<IssueDelivery, "tickets" | "spec"> & {
   standalone?: boolean;
   /** The spec's Loft issue (a standalone ticket's own), when Loft has it. An older server sends none. */
   issue_id?: string | null;
-  tickets: { number: number; id?: string; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; verdicts?: Record<string, string>; step?: string | null }[];
+  tickets: { number: number; id?: string; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; verdicts?: Record<string, string>; step?: string | null; change_rounds?: ChangeRound[] }[];
 };
 
 export type Stage = "planned" | "delivery" | "ready" | "shipped" | "dropped";
@@ -164,16 +165,21 @@ function stateOnly(t: Parameters<typeof ticketState>[0]): ReturnType<typeof tick
   }
 }
 
+/** A review verdict as a chip: a pass, a reviewer who asked for changes (kept while the Dev fixes), or still reviewing. */
+export function verdictChip(v: string): { mark: string; tone: "good" | "bad" | "muted" } {
+  return v === "pass" ? { mark: "✓", tone: "good" } : v === "changes" ? { mark: "✗", tone: "bad" } : { mark: "…", tone: "muted" };
+}
+
 /* ---------- the board's tickets ---------- */
 
-export type BoardTicket = { key: string; number: number | null; title: string; state: string; skipped?: string; taskId: string | null; verdicts: Record<string, string>; current: boolean; agentId: string | null; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean; priority?: Task["priority"]; step?: string | null };
+export type BoardTicket = { key: string; number: number | null; title: string; state: string; skipped?: string; taskId: string | null; verdicts: Record<string, string>; current: boolean; agentId: string | null; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean; priority?: Task["priority"]; step?: string | null; change_rounds?: ChangeRound[] };
 
 /** A spec's tickets: its Delivery's when it has them, else its sub-issues in Loft. Each knows its own issue, to open it. */
 export function ticketsOf(spec: Task, d: DeliverySummary | null, tasks: Task[]): BoardTicket[] {
   if (d?.tickets.length)
     return d.tickets.map((t) => {
       const own = t.id ? tasks.find((x) => x.id === t.id) : tasks.find((x) => !!spec.github && x.github?.repo === spec.github.repo && x.github.number === t.number);
-      return { key: `${t.number}`, number: own?.github?.number ?? t.number, title: t.title, state: t.state, skipped: t.skipped, taskId: own?.id ?? null, verdicts: t.verdicts ?? {}, current: !!t.agent_id, agentId: t.agent_id ?? null, waiting: t.waiting, waiting_on: t.waiting_on, waiting_for_ci: !!t.waiting_for_ci, waiting_for_lead: !!d.waiting_for_lead?.includes(t.number), priority: own?.priority, step: t.step };
+      return { key: `${t.number}`, number: own?.github?.number ?? t.number, title: t.title, state: t.state, skipped: t.skipped, taskId: own?.id ?? null, verdicts: t.verdicts ?? {}, current: !!t.agent_id, agentId: t.agent_id ?? null, waiting: t.waiting, waiting_on: t.waiting_on, waiting_for_ci: !!t.waiting_for_ci, waiting_for_lead: !!d.waiting_for_lead?.includes(t.number), priority: own?.priority, step: t.step, change_rounds: t.change_rounds };
     });
   return tasks
     .filter((x) => x.parent_id === spec.id && x.status !== "cancelled")
@@ -257,12 +263,18 @@ export function ticketDesignWait(t: Task, deliveries: DeliverySummary[]): { d: D
   return null;
 }
 
-/** The Issues column: the issues (of `tasks`, already through the shared filters) that are no spec, no spec's ticket and no standalone ticket in Delivery (that one is in the stage columns). Closed ones only when asked for, open ones first, then the most recently updated.
+/** The Issues column: the issues (of `tasks`, already through the shared filters) that are no spec, no spec's ticket, no standalone ticket in Delivery (that one is in the stage columns) and no Follow-up (those have their own column, see boardFollowUps). Closed ones only when asked for, open ones first, then the most recently updated.
  * Whether an issue is a spec's ticket is only known once the Deliveries have loaded, so until then the column is empty. */
 export function boardIssues(tasks: Task[], deliveries: DeliverySummary[], loaded: boolean, o: BoardOptions, showClosed: boolean): Task[] {
   if (!loaded) return [];
   const closed = (t: Task) => t.state === "closed";
   return tasks
-    .filter((t) => !t.labels.some((l) => l.toLowerCase() === "spec") && !isSpecTicket(t, deliveries) && !standaloneOnStages(t, deliveries) && (showClosed || !closed(t)) && (!o.needsMe || NEEDS_YOU.includes(t.status)))
+    .filter((t) => !isFollowUp(t) && !t.labels.some((l) => l.toLowerCase() === "spec") && !isSpecTicket(t, deliveries) && !standaloneOnStages(t, deliveries) && (showClosed || !closed(t)) && (!o.needsMe || NEEDS_YOU.includes(t.status)))
     .sort((a, b) => Number(closed(a)) - Number(closed(b)) || b.updated_at.localeCompare(a.updated_at));
+}
+
+/** The Follow-ups column: the Follow-ups of `tasks` (already through the shared filters), closed ones only when asked for, by
+ *  severity (high first) and then the most recently seen. It needs no Deliveries, so it doesn't wait for them. */
+export function boardFollowUps(tasks: Task[], o: BoardOptions, showClosed: boolean): Task[] {
+  return tasks.filter((t) => isFollowUp(t) && (showClosed || t.state !== "closed") && (!o.needsMe || NEEDS_YOU.includes(t.status))).sort(byFollowUpOrder);
 }

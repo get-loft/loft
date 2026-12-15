@@ -79,8 +79,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     /// `grillEnded`, `setupSent`, `moreSpecs`, `queued` and `held` are `-fixture-grill-ended`, `-fixture-setup-sent`, `-fixture-more-specs`,
     /// `-fixture-queued` and `-fixture-held` for unit tests.
     /// `designer` (`-fixture-designer`) adds Iris, the Loft group's Designer, for `/grill-ui`.
+    /// `followUps` (`-fixture-follow-ups`) adds Follow-ups (#744): four open ones, one the Lead is rewriting, one whose
+    /// Lead asks the user, one dismissed and one an agent closed.
     public init(mode: Mode = .normal, grill: Bool = false, replies: Bool = false, scripted: Bool = false, grillEnded: Bool = false, setupSent: Bool = false,
-         moreSpecs: Bool = false, designer: Bool = false, queued: Bool = false, held: Bool = false) {
+         moreSpecs: Bool = false, designer: Bool = false, queued: Bool = false, held: Bool = false, followUps: Bool = false) {
         self.mode = mode
         self.replies = replies || scripted
         self.scripted = scripted
@@ -269,9 +271,15 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                   meta: ["task_id": "t6", "task_role": "brief"]),
                 m(7, "orch", "user", "text", "[Task t2] “Implement backend endpoints”, which you delegated to me, is now done: All 4 endpoints are in, with tests.", 12,
                   meta: ["task_id": "t2", "task_role": "report", "task_status": "done", "from_agent": ["id": "be", "name": "Backend Agent"]]),
-                // Agent messages: needs action, and an FYI read on the next run (#112).
-                m(12, "orch", "user", "text", "Please review PR #41 before I merge it.", 9, meta: ["from_agent": ["id": "be", "name": "Backend Agent"]]),
+                // Agent messages: needs action on a ticket, and an FYI read on the next run (#112, #1212).
+                m(12, "orch", "user", "text", "Please review PR #41 before I merge it.", 9,
+                  meta: ["from_agent": ["id": "be", "name": "Backend Agent"], "kind": "needs_action", "ticket": "octo/loft#43"]),
                 m(13, "orch", "user", "text", "Merged #40 on main; the endpoints are live.", 8, meta: ["from_agent": ["id": "be", "name": "Backend Agent"], "fyi": true]),
+                // A message the Orchestrator sent with `message_agent`, queued behind QA Agent's run (#1212).
+                m(17, "orch", "assistant", "tool_use", "Messaging QA Agent", 7, meta: ["name": "mcp__loft__message_agent", "id": "tu17", "input": [
+                    "agent": "QA Agent", "kind": "needs_action", "ticket": "octo/loft#42",
+                    "text": "The settings screen and its endpoints are in. Please run the full flow on the iPhone:\n\n1. Open **Settings** from the agent list.\n2. Turn on dark mode and check every row.\n3. Change the refresh interval and relaunch.\n4. Sign out and back in.\n5. Try it at the largest text size.\n6. Try it with VoiceOver on.\n7. Check the iPad layout is unchanged.\n8. Check the widget still updates.\n9. Check the Mac app reads the same settings.\n10. Report back here with what failed."]]),
+                m(18, "orch", "user", "tool_result", "Queued: QA Agent is busy and will read it when its current run ends (message 90).", 7, meta: ["tool_use_id": "tu17"]),
                 m(8, "orch", "user", "text", "[Task t4] “Test the integrated flow”, which you delegated to me, is now blocked: Waiting for the backend and iOS work", 6,
                   meta: ["task_id": "t4", "task_role": "report", "task_status": "blocked", "from_agent": ["id": "qa", "name": "QA Agent"]]),
             ],
@@ -285,6 +293,39 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                             meta: ["duration_ms": .number(143_000)], createdAt: ago(93).addingTimeInterval(143)),
             ],
         ]
+        if let qa = agentList.firstIndex(where: { $0.id == "qa" }) { agentList[qa].queuedMessages = [90] }
+        if followUps || args.contains("-fixture-follow-ups") {
+            func fu(_ id: String, _ title: String, _ status: String, _ severity: String, by: String, name: String, role: String, ticket: Int,
+                    seen: [(ticket: Int, minutes: Double)] = [], minutes: Double) -> HBTask {
+                var t = task(id, title, status, agent: nil, by: by, minutes: minutes)
+                t.kind = "work"
+                t.labels = [FollowUps.label]
+                t.description = "Found while reviewing #\(ticket)."
+                t.followUp = FollowUp(severity: severity, foundBy: by, foundByName: name, role: role, ticket: ticket, specId: "t1", seen: seen.count + 1,
+                                      seenAgain: seen.map { .init(by: by, byName: name, role: role, ticket: $0.ticket, at: ago($0.minutes)) })
+                return t
+            }
+            var working = fu("f5", "Retry backoff ignores the server's Retry-After", "in_progress", "medium", by: "qa", name: "QA Agent", role: "qa", ticket: 44, minutes: 300)
+            working.agentId = "orch"
+            working.followUp?.rewrite = .init(lead: "orch", leadName: "Orchestrator", at: ago(1.2))
+            var asking = fu("f6", "Request bodies logged on every retry", "blocked", "high", by: "sec", name: "Kiln Security", role: "security", ticket: 45, minutes: 400)
+            asking.agentId = "orch"
+            asking.error = "redact only the token, or drop request logging?"
+            asking.followUp?.rewrite = .init(lead: "orch", leadName: "Orchestrator", at: ago(20))
+            var dismissed = fu("f7", "Debug menu shows in TestFlight builds", "cancelled", "low", by: "designer", name: "Iris", role: "designer", ticket: 43, minutes: 4000)
+            dismissed.followUp?.closed = .init(by: "user", reason: "Only debug builds log this.", at: ago(2880))
+            var gone = fu("f8", "Flaky snapshot test on the settings screen", "done", "low", by: "qa", name: "QA Agent", role: "qa", ticket: 44, minutes: 5000)
+            gone.followUp?.closed = .init(by: "qa", byName: "QA Agent", role: "qa", commit: "a1b2c3d4e5f6", at: ago(600))
+            taskList += [
+                fu("f1", "Session token written in plain text to sync.log on every retry", "inbox", "high", by: "sec", name: "Kiln Security", role: "security",
+                   ticket: 43, seen: [(44, 90), (45, 12)], minutes: 40),
+                fu("f2", "Retry test fails when the clock crosses midnight", "inbox", "medium", by: "qa", name: "QA Agent", role: "qa", ticket: 44,
+                   seen: [(45, 200), (46, 150), (47, 120)], minutes: 600),
+                fu("f3", "Settings sheet clips long project names", "inbox", "low", by: "designer", name: "Iris", role: "designer", ticket: 45, seen: [(46, 30)], minutes: 1440),
+                fu("f4", "Unused flag legacy_sync still read at startup", "inbox", "low", by: "cr", name: "Code reviewer", role: "code_reviewer", ticket: 46, minutes: 2000),
+                working, asking, dismissed, gone,
+            ]
+        }
         // `-fixture-queued`: two messages typed while the Orchestrator's run goes on, one still queued, one cancelled (#668).
         if queued || args.contains("-fixture-queued") {
             msgs["orch", default: []] += [
@@ -1002,7 +1043,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             cleanItem("a1", "loft", "clone", 9_400_000_000, hoursAgo: 0.1, label: "main clone of loft", note: Self.kept, ticked: false, blocked: "Working", opens: true),
             cleanItem("a1", ".cargo-build", "build", 3_600_000_000, hoursAgo: 0.1, ticked: false, blocked: "Working"),
         ]
-        return items.filter { agentId == nil || $0.agent == agentId }
+        // Another Loft's data folder, as Clean all lists it next to this Loft's (no agent): the iPhone and Mac leave it out.
+        let other = CleanItem(agent: "", path: "/Users/me/.local/share/loft/loft-7c1e9a04", rel: "loft-7c1e9a04", name: "loft-7c1e9a04", kind: "other_loft",
+                              bytes: 42_000_000, changed: Date().addingTimeInterval(-90 * 86400), command: "rm -rf /Users/me/.local/share/loft/loft-7c1e9a04", label: "",
+                              note: "Another Loft's data. It may still be in use and hold work.", warning: "", ticked: false, blocked: "", opens: false, toCheck: nil)
+        return items.filter { agentId == nil || $0.agent == agentId } + (agentId == nil ? [other] : [])
     }
     public func cleanFolders(agentId: String, rel: String) async throws -> [CleanItem] {
         try check()
@@ -1125,6 +1170,9 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         }
         if ProcessInfo.processInfo.arguments.contains("-fixture-pr-workflows") {
             list.items.insert(try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(FixtureNeedsYou.prWorkflows.utf8)), at: 0)
+        }
+        if ProcessInfo.processInfo.arguments.contains("-fixture-follow-ups"), !done.contains("follow_up:f1") {
+            list.items.insert(try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(FixtureNeedsYou.followUp.utf8)), at: 0)
         }
         if ProcessInfo.processInfo.arguments.contains("-fixture-push-workflows") {
             list.items.insert(try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(FixtureNeedsYou.pushWorkflows.utf8)), at: 0)
@@ -1489,13 +1537,22 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                 return IssueDelivery(state: "planned", started: false, agentId: nil, agentName: nil, pr: nil,
                                      designWait: skipped ? nil : .init(tickets: ["#\(g.number)"], numbers: [g.number], designer: iris))
             }
+            // `-fixture-measures` (#702): its time, Change rounds and Actions minutes, live while it runs, final once done.
+            var measures: (minutes: Int, m: IssueDelivery.Measures)?
+            if args.contains("-fixture-measures"), d.state != "planned" {
+                let live = d.state == "running"
+                let secs: Double = live ? 72 * 60 : 185 * 60
+                measures = (live ? 18 : 41, .init(startedAt: JSONCoding.formatDate(Date().addingTimeInterval(live ? -secs : -86_400)),
+                                                  endedAt: live ? nil : JSONCoding.formatDate(Date().addingTimeInterval(-86_400 + secs)),
+                                                  elapsedSecs: secs, live: live, changeRounds: live ? 1 : 2))
+            }
             return IssueDelivery(state: d.state, stateLine: d.stateLine, canPause: d.state == "running", started: d.state != "planned", agentId: nil,
                                  agentName: d.agentName, pr: d.pr, checksUrl: d.checksUrl, ciSince: d.ciSince, spec: true, current: d.current.map { .init(number: $0.number, title: $0.title) },
                                  tickets: d.tickets.map { .init(number: $0.number, title: $0.title, state: $0.state, skipped: "", agentName: $0.agentName, waitingOn: $0.waitingOn,
                                                                 waitingForCi: $0.waitingForCi, ciSince: $0.ciSince) },
                                  // `-fixture-design-wait`: #44 iOS screen waits for Iris's design (#1126), not for the Lead.
                                  waitingForLead: designWait ? nil : d.waitingForLead, waitingOnYou: d.waitingOnYou, waitsOn: d.waitsOn,
-                                 designWait: d.designWait)
+                                 designWait: d.designWait, actionsMinutes: measures?.minutes, measures: measures?.m)
         }
     }
 
@@ -1824,6 +1881,84 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         locked {
             guard let i = comments.firstIndex(where: { $0.id == commentId }) else { return }
             comments[i].meta = ["author_name": comments[i].meta?["author_name"] ?? .null, "github": ["state": "kept"]]
+        }
+    }
+
+    /// Follow-up actions the app sent (#744), as "severity:f1:high", "dismiss:f1:why", "reopen:f1", "start:f1", "fix:f1:octo/loft#42".
+    public private(set) var followUpActions: [String] = []
+
+    private static func said(_ a: FollowUpRequest, _ id: String) -> String {
+        switch a {
+        case .severity(let s): "severity:\(id):\(s.rawValue)"
+        case .dismiss(let r): "dismiss:\(id):\(r)"
+        case .reopen: "reopen:\(id)"
+        case .start: "start:\(id)"
+        case .fixChoices: "fix-choices:\(id)"
+        case .fix(let repo, let spec): "fix:\(id):\(repo)#\(spec)"
+        }
+    }
+
+    /// As the server: the severity saves, Dismiss closes it as not planned with the reason, Reopen clears how it closed.
+    public func followUp(id: String, _ action: FollowUpEdit) async throws -> HBTask {
+        try check()
+        return try locked {
+            guard let i = taskList.firstIndex(where: { $0.id == id }), FollowUps.isFollowUp(taskList[i]) else {
+                throw APIError.server(status: 400, message: "This isn't a Follow-up.")
+            }
+            followUpActions.append(Self.said(action.request, id))
+            switch action {
+            case .severity(let s): taskList[i].followUp?.severity = s.rawValue
+            case .dismiss(let reason):
+                guard !taskList[i].state.isClosed else { throw APIError.server(status: 409, message: "This Follow-up is already closed.") }
+                taskList[i].status = "cancelled"
+                taskList[i].completedAt = Date()
+                taskList[i].followUp?.closed = .init(by: "user", reason: reason, at: Date())
+            case .reopen:
+                taskList[i].status = "inbox"
+                taskList[i].completedAt = nil
+                taskList[i].followUp?.closed = nil
+                taskList[i].followUp?.rewrite = nil
+            }
+            taskList[i].updatedAt = Date()
+            return taskList[i]
+        }
+    }
+
+    /// As the server: the Orchestrator, the project's Lead here, takes it to rewrite as a ticket.
+    public func startFollowUp(id: String, _ action: FollowUpStart) async throws -> FollowUpReply {
+        try check()
+        return try locked {
+            guard let i = taskList.firstIndex(where: { $0.id == id }), FollowUps.isFollowUp(taskList[i]) else {
+                throw APIError.server(status: 400, message: "This isn't a Follow-up any more: reload its page.")
+            }
+            followUpActions.append(Self.said(action.request, id))
+            if taskList[i].followUp?.rewrite != nil { return FollowUpReply(ok: true, duplicate: true, agentId: "orch", agentName: "Orchestrator", task: taskList[i]) }
+            var spec = (0, "")
+            if case .fix(let repo, let n) = action {
+                guard repo == "octo/loft", let c = Self.fixFixtures.first(where: { $0.spec == n }) else {
+                    throw APIError.server(status: 409, message: "Spec PR is merged, so spec #\(n) takes no more tickets.")
+                }
+                spec = (n, c.title)
+            }
+            taskList[i].status = "in_progress"
+            taskList[i].agentId = "orch"
+            taskList[i].followUp?.rewrite = .init(lead: "orch", leadName: "Orchestrator", at: Date(), spec: spec.0, specTitle: spec.1)
+            taskList[i].updatedAt = Date()
+            return FollowUpReply(ok: true, duplicate: false, agentId: "orch", agentName: "Orchestrator", task: taskList[i])
+        }
+    }
+
+    private static let fixFixtures = [
+        FixChoice(repo: "octo/loft", spec: 42, title: "Implement settings functionality", pr: 47, line: "#42 · In Delivery · 1 of 5 tickets", foundIt: true, reopens: false),
+        FixChoice(repo: "octo/loft", spec: 51, title: "Widget gallery", pr: 55, line: "#51 · Done, PR #55 not merged · Loft reopens it", foundIt: false, reopens: true),
+    ]
+
+    /// Two specs with their PR open, for an open Follow-up nobody is rewriting.
+    public func fixChoices(id: String) async throws -> [FixChoice] {
+        try check()
+        return locked {
+            guard let t = taskList.first(where: { $0.id == id }), FollowUps.isFollowUp(t), !t.state.isClosed, t.followUp?.rewrite == nil else { return [] }
+            return Self.fixFixtures
         }
     }
 

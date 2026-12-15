@@ -14,9 +14,10 @@ import { ActionButton } from "../components/ActionButton";
 import { useCopied } from "../lib/useCopied";
 import { Disclosure, WorkflowLine } from "../components/WorkflowWarnings";
 import { Callout, ErrorLine, ResultLine } from "../components/Callout";
-import { actionsMinutes, ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, type DeliveryTone } from "../lib/deliveryState";
+import { ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, type DeliveryTone } from "../lib/deliveryState";
 import { Sticker } from "../components/Sticker";
 import { useNow } from "../lib/useNow";
+import { MeasuresLine } from "../components/MeasuresLine";
 import { announce, useServerEvents, type ServerEvent } from "../lib/events";
 import { ticketDesignWait, type DeliverySummary } from "../lib/specViews";
 import { latestOnly } from "../lib/latest";
@@ -406,12 +407,10 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
     announceIssueDelivery(t);
   };
   if (d?.started) {
-    const minutes = actionsMinutes(d);
     const parts = [
       !d.agent_id && !d.design_wait && <span key="gone">The agent building it is gone</span>,
       d.agent_id && <span key="who" className="inline-flex items-center gap-1.5">with <AgentLink id={d.agent_id} name={d.agent_name ?? "An agent"} agentById={agentById} /></span>,
       d.pr && <PrLink key="pr" repo={t.github?.repo} pr={d.pr}>PR #{d.pr}</PrLink>,
-      minutes && <span key="min" title={minutes.title} data-delivery-minutes>{minutes.text}</span>,
     ].filter(Boolean);
     // Only the design holds it: the header says who waits (Needs you), and its buttons take the card's. With no
     // Designer the reason is long, so its buttons go under it.
@@ -420,10 +419,11 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
       <StartedCard d={d} a={r} buttons={holds ? <DesignWaitButtons acts={wait} wait={holds} spec={n} onSkip={skipDesign} /> : undefined} below={!!holds?.no_designer}>
         {holds && <ErrorLine error={wait.error} />}
         {parts.length > 0 && (
-          <div className="flex flex-wrap items-center gap-x-1.5 text-[12.5px] text-fg-3">
+          <div className="flex flex-wrap items-center gap-x-1.5 pl-9 text-[12.5px] text-fg-3">
             {parts.flatMap((x, i) => (i ? [<span key={`dot${i}`}>·</span>, x] : [x]))}
           </div>
         )}
+        <MeasuresLine d={d} className="pl-9" />
         {d.design_wait && !holds && <DesignWait wait={d.design_wait} spec={n} started onSkip={skipDesign} />}
         {!n && <div className="text-[12.5px] text-fg-3">Done when you merge it from Loft.</div>}
       </StartedCard>
@@ -522,8 +522,9 @@ export function PublishCard({ task: t, repo, onEdit }: { task: Task; repo?: stri
   );
 }
 
-/** Buttons on a task's page: run, reassign, done, reopen, cancel, edit, copy link, delete. */
-export function TaskActions({ task: t, agents, projects = [], edit = 0 }: { task: Task; agents: Agent[]; projects?: string[]; edit?: number }) {
+/** Buttons on a task's page: run, reassign, done, reopen, cancel, edit, copy link, delete. A Follow-up's (`followUp`) are only
+ *  edit, copy link and delete: its panel has the rest. */
+export function TaskActions({ task: t, agents, projects = [], edit = 0, followUp = false }: { task: Task; agents: Agent[]; projects?: string[]; edit?: number; followUp?: boolean }) {
   const navigate = useNavigate();
   const [dialog, setDialog] = useState<"run" | "cancel" | "delete" | "edit" | null>(null);
   // The Publish card's "Pick a project" opens Edit here.
@@ -543,6 +544,8 @@ export function TaskActions({ task: t, agents, projects = [], edit = 0 }: { task
   const [copied, copy] = useCopied();
   const active = ACTIVE.includes(t.status);
   const spec = isSpec(t);
+  // A Follow-up is run, done, reopened and dismissed from its panel, never as a task.
+  const tasky = !followUp;
   const finished = FINISHED.includes(t.status);
   const stuck = STUCK.includes(t.status);
   const agent = agents.find((a) => a.id === t.agent_id);
@@ -570,28 +573,28 @@ export function TaskActions({ task: t, agents, projects = [], edit = 0 }: { task
       <div className="flex flex-wrap gap-2">
         {/* A spec is split into tickets; each ticket goes to an agent, never the spec as one task. */}
         {spec && <span className="font-mono text-[11px] text-fg-3">A spec: its tickets go to agents.</span>}
-        {!spec && !active && !finished && agent && (
+        {tasky && !spec && !active && !finished && agent && (
           <ActionButton icon={<Play className="size-3 fill-current" />} pending={runNow.busy} pendingLabel="Starting…" disabled={busy} onClick={() => act(runNow, () => api.runTask(t.id))}>
             Run with {agent.name}
           </ActionButton>
         )}
         {/* Blocked or failed: the card with the reason has Send to…. */}
-        {!spec && !active && !stuck && (
+        {tasky && !spec && !active && !stuck && (
           <button className="btn" disabled={busy} onClick={() => setDialog("run")}>
             <UserRoundPlus className="size-3.5" /> {agent ? (finished ? "Run again with…" : "Run with another agent…") : "Run with an agent…"}
           </button>
         )}
-        {!active && t.status !== "done" && t.status !== "cancelled" && (
+        {tasky && !active && t.status !== "done" && t.status !== "cancelled" && (
           <ActionButton variant="secondary" icon={<Check className="size-3.5" />} pending={markDone.busy} pendingLabel="Marking done…" disabled={busy} onClick={() => act(markDone, () => api.updateTask(t.id, { status: "done" }))}>
             Mark done
           </ActionButton>
         )}
-        {finished && (
+        {tasky && finished && (
           <ActionButton variant="secondary" icon={<RotateCcw className="size-3.5" />} pending={reopen.busy} pendingLabel="Reopening…" disabled={busy} onClick={() => act(reopen, () => api.updateTask(t.id, { status: "inbox" }))}>
             Reopen
           </ActionButton>
         )}
-        {!finished && (
+        {tasky && !finished && (
           <button className="btn" disabled={busy} onClick={() => setDialog("cancel")}>
             <X className="size-3.5" /> Cancel issue
           </button>

@@ -27,6 +27,15 @@ final class CleanModelTests: XCTestCase {
         XCTAssertNil(m.error)
     }
 
+    /// Another Loft's data folder, which Clean all lists, isn't shown: here Delete selected doesn't ask first (#725).
+    func testLeavesOutOtherLoftsData() async throws {
+        let api = FixtureAPI()
+        let listed = try await api.cleanPreview(agentId: nil)
+        XCTAssertTrue(listed.contains { $0.kind == "other_loft" })
+        let m = try await model(api)
+        XCTAssertFalse(m.items?.contains { $0.kind == "other_loft" } ?? true)
+    }
+
     /// A sweep going on when the user's clean ends: the sheet keeps the clean's own log, finished, so Done works (#922).
     func testTheSheetKeepsItsOwnCleansLogNotASweepGoingOnBesideIt() async throws {
         let api = FixtureAPI()
@@ -164,5 +173,20 @@ final class CleanModelTests: XCTestCase {
         await m.runCheck(clone)
         XCTAssertEqual(m.check(of: clone.path)?.state, "unknown")
         XCTAssertEqual(m.check(of: clone.path)?.lines.first?.hasPrefix("Can't check: "), true)
+    }
+
+    /// The Type column words each kind as the web does, so a Simulator device isn't just "device" (#723).
+    func testTypeTextWordsEachKindAsTheWebDoes() {
+        func type(_ kind: String) -> String {
+            CleanItem(agent: "a", path: "/w/a/\(kind)", rel: kind, name: kind, kind: kind, bytes: 1, changed: Date(), command: "",
+                      label: "", note: "", warning: "", ticked: false, blocked: "", opens: false, toCheck: nil).typeText
+        }
+        XCTAssertEqual(type("clone"), "git clone")
+        XCTAssertEqual(type("build"), "build output")
+        XCTAssertEqual(type("mockups"), "spec mockups")
+        XCTAssertEqual(type("derived"), "Xcode DerivedData")
+        XCTAssertEqual(type("device"), "Simulator device")
+        XCTAssertEqual(type("other_loft"), "other Loft")
+        XCTAssertEqual(type("folder"), "folder")
     }
 }

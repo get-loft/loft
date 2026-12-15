@@ -27,7 +27,7 @@ const RESTART_BACKOFF: Duration = Duration::from_secs(30);
 const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(600);
 /// The exit code asking whatever runs Loft to start it again. Keep in step with scripts/run-backend.sh.
 pub const RESTART_CODE: i32 = 75;
-/// How long a switch's fetch may take before it's given up on.
+/// How long a fetch (the loop's check, a switch's) may take before it's given up on, with the git and ssh it started.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// How soon turning auto-update on in Settings takes effect.
 const OFF_POLL: Duration = Duration::from_secs(5);
@@ -253,7 +253,7 @@ async fn run(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
 /// Runs `file`, the program `program` names.
 async fn run_file(dir: &Path, program: &str, file: &Path, args: &[&str]) -> Result<String> {
     let mut cmd = crate::sys::async_command(file);
-    // Killed when its caller gives up on it (a fetch's timeout, a request the client left).
+    // Killed when its caller gives up on it (a request the client left).
     cmd.args(args).current_dir(dir).env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0").kill_on_drop(true);
     if cfg!(windows) {
         cmd.env("PATH", with_voice_tools(std::env::var_os("PATH").unwrap_or_default()));
@@ -261,13 +261,32 @@ async fn run_file(dir: &Path, program: &str, file: &Path, args: &[&str]) -> Resu
     let out = cmd.output().await?;
     if !out.status.success() {
         // tsc and some others write their errors to stdout: that, when stderr says nothing.
-        let err = if out.stderr.trim_ascii().is_empty() { String::from_utf8_lossy(&out.stdout) } else { String::from_utf8_lossy(&out.stderr) };
-        let lines: Vec<&str> = err.lines().collect();
-        // Lead with the first error (cargo ends with hints); else show the tail.
-        let start = lines.iter().position(|l| l.starts_with("error")).unwrap_or(lines.len().saturating_sub(6));
-        bail!("`{program} {}` failed: {}", args.join(" "), lines[start..].iter().take(6).copied().collect::<Vec<_>>().join("\n"));
+        let err = if out.stderr.trim_ascii().is_empty() { &out.stdout } else { &out.stderr };
+        bail!("`{program} {}` failed: {}", args.join(" "), said(err));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// What a failed program's output says, for the status: its first error (cargo ends with hints), else its last lines.
+fn said(out: &[u8]) -> String {
+    let err = String::from_utf8_lossy(out);
+    let lines: Vec<&str> = err.lines().collect();
+    let start = lines.iter().position(|l| l.starts_with("error")).unwrap_or(lines.len().saturating_sub(6));
+    lines[start..].iter().take(6).copied().collect::<Vec<_>>().join("\n")
+}
+
+/// `git fetch` with `args` in `root`, stopped past [`FETCH_TIMEOUT`] with every process it started: an origin that
+/// never answers (an ssh that hangs) would otherwise hold the loop, and every click waiting on it, for good. `Err` is
+/// why, worded for the Update status.
+async fn fetch(root: &Path, args: &[&str]) -> Result<(), String> {
+    let mut cmd = crate::sys::async_command(tool("git"));
+    cmd.arg("fetch").args(args).current_dir(root).env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
+    match crate::git_gc::within(cmd, FETCH_TIMEOUT).await {
+        Ok(Some((status, _))) if status.success() => Ok(()),
+        Ok(Some((_, err))) => Err(format!("Couldn't fetch updates: `git fetch {}` failed: {}", args.join(" "), said(&err))),
+        Ok(None) => Err(format!("Couldn't fetch updates: origin didn't answer in {} seconds.", FETCH_TIMEOUT.as_secs())),
+        Err(e) => Err(format!("Couldn't fetch updates: {e}")),
+    }
 }
 
 /// Upstream commit when it is strictly ahead of the running build and fast-forwardable.
@@ -294,9 +313,7 @@ async fn check(root: &Path, running: &str, from: &str) -> Result<Option<String>,
     let Ok(upstream_name) = run(root, "git", &["rev-parse", "--abbrev-ref", "@{u}"]).await else {
         return Err(format!("Loft's checkout is on branch {branch}, which has no upstream. Set one (git branch -u origin/{branch}) or switch back to main to get updates."));
     };
-    if let Err(e) = run(root, "git", &["fetch", "--quiet"]).await {
-        return Err(format!("Couldn't fetch updates: {e}"));
-    }
+    fetch(root, &["--quiet"]).await?;
     let upstream = run(root, "git", &["rev-parse", "@{u}"]).await.map_err(|e| e.to_string())?;
     let local = run(root, "git", &["rev-list", "--count", "@{u}..HEAD"]).await.map_err(|e| e.to_string())?;
     if local != "0" {
@@ -402,11 +419,7 @@ pub async fn can_switch(root: &Path, to: &str) -> Result<String, String> {
         return Err(format!("{to:?} isn't a branch name git accepts."));
     }
     // Bounded: Settings waits on it while saving, and an origin that doesn't answer would hold the save.
-    match tokio::time::timeout(FETCH_TIMEOUT, run(root, "git", &["fetch", "--quiet", "--prune", "origin"])).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => return Err(format!("Couldn't fetch updates: {e}")),
-        Err(_) => return Err(format!("Couldn't fetch updates: origin didn't answer in {} seconds.", FETCH_TIMEOUT.as_secs())),
-    }
+    fetch(root, &["--quiet", "--prune", "origin"]).await?;
     // The exact name: on a case-insensitive disk `Develop` would resolve to the ref `develop`, and every pull after
     // the switch would then fail.
     let remote = format!("refs/remotes/origin/{to}");
@@ -726,7 +739,7 @@ async fn ready_to_restart(state: &AppState, retry: bool, give_up: &(dyn Fn() -> 
     let held = |what| set(state, |s| s.before_restart = Some(Held { what, since: since.clone() }));
     if !retry && !swept_recently(&state.rt.lock().unwrap().sweep, chrono::Local::now()) {
         held(HeldBy::Sweeping);
-        crate::sweep::run(state, Some("Sweep before update"), None, false).await;
+        crate::sweep::run(state, Some("Sweep before update"), None, None).await;
     }
     loop {
         if give_up() {
@@ -2423,7 +2436,7 @@ mod tests {
         let (_tmp, clone, _head, _other, _dev) = two_branches();
         let mut st = crate::tasks::tests::state();
         let c = &st.cfg;
-        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: clone.clone(), storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone() });
+        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: clone.clone(), storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone(), simulator: c.simulator, transcripts: c.transcripts.clone(), lofts: c.lofts.clone() });
         let put = |body: serde_json::Value| crate::api::put_settings(State(st.clone()), Json(body));
         let err = put(serde_json::json!({ "update_from": "nope" })).await.unwrap_err();
         assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "There's no branch nope on origin."));
@@ -2447,7 +2460,7 @@ mod tests {
         let (_tmp, clone, _head, _other, _dev) = two_branches();
         let mut st = crate::tasks::tests::state();
         let c = &st.cfg;
-        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: clone.clone(), storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone() });
+        st.cfg = std::sync::Arc::new(crate::state::Config { port: c.port, root: clone.clone(), storage_dir: c.storage_dir.clone(), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone(), simulator: c.simulator, transcripts: c.transcripts.clone(), lofts: c.lofts.clone() });
         // develop can be switched to, but the save fails on another field.
         let err = crate::api::put_settings(State(st.clone()), Json(serde_json::json!({ "update_from": "develop", "idle_timeout_hours": 0 }))).await.unwrap_err();
         assert_eq!(err.1, "Idle timeout must be at least 1 hour");
@@ -2474,6 +2487,63 @@ mod tests {
         let err = super::can_switch(&clone, "develop").await.unwrap_err();
         assert_eq!(err, "Couldn't fetch updates: origin didn't answer in 2 seconds.");
         assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
+    }
+
+    /// Points `clone`'s origin at an ssh that never answers: a script that starts a `sleep` and waits on it, as a hung
+    /// `ssh git@github.com` does. Returns the file the `sleep`'s pid is written to.
+    #[cfg(unix)]
+    fn hanging_ssh(tmp: &std::path::Path, clone: &std::path::Path) -> std::path::PathBuf {
+        let (script, pid) = (tmp.join("hang.sh"), tmp.join("ssh.pid"));
+        std::fs::write(&script, format!("sleep 600 &\necho $! > '{}'\nwait\n", pid.display())).unwrap();
+        git(clone, &["config", "core.sshCommand", &format!("sh '{}'", script.display())]);
+        git(clone, &["config", "ssh.variant", "simple"]);
+        git(clone, &["remote", "set-url", "origin", "ssh://git@example.invalid/loft.git"]);
+        pid
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_check_whose_fetch_hangs_gives_up_stops_ssh_and_checks_again_next_time() {
+        let (tmp, clone, head) = checkout();
+        let origin = git(&clone, &["remote", "get-url", "origin"]);
+        let pid = hanging_ssh(&tmp, &clone);
+        let st = crate::tasks::tests::state();
+        let t = std::time::Instant::now();
+        let s = status_in(&st, &clone, &head, None).await;
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        assert_eq!((&s["phase"], &s["why"]), (&"blocked".into(), &"Couldn't fetch updates: origin didn't answer in 2 seconds.".into()), "{s}");
+        let pid: i32 = std::fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+        assert!(soon(|| !alive(pid)), "the hung ssh's child still runs");
+        // The next check, with origin answering again, goes on as usual.
+        git(&clone, &["remote", "set-url", "origin", &origin]);
+        assert_eq!(status_in(&st, &clone, &head, None).await["phase"], "up_to_date");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clicked_commit_installs_at_the_first_check_that_fetches_after_one_that_hung() {
+        let (_tmp, clone, head, other, dev) = two_branches();
+        let st = crate::tasks::tests::state();
+        super::approve(&st, &dev);
+        assert_eq!(from_in(&st, &clone, &head, "develop", None).await["phase"], "waiting");
+        super::pull(&clone, "develop", &dev).await.unwrap();
+        git(&other, &["commit", "-q", "--allow-empty", "-m", "dev 2"]);
+        git(&other, &["push", "-q"]);
+        let next = git(&other, &["rev-parse", "HEAD"]);
+        assert_eq!(from_in(&st, &clone, &dev, "develop", None).await["phase"], "available");
+        super::click(&st, &next).unwrap();
+        // The check the click woke hangs on its fetch: origin takes the connection and never answers.
+        let origin = git(&clone, &["remote", "get-url", "origin"]);
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        git(&clone, &["remote", "set-url", "origin", &format!("git://{}/loft", silent.local_addr().unwrap())]);
+        let s = from_in(&st, &clone, &dev, "develop", None).await;
+        assert_eq!((&s["phase"], &s["why"]), (&"blocked".into(), &"Couldn't fetch updates: origin didn't answer in 2 seconds.".into()), "{s}");
+        // The next check fetches: the commit the user clicked installs, with no other click.
+        git(&clone, &["remote", "set-url", "origin", &origin]);
+        let result = super::check(&clone, &dev, "develop").await;
+        let ask = super::ask(&clone, Some("develop"), "main", &result).await;
+        assert_eq!(super::checked(&st, &dev, Some("develop".into()), "main", result, None, ask), Some(next.clone()));
+        super::pull(&clone, "develop", &next).await.unwrap();
+        assert_eq!(git(&clone, &["rev-parse", "HEAD"]), next);
     }
 
     #[tokio::test(flavor = "multi_thread")]

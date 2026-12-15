@@ -61,6 +61,8 @@ pub(crate) struct Item {
     command: Option<(String, Option<String>)>,
     /// Permission items: the tool asked about, apart from the title, which is clipped.
     tool: Option<String>,
+    /// Follow-up items: its severity, medium or high.
+    severity: Option<&'static str>,
 }
 
 fn age_secs(ts: &str) -> i64 {
@@ -163,6 +165,18 @@ fn size_text(bytes: u64) -> String {
         (n, unit) = (n / 1000.0, u);
     }
     if n < 10.0 { format!("{n:.1} {unit}") } else { format!("{} {unit}", n.round()) }
+}
+
+/// The id and kind of the item for Loft's total past Settings → Disk's warning.
+pub(crate) const LOFT_BIG: &str = "loft_big";
+
+/// The web app's Clean, every row shown; a path of its own where Loft has no Tailscale address to give.
+const CLEAN: &str = "/settings/mac/clean";
+
+/// The three biggest categories of `d` that take anything: "Simulator devices 16 GB · Clones 7.9 GB · scratch/ 5.3 GB".
+fn biggest(d: &crate::sweep::LoftDisk) -> String {
+    let top = d.categories.iter().filter(|c| c.bytes > 0).take(3);
+    top.map(|c| format!("{} {}", crate::sweep::category_name(c.key), size_text(c.bytes))).collect::<Vec<_>>().join(" · ")
 }
 
 fn text(s: &str, max: usize) -> String {
@@ -333,6 +347,7 @@ fn questions_item(p: &PermissionRequest, who: Option<(String, String)>, project:
         loftflow: None,
         command: None,
         tool: None,
+        severity: None,
     }
 }
 
@@ -374,6 +389,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
         });
     }
 
@@ -403,6 +419,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: Some(crate::loftflow::proposal_view(state, &p)),
             command: None,
             tool: None,
+            severity: None,
         });
     }
 
@@ -466,6 +483,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command,
             tool: Some(p.tool_name.clone()),
+            severity: None,
         });
     }
 
@@ -484,6 +502,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         }
         let (urgency, reason) = match t.status.as_str() {
             "waiting_approval" => (3, if t.note.is_empty() { "Waiting for your approval.".to_string() } else { t.note.clone() }),
+            // The Lead rewriting a Follow-up as a ticket asks the user something (#740).
+            "blocked" if crate::follow_ups::rewriting(t) && !t.error.is_empty() => (2, format!("{} asks: {}", t.agent_id.as_deref().map_or("The Lead".to_string(), who_name), first_line(&t.error))),
             "blocked" => (2, if t.error.is_empty() { "Blocked: needs your input.".to_string() } else { format!("Blocked: {}", first_line(&t.error)) }),
             "failed" => (1, if t.error.is_empty() { "Failed.".to_string() } else { format!("Failed: {}", first_line(&t.error)) }),
             _ => continue,
@@ -528,6 +548,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
         });
     }
 
@@ -557,6 +578,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
         });
     }
 
@@ -590,6 +612,51 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+        });
+    }
+
+    // Follow-ups, medium or high, the moment they're handed in: what the user does with each (Dismiss, or open it). No
+    // Done: one leaves when it turns low, is dismissed, closes or becomes a ticket. A low one doesn't interrupt.
+    // Read once for them all, and only when there's one: this runs every few seconds.
+    let interrupting: Vec<&crate::db::Task> = tasks.iter().filter(|t| crate::follow_ups::interrupts(t)).collect();
+    let (deliveries, prs) = if interrupting.is_empty() { Default::default() } else { crate::follow_ups::fix_reads(state) };
+    for t in interrupting {
+        let fu = t.follow_up.clone().unwrap_or_default();
+        let severity: &'static str = if crate::follow_ups::severity_of(t) == "high" { "high" } else { "medium" };
+        let found = crate::follow_ups::found_line(state, t, &tasks);
+        let reason = [found.clone(), crate::follow_ups::first_problem_sentence(t)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+        let finder = name(&fu.found_by).or_else(|| (!fu.found_by.is_empty()).then(|| (fu.found_by.clone(), fu.found_by_name.clone())));
+        items.push(Item {
+            id: format!("follow_up:{}", t.id),
+            kind: "follow_up",
+            urgency: 2,
+            agent: finder,
+            task_id: Some(t.id.clone()),
+            title: text(&t.title, MAX_TITLE),
+            reason: text(&reason, MAX_REASON),
+            text: String::new(),
+            created_at: t.created_at.clone(),
+            links: vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })],
+            actions: [
+                // The Lead checks it still happens and rewrites it as a ticket, whose Delivery then starts (#740).
+                Some(action("start_follow_up", "Start delivery", "POST", format!("/api/issues/{}/start-delivery", t.id), json!({}))),
+                // While a spec of the project has its PR open, one more ticket of it (#741). The body names the first
+                // choice, the Delivery that found it when it can: the web asks which in a dialog.
+                crate::follow_ups::fix_choices_in(t, &deliveries, &prs).first().map(|d| action("fix_follow_up", "Fix in this Delivery", "POST", format!("/api/issues/{}/fix-in-delivery", t.id), json!({ "repo": d.repo, "spec": d.spec }))),
+                Some(action("dismiss_follow_up", "Dismiss", "POST", format!("/api/issues/{}/dismiss", t.id), json!({ "reason": "" }))),
+                Some(open_task(&t.id)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            push: (format!("{} Follow-up: {}", if severity == "high" { "High" } else { "Medium" }, t.title), found),
+            project: (!t.project.is_empty()).then(|| t.project.clone()),
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            severity: Some(severity),
         });
     }
 
@@ -617,6 +684,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id,
         });
     }
@@ -650,6 +718,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 loftflow: None,
                 command: None,
                 tool: None,
+                severity: None,
             });
         }
 
@@ -702,6 +771,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     loftflow: None,
                     command: None,
                     tool: None,
+                    severity: None,
                     id,
                 });
             }
@@ -746,6 +816,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     loftflow: None,
                     command: None,
                     tool: None,
+                    severity: None,
                     id,
                 });
             }
@@ -820,6 +891,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id,
         });
     }
@@ -879,9 +951,59 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 loftflow: None,
                 command: None,
                 tool: None,
+                severity: None,
                 id,
             });
         }
+    }
+
+    // Deliveries that started with LoftFlow checks nobody on the team does (#700): one item a Delivery, until each of
+    // those roles has an agent or the Delivery ends. It doesn't hold the Delivery, and Done hides it for good: one id for
+    // the whole Delivery, whose reason changes in place as roles get agents.
+    for d in crate::delivery::IN_WORK.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()) {
+        let roles = crate::delivery::still_unchecked(state, &d);
+        if roles.is_empty() {
+            continue;
+        }
+        let id = format!("checks:{}:{}", d.repo, d.spec);
+        let issue = crate::delivery::delivery_task(state, &d);
+        let title = crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()));
+        let labels: Vec<String> = roles.iter().map(|r| crate::planning::role_label(r).to_string()).collect();
+        let (them, its, checks, they) = if roles.len() > 1 { ("them", "their", "checks", "they're") } else { ("it", "its", "check", "it's") };
+        let (all, any) = (crate::delivery::list_of(&labels), crate::delivery::list_of(&labels).replace(" and ", " or "));
+        let reason = format!("No {any} on the team: the LoftFlow skips {its} {checks}. The Delivery goes on without {them}.");
+        let a = if roles.len() > 1 { "" } else { "a " };
+        let body = format!(
+            "The LoftFlow of {} has {a}{all} {checks}, and nobody on its team does {them}, so {they} skipped. Ask {setup_name} to set {them} up, or carry on without {them}.",
+            crate::delivery::subject(&d)
+        );
+        let ask = if roles.len() > 1 { format!("Ask {setup_name} for {}", crate::delivery::list_of(&labels.iter().map(|l| format!("a {l}")).collect::<Vec<_>>())) } else { format!("Ask {setup_name} for a {}", labels[0]) };
+        let message = crate::delivery::checks_setup_message(state, &d, &roles);
+        let title = format!("Checks skipped: {title}");
+        items.push(Item {
+            kind: "delivery_checks",
+            urgency: 1,
+            agent: None,
+            task_id: issue.as_ref().map(|t| t.id.clone()),
+            title: text(&title, MAX_TITLE),
+            reason: text(&reason, MAX_REASON),
+            text: text(&body, MAX_TEXT),
+            created_at: if d.started_at.is_empty() { d.created_at.clone() } else { d.started_at.clone() },
+            links: issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default(),
+            actions: vec![
+                action("check_setup", &ask, "POST", format!("/api/agents/{setup}/messages"), json!({ "text": message })),
+                open_delivery(&d, issue.as_ref()),
+                dismiss(&id),
+            ],
+            push: (title, format!("No {any} on the team.")),
+            project: Some(d.project.clone()).filter(|p| !p.is_empty()),
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            severity: None,
+            id,
+        });
     }
 
     // Deliveries Loft marked done (the spec PR ready, or a plan kept in Loft ready to Merge), until the PR
@@ -909,10 +1031,14 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 Value::Null,
             ),
         };
-        let reason = match crate::delivery::minutes_line(&d) {
-            Some(m) => format!("{reason} {m}"),
-            None => reason,
-        };
+        // Its measures: short in the reason, whole (with the Change rounds by role, the Actions weights and the flaky CI jobs) in its text.
+        // Then the Follow-ups it left: how many of each severity at the end of the reason, kept whole past its clip, and one
+        // line each in its text.
+        let left = crate::follow_ups::left_by(state, &d);
+        let reason = [Some(text(&[Some(reason), crate::delivery::measures_short(&d)].into_iter().flatten().collect::<Vec<_>>().join(" "), MAX_REASON)), crate::follow_ups::left_short(&left)];
+        let reason = reason.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let left = crate::follow_ups::left_list(&left, |t| t.title.clone());
+        let measured = [crate::delivery::measures_line(&d), crate::delivery::minutes_line(&d), crate::delivery::flaky_line(&d), left].into_iter().flatten().collect::<Vec<_>>().join("\n");
         let mut links: Vec<Value> = issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
         links.extend(Some(link).filter(|l| !l.is_null()));
         items.push(Item {
@@ -921,8 +1047,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             agent: None,
             task_id: issue.as_ref().map(|t| t.id.clone()),
             title: text(&format!("Delivery done: {title}"), MAX_TITLE),
-            reason: text(&reason, MAX_REASON),
-            text: String::new(),
+            reason,
+            text: text(&measured, MAX_TEXT),
             created_at: d.done_at.clone(),
             links,
             // The issue first: it's where the push opens.
@@ -933,6 +1059,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id,
         });
     }
@@ -969,6 +1096,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id,
         });
     }
@@ -997,6 +1125,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id,
         });
     }
@@ -1048,6 +1177,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id,
         });
     }
@@ -1090,6 +1220,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id,
         });
     }
@@ -1126,6 +1257,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id,
         });
     }
@@ -1151,6 +1283,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id,
         });
     }
@@ -1187,6 +1320,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id,
         });
     }
@@ -1225,6 +1359,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id,
         });
     }
@@ -1265,6 +1400,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id,
         });
     }
@@ -1328,6 +1464,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id,
         });
     }
@@ -1369,6 +1506,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id,
         });
     }
@@ -1402,8 +1540,39 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             agent: Some((agent_id, agent_name)),
             id: item_id,
+        });
+    }
+
+    // Loft's total on disk past Settings → Disk's warning, as last measured (sweep::measure_total): one item while it
+    // stays over, leading to Clean. Nothing is removed for it.
+    let total = state.rt.lock().unwrap().loft_disk.clone();
+    let warn = crate::sweep::loft_warn(&state.settings.get());
+    if let Some(d) = total.filter(|d| d.total_bytes > warn) {
+        let (size, limit) = (size_text(d.total_bytes), size_text(warn));
+        let url = crate::tailnet::web_url(state.cfg.port).map_or_else(|| CLEAN.to_string(), |web| format!("{web}{CLEAN}"));
+        let actions = vec![json!({ "kind": "open", "label": "Open Clean", "target": { "url": url } }), dismiss(LOFT_BIG)];
+        items.push(Item {
+            kind: LOFT_BIG,
+            urgency: 1,
+            agent: None,
+            task_id: None,
+            title: text(&format!("Loft takes {size}"), MAX_TITLE),
+            reason: text(&format!("Over the {limit} warning in Settings → Disk."), MAX_REASON),
+            text: text(&format!("Biggest: {}. Clean lists them: tick what to delete. Nothing is deleted for this warning; it goes once Loft is back under.", biggest(&d)), MAX_TEXT),
+            created_at: Utc::now().to_rfc3339(),
+            links: vec![],
+            actions,
+            push: (format!("Loft takes {size}"), format!("Over the {limit} warning")),
+            project: None,
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            severity: None,
+            id: LOFT_BIG.to_string(),
         });
     }
 
@@ -1428,6 +1597,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id: "workspaces_not_moved".to_string(),
         });
     }
@@ -1451,6 +1621,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id: "old_workspaces_reappeared".to_string(),
         });
     }
@@ -1482,6 +1653,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
             id,
         });
     }
@@ -1524,6 +1696,7 @@ fn to_json(i: &Item) -> Value {
         "command": i.command.as_ref().map(|c| &c.0),
         "description": i.command.as_ref().and_then(|c| c.1.as_ref()),
         "tool": i.tool,
+        "severity": i.severity,
     })
 }
 
@@ -1545,11 +1718,13 @@ pub(crate) fn to_push(i: &Item) -> PushItem {
     PushItem {
         id: i.id.clone(),
         // Phones choose which kinds they get; macOS asking blocks an agent, so it goes with "stuck", and an owner's
-        // Actions quota running out stops its Deliveries' CI, so it goes with "delivery_stalled", like a PR changing workflows
-        // and a Delivery waiting for the design.
+        // Actions quota running out stops its Deliveries' CI, so it goes with "delivery_stalled", like a PR changing workflows,
+        // a Delivery waiting for the design and one skipping checks.
         kind: match i.kind {
             "mac_access" => "stuck",
-            "actions_quota" | "pr_workflows" | "push_workflows" | "delivery_design" => "delivery_stalled",
+            // A Follow-up waits for the user to decide what happens to it.
+            "follow_up" => "task_approval",
+            "actions_quota" | "pr_workflows" | "push_workflows" | "delivery_design" | "delivery_checks" => "delivery_stalled",
             k => k,
         },
         urgency: i.urgency,
@@ -1721,8 +1896,15 @@ fn fingerprint(v: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// What changes in place in an item, for its fingerprint: a design wait's action kinds.
+/// What changes in place in an item, for its fingerprint: a design wait's action kinds, the roles skipped checks name,
+/// and a Follow-up's severity.
 fn in_place(i: &Value) -> String {
+    if i["type"] == "follow_up" {
+        return format!("~{}", i["severity"].as_str().unwrap_or_default());
+    }
+    if i["type"] == "delivery_checks" {
+        return format!("~{}", i["reason"].as_str().unwrap_or_default());
+    }
     if i["type"] != "delivery_design" {
         return String::new();
     }
@@ -1795,6 +1977,13 @@ mod tests {
         let list = |i: Value| json!({ "items": [i] });
         assert_ne!(fingerprint(&list(item("delivery_design", "ui_grill"))), fingerprint(&list(item("delivery_design", "team_setup"))));
         assert_eq!(fingerprint(&list(item("question", "answer"))), fingerprint(&list(item("question", "open"))));
+    }
+
+    /// #700: skipped checks keep their id as roles get agents; the reason, which names the ones left, is in the fingerprint.
+    #[test]
+    fn a_check_warning_changed_in_place_changes_the_fingerprint() {
+        let list = |reason: &str| json!({ "items": [{ "id": "checks:o/r:40", "type": "delivery_checks", "seen": true, "reason": reason, "actions": [] }] });
+        assert_ne!(fingerprint(&list("The team of spec #40 has no QA or Security")), fingerprint(&list("The team of spec #40 has no Security")));
     }
 
     /// The older build item leads with the fix: ten long error lines can't push it out of the clipped text.
@@ -2527,6 +2716,69 @@ mod tests {
         assert_eq!(warned(&st).iter().map(|i| i.id.clone()).collect::<Vec<_>>(), vec![format!("notes_big:{}", big.id)], "a new time over the warning");
     }
 
+    /// #726: Loft's total past Settings → Disk's warning (30 GB by default) shows one item, with the total and the
+    /// biggest categories, leading to Clean; nothing is deleted for it. Dismissed, it stays hidden while over; back
+    /// under, it goes, and the next time the total passes the warning it shows again.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn loft_s_total_past_the_warning_shows_until_it_is_back_under_and_nothing_is_deleted_for_it() {
+        use crate::simulator::tests::{data_of, device, fake_xcrun};
+        let mut st = state();
+        fake_xcrun(&mut st);
+        let a = agent(&st, "Kiln QA");
+        let ws = crate::agents::workspace(&st, &a.id);
+        std::fs::create_dir_all(ws.join("scratch/12")).unwrap();
+        std::fs::write(ws.join("scratch/12/run.log"), vec![b'x'; 600_000]).unwrap();
+        let udid = device(&st, "Kiln QA (Loft)", "Shutdown", 31_000_000_000);
+        st.db.set_agent_device(&a.id, &udid).unwrap();
+        let fill = |bytes: u64| {
+            let f = st.cfg.xcrun.parent().unwrap().join("sim").join(&udid);
+            let text = std::fs::read_to_string(&f).unwrap();
+            let mut l: Vec<String> = text.lines().map(str::to_string).collect();
+            l[3] = bytes.to_string();
+            std::fs::write(f, l.join("\n") + "\n").unwrap();
+        };
+        let warned = |st: &AppState| collect(st).unwrap().into_iter().filter(|i| i.kind == "loft_big").collect::<Vec<_>>();
+        assert!(warned(&st).is_empty(), "not measured yet");
+
+        crate::sweep::measure_total(st.clone()).await;
+        let w = warned(&st);
+        assert_eq!(w.len(), 1);
+        assert_eq!((w[0].id.as_str(), w[0].title.as_str(), w[0].urgency), ("loft_big", "Loft takes 31 GB", 1));
+        assert_eq!(w[0].reason, "Over the 30 GB warning in Settings → Disk.");
+        assert_eq!(w[0].text, "Biggest: Simulator devices 31 GB · scratch/ 0.6 MB. Clean lists them: tick what to delete. Nothing is deleted for this warning; it goes once Loft is back under.");
+        assert_eq!(w[0].push, ("Loft takes 31 GB".to_string(), "Over the 30 GB warning".to_string()));
+        assert_eq!((w[0].actions[0]["kind"].as_str(), w[0].actions[0]["label"].as_str()), (Some("open"), Some("Open Clean")));
+        assert!(w[0].actions[0]["target"]["url"].as_str().unwrap().ends_with("/settings/mac/clean"), "Clean with no filter: {:?}", w[0].actions);
+        assert!(w[0].actions.iter().any(|a| a["kind"] == "dismiss"));
+
+        // Measured again, still there: the warning deletes nothing.
+        crate::sweep::measure_total(st.clone()).await;
+        assert_eq!(warned(&st).len(), 1);
+        assert!(data_of(&st, &udid) > 0 && ws.join("scratch/12/run.log").exists(), "nothing deleted");
+
+        // Dismissed, it stays hidden while still over.
+        let _ = dismiss_item(State(st.clone()), Path("loft_big".into())).await.unwrap();
+        crate::sweep::measure_total(st.clone()).await;
+        assert!(warned(&st).is_empty(), "dismissed");
+
+        // The user's Clean erases the device: back under, the item goes.
+        fill(1_000_000);
+        crate::sweep::measure_total(st.clone()).await;
+        assert!(warned(&st).is_empty(), "under the warning");
+
+        // Filled again past it: the warning that was dismissed shows again.
+        fill(32_000_000_000);
+        crate::sweep::measure_total(st.clone()).await;
+        assert_eq!(warned(&st).iter().map(|i| i.title.clone()).collect::<Vec<_>>(), ["Loft takes 32 GB"], "a new time over the warning");
+
+        // A higher warning: under it, no item.
+        let mut s = st.settings.get();
+        s.loft_warn_gb = 40;
+        st.settings.save(s).unwrap();
+        assert!(warned(&st).is_empty());
+    }
+
     #[tokio::test]
     async fn workspaces_that_didnt_move_cant_be_dismissed() {
         let st = crate::tasks::tests::state();
@@ -2646,5 +2898,128 @@ mod tests {
         assert_eq!(questions(&st), ["Dev"]);
         assert_eq!(st.db.run_start(&dev.id, rid, r.id).unwrap().map(|m| m.id), Some(start.id));
         assert!(st.db.run_start(&dev.id, rid, start.id).unwrap().is_none(), "only markers before the reply");
+    }
+
+    /// A Follow-up of project `kiln` found by `by` (as Security) on ticket #416 of spec #40, whose issue is `spec_id`.
+    fn follow_up(st: &AppState, title: &str, severity: &str, by: &Agent, spec_id: &str) -> Task {
+        let ts = now();
+        let t = Task {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: title.into(),
+            description: "**What's wrong**\n\nThe sync worker logs the session cookie on every retry. It's in sync.log.\n\n**How to see it**\n\nRetry a sync.\n\n**Suggested fix**\n\nRedact it.".into(),
+            labels: vec!["follow-up".into()],
+            kind: "todo".into(),
+            status: "inbox".into(),
+            priority: "normal".into(),
+            project: "kiln".into(),
+            created_by: by.id.clone(),
+            created_at: ts.clone(),
+            updated_at: ts,
+            follow_up: Some(crate::db::FollowUp {
+                severity: severity.into(),
+                found_by: by.id.clone(),
+                found_by_name: by.name.clone(),
+                role: "security".into(),
+                ticket: 416,
+                delivery_repo: "octo/kiln".into(),
+                delivery_spec: 40,
+                spec_id: spec_id.into(),
+                seen: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        st.db.save_task(&t).unwrap();
+        t
+    }
+
+    fn follow_up_items(st: &AppState) -> Vec<Value> {
+        snapshot(st).unwrap()["items"].as_array().unwrap().iter().filter(|i| i["type"] == "follow_up").cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn a_medium_or_high_follow_up_needs_you_until_it_turns_low_is_dismissed_closes_or_becomes_a_ticket() {
+        let st = state();
+        let sec = agent(&st, "Kiln Security");
+        let (spec, _) = crate::tasks::create(&st, &json!({ "title": "Offline sync", "labels": ["spec"], "project": "kiln" }), "user").unwrap();
+        let high = follow_up(&st, "Session cookie logged on retry", "high", &sec, &spec.id);
+        follow_up(&st, "Settings clips long names", "low", &sec, &spec.id);
+
+        // The high one is an item at once; the low one never is.
+        let items = follow_up_items(&st);
+        assert_eq!(items.len(), 1, "{items:?}");
+        let i = &items[0];
+        assert_eq!((&i["id"], &i["urgency"], &i["severity"], &i["title"], &i["task_id"]), (&json!(format!("follow_up:{}", high.id)), &json!(2), &json!("high"), &json!("Session cookie logged on retry"), &json!(high.id)));
+        assert_eq!((&i["agent"]["name"], &i["project"]), (&json!("Kiln Security"), &json!("kiln")));
+        assert_eq!(i["reason"], json!("Found on #416 of spec Offline sync. The sync worker logs the session cookie on every retry."));
+        // Start delivery (#740), Dismiss and Open issue; no Done: it leaves only when the Follow-up does.
+        let kinds: Vec<&str> = i["actions"].as_array().unwrap().iter().map(|a| a["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["start_follow_up", "dismiss_follow_up", "open"]);
+        assert_eq!((&i["actions"][0]["path"], &i["actions"][0]["label"]), (&json!(format!("/api/issues/{}/start-delivery", high.id)), &json!("Start delivery")));
+        assert_eq!((&i["actions"][1]["path"], &i["actions"][1]["label"]), (&json!(format!("/api/issues/{}/dismiss", high.id)), &json!("Dismiss")));
+        assert_eq!(i["actions"][2]["target"], json!({ "screen": "task", "task_id": high.id }));
+        let push = to_push(collect(&st).unwrap().iter().find(|i| i.kind == "follow_up").unwrap());
+        assert_eq!((push.kind, push.title.as_str(), push.body.as_str()), ("task_approval", "High Follow-up: Session cookie logged on retry", "Found on #416 of spec Offline sync."));
+
+        // Medium is an item too, under the same id, and its push says Medium.
+        let set = |sev: &str| {
+            let mut t = st.db.get_task(&high.id).unwrap().unwrap();
+            crate::follow_ups::set_severity(&mut t, sev).unwrap();
+            st.db.save_task(&t).unwrap();
+        };
+        set("medium");
+        let items = follow_up_items(&st);
+        assert_eq!((items.len(), &items[0]["id"], &items[0]["severity"]), (1, &json!(format!("follow_up:{}", high.id)), &json!("medium")));
+        assert_eq!(to_push(collect(&st).unwrap().iter().find(|i| i.kind == "follow_up").unwrap()).title, "Medium Follow-up: Session cookie logged on retry");
+        // Low: it leaves.
+        set("low");
+        assert!(follow_up_items(&st).is_empty());
+        set("high");
+        assert_eq!(follow_up_items(&st).len(), 1);
+
+        // Dismissed: it leaves; reopened, it's back.
+        let _ = crate::follow_ups::dismiss_route(State(st.clone()), Path(high.id.clone()), None).await.unwrap();
+        assert!(follow_up_items(&st).is_empty());
+        let mut t = st.db.get_task(&high.id).unwrap().unwrap();
+        (t.status, t.follow_up.as_mut().unwrap().closed) = ("inbox".into(), None);
+        st.db.save_task(&t).unwrap();
+        assert_eq!(follow_up_items(&st).len(), 1);
+        // Closed (an agent saw it no longer happens): it leaves.
+        t.status = "done".into();
+        st.db.save_task(&t).unwrap();
+        assert!(follow_up_items(&st).is_empty());
+        // Rewritten as a ticket (no longer labelled `follow-up`): it leaves.
+        (t.status, t.labels) = ("inbox".into(), vec!["ready-for-agent".into()]);
+        st.db.save_task(&t).unwrap();
+        assert!(follow_up_items(&st).is_empty());
+    }
+
+    #[test]
+    fn a_follow_up_item_says_where_it_was_found() {
+        let st = state();
+        let sec = agent(&st, "Kiln Security");
+        let reason = |t: &Task| follow_up_items(&st).into_iter().find(|i| i["task_id"] == json!(t.id)).unwrap()["reason"].as_str().unwrap().to_string();
+        // A standalone ticket's Delivery has no spec.
+        let d: crate::db::Delivery = serde_json::from_value(json!({ "repo": "octo/kiln", "spec": 77, "state": "running", "standalone": true, "created_at": now() })).unwrap();
+        st.db.save_delivery(&d).unwrap();
+        let mut t = follow_up(&st, "On a ticket", "high", &sec, "");
+        t.follow_up.as_mut().unwrap().delivery_spec = 77;
+        st.db.save_task(&t).unwrap();
+        assert!(reason(&t).starts_with("Found on #416. The sync worker"), "{}", reason(&t));
+        // Its final review: the ticket itself.
+        t.follow_up.as_mut().unwrap().ticket = 0;
+        st.db.save_task(&t).unwrap();
+        assert!(reason(&t).starts_with("Found on #77. "), "{}", reason(&t));
+        // A spec's final review.
+        let spec: crate::db::Delivery = serde_json::from_value(json!({ "repo": "octo/kiln", "spec": 40, "state": "final_review", "created_at": now() })).unwrap();
+        st.db.save_delivery(&spec).unwrap();
+        t.follow_up.as_mut().unwrap().delivery_spec = 40;
+        st.db.save_task(&t).unwrap();
+        assert!(reason(&t).starts_with("Found in the final review of spec #40. "), "{}", reason(&t));
+        // Outside a Delivery: a check-in.
+        let f = t.follow_up.as_mut().unwrap();
+        (f.delivery_repo, f.delivery_spec, f.spec_id) = (String::new(), 0, String::new());
+        st.db.save_task(&t).unwrap();
+        assert!(reason(&t).starts_with("Found during a check-in. The sync worker"), "{}", reason(&t));
     }
 }

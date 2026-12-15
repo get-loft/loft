@@ -225,6 +225,16 @@ fn load_model(files: Vec<Vec<u8>>) -> Result<fastembed::TextEmbedding, String> {
 /// bge wants this before a query (not before the passages it is compared with).
 const QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
 
+/// Where the embedding model is kept: `LOFT_MODELS_DIR` when it holds a full path (a test Loft reads the machine's
+/// copy there instead of downloading its own, scripts/test-loft.sh), else `<data home>/loft/models`.
+pub fn models_dir(data_home: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    models_dir_of(std::env::var_os("LOFT_MODELS_DIR"), data_home)
+}
+
+fn models_dir_of(var: Option<std::ffi::OsString>, data_home: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    var.map(std::path::PathBuf::from).filter(|p| p.is_absolute()).or_else(|| data_home.map(|h| h.join("loft").join("models")))
+}
+
 /// Loads the embedding model in the background (downloading it once into `dir`, about 130 MB), then embeds the
 /// memories in `db` that need it. Until it's ready, or if it fails, recall is keyword-only.
 pub fn start(dir: std::path::PathBuf, db: Db) {
@@ -589,7 +599,9 @@ fn relevant(h: &Hit, nwords: usize) -> bool {
     }
 }
 
-/// The memories relevant to `prompt` that this Session hasn't been given yet, at most `RECALL_MAX`.
+/// The memories relevant to `prompt` that this Session hasn't been given yet, at most `RECALL_MAX`. Attaching one isn't
+/// a use: neither `use_count` nor `last_used_at` moves, since the index ranks by both and a message only happened to
+/// match it. The agent's own `recall` counts.
 pub async fn recall_for_prompt(state: &AppState, a: &Agent, prompt: &str) -> Vec<Memory> {
     let text: String = prompt.chars().take(2000).collect();
     let nwords = query_words(&text).len();
@@ -598,11 +610,7 @@ pub async fn recall_for_prompt(state: &AppState, a: &Agent, prompt: &str) -> Vec
     }
     let (db, team) = ctx(state, &a.id);
     let hits = search(&db, &a.id, &team, &Query { text: &text, limit: 12, ..Default::default() }).await.unwrap_or_default();
-    let picked: Vec<Memory> = hits.into_iter().filter(|h| relevant(h, nwords) && !a.recalled.contains(&h.m.id)).take(RECALL_MAX).map(|h| h.m).collect();
-    if !picked.is_empty() {
-        let _ = db.touch_memories(&picked.iter().map(|m| m.id).collect::<Vec<_>>());
-    }
-    picked
+    hits.into_iter().filter(|h| relevant(h, nwords) && !a.recalled.contains(&h.m.id)).take(RECALL_MAX).map(|h| h.m).collect()
 }
 
 fn source_label(m: &Memory) -> &'static str {
@@ -1009,6 +1017,19 @@ pub fn import_markdown(db: &Db, agent_id: &str, team: &str, md: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_model_folder_is_loft_models_dir_when_it_holds_a_full_path() {
+        // Full paths on every system (a Windows one starts with its drive).
+        let home = std::env::temp_dir().join("home").join(".local").join("share");
+        let machine = std::env::temp_dir().join("machine").join("loft").join("models");
+        let default = home.join("loft").join("models");
+        assert_eq!(models_dir_of(Some(machine.clone().into()), Some(home.clone())), Some(machine));
+        assert_eq!(models_dir_of(None, Some(home.clone())), Some(default.clone()));
+        // A relative path would be read from wherever Loft started: the default instead.
+        assert_eq!(models_dir_of(Some("models".into()), Some(home)), Some(default));
+        assert_eq!(models_dir_of(None, None), None);
+    }
     use std::path::Path;
 
     fn at(s: &str) -> DateTime<Utc> {
@@ -1089,6 +1110,23 @@ mod tests {
 
     fn saved_id(r: &str) -> i64 {
         r.trim_start_matches("Saved memory #").split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_automatic_attach_isnt_a_use_but_the_agents_recall_is() {
+        let st = crate::tasks::tests::state();
+        let a = untyped_agent(&st);
+        let r = tool(&st, &a, "remember", json!({ "title": "Deploys go through staging", "content": "Every deploy waits for the staging smoke tests.", "type": "procedure" })).await.unwrap();
+        let id = saved_id(&r);
+        let found = recall_for_prompt(&st, &a, "How do the staging deploys work here?").await;
+        assert_eq!(found.iter().map(|m| m.id).collect::<Vec<_>>(), [id]);
+        let m = mem(&st, &a, id);
+        assert_eq!((m.use_count, m.last_used_at), (0, None), "attached, not used");
+        let out = tool(&st, &a, "recall", json!({ "query": "staging deploys" })).await.unwrap();
+        assert!(out.contains("Deploys go through staging"), "{out}");
+        let m = mem(&st, &a, id);
+        assert_eq!(m.use_count, 1);
+        assert!(m.last_used_at.is_some());
     }
 
     #[tokio::test]

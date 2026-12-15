@@ -4,14 +4,14 @@ import { canEditShared, memberLabel, refreshOrg, useOrg } from "../../lib/org";
 import {
   Bot, Brain, Code2, Copy, Download, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, X,
 } from "lucide-react";
-import { api, ROLES, type Agent, type FileEntry, type PermissionRequest } from "../../lib/api";
+import { api, ROLES, roleLabel, type Agent, type FileEntry, type PermissionRequest } from "../../lib/api";
 import { pendingClick, redrawBusy, redrawClick, type RedrawClick } from "../../lib/redraw";
 import { cx, fmtBytes } from "../../lib/format";
 import { Sticker } from "../../components/Sticker";
 import { PermissionCard } from "./PermissionCard";
 import { GroupInput, ProjectsField } from "./ProjectsField";
 import { projectsOf, withTyped } from "../../lib/team";
-import { FRESH_CONTEXT } from "../../lib/newAgent";
+import { CAN_FIX_HINT, FRESH_CONTEXT, canFixOptions, isReviewer, ownFix, shownFix } from "../../lib/newAgent";
 import { agentFile, agentFileName } from "../../lib/agentFile";
 import { AutonomyTab } from "./AutonomyTab";
 import { MemoryTab } from "./MemoryTab";
@@ -131,13 +131,17 @@ export const FRESH_CONTEXT_HINT =
   "Before Delivery starts it on a new ticket, Loft clears its context like Clear context does: always, or with Above 80k (the smart zone) or a higher threshold only once its context reaches it. Long-term memory carries over, /resume brings the old session back, and review rounds of the same ticket keep their context.";
 
 
-type Draft = { group: string; projects: string[] } & Pick<Agent, "name" | "personality" | "prompt" | "model" | "effort" | "subagent_model" | "max_subagents" | "role" | "fresh_context" | "permission_mode">;
+type Draft = { group: string; projects: string[] } & Pick<Agent, "name" | "personality" | "prompt" | "model" | "effort" | "subagent_model" | "max_subagents" | "role" | "fresh_context" | "permission_mode"> & {
+  /** What the reviewer can fix, its own value: "" follows its role's default, through role changes too. */
+  can_fix: string;
+};
 
 function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: Agent; groups: string[]; projects: string[]; lastOfTeam: boolean; onCleared: () => void }) {
   const initial = useMemo<Draft>(
     () => ({
       name: agent.name, group: agent.group ?? "", projects: projectsOf(agent), personality: agent.personality, prompt: agent.prompt,
       model: agent.model, effort: agent.effort, subagent_model: agent.subagent_model ?? "", max_subagents: agent.max_subagents ?? null, role: agent.role || "custom", fresh_context: agent.fresh_context ?? "above_80k", permission_mode: agent.permission_mode,
+      can_fix: ownFix(agent.can_fix ?? "", agent.role),
     }),
     [agent],
   );
@@ -169,7 +173,9 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
     setRedrawErr(null);
     setNotice(null);
     return saving.run(async () => {
-      const saved = await api.updateAgent(agent.id, draft);
+      // What a reviewer can fix goes only with a reviewer's role.
+      const { can_fix, ...rest } = draft;
+      const saved = await api.updateAgent(agent.id, isReviewer(draft.role) ? { ...rest, can_fix: shownFix(can_fix, draft.role) } : rest);
       setTyped("");
       setNotice(saved.notice ?? null);
     });
@@ -275,6 +281,14 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
         <Field label="Fresh context for each Delivery ticket" hint={FRESH_CONTEXT_HINT}>
           <select className="input" value={draft.fresh_context} onChange={(e) => set("fresh_context", e.target.value)}>
             {FRESH_CONTEXT.map((f) => <option key={f.value} value={f.value}>{f.label}</option>)}
+          </select>
+        </Field>
+      )}
+
+      {isReviewer(draft.role) && (
+        <Field label="What this reviewer can fix" hint={CAN_FIX_HINT}>
+          <select className="input" value={shownFix(draft.can_fix, draft.role)} onChange={(e) => set("can_fix", ownFix(e.target.value, draft.role))}>
+            {canFixOptions(draft.role, roleLabel(draft.role)).map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
           </select>
         </Field>
       )}

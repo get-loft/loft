@@ -64,6 +64,7 @@ pub(crate) fn tools(state: &AppState) -> Value {
     all.as_array_mut().unwrap().extend(crate::design::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::planning::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::delivery::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::follow_ups::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::greenfield::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::project_settings::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::loftflow::mcp_tools());
@@ -227,6 +228,12 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             };
         }
         if let Some(r) = crate::memory::mcp_call(state, &me, name, &args).await {
+            return match r {
+                Ok(t) => text(t),
+                Err(e) => tool_error(e),
+            };
+        }
+        if let Some(r) = crate::follow_ups::mcp_call(state, &me, name, &args).await {
             return match r {
                 Ok(t) => text(t),
                 Err(e) => tool_error(e),
