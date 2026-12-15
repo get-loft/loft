@@ -561,6 +561,12 @@ func renderWindow(store: LoftStore, nav: MacNav, focus: FocusController, to fold
                 png("follow-up-\(id)")
             }
             nav.issuePath = []
+            // Its Needs you item, with the severity first, and what Fix in this Delivery… and Dismiss… ask.
+            if let item = store.needsYou?.items.first(where: { $0.type == "follow_up" }) {
+                png(NeedsYouRow(item: item).frame(width: 560), "needs-you-follow-up")
+            }
+            if let choices = try? await store.fixChoices("f1") { png(FixSheet(choices: choices) { _ in }, "needs-you-follow-up-fix") }
+            png(DismissSheet { _ in }, "needs-you-follow-up-dismiss")
         }
         // Saved (spec #675): an item's page, its edit form and the Save form for a chat message.
         nav.section = .saved

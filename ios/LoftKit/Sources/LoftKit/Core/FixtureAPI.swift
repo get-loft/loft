@@ -1171,6 +1171,9 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         if ProcessInfo.processInfo.arguments.contains("-fixture-pr-workflows") {
             list.items.insert(try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(FixtureNeedsYou.prWorkflows.utf8)), at: 0)
         }
+        if ProcessInfo.processInfo.arguments.contains("-fixture-follow-ups"), !done.contains("follow_up:f1") {
+            list.items.insert(try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(FixtureNeedsYou.followUp.utf8)), at: 0)
+        }
         if ProcessInfo.processInfo.arguments.contains("-fixture-push-workflows") {
             list.items.insert(try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(FixtureNeedsYou.pushWorkflows.utf8)), at: 0)
         }

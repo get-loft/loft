@@ -427,6 +427,23 @@ public enum FixtureNeedsYou {
 }
 """#
 
+    /// `-fixture-follow-ups`: the high Follow-up f1's item, as the server sends it (needs_you.rs, #733).
+    public static let followUp = #"""
+{
+ "id": "follow_up:f1", "type": "follow_up", "urgency": 2, "task_id": "f1", "severity": "high", "project": "loft",
+ "agent": { "id": "sec", "name": "Security" },
+ "title": "Session token written to sync.log on every retry",
+ "reason": "Security found it on #416. The sync worker logs the token on every retry.",
+ "text": "",
+ "actions": [
+  { "kind": "start_follow_up", "label": "Start delivery", "method": "POST", "path": "/api/issues/f1/start-delivery", "body": {} },
+  { "kind": "fix_follow_up", "label": "Fix in this Delivery", "method": "POST", "path": "/api/issues/f1/fix-in-delivery", "body": { "repo": "octo/loft", "spec": 42 } },
+  { "kind": "dismiss_follow_up", "label": "Dismiss", "method": "POST", "path": "/api/issues/f1/dismiss", "body": { "reason": "" } },
+  { "kind": "open", "label": "Open issue", "target": { "screen": "task", "task_id": "f1" } }
+ ]
+}
+"""#
+
     /// `-fixture-pr-workflows`: a PR that changed `.github/workflows/`, as the server words it (#701).
     public static let prWorkflows = #"""
 {
