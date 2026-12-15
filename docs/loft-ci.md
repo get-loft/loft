@@ -103,7 +103,17 @@ stands. A run from scratch stopped before its end (cancelled, or Loft stopped) g
 
 One CI run runs at a time in a Loft, so the checks don't fight the agents for the machine; the others wait their turn
 (`queued`) and start, oldest first, when the one running ends. A run Loft was in the middle of when it stopped is
-recorded as an `error`.
+recorded as an `error` ("Loft stopped before this CI run ended."), and its command's processes never run on beside
+the next run in the checkout:
+
+- Stopped on purpose (a Restart, an update, SIGTERM, SIGINT or SIGHUP), Loft ends the CI command running, with every
+  process it started, before it exits. A restart that fails leaves Loft up with the run `cancelled`.
+- Stopped any other way (a crash, a kill), on macOS and Linux the run records its command's process group while it
+  runs, and the next Loft ends that group as it starts, before any CI run, only when the group's first process still
+  runs and started when the command did: a number another program has by now (after a reboot, say) is left alone,
+  and so is a group whose first process ended. On Windows each command's job ends its processes when Loft's handle
+  on it closes, however Loft stops; once a command ends, what it left running (a server a prepare command started)
+  stays, as on macOS and Linux.
 
 A run can be **cancelled** (`cancelled`, with why in `error`): a newer submit of its ticket (or, in the final Code
 Review, a newer round's commit of the spec PR) replaced it, or its Delivery was paused or ended. Queued, it never runs. Running, every process its command started is ended (its process group on

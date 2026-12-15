@@ -354,8 +354,11 @@ async fn serve() -> anyhow::Result<()> {
     // Needs you says why, until the move happens.
     state.rt.lock().unwrap().workspaces_not_moved = not_moved;
     setup::ensure_loft(&state);
-    // A CI run left running by the Loft before this one never ends.
+    // A CI run left running by the Loft before this one never ends: its processes are ended, and it is an error.
     loft_ci::interrupted(&state);
+    // Stopped on purpose, Loft ends the CI commands it runs first.
+    #[cfg(unix)]
+    tokio::spawn(loft_ci::stop_on_signals(state.clone()));
     {
         // GitHub publishing moved from Settings to each project's Project settings: the projects there now inherit it.
         let projects: Vec<String> = repos::list(&state, false).await.into_iter().map(|r| r.name).collect();

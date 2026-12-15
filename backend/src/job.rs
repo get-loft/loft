@@ -26,7 +26,8 @@ use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessComm
 use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, UNICODE_STRING, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
@@ -212,7 +213,8 @@ fn resume(process: &Handle) -> std::io::Result<()> {
 }
 
 /// A job of its own for a process tree that is no agent's (a Loft CI command, loft_ci.rs), held only by this value:
-/// [`Tree::terminate`] ends every process in it.
+/// [`Tree::terminate`] ends every process in it, and so does dropping it, until [`Tree::release`]: Windows ends a job's
+/// processes once its last handle closes, so they end with Loft, however it stops (a restart, an update, a crash).
 pub struct Tree(Handle);
 
 impl Tree {
@@ -224,6 +226,7 @@ impl Tree {
             let joined = (|| {
                 // SAFETY: no security attributes and no name, both of which may be null.
                 let job = Handle::new(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) }).ok_or_else(std::io::Error::last_os_error)?;
+                limit(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
                 // SAFETY: both handles are Loft's own and open.
                 if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
                     return Err(std::io::Error::last_os_error());
@@ -246,6 +249,26 @@ impl Tree {
         // SAFETY: the job's open handle.
         unsafe { TerminateJobObject(self.0.0, STOPPED) };
     }
+
+    /// Lets the job's processes outlive this value, once its command ended: what it left running (a server a prepare
+    /// command started) keeps running for the commands after it, as on Unix.
+    pub fn release(&self) {
+        if let Err(e) = limit(&self.0, 0) {
+            tracing::warn!("couldn't let a Loft CI command's processes outlive it: {e}");
+        }
+    }
+}
+
+/// Sets the limits of `job` to just `flags`.
+fn limit(job: &Handle, flags: JOB_OBJECT_LIMIT) -> std::io::Result<()> {
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = flags;
+    let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+    // SAFETY: an open job handle and the information its class asks for, of `size` bytes.
+    if unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const info).cast(), size) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// The agents that have had a job.
