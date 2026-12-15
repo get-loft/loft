@@ -200,6 +200,32 @@ repo's CI on GitHub, ticket by ticket:
 A project whose repo is on GitHub is asked through GitHub's API whether it has the recipe, so a project without one
 gets no checkout. Without a recipe, a Delivery waits for the CI on GitHub as before.
 
+## The agents read the CI run
+
+Loft, never an agent, runs the recipe, so the Dev, QA and the Code reviewer don't each run the whole suite in their
+clones on the same code. They read the CI run with `mcp__loft__ci_run`:
+
+- With a ticket's number, it is the CI run of the ticket's last submit; with the spec PR's number, in the final Code
+  Review, the CI run of the PR's last commit (Loft asks for it when the final review, or a round of it, begins, and
+  the same content reuses a green run).
+- It answers with the run's state, the commit and which recipe it used, each command's result and duration, and the
+  last 100 lines (at most 8 KB) of the log of each command that failed; a run that failed for the machine, or passed
+  only from scratch (flaky), says so. A run still `queued` (with how many runs are ahead of it) or `running` (with
+  each command so far) says that; `wait: true` waits up to 10 minutes for it to end.
+- Only an agent on the Delivery's team reads it: an agent of another team, or one whose projects don't have the
+  Delivery, is refused.
+
+Their briefs change in a project with Loft CI:
+
+- **Dev**: runs only what it needs to build and check its work (the tests its change touches), not the whole suite,
+  before each submit, and reads its ticket's CI run when it needs it. A red one comes back in its Change round anyway.
+- **QA**: tries the behaviour and runs only the tests it needs to check a criterion or investigate; lint, types and
+  the suite it reads from the CI run.
+- **Code reviewer**: reviews the code and reads lint, types and the suite from the CI run, per ticket and, in the final
+  review, the PR's last commit's; a red one there is a finding.
+
+Without a recipe the briefs are as before, and the tool says the project has no Loft CI.
+
 ## A change to the recipe
 
 An agent can't make its CI pass by changing the recipe in its own PR (ADR 0012). A commit a ticket delivers whose

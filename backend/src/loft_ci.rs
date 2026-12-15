@@ -1620,24 +1620,7 @@ fn tried_text(state: &AppState, run: &CiRun, reused: bool, waited: Duration) -> 
         ),
         "error" => format!("Loft couldn't run your recipe {at}: {}. Fix that before you propose the recipe, or tell the user what the machine is missing. {stays}", run.error.as_deref().unwrap_or("its CI run ended in an error")),
         state_ => {
-            let lines: Vec<String> = run
-                .commands
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let how = match c.state.as_str() {
-                        "passed" => format!("passed in {}", took(c.duration_ms.unwrap_or(0))),
-                        "timed_out" => format!("ran past its timeout of {}", c.timeout),
-                        "skipped" => "skipped: a prepare command before it failed".to_string(),
-                        _ => format!("failed{} in {}", c.exit_code.map(|e| format!(" (exit {e})")).unwrap_or_default(), took(c.duration_ms.unwrap_or(0))),
-                    };
-                    let mut line = format!("- {} `{}`: {how}", c.phase, c.name);
-                    if matches!(c.state.as_str(), "failed" | "timed_out") {
-                        line += &format!("\n  The end of its log:\n```\n{}\n```", log_tail(state, &run.id, i, TRY_LOG_LINES));
-                    }
-                    line
-                })
-                .collect();
+            let lines = command_lines(state, run, TRY_LOG_LINES);
             let again = if reused { " (Loft had run this recipe on this code already)" } else { "" };
             let next = if state_ == "passed" {
                 "Say this result in your PR, with where each command came from."
@@ -1645,6 +1628,77 @@ fn tried_text(state: &AppState, run: &CiRun, reused: bool, waited: Duration) -> 
                 "Fix the recipe and try it again, or, when the code on the base branch fails it, say so in your PR."
             };
             format!("The CI run of your recipe {at} {state_} in {}{again}:\n{}\n\n{next} {stays}", took(run.duration_ms.unwrap_or(0)), lines.join("\n"))
+        }
+    }
+}
+
+/// Each command of `run`, one line each: its phase, name and how it went, with the last `log_lines` lines of the log of
+/// each that failed.
+fn command_lines(state: &AppState, run: &CiRun, log_lines: usize) -> Vec<String> {
+    run.commands
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let how = match c.state.as_str() {
+                "passed" => format!("passed in {}", took(c.duration_ms.unwrap_or(0))),
+                "timed_out" => format!("ran past its timeout of {}", c.timeout),
+                "skipped" if run.state == "cancelled" => "skipped: the CI run was cancelled".to_string(),
+                "skipped" => "skipped: a prepare command before it failed".to_string(),
+                "waiting" => "waiting for its turn".to_string(),
+                "running" => "running".to_string(),
+                "cancelled" => "stopped: the CI run was cancelled".to_string(),
+                _ => format!("failed{} in {}", c.exit_code.map(|e| format!(" (exit {e})")).unwrap_or_default(), took(c.duration_ms.unwrap_or(0))),
+            };
+            let mut line = format!("- {} `{}`: {how}", c.phase, c.name);
+            if matches!(c.state.as_str(), "failed" | "timed_out") {
+                line += &format!("\n  The end of its log:\n```\n{}\n```", log_tail(state, &run.id, i, log_lines));
+            }
+            line
+        })
+        .collect()
+}
+
+// ---- the agents reading a CI run --------------------------------------------
+
+/// Log lines `ci_run` gives of each command that failed.
+const READ_LOG_LINES: usize = 100;
+
+/// What `ci_run` answers about `run`, the CI run of `what` ("ticket #7", "the spec PR #12's last commit"): its state,
+/// each command's result and the end of the log of each that failed; while it's queued or running, that it is.
+pub fn read_text(state: &AppState, run: &CiRun, what: &str) -> String {
+    let recipe = if run.approved { "the CI recipe change the user approved".to_string() } else { format!("the CI recipe on `{}`", run.branch) };
+    let at = format!("{what} on `{}`, with {recipe}", short(&run.sha));
+    let call = "Call `mcp__loft__ci_run` again for its result (`wait` true waits up to 10 minutes for it).";
+    match run.state.as_str() {
+        "queued" => {
+            // Loft CI runs one CI run at a time, in the order they were asked for.
+            let ahead = state.db.ci_runs_in(&["queued", "running"]).unwrap_or_default().iter().filter_map(|d| serde_json::from_str::<CiRun>(d).ok()).take_while(|r| r.id != run.id).count();
+            let ahead = match ahead {
+                0 => "it starts next".to_string(),
+                1 => "1 CI run is ahead of it".to_string(),
+                n => format!("{n} CI runs are ahead of it"),
+            };
+            format!("The CI run of {at} is queued: Loft CI runs one CI run at a time, and {ahead}. {call}")
+        }
+        "running" => {
+            let since = run.started_at.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|s| (chrono::Utc::now() - s.with_timezone(&chrono::Utc)).num_milliseconds().max(0) as u64);
+            let since = since.map(|ms| format!(" for {}", took(ms))).unwrap_or_default();
+            format!("The CI run of {at} is running{since}:\n{}\n\n{call}", command_lines(state, run, READ_LOG_LINES).join("\n"))
+        }
+        "error" => format!("Loft couldn't run the CI run of {at}: {}. That isn't the code's failure: the Delivery waits for the user to fix it and Resume, and Loft runs it again.", run.error.as_deref().unwrap_or("its CI run ended in an error").trim_end_matches('.')),
+        "cancelled" => format!("The CI run of {at} was cancelled: {}. A newer one replaces it once Loft asks for it.", run.error.as_deref().unwrap_or("it was stopped before it ended").trim_end_matches('.')),
+        state_ => {
+            let mut text = format!("The CI run of {at} {state_} in {}:\n{}", took(run.duration_ms.unwrap_or(0)), command_lines(state, run, READ_LOG_LINES).join("\n"));
+            let flaky = run.flaky();
+            if let Some((_, why)) = run.environment() {
+                text += &format!("\n\nIt failed for the machine, not the code: {why}. The Delivery waits for the user to fix that and Resume.");
+            } else if !flaky.is_empty() {
+                let names = flaky.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+                text += &format!("\n\nIt passed only when Loft ran the recipe again from scratch, the build removed: {names} failed the first time (flaky).");
+            } else if state_ == "failed" && run.first.is_some() {
+                text += "\n\nIt failed again when Loft ran the recipe again from scratch, the build removed.";
+            }
+            text
         }
     }
 }
