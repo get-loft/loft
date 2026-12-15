@@ -340,4 +340,7 @@ test("a ticket in review waiting only for its CI run reads waiting for Loft CI (
   assert.deepEqual(ticketState({ state: "review", waiting_for_ci: true, waiting_for_loft_ci: true, step: "QA" }), { text: "QA · waiting for Loft CI", tone: "accent" });
   assert.equal(badgeText("delivery", del({ state_line: { tone: "ci", text: "Waiting for Loft CI on #41" } })), "Waiting for Loft CI");
   assert.equal(badgeText("delivery", del({ state_line: { tone: "ci", text: "Waiting for CI on #41" } })), "Waiting for CI");
+  const s = task({ id: "s", github: { repo: "o/r", number: 9 } });
+  const [row] = ticketsOf(s, del({ tickets: [{ number: 41, title: "Store", state: "review", skipped: "", waiting_for_ci: true, waiting_for_loft_ci: true }] }), [s]);
+  assert.equal(ticketState(row).text, "waiting for Loft CI", "the spec page's row says so too");
 });

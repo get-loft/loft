@@ -38,7 +38,9 @@ export function deliveryStateLine(
     if (tone === "stalled" && d.billing_url) return { tone, text: d.state_line.text, href: d.billing_url };
     if (tone !== "ci") return { tone, text: d.state_line.text };
     const since = d.ci_since ? Date.parse(d.ci_since) : NaN;
-    return { tone, text: Number.isNaN(since) ? d.state_line.text : `${d.state_line.text} · ${fmtDuration(now - since)}`, ...(d.checks_url ? { href: d.checks_url } : {}) };
+    // Waiting for Loft CI isn't on GitHub: no link to its checks.
+    const checks = d.checks_url && !d.state_line.text.startsWith("Waiting for Loft CI") ? { href: d.checks_url } : {};
+    return { tone, text: Number.isNaN(since) ? d.state_line.text : `${d.state_line.text} · ${fmtDuration(now - since)}`, ...checks };
   }
   switch (d.state) {
     case "stalled":

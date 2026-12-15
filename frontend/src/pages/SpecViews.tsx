@@ -127,7 +127,7 @@ export function Who({ d, agentById }: { d: DeliverySummary | null; agentById: Ma
     );
   }
   const running = d?.tickets.filter((t) => t.agent_id) ?? [];
-  // Waiting for CI: no agent is on it, Loft follows its CI on GitHub.
+  // Waiting for CI: no agent is on it, Loft follows its CI on GitHub, or Loft CI runs its CI run.
   const onCi = d?.tickets.filter((t) => t.waiting_for_ci) ?? [];
   if (!d || (!running.length && !onCi.length && !deliveryWaits(d).length)) return null;
   return (
@@ -145,7 +145,7 @@ export function Who({ d, agentById }: { d: DeliverySummary | null; agentById: Ma
         <div key={t.number} className="flex min-w-0 items-center gap-1.5">
           <span className="min-w-0 truncate"><span className="font-mono text-[10.5px] text-fg-3">#{t.number}</span> {t.title}</span>
           <span className={cx("shrink-0 font-mono text-[10.5px]", TONE_TEXT[ticketState(t).tone])}>{ticketState(t).text}</span>
-          <span className="shrink-0 font-mono text-[10px] text-fg-3" title="ci: pending">ci …</span>
+          {t.waiting_for_loft_ci ? <span className="shrink-0 font-mono text-[10px] text-fg-3" title="loft-ci: pending">loft-ci …</span> : <span className="shrink-0 font-mono text-[10px] text-fg-3" title="ci: pending">ci …</span>}
         </div>
       ))}
       <DeliveryWaits d={d} />
