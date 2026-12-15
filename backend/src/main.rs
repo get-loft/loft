@@ -36,6 +36,7 @@ mod org;
 mod kill_guard;
 mod lead_delivery;
 mod loftflow;
+mod loft_ci;
 mod chat_commands;
 mod login;
 mod loops;
@@ -163,6 +164,9 @@ fn api_routes() -> Router<AppState> {
         .route("/agents/{id}/messages/{mid}/team-setup", post(planning::send_team_setup))
         .route("/agents/{id}/messages/{mid}/ui-grill", post(planning::start_ui_grill))
         .route("/agents/{id}/messages/{mid}/start-delivery", post(delivery::start_from_card))
+        .route("/loft-ci/runs", post(loft_ci::run_route))
+        .route("/loft-ci/runs/{id}", get(loft_ci::get_route))
+        .route("/loft-ci/recipe", get(loft_ci::recipe_route))
         .route("/deliveries/state", get(delivery::state_route))
         .route("/deliveries/summary", get(delivery::summary_route))
         .route("/deliveries/live", get(delivery::live_route))
@@ -336,10 +340,13 @@ async fn serve() -> anyhow::Result<()> {
         listings: Arc::new(Default::default()),
         xcode: Arc::new(Default::default()),
         needs_you: Arc::new(Default::default()),
+        ci: Arc::new(Default::default()),
     };
     // Needs you says why, until the move happens.
     state.rt.lock().unwrap().workspaces_not_moved = not_moved;
     setup::ensure_loft(&state);
+    // A CI run left running by the Loft before this one never ends.
+    loft_ci::interrupted(&state);
     {
         // GitHub publishing moved from Settings to each project's Project settings: the projects there now inherit it.
         let projects: Vec<String> = repos::list(&state, false).await.into_iter().map(|r| r.name).collect();

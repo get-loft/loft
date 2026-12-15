@@ -1,0 +1,82 @@
+# Loft CI
+
+Loft can run a project's checks itself, on the machine it runs on, instead of waiting for the repo's CI on GitHub
+(ADR 0012). It is optional: a project turns it on with a **CI recipe**, the file `loft-ci.toml` at the root of its
+repo. A project without one has no Loft CI, and nothing changes for it. The code is `backend/src/loft_ci.rs`.
+
+## The CI recipe
+
+```toml
+# loft-ci.toml
+[[prepare]]
+name = "install"
+run = "pnpm install --frozen-lockfile"
+timeout = "10m"
+
+[[check]]
+name = "lint"
+run = "pnpm lint"
+timeout = "5m"
+
+[[check]]
+name = "test"
+run = """
+pnpm build
+pnpm test
+"""
+timeout = "20m"
+```
+
+- **`[[prepare]]`** commands get the machine ready: install dependencies, start a database or another service the
+  checks need. They are optional.
+- **`[[check]]`** commands check the code: lint, types, tests. A recipe needs at least one.
+- Each command has:
+  - **`name`**: what Loft shows for it, unique in the recipe.
+  - **`run`**: the script it runs, one line or several. It runs in bash (Git Bash on Windows) from the root of the
+    repo, as `bash --noprofile --norc -eo pipefail`, the way a GitHub Actions `run` step does: it stops at its first
+    line that fails.
+  - **`timeout`**: how long it may take, as hours, minutes and seconds: `90s`, `10m`, `1h30m`; at most `24h`. A
+    command past its timeout is stopped, with every process it started.
+- Nothing else is allowed: an unknown key (a typo like `timout`) is an error, not ignored.
+
+Loft reads the recipe from the project's **base branch** (the `base_branch` Project setting, or the repo's default
+branch), never from the commit it checks, so a branch can't change the checks it is held to. A recipe that isn't
+valid TOML, misses a key or has a bad value is refused with what is wrong: `loft-ci.toml on `main` isn't a valid CI
+recipe: `test` has the timeout `ten minutes`, which isn't a duration like `90s`, `10m` or `1h30m``.
+
+## A CI run
+
+A **CI run** runs the recipe on one commit:
+
+1. Loft fetches the commit into **its own checkout** of the project, `loft-ci/checkouts/<project>-<hash>` in Loft's
+   data folder (next to `agent-local-storage`, by default under `~/.local/share/loft/`). It fetches from the project
+   folder's `origin`, with Loft's GitHub token for a repo on GitHub. The checkout is never inside one of your
+   projects, an agent's workspace or Loft's own checkout, and Loft refuses one a symlink would put there.
+2. It checks out the exact commit and removes any file the commit doesn't have. Files git ignores (`node_modules/`,
+   `target/`) stay, so the next run reuses the dependencies and builds of the last.
+3. It runs the prepare commands one after the other. When one fails, the rest of the run is skipped.
+4. It runs every check command, one after the other, even after one failed, so the run shows all of them.
+
+Each command runs with `CI=true` and `LOFT_CI=1`, and none of Loft's own `LOFT_*` variables. Its output and errors go
+to one log file, `loft-ci/logs/<run>/<n>.log`.
+
+One CI run runs at a time in a Loft; the others wait their turn (`queued`). A run Loft was in the middle of when it
+stopped is recorded as an `error`.
+
+**The same content never runs twice.** A CI run is recorded for its content, a hash of the commit's tree and the
+recipe's text, not for the commit. Asking for a commit whose content already has a green CI run returns that run
+(`reused`), even when it came from another commit (a merge, a rebase, an empty commit). A red one runs again. Asking
+for content that is queued or running returns that run.
+
+## API
+
+- `POST /api/loft-ci/runs` with `{ "project": "<project>", "sha": "<commit>" }` asks for a CI run of the commit (a
+  full or short SHA). It answers `{ "reused": bool, "run": {…} }` at once, with the run `queued` or `running`, or the
+  green one recorded. A project without a recipe gets a 404, an invalid recipe a 422 that says what is wrong.
+- `GET /api/loft-ci/runs/<id>` is the run: its `state` (`queued`, `running`, `passed`, `failed`, or `error` with an
+  `error` saying why Loft couldn't run it), the commit (`sha`, `tree`), the `branch` the recipe came from, when it
+  started and ended, `duration_ms`, and each command: its `phase` (`prepare` or `check`), `name`, `run`, `timeout`,
+  `state` (`waiting`, `running`, `passed`, `failed`, `timed_out` or `skipped`), `exit_code`, `duration_ms` and `log`
+  (its last 1 MB; `log_truncated` when there was more). A running command's log is what it printed so far.
+- `GET /api/loft-ci/recipe?project=<project>` says whether the project has Loft CI (`on`), with the base branch and
+  the recipe's commands, or `why` not.

@@ -257,6 +257,8 @@ pub struct AppState {
     pub xcode: Arc<crate::simulator::XcodeCache>,
     /// What Needs you last listed and last told clients (needs_you.rs).
     pub needs_you: Arc<crate::needs_you::Watch>,
+    /// Loft CI's turn and checkout locks (loft_ci.rs).
+    pub ci: Arc<crate::loft_ci::Ci>,
 }
 
 impl AppState {

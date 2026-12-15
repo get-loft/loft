@@ -1353,6 +1353,7 @@ pub(crate) mod tests {
             listings: Arc::new(Default::default()),
             xcode: Arc::new(Default::default()),
             needs_you: Arc::new(Default::default()),
+            ci: Arc::new(Default::default()),
         }
     }
 

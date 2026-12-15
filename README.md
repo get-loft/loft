@@ -79,6 +79,8 @@ The `ios/` folder has a native iPhone app for status, approvals, tasks and chat.
 
 Each agent runs headless Claude Code in its own folder under `~/.local/share/loft/`, outside any repo. Agents clone your repos instead of editing them in place, and your personal Claude Code settings, hooks and MCP servers aren't passed to them. loft gives agents a small set of tools of its own (memory, status, permissions, messaging) through a local MCP server.
 
+A project can also have loft run its checks itself: add a `loft-ci.toml` to the repo listing its commands, and loft runs them on any commit in a checkout of its own, recording the result so the same code never runs twice. See [docs/loft-ci.md](docs/loft-ci.md).
+
 ## Development
 
 Run `./dev.sh` for hot reload and open http://localhost:7421. `LOFT_PORT` changes the backend port (default `7420`).

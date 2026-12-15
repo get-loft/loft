@@ -168,6 +168,43 @@ fn resume(process: &Handle) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A job of its own for a process tree that is no agent's (a Loft CI command, loft_ci.rs), held only by this value:
+/// [`Tree::terminate`] ends every process in it.
+pub struct Tree(Handle);
+
+impl Tree {
+    /// Puts the suspended `child` (started with [`CREATION_FLAGS`]) in a new job, then lets it run, on a blocking
+    /// thread. On an error the child has been ended (the caller still waits on it).
+    pub async fn join(child: &tokio::process::Child) -> std::io::Result<Tree> {
+        let process = child.raw_handle().and_then(|h| duplicate(h.cast())).ok_or_else(|| std::io::Error::other("the command exited before it started"))?;
+        tokio::task::spawn_blocking(move || {
+            let joined = (|| {
+                // SAFETY: no security attributes and no name, both of which may be null.
+                let job = Handle::new(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) }).ok_or_else(std::io::Error::last_os_error)?;
+                // SAFETY: both handles are Loft's own and open.
+                if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                resume(&process)?;
+                Ok(Tree(job))
+            })();
+            if joined.is_err() {
+                // SAFETY: Loft's own open handle on the child, with the access tokio's has (all of it).
+                unsafe { TerminateProcess(process.0, STOPPED) };
+            }
+            joined
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    /// Ends every process in the job.
+    pub fn terminate(&self) {
+        // SAFETY: the job's open handle.
+        unsafe { TerminateJobObject(self.0.0, STOPPED) };
+    }
+}
+
 /// The agents that have had a job.
 pub fn agents(storage: &Path) -> Vec<String> {
     let Ok(dir) = std::fs::read_dir(storage.join(crate::agents::AGENT_FILES)) else { return vec![] };

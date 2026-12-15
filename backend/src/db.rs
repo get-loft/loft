@@ -1301,6 +1301,17 @@ CREATE TABLE IF NOT EXISTS heartbeats (
     detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS heartbeats_agent ON heartbeats (agent_id, id);
+-- Loft CI's runs (loft_ci.rs), as JSON: each recorded for a hash of the code's and the recipe's content, so the same
+-- content with a green run isn't run again. `state` is the run's, for finding them.
+CREATE TABLE IF NOT EXISTS ci_runs (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    content TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ci_runs_content ON ci_runs (project, content, state);
 "#;
 
 /// Run ends saved before #164 hold Claude Code's running total for the session, not the run's own cost.
@@ -2653,6 +2664,35 @@ impl Db {
         let c = self.0.lock().unwrap();
         let mut st = c.prepare("SELECT repo, sha, data FROM workflow_pushes ORDER BY at, repo, sha")?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn save_ci_run(&self, id: &str, project: &str, content: &str, state: &str, created_at: &str, data: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("INSERT OR REPLACE INTO ci_runs (id, project, content, state, created_at, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![id, project, content, state, created_at, data])?;
+        Ok(())
+    }
+
+    /// CI run `id`, as JSON.
+    pub fn ci_run(&self, id: &str) -> Result<Option<String>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT data FROM ci_runs WHERE id = ?1", [id], |r| r.get(0)).optional()?)
+    }
+
+    /// The newest CI run of `project` for `content` in one of `states`, as JSON.
+    pub fn ci_run_for(&self, project: &str, content: &str, states: &[&str]) -> Result<Option<String>> {
+        let c = self.0.lock().unwrap();
+        let states = serde_json::to_string(states)?;
+        let sql = "SELECT data FROM ci_runs WHERE project = ?1 AND content = ?2 AND state IN (SELECT value FROM json_each(?3)) ORDER BY created_at DESC, rowid DESC LIMIT 1";
+        Ok(c.query_row(sql, params![project, content, states], |r| r.get(0)).optional()?)
+    }
+
+    /// Every CI run in one of `states`, as JSON.
+    pub fn ci_runs_in(&self, states: &[&str]) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let states = serde_json::to_string(states)?;
+        let mut st = c.prepare("SELECT data FROM ci_runs WHERE state IN (SELECT value FROM json_each(?1)) ORDER BY created_at, rowid")?;
+        let rows = st.query_map([states], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(rows)
     }
 
