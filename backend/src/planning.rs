@@ -15181,7 +15181,8 @@ pub(crate) mod tests {
         // The Code reviewer passes: the spec PR stays a draft while the user hasn't decided, polls or not.
         let calls = ready_calls();
         let out = tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "pass", "notes": "ok" })).await.unwrap();
-        assert!(out.contains("The spec PR #500 stays a draft: its branch changes `loft-ci.toml`, and the user hasn't approved or refused that yet in Needs you. Loft marks it ready once they approve it."), "{out}");
+        assert!(out.contains("` changes `loft-ci.toml`, and the user hasn't approved or refused that yet in Needs you. Loft marks it ready once they approve it."), "{out}");
+        assert!(out.contains("The spec PR #500 stays a draft: its last commit `"), "{out}");
         let d = delivery(&st, slug);
         assert_eq!((d.state.as_str(), d.ready_retry), ("final_review", true));
         assert_eq!(recipe_items(&st).len(), 1, "still in Needs you");
@@ -15206,6 +15207,45 @@ pub(crate) mod tests {
         let out = tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "pass", "notes": "ok" })).await.unwrap();
         assert!(out.ends_with("Spec PR #500 is ready for review now, and the user is told it can be merged once its CI is green."), "{out}");
         assert_eq!(delivery(&st, slug).state, "ready");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_to_the_ci_recipe_the_branch_put_back_holds_nothing_and_leaves_needs_you_undecided() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lci-back", "octo/lci-back");
+        let (dev, team) = building_both(&st, &fake, name, &["code_reviewer"]).await;
+        spec_issue(&st, &fake, name, slug);
+        let file = crate::loft_ci::RECIPE_FILE;
+        let base = crate::loft_ci::tests::recipe(&[], &[("lint", "true", "1m"), ("test", "true", "1m")]);
+        let repo = loft_ci_project(&st, &fake, name, &base);
+        let head = |sha: &str| fake.route("GET", &format!("/repos/{slug}/git/ref/heads/spec/40-rounds"), 200, json!({ "object": { "sha": sha } }));
+        let mine = crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")]);
+        for (n, files) in [(41, vec![("store.rs", "work\n"), (file, mine.as_str())]), (42, vec![("api.rs", "work\n")])] {
+            let sha = delivered_with(&fake, slug, &repo, &files);
+            head(&sha);
+            tool(&st, &dev, "submit_ticket", json!({ "number": n, "commits": [sha] })).await.unwrap();
+            ci_run_ended(&st, slug, n).await;
+            crate::delivery::follow_all(&st).await;
+        }
+        assert_eq!(recipe_items(&st).len(), 1, "the user leaves it undecided");
+
+        // The Code reviewer flags the change; the Dev puts the recipe back in final fixes.
+        let cr = &team[0];
+        fake.route("POST", &format!("/repos/{slug}/issues/500/labels"), 200, json!([]));
+        tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "Don't drop `lint` from loft-ci.toml." })).await.unwrap();
+        let back = delivered_with(&fake, slug, &repo, &[(file, &base)]);
+        head(&back);
+        tool(&st, &dev, "submit_ticket", json!({ "number": 500, "commits": [back] })).await.unwrap();
+
+        // The pass makes it ready with no decision: the change it no longer carries leaves Needs you, unasked.
+        let out = tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert!(out.ends_with("Spec PR #500 is ready for review now, and the user is told it can be merged once its CI is green."), "{out}");
+        let d = delivery(&st, slug);
+        assert_eq!(d.state, "ready");
+        assert!(recipe_items(&st).is_empty());
+        let c = &d.recipe_changes[0];
+        assert_eq!((c.state.as_str(), c.why.as_str(), c.told), ("refused", "the branch no longer has it", true));
     }
 
     #[tokio::test(flavor = "multi_thread")]

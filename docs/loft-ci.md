@@ -274,5 +274,6 @@ recipe to the branch's, whole), **Approve**, **Refuse** and the spec PR.
 - **Before the PR is ready.** The spec PR is marked ready only when its last commit has the base branch's recipe or a
   version you approved. A change still waiting for you (one the final fixes brought is asked about too) holds it a
   draft, as the Code reviewer's pass says, and your Approve then marks it ready. A refused one sends the Dev to put the
-  recipe back in final fixes, which the Code reviewer reviews again. The Code reviewer's brief lists the changes you
-  haven't approved.
+  recipe back in final fixes, which the Code reviewer reviews again. A change still waiting for you that the last
+  commit no longer has (the branch put the recipe back) holds nothing: it leaves Needs you undecided. The Code
+  reviewer's brief lists the changes you haven't approved.

@@ -5718,48 +5718,56 @@ fn refused_recipes(d: &Delivery) -> String {
 }
 
 /// What holds `d`'s spec PR from going ready for its CI recipe (spec #703), so an agent's change never merges without
-/// the user's approval: a change still asked about in Needs you holds it until the user decides (Loft tries the ready
-/// step again on its polls, and the decision takes it); otherwise the spec PR's last commit is read, and a recipe there
-/// that differs from the base branch's and isn't a version the user approved holds it too: still to be asked, it is
-/// asked now; refused (by the user, or by Loft), the Dev puts it back in final fixes ([`recipe_fixes`]). None when
-/// nothing holds it; else the line for the reply, empty when it was held already. Err (the ready step is tried again)
-/// when Loft couldn't read the commit. The caller holds the repo's publish lock.
+/// the user's approval: the spec PR's last commit is read, and a recipe there that differs from the base branch's and
+/// isn't a version the user approved holds it. Still to be decided, it waits for the user in Needs you (Loft tries the
+/// ready step again on its polls, and the decision takes it); refused (by the user, or by Loft), the Dev puts it back
+/// in final fixes ([`recipe_fixes`]). A change still asked about that the last commit no longer has is moot: it leaves
+/// Needs you ([`MOOT`]). None when nothing holds it; else the line for the reply, empty when it was held already. Err
+/// (the ready step is tried again) when Loft couldn't read the commit. The caller holds the repo's publish lock.
 pub(crate) async fn recipe_hold(state: &AppState, d: &Delivery) -> Result<Option<String>, String> {
     if d.local {
         return Ok(None);
     }
     let d = state.db.get_delivery(&d.repo, d.spec).ok().flatten().unwrap_or_else(|| d.clone());
-    let file = crate::loft_ci::RECIPE_FILE;
-    let what = if d.standalone { "PR" } else { "spec PR" };
-    let hold = |d: &Delivery| {
-        let again = d.ready_retry;
-        update(state, &d.repo, d.spec, |d| d.ready_retry = true);
-        let pr = d.pr.map(|pr| format!(" #{pr}")).unwrap_or_default();
-        Some(if again { String::new() } else { format!("\nThe {what}{pr} stays a draft: its branch changes `{file}`, and the user hasn't approved or refused that yet in Needs you. Loft marks it ready once they approve it.") })
-    };
-    if d.recipe_changes.iter().any(|c| c.state == "asked") {
-        return Ok(hold(&d));
-    }
     if !used_loft_ci(&d) && d.recipe_changes.is_empty() {
         return Ok(None);
     }
+    let file = crate::loft_ci::RECIPE_FILE;
     let held = |e: String| {
         update(state, &d.repo, d.spec, |d| d.ready_retry = true);
         e
     };
     let head = branch_head(state, &d).await.map_err(|e| held(format!("Loft couldn't read the last commit of `{}` on GitHub, to check its {file}: {e}", d.branch)))?;
-    let Some(c) = crate::loft_ci::recipe_change(state, &d.project, &head).await.map_err(|e| held(format!("Loft couldn't check {file} on `{}`: {}", short(&head), e.message())))? else {
-        return Ok(None);
-    };
-    let version = c.version();
-    note_recipe(state, &d, 0, &head, c);
-    let d = state.db.get_delivery(&d.repo, d.spec).ok().flatten().unwrap_or(d);
+    let change = crate::loft_ci::recipe_change(state, &d.project, &head).await.map_err(|e| held(format!("Loft couldn't check {file} on `{}`: {}", short(&head), e.message())))?;
+    let version = change.as_ref().map(crate::loft_ci::Changed::version);
+    if let Some(c) = change {
+        note_recipe(state, &d, 0, &head, c);
+    }
+    // The changes still asked about that the last commit doesn't have: nobody needs to decide them any more.
+    let d = update(state, &d.repo, d.spec, |d| {
+        for c in d.recipe_changes.iter_mut().filter(|c| c.state == "asked" && Some(&c.version) != version.as_ref()) {
+            (c.state, c.why, c.told) = ("refused".into(), MOOT.into(), true);
+            c.decided_at = crate::db::now();
+        }
+    })
+    .unwrap_or(d);
+    let Some(version) = version else { return Ok(None) };
     match d.recipe_changes.iter().find(|c| c.version == version).map(|c| c.state.as_str()) {
         Some("approved") => Ok(None),
         Some("refused") => Ok(Some(recipe_fixes(state, &d, &head, &version))),
-        _ => Ok(hold(&d)),
+        _ => {
+            let again = d.ready_retry;
+            update(state, &d.repo, d.spec, |d| d.ready_retry = true);
+            let pr = d.pr.map(|pr| format!(" #{pr}")).unwrap_or_default();
+            let what = if d.standalone { "PR" } else { "spec PR" };
+            Ok(Some(if again { String::new() } else { format!("\nThe {what}{pr} stays a draft: its last commit `{}` changes `{file}`, and the user hasn't approved or refused that yet in Needs you. Loft marks it ready once they approve it.", short(&head)) }))
+        }
     }
 }
+
+/// The `why` of a change to the CI recipe still asked about when the spec PR's last commit no longer had it: closed
+/// unasked, and no Dev hears of it.
+const MOOT: &str = "the branch no longer has it";
 
 /// The last commit (`head`) of `d`'s spec PR has a CI recipe change (`version`) that was refused: the Dev puts the recipe back in
 /// final fixes, which go to the Code reviewer (or, with none, to the ready step) like any. The line for the reply.
@@ -8550,7 +8558,7 @@ pub(crate) fn final_brief(state: &AppState, d: &Delivery, cr: &crate::db::Agent)
 /// The CI recipe changes of `d` the user hasn't approved, as a line of the final Code Review's brief; empty without one.
 fn recipe_brief(d: &Delivery) -> String {
     let file = crate::loft_ci::RECIPE_FILE;
-    let shas = |state: &str| d.recipe_changes.iter().filter(|c| c.state == state).map(|c| format!("`{}`", short(&c.sha))).collect::<Vec<_>>();
+    let shas = |state: &str| d.recipe_changes.iter().filter(|c| c.state == state && c.why != MOOT).map(|c| format!("`{}`", short(&c.sha))).collect::<Vec<_>>();
     let (asked, refused) = (shas("asked"), shas("refused"));
     if asked.is_empty() && refused.is_empty() {
         return String::new();
