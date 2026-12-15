@@ -2298,7 +2298,33 @@ pub(crate) mod tests {
     /// The bash loop `while {cond}; do {body}; done` of a test's CI command, which fails once its command has run
     /// [`LOOP_SECS`]: `$SECONDS` counts from the command's start, in a subshell it puts in the background too.
     pub(crate) fn looping(cond: &str, body: &str) -> String {
-        format!("while {cond}; do [ $SECONDS -lt {LOOP_SECS} ] || exit 124; {body}; done")
+        looping_for(LOOP_SECS, cond, body)
+    }
+
+    fn looping_for(secs: u32, cond: &str, body: &str) -> String {
+        format!("while {cond}; do [ $SECONDS -lt {secs} ] || exit 124; {body}; done")
+    }
+
+    #[test]
+    fn a_test_commands_loop_ends_by_itself_its_background_one_too() {
+        let marks = crate::testdir::for_this_test("ci-cap");
+        let m = crate::sys::bash_path(&marks);
+        // As [`beating`], with 1 s in place of LOOP_SECS, and nothing to end it.
+        let script = format!(
+            "({}) &\n{}",
+            looping_for(1, "true", &format!("echo beat >> '{m}/beats'; sleep 0.05")),
+            looping_for(1, "true", "sleep 0.05")
+        );
+        let started = Instant::now();
+        let out = crate::sys::command(crate::sys::program("bash")).args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &script]).output().unwrap();
+        assert_eq!(out.status.code(), Some(124), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !beats_stopped(&marks) {
+            assert!(Instant::now() < deadline, "the background loop never ended");
+        }
+        assert!(beats(&marks) > 0);
+        assert!(looping("true", "sleep 0.05").contains(&format!("[ $SECONDS -lt {LOOP_SECS} ] || exit 124")));
     }
 
     /// A command that waits until the file `file` (a bash word) is in its folder, [`LOOP_SECS`] at most.
