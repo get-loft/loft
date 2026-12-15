@@ -4093,7 +4093,12 @@ pub(crate) mod tests {
         let marks = crate::testdir::for_this_test("ci-left-behind");
         let m = crate::sys::bash_path(&marks);
         let group = if cfg!(unix) { format!("ps -o pgid= -p $$ | tr -d ' ' > '{m}/pgid'\n") } else { String::new() };
-        let check = format!("{group}({}) & true", looping("true", &format!("echo beat >> '{m}/beats'; sleep 0.2")));
+        // The check waits for the background loop's first beat, so the run can't end (and kill it) before it beat.
+        let check = format!(
+            "{group}({}) &\n{}\ntrue",
+            looping("true", &format!("echo beat >> '{m}/beats'; sleep 0.2")),
+            looping_for(20, &format!("[ ! -s '{m}/beats' ]"), "sleep 0.05")
+        );
         let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &check, "1m")]))], "Recipe");
         let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
         let run = finished(&st, &id).await;
