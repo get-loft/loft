@@ -1440,7 +1440,7 @@ public final class LoftStore {
 
     /// A Follow-up's severity, Dismiss and Reopen from its page (#744): the issue comes back as it is now.
     @discardableResult
-    public func followUp(_ id: String, _ action: FollowUpRequest) async throws -> HBTask {
+    public func followUp(_ id: String, _ action: FollowUpEdit) async throws -> HBTask {
         let t = try await requireTasks().followUp(id: id, action)
         upsert(&tasks, t)
         return t
@@ -1448,7 +1448,7 @@ public final class LoftStore {
 
     /// Start delivery or Fix in this Delivery on a Follow-up: the project's Lead has it, and its page says so at once.
     @discardableResult
-    public func startFollowUp(_ id: String, _ action: FollowUpRequest) async throws -> FollowUpReply {
+    public func startFollowUp(_ id: String, _ action: FollowUpStart) async throws -> FollowUpReply {
         let r = try await requireTasks().startFollowUp(id: id, action)
         upsert(&tasks, r.task)
         return r

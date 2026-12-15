@@ -204,4 +204,24 @@ final class FollowUpTests: XCTestCase {
 
         XCTAssertEqual(api.followUpActions, ["severity:f1:low", "dismiss:f1:Not worth it", "reopen:f1", "fix:f2:octo/loft#42", "start:f3"])
     }
+    /// A Follow-up's Needs you item, as the server sends it (needs_you.rs): its severity leads the title, and Dismiss and
+    /// Fix in this Delivery ask first (why; which spec) instead of running from the button, as on its page and the web.
+    func testAFollowUpsNeedsYouItemShowsItsSeverityAndItsDismissAndFixAskFirst() throws {
+        let item = try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(#"""
+        {"id":"follow_up:f1","type":"follow_up","urgency":2,"task_id":"f1","title":"Session token in sync.log","reason":"Kiln Security found it on #416.",
+         "text":"","severity":"high","actions":[
+          {"kind":"start_follow_up","label":"Start delivery","method":"POST","path":"/api/issues/f1/start-delivery","body":{}},
+          {"kind":"fix_follow_up","label":"Fix in this Delivery","method":"POST","path":"/api/issues/f1/fix-in-delivery","body":{"repo":"acme/kiln","spec":410}},
+          {"kind":"dismiss_follow_up","label":"Dismiss","method":"POST","path":"/api/issues/f1/dismiss","body":{"reason":""}},
+          {"kind":"open","label":"Open issue","target":{"screen":"task","task_id":"f1"}}]}
+        """#.utf8))
+        XCTAssertEqual(item.followUpSeverity, .high)
+        XCTAssertEqual(item.actions.map(\.followUpAsk), [nil, .fix, .dismiss, nil])
+        XCTAssertNil(item.doneAction, "Dismiss isn't the Done check")
+        let other = try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(#"{"id":"x","type":"task_blocked","urgency":3,"title":"t","reason":"r","text":"","actions":[]}"#.utf8))
+        XCTAssertNil(other.followUpSeverity)
+        // What they then send is typed by its answer: an edit comes back as the issue, a start as the Lead's reply.
+        XCTAssertEqual(FollowUpEdit.dismiss(reason: "Dup").request, .dismiss(reason: "Dup"))
+        XCTAssertEqual(FollowUpStart.fix(repo: "acme/kiln", spec: 410).request, .fix(repo: "acme/kiln", spec: 410))
+    }
 }

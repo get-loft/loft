@@ -130,8 +130,8 @@ struct FollowUpBlock: View {
 }
 
 /// Fix in this Delivery always asks which spec: one choice per spec of the project whose PR is open, the one whose
-/// Delivery found it first and picked, each with where its Delivery is.
-private struct FixSheet: View {
+/// Delivery found it first and picked, each with where its Delivery is. From its page and its Needs you item.
+struct FixSheet: View {
     @Environment(\.dismiss) private var dismiss
     let choices: [FixChoice]
     let fix: (FixChoice) -> Void
@@ -168,8 +168,8 @@ private struct FixSheet: View {
     }
 }
 
-/// Dismiss asks first, with the reason, maybe none.
-private struct DismissSheet: View {
+/// Dismiss asks first, with the reason, maybe none. From its page and its Needs you item.
+struct DismissSheet: View {
     @Environment(\.dismiss) private var dismiss
     let confirm: (String) -> Void
     @State private var reason = ""

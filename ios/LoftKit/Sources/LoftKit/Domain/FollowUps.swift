@@ -156,6 +156,36 @@ public enum FollowUpRequest: Equatable {
     }
 }
 
+/// The page's edits of a Follow-up, which answer with the issue as it is now: the severity, Dismiss (with the reason,
+/// maybe none) and Reopen.
+public enum FollowUpEdit: Equatable {
+    case severity(FollowUps.Severity)
+    case dismiss(reason: String)
+    case reopen
+
+    public var request: FollowUpRequest {
+        switch self {
+        case .severity(let s): .severity(s)
+        case .dismiss(let reason): .dismiss(reason: reason)
+        case .reopen: .reopen
+        }
+    }
+}
+
+/// What hands a Follow-up to the project's Lead, which answers with the issue as the Lead has it: Start delivery, and
+/// Fix in this Delivery with the spec the user picked.
+public enum FollowUpStart: Equatable {
+    case start
+    case fix(repo: String, spec: Int)
+
+    public var request: FollowUpRequest {
+        switch self {
+        case .start: .start
+        case .fix(let repo, let spec): .fix(repo: repo, spec: spec)
+        }
+    }
+}
+
 /// Follow-ups on the iPhone's and the Mac's Issues (spec #733, #744): the mark, the severity, who found it and where, the
 /// order of their section or column, and what the page's Follow-up section says, worded like the web's (frontend
 /// lib/followUps.ts and FollowUpPanel.tsx).
@@ -248,6 +278,8 @@ public enum FollowUps {
     public static let fixMessage = "The Lead checks it still happens and adds it as one more ticket of that spec."
     public static let dismissTitle = "Dismiss this Follow-up?"
     public static let dismissMessage = "It closes as not planned and leaves Needs you. You can reopen it."
+    /// Fix in this Delivery pressed when no spec of the project has its PR open any more (the web dialog's words).
+    public static let noFixLeft = "No spec of this project has its PR open any more."
 
     /// What a Follow-up's page section shows: open (its actions), the Lead on it after Start delivery or Fix
     /// (`working`, since when), the Lead's question for the user (`asking`), or closed (how, with Reopen).

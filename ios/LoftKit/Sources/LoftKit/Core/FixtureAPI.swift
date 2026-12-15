@@ -1896,13 +1896,13 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     }
 
     /// As the server: the severity saves, Dismiss closes it as not planned with the reason, Reopen clears how it closed.
-    public func followUp(id: String, _ action: FollowUpRequest) async throws -> HBTask {
+    public func followUp(id: String, _ action: FollowUpEdit) async throws -> HBTask {
         try check()
         return try locked {
             guard let i = taskList.firstIndex(where: { $0.id == id }), FollowUps.isFollowUp(taskList[i]) else {
                 throw APIError.server(status: 400, message: "This isn't a Follow-up.")
             }
-            followUpActions.append(Self.said(action, id))
+            followUpActions.append(Self.said(action.request, id))
             switch action {
             case .severity(let s): taskList[i].followUp?.severity = s.rawValue
             case .dismiss(let reason):
@@ -1915,7 +1915,6 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                 taskList[i].completedAt = nil
                 taskList[i].followUp?.closed = nil
                 taskList[i].followUp?.rewrite = nil
-            default: break
             }
             taskList[i].updatedAt = Date()
             return taskList[i]
@@ -1923,13 +1922,13 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     }
 
     /// As the server: the Orchestrator, the project's Lead here, takes it to rewrite as a ticket.
-    public func startFollowUp(id: String, _ action: FollowUpRequest) async throws -> FollowUpReply {
+    public func startFollowUp(id: String, _ action: FollowUpStart) async throws -> FollowUpReply {
         try check()
         return try locked {
             guard let i = taskList.firstIndex(where: { $0.id == id }), FollowUps.isFollowUp(taskList[i]) else {
                 throw APIError.server(status: 400, message: "This isn't a Follow-up any more: reload its page.")
             }
-            followUpActions.append(Self.said(action, id))
+            followUpActions.append(Self.said(action.request, id))
             if taskList[i].followUp?.rewrite != nil { return FollowUpReply(ok: true, duplicate: true, agentId: "orch", agentName: "Orchestrator", task: taskList[i]) }
             var spec = (0, "")
             if case .fix(let repo, let n) = action {

@@ -48,34 +48,19 @@ struct FollowUpSection: View {
         }
         // Fix in this Delivery shows only while a spec of the project has its PR open: read again as the issue changes.
         .task(id: "\(task.id)|\(task.updatedAt.timeIntervalSince1970)|\(panel == .open)") { await readChoices(open: panel == .open) }
-        .confirmationDialog(FollowUps.fixTitle, isPresented: $picksFix, titleVisibility: .visible) {
-            ForEach(choices) { c in
-                Button(c.label) {
-                    run(.fix) {
-                        do {
-                            try await store.startFollowUp(task.id, .fix(repo: c.repo, spec: c.spec))
-                        } catch {
-                            // Refused (its spec PR merged meanwhile): that spec leaves the choices.
-                            await readChoices(open: true)
-                            throw error
-                        }
-                    }
+        .modifier(FollowUpQuestions(picksFix: $picksFix, asksDismiss: $asksDismiss, reason: $reason, choices: choices, fix: { c in
+            run(.fix) {
+                do {
+                    try await store.startFollowUp(task.id, .fix(repo: c.repo, spec: c.spec))
+                } catch {
+                    // Refused (its spec PR merged meanwhile): that spec leaves the choices.
+                    await readChoices(open: true)
+                    throw error
                 }
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(FollowUps.fixMessage)
-        }
-        .alert(FollowUps.dismissTitle, isPresented: $asksDismiss) {
-            TextField("Why (optional)", text: $reason)
-            Button("Cancel", role: .cancel) {}
-            Button("Dismiss", role: .destructive) {
-                let why = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-                run(.dismiss) { try await store.followUp(task.id, .dismiss(reason: why)) }
-            }
-        } message: {
-            Text(FollowUps.dismissMessage)
-        }
+        }, dismiss: { why in
+            run(.dismiss) { try await store.followUp(task.id, .dismiss(reason: why)) }
+        }))
     }
 
     @ViewBuilder private var openRows: some View {
@@ -138,6 +123,34 @@ struct FollowUpSection: View {
     private func readChoices(open: Bool) async {
         guard open else { choices = []; return }
         choices = (try? await store.fixChoices(task.id)) ?? []
+    }
+}
+
+/// Fix in this Delivery's question (which spec, one button per choice) and Dismiss's (why, maybe nothing), the same on a
+/// Follow-up's page and its Needs you item. `fix` and `dismiss` run the answer.
+struct FollowUpQuestions: ViewModifier {
+    @Binding var picksFix: Bool
+    @Binding var asksDismiss: Bool
+    @Binding var reason: String
+    let choices: [FixChoice]
+    let fix: (FixChoice) -> Void
+    let dismiss: (String) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .confirmationDialog(FollowUps.fixTitle, isPresented: $picksFix, titleVisibility: .visible) {
+                ForEach(choices) { c in Button(c.label) { fix(c) } }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(FollowUps.fixMessage)
+            }
+            .alert(FollowUps.dismissTitle, isPresented: $asksDismiss) {
+                TextField("Why (optional)", text: $reason)
+                Button("Cancel", role: .cancel) {}
+                Button("Dismiss", role: .destructive) { dismiss(reason.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            } message: {
+                Text(FollowUps.dismissMessage)
+            }
     }
 }
 
