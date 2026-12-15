@@ -190,6 +190,10 @@ pub struct Delivery {
     /// its CI runs keep the base branch's recipe until the user approves one in Needs you (`crate::loft_ci`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipe_changes: Vec<RecipeChange>,
+    /// The CI run Loft CI runs on the spec PR's last commit for the final Code Review (its id), the latest round's:
+    /// pause and end cancel it with the tickets' runs, and a newer round's run cancels the one before. Empty until then.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub final_loft_ci: String,
     /// While a job of the CI Loft follows sits queued with none running: since when (RFC 3339), the later of when it
     /// queued and when the CI last moved, or when Resume gave it another `CI_QUEUE_MINUTES`. Empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -2854,6 +2858,7 @@ impl Db {
                 ci_rerun: None,
                 flaky: vec![],
                 recipe_changes: vec![],
+                final_loft_ci: String::new(),
                 ci_queued_since: String::new(),
                 ci_head: String::new(),
                 ci_head_seen: String::new(),

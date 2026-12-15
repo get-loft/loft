@@ -105,8 +105,8 @@ One CI run runs at a time in a Loft, so the checks don't fight the agents for th
 (`queued`) and start, oldest first, when the one running ends. A run Loft was in the middle of when it stopped is
 recorded as an `error`.
 
-A run can be **cancelled** (`cancelled`, with why in `error`): a newer submit of its ticket replaced it, or its Delivery
-was paused or ended. Queued, it never runs. Running, every process its command started is ended (its process group on
+A run can be **cancelled** (`cancelled`, with why in `error`): a newer submit of its ticket (or, in the final Code
+Review, a newer round's commit of the spec PR) replaced it, or its Delivery was paused or ended. Queued, it never runs. Running, every process its command started is ended (its process group on
 macOS and Linux, its job object on Windows), as on a timeout, the commands after it are skipped, and its log ends with
 why. A cancelled run is no result: its content runs again when asked for.
 
@@ -206,8 +206,9 @@ Loft, never an agent, runs the recipe, so the Dev, QA and the Code reviewer don'
 clones on the same code. They read the CI run with `mcp__loft__ci_run`:
 
 - With a ticket's number, it is the CI run of the ticket's last submit; with the spec PR's number, in the final Code
-  Review, the CI run of the PR's last commit (Loft asks for it when the final review, or a round of it, begins, and
-  the same content reuses a green run).
+  Review, the CI run of the PR's last commit (Loft asks for it when the final review, or a round of it, begins or
+  resumes, and the same content reuses a green run). Before the final review, or while the Delivery is paused or
+  ended, the spec PR's number only reads the run the final review already had on that commit: it never starts one.
 - It answers with the run's state, the commit and which recipe it used, each command's result and duration, and the
   last 100 lines (at most 8 KB) of the log of each command that failed; a run that failed for the machine, or passed
   only from scratch (flaky), says so. A run still `queued` (with how many runs are ahead of it) or `running` (with

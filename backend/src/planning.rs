@@ -14600,6 +14600,97 @@ pub(crate) mod tests {
         assert!(out.contains("\n- check `test`: passed in "), "{out}");
         let runs: Vec<crate::loft_ci::CiRun> = st.db.ci_runs_in(&["passed"]).unwrap().iter().map(|r| serde_json::from_str(r).unwrap()).filter(|r: &crate::loft_ci::CiRun| r.sha == head).collect();
         assert_eq!(runs.len(), 1, "one CI run of the PR's last commit");
+        assert_eq!(delivery(&st, slug).final_loft_ci, runs[0].id, "the Delivery keeps it");
+
+        // Its changes go to the Dev, who runs only the tests its fixes touch: Loft CI runs the suite on the new last commit.
+        tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "api.rs:3 drops the error." })).await.unwrap();
+        let fix = woken(&st, &dev).last().unwrap().clone();
+        assert!(fix.contains("asked for changes on the spec PR") && fix.contains("run the tests your change touches (Loft CI runs the whole suite)"), "{fix}");
+        let fixes = crate::delivery::fixes_brief(&st, &delivery(&st, slug));
+        assert!(fixes.contains("run the tests your change touches (Loft CI runs the whole suite)"), "{fixes}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ci_run_on_the_spec_pr_before_its_final_review_or_while_paused_starts_no_ci_run() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-early", "octo/lci-early");
+        let (dev, team) = building_both(&st, &fake, name, &["code_reviewer"]).await;
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")]));
+        let head = repo.commit(&[("store.rs", "work\n")], "Work");
+        fake.route("GET", &format!("/repos/{slug}/git/ref/heads/spec/40-rounds"), 200, json!({ "object": { "sha": head } }));
+        let none = |when: &str| format!("No CI run of the spec PR #500's last commit (`{}`) yet: {when}. Each ticket's own CI run is read with its number.", &head[..7]);
+        let all = |st: &AppState| st.db.ci_runs_in(&["queued", "running", "passed", "failed", "error", "cancelled"]).unwrap();
+
+        // While tickets are built, the spec PR's number reads no CI run, and asks for none.
+        for who in [&dev, &team[0]] {
+            assert_eq!(tool(&st, who, "ci_run", json!({ "number": 500 })).await.unwrap(), none("Loft CI runs one when the final Code Review begins, and on each of its rounds"));
+        }
+        crate::delivery::pause(&st, slug, 40).await.unwrap();
+        assert_eq!(tool(&st, &dev, "ci_run", json!({ "number": 500, "wait": true })).await.unwrap(), none("the Delivery is paused, and Loft CI runs one when the final Code Review goes on"));
+        assert!(all(&st).is_empty(), "no CI run: {:?}", all(&st));
+        assert_eq!(delivery(&st, slug).final_loft_ci, "");
+    }
+
+    /// Waits until the final review's CI run, of commit `sha`, runs its command.
+    async fn final_ci_running(st: &AppState, slug: &str, sha: &str) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        loop {
+            let id = delivery(st, slug).final_loft_ci.clone();
+            if crate::loft_ci::get(st, &id).is_some_and(|r| r.sha == sha && r.commands.iter().any(|c| c.state == "running")) {
+                return id;
+            }
+            assert!(std::time::Instant::now() < deadline, "the final review's CI run of {sha} never ran");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_final_reviews_ci_run_is_cancelled_by_a_newer_round_and_by_pause_and_resume_asks_for_it_again() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-final-pause", "octo/lci-final-pause");
+        let (dev, team) = building_both(&st, &fake, name, &["code_reviewer"]).await;
+        let cr = &team[0];
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("wait", GATED, "1m")]));
+        let head = |sha: &str| fake.route("GET", &format!("/repos/{slug}/git/ref/heads/spec/40-rounds"), 200, json!({ "object": { "sha": sha } }));
+        let mut last = String::new();
+        for (n, file) in [(41, "store.rs"), (42, "api.rs")] {
+            last = delivered(&fake, slug, &repo, file);
+            head(&last);
+            tool(&st, &dev, "submit_ticket", json!({ "number": n, "commits": [last] })).await.unwrap();
+            open_gate(&st, slug, name, n).await;
+            assert_eq!(ci_run_ended(&st, slug, n).await.state, "passed");
+            if n == 42 {
+                // The base merged in after it: a commit no ticket's CI run ran.
+                last = repo.commit(&[("merged.rs", "base\n")], "Merge origin/main");
+                head(&last);
+            }
+            crate::delivery::follow_all(&st).await;
+        }
+        assert_eq!(delivery(&st, slug).state, "final_review");
+        let first = final_ci_running(&st, slug, &last).await;
+
+        // A final round of fixes: the CI run of the new last commit replaces the one before.
+        tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "api.rs:3 drops the error." })).await.unwrap();
+        let fix = delivered(&fake, slug, &repo, "fix.rs");
+        head(&fix);
+        tool(&st, &dev, "submit_ticket", json!({ "number": 500, "commits": [fix] })).await.unwrap();
+        let old = ci_run_done(&st, &first).await;
+        assert_eq!((old.state.as_str(), old.error.as_deref()), ("cancelled", Some("a newer commit of the spec PR replaced it")));
+        let second = final_ci_running(&st, slug, &fix).await;
+
+        // Paused, its CI run is cancelled with the tickets'.
+        crate::delivery::pause(&st, slug, 40).await.unwrap();
+        let cancelled = ci_run_done(&st, &second).await;
+        assert_eq!((cancelled.state.as_str(), cancelled.error.as_deref()), ("cancelled", Some("its Delivery was paused")));
+
+        // Resumed, Loft asks for it again, and the Code reviewer reads it green.
+        crate::delivery::resume(&st, slug, 40).await.unwrap();
+        let third = final_ci_running(&st, slug, &fix).await;
+        assert_ne!(third, second, "a new CI run");
+        std::fs::write(crate::loft_ci::checkout_dir(&st, name).join("gate"), "").unwrap();
+        assert_eq!(ci_run_done(&st, &third).await.state, "passed");
+        let out = tool(&st, cr, "ci_run", json!({ "number": 500 })).await.unwrap();
+        assert!(out.starts_with(&format!("The CI run of the spec PR #500's last commit on `{}`", &fix[..7])) && out.contains(" passed in "), "{out}");
     }
 
     #[tokio::test]
