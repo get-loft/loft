@@ -3511,7 +3511,7 @@ async fn ci_run(state: &AppState, me: &crate::db::Agent, args: &Value, wait: std
 /// queued or running, or a new one, with the CI recipe the base branch has or a change the user approved for `d`.
 /// Recorded on the Delivery as its [`Delivery::final_loft_ci`], cancelling the one an earlier round had; one the
 /// Delivery left the final review meanwhile (paused or ended) is cancelled instead.
-async fn final_loft_ci(state: &AppState, d: &Delivery) -> Result<crate::loft_ci::CiRun, String> {
+pub(crate) async fn final_loft_ci(state: &AppState, d: &Delivery) -> Result<crate::loft_ci::CiRun, String> {
     let head = branch_head(state, d).await.map_err(|e| format!("Loft couldn't read the last commit of `{}` on GitHub: {e}", d.branch))?;
     let changes = state.db.get_delivery(&d.repo, d.spec).ok().flatten().map_or_else(|| d.recipe_changes.clone(), |d| d.recipe_changes);
     let approved: Vec<String> = changes.iter().filter(|c| c.state == "approved").map(|c| c.version.clone()).collect();

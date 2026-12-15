@@ -14458,6 +14458,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// Waits until CI run `id` runs its command `name` (the ones before it done).
+    async fn runs_the_command(st: &AppState, id: &str, name: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while crate::loft_ci::get(st, id).is_none_or(|r| r.commands.iter().all(|c| c.name != name || c.state != "running")) {
+            assert!(std::time::Instant::now() < deadline, "the CI run never ran `{name}`: {:?}", crate::loft_ci::get(st, id));
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     /// `a` moved into group `group`.
     fn into_group(st: &AppState, a: &Agent, group: &str) -> Agent {
         st.db.update_agent(&a.id, |a| a.group = group.into()).unwrap();
@@ -14495,7 +14504,7 @@ pub(crate) mod tests {
         // Running: each command so far.
         std::fs::write(crate::loft_ci::checkout_dir(&st, name).join("gate"), "").unwrap();
         let id = delivery(&st, slug).ticket(41).unwrap().loft_ci.clone();
-        runs_a_command(&st, &id).await;
+        runs_the_command(&st, &id, "wait").await;
         let out = tool(&st, &qa, "ci_run", json!({ "number": 41 })).await.unwrap();
         assert!(out.starts_with(&format!("{at} is running for ")), "{out}");
         assert!(out.contains("\n- prepare `deps`: passed in ") && out.contains("\n- check `wait`: running\n- check `test`: waiting for its turn\n\nCall `mcp__loft__ci_run` again"), "{out}");
@@ -14629,6 +14638,27 @@ pub(crate) mod tests {
         assert_eq!(tool(&st, &dev, "ci_run", json!({ "number": 500, "wait": true })).await.unwrap(), none("the Delivery is paused, and Loft CI runs one when the final Code Review goes on"));
         assert!(all(&st).is_empty(), "no CI run: {:?}", all(&st));
         assert_eq!(delivery(&st, slug).final_loft_ci, "");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_final_ci_run_asked_for_after_the_delivery_left_the_final_review_is_cancelled_and_not_kept() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-left", "octo/lci-left");
+        building_both(&st, &fake, name, &["code_reviewer"]).await;
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("wait", GATED, "1m")]));
+        let head = repo.commit(&[("store.rs", "work\n")], "Work");
+        fake.route("GET", &format!("/repos/{slug}/git/ref/heads/spec/40-rounds"), 200, json!({ "object": { "sha": head } }));
+        // Loft asks for the CI run in the final review, and the Delivery is paused before it records it.
+        let mut asked = delivery(&st, slug);
+        asked.state = "final_review".into();
+        let mut paused = asked.clone();
+        paused.state = "paused".into();
+        st.db.save_delivery(&paused).unwrap();
+        let run = crate::delivery::final_loft_ci(&st, &asked).await.unwrap();
+        assert_eq!(run.sha, head);
+        let done = ci_run_done(&st, &run.id).await;
+        assert_eq!((done.state.as_str(), done.error.as_deref()), ("cancelled", Some("its Delivery left the final review")));
+        assert_eq!(delivery(&st, slug).final_loft_ci, "", "the Delivery doesn't keep it");
     }
 
     /// Waits until the final review's CI run, of commit `sha`, runs its command.
