@@ -216,6 +216,8 @@ struct NeedsYouRow: View {
                     .accessibilityIdentifier("needsYouReason")
             }
             if item.changesWorkflows { WorkflowWarningLabel(text: item.workflowWarning) }
+            // A change to the CI recipe: its diff whole, above Approve, which makes exactly this count.
+            if let d = item.shownDiff { RecipeDiffView(d) }
             if let cmd = item.shownCommand(store.permissions) {
                 // The command is shown whole, on every surface: Allow once runs exactly this.
                 Text(cmd).font(.footnote.monospaced()).textSelection(.enabled)
@@ -317,7 +319,7 @@ struct NeedsYouRow: View {
                         .accessibilityIdentifier("needsYouFollowUpFix")
                 default:
                     Button(a.label) { run(a) }
-                        .buttonStyle(a.kind == "approve" || a.kind == "merge" || a.kind == "reopen" ? AnyButtonStyle(.accent) : AnyButtonStyle(.bordered))
+                        .buttonStyle(["approve", "approve_recipe", "merge", "reopen"].contains(a.kind) ? AnyButtonStyle(.accent) : AnyButtonStyle(.bordered))
                         .controlSize(.small)
                         .disabled(busy || !store.canWrite)
                 }

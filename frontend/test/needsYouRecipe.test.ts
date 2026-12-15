@@ -90,6 +90,9 @@ test("the item has the Loft CI chip in amber, its reason, the whole diff, and Ap
     assert.ok(block.querySelector('[aria-label="Copy code"]'), "with Copy");
     assert.equal(block.querySelector("pre")!.textContent, DIFF, "the diff whole, past the 24 lines a code-block cuts");
     assert.doesNotMatch(block.textContent!, /Show all/);
+    const pre = block.querySelector("pre")!;
+    assert.ok(pre.className.includes("whitespace-pre-wrap") && pre.className.includes("[overflow-wrap:anywhere]"), "its lines wrap: a line's end never hides past the frame");
+    assert.ok(!pre.className.includes("overflow-x-auto"), pre.className);
     assert.ok(button("approve_recipe")!.className.includes("btn-primary"));
     assert.equal(button("refuse_recipe")!.className.split(" ")[0], "btn", "Refuse is secondary");
     assert.ok(div.querySelector('a.btn-ghost[href="https://github.com/acme/kiln/pull/413"]'), "Open pull request is a ghost link out");

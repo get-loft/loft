@@ -214,6 +214,7 @@ recipe to the branch's, whole), **Approve**, **Refuse** and the spec PR.
   with the reviewers' notes: put the recipe back as the base branch has it, and make the ticket pass with that one.
 - A new change after a decision is a new version, asked about again, and until then CI runs use the base branch's.
 - A change Loft can't ask about, because you couldn't see all of it (invisible characters, something that looks like a
-  secret the card would hide) or it can't count (it isn't a valid recipe, or the branch removes the file: a branch
+  secret the card would hide, a run of 4 or more spaces or tabs inside a line that could push its end out of sight)
+  or it can't count (it isn't a valid recipe, or the branch removes the file: a branch
   can't turn Loft CI off), is refused by Loft itself; the Dev hears why in its next Change round.
 - Only you decide, from your own apps (`POST /api/deliveries/ci-recipe`): no agent tool approves a recipe.

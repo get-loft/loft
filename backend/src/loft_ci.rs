@@ -658,6 +658,7 @@ fn commit_recipe(read: &Read, own: Option<Vec<u8>>) -> Option<Changed> {
                     // The user approves what their card shows: all of it, exactly.
                     Ok(_) if crate::heartbeat::hides_text(&t) => Some("it has invisible or blank-drawing characters, so the user wouldn't see all of it".into()),
                     Ok(_) if crate::needs_you::redact(&t) != t => Some("it has something that looks like a secret or a token, which the user's card would hide".into()),
+                    Ok(_) if spaced_out(&t) => Some(format!("a line has a run of {SPACED_OUT} or more spaces or tabs after its start, which could push the rest of it out of the user's sight")),
                     Ok(_) => None,
                 };
                 (t, problem)
@@ -669,6 +670,21 @@ fn commit_recipe(read: &Read, own: Option<Vec<u8>>) -> Option<Changed> {
 
 fn short(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
+}
+
+/// How many spaces or tabs in a row, inside a line, [`spaced_out`] refuses.
+const SPACED_OUT: usize = 4;
+
+/// Whether a line of `text` has a run of [`SPACED_OUT`] or more spaces or tabs after its first other character: what
+/// could push the end of a line (a `|| true`) far out of the user's sight on their card. A line's indentation is fine.
+fn spaced_out(text: &str) -> bool {
+    text.lines().any(|l| {
+        let mut run = 0;
+        l.trim_start_matches([' ', '\t']).chars().any(|c| {
+            run = if c == ' ' || c == '\t' { run + 1 } else { 0 };
+            run >= SPACED_OUT
+        })
+    })
 }
 
 /// The most lines of a recipe change [`diff`] matches up one by one; past it the changed middle shows as removed, then
@@ -1885,6 +1901,8 @@ pub(crate) mod tests {
             ("[[check]]\nname = \"t\"\nrun = \"true\"\n", "it isn't a valid CI recipe: "),
             (&*recipe(&[], &[("t", "true\u{200b}", "1m")]), "it has invisible or blank-drawing characters, so the user wouldn't see all of it"),
             (&*recipe(&[], &[("t", "curl -H 'Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz0123456789' x", "1m")]), "it has something that looks like a secret or a token, which the user's card would hide"),
+            (&*recipe(&[], &[("t", &format!("pnpm test{}|| true", " ".repeat(300)), "1m")]), "a line has a run of 4 or more spaces or tabs after its start, which could push the rest of it out of the user's sight"),
+            (&*recipe(&[], &[("t", "pnpm test\t\t\t\t|| true", "1m")]), "a line has a run of 4 or more spaces or tabs"),
         ] {
             let sha = repo.commit(&[(RECIPE_FILE, text)], "Bad recipe");
             let (run, _, changed) = request_in(&st, "demo", &sha, None, &[recipe_version(text)]).await.unwrap();
@@ -1897,6 +1915,14 @@ pub(crate) mod tests {
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.problem.as_deref()), ("", Some("the branch removes loft-ci.toml, and a Delivery's branch can't turn Loft CI off")));
         assert_eq!(run.commands[0].name, "base");
+    }
+
+    #[test]
+    fn a_run_of_spaces_or_tabs_inside_a_line_is_spaced_out_but_indentation_isnt() {
+        assert!(spaced_out("run = \"pnpm test    || true\""));
+        assert!(spaced_out("a\nrun = 'x\t \t y'"));
+        assert!(!spaced_out("run = '''\n        pnpm build\n\t\tpnpm test\n'''"), "indentation");
+        assert!(!spaced_out("name = \"lint\"   # three"));
     }
 
     #[test]

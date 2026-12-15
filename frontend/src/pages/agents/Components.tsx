@@ -5,6 +5,7 @@ import type { Components } from "react-markdown";
 import { ArrowUpRight, ChevronDown, Circle, CircleCheck, CircleDot, Copy, GitPullRequest, Image, ListChecks, Quote, Table } from "lucide-react";
 import { ImageViewer } from "../../components/ImageViewer";
 import { Meter } from "../../components/Meter";
+import { cx } from "../../lib/format";
 import { highlight, type Kind } from "../../lib/syntax";
 import { useCopied } from "../../lib/useCopied";
 import { HtmlComponent, htmlData } from "./HtmlComponent";
@@ -372,8 +373,10 @@ const SYNTAX: Record<Exclude<Kind, null>, string> = {
 /** The `code-block`: the code Component and every fenced block in a message's Markdown. A head line with the file
  * name, the language as the agent wrote it and Copy, then the code in the `syntax` colours (plain in a language the
  * highlighter doesn't know). It never wraps: it scrolls sideways inside its frame. Past 24 lines the rest fades out
- * and Show all opens it in place, unless it is shown `whole` (what the user approves); Copy always copies the whole
- * code. */
+ * and Show all opens it in place; Copy always copies the whole code. Shown `whole` (what the user approves, like a CI
+ * recipe change in Needs you), every line is on screen: no cut, and its lines wrap instead of scrolling sideways, as the
+ * permission command does, so nothing at a line's end hides past the frame. The one exception to DESIGN.md's "never
+ * wraps". */
 export function CodeBlock({ code, language, file, whole = false }: { code: string; language?: string; file?: string; whole?: boolean }) {
   const [all, setAll] = useState(false);
   const [copied, copy] = useCopied();
@@ -399,7 +402,10 @@ export function CodeBlock({ code, language, file, whole = false }: { code: strin
           tabIndex={0}
           role="region"
           aria-label={file || (lang ? `${lang} code` : "Code")}
-          className="code-body overflow-x-auto p-3 font-mono text-[12.5px] leading-[1.6] whitespace-pre text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
+          className={cx(
+            "code-body p-3 font-mono text-[12.5px] leading-[1.6] text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent",
+            whole ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "overflow-x-auto whitespace-pre",
+          )}
         >
           <code>{tokens.map((t, i) => (t.kind ? <span key={i} className={SYNTAX[t.kind]}>{t.text}</span> : t.text))}</code>
         </pre>
