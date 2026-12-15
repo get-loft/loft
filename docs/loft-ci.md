@@ -21,7 +21,9 @@ the Loft CI steps of its planning guide (`mcp__loft__planning_guide`):
    the same recipe on the same code isn't run (or asked about) again while that run is queued, running or green: a
    red one is asked about and runs again when the Lead tries it again. It runs in a checkout of its own,
    `loft-ci/tries/<run>`, removed when it ends, so nothing it leaves reaches the checkout the project's CI runs use;
-   without a recipe on the base branch, Loft's checkout goes too. Only a Lead can call it, for its own projects.
+   without a recipe on the base branch, Loft's checkout goes too. A tried recipe holds the one CI turn of the Loft, so
+   each of its commands stops after 30 minutes whatever its timeout, and trying another recipe cancels the Lead's
+   earlier try still queued or running. Only a Lead can call it, for its own projects.
 3. Opens a PR that adds only `loft-ci.toml`, saying which workflow step or script each command came from and how the
    CI run went. It never merges it.
 
@@ -88,7 +90,11 @@ A **CI run** runs the recipe on one commit:
 4. It runs every check command, one after the other, even after one failed, so the run shows all of them.
 
 Each command runs with `CI=true` and `LOFT_CI=1`, and none of Loft's own `LOFT_*` variables. Its output and errors go
-to one log file, `loft-ci/logs/<run>/<n>.log`.
+to one log file, `loft-ci/logs/<run>/<n>.log`. A log over 32 MB keeps only its last 1 MB, after a line saying how much
+was cut, so a command that writes without end doesn't fill the disk.
+
+Loft's own git commands for a run (fetching, checking out) give up on a transfer that stalls for a minute, and stop
+after 30 minutes, so a hung git never holds the CI turn or the checkout; a cancel stops them too.
 
 **The machine's failure or the code's.** A run fails for the machine, not the code, when a prepare command fails, a
 command isn't on the machine (bash's exit code 127, `command not found`), Loft couldn't start a command, or a command
@@ -100,7 +106,8 @@ same run: back at the exact commit with every file the commit doesn't have remov
 result is the second one's: green, it is `passed` with `flaky` naming the checks that failed first; red, it is
 `failed`. The first attempt's commands stay in `first`, their logs in `loft-ci/logs/<run>/first/`. A content is run
 again from scratch at most once: asked for again (a resubmit with nothing changed), it runs once, and its result
-stands. A run from scratch stopped before its end (cancelled, or Loft stopped) gave no result, so it doesn't count. The machine's failures and a tried recipe's runs are never run again.
+stands. A run from scratch stopped before its end (cancelled, or Loft stopped), or that failed for the machine, gave no
+result about the code, so it doesn't count. The machine's failures and a tried recipe's runs are never run again.
 
 One CI run runs at a time in a Loft, so the checks don't fight the agents for the machine; the others wait their turn
 (`queued`) and start, oldest first, when the one running ends. A run Loft was in the middle of when it stopped is
@@ -119,7 +126,8 @@ the next run in the checkout:
 A run can be **cancelled** (`cancelled`, with why in `error`): a newer submit of its ticket (or, in the final Code
 Review, a newer round's commit of the spec PR) replaced it, or its Delivery was paused or ended. Queued, it never runs. Running, every process its command started is ended (its process group on
 macOS and Linux, its job object on Windows), as on a timeout, the commands after it are skipped, and its log ends with
-why. A cancelled run is no result: its content runs again when asked for.
+why. A cancel that comes after its last command ended leaves its result as it was. A cancelled run is no result: its
+content runs again when asked for. You can cancel a run yourself with `POST /api/loft-ci/runs/<id>/cancel`.
 
 ## On disk
 
@@ -177,6 +185,8 @@ when it is on GitHub.
   for a run Loft ran again from scratch, is its first attempt's commands, each with its `log` too; `flaky` names the
   checks that failed first in a run that then passed. `github_statuses` lists the commits that show it on GitHub: each one's `repo`, `sha`, what GitHub was last told
   (`posted`, empty before it took one), the last refused try's `error` and the number of `tries` since.
+- `POST /api/loft-ci/runs/<id>/cancel` cancels a run that is queued or running (a 409 for one that isn't). A ticket's
+  run is asked for again when its Delivery follows it.
 - `GET /api/loft-ci/recipe?project=<project>` says whether the project has Loft CI (`on`), with the base branch and
   the recipe's commands, or `why` not.
 
@@ -199,17 +209,21 @@ repo's CI on GitHub, ticket by ticket:
   that failed for the machine (a prepare command, a command the machine doesn't have, a timeout) isn't the code's
   failure: no Change round opens and the Dev isn't woken. The Delivery stalls for the user, with **Loft CI can't run**
   in Needs you: what went wrong, and for a failed command its script and the end of its log. Resume asks for the CI
-  run again. A run Loft was in the middle of when it stopped is asked for again on its own.
+  run again. A run Loft was in the middle of when it stopped is asked for again on its own. The stall ends on its own
+  when its tickets no longer need what Loft couldn't run (a Change round sends the ticket back to its Dev).
 - A check that failed for the code was already run again once from scratch before the Delivery sees it. Green that
   second time, the ticket goes on, and the Delivery records each check that failed first as flaky (`Loft CI: <name>`,
   with the commit), with the flaky jobs of the CI on GitHub: in its done summary and its API (`measures.flaky`). Red
   again, the failure joins the Change round's one list, saying Loft ran it again from scratch.
-- A new submit of a ticket cancels the CI run of the one before when it hasn't ended, and so do a reviewer's commits
-  that get a CI run of their own. Pausing the Delivery cancels its tickets' CI runs, and Resume asks for them again;
+- A new submit of a ticket cancels the CI run of the one before when it hasn't ended, and so do a Change round (the
+  fix gets a run of its own) and a reviewer's commits that get a CI run of their own. A reviewer's commits that the
+  ticket's CI run already has (another reviewer's commit on top of them) keep that run. Pausing the Delivery cancels its tickets' CI runs, and Resume asks for them again;
   a Delivery that ends cancels them too.
 
 A project whose repo is on GitHub is asked through GitHub's API whether it has the recipe, so a project without one
-gets no checkout. Without a recipe, a Delivery waits for the CI on GitHub as before.
+gets no checkout. Without a recipe, a Delivery waits for the CI on GitHub as before. When Loft can't tell (GitHub
+fails), it goes by what it last read since it started; with nothing read yet, the ticket's submit stalls the Delivery
+as a CI run Loft can't run, rather than let the ticket close without one, and Resume asks again.
 
 ## The agents read the CI run
 
@@ -257,3 +271,8 @@ recipe to the branch's, whole), **Approve**, **Refuse** and the spec PR.
   or it can't count (it isn't a valid recipe, or the branch removes the file: a branch
   can't turn Loft CI off), is refused by Loft itself; the Dev hears why in its next Change round.
 - Only you decide, from your own apps (`POST /api/deliveries/ci-recipe`): no agent tool approves a recipe.
+- **Before the PR is ready.** The spec PR is marked ready only when its last commit has the base branch's recipe or a
+  version you approved. A change still waiting for you (one the final fixes brought is asked about too) holds it a
+  draft, as the Code reviewer's pass says, and your Approve then marks it ready. A refused one sends the Dev to put the
+  recipe back in final fixes, which the Code reviewer reviews again. The Code reviewer's brief lists the changes you
+  haven't approved.

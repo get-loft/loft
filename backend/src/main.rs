@@ -169,6 +169,7 @@ fn api_routes() -> Router<AppState> {
         .route("/agents/{id}/messages/{mid}/start-delivery", post(delivery::start_from_card))
         .route("/loft-ci/runs", post(loft_ci::run_route))
         .route("/loft-ci/runs/{id}", get(loft_ci::get_route))
+        .route("/loft-ci/runs/{id}/cancel", post(loft_ci::cancel_route))
         .route("/loft-ci/recipe", get(loft_ci::recipe_route))
         .route("/deliveries/state", get(delivery::state_route))
         .route("/deliveries/summary", get(delivery::summary_route))
