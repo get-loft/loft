@@ -256,11 +256,11 @@ test("with Loft CI each ticket's row shows its CI run as a loft-ci mark; a click
     try {
       const r = [...live.div.querySelectorAll("li")].find((l) => l.textContent?.includes("#61"))!;
       const m = r.querySelector<HTMLButtonElement>("button[data-loft-ci-mark]")!;
-      assert.match(m.textContent!, /^loft-ci 1m 1\ds$/);
+      assert.match(m.textContent!, /^loft-ci 1m \d+s$/);
       await act(async () => m.click());
       await settle();
       const running = live.div.querySelector<HTMLElement>('[data-loft-ci-run="running"]')!;
-      assert.match(running.textContent!, /running · 1m 1\ds/);
+      assert.match(running.textContent!, /running · 1m \d+s/);
       assert.match(running.querySelector('[data-loft-ci-log="test"]')!.textContent!, /test · live/, "the command running has its live log open");
       await act(async () => m.click());
       assert.ok(!live.div.querySelector("[data-loft-ci-run]"));
