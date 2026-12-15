@@ -16,7 +16,6 @@ import { PullRequestCard } from "./PullRequestCard";
 import { PrsContext, PrsFrame, Row, prKey } from "./TaggedPrs";
 import { IssueCard, githubIssue, issueFor } from "./IssueCard";
 import { ComponentFrame } from "./ComponentFrame";
-import { cx } from "../../lib/format";
 
 /** One Component as the message keeps it: its name, its data and its plain-text version. */
 export type Placed = { name: string; data: any; text: string };
